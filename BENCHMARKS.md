@@ -1,5 +1,20 @@
 # Reproducing the benchmarks
 
+## Repeatable reference run
+
+Use an idle machine with the [build prerequisites](README.md), Bun 1.5.0 and Git. Run one checkout at a time. On Linux, install the JavaScriptCoreGTK development headers. A disposable worker only needs this repository.
+
+```sh
+make
+make bench-reference
+```
+
+The target installs the locked comparison packages under `benchmarks/runners` unless `BLOODTEST_RUNNERS` points to a prepared installation. It writes raw results to `build/reference.json` after all checks pass. Use `RUNS=5 make bench-reference` for a smoke test. The default is 21 samples per case.
+
+The process comparison rotates native Bloodtest, Bun, Bloodtest with the compile cache disabled, and Vitest. Each process runs all 80 cases in one file. The harness verifies a cache hit for every measured cached Bloodtest process and fresh compilation for every uncached one. The OS page cache remains warm. The watch comparison separately measures fresh JavaScriptCore contexts, hot reruns and Bun. Every mode verifies the fault and repair before timing.
+
+Keep the commit, dirty flag, CLI versions, machine details and load readings with the median and p95. Compare machines separately. Virtual CPUs can share a host, so repeat noisy runs and report the spread. A clean checkout and a dedicated worker reduce interference but cannot guarantee exclusive physical cores.
+
 ## Catalog
 
 The [synthetic parts catalog](benchmarks/catalog/README.md) runs 80 synchronous cases against arrays, nested records, search and reverse links. Each invocation must execute all 80 named callbacks and make one assertion per callback. The harness changes a stock threshold in a temporary copy, verifies the names of all 16 failing cases, then restores all 80 passes before sampling.

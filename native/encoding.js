@@ -1,0 +1,154 @@
+function createEncoding() {
+  return { encoder, decoder };
+  function utf8Length(source) {
+    let size = 0;
+    for (let i = 0; i < source.length; i++) {
+      const cp = source.codePointAt(i);
+      size += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      if (cp > 0xffff) i++;
+    }
+    return size;
+  }
+  function writeUTF8(source, dest) {
+    let read = 0;
+    let written = 0;
+    while (read < source.length && written < dest.length) {
+      let cp = source.codePointAt(read);
+      if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+      if (cp < 0x80) dest[written++] = cp;
+      else {
+        const extra = cp < 0x800 ? 1 : cp < 0x10000 ? 2 : 3;
+        if (written + extra >= dest.length) break;
+        const lead = extra === 1 ? 0xc0 : extra === 2 ? 0xe0 : 0xf0;
+        dest[written++] = lead | (cp >> (6 * extra));
+        for (let shift = 6 * (extra - 1); shift >= 0; shift -= 6)
+          dest[written++] = 0x80 | ((cp >> shift) & 63);
+      }
+      read += cp > 0xffff ? 2 : 1;
+    }
+    return { read, written };
+  }
+  function encoder() {
+    return class TextEncoder {
+      #encoding = "utf-8";
+      get encoding() {
+        return this.#encoding;
+      }
+      #source(value) {
+        return `${value}`;
+      }
+      encode(input = "") {
+        const source = this.#source(input);
+        const bytes = new Uint8Array(utf8Length(source));
+        writeUTF8(source, bytes);
+        return bytes;
+      }
+      encodeInto(input, dest) {
+        const source = this.#source(input);
+        if (!(dest instanceof Uint8Array) || !ArrayBuffer.isView(dest))
+          throw TypeError("Expected a Uint8Array destination");
+        return writeUTF8(source, dest);
+      }
+    };
+  }
+
+  function asBytes(input) {
+    if (ArrayBuffer.isView(input))
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    if (
+      input === undefined ||
+      input instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer !== "undefined" &&
+        input instanceof SharedArrayBuffer)
+    )
+      return new Uint8Array(input);
+    throw TypeError("Expected an ArrayBuffer or view");
+  }
+  function options(value) {
+    if (value != null && Object(value) !== value)
+      throw TypeError("Expected an options object");
+    return value;
+  }
+  function decoder() {
+    const utf8 =
+      /^[\t\n\f\r ]*(?:utf-?8|unicode-1-1-utf-8|unicode11utf8|(?:x-)?unicode20utf8)[\t\n\f\r ]*$/i;
+    return class TextDecoder {
+      #encoding = "utf-8";
+      #fatal;
+      #ignoreBOM;
+      #pending;
+      constructor(label = "utf-8", opts) {
+        const name = `${label}`;
+        this.#fatal = !!options(opts)?.fatal;
+        this.#ignoreBOM = !!opts?.ignoreBOM;
+        if (!utf8.test(name)) throw RangeError("Unsupported encoding: " + name);
+      }
+      get encoding() {
+        return this.#encoding;
+      }
+      get fatal() {
+        return this.#fatal;
+      }
+      get ignoreBOM() {
+        return this.#ignoreBOM;
+      }
+      decode(input = undefined, opts) {
+        const bytes = asBytes(input);
+        const stream = !!options(opts)?.stream;
+        const state = this.#pending ?? {
+          needed: 0,
+          lower: 0x80,
+          upper: 0xbf,
+          first: true,
+        };
+        this.#pending = stream ? state : undefined;
+        let result = "";
+        const points = [];
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          let cp;
+          if (state.needed) {
+            const valid = b >= state.lower && b <= state.upper;
+            state.lower = 0x80;
+            state.upper = 0xbf;
+            if (valid) {
+              state.cp = (state.cp << 6) | (b & 63);
+              if (--state.needed) continue;
+              cp = state.cp;
+            } else {
+              // Replace the valid prefix, then retry this byte as a lead.
+              state.needed = 0;
+              i--;
+            }
+          } else if (b < 0x80) cp = b;
+          else if (b >= 0xc2 && b <= 0xf4) {
+            state.needed = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
+            state.cp = b & (63 >> state.needed);
+            // Exclude overlong sequences, surrogates and values above U+10FFFF.
+            if (b === 0xe0) state.lower = 0xa0;
+            if (b === 0xed) state.upper = 0x9f;
+            if (b === 0xf0) state.lower = 0x90;
+            if (b === 0xf4) state.upper = 0x8f;
+            continue;
+          }
+          if (cp === undefined) cp = this.#invalid();
+          if (state.first) {
+            state.first = false;
+            if (cp === 0xfeff && !this.#ignoreBOM) continue;
+          }
+          points.push(cp);
+          if (points.length === 4096) {
+            result += String.fromCodePoint(...points);
+            points.length = 0;
+          }
+        }
+        if (!stream && state.needed) points.push(this.#invalid());
+        return result + String.fromCodePoint(...points);
+      }
+      #invalid() {
+        if (this.#fatal) throw TypeError("Invalid UTF-8");
+        return 0xfffd;
+      }
+    };
+  }
+}

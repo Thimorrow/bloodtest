@@ -89,6 +89,40 @@ class Watch(unittest.TestCase):
         self.replace(manifest, '{"main":"good.js"}')
         self.report(1, 0)
 
+    def test_runtime_file_reads_include_missing_files(self):
+        self.test.write_text(
+            'import { readFileSync, existsSync } from "node:fs";'
+            'test("read", () => { expect(existsSync("value")).toBe(true);'
+            'expect(readFileSync("value", "utf8")).toBe("ok") });'
+        )
+        self.start()
+        self.report(0, 1)
+        path = self.root / "value"
+        self.replace(path, "ok")
+        self.report(1, 0)
+        self.replace(path, "no")
+        self.report(0, 1)
+        self.replace(path, "ok")
+        self.report(1, 0)
+
+    def test_svelte_compiler_is_a_dependency_of_each_component(self):
+        pkg = self.root / "node_modules" / "svelte"
+        compiler = pkg / "compiler" / "index.js"
+        compiler.parent.mkdir(parents=True)
+        (pkg / "package.json").write_text("{}")
+        (self.root / "A.svelte").write_text("<p/>")
+        self.test.write_text(
+            'import value from "./A.svelte"; test("component", () => expect(value).toBe(1))'
+        )
+        source = 'exports.compile = () => ({js:{code:"export default 1"}})'
+        compiler.write_text(source)
+        self.start()
+        self.report(1, 0)
+        self.replace(compiler, source.replace("default 1", "default 2"))
+        self.assertIn("expected 2 toBe 1", self.report(0, 1)[0])
+        self.replace(compiler, source)
+        self.report(1, 0)
+
     def test_missing_package_recovers_without_touching_importer(self):
         self.package.mkdir(parents=True)
         (self.package / "index.js").write_text("export const n=1")

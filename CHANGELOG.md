@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added native test API subsets for Node, Mocha, Rstest, AVA and Deno, plus spies, mock factories, asymmetric matchers, timers and read-only Node file APIs.
+- Added native Svelte 5 server compilation, automatic JSX, streamed request bodies and URL-encoded form parsing.
+- Overlapped startup with compilation, shared import probes between bundles and deferred optional JavaScript libraries until first use.
+- Checked bundle integrity and invalidated changed package subpaths, CommonJS exports, Svelte compilers and files read by tests.
+- Added an eight-API native regression suite and `make bench-reference` for repeatable CLI and watch measurements.
+
 - Added the Blood CLI with native JavaScriptCore execution, TypeScript transformation and parallel file scheduling.
 - Added watch and line-driven reruns with module invalidation and an optional hot mode.
 - Added native promise assertions, including failures from unawaited assertions in tests and hooks.

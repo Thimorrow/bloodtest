@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 // These SPI are exported by the system JavaScriptCore on current macOS and by
 // JavaScriptCoreGTK 4.1 on Linux.
@@ -61,6 +62,8 @@ static void wait_task(Task task) {
 static void on_vm_thread(void (*fn)(void *), void *arg) {
   wait_task(start_task(fn, arg));
 }
+
+#include "node.h"
 
 typedef struct {
   JSStringRef source, url;
@@ -185,16 +188,18 @@ static void install(File *f, size_t slot, const char *path, const char *code) {
   if (asprintf(&body,
                "const "
                "{test,it,describe,expect,beforeEach,afterEach,beforeAll,"
-               "afterAll}=api;"
+               "afterAll,vi,jest,context,xdescribe,xcontext,specify,xit,"
+               "xspecify,before,after,suite,suiteSetup,suiteTeardown,setup,"
+               "teardown%s}=api;"
                "return function(module,exports,require){\n%s\n}",
-               code) < 0)
+               strstr(code, "Deno.test") ? ",Deno" : "", code) < 0)
     abort();
   f->modules[slot] = (Module){JSStringCreateWithUTF8CString(body),
                               JSStringCreateWithUTF8CString(path), NULL};
   free(body);
 }
 
-static void begin(File *f) {
+void bt_begin(File *f) {
   if (!f->starting && !f->ctx)
     f->starting = start_task(boot, f);
 }
@@ -202,7 +207,7 @@ static void begin(File *f) {
 // Load a new file and its imports as one script. Returns the number of modules
 // compiled for it, or -1 if they have to be built one by one.
 int64_t bt_bundle(File *f, const char *path, size_t n) {
-  begin(f);
+  bt_begin(f);
   char *s = strndup(path, n);
   int compiled = 0;
   char *code = bt_bundle_script(s, &compiled);
@@ -223,7 +228,7 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
     return error(f, "Invalid module size or slot");
   free(f->text);
   f->text = NULL;
-  begin(f);
+  bt_begin(f);
   char *s = strndup(path, n);
   char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count, &f->text);
   if (!code) {
@@ -245,6 +250,8 @@ static int64_t result(File *f, JSValueRef value, int failed) {
   JSStringGetUTF8CString(str, f->text, cap);
   JSStringRelease(str);
   int64_t n = (int64_t)strlen(f->text);
+  if (failed && !n)
+    return error(f, "JavaScript exception with empty message");
   return failed ? -n : n;
 }
 
@@ -268,7 +275,7 @@ static JSObjectRef function(JSContextRef ctx, JSStringRef code, JSStringRef url,
 
 // The VMs of a process share the source of implicit class constructors. JSC
 // can crash if several VMs compile their first class at the same time.
-static _Thread_local JSContextRef first;
+static _Thread_local JSGlobalContextRef first;
 static void compile_classes(void) {
   JSStringRef code = JSStringCreateWithUTF8CString(
       "(() => { class A {} class B extends A {} new B })()");
@@ -276,19 +283,86 @@ static void compile_classes(void) {
   JSStringRelease(code);
 }
 
-static void boot(void *opaque) {
+static JSValueRef library_source(JSContextRef ctx, JSObjectRef fn,
+                                 JSObjectRef self, size_t argc,
+                                 const JSValueRef args[], JSValueRef *error) {
+  if (argc != 1 || !JSValueIsNumber(ctx, args[0]))
+    return JSValueMakeUndefined(ctx);
+  double index = JSValueToNumber(ctx, args[0], error);
+  if (!(index >= 0 && index < sizeof bt_libraries / sizeof *bt_libraries))
+    return JSValueMakeUndefined(ctx);
+  JSStringRef code = JSStringCreateWithUTF8CString(bt_libraries[(size_t)index]);
+  JSValueRef result = JSValueMakeString(ctx, code);
+  JSStringRelease(code);
+  return result;
+}
+
+static JSGlobalContextRef new_vm(void) {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
+  first = JSGlobalContextCreate(NULL);
+  pthread_once(&once, compile_classes);
+  return first;
+}
+
+// Go serializes compiler calls. Use a separate context and the same watchdog
+// and stack as for a test VM. The project supplies its own Svelte compiler.
+typedef struct {
+  const char *script;
+  char *text;
+  size_t length;
+  int failed;
+} SvelteCall;
+
+static void compile_svelte(void *opaque) {
+  static JSGlobalContextRef compiler;
+  SvelteCall *call = opaque;
+  if (!compiler)
+    compiler = new_vm();
+  JSContextGroupRef group = JSContextGetGroup(compiler);
+  JSContextGroupSetExecutionTimeLimit(group, 5.0, NULL, NULL);
+  JSValueRef error = NULL;
+  JSStringRef script = JSStringCreateWithUTF8CString(call->script);
+  JSValueRef value = JSEvaluateScript(compiler, script, NULL, NULL, 1, &error);
+  JSStringRelease(script);
+  call->failed = !value;
+  JSValueRef output = value ? value : error;
+  JSStringRef text = output ? JSValueToStringCopy(compiler, output, NULL) : NULL;
+  JSContextGroupClearExecutionTimeLimit(group);
+  if (!text) {
+    call->failed = 1;
+    text = JSStringCreateWithUTF8CString("Svelte compiler failed to return a result");
+  }
+  size_t cap = JSStringGetMaximumUTF8CStringSize(text);
+  call->text = malloc(cap);
+  if (!call->text)
+    abort();
+  call->length = JSStringGetUTF8CString(text, call->text, cap) - 1;
+  JSStringRelease(text);
+}
+
+char *bt_svelte(const char *script, size_t *length, int *failed) {
+  SvelteCall call = {script, NULL, 0, 0};
+  on_vm_thread(compile_svelte, &call);
+  *length = call.length;
+  *failed = call.failed;
+  return call.text;
+}
+
+static void boot(void *opaque) {
   File *f = opaque;
   JSValueRef err = NULL;
-  JSGlobalContextRef ctx = f->ctx = JSGlobalContextCreate(NULL);
-  first = ctx;
-  pthread_once(&once, compile_classes);
+  JSGlobalContextRef ctx = f->ctx = new_vm();
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
-    JSObjectRef initialize = function(ctx, code, NULL, 0, NULL, &err);
+    const char *args[] = {"librarySource", "readFile", "cryptoCall"};
+    JSObjectRef initialize = function(ctx, code, NULL, 3, args, &err);
     if (initialize) {
+      JSValueRef host[] = {
+          JSObjectMakeFunctionWithCallback(ctx, NULL, library_source),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, read_file),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, crypto_call)};
       JSValueRef fn =
-          JSObjectCallAsFunction(ctx, initialize, NULL, 0, NULL, &err);
+          JSObjectCallAsFunction(ctx, initialize, NULL, 3, host, &err);
       if (fn && JSValueIsObject(ctx, fn))
         f->run = (JSObjectRef)fn;
     }
@@ -303,6 +377,45 @@ static void boot(void *opaque) {
     if (err) {
       JSValueUnprotect(ctx, f->run);
       f->run = NULL;
+    }
+  }
+}
+
+// Timer callbacks run on the owning VM thread. The VM's CPU watchdog cannot
+// bound sleeps, so the timer queue also has a monotonic wall-time limit.
+static int64_t drain_timers(File *f, JSObjectRef state) {
+  JSContextRef ctx = f->ctx;
+  JSValueRef err = NULL;
+  JSStringRef key = JSStringCreateWithUTF8CString("tick");
+  JSValueRef tick = JSObjectGetProperty(ctx, state, key, &err);
+  JSStringRelease(key);
+  if (err)
+    return result(f, err, 1);
+  if (!tick || !JSValueIsObject(ctx, tick))
+    return 0;
+  struct timespec start, now;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  for (;;) {
+    JSValueRef value = JSObjectCallAsFunction(ctx, (JSObjectRef)tick, NULL, 0,
+                                               NULL, &err);
+    if (!value || err)
+      return result(f, err, 1);
+    if (rejected)
+      return error(f, "Unhandled promise rejection");
+    double delay = JSValueToNumber(ctx, value, &err);
+    if (err)
+      return result(f, err, 1);
+    if (delay < 0)
+      return 0;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double elapsed = (now.tv_sec - start.tv_sec) * 1000.0 +
+                     (now.tv_nsec - start.tv_nsec) / 1000000.0;
+    if (!(elapsed + delay <= 5000))
+      return error(f, "Timer queue exceeded the five-second limit");
+    if (delay > 0) {
+      long ms = (long)delay;
+      struct timespec pause = {ms / 1000, (ms % 1000) * 1000000};
+      nanosleep(&pause, NULL);
     }
   }
 }
@@ -346,13 +459,16 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
     return error(f, "Unhandled promise rejection");
   if (!state || !JSValueIsObject(ctx, state))
     return result(f, err, 1);
+  int64_t failed = drain_timers(f, (JSObjectRef)state);
+  if (failed)
+    return failed;
   // Promise jobs drain at the outermost JSC API boundary.
   JSStringRef key = JSStringCreateWithUTF8CString("report");
   JSValueRef report = JSObjectGetProperty(ctx, (JSObjectRef)state, key, &err);
   JSStringRelease(key);
   if (!report || !JSValueIsString(ctx, report))
     return error(
-        f, "Promise did not settle. Timers and external IO are unsupported.");
+        f, "Promise did not settle. No pending timers.");
   return result(f, report, 0);
 }
 
@@ -410,6 +526,14 @@ int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
     return run.result < 0 ? -len : len;
   }
   return run.result;
+}
+
+int64_t bt_compiler_inputs(File *f, const char *path, size_t n) {
+  char *name = strndup(path, n);
+  free(f->text);
+  f->text = bt_svelte_inputs(name);
+  free(name);
+  return (int64_t)strlen(f->text);
 }
 
 int64_t bt_resolve(File *f, const char *path, size_t n, const char *spec,

@@ -35,114 +35,157 @@ type bundle struct {
 	start   time.Time // Of the build.
 }
 
-var frameworks = []string{"vitest", "bun:test", "bloodtest", "@jest/globals"}
+var frameworks = []string{
+	"vitest", "bun:test", "bloodtest", "@jest/globals", "@rstest/core",
+	"node:test", "node:assert", "node:assert/strict", "assert/strict", "ava", "mocha",
+	"node:fs", "node:url", "node:buffer", "node:crypto",
+	"node:path", "node:path/posix", "node:process", "node:util",
+	"fs", "buffer", "crypto", "path", "path/posix", "url", "util", "assert",
+}
 
 var bundles sync.Map // Entry path to *bundle, for error locations.
 
 type stamp struct {
+	path    string
 	text    string
 	changed time.Time
 }
 
-var stamps sync.Map
+const stampSize = 6 * 8
 
-// stampOf identifies the state of a path. Unlike the modification time, tools
-// cannot set the change time back.
-func stampOf(path string) stamp {
-	if s, ok := stamps.Load(path); ok {
-		return s.(stamp)
+// A one-shot process shares stat results across the selected test files.
+var stamps = stampCache{paths: make(map[string]stamp)}
+
+type stampCache struct {
+	sync.RWMutex
+	paths map[string]stamp
+}
+
+func stampOf(name []byte) stamp {
+	stamps.RLock()
+	s, ok := stamps.paths[string(name)]
+	stamps.RUnlock()
+	if ok {
+		return s
 	}
-	var st unix.Stat_t
-	s := stamp{text: "-"}
-	if unix.Stat(path, &st) == nil {
-		s.changed = time.Unix(st.Ctim.Unix())
-		s.text = fmt.Sprint(st.Dev, st.Ino, st.Mode, st.Size, s.changed.UnixNano(), st.Mtim.Nano())
-	}
-	stamps.Store(path, s)
+	path := string(name)
+	s = readStamp(path)
+	s.path = path
+	stamps.Lock()
+	stamps.paths[path] = s
+	stamps.Unlock()
 	return s
 }
 
-var cacheFolder = sync.OnceValue(func() string {
+func readStamp(path string) stamp {
+	var st unix.Stat_t
+	var data [stampSize]byte
+	if err := unix.Stat(path, &st); err != nil {
+		if err == unix.ENOENT || err == unix.ENOTDIR {
+			return stamp{text: string(data[:])}
+		}
+		return stamp{} // Never reuse an inaccessible path as a known miss.
+	}
+	// Unlike mtime, tools cannot set ctime back.
+	cacheOrder.PutUint64(data[:], uint64(st.Dev))
+	cacheOrder.PutUint64(data[8:], st.Ino)
+	cacheOrder.PutUint64(data[16:], uint64(st.Mode))
+	cacheOrder.PutUint64(data[24:], uint64(st.Size))
+	cacheOrder.PutUint64(data[32:], uint64(st.Ctim.Nano()))
+	cacheOrder.PutUint64(data[40:], uint64(st.Mtim.Nano()))
+	return stamp{text: string(data[:]), changed: time.Unix(st.Ctim.Unix())}
+}
+
+var cacheFolder = sync.OnceValue(func() *os.File {
 	exe, err := os.Executable()
 	base, baseErr := os.UserCacheDir()
 	if err != nil || baseErr != nil || os.Getenv("BLOODTEST_NO_CACHE") != "" {
-		return ""
+		return nil
 	}
 	// Another build of Bloodtest may compile differently.
-	id := sha256.Sum256([]byte(exe + stampOf(exe).text))
-	root := filepath.Join(base, "bloodtest")
-	dir := filepath.Join(root, hex.EncodeToString(id[:8]))
-	if _, err := os.Stat(dir); err == nil {
-		return dir
+	s := readStamp(exe)
+	if s.changed.IsZero() {
+		return nil
 	}
-	// Leftovers of earlier builds. A bundle written there refreshes the time.
-	old, _ := os.ReadDir(root)
-	for _, entry := range old {
-		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > 30*24*time.Hour {
-			os.RemoveAll(filepath.Join(root, entry.Name()))
-		}
-	}
-	if os.MkdirAll(dir, 0700) != nil {
-		return ""
-	}
-	return dir
+	id := sha256.Sum256([]byte(exe + s.text))
+	return prepareCache(base, fmt.Sprintf("%x", id[:8]))
 })
 
-func cacheFile(entry string) string {
+// The checksum covers the entry ID, module and probe counts, each NUL-terminated
+// path and fixed-width stamp, and all remaining bytes of JavaScript.
+func loadBundle(entry string) *bundle {
 	dir := cacheFolder()
-	if dir == "" {
-		return ""
+	if dir == nil {
+		return nil
 	}
 	id := sha256.Sum256([]byte(entry))
-	return filepath.Join(dir, hex.EncodeToString(id[:]))
-}
-
-func loadBundle(entry string) *bundle {
-	data, err := os.ReadFile(cacheFile(entry))
-	if err != nil {
+	data := readCache(dir, hex.EncodeToString(id[:]))
+	if len(data) <= 2*sha256.Size+8 {
 		return nil
 	}
-	head, code, _ := bytes.Cut(data, []byte("\n"))
-	b := &bundle{code: code}
-	if json.Unmarshal(head, b) != nil || len(code) != b.Size || b.Size == 0 {
+	body := data[:len(data)-sha256.Size]
+	sum := sha256.Sum256(body)
+	if !bytes.Equal(sum[:], data[len(body):]) || !bytes.Equal(body[:len(id)], id[:]) {
 		return nil
 	}
-	for path, text := range b.Probes {
-		if stampOf(path).text != text {
+	body = body[len(id):]
+	modules := int(cacheOrder.Uint32(body))
+	count := int(cacheOrder.Uint32(body[4:]))
+	body = body[8:]
+	if modules == 0 || count == 0 || count > len(body)/(stampSize+2) {
+		return nil
+	}
+	probes := make(map[string]string, count)
+	for range count {
+		name, rest, ok := bytes.Cut(body, []byte{0})
+		if !ok || len(name) == 0 || len(rest) < stampSize {
 			return nil
 		}
+		s := stampOf(name)
+		if s.text != string(rest[:stampSize]) {
+			return nil
+		}
+		probes[s.path] = s.text
+		body = rest[stampSize:]
 	}
-	return b
+	if len(probes) != count || len(body) == 0 {
+		return nil
+	}
+	return &bundle{Probes: probes, Modules: modules, Size: len(body), code: body}
 }
 
 func (b *bundle) store(entry string) {
-	path := cacheFile(entry)
-	if path == "" {
+	dir := cacheFolder()
+	if dir == nil || len(b.Probes) == 0 || len(b.code) == 0 {
 		return
 	}
+	id := sha256.Sum256([]byte(entry))
+	size := len(id) + 8 + len(b.code) + sha256.Size
+	for path := range b.Probes {
+		size += len(path) + 1 + stampSize
+	}
+	if size > maxCacheSize {
+		return
+	}
+	data := make([]byte, 0, size)
+	data = append(data, id[:]...)
+	data = cacheOrder.AppendUint32(data, uint32(b.Modules))
+	data = cacheOrder.AppendUint32(data, uint32(len(b.Probes)))
 	for probe := range b.Probes {
-		// A write during the build may not be in its output. Linux timestamps
-		// can lag by a clock tick.
-		s := stampOf(probe)
-		if !s.changed.Before(b.start.Add(-20 * time.Millisecond)) {
+		// Read again after compilation. A cache miss may have observed older
+		// files. Linux timestamps can lag by a clock tick.
+		s := readStamp(probe)
+		if s.text == "" || !s.changed.Before(b.start.Add(-20*time.Millisecond)) {
 			return
 		}
-		b.Probes[probe] = s.text
+		data = append(data, probe...)
+		data = append(data, 0)
+		data = append(data, s.text...)
 	}
 	b.Size = len(b.code)
-	head, err := json.Marshal(b)
-	if err != nil {
-		return
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), "new-")
-	if err != nil {
-		return
-	}
-	defer os.Remove(file.Name())
-	_, err = file.Write(append(append(head, '\n'), b.code...))
-	if file.Close() == nil && err == nil {
-		os.Rename(file.Name(), path)
-	}
+	data = append(data, b.code...)
+	sum := sha256.Sum256(data)
+	writeCache(dir, hex.EncodeToString(id[:]), append(data, sum[:]...))
 }
 
 type bundledFile struct {
@@ -157,7 +200,7 @@ type bundledFile struct {
 func buildBundles(entries []string) map[string]*bundle {
 	start := time.Now()
 	points := make([]api.EntryPoint, len(entries))
-	var plugins []api.Plugin
+	plugins := []api.Plugin{sveltePlugin}
 	for i, entry := range entries {
 		if strings.Contains(entry, "\n") {
 			// Files without isolation. Requiring each of them on demand keeps the
@@ -169,10 +212,11 @@ func buildBundles(entries []string) map[string]*bundle {
 	}
 	out := api.Build(api.BuildOptions{
 		Plugins:             plugins,
+		JSX:                 api.JSXAutomatic,
 		EntryPointsAdvanced: points, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", TsconfigRaw: "{}",
-		Format: api.FormatCommonJS, Platform: api.PlatformNeutral, MainFields: []string{"module", "main"},
-		External: frameworks, Define: map[string]string{"process.env.NODE_ENV": `"test"`},
+		KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral, MainFields: []string{"module", "main"},
+		External: frameworks,
 		// Drop unused functions, but keep every module with side effects.
 		TreeShaking: api.TreeShakingTrue, IgnoreAnnotations: true,
 		// JavaScriptCore stores ASCII sources in half the space.
@@ -190,15 +234,20 @@ func buildBundles(entries []string) map[string]*bundle {
 			}
 		}
 	}
+	graph := newInputGraph(meta.Inputs)
 	built := map[string]*bundle{}
 	for _, file := range out.OutputFiles {
+		// CommonJS file paths need an individual source location.
+		if mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
+			return nil
+		}
 		i, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(file.Path), ".js"))
 		code := module(file.Contents, "")
 		if err != nil || i >= len(entries) || !code.ok {
 			return nil
 		}
-		b := &bundle{Probes: map[string]string{}, code: []byte(code.code), start: start}
-		if !b.addInputs(meta.Inputs, bundledFiles(entries[i])) {
+		b := &bundle{code: []byte(code.code), start: start}
+		if !b.addInputs(graph, bundledFiles(entries[i])) {
 			return nil
 		}
 		built[entries[i]] = b
@@ -233,55 +282,136 @@ func sharedEntry(i int, files []string) api.Plugin {
 	}}
 }
 
-// addInputs follows the imports of the entries and reports whether the bundle
-// behaves like its separate modules.
-func (b *bundle) addInputs(inputs map[string]bundledFile, entries []string) bool {
-	var queue []string
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		name := strings.TrimPrefix(entry, "/")
-		queue = append(queue, name)
-		seen[name] = true
+// inputGraph holds what the bundles of one build have in common. Each module is
+// read and checked once, however many test files import it. It must not outlive
+// the build, because the files can change.
+type inputGraph struct {
+	inputs  map[string]bundledFile
+	modules map[string]*inputModule
+	probes  []string // Every probed path once. Modules refer to the index.
+	index   map[string]int
+}
+
+type inputModule struct {
+	name               string
+	readable, esModule bool
+	dom                bool // Asks for a DOM environment.
+	checked, supported bool // Set by check, like the fields below.
+	probes             []int
+	imports            []*inputModule
+}
+
+func newInputGraph(inputs map[string]bundledFile) *inputGraph {
+	return &inputGraph{inputs: inputs, modules: map[string]*inputModule{}, index: map[string]int{}}
+}
+
+func (g *inputGraph) module(name string) *inputModule {
+	if m := g.modules[name]; m != nil {
+		return m
 	}
-	for ; len(queue) > 0; queue = queue[1:] {
-		name := queue[0]
-		input, known := inputs[name]
-		if !known {
+	m := &inputModule{name: name}
+	g.modules[name] = m
+	if src, err := os.ReadFile("/" + name); err == nil {
+		m.readable = true
+		m.esModule = bytes.Contains(src, []byte("__esModule"))
+		m.dom = bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom"))
+	}
+	return m
+}
+
+func (g *inputGraph) probe(m *inputModule, path string) {
+	i, known := g.index[path]
+	if !known {
+		i = len(g.probes)
+		g.index[path] = i
+		g.probes = append(g.probes, path)
+	}
+	m.probes = append(m.probes, i)
+}
+
+// check reports whether the module itself behaves the same in a bundle, and
+// collects its imports and probes.
+func (g *inputGraph) check(m *inputModule) bool {
+	if m.checked {
+		return m.supported
+	}
+	m.checked = true
+	input, known := g.inputs[m.name]
+	if !known || !m.readable || m.dom {
+		return false
+	}
+	path := "/" + m.name
+	dir := filepath.Dir(path)
+	g.probe(m, path)
+	g.probe(m, dir)
+	for _, probe := range svelteProbes(path) {
+		g.probe(m, probe)
+	}
+	for up := dir; ; up = filepath.Dir(up) {
+		g.probe(m, filepath.Join(up, "package.json"))
+		if up == "/" {
+			break
+		}
+	}
+	for _, imp := range input.Imports {
+		if imp.Kind != "import-statement" && imp.Kind != "require-call" {
 			return false
 		}
-		b.Modules++
-		path := "/" + name
-		src, err := os.ReadFile(path)
-		if err != nil || bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom")) {
-			return false
+		if imp.External {
+			continue
 		}
-		dir := filepath.Dir(path)
-		b.Probes[path] = ""
-		b.Probes[dir] = ""
-		for up := dir; ; up = filepath.Dir(up) {
-			b.Probes[filepath.Join(up, "package.json")] = ""
-			if up == "/" {
-				break
-			}
-		}
-		for _, imp := range input.Imports {
-			if imp.Kind != "import-statement" && imp.Kind != "require-call" {
+		target := g.module(imp.Path)
+		// The two paths disagree on the default export of such modules.
+		if imp.Kind == "import-statement" && g.inputs[imp.Path].Format == "cjs" && input.Format != "cjs" {
+			if !target.readable || target.esModule {
 				return false
 			}
-			if imp.External {
-				continue
+		}
+		g.probeImport(m, dir, imp.Original)
+		m.imports = append(m.imports, target)
+	}
+	m.supported = true
+	return true
+}
+
+// addInputs follows the imports of the entries and reports whether the bundle
+// behaves like its separate modules.
+func (b *bundle) addInputs(g *inputGraph, entries []string) bool {
+	var queue []*inputModule
+	seen := map[*inputModule]bool{}
+	add := func(m *inputModule) {
+		if !seen[m] {
+			seen[m] = true
+			queue = append(queue, m)
+		}
+	}
+	for _, entry := range entries {
+		add(g.module(strings.TrimPrefix(entry, "/")))
+	}
+	for i := 0; i < len(queue); i++ {
+		if !g.check(queue[i]) {
+			return false
+		}
+		for _, target := range queue[i].imports {
+			add(target)
+		}
+	}
+	b.Modules = len(queue)
+	// Modules share most probes, so collect them before filling the map.
+	used := make([]bool, len(g.probes))
+	count := 0
+	for _, m := range queue {
+		for _, i := range m.probes {
+			if !used[i] {
+				used[i] = true
+				count++
 			}
-			// The two paths disagree on the default export of such modules.
-			if imp.Kind == "import-statement" && inputs[imp.Path].Format == "cjs" && input.Format != "cjs" {
-				if target, err := os.ReadFile("/" + imp.Path); err != nil || bytes.Contains(target, []byte("__esModule")) {
-					return false
-				}
-			}
-			b.probeImport(dir, imp.Original)
-			if !seen[imp.Path] {
-				seen[imp.Path] = true
-				queue = append(queue, imp.Path)
-			}
+		}
+	}
+	b.Probes = make(map[string]string, count)
+	for i, path := range g.probes {
+		if used[i] {
+			b.Probes[path] = ""
 		}
 	}
 	return true
@@ -306,32 +436,37 @@ func (b *bundleBatch) build(entry string) *bundle {
 	b.mu.Lock()
 	if b.built == nil {
 		b.built = sync.OnceValue(func() map[string]*bundle {
-			var missing []string
-			for _, entry := range b.entries {
-				if loadBundle(entry) == nil {
-					missing = append(missing, entry)
+			// bt_bundle_script already missed on the caller's entry.
+			missing := b.entries
+			if cacheFolder() != nil {
+				missing = make([]string, 0, len(b.entries))
+				for _, path := range b.entries {
+					if path == entry || loadBundle(path) == nil {
+						missing = append(missing, path)
+					}
 				}
 			}
-			return buildBundles(missing)
+			return buildBundleBatch(missing)
 		})
 	}
 	built := b.built
 	b.mu.Unlock()
-	if found := built()[entry]; found != nil {
+	if found, tried := built()[entry]; tried {
 		return found
 	}
+	// This also handles individual files from a failed shared entry.
 	return buildBundles([]string{entry})[entry]
 }
 
 // probeImport records where a new file or package could take precedence.
-func (b *bundle) probeImport(dir, spec string) {
+func (g *inputGraph) probeImport(m *inputModule, dir, spec string) {
 	if strings.HasPrefix(spec, "/") {
-		b.Probes[filepath.Dir(spec)] = ""
+		g.probe(m, filepath.Dir(spec))
 		return
 	}
 	if strings.HasPrefix(spec, ".") {
 		// Keep the path as written, so a symbolic link is followed again.
-		b.Probes[filepath.Dir(filepath.Join(dir, spec))] = ""
+		g.probe(m, filepath.Dir(filepath.Join(dir, spec)))
 		return
 	}
 	parts := strings.SplitN(spec, "/", 3)
@@ -340,7 +475,12 @@ func (b *bundle) probeImport(dir, spec string) {
 		name += "/" + parts[1]
 	}
 	for up := dir; ; up = filepath.Dir(up) {
-		b.Probes[filepath.Join(up, "node_modules", name)] = ""
+		g.probe(m, filepath.Join(up, "node_modules", name))
+		// A deeper subpath may resolve to an index file today. Adding an
+		// adjacent file changes that resolution without touching the root.
+		if name != spec {
+			g.probe(m, filepath.Dir(filepath.Join(up, "node_modules", spec)))
+		}
 		if up == "/" {
 			return
 		}

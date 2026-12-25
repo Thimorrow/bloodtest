@@ -9,7 +9,9 @@ shareable extern service Engine {
     fn wait(w: u64) = "bt_wait"
     fn done(w: u64) = "bt_done"
     fn package_path(id: u64, parent: [u8], name: [u8]) -> i64 = "bt_resolve"
+    fn compiler_inputs(id: u64, path: [u8]) -> i64 = "bt_compiler_inputs"
     fn create() -> u64 = "bt_create"
+    fn begin(id: u64) = "bt_begin"
     fn destroy(id: u64) = "bt_destroy"
     fn trim(id: u64, count: u64) = "bt_trim"
     fn build(id: u64, slot: u64, path: [u8], src: [u8]) -> i64 = "bt_build"
@@ -118,6 +120,7 @@ struct Report {
     skipped: u64 = 0,
     errors: Vec<str> = [],
     logs: Vec<str> = [],
+    reads: Vec<str> = [],
 }
 
 // Source contents, file eligibility and package resolutions have different
@@ -134,11 +137,13 @@ struct Module {
     path: str,
     stat: Option<std.sys.Stat>,
     imports: Vec<str>,
+    compiler: Vec<Input> = [],
 }
 
 struct File {
     id: u64,
     inputs: Vec<Input> = [],
+    resources: Vec<Input> = [],
     modules: Vec<Module> = [],
     links: str = "",
     valid: bool = false,
@@ -160,6 +165,9 @@ priv fn eligible(stat: Option<std.sys.Stat>) -> bool {
 
 priv fn changed(file: File, check_packages: bool, mut stats: Map<str, Option<std.sys.Stat>>) -> bool needs { std.sys.Fs, Engine } {
     if file.inputs.is_empty() { return true }
+    for read in file.resources {
+        if metadata(read.path) != read.stat { return true }
+    }
     for input in file.inputs {
         if !input.package_name.is_empty() {
             if check_packages && package_target(file.id, input.path, input.package_name) != input.resolved { return true }
@@ -252,7 +260,24 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
                 return problem(mut work, "Not a regular source file: $path", inputs)
             }
             let imports: Vec<str> = []
-            if i < work.file.modules.len() && work.file.modules[i].path == path && work.file.modules[i].stat == stat {
+            let reusable = i < work.file.modules.len() && work.file.modules[i].path == path && work.file.modules[i].stat == stat
+            let compiler: Vec<Input> = []
+            if path.ends_with(".svelte") || path.ends_with(".svelte.js") || path.ends_with(".svelte.ts") {
+                if reusable {
+                    for probe in work.file.modules[i].compiler {
+                        if metadata(probe.path) != probe.stat { reusable = false; break }
+                    }
+                }
+                if reusable {
+                    compiler = work.file.modules[i].compiler.clone()
+                } else {
+                    let details = message(id, Engine.compiler_inputs(id, path))
+                    let probes = try { std.json.decode<Vec<str>>(details)? } catch { std.json.Bad { .. } => return problem(mut work, "Invalid compiler inputs", inputs) }
+                    for probe in probes { compiler.push(Input { path: probe.clone(), stat: metadata(probe) }) }
+                }
+                for probe in compiler { inputs.push(probe.clone()) }
+            }
+            if reusable {
                 imports = work.file.modules[i].imports.clone()
             } else {
                 let src = try { std.sys.Fs.read_text(path)? } catch {
@@ -271,7 +296,6 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
             let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
             let links = Map.new<str,u64>()
             for name in imports {
-                if name == "vitest" || name == "bun:test" || name == "bloodtest" || name == "@jest/globals" { continue }
                 let .Some(target) = resolve(id, parent, name, mut inputs) else {
                     return problem(mut work, "Cannot resolve $name from $path", inputs)
                 }
@@ -282,7 +306,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
                 links.insert(name.clone(), slots.lookup(target) ?? 0)
             }
             table.push(links)
-            modules.push(Module { path, stat, imports })
+            modules.push(Module { path, stat, imports, compiler })
             i += 1
         }
         Engine.trim(id, modules.len())
@@ -296,6 +320,12 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
     }
     work.report = try { std.json.decode<Report>(text)? } catch {
         std.json.Bad { .. } => return problem(mut work, "Invalid JavaScript report", work.file.inputs.clone()),
+    }
+    if !work.once {
+        work.file.resources = []
+        for path in work.report.reads {
+            work.file.resources.push(Input { path: path.clone(), stat: metadata(path) })
+        }
     }
 }
 
@@ -347,6 +377,7 @@ priv fn share(mut jobs: Vec<Work>, serial: bool) needs { Engine, std.tasks.Tasks
         }
         groups[groups.len() - 1].paths.push(job.path.clone())
     }
+    for group in groups { Engine.expect("${std.text.join(group.paths, "\n")}\n") }
     std.tasks.par_for_chunks_mut(mut groups, 1, execute_groups)
     let i: u64 = 0
     for group in groups {
@@ -447,6 +478,9 @@ priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, f
         return 2
     }
     if o.shared && !o.watch && !o.stdin && jobs.len() > 1 { share(mut jobs, o.serial) }
+    // Overlap the first VM with Go startup and bundle registration. Leave
+    // the remaining VMs to the workers so parallelism stays bounded.
+    if !jobs.is_empty() && jobs[0].once && !jobs[0].done { Engine.begin(jobs[0].file.id) }
     for job in jobs { if job.once && !job.done { Engine.expect(job.path) } }
     total.files = jobs.len()
     total.unchanged_files = paths.len() - jobs.len()
@@ -478,6 +512,9 @@ priv fn watch_next(files: Map<str, File>) needs { Engine, std.sys.Fs } {
     defer Engine.done(w)
     let seen = Set.new<str>()
     files.for_each { _, file =>
+        for input in file.resources {
+            if input.stat.is_some() && seen.insert(input.path.clone()) { Engine.add(w, input.path) }
+        }
         for input in file.inputs {
             if input.stat.is_some() && seen.insert(input.path.clone()) { Engine.add(w, input.path) }
         }

@@ -1,0 +1,293 @@
+// Local POSIX files and HTTP(S) with ASCII hostnames or dotted IPv4.
+// Supports edits to pathname and searchParams.
+function createURL() {
+  const text = (value) => `${value}`.replace(/[\ud800-\udfff]/gu, "\ufffd");
+  const escape = (c) =>
+    "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0");
+  const encode = (s, chars) =>
+    s.replace(chars, (c) => (c < "\x80" ? escape(c) : encodeURIComponent(c)));
+  const form = (s) =>
+    encodeURIComponent(s)
+      .replace(/[!'()~]/g, escape)
+      .replace(/%20/g, "+");
+  const decode = (s) =>
+    decodeURIComponent(
+      s.replace(/\+/g, " ").replace(/%(?![\da-f]{2})/gi, "%25"),
+    );
+  const changed = new WeakMap();
+
+  function keyOf(args) {
+    if (!args.length) throw TypeError("Expected a query name");
+    return text(args[0]);
+  }
+
+  class URLSearchParams {
+    #pairs = [];
+    constructor(init = "") {
+      if (init == null) return;
+      if (typeof init !== "object") {
+        for (const field of text(init).replace(/^\?/, "").split("&")) {
+          if (!field) continue;
+          const i = field.indexOf("=");
+          this.#pairs.push(
+            i < 0
+              ? [decode(field), ""]
+              : [decode(field.slice(0, i)), decode(field.slice(i + 1))],
+          );
+        }
+      } else if (init[Symbol.iterator] != null) {
+        for (const pair of init) {
+          if (typeof pair !== "object")
+            throw TypeError("Expected a query pair");
+          const items = [...pair];
+          if (items.length !== 2) throw TypeError("Expected a query pair");
+          this.#pairs.push(items.map(text));
+        }
+      } else {
+        for (const key of Object.keys(init))
+          this.#pairs.push([text(key), text(init[key])]);
+      }
+    }
+    get [Symbol.toStringTag]() {
+      return "URLSearchParams";
+    }
+    get size() {
+      return this.#pairs.length;
+    }
+    *entries() {
+      for (let i = 0; i < this.#pairs.length; i++) yield [...this.#pairs[i]];
+    }
+    *keys() {
+      for (const [k] of this) yield k;
+    }
+    *values() {
+      for (const [, v] of this) yield v;
+    }
+    [Symbol.iterator]() {
+      return this.entries();
+    }
+    forEach(fn, receiver) {
+      if (typeof fn !== "function") throw TypeError("Expected a callback");
+      for (const [k, v] of this) fn.call(receiver, v, k, this);
+    }
+    get(name) {
+      const key = keyOf(arguments);
+      return this.#pairs.find(([k]) => k === key)?.[1] ?? null;
+    }
+    getAll(name) {
+      const key = keyOf(arguments);
+      return this.#pairs.filter(([k]) => k === key).map(([, v]) => v);
+    }
+    has(name, value) {
+      const key = keyOf(arguments),
+        val = value === undefined ? undefined : text(value);
+      return this.#pairs.some(
+        ([k, v]) => k === key && (val === undefined || v === val),
+      );
+    }
+    append(name, value) {
+      if (arguments.length < 2) throw TypeError("Expected name and value");
+      this.#pairs.push([text(name), text(value)]);
+      changed.get(this)?.();
+    }
+    set(name, value) {
+      if (arguments.length < 2) throw TypeError("Expected name and value");
+      const key = text(name),
+        val = text(value);
+      const first = this.#pairs.find(([k]) => k === key);
+      if (!first) return this.append(key, val);
+      first[1] = val;
+      this.#pairs = this.#pairs.filter(
+        (pair) => pair === first || pair[0] !== key,
+      );
+      changed.get(this)?.();
+    }
+    delete(name, value) {
+      const key = keyOf(arguments),
+        val = value === undefined ? undefined : text(value);
+      this.#pairs = this.#pairs.filter(
+        ([k, v]) => k !== key || (val !== undefined && v !== val),
+      );
+      changed.get(this)?.();
+    }
+    sort() {
+      this.#pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      changed.get(this)?.();
+    }
+    toString() {
+      return this.#pairs.map(([k, v]) => form(k) + "=" + form(v)).join("&");
+    }
+  }
+
+  function authority(protocol, host) {
+    if (protocol === "file:") {
+      if (host && host.toLowerCase() !== "localhost")
+        throw TypeError("Expected a local file URL");
+      return ["", ""];
+    }
+    const match = /^([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)(?::(\d*))?$/.exec(
+      host.toLowerCase(),
+    );
+    if (!match || /(?:^|\.)xn--/.test(match[1]))
+      throw TypeError("Invalid or unsupported URL host");
+    const [, name, port] = match;
+    // Refuse legacy numeric forms instead of mistaking them for DNS names.
+    if (/(?:^|\.)(?:\d+|0x[\da-f]*)$/.test(name)) {
+      const octets = name.split(".");
+      if (
+        octets.length !== 4 ||
+        octets.some((n) => !/^(?:0|[1-9]\d?\d?)$/.test(n) || +n > 255)
+      )
+        throw TypeError("Invalid or unsupported IPv4 address");
+    }
+    if (+port > 65535) throw TypeError("Invalid URL port");
+    return [
+      name,
+      !port || +port === (protocol === "https:" ? 443 : 80)
+        ? ""
+        : String(+port),
+    ];
+  }
+
+  function normalize(path, filePath = false) {
+    const parts = [];
+    let trailing = path.endsWith("/");
+    for (const part of path.slice(1).split("/")) {
+      const dot = filePath ? part : part.replace(/%2e/gi, ".");
+      if (dot === "..") parts.pop();
+      else if (dot !== "." && (!filePath || part)) parts.push(part);
+      if (!filePath) trailing = dot === "." || dot === "..";
+    }
+    if (trailing && parts.length) parts.push("");
+    return "/" + parts.join("/");
+  }
+
+  class URL {
+    #path;
+    #query;
+    #fragment;
+    #params;
+    constructor(input, base) {
+      const parent = base === undefined ? null : new URL(base);
+      const raw = text(input)
+        .replace(/^[\0- ]+|[\0- ]+$/g, "")
+        .replace(/[\t\n\r]/g, "");
+      const [, scheme, host, path, query, hash] =
+        /^(?:([a-z][a-z0-9+.-]*:))?(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/is.exec(
+          raw,
+        );
+      const protocol = scheme?.toLowerCase() ?? parent?.protocol;
+      if (
+        !["http:", "https:", "file:"].includes(protocol) ||
+        path.includes("\\") ||
+        (scheme &&
+          host === undefined &&
+          !(protocol === "file:" && path.startsWith("/")))
+      )
+        throw TypeError("Invalid or unsupported URL");
+      const relative = !scheme && host === undefined;
+      this.protocol = protocol;
+      [this.hostname, this.port] = authority(
+        protocol,
+        relative ? parent.host : (host ?? ""),
+      );
+      this.host = this.hostname + (this.port && ":" + this.port);
+      this.origin = protocol === "file:" ? "null" : protocol + "//" + this.host;
+      this.username = this.password = "";
+      let resolved = path || "/";
+      if (relative && !path.startsWith("/")) {
+        const dir = parent.pathname.slice(
+          0,
+          parent.pathname.lastIndexOf("/") + 1,
+        );
+        resolved = path ? dir + path : parent.pathname;
+      }
+      if (protocol === "file:" && /\/[a-z][:|](?:\/|$)/i.test(resolved))
+        throw TypeError("Windows drive URLs are unsupported");
+      this.#path = normalize(
+        encode(resolved, /[\0- "<>^`{}\x7f-\u{10ffff}]/gu),
+      );
+      this.#query =
+        query === undefined && relative && !path
+          ? parent.#query
+          : encode(query ?? "", /[\0- "'<>\x7f-\u{10ffff}]/gu);
+      this.#fragment = encode(hash ?? "", /[\0- "<>`\x7f-\u{10ffff}]/gu);
+      Object.freeze(this);
+    }
+    get [Symbol.toStringTag]() {
+      return "URL";
+    }
+    get pathname() {
+      return this.#path;
+    }
+    set pathname(value) {
+      const path = text(value)
+        .replace(/[\t\n\r]/g, "")
+        .replace(/\\/g, "/");
+      this.#path = normalize(
+        encode(
+          path.startsWith("/") ? path : "/" + path,
+          /[\0- "#<>?^`{}\x7f-\u{10ffff}]/gu,
+        ),
+      );
+    }
+    get search() {
+      return this.#query === "?" ? "" : this.#query;
+    }
+    get hash() {
+      return this.#fragment === "#" ? "" : this.#fragment;
+    }
+    get href() {
+      return (
+        this.protocol +
+        "//" +
+        this.host +
+        this.pathname +
+        this.#query +
+        this.#fragment
+      );
+    }
+    get searchParams() {
+      if (!this.#params) {
+        this.#params = new URLSearchParams(this.#query);
+        changed.set(this.#params, () => {
+          const query = this.#params.toString();
+          this.#query = query && "?" + query;
+        });
+      }
+      return this.#params;
+    }
+    toString() {
+      return this.href;
+    }
+    toJSON() {
+      return this.href;
+    }
+  }
+
+  function fileURLToPath(input, options) {
+    const url = typeof input === "string" ? new URL(input) : input;
+    if (
+      options !== undefined ||
+      !(url instanceof URL) ||
+      url.protocol !== "file:" ||
+      /%2f/i.test(url.pathname)
+    )
+      throw TypeError("Expected a local file URL without encoded slashes");
+    return decodeURIComponent(url.pathname);
+  }
+  function pathToFileURL(path, options) {
+    if (
+      options !== undefined ||
+      typeof path !== "string" ||
+      !path.startsWith("/")
+    )
+      throw TypeError("Expected an absolute POSIX path");
+    const encoded = encode(
+      normalize(text(path), true),
+      /[\0- "#%<>?\[\\\]^`{|}~\x7f-\u{10ffff}]/gu,
+    );
+    return new URL("file://" + encoded);
+  }
+  return { URL, URLSearchParams, fileURLToPath, pathToFileURL };
+}

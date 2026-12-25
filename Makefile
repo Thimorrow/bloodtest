@@ -27,7 +27,7 @@ node_modules/.bloodtest: package.json package-lock.json
 	npm ci --ignore-scripts --no-audit --no-fund
 	touch $@
 
-build/runtime.h: native/runtime.js native/embed.mjs node_modules/.bloodtest
+build/runtime.h: $(wildcard native/*.js) native/embed.mjs node_modules/.bloodtest
 	mkdir -p build
 	node native/embed.mjs
 
@@ -38,7 +38,7 @@ build/include/JavaScriptCore/JavaScript.h:
 	dir="$$(pkg-config --variable=includedir javascriptcoregtk-4.1)" && \
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
-bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/jit.plist $(WATCH) package.blood $(wildcard *.blood)
+bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood)
 	blood build --release -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)
@@ -59,6 +59,11 @@ test: check
 .PHONY: bench
 bench: bloodtest
 	python3 tests/bench.py
+
+.PHONY: bench-reference
+bench-reference: bloodtest
+	@if [ -z "$$BLOODTEST_RUNNERS" ]; then npm ci --prefix benchmarks/runners --ignore-scripts --no-audit --no-fund; fi
+	python3 benchmarks/catalog/reference.py
 
 .PHONY: package
 package: bloodtest

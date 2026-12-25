@@ -85,6 +85,18 @@ class Bundle(unittest.TestCase):
             errors = self.check(compiled, passed=0, failed=1)["errors"]
             self.assertIn(f"{self.root}/lib.ts:", errors[0])
 
+    def test_file_can_shadow_a_nested_package_index(self):
+        for pkg in ["pkg", "@scope/pkg"]:
+            with self.subTest(pkg=pkg):
+                self.write("a.test.ts", f'import {{n}} from "{pkg}/lib/util"; test("n", () => expect(n).toBe(1))')
+                self.write(f"node_modules/{pkg}/lib/util/index.js", "export const n = 1")
+                self.check(2)
+                self.check(0)
+                shadow = self.write(f"node_modules/{pkg}/lib/util.ts", "export const n = 2")
+                self.check(2, passed=0, failed=1)
+                shadow.unlink()
+                self.check(2)
+
     def test_cache_can_be_damaged_or_disabled(self):
         self.write("a.test.ts", 'test("one", () => {})')
         self.check(1)

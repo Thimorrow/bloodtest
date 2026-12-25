@@ -1,8 +1,50 @@
-import { build } from "esbuild";
+import { build, transform } from "esbuild";
 import { readFileSync, writeFileSync } from "node:fs";
 
-// The optional libraries are loaded only if a test or its imports need them.
-let runtime = readFileSync("native/runtime.js", "utf8");
+const source = (name) => readFileSync(`native/${name}.js`, "utf8");
+async function compact(code) {
+  // Keep the original names in diagnostics.
+  return (
+    await transform(code, {
+      minifyWhitespace: true,
+      charset: "ascii",
+      target: "esnext",
+    })
+  ).code;
+}
+
+// Keep optional code out of the bootstrap. Each VM asks for a factory only
+// when a file actually uses that API. The index never comes from user code.
+const literal = (code) => JSON.stringify(code).replaceAll("?", "\\?");
+const libraries = [];
+// runtime.js returns the entry point, so all top-level initializers must run first.
+let runtime =
+  '"use strict";\n' +
+  ["globals", "mocks", "asymmetric", "timers"].map(source).join("\n");
+function library(name, code) {
+  const index = libraries.push(literal(code)) - 1;
+  runtime += `\nfunction ${name}(...args) {
+    const factory = compileLibrary(librarySource(${index}))();
+    ${name} = factory;
+    return factory(...args);
+  }\n`;
+}
+for (const [file, name] of [
+  ["web", "createWeb"],
+  ["encoding", "createEncoding"],
+  ["node-test", "createNodeTest"],
+  ["extra-tests", "createExtraTests"],
+  ["mocha", "createMocha"],
+  ["url", "createURL"],
+  ["path", "createPath"],
+  ["buffer", "createBuffer"],
+  ["crypto", "createCrypto"],
+]) {
+  library(
+    name,
+    await compact(`"use strict"; ${source(file)}\nreturn ${name};`),
+  );
+}
 for (const [name, pkg] of [
   ["loadTypes", "expect-type"],
   ["loadStreams", "web-streams-polyfill"],
@@ -20,9 +62,14 @@ for (const [name, pkg] of [
     legalComments: "inline",
     charset: "ascii",
   });
-  runtime += `\nfunction ${name}(){ const module = {exports:{}};\n${bundle.outputFiles[0].text}\nreturn module.exports; }\n`;
+  library(
+    name,
+    `"use strict"; return function() { const module = {exports:{}};\n${bundle.outputFiles[0].text}\nreturn module.exports; }`,
+  );
 }
+runtime += "\n" + source("runtime");
 writeFileSync(
   "build/runtime.h",
-  "static const char *bt_runtime = " + JSON.stringify(runtime) + ";\n",
+  `static const char *bt_runtime = ${literal(await compact(runtime))};\n` +
+    `static const char *const bt_libraries[] = {\n${libraries.join(",\n")}\n};\n`,
 );

@@ -137,6 +137,27 @@ class Runner(unittest.TestCase):
         )
         self.assertEqual(self.once()["passed"], 1)
 
+    def test_lazy_libraries_keep_the_original_function_constructor(self):
+        self.test.write_text(
+            IMPORT
+            + """
+          import {expectTypeOf} from "vitest"
+          test("libraries", () => {
+            const original = globalThis.Function
+            globalThis.Function = new Proxy(original, {
+              apply() { throw Error("patched Function") }
+            })
+            try {
+              expect(expectTypeOf(3).toBeNumber()).toBe(true)
+              expect(new TransformStream().readable).toBeInstanceOf(ReadableStream)
+            } finally {
+              globalThis.Function = original
+            }
+          })
+        """
+        )
+        self.assertEqual(self.once("--native")["passed"], 1)
+
     def test_watch_selects_affected_files(self):
         self.test.write_text(
             IMPORT + 'import {n} from "./math"; test("n",()=>expect(n).toBe(1))'

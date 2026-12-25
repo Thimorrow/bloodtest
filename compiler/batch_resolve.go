@@ -35,8 +35,12 @@ func resolveBatch(keys []cacheKey) map[cacheKey]string {
 				return api.OnLoadResult{}, fmt.Errorf("invalid package probe")
 			}
 			key := keys[i]
-			encoded, _ := json.Marshal(key.input)
+			name, kind := packageRequest(key.input)
+			encoded, _ := json.Marshal(name)
 			source := "import " + string(encoded)
+			if kind == api.ResolveJSRequireCall {
+				source = "require(" + string(encoded) + ")"
+			}
 			return api.OnLoadResult{ResolveDir: key.path, Contents: &source, Loader: api.LoaderJS}, nil
 		})
 		build.OnLoad(api.OnLoadOptions{Filter: ".*", Namespace: "file"}, func(api.OnLoadArgs) (api.OnLoadResult, error) {
@@ -70,7 +74,16 @@ func resolveBatch(keys []cacheKey) map[cacheKey]string {
 			continue
 		}
 		edge := edges[0]
-		if edge.Original != key.input || edge.External || edge.Kind != "import-statement" || edge.Path == "" || strings.ContainsAny(edge.Path, ":?#\\") {
+		name, kind := packageRequest(key.input)
+		if name == "react-dom/server" {
+			// The individual resolver also checks for server.edge.
+			continue
+		}
+		want := "import-statement"
+		if kind == api.ResolveJSRequireCall {
+			want = "require-call"
+		}
+		if edge.Original != name || edge.External || edge.Kind != want || edge.Path == "" || strings.ContainsAny(edge.Path, ":?#\\") {
 			continue
 		}
 		if _, loaded := meta.Inputs[edge.Path]; loaded {

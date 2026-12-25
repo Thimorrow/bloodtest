@@ -1,0 +1,41 @@
+package main
+
+import (
+	"strings"
+
+	"github.com/evanw/esbuild/pkg/api"
+)
+
+// Blood keys links, watch inputs and package lookups by the same string.
+// Keep the original name first so missing-package diagnostics stay readable.
+const (
+	requireSuffix = " (require)"
+	importSuffix  = " (import)"
+)
+
+func packageRequest(spec string) (string, api.ResolveKind) {
+	if name, ok := strings.CutSuffix(spec, requireSuffix); ok {
+		return name, api.ResolveJSRequireCall
+	}
+	return strings.TrimSuffix(spec, importSuffix), api.ResolveJSImportStatement
+}
+
+// Enable esbuild's resolve hook but keep every dependency external. Blood
+// still owns the file graph, and host modules must keep their exact names.
+var moduleEdges = api.Plugin{Name: "module-edges", Setup: func(build api.PluginBuild) {
+	build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
+		name := a.Path
+		if !isFramework(name) && !strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") && !strings.HasPrefix(name, "/") {
+			switch a.Kind {
+			case api.ResolveJSRequireCall:
+				name += requireSuffix
+			case api.ResolveJSImportStatement:
+				// A real subpath can end in either marker. Escape it once.
+				if strings.HasSuffix(name, requireSuffix) || strings.HasSuffix(name, importSuffix) {
+					name += importSuffix
+				}
+			}
+		}
+		return api.OnResolveResult{Path: name, External: true}, nil
+	})
+}}

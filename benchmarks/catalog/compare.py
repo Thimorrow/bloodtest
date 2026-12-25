@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import platform
 import re
 import shutil
@@ -96,10 +97,18 @@ def prepare(name, folder):
     return command, version
 
 
-def run(name, folder, command, phase):
+def run(name, folder, command, phase, cache=None):
+    env = None
+    if name == "bloodtest" and cache is not None:
+        env = os.environ.copy()
+        if cache:
+            env.pop("BLOODTEST_NO_CACHE", None)
+        else:
+            env["BLOODTEST_NO_CACHE"] = "1"
     start = time.perf_counter_ns()
     proc = subprocess.run(
         command,
+        env=env,
         check=False,
         cwd=folder,
         stdin=subprocess.DEVNULL,
@@ -122,6 +131,10 @@ def run(name, folder, command, phase):
         keys = ("engine", "files", "passed", "failed", "skipped")
         if tuple(report.get(k) for k in keys) != ("blood", 1, passed, failed, 0):
             raise RuntimeError(f"Unexpected native engine or counts during {phase}")
+        if cache is not None and phase.startswith("sample"):
+            compiled = report.get("compiled")
+            if type(compiled) is not int or (compiled != 0 if cache else compiled <= 0):
+                raise RuntimeError(f"Unexpected compile count {compiled} during {phase}")
         output = "\n".join(report.get("logs", [])).encode()
     elif name in OPTIONAL:
         # Some framework reporters forward console.log to stderr.
@@ -149,7 +162,7 @@ def summarize(samples):
     }
 
 
-def compare(root, names, runs):
+def compare(root, names, runs, *, check_cache=False):
     cases = (HERE / "cases.mjs").read_text()
     source = (HERE / "catalog.mjs").read_text()
     definition = "export function registerCatalogCases("
@@ -158,8 +171,10 @@ def compare(root, names, runs):
     cases = PREAMBLE + cases.replace(definition, "function catalogCases(")
     faulty = source.replace(CONDITION, CONDITION.replace(">=", ">"))
     engines, results, skipped = {}, {}, {}
-    for name in names or BUILTINS:
-        folder = root / name
+    for label in names or BUILTINS:
+        folder = root / label
+        name = "bloodtest" if label == "bloodtest-uncached" else label
+        cache = label == "bloodtest" if check_cache and name == "bloodtest" else None
         folder.mkdir()
         (folder / "cases.mjs").write_text(cases)
         module = folder / "catalog.mjs"
@@ -171,8 +186,8 @@ def compare(root, names, runs):
                 raise
             skipped[name] = str(error)
             continue
-        engines[name] = (folder, command)
-        results[name] = {
+        engines[label] = (name, folder, command, cache)
+        results[label] = {
             "version": version,
             "command": " ".join(
                 Path(arg).name
@@ -182,19 +197,25 @@ def compare(root, names, runs):
             ),
             "samples_ms": [],
         }
-        run(name, folder, command, "baseline")
+        run(name, folder, command, "baseline", cache)
         module.write_text(faulty)
-        run(name, folder, command, "fault")
+        run(name, folder, command, "fault", cache)
         module.write_text(source)
-        run(name, folder, command, "repair")
+        run(name, folder, command, "repair", cache)
+        if check_cache:
+            # A source touched during the previous 20 ms cannot be cached.
+            if cache:
+                time.sleep(0.04)
+            run(name, folder, command, "warmup", cache)
 
     if not engines:
         raise RuntimeError("No catalog runners available")
     order = list(engines)
     for i in range(runs):
-        for name in order:
-            elapsed = run(name, *engines[name], f"sample {i + 1}")
-            results[name]["samples_ms"].append(elapsed)
+        for label in order:
+            name, folder, command, cache = engines[label]
+            elapsed = run(name, folder, command, f"sample {i + 1}", cache)
+            results[label]["samples_ms"].append(elapsed)
         # Rotate pairs of forward/reverse rounds to vary the middle positions.
         order.reverse()
         if i % 2 and len(order) > 2:

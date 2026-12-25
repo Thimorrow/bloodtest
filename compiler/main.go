@@ -8,6 +8,7 @@ import "C"
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"path/filepath"
 	"strings"
 
@@ -18,6 +19,7 @@ import (
 func bt_flush() {
 	ahead.clear()
 	compiled.clear()
+	svelteOutputs.clear()
 	resolved.clear()
 }
 
@@ -66,6 +68,13 @@ func diagnostics(messages []api.Message) result {
 }
 
 func transform(path, src string) result {
+	if svelteFile.MatchString(path) {
+		code, err := loadSvelte(path, src)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+		src = code
+	}
 	loader := api.LoaderJS
 	switch filepath.Ext(path) {
 	case ".ts", ".mts", ".cts":
@@ -77,11 +86,23 @@ func transform(path, src string) result {
 	case ".json":
 		loader = api.LoaderJSON
 	}
-	// Without custom defines esbuild can reuse its built-in definitions.
-	// A Unicode escape can spell part of the identifier "process".
+	// NODE_ENV is set by the VM so vi.stubEnv can change it at runtime.
 	var define map[string]string
-	if strings.Contains(src, "process") || strings.Contains(src, `\u`) {
-		define = map[string]string{"process.env.NODE_ENV": `"test"`}
+	// A bundle cannot have one shared import.meta.url. esbuild warns in
+	// that case, so the module loader gets to supply each file's own URL.
+	if strings.Contains(src, "import") && strings.Contains(src, "meta") {
+		if define == nil {
+			define = map[string]string{}
+		}
+		u := url.URL{Scheme: "file", Path: path}
+		define["import.meta.url"] = quoteJS(u.String())
+	}
+	if strings.Contains(src, "__dirname") || strings.Contains(src, "__filename") {
+		if define == nil {
+			define = map[string]string{}
+		}
+		define["__filename"] = quoteJS(path)
+		define["__dirname"] = quoteJS(filepath.Dir(path))
 	}
 	// Re-exports and JSX can introduce require calls without an import
 	// statement. Send them directly through the dependency pass.
@@ -89,7 +110,7 @@ func transform(path, src string) result {
 		!strings.Contains(src, "import") && !strings.Contains(src, "require") && !strings.Contains(src, "from")
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
-			Sourcefile: path, Loader: loader, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
+			Sourcefile: path, Loader: loader, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
 			Define: define, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 		})
@@ -101,13 +122,22 @@ func transform(path, src string) result {
 			return module(r.Code, "[]")
 		}
 	}
-	built := api.Build(api.BuildOptions{
+	options := api.BuildOptions{
 		Stdin: &api.StdinOptions{Contents: src, Sourcefile: path, Loader: loader},
-		Write: false, Metafile: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
+		JSX:   api.JSXAutomatic,
+		Write: false, Metafile: true, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
 		Define: define,
 		Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 		LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
-	})
+	}
+	// The output metafile calls both ESM imports and CommonJS requires
+	// "require-call". Preserve the distinction before lowering to CommonJS.
+	// Escapes can spell both the identifier and reserved suffixes.
+	if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) {
+		options.Bundle = true
+		options.Plugins = []api.Plugin{moduleEdges}
+	}
+	built := api.Build(options)
 	if messages := append(built.Errors, built.Warnings...); len(messages) != 0 {
 		return diagnostics(messages)
 	}
@@ -125,14 +155,23 @@ func transform(path, src string) result {
 			if imp.Kind != "require-call" {
 				return result{info: "Unsupported import: " + imp.Path}
 			}
-			if !seen[imp.Path] {
+			// Host modules have no source file to resolve or watch.
+			if !seen[imp.Path] && !isFramework(imp.Path) {
 				seen[imp.Path] = true
 				imports = append(imports, imp.Path)
 			}
 		}
 	}
+	code := built.OutputFiles[0].Contents
+	if mayHoist(code) {
+		var err error
+		code, imports, err = hoistVitest(code, imports)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+	}
 	data, _ := json.Marshal(imports)
-	return module(built.OutputFiles[0].Contents, string(data))
+	return module(code, string(data))
 }
 
 func main() {}
@@ -181,7 +220,16 @@ func (p packageResolver) lookup(dir, spec string) string {
 	if p.resolve == nil {
 		return ""
 	}
-	r := p.resolve(spec, api.ResolveOptions{ResolveDir: dir, Kind: api.ResolveJSImportStatement})
+	name, kind := packageRequest(spec)
+	// React's web-streams server entry runs without Node's async_hooks
+	// and stream implementations. Prefer it when the package exports it.
+	if name == "react-dom/server" {
+		edge := p.resolve("react-dom/server.edge", api.ResolveOptions{ResolveDir: dir, Kind: kind})
+		if len(edge.Errors) == 0 && !edge.External && edge.Namespace == "file" {
+			return edge.Path
+		}
+	}
+	r := p.resolve(name, api.ResolveOptions{ResolveDir: dir, Kind: kind})
 	if len(r.Errors) != 0 || r.External || r.Namespace != "file" {
 		return ""
 	}

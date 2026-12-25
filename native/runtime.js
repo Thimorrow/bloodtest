@@ -1,4 +1,12 @@
 "use strict";
+installEncoding();
+installWeb();
+globalThis.queueMicrotask ??= function queueMicrotask(fn) {
+  if (typeof fn !== "function") throw TypeError("Expected a callback");
+  Promise.resolve().then(() => {
+    fn();
+  });
+};
 // JavaScriptCore's asynchronous Wasm compiler completes on a host event
 // loop. Keep byte-buffer compilation on this VM's promise queue instead.
 if (typeof WebAssembly !== "undefined") {
@@ -10,8 +18,40 @@ if (typeof WebAssembly !== "undefined") {
     return { module, instance: new Instance(module, imports) };
   };
 }
-// Compiled once per file in hot mode. Each call registers a fresh suite.
-let types, streams;
+const compileLibrary = Function; // Capture before tests can replace it.
+let types, streams, urls, buffer;
+function lazyGlobal(name, load) {
+  function set(value) {
+    Object.defineProperty(globalThis, name, {
+      value,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (!(name in globalThis))
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      get() {
+        const value = load();
+        set(value);
+        return value;
+      },
+      set,
+    });
+}
+for (const name of ["URL", "URLSearchParams"])
+  lazyGlobal(name, () => (urls ??= createURL())[name]);
+lazyGlobal("Buffer", () => (buffer ??= createBuffer()));
+// A test VM has its own environment. Never inherit secrets from the host.
+function cwd() {
+  const dir = readFile();
+  if (dir === undefined) throw Error("Cannot determine working directory");
+  return dir;
+}
+lazyGlobal("process", () => ({
+  cwd,
+  env: Object.assign(Object.create(null), { NODE_ENV: "test" }),
+}));
 for (const key of [
   "TransformStream",
   "ReadableStream",
@@ -19,21 +59,7 @@ for (const key of [
   "ByteLengthQueuingStrategy",
   "CountQueuingStrategy",
 ]) {
-  if (!(key in globalThis))
-    Object.defineProperty(globalThis, key, {
-      configurable: true,
-      get() {
-        streams ??= loadStreams();
-        return streams[key];
-      },
-      set(value) {
-        Object.defineProperty(globalThis, key, {
-          value,
-          configurable: true,
-          writable: true,
-        });
-      },
-    });
+  lazyGlobal(key, () => (streams ??= loadStreams())[key]);
 }
 function show(x) {
   if (typeof x === "bigint") return x + "n";
@@ -52,31 +78,46 @@ function enumerable(obj, key) {
   return Object.prototype.propertyIsEnumerable.call(obj, key);
 }
 function sameEntries(a, b, mode, stack) {
-  const map = a instanceof Map;
+  const map = a instanceof Map,
+    depth = stack.length;
+  const matches = (x, y) => {
+    if (
+      equal(x, y, mode, stack) &&
+      (!map || equal(a.get(x), b.get(y), mode, stack))
+    )
+      return true;
+    // A failed comparison leaves its open pairs behind.
+    stack.length = depth;
+    return false;
+  };
   let remaining;
   for (const x of a.keys()) {
-    if (x === null || typeof x !== "object") {
-      if (!b.has(x) || (map && !equal(a.get(x), b.get(x), mode, stack)))
-        return false;
+    if (
+      (x === null || typeof x !== "object") &&
+      b.has(x) &&
+      (!remaining || remaining.has(x))
+    ) {
+      if (map && !equal(a.get(x), b.get(x), mode, stack)) return false;
+      remaining?.delete(x);
       continue;
     }
     // Consume each deep match once. Even identical object keys must pass
     // the cycle check when one is a reference to an ancestor.
-    remaining ??= new Set(b.keys());
-    if (
-      remaining.has(x) &&
-      !stack.includes(x) &&
-      (!map || equal(a.get(x), b.get(x), mode, stack))
-    ) {
+    if (!remaining) {
+      remaining = new Set(b.keys());
+      // Every earlier key was a primitive already matched with itself.
+      for (const used of a.keys()) {
+        if (Object.is(used, x)) break;
+        remaining.delete(used);
+      }
+    }
+    if (remaining.has(x) && !stack.includes(x) && matches(x, x)) {
       remaining.delete(x);
       continue;
     }
     let found = false;
     for (const y of remaining) {
-      if (
-        equal(x, y, mode, stack) &&
-        (!map || equal(a.get(x), b.get(y), mode, stack))
-      ) {
+      if (matches(x, y)) {
         remaining.delete(y);
         found = true;
         break;
@@ -86,161 +127,177 @@ function sameEntries(a, b, mode, stack) {
   }
   return true;
 }
+// True if the enumerable string keys are exactly 0 to length - 1. Own indices
+// come first in key order, so the last key rules out both names and holes.
+function dense(list) {
+  const n = list.length;
+  let count = 0,
+    last;
+  if (n < 10) {
+    const keys = Object.keys(list);
+    count = keys.length;
+    last = keys[n - 1];
+  } else {
+    // Enumerating is cheaper than building a key array, but slower to start.
+    for (last in list) count++;
+  }
+  return count === n && (n === 0 || last === String(n - 1));
+}
+function sameKeys(keys, other) {
+  const n = keys.length;
+  if (other.length !== n) return false;
+  for (let i = 0; i < n; i++) if (keys[i] !== other[i]) return false;
+  return true;
+}
+// Undefined unless one side is its own ancestor. The pair must then point back
+// to the same depth on both sides. A one-way cycle check could incorrectly
+// match a nested object against its parent.
+function sameCycle(a, b, stack) {
+  for (let i = stack.length - 2; i >= 0; i -= 2)
+    if (stack[i] === a || stack[i + 1] === b)
+      return stack[i] === a && stack[i + 1] === b;
+}
+// Compare plain data with matching keys directly and leave everything else to
+// equalAny before reading any value. A getter may answer differently the next
+// time, so no part of a comparison may be repeated by another path.
 function equal(a, b, mode, stack) {
+  const asymmetric = matchAsymmetric(a, b);
+  if (asymmetric !== undefined) return asymmetric;
   if (!a || !b || typeof a !== "object" || typeof b !== "object")
     return Object.is(a, b);
+  const pa = Object.getPrototypeOf(a),
+    pb = Object.getPrototypeOf(b);
+  if (mode === "strict" && pa !== pb) return false;
   stack ??= [];
+  const cycle = sameCycle(a, b, stack);
+  if (cycle !== undefined) return cycle;
+  if (a === b) return true;
+  stack.push(a, b);
+  let n = -1,
+    keys;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    if (dense(a) && dense(b)) n = a.length;
+  } else if (pa === Object.prototype && pb === Object.prototype) {
+    keys = Object.keys(a);
+    if (sameKeys(keys, Object.keys(b))) n = keys.length;
+  }
+  if (
+    n < 0 ||
+    Object.getOwnPropertySymbols(a).length ||
+    Object.getOwnPropertySymbols(b).length
+  ) {
+    if (!equalAny(a, b, mode, stack)) return false;
+  } else {
+    // Many keys are slower to look up one by one than to read at once.
+    if (keys && n > 32) {
+      a = Object.values(a);
+      b = Object.values(b);
+      keys = undefined;
+    }
+    for (let i = 0; i < n; i++) {
+      const key = keys ? keys[i] : i,
+        left = a[key],
+        right = b[key];
+      // Only two primitives: an object on either side can be asymmetric.
+      if (
+        (typeof left !== "object" || left === null) &&
+        (typeof right !== "object" || right === null)
+      ) {
+        if (!Object.is(left, right)) return false;
+      } else if (!equal(left, right, mode, stack)) return false;
+    }
+  }
+  stack.length -= 2;
+  return true;
+}
+function equalAny(a, b, mode, stack) {
   const strict = mode === "strict";
   const pa = Object.getPrototypeOf(a),
     pb = Object.getPrototypeOf(b);
-  if (strict && pa !== pb) return false;
-  // A pair must point back to the same depth on both sides. A one-way
-  // cycle check could incorrectly match a nested object against its parent.
-  for (let i = stack.length - 2; i >= 0; i -= 2) {
-    if (stack[i] === a || stack[i + 1] === b)
-      return stack[i] === a && stack[i + 1] === b;
-  }
-  if (a === b) return true;
-  stack.push(a, b);
-  try {
-    if (
-      mode === "subset" &&
-      (pb === Object.prototype || pb === null || Array.isArray(b))
-    ) {
-      if (Array.isArray(b) && (!Array.isArray(a) || a.length !== b.length))
-        return false;
-      for (const key of Reflect.ownKeys(b))
-        if (
-          enumerable(b, key) &&
-          (!Object.hasOwn(a, key) || !equal(a[key], b[key], mode, stack))
-        )
-          return false;
-      return true;
-    }
-    if (Array.isArray(a)) {
-      if (!Array.isArray(b) || a.length !== b.length) return false;
-    } else if (
-      (pa !== Object.prototype && pa !== null) ||
-      (pb !== Object.prototype && pb !== null)
-    ) {
-      if (a instanceof Date || b instanceof Date)
-        return a instanceof Date && b instanceof Date && Object.is(+a, +b);
-      if (a instanceof RegExp || b instanceof RegExp)
-        return (
-          a instanceof RegExp && b instanceof RegExp && String(a) === String(b)
-        );
-      if (
-        a instanceof Set ||
-        b instanceof Set ||
-        a instanceof Map ||
-        b instanceof Map
-      ) {
-        // A collection is matched in full, even inside toMatchObject.
-        if (
-          pa !== pb ||
-          a.size !== b.size ||
-          !sameEntries(a, b, strict ? "strict" : undefined, stack)
-        )
-          return false;
-      } else if (Array.isArray(b)) return false;
-      else throw Error("Unsupported object in toEqual");
-    }
-    // Object.keys already excludes non-enumerable string keys. Matching
-    // positions are common for arrays and objects built from the same schema.
-    const keys = Object.keys(a),
-      other = Object.keys(b);
-    if (strict && keys.length !== other.length) return false;
-    let consumed = 0;
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      const left = a[key];
-      if (key !== other[i] && !enumerable(b, key)) {
-        if (strict || left !== undefined) return false;
-        continue;
-      }
-      const right = b[key];
-      if (typeof left !== "object") {
-        if (!Object.is(left, right)) return false;
-      } else if (!equal(left, right, mode, stack)) return false;
-      consumed++;
-    }
-    // Read a getter only once. Loose equality permits a missing key only
-    // when the corresponding property is explicitly undefined.
-    if (consumed !== other.length) {
-      if (strict) return false;
-      for (const key of other)
-        if (!enumerable(a, key) && b[key] !== undefined) return false;
-    }
-    for (const key of Object.getOwnPropertySymbols(a)) {
-      if (!enumerable(a, key)) continue;
-      if (!enumerable(b, key)) {
-        if (strict || a[key] !== undefined) return false;
-      } else if (!equal(a[key], b[key], mode, stack)) return false;
-    }
-    for (const key of Object.getOwnPropertySymbols(b)) {
+  if (
+    mode === "subset" &&
+    (pb === Object.prototype || pb === null || Array.isArray(b))
+  ) {
+    if (Array.isArray(b) && (!Array.isArray(a) || a.length !== b.length))
+      return false;
+    for (const key of Reflect.ownKeys(b))
       if (
         enumerable(b, key) &&
-        !enumerable(a, key) &&
-        (strict || b[key] !== undefined)
+        (!(key in a) || !equal(a[key], b[key], mode, stack))
       )
         return false;
-    }
     return true;
-  } finally {
-    stack.length -= 2;
   }
-}
-// Confirm equal plain data quickly, for loose and strict equality alike. False
-// only means unknown: equal() decides about everything else, such as differing
-// key orders, shared references, cycles, symbols and class instances.
-function samePlain(a, b, depth) {
-  const proto = Object.getPrototypeOf(a);
-  if (Object.getPrototypeOf(b) !== proto || depth > 100) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+  } else if (
+    (pa !== Object.prototype && pa !== null) ||
+    (pb !== Object.prototype && pb !== null)
+  ) {
+    if (a instanceof Date || b instanceof Date)
+      return a instanceof Date && b instanceof Date && Object.is(+a, +b);
+    if (a instanceof RegExp || b instanceof RegExp)
+      return (
+        a instanceof RegExp && b instanceof RegExp && String(a) === String(b)
+      );
+    if (
+      a instanceof Set ||
+      b instanceof Set ||
+      a instanceof Map ||
+      b instanceof Map
+    ) {
+      // A collection is matched in full, even inside toMatchObject.
+      if (
+        pa !== pb ||
+        a.size !== b.size ||
+        !sameEntries(a, b, strict ? "strict" : undefined, stack)
+      )
+        return false;
+    } else if (Array.isArray(b)) return false;
+    else throw Error("Unsupported object in toEqual");
+  }
+  // Object.keys already excludes non-enumerable string keys. Matching
+  // positions are common for arrays and objects built from the same schema.
   const keys = Object.keys(a),
-    other = Object.keys(b),
-    n = keys.length;
-  if (other.length !== n) return false;
-  if (proto === Array.prototype) {
-    // Holes and extra properties change the number of keys.
-    if (!Array.isArray(a) || !Array.isArray(b)) return false;
-    if (a.length !== n || b.length !== n) return false;
-  } else if (proto === Object.prototype) {
-    for (let i = 0; i < n; i++) if (keys[i] !== other[i]) return false;
-  } else return false;
-  if (
-    Object.getOwnPropertySymbols(a).length ||
-    Object.getOwnPropertySymbols(b).length
-  )
-    return false;
-  if (proto === Object.prototype) {
-    a = Object.values(a);
-    b = Object.values(b);
+    other = Object.keys(b);
+  if (strict && keys.length !== other.length) return false;
+  let consumed = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const left = a[key];
+    if (key !== other[i] && !enumerable(b, key)) {
+      if (strict || left !== undefined) return false;
+      continue;
+    }
+    const right = b[key];
+    if (typeof left !== "object" && typeof right !== "object") {
+      if (!Object.is(left, right)) return false;
+    } else if (!equal(left, right, mode, stack)) return false;
+    consumed++;
   }
-  for (let i = 0; i < n; i++) {
-    const x = a[i],
-      y = b[i];
-    if (typeof x !== "object" || x === null) {
-      if (!Object.is(x, y)) return false;
-    } else if (
-      typeof y !== "object" ||
-      y === null ||
-      x === y ||
-      !samePlain(x, y, depth + 1)
+  // Read a getter only once. Loose equality permits a missing key only
+  // when the corresponding property is explicitly undefined.
+  if (consumed !== other.length) {
+    if (strict) return false;
+    for (const key of other)
+      if (!enumerable(a, key) && b[key] !== undefined) return false;
+  }
+  for (const key of Object.getOwnPropertySymbols(a)) {
+    if (!enumerable(a, key)) continue;
+    if (!enumerable(b, key)) {
+      if (strict || a[key] !== undefined) return false;
+    } else if (!equal(a[key], b[key], mode, stack)) return false;
+  }
+  for (const key of Object.getOwnPropertySymbols(b)) {
+    if (
+      enumerable(b, key) &&
+      !enumerable(a, key) &&
+      (strict || b[key] !== undefined)
     )
       return false;
   }
   return true;
-}
-function same(a, b, mode) {
-  return (
-    (a !== b &&
-      a !== null &&
-      b !== null &&
-      typeof a === "object" &&
-      typeof b === "object" &&
-      samePlain(a, b, 0)) ||
-    equal(a, b, mode)
-  );
 }
 function numeric(x) {
   if (typeof x !== "number" && typeof x !== "bigint")
@@ -315,10 +372,10 @@ class Match {
     this.check(Object.is(this.x, x), "toBe", x);
   }
   toEqual(x) {
-    this.check(same(this.x, x), "toEqual", x);
+    this.check(equal(this.x, x), "toEqual", x);
   }
   toStrictEqual(x) {
-    this.check(same(this.x, x, "strict"), "toStrictEqual", x);
+    this.check(equal(this.x, x, "strict"), "toStrictEqual", x);
   }
   toBeTruthy() {
     this.check(this.x, "to be truthy", true);
@@ -427,6 +484,7 @@ class AssertionPromise extends Promise {
     return super.then(ok, fail);
   }
 }
+const mocks = createMocks(Match, equal);
 // Forward only actual matchers, preserving optional arguments and validation.
 for (const name of Object.getOwnPropertyNames(Match.prototype)) {
   if (!name.startsWith("to")) continue;
@@ -462,13 +520,15 @@ for (const name of Object.getOwnPropertyNames(Match.prototype)) {
   };
 }
 return function execute(filter, factories, links) {
-  const state = {};
+  const state = Object.create(null);
+  installTimers(state);
   const emptyReport = () => ({
     passed: 0,
     failed: 0,
     skipped: 0,
     errors: [],
     logs: [],
+    reads: [],
   });
   let report = emptyReport();
   let pending;
@@ -478,10 +538,16 @@ return function execute(filter, factories, links) {
   }
   function track(assertion) {
     // Observe rejection immediately, even while the callback awaits other work.
-    const promise = new AssertionPromise((ok, fail) => assertion.then(ok, fail));
-    const outcome = Promise.prototype.then.call(promise, undefined, (error) => ({
-      error,
-    }));
+    const promise = new AssertionPromise((ok, fail) =>
+      assertion.then(ok, fail),
+    );
+    const outcome = Promise.prototype.then.call(
+      promise,
+      undefined,
+      (error) => ({
+        error,
+      }),
+    );
     if (!acceptingAssertions)
       throw Error("Promise assertions require a running test or hook");
     (pending ??= []).push({ promise, outcome });
@@ -635,19 +701,162 @@ return function execute(filter, factories, links) {
     beforeAll,
     afterAll,
   };
+  installAsymmetric(expect, equal);
+  let node, extra, mocha, paths;
+  const modules = Object.create(null);
+  function existsSync(path) {
+    if (typeof path !== "string") {
+      try {
+        path = (urls ??= createURL()).fileURLToPath(path);
+      } catch {
+        return false;
+      }
+    }
+    if (path.includes("\0")) return false;
+    if (!report.reads.includes(path)) report.reads.push(path);
+    return readFile(path, true) === true;
+  }
+  function readFileSync(path, options) {
+    if (typeof path !== "string")
+      path = (urls ??= createURL()).fileURLToPath(path);
+    if (path.includes("\0")) throw TypeError("Invalid NUL in file path");
+    if (
+      options != null &&
+      typeof options !== "string" &&
+      (typeof options !== "object" ||
+        Object.keys(options).some((key) => key !== "encoding"))
+    )
+      throw TypeError("Only the encoding option is supported");
+    const encoding = typeof options === "string" ? options : options?.encoding;
+    if (!report.reads.includes(path)) report.reads.push(path);
+    const bytes = readFile(path);
+    if (typeof bytes === "string")
+      throw Object.assign(Error(bytes + ": cannot read " + path), {
+        code: bytes,
+        path,
+      });
+    const data = (buffer ??= createBuffer()).from(
+      bytes.buffer,
+      bytes.byteOffset,
+      bytes.byteLength,
+    );
+    return encoding == null ? data : data.toString(encoding);
+  }
+  function framework(name) {
+    if (Object.hasOwn(mocks.modules, name) || name === "@rstest/core") {
+      const tools =
+        name === "@rstest/core" ? { rstest: mocks.vi } : mocks.modules[name];
+      return Object.defineProperties(
+        { ...tools },
+        Object.getOwnPropertyDescriptors(api),
+      );
+    }
+    if (name === "ava") return (extra ??= createExtraTests(api, equal)).ava;
+    if (name === "mocha") return (mocha ??= createMocha(api));
+    if (name === "node:url") return (urls ??= createURL());
+    if (name === "node:buffer") return { Buffer: (buffer ??= createBuffer()) };
+    if (name === "node:fs") return { readFileSync, existsSync };
+    if (name === "node:process") return globalThis.process;
+    if (name === "node:path" || name === "node:path/posix")
+      return (paths ??= createPath(cwd));
+    if (name === "node:util") return { TextEncoder, TextDecoder };
+    if (name === "node:crypto")
+      return createCrypto(
+        (a, b) => cryptoCall(false, a, b),
+        (a, b) => cryptoCall(true, a, b),
+      );
+    if (name.startsWith("node:") || name === "assert/strict")
+      return (node ??= createNodeTest(api, equal))[name];
+  }
+  // Only install this global in a module that requests Deno tests. Some
+  // libraries use the presence of Deno to choose a platform.
+  const globals = Object.create(api);
+  Object.defineProperty(globals, "Deno", {
+    get() {
+      return (globalThis.Deno = (extra ??= createExtraTests(api, equal)).Deno);
+    },
+  });
+  globals.vi = mocks.vi;
+  globals.jest = mocks.jest;
+  for (const key of [
+    "context",
+    "xdescribe",
+    "xcontext",
+    "specify",
+    "xit",
+    "xspecify",
+    "before",
+    "after",
+    "suite",
+    "suiteSetup",
+    "suiteTeardown",
+    "setup",
+    "teardown",
+  ]) {
+    globals[key] = (...args) => (mocha ??= createMocha(api))[key](...args);
+    if (["context", "specify", "suite"].includes(key))
+      globals[key].skip = (...args) =>
+        (mocha ??= createMocha(api))[key].skip(...args);
+  }
   // A fresh CommonJS module table on every run, even in --hot mode.
   const cache = [];
+  let replacements;
+  function hoisted(factory) {
+    if (typeof factory !== "function" || arguments.length !== 1)
+      throw TypeError("Expected a synchronous factory");
+    const value = factory();
+    if (value && typeof value.then === "function")
+      throw TypeError("Asynchronous module factories are unsupported");
+    return value;
+  }
   function load(index) {
     if (cache[index]) return cache[index].exports;
     const module = (cache[index] = { exports: {} });
-    function require(name) {
-      if (["vitest", "bun:test", "bloodtest", "@jest/globals"].includes(name))
-        return api;
-      if (!Object.hasOwn(links[index], name))
-        throw Error("Unsupported import " + name);
-      return load(links[index][name]);
+    if (replacements?.has(index)) {
+      const replacement = hoisted(replacements.get(index));
+      if (!replacement || typeof replacement !== "object")
+        throw TypeError("vi.mock factory must return an exports object");
+      const exports = Object.defineProperties(
+        {},
+        Object.getOwnPropertyDescriptors(replacement),
+      );
+      if (!exports.__esModule)
+        Object.defineProperty(exports, "__esModule", { value: true });
+      return (module.exports = exports);
     }
-    factories[index](api, console)(module, module.exports, require);
+    function require(name) {
+      if (Object.hasOwn(links[index], name)) return load(links[index][name]);
+      if (
+        [
+          "path",
+          "path/posix",
+          "url",
+          "fs",
+          "buffer",
+          "crypto",
+          "util",
+          "assert",
+        ].includes(name)
+      )
+        name = "node:" + name;
+      const value = (modules[name] ??= framework(name));
+      if (!value) throw Error("Unsupported import " + name);
+      return value;
+    }
+    require.hoisted = hoisted;
+    require.mock = (name, factory) => {
+      const target = links[index][name];
+      if (
+        !collecting ||
+        typeof factory !== "function" ||
+        !Number.isInteger(target)
+      )
+        throw Error("Unsupported vi.mock registration for " + name);
+      if (cache[target])
+        throw Error("Module already loaded before vi.mock: " + name);
+      (replacements ??= new Map()).set(target, factory);
+    };
+    factories[index](globals, console)(module, module.exports, require);
     return module.exports;
   }
   function diagnostic(name, error) {
@@ -748,6 +957,13 @@ return function execute(filter, factories, links) {
     } catch (e) {
       report.failed++;
       diagnostic("suite", e);
+    } finally {
+      try {
+        mocks.restoreFileState();
+      } catch (e) {
+        report.failed++;
+        diagnostic("restoreFileState", e);
+      }
     }
   }
   async function start() {

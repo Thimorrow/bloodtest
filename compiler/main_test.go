@@ -14,7 +14,7 @@ import (
 func TestTransformImports(t *testing.T) {
 	for _, tc := range []struct{ name, path, src, want string }{
 		{"leaf", "leaf.ts", `export const n: number = 7`, "[]"},
-		{"mixed", "test.ts", `import "./init"; import type {T} from "./types"; export {x} from "./lib"; require("pkg")`, `["./init","./lib","pkg"]`},
+		{"mixed", "test.ts", `import "./init"; import type {T} from "./types"; export {x} from "./lib"; require("pkg")`, `["./init","./lib","pkg (require)"]`},
 		{"re-export", "index.js", `export * from "./dep"`, `["./dep"]`},
 		{"duplicates", "test.cjs", `require("./a"); require("./b"); require("./a")`, `["./a","./b"]`},
 		{"generated", "view.tsx", `/** @jsxRuntime automatic */ const view = <span />`, `["react/jsx-runtime"]`},
@@ -79,8 +79,8 @@ func TestTransformNodeEnv(t *testing.T) {
 		`import "./dep"; console.log(process["env"].NODE_ENV)`,
 		`console.log(\u0070rocess.env.NODE_ENV)`,
 	} {
-		if got := transform("unit.js", src); !got.ok || !strings.Contains(got.code, `"test"`) {
-			t.Errorf("NODE_ENV was not replaced in %q: %+v", src, got)
+		if got := transform("unit.js", src); !got.ok || !strings.Contains(got.code, "NODE_ENV") || strings.Contains(got.code, `"test"`) {
+			t.Errorf("NODE_ENV must stay dynamic in %q: %+v", src, got)
 		}
 	}
 }

@@ -59,12 +59,27 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 | `--stdin` | Run the selection for each input line. Useful with `--json`. |
 | `--json` | Emit a machine-readable report with an engine name and test counts. |
 | `-t text` | Select tests by name. |
-| `--no-isolate` | Let native files share globals and modules in a single run, like the default of Bun. Faster, but files can affect each other. |
+| `--no-isolate` | Group native files into up to four shared VMs for a single run. Combine with `--serial` for one VM. Files in a group can affect each other. Files that cannot be bundled run separately. |
 | `--serial` | Run native test files one at a time. |
 | `--parallel` | Request three Bun workers for a one-shot project run. This changes isolation. |
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
 
-Only run trusted projects. Loading a test file or a framework configuration can execute arbitrary code. Native support covers a subset of common test APIs. For DOM environments, timers, mocks, snapshots, coverage, or custom loaders, use the project's runner.
+Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. For DOM environments, fake timers, snapshots, coverage and custom setup scripts, use the project's runner.
+
+### Native compatibility
+
+The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each API with an empty executable search path. It checks all 16 expected failures after a change, then all 80 passes after repair. This covers common APIs. Framework plugins, reporters and configuration still need their own runner.
+
+| Test source | Native support |
+| --- | --- |
+| Bun, Vitest, Jest globals and Rstest | Registration, hooks, parameterized tests, common matchers and promise assertions. Includes Bun mocks, Jest spies, Vitest environment and global stubs, and synchronous top-level `vi.hoisted` and `vi.mock` factories for resolvable modules. |
+| Node | `node:test` registration and hooks, plus a subset of `node:assert` and `node:assert/strict`. Test contexts and child tests require Node. |
+| Mocha | Named BDD and TDD imports, callbacks with `done`, and hook aliases. |
+| AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration and ignores. No Deno permissions, AVA workers or remote imports. |
+
+Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with a five-second queue limit, UTF-8 codecs, buffers, POSIX paths, read-only file access and URL helpers. Web support includes request and response streams, URL-encoded forms and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter covers HMAC-SHA256 and byte comparisons for test compatibility.
+
+For server rendering, install Svelte 5 or React in the project. Bloodtest runs the project's Svelte compiler in JavaScriptCore and prefers React DOM's web-streams server entry when available. JSX uses the automatic transform. Custom preprocessors and browser mounting require the project runner.
 
 Native tests can return or await promises, use `.resolves` and `.rejects`, and return cleanup functions from setup hooks. Always await asynchronous work. A detached callback can run after its test and report an error against a later test. The native runtime supports byte-buffer WebAssembly compilation through the synchronous JavaScriptCore constructors.
 
@@ -82,6 +97,7 @@ A single native run stores each compiled test file in the user cache directory, 
 make test
 blood lint
 make bench
+make bench-reference
 python3 benchmarks/catalog/compare.py --self-test bloodtest bun node
 python3 benchmarks/catalog/watch.py --runs 21 --json bloodtest bloodtest-hot bun
 ```
