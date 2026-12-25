@@ -1,4 +1,15 @@
 "use strict";
+// JavaScriptCore's asynchronous Wasm compiler completes on a host event
+// loop. Keep byte-buffer compilation on this VM's promise queue instead.
+if (typeof WebAssembly !== "undefined") {
+  const { Module, Instance } = WebAssembly;
+  WebAssembly.compile = async (bytes, options) => new Module(bytes, options);
+  WebAssembly.instantiate = async (source, imports, options) => {
+    if (source instanceof Module) return new Instance(source, imports);
+    const module = new Module(source, options);
+    return { module, instance: new Instance(module, imports) };
+  };
+}
 // Compiled once per file in hot mode. Each call registers a fresh suite.
 let types, streams;
 for (const key of [
@@ -353,6 +364,17 @@ class PromiseMatch {
     return new PromiseMatch(this.match.not, this.rejectsExpected);
   }
 }
+// Await and Promise.resolve observe a subclass through its then method.
+// Derived promises are ordinary promises with normal rejection handling.
+class AssertionPromise extends Promise {
+  static get [Symbol.species]() {
+    return Promise;
+  }
+  then(ok, fail) {
+    this.observed = true;
+    return super.then(ok, fail);
+  }
+}
 // Forward only actual matchers, preserving optional arguments and validation.
 for (const name of Object.getOwnPropertyNames(Match.prototype)) {
   if (!name.startsWith("to")) continue;
@@ -390,35 +412,40 @@ for (const name of Object.getOwnPropertyNames(Match.prototype)) {
 return function execute(filter, factories, links) {
   const state = {};
   const report = { passed: 0, failed: 0, skipped: 0, errors: [], logs: [] };
-  let pending, acceptingAssertions = false;
+  let pending;
+  let acceptingAssertions = false;
   function expect(x) {
     return new Match(x, false, track);
   }
   function track(assertion) {
     // Observe rejection immediately, even while the callback awaits other work.
-    const observed = assertion.catch((error) => ({ error }));
+    const promise = new AssertionPromise((ok, fail) => assertion.then(ok, fail));
+    const outcome = Promise.prototype.then.call(promise, undefined, (error) => ({
+      error,
+    }));
     if (!acceptingAssertions)
       throw Error("Promise assertions require a running test or hook");
-    (pending ??= []).push(observed);
-    return assertion;
+    (pending ??= []).push({ promise, outcome });
+    return promise;
   }
   async function finish(value) {
-    let failure;
+    let failure, result;
     try {
-      await value;
+      result = await value;
     } finally {
       // Assertions can enqueue further assertions while settling. Drain them
       // even if the callback threw, without masking its original error.
       if (pending) {
-        for (const assertion of pending) {
-          const result = await assertion;
-          failure ??= result;
+        for (const { promise, outcome } of pending) {
+          const settled = await outcome;
+          if (!promise.observed) failure ??= settled;
         }
         pending = undefined;
       }
       acceptingAssertions = false;
     }
     if (failure) throw failure.error;
+    if (typeof result === "function") return result;
   }
   function invoke(fn) {
     let value;
@@ -591,6 +618,7 @@ return function execute(filter, factories, links) {
   async function run(s, parents) {
     if (!s.runnable) return;
     const failedBefore = report.failed;
+    const suiteCleanups = [];
     const chain = parents.concat(s);
     const before = chain.flatMap((g) => g.beforeEach);
     const after = chain
@@ -600,7 +628,8 @@ return function execute(filter, factories, links) {
     try {
       for (const f of s.beforeAll) {
         try {
-          await invoke(f);
+          const cleanup = await invoke(f);
+          if (typeof cleanup === "function") suiteCleanups.push(cleanup);
         } catch (e) {
           diagnostic(s.name + "beforeAll", e);
           report.failed += s.runnable;
@@ -615,16 +644,20 @@ return function execute(filter, factories, links) {
         }
         const previous = report.errors.length;
         let setup = true;
+        let cleanups;
         try {
-          if (before.length) for (const f of before) await invoke(f);
+          for (const f of before) {
+            const cleanup = await invoke(f);
+            if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
+          }
           setup = false;
           const work = invoke(item.fn);
           if (work) await work;
         } catch (e) {
           diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
         }
-        if (after.length)
-          for (const f of after) {
+        if (after.length || cleanups)
+          for (const f of cleanups ? after.concat(cleanups.reverse()) : after) {
             try {
               await invoke(f);
             } catch (e) {
@@ -635,7 +668,7 @@ return function execute(filter, factories, links) {
         else report.failed++;
       }
     } finally {
-      for (const f of s.afterAll) {
+      for (const f of s.afterAll.concat(suiteCleanups.reverse())) {
         try {
           await invoke(f);
         } catch (e) {
