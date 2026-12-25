@@ -13,20 +13,14 @@ and its dependencies execute code when you run tests.
 
 ```sh
 BLOODTEST_RUNNERS="$(mktemp -d)" && export BLOODTEST_RUNNERS
-(
-  cd "${BLOODTEST_RUNNERS:?}" || exit 1
-  printf '%s\n' '{"name":"bloodtest-catalog-runners","private":true}' > package.json
-  npm install --ignore-scripts --save-exact --no-fund --no-audit \
-    --registry=https://registry.npmjs.org/ \
-    vitest@5.1.2 jest@30.5.2 mocha@12.0.3 @rstest/core@1.0.0 ava@8.6.1
-)
+cp benchmarks/runners/package*.json "${BLOODTEST_RUNNERS:?}/"
+(cd "$BLOODTEST_RUNNERS" && npm ci --ignore-scripts --no-fund --no-audit)
 ```
 
-These direct dependency pins were tested on Linux x86-64 with Node 24.22.1
-and 22.23.2. npm 11.19.1 warned about deprecated transitive versions of
-`glob` during installation. Keep the private lockfile and use
-`npm ci --ignore-scripts` in that directory to reproduce the transitive
-versions. You can install just the runners you intend to use.
+The [runner lockfile](../runners/package-lock.json) pins direct and transitive
+dependencies. It was tested on macOS ARM64 with Node 24.22.2 and npm 11.19.1.
+npm warns about deprecated transitive versions of `glob`. The tools stay
+outside the Bloodtest build and the distributed archive.
 
 ## Run the comparison
 
