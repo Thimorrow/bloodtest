@@ -32,114 +32,227 @@ func (r *report) fail(s string) {
 	}
 	r.Errors = append(r.Errors, s)
 }
-func parseReport(tool string, data []byte) (report, error) {
-	r := report{Engine: tool, Errors: []string{}, Logs: []string{}}
-	if tool == "node" {
-		files := map[string]bool{}
-		dec := xml.NewDecoder(bytes.NewReader(data))
-		for {
-			token, err := dec.Token()
-			if err == io.EOF {
-				break
+
+type junitProblem struct {
+	Message string `xml:"message,attr"`
+	Type    string `xml:"type,attr"`
+	Text    string `xml:",chardata"`
+}
+
+type junitSuite struct {
+	XMLName  xml.Name
+	Name     string       `xml:"name,attr"`
+	Total    *int         `xml:"tests,attr"`
+	Failed   int          `xml:"failures,attr"`
+	Errors   int          `xml:"errors,attr"`
+	Skipped  int          `xml:"skipped,attr"`
+	Seconds  float64      `xml:"time,attr"`
+	Comments string       `xml:",comment"`
+	Suites   []junitSuite `xml:"testsuite"`
+	Cases    []struct {
+		Name    string        `xml:"name,attr"`
+		File    string        `xml:"file,attr"`
+		Failure *junitProblem `xml:"failure"`
+		Error   *junitProblem `xml:"error"`
+		Skipped *struct {
+			Type string `xml:"type,attr"`
+		} `xml:"skipped"`
+	} `xml:"testcase"`
+}
+
+func (s *junitSuite) collect(r *report, files map[string]bool, prefix string) error {
+	if min(s.Failed, s.Errors, s.Skipped, s.Failed+s.Errors) < 0 || (s.Total != nil && *s.Total < 0) {
+		return fmt.Errorf("inconsistent test counts")
+	}
+	passed, failed, skipped := r.Passed, r.Failed, r.Skipped
+	if s.XMLName.Local == "testsuite" && s.Name != "" {
+		prefix += s.Name + " > "
+	}
+	for _, c := range s.Cases {
+		files[c.File] = true
+		problem := c.Failure
+		if problem == nil {
+			problem = c.Error
+		}
+		switch {
+		case c.Skipped != nil && (problem == nil || r.Engine == "node" && c.Skipped.Type == "todo"):
+			// Node also includes a failure element when a TODO test throws.
+			r.Skipped++
+		case problem != nil:
+			r.Failed++
+			message := problem.Message
+			if r.Engine == "bun" || message == "" {
+				message = strings.TrimSpace(message + " " + problem.Text)
 			}
-			if err != nil {
-				return r, err
+			if message == "" {
+				message = problem.Type
 			}
-			tag, ok := token.(xml.StartElement)
-			if !ok || tag.Name.Local != "testcase" {
-				continue
+			r.Errors = append(r.Errors, prefix+c.Name+": "+message)
+		default:
+			r.Passed++
+		}
+	}
+	for i := range s.Suites {
+		if err := s.Suites[i].collect(r, files, prefix); err != nil {
+			return err
+		}
+	}
+	// Node counts child suites and failing TODOs in suite totals. Count its
+	// leaf cases only. Bun's totals include descendants and can omit details.
+	if r.Engine == "bun" {
+		r.Failed = max(r.Failed, failed+s.Failed+s.Errors)
+		r.Skipped = max(r.Skipped, skipped+s.Skipped)
+		if s.Total != nil {
+			n := *s.Total - (r.Failed - failed)
+			if n < r.Skipped-skipped {
+				return fmt.Errorf("inconsistent test counts")
 			}
-			var c struct {
-				Name    string `xml:"name,attr"`
-				File    string `xml:"file,attr"`
-				Failure *struct {
-					Message string `xml:"message,attr"`
-				} `xml:"failure"`
-				Skipped *struct{} `xml:"skipped"`
+			r.Passed = passed + n - (r.Skipped - skipped)
+		}
+	}
+	return nil
+}
+
+func (r *report) readJUnit(data []byte) error {
+	var doc junitSuite
+	// Decode exactly one document. xml.Unmarshal alone ignores trailing data,
+	// which can be a previous result left behind during a watch rewrite.
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		token, err := dec.Token()
+		if err == io.EOF && doc.XMLName.Local != "" {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		switch tag := token.(type) {
+		case xml.StartElement:
+			if doc.XMLName.Local != "" || (tag.Name.Local != "testsuites" && tag.Name.Local != "testsuite") {
+				return fmt.Errorf("unexpected JUnit element %q", tag.Name.Local)
 			}
-			if err = dec.DecodeElement(&c, &tag); err != nil {
-				return r, err
+			if err := dec.DecodeElement(&doc, &tag); err != nil {
+				return err
 			}
-			files[c.File] = true
-			if c.Failure != nil {
-				r.Failed++
-				r.Errors = append(r.Errors, c.Name+": "+c.Failure.Message)
-			} else if c.Skipped != nil {
-				r.Skipped++
-			} else {
-				r.Passed++
+		case xml.CharData:
+			if len(bytes.TrimSpace(tag)) != 0 {
+				return fmt.Errorf("unexpected text outside JUnit report")
 			}
 		}
+	}
+	files := map[string]bool{}
+	if err := doc.collect(r, files, ""); err != nil {
+		return err
+	}
+	if r.Engine == "node" {
 		r.Files = len(files)
-	} else if tool == "bun" {
-		var doc struct {
-			XMLName xml.Name `xml:"testsuites"`
-			Total   int      `xml:"tests,attr"`
-			Failed  int      `xml:"failures,attr"`
-			Errors  int      `xml:"errors,attr"`
-			Skipped int      `xml:"skipped,attr"`
-			Seconds float64  `xml:"time,attr"`
-			Suites  []struct {
-				Name  string `xml:"name,attr"`
-				Cases []struct {
-					Name    string `xml:"name,attr"`
-					Failure *struct {
-						Message string `xml:"message,attr"`
-						Text    string `xml:",chardata"`
-					} `xml:"failure"`
-				} `xml:"testcase"`
-			} `xml:"testsuite"`
-		}
-		if err := xml.Unmarshal(data, &doc); err != nil {
-			return r, err
-		}
-		r.Files = len(doc.Suites)
-		r.Failed = doc.Failed + doc.Errors
-		r.Skipped = doc.Skipped
-		r.Passed = doc.Total - r.Failed - r.Skipped
-		r.Elapsed = int64(doc.Seconds * 1e6)
-		for _, s := range doc.Suites {
-			for _, c := range s.Cases {
-				if f := c.Failure; f != nil {
-					r.Errors = append(r.Errors, s.Name+" > "+c.Name+": "+f.Message+" "+f.Text)
-				}
+		// Node emits empty suites as passing cases and can omit failures
+		// thrown by a parent after its subtests. Check the summary too.
+		if _, summary, ok := strings.Cut(doc.Comments, " pass "); ok {
+			var passed, failed int
+			n, _ := fmt.Sscanf(summary, "%d fail %d", &passed, &failed)
+			if n >= 1 && passed >= 0 {
+				r.Passed = min(r.Passed, passed)
+			}
+			if n == 2 {
+				r.Failed = max(r.Failed, failed)
 			}
 		}
 	} else {
-		var doc struct {
-			NumPassedTests, NumFailedTests, NumPendingTests, NumTodoTests int
-			Success                                                       bool
-			TestResults                                                   []struct {
-				Name, Message    string
-				AssertionResults []struct{ FailureMessages []string }
-			}
+		r.Files = len(doc.Suites)
+		if doc.XMLName.Local == "testsuite" {
+			r.Files = 1
 		}
-		if err := json.Unmarshal(data, &doc); err != nil {
-			return r, err
-		}
-		r.Files = len(doc.TestResults)
-		r.Failed = doc.NumFailedTests
-		r.Skipped = doc.NumPendingTests + doc.NumTodoTests
-		r.Passed = doc.NumPassedTests
-		for _, s := range doc.TestResults {
-			if s.Message != "" {
-				r.Errors = append(r.Errors, s.Name+" "+s.Message)
+		r.Elapsed = int64(doc.Seconds * 1e6)
+	}
+	return nil
+}
+
+func (r *report) readJSON(data []byte) error {
+	var doc struct {
+		NumPassedTests, NumFailedTests, NumPendingTests, NumTodoTests int
+		NumFailedTestSuites, NumRuntimeErrorTestSuites                int
+		NumTotalTests                                                 *int
+		Success                                                       *bool
+		WasInterrupted                                                bool
+		TestResults                                                   []struct {
+			Name, Message, Status string
+			AssertionResults      []struct {
+				Status          string
+				FailureMessages []string
 			}
-			for _, a := range s.AssertionResults {
-				r.Errors = append(r.Errors, a.FailureMessages...)
-			}
-		}
-		if !doc.Success && r.Failed == 0 {
-			r.fail("Project runner reported an error")
 		}
 	}
-	if r.Passed < 0 {
-		return r, fmt.Errorf("inconsistent test counts")
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	if doc.Success == nil {
+		return fmt.Errorf("missing success flag")
+	}
+	r.Files = len(doc.TestResults)
+	r.Failed = doc.NumFailedTests
+	r.Skipped = doc.NumPendingTests + doc.NumTodoTests
+	r.Passed = doc.NumPassedTests
+	if min(r.Passed, r.Failed, r.Skipped, doc.NumPendingTests, doc.NumTodoTests,
+		doc.NumFailedTestSuites, doc.NumRuntimeErrorTestSuites) < 0 {
+		return fmt.Errorf("inconsistent test counts")
+	}
+	if n := doc.NumTotalTests; n != nil && (*n < r.Passed || *n-r.Passed < r.Failed || *n-r.Passed-r.Failed < r.Skipped) {
+		return fmt.Errorf("inconsistent test counts")
+	}
+	// A suite may fail before it registers any assertions.
+	failed := !*doc.Success || doc.WasInterrupted || doc.NumFailedTestSuites > 0 || doc.NumRuntimeErrorTestSuites > 0
+	failedAssertions := 0
+	for _, s := range doc.TestResults {
+		if s.Message != "" {
+			r.Errors = append(r.Errors, strings.TrimSpace(s.Name+" "+s.Message))
+		}
+		if s.Status == "failed" || (s.Status == "" && s.Message != "") {
+			failed = true
+		}
+		for _, a := range s.AssertionResults {
+			r.Errors = append(r.Errors, a.FailureMessages...)
+			if a.Status == "failed" || (a.Status == "" && len(a.FailureMessages) > 0) {
+				failedAssertions++
+			}
+		}
+	}
+	r.Failed = max(r.Failed, failedAssertions)
+	if failed && r.Failed == 0 {
+		r.fail("Project runner reported an error")
+	}
+	return nil
+}
+
+func parseReport(tool string, data []byte) (report, error) {
+	empty := report{Engine: tool, Errors: []string{}, Logs: []string{}}
+	r := empty
+	var err error
+	if tool == "node" || tool == "bun" {
+		err = r.readJUnit(data)
+	} else {
+		err = r.readJSON(data)
+	}
+	if err != nil {
+		return empty, err
 	}
 	if r.Passed == 0 && r.Failed == 0 {
 		r.fail("No runnable tests matched")
 	}
 	return r, nil
+}
+
+func sameReportFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func terminalInput() bool {
+	in, err := os.Stdin.Stat()
+	if err != nil || in.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	null, _ := os.Stat(os.DevNull)
+	return !os.SameFile(in, null)
 }
 
 func (p *project) run(exe string) int {
@@ -184,6 +297,12 @@ func (p *project) run(exe string) int {
 	if !p.opts.Stdin {
 		cmd.Stdin = os.Stdin
 	}
+	// Give noninteractive runners their own process group so cancellation
+	// reaches workers too. Interactive runners need foreground terminal input.
+	group := p.opts.Stdin || !terminalInput()
+	if group {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sig)
@@ -200,10 +319,12 @@ func (p *project) run(exe string) int {
 		ticks = ticker.C
 	}
 	var last os.FileInfo
+	var lastFailed bool
 	code := 0
 	emit := func(final bool) {
 		stat, err := os.Stat(path)
-		if err == nil && last != nil && stat.ModTime() == last.ModTime() && stat.Size() == last.Size() {
+		unchanged := sameReportFile(stat, last)
+		if !final && (err != nil || unchanged) {
 			return
 		}
 		raw, err := os.ReadFile(path)
@@ -217,16 +338,26 @@ func (p *project) run(exe string) int {
 			}
 			r.fail("Invalid or missing " + p.tool + " report: " + err.Error())
 		}
+		if !final {
+			// A rewrite or replacement during the read will be retried next tick.
+			if after, err := os.Stat(path); err != nil || !sameReportFile(after, stat) {
+				return
+			}
+		}
 		if final && code != 0 && r.Failed == 0 {
 			r.fail("Project runner exited with an error")
 		}
 		if final && r.Failed > 0 && code == 0 {
 			code = 1
 		}
+		// Reconcile the exit status even if watch already emitted this file.
+		if unchanged && lastFailed == (r.Failed > 0) {
+			return
+		}
 		if !p.opts.Watch {
 			r.Elapsed = time.Since(start).Microseconds()
 		}
-		last = stat
+		last, lastFailed = stat, r.Failed > 0
 		if len(r.Errors) == 0 && r.Failed > 0 {
 			r.Errors = append(r.Errors, "See "+strings.ToUpper(p.tool)+" diagnostics on stderr")
 		}
@@ -235,12 +366,20 @@ func (p *project) run(exe string) int {
 	for {
 		select {
 		case s := <-sig:
-			cmd.Process.Signal(s)
+			if group {
+				syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal))
+			} else {
+				cmd.Process.Signal(s)
+			}
 			select {
 			case <-done:
 			case <-time.After(2 * time.Second):
 				cmd.Process.Kill()
 				<-done
+			}
+			if group {
+				// The leader may exit before a worker that ignored the signal.
+				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			}
 			return 130
 		case <-ticks:

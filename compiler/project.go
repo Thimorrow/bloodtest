@@ -12,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/evanw/esbuild/pkg/api"
 	"github.com/titanous/json5"
 )
 
@@ -45,25 +47,25 @@ func matches(list []string, name string) bool {
 	return false
 }
 
+func (s patterns) selected(path string) bool {
+	if s.root == "" {
+		return true
+	}
+	name, err := filepath.Rel(s.root, path)
+	return err == nil && matches(s.include, name) && !matches(s.exclude, name)
+}
+
 //export bt_selected
 func bt_selected(p *C.char, n C.size_t) C.int {
-	if selection.root == "" {
+	if selection.root == "" || selection.selected(C.GoStringN(p, C.int(n))) {
 		return 1
 	}
-	name, err := filepath.Rel(selection.root, C.GoStringN(p, C.int(n)))
-	if err != nil || matches(selection.exclude, name) || !matches(selection.include, name) {
-		return 0
-	}
-	return 1
+	return 0
 }
 
 func exists(p string) bool { info, err := os.Stat(p); return err == nil && !info.IsDir() }
 
-func packageDir(path string) string {
-	dir, _ := filepath.Abs(path)
-	if real, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = real
-	}
+func packageDir(dir string) string {
 	if exists(dir) {
 		dir = filepath.Dir(dir)
 	}
@@ -79,8 +81,17 @@ func packageDir(path string) string {
 // A dynamic config must be interpreted by the project's Vitest/Vite version.
 var literalConfig = regexp.MustCompile(`(?s)^\s*(?:import\s*\{\s*defineConfig\s*\}\s*from\s*['"]vitest/config['"]\s*;?\s*)?export\s+default\s+(?:defineConfig\s*\(\s*)?(\{.*\})\s*\)?\s*;?\s*$`)
 
+// Only translate globs shared by Vitest and doublestar. Every include must
+// also end in a suffix that main.blood's directory scan can discover.
+const testExtension = `(?:[cm]?[jt]s|[jt]sx)`
+
+var nativeInclude = regexp.MustCompile(`(?:_test|\.(?:test|spec|\{test,spec\}|\{spec,test\}))\.(?:` +
+	testExtension + `|\{` + testExtension + `(?:,` + testExtension + `)+\})$`)
+var simpleGlob = regexp.MustCompile(`^(?:[-\w./@ *?]|\{[-\w.]+(?:,[-\w.]+)+\})+$`)
+var skippedByScan = regexp.MustCompile(`(?:^|/)(?:\.|(?:node_modules|dist|coverage|build|vendor|target)/)`)
+
 func staticConfig(dir string) bool {
-	selection = patterns{root: dir, include: []string{"**/*.{test,spec}.{js,ts,jsx,tsx,cjs,cts,mjs,mts}"}}
+	s := patterns{root: dir, include: []string{"**/*.{test,spec}.{js,ts,jsx,tsx,cjs,cts,mjs,mts}"}}
 	for _, prefix := range []string{"vitest.config.", "vite.config."} {
 		for _, ext := range []string{"ts", "js", "mts", "mjs", "cts", "cjs"} {
 			path := filepath.Join(dir, prefix+ext)
@@ -117,61 +128,192 @@ func staticConfig(dir string) bool {
 					values := []string{}
 					for _, e := range entries {
 						pat, ok := e.(string)
-						if !ok || !doublestar.ValidatePattern(pat) || strings.HasPrefix(pat, "!") {
+						pat = strings.TrimPrefix(pat, "./")
+						if !ok || !simpleGlob.MatchString(pat) || strings.Contains(pat, "..") ||
+							filepath.IsAbs(pat) || filepath.Clean(pat) != pat || !doublestar.ValidatePattern(pat) {
 							return false
 						}
-						if k == "include" && !strings.Contains(pat, "test") && !strings.Contains(pat, "spec") {
+						if k == "include" && (!nativeInclude.MatchString(pat) || skippedByScan.MatchString(pat)) {
 							return false
 						}
 						values = append(values, pat)
 					}
 					if k == "include" {
-						selection.include = values
+						s.include = values
 					} else {
-						selection.exclude = values
+						s.exclude = values
 					}
 				default:
 					return false
 				}
 			}
+			selection = s
 			return true
 		}
 	}
+	selection = s
 	return true
 }
 
-var frameworkAPI = regexp.MustCompile(`\b(vi\.|jest\.|onTestFinished\b|beforeEach\.concurrent|(?:it|test|describe)\.(?:only|concurrent|fails|runIf|skipIf)|import\.meta|process\.|document\.|window\.|toMatch(?:Inline)?Snapshot\(|toHaveBeenCalled|spyOn\(|setTimeout\(|@vitest-environment|@jest-environment)|['"]node:|['"][^'"]*\.(?:svelte|vue)['"]`)
+var frameworkAPI = regexp.MustCompile(
+	`@(?:vitest|jest)-environment\b|['"]node:|['"][^'"]*\.(?:svelte|vue)['"]` +
+		`|\b(?:vi|vitest|jest|expect|assert|process|document|window|import|suite)\s*(?:\??\.|\[)` +
+		`|\b(?:it|test|describe)\s*(?:\[|\??\.\s*(?:only|concurrent|sequential|fails|failing|runIf|skipIf|extend|for)\b)` +
+		`|\b(?:describe\s*\.\s*todo|beforeEach\s*\.\s*concurrent|onTestFinished|onTestFailed)\b` +
+		`|\b(?:suite|bench|assert|spyOn|setTimeout|setInterval|setImmediate|import)\s*\(` +
+		`|\.\s*each\s*\x60` +
+		`|\.\s*(?:resolves|rejects)\b|\b(?:toMatch(?:Inline|File)?Snapshot|toThrowErrorMatching(?:Inline)?Snapshot|toHaveBeenCalled)`)
+
+// Keep the cheap path for ordinary sources. If a capability might be used,
+// let the parser remove comments and type-only constructs before deciding.
+// Environment directives, by design, are comments themselves.
+func needsFramework(path string, data []byte) bool {
+	if !frameworkAPI.Match(data) {
+		return false
+	}
+	src := string(data)
+	if strings.Contains(src, "@vitest-environment") || strings.Contains(src, "@jest-environment") {
+		return true
+	}
+	loader := api.LoaderJS
+	switch filepath.Ext(path) {
+	case ".ts", ".cts", ".mts":
+		loader = api.LoaderTS
+	case ".tsx":
+		loader = api.LoaderTSX
+	case ".jsx":
+		loader = api.LoaderJSX
+	}
+	out := api.Transform(src, api.TransformOptions{Loader: loader, TsconfigRaw: `{"compilerOptions":{"verbatimModuleSyntax":true}}`, LegalComments: api.LegalCommentsNone, Target: api.ESNext, LogLevel: api.LogLevelSilent})
+	return len(out.Errors) > 0 || frameworkAPI.Match(out.Code)
+}
 
 func usesFramework(roots []string) bool {
 	for _, root := range roots {
 		found := false
-		filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
-				return nil
+				return err
 			}
 			if d.IsDir() {
-				if p != root && (strings.HasPrefix(d.Name(), ".") || d.Name() == "node_modules" || d.Name() == "dist" || d.Name() == "build" || d.Name() == "coverage") {
+				if p != root && (d.Name() == "node_modules" || d.Name() == ".git") {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			if d.Type().IsRegular() && (strings.Contains(p, ".test.") || strings.Contains(p, ".spec.")) {
-				if data, err := os.ReadFile(p); err == nil && frameworkAPI.Match(data) {
-					found = true
-					return filepath.SkipAll
-				}
+			if !nativeInclude.MatchString(d.Name()) || !selection.selected(p) {
+				return nil
+			}
+			// A wildcard can select a test in a directory Blood never visits.
+			// Dropping just that file could leave a misleading passing suite.
+			if !d.Type().IsRegular() || skippedByScan.MatchString(strings.TrimPrefix(p, root)) {
+				found = true
+				return filepath.SkipAll
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if needsFramework(p, data) {
+				found = true
+				return filepath.SkipAll
 			}
 			return nil
 		})
-		if found {
+		if err != nil || found {
 			return true
 		}
 	}
 	return false
 }
 
+// Automatic mode must know which options consume a value before replacing
+// positional test paths. Everything else (including updates, output files
+// and retry flags) belongs to the explicit, unmodified package script.
+var runnerOptions = map[string]struct{ switches, values []string }{
+	"bun": {
+		[]string{"--concurrent", "--isolate", "--only-failures", "--dots", "--randomize", "--smol", "--no-install"},
+		[]string{"--preload", "--require", "-r", "--config", "-c", "--timeout", "--max-concurrency",
+			"--test-name-pattern", "-t", "--reporter", "--seed", "--shard", "--parallel-delay", "--env-file"},
+	},
+	"node": {
+		[]string{"--test-force-exit", "--no-warnings", "--enable-source-maps", "--experimental-strip-types"},
+		[]string{"--import", "--require", "-r", "--loader", "--experimental-loader", "--env-file",
+			"--test-name-pattern", "--test-skip-pattern", "--test-concurrency", "--test-timeout",
+			"--test-reporter", "--test-isolation", "--experimental-test-isolation", "--test-shard"},
+	},
+	"jest": {
+		[]string{"--ci", "--runInBand", "--run-in-band", "-i", "--runTestsByPath", "--no-cache",
+			"--verbose", "--silent", "--colors", "--no-color", "--detectOpenHandles", "--forceExit"},
+		[]string{"--config", "-c", "--env", "--testEnvironment", "--test-environment", "--rootDir", "--root-dir",
+			"--maxWorkers", "--max-workers", "-w", "--testNamePattern", "--test-name-pattern", "-t",
+			"--testTimeout", "--test-timeout", "--maxConcurrency", "--max-concurrency", "--shard"},
+	},
+	"vitest": {
+		[]string{"--globals", "--isolate", "--no-isolate", "--no-file-parallelism", "--no-cache",
+			"--silent", "--no-color", "--color"},
+		[]string{"--config", "-c", "--root", "-r", "--dir", "--mode", "--environment", "--project",
+			"--pool", "--reporter", "--testNamePattern", "--test-name-pattern", "-t", "--testTimeout",
+			"--test-timeout", "--hookTimeout", "--hook-timeout", "--maxWorkers", "--max-workers",
+			"--minWorkers", "--min-workers", "--maxConcurrency", "--max-concurrency", "--shard"},
+	},
+}
+
+func customProject(dir, manager string, o options) (*project, error) {
+	if !o.Project {
+		return nil, fmt.Errorf("custom test script: use --project for the full package script, or --native for direct test files")
+	}
+	if o.JSON || o.Stdin || o.Watch || o.Filter != "" || o.Parallel || o.Serial || o.Hot || len(o.Roots) != 1 {
+		return nil, fmt.Errorf("custom scripts only support --project with a package directory")
+	}
+	if o.Roots[0] != dir {
+		return nil, fmt.Errorf("specify the package directory for --project")
+	}
+	manager, _, _ = strings.Cut(manager, "@")
+	if manager == "" {
+		manager = "npm"
+	}
+	switch manager {
+	case "npm", "bun", "pnpm", "yarn":
+	default:
+		return nil, fmt.Errorf("unsupported package manager")
+	}
+	return &project{dir, manager, []string{"run", "test"}, o}, nil
+}
+
 func resolveProject(o options) (*project, error) {
-	dir := packageDir(o.Roots[0])
+	selection = patterns{}
+	if len(o.Roots) == 0 {
+		return nil, fmt.Errorf("missing test path")
+	}
+	// Match config globs and runner targets against the same physical paths
+	// that Blood resolves during discovery, including relative and symlink roots.
+	o.Roots = slices.Clone(o.Roots)
+	var dir string
+	var explicit []string
+	for i, root := range o.Roots {
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			return nil, err
+		}
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+		o.Roots[i] = abs
+		if i == 0 {
+			dir = packageDir(abs)
+		} else if packageDir(abs) != dir {
+			return nil, fmt.Errorf("paths span multiple package roots; run each package separately")
+		}
+		if dir == "" || abs == dir {
+			continue
+		}
+		rel, err := filepath.Rel(dir, abs)
+		if err != nil {
+			return nil, err
+		}
+		explicit = append(explicit, "./"+rel)
+	}
 	if dir == "" {
 		return nil, nil
 	}
@@ -197,63 +339,20 @@ func resolveProject(o options) (*project, error) {
 	}
 	tool := words[0]
 	simple := tool == "vitest" || tool == "jest" || len(words) >= 2 && (tool == "bun" && words[1] == "test" || tool == "node" && words[1] == "--test")
-	if !simple || strings.ContainsAny(script, ";&|\n<>$\x60'\"\\") {
-		// Running an arbitrary shell script is always an explicit opt-in.
-		if !o.Project {
-			return nil, fmt.Errorf("custom test script: use --project for the full package script, or --native for direct test files")
-		}
-		if o.JSON || o.Stdin || o.Watch || o.Filter != "" || o.Parallel || o.Serial || o.Hot || len(o.Roots) != 1 {
-			return nil, fmt.Errorf("custom scripts only support --project with a package directory")
-		}
-		abs, err := filepath.Abs(o.Roots[0])
-		if err != nil {
-			return nil, err
-		}
-		real, err := filepath.EvalSymlinks(abs)
-		if err != nil || real != dir {
-			return nil, fmt.Errorf("specify the package directory for --project")
-		}
-		manager, _, _ := strings.Cut(pkg.PackageManager, "@")
-		if manager == "" {
-			manager = "npm"
-		}
-		switch manager {
-		case "npm", "bun", "pnpm", "yarn":
-		default:
-			return nil, fmt.Errorf("unsupported package manager")
-		}
-		return &project{dir, manager, []string{"run", "test"}, o}, nil
+	if !simple || strings.ContainsAny(script, ";&|\r\n<>$\x60'\"\\(){}[]*?~#") {
+		return customProject(dir, pkg.PackageManager, o)
 	}
-	for _, root := range o.Roots[1:] {
-		if packageDir(root) != dir {
-			return nil, fmt.Errorf("paths span multiple package roots; run each package separately")
-		}
-	}
-	if tool == "vitest" && !o.Project && (len(words) == 1 || (len(words) == 2 && (words[1] == "run" || words[1] == "--run"))) && staticConfig(dir) && !usesFramework(o.Roots) {
+	bare := len(words) == 1 || len(words) == 2 && (words[1] == "run" || words[1] == "--run")
+	if tool == "vitest" && !o.Project && bare && staticConfig(dir) && !usesFramework(o.Roots) {
 		return nil, nil
 	}
 	selection = patterns{}
-	// No shell expansion, package installation or lifecycle scripts.
-	explicit := []string{}
-	for _, root := range o.Roots {
-		abs, _ := filepath.Abs(root)
-		if real, err := filepath.EvalSymlinks(abs); err == nil {
-			abs = real
-		}
-		rel, _ := filepath.Rel(dir, abs)
-		if rel == "." {
-			continue
-		}
-		if rel == ".." || strings.HasPrefix(rel, "../") {
-			return nil, fmt.Errorf("paths span multiple package roots; run each package separately")
-		}
-		explicit = append(explicit, "./"+rel)
-	}
+	return directProject(dir, pkg.PackageManager, words, explicit, o)
+}
+
+func directProject(dir, manager string, words, explicit []string, o options) (*project, error) {
+	tool := words[0]
 	args := []string{}
-	if tool == "bun" {
-		args = append(args, "test")
-		words = words[1:]
-	}
 	if tool == "vitest" {
 		if o.Watch {
 			args = append(args, "--watch")
@@ -264,33 +363,45 @@ func resolveProject(o options) (*project, error) {
 	if tool == "node" && o.Watch {
 		args = append(args, "--watch")
 	}
+	if tool == "bun" || tool == "node" {
+		args = append(args, words[1])
+		words = words[1:]
+	}
+	flags := runnerOptions[tool]
 	for i := 1; i < len(words); i++ {
 		arg := words[i]
-		if tool == "vitest" && (arg == "run" || arg == "--run" || arg == "--watch" || arg == "watch") {
+		name, value, inline := strings.Cut(arg, "=")
+		switch {
+		case tool == "vitest" && (arg == "--run" || arg == "--watch" || i == 1 && (arg == "run" || arg == "watch")):
 			continue
-		}
-		if arg == "--watch" || arg == "--watchAll" || strings.HasPrefix(arg, "--watch=") {
+		case tool == "vitest" && (arg == "init" || arg == "list" || arg == "related" || arg == "bench" || arg == "dev"):
+			return customProject(dir, manager, o)
+		case arg == "--watch" || arg == "--watchAll":
 			if !o.Watch {
 				return nil, fmt.Errorf("watch script requires --watch")
 			}
 			continue
-		}
-		if tool == "bun" && (arg == "--parallel" || strings.HasPrefix(arg, "--parallel=")) && (o.Watch || o.Serial || o.Parallel) {
-			continue
-		}
-		if arg == "--update" || arg == "-u" || strings.HasPrefix(arg, "--update-") || arg == "--updateSnapshot" || arg == "--" {
-			return nil, fmt.Errorf("unsafe or unsupported test option %q", arg)
-		}
-		if arg == "--config" || arg == "--preload" || arg == "--environment" || arg == "--project" || arg == "--import" || arg == "--require" {
-			if i+1 == len(words) {
-				return nil, fmt.Errorf("missing value for %s", arg)
+		case tool == "bun" && name == "--parallel":
+			if o.Watch || o.Serial || o.Parallel {
+				continue
 			}
-			args = append(args, arg, words[i+1])
-			i++
-			continue
-		}
-		if len(explicit) > 0 && !strings.HasPrefix(arg, "-") {
-			continue
+		case slices.Contains(flags.values, name):
+			if !inline {
+				if i+1 == len(words) || strings.HasPrefix(words[i+1], "-") {
+					return nil, fmt.Errorf("missing value for %s", name)
+				}
+				args = append(args, arg)
+				i++
+				arg = words[i]
+			} else if value == "" {
+				return nil, fmt.Errorf("missing value for %s", name)
+			}
+		case !strings.HasPrefix(arg, "-"):
+			if len(explicit) > 0 {
+				continue
+			}
+		case !slices.Contains(flags.switches, arg):
+			return customProject(dir, manager, o)
 		}
 		args = append(args, arg)
 	}
@@ -313,10 +424,16 @@ func resolveProject(o options) (*project, error) {
 		}
 	}
 	if o.Filter != "" {
-		if tool == "node" {
-			args = append([]string{"--test-name-pattern=" + regexp.QuoteMeta(o.Filter)}, args...)
-		} else {
-			args = append(args, "-t", regexp.QuoteMeta(o.Filter))
+		// Keep a filter such as "--update" inside its option, even on CLIs
+		// that parse a separate, dash-prefixed value as another flag.
+		filter := regexp.QuoteMeta(o.Filter)
+		switch tool {
+		case "node":
+			args = append([]string{"--test-name-pattern=" + filter}, args...)
+		case "bun":
+			args = append(args, "--test-name-pattern="+filter)
+		default:
+			args = append(args, "--testNamePattern="+filter)
 		}
 	}
 	args = append(args, explicit...)

@@ -1,42 +1,38 @@
 package main
 
-import (
-	"sync"
-)
+import "sync"
 
-// All Blood workers share compilation results for one batch. Never reuse
-// package resolutions or path hits across edits or independent invocations.
-type result struct{ code, info string }
-type entry struct {
-	ready chan struct{}
-	value result
-}
-type cache struct {
+// Keep the source separate from its path so cache hits don't copy the source.
+type cacheKey struct{ path, input string }
+
+// Blood workers share results (including failures) for one batch only.
+type cache[T any] struct {
+	build  func(string, string) T
 	mu     sync.Mutex
-	values map[string]*entry
+	values map[cacheKey]func() T
 }
 
-func (c *cache) get(key string, build func() result) result {
+func (c *cache[T]) get(path, input string) T {
+	key := cacheKey{path, input}
 	c.mu.Lock()
-	if found := c.values[key]; found != nil {
-		c.mu.Unlock()
-		<-found.ready
-		return found.value
-	}
 	if c.values == nil {
-		c.values = make(map[string]*entry)
+		c.values = make(map[cacheKey]func() T)
 	}
-	pending := &entry{ready: make(chan struct{})}
-	c.values[key] = pending
+	value := c.values[key]
+	if value == nil {
+		value = sync.OnceValue(func() T { return c.build(path, input) })
+		c.values[key] = value
+	}
 	c.mu.Unlock()
-	pending.value = build()
-	close(pending.ready)
-	return pending.value
+	// Only workers requesting the same key wait for one another.
+	return value()
 }
-func (c *cache) clear() {
+
+func (c *cache[T]) clear() {
 	c.mu.Lock()
 	c.values = nil
 	c.mu.Unlock()
 }
 
-var compiled, resolved cache
+var compiled = cache[result]{build: transform}
+var resolved = cache[string]{build: resolvePackage}
