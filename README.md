@@ -1,5 +1,7 @@
 # Bloodtest
 
+[![CI](https://github.com/Thimorrow/bloodtest/actions/workflows/ci.yml/badge.svg)](https://github.com/Thimorrow/bloodtest/actions/workflows/ci.yml)
+
 A JavaScript and TypeScript test runner built with [Blood](https://github.com/anomalyco/blood) and JavaScriptCore. It keeps compiled modules in memory between edits and reruns the test files that depend on the code you changed.
 
 **Experimental · macOS on Apple Silicon · [MIT](LICENSE)**
@@ -46,6 +48,8 @@ Only run trusted projects. Loading a test file or a framework configuration can 
 
 ## Development
 
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Catalog workload](benchmarks/catalog/README.md)
+
 ```sh
 make test
 blood lint
@@ -54,4 +58,4 @@ make bench
 
 The benchmark requires Bun. It measures fresh processes and edit-to-result latency separately using generated TypeScript sources. It also introduces a wrong result and checks that every affected test fails. The benchmark is a narrow workload. It cannot establish which runner will be fastest on your project.
 
-Bloodtest is an independent project. The toolchain, linked libraries, and embedded dependencies retain their respective licenses.
+Bloodtest is an independent project. See [third-party notices](THIRD_PARTY.md) for the licenses of linked and embedded dependencies.

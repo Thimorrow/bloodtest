@@ -1,0 +1,16 @@
+# Third-party notices
+
+Bloodtest's original source is [MIT licensed](LICENSE). The following projects supply code linked into the executable or embedded in the JavaScript runtime. Keep the corresponding notices with redistributed binaries.
+
+| Component | Source and version | Notices |
+| --- | --- | --- |
+| Blood runtime and standard library | [Blood 0.0.23](https://github.com/anomalyco/blood/tree/v0.0.23) | [MIT](licenses/blood.txt), [upstream notices](licenses/blood-notices.md), [Unicode](licenses/unicode.txt) |
+| Go runtime and standard library | [Go 1.27.4](https://github.com/golang/go/tree/go1.27.4) | [BSD](licenses/go.txt) |
+| esbuild | [0.27.3](https://github.com/evanw/esbuild/tree/v0.27.3) | [MIT](licenses/esbuild.txt) |
+| doublestar | [4.9.1](https://github.com/bmatcuk/doublestar/tree/v4.9.1) | [MIT](licenses/doublestar.txt) |
+| json5 | [1.0.0](https://github.com/titanous/json5/tree/v1.0.0) | [license](licenses/json5.txt) |
+| golang.org/x/sys | [c0bba94af5f8](https://github.com/golang/sys/tree/c0bba94af5f8) | [BSD](licenses/go-sys.txt) |
+| expect-type | [1.3.0](https://www.npmjs.com/package/expect-type/v/1.3.0) | [Apache 2.0](licenses/expect-type.txt) |
+| web-streams-polyfill | [4.2.0](https://www.npmjs.com/package/web-streams-polyfill/v/4.2.0) | [MIT](licenses/web-streams-polyfill.txt) |
+
+The two JavaScript dependencies are bundled and minified at build time. The upstream Blood notices cover its broader distribution. The project does not redistribute Apple's JavaScriptCore framework or the external project runners.
