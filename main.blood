@@ -110,9 +110,14 @@ struct Report {
     logs: Vec<str> = [],
 }
 
+// Source contents, file eligibility and package resolutions have different
+// invalidation rules. Editing a directory sibling must not invalidate index.ts.
 struct Input {
     path: str,
     stat: Option<std.sys.Stat>,
+    candidate: bool = false,
+    package_name: str = "",
+    resolved: str = "",
 }
 
 struct Module {
@@ -134,9 +139,22 @@ priv fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
 }
 
-priv fn changed(file: File, mut stats: Map<str, Option<std.sys.Stat>>) -> bool needs { std.sys.Fs } {
+priv fn package_target(id: u64, parent: str, name: str) -> str needs { Engine } {
+    let n = Engine.package_path(id, parent, name)
+    if n > 0 { message(id, n) } else { "" }
+}
+
+priv fn eligible(stat: Option<std.sys.Stat>) -> bool {
+    stat is .Some(info) && info.kind == .File
+}
+
+priv fn changed(file: File, mut stats: Map<str, Option<std.sys.Stat>>) -> bool needs { std.sys.Fs, Engine } {
     if file.inputs.is_empty() { return true }
     for input in file.inputs {
+        if !input.package_name.is_empty() {
+            if package_target(file.id, input.path, input.package_name) != input.resolved { return true }
+            continue
+        }
         let stat = match stats.lookup(input.path) {
             .Some(value) => value,
             .None => {
@@ -145,7 +163,9 @@ priv fn changed(file: File, mut stats: Map<str, Option<std.sys.Stat>>) -> bool n
                 fresh
             },
         }
-        if input.stat != stat { return true }
+        if input.candidate {
+            if eligible(input.stat) != eligible(stat) { return true }
+        } else if input.stat != stat { return true }
     }
     false
 }
@@ -172,16 +192,18 @@ priv fn problem(id: u64, text: str, inputs: Vec<Input>) -> Outcome needs { Engin
 
 priv fn resolve(id: u64, parent: str, name: str, mut inputs: Vec<Input>) -> Option<str> needs { std.sys.Fs, Engine } {
     if !name.starts_with("./") && !name.starts_with("../") && !name.starts_with("/") {
-        let n = Engine.package_path(id, parent, name)
-        if n <= 0 { return .None }
-        return .Some(message(id, n))
+        // Preserve misses too: installing a package should repair watch mode.
+        let target = package_target(id, parent, name)
+        inputs.push(Input { path: parent.clone(), stat: .None, package_name: name.clone(), resolved: target.clone() })
+        if target.is_empty() { return .None }
+        return .Some(target)
     }
     let base = std.path.normalize(std.path.join(parent, name))
     for suffix in ["", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"] {
         let path = "$base$suffix"
         let stat = metadata(path)
-        inputs.push(Input { path: path.clone(), stat })
-        if stat is .Some(info) && info.kind == .File { return .Some(path.clone()) }
+        inputs.push(Input { path: path.clone(), stat, candidate: true })
+        if eligible(stat) { return .Some(path.clone()) }
     }
     // TypeScript ESM projects commonly use the eventual .js path in source.
     if base.ends_with(".js") {
@@ -189,8 +211,8 @@ priv fn resolve(id: u64, parent: str, name: str, mut inputs: Vec<Input>) -> Opti
         for ext in [".ts", ".tsx"] {
             let path = "$stem$ext"
             let stat = metadata(path)
-            inputs.push(Input { path: path.clone(), stat })
-            if stat is .Some(info) && info.kind == .File { return .Some(path.clone()) }
+            inputs.push(Input { path: path.clone(), stat, candidate: true })
+            if eligible(stat) { return .Some(path.clone()) }
         }
     }
     .None
@@ -297,11 +319,16 @@ priv fn clear_files(mut files: Map<str, File>) needs { Engine } {
     files = Map.new()
 }
 
-priv fn batch(o: Options, mut files: Map<str, File>, force: bool) -> u8 needs { Engine, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, force: bool) -> u8 needs { Engine, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Never carry cached resolutions across filesystem observations.
+    defer Engine.flush()
     let start = std.perf.now_ns()
     let total = Summary {}
     let discovered = try { discover(o.roots)? } catch {
         std.sys.IoError { path, .. } => {
+            if !force && missing == .Some(path.clone()) { return 2 }
+            clear_files(mut files)
+            missing = .Some(path.clone())
             total.failed = 1
             total.errors.push("Cannot read $path")
             return finish(mut total, o.json, start)?
@@ -312,7 +339,8 @@ priv fn batch(o: Options, mut files: Map<str, File>, force: bool) -> u8 needs { 
         if o.native_only || Engine.selected(path) == 1 { paths.push(path.clone()) }
     }
     let jobs: Vec<Work> = []
-    let all_files = force || paths.len() != files.len()
+    let all_files = force || missing.is_some() || paths.len() != files.len()
+    missing = .None
     let dirty = all_files
     let stats = Map.new<str, Option<std.sys.Stat>>()
     let next = Map.new<str, File>()
@@ -339,7 +367,6 @@ priv fn batch(o: Options, mut files: Map<str, File>, force: bool) -> u8 needs { 
     if !dirty { return 2 }
     total.files = jobs.len()
     total.unchanged_files = paths.len() - jobs.len()
-    defer Engine.flush()
     let outcomes: Vec<Outcome> = []
     if o.serial || jobs.len() <= 1 {
         for job in jobs { outcomes.push(execute(job)) }
@@ -376,6 +403,7 @@ priv fn watch_next(files: Map<str, File>) needs { Engine, std.sys.Fs } {
     let dirty = false
     let stats = Map.new<str, Option<std.sys.Stat>>()
     files.for_each { _, file => if !dirty && changed(file, mut stats) { dirty = true } }
+    Engine.flush()
     if !dirty { Engine.wait(w) }
 }
 
@@ -392,21 +420,22 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
     }
     let files = Map.new<str, File>()
     defer clear_files(mut files)
+    let missing: Option<str> = .None
     let status: u8 = 0
     if o.stdin {
         let buf = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut buf)? > 0 {
             for b in buf.view_of() {
-                if b == '\n' { status = batch(o, mut files, true)? }
+                if b == '\n' { status = batch(o, mut files, mut missing, true)? }
             }
             buf.clear()
         }
         return status
     }
-    status = batch(o, mut files, true)?
+    status = batch(o, mut files, mut missing, true)?
     while o.watch {
         watch_next(files)
-        let code = batch(o, mut files, false)?
+        let code = batch(o, mut files, mut missing, false)?
         if code != 2 { status = code }
     }
     status
