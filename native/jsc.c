@@ -1,0 +1,288 @@
+#include "../build/libtransform.h"
+#include "../build/runtime.h"
+#include <JavaScriptCore/JavaScript.h>
+#include <dispatch/dispatch.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// These SPI are exported by the system JavaScriptCore on current macOS.
+extern void JSContextGroupSetExecutionTimeLimit(JSContextGroupRef, double,
+                                                bool (*)(JSContextRef, void *),
+                                                void *);
+extern void JSContextGroupClearExecutionTimeLimit(JSContextGroupRef);
+extern void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef,
+                                                         JSObjectRef,
+                                                         JSValueRef *);
+
+typedef struct {
+  JSStringRef source, url;
+  JSObjectRef factory;
+} Module;
+
+// A Blood job exclusively owns one VM for the duration of a batch.
+typedef struct {
+  dispatch_group_t starting;
+  JSGlobalContextRef ctx;
+  JSObjectRef run, factories;
+  JSValueRef links;
+  Module *modules;
+  size_t count;
+  char *text;
+} File;
+
+static _Thread_local int rejected;
+static JSValueRef unhandled(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                            size_t argc, const JSValueRef args[],
+                            JSValueRef *error) {
+  rejected = 1;
+  return JSValueMakeUndefined(ctx);
+}
+
+// The JS bootstrap and the compiler work on disjoint fields. Join before
+// touching the VM, even on a failed build or a cancelled test session.
+static void boot(void *opaque);
+static void join_boot(File *f) {
+  if (!f->starting)
+    return;
+  dispatch_group_wait(f->starting, DISPATCH_TIME_FOREVER);
+  dispatch_release(f->starting);
+  f->starting = NULL;
+}
+
+static void reset(File *f) {
+  join_boot(f);
+  if (!f->ctx)
+    return;
+  if (f->run)
+    JSValueUnprotect(f->ctx, f->run);
+  if (f->links)
+    JSValueUnprotect(f->ctx, f->links);
+  if (f->factories)
+    JSValueUnprotect(f->ctx, f->factories);
+  JSGlobalContextRelease(f->ctx);
+  f->ctx = NULL;
+  f->links = f->factories = f->run = NULL;
+  for (size_t i = 0; i < f->count; i++)
+    f->modules[i].factory = NULL;
+}
+
+uintptr_t bt_create(void) {
+  File *f = calloc(1, sizeof *f);
+  if (!f)
+    abort();
+  return (uintptr_t)f;
+}
+
+static void discard(Module *m) {
+  if (m->source)
+    JSStringRelease(m->source);
+  if (m->url)
+    JSStringRelease(m->url);
+  *m = (Module){0};
+}
+
+void bt_trim(File *f, size_t count) {
+  if (count >= f->count) {
+    if (!count)
+      reset(f);
+    return;
+  }
+  reset(f);
+  for (size_t i = count; i < f->count; i++)
+    discard(&f->modules[i]);
+  f->count = count;
+}
+
+void bt_destroy(File *f) {
+  reset(f);
+  bt_trim(f, 0);
+  free(f->modules);
+  free(f->text);
+  free(f);
+}
+
+void bt_copy(File *f, char *out, size_t n) {
+  if (n && f->text && strlen(f->text) == n)
+    memcpy(out, f->text, n);
+}
+
+static int64_t error(File *f, const char *reason) {
+  free(f->text);
+  f->text = strdup(reason);
+  return -(int64_t)strlen(f->text);
+}
+
+// Positive byte count for the JSON import list, negative for diagnostics.
+int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
+                 size_t len) {
+  if (len > INT32_MAX || slot > f->count)
+    return error(f, "Invalid module size or slot");
+  free(f->text);
+  f->text = NULL;
+  if (!f->starting && !f->ctx) {
+    f->starting = dispatch_group_create();
+    dispatch_group_async_f(
+        f->starting, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), f,
+        boot);
+  }
+  char *s = strndup(path, n);
+  char *code = bt_compile(s, len ? src : "", (int)len, &f->text);
+  if (!code) {
+    free(s);
+    return -(int64_t)strlen(f->text);
+  }
+  if (slot == f->count) {
+    f->modules = realloc(f->modules, ++f->count * sizeof(Module));
+    if (!f->modules)
+      abort();
+  } else
+    discard(&f->modules[slot]);
+  char *body = NULL;
+  if (asprintf(&body,
+               "const "
+               "{test,it,describe,expect,beforeEach,afterEach,beforeAll,"
+               "afterAll}=api;"
+               "return function(module,exports,require){\n%s\n}",
+               code) < 0)
+    abort();
+  f->modules[slot] = (Module){JSStringCreateWithUTF8CString(body),
+                              JSStringCreateWithUTF8CString(s), NULL};
+  free(body);
+  free(code);
+  free(s);
+  return (int64_t)strlen(f->text);
+}
+
+static int64_t result(File *f, JSValueRef value, int failed) {
+  JSStringRef str = value ? JSValueToStringCopy(f->ctx, value, NULL) : NULL;
+  if (!str)
+    return error(f, "JavaScript exception or execution timeout");
+  size_t cap = JSStringGetMaximumUTF8CStringSize(str);
+  f->text = malloc(cap);
+  JSStringGetUTF8CString(str, f->text, cap);
+  JSStringRelease(str);
+  int64_t n = (int64_t)strlen(f->text);
+  return failed ? -n : n;
+}
+
+static JSStringRef string(const char *p, size_t n) {
+  char *s = n ? strndup(p, n) : strdup("");
+  JSStringRef str = JSStringCreateWithUTF8CString(s);
+  free(s);
+  return str;
+}
+
+static JSObjectRef function(JSContextRef ctx, JSStringRef code, JSStringRef url,
+                            size_t n, const char **args, JSValueRef *err) {
+  JSStringRef keys[4];
+  for (size_t i = 0; i < n; i++)
+    keys[i] = JSStringCreateWithUTF8CString(args[i]);
+  JSObjectRef fn = JSObjectMakeFunction(ctx, NULL, n, keys, code, url, 1, err);
+  for (size_t i = 0; i < n; i++)
+    JSStringRelease(keys[i]);
+  return fn;
+}
+
+static void boot(void *opaque) {
+  File *f = opaque;
+  JSValueRef err = NULL;
+  JSGlobalContextRef ctx = f->ctx = JSGlobalContextCreate(NULL);
+  if (!f->run) {
+    JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
+    JSObjectRef initialize = function(ctx, code, NULL, 0, NULL, &err);
+    if (initialize) {
+      JSValueRef fn =
+          JSObjectCallAsFunction(ctx, initialize, NULL, 0, NULL, &err);
+      if (fn && JSValueIsObject(ctx, fn))
+        f->run = (JSObjectRef)fn;
+    }
+    JSStringRelease(code);
+    if (!f->run)
+      return;
+    JSValueProtect(ctx, f->run);
+    f->factories = JSObjectMakeArray(ctx, 0, NULL, &err);
+    JSValueProtect(ctx, f->factories);
+    JSGlobalContextSetUnhandledRejectionCallback(
+        ctx, JSObjectMakeFunctionWithCallback(ctx, NULL, unhandled), &err);
+    if (err) {
+      JSValueUnprotect(ctx, f->run);
+      f->run = NULL;
+    }
+  }
+}
+
+static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
+                      size_t len) {
+  JSValueRef err = NULL;
+  JSGlobalContextRef ctx = f->ctx;
+  if (!f->run)
+    return error(f, "Could not initialize JavaScriptCore");
+  for (size_t i = 0; i < f->count; i++) {
+    Module *m = &f->modules[i];
+    if (m->factory)
+      continue;
+    m->factory = function(ctx, m->source, m->url, 2,
+                          (const char *[]){"api", "console"}, &err);
+    if (!m->factory)
+      return result(f, err, 1);
+    JSObjectSetPropertyAtIndex(ctx, f->factories, (unsigned)i, m->factory,
+                               &err);
+    if (err)
+      return result(f, err, 1);
+  }
+  if (len) {
+    if (f->links)
+      JSValueUnprotect(ctx, f->links);
+    JSStringRef data = string(links, len);
+    f->links = JSValueMakeFromJSONString(ctx, data);
+    JSStringRelease(data);
+    if (f->links)
+      JSValueProtect(ctx, f->links);
+  }
+  if (!f->links)
+    return error(f, "Invalid dependency table");
+  JSStringRef name = string(filter, n);
+  JSValueRef args[] = {JSValueMakeString(ctx, name), f->factories, f->links};
+  JSStringRelease(name);
+  rejected = 0;
+  JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL, 3, args, &err);
+  if (rejected)
+    return error(f, "Unhandled promise rejection");
+  if (!state || !JSValueIsObject(ctx, state))
+    return result(f, err, 1);
+  // Promise jobs drain at the outermost JSC API boundary.
+  JSStringRef key = JSStringCreateWithUTF8CString("report");
+  JSValueRef report = JSObjectGetProperty(ctx, (JSObjectRef)state, key, &err);
+  JSStringRelease(key);
+  if (!report || !JSValueIsString(ctx, report))
+    return error(
+        f, "Promise did not settle. Timers and external IO are unsupported.");
+  return result(f, report, 0);
+}
+
+int64_t bt_run(File *f, uint32_t hot, const char *filter, size_t n,
+               const char *links, size_t len) {
+  free(f->text);
+  f->text = NULL;
+  join_boot(f);
+  if (!f->ctx)
+    boot(f);
+  JSContextGroupRef vm = JSContextGetGroup(f->ctx);
+  JSContextGroupSetExecutionTimeLimit(vm, 5.0, NULL, NULL);
+  int64_t result = invoke(f, filter, n, links, len);
+  JSContextGroupClearExecutionTimeLimit(vm);
+  if (!hot || result <= 0)
+    reset(f);
+  return result;
+}
+
+int64_t bt_resolve(File *f, const char *path, size_t n, const char *spec,
+                   size_t m) {
+  char *dir = strndup(path, n), *name = strndup(spec, m);
+  free(f->text);
+  f->text = bt_package(dir, name);
+  free(dir);
+  free(name);
+  return (int64_t)strlen(f->text);
+}
