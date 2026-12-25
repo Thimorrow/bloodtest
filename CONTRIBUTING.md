@@ -1,0 +1,16 @@
+# Contributing to Bloodtest
+
+Start with a [small reproducible issue](https://github.com/Thimorrow/bloodtest/issues/new/choose) or an existing issue. Discuss changes to test semantics or engine selection before implementing a large feature. Please be respectful, focus review on behavior, and use [private reporting](SECURITY.md) for security issues.
+
+## Test a change
+
+Follow [the build instructions](README.md#run-the-examples). The native runner requires an Apple Silicon Mac. On Linux you can work on the Go bridge with `cd compiler && go test -race ./... && go vet ./...`.
+
+1. Add a case that fails before the fix. For a new matcher include a negative assertion. For watch mode include a breaking edit and a repair.
+2. Run `make test`, `blood lint` and `./bloodtest --native examples`. Install Bun to exercise its optional adapter tests. Mention any unavailable checks in the pull request.
+3. Keep changes scoped. Format Go with gofmt. Keep generated binaries and local recordings out of git.
+4. Include the observed behavior, the engine and the tests you ran. Describe any compatibility or architecture change.
+
+For performance work, compare identical inputs, expected failures, isolation and setup. Separate fresh processes from reruns. Report sample counts, versions and variability. The time taken by a project runner belongs to that runner.
+
+By contributing, you agree to make your contribution available under the [MIT license](LICENSE).
