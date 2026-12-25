@@ -1,4 +1,13 @@
 PREFIX ?= $(HOME)/.local
+PLATFORM := $(shell uname -s)
+ifeq ($(PLATFORM),Linux)
+CGO_ENV = CGO_CFLAGS='-O2'
+WATCH = native/watch_linux.c
+JSC_HEADERS = build/include/JavaScriptCore/JavaScript.h
+else
+CGO_ENV = CGO_CFLAGS='-O2 -mmacosx-version-min=15.0' CGO_LDFLAGS='-mmacosx-version-min=15.0'
+WATCH = native/watch.c
+endif
 .PHONY: all test check install
 all: bloodtest
 
@@ -8,7 +17,7 @@ install: bloodtest
 
 build/libtransform.a: Makefile $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build
-	cd compiler && CGO_CFLAGS='-O2 -mmacosx-version-min=15.0' CGO_LDFLAGS='-mmacosx-version-min=15.0' go build -trimpath -buildvcs=false -buildmode=c-archive -o ../build/libtransform.a .
+	cd compiler && $(CGO_ENV) go build -trimpath -buildvcs=false -buildmode=c-archive -o ../build/libtransform.a .
 
 node_modules/.bloodtest: package.json package-lock.json
 	npm ci --ignore-scripts --no-audit --no-fund
@@ -18,11 +27,20 @@ build/runtime.h: native/runtime.js native/embed.mjs node_modules/.bloodtest
 	mkdir -p build
 	node native/embed.mjs
 
-bloodtest: build/libtransform.a build/runtime.h native/jsc.c native/watch.c package.blood $(wildcard *.blood)
+# Blood only reads headers inside the package. Copy the installed development
+# headers for JavaScriptCoreGTK 4.1 into the ignored build directory.
+build/include/JavaScriptCore/JavaScript.h:
+	mkdir -p build/include
+	dir="$$(pkg-config --variable=includedir javascriptcoregtk-4.1)" && \
+		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
+
+bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c $(WATCH) package.blood $(wildcard *.blood)
 	blood build --release -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
+ifeq ($(PLATFORM),Darwin)
 	codesign --force --sign - build/bloodtest.tmp
 	codesign --verify build/bloodtest.tmp
+endif
 	mv build/bloodtest.tmp ./bloodtest
 
 check: bloodtest

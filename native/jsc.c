@@ -1,12 +1,22 @@
+#ifndef __APPLE__
+#define _GNU_SOURCE
+#endif
 #include "../build/libtransform.h"
 #include "../build/runtime.h"
 #include <JavaScriptCore/JavaScript.h>
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#else
+#include <pthread.h>
+#endif
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// These SPI are exported by the system JavaScriptCore on current macOS.
+// These SPI are exported by the system JavaScriptCore on current macOS and by
+// JavaScriptCoreGTK 4.1 on Linux.
 extern void JSContextGroupSetExecutionTimeLimit(JSContextGroupRef, double,
                                                 bool (*)(JSContextRef, void *),
                                                 void *);
@@ -15,6 +25,53 @@ extern void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef,
                                                          JSObjectRef,
                                                          JSValueRef *);
 
+#ifdef __APPLE__
+typedef dispatch_group_t Task;
+static Task start_task(void (*fn)(void *), void *arg) {
+  Task task = dispatch_group_create();
+  dispatch_group_async_f(
+      task, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), arg, fn);
+  return task;
+}
+static void wait_task(Task task) {
+  dispatch_group_wait(task, DISPATCH_TIME_FOREVER);
+  dispatch_release(task);
+}
+#else
+typedef struct {
+  pthread_t thread;
+  void (*fn)(void *);
+  void *arg;
+} *Task;
+static void *enter_task(void *opaque) {
+  Task task = opaque;
+  task->fn(task->arg);
+  return NULL;
+}
+static Task start_task(void (*fn)(void *), void *arg) {
+  Task task = malloc(sizeof *task);
+  if (!task)
+    abort();
+  task->fn = fn;
+  task->arg = arg;
+  if (pthread_create(&task->thread, NULL, enter_task, task))
+    abort();
+  return task;
+}
+static void wait_task(Task task) {
+  if (pthread_join(task->thread, NULL))
+    abort();
+  free(task);
+}
+#endif
+
+// JSC can suspend and scan VM threads between runs. Blood workers also
+// enter Go, which switches stacks. Only enter the VM from a separate system
+// thread, even on macOS where synchronous dispatch might run inline.
+static void on_vm_thread(void (*fn)(void *), void *arg) {
+  wait_task(start_task(fn, arg));
+}
+
 typedef struct {
   JSStringRef source, url;
   JSObjectRef factory;
@@ -22,7 +79,7 @@ typedef struct {
 
 // A Blood job exclusively owns one VM for the duration of a batch.
 typedef struct {
-  dispatch_group_t starting;
+  Task starting;
   JSGlobalContextRef ctx;
   JSObjectRef run, factories;
   JSValueRef links;
@@ -45,15 +102,12 @@ static void boot(void *opaque);
 static void join_boot(File *f) {
   if (!f->starting)
     return;
-  dispatch_group_wait(f->starting, DISPATCH_TIME_FOREVER);
-  dispatch_release(f->starting);
+  wait_task(f->starting);
   f->starting = NULL;
 }
 
-static void reset(File *f) {
-  join_boot(f);
-  if (!f->ctx)
-    return;
+static void release(void *opaque) {
+  File *f = opaque;
   if (f->run)
     JSValueUnprotect(f->ctx, f->run);
   if (f->links)
@@ -65,6 +119,12 @@ static void reset(File *f) {
   f->links = f->factories = f->run = NULL;
   for (size_t i = 0; i < f->count; i++)
     f->modules[i].factory = NULL;
+}
+
+static void reset(File *f) {
+  join_boot(f);
+  if (f->ctx)
+    on_vm_thread(release, f);
 }
 
 uintptr_t bt_create(void) {
@@ -120,12 +180,8 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
     return error(f, "Invalid module size or slot");
   free(f->text);
   f->text = NULL;
-  if (!f->starting && !f->ctx) {
-    f->starting = dispatch_group_create();
-    dispatch_group_async_f(
-        f->starting, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), f,
-        boot);
-  }
+  if (!f->starting && !f->ctx)
+    f->starting = start_task(boot, f);
   char *s = strndup(path, n);
   char *code = bt_compile(s, len ? src : "", (int)len, &f->text);
   if (!code) {
@@ -280,7 +336,7 @@ static void run_js(void *opaque) {
                        run->links_len);
   JSContextGroupClearExecutionTimeLimit(vm);
   if (!run->hot || run->result <= 0)
-    reset(f);
+    release(f);
 }
 
 int64_t bt_run(File *f, uint32_t hot, const char *filter, size_t n,
@@ -288,16 +344,8 @@ int64_t bt_run(File *f, uint32_t hot, const char *filter, size_t n,
   free(f->text);
   f->text = NULL;
   join_boot(f);
-  // JSC can scan a VM thread's stack between hot runs. Blood workers enter
-  // Go and switch stacks during package resolution. Keep JS execution on
-  // ordinary dispatch workers. A synchronous dispatch may run inline.
   Run run = {f, hot, filter, links, n, len, 0};
-  dispatch_group_t ready = dispatch_group_create();
-  dispatch_group_async_f(ready,
-                         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                         &run, run_js);
-  dispatch_group_wait(ready, DISPATCH_TIME_FOREVER);
-  dispatch_release(ready);
+  on_vm_thread(run_js, &run);
   return run.result;
 }
 

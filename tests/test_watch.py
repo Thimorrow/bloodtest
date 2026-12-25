@@ -1,4 +1,4 @@
-"""Native watch regressions against the built macOS CLI."""
+"""Native watch regressions against the built CLI."""
 
 import json
 import os
@@ -13,7 +13,7 @@ from time import monotonic
 BIN = Path(__file__).resolve().parents[1] / "bloodtest"
 
 
-@unittest.skipUnless(sys.platform == "darwin", "requires native macOS Bloodtest")
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "requires native Bloodtest")
 class Watch(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()

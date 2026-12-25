@@ -4,11 +4,19 @@
 
 A JavaScript and TypeScript test runner built with [Blood](https://github.com/anomalyco/blood) and JavaScriptCore. It keeps compiled modules in memory between edits and reruns the test files that depend on the code you changed.
 
-**Experimental · macOS on Apple Silicon · [MIT](LICENSE)**
+**Experimental · macOS on Apple Silicon · Linux x86-64 · [MIT](LICENSE)**
 
 ## Run the examples
 
-Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), the Xcode Command Line Tools, Go 1.27.4, Node.js 24 with npm, and Python 3.9 or later. Bun is optional for the examples.
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Go 1.27.4, Node.js 24 with npm, and Python 3.9 or later. Bun is optional for the examples.
+
+On macOS, install the Xcode Command Line Tools. On Ubuntu 24.04, install the Linux build tools and JavaScriptCoreGTK headers.
+
+```sh
+sudo apt-get install build-essential clang pkg-config libjavascriptcoregtk-4.1-dev
+```
+
+Then build and run the examples on either system.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodtest.git
@@ -36,13 +44,13 @@ make install
 
 The default destination is `~/.local/bin/bloodtest`. Add that directory to your `PATH` or set `PREFIX` when installing. From a trusted package directory, try `bloodtest --json` to see which runner was selected.
 
-Run `make package` to build and verify a local macOS ARM64 archive and SHA-256 checksum under `build/`. The binary uses an ad hoc signature and the system JavaScriptCore framework.
+The Linux binary requires `libjavascriptcoregtk-4.1-0` at runtime. On macOS, `make package` builds and verifies a local ARM64 archive and SHA-256 checksum under `build/`. The macOS binary uses an ad hoc signature and the system JavaScriptCore framework.
 
 ## Which engine runs my tests?
 
 Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
 
-Automatic mode reads the nearest package's test command. Simple unit tests can run natively. Projects that need framework setup can use their installed Bun, Vitest, Jest, or Node runner. The output names the engine. A failed assertion never triggers a retry on another engine.
+Automatic mode reads the nearest package's test command. Simple unit tests can run natively. Projects that need framework setup can use their installed Bun, Vitest, Jest, Node, Rstest or Mocha runner. The output names the engine. A failed assertion never triggers a retry on another engine.
 
 | Option | Behavior |
 | --- | --- |
@@ -56,6 +64,10 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
 
 Only run trusted projects. Loading a test file or a framework configuration can execute arbitrary code. Native support covers a subset of common test APIs. For DOM environments, timers, mocks, snapshots, coverage, or custom loaders, use the project's runner.
+
+Native tests can return or await promises, use `.resolves` and `.rejects`, and return cleanup functions from setup hooks. Always await asynchronous work. A detached callback can run after its test and report an error against a later test. The native runtime supports byte-buffer WebAssembly compilation through the synchronous JavaScriptCore constructors.
+
+The project adapters use each framework's own discovery and configuration. Node and Mocha currently require plain text for watch mode. Mocha can keep an old JSON report after a load error. For structured output from these two runners use `--json` with a single run or `--stdin`.
 
 ## Development
 
