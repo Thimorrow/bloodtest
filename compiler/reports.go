@@ -262,6 +262,10 @@ func parseReport(tool string, data []byte) (report, error) {
 		err = r.readMocha(data)
 	case "rstest":
 		err = r.readRstest(data)
+	case "ava":
+		err = r.readAVA(data)
+	case "deno":
+		err = r.readDeno(data)
 	default:
 		err = r.readJSON(data)
 	}
@@ -277,7 +281,7 @@ func parseReport(tool string, data []byte) (report, error) {
 // Rstest treats CLI file names as substrings. Mocha can merge config specs
 // into the requested paths. A broader run must not masquerade as an exact one.
 func (p *project) checkSelection(r *report) {
-	if p.tool != "mocha" && p.tool != "rstest" {
+	if p.tool != "mocha" && p.tool != "rstest" && p.tool != "deno" {
 		return
 	}
 	var roots []string
@@ -291,6 +295,9 @@ func (p *project) checkSelection(r *report) {
 	}
 	seen := map[string]bool{}
 	for _, path := range r.testPaths {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(p.dir, path)
+		}
 		if real, err := filepath.EvalSymlinks(path); err == nil {
 			path = real
 		}
@@ -306,7 +313,8 @@ func (p *project) checkSelection(r *report) {
 		}
 	}
 	// A grep filter can legitimately remove every test in an individual file.
-	if p.opts.Filter == "" && r.Failed == 0 {
+	// Deno's report omits files that fail to load, even next to other failures.
+	if p.opts.Filter == "" && (r.Failed == 0 || p.tool == "deno") {
 		for _, root := range roots {
 			if !seen[root] && exists(root) {
 				r.fail("Project runner did not report the requested file: " + root)
@@ -341,8 +349,17 @@ func (p *project) run(exe string) int {
 		defer os.RemoveAll(dir)
 		path = filepath.Join(dir, "results")
 		switch p.tool {
+		case "deno":
+			args = append(args, "--no-prompt", "--junit-path="+path)
 		case "mocha":
 			args = append(args, "--reporter=json", "--reporter-option=output="+path)
+		case "ava":
+			flags, err := avaReporter(path)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 2
+			}
+			args = append(args, flags...)
 		case "rstest":
 			reporter, err := rstestReporter(path)
 			if err != nil {
@@ -374,6 +391,16 @@ func (p *project) run(exe string) int {
 	cmd.Stderr = os.Stderr
 	if p.opts.JSON {
 		cmd.Stdout = os.Stderr
+		if p.tool == "ava" {
+			// AVA can only write TAP to stdout. Test output goes to stderr.
+			out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 2
+			}
+			defer out.Close()
+			cmd.Stdout = out
+		}
 	} else {
 		cmd.Stdout = os.Stdout
 	}
@@ -429,8 +456,11 @@ func (p *project) run(exe string) int {
 		}
 		// Same-named tests on one line look like retries. Only a zero exit from
 		// Bun confirms that every failed attempt was followed by a pass.
-		if final && code == 0 && p.tool == "bun" && r.Failed > 0 && r.Failed == r.retried {
+		if final && code == 0 && (p.tool == "bun" || p.tool == "deno") && r.Failed > 0 && r.Failed == r.retried {
 			r.Failed, r.Errors = 0, []string{}
+		}
+		if p.tool == "ava" && err == nil {
+			p.checkAVAFiles(&r, path)
 		}
 		p.checkSelection(&r)
 		if final && code != 0 && r.Failed == 0 {

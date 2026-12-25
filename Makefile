@@ -3,10 +3,14 @@ PLATFORM := $(shell uname -s)
 ifeq ($(PLATFORM),Linux)
 CGO_ENV = CGO_CFLAGS='-O2'
 WATCH = native/watch_linux.c
+ARCHIVE = bloodtest-linux-x86_64
+SHA256 = sha256sum
 JSC_HEADERS = build/include/JavaScriptCore/JavaScript.h
 else
 CGO_ENV = CGO_CFLAGS='-O2 -mmacosx-version-min=15.0' CGO_LDFLAGS='-mmacosx-version-min=15.0'
 WATCH = native/watch.c
+ARCHIVE = bloodtest-macos-arm64
+SHA256 = shasum -a 256
 endif
 .PHONY: all test check install
 all: bloodtest
@@ -34,11 +38,11 @@ build/include/JavaScriptCore/JavaScript.h:
 	dir="$$(pkg-config --variable=includedir javascriptcoregtk-4.1)" && \
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
-bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c $(WATCH) package.blood $(wildcard *.blood)
+bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/jit.plist $(WATCH) package.blood $(wildcard *.blood)
 	blood build --release -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)
-	codesign --force --sign - build/bloodtest.tmp
+	codesign --force --sign - --entitlements native/jit.plist build/bloodtest.tmp
 	codesign --verify build/bloodtest.tmp
 endif
 	mv build/bloodtest.tmp ./bloodtest
@@ -59,4 +63,4 @@ bench: bloodtest
 .PHONY: package
 package: bloodtest
 	./tools/package.sh
-	cd build && shasum -a 256 -c bloodtest-macos-arm64.tar.gz.sha256
+	cd build && $(SHA256) -c $(ARCHIVE).tar.gz.sha256

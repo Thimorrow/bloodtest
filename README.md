@@ -50,7 +50,7 @@ The Linux binary requires `libjavascriptcoregtk-4.1-0` at runtime. On macOS, `ma
 
 Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
 
-Automatic mode reads the nearest package's test command. Simple unit tests can run natively. Projects that need framework setup can use their installed Bun, Vitest, Jest, Node, Rstest or Mocha runner. The output names the engine. A failed assertion never triggers a retry on another engine.
+Automatic mode reads the nearest package's test command. Simple unit tests can run natively. Projects that need framework setup can use their installed Bun, Vitest, Jest, Node, Deno, Rstest, Mocha or AVA runner. The output names the engine. A failed assertion never triggers a retry on another engine.
 
 | Option | Behavior |
 | --- | --- |
@@ -67,7 +67,7 @@ Only run trusted projects. Loading a test file or a framework configuration can 
 
 Native tests can return or await promises, use `.resolves` and `.rejects`, and return cleanup functions from setup hooks. Always await asynchronous work. A detached callback can run after its test and report an error against a later test. The native runtime supports byte-buffer WebAssembly compilation through the synchronous JavaScriptCore constructors.
 
-The project adapters use each framework's own discovery and configuration. Node and Mocha currently require plain text for watch mode. Mocha can keep an old JSON report after a load error. For structured output from these two runners use `--json` with a single run or `--stdin`.
+The project adapters use each framework's own discovery and configuration. With `--watch --json`, Bloodtest starts Node, Mocha, Deno and AVA again after each edit in the package, because their own watch modes have no reliable report. Restart it after changing the test command.
 
 ## Development
 

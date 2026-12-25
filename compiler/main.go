@@ -16,6 +16,7 @@ import (
 
 //export bt_flush
 func bt_flush() {
+	ahead.clear()
 	compiled.clear()
 	resolved.clear()
 }
@@ -32,13 +33,16 @@ type Import struct {
 type Output struct{ Imports []Import }
 
 //export bt_compile
-func bt_compile(filename *C.char, source *C.char, length C.int, message **C.char) *C.char {
+func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char) *C.char {
 	path := C.GoString(filename)
 	src := C.GoStringN(source, length)
 	out := compiled.get(path, src)
 	*message = C.CString(out.info)
 	if !out.ok {
 		return nil
+	}
+	if added != 0 {
+		ahead.imports(path, out.info)
 	}
 	return C.CString(out.code)
 }

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,6 +30,28 @@ class NativeRuntime(unittest.TestCase):
         )
         self.assertEqual(bool(report["errors"]), bool(failed), report)
         return report["errors"]
+
+    def test_time_limit_stops_compiled_loops(self):
+        # Warm functions run as JIT code, which JavaScriptCore stops differently.
+        errors = self.check(
+            """
+            const spin = n => { let x = 0; for (let i = 0; i < n; i++) x = (x + i) | 0; return x };
+            for (let i = 0; i < 2000; i++) spin(1000);
+            test("endless", () => { while (true) spin(10) });
+            """,
+            failed=1,
+        )
+        self.assertRegex(errors[0], "terminated|timeout")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS code signature")
+    def test_signature_allows_jit(self):
+        proc = subprocess.run(
+            ["codesign", "-d", "--entitlements", "-", BIN],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("com.apple.security.cs.allow-jit", proc.stdout)
 
     def test_async_hooks_count_cases_and_keep_all_errors(self):
         errors = self.check(

@@ -128,6 +128,9 @@ static void reset(File *f) {
 }
 
 uintptr_t bt_create(void) {
+  // Go owns the signals that JSC uses to stop JIT code. Poll in loops instead,
+  // so the time limit still ends them. JSC reads this before its first VM.
+  setenv("JSC_usePollingTraps", "1", 1);
   File *f = calloc(1, sizeof *f);
   if (!f)
     abort();
@@ -183,7 +186,7 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
   if (!f->starting && !f->ctx)
     f->starting = start_task(boot, f);
   char *s = strndup(path, n);
-  char *code = bt_compile(s, len ? src : "", (int)len, &f->text);
+  char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count, &f->text);
   if (!code) {
     free(s);
     return -(int64_t)strlen(f->text);

@@ -43,6 +43,8 @@ type packageCache struct {
 	mu       sync.RWMutex
 	once     sync.Once
 	resolver packageResolver
+	previous []cacheKey
+	targets  map[cacheKey]string
 	cache[string]
 }
 
@@ -57,7 +59,11 @@ func (c *packageCache) lookup(dir, spec string) string {
 	defer c.mu.RUnlock()
 	c.once.Do(func() {
 		c.resolver = newPackageResolver()
+		c.targets = resolveBatch(c.previous)
 	})
+	if target, ok := c.targets[cacheKey{dir, spec}]; ok {
+		return target
+	}
 	return c.resolver.lookup(dir, spec)
 }
 
@@ -66,7 +72,16 @@ func (c *packageCache) clear() {
 	defer c.mu.Unlock()
 	c.resolver.close()
 	c.resolver = packageResolver{}
-	c.cache.clear()
+	// Retain just the lookup requests, never resolved paths or filesystem
+	// state. Watch edits can change the target of an otherwise valid import.
+	c.targets = nil
+	c.cache.mu.Lock()
+	c.previous = make([]cacheKey, 0, len(c.cache.values))
+	for key := range c.cache.values {
+		c.previous = append(c.previous, key)
+	}
+	c.cache.values = nil
+	c.cache.mu.Unlock()
 	c.once = sync.Once{}
 }
 

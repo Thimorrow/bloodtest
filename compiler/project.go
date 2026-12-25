@@ -70,7 +70,7 @@ func packageDir(dir string) string {
 		dir = filepath.Dir(dir)
 	}
 	for ; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-		if exists(filepath.Join(dir, "package.json")) {
+		if exists(filepath.Join(dir, "package.json")) || denoConfig(dir) != "" {
 			return dir
 		}
 	}
@@ -344,6 +344,15 @@ func usesFramework(roots []string) bool {
 // positional test paths. Everything else (including updates, output files
 // and retry flags) belongs to the explicit, unmodified package script.
 var runnerOptions = map[string]struct{ switches, values []string }{
+	"deno": {
+		[]string{"--no-prompt", "--no-check", "--check", "--parallel", "--no-config", "--no-remote",
+			"--no-npm", "--cached-only", "--frozen", "--quiet", "-q", "--no-lock"},
+		[]string{"--config", "-c", "--filter", "--import-map", "--shard", "--reporter"},
+	},
+	"ava": {
+		[]string{"--fail-fast", "--serial", "-s", "--no-worker-threads", "--verbose", "-v", "--color", "--no-color"},
+		[]string{"--concurrency", "-c", "--config", "--timeout", "-T", "--match", "-m"},
+	},
 	"mocha": {
 		[]string{"--recursive", "--parallel", "-p", "--no-parallel", "--exit", "--bail", "-b",
 			"--no-color", "--no-colors", "--no-config", "--forbid-only", "--forbid-pending", "--fail-zero", "--sort"},
@@ -398,6 +407,8 @@ func customProject(dir, manager string, o options) (*project, error) {
 		manager = "npm"
 	}
 	switch manager {
+	case "deno":
+		return &project{dir, manager, []string{"task", "test"}, o}, nil
 	case "npm", "bun", "pnpm", "yarn":
 	default:
 		return nil, fmt.Errorf("unsupported package manager")
@@ -447,13 +458,21 @@ func resolveProject(o options) (*project, error) {
 		Dependencies, DevDependencies map[string]string
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "package.json"))
-	if err != nil {
-		return nil, err
-	}
-	if err = json.Unmarshal(raw, &pkg); err != nil {
+	if err == nil {
+		if err = json.Unmarshal(raw, &pkg); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
 	script := strings.TrimSpace(pkg.Scripts["test"])
+	if config := denoConfig(dir); script == "" && config != "" {
+		script, err = denoCommand(config)
+		if err != nil {
+			return nil, err
+		}
+		pkg.PackageManager = "deno"
+	}
 	if script == "" && (pkg.DevDependencies["vitest"] != "" || pkg.Dependencies["vitest"] != "") {
 		script = "vitest run"
 	}
@@ -462,8 +481,8 @@ func resolveProject(o options) (*project, error) {
 		return nil, nil
 	}
 	tool := words[0]
-	simple := tool == "vitest" || tool == "jest" || tool == "rstest" || tool == "mocha" ||
-		len(words) >= 2 && (tool == "bun" && words[1] == "test" || tool == "node" && words[1] == "--test")
+	simple := tool == "vitest" || tool == "jest" || tool == "rstest" || tool == "mocha" || tool == "ava" ||
+		len(words) >= 2 && ((tool == "bun" || tool == "deno") && words[1] == "test" || tool == "node" && words[1] == "--test")
 	if !simple || strings.ContainsAny(script, ";&|\r\n<>$\x60'\"\\(){}[]*?~#") {
 		return customProject(dir, pkg.PackageManager, o)
 	}
@@ -478,16 +497,16 @@ func resolveProject(o options) (*project, error) {
 func directProject(dir, manager string, words, explicit []string, o options) (*project, error) {
 	tool := words[0]
 	args := []string{}
-	if tool == "rstest" || tool == "mocha" {
-		// Both runners can succeed after ignoring a missing explicit file.
+	if tool == "rstest" || tool == "mocha" || tool == "deno" {
+		// Some runners can succeed after ignoring a missing explicit file.
 		for _, path := range o.Roots {
 			if _, err := os.Stat(path); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if tool == "mocha" && o.Watch && o.JSON {
-		return nil, fmt.Errorf("Mocha watch can leave a stale JSON report after a load error. Use --watch without --json")
+	if (tool == "mocha" || tool == "deno") && o.Watch && o.JSON {
+		return nil, fmt.Errorf("%s watch can leave a stale report after a load error. Use --watch without --json", tool)
 	}
 	if tool == "rstest" {
 		if o.Watch {
@@ -506,7 +525,7 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 	if tool == "node" && o.Watch {
 		args = append(args, "--watch")
 	}
-	if tool == "bun" || tool == "node" {
+	if tool == "bun" || tool == "node" || tool == "deno" {
 		args = append(args, words[1])
 		words = words[1:]
 	}
@@ -520,11 +539,15 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 				return nil, fmt.Errorf("watch script requires --watch")
 			}
 			continue
-		case tool == "rstest" && (arg == "list" || arg == "init" || arg == "merge-reports") || tool == "mocha" && arg == "init":
+		case tool == "rstest" && (arg == "list" || arg == "init" || arg == "merge-reports") || tool == "mocha" && arg == "init" ||
+			tool == "ava" && i == 1 && (arg == "debug" || arg == "reset-cache"):
 			return customProject(dir, manager, o)
 		case o.Filter != "" && (tool == "rstest" && (name == "--testNamePattern" || name == "-t") ||
-			tool == "mocha" && (name == "--grep" || name == "-g" || name == "--fgrep" || name == "-f")):
+			tool == "mocha" && (name == "--grep" || name == "-g" || name == "--fgrep" || name == "-f") ||
+			tool == "ava" && (name == "--match" || name == "-m") || tool == "deno" && name == "--filter"):
 			return nil, fmt.Errorf("the %s script already contains a name filter", tool)
+		case o.Serial && tool == "deno" && arg == "--parallel":
+			continue
 		case o.Serial && tool == "mocha" && (arg == "--parallel" || arg == "-p" || arg == "--no-parallel"):
 			continue
 		case o.Serial && tool == "rstest" && name == "--pool.maxWorkers":
@@ -568,7 +591,14 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 		}
 		args = append(args, arg)
 	}
-	if o.Watch && (tool == "bun" || tool == "jest" || tool == "mocha") {
+	if tool == "ava" {
+		extra, err := avaArgs(o, explicit)
+		if err != nil {
+			return nil, err
+		}
+		return &project{dir, tool, append(args, extra...), o}, nil
+	}
+	if o.Watch && (tool == "bun" || tool == "jest" || tool == "mocha" || tool == "deno") {
 		args = append(args, "--watch")
 	}
 	if o.Serial && tool == "vitest" {
@@ -603,6 +633,8 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 			args = append(args, "--test-name-pattern="+filter)
 		case "mocha":
 			args = append(args, "--grep="+filter)
+		case "deno":
+			args = append(args, "--filter=/"+filter+"/")
 		default:
 			args = append(args, "--testNamePattern="+filter)
 		}
@@ -642,6 +674,19 @@ func bt_project(input *C.char, n C.size_t) C.int {
 	if err := json.Unmarshal([]byte(C.GoStringN(input, C.int(n))), &opts); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
+	}
+	if opts.Watch && opts.JSON {
+		// These runners cannot report every edit reliably on their own.
+		once := opts
+		once.Watch = false
+		if p, err := resolveProject(once); err == nil && p != nil && slices.Contains([]string{"node", "mocha", "deno", "ava"}, p.tool) {
+			exe, err := p.executable()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 2
+			}
+			return C.int(p.watchRuns(exe))
+		}
 	}
 	p, err := resolveProject(opts)
 	if err != nil {

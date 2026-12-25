@@ -1,4 +1,4 @@
-"""Exercise the local packager with a synthetic Mach-O in a temporary checkout."""
+"""Exercise the local packager with synthetic executables in a temporary checkout."""
 
 import hashlib
 import os
@@ -12,12 +12,41 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "bloodtest-macos-arm64"
+MACOS = "bloodtest-macos-arm64"
+LINUX = "bloodtest-linux-x86_64"
 
 
 def macho(cpu=0x0100000C, kind=2, platform=1):
     header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, kind, 1, 24, 0, 0)
     return header + struct.pack("<6I", 0x32, 24, platform, 0, 0, 0)
+
+
+def elf(
+    machine=62,
+    kind=3,
+    bits=2,
+    abi=0,
+    entry=0x1000,
+    flags=5,
+    interpreter=b"/lib64/ld-linux-x86-64.so.2\0",
+    extra=0,
+):
+    # Header, two program headers, interpreter, then a two-entry section table.
+    text = 64 + 2 * 56
+    sections = text + len(interpreter)
+    size = sections + 2 * 64
+    ident = b"\x7fELF" + bytes([bits, 1, 1, abi]) + bytes(8)
+    header = ident + struct.pack(
+        "<HHIQQQI6H", kind, machine, 1, entry, 64, sections, 0, 64, 56, 2, 64, 2, 0
+    )
+    load = struct.pack(
+        "<IIQQQQQQ", 1, flags, 0, 0x1000, 0, size + extra, size + extra, 4096
+    )
+    length = len(interpreter)
+    interp = struct.pack("<IIQQQQQQ", 3, 4, text, 0, 0, length, length, 1)
+    # .bss may extend past the end of the file.
+    bss = struct.pack("<IIQQQQIIQQ", 0, 8, 0, 0, size, 1 << 20, 0, 0, 1, 0)
+    return header + load + interp + interpreter + bytes(64) + bss
 
 
 class Package(unittest.TestCase):
@@ -39,7 +68,11 @@ class Package(unittest.TestCase):
         self.cli.write_bytes(macho())
         self.cli.chmod(0o700)
         self.build = self.root / "build"
-        self.archive = self.build / (NAME + ".tar.gz")
+        self.expect(MACOS)
+
+    def expect(self, name):
+        self.name = name
+        self.archive = self.build / (name + ".tar.gz")
         self.checksum = self.build / (self.archive.name + ".sha256")
 
     def package(self, *args, success=True):
@@ -53,7 +86,24 @@ class Package(unittest.TestCase):
         )
         self.assertEqual(result.returncode == 0, success, result)
 
-    def test_contents_checksum_and_reproducibility(self):
+    def test_macos_contents_checksum_and_reproducibility(self):
+        self.check_package()
+
+    def test_linux_contents_checksum_and_reproducibility(self):
+        self.cli.write_bytes(elf())
+        self.expect(LINUX)
+        self.check_package()
+        self.assertCountEqual(
+            self.build.glob("bloodtest-*"), [self.archive, self.checksum]
+        )
+
+    def test_accepts_linux_executable_without_pie(self):
+        self.cli.write_bytes(elf(kind=2, abi=3))
+        self.expect(LINUX)
+        self.package()
+        self.assertTrue(self.archive.exists())
+
+    def check_package(self):
         self.build.mkdir()
         for extra in (
             ".env",
@@ -68,9 +118,9 @@ class Package(unittest.TestCase):
         self.assertEqual(self.checksum.read_text(), f"{digest}  {self.archive.name}\n")
         with tarfile.open(self.archive) as tar:
             files = ["bloodtest", *self.files]
-            folders = [NAME, NAME + "/licenses"]
+            folders = [self.name, self.name + "/licenses"]
             self.assertCountEqual(
-                tar.getnames(), folders + [NAME + "/" + f for f in files]
+                tar.getnames(), folders + [self.name + "/" + f for f in files]
             )
             for entry in tar:
                 self.assertEqual((entry.uid, entry.gid, entry.mtime), (0, 0, 0))
@@ -98,6 +148,22 @@ class Package(unittest.TestCase):
             macho(kind=6),  # dynamic library
             macho(platform=2),  # iOS
             macho()[:-1],
+            elf()[:4],  # magic only
+            elf()[:63],
+            elf()[:100],  # truncated program headers
+            elf()[:-1],  # truncated section table
+            elf(kind=1),  # relocatable object
+            elf(kind=4),  # core dump
+            elf(machine=183),  # arm64
+            elf(bits=1),  # 32-bit
+            elf(abi=9),  # FreeBSD
+            elf(entry=0),  # entry point outside every segment
+            elf(flags=4),  # entry point is not executable
+            elf(extra=1),  # segment past the end of the file
+            elf(interpreter=b""),  # shared library
+            elf(interpreter=b"/libexec/ld-elf.so.1\0"),
+            elf() + b"/home/example/private",
+            elf() + os.fsencode(self.home / "example"),
             macho() + b"/Users/example/private",
             macho() + os.fsencode(self.home / "example"),
         ):
@@ -109,8 +175,7 @@ class Package(unittest.TestCase):
         self.package(success=False)
         self.cli.unlink()
         self.package(success=False)
-        self.assertFalse(self.archive.exists())
-        self.assertFalse(self.checksum.exists())
+        self.assertFalse(self.build.exists())
 
     def test_missing_or_linked_notice_preserves_previous_package(self):
         self.package()
