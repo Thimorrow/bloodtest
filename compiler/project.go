@@ -344,6 +344,17 @@ func usesFramework(roots []string) bool {
 // positional test paths. Everything else (including updates, output files
 // and retry flags) belongs to the explicit, unmodified package script.
 var runnerOptions = map[string]struct{ switches, values []string }{
+	"mocha": {
+		[]string{"--recursive", "--parallel", "-p", "--no-parallel", "--exit", "--bail", "-b",
+			"--no-color", "--no-colors", "--no-config", "--forbid-only", "--forbid-pending", "--fail-zero", "--sort"},
+		[]string{"--require", "-r", "--file", "--extension", "--exclude", "--ignore", "--timeout", "-t",
+			"--jobs", "-j", "--config", "--reporter", "-R", "--ui", "-u", "--grep", "-g", "--fgrep", "-f"},
+	},
+	"rstest": {
+		[]string{"--globals", "--isolate", "--no-isolate", "--no-color", "--disableConsoleIntercept"},
+		[]string{"--config", "-c", "--testEnvironment", "--testTimeout", "--hookTimeout", "--pool",
+			"--pool.maxWorkers", "--project", "--shard", "--include", "--exclude", "--reporter", "--testNamePattern", "-t"},
+	},
 	"bun": {
 		[]string{"--concurrent", "--isolate", "--only-failures", "--dots", "--randomize", "--smol", "--no-install"},
 		[]string{"--preload", "--require", "-r", "--config", "-c", "--timeout", "--max-concurrency",
@@ -451,7 +462,8 @@ func resolveProject(o options) (*project, error) {
 		return nil, nil
 	}
 	tool := words[0]
-	simple := tool == "vitest" || tool == "jest" || len(words) >= 2 && (tool == "bun" && words[1] == "test" || tool == "node" && words[1] == "--test")
+	simple := tool == "vitest" || tool == "jest" || tool == "rstest" || tool == "mocha" ||
+		len(words) >= 2 && (tool == "bun" && words[1] == "test" || tool == "node" && words[1] == "--test")
 	if !simple || strings.ContainsAny(script, ";&|\r\n<>$\x60'\"\\(){}[]*?~#") {
 		return customProject(dir, pkg.PackageManager, o)
 	}
@@ -466,6 +478,24 @@ func resolveProject(o options) (*project, error) {
 func directProject(dir, manager string, words, explicit []string, o options) (*project, error) {
 	tool := words[0]
 	args := []string{}
+	if tool == "rstest" || tool == "mocha" {
+		// Both runners can succeed after ignoring a missing explicit file.
+		for _, path := range o.Roots {
+			if _, err := os.Stat(path); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if tool == "mocha" && o.Watch && o.JSON {
+		return nil, fmt.Errorf("Mocha watch can leave a stale JSON report after a load error. Use --watch without --json")
+	}
+	if tool == "rstest" {
+		if o.Watch {
+			args = append(args, "watch")
+		} else {
+			args = append(args, "run")
+		}
+	}
 	if tool == "vitest" {
 		if o.Watch {
 			args = append(args, "--watch")
@@ -485,6 +515,26 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 		arg := words[i]
 		name, value, inline := strings.Cut(arg, "=")
 		switch {
+		case tool == "rstest" && i == 1 && (arg == "run" || arg == "watch"):
+			if arg == "watch" && !o.Watch {
+				return nil, fmt.Errorf("watch script requires --watch")
+			}
+			continue
+		case tool == "rstest" && (arg == "list" || arg == "init" || arg == "merge-reports") || tool == "mocha" && arg == "init":
+			return customProject(dir, manager, o)
+		case o.Filter != "" && (tool == "rstest" && (name == "--testNamePattern" || name == "-t") ||
+			tool == "mocha" && (name == "--grep" || name == "-g" || name == "--fgrep" || name == "-f")):
+			return nil, fmt.Errorf("the %s script already contains a name filter", tool)
+		case o.Serial && tool == "mocha" && (arg == "--parallel" || arg == "-p" || arg == "--no-parallel"):
+			continue
+		case o.Serial && tool == "rstest" && name == "--pool.maxWorkers":
+			if !inline {
+				if i+1 == len(words) || strings.HasPrefix(words[i+1], "-") {
+					return nil, fmt.Errorf("missing value for %s", name)
+				}
+				i++
+			}
+			continue
 		case tool == "vitest" && (arg == "--run" || arg == "--watch" || i == 1 && (arg == "run" || arg == "watch")):
 			continue
 		case tool == "vitest" && (arg == "init" || arg == "list" || arg == "related" || arg == "bench" || arg == "dev"):
@@ -518,7 +568,7 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 		}
 		args = append(args, arg)
 	}
-	if o.Watch && (tool == "bun" || tool == "jest") {
+	if o.Watch && (tool == "bun" || tool == "jest" || tool == "mocha") {
 		args = append(args, "--watch")
 	}
 	if o.Serial && tool == "vitest" {
@@ -526,6 +576,12 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 	}
 	if o.Serial && tool == "jest" {
 		args = append(args, "--runInBand")
+	}
+	if o.Serial && tool == "mocha" {
+		args = append(args, "--no-parallel")
+	}
+	if o.Serial && tool == "rstest" {
+		args = append(args, "--pool.maxWorkers=1")
 	}
 	if o.Parallel && tool == "bun" {
 		if o.Watch {
@@ -545,8 +601,25 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 			args = append([]string{"--test-name-pattern=" + filter}, args...)
 		case "bun":
 			args = append(args, "--test-name-pattern="+filter)
+		case "mocha":
+			args = append(args, "--grep="+filter)
 		default:
 			args = append(args, "--testNamePattern="+filter)
+		}
+	}
+	if tool == "rstest" && len(explicit) > 0 {
+		// Its positional arguments are substring filters, so foo.test.js also
+		// selects foo.test.jsx. Limit discovery to the requested plain files.
+		var includes []string
+		for _, path := range explicit {
+			rel := strings.TrimPrefix(path, "./")
+			if strings.ContainsAny(rel, "*?![]{}()\\") || !exists(filepath.Join(dir, rel)) {
+				break
+			}
+			includes = append(includes, "--include="+rel)
+		}
+		if len(includes) == len(explicit) {
+			args = append(args, includes...)
 		}
 	}
 	args = append(args, explicit...)

@@ -16,14 +16,16 @@ import (
 )
 
 type report struct {
-	Engine  string   `json:"engine"`
-	Passed  int      `json:"passed"`
-	Failed  int      `json:"failed"`
-	Skipped int      `json:"skipped"`
-	Files   int      `json:"files"`
-	Errors  []string `json:"errors"`
-	Logs    []string `json:"logs"`
-	Elapsed int64    `json:"elapsed_us"`
+	Engine    string   `json:"engine"`
+	Passed    int      `json:"passed"`
+	Failed    int      `json:"failed"`
+	Skipped   int      `json:"skipped"`
+	Files     int      `json:"files"`
+	Errors    []string `json:"errors"`
+	Logs      []string `json:"logs"`
+	Elapsed   int64    `json:"elapsed_us"`
+	retried   int
+	testPaths []string
 }
 
 func (r *report) fail(s string) {
@@ -49,9 +51,12 @@ type junitSuite struct {
 	Seconds  float64      `xml:"time,attr"`
 	Comments string       `xml:",comment"`
 	Suites   []junitSuite `xml:"testsuite"`
-	Cases    []struct {
+	// Node wraps everything after a failed root hook in <undefined>.
+	Rest  []junitSuite `xml:"undefined"`
+	Cases []struct {
 		Name    string        `xml:"name,attr"`
 		File    string        `xml:"file,attr"`
+		Line    string        `xml:"line,attr"`
 		Failure *junitProblem `xml:"failure"`
 		Error   *junitProblem `xml:"error"`
 		Skipped *struct {
@@ -68,11 +73,24 @@ func (s *junitSuite) collect(r *report, files map[string]bool, prefix string) er
 	if s.XMLName.Local == "testsuite" && s.Name != "" {
 		prefix += s.Name + " > "
 	}
-	for _, c := range s.Cases {
+	attempts := 0
+	for i, c := range s.Cases {
 		files[c.File] = true
 		problem := c.Failure
 		if problem == nil {
 			problem = c.Error
+		}
+		// Bun lists each retry as another case at the same location.
+		if i > 0 && (c.Name != s.Cases[i-1].Name || c.File != s.Cases[i-1].File || c.Line != s.Cases[i-1].Line) {
+			attempts = 0
+		}
+		if problem != nil {
+			attempts++
+		} else {
+			if c.Skipped == nil {
+				r.retried += attempts
+			}
+			attempts = 0
 		}
 		switch {
 		case c.Skipped != nil && (problem == nil || r.Engine == "node" && c.Skipped.Type == "todo"):
@@ -94,6 +112,11 @@ func (s *junitSuite) collect(r *report, files map[string]bool, prefix string) er
 	}
 	for i := range s.Suites {
 		if err := s.Suites[i].collect(r, files, prefix); err != nil {
+			return err
+		}
+	}
+	for i := range s.Rest {
+		if err := s.Rest[i].collect(r, files, prefix); err != nil {
 			return err
 		}
 	}
@@ -146,16 +169,20 @@ func (r *report) readJUnit(data []byte) error {
 	}
 	if r.Engine == "node" {
 		r.Files = len(files)
-		// Node emits empty suites as passing cases and can omit failures
-		// thrown by a parent after its subtests. Check the summary too.
-		if _, summary, ok := strings.Cut(doc.Comments, " pass "); ok {
-			var passed, failed int
-			n, _ := fmt.Sscanf(summary, "%d fail %d", &passed, &failed)
-			if n >= 1 && passed >= 0 {
-				r.Passed = min(r.Passed, passed)
-			}
-			if n == 2 {
-				r.Failed = max(r.Failed, failed)
+		// Node emits empty suites as passing cases, and omits the result of a
+		// test with subtests. Its summary has both. Diagnostics precede it.
+		tail := &doc
+		for len(tail.Rest) > 0 {
+			tail = &tail.Rest[len(tail.Rest)-1]
+		}
+		if i := strings.LastIndex(tail.Comments, " tests "); i >= 0 {
+			var tests, suites, passed, failed, cancelled, skipped, todo int
+			n, _ := fmt.Sscanf(tail.Comments[i:], " tests %d suites %d pass %d fail %d cancelled %d skipped %d todo %d",
+				&tests, &suites, &passed, &failed, &cancelled, &skipped, &todo)
+			if n >= 3 {
+				r.Passed = passed
+				r.Failed = max(r.Failed, failed+cancelled)
+				r.Skipped = max(r.Skipped, skipped+todo)
 			}
 		}
 	} else {
@@ -228,9 +255,14 @@ func parseReport(tool string, data []byte) (report, error) {
 	empty := report{Engine: tool, Errors: []string{}, Logs: []string{}}
 	r := empty
 	var err error
-	if tool == "node" || tool == "bun" {
+	switch tool {
+	case "node", "bun":
 		err = r.readJUnit(data)
-	} else {
+	case "mocha":
+		err = r.readMocha(data)
+	case "rstest":
+		err = r.readRstest(data)
+	default:
 		err = r.readJSON(data)
 	}
 	if err != nil {
@@ -240,6 +272,47 @@ func parseReport(tool string, data []byte) (report, error) {
 		r.fail("No runnable tests matched")
 	}
 	return r, nil
+}
+
+// Rstest treats CLI file names as substrings. Mocha can merge config specs
+// into the requested paths. A broader run must not masquerade as an exact one.
+func (p *project) checkSelection(r *report) {
+	if p.tool != "mocha" && p.tool != "rstest" {
+		return
+	}
+	var roots []string
+	for _, root := range p.opts.Roots {
+		if root != p.dir {
+			roots = append(roots, root)
+		}
+	}
+	if len(roots) == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	for _, path := range r.testPaths {
+		if real, err := filepath.EvalSymlinks(path); err == nil {
+			path = real
+		}
+		matched := false
+		for _, root := range roots {
+			if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+				matched = true
+				seen[root] = true
+			}
+		}
+		if !matched {
+			r.fail("Project runner included an unrequested file: " + path)
+		}
+	}
+	// A grep filter can legitimately remove every test in an individual file.
+	if p.opts.Filter == "" && r.Failed == 0 {
+		for _, root := range roots {
+			if !seen[root] && exists(root) {
+				r.fail("Project runner did not report the requested file: " + root)
+			}
+		}
+	}
 }
 
 func sameReportFile(a, b os.FileInfo) bool {
@@ -268,6 +341,15 @@ func (p *project) run(exe string) int {
 		defer os.RemoveAll(dir)
 		path = filepath.Join(dir, "results")
 		switch p.tool {
+		case "mocha":
+			args = append(args, "--reporter=json", "--reporter-option=output="+path)
+		case "rstest":
+			reporter, err := rstestReporter(path)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 2
+			}
+			args = append(args, "--reporter="+reporter)
 		case "bun":
 			args = append(args, "--only-failures", "--reporter=junit", "--reporter-outfile="+path)
 		case "vitest":
@@ -279,7 +361,8 @@ func (p *project) run(exe string) int {
 				fmt.Fprintln(os.Stderr, "Use node --test --watch without --json")
 				return 2
 			}
-			args = append([]string{"--test-reporter=junit", "--test-reporter-destination=" + path}, args...)
+			args = append([]string{"--test-reporter=junit", "--test-reporter-destination=" + path,
+				"--test-reporter=dot", "--test-reporter-destination=stdout"}, args...)
 		default:
 			fmt.Fprintln(os.Stderr, "JSON output is unsupported for this script")
 			return 2
@@ -344,6 +427,12 @@ func (p *project) run(exe string) int {
 				return
 			}
 		}
+		// Same-named tests on one line look like retries. Only a zero exit from
+		// Bun confirms that every failed attempt was followed by a pass.
+		if final && code == 0 && p.tool == "bun" && r.Failed > 0 && r.Failed == r.retried {
+			r.Failed, r.Errors = 0, []string{}
+		}
+		p.checkSelection(&r)
 		if final && code != 0 && r.Failed == 0 {
 			r.fail("Project runner exited with an error")
 		}
@@ -387,7 +476,7 @@ func (p *project) run(exe string) int {
 		case err := <-done:
 			if err != nil {
 				code = cmd.ProcessState.ExitCode()
-				if code < 1 {
+				if code < 1 || p.tool == "mocha" {
 					code = 1
 				}
 			}
