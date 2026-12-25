@@ -134,24 +134,47 @@ function equal(a, b, mode, stack) {
       } else if (Array.isArray(b)) return false;
       else throw Error("Unsupported object in toEqual");
     }
-    const keys = Reflect.ownKeys(a);
-    let count = 0;
+    // Object.keys already excludes non-enumerable string keys. Matching
+    // positions are common for arrays and objects built from the same schema.
+    const keys = Object.keys(a),
+      other = Object.keys(b);
+    if (strict && keys.length !== other.length) return false;
+    let consumed = 0;
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
+      const left = a[key];
+      if (key !== other[i] && !enumerable(b, key)) {
+        if (strict || left !== undefined) return false;
+        continue;
+      }
+      const right = b[key];
+      if (typeof left !== "object") {
+        if (!Object.is(left, right)) return false;
+      } else if (!equal(left, right, mode, stack)) return false;
+      consumed++;
+    }
+    // Read a getter only once. Loose equality permits a missing key only
+    // when the corresponding property is explicitly undefined.
+    if (consumed !== other.length) {
+      if (strict) return false;
+      for (const key of other)
+        if (!enumerable(a, key) && b[key] !== undefined) return false;
+    }
+    for (const key of Object.getOwnPropertySymbols(a)) {
       if (!enumerable(a, key)) continue;
-      const actual = a[key];
-      if (!strict && actual === undefined) continue;
-      if (!enumerable(b, key)) return false;
-      const other = b[key];
-      if (!equal(actual, other, mode, stack)) return false;
-      count++;
+      if (!enumerable(b, key)) {
+        if (strict || a[key] !== undefined) return false;
+      } else if (!equal(a[key], b[key], mode, stack)) return false;
     }
-    const otherKeys = Reflect.ownKeys(b);
-    for (let i = 0; i < otherKeys.length; i++) {
-      const key = otherKeys[i];
-      if (enumerable(b, key) && (strict || b[key] !== undefined)) count--;
+    for (const key of Object.getOwnPropertySymbols(b)) {
+      if (
+        enumerable(b, key) &&
+        !enumerable(a, key) &&
+        (strict || b[key] !== undefined)
+      )
+        return false;
     }
-    return count === 0;
+    return true;
   } finally {
     stack.length -= 2;
   }
@@ -171,12 +194,19 @@ function matches(text, pattern) {
   return pattern.test(text);
 }
 class Match {
-  constructor(x, neg = false) {
+  constructor(x, neg, track) {
+    this.track = track;
     this.x = x;
     this.neg = neg;
   }
   get not() {
-    return new Match(this.x, !this.neg);
+    return new Match(this.x, !this.neg, this.track);
+  }
+  get resolves() {
+    return new PromiseMatch(this, false);
+  }
+  get rejects() {
+    return new PromiseMatch(this, true);
   }
   check(ok, method, expected) {
     if (Boolean(ok) === this.neg)
@@ -314,12 +344,102 @@ class Match {
     this.check(match, "to throw", x);
   }
 }
-function expect(x) {
-  return new Match(x);
+class PromiseMatch {
+  constructor(match, rejects) {
+    this.match = match;
+    this.rejectsExpected = rejects;
+  }
+  get not() {
+    return new PromiseMatch(this.match.not, this.rejectsExpected);
+  }
+}
+// Forward only actual matchers, preserving optional arguments and validation.
+for (const name of Object.getOwnPropertyNames(Match.prototype)) {
+  if (!name.startsWith("to")) continue;
+  PromiseMatch.prototype[name] = function (...args) {
+    const { match, rejectsExpected } = this;
+    const then = match.x?.then;
+    if (typeof then !== "function")
+      throw TypeError(
+        (rejectsExpected ? "rejects" : "resolves") + " requires a promise",
+      );
+    // Read then once, and let Promise guard against repeated settlement.
+    const input = new Promise((resolve, reject) => {
+      then.call(match.x, resolve, reject);
+    });
+    function check(value) {
+      if (rejectsExpected && name === "toThrow") {
+        const reason = value;
+        value = () => {
+          throw reason;
+        };
+      }
+      return new Match(value, match.neg, match.track)[name](...args);
+    }
+    function wrong(value) {
+      const message = rejectsExpected
+        ? "expected promise to reject, but it resolved with "
+        : "expected promise to resolve, but it rejected with ";
+      throw Error(message + show(value));
+    }
+    return match.track(
+      rejectsExpected ? input.then(wrong, check) : input.then(check, wrong),
+    );
+  };
 }
 return function execute(filter, factories, links) {
   const state = {};
   const report = { passed: 0, failed: 0, skipped: 0, errors: [], logs: [] };
+  let pending, acceptingAssertions = false;
+  function expect(x) {
+    return new Match(x, false, track);
+  }
+  function track(assertion) {
+    // Observe rejection immediately, even while the callback awaits other work.
+    const observed = assertion.catch((error) => ({ error }));
+    if (!acceptingAssertions)
+      throw Error("Promise assertions require a running test or hook");
+    (pending ??= []).push(observed);
+    return assertion;
+  }
+  async function finish(value) {
+    let failure;
+    try {
+      await value;
+    } finally {
+      // Assertions can enqueue further assertions while settling. Drain them
+      // even if the callback threw, without masking its original error.
+      if (pending) {
+        for (const assertion of pending) {
+          const result = await assertion;
+          failure ??= result;
+        }
+        pending = undefined;
+      }
+      acceptingAssertions = false;
+    }
+    if (failure) throw failure.error;
+  }
+  function invoke(fn) {
+    let value;
+    acceptingAssertions = true;
+    try {
+      value = fn();
+    } catch (error) {
+      if (!pending) {
+        acceptingAssertions = false;
+        throw error;
+      }
+      return finish(Promise.reject(error));
+    }
+    // Leave ordinary synchronous tests on the fast path. Only await reads then.
+    if (
+      pending ||
+      (value && (typeof value === "object" || typeof value === "function"))
+    )
+      return finish(value);
+    acceptingAssertions = false;
+  }
   function log(...args) {
     report.logs.push(
       args.map((x) => (typeof x === "string" ? x : show(x))).join(" "),
@@ -480,7 +600,7 @@ return function execute(filter, factories, links) {
     try {
       for (const f of s.beforeAll) {
         try {
-          await f();
+          await invoke(f);
         } catch (e) {
           diagnostic(s.name + "beforeAll", e);
           report.failed += s.runnable;
@@ -496,22 +616,17 @@ return function execute(filter, factories, links) {
         const previous = report.errors.length;
         let setup = true;
         try {
-          if (before.length) for (const f of before) await f();
+          if (before.length) for (const f of before) await invoke(f);
           setup = false;
-          const value = item.fn.call(undefined);
-          // Let await read a thenable's getter exactly once.
-          if (
-            value &&
-            (typeof value === "object" || typeof value === "function")
-          )
-            await value;
+          const work = invoke(item.fn);
+          if (work) await work;
         } catch (e) {
           diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
         }
         if (after.length)
           for (const f of after) {
             try {
-              await f();
+              await invoke(f);
             } catch (e) {
               diagnostic(item.name + " (afterEach)", e);
             }
@@ -522,7 +637,7 @@ return function execute(filter, factories, links) {
     } finally {
       for (const f of s.afterAll) {
         try {
-          await f();
+          await invoke(f);
         } catch (e) {
           diagnostic(s.name + "afterAll", e);
           // A suite-only failure still needs a nonzero exit status.

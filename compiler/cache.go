@@ -35,4 +35,39 @@ func (c *cache[T]) clear() {
 }
 
 var compiled = cache[result]{build: transform}
-var resolved = cache[string]{build: resolvePackage}
+
+// Share esbuild's resolver setup across distinct package requests. Keep
+// the context alive until all lookups finish, then discard its filesystem
+// caches with the batch so edits to package manifests are visible.
+type packageCache struct {
+	mu       sync.RWMutex
+	once     sync.Once
+	resolver packageResolver
+	cache[string]
+}
+
+func newPackageCache() *packageCache {
+	c := &packageCache{}
+	c.build = c.lookup
+	return c
+}
+
+func (c *packageCache) lookup(dir, spec string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	c.once.Do(func() {
+		c.resolver = newPackageResolver()
+	})
+	return c.resolver.lookup(dir, spec)
+}
+
+func (c *packageCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resolver.close()
+	c.resolver = packageResolver{}
+	c.cache.clear()
+	c.once = sync.Once{}
+}
+
+var resolved = newPackageCache()

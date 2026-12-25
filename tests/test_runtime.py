@@ -236,6 +236,39 @@ class NativeRuntime(unittest.TestCase):
             passed=1,
         )
 
+    def test_deep_equality_property_order_and_single_read(self):
+        self.check(
+            """
+            test("enumerable keys", () => {
+              const key = Symbol("id");
+              const a = {x: 1, y: 2, [key]: 3, unused: undefined};
+              const b = {y: 2, [key]: 3, x: 1};
+              Object.defineProperty(b, "hidden", {value: 4});
+              expect(a).toEqual(b);
+              expect(a).not.toStrictEqual(b);
+              expect(a).not.toEqual({...b, [key]: 4});
+              expect(a).not.toEqual({...b, extra: 0});
+              expect({x: undefined, y: 2}).not.toEqual({y: 2, z: 1});
+              expect({x: -0}).not.toEqual({x: 0});
+              expect({x: NaN}).toStrictEqual({x: NaN});
+              const left = [1,,3], right = [1,undefined,3];
+              left.note = 7; right.note = 7;
+              expect(left).toEqual(right);
+              expect(left).not.toStrictEqual(right);
+              right.note = 8;
+              expect(left).not.toEqual(right);
+            });
+            test("each getter is read once", () => {
+              let reads = 0;
+              const a = {x: {n: 1}};
+              const b = {get x() { if (++reads > 1) throw Error("double read"); return {n: 1}; }};
+              expect(a).toEqual(b);
+              expect(reads).toBe(1);
+            });
+            """,
+            passed=2,
+        )
+
     def test_collections_cycles_and_symbol_keys(self):
         errors = self.check(
             """

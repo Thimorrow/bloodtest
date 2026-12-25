@@ -164,14 +164,116 @@ var frameworkAPI = regexp.MustCompile(
 		`|\.\s*each\s*\x60` +
 		`|\.\s*(?:resolves|rejects)\b|\b(?:toMatch(?:Inline|File)?Snapshot|toThrowErrorMatching(?:Inline)?Snapshot|toHaveBeenCalled)`)
 
+// Keep these in sync with the exports and Match methods in native/runtime.js.
+var nativeMatchers = strings.Fields(`
+	toBeInstanceOf toHaveProperty toMatchObject toBe toEqual toStrictEqual
+	toBeTruthy toBeFalsy toBeDefined toBeUndefined toBeNull toBeNaN
+	toBeGreaterThan toBeLessThan toBeGreaterThanOrEqual toBeLessThanOrEqual
+	toBeCloseTo toHaveLength toContain toMatch toThrow
+`)
+
+var vitestImports = regexp.MustCompile(`\bimport\s*(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*["']vitest["']`)
+var genericCall = regexp.MustCompile(`[^=]>\s*\(`)
+var featureCall = regexp.MustCompile(`([\w$]+)\s*\(`)
+var contextCallback = regexp.MustCompile(`^\s*(?:async\s*)?(?:[\w$]+\s*=>|(?:function\s*[\w$]*\s*)?\(\s*[^)\s])`)
+var matcherAccess = regexp.MustCompile(`^\s*(?:\??\.\s*not\s*)*(?:\??\.\s*|(?:\?\.)?\[\s*["']?)([\w$]*)`)
+
+// Quoted text must not supply fake calls or delimiters. Keep module names
+// used by the import checks and leave interpolated templates executable.
+var quotedText = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\x60(?:[^\x60\\]|\\.)*\x60`)
+
+func maskLiterals(src string) string {
+	return quotedText.ReplaceAllStringFunc(src, func(q string) string {
+		value := q[1 : len(q)-1]
+		if value == "vitest" || slices.Contains(nativeMatchers, value) || strings.HasPrefix(value, "node:") ||
+			strings.HasSuffix(value, ".vue") || strings.HasSuffix(value, ".svelte") ||
+			q[0] == '`' && strings.Contains(value, "${") {
+			return q
+		}
+		return q[:1] + q[len(q)-1:]
+	})
+}
+
+// Find the first argument boundary, allowing nested calls in names and
+// expectations. For expect we need the closing parenthesis even with a message.
+func argumentEnd(args string, firstOnly bool) int {
+	depth := 0
+	for i, c := range args {
+		switch c {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth == 0 {
+				return i
+			}
+			depth--
+		case ',':
+			if firstOnly && depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func unsupportedVitest(src string) bool {
+	aliases := map[string]string{}
+	for _, imp := range vitestImports.FindAllStringSubmatch(src, -1) {
+		for _, binding := range strings.Split(imp[1], ",") {
+			fields := strings.Fields(binding)
+			if len(fields) == 0 {
+				continue
+			}
+			switch fields[0] {
+			case "test", "it", "describe", "beforeEach", "afterEach", "beforeAll", "afterAll", "expect", "expectTypeOf":
+				if len(fields) == 3 && fields[1] == "as" {
+					aliases[fields[2]] = fields[0]
+				}
+			default:
+				return true
+			}
+		}
+	}
+	for _, call := range featureCall.FindAllStringSubmatchIndex(src, -1) {
+		name := src[call[2]:call[3]]
+		if original, ok := aliases[name]; ok {
+			name = original
+		}
+		args := src[call[1]:]
+		switch name {
+		case "expect":
+			end := argumentEnd(args, false)
+			if end < 0 {
+				continue
+			}
+			m := matcherAccess.FindStringSubmatch(args[end+1:])
+			if m != nil && !slices.Contains(nativeMatchers, m[1]) {
+				return true
+			}
+		case "test", "it", "describe":
+			end := argumentEnd(args, true)
+			if end >= 0 && args[end] == ',' && contextCallback.MatchString(args[end+1:]) {
+				return true
+			}
+		case "beforeEach", "afterEach", "beforeAll", "afterAll":
+			if contextCallback.MatchString(args) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Keep the cheap path for ordinary sources. If a capability might be used,
 // let the parser remove comments and type-only constructs before deciding.
+// Comments may separate tokens and generic calls may hide the callee.
 // Environment directives, by design, are comments themselves.
 func needsFramework(path string, data []byte) bool {
-	if !frameworkAPI.Match(data) {
+	src := string(data)
+	if !frameworkAPI.Match(data) && !strings.Contains(src, "/*") && !strings.Contains(src, "//") &&
+		!(strings.Contains(src, "<") && genericCall.MatchString(src)) && !unsupportedVitest(maskLiterals(src)) {
 		return false
 	}
-	src := string(data)
 	if strings.Contains(src, "@vitest-environment") || strings.Contains(src, "@jest-environment") {
 		return true
 	}
@@ -184,8 +286,19 @@ func needsFramework(path string, data []byte) bool {
 	case ".jsx":
 		loader = api.LoaderJSX
 	}
-	out := api.Transform(src, api.TransformOptions{Loader: loader, TsconfigRaw: `{"compilerOptions":{"verbatimModuleSyntax":true}}`, LegalComments: api.LegalCommentsNone, Target: api.ESNext, LogLevel: api.LogLevelSilent})
-	return len(out.Errors) > 0 || frameworkAPI.Match(out.Code)
+	out := api.Transform(src, api.TransformOptions{
+		Loader:           loader,
+		TsconfigRaw:      `{"compilerOptions":{"verbatimModuleSyntax":true}}`,
+		LegalComments:    api.LegalCommentsNone,
+		MinifyWhitespace: true, // Also remove inline comments between arguments.
+		Target:           api.ESNext,
+		LogLevel:         api.LogLevelSilent,
+	})
+	if len(out.Errors) > 0 {
+		return true
+	}
+	code := maskLiterals(string(out.Code))
+	return frameworkAPI.MatchString(code) || unsupportedVitest(code)
 }
 
 func usesFramework(roots []string) bool {

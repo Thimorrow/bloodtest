@@ -141,7 +141,12 @@ func bt_package(base, name *C.char) *C.char {
 	return C.CString(resolved.get(C.GoString(base), C.GoString(name)))
 }
 
-func resolvePackage(dir, spec string) string {
+type packageResolver struct {
+	ctx     api.BuildContext
+	resolve func(string, api.ResolveOptions) api.ResolveResult
+}
+
+func newPackageResolver() packageResolver {
 	// Resolve is available once plugin setup finishes. There is no need to
 	// compile a dummy entry point or retain filesystem state across edits.
 	var resolve func(string, api.ResolveOptions) api.ResolveResult
@@ -151,10 +156,28 @@ func resolvePackage(dir, spec string) string {
 		Plugins: []api.Plugin{{Name: "resolve", Setup: func(build api.PluginBuild) { resolve = build.Resolve }}},
 	})
 	if err != nil {
+		return packageResolver{}
+	}
+	return packageResolver{ctx, resolve}
+}
+
+func (p packageResolver) close() {
+	if p.ctx != nil {
+		p.ctx.Dispose()
+	}
+}
+
+func resolvePackage(dir, spec string) string {
+	p := newPackageResolver()
+	defer p.close()
+	return p.lookup(dir, spec)
+}
+
+func (p packageResolver) lookup(dir, spec string) string {
+	if p.resolve == nil {
 		return ""
 	}
-	defer ctx.Dispose()
-	r := resolve(spec, api.ResolveOptions{ResolveDir: dir, Kind: api.ResolveJSImportStatement})
+	r := p.resolve(spec, api.ResolveOptions{ResolveDir: dir, Kind: api.ResolveJSImportStatement})
 	if len(r.Errors) != 0 || r.External || r.Namespace != "file" {
 		return ""
 	}
