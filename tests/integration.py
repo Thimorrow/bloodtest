@@ -1,6 +1,7 @@
 """Black-box checks against the release binary, using isolated temporary projects."""
 
 import json
+import re
 import select
 import shutil
 import subprocess as sp
@@ -31,6 +32,24 @@ class Runner(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, status, proc)
         return json.loads(proc.stdout)
+
+    def test_information_flags_never_run_a_project(self):
+        manifest = (BIN.parent / "package.blood").read_text()
+        version = re.search(r'version: "([^"]+)"', manifest)[1]
+        (self.root / "package.json").write_text('{"scripts":{"test":"touch ran"}}')
+        for flag in ("-V", "--version", "--help", "-h"):
+            result = sp.run([BIN, "--project", flag], cwd=self.root, text=True,
+                            capture_output=True, timeout=5, check=True)
+            if flag in ("-V", "--version"):
+                self.assertEqual(result.stdout, f"bloodtest {version}\n")
+            else:
+                self.assertIn("--version", result.stdout)
+                self.assertIn("--watch", result.stdout)
+            self.assertFalse((self.root / "ran").exists())
+
+    def test_end_of_options_allows_dash_prefixed_files(self):
+        (self.root / "-sample.test.ts").write_text('test("ok", () => {})')
+        self.assertEqual(self.once("--native", "--", "-sample.test.ts")["passed"], 1)
 
     def start(self, *args):
         p = sp.Popen(

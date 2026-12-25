@@ -1,4 +1,23 @@
-# Reproducing the smoke benchmark
+# Reproducing the benchmarks
+
+## Catalog
+
+The [synthetic parts catalog](benchmarks/catalog/README.md) runs 80 synchronous cases against arrays, nested records, search and reverse links. Each invocation must execute all 80 named callbacks and make one assertion per callback. The harness changes a stock threshold in a temporary copy, verifies the names of all 16 failing cases, then restores all 80 passes before sampling.
+
+```sh
+make
+python3 benchmarks/catalog/compare.py --self-test bloodtest bun node
+python3 benchmarks/catalog/compare.py --runs 21 --json bloodtest bun node deno
+python3 benchmarks/catalog/watch.py --runs 21 --json bloodtest bloodtest-hot bun
+```
+
+Named runners are required. Leave the names out to use the available built-ins. Follow the [external runner setup](benchmarks/catalog/EXTERNAL.md) to add Vitest, Jest, Rstest, Mocha or AVA to the fresh-process run.
+
+`compare.py` alternates fresh CLI processes with captured output. Its measurements include startup and teardown. Each framework uses its own registration, reporter and assertion implementation. Node and Deno use Node's strict deep equality. Disk caches can remain warm. A failing process must exit with a nonzero status.
+
+`watch.py` starts each watcher separately. The clock runs from opening the imported module for a single fixed-length write through receiving a complete report. Each report must identify the exact edit. Timed edits alternate two equivalent stock comparisons. Watchers are measured in the requested order, so reverse that order on repeat runs. Keep `bloodtest-hot` separate because it reuses globals. Both scripts include the median, nearest-rank p95, range and individual samples in their timed JSON output.
+
+## Arithmetic
 
 Use a clean checkout on an Apple Silicon Mac with the [build prerequisites](README.md) and Bun on `PATH`. The parser expects the summary format emitted by Bun 1.3.14. Run from the repository root with the machine plugged in and other heavy work paused.
 
@@ -8,7 +27,7 @@ make bench
 
 Make builds the release binary if needed, then runs [tests/bench.py](tests/bench.py). Building is outside the measurements. The benchmark generates a temporary TypeScript module and one test file with 1,000 synchronous `expect(twice(i)).toBe(i * 2)` assertions. Both runners use the same source and execute the whole file on every run. No external project is needed.
 
-## What to compare
+### What to compare
 
 | Case | Engine and isolation | Measurement |
 | --- | --- | --- |
@@ -22,7 +41,7 @@ Compare the two fresh-process rows together. They include startup, discovery, re
 
 For interactive latency, compare the watch rows separately. Each watcher gets its own copy of the fixture. The script checks the initial report, discards five warmup edits and rotates runner order. Timing starts just before one fixed-length, in-place write to the imported module and stops on receipt of the complete report, including its final newline. The 15 ms quiet check before each edit and validation after receipt are outside the timer. **Report `--hot` separately.** Globals and prototype changes can survive between runs even though tests register again.
 
-## Checks and results
+### Checks and results
 
 The module logs an edit identifier. The harness verifies it against the write, requires exactly 1,000 passes in one file with no skips, checks Bun's assertion count and requires `engine: "blood"` from Bloodtest. After sampling, every case must report 1,000 failures for a deliberately wrong return value, then 1,000 passes after restoring the original bytes. Fresh processes must exit with status 1 on failure and 0 on success. These controls are excluded from the samples. A missing or invalid report, unexpected exit or 10-second timeout aborts the run.
 
@@ -32,4 +51,4 @@ Run `python3 tests/test_bench.py` on any platform to check the report parser ind
 
 ## Scope
 
-A future goal is fair comparative coverage of Bun, Vitest, Jest, Node, Deno, Rstest, Mocha and AVA with matching work, failure checks and documented isolation. This benchmark currently compares native Bloodtest and Bun only. TypeScript transformation and test execution are timed. Type checking is separate, and these measurements make no speed claim about `tsc-rs`.
+The arithmetic benchmark covers Bloodtest and Bun. The catalog adds data-heavy assertions and optional frameworks. Neither workload represents an entire application. Type checking is separate, and these measurements make no speed claim about `tsc-rs`.

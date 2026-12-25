@@ -20,6 +20,8 @@ Rails share clips with their neighbors, including across the last and first kits
 
 ## Check the workload
 
+See the [comparison instructions](../../BENCHMARKS.md#catalog) for fresh processes, edit latency and optional runners.
+
 From the repository root, run `node benchmarks/catalog/self-test.mjs`. Only this
 script uses Node APIs. It checks the original cases, introduces a fault in a
 private temporary copy, then verifies identical case names, order, and results

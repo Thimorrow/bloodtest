@@ -8,7 +8,7 @@ A JavaScript and TypeScript test runner built with [Blood](https://github.com/an
 
 ## Run the examples
 
-Install Blood 0.0.23, the Xcode Command Line Tools, Go 1.27.4, Node.js with npm, and Python 3. Bun is optional for the examples.
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), the Xcode Command Line Tools, Go 1.27.4, Node.js 24 with npm, and Python 3.9 or later. Bun is optional for the examples.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodtest.git
@@ -18,7 +18,7 @@ make
 ./bloodtest examples --watch --hot
 ```
 
-Change the multiplier in [examples/math.ts](examples/math.ts) from 2 to 3, save, then change it back. Both test files import this function. Watch mode should report three failures, then three passes. Press Ctrl+C to exit.
+Change the multiplier in [examples/math.ts](examples/math.ts) from 2 to 3 and save. Both test files rerun. Two tests fail and the zero case still passes. Restore 2 to see all three pass again. Press Ctrl+C to exit.
 
 ```ts
 import { expect, test } from "bun:test";
@@ -26,6 +26,17 @@ import { twice } from "./math";
 
 test("twice", () => expect(twice(3)).toBe(6));
 ```
+
+## Install locally
+
+```sh
+make install
+"$HOME/.local/bin/bloodtest" --version
+```
+
+The default destination is `~/.local/bin/bloodtest`. Add that directory to your `PATH` or set `PREFIX` when installing. From a trusted package directory, try `bloodtest --json` to see which runner was selected.
+
+Run `make package` to build and verify a local macOS ARM64 archive and SHA-256 checksum under `build/`. The binary uses an ad hoc signature and the system JavaScriptCore framework.
 
 ## Which engine runs my tests?
 
@@ -48,14 +59,16 @@ Only run trusted projects. Loading a test file or a framework configuration can 
 
 ## Development
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Catalog workload](benchmarks/catalog/README.md)
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [How it works](CONTEXT.md) · [Decisions](DECISIONS.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 ```sh
 make test
 blood lint
 make bench
+python3 benchmarks/catalog/compare.py --self-test bloodtest bun node
+python3 benchmarks/catalog/watch.py --runs 21 --json bloodtest bloodtest-hot bun
 ```
 
-The benchmark requires Bun. It measures fresh processes and edit-to-result latency separately using generated TypeScript sources. It also introduces a wrong result and checks that every affected test fails. The benchmark is a narrow workload. It cannot establish which runner will be fastest on your project.
+The [benchmarks](BENCHMARKS.md) measure fresh processes and edits separately. Each checks known failures and a repair. `make bench` requires Bun. The [catalog workload](benchmarks/catalog/README.md) also supports [five additional frameworks](benchmarks/catalog/EXTERNAL.md). The fastest runner depends on your project.
 
 Bloodtest is an independent project. See [third-party notices](THIRD_PARTY.md) for the licenses of linked and embedded dependencies.

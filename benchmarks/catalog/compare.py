@@ -79,11 +79,11 @@ def prepare(name, folder):
         command = [str(Path(binary).absolute()), *flags, ENTRY]
         (folder / ENTRY).write_text(imports + (HERE / "run.mjs").read_text())
         if name == "bloodtest":
-            # The native CLI has no --version. Identify the actual build too.
-            manifest = (ROOT / "package.blood").read_text()
-            version = re.search(r'version: "([^"]+)"', manifest)[1]
+            version = subprocess.check_output(
+                [binary, "--version"], text=True, timeout=15
+            ).strip().removeprefix("bloodtest ")
             digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()[:12]
-            return command, f"{version} (manifest), binary sha256 {digest}"
+            return command, f"{version}, binary sha256 {digest}"
     version = (
         subprocess.check_output(
             [command[0], "--version"], cwd=folder, text=True, timeout=15
@@ -137,6 +137,18 @@ def run(name, folder, command, phase):
     return elapsed
 
 
+def summarize(samples):
+    if not samples:
+        return {}
+    ordered = sorted(samples)
+    return {
+        "min_ms": ordered[0],
+        "median_ms": statistics.median(ordered),
+        "p95_ms": ordered[math.ceil(0.95 * len(ordered)) - 1],
+        "max_ms": ordered[-1],
+    }
+
+
 def compare(root, names, runs):
     cases = (HERE / "cases.mjs").read_text()
     source = (HERE / "catalog.mjs").read_text()
@@ -165,7 +177,7 @@ def compare(root, names, runs):
             "command": " ".join(
                 Path(arg).name
                 if Path(arg).is_absolute()
-                else str(arg).replace(str(folder), "<fixture>")
+                else str(arg).replace(str(folder.resolve()), "<fixture>").replace(str(folder), "<fixture>")
                 for arg in command
             ),
             "samples_ms": [],
@@ -188,14 +200,7 @@ def compare(root, names, runs):
         if i % 2 and len(order) > 2:
             order.append(order.pop(0))
     for result in results.values():
-        samples = sorted(result["samples_ms"])
-        if samples:
-            result.update(
-                min_ms=samples[0],
-                median_ms=statistics.median(samples),
-                p95_ms=samples[math.ceil(0.95 * runs) - 1],
-                max_ms=samples[-1],
-            )
+        result.update(summarize(result["samples_ms"]))
     return {
         "platform": platform.platform(),
         "mode": (

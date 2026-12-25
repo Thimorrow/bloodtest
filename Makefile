@@ -1,5 +1,10 @@
-.PHONY: all test check
+PREFIX ?= $(HOME)/.local
+.PHONY: all test check install
 all: bloodtest
+
+install: bloodtest
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 bloodtest "$(DESTDIR)$(PREFIX)/bin/bloodtest"
 
 build/libtransform.a: Makefile $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build
