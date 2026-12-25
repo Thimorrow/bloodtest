@@ -181,18 +181,16 @@ struct Work {
     rebuild: bool,
     hot: bool,
     filter: str,
-}
-
-struct Outcome {
-    report: Report,
-    file: File,
+    report: Report = Report {},
     compiled: u64 = 0,
 }
 
-priv fn problem(id: u64, text: str, inputs: Vec<Input>) -> Outcome needs { Engine } {
+priv fn problem(mut work: Work, text: str, move inputs: Vec<Input>) needs { Engine } {
     // Drop partial builds so a repaired graph never sees stale native slots.
+    let id = work.file.id
     Engine.trim(id, 0)
-    Outcome { report: Report { failed: 1, errors: [text.clone()] }, file: File { id, inputs: inputs.clone() } }
+    work.file = File { id, inputs }
+    work.report = Report { failed: 1, errors: [text.clone()] }
 }
 
 priv fn resolve(id: u64, parent: str, name: str, mut inputs: Vec<Input>) -> Option<str> needs { std.sys.Fs, Engine } {
@@ -223,12 +221,10 @@ priv fn resolve(id: u64, parent: str, name: str, mut inputs: Vec<Input>) -> Opti
     .None
 }
 
-priv fn execute(work: Work) -> Outcome needs { Engine, std.sys.Fs } {
+priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
     // Slot 0 is the entry. Assign each dependency a stable index on first
     // encounter, including cycles. Recompile a slot if its path or stat changed.
     let id = work.file.id
-    let file = work.file.clone()
-    let compiled: u64 = 0
     if work.rebuild {
         let inputs: Vec<Input> = []
         let modules: Vec<Module> = []
@@ -242,31 +238,31 @@ priv fn execute(work: Work) -> Outcome needs { Engine, std.sys.Fs } {
             let stat = metadata(path)
             inputs.push(Input { path: path.clone(), stat })
             if stat is .Some(info) && info.kind != .File {
-                return problem(id, "Not a regular source file: $path", inputs)
+                return problem(mut work, "Not a regular source file: $path", inputs)
             }
             let imports: Vec<str> = []
-            if i < file.modules.len() && file.modules[i].path == path && file.modules[i].stat == stat {
-                imports = file.modules[i].imports.clone()
+            if i < work.file.modules.len() && work.file.modules[i].path == path && work.file.modules[i].stat == stat {
+                imports = work.file.modules[i].imports.clone()
             } else {
                 let src = try { std.sys.Fs.read_text(path)? } catch {
-                    std.sys.IoError { .. } => return problem(id, "Cannot read $path", inputs),
-                    std.Malformed { .. } => return problem(id, "Invalid UTF-8 in $path", inputs),
+                    std.sys.IoError { .. } => return problem(mut work, "Cannot read $path", inputs),
+                    std.Malformed { .. } => return problem(mut work, "Invalid UTF-8 in $path", inputs),
                 }
                 if src.contains("@vitest-environment happy-dom") || src.contains("@vitest-environment jsdom") {
-                    return problem(id, "DOM test environment is unsupported: $path", inputs)
+                    return problem(mut work, "DOM test environment is unsupported: $path", inputs)
                 }
                 let n = Engine.build(id, i, path, src)
                 let text = message(id, n)
-                if n <= 0 { return problem(id, text, inputs) }
-                imports = try { std.json.decode<Vec<str>>(text)? } catch { std.json.Bad { .. } => return problem(id, "Invalid import list", inputs) }
-                compiled += 1
+                if n <= 0 { return problem(mut work, text, inputs) }
+                imports = try { std.json.decode<Vec<str>>(text)? } catch { std.json.Bad { .. } => return problem(mut work, "Invalid import list", inputs) }
+                work.compiled += 1
             }
             let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
             let links = Map.new<str,u64>()
             for name in imports {
                 if name == "vitest" || name == "bun:test" || name == "bloodtest" || name == "@jest/globals" { continue }
                 let .Some(target) = resolve(id, parent, name, mut inputs) else {
-                    return problem(id, "Cannot resolve $name from $path", inputs)
+                    return problem(mut work, "Cannot resolve $name from $path", inputs)
                 }
                 if !slots.contains(target) {
                     slots.insert(target.clone(), paths.len())
@@ -279,13 +275,21 @@ priv fn execute(work: Work) -> Outcome needs { Engine, std.sys.Fs } {
             i += 1
         }
         Engine.trim(id, modules.len())
-        file = File { id, inputs, modules, links: std.json.encode(table), valid: true }
+        work.file = File { id, inputs, modules, links: std.json.encode(table), valid: true }
     }
-    let n = Engine.run(id, if work.hot { 1u32 } else { 0u32 }, work.filter, file.links)
+    let n = Engine.run(id, if work.hot { 1u32 } else { 0u32 }, work.filter, work.file.links)
     let text = message(id, n)
-    if n <= 0 { return Outcome { file, compiled, report: Report { failed: 1, errors: [text.clone()] } } }
-    let report = try { std.json.decode<Report>(text)? } catch { std.json.Bad { .. } => return problem(id,"Invalid JavaScript report",file.inputs) }
-    Outcome { report, file, compiled }
+    if n <= 0 {
+        work.report = Report { failed: 1, errors: [text.clone()] }
+        return
+    }
+    work.report = try { std.json.decode<Report>(text)? } catch {
+        std.json.Bad { .. } => return problem(mut work, "Invalid JavaScript report", work.file.inputs.clone()),
+    }
+}
+
+priv fn execute_chunk(_: u64, mut chunk: [Work]) needs { Engine, std.sys.Fs } {
+    for job in mut chunk { execute(mut job) }
 }
 
 @derive(std.Json)
@@ -364,33 +368,36 @@ priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, f
         }
         let rebuild = modified || !file.valid
         if rebuild { total.rebuilt += 1 }
-        jobs.push(Work { path: path.clone(), file: file.clone(), rebuild, hot: o.hot, filter: o.filter.clone() })
-        next.insert(path.clone(), file)
+        jobs.push(Work { path: path.clone(), file, rebuild, hot: o.hot, filter: o.filter.clone() })
     }
     clear_files(mut files)
     files = next
-    if !dirty { return 2 }
+    if !dirty {
+        // Failed files remain candidates for the next actual edit.
+        for job in move jobs { files.insert(job.path, job.file) }
+        return 2
+    }
     total.files = jobs.len()
     total.unchanged_files = paths.len() - jobs.len()
-    let outcomes: Vec<Outcome> = []
+    // Each job owns its file graph. Split the jobs into disjoint mutable
+    // chunks so a warm run never clones all modules and watch inputs.
     if o.serial || jobs.len() <= 1 {
-        for job in jobs { outcomes.push(execute(job)) }
+        execute_chunk(0, mut jobs)
     } else {
-        outcomes = std.tasks.par_map_dynamic(jobs, 1, execute)
+        std.tasks.par_for_chunks_mut(mut jobs, 1, execute_chunk)
     }
-    for i in 0..jobs.len() {
-        let path = jobs[i].path
-        let result = outcomes[i]
-        let r = result.report
+    for job in move jobs {
+        let path = move job.path
+        let r = move job.report
         total.passed += r.passed
         total.failed += r.failed
         total.skipped += r.skipped
         for line in r.errors { total.errors.push("$path > $line") }
         for line in r.logs { total.logs.push("$path > $line") }
-        total.compiled += result.compiled
-        let file = result.file.clone()
+        total.compiled += job.compiled
+        let file = move job.file
         file.failed = r.failed > 0
-        files.insert(path.clone(), file)
+        files.insert(path, file)
     }
     finish(mut total, o.json, start)?
 }

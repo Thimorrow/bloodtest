@@ -261,20 +261,44 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   return result(f, report, 0);
 }
 
+typedef struct {
+  File *file;
+  uint32_t hot;
+  const char *filter, *links;
+  size_t filter_len, links_len;
+  int64_t result;
+} Run;
+
+static void run_js(void *opaque) {
+  Run *run = opaque;
+  File *f = run->file;
+  if (!f->ctx)
+    boot(f);
+  JSContextGroupRef vm = JSContextGetGroup(f->ctx);
+  JSContextGroupSetExecutionTimeLimit(vm, 5.0, NULL, NULL);
+  run->result = invoke(f, run->filter, run->filter_len, run->links,
+                       run->links_len);
+  JSContextGroupClearExecutionTimeLimit(vm);
+  if (!run->hot || run->result <= 0)
+    reset(f);
+}
+
 int64_t bt_run(File *f, uint32_t hot, const char *filter, size_t n,
                const char *links, size_t len) {
   free(f->text);
   f->text = NULL;
   join_boot(f);
-  if (!f->ctx)
-    boot(f);
-  JSContextGroupRef vm = JSContextGetGroup(f->ctx);
-  JSContextGroupSetExecutionTimeLimit(vm, 5.0, NULL, NULL);
-  int64_t result = invoke(f, filter, n, links, len);
-  JSContextGroupClearExecutionTimeLimit(vm);
-  if (!hot || result <= 0)
-    reset(f);
-  return result;
+  // JSC can scan a VM thread's stack between hot runs. Blood workers enter
+  // Go and switch stacks during package resolution. Keep JS execution on
+  // ordinary dispatch workers. A synchronous dispatch may run inline.
+  Run run = {f, hot, filter, links, n, len, 0};
+  dispatch_group_t ready = dispatch_group_create();
+  dispatch_group_async_f(ready,
+                         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                         &run, run_js);
+  dispatch_group_wait(ready, DISPATCH_TIME_FOREVER);
+  dispatch_release(ready);
+  return run.result;
 }
 
 int64_t bt_resolve(File *f, const char *path, size_t n, const char *spec,
