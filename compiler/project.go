@@ -21,9 +21,9 @@ import (
 )
 
 type options struct {
-	Roots                                              []string
-	Filter                                             string
-	Hot, Watch, Stdin, Serial, JSON, Project, Parallel bool
+	Roots                                                      []string
+	Filter                                                     string
+	Hot, Shared, Watch, Stdin, Serial, JSON, Project, Parallel bool
 }
 type project struct {
 	dir, tool string
@@ -396,7 +396,7 @@ func customProject(dir, manager string, o options) (*project, error) {
 	if !o.Project {
 		return nil, fmt.Errorf("custom test script: use --project for the full package script, or --native for direct test files")
 	}
-	if o.JSON || o.Stdin || o.Watch || o.Filter != "" || o.Parallel || o.Serial || o.Hot || len(o.Roots) != 1 {
+	if o.JSON || o.Stdin || o.Watch || o.Filter != "" || o.Parallel || o.Serial || o.Hot || o.Shared || len(o.Roots) != 1 {
 		return nil, fmt.Errorf("custom scripts only support --project with a package directory")
 	}
 	if o.Roots[0] != dir {
@@ -709,6 +709,9 @@ func bt_project(input *C.char, n C.size_t) C.int {
 		fmt.Fprintf(os.Stderr, "bloodtest · %s (project)\n", p.tool)
 		if opts.Hot {
 			fmt.Fprintln(os.Stderr, "--hot applies only to the native engine")
+		}
+		if opts.Shared {
+			fmt.Fprintln(os.Stderr, "--no-isolate applies only to the native engine")
 		}
 	}
 	if opts.Stdin {

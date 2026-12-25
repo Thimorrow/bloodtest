@@ -1,0 +1,146 @@
+"""Single native runs with bundled files, their cache and shared VMs."""
+
+import json
+import os
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import sleep
+
+BIN = Path(__file__).resolve().parents[1] / "bloodtest"
+
+
+class Bundle(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "project"
+        self.home = Path(tmp.name) / "home"
+        self.home.mkdir()
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def run_cli(self, *args, **env):
+        # Files changed just before a build are not cached.
+        sleep(0.05)
+        proc = subprocess.run(
+            [BIN, "--native", "--json", *args],
+            cwd=self.root,
+            env={**os.environ, "HOME": str(self.home), "XDG_CACHE_HOME": str(self.home), **env},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        r = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, int(r["failed"] > 0), proc)
+        return r
+
+    def check(self, compiled, passed=1, failed=0):
+        r = self.run_cli()
+        self.assertEqual((r["passed"], r["failed"]), (passed, failed), r)
+        self.assertEqual(r["compiled"], compiled, r)
+        return r
+
+    def test_cache_sees_every_kind_of_change(self):
+        self.write("a.test.ts", 'import {n} from "./lib/n"; import {p} from "pkg"; test("n", () => expect(n + p).toBe(2))')
+        source = self.write("lib/n.js", "export const n = 1")
+        package = self.write("node_modules/pkg/package.json", '{"main":"one.js"}')
+        self.write("node_modules/pkg/one.js", "export const p = 1")
+        self.write("node_modules/pkg/two.js", "export const p = 2")
+        self.check(3)
+        self.check(0)
+        # An edit that restores the size and modification time.
+        before = source.stat()
+        source.write_text("export const n = 2")
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.check(3, passed=0, failed=1)
+        source.write_text("export const n = 1")
+        self.check(3)
+        # A new file takes precedence.
+        better = self.write("lib/n.ts", "export const n = 5")
+        self.check(3, passed=0, failed=1)
+        better.unlink()
+        self.check(3)
+        package.write_text('{"main":"two.js"}')
+        self.check(3, passed=0, failed=1)
+        package.write_text('{"main":"one.js"}')
+        self.check(3)
+        # A nearer package does too.
+        self.write("lib/n.js", 'export {p as n} from "pkg"')
+        self.check(3)
+        self.check(0)
+        self.write("lib/node_modules/pkg/index.js", "export const p = 7")
+        self.check(4, passed=0, failed=1)
+
+    def test_cached_failure_stays_a_failure_and_names_the_module(self):
+        self.write("a.test.ts", 'import {f} from "./lib"; test("bad", () => f())')
+        self.write("lib.ts", "\n\nexport function f() {\n  throw Error('from lib');\n}")
+        for compiled in (2, 0):
+            errors = self.check(compiled, passed=0, failed=1)["errors"]
+            self.assertIn(f"{self.root}/lib.ts:", errors[0])
+
+    def test_cache_can_be_damaged_or_disabled(self):
+        self.write("a.test.ts", 'test("one", () => {})')
+        self.check(1)
+        files = [p for p in self.home.rglob("*") if p.is_file()]
+        self.assertEqual(len(files), 1)
+        files[0].write_bytes(files[0].read_bytes()[:-5])
+        self.check(1)
+        self.check(0)
+        self.assertEqual(self.run_cli(BLOODTEST_NO_CACHE="1")["compiled"], 1)
+
+    def test_shared_modules_are_an_option(self):
+        self.write("count.ts", "export const state = {n: 0}")
+        for name in "abcdefgh":
+            self.write(
+                f"{name}.test.ts",
+                'import {state} from "./count"; test("n", () => console.log("n=" + ++state.n))',
+            )
+        r = self.run_cli("--serial")
+        self.assertEqual([x.split("n=")[1] for x in r["logs"]], ["1"] * 8)
+        for _ in range(2):
+            r = self.run_cli("--serial", "--no-isolate")
+            self.assertEqual((r["passed"], r["files"]), (8, 8))
+            self.assertEqual([x.split("n=")[1] for x in r["logs"]], list("12345678"))
+        self.assertEqual(self.run_cli("--no-isolate")["passed"], 8)
+
+    def test_shared_files_report_their_own_failures(self):
+        self.write("a.test.ts", 'beforeEach(() => console.log("hook a")); test("a", () => {})')
+        self.write("b.test.ts", 'test("b", () => { throw Error("wrong") })')
+        self.write("c.test.ts", 'throw Error("load")')
+        self.write("d.test.ts", 'test("d", () => {}); test.skip("e", () => {})')
+        r = self.run_cli("--serial", "--no-isolate")
+        self.assertEqual((r["passed"], r["failed"], r["skipped"]), (2, 2, 1), r)
+        self.assertEqual(len(r["logs"]), 1)
+        self.assertIn("b.test.ts > b: Error: wrong", r["errors"][0])
+        self.assertIn("c.test.ts > suite: Error: load", r["errors"][1])
+        # A file that cannot join runs on its own.
+        self.write("e.test.ts", 'import "./missing"; test("x", () => {})')
+        r = self.run_cli("--serial", "--no-isolate")
+        self.assertEqual((r["passed"], r["failed"]), (2, 3), r)
+        self.assertIn("missing", " ".join(r["errors"]))
+
+    def test_shared_files_cannot_hide_a_stuck_promise(self):
+        self.write("a.test.ts", 'test("a", () => {})')
+        self.write("b.test.ts", 'test("b", () => new Promise(() => {}))')
+        self.write("c.test.ts", 'test("c", () => {})')
+        r = self.run_cli("--serial", "--no-isolate")
+        self.assertEqual((r["passed"], r["failed"]), (1, 2), r)
+        self.write("b.test.ts", 'test("b", () => { Promise.reject(Error("lost")) })')
+        self.assertGreater(self.run_cli("--serial", "--no-isolate")["failed"], 0)
+
+    def test_first_classes_in_parallel_files(self):
+        for i in range(16):
+            self.write(f"{i}.test.ts", "class A {} test('a', () => { new A() })")
+        for _ in range(15):
+            self.assertEqual(self.run_cli()["passed"], 16)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,6 +31,48 @@ class NativeRuntime(unittest.TestCase):
         self.assertEqual(bool(report["errors"]), bool(failed), report)
         return report["errors"]
 
+    def test_plain_equality_keeps_its_edge_cases(self):
+        self.check(
+            """
+            const differ = (a, b) => {
+              expect(a).not.toEqual(b);
+              expect(a).not.toStrictEqual(b);
+              expect({ deep: [a] }).not.toEqual({ deep: [b] });
+            };
+            test("different", () => {
+              differ({ n: 0 }, { n: -0 });
+              differ([1, 2], [1, 2, 3]);
+              differ({ a: 1 }, { b: 1 });
+              differ({ a: null }, { a: {} });
+              differ({ 0: 1 }, [1]);
+              differ({ [Symbol.for("s")]: 1 }, { [Symbol.for("s")]: 2 });
+              differ(Object.assign([1], { extra: 1 }), Object.assign([1], { extra: 2 }));
+            });
+            test("same", () => {
+              expect({ a: NaN, b: [undefined] }).toStrictEqual({ a: NaN, b: [undefined] });
+              expect({ a: 1, b: 2 }).toStrictEqual({ b: 2, a: 1 });
+              expect({ a: 1, b: undefined }).toEqual({ a: 1 });
+              expect({ a: 1, b: undefined }).not.toStrictEqual({ a: 1 });
+              expect([, 1]).toEqual([undefined, 1]);
+              expect([, 1]).not.toStrictEqual([undefined, 1]);
+              const a = { n: 1 }, b = { n: 1 };
+              a.self = a;
+              b.self = b;
+              expect(a).toEqual(b);
+            });
+            """,
+            passed=2,
+        )
+
+    def test_deep_recursion(self):
+        self.check(
+            """
+            const depth = n => n ? 1 + depth(n - 1) : 0;
+            test("deep", () => { expect(depth(20000)).toBe(20000) });
+            """,
+            passed=1,
+        )
+
     def test_time_limit_stops_compiled_loops(self):
         # Warm functions run as JIT code, which JavaScriptCore stops differently.
         errors = self.check(

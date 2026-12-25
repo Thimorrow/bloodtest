@@ -59,6 +59,7 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 | `--stdin` | Run the selection for each input line. Useful with `--json`. |
 | `--json` | Emit a machine-readable report with an engine name and test counts. |
 | `-t text` | Select tests by name. |
+| `--no-isolate` | Let native files share globals and modules in a single run, like the default of Bun. Faster, but files can affect each other. |
 | `--serial` | Run native test files one at a time. |
 | `--parallel` | Request three Bun workers for a one-shot project run. This changes isolation. |
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
@@ -68,6 +69,10 @@ Only run trusted projects. Loading a test file or a framework configuration can 
 Native tests can return or await promises, use `.resolves` and `.rejects`, and return cleanup functions from setup hooks. Always await asynchronous work. A detached callback can run after its test and report an error against a later test. The native runtime supports byte-buffer WebAssembly compilation through the synchronous JavaScriptCore constructors.
 
 The project adapters use each framework's own discovery and configuration. With `--watch --json`, Bloodtest starts Node, Mocha, Deno and AVA again after each edit in the package, because their own watch modes have no reliable report. Restart it after changing the test command.
+
+## Compile cache
+
+A single native run stores each compiled test file in the user cache directory, such as `~/Library/Caches/bloodtest`. Before every use Bloodtest checks all source files, directories and package manifests that it depends on. Test results are never cached. Set `BLOODTEST_NO_CACHE=1` to turn the cache off. You can delete the directory at any time.
 
 ## Development
 

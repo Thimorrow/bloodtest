@@ -15,6 +15,9 @@ shareable extern service Engine {
     fn build(id: u64, slot: u64, path: [u8], src: [u8]) -> i64 = "bt_build"
     fn run(id: u64, hot: u32, filter: [u8], links: [u8]) -> i64 = "bt_run"
     fn copy(id: u64, mut out: [u8]) = "bt_copy"
+    fn expect(path: [u8]) = "bt_expect"
+    fn bundle(id: u64, path: [u8]) -> i64 = "bt_bundle"
+    fn quit(status: i32) = "bt_quit"
 }
 
 priv fn message(id: u64, n: i64) -> str needs { Engine } {
@@ -32,6 +35,7 @@ struct Options {
     roots: Vec<str> = [],
     filter: str = "",
     hot: bool = false,
+    shared: bool = false,
     watch: bool = false,
     stdin: bool = false,
     serial: bool = false,
@@ -53,6 +57,7 @@ priv fn options(args: Vec<str>) -> Options {
         else if a == "--project" { o.project = true }
         else if a == "--parallel" { o.parallel = true }
         else if a == "--hot" { o.hot = true }
+        else if a == "--no-isolate" { o.shared = true }
         else if a == "--watch" || a == "-w" { o.watch = true }
         else if a == "--stdin" { o.stdin = true }
         else if a == "--serial" { o.serial = true }
@@ -180,9 +185,11 @@ struct Work {
     file: File,
     rebuild: bool,
     hot: bool,
+    once: bool,
     filter: str,
     report: Report = Report {},
     compiled: u64 = 0,
+    done: bool = false,
 }
 
 priv fn problem(mut work: Work, text: str, move inputs: Vec<Input>) needs { Engine } {
@@ -225,7 +232,11 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
     // Slot 0 is the entry. Assign each dependency a stable index on first
     // encounter, including cycles. Recompile a slot if its path or stat changed.
     let id = work.file.id
-    if work.rebuild {
+    let bundled = if work.once { Engine.bundle(id, work.path) } else { -1 }
+    if bundled >= 0 {
+        work.compiled = bundled.to_u64()
+        work.file = File { id, links: "[{}]", valid: true }
+    } else if work.rebuild {
         let inputs: Vec<Input> = []
         let modules: Vec<Module> = []
         let paths: Vec<str> = [work.path.clone()]
@@ -277,7 +288,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
         Engine.trim(id, modules.len())
         work.file = File { id, inputs, modules, links: std.json.encode(table), valid: true }
     }
-    let n = Engine.run(id, if work.hot { 1u32 } else { 0u32 }, work.filter, work.file.links)
+    let n = Engine.run(id, if work.once { 2u32 } else if work.hot { 1u32 } else { 0u32 }, work.filter, work.file.links)
     let text = message(id, n)
     if n <= 0 {
         work.report = Report { failed: 1, errors: [text.clone()] }
@@ -289,7 +300,65 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
 }
 
 priv fn execute_chunk(_: u64, mut chunk: [Work]) needs { Engine, std.sys.Fs } {
-    for job in mut chunk { execute(mut job) }
+    for job in mut chunk { if !job.done { execute(mut job) } }
+}
+
+// Files that share one VM. Nothing here can turn a missing result into a pass.
+struct Group {
+    id: u64,
+    paths: Vec<str>,
+    filter: str,
+    reports: Vec<Report> = [],
+    compiled: u64 = 0,
+    bundled: bool = false,
+}
+
+priv fn execute_group(mut group: Group) needs { Engine } {
+    // The line breaks mark a shared bundle, even for a single file.
+    let names = "${std.text.join(group.paths, "\n")}\n"
+    let compiled = Engine.bundle(group.id, names)
+    if compiled < 0 { return }
+    group.bundled = true
+    group.compiled = compiled.to_u64()
+    let n = Engine.run(group.id, 2u32, group.filter, "[{\"*\":1}]")
+    let text = message(group.id, n)
+    if n > 0 {
+        group.reports = try { std.json.decode<Vec<Report>>(text)? } catch { std.json.Bad { .. } => [] }
+        text = "Not finished, because a promise in this or an earlier file did not settle"
+    }
+    while group.reports.len() < group.paths.len() {
+        group.reports.push(Report { failed: 1, errors: [text.clone()] })
+    }
+}
+
+priv fn execute_groups(_: u64, mut chunk: [Group]) needs { Engine } {
+    for group in mut chunk { execute_group(mut group) }
+}
+
+// Run the files in a few VMs. Files that cannot be bundled stay for execute().
+priv fn share(mut jobs: Vec<Work>, serial: bool) needs { Engine, std.tasks.Tasks } {
+    let count = if serial { 1u64 } else { 4u64 }
+    let size = (jobs.len() + count - 1) / count
+    let groups: Vec<Group> = []
+    for job in jobs {
+        if job.path.contains("\n") { return }
+        if groups.is_empty() || groups[groups.len() - 1].paths.len() == size {
+            groups.push(Group { id: Engine.create(), paths: [], filter: job.filter.clone() })
+        }
+        groups[groups.len() - 1].paths.push(job.path.clone())
+    }
+    std.tasks.par_for_chunks_mut(mut groups, 1, execute_groups)
+    let i: u64 = 0
+    for group in groups {
+        for at in 0..group.paths.len() {
+            if group.bundled {
+                jobs[i].report = group.reports[at].clone()
+                jobs[i].compiled = if at == 0 { group.compiled } else { 0 }
+                jobs[i].done = true
+            }
+            i += 1
+        }
+    }
 }
 
 @derive(std.Json)
@@ -368,7 +437,7 @@ priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, f
         }
         let rebuild = modified || !file.valid
         if rebuild { total.rebuilt += 1 }
-        jobs.push(Work { path: path.clone(), file, rebuild, hot: o.hot, filter: o.filter.clone() })
+        jobs.push(Work { path: path.clone(), file, rebuild, hot: o.hot, once: !o.watch && !o.stdin, filter: o.filter.clone() })
     }
     clear_files(mut files)
     files = next
@@ -377,6 +446,8 @@ priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, f
         for job in move jobs { files.insert(job.path, job.file) }
         return 2
     }
+    if o.shared && !o.watch && !o.stdin && jobs.len() > 1 { share(mut jobs, o.serial) }
+    for job in jobs { if job.once && !job.done { Engine.expect(job.path) } }
     total.files = jobs.len()
     total.unchanged_files = paths.len() - jobs.len()
     // Each job owns its file graph. Split the jobs into disjoint mutable
@@ -427,7 +498,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
         return 0
     }
     if o.help {
-        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --native       Only use Blood and JavaScriptCore\n  --project      Use the configured project runner\n  -t, --filter   Select test names containing the given text\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
+        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --native       Only use Blood and JavaScriptCore\n  --project      Use the configured project runner\n  -t, --filter   Select test names containing the given text\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
         return 0
     }
     if !o.native_only {
@@ -449,6 +520,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
         return status
     }
     status = batch(o, mut files, mut missing, true)?
+    if !o.watch { Engine.quit(status.to_i32()) }
     while o.watch {
         watch_next(files)
         let code = batch(o, mut files, mut missing, false)?

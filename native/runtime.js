@@ -190,6 +190,58 @@ function equal(a, b, mode, stack) {
     stack.length -= 2;
   }
 }
+// Confirm equal plain data quickly, for loose and strict equality alike. False
+// only means unknown: equal() decides about everything else, such as differing
+// key orders, shared references, cycles, symbols and class instances.
+function samePlain(a, b, depth) {
+  const proto = Object.getPrototypeOf(a);
+  if (Object.getPrototypeOf(b) !== proto || depth > 100) return false;
+  const keys = Object.keys(a),
+    other = Object.keys(b),
+    n = keys.length;
+  if (other.length !== n) return false;
+  if (proto === Array.prototype) {
+    // Holes and extra properties change the number of keys.
+    if (!Array.isArray(a) || !Array.isArray(b)) return false;
+    if (a.length !== n || b.length !== n) return false;
+  } else if (proto === Object.prototype) {
+    for (let i = 0; i < n; i++) if (keys[i] !== other[i]) return false;
+  } else return false;
+  if (
+    Object.getOwnPropertySymbols(a).length ||
+    Object.getOwnPropertySymbols(b).length
+  )
+    return false;
+  if (proto === Object.prototype) {
+    a = Object.values(a);
+    b = Object.values(b);
+  }
+  for (let i = 0; i < n; i++) {
+    const x = a[i],
+      y = b[i];
+    if (typeof x !== "object" || x === null) {
+      if (!Object.is(x, y)) return false;
+    } else if (
+      typeof y !== "object" ||
+      y === null ||
+      x === y ||
+      !samePlain(x, y, depth + 1)
+    )
+      return false;
+  }
+  return true;
+}
+function same(a, b, mode) {
+  return (
+    (a !== b &&
+      a !== null &&
+      b !== null &&
+      typeof a === "object" &&
+      typeof b === "object" &&
+      samePlain(a, b, 0)) ||
+    equal(a, b, mode)
+  );
+}
 function numeric(x) {
   if (typeof x !== "number" && typeof x !== "bigint")
     throw TypeError("Comparison requires numbers or bigints");
@@ -263,10 +315,10 @@ class Match {
     this.check(Object.is(this.x, x), "toBe", x);
   }
   toEqual(x) {
-    this.check(equal(this.x, x), "toEqual", x);
+    this.check(same(this.x, x), "toEqual", x);
   }
   toStrictEqual(x) {
-    this.check(equal(this.x, x, "strict"), "toStrictEqual", x);
+    this.check(same(this.x, x, "strict"), "toStrictEqual", x);
   }
   toBeTruthy() {
     this.check(this.x, "to be truthy", true);
@@ -411,7 +463,14 @@ for (const name of Object.getOwnPropertyNames(Match.prototype)) {
 }
 return function execute(filter, factories, links) {
   const state = {};
-  const report = { passed: 0, failed: 0, skipped: 0, errors: [], logs: [] };
+  const emptyReport = () => ({
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    errors: [],
+    logs: [],
+  });
+  let report = emptyReport();
   let pending;
   let acceptingAssertions = false;
   function expect(x) {
@@ -679,9 +738,9 @@ return function execute(filter, factories, links) {
       }
     }
   }
-  async function start() {
+  async function runFile(load) {
     try {
-      load(0);
+      load();
       collecting = false;
       if (!current.items.length) throw Error("No tests registered");
       select(current);
@@ -690,7 +749,25 @@ return function execute(filter, factories, links) {
       report.failed++;
       diagnostic("suite", e);
     }
-    state.report = JSON.stringify(report);
+  }
+  async function start() {
+    if (!links[0]["*"]) {
+      await runFile(() => load(0));
+      state.report = JSON.stringify(report);
+      return;
+    }
+    // Without isolation, several files share one global and their modules.
+    const reports = [];
+    state.report = "[]";
+    for (const file of load(0)) {
+      report = emptyReport();
+      current = suite("", false);
+      collecting = true;
+      await runFile(file);
+      reports.push(report);
+      // Files after one that never settles are missing here.
+      state.report = JSON.stringify(reports);
+    }
   }
   start();
   return state;

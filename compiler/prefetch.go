@@ -53,8 +53,7 @@ func (p *prefetcher) clear() {
 }
 
 func guessModule(dir, spec string) string {
-	switch spec {
-	case "vitest", "bun:test", "bloodtest", "@jest/globals":
+	if isFramework(spec) {
 		return ""
 	}
 	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") && !strings.HasPrefix(spec, "/") {

@@ -4,16 +4,13 @@
 #include "../build/libtransform.h"
 #include "../build/runtime.h"
 #include <JavaScriptCore/JavaScript.h>
-#ifdef __APPLE__
-#include <dispatch/dispatch.h>
-#else
 #include <pthread.h>
-#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // These SPI are exported by the system JavaScriptCore on current macOS and by
 // JavaScriptCoreGTK 4.1 on Linux.
@@ -25,19 +22,6 @@ extern void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef,
                                                          JSObjectRef,
                                                          JSValueRef *);
 
-#ifdef __APPLE__
-typedef dispatch_group_t Task;
-static Task start_task(void (*fn)(void *), void *arg) {
-  Task task = dispatch_group_create();
-  dispatch_group_async_f(
-      task, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), arg, fn);
-  return task;
-}
-static void wait_task(Task task) {
-  dispatch_group_wait(task, DISPATCH_TIME_FOREVER);
-  dispatch_release(task);
-}
-#else
 typedef struct {
   pthread_t thread;
   void (*fn)(void *);
@@ -54,8 +38,16 @@ static Task start_task(void (*fn)(void *), void *arg) {
     abort();
   task->fn = fn;
   task->arg = arg;
-  if (pthread_create(&task->thread, NULL, enter_task, task))
+  // The macOS default of 512 KB is too small for deeply recursive tests.
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, 8 << 20))
     abort();
+#ifdef __APPLE__
+  pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+#endif
+  if (pthread_create(&task->thread, &attr, enter_task, task))
+    abort();
+  pthread_attr_destroy(&attr);
   return task;
 }
 static void wait_task(Task task) {
@@ -63,11 +55,9 @@ static void wait_task(Task task) {
     abort();
   free(task);
 }
-#endif
 
 // JSC can suspend and scan VM threads between runs. Blood workers also
-// enter Go, which switches stacks. Only enter the VM from a separate system
-// thread, even on macOS where synchronous dispatch might run inline.
+// enter Go, which switches stacks. Only enter the VM from a separate thread.
 static void on_vm_thread(void (*fn)(void *), void *arg) {
   wait_task(start_task(fn, arg));
 }
@@ -85,6 +75,7 @@ typedef struct {
   JSValueRef links;
   Module *modules;
   size_t count;
+  int bundled;
   char *text;
 } File;
 
@@ -127,10 +118,17 @@ static void reset(File *f) {
     on_vm_thread(release, f);
 }
 
-uintptr_t bt_create(void) {
+static void set_options(void) {
   // Go owns the signals that JSC uses to stop JIT code. Poll in loops instead,
   // so the time limit still ends them. JSC reads this before its first VM.
   setenv("JSC_usePollingTraps", "1", 1);
+  // The default for embedders collects garbage from the first megabyte on.
+  setenv("JSC_smallHeapSize", "67108864", 0);
+}
+
+uintptr_t bt_create(void) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, set_options);
   File *f = calloc(1, sizeof *f);
   if (!f)
     abort();
@@ -176,21 +174,7 @@ static int64_t error(File *f, const char *reason) {
   return -(int64_t)strlen(f->text);
 }
 
-// Positive byte count for the JSON import list, negative for diagnostics.
-int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
-                 size_t len) {
-  if (len > INT32_MAX || slot > f->count)
-    return error(f, "Invalid module size or slot");
-  free(f->text);
-  f->text = NULL;
-  if (!f->starting && !f->ctx)
-    f->starting = start_task(boot, f);
-  char *s = strndup(path, n);
-  char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count, &f->text);
-  if (!code) {
-    free(s);
-    return -(int64_t)strlen(f->text);
-  }
+static void install(File *f, size_t slot, const char *path, const char *code) {
   if (slot == f->count) {
     f->modules = realloc(f->modules, ++f->count * sizeof(Module));
     if (!f->modules)
@@ -206,8 +190,47 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
                code) < 0)
     abort();
   f->modules[slot] = (Module){JSStringCreateWithUTF8CString(body),
-                              JSStringCreateWithUTF8CString(s), NULL};
+                              JSStringCreateWithUTF8CString(path), NULL};
   free(body);
+}
+
+static void begin(File *f) {
+  if (!f->starting && !f->ctx)
+    f->starting = start_task(boot, f);
+}
+
+// Load a new file and its imports as one script. Returns the number of modules
+// compiled for it, or -1 if they have to be built one by one.
+int64_t bt_bundle(File *f, const char *path, size_t n) {
+  begin(f);
+  char *s = strndup(path, n);
+  int compiled = 0;
+  char *code = bt_bundle_script(s, &compiled);
+  if (code) {
+    s[strcspn(s, "\n")] = 0;
+    install(f, 0, s, code);
+    f->bundled = 1;
+  }
+  free(code);
+  free(s);
+  return code ? compiled : -1;
+}
+
+// Positive byte count for the JSON import list, negative for diagnostics.
+int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
+                 size_t len) {
+  if (len > INT32_MAX || slot > f->count)
+    return error(f, "Invalid module size or slot");
+  free(f->text);
+  f->text = NULL;
+  begin(f);
+  char *s = strndup(path, n);
+  char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count, &f->text);
+  if (!code) {
+    free(s);
+    return -(int64_t)strlen(f->text);
+  }
+  install(f, slot, s, code);
   free(code);
   free(s);
   return (int64_t)strlen(f->text);
@@ -243,10 +266,23 @@ static JSObjectRef function(JSContextRef ctx, JSStringRef code, JSStringRef url,
   return fn;
 }
 
+// The VMs of a process share the source of implicit class constructors. JSC
+// can crash if several VMs compile their first class at the same time.
+static _Thread_local JSContextRef first;
+static void compile_classes(void) {
+  JSStringRef code = JSStringCreateWithUTF8CString(
+      "(() => { class A {} class B extends A {} new B })()");
+  JSEvaluateScript(first, code, NULL, NULL, 1, NULL);
+  JSStringRelease(code);
+}
+
 static void boot(void *opaque) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
   File *f = opaque;
   JSValueRef err = NULL;
   JSGlobalContextRef ctx = f->ctx = JSGlobalContextCreate(NULL);
+  first = ctx;
+  pthread_once(&once, compile_classes);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
     JSObjectRef initialize = function(ctx, code, NULL, 0, NULL, &err);
@@ -320,9 +356,10 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   return result(f, report, 0);
 }
 
+enum { FRESH, HOT, ONCE };
 typedef struct {
   File *file;
-  uint32_t hot;
+  uint32_t mode;
   const char *filter, *links;
   size_t filter_len, links_len;
   int64_t result;
@@ -338,17 +375,40 @@ static void run_js(void *opaque) {
   run->result = invoke(f, run->filter, run->filter_len, run->links,
                        run->links_len);
   JSContextGroupClearExecutionTimeLimit(vm);
-  if (!run->hot || run->result <= 0)
+  if (run->mode == FRESH || (run->mode == HOT && run->result <= 0))
     release(f);
 }
 
-int64_t bt_run(File *f, uint32_t hot, const char *filter, size_t n,
+static char *path_of(File *f) {
+  size_t cap = JSStringGetMaximumUTF8CStringSize(f->modules[0].url);
+  char *path = malloc(cap);
+  if (!path)
+    abort();
+  JSStringGetUTF8CString(f->modules[0].url, path, cap);
+  return path;
+}
+
+// Skip destroying VMs and caches that the system reclaims at once.
+void bt_quit(int32_t status) { _exit(status); }
+
+int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
                const char *links, size_t len) {
   free(f->text);
   f->text = NULL;
   join_boot(f);
-  Run run = {f, hot, filter, links, n, len, 0};
+  Run run = {f, mode, filter, links, n, len, 0};
   on_vm_thread(run_js, &run);
+  // Nothing waits for this teardown if the process exits first.
+  if (mode == ONCE && f->ctx)
+    f->starting = start_task(release, f);
+  if (f->bundled && run.result && f->text && !strstr(f->text, "\"failed\":0")) {
+    char *url = path_of(f), *text = bt_locate(url, f->text);
+    free(url);
+    free(f->text);
+    f->text = text;
+    int64_t len = (int64_t)strlen(text);
+    return run.result < 0 ? -len : len;
+  }
   return run.result;
 }
 

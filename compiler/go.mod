@@ -6,6 +6,5 @@ require (
 	github.com/bmatcuk/doublestar/v4 v4.9.1
 	github.com/evanw/esbuild v0.27.3
 	github.com/titanous/json5 v1.0.0
+	golang.org/x/sys v0.0.0-20220715151400-c0bba94af5f8
 )
-
-require golang.org/x/sys v0.0.0-20220715151400-c0bba94af5f8 // indirect
