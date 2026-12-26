@@ -94,6 +94,7 @@ typedef struct {
   int bundled;
   int selector;
   int pooled;
+  double vitest_deadline;
   char *text;
 } File;
 
@@ -154,15 +155,43 @@ static void reset(File *f) {
 // All realms use the same epoch. Wall clock adjustments after startup
 // must not affect elapsed time.
 static struct timespec perf_start, perf_origin;
+static double elapsed_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (t.tv_sec - perf_start.tv_sec) * 1000.0 +
+         (t.tv_nsec - perf_start.tv_nsec) / 1000000.0;
+}
+
 static JSValueRef host_time(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                             size_t argc, const JSValueRef args[], JSValueRef *err) {
-  struct timespec t = perf_origin;
-  if (!argc || !JSValueToBoolean(ctx, args[0])) {
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    t.tv_sec -= perf_start.tv_sec;
-    t.tv_nsec -= perf_start.tv_nsec;
-  }
-  return JSValueMakeNumber(ctx, t.tv_sec * 1000.0 + t.tv_nsec / 1000000.0);
+  if (argc && JSValueToBoolean(ctx, args[0]))
+    return JSValueMakeNumber(ctx, perf_origin.tv_sec * 1000.0 +
+                                      perf_origin.tv_nsec / 1000000.0);
+  return JSValueMakeNumber(ctx, elapsed_ms());
+}
+
+// A Vitest file can execute many callbacks in one JSC microtask checkpoint.
+// Keep a host guard even for disabled timeouts. Shorter limits are enforced
+// by the runner so a slow test can fail without losing the rest of the file.
+static JSValueRef begin_callback(JSContextRef ctx, JSObjectRef fn,
+                                 JSObjectRef self, size_t argc,
+                                 const JSValueRef args[], JSValueRef *err) {
+  double now = elapsed_ms();
+  double ms = argc ? JSValueToNumber(ctx, args[0], err) : 0;
+  running_file->vitest_deadline = now + (ms > 5000 ? ms : 5000);
+  return JSValueMakeNumber(ctx, now);
+}
+
+static bool should_terminate(JSContextRef ctx, void *data) {
+  File *f = data;
+  double remaining = f->vitest_deadline - elapsed_ms();
+  if (remaining <= 0)
+    return true;
+  // A new test or hook started since the last watchdog check.
+  double seconds = remaining < 5000 ? remaining / 1000 : 5.0;
+  JSContextGroupSetExecutionTimeLimit(JSContextGetGroup(ctx), seconds,
+                                      should_terminate, f);
+  return false;
 }
 
 static pthread_once_t options_once = PTHREAD_ONCE_INIT;
@@ -612,7 +641,8 @@ static void bootstrap(File *f, JSContextGroupRef group) {
   JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
-    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime", "systemCall", "binaryCall", "heapCall"};
+    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime",
+                          "systemCall", "binaryCall", "heapCall", "beginCallback"};
     const size_t count = sizeof args / sizeof *args;
     JSObjectRef initialize = function(ctx, code, NULL, count, args, &err);
     if (initialize) {
@@ -623,7 +653,8 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           JSObjectMakeFunctionWithCallback(ctx, NULL, host_time),
           JSObjectMakeFunctionWithCallback(ctx, NULL, system_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, binary_call),
-          JSObjectMakeFunctionWithCallback(ctx, NULL, heap_call)};
+          JSObjectMakeFunctionWithCallback(ctx, NULL, heap_call),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, begin_callback)};
       _Static_assert(sizeof host / sizeof *host == sizeof args / sizeof *args,
                      "Host argument count must match the runtime bootstrap");
       JSValueRef fn =
@@ -663,8 +694,7 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
     return result(f, err, 1);
   if (!tick || !JSValueIsObject(ctx, tick))
     return 0;
-  struct timespec start, now;
-  clock_gettime(CLOCK_MONOTONIC, &start);
+  double queue_deadline = elapsed_ms() + 5000;
   for (;;) {
     JSValueRef value = JSObjectCallAsFunction(ctx, (JSObjectRef)tick, NULL, 0,
                                                NULL, &err);
@@ -677,11 +707,11 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
       return result(f, err, 1);
     if (delay < 0)
       return 0;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    double elapsed = (now.tv_sec - start.tv_sec) * 1000.0 +
-                     (now.tv_nsec - start.tv_nsec) / 1000000.0;
-    if (!(elapsed + delay <= 5000))
-      return error(f, "Timer queue exceeded the five-second limit");
+    double deadline = f->vitest_deadline ? f->vitest_deadline : queue_deadline;
+    if (!(elapsed_ms() + delay <= deadline))
+      return error(f, f->vitest_deadline
+                          ? "Timer queue exceeded the Vitest callback limit"
+                          : "Timer queue exceeded the five-second limit");
     if (delay > 0) {
       long ms = (long)delay;
       struct timespec pause = {ms / 1000, (ms % 1000) * 1000000};
@@ -865,7 +895,8 @@ static void run_js(void *opaque) {
   if (!f->ctx)
     bootstrap(f, worker ? worker->group : NULL);
   JSContextGroupRef vm = JSContextGetGroup(f->ctx);
-  JSContextGroupSetExecutionTimeLimit(vm, 5.0, NULL, NULL);
+  f->vitest_deadline = 0;
+  JSContextGroupSetExecutionTimeLimit(vm, 5.0, should_terminate, f);
   running_file = f;
   run->result = invoke(f, run->filter, run->filter_len, run->links,
                        run->links_len);
