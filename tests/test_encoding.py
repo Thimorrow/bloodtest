@@ -1,5 +1,7 @@
-"""UTF-8 globals in the built native CLI. Run after make."""
+"""Text codecs in the built native CLI. Run after make."""
 
+import json
+import subprocess
 import unittest
 
 if __package__:
@@ -41,6 +43,42 @@ class NativeEncoding(unittest.TestCase):
             passed=2,
         )
 
+    def test_single_and_double_byte_codecs(self):
+        source = r"""
+          function samples() {
+            const out = [];
+            for (const label of ["Windows-1251", "cp1251", "latin1", "big5", "shift-jis", "sjis"]) {
+              const d = new TextDecoder(label);
+              const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+              out.push(d.encoding, d.decode(bytes));
+              for (const lead of [0x81, 0x82, 0xa6, 0xc1, 0xe1, 0xfc]) {
+                let result = "";
+                for (const tail of [0, 31, 32, 63, 64, 65, 127, 128, 160, 202, 254, 255]) {
+                  result += d.decode(Uint8Array.of(lead), {stream: true});
+                  result += d.decode(Uint8Array.of(tail));
+                }
+                out.push(result);
+              }
+            }
+            return out;
+          }
+        """
+        ref = subprocess.check_output(
+            ["node", "-e", source + "console.log(JSON.stringify(samples()))"],
+            text=True, timeout=10,
+        )
+        self.check(source + """
+            test("matches ICU", () => expect(samples()).toEqual(REFERENCE));
+            test("fatal errors and caller-controlled chunking", () => {
+              const d = new TextDecoder("big5", {fatal:true});
+              expect(d.decode(Uint8Array.of(167), {stream:true})).toBe("");
+              expect(d.decode(Uint8Array.of(65,166,110))).toBe("你好");
+              expect(() => d.decode(Uint8Array.of(167))).toThrow(TypeError);
+              expect(d.decode(Uint8Array.of(65))).toBe("A");
+              expect(() => d.decode(Uint8Array.of(167,0))).toThrow(TypeError);
+            });
+        """.replace("REFERENCE", json.dumps(json.loads(ref))), passed=2)
+
     def test_decode(self):
         self.check(
             r"""
@@ -56,7 +94,7 @@ class NativeEncoding(unittest.TestCase):
               expect(d.decode(new Uint16Array(b.buffer, 2, 1))).toBe("é");
               expect(d.decode(new DataView(b.buffer, 2, 3))).toBe("éC");
               expect(() => d.decode([65])).toThrow(TypeError);
-              for (const label of ["", "latin1", "utf-16", "\u00a0utf8"])
+              for (const label of ["", "unknown", "utf-16", "\u00a0utf8"])
                 expect(() => new TextDecoder(label)).toThrow(RangeError);
             });
             test("one replacement per malformed prefix", () => {

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added native AVA hooks, parallel tests and macros. Extended `Buffer` integer reads and added legacy text decoders loaded on demand.
 - Extended native Jest and Deno globals and added URL, URLSearchParams and module-relative file URL support to BloodJS.
 - Added explicit Mocha globals via `--framework mocha`, file identity for native adapters, more Node assertions and JavaScript `using` declarations.
 - Extended native Vite configuration with environment files, assets, CSS module names, package resolution options and in-source tests.

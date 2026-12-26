@@ -98,19 +98,38 @@ function createEncoding() {
       throw TypeError("Expected an options object");
     return value;
   }
-  function decoder() {
+  function decoder(loadTables) {
     const utf8 =
       /^[\t\n\f\r ]*(?:utf-?8|unicode-1-1-utf-8|unicode11utf8|(?:x-)?unicode20utf8)[\t\n\f\r ]*$/i;
+    function legacy(name) {
+      switch (name.toLowerCase().replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")) {
+        case "cp1251": case "x-cp1251": case "windows-1251":
+          return "windows-1251";
+        case "ascii": case "us-ascii": case "cp1252": case "x-cp1252":
+        case "windows-1252": case "iso-8859-1": case "latin1":
+          return "windows-1252";
+        case "big5": case "big5-hkscs": case "cn-big5": case "csbig5": case "x-x-big5":
+          return "big5";
+        case "csshiftjis": case "ms932": case "ms_kanji": case "shift-jis":
+        case "shift_jis": case "sjis": case "windows-31j": case "x-sjis":
+          return "shift_jis";
+        default: throw RangeError("Unsupported encoding: " + name);
+      }
+    }
     return class TextDecoder {
       #encoding = "utf-8";
       #fatal;
       #ignoreBOM;
       #pending;
+      #table;
       constructor(label = "utf-8", opts) {
         const name = `${label}`;
         this.#fatal = !!options(opts)?.fatal;
         this.#ignoreBOM = !!opts?.ignoreBOM;
-        if (!utf8.test(name)) throw RangeError("Unsupported encoding: " + name);
+        if (!utf8.test(name)) {
+          this.#encoding = legacy(name);
+          this.#table = loadTables()[this.#encoding];
+        }
       }
       get encoding() {
         return this.#encoding;
@@ -124,6 +143,7 @@ function createEncoding() {
       decode(input = undefined, opts) {
         const bytes = asBytes(input);
         const stream = !!options(opts)?.stream;
+        if (this.#table) return this.#legacy(bytes, stream);
         const state = this.#pending ?? {
           needed: 0,
           lower: 0x80,
@@ -174,8 +194,38 @@ function createEncoding() {
         if (!stream && state.needed) points.push(this.#invalid());
         return result + String.fromCodePoint(...points);
       }
+      #legacy(bytes, stream) {
+        const { singles, trails } = this.#table;
+        let row = this.#pending;
+        this.#pending = undefined;
+        let out = "";
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          let char;
+          if (row) {
+            char = row[b];
+            row = undefined;
+            if (char === "\uffff") {
+              // The invalid prefix ends before this byte. Reprocess it.
+              i--;
+              char = "\ufffd";
+            }
+          } else {
+            char = singles[b];
+            if (char === "\uffff") {
+              row = trails[b];
+              continue;
+            }
+          }
+          if (char === "\ufffd") this.#invalid();
+          out += char;
+        }
+        if (stream) this.#pending = row;
+        else if (row) out += String.fromCharCode(this.#invalid());
+        return out;
+      }
       #invalid() {
-        if (this.#fatal) throw TypeError("Invalid UTF-8");
+        if (this.#fatal) throw TypeError("Invalid " + this.#encoding.toUpperCase());
         return 0xfffd;
       }
     };

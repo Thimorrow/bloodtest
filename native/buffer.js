@@ -79,6 +79,27 @@ function createBuffer() {
     return written === out.length ? out : out.subarray(0, written);
   }
 
+  function readInteger(bytes, offset, length, little, signed) {
+    if (typeof length !== "number" || typeof offset !== "number")
+      throw Object.assign(TypeError("Expected numeric offset and byteLength"), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    if (!Number.isInteger(length) || length < 1 || length > 6)
+      throw Object.assign(RangeError("Invalid byteLength"), { code: "ERR_OUT_OF_RANGE" });
+    if (length > bytes.length)
+      throw Object.assign(RangeError("Attempt to access memory outside buffer bounds"), {
+        code: "ERR_BUFFER_OUT_OF_BOUNDS",
+      });
+    if (!Number.isInteger(offset) || offset < 0 || offset > bytes.length - length)
+      throw Object.assign(RangeError("Invalid offset"), { code: "ERR_OUT_OF_RANGE" });
+    // Multiplication keeps the high bits of 40- and 48-bit readings.
+    let value = 0;
+    for (let i = 0; i < length; i++)
+      value = value * 256 + bytes[offset + (little ? length - 1 - i : i)];
+    if (signed && value >= 2 ** (length * 8 - 1)) value -= 2 ** (length * 8);
+    return value;
+  }
+
   class Buffer extends Uint8Array {
     static from(value, encodingOrOffset, length) {
       if (typeof value === "string")
@@ -214,5 +235,22 @@ function createBuffer() {
       return result;
     }
   }
+  for (const signed of [false, true])
+    for (const little of [false, true]) {
+      const base = signed ? "readInt" : "readUInt";
+      const order = little ? "LE" : "BE";
+      for (const size of [0, 1, 2, 4]) {
+        if (size === 1 && little) continue;
+        const name = base + (size ? size * 8 : "") + (size === 1 ? "" : order);
+        const fn = size
+          ? function (offset = 0) { return readInteger(this, offset, size, little, signed); }
+          : function (offset, length) { return readInteger(this, offset, length, little, signed); };
+        Object.defineProperty(fn, "name", { value: name });
+        const descriptor = { value: fn, writable: true, configurable: true };
+        Object.defineProperty(Buffer.prototype, name, descriptor);
+        if (!signed)
+          Object.defineProperty(Buffer.prototype, name.replace("UInt", "Uint"), descriptor);
+      }
+    }
   return Buffer;
 }

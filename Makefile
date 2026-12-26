@@ -41,7 +41,7 @@ node_modules/.bloodtest: package.json package-lock.json
 	npm ci --ignore-scripts --no-audit --no-fund
 	touch $@
 
-build/runtime.h: $(wildcard native/*.js) native/embed.mjs node_modules/.bloodtest
+build/runtime.h: $(wildcard native/*.js native/*.mjs) node_modules/.bloodtest
 	mkdir -p build
 	node native/embed.mjs
 

@@ -50,6 +50,21 @@ class NativeBuffer(unittest.TestCase):
                 }
               }
               const raw = Buffer.from([0xfb, 0xff, 0xe2, 0x82, 65, 0]);
+              for (const signed of ["UInt", "Uint", "Int"]) {
+                for (const order of ["BE", "LE"]) {
+                  for (let width = 1; width <= 6; width++) {
+                    for (let i = 0; i + width <= raw.length; i++) {
+                      const base = "read" + signed;
+                      results.push(raw[base + order](i, width));
+                      if ([1, 2, 4].includes(width))
+                        results.push(raw[base + (width * 8) + (width === 1 ? "" : order)](i));
+                    }
+                  }
+                }
+              }
+              for (const args of [[0, 0], [1, 6], [0, 7], [0, 1.2], [], [null, 2], [0, "2"]]) {
+                try { raw.readUintBE(...args); } catch (e) { results.push(e.name, e.code); }
+              }
               for (const e of ["utf8", "hex", "base64", "base64url", "latin1", "ascii", "binary", "utf-16le"])
                 for (let i = 0; i <= raw.length; i++)
                   results.push(raw.toString(e, -1, i), raw.toString(e, i, 99));
@@ -82,6 +97,10 @@ class NativeBuffer(unittest.TestCase):
               expect([...a]).toEqual([1, 2, 9, 4]);
               expect([...copy]).toEqual([2, 3]);
               expect(() => Buffer.from(a.buffer, 2, 3)).toThrow(RangeError);
+              expect(b.readUintBE(0, 2)).toBe(521);
+              expect(b.readUInt16LE()).toBe(2306);
+              expect(() => b.readUintBE(0, 3)).toThrow(RangeError);
+              expect(() => b.readInt8(-1)).toThrow(RangeError);
             });
             test("unsupported inputs fail explicitly", () => {
               expect(() => Buffer.alloc(-1)).toThrow(RangeError);

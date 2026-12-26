@@ -1,5 +1,6 @@
 import { build, transform } from "esbuild";
 import { readFileSync, writeFileSync } from "node:fs";
+import { decoderTables } from "./encoding-tables.mjs";
 
 const source = (name) => readFileSync(`native/${name}.js`, "utf8");
 async function compact(code) {
@@ -86,6 +87,13 @@ for (const [name, pkg] of [
     `"use strict"; return function() { const module = {exports:{}};\n${bundle.outputFiles[0].text}\nreturn module.exports; }`,
   );
 }
+// Preserve the JSON control escapes. A JS minifier can turn these into
+// literal control bytes which are illegal universal characters in C.
+const tableSource = JSON.stringify(decoderTables()).replace(
+  /[\u007f-\uffff]/g,
+  c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+);
+library("loadDecoderTables", "const tables = " + tableSource + "; return () => tables;");
 runtime += "\n" + source("runtime");
 writeFileSync(
   "build/runtime.h",
