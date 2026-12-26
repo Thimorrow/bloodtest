@@ -1218,6 +1218,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           return value;
         },
         (url) => urlModule().fileURLToPath(url),
+        sharpBinding,
       );
     if (name === "node:http" || name === "node:https" || name === "node:http2")
       return (http ??= loadHTTP(framework("node:events")))[name.slice(5)];
