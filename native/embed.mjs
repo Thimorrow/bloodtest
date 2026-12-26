@@ -31,6 +31,7 @@ function library(name, code) {
 }
 for (const [file, name] of [
   ["mocks", "createMocks"],
+  ["fake-timers", "createFakeTimers"],
   ["web", "createWeb"],
   ["encoding", "createEncoding"],
   ["node-test", "createNodeTest"],
@@ -39,6 +40,7 @@ for (const [file, name] of [
   ["url", "createURL"],
   ["path", "createPath"],
   ["buffer", "createBuffer"],
+  ["fs", "createFS"],
   ["crypto", "createCrypto"],
 ]) {
   library(

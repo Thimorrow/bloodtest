@@ -12,6 +12,10 @@ function createMockApi(Match, equal) {
     deleteProperty: Reflect.deleteProperty,
   };
   let mocks;
+  let host;
+  function timers() {
+    return (host.fake ??= createFakeTimers(vi, host, load()));
+  }
   function load() {
     return (mocks ??= createMocks(vi, intrinsics));
   }
@@ -25,13 +29,23 @@ function createMockApi(Match, equal) {
     mocks?.restoreAllMocks();
   }
   function restoreFileState() {
-    mocks?.restoreFileState();
+    try {
+      host.fake?.useRealTimers();
+    } finally {
+      mocks?.restoreFileState();
+    }
   }
   // Fail on every missing feature, even behind an optional call.
   function guard(target, name) {
     return new Proxy(Object.freeze(target), {
       get(object, key) {
-        if (typeof key === "string" && !(key in object) && key !== "toJSON")
+        // Chainable timer methods also return vi through promises.
+        if (
+          typeof key === "string" &&
+          !(key in object) &&
+          key !== "toJSON" &&
+          key !== "then"
+        )
           throw Error(
             name + "." + key + " is unsupported. Use the project's runner.",
           );
@@ -55,6 +69,20 @@ function createMockApi(Match, equal) {
         resetAllMocks,
         restoreAllMocks,
         ...(vitest && {
+          useFakeTimers: (options) => timers().useFakeTimers(options),
+          useRealTimers: () => timers().useRealTimers(),
+          isFakeTimers: () => timers().isFakeTimers(),
+          getTimerCount: () => timers().getTimerCount(),
+          clearAllTimers: () => timers().clearAllTimers(),
+          setSystemTime: (time) => timers().setSystemTime(time),
+          getMockedSystemTime: () => timers().getMockedSystemTime(),
+          getRealSystemTime: () => host.now(),
+          advanceTimersByTime: (ms) => timers().advanceTimersByTime(ms),
+          advanceTimersByTimeAsync: (ms) =>
+            timers().advanceTimersByTimeAsync(ms),
+          runAllTimers: () => timers().runAllTimers(),
+          runAllTimersAsync: () => timers().runAllTimersAsync(),
+          waitFor: (fn, options) => timers().waitFor(fn, options),
           stubGlobal: (key, value) => load().stub("global", root, key, value),
           unstubAllGlobals: () => load().restoreChanges("global"),
           stubEnv: (key, value) =>
@@ -162,6 +190,11 @@ function createMockApi(Match, equal) {
     });
 
   return {
+    beginTimers(state) {
+      // A detached real callback can install a clock after file cleanup.
+      host?.fake?.useRealTimers();
+      host = installTimers(state);
+    },
     vi,
     jest,
     mock,

@@ -432,8 +432,8 @@ class NativeMocks(unittest.TestCase):
 
     def test_unsupported_features_fail(self):
         cases = [
-            "vi.useFakeTimers()",
-            "vi.useFakeTimers?.()",
+            "jest.useFakeTimers()",
+            "jest.useFakeTimers?.()",
             "vi.mock('./dep')",
             "jest.mock('./dep')",
             "mock.module('./dep', () => ({}))",

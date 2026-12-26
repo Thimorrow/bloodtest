@@ -1,0 +1,234 @@
+// Both module spellings and fs.promises share this adapter. Promise methods
+// run on the VM thread and turn validation and host failures into rejections.
+function createFS(host, reads, fileURLToPath, getBuffer) {
+  function filename(path) {
+    if (typeof path !== "string") path = fileURLToPath(path);
+    if (path.includes("\0"))
+      throw Object.assign(TypeError("Invalid NUL in file path"), {
+        code: "ERR_INVALID_ARG_VALUE",
+      });
+    return path;
+  }
+
+  let recorded, seen;
+  function call(operation, path, mode) {
+    // Shared VMs switch reports between files. Record even failed probes so
+    // creating a missing fixture or directory invalidates the right test.
+    const current = reads();
+    if (recorded !== current) {
+      recorded = current;
+      seen = new Set();
+    }
+    if (!seen.has(path)) {
+      seen.add(path);
+      recorded.push(path);
+    }
+    try {
+      return host(operation, path, mode);
+    } catch (failure) {
+      if (!Array.isArray(failure)) throw failure;
+      const [code, errno, syscall] = failure;
+      throw Object.assign(Error(`${code}: ${syscall} '${path}'`), {
+        code, errno, syscall, path,
+      });
+    }
+  }
+
+  function options(value, ...allowed) {
+    if (value == null) return {};
+    if (typeof value === "string" && allowed.includes("encoding"))
+      return { encoding: value };
+    if (typeof value !== "object" || Array.isArray(value))
+      throw TypeError("Expected filesystem options");
+    for (const key of Object.keys(value))
+      if (!allowed.includes(key))
+        throw TypeError("Unsupported filesystem option: " + key);
+    return value;
+  }
+
+  function nameEncoding(encoding) {
+    if (encoding === "buffer") return (name) => getBuffer().from(name);
+    if (encoding != null && !/^utf-?8$/i.test(encoding))
+      throw TypeError("Unsupported path encoding: " + encoding);
+    return (name) => name;
+  }
+
+  function readFileSync(path, opts) {
+    const { encoding, flag } = options(opts, "encoding", "flag");
+    if (flag !== undefined && flag !== "r")
+      throw TypeError("Only read-only flag 'r' is supported");
+    if (encoding != null && typeof encoding !== "string")
+      throw TypeError("Expected an encoding string");
+    const bytes = call("readFile", filename(path));
+    const data = getBuffer().from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (encoding == null) return data;
+    if (/^(binary|latin1)$/i.test(encoding)) {
+      let text = "";
+      for (let i = 0; i < data.length; i += 4096)
+        text += String.fromCharCode(...data.subarray(i, i + 4096));
+      return text;
+    }
+    return data.toString(encoding);
+  }
+
+  // POSIX mode type bits are the same on Darwin and Linux.
+  class FileType {
+    #type;
+    constructor(mode) { this.#type = mode & 0o170000; }
+    isFile() { return this.#type === 0o100000; }
+    isDirectory() { return this.#type === 0o040000; }
+    isSymbolicLink() { return this.#type === 0o120000; }
+    isBlockDevice() { return this.#type === 0o060000; }
+    isCharacterDevice() { return this.#type === 0o020000; }
+    isFIFO() { return this.#type === 0o010000; }
+    isSocket() { return this.#type === 0o140000; }
+  }
+
+  class Stats extends FileType {
+    constructor([mode, size, atimeMs, mtimeMs, ctimeMs, dev, ino, nlink, uid, gid]) {
+      super(mode);
+      Object.assign(this, {
+        mode, size, atimeMs, mtimeMs, ctimeMs, dev, ino, nlink, uid, gid,
+        atime: new Date(Math.round(atimeMs)),
+        mtime: new Date(Math.round(mtimeMs)),
+        ctime: new Date(Math.round(ctimeMs)),
+      });
+    }
+  }
+
+  function missing(error) {
+    return error.code === "ENOENT" || error.code === "ENOTDIR";
+  }
+
+  function statSync(path, opts) {
+    const { bigint = false, throwIfNoEntry = true } =
+      options(opts, "bigint", "throwIfNoEntry");
+    if (bigint !== false || typeof throwIfNoEntry !== "boolean")
+      throw TypeError("Unsupported stat options");
+    try {
+      return new Stats(call("stat", filename(path)));
+    } catch (error) {
+      if (throwIfNoEntry || !missing(error)) throw error;
+    }
+  }
+
+  class Dirent extends FileType {
+    constructor(name, parentPath, mode) {
+      super(mode);
+      this.name = name;
+      this.parentPath = parentPath;
+    }
+  }
+
+  function readdirSync(path, opts) {
+    const { encoding, withFileTypes = false, recursive = false } =
+      options(opts, "encoding", "withFileTypes", "recursive");
+    if (recursive !== false || typeof withFileTypes !== "boolean")
+      throw TypeError("Unsupported readdir options");
+    const encode = nameEncoding(encoding);
+    path = filename(path);
+    const entries = call("readdir", path);
+    entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    return entries.map(([name, mode]) =>
+      withFileTypes ? new Dirent(encode(name), path, mode) : encode(name),
+    );
+  }
+
+  const constants = Object.freeze({ F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 });
+  function accessSync(path, mode = constants.F_OK) {
+    if (!Number.isInteger(mode) || mode < 0 || mode > 7)
+      throw TypeError("Invalid access mode");
+    call("access", filename(path), mode);
+  }
+  function existsSync(path) {
+    try {
+      accessSync(path);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function realpathSync(path, opts) {
+    const encode = nameEncoding(options(opts, "encoding").encoding);
+    return encode(call("realpath", filename(path)));
+  }
+  realpathSync.native = realpathSync;
+
+  // Match a POSIX path component at a time. A standalone ** descends into
+  // real directories only, so symlinks cannot introduce traversal cycles.
+  function globSync(pattern, opts) {
+    const { cwd = "." } = options(opts, "cwd");
+    if (typeof pattern !== "string" || !pattern || /[\0\\[\]{}()!]/.test(pattern))
+      throw TypeError("Unsupported glob pattern");
+    const absolute = pattern.startsWith("/");
+    const root = filename(cwd) || ".";
+    const dirsOnly = pattern.endsWith("/");
+    const parts = pattern.split("/").filter((part) => part && part !== ".");
+    const append = (dir, name) => dir && !dir.endsWith("/") ? dir + "/" + name : dir + name;
+    let base = absolute ? "/" : "";
+    while (parts[0] === "..") {
+      base = append(base, parts.shift());
+    }
+    if (parts.includes("..") || parts.filter((p) => p === "**").length > 1)
+      throw TypeError("Unsupported glob pattern");
+    const matchers = parts.map((part) => {
+      if (part === "**") return null;
+      const source = part.replace(/[.+^$|]/g, "\\$&")
+        .replace(/\*+/g, ".*").replace(/\?/g, ".");
+      return new RegExp("^" + source + "$", "su");
+    });
+    const results = [];
+    function visit(relative, index, entries) {
+      const dir = absolute ? relative : relative ? append(root, relative) : root;
+      const part = parts[index];
+      if (part === undefined) {
+        if (statSync(dir, { throwIfNoEntry: false })?.isDirectory())
+          results.push(relative || ".");
+        return;
+      }
+      const last = index === parts.length - 1;
+      if (!last && !/[*?]/.test(part)) {
+        visit(append(relative, part), index + 1);
+        return;
+      }
+      try {
+        entries ??= readdirSync(dir, { withFileTypes: true });
+      } catch (error) {
+        if (missing(error)) return;
+        throw error;
+      }
+      if (part === "**") {
+        if (last) results.push(relative || ".");
+        else visit(relative, index + 1, entries);
+      }
+      const children = [];
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") && !part.startsWith(".")) continue;
+        if (part !== "**" && !matchers[index].test(entry.name)) continue;
+        const name = append(relative, entry.name);
+        if (entry.isDirectory() && (!last || part === "**"))
+          children.push(name);
+        else if (last && (!dirsOnly || entry.isDirectory()))
+          results.push(name);
+      }
+      for (const child of children.reverse())
+        visit(child, part === "**" ? index : index + 1);
+    }
+    visit(base, 0);
+    return results;
+  }
+
+  const promises = {
+    constants,
+    async readFile(...args) { return readFileSync(...args); },
+    async readdir(...args) { return readdirSync(...args); },
+    async stat(...args) { return statSync(...args); },
+    async access(...args) { return accessSync(...args); },
+    async realpath(...args) { return realpathSync(...args); },
+    async *glob(...args) { yield* globSync(...args); },
+  };
+  return {
+    promises, constants, Stats, Dirent, readFileSync, readdirSync, statSync,
+    accessSync, existsSync, realpathSync, globSync,
+  };
+}

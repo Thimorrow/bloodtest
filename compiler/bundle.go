@@ -43,9 +43,9 @@ type bundle struct {
 var frameworks = []string{
 	"vitest", "bun:test", "bloodtest", "@jest/globals", "@rstest/core",
 	"node:test", "node:assert", "node:assert/strict", "assert/strict", "ava", "mocha",
-	"node:fs", "node:url", "node:buffer", "node:crypto",
+	"node:fs", "node:fs/promises", "node:url", "node:buffer", "node:crypto",
 	"node:path", "node:path/posix", "node:process", "node:util",
-	"fs", "buffer", "crypto", "path", "path/posix", "url", "util", "assert",
+	"fs", "fs/promises", "buffer", "crypto", "path", "path/posix", "url", "util", "assert",
 }
 
 var bundles sync.Map // Entry path to *bundle, for error locations.

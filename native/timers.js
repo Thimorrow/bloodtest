@@ -1,6 +1,7 @@
 // One event queue per execution. The C host calls back once per timer so
 // JavaScriptCore drains all intervening promise jobs before the next timer.
-const clock = Date.now;
+const RealDate = Date;
+const clock = RealDate.now;
 let timerId = 0;
 function installTimers(state) {
   let timers;
@@ -21,7 +22,9 @@ function installTimers(state) {
     if (typeof callback !== "function")
       throw TypeError("Expected a timer callback");
     const ms = Math.trunc(+delay);
-    const wait = ms > 0 && ms <= 2147483647 ? ms : 1;
+    return enqueue(repeat, callback, ms > 0 && ms <= 2147483647 ? ms : 1, args);
+  }
+  function enqueue(repeat, callback, wait, args) {
     const id = ++timerId;
     timers ??= new Map();
     timers.set(id, {
@@ -40,5 +43,17 @@ function installTimers(state) {
     schedule(true, fn, delay, args);
   globalThis.clearTimeout = globalThis.clearInterval = (id) => {
     timers?.delete(Number(id));
+  };
+  // Keep the host scheduler available even while the globals are replaced.
+  return {
+    RealDate,
+    now: clock,
+    nextId: () => ++timerId,
+    setTimeout,
+    setInterval,
+    clearTimeout,
+    // A real host turn drains even deeply chained promise jobs, without
+    // sleeping for a millisecond per virtual timer.
+    turn: () => new Promise((resolve) => enqueue(false, resolve, 0, [])),
   };
 }

@@ -44,7 +44,7 @@ for (const name of ["URL", "URLSearchParams"])
 lazyGlobal("Buffer", () => (buffer ??= createBuffer()));
 // A test VM has its own environment. Never inherit secrets from the host.
 function cwd() {
-  const dir = readFile();
+  const dir = fsCall();
   if (dir === undefined) throw Error("Cannot determine working directory");
   return dir;
 }
@@ -574,7 +574,7 @@ function promiseMatcher(name) {
 }
 return function execute(filter, factories, links, selector) {
   const state = Object.create(null);
-  installTimers(state);
+  mocks.beginTimers(state);
   const emptyReport = () => ({
     passed: 0,
     failed: 0,
@@ -763,46 +763,8 @@ return function execute(filter, factories, links, selector) {
     afterAll,
   };
   installAsymmetric(expect, equal);
-  let node, extra, mocha, paths;
+  let node, extra, mocha, paths, fs;
   const modules = Object.create(null);
-  function existsSync(path) {
-    if (typeof path !== "string") {
-      try {
-        path = (urls ??= createURL()).fileURLToPath(path);
-      } catch {
-        return false;
-      }
-    }
-    if (path.includes("\0")) return false;
-    if (!report.reads.includes(path)) report.reads.push(path);
-    return readFile(path, true) === true;
-  }
-  function readFileSync(path, options) {
-    if (typeof path !== "string")
-      path = (urls ??= createURL()).fileURLToPath(path);
-    if (path.includes("\0")) throw TypeError("Invalid NUL in file path");
-    if (
-      options != null &&
-      typeof options !== "string" &&
-      (typeof options !== "object" ||
-        Object.keys(options).some((key) => key !== "encoding"))
-    )
-      throw TypeError("Only the encoding option is supported");
-    const encoding = typeof options === "string" ? options : options?.encoding;
-    if (!report.reads.includes(path)) report.reads.push(path);
-    const bytes = readFile(path);
-    if (typeof bytes === "string")
-      throw Object.assign(Error(bytes + ": cannot read " + path), {
-        code: bytes,
-        path,
-      });
-    const data = (buffer ??= createBuffer()).from(
-      bytes.buffer,
-      bytes.byteOffset,
-      bytes.byteLength,
-    );
-    return encoding == null ? data : data.toString(encoding);
-  }
   function framework(name) {
     if (Object.hasOwn(mocks.modules, name) || name === "@rstest/core") {
       const tools =
@@ -816,7 +778,15 @@ return function execute(filter, factories, links, selector) {
     if (name === "mocha") return (mocha ??= createMocha(api));
     if (name === "node:url") return (urls ??= createURL());
     if (name === "node:buffer") return { Buffer: (buffer ??= createBuffer()) };
-    if (name === "node:fs") return { readFileSync, existsSync };
+    if (name === "node:fs" || name === "node:fs/promises") {
+      fs ??= createFS(
+        fsCall,
+        () => report.reads,
+        (path) => (urls ??= createURL()).fileURLToPath(path),
+        () => (buffer ??= createBuffer()),
+      );
+      return name === "node:fs" ? fs : fs.promises;
+    }
     if (name === "node:process") return globalThis.process;
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
@@ -893,6 +863,7 @@ return function execute(filter, factories, links, selector) {
           "path/posix",
           "url",
           "fs",
+          "fs/promises",
           "buffer",
           "crypto",
           "util",

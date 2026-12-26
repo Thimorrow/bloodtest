@@ -64,6 +64,7 @@ static void on_vm_thread(void (*fn)(void *), void *arg) {
 }
 
 #include "node.h"
+#include "fs.h"
 
 typedef struct {
   JSStringRef source, url;
@@ -431,12 +432,12 @@ static void bootstrap(File *f, JSContextGroupRef group) {
   JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
-    const char *args[] = {"librarySource", "readFile", "cryptoCall"};
+    const char *args[] = {"librarySource", "fsCall", "cryptoCall"};
     JSObjectRef initialize = function(ctx, code, NULL, 3, args, &err);
     if (initialize) {
       JSValueRef host[] = {
           JSObjectMakeFunctionWithCallback(ctx, NULL, library_source),
-          JSObjectMakeFunctionWithCallback(ctx, NULL, read_file),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, fs_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, crypto_call)};
       JSValueRef fn =
           JSObjectCallAsFunction(ctx, initialize, NULL, 3, host, &err);
