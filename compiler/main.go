@@ -194,6 +194,19 @@ func transform(path, src string) (transformed result) {
 	if c := nativeJest.Load(); c != nil && c.environment.clientJS(path) {
 		loader = api.LoaderJSX
 	}
+	if config != nil && loader != api.LoaderJSON && strings.Contains(src, "globSync") && strings.Contains(src, "import") && within(config.root, path) && !config.externalDependency(path) {
+		code, inputs, err := expandFileImports(path, src, loader, config)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+		if inputs != nil {
+			src, loader = code, api.LoaderJS
+			for p := range probes {
+				inputs[p] = true
+			}
+			probes = inputs
+		}
+	}
 	if loader != api.LoaderJSON && strings.Contains(src, "glob") && globCall.MatchString(src) {
 		code, inputs, err := expandGlobs(path, src, loader, vitest.Load())
 		if err != nil {

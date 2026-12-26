@@ -1284,6 +1284,9 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         globals[key][mode] = (...args) => framework("mocha")[key][mode](...args);
   }
   function configure() {
+    // Dependencies that capture globalThis.console before the tests start
+    // must observe the same spies and reporter as bare console calls.
+    globalThis.console = modules["node:console"] ??= framework("node:console");
     // jsdom FileReader and Node-oriented helpers schedule immediate jobs.
     framework("node:timers");
     for (const key of Object.keys(settings.defines))
