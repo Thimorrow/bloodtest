@@ -1,0 +1,105 @@
+namespace bloodjs
+
+// A virtual module belongs to one file. It never consults a package manager,
+// changes a static binding or starts another runner.
+struct BunModule {
+    factory: Value,
+    namespace_id: Option<u64> = .None,
+    loading: bool = false,
+}
+
+priv fn Machine.bun_module_error(mut vm: Machine, message: str, line: u64) -> Issue {
+    vm.identity += 1
+    let error = Value { kind: Kind.Error, error_type: ErrorKind.Type, index: vm.identity, text: message.clone() }
+    Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
+}
+
+fn Machine.bun_module(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || args[0].kind != Kind.String {
+        fail vm.bun_module_error("mock(module, fn) requires a module name string", line)
+    }
+    if args.len() != 2 || args[1].kind != Kind.Function {
+        fail vm.bun_module_error("mock(module, fn) requires a function", line)
+    }
+    let spec = args[0].text
+    if spec.is_empty() || spec.starts_with(".") || spec.starts_with("/") || spec.contains(":") ||
+        spec.contains("\0") || host_module(spec) {
+        fail Issue { line, message: "Only virtual bare module names are supported by mock.module" }
+    }
+    for m in p.modules {
+        vm.spend_steps(1 + m.imports.len(), line)?
+        for imp in m.imports {
+            if imp.source == spec { fail Issue { line, message: "Cannot replace a statically imported module" } }
+        }
+    }
+    vm.charge(192 + spec.len(), line)?
+    let entry = BunModule { factory: args[1].clone() }
+    if vm.bun.modules.get_view(spec) is .Some(previous) {
+        if previous.loading { fail Issue { line, message: "Recursive module mock '$spec'" } }
+        entry.namespace_id = previous.namespace_id
+    }
+    // A factory or one of its exports may close over the current callback.
+    vm.escaped = true
+    if entry.namespace_id.is_some() {
+        if p.nodes[args[1].index].asynchronous() {
+            fail Issue { line, message: "Replacing a loaded module requires a synchronous factory" }
+        }
+        let _ = vm.bun_materialize(p, spec, move entry, line)?
+    } else { vm.bun.modules.insert(spec.clone(), entry) }
+    Value {}
+}
+
+priv fn Machine.bun_materialize(mut vm: Machine, p: Program, spec: str, move entry: BunModule, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if entry.loading { fail Issue { line, message: "Recursive module mock '$spec'" } }
+    let previous = vm.bun.modules.get_cloned(spec)
+    entry.loading = true
+    vm.bun.modules.insert(spec.clone(), entry.clone())
+    let committed = false
+    defer {
+        if !committed && previous is .Some(old) { vm.bun.modules.insert(spec.clone(), old.clone()) }
+    }
+    let exports = vm.call(p, entry.factory, [], line, true)?
+    if exports.kind != Kind.Object || vm.heap[exports.index].property("then").is_some() {
+        fail Issue { line, message: "Module mock factory must produce a plain non-thenable object" }
+    }
+    vm.escaped = true
+    let count = vm.heap[exports.index].properties.len()
+    vm.spend_steps(count * (65 - count.leading_zeros()), line)?
+    let id = if entry.namespace_id is .Some(existing) {
+        // Bun preserves namespace identity and the original export set.
+        for i in 0..count {
+            let item = vm.heap[exports.index].properties[i].clone()
+            if vm.heap[existing].property(item.name) is .Some(at) {
+                vm.heap[existing].properties[at].value = item.value
+            }
+        }
+        existing
+    } else {
+        let data = Record {}
+        let names: Vec<str> = []
+        for prop in vm.heap[exports.index].properties { names.push(prop.name.clone()) }
+        names.sort()
+        for key in names { data.append_field(key, vm.member(exports, key, line)?) }
+        vm.record(Kind.Namespace, move data, line)?.index
+    }
+    entry.loading = false
+    entry.namespace_id = .Some(id)
+    vm.bun.modules.insert(spec.clone(), entry)
+    committed = true
+    Value { kind: Kind.Namespace, index: id }
+}
+
+fn Machine.bun_import(mut vm: Machine, p: Program, spec: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.bun.running { fail Issue { line, message: "Dynamic imports require a running Bun callback" } }
+    let .Some(entry) = vm.bun.modules.get_cloned(spec) else {
+        fail Issue { line, message: "No virtual module registered for '$spec'" }
+    }
+    let result = try {
+        if entry.loading { fail Issue { line, message: "Recursive module mock '$spec'" } }
+        if entry.namespace_id is .Some(id) { Value { kind: Kind.Namespace, index: id } }
+        else { vm.bun_materialize(p, spec, move entry, line)? }
+    }
+    if result is .Err(error) && !error.thrown { fail error.clone() }
+    vm.bun_checkpoint(p, line)?
+    result?
+}
