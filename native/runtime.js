@@ -41,8 +41,33 @@ function lazyGlobal(name, load) {
       set,
     });
 }
+// The registry belongs to one VM and is cleared after every test file.
+// Keep object URLs in memory, even when the file host is read-only.
+let objectURLs;
+function objectURLKey(id) {
+  return String(id).split(/[?#]/, 1)[0];
+}
+function resolveObjectURL(id) {
+  const blob = objectURLs?.get(objectURLKey(id));
+  return blob?.slice(0, blob.size, blob.type);
+}
+function urlModule() {
+  if (urls) return urls;
+  const api = createURL();
+  api.URL.createObjectURL = (blob) => {
+    if (!(blob instanceof Blob))
+      throw Object.assign(TypeError("Expected a Blob"), {code: "ERR_INVALID_ARG_TYPE"});
+    const id = "blob:nodedata:" + cryptoModule().randomUUID();
+    (objectURLs ??= new Map()).set(id, blob);
+    return id;
+  };
+  api.URL.revokeObjectURL = (id) => {
+    objectURLs?.delete(objectURLKey(id));
+  };
+  return (urls = api);
+}
 for (const name of ["URL", "URLSearchParams"])
-  lazyGlobal(name, () => (urls ??= createURL())[name]);
+  lazyGlobal(name, () => urlModule()[name]);
 lazyGlobal("Buffer", () => (buffer ??= createBuffer()));
 let nodeCrypto;
 function cryptoModule() {
@@ -553,13 +578,25 @@ class Match {
     this.check(length === x, "to have length", x);
   }
   toContain(x) {
-    if (typeof this.x === "string" && typeof x !== "string")
+    const value = this.x;
+    if (typeof Node === "function" && value instanceof Node) {
+      if (!(x instanceof Node)) throw TypeError("Expected a DOM node");
+      return this.check(value.contains(x), "to contain node", x);
+    }
+    if (typeof DOMTokenList === "function" && value instanceof DOMTokenList) {
+      if (typeof x !== "string") throw TypeError("Expected a class name");
+      return this.check(value.contains(x), "to contain class", x);
+    }
+    if (typeof value === "string" && typeof x !== "string")
       throw TypeError("String containment requires a string");
-    this.check(
-      this.x instanceof Set ? this.x.has(x) : this.x.includes(x),
-      "to contain",
-      x,
-    );
+    if (value instanceof Set) return this.check(value.has(x), "to contain", x);
+    if (typeof value?.includes === "function")
+      return this.check(value.includes(x), "to contain", x);
+    if (typeof value?.[Symbol.iterator] !== "function")
+      throw TypeError("Expected a string, iterable or DOM node");
+    for (const item of value)
+      if (item === x) return this.check(true, "to contain", x);
+    this.check(false, "to contain", x);
   }
   toContainEqual(x) {
     for (const item of this.x)
@@ -964,7 +1001,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       bun ??= createBunTest(api, mocks, {
         hostTime, equal, show, AssertionPromise, createBunExpect, createBunMocks,
         state, timerIds: state.timerIds, track, heapCall,
-        url: () => (urls ??= createURL()),
+        url: urlModule,
         register(name, fn) {
           const previous = current.runnable;
           test(name, fn);
@@ -1014,7 +1051,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         now: hostTime,
         show,
         path: () => testPath,
-        fileURL: (path) => (urls ??= createURL()).pathToFileURL(path).href,
+        fileURL: (path) => urlModule().pathToFileURL(path).href,
         snapshots: (path, chunks) =>
           createAvaSnapshots(framework("node:fs").readFileSync(path), binaryCall, chunks),
       })).test;
@@ -1040,16 +1077,19 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "node:os") return systemModules().os;
     if (name === "node:dns") return systemModules().dns;
     if (name === "node:dns/promises") return systemModules().dns.promises;
-    if (name === "node:url") return (urls ??= createURL());
+    if (name === "node:url") return urlModule();
     if (name === "node:buffer")
-      return { Buffer: (buffer ??= createBuffer()), kMaxLength: 0xffffffff };
+      return {
+        Buffer: (buffer ??= createBuffer()), kMaxLength: 0xffffffff,
+        get Blob() { return Blob; }, get File() { return File; }, resolveObjectURL,
+      };
     if (name === "node:zlib")
       return createZlib(binaryCall, framework("node:stream"), buffer);
     if (name === "node:fs" || name === "node:fs/promises") {
       fs ??= createFS(
         fsCall,
         () => report.reads,
-        (path) => (urls ??= createURL()).fileURLToPath(path),
+        (path) => urlModule().fileURLToPath(path),
         () => (buffer ??= createBuffer()),
         () => framework("node:stream").Readable,
       );
@@ -1064,12 +1104,13 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           if (!value) throw Error("Unsupported import " + id);
           return value;
         },
-        (url) => (urls ??= createURL()).fileURLToPath(url),
+        (url) => urlModule().fileURLToPath(url),
       );
     if (name === "node:http" || name === "node:https" || name === "node:http2")
       return (http ??= loadHTTP(framework("node:events")))[name.slice(5)];
     if (name === "node:events")
       return (events ??= createEvents(log, realNextTick)).EventEmitter;
+    if (name === "node:stream/web") return (streams ??= loadStreams());
     if (name === "node:stream" || name === "node:stream/promises") {
       stream ??= createStream(
         (events ??= createEvents(log, realNextTick)),
@@ -1109,7 +1150,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     get() {
       deno ??= createDeno({
         collecting: () => collecting,
-        origin: () => (urls ??= createURL()).pathToFileURL(testPath).href,
+        origin: () => urlModule().pathToFileURL(testPath).href,
         diagnostic, filter, invoke, now: hostTime, state,
       });
       return (globalThis.Deno = deno.Deno);
@@ -1194,7 +1235,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   let cache = [];
   let importModule;
   let rstestModules;
-  let replacements;
+  let vitestModules;
   let jestModules;
   function jestRegistry() {
     return jestModules ??= createJestModules(framework("@jest/globals").jest, {
@@ -1237,6 +1278,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     const module = (cache[index] = { exports: {} });
     try {
       if (rstestModules) return rstestModules.initialize(index, module, canAwait);
+      if (vitestModules) return vitestModules.instantiate(index, module, canAwait);
       return initialize(index, module, canAwait);
     } catch (error) {
       // Partial exports are observable during a cycle, never after failure.
@@ -1244,19 +1286,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       throw error;
     }
   }
-  function initialize(index, module, canAwait) {
-    if (replacements?.has(index)) {
-      const replacement = hoisted(replacements.get(index));
-      if (!replacement || typeof replacement !== "object")
-        throw TypeError("vi.mock factory must return an exports object");
-      const exports = Object.defineProperties(
-        {},
-        Object.getOwnPropertyDescriptors(replacement),
-      );
-      if (!exports.__esModule)
-        Object.defineProperty(exports, "__esModule", { value: true });
-      return (module.exports = exports);
-    }
+  function initialize(index, module, canAwait, original = false) {
     function require(name, dynamic = false) {
       const stub = rstestModules?.find(index, name);
       if (stub) return stub.read();
@@ -1284,6 +1314,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "events",
           "stream",
           "stream/promises",
+          "stream/web",
           "zlib",
           "module",
           "http",
@@ -1302,6 +1333,11 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       )
         name = "node:" + name;
       if (jestModules?.wants(name)) return jestModules.get(name);
+      if (typeof name === "string" && name.startsWith("bloodtest:jest:virtual:")) {
+        const error = Error("Cannot resolve " + name.slice("bloodtest:jest:virtual:".length));
+        error.code = dynamic ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
+        throw error;
+      }
       const value = (modules[name] ??= framework(name));
       if (!value) throw Error("Unsupported import " + name);
       return value;
@@ -1330,22 +1366,37 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       });
       return rstestModules.request(index, ...args);
     };
-    require.dynamic = (name) =>
-      rstestModules?.find(index, name)?.dynamic() ??
-      jestModules?.dynamic(index, name) ??
-      (importModule ??= createImporter((target) => evaluations?.get(target)))(
-        links[index], require, name,
+    function importDependency(name) {
+      return (
+        rstestModules?.find(index, name)?.dynamic() ??
+        jestModules?.dynamic(index, name) ??
+        (importModule ??= createImporter((target) => evaluations?.get(target)))(
+          links[index], require, name, !!jestSettings && typeof name === "string" && name.endsWith(".cjs"),
+        )
       );
+    }
+    require.dynamic = (name) => {
+      if (vitestModules)
+        return Promise.resolve().then(() => vitestModules.prepare(links[index][name]))
+          .then(() => importDependency(name));
+      return importDependency(name);
+    };
     require.asyncModule = (start) => {
       if (!canAwait)
         throw Error("Static import of a module with top-level await is unsupported");
-      trackModule(index, start());
+      if (original) module.pending = start();
+      else trackModule(index, start());
     };
     if ((settings || jestSettings) && index === 0) require.sequence = (names) => {
       let i = 0;
       function next() {
         while (i < names.length) {
           const slot = links[index][names[i++]];
+          const wait = vitestModules?.prepare(slot);
+          if (wait) return wait.then(() => {
+            load(slot, true);
+            return evaluations?.get(slot);
+          }).then(next);
           load(slot, true);
           const pending = evaluations?.get(slot);
           if (pending) return pending.then(next);
@@ -1354,18 +1405,15 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       const pending = next();
       if (pending) trackModule(index, pending);
     };
-    require.mock = (name, factory) => {
-      const target = links[index][name];
-      if (
-        !collecting ||
-        typeof factory !== "function" ||
-        !Number.isInteger(target)
-      )
-        throw Error("Unsupported vi.mock registration for " + name);
-      if (cache[target])
-        throw Error("Module already loaded before vi.mock: " + name);
-      (replacements ??= new Map()).set(target, factory);
+    require.mock = (name, factory, delayed) => {
+      if (!collecting) throw Error("vi.mock must be registered before tests run");
+      vitestModules ??= createVitestModules({
+        links, load, cache, initialize, vi: mocks.vi, trackModule,
+        evaluation: (id) => evaluations?.get(id),
+      });
+      vitestModules.register(index, name, factory, delayed);
     };
+    require.prepareMocks = () => vitestModules.prepare(index);
     factories[index](globals, console)(module, module.exports, require);
     return module.exports;
   }
@@ -1529,6 +1577,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       }
       try {
         try {
+          objectURLs?.clear();
           node?.runner?.reset();
         } finally {
           mocks.restoreFileState();

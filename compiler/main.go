@@ -117,7 +117,7 @@ func transform(path, src string) result {
 		}
 		return vitest.Load().setupModule(file)
 	}
-	if svelteFile.MatchString(path) {
+	if usesSvelte(path) {
 		code, err := loadSvelte(path, src)
 		if err != nil {
 			return result{info: err.Error()}
@@ -299,7 +299,7 @@ func buildModule(options api.BuildOptions) result {
 	}
 	if mayHoist(code) {
 		var err error
-		code, imports, err = hoistVitest(code, imports, options.Stdin.Sourcefile)
+		code, imports, err = hoistVitest(code, imports, options.Stdin.Sourcefile, markers != nil)
 		if err != nil {
 			return result{info: err.Error()}
 		}

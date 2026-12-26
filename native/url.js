@@ -1,6 +1,5 @@
-// File and HTTP(S) URLs with ASCII hostnames or dotted IPv4. Converting a
-// file URL into a POSIX path is a separate, local-only operation.
-// Supports edits to pathname and searchParams.
+// This factory runs only when a test first requests a URL API. Parsing a
+// file URL is separate from permission to convert it to a local POSIX path.
 function createURL() {
   const text = (value) => `${value}`.replace(/[\ud800-\udfff]/gu, "\ufffd");
   const escape = (c) =>
@@ -30,8 +29,14 @@ function createURL() {
     return text(args[0]);
   }
 
+  let resetParams;
   class URLSearchParams {
     #pairs = [];
+    static {
+      resetParams = (params, query) => {
+        params.#pairs = new URLSearchParams(query).#pairs;
+      };
+    }
     constructor(init = "") {
       if (init == null) return;
       if (typeof init !== "object") {
@@ -128,33 +133,163 @@ function createURL() {
     }
   }
 
-  function authority(protocol, host) {
-    if (protocol === "file:") {
-      if (!host || host.toLowerCase() === "localhost") return ["", ""];
-      if (host.includes(":")) throw TypeError("A file URL cannot have a port");
-    }
-    const match = /^([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)(?::(\d*))?$/.exec(
-      host.toLowerCase(),
+  // A parse error is distinct from an exception in a caller's toString.
+  // Setters ignore invalid components, whereas href must reject them.
+  const invalid = Symbol("invalid URL");
+  function reject() {
+    throw invalid;
+  }
+  const clean = (s) => s.replace(/[\t\n\r]/g, "");
+  const defaultPort = {
+    "ftp:": "21",
+    "http:": "80",
+    "https:": "443",
+    "ws:": "80",
+    "wss:": "443",
+    "file:": "",
+  };
+  const special = (protocol) => Object.hasOwn(defaultPort, protocol);
+  const credentials = (s) =>
+    encode(s, /[\0- "#\/:;<=>?@\[\\\]^\x60{|}\x7f-\u{10ffff}]/gu);
+  const query = (s, protocol) =>
+    encode(
+      s,
+      special(protocol)
+        ? /[\0- "#'<>\x7f-\u{10ffff}]/gu
+        : /[\0- "#<>\x7f-\u{10ffff}]/gu,
     );
-    if (!match || /(?:^|\.)xn--/.test(match[1]))
-      throw TypeError("Invalid or unsupported URL host");
-    const [, name, port] = match;
-    // Refuse legacy numeric forms instead of mistaking them for DNS names.
-    if (/(?:^|\.)(?:\d+|0x[\da-f]*)$/.test(name)) {
-      const octets = name.split(".");
-      if (
-        octets.length !== 4 ||
-        octets.some((n) => !/^(?:0|[1-9]\d?\d?)$/.test(n) || +n > 255)
-      )
-        throw TypeError("Invalid or unsupported IPv4 address");
+  const fragment = (s) => encode(s, /[\0- "<>\x60\x7f-\u{10ffff}]/gu);
+
+  // The last number fills all remaining IPv4 octets. Earlier numbers
+  // occupy exactly one octet, including in the octal and hex forms.
+  function ipv4(domain) {
+    const name = domain.endsWith(".") ? domain.slice(0, -1) : domain;
+    const last = name.slice(name.lastIndexOf(".") + 1);
+    if (!/^(?:\d+|0x[\da-f]*)$/.test(last)) return domain;
+    const parts = name.split(".", 5);
+    if (parts.length > 4) reject();
+    let value = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!/^(?:0x[\da-f]*|0[0-7]*|[1-9]\d*)$/.test(part)) reject();
+      const n = part.startsWith("0x")
+        ? parseInt(part.slice(2) || "0", 16)
+        : parseInt(part, part[0] === "0" ? 8 : 10);
+      const shift = 8 * (3 - i);
+      if (i === parts.length - 1) {
+        if (n >= 2 ** (shift + 8)) reject();
+        value += n;
+      } else {
+        if (n > 255) reject();
+        value += n * 2 ** shift;
+      }
     }
-    if (+port > 65535) throw TypeError("Invalid URL port");
-    return [
-      name,
-      !port || +port === (protocol === "https:" ? 443 : 80)
-        ? ""
-        : String(+port),
-    ];
+    return [24, 16, 8, 0].map((n) => (value >>> n) & 255).join(".");
+  }
+
+  function ipv6(host) {
+    if (!host.endsWith("]") || host.length > 47) reject();
+    let raw = host.slice(1, -1);
+    if (raw.includes(".")) {
+      const at = raw.lastIndexOf(":");
+      const bytes = raw.slice(at + 1).split(".");
+      if (
+        at < 0 ||
+        bytes.length !== 4 ||
+        bytes.some((b) => !/^(?:0|[1-9]\d?\d?)$/.test(b) || +b > 255)
+      )
+        reject();
+      const word = (i) => (bytes[i] * 256 + Number(bytes[i + 1])).toString(16);
+      raw = raw.slice(0, at + 1) + word(0) + ":" + word(2);
+    }
+    const halves = raw.split("::");
+    if (halves.length > 2) reject();
+    const words = (s) =>
+      s
+        ? s.split(":").map((w) => {
+            if (!/^[\da-f]{1,4}$/i.test(w)) reject();
+            return parseInt(w, 16).toString(16);
+          })
+        : [];
+    const left = words(halves[0]),
+      right = words(halves[1]);
+    const gap = 8 - left.length - right.length;
+    if (halves.length === 2 ? gap < 1 : gap !== 0) reject();
+    const pieces = [...left, ...Array(gap).fill("0"), ...right];
+    // Compress only the first longest run, and never a single zero.
+    let start = -1,
+      length = 1;
+    for (let i = 0; i < 8;) {
+      const at = i;
+      while (i < 8 && pieces[i] === "0") i++;
+      if (i - at > length) {
+        start = at;
+        length = i - at;
+      }
+      i++;
+    }
+    if (start < 0) return "[" + pieces.join(":") + "]";
+    return (
+      "[" +
+      pieces.slice(0, start).join(":") +
+      "::" +
+      pieces.slice(start + length).join(":") +
+      "]"
+    );
+  }
+
+  function hostname(raw, protocol) {
+    if (raw.startsWith("[")) return ipv6(raw);
+    if (/[\0\t\n\r #\/:<>?@\[\\\]^|]/.test(raw)) reject();
+    if (!special(protocol)) return encode(raw, /[\0-\x1f\x7f-\u{10ffff}]/gu);
+    if (!raw && protocol === "file:") return "";
+    if (raw.includes("%")) {
+      try {
+        raw = decodeURIComponent(raw);
+      } catch (error) {
+        if (error instanceof URIError) reject();
+        throw error;
+      }
+    }
+    if (/[^\x00-\x7f]/.test(raw)) reject();
+    const domain = raw.toLowerCase();
+    if (!domain || /[\0- #%\/:<>?@\[\\\]^|\x7f]/.test(domain)) reject();
+    if (protocol === "file:" && domain === "localhost") return "";
+    return ipv4(domain);
+  }
+
+  function addressParts(value) {
+    const colon = value.indexOf(
+      ":",
+      value.startsWith("[") ? value.indexOf("]") + 1 : 0,
+    );
+    if (colon < 0) return [value, undefined];
+    if (colon === 0) reject();
+    return [value.slice(0, colon), value.slice(colon + 1)];
+  }
+
+  function portNumber(s, protocol) {
+    if (+s > 65535) reject();
+    const value = String(+s);
+    return value === defaultPort[protocol] ? "" : value;
+  }
+
+  function authority(url, raw) {
+    const at = raw.lastIndexOf("@");
+    if (at >= 0) {
+      if (url.protocol === "file:" || at === raw.length - 1) reject();
+      const info = raw.slice(0, at);
+      const colon = info.indexOf(":");
+      url.username = credentials(colon < 0 ? info : info.slice(0, colon));
+      if (colon >= 0) url.password = credentials(info.slice(colon + 1));
+      raw = raw.slice(at + 1);
+    }
+    const [host, port] = addressParts(raw);
+    url.hostname = hostname(host, url.protocol);
+    if (port !== undefined) {
+      if (url.protocol === "file:" || /\D/.test(port)) reject();
+      if (port) url.port = portNumber(port, url.protocol);
+    }
   }
 
   const drive = (part) => /^[a-z][:|]$/i.test(part);
@@ -177,142 +312,283 @@ function createURL() {
     return "/" + parts.join("/");
   }
 
-  function parse(args) {
-    if (!args.length) throw TypeError("Expected a URL");
-    // String conversion can run user code. Only parse failures become null.
+  function pathName(path, protocol) {
+    if (special(protocol)) path = path.replace(/\\/g, "/");
+    if (path[0] !== "/") path = "/" + path;
+    return normalize(
+      encode(path, /[\0- "#<>?^\x60{}\x7f-\u{10ffff}]/gu),
+      false,
+      protocol === "file:",
+    );
+  }
+
+  function parseURL(input, parent) {
+    let first = 0,
+      last = input.length;
+    while (first < last && input.charCodeAt(first) <= 32) first++;
+    while (last > first && input.charCodeAt(last - 1) <= 32) last--;
+    const raw = clean(input.slice(first, last));
+    const [, scheme, rest, search, hash] =
+      /^(?:([a-z][a-z0-9+.-]*:))?([^?#]*)(\?[^#]*)?(#.*)?$/is.exec(raw);
+    const protocol = scheme?.toLowerCase() ?? parent?.protocol;
+    if (!protocol || (!scheme && parent.opaque && raw[0] !== "#")) reject();
+    const file = protocol === "file:";
+    const standard = special(protocol);
+    const url = {
+      protocol,
+      username: "",
+      password: "",
+      hostname: file ? "" : null,
+      port: "",
+      path: "",
+      opaque: false,
+      query: query(search ?? "", protocol),
+      fragment: fragment(hash ?? ""),
+    };
+    if (scheme && !standard && !rest.startsWith("/")) {
+      url.opaque = true;
+      url.path = encode(rest, /[\0-\x1f\x7f-\u{10ffff}]/gu).replace(
+        / $/,
+        "%20",
+      );
+      return url;
+    }
+
+    // With the same special scheme, a single slash resolves against the base.
+    // File and non-special URLs keep extra slashes as part of the path.
+    const relative = !scheme || (standard && parent?.protocol === protocol);
+    let path = standard ? rest.replace(/\\/g, "/") : rest;
+    if (path.startsWith("//") || (standard && !file && !relative)) {
+      const location =
+        standard && !file ? path.replace(/^\/+/, "") : path.slice(2);
+      const end = location.indexOf("/");
+      const host = end < 0 ? location : location.slice(0, end);
+      path = end < 0 ? "" : location.slice(end);
+      if (file && drive(host)) path = "/" + host + path;
+      else authority(url, host);
+    } else if (relative) {
+      url.username = parent.username;
+      url.password = parent.password;
+      url.hostname = parent.hostname;
+      url.port = parent.port;
+      if (!path) {
+        url.path = parent.path;
+        url.opaque = parent.opaque;
+        if (search === undefined) url.query = parent.query;
+        return url;
+      }
+      if (file && /^[a-z][:|](?:\/|$)/i.test(path)) {
+        path = "/" + path;
+      } else if (!path.startsWith("/")) {
+        path = parent.path.slice(0, parent.path.lastIndexOf("/") + 1) + path;
+      } else if (
+        file &&
+        /^\/[a-z]:(?:\/|$)/i.test(parent.path) &&
+        !/^\/[a-z][:|](?:\/|$)/i.test(path)
+      ) {
+        path = parent.path.slice(0, 3) + path;
+      }
+    }
+    if (standard || path) url.path = pathName(path, protocol);
+    return url;
+  }
+
+  function parse(args, nullable = false) {
+    if (!args.length)
+      throw Object.assign(TypeError('The "url" argument must be specified'), {
+        code: "ERR_MISSING_ARGS",
+      });
     const input = text(args[0]);
     const base = args[1] === undefined ? undefined : text(args[1]);
     try {
-      return new URL(input, base);
+      return parseURL(input, base === undefined ? null : parseURL(base, null));
     } catch (error) {
-      if (error instanceof TypeError) return null;
-      throw error;
+      if (error !== invalid) throw error;
+      if (nullable) return null;
+      const failure = Object.assign(TypeError("Invalid URL"), {
+        code: "ERR_INVALID_URL",
+        input,
+      });
+      if (base !== undefined) failure.base = base;
+      throw failure;
     }
   }
 
+  const hostText = (url) =>
+    (url.hostname ?? "") + (url.port ? ":" + url.port : "");
+  function serialize(url) {
+    let prefix = url.protocol;
+    if (url.hostname !== null) {
+      prefix += "//";
+      if (url.username || url.password)
+        prefix += url.username + (url.password ? ":" + url.password : "") + "@";
+      prefix += hostText(url);
+    } else if (url.path.startsWith("//")) prefix += "/.";
+    return prefix + url.path + url.query + url.fragment;
+  }
+
+  function origin(url) {
+    if (url.protocol === "blob:") {
+      const inner = parse([url.path], true);
+      if (!inner || !["http:", "https:"].includes(inner.protocol))
+        return "null";
+      url = inner;
+    }
+    return special(url.protocol) && url.protocol !== "file:"
+      ? url.protocol + "//" + hostText(url)
+      : "null";
+  }
+
+  function setPort(url, input) {
+    const digits = /^\d+/.exec(input)?.[0];
+    if (digits && +digits <= 65535) url.port = portNumber(digits, url.protocol);
+  }
+
+  function setHost(url, input, nameOnly) {
+    if (url.opaque) return;
+    const end = input.search(special(url.protocol) ? /[\/\\?#]/ : /[\/?#]/);
+    try {
+      const [host, port] = addressParts(end < 0 ? input : input.slice(0, end));
+      if (port !== undefined && (nameOnly || url.protocol === "file:")) return;
+      if (!host && (url.username || url.password || url.port)) return;
+      url.hostname = hostname(host, url.protocol);
+      // A valid hostname takes effect even if its port is ignored.
+      if (port) setPort(url, port);
+    } catch (error) {
+      if (error !== invalid) throw error;
+    }
+  }
+
+  const initialized = Symbol("parsed URL");
   class URL {
+    #url;
+    #params;
+    constructor(input, base = undefined) {
+      this.#url = input === initialized ? base : parse(arguments);
+    }
     static canParse(input, base = undefined) {
-      return parse(arguments) !== null;
+      return parse(arguments, true) !== null;
     }
     static parse(input, base = undefined) {
-      return parse(arguments);
-    }
-    #path;
-    #query;
-    #fragment;
-    #params;
-    constructor(input, base) {
-      const raw = text(input)
-        .replace(/^[\0- ]+|[\0- ]+$/g, "")
-        .replace(/[\t\n\r]/g, "");
-      const parent = base === undefined ? null : new URL(base);
-      const [, scheme, rest, query, hash] =
-        /^(?:([a-z][a-z0-9+.-]*:))?([^?#]*)(\?[^#]*)?(#.*)?$/is.exec(raw);
-      const protocol = scheme?.toLowerCase() ?? parent?.protocol;
-      if (!["http:", "https:", "file:"].includes(protocol))
-        throw TypeError("Invalid or unsupported URL");
-      const file = protocol === "file:";
-      // With the same special scheme, a single slash still resolves against
-      // the base. Only HTTP(S) ignores extra slashes before the authority.
-      let path = rest.replace(/\\/g, "/");
-      const relative = parent?.protocol === protocol && !path.startsWith("//");
-      let host;
-      if (!relative && (!file || path.startsWith("//"))) {
-        const location = file ? path.slice(2) : path.replace(/^\/+/, "");
-        const end = location.indexOf("/");
-        host = end < 0 ? location : location.slice(0, end);
-        path = end < 0 ? "" : location.slice(end);
-      } else if (!relative) {
-        if (!path.startsWith("/")) path = "/" + path;
-      }
-      const driveHost = file && host !== undefined && drive(host);
-      this.protocol = protocol;
-      [this.hostname, this.port] = authority(
-        protocol,
-        driveHost ? "" : relative ? parent.host : (host ?? ""),
-      );
-      this.host = this.hostname + (this.port && ":" + this.port);
-      this.origin = protocol === "file:" ? "null" : protocol + "//" + this.host;
-      this.username = this.password = "";
-      let resolved = driveHost ? "/" + host + path : path || "/";
-      if (relative && file && /^[a-z][:|](?:\/|$)/i.test(path)) {
-        resolved = "/" + path;
-      } else if (relative && !path.startsWith("/")) {
-        const dir = parent.pathname.slice(
-          0,
-          parent.pathname.lastIndexOf("/") + 1,
-        );
-        resolved = path ? dir + path : parent.pathname;
-      } else if (
-        relative &&
-        file &&
-        /^\/[a-z]:(?:\/|$)/i.test(parent.pathname) &&
-        !/^\/[a-z][:|](?:\/|$)/i.test(path)
-      ) {
-        resolved = parent.pathname.slice(0, 3) + path;
-      }
-      this.#path = normalize(
-        encode(resolved, /[\0- "<>^`{}\x7f-\u{10ffff}]/gu),
-        false,
-        file,
-      );
-      this.#query =
-        query === undefined && relative && !path
-          ? parent.#query
-          : encode(query ?? "", /[\0- "'<>\x7f-\u{10ffff}]/gu);
-      this.#fragment = encode(hash ?? "", /[\0- "<>`\x7f-\u{10ffff}]/gu);
-      Object.freeze(this);
+      const url = parse(arguments, true);
+      return url && new URL(initialized, url);
     }
     get [Symbol.toStringTag]() {
       return "URL";
     }
-    get pathname() {
-      return this.#path;
-    }
-    set pathname(value) {
-      const path = text(value)
-        .replace(/[\t\n\r]/g, "")
-        .replace(/\\/g, "/");
-      this.#path = normalize(
-        encode(
-          path.startsWith("/") ? path : "/" + path,
-          /[\0- "#<>?^`{}\x7f-\u{10ffff}]/gu,
-        ),
-        false,
-        this.protocol === "file:",
-      );
-    }
-    get search() {
-      return this.#query === "?" ? "" : this.#query;
-    }
-    get hash() {
-      return this.#fragment === "#" ? "" : this.#fragment;
+    toString() {
+      return serialize(this.#url);
     }
     get href() {
-      return (
-        this.protocol +
-        "//" +
-        this.host +
-        this.pathname +
-        this.#query +
-        this.#fragment
-      );
+      return serialize(this.#url);
+    }
+    set href(input) {
+      this.#url = parse([input]);
+      this.#refresh();
+    }
+    get origin() {
+      return origin(this.#url);
+    }
+    get protocol() {
+      return this.#url.protocol;
+    }
+    set protocol(input) {
+      const match = /^([a-z][a-z0-9+.-]*)(?::|$)/i.exec(clean(text(input)));
+      if (!match) return;
+      const protocol = match[1].toLowerCase() + ":";
+      const url = this.#url;
+      if (special(url.protocol) !== special(protocol)) return;
+      if (protocol === "file:" && (url.username || url.password || url.port))
+        return;
+      if (url.protocol === "file:" && !url.hostname) return;
+      url.protocol = protocol;
+      if (url.port === defaultPort[protocol]) url.port = "";
+    }
+    get username() {
+      return this.#url.username;
+    }
+    set username(value) {
+      const input = text(value);
+      if (this.#url.hostname && this.#url.protocol !== "file:")
+        this.#url.username = credentials(input);
+    }
+    get password() {
+      return this.#url.password;
+    }
+    set password(value) {
+      const input = text(value);
+      if (this.#url.hostname && this.#url.protocol !== "file:")
+        this.#url.password = credentials(input);
+    }
+    get host() {
+      return hostText(this.#url);
+    }
+    set host(value) {
+      const input = clean(text(value));
+      setHost(this.#url, input, false);
+    }
+    get hostname() {
+      return this.#url.hostname ?? "";
+    }
+    set hostname(value) {
+      const input = clean(text(value));
+      setHost(this.#url, input, true);
+    }
+    get port() {
+      return this.#url.port;
+    }
+    set port(value) {
+      const input = text(value);
+      if (!this.#url.hostname || this.#url.protocol === "file:") return;
+      if (!input) this.#url.port = "";
+      else setPort(this.#url, clean(input));
+    }
+    get pathname() {
+      return this.#url.path;
+    }
+    set pathname(value) {
+      const input = clean(text(value));
+      const url = this.#url;
+      if (!url.opaque)
+        url.path =
+          !input && url.hostname !== null && !special(url.protocol)
+            ? ""
+            : pathName(input, url.protocol);
+    }
+    get search() {
+      return this.#url.query === "?" ? "" : this.#url.query;
+    }
+    set search(value) {
+      const input = text(value);
+      this.#url.query = input
+        ? "?" + query(clean(input.replace(/^\?/, "")), this.#url.protocol)
+        : "";
+      this.#refresh();
+    }
+    #refresh() {
+      if (this.#params) resetParams(this.#params, this.#url.query);
     }
     get searchParams() {
       if (!this.#params) {
-        this.#params = new URLSearchParams(this.#query);
+        this.#params = new URLSearchParams(this.#url.query);
         changed.set(this.#params, () => {
-          const query = this.#params.toString();
-          this.#query = query && "?" + query;
+          const value = this.#params.toString();
+          this.#url.query = value && "?" + value;
         });
       }
       return this.#params;
     }
-    toString() {
-      return this.href;
+    get hash() {
+      return this.#url.fragment === "#" ? "" : this.#url.fragment;
+    }
+    set hash(value) {
+      const input = text(value);
+      this.#url.fragment = input
+        ? "#" + fragment(clean(input.replace(/^#/, "")))
+        : "";
     }
     toJSON() {
-      return this.href;
+      return serialize(this.#url);
     }
   }
 

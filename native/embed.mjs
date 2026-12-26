@@ -38,6 +38,7 @@ for (const [file, name] of [
   ["dynamic-import", "createImporter"],
   ["fake-timers", "createFakeTimers"],
   ["vitest", "createVitest"],
+  ["vitest-modules", "createVitestModules"],
   ["jest", "createJest"],
   ["jest-mocks", "createJestMocks"],
   ["jest-modules", "createJestModules"],

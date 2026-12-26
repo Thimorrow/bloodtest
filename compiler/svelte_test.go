@@ -63,3 +63,21 @@ func TestSvelteFiles(t *testing.T) {
 		t.Errorf("got %q, %v", code, err)
 	}
 }
+
+func TestSveltePluginModuleInfix(t *testing.T) {
+	previous := vitest.Load()
+	defer vitest.Store(previous)
+	for _, configured := range []bool{false, true} {
+		vitest.Store(&vitestConfig{sveltePlugin: configured})
+		for _, name := range []string{"counter.svelte.test.ts", "app.svelte.spec.js", "lib.svelte.a.b.ts"} {
+			if usesSvelte(name) != configured {
+				t.Errorf("%s: plugin=%v", name, configured)
+			}
+		}
+		for _, name := range []string{"lib.svelte.test.mts", "app.svelte..ts", "lib.svelte.modules/file.ts", "file.svelte.jsx", "regular.test.ts"} {
+			if usesSvelte(name) {
+				t.Errorf("unexpected Svelte transform of %s", name)
+			}
+		}
+	}
+}

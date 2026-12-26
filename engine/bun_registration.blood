@@ -1,0 +1,308 @@
+namespace bloodjs
+
+// Bun registers describe bodies during module evaluation, runs them after
+// collection, then applies .only to the entire tree. Keep that extra state
+// off ordinary cases. Only internal handles refer to the action table.
+@derive(Copy)
+struct BunOptions {
+    timeout: Option<u64> = .None,
+    retry: u64 = 0,
+    repeats: u64 = 0,
+    failing: bool = false,
+}
+struct BunAction { callback: Value, options: BunOptions }
+struct BunEntry {
+    name: str,
+    callback: Value,
+    args: Vec<Value>,
+    options: BunOptions,
+    group: bool,
+    only: bool,
+    skip: bool,
+    suite: Suite = Suite {},
+    children: Vec<BunEntry> = [],
+}
+struct BunAttempt {
+    running: bool = false,
+    closing: bool = false,
+    after_all: Vec<Value> = [],
+    after_each: Vec<Value> = [],
+    finished: Vec<Value> = [],
+}
+struct BunState {
+    pending: Vec<BunEntry> = [],
+    actions: Vec<BunAction> = [],
+    only: bool = false,
+    timeout: u64 = 5000,
+    active: BunAttempt = BunAttempt {},
+    token: u64 = 0,
+    settled: bool = false,
+    failure: Option<Issue> = .None,
+}
+
+fn Value.bun_action(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "bun.invoke" }
+
+priv fn Machine.bun_action(mut vm: Machine, callback: Value, options: BunOptions, line: u64) -> Value fails { Issue } {
+    vm.charge(176, line)?
+    let index = vm.bun.actions.len()
+    vm.bun.actions.push(BunAction { callback: callback.clone(), options })
+    Value { kind: Kind.Builtin, text: "bun.invoke", index }
+}
+
+priv fn bun_count(value: Value, key: str, line: u64) -> u64 fails { Issue } {
+    if value.kind != Kind.Number || value.number < 0.0 || value.number > 2147483647.0 || value.number.trunc() != value.number {
+        fail Issue { line, message: "$key must be a non-negative integer", thrown: true }
+    }
+    value.number.to_u64()
+}
+
+priv fn Machine.bun_options(vm: Machine, value: Value, line: u64) -> BunOptions fails { Issue } {
+    let result = BunOptions {}
+    if value.nullish() { return result }
+    if value.kind == Kind.Number {
+        result.timeout = .Some(bun_count(value, "timeout", line)?)
+        return result
+    }
+    if value.kind != Kind.Object { fail Issue { line, message: "Expected a timeout or test options", thrown: true } }
+    for prop in vm.heap[value.index].properties {
+        if !(prop.name is "retry" | "repeats" | "timeout") {
+            fail Issue { line, message: "Unsupported bun:test option '${prop.name}'" }
+        }
+        if prop.value.kind == Kind.Undefined { continue }
+        let count = bun_count(prop.value, prop.name, line)?
+        match prop.name {
+            "retry" => result.retry = count,
+            "repeats" => result.repeats = count,
+            _ => result.timeout = .Some(count),
+        }
+    }
+    if result.retry != 0 && result.repeats != 0 {
+        fail Issue { line, message: "Cannot set both retry and repeats", thrown: true }
+    }
+    result
+}
+
+priv fn Machine.bun_property(vm: Machine, object: Value, path: str) -> Option<Value> {
+    let value = object.clone()
+    for part in path.split(".") {
+        if value.kind == Kind.Array {
+            let .Some(index) = property_index(part) else { return .None }
+            if index >= vm.heap[value.index].items.len() { return .None }
+            value = vm.heap[value.index].items[index].clone()
+        } else if value.kind == Kind.Object {
+            let .Some(i) = vm.heap[value.index].property(part) else { return .None }
+            value = vm.heap[value.index].properties[i].value.clone()
+        } else { return .None }
+    }
+    .Some(value)
+}
+
+priv fn Machine.bun_label(mut vm: Machine, template: str, args: Vec<Value>, index: u64, line: u64) -> str fails { Issue } {
+    vm.spend_steps(template.len(), line)?
+    vm.charge(template.len(), line)?
+    let out = ""
+    let pos = 0u64
+    let i = 0u64
+    while i < template.len() {
+        let start = i
+        while i < template.len() && template.byte(i) != '%' && template.byte(i) != '$' { i += 1 }
+        out.push(template[start..i])
+        if i == template.len() { break }
+        if template.byte(i) == '$' {
+            let at = i
+            i += 1
+            while i < template.len() && (word_byte(template.byte(i)) || template.byte(i) == '.') { i += 1 }
+            if i > at + 1 && !args.is_empty() && vm.bun_property(args[0], template[at + 1..i]) is .Some(value) {
+                let part = vm.render(value)
+                vm.charge(part.len(), line)?
+                out.push(part)
+            } else { out.push(template[at..i]) }
+            continue
+        }
+        if i + 1 == template.len() || pos >= args.len() { out.push("%"); i += 1; continue }
+        let spec = template.byte(i + 1)
+        if spec == '%' { out.push("%") }
+        else if spec == '#' { out.push("$index") }
+        else if spec is 's' | 'i' | 'd' | 'f' | 'o' | 'j' | 'p' {
+            let arg = args[pos]
+            let text = if spec == 'j' || spec == 'o' || (spec == 'p' && arg.kind == Kind.String) {
+                vm.json_api("JSON.stringify", [arg.clone()], line)?.text
+            } else if spec == 'p' { vm.render(arg) }
+            else if (spec == 's' && arg.kind == Kind.String) || (spec != 's' && arg.kind == Kind.Number &&
+                (spec != 'i' || (arg.number.trunc() == arg.number && !arg.number.is_infinite()))) { arg.display() }
+            else { template[i..i + 2].clone() }
+            vm.charge(text.len(), line)?
+            out.push(text)
+            pos += 1
+        } else { out.push("%"); i += 1; continue }
+        i += 2
+    }
+    out
+}
+
+fn bun_registration_member(name: str, key: str, line: u64) -> Value fails { Issue } {
+    if name.len() > 96 || name.ends_with(".rows") || name.ends_with(".each") || name.ends_with(".if") || name.ends_with("If") {
+        fail Issue { line, message: "Unsupported bun:test registration '$name.$key'" }
+    }
+    if key == "todo" { return builtin("$name.skip") }
+    if key is "each" | "skip" | "only" | "failing" | "serial" | "if" | "skipIf" | "todoIf" | "failingIf" | "serialIf" {
+        return builtin("$name.$key")
+    }
+    fail Issue { line, message: "Unsupported bun:test registration '$name.$key'" }
+}
+
+priv fn Machine.bun_add(mut vm: Machine, p: Program, name: str, label: str, callback: Value, move args: Vec<Value>,
+    options: BunOptions, line: u64) fails { Issue } {
+    let group = name.starts_with("bun.describe")
+    let skip = name.contains(".skip")
+    if !skip || callback.kind != Kind.Undefined {
+        let count = args.len() + if group { 0u64 } else { 1u64 }
+        if callback.kind != Kind.Function || p.nodes[callback.index].children.len() > count + 1 {
+            fail Issue { line, message: "$name expects a callback with at most $count arguments" }
+        }
+    }
+    vm.charge(424 + label.len() + 72 * args.len(), line)?
+    let opts = options
+    opts.failing = name.contains(".failing")
+    vm.bun.pending.push(BunEntry { name: label.clone(), callback: callback.clone(), args, options: opts,
+        group, only: name.contains(".only"), skip })
+}
+
+fn Machine.bun_register(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let name = target.text
+    if name.ends_with(".each") {
+        if args.len() != 1 || args[0].kind != Kind.Array { fail Issue { line, message: "$name requires an array" } }
+        let prefix = name[0..name.len() - 5]
+        vm.identity += 1
+        return Value { kind: Kind.Builtin, text: "$prefix.rows", index: args[0].index, scope: vm.identity }
+    }
+    if name.ends_with(".if") || name.ends_with("If") {
+        if args.len() != 1 { fail Issue { line, message: "$name requires a condition" } }
+        let parts = name.split(".")
+        let key = parts[parts.len() - 1]
+        let prefix = name[0..name.len() - key.len() - 1].clone()
+        if args[0].truth() == (key == "if") { return builtin(prefix) }
+        return builtin(if key == "failingIf" { "$prefix.failing" } else if key == "serialIf" { "$prefix.serial" } else { "$prefix.skip" })
+    }
+    if !vm.collecting { fail Issue { line, message: "Cannot register tests after collection" } }
+    if args.is_empty() { fail Issue { line, message: "$name needs a name and a callback" } }
+    let table = name.ends_with(".rows")
+    let unnamed = !table && args[0].kind == Kind.Function
+    let at = if unnamed { 0u64 } else { 1u64 }
+    if (!unnamed && args[0].kind != Kind.String) || args.len() > at + 2 || (table && args.len() <= at) {
+        fail Issue { line, message: "Expected a test name, callback and optional timeout or options" }
+    }
+    let callback = if args.len() <= at { Value {} } else { args[at].clone() }
+    let label = if unnamed { "(unnamed)" } else { args[0].text.clone() }
+    let options = if args.len() > at + 1 {
+        if name.starts_with("bun.describe") { fail Issue { line, message: "Unsupported describe options" } }
+        vm.bun_options(args[at + 1], line)?
+    } else { BunOptions {} }
+    if table {
+        for i in 0..vm.heap[target.index].items.len() {
+            vm.tick(line)?
+            let value = vm.heap[target.index].items[i].clone()
+            let row: Vec<Value> = if value.kind == Kind.Array { vm.heap[value.index].items.clone() } else { [value] }
+            let title = vm.bun_label(label, row, i, line)?
+            vm.bun_add(p, name, title, callback, move row, options, line)?
+        }
+    } else { vm.bun_add(p, name, label, callback, [], options, line)? }
+    Value {}
+}
+
+fn Machine.bun_control(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let name = target.text[4..target.text.len()]
+    if name == "done" {
+        if vm.bun.token == 0 || target.index != vm.bun.token { fail Issue { line, message: "Inactive Bun done callback" } }
+        if !vm.bun.settled {
+            vm.bun.settled = true
+            if !args.is_empty() && !args[0].nullish() {
+                vm.bun.failure = .Some(Issue { line, message: vm.render(args[0]), thrown: true })
+            }
+        }
+        return Value {}
+    }
+    if name == "setDefaultTimeout" {
+        if args.len() != 1 { fail Issue { line, message: "Expected a timeout" } }
+        vm.bun.timeout = bun_count(args[0], "timeout", line)?
+        return Value {}
+    }
+    if args.is_empty() || args.len() > 2 || args[0].kind != Kind.Function || p.nodes[args[0].index].children.len() > 2 {
+        fail Issue { line, message: "$name needs a callback and optional timeout" }
+    }
+    let opts = BunOptions {}
+    if args.len() == 2 && args[1].kind != Kind.Undefined { opts.timeout = .Some(bun_count(args[1], "timeout", line)?) }
+    let action = vm.bun_action(args[0], opts, line)?
+    if vm.collecting && name != "onTestFinished" {
+        match name {
+            "beforeAll" => vm.suite.before_all.push(action),
+            "beforeEach" => vm.suite.before_each.push(action),
+            "afterAll" => vm.suite.after_all.push(action),
+            "afterEach" => vm.suite.after_each.push(action),
+            _ => fail Issue { line, message: "Unsupported Bun hook $name" },
+        }
+    } else if vm.bun.active.running {
+        if vm.bun.active.closing && name != "onTestFinished" {
+            fail Issue { line, message: "Unsupported late $name registration" }
+        }
+        match name {
+            "afterAll" => vm.bun.active.after_all.push(action),
+            "afterEach" => vm.bun.active.after_each.push(action),
+            "onTestFinished" => vm.bun.active.finished.push(action),
+            _ => fail Issue { line, message: "Cannot call $name() here" },
+        }
+    } else { fail Issue { line, message: "Cannot call $name() here" } }
+    Value {}
+}
+
+// First expand all suites in source order so a later .only can narrow an
+// earlier sibling. Bound recursion separately from the JS call stack.
+priv fn Machine.bun_expand(mut vm: Machine, p: Program, mut tasks: Vec<BunEntry>, depth: u64) needs { std.sys.Fs } fails { Issue } {
+    if depth > 64 { fail Issue { line: 0, message: "Bun suite nesting limit exceeded" } }
+    for task in mut tasks {
+        if task.only && !task.skip { vm.bun.only = true }
+        if !task.group || task.callback.kind == Kind.Undefined { continue }
+        let parent = std.mem.replace(mut vm.suite, Suite {})
+        let line = p.nodes[task.callback.index].line
+        let result = vm.call(p, task.callback, task.args, line, true)?
+        if (result.kind == Kind.Object || result.kind == Kind.Namespace) && vm.heap[result.index].property("then").is_some() {
+            fail Issue { line, message: "Returned thenables are unsupported" }
+        }
+        task.suite = std.mem.replace(mut vm.suite, move parent)
+        task.children = std.mem.take(mut vm.bun.pending)
+        vm.bun_expand(p, mut task.children, depth + 1)?
+    }
+}
+
+priv fn Machine.bun_emit(mut vm: Machine, move tasks: Vec<BunEntry>, focus: bool, failing: bool) fails { Issue } {
+    for task in move tasks {
+        vm.charge(vm.suite.name.len() + task.name.len() + 16, 0)?
+        let label = "${vm.suite.name}${task.name}"
+        let selected = focus || task.only
+        if task.group {
+            let group = move task.suite
+            group.name = "$label > "
+            group.skip = vm.suite.skip || task.skip
+            group.start = vm.cases.len()
+            let parent = std.mem.replace(mut vm.suite, move group)
+            vm.bun_emit(move task.children, selected, failing || task.options.failing)?
+            let suite = std.mem.replace(mut vm.suite, move parent)
+            suite.end = vm.cases.len()
+            if suite.start < suite.end { vm.suite.children.push(suite) }
+        } else if !task.skip && (!vm.bun.only || selected) && vm.selected(label) {
+            let options = task.options
+            options.failing = failing || options.failing
+            let action = vm.bun_action(task.callback, options, 0)?
+            vm.cases.push(Case { name: label, callback: action, args: move task.args })
+        } else { vm.skipped += 1 }
+    }
+}
+
+fn Machine.bun_collect(mut vm: Machine, p: Program) needs { std.sys.Fs } fails { Issue } {
+    let tasks = std.mem.take(mut vm.bun.pending)
+    vm.bun_expand(p, mut tasks, 0)?
+    if !vm.cases.is_empty() {
+        fail Issue { line: 0, message: "Mixing bun:test registration with other test registrars is unsupported" }
+    }
+    vm.bun_emit(move tasks, false, false)?
+}

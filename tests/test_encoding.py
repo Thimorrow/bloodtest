@@ -94,7 +94,7 @@ class NativeEncoding(unittest.TestCase):
               expect(d.decode(new Uint16Array(b.buffer, 2, 1))).toBe("é");
               expect(d.decode(new DataView(b.buffer, 2, 3))).toBe("éC");
               expect(() => d.decode([65])).toThrow(TypeError);
-              for (const label of ["", "unknown", "utf-16", "\u00a0utf8"])
+              for (const label of ["", "unknown", "utf16", "utf-32", "\u00a0utf8"])
                 expect(() => new TextDecoder(label)).toThrow(RangeError);
             });
             test("one replacement per malformed prefix", () => {

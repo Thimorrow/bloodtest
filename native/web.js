@@ -17,22 +17,236 @@ function createWeb(getBlobs, getForms) {
     }
   }
 
+  // Node has EventTarget without a DOM tree. The jsdom environment replaces
+  // these constructors with the document's own realm before running setup.
+  const eventState = new WeakMap();
+  const phases = { NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 };
+  function eventStateOf(event) {
+    const state = eventState.get(event);
+    if (!state) throw TypeError("Expected an Event");
+    return state;
+  }
+  class Event {
+    constructor(type, options = {}) {
+      if (!arguments.length) throw TypeError("An event type is required");
+      const init = dictionary(options);
+      eventState.set(this, {
+        type: String(type),
+        bubbles: Boolean(init.bubbles),
+        cancelable: Boolean(init.cancelable),
+        composed: Boolean(init.composed),
+        timeStamp: globalThis.performance?.now?.() ?? Date.now(),
+        target: null,
+        current: null,
+        trusted: false,
+        canceled: false,
+        stopped: false,
+        immediate: false,
+        passive: false,
+      });
+    }
+    get type() { return eventStateOf(this).type; }
+    get bubbles() { return eventStateOf(this).bubbles; }
+    get cancelable() { return eventStateOf(this).cancelable; }
+    get composed() { return eventStateOf(this).composed; }
+    get timeStamp() { return eventStateOf(this).timeStamp; }
+    get isTrusted() { return eventStateOf(this).trusted; }
+    get target() { return eventStateOf(this).target; }
+    get currentTarget() { return eventStateOf(this).current; }
+    get srcElement() { return eventStateOf(this).target; }
+    get eventPhase() { return eventStateOf(this).current ? phases.AT_TARGET : phases.NONE; }
+    get defaultPrevented() { return eventStateOf(this).canceled; }
+    get returnValue() { return !eventStateOf(this).canceled; }
+    set returnValue(value) { if (!value) this.preventDefault(); }
+    get cancelBubble() { return eventStateOf(this).stopped; }
+    set cancelBubble(value) { if (value) this.stopPropagation(); }
+    composedPath() {
+      const current = eventStateOf(this).current;
+      return current ? [current] : [];
+    }
+    preventDefault() {
+      const state = eventStateOf(this);
+      if (state.cancelable && !state.passive) state.canceled = true;
+    }
+    stopPropagation() { eventStateOf(this).stopped = true; }
+    stopImmediatePropagation() {
+      const state = eventStateOf(this);
+      state.immediate = state.stopped = true;
+    }
+    initEvent(type, bubbles = false, cancelable = false) {
+      const state = eventStateOf(this);
+      if (state.current) return;
+      state.type = String(type);
+      state.bubbles = Boolean(bubbles);
+      state.cancelable = Boolean(cancelable);
+      state.target = null;
+      state.trusted = state.stopped = state.immediate = state.canceled = false;
+    }
+  }
+  for (const [key, value] of Object.entries(phases))
+    Object.defineProperty(Event, key, { value, enumerable: true });
+
+  class CustomEvent extends Event {
+    #detail;
+    constructor(type, options = {}) {
+      super(...arguments);
+      this.#detail = options?.detail ?? null;
+    }
+    get detail() { return this.#detail; }
+  }
+  class MessageEvent extends Event {
+    #data;
+    #origin;
+    #lastEventId;
+    #ports = Object.freeze([]);
+    constructor(type, options = {}) {
+      super(...arguments);
+      this.#init(dictionary(options));
+    }
+    #init({ data = null, origin = "", lastEventId = "", source = null, ports = [] }) {
+      // Transferring a live MessagePort requires a host channel.
+      if (source !== null || [...ports].length)
+        throw TypeError("MessagePort transfers are unsupported");
+      this.#data = data;
+      this.#origin = String(origin);
+      this.#lastEventId = String(lastEventId);
+    }
+    get data() { return this.#data; }
+    get origin() { return this.#origin; }
+    get lastEventId() { return this.#lastEventId; }
+    get source() { return null; }
+    get ports() { return this.#ports; }
+    initMessageEvent(type, bubbles, cancelable, data, origin, lastEventId, source, ports) {
+      if (eventStateOf(this).current) return;
+      this.#init({ data, origin, lastEventId, source, ports });
+      this.initEvent(type, bubbles, cancelable);
+    }
+  }
+  class CloseEvent extends Event {
+    #wasClean;
+    #code;
+    #reason;
+    constructor(type, options = {}) {
+      super(...arguments);
+      this.#wasClean = Boolean(options?.wasClean);
+      this.#code = Number(options?.code) & 65535;
+      this.#reason = options?.reason === undefined ? "" : String(options.reason);
+    }
+    get wasClean() { return this.#wasClean; }
+    get code() { return this.#code; }
+    get reason() { return this.#reason; }
+  }
+
+  let abortCleanups, dispatch;
+  function captureFlag(options) {
+    return Boolean(typeof options === "object" ? options?.capture : options);
+  }
+  class EventTarget {
+    #listeners = new Map();
+    #find(type, callback, capture) {
+      const entries = this.#listeners.get(type);
+      if (entries) for (const entry of entries)
+        if (entry.callback === callback && entry.capture === capture) return entry;
+    }
+    #remove(type, listener) {
+      if (!listener) return;
+      const entries = this.#listeners.get(type);
+      if (!entries?.delete(listener)) return;
+      if (!entries.size) this.#listeners.delete(type);
+    }
+    addEventListener(type, callback, options = {}) {
+      if (callback == null) return;
+      if (typeof callback !== "function" && typeof callback !== "object")
+        throw TypeError("Expected an event listener");
+      type = String(type);
+      const capture = captureFlag(options);
+      const once = Boolean(options?.once);
+      const passive = Boolean(options?.passive);
+      const signal = options?.signal;
+      const cleanups = signal === undefined ? null : abortCleanups(signal);
+      if (cleanups === false || this.#find(type, callback, capture)) return;
+      const listener = { callback, capture, once, passive };
+      if (cleanups) {
+        // Node removes by the original (type, callback, capture) tuple.
+        // An AbortSignal can outlive both target and callback.
+        const target = new WeakRef(this);
+        const handler = new WeakRef(callback);
+        cleanups.add(() => {
+          const owner = target.deref(), fn = handler.deref();
+          if (owner && fn) owner.#remove(type, owner.#find(type, fn, capture));
+        });
+      }
+      if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
+      this.#listeners.get(type).add(listener);
+    }
+    removeEventListener(type, callback, options = {}) {
+      type = String(type);
+      this.#remove(type, this.#find(type, callback, captureFlag(options)));
+    }
+    dispatchEvent(event) {
+      return dispatch(this, event, false);
+    }
+    static {
+      dispatch = (target, event, trusted) => {
+        const state = eventStateOf(event);
+        if (state.current)
+          throw Object.assign(Error("The event is already being dispatched"), {
+            code: "ERR_EVENT_RECURSION",
+          });
+        const entries = target.#listeners.get(state.type);
+        state.target = state.current = target;
+        state.trusted = trusted;
+        try {
+          // A listener can remove another listener or dispatch a new event.
+          // Remove once-listeners before invocation to cover reentrancy.
+          if (entries) for (const entry of [...entries]) {
+            if (state.immediate) break;
+            if (!entries.has(entry)) continue;
+            if (entry.once) target.#remove(state.type, entry);
+            state.passive = entry.passive;
+            const callback = entry.callback;
+            try {
+              if (typeof callback === "function") callback.call(target, event);
+              else callback.handleEvent(event);
+            } catch (error) {
+              // Keep dispatching, but an uncaught listener error fails the run.
+              Promise.reject(error);
+            }
+          }
+        } finally {
+          state.current = null;
+          state.passive = state.immediate = state.stopped = false;
+        }
+        return !state.canceled;
+      };
+    }
+  }
+  for (const ctor of [Event, EventTarget, CustomEvent, MessageEvent, CloseEvent])
+    for (const key of Object.getOwnPropertyNames(ctor.prototype))
+      if (key !== "constructor")
+        Object.defineProperty(ctor.prototype, key, { enumerable: true });
+
+
   const secret = {};
   let abortSignal, followSignals;
-  class AbortSignal {
+  class AbortSignal extends EventTarget {
     #aborted = false;
     #reason;
-    #listeners = [];
     // shortcut: strong references, use WeakRef if one signal outlives many
     // requests.
     #dependents = new Set();
     #sources = new Set();
-    #cleanups = [];
+    #cleanups = new Set();
     #handler = null;
     constructor(key) {
+      super();
       if (key !== secret) throw TypeError("Illegal constructor");
     }
     static {
+      abortCleanups = (signal) => {
+        if (!(#aborted in Object(signal))) throw TypeError("Expected an AbortSignal");
+        return signal.#aborted ? false : signal.#cleanups;
+      };
       abortSignal = (signal, reason) => {
         if (signal.#aborted) return;
         if (reason === undefined)
@@ -85,68 +299,24 @@ function createWeb(getBlobs, getForms) {
       if (this.#aborted) throw this.#reason;
     }
     #fire() {
-      for (const cleanup of this.#cleanups.splice(0)) cleanup();
-      const event = { type: "abort", target: this, currentTarget: this };
-      for (const listener of [...this.#listeners]) {
-        const { type, callback, once } = listener;
-        if (type !== "abort" || !this.#listeners.includes(listener)) continue;
-        if (once) this.#remove(listener);
-        try {
-          if (typeof callback === "function") callback.call(this, event);
-          else callback.handleEvent(event);
-        } catch (error) {
-          // Report it like an uncaught error without skipping the others.
-          Promise.reject(error);
-        }
-      }
-    }
-    #remove(listener) {
-      this.#listeners = this.#listeners.filter((l) => l !== listener);
-    }
-    #find(type, callback, options) {
-      const capture = Boolean(
-        typeof options === "object" ? options?.capture : options,
-      );
-      const found = this.#listeners.find(
-        (l) =>
-          l.type === String(type) &&
-          l.callback === callback &&
-          l.capture === capture,
-      );
-      return { capture, found };
-    }
-    addEventListener(type, callback, options) {
-      if (callback == null) return;
-      if (typeof callback !== "function" && typeof callback !== "object")
-        throw TypeError("Expected an event listener");
-      const { capture, found } = this.#find(type, callback, options);
-      const signal = options?.signal;
-      if (signal !== undefined && !(#aborted in Object(signal)))
-        throw TypeError("Expected an AbortSignal");
-      if (found || signal?.#aborted) return;
-      const once = Boolean(options?.once);
-      const listener = { type: String(type), callback, capture, once };
-      this.#listeners.push(listener);
-      signal?.#cleanups.push(() => this.#remove(listener));
-    }
-    removeEventListener(type, callback, options) {
-      this.#remove(this.#find(type, callback, options).found);
+      for (const cleanup of this.#cleanups) cleanup();
+      this.#cleanups.clear();
+      dispatch(this, new Event("abort"), true);
     }
     get onabort() {
       return this.#handler?.value ?? null;
     }
     set onabort(value) {
       if (typeof value !== "function") {
-        this.#remove(this.#handler);
+        if (this.#handler) this.removeEventListener("abort", this.#handler.callback);
         this.#handler = null;
       } else if (this.#handler) this.#handler.value = value;
       else {
         const handler = (this.#handler = {
-          type: "abort",
           value,
           callback: (event) => handler.value.call(this, event),
         });
-        this.#listeners.push(handler);
+        this.addEventListener("abort", handler.callback);
       }
     }
   }
@@ -627,6 +797,11 @@ function createWeb(getBlobs, getForms) {
   }
 
   const classes = {
+    Event,
+    EventTarget,
+    CustomEvent,
+    MessageEvent,
+    CloseEvent,
     AbortController,
     AbortSignal,
     DOMException,

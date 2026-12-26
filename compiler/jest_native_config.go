@@ -6,6 +6,7 @@ package main
 import "C"
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -33,6 +34,10 @@ type jestConfig struct {
 	tests, ignore   []*regexp.Regexp
 	mapping         []aliasRule
 	manual          map[string]string
+	virtual         map[string]bool
+	esmExtensions   []string
+	modulePackage   bool
+	hasESM          bool
 	notes           []string
 	settings        jestSettings
 }
@@ -57,7 +62,7 @@ type jestSettings struct {
 var nativeJest atomic.Pointer[jestConfig]
 
 func (c *jestConfig) modules() bool {
-	return c != nil && (len(c.mapping) > 0 || len(c.manual) > 0 || c.settings.Automock || c.settings.ResetModules || len(c.settings.Setup) > 0 || len(c.settings.After) > 0)
+	return c != nil && (c.hasESM || len(c.virtual) != 0 || len(c.mapping) > 0 || len(c.manual) > 0 || c.settings.Automock || c.settings.ResetModules || len(c.settings.Setup) > 0 || len(c.settings.After) > 0)
 }
 
 func (c *jestConfig) setupModule(file string) result {
@@ -376,6 +381,7 @@ func (c *jestConfig) read(o *object) error {
 					if !slices.Contains([]string{".ts", ".tsx", ".jsx", ".mts"}, item) {
 						return fmt.Errorf("unsupported Jest ESM extension %s", item)
 					}
+					c.esmExtensions = append(c.esmExtensions, item)
 				default:
 					file := sourceFile(absolute(c.root, path))
 					if file == "" && !filepath.IsAbs(path) && !strings.HasPrefix(path, ".") {
@@ -522,11 +528,19 @@ func planJest(cwd string, roots []string) (*jestConfig, vitestPlan, error) {
 	if err != nil {
 		return nil, plan, err
 	}
-	for _, file := range files {
+	if data, err := os.ReadFile(filepath.Join(cwd, "package.json")); err == nil {
+		var pkg struct{ Type string }
+		c.modulePackage = json.Unmarshal(data, &pkg) == nil && pkg.Type == "module"
+	}
+	for _, file := range slices.Concat(files, c.settings.Setup, c.settings.After) {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, plan, err
 		}
+		if err = c.scanVirtual(file, data); err != nil {
+			return nil, plan, err
+		}
+		c.hasESM = c.hasESM || c.esmImporter(file) && (bytes.Contains(data, []byte("import")) || bytes.Contains(data, []byte("export")))
 		if env := jestDocEnvironment.FindSubmatch(data); env != nil && string(env[1]) != "node" && string(env[1]) != "jest-environment-node" {
 			return nil, plan, fmt.Errorf("unsupported Jest environment %s in %s", env[1], file)
 		}
@@ -537,7 +551,7 @@ func planJest(cwd string, roots []string) (*jestConfig, vitestPlan, error) {
 		return nil, plan, err
 	}
 	plan.Settings = string(settings)
-	mapper, _ := json.Marshal([]any{c.mapping, c.manual})
+	mapper, _ := json.Marshal([]any{c.mapping, c.manual, c.virtual, c.modulePackage, c.esmExtensions, c.hasESM})
 	plan.Key = fmt.Sprintf("jest:%x", sha256.Sum256(append(settings, mapper...)))
 	if len(c.notes) > 0 {
 		plan.Notes = "Jest options not applied: " + strings.Join(c.notes, ", ")

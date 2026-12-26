@@ -115,12 +115,25 @@ class RealDOM(ViteProject, unittest.TestCase):
             expect(document.defaultView).toBe(window)
             expect(location.pathname).toBe("/app")
             const target = document.querySelector("main")
+            for(const C of [Event, CustomEvent, MessageEvent, CloseEvent]) {
+              const event=new C("custom")
+              expect(event).toBeInstanceOf(Event)
+              expect(target.dispatchEvent(event)).toBe(true)
+            }
             const mutations = []
             const observer = new MutationObserver(list => mutations.push(...list))
             observer.observe(target,{subtree:true,childList:true})
             target.innerHTML = '<button aria-label="Add">0</button>'
             const el = document.querySelector("main > button[aria-label=Add]")
             expect(el).toBeInstanceOf(HTMLElement)
+            el.className = "ready step-1"
+            expect(el.classList).toContain("step-1")
+            expect(el.classList).not.toContain("step")
+            expect(target).toContain(el)
+            expect(el).not.toContain(target)
+            expect(target.querySelectorAll("button")).toContain(el)
+            expect(()=>expect(el.classList).not.toContain(1)).toThrow(TypeError)
+            expect(()=>expect(target).not.toContain("button")).toThrow(TypeError)
             el.addEventListener("click",()=>{el.textContent = "1"})
             el.click()
             expect(el.textContent).toBe("1")
@@ -143,6 +156,43 @@ class RealDOM(ViteProject, unittest.TestCase):
 
 @unittest.skipUnless(SVELTE_TESTING, "BLOODTEST_SVELTE_TESTING must point to Svelte 5, Testing Library and jsdom")
 class SvelteClient(ViteProject, unittest.TestCase):
+    def test_runes_in_test_and_helper_modules(self):
+        (self.root / "node_modules").symlink_to(Path(SVELTE_TESTING).resolve())
+        self.write("vite.config.ts", """
+          import {svelte} from "@sveltejs/vite-plugin-svelte"
+          import {svelteTesting} from "@testing-library/svelte/vite"
+          export default {plugins:[svelte(),svelteTesting()],test:{environment:"jsdom"}}
+        """)
+        source = """
+          export function model() {
+            let count = $state(1)
+            return { get count(){return count}, up(){count++} }
+          }
+        """
+        self.write("model.svelte.shared.helper.js", source)
+        self.write("counter.svelte.test.ts", """
+          import {test, expect} from "vitest"
+          import {model} from "./model.svelte.shared.helper.js"
+          test("derived",()=>{
+            const state = model()
+            let add = $state<number>(1)
+            const total = $derived(state.count + add)
+            expect(total).toBe(2)
+            add += 1
+            state.up()
+            expect(total).toBe(4)
+          })
+        """)
+        self.cli()
+        report = self.session()
+        report()
+        self.write("model.svelte.shared.helper.js", source.replace("count++", "count += 2"))
+        self.assertIn("derived", report(0, 1)["errors"][0])
+        self.assertIn("derived", self.cli(passed=0, failed=1)["errors"][0])
+        self.write("model.svelte.shared.helper.js", source)
+        report()
+        self.cli()
+
     def test_mount_click_and_cleanup_with_and_without_globals(self):
         (self.root / "node_modules").symlink_to(Path(SVELTE_TESTING).resolve())
         self.write("app.test.ts", """

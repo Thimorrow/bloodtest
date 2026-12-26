@@ -57,6 +57,7 @@ function installDOM(host, load, options) {
   const replace = new Set([
     "URL", "URLSearchParams", "AbortController", "AbortSignal", "DOMException",
     "Blob", "File", "FormData", "Event", "EventTarget", "CustomEvent",
+    "MessageEvent", "CloseEvent",
   ]);
   const aliases = new Set(["window", "self", "top", "parent"]);
   for (const key of Object.getOwnPropertyNames(win)) {

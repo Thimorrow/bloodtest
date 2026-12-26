@@ -101,8 +101,13 @@ function createEncoding() {
   function decoder(loadTables) {
     const utf8 =
       /^[\t\n\f\r ]*(?:utf-?8|unicode-1-1-utf-8|unicode11utf8|(?:x-)?unicode20utf8)[\t\n\f\r ]*$/i;
-    function legacy(name) {
+    function canonical(name) {
       switch (name.toLowerCase().replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")) {
+        case "csunicode": case "iso-10646-ucs-2": case "ucs-2": case "unicode":
+        case "unicodefeff": case "utf-16": case "utf-16le":
+          return "utf-16le";
+        case "unicodefffe": case "utf-16be":
+          return "utf-16be";
         case "cp1251": case "x-cp1251": case "windows-1251":
           return "windows-1251";
         case "ascii": case "us-ascii": case "cp1252": case "x-cp1252":
@@ -127,8 +132,9 @@ function createEncoding() {
         this.#fatal = !!options(opts)?.fatal;
         this.#ignoreBOM = !!opts?.ignoreBOM;
         if (!utf8.test(name)) {
+          this.#encoding = canonical(name);
+          if (this.#encoding === "utf-16le" || this.#encoding === "utf-16be") return;
           if (!loadTables) throw RangeError("Unsupported encoding: " + name);
-          this.#encoding = legacy(name);
           this.#table = loadTables()[this.#encoding];
         }
       }
@@ -145,6 +151,7 @@ function createEncoding() {
         const bytes = asBytes(input);
         const stream = !!options(opts)?.stream;
         if (this.#table) return this.#legacy(bytes, stream);
+        if (this.#encoding !== "utf-8") return this.#utf16(bytes, stream);
         const state = this.#pending ?? {
           needed: 0,
           lower: 0x80,
@@ -195,6 +202,54 @@ function createEncoding() {
         if (!stream && state.needed) points.push(this.#invalid());
         return result + String.fromCodePoint(...points);
       }
+      #utf16(bytes, stream) {
+        const little = this.#encoding === "utf-16le";
+        let { byte, high, first } = this.#pending ?? { first: true };
+        let carriedHigh = high !== undefined;
+        // Only a successful decode can already have consumed the stream's BOM.
+        this.#pending = stream ? { first } : undefined;
+        let result = "";
+        const units = [];
+        for (let i = 0; i < bytes.length; i++) {
+          if (byte === undefined) {
+            byte = bytes[i];
+            continue;
+          }
+          let unit = little ? byte | (bytes[i] << 8) : (byte << 8) | bytes[i];
+          if (units.length >= 4096) {
+            result += String.fromCharCode(...units);
+            units.length = 0;
+          }
+          const low = unit >= 0xdc00 && unit <= 0xdfff;
+          if (high !== undefined) {
+            // A non-trailing unit starts the next character. After a fatal
+            // split-pair error Node's streaming decoder retains its first byte
+            // only if the leading surrogate started in an earlier chunk.
+            if (!low && carriedHigh && stream && this.#fatal) this.#pending.byte = byte;
+            units.push(low ? high : this.#invalid());
+            high = undefined;
+            first = false;
+          } else if (low) {
+            unit = this.#invalid();
+          }
+          byte = undefined;
+          if (unit >= 0xd800 && unit <= 0xdbff) {
+            high = unit;
+            carriedHigh = i === 0;
+            continue;
+          }
+          if (first) {
+            first = false;
+            if (unit === 0xfeff && !this.#ignoreBOM) continue;
+          }
+          units.push(unit);
+        }
+        if (stream) this.#pending = { byte, high, first };
+        // A high surrogate followed by one dangling byte is one incomplete
+        // prefix, not two independent decoding failures.
+        else if (byte !== undefined || high !== undefined) units.push(this.#invalid());
+        return result + String.fromCharCode(...units);
+      }
       #legacy(bytes, stream) {
         const { singles, trails } = this.#table;
         let row = this.#pending;
@@ -226,7 +281,11 @@ function createEncoding() {
         return out;
       }
       #invalid() {
-        if (this.#fatal) throw TypeError("Invalid " + this.#encoding.toUpperCase());
+        if (this.#fatal)
+          throw Object.assign(
+            TypeError("The encoded data was not valid for encoding " + this.#encoding),
+            { code: "ERR_ENCODING_INVALID_ENCODED_DATA" },
+          );
         return 0xfffd;
       }
     };

@@ -80,6 +80,29 @@ class NodeMetadata(unittest.TestCase):
           })
         """, passed=1)
 
+    def test_blob_urls_share_a_registry_only_during_the_file(self):
+        self.check("""
+          import {Blob,resolveObjectURL} from 'node:buffer'
+          import {URL} from 'node:url'
+          import {ReadableStream} from 'node:stream/web'
+          test('blob URL', async () => {
+            if (globalThis.previous) expect(resolveObjectURL(globalThis.previous)).toBeUndefined()
+            const b = new Blob(['one'], {type:'text/plain'})
+            globalThis.previous = URL.createObjectURL(b)
+            const id = URL.createObjectURL(b)
+            expect(id.startsWith('blob:nodedata:')).toBe(true)
+            expect(globalThis.previous).not.toBe(id)
+            const data = resolveObjectURL(id+'#preview')
+            expect(data).not.toBe(b)
+            expect(data.type).toBe('text/plain')
+            expect(await data.text()).toBe('one')
+            expect(data.stream()).toBeInstanceOf(ReadableStream)
+            URL.revokeObjectURL(id)
+            expect(resolveObjectURL(id)).toBeUndefined()
+            expect(() => URL.createObjectURL('value')).toThrow(TypeError)
+          })
+        """, passed=1, reruns=2)
+
     def test_allocation_sizes_and_views(self):
         self.check("""
           import {Buffer} from "node:buffer"

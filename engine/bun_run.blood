@@ -1,0 +1,114 @@
+namespace bloodjs
+
+// The interpreter has no event loop. A synchronous done or an immediately
+// settled await is observable here. Never infer success from a pending job.
+fn Machine.bun_invoke(mut vm: Machine, p: Program, handle: Value, args: Vec<Value>) needs { std.sys.Fs } fails { Issue } {
+    let callback = vm.bun.actions[handle.index].callback.clone()
+    let timeout = vm.bun.actions[handle.index].options.timeout ?? vm.bun.timeout
+    let line = p.nodes[callback.index].line
+    let needs_done = p.nodes[callback.index].children.len() > args.len() + 1
+    let start = std.perf.now_ns()
+    defer {
+        vm.bun.token = 0
+        vm.bun.failure = .None
+        vm.bun.settled = false
+    }
+    let outcome = try {
+        if needs_done {
+            vm.identity += 1
+            vm.bun.token = vm.identity
+            let call_args = args.clone()
+            call_args.push(Value { kind: Kind.Builtin, text: "bun.done", index: vm.bun.token })
+            vm.call(p, callback, call_args, line, true)?
+        } else { vm.call(p, callback, args, line, true)? }
+    }
+    // A missing feature, exhausted budget or timeout is not a JS throw.
+    if outcome is .Err(error) && !error.thrown { fail error.clone() }
+    if timeout != 0 && std.perf.now_ns() - start >= timeout * 1000000 {
+        fail Issue { line, message: "Bun callback timed out after ${timeout}ms" }
+    }
+    let result = outcome?
+    if (result.kind == Kind.Object || result.kind == Kind.Namespace) && vm.heap[result.index].property("then").is_some() {
+        fail Issue { line, message: "Returned thenables are unsupported" }
+    }
+    if needs_done && !vm.bun.settled { fail Issue { line, message: "Bun callback did not call done() synchronously" } }
+    if vm.bun.failure is .Some(error) { fail error.clone() }
+}
+
+priv fn TestRun.bun_after(mut run: TestRun, hooks: Vec<Value>, phase: str, mut failure: Option<Issue>) needs { std.sys.Fs } {
+    for i in 0..hooks.len() {
+        try {
+            let _ = run.invoke(hooks[i], [])?
+        } catch {
+            error => {
+                if failure.is_none() || !error.thrown {
+                    failure = .Some(Issue { line: 0, message: " ($phase): ${error.description()}", thrown: error.thrown })
+                }
+                if run.remaining == 0 || run.vm.bytes == 0 { break }
+            },
+        }
+    }
+}
+
+priv fn TestRun.bun_attempt(mut run: TestRun, item: Case, chain: Vec<EachHooks>, failing: bool) -> Option<Issue> needs { std.sys.Fs } {
+    let saved = run.vm.begin_callbacks()
+    let start = run.vm.bun.actions.len()
+    run.vm.plan = AssertionPlan { active: true }
+    run.vm.bun.active = BunAttempt { running: true }
+    defer {
+        run.vm.plan.active = false
+        run.vm.bun.active = BunAttempt {}
+        run.vm.bun.actions.truncate(start)
+        run.vm.end_callbacks(saved)
+    }
+    let failure: Option<Issue> = .None
+    let setup = true
+    try {
+        for group in chain {
+            for i in 0..group.before_each.len() { let _ = run.invoke(group.before_each[i], [])? }
+        }
+        setup = false
+        let _ = run.invoke(item.callback, item.args)?
+        if failing { failure = .Some(Issue { line: 0, message: ": Test marked as failing passed", thrown: true }) }
+    } catch {
+        error => {
+            if setup || !failing || !error.thrown {
+                let phase = if setup { " (beforeEach)" } else { "" }
+                failure = .Some(Issue { line: 0, message: "$phase: ${error.description()}", thrown: error.thrown })
+            }
+        },
+    }
+    run.vm.bun.active.closing = true
+    let inner = std.mem.take(mut run.vm.bun.active.after_all)
+    let after = std.mem.take(mut run.vm.bun.active.after_each)
+    run.bun_after(inner, "afterAll", mut failure)
+    run.bun_after(after, "afterEach", mut failure)
+    for i in 0..chain.len() {
+        run.bun_after(chain[chain.len() - 1 - i].after_each, "afterEach", mut failure)
+    }
+    while !run.vm.bun.active.finished.is_empty() {
+        let finished = std.mem.take(mut run.vm.bun.active.finished)
+        run.bun_after(finished, "onTestFinished", mut failure)
+    }
+    if failure.is_some() { return failure }
+    try { run.vm.plan.verify()? } catch {
+        error => return .Some(Issue { line: 0, message: ": ${error.description()}", thrown: true }),
+    }
+    .None
+}
+
+fn TestRun.bun_case(mut run: TestRun, mut r: Results, item: Case, chain: Vec<EachHooks>) needs { std.sys.Fs } {
+    let options = run.vm.bun.actions[item.callback.index].options
+    let attempt = 0u64
+    while true {
+        let result = run.bun_attempt(item, chain, options.failing)
+        if result is .Some(error) {
+            if !error.thrown || attempt >= options.retry {
+                run.diagnostic(mut r, "${run.prefix}${item.name}${error.message}")
+                r.failed += 1
+                return
+            }
+        } else if attempt >= options.repeats { r.passed += 1; return }
+        attempt += 1
+    }
+}

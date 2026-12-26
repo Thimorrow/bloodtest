@@ -99,8 +99,11 @@ function createJestModules(jest, { links, load, builtin, swap, automock }) {
     const rule = rules.get(id);
     return rule === undefined ? automock && Number.isInteger(id) : rule.enabled;
   }
+  function external(name) {
+    return name.startsWith("node:") || name.startsWith("bloodtest:jest:virtual:");
+  }
   function target(index, name) {
-    if (name.startsWith("node:")) return name;
+    if (external(name)) return name;
     const id = Object.hasOwn(links[index], name)
       ? links[index][name]
       : undefined;
@@ -196,7 +199,7 @@ function createJestModules(jest, { links, load, builtin, swap, automock }) {
   function dynamic(index, name) {
     if (!esm.size) return;
     let id = links[index][name];
-    if (id === undefined) id = name.startsWith("node:") ? name : "node:" + name;
+    if (id === undefined) id = external(name) ? name : "node:" + name;
     if (!esm.has(id)) return;
     return Promise.resolve().then(() => namespace(id, true));
   }

@@ -30,9 +30,26 @@ const svelteFilter = `\.svelte(\.[jt]s)?$|/svelte/src/internal/server/render-con
 
 var svelteFile = regexp.MustCompile(svelteFilter)
 
+// The Vite plugin also compiles .svelte.test.ts, .svelte.spec.js and
+// other module names with an infix. Leave ordinary projects untouched.
+const svelteInfixFilter = `\.svelte\.([^.\\/]+\.)+[jt]s$`
+
+var svelteInfix = regexp.MustCompile(svelteInfixFilter)
+
+func usesSvelte(path string) bool {
+	if svelteFile.MatchString(path) {
+		return true
+	}
+	c := vitest.Load()
+	return c != nil && c.sveltePlugin && svelteInfix.MatchString(path)
+}
+
 // Use the project compiler for both server rendering and jsdom client tests.
 var sveltePlugin = api.Plugin{Name: "svelte", Setup: func(build api.PluginBuild) {
-	build.OnLoad(api.OnLoadOptions{Filter: svelteFilter, Namespace: "file"}, func(a api.OnLoadArgs) (api.OnLoadResult, error) {
+	build.OnLoad(api.OnLoadOptions{Filter: svelteFilter + "|" + svelteInfixFilter, Namespace: "file"}, func(a api.OnLoadArgs) (api.OnLoadResult, error) {
+		if !usesSvelte(a.Path) {
+			return api.OnLoadResult{}, nil
+		}
 		src, err := os.ReadFile(a.Path)
 		if err != nil {
 			return api.OnLoadResult{}, err
@@ -179,7 +196,7 @@ func svelteRoot(path string) string {
 // svelteProbes lists what the compiled code of a file depends on, in addition
 // to the file and the package.json files above it.
 func svelteProbes(path string) []string {
-	if !strings.HasSuffix(path, ".svelte") && !strings.HasSuffix(path, ".svelte.js") && !strings.HasSuffix(path, ".svelte.ts") {
+	if !usesSvelte(path) || strings.HasSuffix(path, "/render-context.js") {
 		return nil
 	}
 	var probes []string

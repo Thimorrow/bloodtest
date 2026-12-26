@@ -41,6 +41,8 @@ type jestCalls struct {
 	importer         string
 	helper           []byte
 	config           *jestConfig
+	interop          *jestInterop
+	virtual          map[string]string
 	imports          []string
 	modules, handles map[*js.Var]bool
 	move             map[*js.CallExpr]bool
@@ -98,7 +100,7 @@ func jestArg(value string) js.Arg {
 }
 
 func (v *jestCalls) edge(spec string, optional bool) {
-	if spec == "" || isFramework(spec) || slices.Contains(v.imports, spec) {
+	if spec == "" || strings.HasPrefix(spec, jestVirtualPrefix) || isFramework(spec) || slices.Contains(v.imports, spec) {
 		return
 	}
 	if optional {
@@ -121,10 +123,14 @@ func (v *jestCalls) manual(name string) string {
 }
 
 func (v *jestCalls) Enter(n js.INode) js.IVisitor {
+	if v.interop != nil && v.err == nil {
+		v.interopCall(n)
+	}
 	call, ok := n.(*js.CallExpr)
 	if !ok || call.Optional || v.err != nil {
 		return v
 	}
+	v.redirect(call)
 	method, ok := call.X.(*js.DotExpr)
 	if !ok || method.Optional || !v.owns(method.X) {
 		return v
@@ -144,16 +150,19 @@ func (v *jestCalls) Enter(n js.INode) js.IVisitor {
 			v.err = fmt.Errorf("jest.%s requires a literal module name", action)
 			return nil
 		}
-		literal, ok := args[0].Value.(*js.LiteralExpr)
-		if ok && literal.TokenType == js.StringToken {
-			name, _ = cook(string(literal.Data[1 : len(literal.Data)-1]))
-		}
+		name = jestString(args[0].Value)
 		if name == "" || strings.ContainsRune(name, 0) {
 			v.err = fmt.Errorf("jest.%s requires a literal module name", action)
 			return nil
 		}
 		name = v.config.alias(name)
+		if id := v.config.virtualID(v.importer, name); id != "" {
+			name = id
+		}
 		args = args[1:]
+		if len(args) == 2 && v.config != nil && virtualOption(action, args[1]) {
+			args = args[:1]
+		}
 		if len(args) > 1 || len(args) == 1 && args[0].Rest ||
 			len(args) == 1 && !slices.Contains([]string{"mock", "doMock", "setMock", "unstable_mockModule"}, action) ||
 			len(args) == 0 && (action == "setMock" || action == "unstable_mockModule") {
@@ -221,24 +230,36 @@ func lowerJestModules(code []byte, imports []string, importer string) ([]byte, [
 	for i := 1; bytes.Contains(code, v.helper); i++ {
 		v.helper = fmt.Appendf(v.helper[:0], "__bloodJest%d", i)
 	}
+	v.virtualEdges()
 	defaults := v.defaults()
-	if len(defaults) == 0 && !mayUseJestModules(code) {
+	interop := v.needsInterop(code)
+	if len(defaults) == 0 && !mayUseJestModules(code) && !interop && len(v.virtual) == 0 {
 		return code, imports, nil
 	}
 	tree, err := js.Parse(parse.NewInputBytes(code), js.Options{})
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot parse Jest module calls: %w", err)
 	}
+	if interop {
+		v.interopBindings(tree)
+	}
 	bindings := map[js.IStmt]bool{}
 	for _, stmt := range tree.List {
 		bindings[stmt] = v.globals(stmt)
+	}
+	// A direct @jest/globals import can declare virtual dependencies
+	// local to this file without enabling project configuration.
+	if v.config == nil && bytes.Contains(code, []byte("virtual")) {
+		v.config = &jestConfig{}
+		js.Walk(&virtualDeclarations{v}, tree)
+		v.virtualEdges()
 	}
 	js.Walk(v, tree)
 	if v.err != nil {
 		return nil, nil, v.err
 	}
 	if !v.changed && len(defaults) == 0 {
-		return code, imports, nil
+		return code, v.imports, nil
 	}
 	var prelude, setup, hoisted, body []js.IStmt
 	for _, stmt := range tree.List {
@@ -267,6 +288,7 @@ func lowerJestModules(code []byte, imports []string, importer string) ([]byte, [
 	tree.List = slices.Concat(prelude, setup, defaults, hoisted, body)
 	var out bytes.Buffer
 	tree.JS(&out)
+	v.emitLocal(&out)
 	fmt.Fprintf(&out, "\nfunction %s(...args) { return require.jestModule(...args); }\n", v.helper)
 	return out.Bytes(), v.imports, nil
 }
