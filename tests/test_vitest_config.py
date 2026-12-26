@@ -290,20 +290,22 @@ class VitestConfig(unittest.TestCase):
         self.check(passed=2)
 
     def test_timeouts(self):
-        self.write("vitest.config.ts", "export default { test: { globals: true, testTimeout: 40, hookTimeout: 80 } }")
+        # A hook longer than a test must pass even if the CI host schedules
+        # its timer late. The two slow tests and late hook must still fail.
+        self.write("vitest.config.ts", "export default { test: { globals: true, testTimeout: 120, hookTimeout: 500 } }")
         self.write(
             "a.test.ts",
             """
             const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
             test("quick", () => wait(1));
-            test("slow", () => wait(60));
-            test("busy", () => { const start = Date.now(); while (Date.now() - start < 60); });
-            describe("hooks", () => { beforeEach(() => wait(60) as any); test("in time", () => {}); });
-            describe("late", () => { beforeEach(() => wait(100) as any); test("too late", () => {}); });
+            test("slow", () => wait(150));
+            test("busy", () => { const start = Date.now(); while (Date.now() - start < 150); });
+            describe("hooks", () => { beforeEach(() => wait(160) as any); test("in time", () => {}); });
+            describe("late", () => { beforeEach(() => wait(550) as any); test("too late", () => {}); });
             """,
         )
         errors = self.check(passed=2, failed=3)["errors"]
-        self.assertEqual([("Test timed out in 40ms" in e, "Hook timed out in 80ms" in e) for e in errors],
+        self.assertEqual([("Test timed out in 120ms" in e, "Hook timed out in 500ms" in e) for e in errors],
                          [(True, False), (True, False), (False, True)])
 
     def test_discovery_and_selection(self):

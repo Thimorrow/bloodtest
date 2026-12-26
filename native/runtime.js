@@ -19,7 +19,6 @@ if (typeof WebAssembly !== "undefined") {
   };
 }
 const compileLibrary = Function; // Capture before tests can replace it.
-const now = Date.now;
 let types, streams, urls, buffer, asyncHooks, perfHooks, system;
 const systemModules = () => (system ??= createSystem(systemCall));
 function lazyGlobal(name, load) {
@@ -765,9 +764,10 @@ return function execute(filter, factories, links, selector, trackContext) {
   // callbacks that never do.
   function timed(fn, limit, kind) {
     if (!limit) return invoke(fn);
-    const start = now();
+    // Measure real elapsed time regardless of fake timers or wall clock changes.
+    const start = hostTime();
     const check = (value) => {
-      if (now() - start >= limit)
+      if (hostTime() - start >= limit)
         throw Error(kind + " timed out in " + limit + "ms.");
       return value;
     };
