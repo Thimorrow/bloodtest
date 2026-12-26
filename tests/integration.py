@@ -342,6 +342,32 @@ class Runner(unittest.TestCase):
         self.test.unlink()
         self.assertEqual(read()["passed"], 12)
 
+    def test_pooled_files_keep_fresh_realms_and_report_in_order(self):
+        (self.root / "state.ts").write_text("export const state = {runs: 0}")
+        # Cross both the small-group threshold and multiple VM retirements.
+        for i in range(24):
+            (self.root / f"{i:02}.test.ts").write_text(f"""
+              import {{state}} from "./state"
+              test("fresh", async () => {{
+                await Promise.resolve()
+                expect(globalThis.visited).toBeUndefined()
+                expect(Object.prototype.visited).toBeUndefined()
+                expect(++state.runs).toBe(1)
+                globalThis.visited = Object.prototype.visited = true
+                console.log("ran {i}")
+                expect({i}).not.toBe(7)
+              }})
+            """)
+        for flags in (("--serial",), ()):
+            with self.subTest(flags=flags):
+                r = self.once("--native", *flags, ".", status=1)
+                self.assertEqual((r["files"], r["passed"], r["failed"], r["skipped"]),
+                                 (24, 23, 1, 0), r)
+                self.assertEqual(len(r["errors"]), 1, r)
+                self.assertIn("07.test.ts > fresh", r["errors"][0])
+                self.assertEqual([line.split(" > ")[-1] for line in r["logs"]],
+                                 [f"ran {i}" for i in range(24)])
+
     def test_fresh_reruns_switch_files_after_failures(self):
         read = self.start("--native", "--stdin")
         clean = """

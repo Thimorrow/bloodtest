@@ -838,27 +838,38 @@ typedef struct {
 // prototypes, module tables and test APIs. Only one context
 // may use a group at a time: its watchdog and promise queue are VM-wide.
 typedef struct {
-  pthread_mutex_t lock;
+  bool busy;
   JSContextGroupRef group;
   unsigned uses;
 } Worker;
-static Worker workers[] = {
-    {PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0},
-    {PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0},
-    {PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0},
-    {PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0}};
+static Worker workers[8];
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
+
+// Prefer the first idle slot so a narrow batch reuses warm groups. A slow
+// file must not block a sibling while another slot is available. The lock
+// protects reservations only, never creation, execution or collection.
+static Worker *acquire_worker(bool related) {
+  size_t count = related ? 4 : sizeof workers / sizeof *workers;
+  pthread_mutex_lock(&pool_lock);
+  for (;;) {
+    for (size_t i = 0; i < count; i++) {
+      if (!workers[i].busy) {
+        workers[i].busy = true;
+        pthread_mutex_unlock(&pool_lock);
+        return &workers[i];
+      }
+    }
+    pthread_cond_wait(&available, &pool_lock);
+  }
+}
 
 static void run_js(void *opaque) {
   Run *run = opaque;
   File *f = run->file;
   Worker *worker = NULL;
   if (!f->ctx && f->pooled && run->mode == BATCH) {
-    // Keep a small related group on four VMs to reuse its parsed source.
-    // Rotate independent bundles over the full pool in arrival order.
-    static _Atomic unsigned next;
-    const size_t count = sizeof workers / sizeof *workers;
-    worker = &workers[f->selector ? (f->selector - 1) % 4 : next++ % count];
-    pthread_mutex_lock(&worker->lock);
+    worker = acquire_worker(f->selector != 0);
     if (!worker->group)
       worker->group = JSContextGroupCreate();
   }
@@ -880,7 +891,10 @@ static void run_js(void *opaque) {
       worker->group = NULL;
       worker->uses = 0;
     }
-    pthread_mutex_unlock(&worker->lock);
+    pthread_mutex_lock(&pool_lock);
+    worker->busy = false;
+    pthread_cond_broadcast(&available);
+    pthread_mutex_unlock(&pool_lock);
   } else if (run->mode == FRESH || (run->mode == HOT && run->result <= 0))
     release(f);
 }
