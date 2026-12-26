@@ -278,6 +278,8 @@ function createMockApi(Match, equal, UnsupportedComparison) {
     });
 
   return {
+    load,
+    timers,
     beginTimers(state) {
       // A detached real callback can install a clock after file cleanup.
       host?.fake?.useRealTimers();

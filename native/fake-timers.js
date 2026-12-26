@@ -194,6 +194,18 @@ function createFakeTimers(vi, host, mocks) {
     return vi;
   }
 
+  // Jest advances to the last deadline that exists when the call starts.
+  // In particular, a recursive timeout with a later deadline stays pending.
+  function pending(last, async) {
+    const current = active();
+    let deadline;
+    for (const { at } of current.queue.values())
+      if (deadline === undefined || (last ? at > deadline : at < deadline))
+        deadline = at;
+    if (deadline === undefined) return async ? Promise.resolve(vi) : vi;
+    return (async ? runAsync : run)(Math.max(0, deadline - current.elapsed));
+  }
+
   function waitFor(callback, config = {}) {
     if (typeof callback !== "function") throw TypeError("Expected a callback");
     if (typeof config === "number") config = { timeout: config };
@@ -274,6 +286,7 @@ function createFakeTimers(vi, host, mocks) {
     advanceTimersByTimeAsync: (ms) => runAsync(ms),
     runAllTimers: () => run(0, true),
     runAllTimersAsync: () => runAsync(0, true),
+    pending,
     waitFor,
   };
 }

@@ -932,7 +932,18 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   }
   let node, extra, mocha, paths, fs, vitest, activeName, events, stream;
   const modules = Object.create(null);
+  let jestAdapter;
   function framework(name) {
+    if (name === "@jest/globals") {
+      if (!jestAdapter) {
+        jestAdapter = createJest(api, {
+          createJestExpect, createJestMocks, validateCallback, hostTime,
+          mocks, equal, Asymmetric, show, track, getPath: () => testPath,
+        });
+        if (activeName !== undefined) jestAdapter.begin(activeName);
+      }
+      return jestAdapter.api;
+    }
     if (name === "vitest") {
       if (vitest) return vitest.api;
       vitest = createVitest(api, each, validateCallback, mocks.modules.vitest);
@@ -1221,6 +1232,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         }
         const previous = report.errors.length;
         activeName = item.name.slice(s.name.length);
+        jestAdapter?.begin(item.name, item.fn);
         vitest?.begin(activeName);
         let setup = true;
         let cleanups;
@@ -1252,6 +1264,10 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           );
           if (ending) await ending;
         }
+        if (jestAdapter) {
+          try { jestAdapter.end(); }
+          catch (e) { diagnostic(item.name, e); }
+        }
         activeName = undefined;
         if (previous === report.errors.length) report.passed++;
         else report.failed++;
@@ -1275,6 +1291,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       if (asyncHooks) asyncHooks.invoke(load);
       else load();
       collecting = false;
+      jestAdapter?.select(current);
       if (!current.items.length && !current.skipped)
         throw Error("No tests registered");
       report.skipped = current.skipped;
@@ -1283,6 +1300,12 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       report.failed++;
       diagnostic("suite", e);
     } finally {
+      try {
+        jestAdapter?.cleanup();
+      } catch (e) {
+        report.failed++;
+        diagnostic("Jest cleanup", e);
+      }
       try {
         mocks.restoreFileState();
       } catch (e) {
@@ -1295,6 +1318,11 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (!links[0]["*"]) {
       await runFile(() => {
         if (settings) configure();
+        if (selectedFramework === "jest") {
+          const api = framework("@jest/globals");
+          Object.assign(globals, api);
+          Object.assign(globalThis, api);
+        }
         if (selectedFramework === "mocha") {
           const api = framework("mocha");
           Object.assign(globals, api);
