@@ -10,6 +10,9 @@ fn Value.is_getter(v: Value) -> bool {
         (v.kind == Kind.Function && (v.text is "getter" | "bound_getter" | "deprecated_getter")) || (v.kind == Kind.Mock && v.text == "getter")
 }
 fn Value.error_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Error" | "RangeError" | "TypeError" | "SyntaxError" | "ReferenceError") }
+fn Value.event_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Event" | "EventTarget" | "AbortSignal") }
+fn Value.dom_exception_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "DOMException" }
+fn Value.web_stream_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "ReadableStream" | "WritableStream") }
 fn Value.promise_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Promise" }
 fn Value.promise_instance(v: Value) -> bool { v.kind == Kind.BunPromise && v.scope != 0 }
 fn Value.promise_object(v: Value) -> Value { Value { kind: Kind.Object, index: v.scope - 1 } }
@@ -31,7 +34,7 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
     if !n.text.is_empty() { vm.append_local(names, n.text, Slot { value: Value { kind: Kind.Pending } })? }
     let parent = p.nodes[n.children[0]]
     let base = if parent.op == "noop" { Value {} } else { vm.eval_node(p, n.children[0], names)? }
-    if parent.op != "noop" && !(base.kind is .Class | .Function) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.promise_base() {
+    if parent.op != "noop" && !(base.kind is .Class | .Function) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() {
         let kind = if base.kind == Kind.Builtin { base.text.clone() } else { base.kind.name() }
         fail Issue { line: n.line, message: "Expected a supported base class, got $kind" }
     }
@@ -64,10 +67,30 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
         vm.heap[proto.index].keys.push(parent_proto)
     } else if ancestor.error_base() { vm.heap[proto.index].prototype = vm.error_proto.index }
     else if ancestor.promise_base() { vm.heap[proto.index].keys.push(builtin("Promise.prototype")) }
+    else if ancestor.event_base() || ancestor.dom_exception_base() || ancestor.web_stream_base() {
+        vm.heap[proto.index].ordinary = true
+        vm.heap[proto.index].keys = [builtin("${ancestor.text}.prototype")]
+    }
     proto.text = "prototype"
     proto.scope = result.index
     vm.heap[result.index].items[3] = proto.clone()
     vm.define_data(proto, "constructor", result, n.line, false)?
+    if ancestor.text == "Event" {
+        for key in ["preventDefault", "stopPropagation", "stopImmediatePropagation", "composedPath"] {
+            vm.define_data(proto, key, builtin("Event.prototype.$key"), n.line, false)?
+        }
+    } else if ancestor.text == "EventTarget" {
+        for key in ["addEventListener", "removeEventListener", "dispatchEvent"] {
+            vm.define_data(proto, key, builtin("EventTarget.prototype.$key"), n.line, false)?
+        }
+    } else if ancestor.text == "AbortSignal" {
+        for key in ["addEventListener", "removeEventListener", "dispatchEvent"] {
+            vm.define_data(proto, key, builtin("EventTarget.prototype.$key"), n.line, false)?
+        }
+        vm.define_data(proto, "throwIfAborted", builtin("AbortSignal.prototype.throwIfAborted"), n.line, false)?
+    } else if ancestor.dom_exception_base() {
+        vm.define_data(proto, "toString", builtin("Error.prototype.toString"), n.line, false)?
+    }
     vm.append_local(inner, "*class*", Slot { value: result.clone() })?
     let statics: Vec<Value> = []
     let methods = Record {}
@@ -211,6 +234,9 @@ fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, lin
             if key is "resolve" | "reject" | "all" | "allSettled" | "race" { return vm.member(data.items[0], key, line)? }
             if symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
         }
+        if shared && (data.items[0].event_base() || data.items[0].dom_exception_base() || data.items[0].web_stream_base()) {
+            return vm.member(data.items[0], key, line)?
+        }
         if shared && data.items[0].kind == Kind.Object { return vm.member(data.items[0], key, line)? }
         if data.items[0].kind != Kind.Class { return Value {} }
         current = data.items[0].clone()
@@ -313,6 +339,30 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
     } else if current.kind == Kind.Builtin && current.text == "ReadableStream" {
         let stream = vm.new_readable(p, args, line)?
         vm.add_private(receiver, "web.readableStream", stream, line)?
+    } else if current.kind == Kind.Builtin && current.text == "WritableStream" {
+        let stream = vm.new_writable(p, "WritableStream", args, line)?
+        let proto = vm.heap[receiver.scope].items[3].clone()
+        vm.heap[stream.index].prototype = proto.index
+        vm.heap[stream.index].keys = [proto]
+        value = stream
+    } else if current.kind == Kind.Builtin && current.text == "Event" {
+        vm.init_event_subclass(p, receiver, args, line)?
+    } else if current.kind == Kind.Builtin && current.text == "EventTarget" {
+        vm.init_event_target_subclass(receiver, line)?
+    } else if current.kind == Kind.Builtin && current.text == "AbortSignal" {
+        fail vm.node_error(line, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor")?
+    } else if current.dom_exception_base() {
+        let msg = if args.is_empty() || args[0].kind == Kind.Undefined { "" } else {
+            vm.object_primitive(p, args[0], true, line)?.display()
+        }
+        let name = if args.len() < 2 || args[1].kind == Kind.Undefined { "Error" } else {
+            vm.object_primitive(p, args[1], true, line)?.display()
+        }
+        let title = if msg.is_empty() { name.clone() } else { "$name: $msg" }
+        vm.define_data(receiver, "name", string(name), line, false)?
+        vm.define_data(receiver, "message", string(msg), line, false)?
+        vm.define_data(receiver, "code", number(dom_exception_code(name)), line, false)?
+        vm.define_data(receiver, "stack", string("$title\n    at line $line"), line, false)?
     } else if current.byte_base() {
         value = vm.init_byte_class(p, receiver, args, line)?
     } else if current.collection_base() {
@@ -351,9 +401,20 @@ fn Machine.instance_of(mut vm: Machine, value: Value, class: Value, line: u64) -
     if class.collection_base() && value.instance() {
         return boolean(vm.inherits(value, builtin("${class.text}.prototype"), line)?)
     }
-    let derived_stream = class.kind == Kind.Builtin && class.text == "TransformStream" && value.instance()
-    if class.kind == Kind.Builtin && !derived_stream { return vm.builtin_instance(value, class, line)? }
-    if class.kind != Kind.Class && !derived_stream { fail Issue { line, message: "Expected a class after instanceof" } }
+    if class.kind == Kind.Builtin && class.text == "Error" && value.instance() {
+        let current = Value { kind: Kind.Class, index: value.scope }
+        while current.kind == Kind.Class {
+            vm.tick(line)?
+            current = vm.heap[current.index].items[0].clone()
+        }
+        if current.error_base() || current.dom_exception_base() { return boolean(true) }
+        return vm.builtin_instance(value, class, line)?
+    }
+    let derived_builtin = class.kind == Kind.Builtin &&
+        (class.text is "TransformStream" | "Event" | "EventTarget" | "AbortSignal" | "DOMException" | "ReadableStream" | "WritableStream") &&
+        value.instance()
+    if class.kind == Kind.Builtin && !derived_builtin { return vm.builtin_instance(value, class, line)? }
+    if class.kind != Kind.Class && !derived_builtin { fail Issue { line, message: "Expected a class after instanceof" } }
     if class.kind == Kind.Class {
         // Node recognizes Duplex's writable side without putting Writable
         // in the readable prototype chain.
@@ -371,7 +432,10 @@ fn Machine.instance_of(mut vm: Machine, value: Value, class: Value, line: u64) -
         vm.tick(line)?
         current = vm.heap[current.index].items[0].clone()
     }
-    if derived_stream { return boolean(current.kind == Kind.Builtin && current.text == "TransformStream") }
+    if class.text == "EventTarget" {
+        return boolean(current.kind == Kind.Builtin && (current.text is "EventTarget" | "AbortSignal"))
+    }
+    if derived_builtin { return boolean(current.kind == Kind.Builtin && current.text == class.text) }
     boolean(class.error_base() && current.error_base() && (class.text == "Error" || class.text == current.text))
 }
 
@@ -415,6 +479,21 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
     if parent.kind == Kind.Builtin && parent.text == "ReadableStream" && vm.web_stream_handle(receiver) is .Some(stream) {
         return vm.web_readable_member(stream, key, line)?
     }
+    if parent.kind == Kind.Builtin && parent.text == "WritableStream" {
+        return vm.writable_member(receiver, key, line)?
+    }
+    if parent.kind == Kind.Builtin && parent.text == "Event" {
+        if key is "preventDefault" | "stopPropagation" | "stopImmediatePropagation" | "composedPath" {
+            return builtin("Event.prototype.$key")
+        }
+        if vm.event_handle(receiver) is .Some(ev) { return vm.event_member(ev, key, line)? }
+    }
+    if parent.kind == Kind.Builtin && parent.text == "EventTarget" {
+        if key is "addEventListener" | "removeEventListener" | "dispatchEvent" {
+            return builtin("EventTarget.prototype.$key")
+        }
+    }
+    if parent.dom_exception_base() { return dom_exception_member(key) }
     if parent.collection_base() { return vm.collection_class_member(receiver, key, line)? }
     if parent.promise_base() {
         if key == "constructor" { return builtin("Promise") }
@@ -485,6 +564,43 @@ fn error_member(name: str, key: str) -> Value {
     if key == "message" { return string("") }
     if key == "toString" { return builtin("Error.prototype.toString") }
     Value {}
+}
+
+fn dom_exception_member(key: str) -> Value {
+    if key == "constructor" { return builtin("DOMException") }
+    if key == "name" { return string("Error") }
+    if key == "message" { return string("") }
+    if key == "code" { return number(0.0) }
+    if key == "toString" { return builtin("Error.prototype.toString") }
+    Value {}
+}
+
+fn dom_exception_code(name: str) -> f64 {
+    match name {
+        "IndexSizeError" => 1.0,
+        "HierarchyRequestError" => 3.0,
+        "WrongDocumentError" => 4.0,
+        "InvalidCharacterError" => 5.0,
+        "NoModificationAllowedError" => 7.0,
+        "NotFoundError" => 8.0,
+        "NotSupportedError" => 9.0,
+        "InUseAttributeError" => 10.0,
+        "InvalidStateError" => 11.0,
+        "SyntaxError" => 12.0,
+        "InvalidModificationError" => 13.0,
+        "NamespaceError" => 14.0,
+        "InvalidAccessError" => 15.0,
+        "TypeMismatchError" => 17.0,
+        "SecurityError" => 18.0,
+        "NetworkError" => 19.0,
+        "AbortError" => 20.0,
+        "URLMismatchError" => 21.0,
+        "QuotaExceededError" => 22.0,
+        "TimeoutError" => 23.0,
+        "InvalidNodeTypeError" => 24.0,
+        "DataCloneError" => 25.0,
+        _ => 0.0,
+    }
 }
 
 fn Value.collection_base(v: Value) -> bool {

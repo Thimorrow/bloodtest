@@ -1,6 +1,6 @@
 namespace bloodjs
 
-fn Value.intrinsic_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Object" | "Error" | "TransformStream" | "ReadableStream") }
+fn Value.intrinsic_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Object" | "Error" | "TransformStream" | "ReadableStream" | "WritableStream") }
 fn Value.object_like(v: Value) -> bool { !v.primitive() && !(v.kind is .Symbol | .BigInt) }
 fn has_instance_symbol() -> Value { Value { kind: Kind.Symbol, index: std.u64.MAX, scope: 1, text: "Symbol.hasInstance" } }
 
@@ -213,17 +213,70 @@ priv fn Machine.try_define_property(mut vm: Machine, index: u64, key: str, desc:
     true
 }
 
+priv fn Machine.ensure_error_record(mut vm: Machine, base: Value, line: u64) -> u64 fails { Issue } {
+    if vm.application_index(base) is .Some(i) { return i }
+    let obj = vm.record(Kind.Object, Record {}, line)?
+    vm.error_fields.insert(base.index, obj.index)
+    if vm.prior_heap > 0 { vm.escaped = true }
+    obj.index
+}
+
+priv fn Machine.error_has_stack_frames(vm: Machine) -> bool {
+    let limit = vm.error_stack_trace_limit
+    if limit.kind == Kind.Number {
+        return !limit.number.is_nan() && limit.number > 0.0
+    }
+    if limit.kind == Kind.Boolean { return limit.truth() }
+    if limit.kind == Kind.String {
+        let s = limit.text.trim()
+        if s.is_empty() { return false }
+        let n = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return false }
+        return !n.is_nan() && n > 0.0
+    }
+    false
+}
+
+priv fn Machine.error_stack_value(vm: Machine, base: Value, line: u64) -> Value {
+    if vm.error_stacks.lookup(base.index) is .Some(saved) { return string(saved) }
+    let header = if base.text.is_empty() { base.error_type.name() } else { "${base.error_type.name()}: ${base.text}" }
+    if !vm.error_has_stack_frames() { string(header) } else { string("$header\n    at line $line") }
+}
+
+priv fn Machine.seed_error_property(mut vm: Machine, base: Value, index: u64, key: str, line: u64) fails { Issue } {
+    if vm.heap[index].property(key).is_some() { return }
+    if key == "message" && !base.message_omitted {
+        vm.charge(96 + key.len(), line)?
+        let at = vm.heap[index].properties.len()
+        vm.heap[index].append_field("message", string(base.text))
+        vm.heap[index].properties[at].enumerable = false
+        vm.heap[index].properties[at].writable = true
+        vm.heap[index].properties[at].configurable = true
+    } else if key == "stack" {
+        let stack = vm.error_stack_value(base, line)
+        vm.charge(96 + key.len(), line)?
+        let at = vm.heap[index].properties.len()
+        vm.heap[index].append_field("stack", stack)
+        vm.heap[index].properties[at].accessor = true
+        vm.heap[index].properties[at].enumerable = false
+        vm.heap[index].properties[at].writable = false
+        vm.heap[index].properties[at].configurable = true
+    }
+}
+
 fn Machine.reflect_define(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() || !args[0].object_like() { fail vm.node_error(line, "", "Reflect.defineProperty called on non-object")? }
     let base = args[0]
     let is_coll = base.kind is .Map | .Set
+    let is_error = base.kind == Kind.Error
+    let key = if args.len() < 2 { "undefined" } else { vm.to_property_key(p, args[1], line)? }
+    if args.len() < 3 || args[2].kind != Kind.Object { fail vm.node_error(line, "", "Expected a property descriptor")? }
     let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
         else if base.kind == Kind.Object && (vm.heap[base.index].ordinary || base.instance() || base.text == "prototype") { base.index }
         else if is_coll { base.index }
+        else if is_error { vm.ensure_error_record(base, line)? }
         else if base.kind == Kind.Class && base.text.is_empty() { base.index }
         else { fail Issue { line, message: "Unsupported Reflect.defineProperty target" } }
-    let key = if args.len() < 2 { "undefined" } else { vm.to_property_key(p, args[1], line)? }
-    if args.len() < 3 || args[2].kind != Kind.Object { fail vm.node_error(line, "", "Expected a property descriptor")? }
+    if is_error { vm.seed_error_property(base, index, key, line)? }
     let input = args[2]
     let fields = Record {}
     for name in ["enumerable", "configurable", "value", "writable", "get", "set"] {
@@ -615,9 +668,34 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
             return vm.record(Kind.Object, move data, line)?
         }
     }
+    if base.kind == Kind.Error && vm.application_index(base).is_none() {
+        if name == "Object.getOwnPropertyDescriptor" {
+            let key = if args.len() > 1 { vm.to_property_key(p, args[1], line)? } else { "undefined" }
+            if key == "message" && !base.message_omitted {
+                return vm.property_descriptor(Property { name: "message", value: string(base.text), writable: true, enumerable: false, configurable: true }, line)?
+            }
+            if key == "stack" {
+                let stack = vm.error_stack_value(base, line)
+                return vm.property_descriptor(Property { name: "stack", value: stack, writable: true, enumerable: false, configurable: true }, line)?
+            }
+            return Value {}
+        }
+        if name == "Object.getOwnPropertySymbols" { return vm.data_array(0, line)? }
+        if name == "Reflect.ownKeys" { return vm.object_api("Object.getOwnPropertyNames", args, line)? }
+        if name == "Object.getOwnPropertyDescriptors" {
+            let data = Record {}
+            data.append_field("stack", vm.property_descriptor(Property { name: "stack", value: vm.error_stack_value(base, line), writable: true, enumerable: false, configurable: true }, line)?)
+            if !base.message_omitted {
+                data.append_field("message", vm.property_descriptor(Property { name: "message", value: string(base.text), writable: true, enumerable: false, configurable: true }, line)?)
+            }
+            return vm.record(Kind.Object, move data, line)?
+        }
+    }
     let is_coll = base.kind is .Map | .Set
+    let is_error = base.kind == Kind.Error
     let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
         else if base.kind == Kind.Object || base.kind == Kind.Class || base.kind == Kind.Pattern || base.kind == Kind.BunPromise || is_coll || base.promisified() { base.index }
+        else if is_error { vm.ensure_error_record(base, line)? }
         else { fail Issue { line, message: "Unsupported ${base.kind.name()} target for $name" } }
     if name is "Object.freeze" | "Object.seal" {
         vm.spend_steps(vm.heap[index].properties.len(), line)?
@@ -637,6 +715,14 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
                 for key in ["length", "name", "prototype"] { data.append_field(key, vm.class_descriptor(p, base, key, line)?) }
             }
             if base.kind == Kind.Pattern { data.append_field("lastIndex", vm.regexp_cursor_descriptor(base, line)?) }
+            if is_error {
+                if vm.heap[index].property("stack").is_none() {
+                    data.append_field("stack", vm.property_descriptor(Property { name: "stack", value: vm.error_stack_value(base, line), writable: true, enumerable: false, configurable: true }, line)?)
+                }
+                if !base.message_omitted && vm.heap[index].property("message").is_none() {
+                    data.append_field("message", vm.property_descriptor(Property { name: "message", value: string(base.text), writable: true, enumerable: false, configurable: true }, line)?)
+                }
+            }
             for i in 0..vm.heap[index].properties.len() {
                 let prop = vm.heap[index].properties[i].clone()
                 vm.tick(line)?
@@ -663,7 +749,10 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
         if args[1].kind != Kind.Object { fail Issue { line, message: "Expected descriptors" } }
         let fields = vm.heap[args[1].index].properties.clone()
         for field in fields {
-            if field.enumerable { vm.define_property(index, field.name, field.value, line, is_coll)? }
+            if field.enumerable {
+                if is_error { vm.seed_error_property(base, index, field.name, line)? }
+                vm.define_property(index, field.name, field.value, line, is_coll)?
+            }
         }
         return base
     }
@@ -671,12 +760,21 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
     if name == "Object.getOwnPropertyDescriptor" {
         if base.kind == Kind.Class && (key is "length" | "name" | "prototype") { return vm.class_descriptor(p, base, key, line)? }
         if base.kind == Kind.Pattern && key == "lastIndex" { return vm.regexp_cursor_descriptor(base, line)? }
+        if is_error && vm.heap[index].property(key).is_none() {
+            if key == "message" && !base.message_omitted {
+                return vm.property_descriptor(Property { name: "message", value: string(base.text), writable: true, enumerable: false, configurable: true }, line)?
+            }
+            if key == "stack" {
+                return vm.property_descriptor(Property { name: "stack", value: vm.error_stack_value(base, line), writable: true, enumerable: false, configurable: true }, line)?
+            }
+        }
         let .Some(at) = vm.heap[index].own_property(is_coll, key) else { return Value {} }
         let prop = vm.heap[index].properties[at].clone()
         return vm.property_descriptor(prop, line)?
     }
     if base.kind == Kind.Pattern && key == "lastIndex" { fail Issue { line, message: "Unsupported RegExp cursor descriptor change" } }
     if args.len() < 3 { fail Issue { line, message: "Missing property descriptor" } }
+    if is_error { vm.seed_error_property(base, index, key, line)? }
     vm.define_property(index, key, args[2], line, is_coll)?
     base
 }
@@ -719,6 +817,26 @@ fn Machine.assign_ref(mut vm: Machine, p: Program, target: Reference, value: Val
             }
             if !prop.writable { fail vm.node_error(line, "", "Cannot write to read-only property '${target.name}'")? }
         }
+    }
+    if base.kind == Kind.Error {
+        if vm.application_index(base) is .Some(err_index) {
+            if vm.heap[err_index].property(target.name) is .Some(at) {
+                let prop = vm.heap[err_index].properties[at]
+                if prop.accessor {
+                    let setter = prop.setter()
+                    if setter.kind == Kind.Undefined { fail vm.node_error(line, "", "Cannot write to a getter without a setter")? }
+                    let method = setter.clone()
+                    vm.invoke_setter(p, method, base, value, line)?
+                    return
+                }
+                if !prop.writable { fail vm.node_error(line, "", "Cannot write to read-only property '${target.name}'")? }
+            }
+            if !vm.heap[err_index].extensible && vm.heap[err_index].property(target.name).is_none() {
+                fail vm.node_error(line, "", "Object is not extensible")?
+            }
+            if vm.heap[err_index].frozen { fail vm.node_error(line, "", "Object is frozen")? }
+        }
+        return vm.write_ref(target, value, scope, line)?
     }
     if base.byte_instance() {
         if property_index(target.name).is_some() { return vm.write_ref(target, value, scope, line)? }

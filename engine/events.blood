@@ -61,6 +61,95 @@ priv fn Machine.make_event(mut vm: Machine, p: Program, args: Vec<Value>, truste
     vm.record(Kind.Event, move rec, line)?
 }
 
+fn Machine.event_handle(vm: Machine, value: Value) -> Option<Value> {
+    if value.kind == Kind.Event { return .Some(value.clone()) }
+    if !value.instance() { return .None }
+    let slot = vm.private_slot(value, "web.event") ?? return .None
+    .Some(vm.heap[slot.0].properties[slot.1].value.clone())
+}
+
+fn Machine.event_target_handle(vm: Machine, value: Value) -> Option<Value> {
+    if value.kind is .EventTarget | .AbortSignal { return .Some(value.clone()) }
+    if !value.instance() { return .None }
+    let slot = vm.private_slot(value, "web.eventTarget") ?? return .None
+    .Some(vm.heap[slot.0].properties[slot.1].value.clone())
+}
+
+priv fn Machine.set_event_prop(mut vm: Machine, index: u64, key: str, value: Value, writable: bool, line: u64) fails { Issue } {
+    if index < vm.prior_heap { vm.escaped = true }
+    if vm.heap[index].property(key).is_none() { vm.charge(96 + key.len(), line)? }
+    vm.heap[index].set_field(key, value.clone())
+    if vm.heap[index].property(key) is .Some(at) {
+        vm.heap[index].properties[at].enumerable = false
+        vm.heap[index].properties[at].writable = writable
+        vm.heap[index].properties[at].configurable = true
+    }
+}
+
+priv fn Machine.flush_event_wrapper_writes(mut vm: Machine, wrapper: Value, ev: Value) {
+    if vm.heap[wrapper.index].property("cancelBubble") is .Some(cb) && vm.heap[wrapper.index].properties[cb].value.truth() {
+        vm.heap[ev.index].set_field("cancelBubble", boolean(true))
+    }
+    if vm.heap[wrapper.index].property("returnValue") is .Some(rv) && !vm.heap[wrapper.index].properties[rv].value.truth() {
+        vm.prevent_event(ev.index)
+    }
+}
+
+priv fn Machine.sync_event_wrapper(mut vm: Machine, wrapper: Value, ev: Value, line: u64) fails { Issue } {
+    let data = vm.heap[ev.index]
+    let target = data.event_field("target")
+    let current = data.event_field("currentTarget")
+    let prevented = data.event_field("defaultPrevented").truth()
+    let phase = number(if current.nullish() { 0.0 } else { 2.0 })
+    let cancel_bubble = data.event_field("cancelBubble")
+    let index = wrapper.index
+    vm.set_event_prop(index, "target", target, false, line)?
+    vm.set_event_prop(index, "currentTarget", current, false, line)?
+    vm.set_event_prop(index, "srcElement", vm.heap[ev.index].event_field("target"), false, line)?
+    vm.set_event_prop(index, "eventPhase", phase, false, line)?
+    vm.set_event_prop(index, "defaultPrevented", boolean(prevented), false, line)?
+    vm.set_event_prop(index, "returnValue", boolean(!prevented), true, line)?
+    vm.set_event_prop(index, "cancelBubble", cancel_bubble, true, line)?
+}
+
+priv fn Machine.update_existing_event_prop(mut vm: Machine, index: u64, key: str, value: Value) {
+    if vm.heap[index].property(key) is .Some(at) {
+        vm.heap[index].properties[at].value = value.clone()
+    }
+}
+
+priv fn Machine.reset_event_wrapper(mut vm: Machine, wrapper: Value, ev: Value) {
+    let data = vm.heap[ev.index]
+    let target = data.event_field("target")
+    let current = data.event_field("currentTarget")
+    let prevented = data.event_field("defaultPrevented").truth()
+    let phase = number(if current.nullish() { 0.0 } else { 2.0 })
+    let cancel_bubble = data.event_field("cancelBubble")
+    let index = wrapper.index
+    vm.update_existing_event_prop(index, "target", target)
+    vm.update_existing_event_prop(index, "currentTarget", current)
+    vm.update_existing_event_prop(index, "srcElement", vm.heap[ev.index].event_field("target"))
+    vm.update_existing_event_prop(index, "eventPhase", phase)
+    vm.update_existing_event_prop(index, "defaultPrevented", boolean(prevented))
+    vm.update_existing_event_prop(index, "returnValue", boolean(!prevented))
+    vm.update_existing_event_prop(index, "cancelBubble", cancel_bubble)
+}
+
+fn Machine.init_event_subclass(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let ev = vm.make_event(p, args, false, line)?
+    vm.add_private(receiver, "web.event", ev, line)?
+    for key in ["type", "bubbles", "cancelable", "composed", "isTrusted", "timeStamp"] {
+        let field = vm.heap[ev.index].event_field(key)
+        vm.set_event_prop(receiver.index, key, field, false, line)?
+    }
+    vm.sync_event_wrapper(receiver, ev, line)?
+}
+
+fn Machine.init_event_target_subclass(mut vm: Machine, receiver: Value, line: u64) fails { Issue } {
+    let target = vm.make_target(Kind.EventTarget, line)?
+    vm.add_private(receiver, "web.eventTarget", target, line)?
+}
+
 fn Machine.event_construct(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if name == "Event" { return vm.make_event(p, args, false, line)? }
     if name == "EventTarget" { return vm.make_target(Kind.EventTarget, line)? }
@@ -184,7 +273,8 @@ priv fn Machine.edit_listener(mut vm: Machine, p: Program, base: Value, add: boo
     }
     if args[1].nullish() { return }
     if !args[1].object_like() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventListener")? }
-    let slot = base.scope
+    let handle = vm.event_target_handle(base) ?? fail vm.node_error(line, "ERR_INVALID_THIS", "Illegal invocation")?
+    let slot = handle.scope
     // Bound repeated comparisons even for long, equal-prefix type names.
     vm.spend_steps(vm.targets[slot].listeners.len() * (item.name.len() + 1), line)?
     for i in 0..vm.targets[slot].listeners.len() {
@@ -197,18 +287,18 @@ priv fn Machine.edit_listener(mut vm: Machine, p: Program, base: Value, add: boo
     }
     if add {
         vm.append_listener(slot, move item, line)?
-        if base.index < vm.prior_heap { vm.escaped = true }
+        if base.index < vm.prior_heap || handle.index < vm.prior_heap { vm.escaped = true }
     }
 }
 
-priv fn Machine.invoke_listener(mut vm: Machine, p: Program, base: Value, event: Value, index: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let slot = base.scope
+priv fn Machine.invoke_listener(mut vm: Machine, p: Program, base: Value, slot: u64, event: Value, index: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let listener = vm.targets[slot].listeners[index]
     let handler = listener.handler
     let follower = listener.follower
     let callback = if handler { vm.targets[slot].onabort.clone() } else { listener.callback.clone() }
     if listener.once { vm.targets[slot].listeners[index].removed = true }
-    vm.heap[event.index].items[1] = boolean(vm.targets[slot].listeners[index].passive)
+    let ev = vm.event_handle(event) ?? event.clone()
+    vm.heap[ev.index].items[1] = boolean(vm.targets[slot].listeners[index].passive)
     if follower {
         // Dependent signals are distinct objects and abort in registration order.
         if vm.depth >= 128 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
@@ -228,22 +318,26 @@ priv fn Machine.invoke_listener(mut vm: Machine, p: Program, base: Value, event:
 }
 
 priv fn Machine.dispatch_event(mut vm: Machine, p: Program, base: Value, event: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if event.kind != Kind.Event { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an Event")? }
-    let id = event.index
+    let target_handle = vm.event_target_handle(base) ?? fail vm.node_error(line, "ERR_INVALID_THIS", "Illegal invocation")?
+    let ev = vm.event_handle(event) ?? fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an Event")?
+    let id = ev.index
+    let wrapped = event.instance()
     if !vm.heap[id].event_field("currentTarget").nullish() {
         fail vm.node_error(line, "ERR_EVENT_RECURSION", "The event is already being dispatched", "Error")?
     }
-    let slot = base.scope
+    let slot = target_handle.scope
     let name = vm.heap[id].event_field("type").text
     vm.spend_steps(name.len(), line)?
-    if id < vm.prior_heap && base.index >= vm.prior_heap { vm.escaped = true }
+    if (id < vm.prior_heap || event.index < vm.prior_heap) && base.index >= vm.prior_heap { vm.escaped = true }
     vm.heap[id].set_field("target", base.clone())
     vm.heap[id].set_field("currentTarget", base.clone())
+    if wrapped { vm.sync_event_wrapper(event, ev, line)? }
     vm.targets[slot].dispatches += 1
     defer {
         vm.targets[slot].dispatches -= 1
         vm.heap[id].set_field("currentTarget", Value { kind: Kind.Null })
         vm.heap[id].items[1] = boolean(false)
+        if wrapped { vm.reset_event_wrapper(event, ev) }
     }
     let failure: Option<Issue> = .None
     let i = 0u64
@@ -258,15 +352,17 @@ priv fn Machine.dispatch_event(mut vm: Machine, p: Program, base: Value, event: 
             i += 1
         }
         let last = i == vm.targets[slot].listeners.len()
-        try { vm.invoke_listener(p, base, event, at, line)? } catch {
+        try { vm.invoke_listener(p, base, slot, event, at, line)? } catch {
             Issue { thrown: true, message, line: at_line, .. } => {
                 if failure.is_none() { failure = .Some(Issue { line: at_line, message: "Uncaught event listener error: $message" }) }
             },
             _ => ?,
         }
+        if wrapped { vm.flush_event_wrapper_writes(event, ev) }
         // Node 24 clears the dispatch flag after each listener. Later
         // callbacks still see target, but currentTarget is already null.
         vm.heap[id].set_field("currentTarget", Value { kind: Kind.Null })
+        if wrapped { vm.sync_event_wrapper(event, ev, line)? }
         if last { break }
     }
     // Listener exceptions are uncaught errors, never catchable by the
@@ -330,7 +426,7 @@ fn Machine.event_method(mut vm: Machine, p: Program, base: Value, name: str, arg
     // Conversions and dispatch can re-enter JS with host frames live.
     vm.depth += 3
     defer { vm.depth -= 3 }
-    if name.starts_with("EventTarget.prototype.") && (base.kind is .EventTarget | .AbortSignal) {
+    if name.starts_with("EventTarget.prototype.") && vm.event_target_handle(base).is_some() {
         if name == "EventTarget.prototype.dispatchEvent" {
             if args.is_empty() { fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"event\" argument must be specified")? }
             return vm.dispatch_event(p, base, args[0], line)?
@@ -338,17 +434,19 @@ fn Machine.event_method(mut vm: Machine, p: Program, base: Value, name: str, arg
         vm.edit_listener(p, base, name == "EventTarget.prototype.addEventListener", args, line)?
         return Value {}
     }
-    if name.starts_with("Event.prototype.") && base.kind == Kind.Event {
+    if name.starts_with("Event.prototype.") && vm.event_handle(base) is .Some(ev) {
+        if base.instance() { vm.flush_event_wrapper_writes(base, ev) }
         if name == "Event.prototype.composedPath" {
-            let target = vm.heap[base.index].event_field("currentTarget")
+            let target = vm.heap[ev.index].event_field("currentTarget")
             if target.nullish() { return vm.data_array(0, line)? }
             return vm.record(Kind.Array, Record { items: [target] }, line)?
         }
-        if name == "Event.prototype.preventDefault" { vm.prevent_event(base.index) }
+        if name == "Event.prototype.preventDefault" { vm.prevent_event(ev.index) }
         else {
-            vm.heap[base.index].set_field("cancelBubble", boolean(true))
-            if name == "Event.prototype.stopImmediatePropagation" { vm.heap[base.index].items[0] = boolean(true) }
+            vm.heap[ev.index].set_field("cancelBubble", boolean(true))
+            if name == "Event.prototype.stopImmediatePropagation" { vm.heap[ev.index].items[0] = boolean(true) }
         }
+        if base.instance() { vm.sync_event_wrapper(base, ev, line)? }
         return Value {}
     }
     if name == "AbortController.prototype.abort" && base.kind == Kind.AbortController {

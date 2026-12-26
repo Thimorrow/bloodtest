@@ -3,9 +3,7 @@ namespace bloodjs
 // Record.fields indexes the ordered items. Encode type before payload so
 // strings never collide with numbers, builtins or heap references. SameValueZero
 // equates all NaNs and both zeros. Other numbers need their exact bits.
-priv fn Machine.collection_key(mut vm: Machine, key: Value, line: u64) -> str fails { Issue } {
-    vm.tick(line)?
-    vm.charge(key.text.len() + 1, line)?
+priv fn collection_key_token(key: Value) -> str {
     if key.kind == Kind.BigInt { return "bigint:${key.text}" }
     if key.kind == Kind.String { return "s:${key.text}" }
     if key.kind == Kind.Number {
@@ -21,6 +19,12 @@ priv fn Machine.collection_key(mut vm: Machine, key: Value, line: u64) -> str fa
         return "${key.kind.name()}:${key.index}:${key.number.to_u64()}:${key.text}"
     }
     "${key.kind.name()}:${key.index}"
+}
+
+priv fn Machine.collection_key(mut vm: Machine, key: Value, line: u64) -> str fails { Issue } {
+    vm.tick(line)?
+    vm.charge(key.text.len() + 1, line)?
+    collection_key_token(key)
 }
 
 // For short sets the members already form a compact index. Promote once
@@ -312,10 +316,42 @@ fn Machine.collection_next(mut vm: Machine, iterator: Value, line: u64) -> Optio
     .Some(vm.record(Kind.Array, Record { items: [key, value] }, line)?)
 }
 
+priv fn canonical_key(key: Value) -> Value {
+    if key.kind == Kind.Number && key.number == 0.0 { return number(0.0) }
+    key.clone()
+}
+
+fn Machine.collection_get_or_insert_computed(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = if args.is_empty() { Value {} } else { args[0].clone() }
+    if base.text == "WeakMap" && !key.object_like() {
+        fail vm.node_error(line, "", "Invalid weak key")?
+    }
+    if args.len() < 2 || !args[1].array_callback() {
+        fail vm.node_error(line, "", "Callback is not a function")?
+    }
+    let step = if vm.large { 2u64 } else { 8u64 }
+    if vm.depth >= vm.depth_limit(152) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += step
+    defer { vm.depth -= step }
+    let canonical = canonical_key(key)
+    let token = vm.collection_key(canonical, line)?
+    if vm.heap[base.index].fields.lookup(token) is .Some(slot) {
+        return vm.heap[base.index].items[slot].clone()
+    }
+    let value = vm.call(p, args[1], [canonical.clone()], line, false, Value {})?
+    vm.collection_put(base, canonical, value, line)?
+    value
+}
+
 fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if base.text is "WeakSet" | "WeakMap" {
-        if !(name is "set" | "add" | "get" | "has" | "delete") { fail Issue { line, message: "Unsupported weak collection method" } }
-        if (name is "set" | "add") && (args.is_empty() || !args[0].object_like()) {
+        let allowed = if base.text == "WeakMap" {
+            name is "set" | "get" | "has" | "delete" | "getOrInsert"
+        } else {
+            name is "add" | "has" | "delete"
+        }
+        if !allowed { fail Issue { line, message: "Unsupported weak collection method" } }
+        if (name is "set" | "add" | "getOrInsert") && (args.is_empty() || !args[0].object_like()) {
             fail vm.node_error(line, "", "Invalid weak key")?
         }
     }
@@ -350,12 +386,14 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
     let key = if args.is_empty() { Value {} } else { args[0].clone() }
     if name == "delete" && (base.kind is .Map | .Set) {
         let small = base.kind == Kind.Set && vm.heap[base.index].fields.is_empty()
+        let deleted_token = ""
         let slot = if small {
             for i in 0..vm.heap[base.index].items.len() {
                 if same_zero(vm.heap[base.index].items[i], key) { break i }
             } else { return boolean(false) }
         } else {
             let token = vm.collection_key(key, line)?
+            deleted_token = token.clone()
             vm.heap[base.index].fields.lookup(token) ?? return boolean(false)
         }
         vm.spend_steps(vm.map_cursors.len() + vm.heap[base.index].items.len(), line)?
@@ -363,14 +401,18 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
             let _ = vm.heap[base.index].keys.remove(slot) ?? fail Issue { line, message: "Invalid map key" }
         }
         let _ = vm.heap[base.index].items.remove(slot) ?? fail Issue { line, message: "Invalid map position" }
-        let fields = NameIndex {}
-        for i in 0..vm.heap[base.index].items.len() {
-            if small { break }
-            let member = if base.kind == Kind.Map { vm.heap[base.index].keys[i].clone() }
-                else { vm.heap[base.index].items[i].clone() }
-            fields.insert(vm.collection_key(member, line)?, i)
+        if !small {
+            if vm.heap[base.index].items.is_empty() {
+                vm.heap[base.index].fields = NameIndex {}
+            } else {
+                let _ = vm.heap[base.index].fields.tables[0].remove(deleted_token)
+                for i in slot..vm.heap[base.index].items.len() {
+                    let member = if base.kind == Kind.Map { vm.heap[base.index].keys[i].clone() }
+                        else { vm.heap[base.index].items[i].clone() }
+                    vm.heap[base.index].fields.tables[0].insert(collection_key_token(member), i)
+                }
+            }
         }
-        vm.heap[base.index].fields = fields
         // Removing a visited entry shifts the next unvisited one to the left.
         for id in vm.map_cursors {
             if vm.heap[id].items.is_empty() || vm.heap[id].items[0].index != base.index { continue }
@@ -389,6 +431,16 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
             return vm.heap[base.index].items[slot].clone()
         }
         return Value {}
+    }
+    if base.kind == Kind.Map && name == "getOrInsert" {
+        let canonical = canonical_key(key)
+        let token = vm.collection_key(canonical, line)?
+        if vm.heap[base.index].fields.lookup(token) is .Some(slot) {
+            return vm.heap[base.index].items[slot].clone()
+        }
+        let value = if args.len() < 2 { Value {} } else { args[1].clone() }
+        vm.collection_put(base, canonical, value, line)?
+        return value
     }
     if (base.kind == Kind.Map && name == "set") || (base.kind == Kind.Set && name == "add") {
         let value = if args.len() < 2 { Value {} } else { args[1].clone() }
@@ -520,4 +572,110 @@ test "new_collection_with and collection_next_with support generators, custom it
         }
         assert limited
     }
+}
+
+test "Map and WeakMap getOrInsert and getOrInsertComputed follow TC39 upsert semantics" {
+    provide { std.sys.Host } {
+        let src = r#"
+            let calls = 0;
+            let seenThis = "unset";
+            let seenKey = null;
+            function compute(k) {
+                calls += 1;
+                seenThis = this;
+                seenKey = k;
+                return "computed:" + String(k);
+            }
+            const m = new Map();
+            const kObj = {};
+            const wm = new WeakMap();
+            function reentrant(k) {
+                m.set(k, "inner");
+                return "outer";
+            }
+            function boom() { throw new Error("nope"); }
+            function rec(k) { return m.getOrInsertComputed(k, rec); }
+        "#
+        let p = parse_file(src, true)?
+        let vm = Machine {}
+        vm.run(p)?
+        let m = vm.read(1, "m", 1)?
+        let k_obj = vm.read(1, "kObj", 1)?
+        let wm = vm.read(1, "wm", 1)?
+        let compute = vm.read(1, "compute", 1)?
+        let reentrant = vm.read(1, "reentrant", 1)?
+        let boom = vm.read(1, "boom", 1)?
+        let rec = vm.read(1, "rec", 1)?
+
+        // getOrInsert canonicalizes -0 -> +0 and does not overwrite existing undefined
+        assert vm.collection_method(m, "getOrInsert", [number(-0.0), string("zero")], 1)?.text == "zero"
+        assert vm.collection_method(m, "getOrInsert", [number(0.0), string("other")], 1)?.text == "zero"
+        assert vm.heap[m.index].keys[0].same(number(0.0), true)
+        assert vm.collection_method(m, "getOrInsert", [string("u")], 1)?.kind == Kind.Undefined
+        assert vm.collection_method(m, "getOrInsert", [string("u"), string("late")], 1)?.kind == Kind.Undefined
+        assert vm.heap[m.index].items.len() == 2
+
+        // getOrInsertComputed validates callback even when key already exists
+        let bad_cb = try { let _ = vm.collection_get_or_insert_computed(p, m, [string("u"), number(1.0)], 2)?; false } catch {
+            Issue { thrown, .. } => thrown,
+        }
+        assert bad_cb
+
+        // Hit does not call callback
+        assert vm.collection_get_or_insert_computed(p, m, [string("u"), compute.clone()], 3)?.kind == Kind.Undefined
+        assert vm.read(1, "calls", 1)?.number == 0.0
+
+        // Miss calls callback with this === undefined and canonicalized key
+        assert vm.collection_get_or_insert_computed(p, m, [string("x"), compute.clone()], 4)?.text == "computed:x"
+        assert vm.read(1, "calls", 1)?.number == 1.0
+        assert vm.read(1, "seenThis", 1)?.kind == Kind.Undefined
+        assert vm.read(1, "seenKey", 1)?.text == "x"
+        assert vm.collection_method(m, "get", [string("x")], 4)?.text == "computed:x"
+
+        // Re-entrant callback insertion is overwritten by returned value
+        assert vm.collection_get_or_insert_computed(p, m, [string("re"), reentrant], 5)?.text == "outer"
+        assert vm.collection_method(m, "get", [string("re")], 5)?.text == "outer"
+
+        // Throwing callback leaves map unchanged
+        let before = vm.heap[m.index].items.len()
+        let threw = try { let _ = vm.collection_get_or_insert_computed(p, m, [string("err"), boom], 6)?; false } catch {
+            Issue { thrown, .. } => thrown,
+        }
+        assert threw && vm.heap[m.index].items.len() == before
+
+        // WeakMap validates object-like key and non-callable callback
+        let bad_wm = try { let _ = vm.collection_method(wm, "getOrInsert", [string("prim"), number(1.0)], 7)?; false } catch {
+            Issue { thrown, .. } => thrown,
+        }
+        let bad_wmc = try { let _ = vm.collection_get_or_insert_computed(p, wm, [number(1.0), compute.clone()], 8)?; false } catch {
+            Issue { thrown, .. } => thrown,
+        }
+        assert bad_wm && bad_wmc
+        assert vm.collection_method(wm, "getOrInsert", [k_obj.clone(), number(7.0)], 9)?.number == 7.0
+        assert vm.collection_get_or_insert_computed(p, wm, [k_obj.clone(), compute.clone()], 10)?.number == 7.0
+        assert vm.read(1, "calls", 1)?.number == 1.0
+
+        // Unbounded recursion hits depth limit cleanly
+        let limited = try { let _ = vm.collection_get_or_insert_computed(p, m, [string("loop"), rec], 11)?; false } catch {
+            Issue { thrown, message, .. } => !thrown && message.contains("recursion limit"),
+        }
+        assert limited
+    }
+}
+
+test "Map delete does not re-charge remaining keys" {
+    let vm = Machine {}
+    let map = vm.new_collection("Map", [], 1)?
+    for i in 0..200 {
+        vm.collection_put(map, string("key-$i-padding-bytes"), number(i.to_f64()), 1)?
+    }
+    let before = vm.bytes
+    let deleted = vm.collection_method(map, "delete", [string("key-0-padding-bytes")], 2)?
+    assert deleted.truth()
+    assert vm.heap[map.index].items.len() == 199
+    // Only the deleted key's own lookup token (<= 32 bytes) is charged, not the 199 remaining keys.
+    assert before - vm.bytes <= 64
+    assert vm.collection_method(map, "get", [string("key-1-padding-bytes")], 3)?.number == 1.0
+    assert vm.collection_method(map, "get", [string("key-199-padding-bytes")], 4)?.number == 199.0
+    assert !vm.collection_method(map, "has", [string("key-0-padding-bytes")], 5)?.truth()
 }
