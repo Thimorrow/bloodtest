@@ -88,7 +88,9 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 
 In native `--watch` and `--stdin` sessions, Bloodtest prepares one clean JavaScriptCore environment while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for that environment to be ready. Only `--hot` keeps a file's globals between runs.
 
-Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. For DOM environments, fake timers, snapshots, coverage and custom setup scripts, use the project's runner.
+Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for DOM environments, snapshot updates, coverage and custom setup scripts.
+
+Relative Vite asset imports work with `--native`, `--blood` and `--hybrid`. Use `import text from "./message.po?raw"` for UTF-8 data and `import url from "./image.png?url"` for a URL rooted at the working directory. URL imports must stay under that root. Assets are tracked separately from ordinary imports of the same file.
 
 ### Native compatibility
 
@@ -101,7 +103,11 @@ The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each AP
 | Mocha | Named BDD and TDD imports, callbacks with `done`, and hook aliases. |
 | AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration and ignores. No Deno permissions, AVA workers or remote imports. |
 
-Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with a five-second queue limit, UTF-8 codecs, buffers, POSIX paths, read-only file access and URL helpers. Web support includes request and response streams, URL-encoded forms and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter covers HMAC-SHA256 and byte comparisons for test compatibility.
+Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with a five-second queue limit, UTF-8 codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter covers HMAC-SHA256 and byte comparisons for test compatibility.
+
+The Vitest adapter supports a test context with a local `expect`, assertion counts, conditional registration, `test.for`, completion and failure callbacks, predicate and spy matchers and comparison of simple inline snapshots. Use `vi.useFakeTimers()`, `vi.advanceTimersByTimeAsync(ms)`, `vi.runAllTimers()` and `vi.useRealTimers()` to control a virtual clock. Automatic clock advancement and mocked `nextTick` are unsupported.
+
+Both `node:fs` and `node:fs/promises` can read files and list directories, query metadata, resolve paths and match simple POSIX globs. Promise methods perform the read synchronously on the VM thread. Graphs importing `node:async_hooks` use a transform that carries `AsyncLocalStorage` through supported promise reactions, awaits and timers. Dynamically generated native async code can bypass that transform and fails if it accesses the store in an untracked job.
 
 For server rendering, install Svelte 5 or React in the project. Bloodtest runs the project's Svelte compiler in JavaScriptCore and prefers React DOM's web-streams server entry when available. JSX uses the automatic transform. Custom preprocessors and browser mounting require the project runner.
 

@@ -108,6 +108,23 @@ class Watch(unittest.TestCase):
         dependency.write_text("export const n=1")
         self.report(1, 0)
 
+    def test_raw_asset_and_source_have_distinct_slots(self):
+        dep = self.root / "dep.ts"
+        dep.write_text("export const n = 1")
+        self.test.write_text("""
+          import {n} from './dep.ts';
+          import text from './dep.ts?raw';
+          test('same file',()=>expect(text).toBe('export const n = ' + n));
+        """)
+        self.start()
+        self.report(1, 0)
+        self.replace(dep, "export const n = 2")
+        self.report(1, 0)
+        self.replace(dep, "export const n = 2;")
+        self.assertIn("same file", self.report(0, 1)[0])
+        self.replace(dep, "export const n = 3")
+        self.report(1, 0)
+
     def watch_package(self):
         self.test.write_text(
             'import {n} from "watch-fixture"; test("package",()=>expect(n).toBe(1))'

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added native Vitest contexts, assertion plans, lifecycle callbacks, more matchers, read-only inline snapshots and fake timers. Added Vite `?raw` and `?url` imports to both engines.
+- Extended JavaScriptCore with read-only filesystem promises, async-local context, a monotonic performance clock, Blob and File, multipart bodies, base64 and structured cloning.
 - Added BloodJS regular expression flags and Unicode input, live array iterators, reverse searches, number constants and uninitialized `let` bindings. Reused cleared object buffers and callback argument storage.
 - Replaced string type checks with compact value tags and added guarded numeric loop execution to BloodJS. Added a cold process benchmark with fault and repair checks.
 - Batched compilation of files assigned to JavaScriptCore in parallel hybrid runs so shared dependencies can be compiled once.

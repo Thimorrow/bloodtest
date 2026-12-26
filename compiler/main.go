@@ -80,6 +80,9 @@ func diagnostics(messages []api.Message) result {
 }
 
 func transform(path, src string) result {
+	if strings.HasSuffix(path, "?raw") || strings.HasSuffix(path, "?url") {
+		return module([]byte("module.exports = "+quoteJS(src)+";"), "[]")
+	}
 	if svelteFile.MatchString(path) {
 		code, err := loadSvelte(path, src)
 		if err != nil {

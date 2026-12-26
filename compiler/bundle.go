@@ -231,7 +231,7 @@ func buildBundleOutputs(entries []string) map[string]*bundle {
 func buildWithFeatures(entries []string, supported map[string]bool) map[string]*bundle {
 	start := time.Now()
 	points := make([]api.EntryPoint, len(entries))
-	plugins := []api.Plugin{sveltePlugin}
+	plugins := []api.Plugin{assetPlugin, sveltePlugin}
 	for i, entry := range entries {
 		if strings.Contains(entry, "\n") {
 			// Lazy entry functions let isolated contexts choose a single file.
@@ -394,6 +394,12 @@ func (g *inputGraph) module(name string) *inputModule {
 }
 
 func (m *inputModule) read() {
+	if strings.HasPrefix(m.name, rawNamespace+":/") {
+		// The asset plugin already read this file. DOM directives and
+		// CommonJS markers inside the returned text are just data.
+		m.readable = true
+		return
+	}
 	if src, err := os.ReadFile("/" + m.name); err == nil {
 		m.readable = true
 		m.esModule = bytes.Contains(src, []byte("__esModule"))
@@ -425,6 +431,12 @@ func (g *inputGraph) check(m *inputModule) bool {
 	var dir string
 	if g.index != nil {
 		path := "/" + m.name
+		if raw, ok := strings.CutPrefix(m.name, rawNamespace+":"); ok {
+			g.probe(m, raw)
+			g.probe(m, filepath.Dir(raw))
+			m.supported = true
+			return true
+		}
 		dir = filepath.Dir(path)
 		g.probe(m, path)
 		g.probe(m, dir)
