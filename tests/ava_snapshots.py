@@ -217,6 +217,9 @@ class AVASnapshots(unittest.TestCase):
             proc = sp.run(
                 [shutil.which("node"), ava / "entrypoints/cli.js", "--tap",
                  "--update-snapshots", self.file.name],
+                # Only this disposable reference project needs to create
+                # snapshots. AVA otherwise refuses first writes on CI.
+                env={**os.environ, "AVA_FORCE_CI": "not-ci"},
                 cwd=self.root, capture_output=True, text=True, timeout=30, check=False,
             )
             self.assertEqual(proc.returncode, 0, proc)
