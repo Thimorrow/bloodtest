@@ -39,6 +39,27 @@ class Collections(unittest.TestCase):
             "false undefined", "true true", "true",
         ])
 
+    def test_clear_preserves_live_iterators_and_exhaustion(self):
+        output = self.cli("-e", """
+            const m = new Map([[1, "x"], [2, "y"]]);
+            const active = m.keys(), done = m.values();
+            console.log(active.next().value, [...done].join(","));
+            console.log(m.clear(), m.size, m.has(1), m.get(2));
+            m.set(3, "z");
+            console.log(active.next().value, done.next().done);
+            const seen = [];
+            for (const x of [new Set([1, 2]), new Set([1, 2, 3, 4, 5, 6, 7])]) {
+                for (const value of x) {
+                    seen.push(value);
+                    if (value === 1) { x.clear(); x.add(9); }
+                }
+                console.log(x.has(1), x.has(9), x.size);
+            }
+            console.log(seen.join(","), "clear" in m, "clear" in new WeakSet());
+        """)
+        self.assertEqual(output, ["1 x,y", "undefined 0 false undefined", "3 true",
+                                  "false true 1", "false true 1", "1,9,1,9 true false"])
+
     def test_reclaimed_buffers_cannot_change_retained_values(self):
         with TemporaryDirectory() as tmp:
             file = Path(tmp) / "reuse.test.js"

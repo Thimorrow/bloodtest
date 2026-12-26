@@ -1,5 +1,6 @@
-"""Straight-line var declarations in modules and function bodies."""
+"""Hoisted var declarations in modules, functions, blocks and loops."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -54,10 +55,67 @@ class HoistedVariables(unittest.TestCase):
             self.assertEqual(self.cli(node, "entry.mjs"), expected)
             self.assertEqual(self.cli(node, "packed.mjs"), expected)
 
-    def test_unsupported_scopes_cannot_accidentally_become_lexical(self):
-        for source in ["if (true) { var x = 1; }", "if (false) var x;",
-                       "for (var i = 0; i < 1; i++) {}",
-                       "const f = () => { try { var x; } finally {} };",
+    def test_loop_and_block_hoisting(self):
+        source = """
+            function run() {
+                const callbacks = [];
+                const before = [i, last, other, skipped];
+                if (false) var skipped = 4;
+                for (var i = 0, end = 3; i < end; i++) {
+                    var last = i;
+                    callbacks.push(() => i);
+                }
+                try { var other = last; } finally { other++; }
+                for (var key in {a: 1, b: 2}) { var seen = key; }
+                for (var item of [3, 4]) { callbacks.push(() => item); }
+                return [before.join(), last, i, callbacks[0](), callbacks[3](), other, seen, key];
+            }
+            let gram;
+            const grams = [];
+            const counts = {ab: 2, bc: 3};
+            for (gram in counts) { grams.push(gram); }
+            let value = [1, 5];
+            for (value of value) { grams.push(value); }
+        """
+        entry = self.root / "example.mjs"
+        entry.write_text(source + """
+            console.log(run().join("|"), typeof last, grams.join(), gram, value);
+        """)
+        expected = ",,,|2|3|3|4|3|b|b undefined ab,bc,1,5 bc 5\n"
+        self.assertEqual(self.cli(ROOT / "bloodjs", entry), expected)
+        self.cli(ROOT / "bloodpack", entry, "-o", "packed.mjs")
+        node = shutil.which("node")
+        if node:
+            self.assertEqual(self.cli(node, entry), expected)
+            self.assertEqual(self.cli(node, "packed.mjs"), expected)
+        case = self.root / "loop.test.js"
+        for end, failed in [("3", 0), ("4", 1), ("3", 0)]:
+            case.write_text('import { test, expect } from "vitest";\n' +
+                            source.replace("end = 3", "end = " + end) + """
+                test("one binding", () => {
+                    expect(run()).toEqual([",,,", 2, 3, 3, 4, 3, "b", "b"]);
+                    expect(typeof last).toBe("undefined");
+                });
+                test("existing target", () => {
+                    expect(grams).toEqual(["ab", "bc", 1, 5]);
+                    expect(gram).toBe("bc");
+                    expect(value).toBe(5);
+                });
+            """)
+            result = subprocess.run([ROOT / "bloodjs", "--test", "--json", case],
+                                    cwd=self.root, env={"PATH": "", "HOME": str(self.root)},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, failed, result)
+            report = json.loads(result.stdout)
+            self.assertEqual([report[k] for k in ("engine", "files", "passed", "failed", "skipped")],
+                             ["bloodjs", 1, 2 - failed, failed, 0], report)
+            if failed:
+                self.assertIn("one binding", report["errors"][0])
+
+    def test_invalid_or_unsupported_vars_cannot_become_lexical(self):
+        for source in ["if (true) { let x; { var x = 1; } }", "let x; if (false) var x;",
+                       "for (let i = 0; i < 1; i++) { var i; }",
+                       "const f = () => { const x = 1; try { var x; } finally {} };",
                        "var [x] = [1];", "var x = 1; var x = 2;",
                        "function f(x) { var x; }"]:
             with self.subTest(source=source):

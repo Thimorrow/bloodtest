@@ -1,0 +1,251 @@
+namespace bloodjs
+
+fn fs_tmpdir() -> str { "/tmp/bloodjs" }
+
+fn fs_method(name: str) -> bool {
+    (name is "readFile" | "readdir" | "stat" | "lstat" | "access" | "realpath") || fs_mutation(name)
+}
+
+priv fn fs_mutation(name: str) -> bool {
+    name is "mkdtemp" | "mkdir" | "writeFile" | "appendFile" | "rename" | "rm" | "unlink" | "rmdir"
+}
+
+// The same job queue handles returned promises and detached rejections,
+// including in node:test callbacks without a Promise constructor.
+fn uses_fs_promises(p: Program) -> bool {
+    for m in p.modules {
+        for imp in m.imports {
+            if (imp.source is "fs/promises" | "node:fs/promises") ||
+                ((imp.source is "fs" | "node:fs") && (imp.name is "promises" | "default")) { return true }
+        }
+    }
+    false
+}
+
+fn Machine.fs_promise(mut vm: Machine, op: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.bun.running { fail Issue { line, message: "fs.promises requires a running test or hook" } }
+    let result = try { vm.fs_call(op, args, line, false)? } catch {
+        Issue { thrown: true, value: .Some(error), .. } => return vm.bun_promise(error, true, line)?,
+        _ => ?,
+    }
+    vm.bun_promise(result, false, line)?
+}
+
+priv fn fs_syscall(op: str) -> str {
+    match op {
+        "readFile" | "writeFile" | "appendFile" => "open",
+        "readdir" => "scandir",
+        _ => op.clone(),
+    }
+}
+
+fn Machine.fs_error(mut vm: Machine, op: str, path: str, line: u64, code: str, dest: str = "") -> Issue fails { Issue } {
+    let call = if op == "rm" && (code is "ENOENT" | "ENOTDIR") { "lstat" }
+        else if op == "readFile" && code == "EISDIR" { "read" } else { fs_syscall(op) }
+    let reason = match code {
+        "ENOENT" => "no such file or directory",
+        "ENOTDIR" => "not a directory",
+        "EISDIR" => "illegal operation on a directory",
+        "ERR_FS_EISDIR" => "path is a directory",
+        "EEXIST" => "file already exists",
+        "ENOTEMPTY" => "directory not empty",
+        "EACCES" => "permission denied",
+        "EINVAL" => "invalid argument",
+        _ => "I/O error",
+    }
+    vm.charge(256 + 3 * (path.len() + dest.len()), line)?
+    let suffix = if dest.is_empty() { "" } else { " -> '$dest'" }
+    let issue = vm.node_error(line, code, "$code: $reason, $call '$path'$suffix", "Error")?
+    if issue.value is .Some(error) {
+        let id = error.scope - 1
+        vm.heap[id].append_field("syscall", string(call))
+        vm.heap[id].append_field("path", string(path))
+        if !dest.is_empty() { vm.heap[id].append_field("dest", string(dest)) }
+    }
+    issue
+}
+
+priv fn fs_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT", .NotDir => "ENOTDIR", .Denied => "EACCES",
+        .IsDir => "EISDIR", .Invalid => "EINVAL", _ => "EIO",
+    }
+}
+
+@derive(Copy)
+struct FsOptions {
+    utf8: bool = false,
+    typed: bool = false,
+    recursive: bool = false,
+    force: bool = false,
+    exclusive: bool = false,
+    append: bool = false,
+    missing_ok: bool = false,
+}
+
+priv fn fs_options(vm: Machine, op: str, input: Value, line: u64, sync: bool) -> FsOptions fails { Issue } {
+    let opts = FsOptions { append: op == "appendFile" }
+    if input.nullish() { return opts }
+    let write = op is "writeFile" | "appendFile"
+    let encoding = write || (op is "readFile" | "readdir" | "realpath" | "mkdtemp")
+    if op == "access" {
+        if input.kind == Kind.Number && input.number == 0.0 { return opts }
+        fail Issue { line, message: "Only access(path, F_OK) is supported" }
+    }
+    if input.kind == Kind.String && encoding && (input.text is "utf8" | "utf-8" | "UTF8" | "UTF-8") {
+        opts.utf8 = true
+        return opts
+    }
+    if input.kind == Kind.Object {
+        for prop in vm.heap[input.index].properties {
+            let v = prop.value
+            if !prop.accessor {
+                if prop.name == "encoding" && encoding && (v.nullish() || (v.kind == Kind.String && (v.text is "utf8" | "utf-8" | "UTF8" | "UTF-8"))) {
+                    opts.utf8 = !v.nullish()
+                    continue
+                }
+                if op == "readdir" && prop.name == "recursive" && v.kind == Kind.Boolean && !v.truth() { continue }
+                if (op is "stat" | "lstat") && prop.name == "bigint" && v.kind == Kind.Boolean && !v.truth() { continue }
+                if op == "readFile" && prop.name == "flag" && v.kind == Kind.String && v.text == "r" { continue }
+                if write && prop.name == "flag" && v.kind == Kind.String && (v.text is "w" | "wx" | "a" | "ax") {
+                    opts.exclusive = v.text.ends_with("x")
+                    opts.append = v.text.starts_with("a")
+                    continue
+                }
+                if (op is "mkdir" | "rm" | "rmdir") && prop.name == "recursive" && v.kind == Kind.Boolean {
+                    opts.recursive = v.truth()
+                    continue
+                }
+                if op == "rm" && prop.name == "force" && v.kind == Kind.Boolean {
+                    opts.force = v.truth()
+                    continue
+                }
+                if (op is "stat" | "lstat") && sync && prop.name == "throwIfNoEntry" && v.kind == Kind.Boolean {
+                    opts.missing_ok = !v.truth()
+                    continue
+                }
+                if op == "readdir" && prop.name == "withFileTypes" && v.kind == Kind.Boolean {
+                    opts.typed = v.truth()
+                    continue
+                }
+            }
+            fail Issue { line, message: "Unsupported $op option '${prop.name}'" }
+        }
+        return opts
+    }
+    fail Issue { line, message: "Unsupported $op options" }
+}
+
+priv fn Machine.fs_path(mut vm: Machine, input: Value, line: u64) -> str fails { Issue } {
+    let path = if input.kind == Kind.Url { vm.file_path(input, line)? }
+        else if input.kind == Kind.String { input.text.clone() }
+        else { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string or file URL")? }
+    vm.spend_steps(path.len() + 1, line)?
+    if path.contains("\0") { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Path contains null bytes")? }
+    path
+}
+
+fn Machine.fs_call(mut vm: Machine, op: str, args: Vec<Value>, line: u64, sync: bool = true) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let count = if op is "writeFile" | "appendFile" | "rename" { 2u64 } else { 1u64 }
+    if args.len() < count || args.len() > count + 1 || (args.len() > count && (op is "exists" | "rename" | "unlink")) {
+        fail Issue { line, message: "Unsupported $op arguments" }
+    }
+    let opts = fs_options(vm, op, if args.len() > count { args[count].clone() } else { Value {} }, line, sync)?
+    let (path, key) = try {
+        let path = vm.fs_path(args[0], line)?
+        let key = vm.temp_path(op, path, line)?
+        (path, key)
+    } catch {
+        error => {
+            if op == "exists" && error.thrown { return boolean(false) }
+            fail error
+        },
+    }
+    let dest = if op == "rename" { vm.fs_path(args[1], line)? } else { "" }
+    if fs_mutation(op) || !key.is_empty() {
+        let target = if op == "rename" { vm.temp_path(op, dest, line)? } else { "" }
+        if key.is_empty() || (op == "rename" && target.is_empty()) {
+            fail vm.fs_error(op, path, line, "EACCES", dest)?
+        }
+        let request = TempRequest { op: op.clone(), path, key, dest, target, opts, line }
+        return vm.temp_call(request, args)?
+    }
+    try {
+        if op == "readdir" { return vm.fs_listing(path, std.sys.Fs.list(path)?, opts.typed, line)? }
+        if op == "readFile" {
+            let data = try { std.sys.Fs.read_regular_bounded(path, 2097152)? } catch {
+                std.sys.IoError { kind: .Invalid, .. } => fail Issue { line, message: "Expected regular file (2 MiB maximum)" },
+                _ => ?,
+            }
+            return vm.fs_data(std.bytes.Bytes.into_vec(move data), opts.utf8, line)?
+        }
+        if op == "realpath" {
+            let resolved = std.sys.Fs.resolve(path)?
+            vm.charge(resolved.len(), line)?
+            return string(resolved)
+        }
+        let stat = if op == "lstat" { std.sys.Fs.lstat(path)? } else { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+        if op == "exists" { return boolean(true) }
+        if op == "access" { return Value {} }
+        vm.fs_stat(stat.kind, stat.len, stat.mode.to_u64(), stat.modified.ns, line)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if op == "exists" { return boolean(false) }
+            if opts.missing_ok && (kind is .NotFound | .NotDir) { return Value {} }
+            fail vm.fs_error(op, path, line, fs_code(kind))?
+        },
+        _ => ?,
+    }
+}
+
+fn Machine.fs_data(mut vm: Machine, move bytes: Vec<u8>, utf8: bool, line: u64) -> Value fails { Issue } {
+    let size = bytes.len()
+    if utf8 {
+        vm.charge(1 + 3 * size, line)?
+        return Value { kind: Kind.String, text: std.text.from_utf8_lossy(bytes.view_of()) }
+    }
+    vm.charge(size + 32, line)?
+    let buffer = vm.buffers.len()
+    vm.buffers.push(move bytes)
+    let result = vm.byte_view(Kind.Bytes, ByteView { buffer, start: 0, size }, line)?
+    result.text = "Buffer"
+    result
+}
+
+priv fn Machine.fs_entry(mut vm: Machine, move data: Record, kind: std.sys.FileKind, line: u64) -> Value fails { Issue } {
+    let value = vm.record(Kind.Object, move data, line)?
+    value.text = "dirent"
+    value.scope = match kind { .File => 1, .Dir => 2, .Symlink => 3, _ => 0 }
+    value
+}
+
+fn Machine.fs_stat(mut vm: Machine, kind: std.sys.FileKind, size: u64, mode: u64, ns: i64, line: u64) -> Value fails { Issue } {
+    let data = Record {}
+    data.append_field("size", number(size.to_f64()))
+    data.append_field("mode", number(mode.to_f64()))
+    data.append_field("mtimeMs", number(ns.to_f64() / 1000000.0))
+    vm.identity += 1
+    data.append_field("mtime", Value { kind: Kind.Date, index: vm.identity, number: (ns / 1000000).to_f64() })
+    vm.fs_entry(move data, kind, line)?
+}
+
+// Preserve symlink identity and return entries in name order.
+fn Machine.fs_listing(mut vm: Machine, path: str, move entries: Vec<std.sys.DirEntry>, typed: bool, line: u64) -> Value fails { Issue } {
+    if entries.len() > 16384 { fail Issue { line, message: "Directory entry limit exceeded" } }
+    vm.spend_steps(entries.len() * (65 - entries.len().leading_zeros()), line)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let result = vm.data_array(entries.len(), line)?
+    for entry in entries {
+        vm.charge(entry.name.len(), line)?
+        let value = string(entry.name)
+        if typed {
+            vm.charge(path.len(), line)?
+            let data = Record {}
+            data.append_field("name", value)
+            data.append_field("parentPath", string(path))
+            value = vm.fs_entry(move data, entry.kind, line)?
+        }
+        vm.heap[result.index].items.push(value)
+    }
+    result
+}

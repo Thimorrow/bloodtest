@@ -12,6 +12,24 @@ NODE = shutil.which("node")
 
 
 class TypeScript(unittest.TestCase):
+    def test_generic_function_types_and_numeric_property_names(self):
+        self.check_output("""
+            type Api = {
+                run: <T>(fn: () => T) => T;
+                pick: <T extends object, K extends keyof T>(obj: T, key: K) => T[K];
+            };
+            const api: Api = {run: f => f(), pick: (obj, key) => obj[key]};
+            const values = {10: "ten", 0x10: "hex", 1.5: "fraction", 1e2: "hundred"};
+            console.log(api.run(() => api.pick(values, 10)), values[16], values["1.5"], values[100]);
+            try { throw "typed"; } catch (e: unknown) { console.log(e); }
+        """, "ten hex fraction hundred\ntyped\n")
+        for invalid in ("type F = <T>(value: T) T;", "type F = <T>() => run();",
+                        "try {} catch (e: run()) {}"):
+            self.write("bad.ts", invalid)
+            self.cli("bloodjs", "--check", "bad.ts", fails=True)
+        self.write("bad.js", "try {} catch (e: unknown) {}")
+        self.cli("bloodjs", "--check", "bad.js", fails=True)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

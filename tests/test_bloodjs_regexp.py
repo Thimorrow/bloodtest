@@ -41,6 +41,14 @@ class RegExp(unittest.TestCase):
         self.assertEqual(self.run_cli(NODE, "bundle.mjs"), expected)
         return json.loads(expected)
 
+    def test_adjacent_unicode_ranges_share_one_slot(self):
+        self.compare(r"""
+            const x = "a\u2029\u202a\u202b\u202c\u202d\u202e\u202f\u2066\u2067\u2068\u2069z";
+            return [x.replace(/[\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069]+/g, "!"),
+                    x.replace(/[^\u202d-\u202e\u202a\u202c\u202b\u2069\u2067-\u2068\u2066]/gu, ""),
+                    x.match(/[\u202a-\u202e\u202b-\u202f\u202c\u202c\u202c\u202c\u202c\u202c\u202c]+/gu)];
+        """)
+
     def test_match_exec_and_search(self):
         self.compare(r"""
             const r = /[a-z]\w*/gi;

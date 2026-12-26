@@ -19,6 +19,14 @@ HEAD = 'import { afterEach, beforeEach, describe, expect, test, vi } from "vites
 
 # Every test passes, except those with a name starting with "fails".
 SHARED = {
+    "suspension": """
+        test("async mock resumes and returns its value", async () => {
+            const f = vi.fn(async () => await Promise.resolve(1));
+            const pending = f();
+            expect(f.mock.results[0].value).toBe(pending);
+            expect(await pending).toBe(1);
+        });
+    """,
     "identity": """
         test("function identity", () => {
             const f = vi.fn(), g = vi.fn();
@@ -458,7 +466,7 @@ class BloodMocks(unittest.TestCase):
             "vi.fn(vi)": "Expected a function as mock implementation",
             "vi.fn(vi.fn().mock)": "Expected a function as mock implementation",
             "vi.fn(() => 1, 2)": "at most one",
-            "vi.fn(async () => await Promise.resolve(1))": "Async mock implementations",
+            "vi.fn(async () => await Promise.resolve({then: () => {}}))()": "Thenable",
             "vi.fn().mockImplementation(1)": "Expected a function as mock implementation",
             "vi.fn().mockImplementationOnce('x')": "Expected a function as mock implementation",
             "vi.fn().mockReturnValue(1, 2)": "too many arguments",

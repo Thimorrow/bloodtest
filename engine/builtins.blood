@@ -33,18 +33,31 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         }
         if base.text == "node.assert" && node_binding("node:assert/strict", key) is .Some(name) { return builtin(name) }
         if base.text == "node.path" && key != "default" && node_binding("node:path", key) is .Some(name) { return node_value(name) }
-        if base.text == "node.fs" && (key is "readFileSync" | "createReadStream" | "readdirSync") { return builtin("node.$key") }
+        if base.text == "node.crypto" && key != "default" && node_binding("node:crypto", key) is .Some(name) { return node_value(name) }
+        if base.text == "node.util" && key != "default" && node_binding("node:util", key) is .Some(name) { return node_value(name) }
+        if base.text == "node.fs" && key != "default" && node_binding("node:fs", key) is .Some(name) { return node_value(name) }
+        if base.text == "node.fsp" && key != "default" && node_binding("node:fs/promises", key) is .Some(name) { return node_value(name) }
+        if base.text == "node.os" && key != "default" && node_binding("node:os", key) is .Some(name) { return node_value(name) }
         if base.text == "node.url" && key != "default" && node_binding("node:url", key) is .Some(name) { return node_value(name) }
         if base.text == "URL" && (key is "canParse" | "parse") { return builtin("URL.$key") }
-        if vm.bun.running && base.text == "Promise" && (key is "resolve" | "reject") { return builtin("bun.Promise.$key") }
-        if base.text == "Buffer" && (key is "byteLength" | "from") { return builtin("Buffer.$key") }
+        if base.text == "Promise" && (vm.bun.running || (vm.vitest && !vm.collecting)) {
+            if key is "resolve" | "reject" { return builtin("bun.Promise.$key") }
+            if vm.vitest && (key is "all" | "allSettled" | "race") { return builtin("Promise.$key") }
+        }
+        if base.text == "node.buffer" && key == "Buffer" { return builtin("Buffer") }
+        if base.text == "Buffer" && (key is "byteLength" | "from" | "isBuffer" | "isEncoding" | "concat" | "alloc") {
+            return builtin("Buffer.$key")
+        }
         if base.text == "Symbol" {
             if key is "for" | "keyFor" { return builtin("Symbol.$key") }
             if key == "toStringTag" { return tag_symbol() }
+            if protocol_symbol(key) is .Some(symbol) { return symbol }
         }
         if base.text.ends_with(".prototype") && key == "constructor" { return builtin(base.text[0..base.text.len() - 10].clone()) }
         if (base.text == "Function" || base.error_base()) && key == "prototype" { return builtin("${base.text}.prototype") }
         if base.text.ends_with(".prototype") && symbol_key(key) { return Value {} }
+        if base.text == "Array.prototype" && key == "map" { return builtin("Array.prototype.map") }
+        if base.text == "Array.prototype.map" && key == "call" { return builtin("Array.prototype.map.call") }
         if base.text == "Object.prototype" && key == "hasOwnProperty" { return builtin("Object.hasOwnProperty") }
         if base.text == "Object.propertyIsEnumerable" && key == "call" { return builtin("Object.enumerable") }
         if base.text == "Object.hasOwnProperty" && key == "call" { return builtin("Object.hasOwn") }
@@ -68,9 +81,15 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if base.text == "jest" { return jest_member(key, line)? }
         if base.text == "expect" && (key is "assertions" | "hasAssertions" | "any" | "anything" | "not") { return builtin("expect.$key") }
         if (base.text is "expect" | "expect.not") && jest_sample_name(key) { return builtin("${base.text}.$key") }
+        if base.text == "assert" && vm.vitest { return vitest_assert_member(key, line)? }
         if base.text == "vi" {
             if !vi_api(key) && !(key is "spyOn" | "stubGlobal" | "unstubAllGlobals") && !virtual_api(key) { fail Issue { line, message: "Unsupported API vi.$key" } }
             return builtin("vi.$key")
+        }
+        if vm.vitest && vitest_registrar(base.text) && (key is "skip" | "todo" | "skipIf" | "runIf" | "each") {
+            let api = if base.text == "it" { "test" } else { base.text.clone() }
+            if key is "skip" | "todo" { return builtin(if api.starts_with("describe") { "describe.skip" } else { "test.skip" }) }
+            return builtin("$api.$key")
         }
         if base.text == "describe" && key == "skip" { return builtin("describe.skip") }
         if base.text == "Math" && key == "PI" { return number(std.f64.PI) }
@@ -96,6 +115,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             if details.property(key) is .Some(i) { return details.properties[i].value.clone() }
         }
         if key == "name" { return string(base.error_type.name()) }
+        if key == "constructor" { return builtin(base.error_type.name()) }
     }
     if base.kind == Kind.Mock { return vm.mock_member(base, key, line)? }
     if base.kind == Kind.Pattern {
@@ -182,15 +202,17 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
     fail Issue { line, message: "Unsupported ${base.kind.name()} property '$key'" }
 }
 
-priv fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, settled: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let actual = vm.heap[target.index].items[0].clone()
     if target.scope == 2 || target.scope == 3 {
         if actual.kind != Kind.BunPromise { fail Issue { line, message: "Expected a promise for resolves or rejects" } }
         // Wait for settlement without treating an unrelated job's exception
         // as the rejection of the promise under test.
-        vm.heap[actual.index].items[1] = boolean(true)
-        if vm.heap[actual.index].items[0].kind == Kind.Pending { vm.bun_until(p, actual, line)? }
-        else { vm.bun_checkpoint(p, line)? }
+        if !settled {
+            vm.heap[actual.index].items[1] = boolean(true)
+            if vm.heap[actual.index].items[0].kind == Kind.Pending { vm.bun_until(p, actual, line)? }
+            else { vm.bun_checkpoint(p, line)? }
+        }
         let rejected = vm.heap[actual.index].items[2].truth()
         if rejected != (target.scope == 3) { fail Issue { line, message: "Unexpected promise settlement", thrown: true } }
         actual = vm.heap[actual.index].items[0].clone()
@@ -242,6 +264,7 @@ priv fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<
         if args.len() != 1 { fail Issue { line, message: "$name requires one argument" } }
         let expected = args[0]
         if name == "toBe" { check = actual.same(expected, true) }
+        else if name == "toBeInstanceOf" && vm.vitest { check = vm.vitest_instance(p, actual, expected, line)? }
         else if name == "toMatchInlineSnapshot" && vm.vitest { check = vm.inline_snapshot(actual, expected, neg, line)? }
         else if name == "toMatchObject" { check = vm.jest_subset(actual, expected, line)? }
         else if name == "toContainEqual" { check = vm.jest_contains(actual, expected, line)? }
@@ -288,13 +311,14 @@ priv fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<
 fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.kind == Kind.Matcher {
         if vm.plan.active { vm.plan.count += 1 }
+        if vm.vitest && (target.scope == 2 || target.scope == 3) { return vm.promise_assertion(p, target, args, line)? }
         vm.assertion(p, target, args, line)?
         if target.scope == 2 || target.scope == 3 { return vm.bun_promise(Value {}, false, line)? }
         return Value {}
     }
     let name = target.text
     if name == "BigInt" && args.len() == 1 { return vm.decimal_integer(args[0], line)? }
-    if name == "Buffer.byteLength" || name == "Buffer.from" { return vm.utf8_buffer(name, args, line)? }
+    if name.starts_with("Buffer.") { return vm.buffer_call(name, args, line)? }
     if name == "Symbol.for" { return vm.register_symbol(args, line)? }
     if name == "Symbol.keyFor" {
         if args.is_empty() || args[0].kind != Kind.Symbol { fail vm.node_error(line, "", "Expected a symbol")? }
@@ -317,11 +341,20 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name.starts_with("mocha.") { return vm.mocha_call(p, target, args, line)? }
     if name == "Array.from" { return vm.array_from(p, args, line)? }
     if name.starts_with("ava.") { return vm.ava_call(p, target, args, line)? }
+    if vm.vitest && (name is "Promise.all" | "Promise.allSettled" | "Promise.race" | "bun.Promise.resolve" | "bun.Promise.reject") {
+        if !vm.bun.running { vm.start_promise_jobs(line)? }
+        if name.starts_with("Promise.") { return vm.combine_promises(p, name, args, line)? }
+    }
     if name.starts_with("bun.") { return vm.bun_call(p, target, args, line)? }
     if name.starts_with("jest.") { return vm.jest_call(p, name, args, line)? }
     if name is "expect.assertions" | "expect.hasAssertions" { return vm.plan.set(name, args, line)? }
     if name.starts_with("expect.") && name != "expect.not" { return vm.jest_sample(name, args, line)? }
     if name.starts_with("timer.") { return vm.virtual_timer(name, args, line)? }
+    if name == "*vitest.factory" { return vm.vitest_factory(p, args, line)? }
+    if name == "*vitest.original" && args.is_empty() {
+        return vm.vitest_original(p, target, line)?
+    }
+    if vm.vitest && (name == "assert" || name.starts_with("assert.")) { return vm.vitest_assert(p, name, args, line)? }
     if name.starts_with("vi.") { return vm.vi_call(p, name, args, line)? }
     if name == "Date" || name.starts_with("Date.") { return vm.date_call(name, args, line)? }
     if name == "node.snapshot" && args.is_empty() {
@@ -352,6 +385,9 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name is "String.fromCharCode" | "String.fromCodePoint" { return vm.from_codes(args, name == "String.fromCodePoint", line)? }
     if name == "RegExp" { return vm.new_pattern(args, false, line)? }
     if target.error_base() { return vm.construct(target, args, line)? }
+    if vm.vitest && (vitest_registrar(name) || name.starts_with("test.") || name.starts_with("describe.")) {
+        return vm.vitest_register(p, target, args, line)?
+    }
     if name == "test.each" {
         if args.len() != 1 || args[0].kind != Kind.Array || vm.heap[args[0].index].items.is_empty() {
             fail Issue { line, message: "test.each expects a nonempty array" }
@@ -421,6 +457,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         }
         return vm.object_api(name, args, line)?
     }
+    if name == "Array.prototype.map.call" { return vm.map_array_like(p, args, line)? }
     if name == "Array.isArray" && args.len() == 1 { return boolean(args[0].kind == Kind.Array) }
     if name == "String" && args.len() == 1 && (args[0].kind is .Url | .Params) {
         return Value { kind: Kind.String, text: vm.url_string(args[0], line)? }

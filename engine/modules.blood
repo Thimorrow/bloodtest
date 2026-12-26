@@ -16,6 +16,7 @@ struct Loader {
     back_edges: Vec<BackEdge> = [],
     active: Set<str> = Set.new(),
     bytes: u64 = 0,
+    require_only: u64 = 0,
 }
 
 fn framework(name: str) -> bool {
@@ -24,9 +25,9 @@ fn framework(name: str) -> bool {
 fn test_api(name: str) -> bool {
     name == "test" || name == "it" || name == "expect" || name == "describe" || hook_name(name)
 }
-priv fn find_module(parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+priv fn Loader.find_module(loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
     if (!spec.starts_with("./") && !spec.starts_with("../")) || spec.contains("\0") {
-        return resolve_package(parent, spec)?
+        return resolve_package(parent, spec, loader.config)?
     }
     let dir = try { std.path.parent(parent)? } catch { std.NotFound { .. } => "." }
     if asset_request(spec) {
@@ -41,39 +42,52 @@ priv fn find_module(parent: str, spec: str) -> str needs { std.sys.Fs } fails { 
         if target is .Some(path) && path.ends_with(".json") { return path.clone() }
         fail Issue { line: 0, message: "$parent: cannot resolve JSON module '$spec'" }
     }
-    for ext in ["", ".ts", ".js", ".mts", ".mjs", "/index.ts", "/index.js"] {
+    for ext in ["", ".ts", ".js", ".mts", ".mjs", "/index.ts", "/index.js", "/index.mts", "/index.mjs"] {
         let path = "$base$ext"
         try {
             if source_file(path)? is .Some(target) { return target.clone() }
         } catch { std.sys.IoError { .. } => continue }
     }
-    if base.ends_with(".js") {
-        let stem = base[0..base.len() - 3]
-        let fallback = try { source_file("$stem.ts")? } catch { std.sys.IoError { .. } => .None }
+    // Only relative source imports use the TypeScript counterpart of
+    // an emitted extension. Package map targets are exact filenames.
+    if base.ends_with(".js") || base.ends_with(".mjs") {
+        let source = if base.ends_with(".mjs") { "${base[0..base.len() - 4]}.mts" }
+            else { "${base[0..base.len() - 3]}.ts" }
+        let fallback = source_file(source) ?? .None
         if fallback is .Some(target) { return target.clone() }
     }
     fail Issue { line: 0, message: "$parent: cannot resolve '$spec'" }
 }
 
 fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 needs { std.sys.Fs } fails { Issue } {
-    if loader.active.len() >= 64 || loader.done.len() >= 512 || loader.bytes + source.len() > 8388608 {
+    if loader.active.len() >= 64 || loader.done.len() + loader.require_only >= 512 || loader.bytes + source.len() > 8388608 {
         fail Issue { line: 0, message: "Module graph too large at $path" }
     }
     loader.bytes += source.len()
     if !loader.active.insert(path.clone()) { fail Issue { line: 0, message: "Cyclic import of $path" } }
-    let file = if path.ends_with("?raw") || path.ends_with("?url") {
+    let empty_export = false
+    let file = if loader.program.commonjs.bodies.contains(path) { commonjs_module(path) }
+    else if path.ends_with("?raw") || path.ends_with("?url") {
         asset_program(source)
     } else if path.ends_with(".json") { json_module(path, source)? }
     else {
         try {
-            if loader.config.root.is_empty() { parse_file(source, typed)? }
+            let candidate = loader.active.len() > 1 && (path.ends_with(".js") || path.ends_with(".cjs"))
+            let vite = !loader.config.root.is_empty()
+            if !candidate && !vite && path != loader.test_entry { parse_file(source, typed)? }
             else {
-                let parser = Parser { tokens: tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })?, typed, vite: true }
+                let tokens = tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })?
+                let parser = Parser { tokens, typed, vite, can_await: path == loader.test_entry }
+                empty_export = candidate && parser.empty_export()
                 parser.program()?
             }
         } catch {
             Issue { line, message, .. } => fail Issue { line: 0, message: "$path:$line: $message" },
         }
+    }
+    if loader.active.len() > 1 && !loader.program.commonjs.bodies.contains(path) && commonjs_dependency(path, file, empty_export)? {
+        let _ = loader.link_commonjs(path, move file, loader.active.len())?
+        file = commonjs_module(path)
     }
     let m = try { file.modules.pop()? } catch { std.NotFound { .. } => fail Issue { line: 0, message: "Missing module" } }
     m.path = path.clone()
@@ -87,6 +101,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         for child in mut node.children { child += offset }
         loader.program.nodes.push(node)
     }
+    let end = loader.program.nodes.len()
     m.body += offset
     if path == loader.test_entry { loader.prepare_mocks(mut m)? }
     let previous = ""
@@ -126,7 +141,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             continue
         }
         if framework(imp.source) {
-            let extra = (imp.source == "@jest/globals" && imp.name == "jest") ||
+            let extra = (imp.source == "vitest" && imp.name == "assert") || (imp.source == "@jest/globals" && imp.name == "jest") ||
                 (imp.name == "vi" && vi_source(imp.source)) || (imp.source == "bun:test" && bun_api(imp.name))
             if !imp.name.is_empty() && !test_api(imp.name) && !extra {
                 fail Issue { line: 0, message: "$path: unsupported test API '${imp.name}'" }
@@ -150,6 +165,9 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             pending.push((ancestor.clone(), at))
             continue
         }
+        if imp.name == "*" && loader.program.commonjs.bodies.contains(loader.program.modules[index].path) {
+            fail Issue { line: 0, message: "$path: CommonJS namespace imports are unsupported" }
+        }
         if !imp.name.is_empty() && imp.name != "*" {
             let .Some(origin) = loader.linked[index].names.get_view(imp.name) else {
                 fail Issue { line: 0, message: "$path: ${loader.program.modules[index].path} does not export '${imp.name}'" }
@@ -160,6 +178,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         }
         imp.index = index
     }
+    if path == loader.test_entry { loader.plan_entry(mut m, offset, end)? }
     loader.link(mut m)?
     let index = loader.program.modules.len()
     for edge in pending {
@@ -181,9 +200,15 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     index
 }
 
-priv fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 needs { std.sys.Fs } fails { Issue } {
+fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 needs { std.sys.Fs } fails { Issue } {
     if loader.done.lookup(path) is .Some(index) { return index }
-    if loader.factories.get_cloned(path) is .Some(factory) { return loader.mock_module(path, factory)? }
+    // Consume the factory before linking an explicitly requested original.
+    if loader.factories.remove(path.clone()) is .Some(factory) { return loader.mock_module(path, factory)? }
+    if loader.program.commonjs.bodies.contains(path) {
+        // This body was linked through require before its first ESM import.
+        loader.require_only -= 1
+        return loader.add(path, "", false)?
+    }
     let typed = path.ends_with(".ts") || path.ends_with(".mts")
     let raw = path.ends_with("?raw")
     if path.ends_with("?url") {
@@ -193,7 +218,7 @@ priv fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) ->
         return loader.add(path, url, false)?
     }
     let json = path.ends_with(".json")
-    if !raw && !json && !typed && !path.ends_with(".js") && !path.ends_with(".mjs") && !(mocha_entry && path.ends_with(".cjs")) {
+    if !raw && !json && !typed && !path.ends_with(".js") && !path.ends_with(".mjs") && !((mocha_entry || !loader.active.is_empty()) && path.ends_with(".cjs")) {
         fail Issue { line: 0, message: "Expected a JS, TS or JSON file, got $path" }
     }
     let file = if raw { path[0..path.len() - 4].clone() } else { path.clone() }
@@ -211,7 +236,7 @@ fn Loader.resolve_import(loader: Loader, parent: str, spec: str) -> str needs { 
     for alias in loader.config.aliases {
         if spec == alias.0 || spec.starts_with("${alias.0}/") {
             let path = "${alias.1}${spec[alias.0.len()..spec.len()]}"
-            return find_module("/entry", ".$path")?
+            return loader.find_module("/entry", ".$path")?
         }
     }
     // Parent paths are already canonical. An exact module already in
@@ -232,7 +257,7 @@ fn Loader.resolve_import(loader: Loader, parent: str, spec: str) -> str needs { 
             if loader.done.contains(path) || loader.active.contains(path) { return path }
         }
     }
-    find_module(parent, spec)?
+    loader.find_module(parent, spec)?
 }
 
 struct LoadOptions { test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, pngjs: bool = false }
@@ -254,6 +279,7 @@ fn load_file(path: str, options: LoadOptions = LoadOptions {}) -> Program needs 
 
 // Both emitters require dependency order and cannot represent back edges.
 fn Program.require_acyclic(p: Program) fails { Issue } {
+    if !p.commonjs.bodies.is_empty() { fail Issue { line: 0, message: "BloodPack cannot emit CommonJS dependencies" } }
     for i in 0..p.modules.len() {
         for imp in p.modules[i].imports {
             if imp.index != std.u64.MAX && imp.index >= i {

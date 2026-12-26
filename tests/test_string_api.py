@@ -52,6 +52,26 @@ class StringAPI(unittest.TestCase):
         self.assertEqual(out.splitlines()[-1], "1 -1")
         self.assert_rejected('"x".lastIndexOf({})')
 
+    def test_slice_calls_value_of_left_to_right(self):
+        out = self.assert_matches_node("""
+            const log = [];
+            const start = { n: 1, valueOf() { log.push("start"); return this.n; } };
+            const end = { valueOf() { log.push("end"); return 3; } };
+            console.log("abcd".slice(start, end), log.join(","));
+            const bad = { valueOf() { throw "bad start"; } };
+            try { "text".slice(bad, end); } catch (e) { console.log(e, log.length); }
+        """)
+        self.assertEqual(out.splitlines(), ["bc start,end", "bad start 2"])
+
+    def test_literal_search_with_substitutions(self):
+        out = self.assert_matches_node(r"""
+            const s = "💡abéab";
+            console.log(s.replace("ab", "$$:$&:$1:$<x>:$\x60:$'"));
+            console.log("abc".replace("", "$&[$']"));
+            console.log("abc".replace("x", "$&"), "x".replace("x", "$é$"));
+        """)
+        self.assertEqual(out.splitlines(), ["💡$:ab:$1:$<x>:💡:éabéab", "[abc]abc", "abc $é$"])
+
     def test_english_collation(self):
         out = self.assert_matches_node("""
             const options = {numeric:true, sensitivity:"base"};

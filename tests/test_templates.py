@@ -29,6 +29,110 @@ class Templates(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result)
         return result
 
+    def check_case(self, source, error=None, suffix="ts"):
+        path = self.root / ("literal.test." + suffix)
+        path.write_text('import {test, expect} from "vitest";\n' + source, encoding="utf-8")
+        result = self.cli("bloodjs", "--test", "--json", path, fails=error is not None)
+        self.assertEqual(result.returncode, int(error is not None), result)
+        report = json.loads(result.stdout)
+        self.assertEqual([report[k] for k in ("engine", "files", "passed", "failed", "skipped")],
+                         ["bloodjs", 1, int(error is None), int(error is not None), 0], report)
+        if error:
+            self.assertIn(error, report["errors"][0], report)
+        else:
+            self.assertEqual(report["errors"], [])
+
+    def test_mapped_template_types_and_repair(self):
+        source = """
+            type Flags<T extends object> = {
+                [K in keyof T]?: T[K] extends object ? Flags<T[K]> : Record<`$${K}`, T[K]> & { x: T[K] }
+            };
+            const flags: Flags<{enabled: boolean}> = {enabled: {$enabled: true, x: true}};
+            test("still running", () => expect(flags.enabled.$enabled).toBe(EXPECTED));
+        """
+        for value in ("true", "false", "true"):
+            self.check_case(source.replace("EXPECTED", value), "still running" if value == "false" else None)
+
+    def test_nested_template_types_and_runtime_order(self):
+        source = r"""
+            type Key<T extends string> = `pre:${T}`;
+            type Events<T> = { [P in keyof T as `on${Capitalize<string & P>}`]?: T[P] };
+            type Dict = { [K in `slot-${"a" | "b"}`]: number };
+            type Seg<T> = T extends `id-${infer N extends number}:${infer Name}` ? [N, Name] : never;
+            type Pair<T extends string> = `x${`${T}:${"a" | "b"}`}.${T extends "x" ? "1" : "2"}`;
+            type Escape = `\`\${literal}` | `${"a" | "b"}${number}` | `plain`;
+            function label<T extends string>(key: T): `pre:${T}` { return `pre:${key}`; }
+            const fn = <T extends string>(key: T): `pre:${T}` => `pre:${key}`;
+            const copy = <T>(v: T): T => v;
+            const item = copy<Record<`a${number}`, Key<"a">>>({a2: label("a")});
+            const checked = fn("a") as `pre:${string}`;
+            const checked2 = label("a") satisfies `pre:${string}`;
+            let i = 0;
+            const value: `n${number}:${number}` = `n${++i}:${++i}`;
+            console.log(item.a2, checked, checked2, value, i);
+        """
+        entry = self.root / "literal.ts"
+        entry.write_text(source, encoding="utf-8")
+        expected = "pre:a pre:a pre:a n1:2 2\n"
+        for tool in ("bloodjs", "bloodrun"):
+            self.assertEqual(self.cli(tool, entry).stdout, expected)
+        bundle = self.root / "bundle.mjs"
+        self.cli("bloodpack", entry, "-o", bundle)
+        self.assertNotIn("Capitalize", bundle.read_text(encoding="utf-8"))
+        if NODE:
+            self.assertEqual(self.cli(NODE, bundle).stdout, expected)
+            tsc = shutil.which("tsc")
+            if tsc:
+                subprocess.run([tsc, "--target", "es2022", "--skipLibCheck", entry],
+                               cwd=self.root, check=True, timeout=30)
+                self.assertEqual(self.cli(NODE, entry.with_suffix(".js")).stdout, expected)
+
+    def test_template_types_in_generic_tags(self):
+        self.check_case(r"""
+            function read<T>(parts: TemplateStringsArray, value: T): string {
+                return parts.raw[0] + value + parts[1];
+            }
+            test("tag", () => {
+                const tag = read<`x${number}`>`\n${"x1"}>`;
+                expect(tag).toBe("\\nx1>");
+            });
+        """)
+
+    def test_invalid_template_types_fail_before_execution(self):
+        for bad in (
+            '("prefix" + fn())', '("prefix" + (T) + "suffix")',
+            '`p${fn()}`', '`p${T + U}`', '`p${(T + U)}`', '`p${T, U}`',
+            '`p${(value = 2)}`', '`p${T |}`', '`p${}`', '`p${T`',
+            '`p${`q${fn()}`}`', 'T extends `p${fn()}` ? T : never',
+            'T extends `${infer}` ? T : never', '`${infer N}`',
+            '{ [K in keyof T as `${fn()}`]: T[K] }',
+            '`${' * 100 + 'T' + '}`' * 100,
+        ):
+            with self.subTest(bad=bad):
+                self.check_case('throw "executed";\ntype Bad<T> = Record<' + bad + ', number>;\n'
+                                'test("unreachable", () => expect(1).toBe(1));', "literal.test.ts:3:")
+
+    def test_contextual_object_keys_and_accessors(self):
+        source = """
+            const obj = {get: 1, set: 2, async: 3};
+            const get = 4, set = 5, async = 6;
+            const short = {get, set, async};
+            const access = {
+                get value() { return obj.get; },
+                set value(x) { obj.get = x; },
+                async read() { return obj.async; }
+            };
+            test("contextual keys", async () => {
+                expect([obj.get, obj.set, obj.async]).toEqual([1, 2, 3]);
+                expect([short.get, short.set, short.async]).toEqual([4, 5, 6]);
+                access.value = 7;
+                expect(access.value).toBe(7);
+                expect(await access.read()).toBe(3);
+            });
+        """
+        for suffix in ("js", "ts"):
+            self.check_case(source, suffix=suffix)
+
     def test_grouped_function_tags_keep_raw_and_cooked_values(self):
         source = r"""
             (function(parts) {

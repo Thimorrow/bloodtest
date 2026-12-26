@@ -352,7 +352,7 @@ class Namespaces(unittest.TestCase):
             ('export * as v from "vitest";', "Exporting a host namespace"),
             ('export * from "vitest";', "star exports from 'vitest'"),
             ('export * from "node:path";', "star exports from 'node:path'"),
-            ('import * as os from "node:os";', "unsupported import 'node:os'"),
+            ('import * as os from "node:os"; os.networkInterfaces();', "unsupported import 'networkInterfaces'"),
         ):
             with self.subTest(source=source):
                 self.reject(source, message)

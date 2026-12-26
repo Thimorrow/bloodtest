@@ -19,6 +19,7 @@ struct Mock {
     exposed: bool = false,
     contexts: u64 = 0,
     spy: Option<MockSpy> = .None,
+    accessor: bool = false,
     name: str = "vi.fn()",
     calls: Value,
     results: Value,
@@ -70,6 +71,7 @@ fn Machine.mock_member(vm: Machine, base: Value, key: str, line: u64) -> Value f
     let state = vm.mocks[base.index]
     match key {
         "calls" => state.calls.clone(),
+        "contexts" if state.accessor => Value { kind: Kind.Array, index: state.contexts },
         "results" => state.results.clone(),
         "invocationCallOrder" => state.order.clone(),
         "lastCall" => {
@@ -141,7 +143,7 @@ priv fn Machine.clear_mock(mut vm: Machine, at: u64, line: u64) fails { Issue } 
     vm.mocks[at].calls = calls
     vm.mocks[at].results = results
     vm.mocks[at].order = order
-    if vm.mocks[at].owner != MockOwner.Vitest { vm.mock_history(at, line)? }
+    if vm.mocks[at].owner != MockOwner.Vitest || vm.mocks[at].accessor { vm.mock_history(at, line)? }
 }
 
 // The initial implementation is as old as the mock itself.
@@ -166,6 +168,45 @@ fn Machine.each_mock(mut vm: Machine, reset: bool, line: u64, owner: MockOwner =
     }
 }
 
+// Inspect descriptors without executing getters. Save the complete own
+// descriptor, or remove the temporary shadow when restoring an inherited
+// accessor. This also preserves the opposite accessor and the flags.
+priv fn Machine.vitest_accessor(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args[0].kind != Kind.Object || args[1].kind != Kind.String || args[2].kind != Kind.String ||
+        !(args[2].text is "get" | "set") {
+        fail Issue { line, message: "vi.spyOn expects an object, a property name and 'get' or 'set'" }
+    }
+    let obj = args[0].index
+    let key = string_key(args[1].text)
+    let .Some(found) = vm.lookup_property(obj, key, line)? else {
+        fail Issue { line, message: "vi.spyOn could not find '$key'" }
+    }
+    let prop = vm.heap[found.0].properties[found.1].clone()
+    if !prop.accessor { fail Issue { line, message: "vi.spyOn requires an accessor for '$key'" } }
+    let getter = args[2].text == "get"
+    let method = if getter { prop.value.clone() } else { prop.setter() }
+    if method.is_mock() { return method }
+    if !prop.configurable || vm.heap[obj].frozen { fail vm.node_error(line, "", "Cannot redefine property '$key'")? }
+    let original = if found.0 == obj { vm.property_descriptor(prop, line)? } else { Value {} }
+    let spy = vm.owned_mock(p, MockOwner.Vitest, method, "${args[2].text} $key", line)?
+    if getter { prop.value = spy.clone() } else { prop.setters = [spy.clone()] }
+    let desc = vm.property_descriptor(prop, line)?
+    vm.define_property(obj, key, desc, line)?
+    vm.mocks[spy.index].accessor = true
+    vm.mocks[spy.index].spy = .Some(MockSpy { object: obj, key, original })
+    spy
+}
+
+priv fn Machine.restore_mock_spy(mut vm: Machine, at: u64, line: u64) fails { Issue } {
+    if !vm.mocks[at].accessor { return vm.restore_spy(at) }
+    let .Some(spy) = vm.mocks[at].spy.clone() else { return }
+    if spy.original.kind == Kind.Undefined {
+        let base = Value { kind: Kind.Object, index: spy.object }
+        let _ = vm.delete_property(Reference { receiver: .Some(base), name: spy.key }, line)?
+    } else { vm.define_property(spy.object, spy.key, spy.original, line)? }
+    vm.mocks[at].spy = .None
+}
+
 fn Machine.vi_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if name == "vi.unstubAllGlobals" && args.is_empty() {
         vm.stubbed = Record {}
@@ -180,6 +221,7 @@ fn Machine.vi_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, lin
         vm.stubbed.set_field(args[0].text, args[1].clone())
         return builtin("vi")
     }
+    if name == "vi.spyOn" && args.len() == 3 { return vm.vitest_accessor(p, args, line)? }
     if name == "vi.spyOn" { return vm.spy_on(p, MockOwner.Vitest, args, line)? }
     if virtual_api(name[3..name.len()]) { return vm.virtual_control(p, name, args, line)? }
     if name is "vi.clearAllMocks" | "vi.resetAllMocks" | "vi.restoreAllMocks" {
@@ -189,7 +231,7 @@ fn Machine.vi_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, lin
             for i in 0..vm.mocks.len() {
                 vm.tick(line)?
                 let at = vm.mocks.len() - i - 1
-                if vm.mocks[at].owner == MockOwner.Vitest { vm.restore_spy(at) }
+                if vm.mocks[at].owner == MockOwner.Vitest { vm.restore_mock_spy(at, line)? }
             }
         } else { vm.each_mock(name == "vi.resetAllMocks", line)? }
         return builtin("vi")
@@ -264,7 +306,7 @@ priv fn Machine.mock_method(mut vm: Machine, p: Program, target: Value, args: Ve
         vm.clear_mock(at, line)?
         if name != "mockClear" { vm.reset_behavior(at) }
         if name == "mockRestore" {
-            vm.restore_spy(at)
+            vm.restore_mock_spy(at, line)?
             if vm.mocks[at].owner != MockOwner.Bun { return Value {} }
         }
     }
@@ -325,7 +367,7 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         vm.temporary_mock(p, target.index, args, line)?
         return Value {}
     }
-    if !target.text.is_empty() { return vm.mock_method(p, target, args, line)? }
+    if !target.text.is_empty() && !target.is_getter() { return vm.mock_method(p, target, args, line)? }
     vm.tick(line)?
     // Mocks can call each other without evaluating an expression.
     if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
@@ -360,7 +402,7 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     let results = vm.mocks[at].results.index
     let order = vm.mocks[at].order.index
     vm.invocations += 1
-    if vm.mocks[at].owner != MockOwner.Vitest {
+    if vm.mocks[at].owner != MockOwner.Vitest || vm.mocks[at].accessor {
         vm.charge(64 + receiver.text.len(), line)?
         let log = vm.mocks[at].history
         let contexts = vm.mocks[at].contexts

@@ -1,0 +1,140 @@
+namespace bloodjs
+
+// A use can precede its declaration. Nested classes can refer to private
+// names of enclosing classes unless they redeclare the same spelling.
+struct PrivateNames { members: Map<str, str> = Map.new(), uses: Vec<Token> = [] }
+
+// The only legal duplicate is a getter/setter pair on the same side of
+// the class. Both halves share one lexical name and one receiver check.
+fn Parser.declare_private(mut p: Parser, name: str, op: str) fails { Issue } {
+    let at = p.private_names.len() - 1
+    let kind = op.clone()
+    if name == "#constructor" { fail p.error("Invalid or duplicate private field '$name'") }
+    if p.private_names[at].members.get_view(name) is .Some(previous) {
+        if !((previous == "getter" && kind == "setter") || (previous == "setter" && kind == "getter") ||
+             (previous == "static_get" && kind == "static_set") || (previous == "static_set" && kind == "static_get")) {
+            fail p.error("Invalid or duplicate private field '$name'")
+        }
+        kind = "pair"
+    }
+    p.private_names[at].members.insert(name.clone(), kind)
+}
+
+fn Parser.private_use(mut p: Parser) -> str fails { Issue } {
+    if p.private_names.is_empty() { fail p.error("Private name outside a class") }
+    let token = p.tokens[p.pos].clone()
+    p.pos += 1
+    let at = p.private_names.len() - 1
+    p.private_names[at].uses.push(token.clone())
+    token.text
+}
+
+fn Parser.finish_private_names(mut p: Parser) fails { Issue } {
+    let names = p.private_names.pop() ?? fail p.error("Missing private scope")
+    for token in move names.uses {
+        if names.members.contains(token.text) { continue }
+        if p.private_names.is_empty() { fail Issue { line: token.line, message: "Undeclared private name '${token.text}'" } }
+        let at = p.private_names.len() - 1
+        p.private_names[at].uses.push(token.clone())
+    }
+}
+
+// Private identities belong to a particular class evaluation, not its AST.
+// Install the bindings before evaluating any computed key, but after extends.
+fn Machine.private_scope(mut vm: Machine, p: Program, n: Node, parent: u64, class: Value) -> u64 fails { Issue } {
+    let scope = parent
+    for i in 1..n.children.len() {
+        let member = p.nodes[n.children[i]]
+        let definition = p.nodes[member.children[0]]
+        if definition.op != "private_init" && !definition.private_method() { continue }
+        if scope == parent { scope = vm.enter(parent, n.line)? }
+        let key = "${class.index}:${member.text}"
+        vm.charge(key.len(), member.line)?
+        vm.define(scope, member.text, Slot { value: string(key) })?
+    }
+    scope
+}
+
+// Keep private elements off the property list, including for reflection,
+// object spread, equality, JSON and frozen objects. Never walk prototypes.
+priv fn Machine.private_storage(mut vm: Machine, receiver: Value, line: u64) -> u64 fails { Issue } {
+    if !(receiver.kind is .Class | .Object) { fail Issue { line, message: "Unsupported private field receiver" } }
+    if receiver.index < vm.prior_heap { vm.escaped = true }
+    let store = vm.heap[receiver.index].private_store
+    if store == std.u64.MAX {
+        store = vm.record(Kind.Object, Record {}, line)?.index
+        vm.heap[receiver.index].private_store = store
+    }
+    store
+}
+
+fn Machine.add_private(mut vm: Machine, receiver: Value, key: str, value: Value, line: u64) fails { Issue } {
+    let store = vm.private_storage(receiver, line)?
+    if vm.heap[store].property(key).is_some() { fail vm.node_error(line, "", "Duplicate private field initialization")? }
+    vm.charge(96 + key.len(), line)?
+    vm.heap[store].append_field(key, value.clone())
+}
+
+fn Record.private_method(mut data: Record, member: Node, key: str, move method: Value) {
+    if member.op is "getter" | "static_get" | "setter" | "static_set" {
+        data.accessor(key, member.op is "getter" | "static_get", move method)
+    } else {
+        let at = data.properties.len()
+        data.append_field(key, move method)
+        data.properties[at].writable = false
+    }
+}
+
+// Methods are shared by every instance of this particular class. Install
+// their private entries before the first initializer runs, even if the
+// superclass constructor returned a replacement object.
+fn Machine.install_private_methods(mut vm: Machine, class: Value, receiver: Value, line: u64) fails { Issue } {
+    if vm.heap[class.index].items.len() == 4 { return }
+    let methods = vm.heap[class.index].items[4].index
+    let store = vm.private_storage(receiver, line)?
+    for i in 0..vm.heap[methods].properties.len() {
+        let prop = vm.heap[methods].properties[i].clone()
+        if vm.heap[store].property(prop.name).is_some() { fail vm.node_error(line, "", "Duplicate private method initialization")? }
+        vm.charge(96 + prop.name.len() + 64 * prop.setters.len(), line)?
+        let at = vm.heap[store].properties.len()
+        vm.heap[store].append_field(prop.name, Value {})
+        vm.heap[store].properties[at] = prop
+    }
+}
+
+fn Machine.private_slot(vm: Machine, receiver: Value, key: str) -> Option<(u64, u64)> {
+    if !(receiver.kind is .Class | .Object) { return .None }
+    let store = vm.heap[receiver.index].private_store
+    if store == std.u64.MAX { return .None }
+    let .Some(at) = vm.heap[store].property(key) else { return .None }
+    .Some((store, at))
+}
+
+fn Machine.private_read(mut vm: Machine, p: Program, receiver: Value, name: str, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = vm.read(scope, name, line)?
+    let .Some(slot) = vm.private_slot(receiver, key.text) else {
+        fail vm.node_error(line, "", "Cannot read private field $name from this receiver")?
+    }
+    let prop = vm.heap[slot.0].properties[slot.1]
+    let value = prop.value.clone()
+    if !prop.accessor { return value }
+    if value.kind == Kind.Undefined { fail vm.node_error(line, "", "Private accessor $name has no getter")? }
+    vm.call(p, value, [], line, false, receiver)?
+}
+
+fn Machine.private_write(mut vm: Machine, p: Program, receiver: Value, name: str, value: Value, scope: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = vm.read(scope, name, line)?
+    let .Some(slot) = vm.private_slot(receiver, key.text) else {
+        fail vm.node_error(line, "", "Cannot write private field $name on this receiver")?
+    }
+    let prop = vm.heap[slot.0].properties[slot.1]
+    if prop.accessor {
+        let setter = prop.setter()
+        if setter.kind == Kind.Undefined { fail vm.node_error(line, "", "Private accessor $name has no setter")? }
+        let _ = vm.call(p, setter, [value.clone()], line, false, receiver)?
+        return
+    }
+    if !prop.writable { fail vm.node_error(line, "", "Cannot assign to private method $name")? }
+    if slot.0 < vm.prior_heap { vm.escaped = true }
+    vm.heap[slot.0].properties[slot.1].value = value.clone()
+}

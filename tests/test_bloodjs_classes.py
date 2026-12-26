@@ -33,6 +33,18 @@ class Classes(unittest.TestCase):
             with self.subTest(binary=binary):
                 self.assertEqual(self.cli(ROOT / binary, entry).stdout, expected)
 
+    def test_private_in_evaluates_unresolved_operand_before_brand_check(self):
+        self.compare("""
+            class Holder {
+                #value;
+                check() {
+                    try { return #value in unknownValue; }
+                    catch (e) { return e.constructor === ReferenceError && e instanceof Error; }
+                }
+            }
+            console.log(new Holder().check(), new ReferenceError("x").name);
+        """, "true ReferenceError\n")
+
     def test_function_as_prototype_does_not_make_an_instance_callable(self):
         self.compare("""
             function Parent() {}
@@ -130,7 +142,7 @@ class Classes(unittest.TestCase):
         for source in (
             "class Bad { constructor() {} constructor() {} }",
             "class Bad { get x(n) { return n; } }",
-            "class Bad { #field = 1; }",
+            "class Bad { #field = 1; #field; }",
             "class Bad { constructor() { super(); } }",
             "class Base {} class Bad extends Base { constructor() { this.x = 1; super(); } } new Bad();",
             "class Base {} class Bad extends Base { constructor() {} } new Bad();",

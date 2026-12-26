@@ -100,9 +100,17 @@ class BunPromises(unittest.TestCase):
                                                   "Thenable", "suspend"]):
             self.assertIn(part, error)
 
-    def test_other_mock_owners_reject_unsupported_async_implementations(self):
-        for module, api in (("vitest", "vi"), ("@jest/globals", "jest")):
-            header = 'import {test, ' + api + '} from "' + module + '";\n'
-            result = "await 5" if module == "vitest" else "5"
-            report = self.check(f'test("other", () => {api}.fn(async () => {result}));', 0, 1, header=header)
-            self.assertIn("Async mock implementations are unsupported", report["errors"][0])
+    def test_vitest_suspension_is_scoped_to_its_mock_owner(self):
+        header = 'import {test, expect, vi} from "vitest";\n'
+        source = """
+            test("other", async () => {
+                const f = vi.fn(async () => await 5);
+                expect(await f()).toBe(5);
+            });
+        """
+        self.check(source, 1, header=header)
+        report = self.check(source.replace("toBe(5)", "toBe(6)"), 0, 1, header=header)
+        self.assertIn("expected 5 toBe 6", report["errors"][0])
+        report = self.check('test("other", () => jest.fn(async () => 5));', 0, 1,
+                            header='import {test, jest} from "@jest/globals";\n')
+        self.assertIn("Async mock implementations are unsupported", report["errors"][0])

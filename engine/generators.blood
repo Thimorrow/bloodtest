@@ -1,0 +1,132 @@
+namespace bloodjs
+
+struct GeneratorResult { done: bool = true, value: Value = Value {} }
+
+fn Value.generator_iterator(value: Value) -> bool {
+    value.kind == Kind.Iterator && value.text == "generator"
+}
+
+fn Machine.iterator_item(mut vm: Machine, p: Program, source: Value, mut cursor: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !source.generator_iterator() { return vm.next_item(source, mut cursor, line)? }
+    let item = vm.resume_generator(p, source, line)?
+    if item.done { return .None }
+    .Some(item.value)
+}
+
+// Each iterator owns its continuation. A frame holds the statement id,
+// lexical scope and next child index. Parameters are bound at call time,
+// but none of the statements execute until the first next().
+fn Machine.start_generator(mut vm: Machine, p: Program, body: u64, scope: u64, line: u64) -> Value fails { Issue } {
+    vm.declare_block(p, body, scope)?
+    if scope >= vm.captured { vm.captured = scope + 1 }
+    let frame = Value { index: body, scope }
+    let iterator = vm.record(Kind.Iterator, Record { items: [frame] }, line)?
+    iterator.text = "generator"
+    iterator
+}
+
+priv fn Machine.generator_child(mut vm: Machine, p: Program, id: u64, parent: u64) -> Value fails { Issue } {
+    let n = p.nodes[id]
+    vm.charge(64, n.line)?
+    let scope = parent
+    if n.op == "block" && n.form != Form.PlainBlock {
+        scope = vm.enter(parent, n.line)?
+        vm.declare_block(p, id, scope)?
+    }
+    Value { index: id, scope }
+}
+
+priv fn Machine.check_generator(mut vm: Machine, index: u64, line: u64) fails { Issue } {
+    if !vm.heap[index].items.is_empty() && vm.heap[index].items[0].kind == Kind.Pending {
+        fail vm.node_error(line, "", "Generator is already running")?
+    }
+}
+
+fn Machine.resume_generator(mut vm: Machine, p: Program, iterator: Value, line: u64) -> GeneratorResult needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    let index = iterator.index
+    vm.check_generator(index, line)?
+    if vm.heap[index].items.is_empty() { return GeneratorResult {} }
+    if index < vm.prior_heap { vm.escaped = true }
+    let stack = std.mem.take(mut vm.heap[index].items)
+    vm.heap[index].items.push(Value { kind: Kind.Pending })
+    // A throw, return or exhausted body closes the iterator. Only yield
+    // replaces the running marker with a suspended continuation.
+    defer {
+        if !vm.heap[index].items.is_empty() && vm.heap[index].items[0].kind == Kind.Pending {
+            vm.heap[index].items.clear()
+        }
+    }
+    while !stack.is_empty() {
+        let frame = stack.pop() ?? fail Issue { line, message: "Missing generator frame" }
+        let n = p.nodes[frame.index]
+        let scope = frame.scope
+        vm.tick(n.line)?
+        if n.op == "block" {
+            let at = frame.number.to_u64()
+            if at == n.children.len() { continue }
+            frame.number += 1.0
+            stack.push(frame)
+            stack.push(vm.generator_child(p, n.children[at], scope)?)
+        } else if n.op == "yield" {
+            let value = if n.children.is_empty() { Value {} } else { vm.eval_node(p, n.children[0], scope)? }
+            vm.captured = vm.scopes.len()
+            vm.heap[index].items = move stack
+            return GeneratorResult { done: false, value }
+        } else if n.suspends && n.op == "if" {
+            let branch = if vm.eval_node(p, n.children[0], scope)?.truth() { 1u64 } else { 2u64 }
+            if branch < n.children.len() { stack.push(vm.generator_child(p, n.children[branch], scope)?) }
+        } else if n.suspends && n.op == "while" {
+            if vm.eval_node(p, n.children[0], scope)?.truth() {
+                stack.push(frame)
+                stack.push(vm.generator_child(p, n.children[1], scope)?)
+            }
+        } else if n.suspends && n.op == "for" {
+            let init = p.nodes[n.children[0]]
+            if frame.number == 0.0 {
+                scope = vm.enter(scope, n.line)?
+                if init.op is "let" | "const" { vm.append_local(scope, init.text, Slot { value: Value { kind: Kind.Pending } })? }
+                let _ = vm.execute(p, n.children[0], scope)?
+            }
+            if init.op == "let" && vm.captured > scope {
+                scope = vm.iteration_scope(vm.scopes[scope].parent, scope, init.text, n.line)?
+            }
+            if frame.number != 0.0 { let _ = vm.execute(p, n.children[2], scope)? }
+            if vm.eval_node(p, n.children[1], scope)?.truth() {
+                frame.number = 1.0
+                frame.scope = scope
+                stack.push(frame)
+                stack.push(vm.generator_child(p, n.children[3], scope)?)
+            }
+        } else if vm.execute(p, frame.index, scope)? is .Some(result) {
+            if !(result.kind is .Break | .Continue) { return GeneratorResult { value: result } }
+            while !stack.is_empty() {
+                let at = stack.len() - 1
+                if p.nodes[stack[at].index].op is "for" | "while" {
+                    if result.kind == Kind.Break { stack.truncate(at) }
+                    break
+                }
+                stack.truncate(at)
+            }
+        }
+    }
+    GeneratorResult {}
+}
+
+fn Machine.generator_method(mut vm: Machine, p: Program, iterator: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let result = if name == "next" {
+        vm.resume_generator(p, iterator, line)?
+    } else if name is "return" | "throw" {
+        vm.check_generator(iterator.index, line)?
+        vm.heap[iterator.index].items.clear()
+        let value = if args.is_empty() { Value {} } else { args[0].clone() }
+        if name == "throw" { fail Issue { line, message: vm.render(value), thrown: true, value: .Some(value) } }
+        GeneratorResult { value }
+    } else { fail Issue { line, message: "Unsupported generator method '$name'" } }
+    let data = Record {}
+    data.append_field("value", result.value)
+    data.append_field("done", boolean(result.done))
+    vm.record(Kind.Object, move data, line)?
+}

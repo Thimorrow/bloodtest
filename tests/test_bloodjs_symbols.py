@@ -26,6 +26,26 @@ class BloodSymbols(unittest.TestCase):
                          ["bloodjs", passed, failed, 0], data)
         return data
 
+    def test_protocol_symbols_are_distinct_unregistered_keys(self):
+        self.run_file("""
+            class Resource {
+                [Symbol.asyncIterator]() { return this; }
+                [Symbol.asyncDispose]() { return 7; }
+            }
+            test("protocol keys", () => {
+                const item = new Resource();
+                expect(item[Symbol.asyncIterator]()).toBe(item);
+                expect(item[Symbol.asyncDispose]()).toBe(7);
+                expect(Symbol.asyncIterator in item).toBe(true);
+                expect("asyncDispose" in Symbol).toBe(true);
+                expect(Symbol.keyFor(Symbol.asyncDispose)).toBeUndefined();
+                expect(Symbol.asyncDispose).not.toBe(Symbol.for("asyncDispose"));
+                expect(new Set([Symbol.dispose, Symbol.asyncDispose, Symbol.asyncIterator]).size).toBe(3);
+                expect(Object.getOwnPropertySymbols(Resource.prototype)).toEqual(
+                    [Symbol.asyncIterator, Symbol.asyncDispose]);
+            });
+        """, 1)
+
     def test_identity_across_calls_and_collection_keys(self):
         self.run_file("""
             const tag = Symbol("item");

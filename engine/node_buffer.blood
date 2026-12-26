@@ -1,0 +1,304 @@
+namespace bloodjs
+
+// Kind.Buffer is an ArrayBuffer. Node Buffers are Uint8Array views with a
+// distinct constructor, including subarrays, file reads and hash digests.
+fn Value.is_buffer(v: Value) -> bool { v.kind == Kind.Bytes && v.text == "Buffer" }
+
+@derive(Copy, std.Eq)
+priv enum Encoding { Utf8, Hex, Base64, Base64Url, Latin1, Ascii, Utf16LE, Unknown }
+
+priv fn encoding(input: Value) -> Encoding {
+    if input.kind != Kind.String || input.text.len() > 9 { return .Unknown }
+    match std.text.ascii_lower_str(input.text) {
+        "utf8" | "utf-8" => .Utf8,
+        "hex" => .Hex,
+        "base64" => .Base64,
+        "base64url" => .Base64Url,
+        "latin1" | "binary" => .Latin1,
+        "ascii" => .Ascii,
+        "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => .Utf16LE,
+        _ => .Unknown,
+    }
+}
+
+priv fn Machine.unknown_encoding(mut vm: Machine, input: Value, line: u64) -> Issue fails { Issue } {
+    vm.charge(input.text.len() + 32, line)?
+    vm.node_error(line, "ERR_UNKNOWN_ENCODING", "Unknown encoding: ${input.display()}")?
+}
+
+// Node estimates the decoded size from the JS string length. It doesn't
+// validate hex digits or discard embedded base64 whitespace here.
+priv fn Machine.buffer_length(mut vm: Machine, input: Value, codec: Encoding, line: u64) -> u64 fails { Issue } {
+    if input.kind == Kind.Buffer { return vm.buffers[input.index].len() }
+    if input.byte_view() { return vm.views[input.index].size }
+    if input.kind != Kind.String { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected string, Buffer, ArrayBuffer or byte view")? }
+    let text = input.text
+    if codec is .Utf8 | .Unknown { return text.len() }
+    vm.spend_steps(text.len(), line)?
+    let units = utf16_len(text)
+    if codec == .Hex { return units / 2 }
+    if codec == .Utf16LE { return units * 2 }
+    if codec is .Base64 | .Base64Url {
+        if text.ends_with("==") { units -= 2 }
+        else if text.ends_with("=") { units -= 1 }
+        return units * 3 / 4
+    }
+    units
+}
+
+priv fn Machine.buffer_decode(mut vm: Machine, text: str, input: Value, line: u64) -> Vec<u8> fails { Issue } {
+    let codec = if input.kind != Kind.String || input.text.is_empty() { Encoding.Utf8 } else { encoding(input) }
+    if codec == .Unknown { fail vm.unknown_encoding(input, line)? }
+    vm.spend_steps(text.len(), line)?
+    if codec == .Utf8 {
+        vm.charge(text.len(), line)?
+        let bytes = Vec.with_capacity<u8>(text.len())
+        for i in 0..text.len() { bytes.push(text.byte(i)) }
+        return bytes
+    }
+    // Binary codecs consume the low byte of each UTF-16 code unit. Budget
+    // both the temporary units and output before allocating either.
+    vm.charge(text.len() * 4, line)?
+    let units = std.utf16.utf8_to_utf16(text)
+    if codec == .Hex {
+        let bytes = Vec.with_capacity<u8>(units.len() / 2)
+        for i in 0..units.len() / 2 {
+            let .Some(hi) = std.enc.hex_nibble((units[i*2] & 255).to_u8()) else { break }
+            let .Some(lo) = std.enc.hex_nibble((units[i*2+1] & 255).to_u8()) else { break }
+            bytes.push((hi << 4) | lo)
+        }
+        return bytes
+    }
+    if codec is .Base64 | .Base64Url {
+        // Both Node spellings accept both alphabets. Ignore noise and an
+        // incomplete final sextet. Let the standard library decode the rest.
+        let digits = Vec.with_capacity<u8>(units.len())
+        for unit in units {
+            let b = (unit & 255).to_u8()
+            if b == '=' { break }
+            if b == '-' { digits.push('+') }
+            else if b == '_' { digits.push('/') }
+            else if std.text.is_ascii_alnum(b) || b == '+' || b == '/' { digits.push(b) }
+        }
+        if digits.len() % 4 == 1 { digits.truncate(digits.len() - 1) }
+        return std.enc.base64_decode_vec_with(digits.view_of(), .Standard, .Lenient) ?? fail Issue { line, message: "Invalid normalized base64 data" }
+    }
+    let bytes = Vec.with_capacity<u8>(if codec == .Utf16LE { units.len()*2 } else { units.len() })
+    for unit in units {
+        bytes.push((unit & 255).to_u8())
+        if codec == .Utf16LE { bytes.push((unit >> 8).to_u8()) }
+    }
+    bytes
+}
+
+priv fn encode_buffer(bytes: [u8], codec: Encoding, line: u64) -> str fails { Issue } {
+    if codec == .Utf8 { return std.text.from_utf8_lossy(bytes) }
+    if codec == .Hex { return std.enc.hex_str(bytes) }
+    if codec == .Base64 { return std.enc.base64_str(bytes, .Standard) }
+    if codec == .Base64Url { return std.enc.base64_str(bytes, .UrlNoPad) }
+    if codec == .Utf16LE {
+        let units = Vec.with_capacity<u16>(bytes.len() / 2)
+        for i in 0..bytes.len() / 2 { units.push(bytes[i*2].to_u16() | (bytes[i*2+1].to_u16() << 8)) }
+        return std.utf16.utf16_to_utf8_strict(units.view_of()) ?? fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" }
+    }
+    let text = ""
+    for byte in bytes {
+        let b = if codec == .Ascii { byte & 127 } else { byte }
+        text.push_char(std.text.Char(b.to_u32()))
+    }
+    text
+}
+
+priv fn Machine.buffer_index(mut vm: Machine, arg: Value, size: u64, line: u64) -> u64 fails { Issue } {
+    let n = vm.array_offset(arg, line)?
+    if n <= 0.0 { 0 } else if n >= size.to_f64() { size } else { n.to_u64() }
+}
+
+fn Machine.buffer_string(mut vm: Machine, v: ByteView, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let lo = if args.len() < 2 { 0u64 } else { vm.buffer_index(args[1], v.size, line)? }
+    let hi = if args.len() < 3 || args[2].kind == Kind.Undefined { v.size } else { vm.buffer_index(args[2], v.size, line)? }
+    if lo >= hi { return string("") }
+    let codec = if args.is_empty() || args[0].kind == Kind.Undefined { Encoding.Utf8 } else { encoding(args[0]) }
+    if codec == .Unknown { fail vm.unknown_encoding(args[0], line)? }
+    let size = hi - lo
+    vm.spend_steps(size, line)?
+    let cost = match codec {
+        .Hex | .Latin1 => 2 * size,
+        .Base64 => std.enc.base64_encoded_len(size, .Standard),
+        .Base64Url => std.enc.base64_encoded_len(size, .UrlNoPad),
+        .Ascii => size,
+        _ => 3 * size,
+    }
+    vm.charge(cost, line)?
+    let bytes = vm.buffers[v.buffer].view_of()[v.start + lo..v.start + hi]
+    Value { kind: Kind.String, text: encode_buffer(bytes, codec, line)? }
+}
+
+// The caller reserves the bytes before growing the backing store.
+priv fn Machine.owned_bytes(mut vm: Machine, move bytes: Vec<u8>, line: u64) -> Value fails { Issue } {
+    vm.charge(32, line)?
+    let view = ByteView { buffer: vm.buffers.len(), start: 0, size: bytes.len() }
+    vm.buffers.push(move bytes)
+    vm.byte_view(Kind.Bytes, view, line)?
+}
+
+fn Machine.equal_bytes(mut vm: Machine, a: Value, b: Value, line: u64) -> bool fails { Issue } {
+    let x = vm.views[a.index]
+    let y = vm.views[b.index]
+    if x.size != y.size { return false }
+    vm.spend_steps(x.size, line)?
+    std.crypto.ct_eq(vm.buffers[x.buffer].view_of()[x.start..x.start + x.size],
+        vm.buffers[y.buffer].view_of()[y.start..y.start + y.size])
+}
+
+// Arrays and Uint8Arrays are copied, even when the source is itself a
+// Buffer. Keep the Uint8Array constructor on the same numeric conversion.
+fn Machine.copy_bytes(mut vm: Machine, input: Value, line: u64) -> Value fails { Issue } {
+    let array = input.kind == Kind.Array
+    let size = if array { vm.heap[input.index].items.len() } else { vm.views[input.index].size }
+    vm.charge(size, line)?
+    vm.spend_steps(size, line)?
+    let bytes = Vec.with_capacity<u8>(size)
+    if array {
+        for i in 0..size {
+            let value = vm.heap[input.index].items[i].element()
+            let n = vm.array_number(value, line)?
+            bytes.push((js_bits(n) & 255).to_u8())
+        }
+    } else {
+        let v = vm.views[input.index]
+        for i in 0..size { bytes.push(vm.buffers[v.buffer][v.start + i]) }
+    }
+    vm.owned_bytes(move bytes, line)?
+}
+
+// Only the ArrayBuffer overload aliases its input. Validate the range
+// before converting offsets to unsigned indices.
+priv fn Machine.buffer_range(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let buffer = args[0].index
+    let capacity = vm.buffers[buffer].len()
+    let offset = if args.len() < 2 { 0.0 } else { vm.array_number(args[1], line)? }
+    if offset.is_nan() { offset = 0.0 }
+    if offset > capacity.to_f64() {
+        fail vm.node_error(line, "ERR_BUFFER_OUT_OF_BOUNDS", "\"offset\" is outside of buffer bounds", "RangeError")?
+    }
+    if offset <= -1.0 {
+        fail vm.node_error(line, "", "Start offset ${number_text(offset)} is outside the bounds of the buffer", "RangeError")?
+    }
+    let start = if offset > 0.0 { offset.trunc().to_u64() } else { 0u64 }
+    let size = capacity - start
+    if args.len() > 2 && args[2].kind != Kind.Undefined {
+        let n = vm.array_number(args[2], line)?
+        if n > capacity.to_f64() - offset {
+            fail vm.node_error(line, "ERR_BUFFER_OUT_OF_BOUNDS", "\"length\" is outside of buffer bounds", "RangeError")?
+        }
+        size = if n > 0.0 { n.trunc().to_u64() } else { 0u64 }
+        // Floating-point subtraction above can round a fractional offset
+        // up to a whole extra byte. Always check the actual integer range.
+        if size > capacity - start { fail vm.node_error(line, "", "Invalid typed array length: $size", "RangeError")? }
+    }
+    vm.byte_view(Kind.Bytes, ByteView { buffer, start, size }, line)?
+}
+
+priv fn Machine.buffer_size(mut vm: Machine, input: Value, key: str, line: u64) -> u64 fails { Issue } {
+    if input.kind != Kind.Number {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"$key\" argument must be of type number")?
+    }
+    let n = input.number
+    if !n.is_finite() || n < 0.0 || n > 9007199254740991.0 || (key == "length" && n != n.trunc()) {
+        fail vm.node_error(line, "ERR_OUT_OF_RANGE", "The value of \"$key\" is out of range", "RangeError")?
+    }
+    n.trunc().to_u64()
+}
+
+priv fn Machine.buffer_concat(mut vm: Machine, list: Value, length: Value, line: u64) -> Value fails { Issue } {
+    if list.kind != Kind.Array { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"list\" argument must be an Array")? }
+    let count = vm.heap[list.index].items.len()
+    if count == 0 { return vm.owned_bytes([], line)? }
+    let auto_size = length.kind == Kind.Undefined
+    let size = if auto_size { 0u64 } else { vm.buffer_size(length, "length", line)? }
+    // Validate the entire list even when the supplied length truncates it.
+    vm.spend_steps(count * 2, line)?
+    for i in 0..count {
+        let item = vm.heap[list.index].items[i]
+        if item.kind != Kind.Bytes {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"list[$i]\" argument must be a Buffer or Uint8Array")?
+        }
+        if auto_size { size += vm.views[item.index].size }
+    }
+    vm.charge(size, line)?
+    vm.spend_steps(size, line)?
+    let bytes = Vec.filled<u8>(size, 0)
+    let pos = 0u64
+    for item in vm.heap[list.index].items {
+        if pos == size { break }
+        let v = vm.views[item.index]
+        let n = std.num.min(size - pos, v.size)
+        for i in 0..n { bytes[pos + i] = vm.buffers[v.buffer][v.start + i] }
+        pos += n
+    }
+    vm.owned_bytes(move bytes, line)?
+}
+
+priv fn Machine.buffer_alloc(mut vm: Machine, size: u64, fill: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    vm.charge(size, line)?
+    vm.spend_steps(size, line)?
+    if size == 0 { return vm.owned_bytes([], line)? }
+    if fill.kind == Kind.String {
+        let enc = if args.len() > 2 { args[2].clone() } else { Value {} }
+        if !(enc.kind is .Undefined | .String) { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an encoding string")? }
+        let pattern = vm.buffer_decode(fill.text, enc, line)?
+        if pattern.is_empty() && !fill.text.is_empty() { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid fill value")? }
+        let bytes = Vec.filled<u8>(size, 0)
+        if !pattern.is_empty() {
+            for i in 0..size { bytes[i] = pattern[i % pattern.len()] }
+        }
+        return vm.owned_bytes(move bytes, line)?
+    }
+    if fill.kind == Kind.Bytes {
+        let v = vm.views[fill.index]
+        if v.size == 0 { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid fill value")? }
+        let bytes = Vec.with_capacity<u8>(size)
+        for i in 0..size { bytes.push(vm.buffers[v.buffer][v.start + i % v.size]) }
+        return vm.owned_bytes(move bytes, line)?
+    }
+    let byte = (js_bits(fill.numeric(line)?) & 255).to_u8()
+    vm.owned_bytes(Vec.filled<u8>(size, byte), line)?
+}
+
+fn Machine.buffer_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let input = if args.is_empty() { Value {} } else { args[0].clone() }
+    if name == "Buffer.isBuffer" { return boolean(input.is_buffer()) }
+    if name == "Buffer.isEncoding" { return boolean(encoding(input) != .Unknown) }
+    let option = if args.len() > 1 { args[1].clone() } else { Value {} }
+    if name == "Buffer.byteLength" { return number(vm.buffer_length(input, encoding(option), line)?.to_f64()) }
+    let result = if name == "Buffer.concat" { vm.buffer_concat(input, option, line)? }
+        else if name == "Buffer.alloc" {
+            let size = vm.buffer_size(input, "size", line)?
+            vm.buffer_alloc(size, option, args, line)?
+        } else if name == "Buffer.from" {
+            if input.kind == Kind.String {
+                let bytes = vm.buffer_decode(input.text, option, line)?
+                vm.owned_bytes(move bytes, line)?
+            } else if input.kind == Kind.Buffer { vm.buffer_range(args, line)? }
+            else if input.kind is .Array | .Bytes { vm.copy_bytes(input, line)? }
+            // DataView has no element length in Node's array-like overload.
+            else if input.kind == Kind.DataView { vm.owned_bytes([], line)? }
+            else if input.kind == Kind.Object {
+                let object = vm.heap[input.index]
+                if object.property("length").is_some() || object.property("valueOf").is_some() {
+                    fail Issue { line, message: "Unsupported array-like or coercible object for Buffer.from" }
+                }
+                let tag = vm.member(input, "type", line)?
+                let data = vm.member(input, "data", line)?
+                if tag.is_getter() || data.is_getter() { fail Issue { line, message: "Unsupported getter for Buffer.from" } }
+                if tag.kind != Kind.String || tag.text != "Buffer" || data.kind != Kind.Array {
+                    fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a Buffer JSON object")?
+                }
+                vm.copy_bytes(data, line)?
+            }
+            else { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string, array, Buffer, byte view or ArrayBuffer")? }
+        } else { fail Issue { line, message: "Unsupported call '$name'" } }
+    result.text = "Buffer"
+    result
+}

@@ -1,7 +1,13 @@
 namespace bloodjs
 
-// A Bun callback owns its jobs until it settles. Only modules importing
-// bun:test or opting in with --framework bun see these names. Locals win.
+// Only callbacks with a live promise queue provide these host jobs.
+// Lexical names and fake timers take precedence over this fallback.
+fn Machine.promise_timer(vm: Machine, name: str) -> bool {
+    vm.vitest && vm.bun.running && (name is "queueMicrotask" | "setTimeout" | "clearTimeout")
+}
+
+// Only modules importing bun:test or opting in with --framework bun see
+// the Bun bindings. Locals win.
 fn Machine.bun_environment(mut vm: Machine, m: Module, parent: u64) -> u64 fails { Issue } {
     if !vm.bun.explicit {
         let used = for imp in m.imports { if imp.source == "bun:test" { break true } } else { false }
@@ -27,8 +33,9 @@ fn Machine.bun_timer(mut vm: Machine, p: Program, name: str, args: Vec<Value>, l
         }
         return Value {}
     }
-    if args.is_empty() || !((args[0].kind == Kind.Function && !p.nodes[args[0].index].asynchronous()) ||
-        (args[0].kind == Kind.Builtin && (args[0].text is "bun.done" | "bun.fulfill" | "bun.reject" | "bun.resume" | "bun.react"))) {
+    if args.is_empty() || !((vm.vitest && args[0].callable()) || (args[0].kind == Kind.Function && !p.nodes[args[0].index].asynchronous()) ||
+        (args[0].kind == Kind.Builtin && (args[0].text.starts_with("promise.") ||
+            (args[0].text is "bun.done" | "bun.fulfill" | "bun.reject" | "bun.resume" | "bun.react")))) {
         fail Issue { line, message: "Bun timers require a synchronous callback or done" }
     }
     if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending Bun timers" } }
@@ -47,7 +54,12 @@ fn Machine.bun_timer(mut vm: Machine, p: Program, name: str, args: Vec<Value>, l
     vm.bun.events.next += 1
     let id = vm.bun.events.next
     vm.charge(192 + 72 * (args.len() - first), line)?
-    vm.bun.events.timers.push(MochaTimer { id, at, callback: args[0].clone(), args: args.slice(first, args.len()) })
+    let callback = args[0].clone()
+    if vm.vitest && callback.callable() {
+        let captured = vm.record(Kind.Object, Record { items: [callback.clone()] }, line)?
+        callback = Value { kind: Kind.Builtin, text: "promise.callback", index: captured.index, scope: vm.async_context }
+    }
+    vm.bun.events.timers.push(MochaTimer { id, at, callback, args: args.slice(first, args.len()) })
     if micro || tick { Value {} } else { number(id.to_f64()) }
 }
 
@@ -56,7 +68,33 @@ priv fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64)
     let resumed = vm.bun.resumed
     vm.bun.resumed = job.at == 1
     defer { vm.bun.resumed = resumed }
-    let result = vm.call(p, job.callback, job.args, line)?
+    if job.callback.kind == Kind.Builtin {
+        if job.callback.text == "promise.finally" {
+            let _ = vm.bun_promise_call(p, job.callback, [], line)?
+            return
+        }
+        if job.callback.text == "promise.cleanup" {
+            let done = job.callback.number.to_u64()
+            let source = if vm.heap[done].items[2].truth() { done } else { job.callback.scope }
+            let value = vm.heap[source].items[0].clone()
+            return vm.bun_settle(p, job.callback.index, value, vm.heap[source].items[2].truth(), line)?
+        }
+        if job.callback.text == "promise.assert" { return vm.assert_reaction(p, job.callback)? }
+        if job.callback.text == "promise.continue" { return vm.async_resume(p, job.callback, line)? }
+        if job.callback.text is "promise.all" | "promise.allSettled" | "promise.race" {
+            return vm.combine_reaction(p, job.callback, line)?
+        }
+        if job.callback.text is "promise.adopt" | "promise.forward" { return vm.adopt_reaction(p, job.callback, line)? }
+    }
+    let result = if job.callback.kind == Kind.Builtin && job.callback.text == "promise.callback" {
+        let callback = vm.heap[job.callback.index].items[0].clone()
+        // An exception from a separate job cannot be caught by the code
+        // that happened to be awaiting a different promise at dispatch.
+        try { vm.in_context(p, job.callback.scope, callback, job.args, line)? } catch {
+            Issue { thrown: true, message, .. } => fail Issue { line, message: "Uncaught async callback exception: $message" },
+            _ => ?,
+        }
+    } else { vm.call(p, job.callback, job.args, line)? }
     if (result.kind == Kind.Object || result.kind == Kind.Namespace) && vm.heap[result.index].property("then").is_some() {
         fail Issue { line, message: "Bun timer thenables are unsupported" }
     }
@@ -89,7 +127,10 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, waiting: bool = fal
             vm.bun.resumed = true
             return
         }
-        if !waiting && at >= 3 && (vm.bun.token == 0 || vm.bun.settled) {
+        // An observer attached by a later timer is too late. All reactions
+        // in this microtask turn have had a chance to handle a rejection.
+        if vm.vitest && at >= 3 && !vm.bun.rejections.is_empty() { vm.bun_check_rejections(line)? }
+        if !waiting && !vm.vitest && at >= 3 && (vm.bun.token == 0 || vm.bun.settled) {
             fail Issue { line, message: "A pending Bun timer needs a matching done() callback" }
         }
         let wake = if at > deadline { deadline } else { at }

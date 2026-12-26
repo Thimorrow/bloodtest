@@ -1,13 +1,12 @@
 namespace bloodjs
 
-// Resolve only bare package names and exact public subpaths. Keep resolution
-// relative to the importing file, including for a dependency of a dependency.
-priv fn package_part(path: str) -> bool {
+// Validate both requests and expanded targets before joining any paths.
+fn package_part(path: str) -> bool {
     if path.is_empty() || path.len() > 4096 || path.contains("\\") || path.contains("%") ||
         path.contains("#") || path.contains("?") || path.contains(":") ||
         path.contains("\0") { return false }
     for part in path.split("/") {
-        if part.is_empty() || part == "." || part == ".." || part == "node_modules" { return false }
+        if part.is_empty() || part == "." || part == ".." || (part.len() == 12 && std.text.lower(part) == "node_modules") { return false }
     }
     true
 }
@@ -22,90 +21,91 @@ fn source_file(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.Io
     .Some(target)
 }
 
-priv fn package_error(spec: str, reason: str) -> Issue {
+fn package_error(spec: str, reason: str) -> Issue {
     Issue { line: 0, message: "$reason for package '$spec'" }
 }
 
-// Condition order matters. A nested object without a matching condition
-// may fall through to a sibling. A null target explicitly blocks the path.
-priv fn package_condition(value: std.json.Value, spec: str, depth: u64) -> Option<str> fails { Issue } {
-    if depth > 16 { fail package_error(spec, "Too many export conditions") }
-    if value is .Str { value: target } {
-        if !target.starts_with("./") || !package_part(target[2..target.len()]) {
-            fail package_error(spec, "Invalid export target")
-        }
-        return .Some(target.clone())
+priv fn package_manifest(dir: str, spec: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Issue } {
+    let path = std.path.join(dir, "package.json")
+    let text = try { std.sys.Fs.read_regular_bounded(path, 1048576)?.to_str()? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { .. } | std.Malformed { .. } => fail package_error(spec, "Cannot read package.json"),
     }
-    if value.is_null() { fail package_error(spec, "Blocked export") }
-    if value is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys.get(i).starts_with(".") { fail package_error(spec, "Invalid subpath in export conditions") }
-            if keys.get(i) is "import" | "node" | "default" {
-                let found = package_condition(values.get(i), spec, depth + 1)?
-                if found.is_some() { return found }
-            }
-        }
-        return .None
-    }
-    fail package_error(spec, "Unsupported export target")
+    let manifest = std.json.Value.parse(text) ?? fail package_error(spec, "Invalid package.json")
+    if !manifest.is_object() { fail package_error(spec, "Expected package.json object") }
+    .Some(manifest)
 }
 
-priv fn package_export(exports: std.json.Value, spec: str, subpath: str) -> str fails { Issue } {
-    if exports is .Object { keys, .. } {
-        let paths = false
-        let conditions = false
-        for i in 0..keys.len() {
-            let key = keys.get(i)
-            if key.starts_with(".") { paths = true } else { conditions = true }
-        }
-        if paths && conditions { fail package_error(spec, "Mixed subpaths and conditions") }
-        if paths {
-            if exports.get_view(subpath) is .Some(target) {
-                if package_condition(target, spec, 0)? is .Some(path) { return path.clone() }
-            }
-            fail package_error(spec, "Missing or unsupported package export")
-        }
+// The first manifest defines the scope, even when it has no name or map.
+// A dependency without a manifest must never inherit its consumer's scope.
+struct PackageScope { dir: str, manifest: std.json.Value }
+
+fn package_scope(start: str, spec: str) -> Option<PackageScope> needs { std.sys.Fs } fails { Issue } {
+    let dir = start.clone()
+    while !dir.ends_with("/node_modules") {
+        if package_manifest(dir, spec)? is .Some(manifest) { return .Some(PackageScope { dir, manifest }) }
+        dir = std.path.parent(dir) ?? break
     }
-    if subpath == "." && package_condition(exports, spec, 0)? is .Some(path) { return path.clone() }
-    fail package_error(spec, "Missing package export")
+    .None
 }
 
-priv fn package_entry(dir: str, spec: str, subpath: str) -> str needs { std.sys.Fs } fails { Issue } {
-    let path = "$dir/package.json"
+priv fn PackageRequest.entry(req: PackageRequest, dir: str, subpath: str, config: Option<std.json.Value>) -> str needs { std.sys.Fs } fails { Issue } {
     let entry = if subpath == "." { "./index" } else { subpath.clone() }
     let exact = false
-    if try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false } {
-        let text = try { std.sys.Fs.read_regular_bounded(path, 1048576)?.to_str()? } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => fail package_error(spec, "Cannot read package.json"),
-        }
-        let manifest = try { std.json.Value.parse(text)? } catch {
-            std.json.Bad { .. } => fail package_error(spec, "Invalid package.json"),
-        }
-        if !manifest.is_object() { fail package_error(spec, "Expected package.json object") }
+    if config is .Some(manifest) {
         if manifest.get_view("exports") is .Some(exports) && !exports.is_null() {
-            entry = package_export(exports, spec, subpath)?
+            entry = req.export_target(exports, subpath)?
             exact = true
         } else if subpath == "." && manifest.get_view("main") is .Some(main) {
-            let .Some(target) = main.as_str() else { fail package_error(spec, "Invalid main") }
+            let .Some(target) = main.as_str() else { fail package_error(req.spec, "Invalid main") }
             let start = if target.starts_with("./") { 2u64 } else { 0u64 }
-            if !package_part(target[start..target.len()]) { fail package_error(spec, "Invalid main target") }
+            if !package_part(target[start..target.len()]) { fail package_error(req.spec, "Invalid main target") }
             entry = target.clone()
         }
     }
+    package_file(dir, req.spec, entry, exact)?
+}
+
+priv fn package_file(dir: str, spec: str, entry: str, exact: bool) -> str needs { std.sys.Fs } fails { Issue } {
     let target = std.path.join(dir, entry)
-    for ext in ["", ".js", ".mjs", ".ts", ".mts", "/index.js", "/index.mjs", "/index.ts"] {
+    for ext in ["", ".js", ".mjs", ".ts", ".mts", "/index.js", "/index.mjs", "/index.ts", "/index.mts"] {
         if exact && !ext.is_empty() { break }
         let file = "$target$ext"
-        try {
-            if source_file(file)? is .Some(found) { return found.clone() }
-        } catch { std.sys.IoError { .. } => continue }
+        let .Some(found) = source_file(file) ?? continue else { continue }
+        // A workspace root may itself be linked. Check mapped files
+        // against that real root, including links inside the package.
+        if exact {
+            let prefix = if dir == "/" { "/" } else { "$dir/" }
+            if !found.starts_with(prefix) || !package_part(found[prefix.len()..found.len()]) {
+                fail package_error(spec, "Target outside package")
+            }
+        }
+        return found
     }
     fail package_error(spec, "Cannot resolve '$entry'")
 }
 
-fn resolve_package(parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+fn resolve_package(parent: str, spec: str, config: ViteConfig) -> str needs { std.sys.Fs } fails { Issue } {
     let missing = Issue { line: 0, message: "$parent: unsupported import '$spec'" }
+    let dir = std.path.parent(parent) ?? fail missing
+    let req = PackageRequest { spec: spec.clone(), config }
+    if spec.starts_with("#") {
+        let start = if spec.starts_with("#/") { 2u64 } else { 1u64 }
+        if !package_part(spec[start..spec.len()]) { fail missing }
+        let .Some(scope) = package_scope(dir, spec)? else { fail package_error(spec, "Missing package import") }
+        let target = req.import_target(scope.manifest)?
+        if target.starts_with("./") { return package_file(scope.dir, spec, target, true)? }
+        // External targets use the declaring package's dependency tree.
+        let base = scope.dir.clone()
+        return PackageRequest { spec: target, config }.resolve_bare(base, .Some(scope))?
+    }
     if spec.starts_with(".") || !package_part(spec) { fail missing }
+    req.resolve_bare(dir, package_scope(dir, spec)?)?
+}
+
+priv fn PackageRequest.resolve_bare(req: PackageRequest, start: str, nearest: Option<PackageScope>) -> str needs { std.sys.Fs } fails { Issue } {
+    let spec = req.spec
+    let missing = Issue { line: 0, message: "$start: unsupported import '$spec'" }
     let parts = spec.split("/")
     let name = parts[0].clone()
     if name.starts_with("@") {
@@ -114,18 +114,21 @@ fn resolve_package(parent: str, spec: str) -> str needs { std.sys.Fs } fails { I
         name.push(parts[1])
     }
     let subpath = if name.len() == spec.len() { "." } else { ".${spec[name.len()..spec.len()]}" }
-    let dir = try { std.path.parent(parent)? } catch { std.NotFound { .. } => fail missing }
+    if nearest is .Some(scope) &&
+        scope.manifest.get_view("name") is .Some(id) && id.as_str() == .Some(name.clone()) &&
+        scope.manifest.get_view("exports") is .Some(exports) && !exports.is_null() {
+        return package_file(scope.dir, spec, req.export_target(exports, subpath)?, true)?
+    }
+    let dir = start.clone()
     while true {
-        let root = std.path.join(dir, "node_modules/$name")
-        if try {
-            let kind = std.sys.Fs.stat(root)?.kind
-            kind == .Dir || (kind == .Symlink && std.sys.Fs.stat(std.sys.Fs.resolve(root)?)?.kind == .Dir)
-        } catch { std.sys.IoError { .. } => false } {
-            return package_entry(root, spec, subpath)?
+        if !dir.ends_with("/node_modules") {
+            let candidate = std.path.join(dir, "node_modules/$name")
+            let root = std.sys.Fs.resolve(candidate) ?? ""
+            if !root.is_empty() && (try { std.sys.Fs.stat(root)?.kind == .Dir } catch { std.sys.IoError { .. } => false }) {
+                return req.entry(root, subpath, package_manifest(root, spec)?)?
+            }
         }
-        let up = try { std.path.parent(dir)? } catch { std.NotFound { .. } => break }
-        if up == dir { break }
-        dir = up
+        dir = std.path.parent(dir) ?? break
     }
     fail missing
 }

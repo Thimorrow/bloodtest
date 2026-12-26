@@ -136,7 +136,10 @@ class Packages(unittest.TestCase):
             console.log(readFileSync(path, "utf8"), normalize("a/../b"), join("a", "/b"), dirname("/a"));
         """)
         self.parity("hello b a/b /\n")
-        self.write(self.entry, 'import {writeFileSync} from "node:fs";')
+        self.write(self.entry, 'import {writeFileSync} from "node:fs"; writeFileSync("./files/ümlaut test.txt", "bad");')
+        self.assertIn("EACCES", self.cli("bloodjs", self.entry, status=1).stderr)
+        self.assertEqual(file.read_text(), "hello")
+        self.write(self.entry, 'import {symlinkSync} from "node:fs";')
         self.cli("bloodjs", "--check", self.entry, status=1)
         self.write(self.entry, 'import check from "node:assert/strict"; check.throws(() => missing());')
         self.assertIn("Undefined name", self.cli("bloodrun", self.entry, status=1).stderr)

@@ -23,7 +23,7 @@ fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line
         if args.len() == 1 && !args[0].primitive() { fail Issue { line, message: "Expected primitive error message" } }
         vm.identity += 1
         let text = if args.is_empty() || args[0].kind == Kind.Undefined { "" } else { args[0].display() }
-        let error_type = if constructor.text == "TypeError" { ErrorKind.Type } else if constructor.text == "RangeError" { ErrorKind.Range } else if constructor.text == "SyntaxError" { ErrorKind.Syntax } else { ErrorKind.Generic }
+        let error_type = if constructor.text == "TypeError" { ErrorKind.Type } else if constructor.text == "RangeError" { ErrorKind.Range } else if constructor.text == "SyntaxError" { ErrorKind.Syntax } else if constructor.text == "ReferenceError" { ErrorKind.Reference } else { ErrorKind.Generic }
         return Value { kind: Kind.Error, text, index: vm.identity, error_type }
     }
     if constructor.kind == Kind.Builtin && (constructor.text is "WeakMap" | "WeakSet") {
@@ -95,15 +95,22 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
         if name == "startsWith" { return boolean(text.starts_with(args[0].text)) }
         if name == "endsWith" { return boolean(text.ends_with(args[0].text)) }
     }
-    if name == "replace" && args.len() == 2 && args[1].kind == Kind.String && !args[1].text.contains("$$") {
+    if name == "replace" && args.len() == 2 && args[1].kind == Kind.String {
         let first = args[0]
         let found: Option<(u64, u64)> = if first.kind == Kind.String {
             try { let i = text.find(first.text)?; .Some((i, i + first.text.len())) } catch { std.NotFound { .. } => .None }
         } else { fail Issue { line, message: "Unsupported search value" } }
         if found is .Some(range) {
-            vm.charge(text.len() + args[1].text.len(), line)?
+            vm.charge(text.len(), line)?
             let result = text[0..range.0].clone()
-            result.push(args[1].text)
+            if args[1].text.contains("$$") {
+                // A literal search has byte offsets and only the full match.
+                let doc = RegexText { text }
+                vm.expand_replacement(mut result, doc, [], [range.0, range.1], args[1].text, line)?
+            } else {
+                vm.charge(args[1].text.len(), line)?
+                result.push(args[1].text)
+            }
             result.push(text[range.1..text.len()])
             return string(result)
         }
@@ -118,19 +125,7 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
     if base.kind == Kind.Array && base.text == "template" && (name is "sort" | "push" | "pop" | "shift" | "unshift" | "splice" | "fill" | "reverse") {
         fail vm.node_error(line, "", "Cannot modify a frozen template")?
     }
-    if base.kind == Kind.Iterator && base.text == "generator" && name == "next" {
-        let data = Record {}
-        let done = vm.heap[base.index].items.is_empty()
-        let value = Value {}
-        if !done {
-            let fn_value = vm.heap[base.index].items[0].clone()
-            vm.heap[base.index].items.clear()
-            value = vm.eval_node(p, p.nodes[fn_value.index].children[0], fn_value.scope)?
-        }
-        data.append_field("done", boolean(done))
-        data.append_field("value", move value)
-        return vm.record(Kind.Object, move data, line)?
-    }
+    if base.generator_iterator() { return vm.generator_method(p, base, name, args, line)? }
     if base.byte_view() { return vm.byte_method(base, name, args, line)? }
     if base.kind == Kind.BunPromise { return vm.bun_then(p, base, name, args, line)? }
     if base.kind == Kind.Url { return vm.url_method(base, name, line)? }
@@ -167,6 +162,22 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
     if base.kind == Kind.String && name == "replace" && args.len() == 2 && args[1].callable() {
         return vm.replace_callback(p, base, args[0], args[1], line)?
     }
+    if base.kind == Kind.String && name == "slice" && args.len() <= 2 &&
+        (for arg in args { if arg.kind == Kind.Object { break true } } else { false }) {
+        // Evaluate each valueOf once, left to right, before slicing by UTF-16 units.
+        let bounds = args.clone()
+        for value in mut bounds {
+            if value.kind == Kind.Object {
+                let method = vm.read_member(p, value, "valueOf", line)?
+                if !method.callable() { fail Issue { line, message: "Unsupported object slice bound" } }
+                let primitive = vm.call(p, method, [], line, false, value)?
+                value = number(vm.array_number(primitive, line)?)
+            } else if !(value.kind is .Number | .Undefined) {
+                fail Issue { line, message: "Expected a number argument for 'slice'" }
+            }
+        }
+        return vm.string_method(base.text, name, bounds, line)?
+    }
     if base.kind == Kind.String { return vm.string_method(base.text, name, args, line)? }
     if base.kind == Kind.Pattern && name == "toString" { return string(base.display()) }
     if base.kind == Kind.Pattern && name == "exec" && args.len() == 1 && args[0].kind == Kind.String {
@@ -197,38 +208,41 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
     }
     if base.kind == Kind.Array && !args.is_empty() && args[0].callable() {
         let count = vm.heap[base.index].items.len()
-        let search = name == "find" || name == "findIndex" || name == "some" || name == "every"
-        if (search || name == "map" || name == "filter" || name == "forEach" || name == "flatMap") && args.len() == 1 {
+        let reverse = name is "findLast" | "findLastIndex"
+        let find = reverse || (name is "find" | "findIndex")
+        let search = find || (name is "some" | "every")
+        if (search || name == "map" || name == "filter" || name == "forEach" || name == "flatMap") && args.len() <= 2 {
+            let receiver = if args.len() == 2 { args[1].clone() } else { Value {} }
             let rec = Record {}
             if name == "map" { rec.items = Vec.with_capacity<Value>(count) }
             let params: Vec<Value> = [Value {}, Value {}, base.clone()]
-            for i in 0..count {
-                // Callbacks can pop the original tail. Only find/findIndex visit
-                // missing positions, and map would need a sparse result.
+            for step in 0..count {
+                let i = if reverse { count - 1 - step } else { step }
+                // The find family visits missing positions even after a pop.
                 let present = i < vm.heap[base.index].items.len()
                 if !present && name == "map" { fail Issue { line, message: "Sparse map results are unsupported" } }
-                if !present && name != "find" && name != "findIndex" { break }
-                if present && vm.heap[base.index].items[i].hole() && name != "find" && name != "findIndex" {
+                if !present && !find { break }
+                if present && vm.heap[base.index].items[i].hole() && !find {
                     if name == "map" { rec.items.push(array_hole()) }
                     continue
                 }
                 let item = if present { vm.heap[base.index].items[i].element() } else { Value {} }
                 params[0] = item.clone()
                 params[1] = number(i.to_f64())
-                let result = vm.call(p, args[0], params, line)?
+                let result = vm.call(p, args[0], params, line, false, receiver)?
                 if name == "map" { rec.items.push(result) }
                 else if name == "filter" && result.truth() { rec.items.push(item) }
                 else if name == "flatMap" {
                     if result.kind == Kind.Array { vm.flatten_into(mut rec, result, line)? }
                     else { rec.items.push(result) }
                 } else if search && result.truth() == (name != "every") {
-                    if name == "find" { return item }
-                    if name == "findIndex" { return number(i.to_f64()) }
+                    if name is "find" | "findLast" { return item }
+                    if find { return number(i.to_f64()) }
                     return boolean(name == "some")
                 }
             }
-            if name == "forEach" || name == "find" { return Value {} }
-            if name == "findIndex" { return number(-1.0) }
+            if name is "forEach" | "find" | "findLast" { return Value {} }
+            if find { return number(-1.0) }
             if search { return boolean(name == "every") }
             return vm.record(Kind.Array, move rec, line)?
         }

@@ -1,0 +1,234 @@
+namespace bloodjs
+
+// Own the bytes outside the callback arena, which is reclaimed between
+// hooks and tests. Only path classification needs the host file service.
+struct TempFs {
+    files: Map<str, TempEntry> = Map.new(),
+    serial: u64 = 0,
+}
+
+struct TempEntry {
+    kind: std.sys.FileKind = .Dir,
+    data: Vec<u8> = [],
+    modified: i64,
+    mode: u64 = 0o40755,
+}
+
+struct TempRequest {
+    op: str, path: str, key: str, dest: str, target: str, opts: FsOptions, line: u64,
+}
+
+priv fn Machine.temp_error(mut vm: Machine, r: TempRequest, code: str) -> Issue fails { Issue } {
+    vm.fs_error(r.op, r.path, r.line, code, r.dest)?
+}
+
+priv fn temp_name(key: str) -> bool {
+    key == fs_tmpdir() || key.starts_with("${fs_tmpdir()}/")
+}
+
+// Return an empty key for a host path. Even a missing temporary file stays
+// entirely inside this namespace. Do not route a traversal back to the host.
+fn Machine.temp_path(mut vm: Machine, op: str, path: str, line: u64) -> str needs { std.sys.Fs } fails { Issue } {
+    if path.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+    let raw = if op == "mkdtemp" { "${path}XXXXXX" } else { path.clone() }
+    if raw.contains("..") {
+        let start = 0u64
+        for part in raw.split("/") {
+            if part == ".." && start > 0 {
+                vm.spend_steps(start, line)?
+                let parent = posix_absolute(raw[0..start].clone(), line)?
+                if parent == fs_tmpdir() { fail vm.fs_error(op, path, line, "EACCES")? }
+                if temp_name(parent) {
+                    let .Some(entry) = vm.temp_fs.files.get_view(parent) else { fail vm.fs_error(op, path, line, "ENOENT")? }
+                    if entry.kind != .Dir { fail vm.fs_error(op, path, line, "ENOTDIR")? }
+                }
+            }
+            start += part.len() + 1
+        }
+    }
+    let key = posix_absolute(raw, line)?
+    if !temp_name(key) { return "" }
+    if (op is "rm" | "rename" | "rmdir" | "unlink" | "writeFile" | "appendFile") &&
+        (path.ends_with("/.") || path.ends_with("/..")) { fail vm.fs_error(op, path, line, "EINVAL")? }
+    if op != "mkdtemp" { return key }
+    let prefix = key[0..key.len() - 6]
+    loop {
+        vm.spend_steps(key.len(), line)?
+        vm.temp_fs.serial += 1
+        let digits = "000000${vm.temp_fs.serial}"
+        let candidate = "$prefix${digits[digits.len()-6..digits.len()]}"
+        if !vm.temp_fs.files.contains(candidate) { return candidate }
+    }
+}
+
+priv fn Machine.temp_charge(mut vm: Machine, cost: u64, line: u64) fails { Issue } {
+    vm.charge(cost, line)?
+    vm.retained += cost
+}
+
+priv fn Machine.temp_mkdir(mut vm: Machine, r: TempRequest) -> Value needs { std.sys.Clock } fails { Issue } {
+    let first = Value {}
+    let recursive = r.opts.recursive
+    let at = fs_tmpdir().len()
+    while at <= r.key.len() {
+        if at == r.key.len() || r.key.byte(at) == '/' {
+            let path = r.key[0..at].clone()
+            vm.spend_steps(at, r.line)?
+            if vm.temp_fs.files.get_view(path) is .Some(entry) {
+                if at == r.key.len() && (!recursive || entry.kind != .Dir) { fail vm.temp_error(r, "EEXIST")? }
+                if entry.kind != .Dir { fail vm.temp_error(r, "ENOTDIR")? }
+            } else {
+                if !recursive && at != r.key.len() { fail vm.temp_error(r, "ENOENT")? }
+                if recursive && first.nullish() { first = string(path) }
+                vm.temp_charge(path.len() + 128, r.line)?
+                let mode = if r.op == "mkdtemp" { 0o40700u64 } else { 0o40755u64 }
+                vm.temp_fs.files.insert(path.clone(), TempEntry { modified: std.sys.Clock.wall().ns, mode })
+            }
+        }
+        at += 1
+    }
+    if r.op == "mkdtemp" { return string(r.key) }
+    first
+}
+
+priv fn Machine.temp_write(mut vm: Machine, r: TempRequest, data: Value, present: bool) -> Value needs { std.sys.Clock } fails { Issue } {
+    if r.opts.exclusive && present { fail vm.temp_error(r, "EEXIST")? }
+    if r.path.ends_with("/") { fail vm.temp_error(r, "EISDIR")? }
+    let size = if data.kind == Kind.String { data.text.len() }
+        else if data.byte_view() { vm.views[data.index].size }
+        else { fail Issue { line: r.line, message: "Expected string or byte view for ${r.op}" } }
+    let append = r.opts.append
+    let previous = 0u64
+    if vm.temp_fs.files.get_view(r.key) is .Some(entry) {
+        if entry.kind == .Dir { fail vm.temp_error(r, "EISDIR")? }
+        if append { previous = entry.data.len() }
+    }
+    if previous + size > 2097152 { fail Issue { line: r.line, message: "Temporary file exceeds 2 MiB maximum" } }
+    vm.spend_steps(size, r.line)?
+    vm.temp_charge(size + r.key.len() + 128, r.line)?
+    let entry = TempEntry { kind: .File, modified: std.sys.Clock.wall().ns, mode: 0o100644 }
+    if append && vm.temp_fs.files.remove(r.key) is .Some(old) { entry.data = move old.data }
+    if data.kind == Kind.String {
+        for i in 0..size { entry.data.push(data.text.byte(i)) }
+    } else {
+        let view = vm.views[data.index]
+        for i in 0..size { entry.data.push(vm.buffers[view.buffer][view.start + i]) }
+    }
+    vm.temp_fs.files.insert(r.key.clone(), move entry)
+    Value {}
+}
+
+priv fn Machine.temp_children(mut vm: Machine, key: str, line: u64, direct: bool) -> Vec<str> fails { Issue } {
+    let prefix = "$key/"
+    vm.spend_steps(vm.temp_fs.files.len() * prefix.len(), line)?
+    let names: Vec<str> = []
+    vm.temp_fs.files.for_each { path, _ =>
+        if path.starts_with(prefix) && (!direct || !path[prefix.len()..path.len()].contains("/")) {
+            names.push(path.clone())
+        }
+    }
+    names
+}
+
+priv fn Machine.temp_remove(mut vm: Machine, r: TempRequest, dir: bool) -> Value fails { Issue } {
+    if r.key == fs_tmpdir() { fail vm.temp_error(r, "EACCES")? }
+    if dir {
+        if r.op == "unlink" { fail vm.temp_error(r, "EISDIR")? }
+        if r.op == "rm" && !r.opts.recursive { fail vm.temp_error(r, "ERR_FS_EISDIR")? }
+        let children = vm.temp_children(r.key, r.line, false)?
+        if !r.opts.recursive && !children.is_empty() { fail vm.temp_error(r, "ENOTEMPTY")? }
+        for child in children { let _ = vm.temp_fs.files.remove(child) }
+    } else if r.op == "rmdir" { fail vm.temp_error(r, "ENOTDIR")? }
+    let _ = vm.temp_fs.files.remove(r.key)
+    Value {}
+}
+
+// Check both endpoints and reserve all new keys before moving any entry.
+priv fn Machine.temp_rename(mut vm: Machine, r: TempRequest, dir: bool) -> Value fails { Issue } {
+    if r.key == fs_tmpdir() || r.target == fs_tmpdir() { fail vm.temp_error(r, "EACCES")? }
+    if r.target == r.key { return Value {} }
+    if dir && r.target.starts_with("${r.key}/") { fail vm.temp_error(r, "EINVAL")? }
+    if !dir && r.dest.ends_with("/") { fail vm.temp_error(r, "ENOTDIR")? }
+    if vm.temp_fs.parent_error(r.target) is .Some(code) { fail vm.temp_error(r, code)? }
+    if vm.temp_fs.files.get_view(r.target) is .Some(entry) {
+        if dir && entry.kind != .Dir { fail vm.temp_error(r, "ENOTDIR")? }
+        if !dir && entry.kind == .Dir { fail vm.temp_error(r, "EISDIR")? }
+        if dir && !vm.temp_children(r.target, r.line, true)?.is_empty() { fail vm.temp_error(r, "ENOTEMPTY")? }
+    }
+    let paths = if dir { vm.temp_children(r.key, r.line, false)? } else { [] }
+    paths.push(r.key.clone())
+    for path in paths {
+        let size = r.target.len() + (path.len() - r.key.len())
+        if size > 4096 { fail Issue { line: r.line, message: "Filesystem path limit exceeded" } }
+        vm.temp_charge(size + 32, r.line)?
+    }
+    for path in paths {
+        let target = "${r.target}${path[r.key.len()..path.len()]}"
+        if vm.temp_fs.files.remove(path) is .Some(entry) { vm.temp_fs.files.insert(target, move entry) }
+    }
+    Value {}
+}
+
+priv fn TempFs.parent_error(fs: TempFs, key: str) -> Option<str> {
+    if key == fs_tmpdir() { return .None }
+    let parent = node_dirname(key)
+    if fs.files.get_view(parent) is .Some(entry) {
+        if entry.kind != .Dir { return .Some("ENOTDIR") }
+        return .None
+    }
+    for i in fs_tmpdir().len()..parent.len() {
+        if parent.byte(i) != '/' { continue }
+        let .Some(entry) = fs.files.get_view(parent[0..i]) else { return .Some("ENOENT") }
+        if entry.kind != .Dir { return .Some("ENOTDIR") }
+    }
+    .Some("ENOENT")
+}
+
+fn Machine.temp_call(mut vm: Machine, r: TempRequest, args: Vec<Value>) -> Value needs { std.sys.Clock } fails { Issue } {
+    if vm.temp_fs.files.is_empty() {
+        vm.temp_charge(160, r.line)?
+        vm.temp_fs.files.insert(fs_tmpdir(), TempEntry { modified: std.sys.Clock.wall().ns })
+    }
+    if r.op is "mkdir" | "mkdtemp" { return vm.temp_mkdir(r)? }
+    let present = vm.temp_fs.files.contains(r.key)
+    let write = r.op is "writeFile" | "appendFile"
+    if !present {
+        let problem = vm.temp_fs.parent_error(r.key)
+        if !write || problem.is_some() {
+            if r.op == "exists" { return boolean(false) }
+            let code = problem ?? "ENOENT"
+            if r.opts.missing_ok || (code == "ENOENT" && r.opts.force) { return Value {} }
+            fail vm.temp_error(r, code)?
+        }
+    }
+    if write { return vm.temp_write(r, args[1], present)? }
+    let .Some(entry) = vm.temp_fs.files.get_view(r.key) else { fail vm.temp_error(r, "ENOENT")? }
+    let dir = entry.kind == .Dir
+    if !dir && (r.path.ends_with("/") || r.path.ends_with("/.")) {
+        if r.op == "exists" { return boolean(false) }
+        if r.opts.missing_ok { return Value {} }
+        fail vm.temp_error(r, "ENOTDIR")?
+    }
+    if r.op == "exists" { return boolean(true) }
+    if r.op == "access" { return Value {} }
+    if r.op == "realpath" { return string(r.key) }
+    if r.op is "lstat" | "stat" { return vm.fs_stat(entry.kind, entry.data.len(), entry.mode, entry.modified, r.line)? }
+    if r.op == "readFile" {
+        if dir { fail vm.temp_error(r, "EISDIR")? }
+        return vm.fs_data(entry.data.clone(), r.opts.utf8, r.line)?
+    }
+    if r.op == "readdir" {
+        if !dir { fail vm.temp_error(r, "ENOTDIR")? }
+        let names = vm.temp_children(r.key, r.line, true)?
+        let entries: Vec<std.sys.DirEntry> = []
+        for name in names {
+            if vm.temp_fs.files.get_view(name) is .Some(child) {
+                entries.push(std.sys.DirEntry { name: name[r.key.len()+1..name.len()].clone(), kind: child.kind })
+            }
+        }
+        return vm.fs_listing(r.path, move entries, r.opts.typed, r.line)?
+    }
+    if r.op == "rename" { return vm.temp_rename(r, dir)? }
+    if r.op is "rm" | "unlink" | "rmdir" { return vm.temp_remove(r, dir)? }
+    fail Issue { line: r.line, message: "Unsupported temporary file operation '${r.op}'" }
+}

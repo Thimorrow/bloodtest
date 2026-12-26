@@ -283,7 +283,7 @@ class Modules(unittest.TestCase):
             ("import.meta.env;", "import.meta"),
             ('import {"a" as b} from "./dep.mjs";', "String import"),
             ('const a = 1; export {a as "b"};', "String import"),
-            ("export default class {}", "class exports"),
+            ("export default class { constructor() {} constructor() {} }", "duplicate class member"),
             ("export default function* () {}", "Expected identifier"),
             ('import "package";', "unsupported import 'package'"),
             ('import {a} from "./dep.mjs" with {type: "json"};', "Expected end"),

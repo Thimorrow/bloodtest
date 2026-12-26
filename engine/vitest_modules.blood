@@ -3,25 +3,80 @@ namespace bloodjs
 // Only a directly imported vi in a test entry can register static mocks.
 // Move the declarations into a real module scope before linking the graph.
 // The factory is a closure there, called only when its target is imported.
-struct Factory { prelude: u64, local: str, keys: Vec<str>, line: u64 }
+struct Factory {
+    prelude: u64, local: str, line: u64, keys: Vec<str> = [],
+    original: bool = false, spread: bool = false,
+}
 
-priv fn factory_keys(nodes: Vec<Node>, id: u64) -> Vec<str> fails { Issue } {
-    let f = nodes[id]
-    let bad = Issue { line: f.line, message: "vi.mock requires a synchronous zero-argument factory returning an object literal" }
-    if !f.function_node() || f.asynchronous() || f.children.len() != 1 { fail bad }
-    let body = nodes[f.children[0]]
-    if body.children.len() != 1 { fail bad }
-    let result = nodes[body.children[0]]
-    if result.op != "return" || result.children.len() != 1 { fail bad }
-    let object = nodes[result.children[0]]
-    if object.form != Form.Fields || object.children.len() > 512 { fail bad }
-    let keys: Vec<str> = []
-    for field in object.children {
-        let key = nodes[field].text
-        if key.is_empty() || key == "then" { fail bad }
-        keys.push(key.clone())
+// Recognize the awaited call itself, never search through conditionals,
+// nested functions or arbitrary spread expressions for an import.
+priv fn factory_import(nodes: Vec<Node>, params: Vec<u64>, wait_id: u64, vi: str, spec: str) -> bool {
+    let wait = nodes[wait_id]
+    if wait.op != "unary" || wait.text != "await" { return false }
+    let call = nodes[wait.children[0]]
+    if call.op != "call" || call.optional { return false }
+    let target = nodes[call.children[0]]
+    if params.len() == 2 {
+        return nodes[params[0]].op == "id" && target.op == "id" &&
+            target.text == nodes[params[0]].text && call.children.len() == 1
     }
-    keys
+    if target.op != "get" || target.text != "importActual" || target.optional ||
+        call.children.len() != 2 || nodes[call.children[1]].op != "str" || nodes[call.children[1]].text != spec { return false }
+    let base = nodes[target.children[0]]
+    base.op == "id" && base.text == vi
+}
+
+priv fn Factory.analyze(mut factory: Factory, mut nodes: Vec<Node>, id: u64, vi: str, spec: str) fails { Issue } {
+    let bad = Issue { line: factory.line, message: "vi.mock requires a factory with statically known object exports" }
+    if !nodes[id].function_node() || nodes[id].children.len() > 2 { fail bad }
+    let params = nodes[id].children.clone()
+    let statements = nodes[params[params.len() - 1]].children.clone()
+    if statements.is_empty() { fail bad }
+    let imports: Vec<u64> = []
+    let first = nodes[statements[0]]
+    let original = if first.op == "const" && !first.children.is_empty() && factory_import(nodes, params, first.children[0], vi, spec) {
+        imports.push(nodes[first.children[0]].children[0])
+        first.text.clone()
+    } else { "" }
+    let result = nodes[statements[statements.len() - 1]]
+    if result.op == "throw" && params.len() == 1 && imports.is_empty() { return }
+    if result.op != "return" || result.children.len() != 1 { fail bad }
+    let out = result.children[0]
+    if nodes[out].op == "unary" && nodes[out].text == "await" { out = nodes[out].children[0] }
+    if nodes[out].op == "call" && nodes[out].children.len() == 2 {
+        let method = nodes[nodes[out].children[0]]
+        if method.op == "get" && method.text == "resolve" && nodes[method.children[0]].text == "Promise" {
+            out = nodes[out].children[1]
+        }
+    }
+    let object = nodes[out]
+    if object.op != "object" || object.children.len() > 512 { fail bad }
+    for field in object.children {
+        let prop = nodes[field]
+        if prop.op == "spread" {
+            let source = prop.children[0]
+            if factory_import(nodes, params, source, vi, spec) {
+                imports.push(nodes[source].children[0])
+            } else if original.is_empty() || nodes[source].op != "id" || nodes[source].text != original { fail bad }
+            factory.spread = true
+            continue
+        }
+        if prop.op != "pair" || prop.text.is_empty() || prop.text == "then" { fail bad }
+        if !factory.keys.contains(prop.text) { factory.keys.push(prop.text.clone()) }
+    }
+    factory.original = !imports.is_empty()
+    if !factory.original && params.len() != 1 { fail bad }
+    if factory.original && params.len() == 1 {
+        // Preserve each call's position in the expression. Only the callee
+        // changes to the generated importOriginal parameter.
+        let param = nodes.len()
+        nodes.push(Node { op: "id", form: Form.Name, text: "*original", line: factory.line })
+        nodes[id].children = [param, params[0]]
+        for at in imports {
+            let line = nodes[at].line
+            nodes[at] = Node { op: "call", children: [param], line }
+        }
+    }
 }
 
 fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } fails { Issue } {
@@ -70,9 +125,10 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
             fail Issue { line, message: "Duplicate or already loaded vi.mock target '$spec'" }
         }
         let factory = call.children[2]
-        let keys = factory_keys(loader.program.nodes, factory)?
         let local = "*factory$id"
-        loader.factories.insert(target, Factory { prelude: index, local: local.clone(), keys, line })
+        let entry = Factory { prelude: index, local: local.clone(), line }
+        entry.analyze(mut loader.program.nodes, factory, api.local, spec)?
+        loader.factories.insert(target, entry)
         prelude.exports.push(Export { name: local.clone(), local: local.clone(), line })
         before.push(loader.program.nodes.len())
         loader.program.nodes.push(Node { op: "const", text: local, children: [factory], line })
@@ -85,17 +141,39 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
     loader.program.modules.push(prelude)
 }
 
-fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 fails { Issue } {
+fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 needs { std.sys.Fs } fails { Issue } {
     let line = factory.line
-    let nodes = loader.program.nodes.len()
-    if nodes + 4 + 3 * factory.keys.len() > 500000 || loader.done.len() >= 512 { fail vite_error("Mock graph too large") }
     let imp = Binding { source: "*prelude*", name: factory.local.clone(), local: "*fn", index: factory.prelude }
-    let m = Module { path: path.clone(), body: 0, imports: [imp], exports: [] }
-    let body: Vec<u64> = [nodes + 2]
+    let invoke = Binding { source: "vitest", name: "*vitest.factory", local: "*invoke", index: std.u64.MAX }
+    let m = Module { path: path.clone(), body: 0, imports: [imp, invoke], exports: [] }
+    let keys = factory.keys.clone()
+    if factory.original {
+        m.vitest_start = loader.program.modules.len()
+        let original = loader.load(path)?
+        m.imports.push(Binding { source: path.clone(), name: "*", local: "*original", index: original })
+        if factory.spread {
+            for item in loader.program.modules[original].exports {
+                if keys.len() >= 512 { fail vite_error("Mock graph too large") }
+                if !keys.contains(item.name) { keys.push(item.name.clone()) }
+            }
+        }
+    }
+    let index = loader.program.modules.len()
+    let nodes = loader.program.nodes.len()
+    if nodes + 7 + 3 * keys.len() > 500000 || loader.done.len() >= 512 { fail vite_error("Mock graph too large") }
+    let args: Vec<u64> = [nodes, nodes + 1, nodes + 2]
+    loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*invoke", line })
     loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*fn", line })
-    loader.program.nodes.push(Node { op: "call", children: [nodes], line })
-    loader.program.nodes.push(Node { op: "const", text: "*result", children: [nodes + 1], line })
-    for name in factory.keys {
+    loader.program.nodes.push(Node { op: "num", form: Form.Number, numeric: index.to_f64(), line })
+    if factory.original {
+        args.push(nodes + 3)
+        loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*original", line })
+    }
+    let call = loader.program.nodes.len()
+    let body: Vec<u64> = [call + 1]
+    loader.program.nodes.push(Node { op: "call", children: args, line })
+    loader.program.nodes.push(Node { op: "const", text: "*result", children: [call], line })
+    for name in keys {
         let at = loader.program.nodes.len()
         let local = "*export$at"
         loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*result", line })
@@ -107,10 +185,77 @@ fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 fa
     m.body = loader.program.nodes.len()
     loader.program.nodes.push(Node { op: "block", children: body, line })
     loader.link(mut m)?
-    let index = loader.program.modules.len()
     loader.program.modules.push(m)
     loader.done.insert(path.clone(), index)
     index
+}
+
+// A mock's newly linked dependencies immediately precede its synthetic
+// module. Walk backwards to skip these ranges, then evaluate the remaining
+// modules in normal order. Nested mocks can own ranges of their own.
+fn Machine.vitest_evaluate(mut vm: Machine, p: Program, start: u64, end: u64, checkpoint: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let order: Vec<u64> = []
+    let i = end
+    while i > start {
+        i -= 1
+        order.push(i)
+        if p.modules[i].vitest_start != std.u64.MAX { i = p.modules[i].vitest_start }
+    }
+    for n in 0..order.len() {
+        let index = order[order.len() - 1 - n]
+        let scope = vm.vitest_scopes[index]
+        if scope == 0 { continue }
+        if scope == std.u64.MAX { fail vite_error("Failed or cyclic Vitest original module") }
+        vm.vitest_scopes[index] = std.u64.MAX
+        let _ = vm.block_body(p, p.modules[index].body, scope)?
+        vm.vitest_scopes[index] = 0
+        if checkpoint { vm.import_checkpoint(p, p.nodes[p.modules[index].body].line)? }
+    }
+}
+
+fn Machine.vitest_original(mut vm: Machine, p: Program, target: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let end = target.scope
+    if vm.vitest_scopes[end - 1] != 0 {
+        vm.bun_checkpoint(p, line)?
+        let outer = std.mem.replace(mut vm.bun, BunState {})
+        defer { vm.bun = move outer }
+        vm.vitest_evaluate(p, p.modules[end].vitest_start, end)?
+    }
+    vm.bun_promise(Value { kind: Kind.Namespace, index: target.index }, false, line)?
+}
+
+// The generated module calls this exactly once, before its importers run.
+// Use the same promise queue and rejection checks as Vitest test callbacks.
+fn Machine.vitest_factory(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let params: Vec<Value> = []
+    if args.len() == 3 { params.push(Value { kind: Kind.Builtin, text: "*vitest.original", index: args[2].index, scope: args[1].number.to_u64() }) }
+    let running = std.mem.replace(mut vm.bun.running, true)
+    defer {
+        vm.bun.running = running
+        if !running {
+            vm.bun.resumed = false
+            vm.bun.rejections.clear()
+        }
+    }
+    let result = vm.call(p, args[0], params, line, true)?
+    if result.kind == Kind.BunPromise { result = vm.bun_wait(p, result, line)? }
+    vm.bun_drain(p, line)?
+    vm.bun_check_rejections(line)?
+    if vm.bun.outstanding != 0 { fail Issue { line, message: "Unsettled promise in vi.mock factory" } }
+    if args.len() == 3 && vm.vitest_scopes[args[1].number.to_u64() - 1] != 0 {
+        fail Issue { line, message: "Conditional vi.mock original import is unsupported" }
+    }
+    if result.kind != Kind.Object || vm.heap[result.index].property("then").is_some() {
+        fail Issue { line, message: "vi.mock factory must return an exports object" }
+    }
+    let exports = p.modules[args[1].number.to_u64()].exports
+    if vm.heap[result.index].properties.len() != exports.len() { fail Issue { line, message: "Unexpected vi.mock exports" } }
+    for item in exports {
+        if vm.heap[result.index].property(item.name).is_none() {
+            fail Issue { line, message: "Missing vi.mock export '${item.name}'" }
+        }
+    }
+    result
 }
 
 // An already static import has no deferred initializer. Reuse its canonical

@@ -1,0 +1,167 @@
+namespace bloodjs
+
+// Only an ESM import creates an ordinary module. A require edge points at
+// a parsed block, never an eager module initializer. Cache results per VM.
+struct CommonJSGraph {
+    bodies: Map<str, u64> = Map.new(),
+    calls: Map<u64, CommonJSCall> = Map.new(),
+}
+@derive(Copy)
+struct CommonJSCall { owner: u64, body: u64 }
+
+fn commonjs_module(path: str) -> Program {
+    let file = asset_program(path)
+    file.nodes[0].op = "commonjs"
+    file.nodes[0].form = .Other
+    file
+}
+
+// An empty export list leaves no bindings in the parsed module. Preserve
+// its format marker even in untyped .js files. Strings and comments do
+// not participate in this check.
+fn Parser.empty_export(p: Parser) -> bool {
+    for i in 0..p.tokens.len() {
+        let t = p.tokens[i]
+        if t.kind == "id" && t.text == "export" && i + 2 < p.tokens.len() &&
+            p.tokens[i + 1].text == "{" && p.tokens[i + 2].text == "}" { return true }
+    }
+    false
+}
+
+priv fn commonjs_script(file: Program) -> bool {
+    let m = file.modules[0]
+    if !m.imports.is_empty() || !m.exports.is_empty() || m.uses_url { return false }
+    for n in file.nodes {
+        if n.op == "vite_glob" || (n.op == "id" && n.text == "*import.meta.env*") { return false }
+    }
+    true
+}
+
+priv fn js_package_type(path: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let dir = std.path.parent(path) ?? return ""
+    if package_scope(dir, path)? is .Some(scope) && scope.manifest.get_view("type") is .Some(kind) &&
+        kind.as_str() is .Some(name) { return name.clone() }
+    ""
+}
+
+// Preserve the existing ESM loader for JS with static imports/exports,
+// including packages that ship ESM without an explicit type.
+fn commonjs_dependency(path: str, file: Program, empty_export: bool) -> bool needs { std.sys.Fs } fails { Issue } {
+    if path.ends_with(".cjs") {
+        if empty_export || !commonjs_script(file) { fail Issue { line: 0, message: "ES module syntax in CommonJS file $path" } }
+        return true
+    }
+    if !path.ends_with(".js") || empty_export || !commonjs_script(file) { return false }
+    let kind = js_package_type(path)?
+    if kind == "module" { return false }
+    if kind == "commonjs" { return true }
+    for n in file.nodes {
+        if n.form == Form.Name && (n.text is "module" | "exports" | "require") { return true }
+    }
+    false
+}
+
+// Only relative JS files and Node's .js shorthand. Directory resolution
+// needs its own package rules. Never apply aliases or TS substitutions.
+priv fn require_path(parent: str, spec: str) -> Option<str> needs { std.sys.Fs } {
+    if !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains("\0") ||
+        spec.contains("?") || spec.contains("#") || spec.contains("\\") { return .None }
+    let dir = std.path.parent(parent) ?? return .None
+    let base = std.path.join(dir, spec)
+    for ext in ["", ".js"] {
+        let .Some(path) = source_file("$base$ext") ?? continue else { continue }
+        if path.ends_with(".cjs") || path.ends_with(".js") { return .Some(path) }
+        return .None
+    }
+    .None
+}
+
+priv fn Loader.require_body(mut loader: Loader, path: str, depth: u64) -> Option<u64> needs { std.sys.Fs } fails { Issue } {
+    if loader.program.commonjs.bodies.lookup(path) is .Some(id) { return .Some(id) }
+    if loader.done.contains(path) || loader.active.contains(path) { return .None }
+    if path.ends_with(".js") && (js_package_type(path) ?? "module") == "module" { return .None }
+    let source = try { std.sys.Fs.read_regular_bounded(path, 2097152)?.to_str()? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    loader.bytes += source.len()
+    if loader.bytes > 8388608 { fail Issue { line: 0, message: "Module graph too large at $path" } }
+    let tokens = tokenize(source, LexMode.JavaScript) ?? return .None
+    let parser = Parser { tokens, typed: false }
+    if parser.empty_export() { return .None }
+    let file = parser.program() ?? return .None
+    if !commonjs_script(file) { return .None }
+    loader.require_only += 1
+    .Some(loader.link_commonjs(path, move file, depth)?)
+}
+
+fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    let offset = loader.program.nodes.len()
+    let end = offset + file.nodes.len()
+    if depth > 64 || loader.done.len() + loader.active.len() + loader.require_only > 512 || end > 500000 {
+        fail Issue { line: 0, message: "Module graph too large at $path" }
+    }
+    let body = offset + file.modules[0].body
+    for node in move file.nodes {
+        for child in mut node.children { child += offset }
+        loader.program.nodes.push(node)
+    }
+    loader.program.nodes[body].text = path.clone()
+    loader.program.commonjs.bodies.insert(path.clone(), body)
+    for id in offset..end {
+        let call = loader.program.nodes[id]
+        if call.op != "call" || call.children.len() != 2 { continue }
+        let callee = loader.program.nodes[call.children[0]]
+        let arg = loader.program.nodes[call.children[1]]
+        if callee.form != Form.Name || callee.text != "require" || arg.form != Form.String { continue }
+        let .Some(target) = require_path(path, arg.text) else { continue }
+        let .Some(child) = loader.require_body(target, depth + 1)? else { continue }
+        loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, body: child })
+    }
+    body
+}
+
+fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let call = p.nodes[id]
+    let line = call.line
+    if p.commonjs.calls.lookup(id) is .Some(edge) && edge.owner == owner {
+        return vm.run_commonjs(p, edge.body, line)?
+    }
+    if call.children.len() == 2 && p.nodes[call.children[1]].form == Form.String {
+        let spec = p.nodes[call.children[1]].text
+        fail Issue { line, message: "Missing or unsupported CommonJS require('$spec') from ${p.nodes[owner].text}" }
+    }
+    fail Issue { line, message: "CommonJS require needs one local string literal" }
+}
+
+fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let path = p.nodes[body].text
+    if vm.commonjs.get_cloned(body) is .Some(cached) {
+        if cached.kind == Kind.Pending { fail Issue { line, message: "Cyclic CommonJS require of $path" } }
+        return vm.read_member(p, cached, "exports", line)?
+    }
+    // Each wrapper has its own bindings under the VM global scope. Keep
+    // the original module object even if the script reassigns either name.
+    let scope = vm.enter(0, line)?
+    let exports = vm.record(Kind.Object, Record {}, line)?
+    let data = Record {}
+    data.append_field("exports", exports.clone())
+    let module = vm.record(Kind.Object, move data, line)?
+    let dir = std.path.parent(path) ?? "."
+    vm.define(scope, "this", Slot { value: exports.clone() })?
+    vm.define(scope, "exports", Slot { value: exports, writable: true })?
+    vm.define(scope, "module", Slot { value: module.clone(), writable: true })?
+    vm.define(scope, "require", Slot { value: Value { kind: Kind.Builtin, text: "commonjs.require", index: body } })?
+    vm.define(scope, "__filename", Slot { value: string(path) })?
+    vm.define(scope, "__dirname", Slot { value: string(dir) })?
+    vm.commonjs.insert(body, Value { kind: Kind.Pending })
+    let complete = false
+    defer { if !complete { let _ = vm.commonjs.remove(body) } }
+    let _ = vm.block(p, body, scope)?
+    // A later require observes replacement of module.exports. The ESM
+    // default binding captures the value returned on its first evaluation.
+    vm.commonjs.insert(body, module.clone())
+    // A first require in a test callback can retain heap values and closures.
+    if vm.prior_scopes != 0 { vm.escaped = true }
+    complete = true
+    vm.read_member(p, module, "exports", line)?
+}

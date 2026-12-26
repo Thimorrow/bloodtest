@@ -1,0 +1,109 @@
+namespace bloodjs
+
+// Carry the backing stores through the existing Node comparison, even when
+// byte views occur inside arrays, Maps or Sets. A comparison cannot mutate them.
+@derive(Copy)
+struct NodeComparison {
+    buffers: view Vec<Vec<u8>>,
+    views: view Vec<ByteView>,
+    object_proto: u64,
+    skip_prototype: bool,
+    line: u64,
+}
+
+fn Machine.node_deep_strict_equal(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let a = if args.is_empty() { Value {} } else { args[0].clone() }
+    let b = if args.len() < 2 { Value {} } else { args[1].clone() }
+    let options = NodeComparison {
+        buffers: vm.buffers, views: vm.views, object_proto: vm.object_proto.index,
+        skip_prototype: args.len() > 2 && args[2].truth(), line,
+    }
+    let stack: Vec<(u64, u64)> = []
+    // Only the adapter can allocate a JavaScript error after the comparison
+    // releases its immutable borrow of the heap.
+    let result = try { deep_equal(vm.heap, vm.locals, a, b, Equality.Node, mut vm.steps, mut stack, .Some(options))? } catch {
+        Issue { thrown: true, message: "argument must be a buffer", .. } =>
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "argument must be a buffer")?,
+        _ => ?,
+    }
+    boolean(result)
+}
+
+// Node 24 compares constructors inherited from the prototype, not an
+// object's own "constructor" field. A null prototype is distinct.
+priv fn NodeComparison.constructor(options: NodeComparison, heap: Vec<Record>, value: Value, mut budget: u64) -> Value fails { Issue } {
+    let line = options.line
+    let current = value.index
+    while heap[current].prototype != std.u64.MAX {
+        let index = heap[current].prototype
+        if budget == 0 { fail Issue { line, message: "Comparison limit exceeded" } }
+        budget -= 1
+        let record = heap[index]
+        if record.property("constructor") is .Some(i) {
+            if record.properties[i].accessor { fail Issue { line, message: "Unsupported constructor getter during deep comparison" } }
+            return record.properties[i].value.clone()
+        }
+        if index == options.object_proto { return builtin("Object") }
+        if !heap[current].keys.is_empty() {
+            let proto = heap[current].keys[0]
+            if proto.null_prototype { return Value {} }
+            if proto.kind == Kind.Function { return builtin("Function") }
+        }
+        current = index
+    }
+    builtin("Object")
+}
+
+fn NodeComparison.special(options: NodeComparison, heap: Vec<Record>, a: Value, b: Value, mut budget: u64) -> Option<bool> fails { Issue } {
+    if a.kind != b.kind {
+        // With constructor checks disabled Node 24 reaches its byte comparator
+        // for DataView vs an equal-length ArrayBuffer, but not the reverse.
+        if options.skip_prototype && a.kind == Kind.DataView {
+            let size = options.views[a.index].size
+            let invalid = b.kind == Kind.Buffer && options.buffers[b.index].len() == size
+            if b.kind == Kind.Object && heap[b.index].property("byteLength") is .Some(i) {
+                let field = heap[b.index].properties[i]
+                if field.accessor { fail Issue { line: options.line, message: "Unsupported byteLength getter during deep comparison" } }
+                invalid = field.value.same(number(size.to_f64()), false)
+            }
+            if invalid { fail Issue { line: options.line, message: "argument must be a buffer", thrown: true } }
+        }
+        return .Some(false)
+    }
+    if a.same(b, true) { return .Some(true) }
+    if a.kind == Kind.Object {
+        if !options.skip_prototype {
+            if a.null_prototype != b.null_prototype { return .Some(false) }
+            let left = options.constructor(heap, a, mut budget)?
+            let right = options.constructor(heap, b, mut budget)?
+            if !left.same(right, false) { return .Some(false) }
+        }
+        if (a.text is "node.hash" | "node.storage") || (b.text is "node.hash" | "node.storage") {
+            fail Issue { line: options.line, message: "Unsupported comparison of opaque Node objects" }
+        }
+    }
+    if a.kind == Kind.Buffer || a.byte_view() {
+        if !options.skip_prototype && a.text != b.text { return .Some(false) }
+        let x = node_byte_view(a, options.buffers, options.views)
+        let y = node_byte_view(b, options.buffers, options.views)
+        if x.size != y.size { return .Some(false) }
+        if x.size > budget { fail Issue { line: options.line, message: "Comparison limit exceeded" } }
+        budget -= x.size
+        let left = options.buffers[x.buffer].view_of()[x.start..x.start+x.size]
+        let right = options.buffers[y.buffer].view_of()[y.start..y.start+y.size]
+        return .Some(std.crypto.ct_eq(left, right))
+    }
+    if a.kind == Kind.Error {
+        if a.error_type != b.error_type || a.text != b.text { return .Some(false) }
+        if a.scope != 0 || b.scope != 0 {
+            fail Issue { line: options.line, message: "Unsupported comparison of host error details" }
+        }
+        return .Some(true)
+    }
+    if a.kind == Kind.Pattern {
+        return .Some(a.text == b.text && a.flags == b.flags && heap[a.index].items[0].same(heap[b.index].items[0], false))
+    }
+    // URLSearchParams has no enumerable own state in Node 24.
+    if a.kind == Kind.Params { return .Some(true) }
+    .None
+}

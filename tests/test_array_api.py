@@ -53,6 +53,38 @@ class ArrayAPI(unittest.TestCase):
             "undefined undefined undefined undefined undefined",
         ])
 
+    def test_borrowed_map_uses_live_properties_and_original_length(self):
+        self.parity("""
+            const input = Object.create({0: 5});
+            input[1] = 9;
+            input.length = "0x03";
+            const result = Array.prototype.map.call(input, function(x, i, source) {
+                if (i === 0) { delete source[1]; source[2] = 8; source.length = 1; }
+                return this.factor * x;
+            }, {factor: 3});
+            console.log(result.length, result.join(","), 1 in result);
+            let reads = 0;
+            try { Array.prototype.map.call({get length() { reads++; return 0; }}); }
+            catch (e) { console.log(e instanceof TypeError, reads); }
+        """, ["3 15,,24 false", "true 1"])
+
+    def test_reverse_predicates_visit_holes_and_keep_initial_length(self):
+        self.parity("""
+            const xs = [1, 2];
+            xs[3] = 4;
+            const calls = [];
+            const value = xs.findLast(function(v, i, a) {
+                calls.push(i + ":" + String(v));
+                if (i === 3) { a.pop(); a.pop(); a[1] = 7; }
+                return v === this.expected;
+            }, {expected: 7});
+            console.log(value, calls.join(","));
+            const ys = [2, 1, 2];
+            console.log(ys.findLastIndex(x => x === 2), ys.findLastIndex(x => x === 3));
+            console.log([].findLast(x => true), [].findLastIndex(x => true));
+            console.log("findLast" in ys, "findLastIndex" in ys);
+        """, ["7 3:4,2:undefined,1:7", "2 -1", "undefined -1", "true true"])
+
     def test_nested_callbacks_reuse_arguments_safely(self):
         self.parity("""
             const out = Array.from({length: 4}, (x, i) => [i, i+1].map((v,j,arr) => {

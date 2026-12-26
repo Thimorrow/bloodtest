@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added standalone Vitest conditional suites, table-driven cases, partial async module mocks, accessor spies and direct top-level awaits in test entries.
+- Extended BloodJS with class expressions, private methods and fields, TypeScript parameter properties, abstract declarations, template literal types, block and loop `var` declarations, and synchronous generators.
+- Added package self-references, conditional export and import maps, explicit Vite resolution conditions and local CommonJS default imports.
+- Added VM-local writable temporary fixtures, filesystem promises, Buffer encodings and Node comparison APIs. Expanded async helper support with promise combinators and rejection handling.
+
 - Fixed Bun matcher behavior for invalid dates, trailing undefined array entries and repeated regular expression matches in JavaScriptCore and BloodJS.
 - Expanded standalone BloodJS support for Vitest suites that use Zod and Drizzle, including class fields, descriptors, symbol keys, tagged templates and named imports across module cycles.
 
