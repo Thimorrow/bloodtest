@@ -242,6 +242,8 @@ function createLoopback(net, { Duplex, Readable, Writable }, EventEmitter, nextT
         if (typeof message !== "string") [values, message] = [message, undefined];
         Object.assign(this.headers, headers(values));
         this.statusCode = status;
+        this.hasBody = this.client.method !== "HEAD" && status >= 200 &&
+          status !== 204 && status !== 304;
         this.statusMessage = message ?? api.STATUS_CODES[status] ?? "unknown";
         this.headersSent = true;
         return this;
@@ -259,7 +261,7 @@ function createLoopback(net, { Duplex, Readable, Writable }, EventEmitter, nextT
       }
       _write(chunk, _, done) {
         this.sendHeaders();
-        this.response.push(Buffer.from(chunk));
+        if (this.hasBody) this.response.push(Buffer.from(chunk));
         done();
       }
       _final(done) {

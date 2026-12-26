@@ -62,6 +62,25 @@ async function probe() {
     Buffer.concat(chunks).toString()])
   await close(web)
   values.push(web.listening, web.address())
+  for (const [method, status] of [["HEAD", 200], ["GET", 204], ["GET", 304], ["GET", 200]]) {
+    const server = http.createServer((request, response) => {
+      response.setHeader("X-Reply", "present")
+      if (status === 204) response.statusCode = status
+      else response.writeHead(status)
+      response.write("one")
+      response.end("two")
+    })
+    const port = await listen(server)
+    const request = http.request({host, port, method, agent:false})
+    const response = once(request, "response")
+    request.end()
+    const [message] = await response
+    const parts = []
+    for await (const chunk of message) parts.push(chunk)
+    values.push([method, message.statusCode, message.headers["x-reply"],
+      message.complete, Buffer.concat(parts).toString()])
+    await close(server)
+  }
   return values
 }
 """
