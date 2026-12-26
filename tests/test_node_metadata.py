@@ -26,7 +26,7 @@ function probe() {
     agent.protocol, agent.defaultPort, agent.maxSockets, agent.keepAlive,
     agent.getName({host:"site",port:91,localAddress:"here",family:4,socketPath:"/x"}),
     new https.Agent().defaultPort, https.globalAgent.protocol,
-    http.METHODS.includes("PATCH"), http.STATUS_CODES[206], http2Constants.HTTP2_HEADER_PATH,
+    http.METHODS.includes("PATCH"), http.STATUS_CODES[206], http.maxHeaderSize, http2Constants.HTTP2_HEADER_PATH,
     get("fs").readFileSync === readFileSync, get("fs") === get("node:fs"),
     createRequire(new URL(import.meta.url)).resolve("node:fs"),
     get("module").Module === get("node:module"),
