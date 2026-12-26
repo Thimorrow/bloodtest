@@ -565,11 +565,11 @@ func bt_finish_cache() {
 	pendingStores.Wait()
 }
 
-// bt_bundle returns the script for a test file, or NULL to load its modules one
-// by one. compiled is zero if the script came from the cache.
+// The host receives either a private script or a shared source and selector.
+// If neither is present, load modules individually. A cache hit compiles none.
 //
 //export bt_bundle_script
-func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selector *C.int) *C.char {
+func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selector, pooled *C.int) *C.char {
 	path := C.GoString(entry)
 	b := loadBundle(path)
 	*compiled = 0
@@ -584,6 +584,11 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	}
 	first, _, _ := strings.Cut(path, "\n") // Names the script in errors.
 	bundles.Store(first, b)
+	// Large batches keep independent scripts but can still reuse the VM
+	// behind each fresh context. Shared-mode groups have their own VMs.
+	if b.selector != 0 || (len(batch.entries) > maxGroupEntries && first == path) {
+		*pooled = 1
+	}
 	if b.selector != 0 {
 		*shared = C.uintptr_t(b.source())
 		*selector = C.int(b.selector)

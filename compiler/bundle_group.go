@@ -11,13 +11,15 @@ import (
 	"sync"
 )
 
+const maxGroupEntries = 16
+
 // Most files should share one esbuild pass. Entries using a second
 // compiler can delay every other worker, so schedule those separately.
 // Each worker only waits for its own set, even when the other is stalled.
 func (b *bundleBatch) plan(first string) {
 	b.plans = make(map[string]func() map[string]*bundle, len(b.entries))
 	var plain, components []string
-	hints := groupHints{separate: len(b.entries) < 4 || len(b.entries) > 16}
+	hints := groupHints{separate: len(b.entries) < 4 || len(b.entries) > maxGroupEntries}
 	for _, path := range b.entries {
 		// The first caller already missed. Do not lose that miss if another
 		// process writes an entry before the other files are checked.
@@ -106,7 +108,7 @@ func (g *groupHints) component(path string) bool {
 // Avoid linking a common dependency graph once per file, while bounding
 // the number of unrelated entry points each VM would have to parse.
 func (g *groupHints) related(n int) bool {
-	return !g.separate && n >= 4 && n <= 16 && g.most >= 3
+	return !g.separate && n >= 4 && n <= maxGroupEntries && g.most >= 3
 }
 
 // The first parallel parse retains most of its syntax trees until linking

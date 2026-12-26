@@ -80,6 +80,7 @@ typedef struct {
   size_t count;
   int bundled;
   int selector;
+  int pooled;
   char *text;
 } File;
 
@@ -259,15 +260,22 @@ void bt_begin(File *f) {
     f->starting = start_task(boot, f);
 }
 
+// An in-place save can wake the watcher between truncate and write.
+// Only a previously loaded source observed empty gets this grace period.
+void bt_settle_write(void) {
+  const struct timespec delay = {0, 8000000};
+  nanosleep(&delay, NULL);
+}
+
 // Load a new file and its imports as one script. Returns the number of modules
 // compiled for it, or -1 if they have to be built one by one.
 int64_t bt_bundle(File *f, const char *path, size_t n) {
   char *s = strndup(path, n);
   int compiled = 0;
   uintptr_t shared = 0;
-  f->bundled = f->selector = 0;
-  char *code = bt_bundle_script(s, &compiled, &shared, &f->selector);
-  if (!shared)
+  f->bundled = f->selector = f->pooled = 0;
+  char *code = bt_bundle_script(s, &compiled, &shared, &f->selector, &f->pooled);
+  if (!f->pooled)
     bt_begin(f);
   if (code || shared) {
     s[strcspn(s, "\n")] = 0;
@@ -544,24 +552,30 @@ typedef struct {
   int64_t result;
 } Run;
 
-// Files using the same read-only bundle can reuse a VM, but must have
-// fresh globals, prototypes, module tables and test APIs. Only one context
+// Isolated scripts can reuse a VM, but must have fresh globals,
+// prototypes, module tables and test APIs. Only one context
 // may use a group at a time: its watchdog and promise queue are VM-wide.
 typedef struct {
   pthread_mutex_t lock;
   JSContextGroupRef group;
+  unsigned uses;
 } Worker;
 static Worker workers[] = {
-    {PTHREAD_MUTEX_INITIALIZER, NULL}, {PTHREAD_MUTEX_INITIALIZER, NULL},
-    {PTHREAD_MUTEX_INITIALIZER, NULL}, {PTHREAD_MUTEX_INITIALIZER, NULL}};
+    {PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0},
+    {PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0},
+    {PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0},
+    {PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0}};
 
 static void run_js(void *opaque) {
   Run *run = opaque;
   File *f = run->file;
   Worker *worker = NULL;
-  if (!f->ctx && f->selector && run->mode == BATCH) {
-    size_t count = sizeof workers / sizeof *workers;
-    worker = &workers[(f->selector - 1) % count];
+  if (!f->ctx && f->pooled && run->mode == BATCH) {
+    // Keep a small related group on four VMs to reuse its parsed source.
+    // Rotate independent bundles over the full pool in arrival order.
+    static _Atomic unsigned next;
+    const size_t count = sizeof workers / sizeof *workers;
+    worker = &workers[f->selector ? (f->selector - 1) % 4 : next++ % count];
     pthread_mutex_lock(&worker->lock);
     if (!worker->group)
       worker->group = JSContextGroupCreate();
@@ -575,10 +589,12 @@ static void run_js(void *opaque) {
   JSContextGroupClearExecutionTimeLimit(vm);
   if (worker) {
     release(f);
-    // Discard the whole group after an interrupted or unsettled script.
-    if (run->result <= 0) {
+    // Released realms can stay alive until the VM's next collection.
+    // Bound retention and immediately retire any interrupted VM.
+    if (run->result <= 0 || ++worker->uses == 8) {
       JSContextGroupRelease(worker->group);
       worker->group = NULL;
+      worker->uses = 0;
     }
     pthread_mutex_unlock(&worker->lock);
   } else if (run->mode == FRESH || (run->mode == HOT && run->result <= 0))

@@ -87,6 +87,30 @@ class ColdStart(unittest.TestCase):
         self.paths[1].write_text(original)
         self.cli()
 
+    def test_independent_bundles_reuse_only_the_vm(self):
+        for i in range(8, 32):
+            path = self.root / f"{i}.test.ts"
+            self.paths.append(path)
+            path.write_text(f"""
+                import {{ state }} from "./shared";
+                if (Object.prototype.leaked || globalThis.loaded || state.value)
+                    throw Error("previous realm leaked");
+                Object.prototype.leaked = true;
+                state.value++;
+                test("load {i}", () => expect(state.value).toBe(1));
+            """)
+        for flags, n in [(("--serial",), 64), ((), 0)]:
+            self.assertEqual(self.cli(*flags, passed=32)["compiled"], n)
+        path = self.paths[10]
+        original = path.read_text()
+        path.write_text(original.replace("toBe(1)", "toBe(2)"))
+        for flags, n in [((), 2), (("--serial",), 0)]:
+            r = self.cli(*flags, passed=31, failed=1)
+            self.assertEqual(r["compiled"], n, r)
+            self.assertIn(f"{path} > load 10:", r["errors"][0])
+        path.write_text(original)
+        self.assertEqual(self.cli(passed=32)["compiled"], 2)
+
     def test_isolation_is_independent_of_cached_script(self):
         # These two modes may load the same bytes. Only --no-isolate can
         # share a module instance or global across different entry functions.

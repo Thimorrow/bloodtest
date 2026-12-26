@@ -8,7 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 
 BIN = Path(__file__).resolve().parents[1] / "bloodtest"
 
@@ -91,6 +91,22 @@ class Watch(unittest.TestCase):
             self.assertIn("expected 2 toBe 1", error)
             self.replace(path, "const n = 1;" + body)
             self.report(1, 0, unchanged=1)
+
+    def test_in_place_save_does_not_run_truncated_dependency(self):
+        dependency = self.root / "value.ts"
+        dependency.write_text("export const n=1")
+        self.test.write_text('import {n} from "./value"; test("n",()=>expect(n).toBe(1))')
+        self.start()
+        self.report(1, 0)
+        with dependency.open("w") as out:
+            sleep(0.002)
+            out.write("export const n=2")
+        self.assertIn("expected 2 toBe 1", self.report(0, 1)[0])
+        # A genuinely empty file still invalidates its importer.
+        dependency.write_text("")
+        self.assertIn("expected undefined toBe 1", self.report(0, 1)[0])
+        dependency.write_text("export const n=1")
+        self.report(1, 0)
 
     def watch_package(self):
         self.test.write_text(
