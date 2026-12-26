@@ -65,6 +65,7 @@ static void on_vm_thread(void (*fn)(void *), void *arg) {
 
 #include "node.h"
 #include "fs.h"
+#include "binary.h"
 
 typedef struct {
   JSStringRef source, url, lowered;
@@ -459,7 +460,7 @@ static void bootstrap(File *f, JSContextGroupRef group) {
   JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
-    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime", "systemCall"};
+    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime", "systemCall", "binaryCall"};
     const size_t count = sizeof args / sizeof *args;
     JSObjectRef initialize = function(ctx, code, NULL, count, args, &err);
     if (initialize) {
@@ -468,7 +469,8 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           JSObjectMakeFunctionWithCallback(ctx, NULL, fs_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, crypto_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, host_time),
-          JSObjectMakeFunctionWithCallback(ctx, NULL, system_call)};
+          JSObjectMakeFunctionWithCallback(ctx, NULL, system_call),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, binary_call)};
       _Static_assert(sizeof host / sizeof *host == sizeof args / sizeof *args,
                      "Host argument count must match the runtime bootstrap");
       JSValueRef fn =

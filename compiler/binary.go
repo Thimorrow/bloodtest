@@ -1,0 +1,68 @@
+package main
+
+import "C"
+
+import (
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/sha512"
+	"errors"
+	"unsafe"
+)
+
+const maxBinaryBytes = 64 << 20
+
+// binaryOperation is deliberately a closed set of standard library calls.
+// The host transfers byte views, never a JS object or a path to open.
+func binaryOperation(name string, input []byte, option int) ([]byte, error) {
+	switch name {
+	case "random":
+		if option < 0 || option > maxBinaryBytes {
+			return nil, errors.New("invalid random byte count")
+		}
+		result := make([]byte, option)
+		_, err := rand.Read(result)
+		return result, err
+	case "sha1":
+		sum := sha1.Sum(input)
+		return sum[:], nil
+	case "sha224":
+		sum := sha256.Sum224(input)
+		return sum[:], nil
+	case "sha256":
+		sum := sha256.Sum256(input)
+		return sum[:], nil
+	case "sha384":
+		sum := sha512.Sum384(input)
+		return sum[:], nil
+	case "sha512":
+		sum := sha512.Sum512(input)
+		return sum[:], nil
+	default:
+		return nil, errors.New("unsupported binary operation")
+	}
+}
+
+// Input is an immutable, caller-owned C allocation for the duration of this
+// call. The typed array deallocator owns the result on return.
+//
+//export bt_binary
+func bt_binary(operation *C.char, data unsafe.Pointer, n C.size_t, option C.int, size *C.size_t, failure **C.char) unsafe.Pointer {
+	*size, *failure = 0, nil
+	if n > maxBinaryBytes || (n != 0 && data == nil) {
+		*failure = C.CString("Invalid binary input")
+		return nil
+	}
+	input := unsafe.Slice((*byte)(data), int(n))
+	result, err := binaryOperation(C.GoString(operation), input, int(option))
+	if err != nil {
+		*failure = C.CString(err.Error())
+		return nil
+	}
+	*size = C.size_t(len(result))
+	if len(result) == 0 {
+		return C.malloc(1)
+	}
+	return C.CBytes(result)
+}

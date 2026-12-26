@@ -44,6 +44,15 @@ function lazyGlobal(name, load) {
 for (const name of ["URL", "URLSearchParams"])
   lazyGlobal(name, () => (urls ??= createURL())[name]);
 lazyGlobal("Buffer", () => (buffer ??= createBuffer()));
+let nodeCrypto;
+function cryptoModule() {
+  return (nodeCrypto ??= createCrypto(
+    (a, b) => cryptoCall(false, a, b),
+    (a, b) => cryptoCall(true, a, b),
+    binaryCall,
+  ));
+}
+lazyGlobal("crypto", () => cryptoModule().webcrypto);
 lazyGlobal(
   "performance",
   () => (perfHooks ??= createPerfHooks(hostTime)).performance,
@@ -1032,11 +1041,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           Object.setPrototypeOf(child.prototype, parent.prototype);
         },
       };
-    if (name === "node:crypto")
-      return createCrypto(
-        (a, b) => cryptoCall(false, a, b),
-        (a, b) => cryptoCall(true, a, b),
-      );
+    if (name === "node:crypto") return cryptoModule();
     if (name.startsWith("node:") || name === "assert/strict")
       return (node ??= createNodeTest(api, equal))[name];
   }
