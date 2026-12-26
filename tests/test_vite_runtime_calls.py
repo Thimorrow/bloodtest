@@ -193,3 +193,35 @@ class RuntimeCalls(ViteProject, unittest.TestCase):
           })
         """)
         self.cli()
+
+    def test_buffer_wrappers_can_copy_static_methods(self):
+        self.write("wrapper.test.ts", """
+          import {Buffer} from "node:buffer"
+          test("enumerable Buffer methods", () => {
+            const api = {...Buffer}
+            const bytes = api.from("ü")
+            expect(api.isBuffer(bytes)).toBe(true)
+            expect(api.isBuffer(new Uint8Array(2))).toBe(false)
+            expect(api.concat([bytes,api.alloc(1)]).length).toBe(3)
+            expect(api.byteLength("ü")).toBe(2)
+            expect(api.isEncoding("utf8")).toBe(true)
+          })
+        """)
+        self.cli()
+
+    @unittest.skipUnless(os.environ.get("BLOODTEST_JSDOM"), "requires installed jsdom")
+    def test_file_reader_decodes_utf8(self):
+        self.write("reader.test.ts", """
+          // @vitest-environment jsdom
+          test("reader", async () => {
+            const reader = new FileReader()
+            const text = new Promise((resolve, reject) => {
+              reader.onload = () => resolve(reader.result)
+              reader.onerror = () => reject(reader.error)
+            })
+            reader.readAsText(new Blob(["Grüße 🌍"]))
+            expect(await text).toBe("Grüße 🌍")
+          })
+        """)
+        (self.root / "node_modules").symlink_to(Path(os.environ["BLOODTEST_JSDOM"]).resolve())
+        self.cli()

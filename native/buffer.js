@@ -398,5 +398,10 @@ function createBuffer() {
         }
       }
     }
+  // Node exposes its static Buffer API as enumerable own properties.
+  // Wrappers such as safer-buffer copy these methods before decoding text.
+  for (const key of ["from", "alloc", "allocUnsafe", "allocUnsafeSlow", "isBuffer",
+    "isEncoding", "concat", "compare", "byteLength"])
+    Object.defineProperty(Buffer, key, { enumerable: true });
   return Buffer;
 }
