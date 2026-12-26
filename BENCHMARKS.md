@@ -36,6 +36,12 @@ Each of four single-file workloads runs 36 distinct callbacks and 1,179,000 loop
 
 These iteration counts describe the JavaScript source. BloodJS can sum bounded integer polynomials in a single calculation. It checks all intermediate magnitudes, counter dependencies and the instruction budget before taking that path. It runs the last iteration normally. Results on these loops say little about workloads that allocate or compare objects.
 
+## Dynamic import registry
+
+Run `python3 benchmarks/registry.py --runs 21 --json` to compare isolated native files with `bun test --isolate --max-concurrency=1`. Six test files import one of 110 available modules through the same asynchronous registry. Each test checks the module's identity, its computation and its AsyncLocalStorage context. The harness changes only the first dependency, requires a failure with every expected test name, then repairs it before measuring.
+
+Use `--active 110` to measure the dense case, or `--baseline /path/to/old/bloodtest` for a native comparison against an older build. Each sample has an empty executable search path, a fresh home and disabled or empty runner caches. The OS file cache can be warm. The order rotates. Wall time includes process startup and exit. CPU time is the sum of child user and system time and can exceed wall time. Neither runner's test results are cached.
+
 ## Repeatable reference run
 
 Use an idle machine with the [build prerequisites](README.md), Bun 1.5.0 and Git. Run one checkout at a time. On Linux, install the JavaScriptCoreGTK development headers. A disposable worker only needs this repository.
