@@ -31,7 +31,9 @@ function installEncoding() {
     });
   }
   lazy("TextEncoder", () => createEncoding().encoder());
-  lazy("TextDecoder", () => createEncoding().decoder(loadDecoderTables));
+  lazy("TextDecoder", () =>
+    createEncoding().decoder(typeof loadDecoderTables === "function" ? loadDecoderTables : undefined),
+  );
 }
 
 // A subset of the WHATWG fetch classes, built on first use. There is no

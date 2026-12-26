@@ -62,7 +62,8 @@ class Package(unittest.TestCase):
         (self.root / "licenses").mkdir()
         notices = (ROOT / "THIRD_PARTY.md").read_text(encoding="utf-8")
         self.files = ["LICENSE", "README.md", "BLOODJS.md", "THIRD_PARTY.md"]
-        self.files.extend(re.findall(r"\((licenses/[\w.-]+)\)", notices))
+        # A license shared by multiple components belongs in the archive once.
+        self.files.extend(dict.fromkeys(re.findall(r"\((licenses/[\w.-]+)\)", notices)))
         for filename in self.files:
             shutil.copyfile(ROOT / filename, self.root / filename)
         self.cli = self.root / "bloodtest"

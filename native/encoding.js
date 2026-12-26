@@ -127,6 +127,7 @@ function createEncoding() {
         this.#fatal = !!options(opts)?.fatal;
         this.#ignoreBOM = !!opts?.ignoreBOM;
         if (!utf8.test(name)) {
+          if (!loadTables) throw RangeError("Unsupported encoding: " + name);
           this.#encoding = legacy(name);
           this.#table = loadTables()[this.#encoding];
         }
