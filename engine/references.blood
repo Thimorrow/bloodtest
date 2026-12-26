@@ -3,7 +3,7 @@ namespace bloodjs
 // Evaluate the receiver and key once, before the RHS of an assignment.
 struct Reference { name: str, receiver: Option<Value> = .None }
 
-fn Machine.reference(mut vm: Machine, p: Program, id: u64, scope: u64) -> Reference needs { std.sys.Fs } fails { Issue } {
+fn Machine.reference(mut vm: Machine, p: Program, id: u64, scope: u64) -> Reference needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let n = p.nodes[id]
     if n.op == "id" { return Reference { name: n.text.clone() } }
     let base = vm.eval_node(p, n.children[0], scope)?
@@ -16,13 +16,19 @@ fn Machine.reference(mut vm: Machine, p: Program, id: u64, scope: u64) -> Refere
     Reference { name, receiver: .Some(base) }
 }
 
-fn Machine.deref(vm: Machine, target: Reference, scope: u64, line: u64) -> Value fails { Issue } {
-    if target.receiver is .Some(base) { return vm.member(base, target.name, line)? }
+fn Machine.deref(mut vm: Machine, p: Program, target: Reference, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.receiver is .Some(base) { return vm.read_member(p, base, target.name, line)? }
     vm.read(scope, target.name, line)?
 }
 
 fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u64, line: u64) fails { Issue } {
     let .Some(base) = target.receiver else { return vm.store(scope, target.name, value, line)? }
+    if base.kind == Kind.Bytes && property_index(target.name) is .Some(i) {
+        let v = vm.views[base.index]
+        let n = vm.array_number(value, line)?
+        if i < v.size { vm.buffers[v.buffer][v.start + i] = (js_bits(n) & 255).to_u8() }
+        return
+    }
     if base.kind == Kind.Ava { return vm.ava_write(base, target.name, value, line)? }
     if base.kind == Kind.Url || base.kind == Kind.Params { return vm.write_url(base, target.name, value, line)? }
     if base.kind == Kind.Pattern && target.name == "lastIndex" && value.kind == Kind.Number {
@@ -37,18 +43,29 @@ fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u6
     }
     if base.index < vm.prior_heap { vm.escaped = true }
     if base.kind == Kind.Object && target.name != "__proto__" {
-        if vm.heap[base.index].property(target.name).is_none() { vm.charge(96 + target.name.len(), line)? }
+        if vm.heap[base.index].property(target.name).is_none() {
+            if base.instance() && vm.member(base, target.name, line)?.is_getter() {
+                fail vm.node_error(line, "", "Cannot write to a getter without a setter")?
+            }
+            vm.charge(96 + target.name.len(), line)?
+        }
         vm.heap[base.index].set_field(target.name, value.clone())
         return
     }
     if base.kind == Kind.Array {
-        let i = std.num.parse_u64(target.name) ?? std.u64.MAX
         let size = vm.heap[base.index].items.len()
-        if i <= size && "$i" == target.name {
-            if i == size {
-                vm.charge(64, line)?
+        if property_index(target.name) is .Some(i) {
+            if i >= size {
+                vm.charge((i + 1 - size) * 64, line)?
+                vm.spend_steps(i - size, line)?
+                for j in size..i { vm.heap[base.index].items.push(array_hole()) }
                 vm.heap[base.index].items.push(value.clone())
             } else { vm.heap[base.index].items[i] = value.clone() }
+            return
+        }
+        if target.name.starts_with("-") && property_index(target.name[1..target.name.len()]).is_some() {
+            if vm.heap[base.index].property(target.name).is_none() { vm.charge(96 + target.name.len(), line)? }
+            vm.heap[base.index].set_field(target.name, value.clone())
             return
         }
     }
@@ -57,6 +74,7 @@ fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u6
 
 fn Machine.reserve_bindings(mut vm: Machine, p: Program, id: u64, scope: u64, fresh: bool = true) fails { Issue } {
     let n = p.nodes[id]
+    if n.op == "pattern_default" { return vm.reserve_bindings(p, n.children[0], scope, fresh)? }
     if n.op == "binding" {
         for field in n.children {
             let target = p.nodes[field].children[0]
@@ -69,14 +87,18 @@ fn Machine.reserve_bindings(mut vm: Machine, p: Program, id: u64, scope: u64, fr
 
 // Parameters and for-of patterns reserve a contiguous range before any
 // default can call back into JS. Keep offsets, never borrows across a call.
-fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, writable: bool, first: u64 = std.u64.MAX) needs { std.sys.Fs } fails { Issue } {
+fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, writable: bool, first: u64 = std.u64.MAX) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let n = p.nodes[id]
+    if n.op == "pattern_default" {
+        let value = if input.kind == Kind.Undefined { vm.eval_node(p, n.children[1], scope)? } else { input.clone() }
+        return vm.bind(p, n.children[0], value, scope, writable, first)?
+    }
     if n.op == "binding" {
         if input.nullish() {
             fail Issue { line: n.line, message: "Cannot destructure ${input.kind.name()} as ${n.text}" }
         }
         let cursor = 0u64
-        if n.text == "array" && n.children.is_empty() && input.kind != Kind.Array && input.kind != Kind.Map &&
+        if n.text == "array" && n.children.is_empty() && input.kind != Kind.Array && input.kind != Kind.Bytes && input.kind != Kind.Map &&
             input.kind != Kind.String && input.kind != Kind.Set && input.kind != Kind.Iterator && input.kind != Kind.Params {
             fail Issue { line: n.line, message: "Unsupported iterable ${input.kind.name()}" }
         }
@@ -85,12 +107,20 @@ fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, 
             let item = p.nodes[n.children[i]]
             // A matching field position is only a hint. Aliases, missing
             // keys and reordered objects still use the actual property name.
-            let value = if n.text == "array" {
+            let value = if item.op == "rest" {
+                let tail = Record {}
+                while true {
+                    let .Some(v) = vm.next_item(input, mut cursor, item.line)? else { break }
+                    if tail.items.len() >= vm.bytes / 64 { fail Issue { line: item.line, message: "Rest binding limit exceeded" } }
+                    tail.items.push(v)
+                }
+                vm.record(Kind.Array, move tail, item.line)?
+            } else if n.text == "array" {
                 vm.next_item(input, mut cursor, item.line)? ?? Value {}
             } else if input.kind == Kind.Object && i < vm.heap[input.index].properties.len() &&
                 vm.heap[input.index].properties[i].name == item.text {
                 vm.heap[input.index].properties[i].value.clone()
-            } else { vm.member(input, item.text, item.line)? }
+            } else { vm.read_member(p, input, item.text, item.line)? }
             if next != std.u64.MAX && p.nodes[item.children[0]].form == Form.Name {
                 vm.locals[next].slot = Slot { value, writable }
             } else { vm.bind(p, item.children[0], value, scope, writable, next)? }
@@ -105,7 +135,7 @@ fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, 
     }
 }
 
-fn Machine.attempt(mut vm: Machine, p: Program, n: Node, scope: u64) -> Option<Value> needs { std.sys.Fs } fails { Issue } {
+fn Machine.attempt(mut vm: Machine, p: Program, n: Node, scope: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let handler = p.nodes[n.children[1]]
     let result = try {
         try { vm.execute(p, n.children[0], scope)? } catch {

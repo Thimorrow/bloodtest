@@ -5,14 +5,21 @@ fn same_zero(a: Value, b: Value) -> bool {
 }
 
 fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if constructor.kind == Kind.Builtin && constructor.text == "node.PNG" && args.is_empty() {
+        return vm.record(Kind.Png, Record {}, line)?
+    }
+    if constructor.kind == Kind.Builtin && (constructor.text is "ArrayBuffer" | "DataView" | "Uint8Array") {
+        return vm.new_bytes(constructor.text, args, line)?
+    }
     if constructor.kind == Kind.Builtin && constructor.text == "RegExp" { return vm.new_pattern(args, true, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "URL" { return vm.url_parse("URL", args, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "URLSearchParams" { return vm.new_params(args, line)? }
-    if constructor.kind == Kind.Builtin && constructor.text == "Error" && args.len() <= 1 {
+    if constructor.kind == Kind.Builtin && (constructor.text is "Error" | "TypeError" | "RangeError") && args.len() <= 1 {
         if args.len() == 1 && !args[0].primitive() { fail Issue { line, message: "Expected primitive error message" } }
         vm.identity += 1
         let text = if args.is_empty() || args[0].kind == Kind.Undefined { "" } else { args[0].display() }
-        return Value { kind: Kind.Error, text, index: vm.identity }
+        let error_type = if constructor.text == "TypeError" { ErrorKind.Type } else if constructor.text == "RangeError" { ErrorKind.Range } else { ErrorKind.Generic }
+        return Value { kind: Kind.Error, text, index: vm.identity, error_type }
     }
     if constructor.kind == Kind.Builtin && (constructor.text == "Map" || constructor.text == "Set") {
         return vm.new_collection(constructor.text, args, line)?
@@ -50,7 +57,7 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
         return vm.replace_pattern(text, args[0], args[1].text, line)?
     }
     match name {
-        "split" | "replaceAll" | "slice" | "substring" | "indexOf" | "lastIndexOf" | "at" | "charAt" | "repeat" => {
+        "split" | "replaceAll" | "slice" | "substring" | "indexOf" | "lastIndexOf" | "at" | "charAt" | "repeat" | "padStart" | "padEnd" => {
             return vm.string_extra(text, name, args, line)?
         },
         _ => {},
@@ -83,21 +90,40 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
     fail Issue { line, message: "Unsupported string method or arguments for '$name'" }
 }
 
-fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if base.byte_view() { return vm.byte_method(base, name, args, line)? }
+    if base.kind == Kind.BunPromise { return vm.bun_then(p, base, name, args, line)? }
     if base.kind == Kind.Url { return vm.url_method(base, name, line)? }
     if base.kind == Kind.Params { return vm.params_method(p, base, name, args, line)? }
     if base.kind == Kind.Array && name == "sort" { return vm.sort_array(p, base, args, line)? }
-    if base.kind == Kind.Array && name == "pop" {
-        return try { vm.heap[base.index].items.pop()? } catch { std.NotFound { .. } => Value {} }
+    if base.kind == Kind.Array && name == "flat" && args.is_empty() {
+        let rec = Record {}
+        for i in 0..vm.heap[base.index].items.len() {
+            let item = vm.heap[base.index].items[i].clone()
+            vm.tick(line)?
+            if item.hole() { continue }
+            if item.kind == Kind.Array { vm.flatten_into(mut rec, item, line)? }
+            else { rec.items.push(item) }
+        }
+        return vm.record(Kind.Array, move rec, line)?
     }
-    if base.kind == Kind.Array && name == "push" { return vm.array_change(base, name, args, line)? }
+    if base.kind == Kind.Array && name == "shift" {
+        vm.spend_steps(vm.heap[base.index].items.len(), line)?
+        let item = vm.heap[base.index].items.remove(0) ?? Value {}
+        return item.element()
+    }
+    if base.kind == Kind.Array && name == "toString" { return vm.join_js(p, base, [], line)? }
+    if base.kind == Kind.Array && name == "pop" {
+        return try { vm.heap[base.index].items.pop()?.element() } catch { std.NotFound { .. } => Value {} }
+    }
+    if base.kind == Kind.Array && (name is "push" | "unshift" | "reverse") { return vm.array_change(base, name, args, line)? }
     if base.kind == Kind.Array && (name is "keys" | "values" | "entries") {
         return vm.collection_method(base, name, args, line)?
     }
-    if base.kind == Kind.Array && (name is "at" | "slice" | "concat" | "indexOf" | "lastIndexOf") {
+    if base.kind == Kind.Array && (name is "fill" | "at" | "slice" | "concat" | "indexOf" | "lastIndexOf") {
         return vm.array_api(base, name, args, line)?
     }
-    if base.kind == Kind.Array && name == "join" { return vm.join_items(base, args, line)? }
+    if base.kind == Kind.Array && name == "join" { return vm.join_js(p, base, args, line)? }
     if base.kind == Kind.String { return vm.string_method(base.text, name, args, line)? }
     if base.kind == Kind.Pattern && name == "exec" && args.len() == 1 && args[0].kind == Kind.String {
         return vm.match_text(args[0].text, base, name, line)?
@@ -131,14 +157,18 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
                 let present = i < vm.heap[base.index].items.len()
                 if !present && name == "map" { fail Issue { line, message: "Sparse map results are unsupported" } }
                 if !present && name != "find" && name != "findIndex" { break }
-                let item = if present { vm.heap[base.index].items[i].clone() } else { Value {} }
+                if present && vm.heap[base.index].items[i].hole() && name != "find" && name != "findIndex" {
+                    if name == "map" { rec.items.push(array_hole()) }
+                    continue
+                }
+                let item = if present { vm.heap[base.index].items[i].element() } else { Value {} }
                 params[0] = item.clone()
                 params[1] = number(i.to_f64())
                 let result = vm.call(p, args[0], params, line)?
                 if name == "map" { rec.items.push(result) }
                 else if name == "filter" && result.truth() { rec.items.push(item) }
                 else if name == "flatMap" {
-                    if result.kind == Kind.Array { vm.spread(mut rec, "array", result, line)? }
+                    if result.kind == Kind.Array { vm.flatten_into(mut rec, result, line)? }
                     else { rec.items.push(result) }
                 } else if search && result.truth() == (name != "every") {
                     if name == "find" { return item }
@@ -152,12 +182,17 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
             return vm.record(Kind.Array, move rec, line)?
         }
         if name == "reduce" && args.len() <= 2 {
-            if count == 0 && args.len() == 1 { fail Issue { line, message: "Cannot reduce an empty array without an initial value" } }
-            let accumulator = if args.len() == 2 { args[1].clone() } else { vm.heap[base.index].items[0].clone() }
-            let start = if args.len() == 2 { 0u64 } else { 1u64 }
+            let start = 0u64
+            let accumulator = if args.len() == 2 { args[1].clone() } else {
+                while start < count && vm.heap[base.index].items[start].hole() { start += 1 }
+                if start == count { fail Issue { line, message: "Cannot reduce an empty array without an initial value" } }
+                start += 1
+                vm.heap[base.index].items[start - 1].clone()
+            }
             let params: Vec<Value> = [Value {}, Value {}, Value {}, base.clone()]
             for i in start..count {
                 if i >= vm.heap[base.index].items.len() { break }
+                if vm.heap[base.index].items[i].hole() { continue }
                 params[0] = accumulator
                 params[1] = vm.heap[base.index].items[i].clone()
                 params[2] = number(i.to_f64())

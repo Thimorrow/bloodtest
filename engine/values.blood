@@ -5,7 +5,7 @@ enum Kind {
     Undefined, Null, Number, Boolean, String, Object, Array,
     Function, Builtin, Error, Map, Set, Pattern, Iterator,
     Expect, Matcher, Each, Break, Continue, Pending, Import,
-    Short, Namespace, Mock, Date, Url, Params, Symbol, Ava, BunPromise,
+    Short, Class, Namespace, Mock, Date, Url, Params, Symbol, Ava, BunPromise, Buffer, Bytes, DataView, Stream, Png,
 }
 
 fn Kind.name(k: Kind) -> str {
@@ -17,9 +17,9 @@ fn Kind.name(k: Kind) -> str {
         .Pattern => "pattern", .Iterator => "iterator", .Expect => "expect",
         .Matcher => "matcher", .Each => "each", .Break => "break",
         .Continue => "continue", .Pending => "pending", .Import => "import",
-        .Short => "short", .Namespace => "namespace", .Mock => "mock", .Date => "date",
+        .Short => "short", .Class => "function", .Namespace => "namespace", .Mock => "mock", .Date => "date",
         .Url => "URL", .Params => "URLSearchParams", .Symbol => "symbol", .Ava => "object",
-        .BunPromise => "Promise",
+        .BunPromise => "Promise", .Stream => "ReadStream", .Png => "PNG", .Buffer => "ArrayBuffer", .Bytes => "Uint8Array", .DataView => "DataView",
     }
 }
 
@@ -123,6 +123,7 @@ struct Machine {
     plan: AssertionPlan = AssertionPlan {},
     logs: Vec<str> = [],
     testing: bool = false,
+    large: bool = false,
     collecting: bool = false,
     prior_scopes: u64 = 0,
     prior_locals: u64 = 0,
@@ -137,6 +138,10 @@ struct Machine {
     bytes: u64 = 16777216,
     depth: u64 = 0,
     identity: u64 = 0,
+    rng: std.rand.Rng = std.rand.seeded(0),
+    buffers: Vec<Vec<u8>> = [],
+    views: Vec<ByteView> = [],
+    map_cursors: Vec<u64> = [],
 }
 
 @inline(always)
@@ -211,6 +216,7 @@ fn Value.primitive(v: Value) -> bool {
 @inline(always)
 fn Value.same(a: Value, b: Value, object_is: bool) -> bool {
     if a.kind != b.kind { return false }
+    if a.kind == Kind.Undefined { return true }
     if a.kind == Kind.Number && object_is {
         if a.number.is_nan() { return b.number.is_nan() }
         if a.number == 0.0 && b.number == 0.0 {
@@ -305,6 +311,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         fail Issue { line: 0, message: "Unsupported comparison of mock state. Compare its calls or results" }
     }
     if a.kind != b.kind { return false }
+    if strict && a.kind == Kind.Object && (a.instance() || b.instance()) && (a.scope != b.scope || a.instance() != b.instance()) { return false }
     if strict && a.null_prototype != b.null_prototype { return false }
     if a.kind == Kind.Pattern {
         return a.text == b.text && a.flags == b.flags && (mode != Equality.Node || heap[a.index].items[0].same(heap[b.index].items[0], true))
@@ -376,6 +383,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         return true
     }
     for i in 0..x.items.len() {
+        if strict && x.items[i].hole() != y.items[i].hole() { return false }
         if !deep_equal(heap, locals, x.items[i], y.items[i], mode, mut budget, mut stack)? { return false }
     }
     for prop in x.properties {
@@ -393,8 +401,35 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     true
 }
 
+// ToUint32 truncates toward zero and wraps modulo 2^32 before a shift.
+// Keep the intermediate in u64 so left shifts cannot overflow.
+fn js_bits(x: f64) -> u64 {
+    if !x.is_finite() { return 0 }
+    let low = x.trunc() % 4294967296.0
+    (if low < 0.0 { low + 4294967296.0 } else { low }).to_u64()
+}
+
+fn signed_bits(bits: u64) -> Value {
+    let low = bits & 0xffffffff
+    number(if low >= 0x80000000 { low.to_f64() - 4294967296.0 } else { low.to_f64() })
+}
+
+fn js_power(x: f64, y: f64) -> Value {
+    if y == 0.0 { return number(1.0) }
+    if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) { return number(std.f64.NAN) }
+    number(x.pow(y))
+}
+
 fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Value fails { Issue } {
     if op == "===" || op == "!==" { return boolean(a.same(b, false) == (op == "===")) }
+    if op == "==" || op == "!=" {
+        let equal = if a.kind == b.kind { a.same(b, false) }
+            else if a.nullish() || b.nullish() { a.nullish() && b.nullish() }
+            else if a.primitive() && b.primitive() { vm.array_number(a, line)? == vm.array_number(b, line)? }
+            else { fail Issue { line, message: "Unsupported loose object comparison" } }
+        return boolean(equal == (op == "=="))
+    }
+    if op == "instanceof" { return vm.instance_of(a, b, line)? }
     if op == "in" { return boolean(vm.property_in(a, b, line)?) }
     if op == "+" && ((a.kind is .Url | .Params) || (b.kind is .Url | .Params)) {
         let left = vm.url_string(a, line)?
@@ -419,6 +454,19 @@ fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Va
         if op == "<=" { return boolean(a.text <= b.text) }
         if op == ">=" { return boolean(a.text >= b.text) }
     }
+    if op is "&" | "|" | "^" | "<<" | ">>" | ">>>" {
+        let left = js_bits(vm.array_number(a, line)?)
+        let right = js_bits(vm.array_number(b, line)?)
+        let shift = right & 31
+        if op == "&" { return signed_bits(left & right) }
+        if op == "|" { return signed_bits(left | right) }
+        if op == "^" { return signed_bits(left ^ right) }
+        if op == "<<" { return signed_bits(left << shift) }
+        if op == ">>>" { return number((left >> shift).to_f64()) }
+        let extended = if left >= 0x80000000 { left | 0xffffffff00000000 } else { left }
+        return signed_bits(extended >> shift)
+    }
+    if op == "**" { return js_power(vm.array_number(a, line)?, vm.array_number(b, line)?) }
     let x = if a.kind == Kind.Number { a.number } else { a.numeric(line)? }
     let y = if b.kind == Kind.Number { b.number } else { b.numeric(line)? }
     if op == "+" { return number(x + y) }

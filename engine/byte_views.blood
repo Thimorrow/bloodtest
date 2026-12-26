@@ -1,0 +1,103 @@
+namespace bloodjs
+
+// Views alias a backing store. Neither a subarray nor a DataView copies it.
+@derive(Copy)
+struct ByteView { buffer: u64, start: u64, size: u64 }
+
+fn Value.byte_view(v: Value) -> bool { v.kind == Kind.Bytes || v.kind == Kind.DataView }
+
+fn Machine.byte_view(mut vm: Machine, kind: Kind, v: ByteView, line: u64) -> Value fails { Issue } {
+    vm.charge(32, line)?
+    vm.views.push(v)
+    Value { kind, index: vm.views.len() - 1 }
+}
+
+priv fn Machine.byte_offset(mut vm: Machine, args: Vec<Value>, i: u64, fallback: u64, line: u64) -> u64 fails { Issue } {
+    if i >= args.len() || args[i].kind == Kind.Undefined { return fallback }
+    let n = vm.array_number(args[i], line)?.trunc()
+    if n.is_nan() { return 0 }
+    if n < 0.0 || n > 9007199254740991.0 { fail vm.node_error(line, "", "Invalid byte offset", "RangeError")? }
+    n.to_u64()
+}
+
+fn Machine.new_bytes(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if name != "ArrayBuffer" && !args.is_empty() && args[0].kind == Kind.Buffer && args.len() <= 3 {
+        let buffer = args[0].index
+        let capacity = vm.buffers[buffer].len()
+        let start = vm.byte_offset(args, 1, 0, line)?
+        if start > capacity { fail vm.node_error(line, "", "Invalid byte offset", "RangeError")? }
+        let size = vm.byte_offset(args, 2, capacity - start, line)?
+        if size > capacity - start { fail vm.node_error(line, "", "Invalid view length", "RangeError")? }
+        let kind = if name == "DataView" { Kind.DataView } else { Kind.Bytes }
+        return vm.byte_view(kind, ByteView { buffer, start, size }, line)?
+    }
+    if name == "DataView" || args.len() > 1 || (!args.is_empty() && !args[0].primitive()) {
+        fail Issue { line, message: "Unsupported $name arguments" }
+    }
+    let size = vm.byte_offset(args, 0, 0, line)?
+    vm.charge(32 + size, line)?
+    let buffer = vm.buffers.len()
+    vm.buffers.push(Vec.filled<u8>(size, 0))
+    if name == "ArrayBuffer" { return Value { kind: Kind.Buffer, index: buffer } }
+    vm.byte_view(Kind.Bytes, ByteView { buffer, start: 0, size }, line)?
+}
+
+fn Machine.byte_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    let v = vm.views[base.index]
+    if key == "buffer" { return Value { kind: Kind.Buffer, index: v.buffer } }
+    if key == "byteOffset" { return number(v.start.to_f64()) }
+    if key == "byteLength" || (key == "length" && base.kind == Kind.Bytes) { return number(v.size.to_f64()) }
+    if base.kind == Kind.Bytes && property_index(key) is .Some(i) {
+        if i >= v.size { return Value {} }
+        return number(vm.buffers[v.buffer][v.start + i].to_f64())
+    }
+    fail Issue { line, message: "Unsupported byte view property '$key'" }
+}
+
+fn Machine.byte_method(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let v = vm.views[base.index]
+    if base.kind == Kind.Bytes && name == "subarray" {
+        let lo = if args.is_empty() { 0u64 } else { clamped_offset(vm.array_offset(args[0], line)?, v.size) }
+        let hi = if args.len() < 2 || args[1].kind == Kind.Undefined { v.size } else { clamped_offset(vm.array_offset(args[1], line)?, v.size) }
+        return vm.byte_view(Kind.Bytes, ByteView { buffer: v.buffer, start: v.start + lo, size: std.num.max(hi, lo) - lo }, line)?
+    }
+    if base.kind == Kind.Bytes && name == "set" && !args.is_empty() && args[0].kind == Kind.Bytes {
+        let source = vm.views[args[0].index]
+        let offset = vm.byte_offset(args, 1, 0, line)?
+        if offset > v.size || source.size > v.size - offset { fail vm.node_error(line, "", "Invalid target range", "RangeError")? }
+        vm.spend_steps(source.size, line)?
+        let start = v.start + offset
+        // Copy from the far end when the destination overlaps the source.
+        let reverse = source.buffer == v.buffer && start > source.start
+        for i in 0..source.size {
+            let j = if reverse { source.size - 1 - i } else { i }
+            let byte = vm.buffers[source.buffer][source.start + j]
+            vm.buffers[v.buffer][start + j] = byte
+        }
+        return Value {}
+    }
+    if base.kind != Kind.DataView { fail Issue { line, message: "Unsupported Uint8Array method '$name'" } }
+    let width = match name {
+        "setFloat64" | "getFloat64" => 8u64,
+        "setFloat32" | "getFloat32" => 4u64,
+        "setUint8" | "getUint8" => 1u64,
+        _ => fail Issue { line, message: "Unsupported DataView method '$name'" },
+    }
+    let at = vm.byte_offset(args, 0, 0, line)?
+    if at > v.size || width > v.size - at { fail vm.node_error(line, "", "Offset outside DataView", "RangeError")? }
+    let write = name.starts_with("set")
+    let order = if write { 2u64 } else { 1u64 }
+    let little = args.len() > order && args[order].truth()
+    let bits = 0u64
+    if write {
+        let n = if args.len() < 2 { std.f64.NAN } else { vm.array_number(args[1], line)? }
+        bits = if width == 8 { n.to_bits() } else if width == 4 { n.to_f32().to_bits().to_u64() } else { js_bits(n) }
+    }
+    for i in 0..width {
+        let j = v.start + at + (if little { i } else { width - i - 1 })
+        if write { vm.buffers[v.buffer][j] = ((bits >> (i * 8)) & 255).to_u8() }
+        else { bits = bits | (vm.buffers[v.buffer][j].to_u64() << (i * 8)) }
+    }
+    if write { return Value {} }
+    number(if width == 8 { std.f64.from_bits(bits) } else if width == 4 { std.f32.from_bits(bits.to_u32()).to_f64() } else { bits.to_f64() })
+}

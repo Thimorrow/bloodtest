@@ -1,5 +1,11 @@
 namespace bloodjs
 
+// Interior holes read as undefined but have no own property. Strip the
+// internal marker whenever an item crosses into ordinary JS evaluation.
+fn array_hole() -> Value { Value { kind: Kind.Undefined, scope: 1 } }
+fn Value.hole(v: Value) -> bool { v.kind == Kind.Undefined && v.scope == 1 }
+fn Value.element(v: Value) -> Value { if v.hole() { Value {} } else { v.clone() } }
+
 fn Machine.data_array(mut vm: Machine, count: u64, line: u64) -> Value fails { Issue } {
     vm.charge(count * 64, line)?
     let result = vm.record(Kind.Array, Record {}, line)?
@@ -22,13 +28,12 @@ priv fn radix_index(text: str, radix: u64) -> f64 {
             _ => return std.f64.NAN,
         }
         if digit >= radix { return std.f64.NAN }
-        // These callers only inspect the sign or clamp to the array length.
-        if n < 9007199254740992.0 { n = n * radix.to_f64() + digit.to_f64() }
+        n = n * radix.to_f64() + digit.to_f64()
     }
     if text.is_empty() { std.f64.NAN } else { n }
 }
 
-priv fn Machine.array_number(mut vm: Machine, value: Value, line: u64) -> f64 fails { Issue } {
+fn Machine.array_number(mut vm: Machine, value: Value, line: u64) -> f64 fails { Issue } {
     if value.kind != Kind.String { return value.numeric(line)? }
     let text = value.text
     vm.spend_steps(text.len(), line)?
@@ -80,7 +85,7 @@ priv fn Machine.array_number(mut vm: Machine, value: Value, line: u64) -> f64 fa
     }
 }
 
-priv fn Machine.array_offset(mut vm: Machine, v: Value, line: u64) -> f64 fails { Issue } {
+fn Machine.array_offset(mut vm: Machine, v: Value, line: u64) -> f64 fails { Issue } {
     let offset = vm.array_number(v, line)?
     if offset.is_nan() { 0.0 } else { offset.trunc() }
 }
@@ -89,7 +94,7 @@ priv fn relative_offset(offset: f64, count: u64) -> f64 {
     if offset < 0.0 { count.to_f64() + offset } else { offset }
 }
 
-priv fn clamped_offset(offset: f64, count: u64) -> u64 {
+fn clamped_offset(offset: f64, count: u64) -> u64 {
     let at = relative_offset(offset, count)
     if at <= 0.0 { return 0 }
     if at >= count.to_f64() { return count }
@@ -105,8 +110,39 @@ priv fn Machine.copy_array_range(mut vm: Machine, result: Value, source: Value, 
     }
 }
 
+// Keep the numeric constructor limited to immediate full initialization.
+// Sparse indexed writes are handled separately by write_ref.
+fn Machine.new_array(mut vm: Machine, args: Vec<Value>, full_fill: bool, line: u64) -> Value fails { Issue } {
+    if args.len() != 1 || args[0].kind != Kind.Number {
+        return vm.record(Kind.Array, Record { items: args.clone() }, line)?
+    }
+    let n = args[0].number
+    if n < 0.0 || n > 4294967295.0 || n.trunc() != n {
+        vm.identity += 1
+        let error = Value { kind: Kind.Error, error_type: ErrorKind.Range, text: "Invalid array length", index: vm.identity }
+        fail Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
+    }
+    if n != 0.0 && !full_fill { fail Issue { line, message: "Sparse arrays require an immediate full fill" } }
+    let count = n.to_u64()
+    let result = vm.data_array(count, line)?
+    for i in 0..count { vm.heap[result.index].items.push(Value {}) }
+    result
+}
+
 fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let count = vm.heap[base.index].items.len()
+    if name == "fill" {
+        let start = if args.len() < 2 { 0u64 } else { clamped_offset(vm.array_offset(args[1], line)?, count) }
+        let end = if args.len() < 3 || args[2].kind == Kind.Undefined { count }
+            else { clamped_offset(vm.array_offset(args[2], line)?, count) }
+        if end <= start { return base.clone() }
+        let value = if args.is_empty() { Value {} } else { args[0].clone() }
+        vm.spend_steps(end - start, line)?
+        vm.charge((end - start) * value.text.len(), line)?
+        if base.index < vm.prior_heap { vm.escaped = true }
+        for i in start..end { vm.heap[base.index].items[i] = value.clone() }
+        return base.clone()
+    }
     if name == "concat" {
         vm.spend_steps(args.len(), line)?
         let total = count
@@ -130,7 +166,7 @@ fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, 
         if at < 0.0 || at >= count.to_f64() { return Value {} }
         let index = at.to_u64()
         vm.charge(vm.heap[base.index].items[index].text.len(), line)?
-        return vm.heap[base.index].items[index].clone()
+        return vm.heap[base.index].items[index].element()
     }
     if name == "slice" {
         let start = if args.is_empty() { 0u64 } else { clamped_offset(vm.array_offset(args[0], line)?, count) }
@@ -156,6 +192,7 @@ fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, 
         let i = if backwards { count - 1 - pos } else { pos }
         vm.tick(line)?
         let item = vm.heap[base.index].items[i]
+        if item.hole() { continue }
         if args.is_empty() {
             if item.kind == Kind.Undefined { return number(i.to_f64()) }
         } else {
@@ -167,7 +204,7 @@ fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, 
     number(-1.0)
 }
 
-priv fn Machine.sort_before(mut vm: Machine, p: Program, callback: Value, a: Value, b: Value, line: u64) -> bool needs { std.sys.Fs } fails { Issue } {
+priv fn Machine.sort_before(mut vm: Machine, p: Program, callback: Value, a: Value, b: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if a.kind == Kind.Undefined { return false }
     if b.kind == Kind.Undefined { return true }
     vm.charge(a.text.len() + b.text.len(), line)?
@@ -175,8 +212,10 @@ priv fn Machine.sort_before(mut vm: Machine, p: Program, callback: Value, a: Val
     vm.array_number(result, line)? < 0.0
 }
 
-fn Machine.sort_array(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+fn Machine.sort_array(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let count = vm.heap[base.index].items.len()
+    vm.spend_steps(count, line)?
+    for item in vm.heap[base.index].items { if item.hole() { fail Issue { line, message: "Sparse sort is unsupported" } } }
     if args.is_empty() || args[0].kind == Kind.Undefined {
         let levels = 64 - count.leading_zeros()
         vm.spend_steps(count * levels, line)?

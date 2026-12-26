@@ -1,0 +1,108 @@
+namespace bloodjs
+
+// Bounded host adapter for the PNG stream interface. Only non-interlaced
+// 8-bit RGBA is supported. Image processing stays in the interpreted module.
+priv fn paeth(a: i64, b: i64, c: i64) -> u64 {
+    let pa = (b - c).abs()
+    let pb = (a - c).abs()
+    let pc = (a + b - 2 * c).abs()
+    if pa <= pb && pa <= pc { a.to_u64() } else if pb <= pc { b.to_u64() } else { c.to_u64() }
+}
+
+priv fn Machine.decode_png(mut vm: Machine, png: Value, bytes: [u8], line: u64) fails { Issue } {
+    if bytes.len() < 33 || std.bytes.load_u32_be(bytes, 0) != 0x89504e47 || std.bytes.load_u32_be(bytes, 4) != 0x0d0a1a0a {
+        fail Issue { line, message: "Invalid PNG signature" }
+    }
+    vm.charge(bytes.len() * 2, line)?
+    vm.spend_steps(bytes.len(), line)?
+    let compressed: Vec<u8> = []
+    let pos = 8u64
+    let width = 0u64
+    let height = 0u64
+    let ended = false
+    let past_data = false
+    while bytes.len() - pos >= 12 {
+        let size = std.bytes.load_u32_be(bytes, pos).to_u64()
+        let tag = std.bytes.load_u32_be(bytes, pos + 4)
+        let start = pos + 8
+        let end = start + size
+        if end + 4 > bytes.len() || std.hash.crc32(bytes[pos + 4..end]) != std.bytes.load_u32_be(bytes, end) {
+            fail Issue { line, message: "Invalid PNG chunk length or CRC" }
+        }
+        if tag == 0x49484452 {
+            if pos != 8 || size != 13 || bytes[start + 8] != 8 || bytes[start + 9] != 6 ||
+                bytes[start + 10] != 0 || bytes[start + 11] != 0 || bytes[start + 12] != 0 {
+                fail Issue { line, message: "Expected non-interlaced RGBA8 PNG" }
+            }
+            width = std.bytes.load_u32_be(bytes, start).to_u64()
+            height = std.bytes.load_u32_be(bytes, start + 4).to_u64()
+            if width == 0 || height == 0 || width * height > 2097152 {
+                fail Issue { line, message: "Invalid or oversized PNG dimensions" }
+            }
+        } else if width == 0 { fail Issue { line, message: "Missing PNG header" } }
+        else if tag == 0x49444154 {
+            if past_data { fail Issue { line, message: "Nonconsecutive PNG data" } }
+            for i in start..end { compressed.push(bytes[i]) }
+        } else if tag == 0x49454e44 {
+            ended = size == 0 && end + 4 == bytes.len()
+            break
+        } else {
+            if (bytes[pos + 4] & 32) == 0 { fail Issue { line, message: "Unsupported critical PNG chunk" } }
+            if !compressed.is_empty() { past_data = true }
+        }
+        pos = end + 4
+    }
+    if !ended || compressed.is_empty() { fail Issue { line, message: "Incomplete PNG" } }
+    let stride = width * 4
+    let expected = (stride + 1) * height
+    vm.charge(expected * 2 + 384, line)?
+    vm.spend_steps(expected, line)?
+    let raw = try {
+        std.compress.deflate.inflate_zlib(compressed.view_of(), std.compress.deflate.Options { max_out: expected, size_hint: expected })?
+    } catch { _ => fail Issue { line, message: "Invalid PNG compression" } }
+    if raw.len() != expected { fail Issue { line, message: "Invalid PNG data length" } }
+    let pixels = Vec.with_capacity<u8>(stride * height)
+    for y in 0..height {
+        let row = y * (stride + 1)
+        let filter = raw[row]
+        for x in 0..stride {
+            let at = pixels.len()
+            let a = if x < 4 { 0u64 } else { pixels[at - 4].to_u64() }
+            let b = if y == 0 { 0u64 } else { pixels[at - stride].to_u64() }
+            let c = if y == 0 || x < 4 { 0u64 } else { pixels[at - stride - 4].to_u64() }
+            let prediction = match filter {
+                0 => 0u64, 1 => a, 2 => b, 3 => (a + b) / 2,
+                4 => paeth(a.to_i64(), b.to_i64(), c.to_i64()),
+                _ => fail Issue { line, message: "Unknown PNG row filter" },
+            }
+            pixels.push(((raw[row + 1 + x].to_u64() + prediction) & 255).to_u8())
+        }
+    }
+    let view = ByteView { buffer: vm.buffers.len(), start: 0, size: pixels.len() }
+    vm.buffers.push(move pixels)
+    let data = vm.byte_view(Kind.Bytes, view, line)?
+    vm.heap[png.index].set_field("width", number(width.to_f64()))
+    vm.heap[png.index].set_field("height", number(height.to_f64()))
+    vm.heap[png.index].set_field("data", move data)
+}
+
+fn Machine.stream_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if name == "node.pipe" && base.kind == Kind.Stream && args.len() == 1 && args[0].kind == Kind.Png &&
+        vm.heap[args[0].index].properties.is_empty() {
+        let path = vm.heap[base.index].items[0].text.clone()
+        if path.contains("\0") { fail Issue { line, message: "Invalid path" } }
+        let bytes = try { std.sys.Fs.read_regular_bounded(std.sys.Fs.resolve(path)?, 2097152)? }
+            catch { _ => fail Issue { line, message: "Cannot read PNG (2 MiB maximum)" } }
+        if args[0].index < vm.prior_heap { vm.escaped = true }
+        vm.decode_png(args[0], bytes.view_of(), line)?
+        return args[0].clone()
+    }
+    if name == "node.on" && base.kind == Kind.Png && args.len() == 2 && args[0].kind == Kind.String &&
+        args[0].text == "parsed" && args[1].kind == Kind.Function && vm.heap[base.index].property("data") is .Some(i) {
+        let data = vm.heap[base.index].properties[i].value.clone()
+        let callback = vm.bound_function(args[1], [base.clone()], line)?
+        let _ = vm.bun_timer(p, "bun.setImmediate", [callback, data], line)?
+        return base.clone()
+    }
+    fail Issue { line, message: "Unsupported PNG stream operation" }
+}
