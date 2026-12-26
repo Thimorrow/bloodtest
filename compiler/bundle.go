@@ -247,6 +247,18 @@ func buildBundleOutputs(entries []string) map[string]*bundle {
 	return buildWithFeatures(entries, nil)
 }
 
+// Keep literal dynamic imports external during the bundle attempt. Active
+// calls need the module loader's namespace cache anyway. Parsing all lazy
+// chunks here would repeat the expensive work even for unused branches.
+var dynamicExternals = api.Plugin{Name: "defer-dynamic", Setup: func(build api.PluginBuild) {
+	build.OnResolve(api.OnResolveOptions{Filter: "^\\.{1,2}/", Namespace: "file"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
+		if a.Kind != api.ResolveJSDynamicImport {
+			return api.OnResolveResult{}, nil
+		}
+		return api.OnResolveResult{Path: a.Path, External: true}, nil
+	})
+}}
+
 func buildWithFeatures(entries []string, supported map[string]bool) map[string]*bundle {
 	start := time.Now()
 	tsconfig := denoTSConfig(entries...)
@@ -261,7 +273,7 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 		plugins = append([]api.Plugin{config.resolvePlugin(sources)}, plugins...)
 		plugins = append(plugins, sources.plugin())
 	} else {
-		plugins = append(plugins, denoImportPlugin)
+		plugins = append(plugins, denoImportPlugin, dynamicExternals)
 	}
 	for i, entry := range entries {
 		if config != nil || strings.Contains(entry, "\n") {
@@ -316,7 +328,7 @@ outputs:
 		}
 		var track bool
 		for _, imp := range output.Imports {
-			if imp.Kind == "dynamic-import" && config != nil {
+			if imp.Kind == "dynamic-import" {
 				// A dynamic edge survived tree shaking. Keep the module loader's
 				// namespace, error and mock semantics for this entry.
 				continue outputs
@@ -507,7 +519,7 @@ func (g *inputGraph) check(m *inputModule) bool {
 		}
 	}
 	for _, imp := range input.Imports {
-		if imp.External && imp.Kind == "dynamic-import" && vitest.Load() != nil {
+		if imp.External && imp.Kind == "dynamic-import" {
 			// A bundle with any such import left in its output was rejected.
 			continue
 		}

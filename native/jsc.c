@@ -68,10 +68,17 @@ static void on_vm_thread(void (*fn)(void *), void *arg) {
 #include "binary.h"
 
 typedef struct {
+  char *path, *source, *error;
+  size_t len;
+  bool track;
+} Deferred;
+
+typedef struct {
   JSStringRef source, url, lowered;
   JSObjectRef factory;
   int async_hooks;
   bool has_async;
+  Deferred *pending;
 } Module;
 
 // A Blood job exclusively owns one VM for the duration of a batch.
@@ -81,7 +88,7 @@ typedef struct {
   JSObjectRef run, factories;
   JSValueRef links;
   Module *modules;
-  size_t count, capacity;
+  size_t count, capacity, deferred;
   int async_hooks;
   int bundled;
   int selector;
@@ -209,7 +216,16 @@ uintptr_t bt_create(void) {
   return (uintptr_t)new_file();
 }
 
+static void discard_pending(Deferred *p) {
+  free(p->source);
+  free(p->path);
+  free(p->error);
+  free(p);
+}
+
 static void discard(Module *m) {
+  if (m->pending)
+    discard_pending(m->pending);
   if (m->source)
     JSStringRelease(m->source);
   if (m->lowered)
@@ -331,14 +347,54 @@ int64_t bt_bundle(File *f, const char *path, size_t n) {
   return f->bundled ? compiled : -1;
 }
 
+// Only delay leaf modules. Nested imports must be discovered by Blood, and
+// any computed compiler inputs must be tracked by the normal graph walker.
+// A conservative false positive here costs just the usual eager transform.
+static bool defer_leaf(File *f, size_t slot, char *path, char *src, size_t len) {
+  const char *ext = strrchr(path, '.');
+  if (slot != f->count || !ext || !len || strstr(path, ".svelte.") ||
+      (strcmp(ext, ".js") && strcmp(ext, ".ts") && strcmp(ext, ".mjs") &&
+       strcmp(ext, ".mts") && strcmp(ext, ".cjs") && strcmp(ext, ".cts")) ||
+      memchr(src, 0, len))
+    return false;
+  char *copy = strndup(src, len);
+  if (!copy)
+    abort();
+  // An escaped identifier could be require. Skip JSX entirely, since its
+  // runtime imports may not occur in the spelling of the source.
+  if (strstr(copy, "import") || strstr(copy, "require") ||
+      strstr(copy, "from") || strchr(copy, '\\')) {
+    free(copy);
+    return false;
+  }
+  Deferred *p = calloc(1, sizeof *p);
+  if (!p)
+    abort();
+  p->path = path;
+  p->source = copy;
+  p->len = len;
+  install(f, slot, path, NULL);
+  f->modules[slot].pending = p;
+  ++f->deferred;
+  return true;
+}
+
+uint64_t bt_deferred(File *f) { return f->deferred; }
+
 // Positive byte count for the JSON import list, negative for diagnostics.
 int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
-                 size_t len) {
+                 size_t len, uint32_t lazy) {
   if (len > INT32_MAX || slot > f->count)
     return error(f, "Invalid module size or slot");
   free(f->text);
   f->text = NULL;
   char *s = strndup(path, n);
+  if (lazy && defer_leaf(f, slot, s, src, len)) {
+    f->text = strdup("[]");
+    if (!f->text)
+      abort();
+    return 2;
+  }
   int async_hooks = 0;
   char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count,
                           &f->text, &async_hooks);
@@ -571,6 +627,32 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
   }
 }
 
+static bool lower_module(Module *m, char **error);
+
+// Run Go on its own stack. This worker never enters a JS context, and
+// the caller joins it before using the newly installed source.
+static void compile_deferred(void *opaque) {
+  Module *m = opaque;
+  Deferred *p = m->pending;
+  char *imports = NULL;
+  int hooks = 0;
+  char *code = bt_compile(p->path, p->source, (int)p->len, 0, &imports, &hooks);
+  if (!code) {
+    p->error = imports;
+    return;
+  }
+  if (hooks || strcmp(imports, "[]")) {
+    p->error = strdup("Unexpected dependency in a deferred leaf module");
+  } else {
+    m->source = (JSStringRef)bt_prepare_source(code);
+    m->has_async = strstr(code, "async") != NULL;
+    if (p->track)
+      lower_module(m, &p->error);
+  }
+  free(imports);
+  free(code);
+}
+
 // Factories live only in their file's realm. A module that is never imported
 // at run time (a lazy import or a mock) needs no JavaScriptCore compilation.
 // The compiler thread still validates source and owns all Go calls.
@@ -578,6 +660,21 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
   Module *m = &f->modules[index];
   if (m->factory)
     return m->factory;
+  if (m->pending) {
+    Deferred *p = m->pending;
+    if (!p->error) {
+      p->track = f->async_hooks;
+      wait_task(start_task(compile_deferred, m));
+      --f->deferred;
+    }
+    if (p->error) {
+      JSValueRef reason = text_value(f->ctx, p->error);
+      *err = JSObjectMakeError(f->ctx, 1, &reason, NULL);
+      return NULL;
+    }
+    discard_pending(p);
+    m->pending = NULL;
+  }
   JSStringRef code = f->async_hooks && m->lowered ? m->lowered : m->source;
   JSObjectRef fn = function(f->ctx, code, m->url, 2,
                             (const char *[]){"api", "console"}, err);
@@ -613,7 +710,7 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   JSGlobalContextRef ctx = f->ctx;
   if (!f->run)
     return error(f, "Could not initialize JavaScriptCore");
-  bool lazy = f->count >= 16;
+  bool lazy = f->deferred || f->count >= 16;
   if (!lazy)
     for (size_t i = 0; i < f->count; ++i)
       if (!make_factory(f, i, &err))
@@ -735,6 +832,23 @@ static void renew(void *opaque) {
   boot(opaque);
 }
 
+static bool lower_module(Module *m, char **error) {
+  if (m->lowered || !m->has_async)
+    return true;
+  size_t cap = JSStringGetMaximumUTF8CStringSize(m->source);
+  char *source = malloc(cap);
+  if (!source || !JSStringGetUTF8CString(m->source, source, cap))
+    abort();
+  char *code = bt_lower_async(source, error);
+  free(source);
+  if (*error)
+    return false;
+  m->lowered = code ? JSStringCreateWithUTF8CString(code)
+                    : JSStringRetain(m->source);
+  free(code);
+  return true;
+}
+
 // Only the module loader discovers async_hooks after compiling individual
 // files. Keep both versions across edits. Switching modes in a hot VM also
 // invalidates cached factories and any saved references to Promise.then.
@@ -747,22 +861,9 @@ static bool prepare_context(File *f) {
   f->async_hooks = track;
   if (!track)
     return true;
-  for (size_t i = 0; i < f->count; i++) {
-    Module *m = &f->modules[i];
-    if (m->lowered || !m->has_async)
-      continue;
-    size_t cap = JSStringGetMaximumUTF8CStringSize(m->source);
-    char *source = malloc(cap);
-    if (!source || !JSStringGetUTF8CString(m->source, source, cap))
-      abort();
-    char *code = bt_lower_async(source, &f->text);
-    free(source);
-    if (f->text)
+  for (size_t i = 0; i < f->count; i++)
+    if (!lower_module(&f->modules[i], &f->text))
       return false;
-    m->lowered = code ? JSStringCreateWithUTF8CString(code)
-                      : JSStringRetain(m->source);
-    free(code);
-  }
   return true;
 }
 

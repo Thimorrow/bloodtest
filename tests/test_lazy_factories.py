@@ -36,6 +36,31 @@ class ModuleFactories(ViteProject, unittest.TestCase):
         """
         self.write("one.test.ts", self.source)
 
+    def test_one_shot_transforms_only_the_lazy_leaves_that_run(self):
+        def invoke(want_status=0):
+            p = subprocess.run(
+                [BIN, "--native", "--json"], cwd=self.root, env=self.env, check=False,
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(p.returncode, want_status, p)
+            report = json.loads(p.stdout)
+            self.assertEqual((report["engine"], report["passed"], report["failed"]),
+                             ("blood", 1 - want_status, want_status), report)
+            return report
+
+        # Five unique imports, a registry and an entry, with two reads of
+        # each namespace. Both the registry and entry always run.
+        self.assertEqual(invoke()["compiled"], 7)
+        self.write("part10.ts", "export const broken = ;")
+        self.assertEqual(invoke()["compiled"], 7)
+        self.write("one.test.ts", self.source.replace("[23,1,16,5,0]", "[10]"))
+        self.assertIn("part10.ts", invoke(1)["errors"][0])
+        self.write("part10.ts", "export const value = 10")
+        self.assertEqual(invoke()["compiled"], 3)
+        self.write("part10.ts", "export {value} from './shared'")
+        self.write("shared.ts", "export const value = 10")
+        self.assertEqual(invoke()["compiled"], 4)
+
     def test_change_failure_repair_and_registry_resize(self):
         self.cli()
         batch = self.session()

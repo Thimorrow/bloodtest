@@ -35,7 +35,7 @@ func (p *prefetcher) imports(path, info string) {
 		}
 	}
 	for _, spec := range specs {
-		if strings.HasPrefix(spec, compilerProbe) {
+		if strings.HasPrefix(spec, compilerProbe) || (len(specs) >= 8 && strings.HasPrefix(spec, deferredEdge)) {
 			continue
 		}
 		spec = strings.TrimPrefix(spec, deferredEdge)
