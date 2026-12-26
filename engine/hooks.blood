@@ -1,0 +1,247 @@
+namespace bloodjs
+
+// Collection is depth first. A suite owns a contiguous range of selected
+// cases, even if its first hook is registered after its last child.
+struct Suite {
+    name: str = "",
+    skip: bool = false,
+    start: u64 = 0,
+    end: u64 = 0,
+    children: Vec<Suite> = [],
+    before_all: Vec<Value> = [],
+    after_all: Vec<Value> = [],
+    before_each: Vec<Value> = [],
+    after_each: Vec<Value> = [],
+}
+
+fn hook_name(name: str) -> bool {
+    name == "beforeAll" || name == "afterAll" || name == "beforeEach" || name == "afterEach"
+}
+
+fn Machine.selected(vm: Machine, label: str) -> bool {
+    !vm.suite.skip && (vm.filter.is_empty() || label.contains(vm.filter))
+}
+
+fn Machine.register_hook(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) fails { Issue } {
+    if !vm.collecting { fail Issue { line, message: "Cannot register hooks after collection" } }
+    if args.len() != 1 || args[0].kind != "function" || p.nodes[args[0].index].children.len() != 1 {
+        fail Issue { line, message: "$name needs a zero-argument function" }
+    }
+    vm.charge(72, line)?
+    match name {
+        "beforeAll" => vm.suite.before_all.push(args[0].clone()),
+        "afterAll" => vm.suite.after_all.push(args[0].clone()),
+        "beforeEach" => vm.suite.before_each.push(args[0].clone()),
+        _ => vm.suite.after_each.push(args[0].clone()),
+    }
+}
+
+fn Machine.describe(mut vm: Machine, p: Program, label: str, callback: Value, skip: bool, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let child = Suite { name: "$label > ", start: vm.cases.len(), skip: skip || vm.suite.skip }
+    let parent = std.mem.replace(mut vm.suite, move child)
+    defer {
+        let group = std.mem.replace(mut vm.suite, move parent)
+        group.end = vm.cases.len()
+        // Leave ordinary describes on the flat case path.
+        if group.start < group.end && (!group.children.is_empty() || !group.before_all.is_empty() ||
+            !group.after_all.is_empty() || !group.before_each.is_empty() || !group.after_each.is_empty()) {
+            vm.suite.children.push(group)
+        }
+    }
+    let result = vm.call(p, callback, [], line)?
+    if result.kind == "object" && vm.heap[result.index].property("then").is_some() {
+        fail Issue { line, message: "async describe is unsupported" }
+    }
+}
+
+@derive(Copy)
+priv struct EachHooks { before_each: view Vec<Value>, after_each: view Vec<Value> }
+
+struct TestRun {
+    program: view Program,
+    prefix: view str,
+    vm: Machine,
+    remaining: u64 = 20000000,
+    stopped: bool = false,
+}
+
+fn TestRun.execute(mut run: TestRun, mut r: Results) needs { std.sys.Fs } {
+    if run.vm.cases.is_empty() { return }
+    // Registration is closed. Borrow callbacks and rows directly while
+    // their captured scopes and objects stay in the mutable VM.
+    let cases = std.mem.take(mut run.vm.cases)
+    let suite = std.mem.replace(mut run.vm.suite, Suite {})
+    suite.end = cases.len()
+    run.group(mut r, cases, suite, [])
+}
+
+// A setup callback can return a closure. Keep its region until teardown,
+// then reclaim it unless a write to shared state kept the graph alive.
+@derive(Copy)
+priv struct Mark { scopes: u64, locals: u64, heap: u64, bytes: u64, escaped: bool, retained: u64 }
+
+priv fn Machine.begin_callbacks(mut vm: Machine) -> Mark {
+    let saved = Mark {
+        scopes: vm.prior_scopes, locals: vm.prior_locals, heap: vm.prior_heap,
+        bytes: vm.bytes, escaped: vm.escaped, retained: vm.retained,
+    }
+    vm.prior_scopes = vm.scopes.len()
+    vm.prior_locals = vm.locals.len()
+    vm.prior_heap = vm.heap.len()
+    vm.escaped = false
+    vm.retained = 0
+    saved
+}
+
+priv fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
+    if !keep && !vm.escaped {
+        if vm.captured > vm.prior_scopes { vm.captured = vm.prior_scopes }
+        vm.scopes.truncate(vm.prior_scopes)
+        vm.locals.truncate(vm.prior_locals)
+        vm.heap.truncate(vm.prior_heap)
+        if vm.retained <= saved.bytes { vm.bytes = saved.bytes - vm.retained }
+    }
+    vm.prior_scopes = saved.scopes
+    vm.prior_locals = saved.locals
+    vm.prior_heap = saved.heap
+    vm.escaped = vm.escaped || saved.escaped
+    vm.retained += saved.retained
+}
+
+priv fn TestRun.invoke(mut run: TestRun, callback: Value, args: Vec<Value>, setup: bool = false) -> Option<Value> needs { std.sys.Fs } fails { Issue } {
+    if run.remaining == 0 || run.vm.bytes == 0 { fail Issue { line: 0, message: "File resource limit exceeded" } }
+    let allowance = if run.remaining < 2000000 { run.remaining } else { 2000000u64 }
+    let saved = run.vm.begin_callbacks()
+    let keep = false
+    run.vm.steps = allowance
+    defer {
+        run.vm.end_callbacks(saved, keep)
+        // Even an empty hook can be repeated across many table rows.
+        run.remaining -= if run.vm.steps == allowance { 1u64 } else { allowance - run.vm.steps }
+    }
+    let returned = run.vm.call(run.program, callback, args, 0, true)?
+    if returned.kind == "object" && run.vm.heap[returned.index].property("then").is_some() {
+        fail Issue { line: run.program.nodes[callback.index].line, message: "Returned thenables are unsupported" }
+    }
+    // Matcher methods and table registrars are callable too. Dropping one
+    // returned by setup could silently skip a failing cleanup.
+    if setup && (returned.kind == "function" || returned.kind == "matcher" || returned.kind == "each" ||
+        (returned.kind == "builtin" && returned.text != "Math" && returned.text != "console")) {
+        run.vm.charge(72, 0)?
+        keep = true
+        return .Some(returned)
+    }
+    .None
+}
+
+priv fn TestRun.setup(mut run: TestRun, hooks: Vec<Value>, mut cleanups: Vec<Value>) needs { std.sys.Fs } fails { Issue } {
+    let args: Vec<Value> = []
+    for i in 0..hooks.len() {
+        if run.invoke(hooks[i], args, true)? is .Some(cleanup) { cleanups.push(cleanup) }
+    }
+}
+
+// A failing teardown can produce a diagnostic for every hook on every row.
+// Account for the stored messages just as we do for console output.
+priv fn TestRun.diagnostic(mut run: TestRun, mut r: Results, move message: str) {
+    let cost = message.len() + 24
+    run.vm.retained += cost
+    try {
+        run.vm.charge(cost, 0)?
+        r.errors.push(message)
+    } catch {
+        e => r.errors.push("${run.prefix}${e.description()}"),
+    }
+}
+
+priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str, hooks: Vec<Value>, reverse: bool) needs { std.sys.Fs } {
+    for i in 0..hooks.len() {
+        let index = if reverse { hooks.len() - 1 - i } else { i }
+        try {
+            let _ = run.invoke(hooks[index], [])?
+        } catch {
+            e => {
+                run.diagnostic(mut r, "${run.prefix}$name$phase: ${e.description()}")
+                if run.remaining == 0 || run.vm.bytes == 0 { break }
+            },
+        }
+    }
+}
+
+priv fn TestRun.test_case(mut run: TestRun, mut r: Results, item: Case, chain: Vec<EachHooks>) needs { std.sys.Fs } {
+    if chain.is_empty() {
+        try {
+            let _ = run.invoke(item.callback, item.args)?
+            r.passed += 1
+        } catch {
+            e => r.failure("${run.prefix}${item.name}: ${e.description()}"),
+        }
+        return
+    }
+    let before = run.vm.begin_callbacks()
+    defer run.vm.end_callbacks(before)
+    let previous = r.errors.len()
+    let cleanups: Vec<Value> = []
+    let setup = true
+    try {
+        for group in chain { run.setup(group.before_each, mut cleanups)? }
+        setup = false
+        let _ = run.invoke(item.callback, item.args)?
+    } catch {
+        e => {
+            let phase = if setup { " (beforeEach)" } else { "" }
+            run.diagnostic(mut r, "${run.prefix}${item.name}$phase: ${e.description()}")
+        },
+    }
+    for i in 0..chain.len() {
+        run.teardown(mut r, item.name, " (afterEach)", chain[chain.len() - 1 - i].after_each, false)
+    }
+    run.teardown(mut r, item.name, " (afterEach)", cleanups, true)
+    if previous == r.errors.len() { r.passed += 1 } else { r.failed += 1 }
+}
+
+priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite: Suite, parents: Vec<EachHooks>) needs { std.sys.Fs } {
+    let before = run.vm.begin_callbacks()
+    defer run.vm.end_callbacks(before)
+    let failed = r.failed
+    let cleanups: Vec<Value> = []
+    defer {
+        let previous = r.errors.len()
+        run.teardown(mut r, suite.name, "afterAll", suite.after_all, false)
+        run.teardown(mut r, suite.name, "afterAll", cleanups, true)
+        if previous != r.errors.len() && r.failed == failed { r.failed += 1 }
+    }
+    if !suite.before_all.is_empty() {
+        try {
+            run.setup(suite.before_all, mut cleanups)?
+        } catch {
+            e => {
+                run.diagnostic(mut r, "${run.prefix}${suite.name}beforeAll: ${e.description()}")
+                r.failed += suite.end - suite.start
+                return
+            },
+        }
+    }
+    let chain = parents.clone()
+    if !suite.before_each.is_empty() || !suite.after_each.is_empty() {
+        chain.push(EachHooks { before_each: suite.before_each, after_each: suite.after_each })
+    }
+    let i = suite.start
+    let child = 0u64
+    while i < suite.end && !run.stopped {
+        if run.remaining == 0 || run.vm.bytes == 0 {
+            r.failure("${run.prefix}File resource limit exceeded")
+            r.skipped += cases.len() - i
+            run.stopped = true
+            break
+        }
+        if child < suite.children.len() && suite.children[child].start == i {
+            run.group(mut r, cases, suite.children[child], chain)
+            i = suite.children[child].end
+            child += 1
+        } else {
+            run.test_case(mut r, cases[i], chain)
+            i += 1
+        }
+    }
+}

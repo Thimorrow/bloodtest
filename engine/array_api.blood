@@ -1,0 +1,224 @@
+namespace bloodjs
+
+fn Machine.data_array(mut vm: Machine, count: u64, line: u64) -> Value fails { Issue } {
+    vm.charge(count * 64, line)?
+    let result = vm.record("array", Record {}, line)?
+    vm.heap[result.index].items = Vec.with_capacity<Value>(count)
+    result
+}
+
+priv fn number_space(ch: std.text.Char) -> bool {
+    ch == 0xfeff || (ch != 0x85 && std.text.is_whitespace(ch))
+}
+
+priv fn radix_index(text: str, radix: u64) -> f64 {
+    let n: f64 = 0.0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit = match b {
+            _ if b >= '0' && b <= '9' => (b - '0').to_u64(),
+            _ if b >= 'a' && b <= 'f' => (b - 'a').to_u64() + 10,
+            _ if b >= 'A' && b <= 'F' => (b - 'A').to_u64() + 10,
+            _ => return std.f64.NAN,
+        }
+        if digit >= radix { return std.f64.NAN }
+        // These callers only inspect the sign or clamp to the array length.
+        if n < 9007199254740992.0 { n = n * radix.to_f64() + digit.to_f64() }
+    }
+    if text.is_empty() { std.f64.NAN } else { n }
+}
+
+priv fn Machine.array_number(mut vm: Machine, value: Value, line: u64) -> f64 fails { Issue } {
+    if value.kind != "string" { return value.numeric(line)? }
+    let text = value.text
+    vm.spend_steps(text.len(), line)?
+    let start = 0u64
+    let end = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let ch = std.text.decode_char(text, at)
+        at += ch.len
+        if number_space(ch.c) {
+            if start == end { start = at; end = at }
+        } else { end = at }
+    }
+    if start == end { return 0.0 }
+    let s = text[start..end]
+    if s == "Infinity" || s == "+Infinity" { return std.f64.INFINITY }
+    if s == "-Infinity" { return std.f64.NEG_INFINITY }
+    if s.byte(0) == '0' && s.len() >= 2 {
+        let radix = match s.byte(1) {
+            'x' | 'X' => 16u64,
+            'o' | 'O' => 8u64,
+            'b' | 'B' => 2u64,
+            _ => 0u64,
+        }
+        if radix != 0 { return radix_index(s[2..s.len()], radix) }
+    }
+    // The standard parser also accepts non-JS spellings such as "inf".
+    let pos = if s.byte(0) == '+' || s.byte(0) == '-' { 1u64 } else { 0u64 }
+    let whole = pos
+    while std.text.is_ascii_digit(lex_byte(s, pos)) { pos += 1 }
+    let digits = pos - whole
+    if lex_byte(s, pos) == '.' {
+        pos += 1
+        let fraction = pos
+        while std.text.is_ascii_digit(lex_byte(s, pos)) { pos += 1 }
+        digits += pos - fraction
+    }
+    if digits == 0 { return std.f64.NAN }
+    if lex_byte(s, pos) == 'e' || lex_byte(s, pos) == 'E' {
+        pos += 1
+        if lex_byte(s, pos) == '+' || lex_byte(s, pos) == '-' { pos += 1 }
+        let exponent = pos
+        while std.text.is_ascii_digit(lex_byte(s, pos)) { pos += 1 }
+        if pos == exponent { return std.f64.NAN }
+    }
+    if pos != s.len() { return std.f64.NAN }
+    try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail Issue { line, message: "Unsupported numeric string in array operation" },
+    }
+}
+
+priv fn Machine.array_offset(mut vm: Machine, v: Value, line: u64) -> f64 fails { Issue } {
+    let offset = vm.array_number(v, line)?
+    if offset.is_nan() { 0.0 } else { offset.trunc() }
+}
+
+priv fn relative_offset(offset: f64, count: u64) -> f64 {
+    if offset < 0.0 { count.to_f64() + offset } else { offset }
+}
+
+priv fn clamped_offset(offset: f64, count: u64) -> u64 {
+    let at = relative_offset(offset, count)
+    if at <= 0.0 { return 0 }
+    if at >= count.to_f64() { return count }
+    at.to_u64()
+}
+
+priv fn Machine.copy_array_range(mut vm: Machine, result: Value, source: Value, start: u64, end: u64, line: u64) fails { Issue } {
+    vm.spend_steps(end - start, line)?
+    for i in start..end {
+        vm.charge(vm.heap[source.index].items[i].text.len(), line)?
+        let item = vm.heap[source.index].items[i].clone()
+        vm.heap[result.index].items.push(item)
+    }
+}
+
+fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let count = vm.heap[base.index].items.len()
+    if name == "concat" {
+        vm.spend_steps(args.len(), line)?
+        let total = count
+        for arg in args { total += if arg.kind == "array" { vm.heap[arg.index].items.len() } else { 1u64 } }
+        let result = vm.data_array(total, line)?
+        vm.copy_array_range(result, base, 0, count, line)?
+        for arg in args {
+            if arg.kind == "array" {
+                vm.copy_array_range(result, arg, 0, vm.heap[arg.index].items.len(), line)?
+            } else {
+                vm.charge(arg.text.len(), line)?
+                vm.heap[result.index].items.push(arg.clone())
+            }
+        }
+        return result
+    }
+
+    if name == "at" {
+        let offset = if args.is_empty() { 0.0 } else { vm.array_offset(args[0], line)? }
+        let at = relative_offset(offset, count)
+        if at < 0.0 || at >= count.to_f64() { return Value {} }
+        let index = at.to_u64()
+        vm.charge(vm.heap[base.index].items[index].text.len(), line)?
+        return vm.heap[base.index].items[index].clone()
+    }
+    if name == "slice" {
+        let start = if args.is_empty() { 0u64 } else { clamped_offset(vm.array_offset(args[0], line)?, count) }
+        let end = if args.len() < 2 || args[1].kind == "undefined" { count }
+            else { clamped_offset(vm.array_offset(args[1], line)?, count) }
+        let stop = if end < start { start } else { end }
+        let result = vm.data_array(stop - start, line)?
+        vm.copy_array_range(result, base, start, stop, line)?
+        return result
+    }
+    if count == 0 { return number(-1.0) }
+    let start = if args.len() < 2 { 0u64 } else { clamped_offset(vm.array_offset(args[1], line)?, count) }
+    for i in start..count {
+        vm.tick(line)?
+        let item = vm.heap[base.index].items[i]
+        if args.is_empty() {
+            if item.kind == "undefined" { return number(i.to_f64()) }
+        } else {
+            let needle = args[0]
+            if item.kind == needle.kind && item.text.len() == needle.text.len() { vm.spend_steps(item.text.len(), line)? }
+            if item.same(needle, false) { return number(i.to_f64()) }
+        }
+    }
+    number(-1.0)
+}
+
+priv fn Machine.sort_before(mut vm: Machine, p: Program, callback: Value, a: Value, b: Value, line: u64) -> bool needs { std.sys.Fs } fails { Issue } {
+    if a.kind == "undefined" { return false }
+    if b.kind == "undefined" { return true }
+    vm.charge(a.text.len() + b.text.len(), line)?
+    let result = vm.call(p, callback, [a.clone(), b.clone()], line)?
+    vm.array_number(result, line)? < 0.0
+}
+
+fn Machine.sort_array(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let count = vm.heap[base.index].items.len()
+    if args.is_empty() || args[0].kind == "undefined" {
+        let levels = 64 - count.leading_zeros()
+        vm.spend_steps(count * levels, line)?
+        if count > 1 {
+            vm.charge(64 * count, line)?
+            for item in vm.heap[base.index].items {
+                vm.spend_steps(item.text.len() * levels, line)?
+                vm.charge(item.text.len(), line)?
+            }
+        }
+        return vm.array_change(base, "sort", [], line)?
+    }
+    let callback = args[0]
+    if callback.kind != "function" || p.nodes[callback.index].op == "async_arrow" {
+        fail Issue { line, message: "Expected a synchronous sort comparator" }
+    }
+    if count < 2 { return base.clone() }
+    vm.spend_steps(2 * count, line)?
+    vm.charge(count * (64 + 16), line)?
+    for item in vm.heap[base.index].items { vm.charge(2 * item.text.len(), line)? }
+    let items = vm.heap[base.index].items.clone()
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0..count { order.push(i) }
+    let scratch = Vec.filled<u64>(count, 0)
+
+    // Merge stable runs over the snapshot. The comparator can mutate the
+    // receiver or grow vm.heap. Commit only after every comparison succeeds.
+    let width = 1u64
+    while width < count {
+        vm.spend_steps(count, line)?
+        let start = 0u64
+        while start < count {
+            let mid = std.num.min(start + width, count)
+            let end = std.num.min(mid + width, count)
+            let left = start
+            let right = mid
+            for dest in start..end {
+                if right < end && (left == mid || vm.sort_before(p, callback, items[order[right]], items[order[left]], line)?) {
+                    scratch[dest] = order[right]
+                    right += 1
+                } else {
+                    scratch[dest] = order[left]
+                    left += 1
+                }
+            }
+            start = end
+        }
+        std.mem.swap(mut order, mut scratch)
+        width *= 2
+    }
+    // The supported array writes cannot shrink the receiver. Leave any
+    // elements appended by a callback beyond the original range in place.
+    for i in 0..count { vm.heap[base.index].items[i] = items[order[i]].clone() }
+    base.clone()
+}

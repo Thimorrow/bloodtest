@@ -55,18 +55,55 @@ priv fn LexCursor.skip_trivia(mut pos: LexCursor, s: str) fails { Issue } {
     }
 }
 
-priv fn LexCursor.digits(mut pos: LexCursor, s: str) {
-    while std.text.is_ascii_digit(lex_byte(s, pos.at)) { pos.at += 1 }
+priv fn LexCursor.digits(mut pos: LexCursor, s: str) fails { Issue } {
+    while std.text.is_ascii_digit(lex_byte(s, pos.at)) {
+        pos.at += 1
+        if lex_byte(s, pos.at) == '_' {
+            pos.at += 1
+            if !std.text.is_ascii_digit(lex_byte(s, pos.at)) { fail Issue { line: pos.line, message: "Invalid numeric separator" } }
+        }
+    }
 }
 
-priv fn LexCursor.number(mut pos: LexCursor, s: str) fails { Issue } {
-    if s.byte(pos.at) == '0' && std.text.is_ascii_digit(lex_byte(s, pos.at + 1)) {
-        fail Issue { line: pos.line, message: "Unsupported leading zero in number" }
+// Convert a radix literal to decimal once, before the interpreter and
+// emitters parse it. Never silently wrap literals too wide for this path.
+priv fn LexCursor.radix_number(mut pos: LexCursor, s: str, radix: u64) -> str fails { Issue } {
+    pos.at += 2
+    let value = 0u64
+    let digit = false
+    while pos.at < s.len() {
+        let b = s.byte(pos.at)
+        if digit && b == '_' {
+            digit = false
+            pos.at += 1
+            continue
+        }
+        let .Some(d) = std.enc.hex_nibble(b) else { break }
+        if d.to_u64() >= radix { fail Issue { line: pos.line, message: "Invalid digit in numeric literal" } }
+        if value > (std.u64.MAX - d.to_u64()) / radix { fail Issue { line: pos.line, message: "Radix literal exceeds 64 bits" } }
+        value = value * radix + d.to_u64()
+        digit = true
+        pos.at += 1
     }
-    pos.digits(s)
+    if !digit || lex_id_start(lex_byte(s, pos.at)) { fail Issue { line: pos.line, message: "Invalid radix literal" } }
+    "$value"
+}
+
+priv fn LexCursor.number(mut pos: LexCursor, s: str) -> str fails { Issue } {
+    let start = pos.at
+    if s.byte(pos.at) == '0' {
+        let prefix = lex_byte(s, pos.at + 1)
+        if prefix == 'x' || prefix == 'X' { return pos.radix_number(s, 16)? }
+        if prefix == 'b' || prefix == 'B' { return pos.radix_number(s, 2)? }
+        if prefix == 'o' || prefix == 'O' { return pos.radix_number(s, 8)? }
+        if prefix == '_' || std.text.is_ascii_digit(prefix) {
+            fail Issue { line: pos.line, message: "Unsupported leading zero in number" }
+        }
+    }
+    pos.digits(s)?
     if lex_byte(s, pos.at) == '.' {
         pos.at += 1
-        pos.digits(s)
+        pos.digits(s)?
     }
     let b = lex_byte(s, pos.at)
     if b == 'e' || b == 'E' {
@@ -76,11 +113,13 @@ priv fn LexCursor.number(mut pos: LexCursor, s: str) fails { Issue } {
         if !std.text.is_ascii_digit(lex_byte(s, pos.at)) {
             fail Issue { line: pos.line, message: "Expected digits in exponent" }
         }
-        pos.digits(s)
+        pos.digits(s)?
     }
     if lex_id_start(lex_byte(s, pos.at)) {
         fail Issue { line: pos.line, message: "Invalid or unsupported numeric literal" }
     }
+    let token = s[start..pos.at].clone()
+    if token.contains("_") { token.replace("_", "") } else { token }
 }
 
 priv fn LexCursor.hex_escape(mut pos: LexCursor, s: str, width: u64) -> u32 fails { Issue } {
@@ -194,12 +233,21 @@ priv fn lex_operator(s: str, at: u64) -> u64 {
     }
 }
 
+// 'default' after 'export' starts an expression. Elsewhere it may be a
+// property name, which is an operand.
+priv fn export_default(tokens: Vec<Token>) -> bool {
+    let n = tokens.len()
+    if n < 2 || tokens[n - 1].kind != "id" || tokens[n - 1].text != "default" { return false }
+    if tokens[n - 2].kind != "id" || tokens[n - 2].text != "export" { return false }
+    n == 2 || tokens[n - 3].kind != "op" || (tokens[n - 3].text != "." && tokens[n - 3].text != "?.")
+}
+
 // A slash after an operand is division. Only accept literals where a new
 // expression starts. An ambiguous slash will be rejected by the parser.
 priv fn pattern_position(tokens: Vec<Token>) -> bool {
     if tokens.is_empty() { return true }
     let prev = tokens[tokens.len() - 1]
-    if prev.kind == "id" { return prev.text == "return" || prev.text == "throw" }
+    if prev.kind == "id" { return prev.text == "return" || prev.text == "throw" || export_default(tokens) }
     if prev.kind != "op" { return false }
     for op in ["=", "(", "[", ",", "!", ":", "?", "=>", "&&", "||"] {
         if prev.text == op { return true }
@@ -258,7 +306,7 @@ priv fn template_after_statement(tokens: Vec<Token>, close: str) -> bool {
 // A synthetic '(' after an operand would turn a tagged template into a
 // function call. Keywords used as property names are operands too.
 priv fn template_tag(tokens: Vec<Token>) -> bool {
-    if tokens.is_empty() { return false }
+    if tokens.is_empty() || export_default(tokens) { return false }
     let i = tokens.len() - 1
     let prev = tokens[i]
     if prev.kind == "id" {
@@ -355,8 +403,9 @@ priv fn LexCursor.scan(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, 
             }
             "id"
         } else if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(lex_byte(source, start + 1))) {
-            pos.number(source)?
-            "num"
+            let text = pos.number(source)?
+            tokens.push(Token { kind: "num", text, line })
+            continue
         } else {
             let width = lex_operator(source, start)
             if width == 0 {
@@ -427,6 +476,12 @@ test "lexer takes the longest JS operator" {
     assert adjacent[1].text == "?" && adjacent[2].text == ".5"
 }
 
+test "numeric separators and radix literals normalize before lowering" {
+    let tokens = tokenize("0xFF_ff 0o7_0 0B10_10 1_000.0_25e+0_1")?
+    assert tokens[0].text == "65535" && tokens[1].text == "56"
+    assert tokens[2].text == "10" && tokens[3].text == "1000.025e+01"
+}
+
 test "lexer decodes escapes and preserves comment markers in strings" {
     let tokens = tokenize(r#"'It\'s // /* */' "a\"\\\/\b\f\n\r\t\v\0" 'Grüße\x21\u0020\uD83D\uDE04\u{1F604}'"#)?
     assert tokens.len() == 4
@@ -460,7 +515,8 @@ test "template lowering keeps the original lines of fragments and expressions" {
 test "lexer reports malformed and unsupported input at its source line" {
     for bad in [
         "@", "`x", "tag`x`", r#"`${}`"#, r#"`${1"#, r#"`${1) + (2}`"#,
-        "😄", "/*\n", "'open", "\"bad\n\"", "'tail\\", "1e", "1E-", "1a", "0x10", "01", "1_2", "2n", "'\\01'", "'\\xZ0'", "'\\u123'", "'\\u{}'", "'\\u{110000}'", "'\\uD800'", "'\\uD800\\u1234'", "'\\uDC00'", ] {
+        "😄", "/*\n", "'open", "\"bad\n\"", "'tail\\", "1e", "1E-", "1a", "01", "2n", "'\\01'", "'\\xZ0'", "'\\u123'", "'\\u{}'", "'\\u{110000}'", "'\\uD800'", "'\\uD800\\u1234'", "'\\uDC00'",
+        "0x", "0x_F", "0x1_g", "0o8", "0b102", "0b_10", "0x1ffffffffffffffff", "0_1", "1_", "1__2", "1_.2", "1._2", "1e_1", "1e2_", ] {
         let line = try { let _ = tokenize("// test\r\n$bad")?; 0u64 } catch {
             Issue { line, message, .. } => {
                 assert !message.is_empty()

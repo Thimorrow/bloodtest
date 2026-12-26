@@ -1,0 +1,131 @@
+namespace bloodjs
+
+// Resolve only bare package names and exact public subpaths. Keep resolution
+// relative to the importing file, including for a dependency of a dependency.
+priv fn package_part(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.contains("\\") || path.contains("%") ||
+        path.contains("#") || path.contains("?") || path.contains(":") ||
+        path.contains("\0") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part == "node_modules" { return false }
+    }
+    true
+}
+
+// Fs.stat reports the link itself. Follow workspace and package-manager
+// symlinks before checking eligibility, and key module instances by real path.
+fn source_file(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = std.sys.Fs.stat(path)?.kind
+    if kind != .File && kind != .Symlink { return .None }
+    let target = std.sys.Fs.resolve(path)?
+    if kind == .Symlink && std.sys.Fs.stat(target)?.kind != .File { return .None }
+    .Some(target)
+}
+
+priv fn package_error(spec: str, reason: str) -> Issue {
+    Issue { line: 0, message: "$reason for package '$spec'" }
+}
+
+// Condition order matters. A nested object without a matching condition
+// may fall through to a sibling. A null target explicitly blocks the path.
+priv fn package_condition(value: std.json.Value, spec: str, depth: u64) -> Option<str> fails { Issue } {
+    if depth > 16 { fail package_error(spec, "Too many export conditions") }
+    if value is .Str { value: target } {
+        if !target.starts_with("./") || !package_part(target[2..target.len()]) {
+            fail package_error(spec, "Invalid export target")
+        }
+        return .Some(target.clone())
+    }
+    if value.is_null() { fail package_error(spec, "Blocked export") }
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i).starts_with(".") { fail package_error(spec, "Invalid subpath in export conditions") }
+            if keys.get(i) is "import" | "node" | "default" {
+                let found = package_condition(values.get(i), spec, depth + 1)?
+                if found.is_some() { return found }
+            }
+        }
+        return .None
+    }
+    fail package_error(spec, "Unsupported export target")
+}
+
+priv fn package_export(exports: std.json.Value, spec: str, subpath: str) -> str fails { Issue } {
+    if exports is .Object { keys, .. } {
+        let paths = false
+        let conditions = false
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key.starts_with(".") { paths = true } else { conditions = true }
+        }
+        if paths && conditions { fail package_error(spec, "Mixed subpaths and conditions") }
+        if paths {
+            if exports.get_view(subpath) is .Some(target) {
+                if package_condition(target, spec, 0)? is .Some(path) { return path.clone() }
+            }
+            fail package_error(spec, "Missing or unsupported package export")
+        }
+    }
+    if subpath == "." && package_condition(exports, spec, 0)? is .Some(path) { return path.clone() }
+    fail package_error(spec, "Missing package export")
+}
+
+priv fn package_entry(dir: str, spec: str, subpath: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let path = "$dir/package.json"
+    let entry = if subpath == "." { "./index" } else { subpath.clone() }
+    let exact = false
+    if try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false } {
+        let text = try { std.sys.Fs.read_regular_bounded(path, 1048576)?.to_str()? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => fail package_error(spec, "Cannot read package.json"),
+        }
+        let manifest = try { std.json.Value.parse(text)? } catch {
+            std.json.Bad { .. } => fail package_error(spec, "Invalid package.json"),
+        }
+        if !manifest.is_object() { fail package_error(spec, "Expected package.json object") }
+        if manifest.get_view("exports") is .Some(exports) && !exports.is_null() {
+            entry = package_export(exports, spec, subpath)?
+            exact = true
+        } else if subpath == "." && manifest.get_view("main") is .Some(main) {
+            let .Some(target) = main.as_str() else { fail package_error(spec, "Invalid main") }
+            let start = if target.starts_with("./") { 2u64 } else { 0u64 }
+            if !package_part(target[start..target.len()]) { fail package_error(spec, "Invalid main target") }
+            entry = target.clone()
+        }
+    }
+    let target = std.path.join(dir, entry)
+    for ext in ["", ".js", ".mjs", ".ts", ".mts", "/index.js", "/index.mjs", "/index.ts"] {
+        if exact && !ext.is_empty() { break }
+        let file = "$target$ext"
+        try {
+            if source_file(file)? is .Some(found) { return found.clone() }
+        } catch { std.sys.IoError { .. } => continue }
+    }
+    fail package_error(spec, "Cannot resolve '$entry'")
+}
+
+fn resolve_package(parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let missing = Issue { line: 0, message: "$parent: unsupported import '$spec'" }
+    if spec.starts_with(".") || !package_part(spec) { fail missing }
+    let parts = spec.split("/")
+    let name = parts[0].clone()
+    if name.starts_with("@") {
+        if parts.len() < 2 || name.len() == 1 { fail missing }
+        name.push("/")
+        name.push(parts[1])
+    }
+    let subpath = if name.len() == spec.len() { "." } else { ".${spec[name.len()..spec.len()]}" }
+    let dir = try { std.path.parent(parent)? } catch { std.NotFound { .. } => fail missing }
+    while true {
+        let root = std.path.join(dir, "node_modules/$name")
+        if try {
+            let kind = std.sys.Fs.stat(root)?.kind
+            kind == .Dir || (kind == .Symlink && std.sys.Fs.stat(std.sys.Fs.resolve(root)?)?.kind == .Dir)
+        } catch { std.sys.IoError { .. } => false } {
+            return package_entry(root, spec, subpath)?
+        }
+        let up = try { std.path.parent(dir)? } catch { std.NotFound { .. } => break }
+        if up == dir { break }
+        dir = up
+    }
+    fail missing
+}

@@ -65,14 +65,14 @@ class Hybrid(unittest.TestCase):
     def test_interpreter_failure_is_final(self):
         self.js.write_text("""
             test("sentinel", () => { console.log("one"); expect(1).toBe(2); });
-            test("unsupported", () => expect([1].slice(0)).toEqual([1]));
+            test("unsupported", () => expect([1].slice({})).toEqual([1]));
         """)
         r = self.report(0, 2)
         self.assertEqual(r["bloodjs_files"], [str(self.js)])
         self.assertEqual(r["compiled"], 0)
         self.assertEqual(r["logs"], [f"{self.js} > one"])
         self.assertIn("sentinel", r["errors"][0])
-        self.assertIn("Unsupported array", r["errors"][1])
+        self.assertIn("Unsupported conversion", r["errors"][1])
 
     def test_reject_dom_and_bad_paths(self):
         self.js.write_text('// @vitest-environment jsdom\ntest("x", () => {});')

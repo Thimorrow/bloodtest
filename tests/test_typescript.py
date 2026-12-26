@@ -113,6 +113,48 @@ class TypeScript(unittest.TestCase):
         self.assertNotIn("TestContext", bundle)
         self.assertIn("sentinel", bundle)
 
+    def test_readonly_generics_predicates_and_assertions(self):
+        js = self.check_output("""
+            interface Row<T> { readonly id: number; data?: T }
+            export interface Active extends Row<number> { active: true }
+            type Values = readonly (readonly string[])[];
+            type Comparable<T, U> = [T] extends [U] ? true : false;
+            type Pair = readonly [key: string, value: number];
+            type Dictionary = { readonly [key: string]: Row<unknown> };
+            const values: Values = [["m", "n"], ["o"]] as const;
+            function keep<T extends Row<number>>(xs: readonly T[], check: (x: T) => boolean): T[] {
+                return xs.filter(check);
+            }
+            const rows = [{id: 1}, {id: 2, data: 4}] satisfies Row<number>[];
+            const present = (x: Row<number>): x is Active => x.data !== undefined;
+            const selected = keep<Row<number>>(rows, present);
+            const m = new Map<string, number>();
+            m.set("size", selected[0]!.data as number);
+            console.log(values[0].join(""), m.get("size"), 2 < 3, 5 > 3);
+            export { Row };
+        """, "mn 4 true true\n")
+        for token in ("interface", "readonly", "Row", "satisfies", "Comparable"):
+            self.assertNotIn(token, js)
+
+    def test_typed_syntax_does_not_consume_runtime_expressions(self):
+        self.check_output("""
+            let calls = 0;
+            const once = (x: number) => { calls++; return x; };
+            const row = { n: once(2) } as const
+            once(3)
+            const less = once(4) < 5;
+            const test = true ? (row.n) : 0;
+            console.log(test, calls, less, (row.n as number) + 1);
+        """, "2 3 true 3\n")
+        for code in (
+            "const a = 1 as ;", "const b = 1 satisfies ;",
+            "type T = readonly ;", "type T = [A, call()];",
+            "type F = (x: string) => ;", "type Cond<T> = T extends U ? 1;",
+            "interface Missing { a: ; }", "interface A { call(); }",
+        ):
+            with self.subTest(code=code):
+                self.reject(code)
+
     def test_reject_invalid_or_unsupported_types_before_execution(self):
         for code in (
             'import type {A} from missing;',
@@ -139,6 +181,10 @@ class TypeScript(unittest.TestCase):
             'import {type A} from "./missing";',
             'type A = string;',
             'const x: A = 1;',
+            'interface Row { x: number }',
+            'const value = 2 as number;',
+            'const value = 2 satisfies number;',
+            'const value = ({x: 1})!.x;',
         ):
             with self.subTest(code=code):
                 self.reject(code, "entry.js")

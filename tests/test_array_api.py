@@ -1,0 +1,241 @@
+"""BloodJS array and object APIs through the standalone and hybrid runners."""
+
+import json
+import os
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+NODE = shutil.which("node")
+
+
+class ArrayAPI(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def cli(self, name, *args, status=0):
+        proc = subprocess.run(
+            [ROOT / name, *args],
+            cwd=self.root, env={**os.environ, "PATH": ""},
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        self.assertEqual(proc.returncode, status, proc)
+        return proc
+
+    def parity(self, source, expected):
+        output = self.cli("bloodjs", "-e", source).stdout
+        self.assertEqual(output.splitlines(), expected)
+        if NODE:
+            self.assertEqual(output, self.cli(NODE, "-e", source).stdout)
+
+    def test_array_offsets_identity_and_shallow_copies(self):
+        self.parity("""
+            const item = {id: 1};
+            const source = [item, 2, 3, undefined, NaN, -0];
+            console.log(source.at() === item, source.at(-6.7) === item,
+                        source.at("-2"), Object.is(source.at(-1), -0),
+                        source.at(-7), source.at(Infinity), [].at(0));
+            console.log([0, 1, 2, 3].at(" 0x2 "), [0, 1, 2, 3].at("0b11"),
+                        [0, 1, 2, 3].at("0o2"), [0, 1, 2, 3].at("-.9"),
+                        [0, 1, 2, 3].at("inf"), [0, 1, 2, 3].at("\uFEFF1.9"));
+            console.log([0, 1, 2, 3].slice(-3.8, -1).join(","),
+                        [0, 1, 2, 3].slice(-Infinity, 2).join(","),
+                        [0, 1, 2, 3].slice(2, undefined).join(","),
+                        [0, 1, 2, 3].slice(2, null).length,
+                        [0, 1, 2, 3].slice(Infinity).length);
+            console.log(source.indexOf(item), source.indexOf({id: 1}),
+                        source.indexOf(NaN), source.indexOf(0),
+                        source.indexOf(undefined), source.indexOf(),
+                        source.indexOf(2, -5), source.indexOf(2, -4),
+                        source.indexOf(2, -Infinity), source.indexOf(2, Infinity));
+            const slice = source.slice();
+            const nested = [4];
+            const joined = slice.concat([nested], item, [5, 6], "ab");
+            slice[1] = 99;
+            source.push(7);
+            console.log(slice !== source, joined !== slice, source[1], joined[1],
+                        joined[0] === item, joined[6] === nested, joined[7] === item,
+                        joined.slice(-3).join(","), joined.length);
+            console.log([].concat([1], [], [2]).join(","), [].indexOf(1, {}));
+        """, [
+            "true true NaN true undefined undefined undefined",
+            "2 3 2 0 0 1",
+            "1,2 0,1 2,3 0 0",
+            "0 -1 -1 5 3 3 1 -1 1 -1",
+            "true true 2 2 true true true 5,6,ab 11",
+            "1,2 -1",
+        ])
+
+    def test_object_order_and_entry_iterables(self):
+        self.parity("""
+            const item = {id: 1};
+            const record = {
+                beta: 0, "10": 10, "02": 2, "2": 20, "4294967295": 9,
+                "4294967294": 8, "-0": 7, "0": 6, beta: 1, alpha: item,
+            };
+            record["1"] = 30;
+            const entries = Object.entries(record);
+            console.log(Object.keys(record).join(","));
+            console.log(Object.values(record).slice(0, -1).join(","),
+                        entries[entries.length - 1][0],
+                        entries[entries.length - 1][1] === item);
+            console.log(Object.keys([undefined, item]).join(","),
+                        Object.values([undefined, item])[1] === item,
+                        Object.entries("é日").map(row => row.join(":")).join(","),
+                        Object.keys("😀").join(","));
+            console.log(Object.hasOwn(record, "toString"), Object.hasOwn(record, -0),
+                        Object.hasOwn([undefined], "length"), Object.hasOwn([0], "00"),
+                        Object.hasOwn([undefined], 0), Object.hasOwn("😀", 1),
+                        Object.hasOwn(1, "valueOf"), Object.keys(true).length);
+            const roundTrip = Object.fromEntries(entries);
+            console.log(Object.keys(roundTrip).join(",") === Object.keys(record).join(","),
+                        roundTrip.alpha === item);
+            const map = new Map([["b", 2], ["a", 1]]);
+            const iter = map.entries();
+            console.log(Object.fromEntries(map).a, Object.fromEntries(iter).b,
+                        iter.next().done, Object.fromEntries(new Set([["x", 4]])).x);
+            const result = Object.fromEntries([
+                ["tail", 1], [2, item], {"0": -0, "1": 3}, ["tail", 4],
+                ["missing"], [], ["__proto__", item], [false, 7], [null, 8],
+            ]);
+            console.log(Object.keys(result).join(","), result.tail, result["2"] === item,
+                        result["__proto__"] === item, Object.hasOwn(result, "missing"),
+                        Object.hasOwn(result, undefined), Object.hasOwn(result, false));
+            const wide = Object.fromEntries(Array.from([13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+                                                       n => [n, n]));
+            console.log(Object.keys(wide).join(","), Object.hasOwn(wide, "12"), wide["12"]);
+        """, [
+            "0,1,2,10,4294967294,beta,02,4294967295,-0,alpha",
+            "6,30,20,10,8,1,2,9,7 alpha true",
+            "0,1 true 0:é,1:日 0,1",
+            "false true true false true true false 0",
+            "true true",
+            "1 2 true 4",
+            "0,2,tail,missing,undefined,__proto__,false,null 4 true true true true true",
+            "1,2,3,4,5,6,7,8,9,10,11,12,13 true 12",
+        ])
+
+    def test_stable_sort_and_comparator_mutation(self):
+        self.parity("""
+            const a = {rank: 1, id: "a"};
+            const b = {rank: 1, id: "b"};
+            const c = {rank: 0, id: "c"};
+            const rows = [a, undefined, b, c, undefined];
+            console.log(rows.sort((x, y) => x.rank - y.rank) === rows,
+                        rows.slice(0, 3).map(row => row.id).join(","),
+                        rows[3], rows[4]);
+            console.log([3, 1, 2].sort((a, b) => "" + (b - a)).join(","),
+                        [3, 1, 2].sort(() => NaN).join(","),
+                        ["z", "a"].sort(undefined).join(","));
+            const xs = [3, 2, 1];
+            let changed = false;
+            xs.sort((a, b) => {
+                if (!changed) {
+                    changed = true;
+                    xs[0] = 99;
+                    xs.push(50);
+                    Object.entries({key: "value"});
+                }
+                return a - b;
+            });
+            console.log(xs.join(","));
+            const interrupted = [3, 2, 1];
+            try {
+                interrupted.sort(() => { interrupted.push(8); throw new Error("sentinel"); });
+            } catch (error) {
+                console.log(error.message, interrupted.join(","));
+            }
+        """, [
+            "true c,a,b undefined undefined",
+            "3,2,1 3,1,2 a,z",
+            "1,2,3,50",
+            "sentinel 3,2,1,8",
+        ])
+
+    def test_capability_errors_and_thrown_comparators_fail_the_suite(self):
+        case = self.root / "negative.test.js"
+        case.write_text("""
+            test("catch comparator throw", () => {
+                expect(() => [2, 1].sort(() => { throw new Error("caught"); })).toThrow("caught");
+            });
+            test("uncaught comparator", () => [2, 1].sort(() => { throw new Error("uncaught"); }));
+            test("bad offset", () => expect(() => [1].at([])).toThrow());
+            test("bad comparator", () => expect(() => [].sort(null)).toThrow());
+            test("bad return", () => expect(() => [2, 1].sort(() => ({}))).toThrow());
+            test("bad key", () => expect(() => Object.hasOwn({}, [])).toThrow());
+            test("bad entry", () => expect(() => Object.fromEntries([1])).toThrow());
+            test("bad input", () => Object.keys(null));
+            test("surrogate", () => Object.values("😀"));
+        """, encoding="utf-8")
+        report = json.loads(self.cli("bloodjs", "--test", "--json", case, status=1).stdout)
+        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 1, 8))
+        self.assertEqual(len(report["errors"]), 8)
+        for error, expected in zip(report["errors"], [
+            "uncaught", "Unsupported conversion", "Expected a synchronous sort comparator",
+            "Unsupported conversion", "Unsupported Object property key",
+            "Expected an Object.fromEntries entry object", "Unsupported null input",
+            "isolated UTF-16 surrogate",
+        ]):
+            self.assertIn(expected, error)
+
+    def test_allocation_and_execution_limits(self):
+        for source, limit in [
+            ("""
+                let xs = [1];
+                for (let i = 0; i < 18; i++) { xs = xs.concat(xs); }
+            """, "allocation"),
+            ("""
+                let text = "x";
+                for (let i = 0; i < 17; i++) { text += text; }
+                Object.entries(text);
+            """, "allocation"),
+            ("""
+                let xs = [1];
+                for (let i = 0; i < 13; i++) { xs = xs.concat(xs); }
+                for (let i = 0; i < 300; i++) { xs.indexOf(2); }
+            """, "execution"),
+        ]:
+            with self.subTest(limit=limit):
+                proc = self.cli("bloodjs", "-e", source, status=1)
+                self.assertIn(f"BloodJS {limit} limit exceeded", proc.stderr)
+
+    def test_hybrid_runs_supported_ts_and_keeps_failures_final(self):
+        blood = self.root / "array.test.ts"
+        native = self.root / "native.test.js"
+        supported = """
+            import {expect, test} from "bun:test";
+            test("array and object methods", () => {
+                const xs: number[] = [3, 1, 2];
+                const rows = xs.slice().sort((a, b) => a - b).map((n, i) => [n, i]);
+                const record = Object.fromEntries(rows);
+                expect(Object.values(record).at(-1)).toBe(2);
+                expect(xs.indexOf(3)).toBe(0);
+            });
+        """
+        blood.write_text(supported, encoding="utf-8")
+        native.write_text("""
+            test("native environment", () => expect(process.env.NODE_ENV).toBe("test"));
+        """, encoding="utf-8")
+        for failures, source in [
+            (0, supported),
+            (1, supported.replace("toBe(2)", "toBe(7)")),
+        ]:
+            with self.subTest(failures=failures):
+                blood.write_text(source, encoding="utf-8")
+                report = json.loads(self.cli("bloodtest", "--hybrid", "--json", ".", status=failures).stdout)
+                self.assertEqual((report["engine"], report["passed"], report["failed"]),
+                                 ("hybrid", 2 - failures, failures), report)
+                self.assertEqual(report["bloodjs_files"], [str(blood)])
+                self.assertEqual(report["jsc_files"], [str(native)])
+                if failures:
+                    self.assertIn("array and object methods", report["errors"][0])
+                    self.assertIn("expected 2 toBe 7", report["errors"][0])
+
+
+if __name__ == "__main__":
+    unittest.main()

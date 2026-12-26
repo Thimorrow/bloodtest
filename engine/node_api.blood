@@ -1,0 +1,161 @@
+namespace bloodjs
+
+// Only these named imports are supplied by the standalone runtime.
+// Framework registration and Node assertions use the same test state.
+fn node_module(source: str) -> bool {
+    source is "node:test" | "node:assert/strict" | "assert/strict" |
+        "node:path" | "node:path/posix" | "node:fs" | "node:url"
+}
+
+fn node_binding(source: str, name: str) -> Option<str> {
+    if source == "node:test" {
+        if name == "default" { return .Some("test") }
+        if name == "before" { return .Some("beforeAll") }
+        if name == "after" { return .Some("afterAll") }
+        if name == "suite" { return .Some("describe") }
+        if name is "test" | "describe" | "it" | "beforeEach" | "afterEach" { return .Some(name.clone()) }
+    } else if source == "node:assert/strict" || source == "assert/strict" {
+        if name is "default" | "strict" { return .Some("node.assert") }
+        if name is "ok" | "fail" | "strictEqual" | "notStrictEqual" | "equal" | "notEqual" |
+            "deepEqual" | "deepStrictEqual" | "notDeepEqual" | "notDeepStrictEqual" |
+            "throws" | "doesNotThrow" | "match" | "doesNotMatch" {
+            return .Some("node.assert.$name")
+        }
+    } else if source == "node:path" || source == "node:path/posix" {
+        if name is "join" | "dirname" | "normalize" | "isAbsolute" { return .Some("node.path.$name") }
+    } else if source == "node:fs" && name == "readFileSync" {
+        return .Some("node.readFileSync")
+    } else if source == "node:url" && name == "fileURLToPath" { return .Some("node.fileURLToPath") }
+    .None
+}
+
+priv fn Machine.node_assert(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let count = if name is "node.assert" | "node.assert.ok" { 1u64 } else { 2u64 }
+    let check = false
+    if name == "node.assert.fail" { count = 0 }
+    else if name == "node.assert.throws" || name == "node.assert.doesNotThrow" {
+        if args.is_empty() || args[0].kind != "function" { fail Issue { line, message: "$name requires a function" } }
+        let pattern = args.len() > 1 && args[1].kind == "pattern"
+        if !pattern { count = 1 }
+        let thrown = try {
+            let _ = vm.call(p, args[0], [], line)?
+            false
+        } catch {
+            Issue { thrown: true, message, .. } => {
+                if pattern && pattern_find(args[1].text, message, line)?.is_none() {
+                    fail Issue { line, message: "Exception does not match the requested pattern: $message", thrown: true }
+                }
+                true
+            },
+            _ => ?,
+        }
+        check = thrown == (name == "node.assert.throws")
+    } else if args.len() < count { fail Issue { line, message: "Missing argument for $name" } }
+    else if count == 1 { check = args[0].truth() }
+    else if name == "node.assert.match" || name == "node.assert.doesNotMatch" {
+        if args[0].kind != "string" || args[1].kind != "pattern" {
+            fail Issue { line, message: "$name requires a string and a regular expression" }
+        }
+        check = pattern_find(args[1].text, args[0].text, line)?.is_some() == (name == "node.assert.match")
+    } else {
+        let deep = name is "node.assert.deepEqual" | "node.assert.deepStrictEqual" |
+            "node.assert.notDeepEqual" | "node.assert.notDeepStrictEqual"
+        let equal = if deep {
+            let stack: Vec<(u64, u64)> = []
+            deep_equal(vm.heap, args[0], args[1], true, mut vm.steps, mut stack)?
+        } else { args[0].same(args[1], true) }
+        check = equal != name.starts_with("node.assert.not")
+    }
+    if args.len() > count + 1 || (args.len() > count && args[count].kind != "string") {
+        fail Issue { line, message: "Unsupported arguments for $name" }
+    }
+    if check { return }
+    let message = if args.len() > count { args[count].text.clone() }
+        else if count == 2 { "$name failed: ${vm.render(args[0])}, ${vm.render(args[1])}" }
+        else { "$name failed" }
+    fail Issue { line, message, thrown: true }
+}
+
+priv fn node_normalize(text: str) -> str {
+    if text.is_empty() { return "." }
+    let path = std.path.normalize(text)
+    let out = if path.is_empty() { "." } else { path }
+    if text.ends_with("/") && out != "/" && !out.ends_with("/") { out.push("/") }
+    out
+}
+
+priv fn node_dirname(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end-1) == '/' { end -= 1 }
+    while end > 0 && path.byte(end-1) != '/' { end -= 1 }
+    if end == 0 { return if path.starts_with("/") { "/" } else { "." } }
+    if end == 1 { return "/" }
+    if end == 2 && path.starts_with("//") { return "//" }
+    path[0..end - 1].clone()
+}
+
+priv fn file_url_path(url: str, line: u64) -> str fails { Issue } {
+    if !url.starts_with("file:///") && !url.starts_with("file://localhost/") {
+        fail Issue { line, message: "Expected a local absolute file URL" }
+    }
+    let start = if url.starts_with("file:///") { 7u64 } else { 16u64 }
+    let end = start
+    while end < url.len() && url.byte(end) != '#' && url.byte(end) != '?' { end += 1 }
+    let raw = url[start..end]
+    if raw.contains("%2F") || raw.contains("%2f") || raw.contains("\\") {
+        fail Issue { line, message: "Invalid file URL path" }
+    }
+    let decoded = ""
+    try { std.enc.push_percent_decode(mut decoded, raw)? } catch {
+        std.Malformed { .. } => fail Issue { line, message: "Invalid file URL encoding" },
+    }
+    node_normalize(decoded)
+}
+
+priv fn read_utf8(path: str, line: u64) -> str needs { std.sys.Fs } fails { Issue } {
+    if path.contains("\0") { fail Issue { line, message: "Invalid path" } }
+    try {
+        let target = std.sys.Fs.resolve(path)?
+        std.sys.Fs.read_regular_bounded(target, 2097152)?.to_str()?
+    } catch {
+        std.sys.IoError { .. } => fail Issue { line, message: "Cannot read $path (2 MiB maximum)" },
+        std.Malformed { .. } => fail Issue { line, message: "Invalid UTF-8 in $path" },
+    }
+}
+
+fn Machine.node_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if name.starts_with("node.assert") {
+        vm.node_assert(p, name, args, line)?
+        return Value {}
+    }
+    for arg in args {
+        if arg.kind != "string" { fail Issue { line, message: "Expected string arguments for $name" } }
+        vm.spend_steps(arg.text.len(), line)?
+    }
+    if name == "node.path.join" {
+        let joined = ""
+        for arg in args {
+            if arg.text.is_empty() { continue }
+            vm.charge(arg.text.len() + 1, line)?
+            if !joined.is_empty() { joined.push("/") }
+            joined.push(arg.text)
+        }
+        return Value { kind: "string", text: node_normalize(joined) }
+    }
+    let text = if name == "node.readFileSync" {
+        if args.len() != 2 || (args[1].text != "utf8" && args[1].text != "utf-8") {
+            fail Issue { line, message: "Only readFileSync(path, 'utf8') is supported" }
+        }
+        read_utf8(args[0].text, line)?
+    } else {
+        if args.len() != 1 { fail Issue { line, message: "$name requires one argument" } }
+        let path = args[0].text
+        if name == "node.path.isAbsolute" { return boolean(path.starts_with("/")) }
+        if name == "node.path.dirname" { node_dirname(path) }
+        else if name == "node.path.normalize" { node_normalize(path) }
+        else if name == "node.fileURLToPath" { file_url_path(path, line)? }
+        else { fail Issue { line, message: "Unsupported call '$name'" } }
+    }
+    vm.charge(text.len() + 1, line)?
+    Value { kind: "string", text }
+}

@@ -1,0 +1,150 @@
+namespace bloodjs
+
+// ECMAScript array indices exclude 2^32 - 1 and noncanonical spellings.
+priv fn property_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.byte(0) == '0') { return .None }
+    let n = 0u64
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = 10 * n + (b - '0').to_u64()
+    }
+    if n < 4294967295 { .Some(n) } else { .None }
+}
+
+priv fn Machine.object_key(mut vm: Machine, value: Value, line: u64) -> str fails { Issue } {
+    if !value.primitive() { fail Issue { line, message: "Unsupported Object property key" } }
+    vm.spend_steps(value.text.len(), line)?
+    vm.charge(value.text.len(), line)?
+    value.display()
+}
+
+priv fn Machine.object_has_own(mut vm: Machine, base: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let input = if args.len() < 2 { Value {} } else { args[1].clone() }
+    let key = vm.object_key(input, line)?
+    if base.kind == "object" { return boolean(vm.heap[base.index].property(key).is_some()) }
+    if base.kind == "array" || base.kind == "string" {
+        if key == "length" { return boolean(true) }
+        let .Some(index) = property_index(key) else { return boolean(false) }
+        if base.kind == "array" { return boolean(index < vm.heap[base.index].items.len()) }
+        vm.spend_steps(base.text.len(), line)?
+        return boolean(index < utf16_len(base.text))
+    }
+    boolean(false)
+}
+
+priv fn Machine.add_enumerated(mut vm: Machine, result: Value, name: str, move key: str, move value: Value, line: u64) fails { Issue } {
+    let item = if name == "Object.values" { value } else {
+        vm.charge(key.len(), line)?
+        let label = Value { kind: "string", text: key }
+        if name == "Object.keys" { label }
+        else { vm.record("array", Record { items: [label, value] }, line)? }
+    }
+    vm.heap[result.index].items.push(item)
+}
+
+priv fn Machine.enumerate_field(mut vm: Machine, result: Value, name: str, base: Value, at: u64, line: u64) fails { Issue } {
+    let key = if name == "Object.values" { "" } else { vm.heap[base.index].properties[at].name.clone() }
+    let value = if name == "Object.keys" { Value {} } else {
+        vm.charge(vm.heap[base.index].properties[at].value.text.len(), line)?
+        vm.heap[base.index].properties[at].value.clone()
+    }
+    vm.add_enumerated(result, name, move key, move value, line)?
+}
+
+priv fn Machine.enumerate_record(mut vm: Machine, base: Value, name: str, line: u64) -> Value fails { Issue } {
+    let count = vm.heap[base.index].properties.len()
+    let result = vm.data_array(count, line)?
+    let indexed: Vec<u64> = []
+    vm.spend_steps(3 * count, line)?
+    for i in 0..count {
+        if property_index(vm.heap[base.index].properties[i].name) is .Some(index) {
+            vm.charge(8, line)?
+            // The property offset fits in 32 bits under the VM's byte budget.
+            indexed.push((index << 32) | i)
+        }
+    }
+    if !indexed.is_empty() {
+        vm.spend_steps(indexed.len() * (64 - indexed.len().leading_zeros()), line)?
+        indexed.sort_unstable()
+    }
+    for entry in indexed { vm.enumerate_field(result, name, base, entry & 4294967295, line)? }
+    for i in 0..count {
+        if property_index(vm.heap[base.index].properties[i].name).is_none() {
+            vm.enumerate_field(result, name, base, i, line)?
+        }
+    }
+    result
+}
+
+priv fn Machine.object_enumerate(mut vm: Machine, base: Value, name: str, line: u64) -> Value fails { Issue } {
+    if base.kind == "object" { return vm.enumerate_record(base, name, line)? }
+    if base.kind == "array" {
+        let count = vm.heap[base.index].items.len()
+        let result = vm.data_array(count, line)?
+        vm.spend_steps(count, line)?
+        for i in 0..count {
+            let value = if name == "Object.keys" { Value {} } else {
+                vm.charge(vm.heap[base.index].items[i].text.len(), line)?
+                vm.heap[base.index].items[i].clone()
+            }
+            let key = if name == "Object.values" { "" } else { "$i" }
+            vm.add_enumerated(result, name, move key, move value, line)?
+        }
+        return result
+    }
+    if base.kind == "string" {
+        vm.spend_steps(base.text.len(), line)?
+        let count = utf16_len(base.text)
+        vm.spend_steps(count, line)?
+        let result = vm.data_array(count, line)?
+        if name == "Object.keys" {
+            for i in 0..count { vm.add_enumerated(result, name, "$i", Value {}, line)? }
+        } else {
+            vm.charge(base.text.len(), line)?
+            let i = 0u64
+            for ch in base.text.chars() {
+                if ch > 65535 { fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" } }
+                let key = if name == "Object.values" { "" } else { "$i" }
+                vm.add_enumerated(result, name, move key, string(std.text.from_scalar(ch)), line)?
+                i += 1
+            }
+        }
+        return result
+    }
+    vm.data_array(0, line)?
+}
+
+priv fn Machine.object_from_entries(mut vm: Machine, source: Value, line: u64) -> Value fails { Issue } {
+    let result = vm.record("object", Record {}, line)?
+    let cursor = 0u64
+    while true {
+        let .Some(entry) = vm.next_item(source, mut cursor, line)? else { break }
+        if entry.kind != "array" && entry.kind != "object" {
+            fail Issue { line, message: "Expected an Object.fromEntries entry object" }
+        }
+        let key = vm.object_key(vm.member(entry, "0", line)?, line)?
+        let value = vm.member(entry, "1", line)?
+        vm.charge(value.text.len(), line)?
+        let record = result.index
+        if vm.heap[record].property(key) is .Some(at) {
+            vm.heap[record].properties[at].value = value
+        } else {
+            vm.charge(96 + 2 * key.len(), line)?
+            vm.heap[record].append_field(key, move value)
+        }
+    }
+    result
+}
+
+fn Machine.object_api(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let base = if args.is_empty() { Value {} } else { args[0].clone() }
+    if name == "Object.fromEntries" { return vm.object_from_entries(base, line)? }
+    if base.kind != "object" && base.kind != "array" && base.kind != "string" &&
+        base.kind != "number" && base.kind != "boolean" && base.kind != "map" &&
+        base.kind != "set" && base.kind != "iterator" {
+        fail Issue { line, message: "Unsupported ${base.kind} input to $name" }
+    }
+    if name == "Object.hasOwn" { return vm.object_has_own(base, args, line)? }
+    vm.object_enumerate(base, name, line)?
+}

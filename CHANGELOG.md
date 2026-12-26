@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Extended BloodJS with nested setup and teardown hooks, named and default module exports, package manifests, Node test and assertion imports, selected read-only host APIs, typed signatures, numeric separators and more string, array and object methods.
+- Reused uncaptured lexical scopes in BloodJS so long loops and many short function calls can run within the existing memory budget.
+
 - Linked related native tests once and reused JavaScriptCore VMs across independent bundles while preserving a fresh environment per file. Overlapped cache writes and component compilation with test execution and deferred mock and promise setup.
 - Added `--cold` to the suite and catalog benchmarks to measure new processes with empty user and Bun transpiler caches.
 - Rechecked changed watch inputs before compilation to avoid running a briefly empty file during an in-place save.
