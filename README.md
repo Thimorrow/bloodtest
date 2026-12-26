@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Thimorrow/bloodtest/actions/workflows/ci.yml/badge.svg)](https://github.com/Thimorrow/bloodtest/actions/workflows/ci.yml)
 
-A JavaScript and TypeScript test runner built with [Blood](https://github.com/anomalyco/blood) and JavaScriptCore. It keeps compiled modules in memory between edits and reruns the test files that depend on the code you changed.
+A JavaScript and TypeScript test runner built with [Blood](https://github.com/anomalyco/blood). The default native engine uses JavaScriptCore. The experimental BloodJS interpreter and BloodPack compiler run a smaller language subset entirely in Blood.
 
 **Experimental · macOS on Apple Silicon · Linux x86-64 · [MIT](LICENSE)**
 
@@ -35,6 +35,22 @@ import { twice } from "./math";
 test("twice", () => expect(twice(3)).toBe(6));
 ```
 
+## Try the Blood toolchain
+
+With Blood 0.0.23 and the platform build tools, `make tools` builds the three standalone programs. The full `make` target also builds Bloodtest. Try the same TypeScript entry as interpreted code, an ES module and a native executable.
+
+```sh
+make tools
+./bloodjs -p '[2, 3, 5].map(x => x * 2).reduce((a, b) => a + b, 0)'
+./bloodrun examples/native/temperature.ts 100
+./bloodpack examples/native/temperature.ts -o temperature.mjs
+node temperature.mjs 100
+./bloodpack examples/native/temperature.ts --compile -o temperature
+./temperature 100
+```
+
+The expression prints `20`. All three temperature commands print `212`. The executable reads new arguments on each run and needs no source files or JavaScript runtime. Rebuild it after source changes. See [the language subset and compiler limits](BLOODJS.md) before trying a project.
+
 ## Install locally
 
 ```sh
@@ -44,9 +60,11 @@ make install
 
 The default destination is `~/.local/bin/bloodtest`. Add that directory to your `PATH` or set `PREFIX` when installing. From a trusted package directory, try `bloodtest --json` to see which runner was selected.
 
-The Linux binary requires `libjavascriptcoregtk-4.1-0` at runtime. On macOS, `make package` builds and verifies a local ARM64 archive and SHA-256 checksum under `build/`. The macOS binary uses an ad hoc signature and the system JavaScriptCore framework.
+`make install` installs all four programs. On Linux the full `bloodtest` binary requires `libjavascriptcoregtk-4.1-0` at runtime. The three standalone tools have no JavaScriptCore dependency. `make package` builds the platform archive with all four commands and verifies its SHA-256 checksum under `build/`.
 
 ## Which engine runs my tests?
+
+Use `./bloodtest --blood --json examples` for the opt-in BloodJS interpreter. It runs each selected file in a fresh environment and reports `"engine":"bloodjs"`. Unsupported code fails the run. There is no retry on a different engine. The standalone command `./bloodjs --test --json examples/simple.test.ts` takes explicit files and uses the same interpreter.
 
 Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
 
@@ -54,6 +72,7 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 
 | Option | Behavior |
 | --- | --- |
+| `--blood` | Experimental BloodJS interpreter for a single run. Supports paths, `--json`, `--serial` and name filters. |
 | `--watch` | Run once, then react to edits. Native mode reruns affected files and outstanding failures. |
 | `--hot` | Reuse each file's JavaScript environment. Changes to globals and prototypes can survive a rerun. |
 | `--stdin` | Run the selection for each input line. Useful with `--json`. |
@@ -63,6 +82,8 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 | `--serial` | Run native test files one at a time. |
 | `--parallel` | Request three Bun workers for a one-shot project run. This changes isolation. |
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
+
+In native `--watch` and `--stdin` sessions, Bloodtest prepares one clean JavaScriptCore environment while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for that environment to be ready. Only `--hot` keeps a file's globals between runs.
 
 Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. For DOM environments, fake timers, snapshots, coverage and custom setup scripts, use the project's runner.
 
@@ -97,6 +118,7 @@ A single native run stores each compiled test file in the user cache directory, 
 make test
 blood lint
 make bench
+make bench-blood
 make bench-reference
 python3 benchmarks/catalog/compare.py --self-test bloodtest bun node
 python3 benchmarks/catalog/watch.py --runs 21 --json bloodtest bloodtest-hot bun

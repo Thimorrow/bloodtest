@@ -127,21 +127,27 @@ function sameEntries(a, b, mode, stack) {
   }
   return true;
 }
-// True if the enumerable string keys are exactly 0 to length - 1. Own indices
-// come first in key order, so the last key rules out both names and holes.
-function dense(list) {
-  const n = list.length;
+function dense(list, n) {
+  // For short arrays one enumeration covers indices, names and symbols.
+  // The mandatory length property is the only allowed non-index key.
+  if (!n) return Reflect.ownKeys(list).length === 1;
+  if (n < 10) {
+    const keys = Reflect.ownKeys(list);
+    if (keys.length !== n + 1 || keys[n] !== "length") return false;
+    for (let i = 0; i < n; i++)
+      if (keys[i] !== String(i) || !enumerable(list, i)) return false;
+    return true;
+  }
+  // Avoid allocating a large key array. Inherited indices come after all
+  // own keys, so a last index supplied by the prototype must disqualify it.
   let count = 0,
     last;
-  if (n < 10) {
-    const keys = Object.keys(list);
-    count = keys.length;
-    last = keys[n - 1];
-  } else {
-    // Enumerating is cheaper than building a key array, but slower to start.
-    for (last in list) count++;
-  }
-  return count === n && (n === 0 || last === String(n - 1));
+  for (last in list) if (last !== String(count++)) return false;
+  return (
+    count === n &&
+    Object.hasOwn(list, last) &&
+    !Object.getOwnPropertySymbols(list).length
+  );
 }
 function sameKeys(keys, other) {
   const n = keys.length;
@@ -165,50 +171,74 @@ function equal(a, b, mode, stack) {
   if (asymmetric !== undefined) return asymmetric;
   if (!a || !b || typeof a !== "object" || typeof b !== "object")
     return Object.is(a, b);
-  const pa = Object.getPrototypeOf(a),
-    pb = Object.getPrototypeOf(b);
-  if (mode === "strict" && pa !== pb) return false;
   stack ??= [];
   const cycle = sameCycle(a, b, stack);
   if (cycle !== undefined) return cycle;
   if (a === b) return true;
   stack.push(a, b);
-  let n = -1,
-    keys;
   if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) return false;
-    if (dense(a) && dense(b)) n = a.length;
-  } else if (pa === Object.prototype && pb === Object.prototype) {
-    keys = Object.keys(a);
-    if (sameKeys(keys, Object.keys(b))) n = keys.length;
-  }
-  if (
-    n < 0 ||
-    Object.getOwnPropertySymbols(a).length ||
-    Object.getOwnPropertySymbols(b).length
-  ) {
-    if (!equalAny(a, b, mode, stack)) return false;
+    if (
+      mode === "strict" &&
+      Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)
+    )
+      return false;
+    if (!equalArrays(a, b, mode, stack)) return false;
   } else {
-    // Many keys are slower to look up one by one than to read at once.
-    if (keys && n > 32) {
-      a = Object.values(a);
-      b = Object.values(b);
-      keys = undefined;
-    }
-    for (let i = 0; i < n; i++) {
-      const key = keys ? keys[i] : i,
-        left = a[key],
-        right = b[key];
-      // Only two primitives: an object on either side can be asymmetric.
-      if (
-        (typeof left !== "object" || left === null) &&
-        (typeof right !== "object" || right === null)
-      ) {
-        if (!Object.is(left, right)) return false;
-      } else if (!equal(left, right, mode, stack)) return false;
-    }
+    const pa = Object.getPrototypeOf(a),
+      pb = Object.getPrototypeOf(b);
+    if (mode === "strict" && pa !== pb) return false;
+    if (
+      pa === Object.prototype &&
+      pb === Object.prototype &&
+      !Array.isArray(a) &&
+      !Array.isArray(b)
+    ) {
+      if (!equalObjects(a, b, mode, stack)) return false;
+    } else if (!equalAny(a, b, mode, stack)) return false;
   }
   stack.length -= 2;
+  return true;
+}
+// Keep indexed loads separate from named property loads for JavaScriptCore.
+// Identical objects still need the ancestor check, even in a dense array.
+function equalArrays(a, b, mode, stack) {
+  const n = a.length;
+  if (n !== b.length) return false;
+  if (!dense(a, n) || !dense(b, n)) return equalAny(a, b, mode, stack);
+  for (let i = 0; i < n; i++) {
+    const left = a[i],
+      right = b[i];
+    if (typeof left !== "object" && typeof right !== "object") {
+      if (!Object.is(left, right)) return false;
+    } else if (!equal(left, right, mode, stack)) return false;
+  }
+  return true;
+}
+function equalObjects(a, b, mode, stack) {
+  const keys = Object.keys(a);
+  if (
+    !sameKeys(keys, Object.keys(b)) ||
+    Object.getOwnPropertySymbols(a).length ||
+    Object.getOwnPropertySymbols(b).length
+  )
+    return equalAny(a, b, mode, stack);
+  // JSC can use the enumerator to read the current property directly.
+  // Stop at inherited keys or if a getter changed the enumeration order.
+  let i = 0;
+  for (const key in a) {
+    if (i === keys.length || key !== keys[i]) break;
+    i++;
+    const left = a[key],
+      right = b[key];
+    if (typeof left !== "object" && typeof right !== "object") {
+      if (!Object.is(left, right)) return false;
+    } else if (!equal(left, right, mode, stack)) return false;
+  }
+  // Finish from the original key list without repeating earlier getters.
+  for (; i < keys.length; i++) {
+    const key = keys[i];
+    if (!equal(a[key], b[key], mode, stack)) return false;
+  }
   return true;
 }
 function equalAny(a, b, mode, stack) {
@@ -231,7 +261,8 @@ function equalAny(a, b, mode, stack) {
   }
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;
-  } else if (
+  } else if (Array.isArray(b)) return false;
+  else if (
     (pa !== Object.prototype && pa !== null) ||
     (pb !== Object.prototype && pb !== null)
   ) {
@@ -254,8 +285,7 @@ function equalAny(a, b, mode, stack) {
         !sameEntries(a, b, strict ? "strict" : undefined, stack)
       )
         return false;
-    } else if (Array.isArray(b)) return false;
-    else throw Error("Unsupported object in toEqual");
+    } else throw Error("Unsupported object in toEqual");
   }
   // Object.keys already excludes non-enumerable string keys. Matching
   // positions are common for arrays and objects built from the same schema.
@@ -602,6 +632,8 @@ return function execute(filter, factories, links) {
     return {
       name,
       skip,
+      runnable: 0,
+      skipped: 0,
       items: [],
       beforeEach: [],
       afterEach: [],
@@ -626,11 +658,13 @@ return function execute(filter, factories, links) {
   }
   function add(name, fn, skip) {
     checkCallback(fn, 0, skip);
-    current.items.push({
-      name: current.name + name,
-      fn,
-      skip: current.skip || skip,
-    });
+    name = current.name + name;
+    if (skip || current.skip || (filter && !name.includes(filter))) {
+      current.skipped++;
+      return;
+    }
+    current.items.push({ name, fn });
+    current.runnable++;
   }
   function test(name, fn) {
     add(name, fn, false);
@@ -645,6 +679,10 @@ return function execute(filter, factories, links) {
     try {
       if (fn()?.then) throw Error("async describe is unsupported");
     } finally {
+      // beforeAll failures need the number of selected leaves, including
+      // nested suites. Count them during collection instead of a second walk.
+      parent.runnable += current.runnable;
+      parent.skipped += current.skipped;
       current = parent;
     }
   }
@@ -871,18 +909,6 @@ return function execute(filter, factories, links) {
     }
     report.errors.push(name + ": " + text);
   }
-  // Count each leaf once, even if an ancestor's beforeAll aborts the suite.
-  function select(s) {
-    s.runnable = 0;
-    for (const item of s.items) {
-      if (item.items) s.runnable += select(item);
-      else if (item.skip || !item.name.includes(filter)) {
-        item.skip = true;
-        report.skipped++;
-      } else s.runnable++;
-    }
-    return s.runnable;
-  }
   async function run(s, parents) {
     if (!s.runnable) return;
     const failedBefore = report.failed;
@@ -904,8 +930,8 @@ return function execute(filter, factories, links) {
           return;
         }
       }
-      for (const item of s.items) {
-        if (item.skip) continue;
+      for (let i = 0; i < s.items.length; i++) {
+        const item = s.items[i];
         if (item.items) {
           await run(item, chain);
           continue;
@@ -914,10 +940,11 @@ return function execute(filter, factories, links) {
         let setup = true;
         let cleanups;
         try {
-          for (const f of before) {
-            const cleanup = await invoke(f);
-            if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
-          }
+          if (before.length)
+            for (const f of before) {
+              const cleanup = await invoke(f);
+              if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
+            }
           setup = false;
           const work = invoke(item.fn);
           if (work) await work;
@@ -951,8 +978,9 @@ return function execute(filter, factories, links) {
     try {
       load();
       collecting = false;
-      if (!current.items.length) throw Error("No tests registered");
-      select(current);
+      if (!current.items.length && !current.skipped)
+        throw Error("No tests registered");
+      report.skipped = current.skipped;
       await run(current, []);
     } catch (e) {
       report.failed++;

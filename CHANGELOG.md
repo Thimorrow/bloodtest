@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added BloodJS, a standalone interpreter in Blood, and the explicit `bloodtest --blood` test engine.
+- Added BloodRun for JS and TS entry files and BloodPack for ES modules, generated Blood source and standalone numeric executables.
+- Added source and native compilation checks, including runtime inputs, failure and repair, and `make bench-blood`.
+- Prepared one fresh JavaScriptCore environment between native watch and stdin runs and started the first VM during test discovery for isolated CLI runs.
+- Filtered test names during collection and fixed deep comparisons for sparse arrays with inherited indices and reordered proxy keys.
 - Added native test API subsets for Node, Mocha, Rstest, AVA and Deno, plus spies, mock factories, asymmetric matchers, timers and read-only Node file APIs.
 - Added native Svelte 5 server compilation, automatic JSX, streamed request bodies and URL-encoded form parsing.
 - Overlapped startup with compilation, shared import probes between bundles and deferred optional JavaScript libraries until first use.

@@ -1,0 +1,215 @@
+namespace bloodjs
+
+// Objects and closures have identity. References are arena offsets, never
+// pointers into a Vec that may grow during a nested call.
+struct Value {
+    kind: str = "undefined",
+    text: str = "",
+    number: f64 = 0.0,
+    index: u64 = 0,
+    scope: u64 = 0,
+}
+struct Record { fields: Map<str, Value> = Map.new(), items: Vec<Value> = [] }
+struct Slot { value: Value, writable: bool = false }
+struct Scope { parent: u64, slots: Map<str, Slot> = Map.new() }
+struct Case { name: str, callback: Value, args: Vec<Value> = [] }
+struct Machine {
+    process: Value = Value {},
+    scopes: Vec<Scope> = [],
+    heap: Vec<Record> = [],
+    cases: Vec<Case> = [],
+    logs: Vec<str> = [],
+    testing: bool = false,
+    collecting: bool = false,
+    suite: str = "",
+    filter: str = "",
+    skipped: u64 = 0,
+    steps: u64 = 2000000,
+    bytes: u64 = 16777216,
+    depth: u64 = 0,
+    identity: u64 = 0,
+}
+
+fn number(n: f64) -> Value { Value { kind: "number", number: n } }
+fn boolean(b: bool) -> Value { Value { kind: "boolean", number: if b { 1.0 } else { 0.0 } } }
+fn string(s: str) -> Value { Value { kind: "string", text: s.clone() } }
+fn builtin(s: str) -> Value { Value { kind: "builtin", text: s.clone() } }
+fn Value.truth(v: Value) -> bool {
+    if v.kind == "number" || v.kind == "boolean" { return v.number != 0.0 && !v.number.is_nan() }
+    if v.kind == "string" { return !v.text.is_empty() }
+    v.kind != "undefined" && v.kind != "null"
+}
+fn Value.numeric(v: Value, line: u64) -> f64 fails { Issue } {
+    if v.kind == "number" || v.kind == "boolean" || v.kind == "null" { return v.number }
+    if v.kind == "undefined" { return std.f64.NAN }
+    if v.kind == "string" {
+        let s = v.text.trim()
+        if s.is_empty() { return 0.0 }
+        return try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => std.f64.NAN }
+    }
+    fail Issue { line, message: "Unsupported conversion of ${v.kind} to number" }
+}
+fn number_text(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    if n.is_nan() { return "NaN" }
+    if n.is_infinite() { return if n < 0.0 { "-Infinity" } else { "Infinity" } }
+    if n.trunc() == n && n.abs() < 9007199254740992.0 { return "${n.to_i64()}" }
+    let text = "$n"
+    if !text.contains("e") { return text }
+    let parts = text.split("e")
+    let power = std.num.parse_i64(parts[1]) ?? 0
+    if power < -6 { return text }
+    if power >= 21 { return "${parts[0]}e+$power" }
+    let out = if n < 0.0 { "-" } else { "" }
+    let digits = parts[0].replace("-", "").replace(".", "")
+    if power < 0 {
+        out.push("0.")
+        for i in 1..(-power).to_u64() { out.push("0") }
+        out.push(digits)
+    } else {
+        let split = power.to_u64() + 1
+        if split < digits.len() {
+            out.push(digits[0..split])
+            out.push(".")
+            out.push(digits[split..digits.len()])
+        } else {
+            out.push(digits)
+            for i in digits.len()..split { out.push("0") }
+        }
+    }
+    out
+}
+fn Value.display(v: Value) -> str {
+    if v.kind == "number" { return number_text(v.number) }
+    if v.kind == "string" { return v.text.clone() }
+    if v.kind == "error" { return "Error: ${v.text}" }
+    if v.kind == "boolean" { return if v.truth() { "true" } else { "false" } }
+    v.kind.clone()
+}
+fn Value.primitive(v: Value) -> bool {
+    v.kind == "number" || v.kind == "boolean" || v.kind == "string" || v.kind == "null" || v.kind == "undefined"
+}
+fn Value.same(a: Value, b: Value, object_is: bool) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind == "number" && object_is {
+        if a.number.is_nan() { return b.number.is_nan() }
+        if a.number == 0.0 && b.number == 0.0 {
+            return std.f64.copysign(1.0, a.number) == std.f64.copysign(1.0, b.number)
+        }
+    }
+    a.text == b.text && a.number == b.number && a.index == b.index && a.scope == b.scope
+}
+
+fn Machine.charge(mut vm: Machine, n: u64, line: u64) fails { Issue } {
+    if vm.bytes < n { vm.bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
+    vm.bytes -= n
+}
+fn Machine.tick(mut vm: Machine, line: u64) fails { Issue } {
+    if vm.steps == 0 { fail Issue { line, message: "BloodJS execution limit exceeded" } }
+    vm.steps -= 1
+}
+fn Machine.record(mut vm: Machine, kind: str, move data: Record, line: u64) -> Value fails { Issue } {
+    let index = vm.heap.len()
+    vm.charge(96 + data.items.len() * 64 + data.fields.len() * 96, line)?
+    vm.heap.push(data)
+    Value { kind: kind.clone(), index }
+}
+fn Machine.render(vm: Machine, val: Value) -> str {
+    let remaining = 512u64
+    vm.format_value(val, 0, mut remaining)
+}
+
+priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining: u64) -> str {
+    if remaining == 0 { return "..." }
+    remaining -= 1
+    if val.kind != "array" && val.kind != "object" {
+        if val.kind == "number" && val.number == 0.0 && std.f64.copysign(1.0, val.number) < 0.0 { return "-0" }
+        if val.kind == "string" && depth > 0 { return std.json.encode(val.text) }
+        return val.display()
+    }
+    if depth >= 5 { return "..." }
+    let rec = vm.heap[val.index]
+    let parts: Vec<str> = []
+    if val.kind == "array" {
+        for item in rec.items {
+            if parts.len() == 32 { parts.push("..."); break }
+            parts.push(vm.format_value(item, depth + 1, mut remaining))
+        }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    for key in rec.fields.keys_view() {
+        if parts.len() == 32 { parts.push("..."); break }
+        if rec.fields.get_view(key) is .Some(item) {
+            parts.push("${std.json.encode(key)}: ${vm.format_value(item, depth + 1, mut remaining)}")
+        }
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+fn deep_equal(heap: Vec<Record>, a: Value, b: Value, depth: u64, strict: bool, mut budget: u64) -> bool fails { Issue } {
+    if budget == 0 || depth > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
+    budget -= 1
+    if a.same(b, true) { return true }
+    if a.kind != b.kind { return false }
+    if a.kind == "pattern" || a.kind == "error" { return a.text == b.text }
+    if a.kind != "object" && a.kind != "array" && a.kind != "set" { return false }
+    let x = heap[a.index]
+    let y = heap[b.index]
+    if x.items.len() != y.items.len() || (strict && x.fields.len() != y.fields.len()) { return false }
+    if a.kind == "set" {
+        let used = Vec.filled<bool>(y.items.len(), false)
+        for item in x.items {
+            let matched = for i in 0..y.items.len() {
+                if !used[i] && deep_equal(heap, item, y.items[i], depth + 1, strict, mut budget)? {
+                    used[i] = true
+                    break true
+                }
+            } else { false }
+            if !matched { return false }
+        }
+        return true
+    }
+    for i in 0..x.items.len() {
+        if !deep_equal(heap, x.items[i], y.items[i], depth + 1, strict, mut budget)? { return false }
+    }
+    for key in x.fields.keys_view() {
+        let .Some(left) = x.fields.get_view(key) else { return false }
+        let .Some(right) = y.fields.get_view(key) else {
+            if !strict && left.kind == "undefined" { continue }
+            return false
+        }
+        if !deep_equal(heap, left, right, depth + 1, strict, mut budget)? { return false }
+    }
+    if !strict {
+        for key in y.fields.keys_view() {
+            if !x.fields.contains(key) && y.fields.get_view(key) is .Some(value) && value.kind != "undefined" { return false }
+        }
+    }
+    true
+}
+
+fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Value fails { Issue } {
+    if op == "===" || op == "!==" { return boolean(a.same(b, false) == (op == "===")) }
+    if op == "+" && (a.kind == "string" || b.kind == "string") {
+        if !a.primitive() || !b.primitive() { fail Issue { line, message: "Unsupported object conversion" } }
+        vm.charge(a.text.len() + b.text.len() + 16, line)?
+        return string("${a.display()}${b.display()}")
+    }
+    if a.kind == "string" && b.kind == "string" {
+        if op == "<" { return boolean(a.text < b.text) }
+        if op == ">" { return boolean(a.text > b.text) }
+        if op == "<=" { return boolean(a.text <= b.text) }
+        if op == ">=" { return boolean(a.text >= b.text) }
+    }
+    let x = a.numeric(line)?
+    let y = b.numeric(line)?
+    if op == "+" { return number(x + y) }
+    if op == "-" { return number(x - y) }
+    if op == "*" { return number(x * y) }
+    if op == "/" { return number(x / y) }
+    if op == "%" { return number(x % y) }
+    if op == "<" { return boolean(x < y) }
+    if op == ">" { return boolean(x > y) }
+    if op == "<=" { return boolean(x <= y) }
+    if op == ">=" { return boolean(x >= y) }
+    fail Issue { line, message: "Unsupported operator $op" }
+}

@@ -1,5 +1,9 @@
 # How a test run works
 
+The explicit `--blood` mode branches after file discovery. It calls [BloodJS](engine/main.blood) directly. The [lexer](engine/lexer.blood), [parser](engine/syntax.blood) and [module loader](engine/modules.blood) build a shared tree for [execution](engine/machine.blood), [JavaScript output](engine/javascript.blood) and [native compilation](engine/aot.blood). The standalone programs use the same package with no host FFI. See [BloodJS](BLOODJS.md) for scope.
+
+## JavaScriptCore and project runners
+
 1. [main.blood](main.blood) reads options. With automatic selection it asks [project.go](compiler/project.go) which runner and files to use. The project path runs a child process and uses [reports.go](compiler/reports.go) for structured output.
 2. For the native path Blood discovers files and assigns a separate context to each one. The entry is module slot zero. New import targets get new slot numbers in discovery order. Cycles reuse previously assigned slots.
 3. [main.go](compiler/main.go) transforms source through esbuild. A [batch cache](compiler/cache.go) shares work between Blood workers. It is cleared between filesystem observations.

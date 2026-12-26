@@ -98,11 +98,14 @@ def package_name(data):
     return None
 
 
+executables = ("bloodtest", "bloodjs", "bloodrun", "bloodpack")
+
+
 def read(path):
     if path.is_symlink() or not path.is_file():
         sys.exit(f"Expected a regular file: {path}")
     data = path.read_bytes()
-    if path.name == "bloodtest" and (not os.access(path, os.X_OK) or not package_name(data)):
+    if path.name in executables and (not os.access(path, os.X_OK) or not package_name(data)):
         sys.exit("Expected a macOS arm64 or Linux x86_64 executable. Run make first.")
     if any(marker in data for marker in local_paths):
         sys.exit(f"Refusing to package local paths in {path}. Rebuild with paths trimmed.")
@@ -113,10 +116,12 @@ if Path("licenses").is_symlink() or Path("build").is_symlink():
     sys.exit("Expected local licenses/ and build/ directories")
 
 # Set metadata explicitly. Never recurse into a checkout or copy host attributes.
-paths = ["bloodtest", "LICENSE", "README.md", "THIRD_PARTY.md"]
+paths = [*executables, "LICENSE", "README.md", "BLOODJS.md", "THIRD_PARTY.md"]
 paths.extend("licenses/" + filename for filename in licenses)
 contents = {filename: read(Path(filename)) for filename in paths}
 name = package_name(contents["bloodtest"])
+if any(package_name(contents[exe]) != name for exe in executables):
+    sys.exit("All four executables must target the same platform.")
 
 # Pin writes to the local build directory, even if its name is replaced.
 build = Path("build")
@@ -140,7 +145,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
                 tar.addfile(entry)
             for filename, data in contents.items():
                 entry = tarfile.TarInfo(name + "/" + filename)
-                entry.mode = 0o755 if filename == "bloodtest" else 0o644
+                entry.mode = 0o755 if filename in executables else 0o644
                 entry.size = len(data)
                 tar.addfile(entry, io.BytesIO(data))
 

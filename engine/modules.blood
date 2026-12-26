@@ -1,0 +1,96 @@
+namespace bloodjs
+
+// Resolve first, then evaluate in dependency order. A diamond shares one
+// module instance. A cycle needs live ESM bindings, so reject it explicitly.
+struct Loader {
+    program: Program = Program {},
+    done: Map<str, u64> = Map.new(),
+    active: Set<str> = Set.new(),
+    bytes: u64 = 0,
+}
+
+fn framework(name: str) -> bool {
+    name == "bun:test" || name == "vitest" || name == "bloodtest" || name == "@jest/globals" || name == "@rstest/core"
+}
+fn test_api(name: str) -> bool {
+    name == "test" || name == "it" || name == "expect" || name == "describe"
+}
+priv fn find_module(parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+    if (!spec.starts_with("./") && !spec.starts_with("../")) || spec.contains("\0") {
+        fail Issue { line: 0, message: "$parent: unsupported import '$spec'" }
+    }
+    let dir = try { std.path.parent(parent)? } catch { std.NotFound { .. } => "." }
+    let base = std.path.join(dir, spec)
+    for ext in ["", ".ts", ".js", ".mts", ".mjs", "/index.ts", "/index.js"] {
+        let path = "$base$ext"
+        try {
+            if std.sys.Fs.stat(path)?.kind == .File { return std.sys.Fs.resolve(path)? }
+        } catch { std.sys.IoError { .. } => continue }
+    }
+    if base.ends_with(".js") {
+        let stem = base[0..base.len() - 3]
+        try { return std.sys.Fs.resolve("$stem.ts")? } catch {
+            std.sys.IoError { .. } => fail Issue { line: 0, message: "$parent: cannot resolve '$spec'" },
+        }
+    }
+    fail Issue { line: 0, message: "$parent: cannot resolve '$spec'" }
+}
+
+fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 needs { std.sys.Fs } fails { Issue } {
+    if loader.active.len() >= 64 || loader.done.len() >= 512 || loader.bytes + source.len() > 8388608 {
+        fail Issue { line: 0, message: "Module graph too large at $path" }
+    }
+    loader.bytes += source.len()
+    if !loader.active.insert(path.clone()) { fail Issue { line: 0, message: "Cyclic import of $path" } }
+    let file = try { parse_file(source, typed)? } catch {
+        Issue { line, message, .. } => fail Issue { line: 0, message: "$path:$line: $message" },
+    }
+    let m = try { file.modules.pop()? } catch { std.NotFound { .. } => fail Issue { line: 0, message: "Missing module" } }
+    m.path = path.clone()
+    for imp in mut m.imports {
+        if framework(imp.source) {
+            if !test_api(imp.name) { fail Issue { line: 0, message: "$path: unsupported test API '${imp.name}'" } }
+            continue
+        }
+        let target = find_module(path, imp.source)?
+        let index = loader.load(target)?
+        if !loader.program.modules[index].exports.contains(imp.name) {
+            fail Issue { line: 0, message: "$path: $target does not export '${imp.name}'" }
+        }
+        imp.index = index
+    }
+    let offset = loader.program.nodes.len()
+    if offset + file.nodes.len() > 500000 { fail Issue { line: 0, message: "Program too large" } }
+    for node in move file.nodes {
+        for child in mut node.children { child += offset }
+        loader.program.nodes.push(node)
+    }
+    m.body += offset
+    let index = loader.program.modules.len()
+    loader.program.modules.push(m)
+    let _ = loader.active.remove(path.clone())
+    loader.done.insert(path.clone(), index)
+    index
+}
+
+priv fn Loader.load(mut loader: Loader, path: str) -> u64 needs { std.sys.Fs } fails { Issue } {
+    if loader.done.lookup(path) is .Some(index) { return index }
+    let typed = path.ends_with(".ts") || path.ends_with(".mts")
+    if !typed && !path.ends_with(".js") && !path.ends_with(".mjs") {
+        fail Issue { line: 0, message: "Expected a JS or TS file, got $path" }
+    }
+    let source = try { std.sys.Fs.read_regular_bounded(path, 2097152)?.to_str()? } catch {
+        std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot read $path (2 MiB maximum per source)" },
+        std.Malformed { .. } => fail Issue { line: 0, message: "Invalid UTF-8 in $path" },
+    }
+    loader.add(path, source, typed)?
+}
+
+fn load_file(path: str) -> Program needs { std.sys.Fs } fails { Issue } {
+    let resolved = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot read $path" },
+    }
+    let loader = Loader {}
+    let _ = loader.load(resolved)?
+    loader.program
+}

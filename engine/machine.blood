@@ -1,0 +1,278 @@
+namespace bloodjs
+
+// A scope survives the block that created it. This keeps closed-over variables
+// live and gives each iteration of a for-let loop its own captured binding.
+priv fn Machine.enter(mut vm: Machine, parent: u64, line: u64) -> u64 fails { Issue } {
+    vm.charge(96, line)?
+    let scope = vm.scopes.len()
+    vm.scopes.push(Scope { parent })
+    scope
+}
+
+priv fn Machine.owner(vm: Machine, scope: u64, name: str) -> u64 {
+    let at = scope
+    while at != std.u64.MAX {
+        if vm.scopes[at].slots.contains(name) { return at }
+        at = vm.scopes[at].parent
+    }
+    std.u64.MAX
+}
+
+priv fn Machine.read(vm: Machine, scope: u64, name: str, line: u64) -> Value fails { Issue } {
+    let owner = vm.owner(scope, name)
+    if owner != std.u64.MAX && vm.scopes[owner].slots.get_view(name) is .Some(slot) {
+        if slot.value.kind == "pending" { fail Issue { line, message: "Cannot access '$name' before initialization" } }
+        if slot.value.kind == "import" { return vm.read(slot.value.scope, slot.value.text, line)? }
+        return slot.value.clone()
+    }
+    fail Issue { line, message: "Undefined name '$name'" }
+}
+
+priv fn Machine.store(mut vm: Machine, scope: u64, name: str, value: Value, line: u64) fails { Issue } {
+    let owner = vm.owner(scope, name)
+    if owner == std.u64.MAX { fail Issue { line, message: "Undefined name '$name'" } }
+    let .Some(slot) = vm.scopes[owner].slots.get_view(name) else { fail Issue { line, message: "Missing variable '$name'" } }
+    if !slot.writable || slot.value.kind == "pending" {
+        fail Issue { line, message: "Cannot assign to '$name'" }
+    }
+    vm.scopes[owner].slots.insert(name.clone(), Slot { value: value.clone(), writable: true })
+}
+
+priv fn Machine.function_value(mut vm: Machine, node: u64, scope: u64) -> Value {
+    vm.identity += 1
+    Value { kind: "function", index: node, scope, number: vm.identity.to_f64() }
+}
+
+priv fn Machine.block(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<Value> fails { Issue } {
+    // Install every lexical binding before evaluating any initializer.
+    for i in p.nodes[id].children {
+        let n = p.nodes[i]
+        if n.op == "fn" || n.op == "let" || n.op == "const" {
+            if vm.scopes[scope].slots.contains(n.text) { fail Issue { line: n.line, message: "Duplicate declaration '${n.text}'" } }
+            let v = if n.op == "fn" { vm.function_value(i, scope) } else { Value { kind: "pending" } }
+            vm.scopes[scope].slots.insert(n.text.clone(), Slot { value: v, writable: n.op != "const" })
+        }
+    }
+    for i in p.nodes[id].children {
+        if vm.execute(p, i, scope)? is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+priv fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<Value> fails { Issue } {
+    let n = p.nodes[id]
+    let line = n.line
+    vm.tick(line)?
+    if n.op == "noop" || n.op == "fn" { return .None }
+    if n.op == "block" {
+        let local = vm.enter(scope, line)?
+        return vm.block(p, id, local)?
+    }
+    if n.op == "let" || n.op == "const" {
+        let value = vm.eval_node(p, n.children[0], scope)?
+        vm.scopes[scope].slots.insert(n.text.clone(), Slot { value, writable: n.op == "let" })
+    } else if n.op == "return" {
+        if n.children.is_empty() { return .Some(Value {}) }
+        return .Some(vm.eval_node(p, n.children[0], scope)?)
+    } else if n.op == "throw" {
+        let error = vm.eval_node(p, n.children[0], scope)?
+        fail Issue { line, message: vm.render(error), thrown: true }
+    } else if n.op == "stmt" {
+        let _ = vm.eval_node(p, n.children[0], scope)?
+    } else if n.op == "update" {
+        let name = p.nodes[n.children[0]].text
+        let old = vm.read(scope, name, line)?.numeric(line)?
+        let next = if n.text == "++" { old + 1.0 } else { old - 1.0 }
+        vm.store(scope, name, number(next), line)?
+    } else if n.op == "if" {
+        if vm.eval_node(p, n.children[0], scope)?.truth() {
+            return vm.execute(p, n.children[1], scope)?
+        }
+        if n.children.len() == 3 { return vm.execute(p, n.children[2], scope)? }
+    } else if n.op == "while" {
+        while vm.eval_node(p, n.children[0], scope)?.truth() {
+            if vm.execute(p, n.children[1], scope)? is .Some(result) { return .Some(result) }
+        }
+    } else if n.op == "for" {
+        let init = p.nodes[n.children[0]]
+        let local = vm.enter(scope, line)?
+        if init.op == "let" || init.op == "const" {
+            vm.scopes[local].slots.insert(init.text.clone(), Slot { value: Value { kind: "pending" } })
+        }
+        let _ = vm.execute(p, n.children[0], local)?
+        while vm.eval_node(p, n.children[1], local)?.truth() {
+            if vm.execute(p, n.children[3], local)? is .Some(result) { return .Some(result) }
+            if init.op == "let" {
+                let v = vm.read(local, init.text, line)?
+                local = vm.enter(scope, line)?
+                vm.scopes[local].slots.insert(init.text.clone(), Slot { value: v, writable: true })
+            }
+            let _ = vm.execute(p, n.children[2], local)?
+        }
+    } else { fail Issue { line, message: "Unsupported statement '${n.op}'" } }
+    .None
+}
+
+priv fn Machine.eval_node(mut vm: Machine, p: Program, id: u64, scope: u64) -> Value fails { Issue } {
+    let n = p.nodes[id]
+    let line = n.line
+    vm.tick(line)?
+    if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    if n.op == "id" { return vm.read(scope, n.text, line)? }
+    if n.op == "str" { return string(n.text) }
+    if n.op == "pattern" {
+        vm.identity += 1
+        return Value { kind: "pattern", text: n.text.clone(), index: vm.identity }
+    }
+    if n.op == "num" {
+        let x = try { std.num.parse_f64(n.text)? } catch {
+            std.Malformed { .. } => fail Issue { line, message: "Invalid number '${n.text}'" },
+        }
+        return number(x)
+    }
+    if n.op == "bool" { return boolean(n.text == "true") }
+    if n.op == "null" { return Value { kind: "null" } }
+    if n.op == "arrow" || n.op == "async_arrow" { return vm.function_value(id, scope) }
+    if n.op == "object" || n.op == "array" {
+        let data = Record {}
+        for child in n.children {
+            if n.op == "array" { data.items.push(vm.eval_node(p, child, scope)?) }
+            else {
+                let prop = p.nodes[child]
+                data.fields.insert(prop.text.clone(), vm.eval_node(p, prop.children[0], scope)?)
+            }
+        }
+        return vm.record(n.op, move data, line)?
+    }
+    if n.op == "assign" {
+        let name = p.nodes[n.children[0]].text
+        let old = vm.read(scope, name, line)?
+        let rhs = vm.eval_node(p, n.children[1], scope)?
+        if n.text != "=" { rhs = vm.binary(n.text[0..1], old, rhs, line)? }
+        vm.store(scope, name, rhs, line)?
+        return rhs
+    }
+    if n.op == "unary" && n.text == "typeof" {
+        let arg = p.nodes[n.children[0]]
+        if arg.op == "id" && vm.owner(scope, arg.text) == std.u64.MAX { return string("undefined") }
+    }
+    if n.op == "unary" && n.text == "await" {
+        // The only asynchronous work in this subset is an immediately
+        // settled promise in a serial test. Do not unwrap arbitrary thenables.
+        let call = p.nodes[n.children[0]]
+        if call.op == "call" && call.children.len() == 2 {
+            let member = p.nodes[call.children[0]]
+            if member.op == "get" && (member.text == "resolve" || member.text == "reject") {
+                let base = vm.eval_node(p, member.children[0], scope)?
+                if base.kind == "builtin" && base.text == "Promise" {
+                    let value = vm.eval_node(p, call.children[1], scope)?
+                    if member.text == "reject" { fail Issue { line, message: "Rejected: ${vm.render(value)}" } }
+                    if value.primitive() { return value }
+                }
+            }
+        }
+        fail Issue { line, message: "Expected await Promise.resolve(primitive) or await Promise.reject(reason)" }
+    }
+    if n.op == "call" && p.nodes[n.children[0]].op == "get" {
+        let prop = p.nodes[n.children[0]]
+        let base = vm.eval_node(p, prop.children[0], scope)?
+        let special = base.kind == "array" || base.kind == "string" || base.kind == "pattern" || base.kind == "set"
+        let method = if special { Value {} } else { vm.member(base, prop.text, line)? }
+        let args: Vec<Value> = []
+        for i in 1..n.children.len() { args.push(vm.eval_node(p, n.children[i], scope)?) }
+        if special { return vm.method(p, base, prop.text, args, line)? }
+        return vm.call(p, method, args, line)?
+    }
+    let left = vm.eval_node(p, n.children[0], scope)?
+    if n.op == "unary" {
+        if n.text == "!" { return boolean(!left.truth()) }
+        if n.text == "typeof" {
+            if left.kind == "builtin" { return string(if left.text == "console" || left.text == "Math" { "object" } else { "function" }) }
+            if !left.primitive() && left.kind != "function" { return string("object") }
+            if left.kind == "null" { return string("object") }
+            return string(left.kind)
+        }
+        let x = left.numeric(line)?
+        return number(if n.text == "-" { -x } else { x })
+    }
+    if n.op == "binary" {
+        if n.text == "&&" || n.text == "||" {
+            if left.truth() == (n.text == "||") { return left }
+            return vm.eval_node(p, n.children[1], scope)?
+        }
+        let right = vm.eval_node(p, n.children[1], scope)?
+        return vm.binary(n.text, left, right, line)?
+    }
+    if n.op == "ternary" {
+        let at = if left.truth() { 1u64 } else { 2u64 }
+        return vm.eval_node(p, n.children[at], scope)?
+    }
+    if n.op == "get" { return vm.member(left, n.text, line)? }
+    if n.op == "index" {
+        let key = vm.eval_node(p, n.children[1], scope)?
+        if !key.primitive() { fail Issue { line, message: "Unsupported property key" } }
+        return vm.member(left, key.display(), line)?
+    }
+    if n.op == "call" || n.op == "construct" {
+        let args: Vec<Value> = []
+        for i in 1..n.children.len() { args.push(vm.eval_node(p, n.children[i], scope)?) }
+        if n.op == "construct" { return vm.construct(left, args, line)? }
+        return vm.call(p, left, args, line)?
+    }
+    fail Issue { line, message: "Unsupported expression '${n.op}'" }
+}
+
+fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, test_body: bool = false) -> Value fails { Issue } {
+    if target.kind == "each" { return vm.register_table(p, target, args, line)? }
+    if target.kind == "builtin" || target.kind == "matcher" { return vm.host_call(p, target, args, line)? }
+    if target.kind != "function" { fail Issue { line, message: "${target.display()} is not callable" } }
+    let f = p.nodes[target.index]
+    if f.op == "async_arrow" && !test_body { fail Issue { line, message: "Only test callbacks may be async" } }
+    let scope = vm.enter(target.scope, line)?
+    let count = f.children.len() - 1
+    for i in 0..count {
+        let value = if i < args.len() { args[i].clone() } else { Value {} }
+        vm.scopes[scope].slots.insert(p.nodes[f.children[i]].text.clone(), Slot { value, writable: true })
+    }
+    let result = vm.block(p, f.children[count], scope)?
+    result ?? Value {}
+}
+
+fn Machine.run(mut vm: Machine, p: Program) fails { Issue } {
+    let global = vm.enter(std.u64.MAX, 0)?
+    for name in ["console", "Math", "Number", "String", "Boolean", "Error", "Set", "Object", "Array", "Promise"] {
+        vm.scopes[global].slots.insert(name.clone(), Slot { value: builtin(name) })
+    }
+    vm.scopes[global].slots.insert("NaN", Slot { value: number(std.f64.NAN) })
+    vm.scopes[global].slots.insert("Infinity", Slot { value: number(std.f64.INFINITY) })
+    vm.scopes[global].slots.insert("undefined", Slot { value: Value {} })
+    if vm.process.kind == "object" {
+        vm.scopes[global].slots.insert("process", Slot { value: vm.process.clone() })
+    }
+    if vm.testing {
+        for name in ["test", "it", "expect", "describe"] {
+            vm.scopes[global].slots.insert(name.clone(), Slot { value: builtin(name) })
+        }
+    }
+    vm.collecting = vm.testing
+    defer { vm.collecting = false }
+    let scopes: Vec<u64> = []
+    for m in p.modules {
+        let local = vm.enter(global, 0)?
+        for imp in m.imports {
+            let value = if imp.index == std.u64.MAX {
+                if !vm.testing { fail Issue { line: 0, message: "Run test imports with bloodtest --blood" } }
+                builtin(imp.name)
+            } else {
+                // An ES import is read-only here, but changes in the exporting
+                // module remain observable even through a local alias.
+                Value { kind: "import", scope: scopes[imp.index], text: imp.name.clone() }
+            }
+            vm.scopes[local].slots.insert(imp.local.clone(), Slot { value })
+        }
+        let _ = vm.block(p, m.body, local)?
+        scopes.push(local)
+    }
+}

@@ -342,6 +342,62 @@ class Runner(unittest.TestCase):
         self.test.unlink()
         self.assertEqual(read()["passed"], 12)
 
+    def test_fresh_reruns_switch_files_after_failures(self):
+        read = self.start("--native", "--stdin")
+        clean = """
+          test("isolated", async () => {
+            await Promise.resolve();
+            expect(globalThis.leak).toBeUndefined();
+            expect(Object.prototype.leak).toBeUndefined();
+            globalThis.leak = 1;
+            Object.prototype.leak = 1;
+            console.log("ran");
+          });
+        """
+        self.test.write_text(clean + 'test("bad", () => { throw Error("wrong") })')
+        result = read()
+        self.assertEqual((result["passed"], result["failed"]), (1, 1), result)
+        self.assertIn("wrong", result["errors"][0])
+        self.test.write_text("import './missing';" + clean)
+        self.assertIn("Cannot resolve", read()["errors"][0])
+        self.test.unlink()
+        self.assertIn("No runnable tests", read()["errors"][0])
+        other = self.root / "other.test.ts"
+        other.write_text('import "./math";' + clean)
+        self.src.write_text('console.log("dependency")')
+        for expected in [2, 0, 0]:
+            result = read()
+            self.assertEqual(
+                (result["passed"], result["failed"], result["compiled"]),
+                (1, 0, expected),
+                result,
+            )
+            self.assertEqual([s.split(" > ")[-1] for s in result["logs"]], ["dependency", "ran"])
+        other.write_text('test("detached", () => { Promise.reject("oops") })')
+        self.assertIn("Unhandled promise rejection", read()["errors"][0])
+        other.write_text(clean)
+        self.assertEqual(read()["passed"], 1)
+
+    def test_fresh_pipelined_requests_and_eof(self):
+        self.test.write_text(
+            'test("fresh", () => { expect(globalThis.visited).toBeUndefined();'
+            'globalThis.visited = true; console.log("executed") })'
+        )
+        count = 32
+        proc = sp.run(
+            [BIN, "--native", "--json", "--stdin"], cwd=self.root, text=True,
+            input="\n" * count, capture_output=True, timeout=15, check=True,
+        )
+        rows = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(len(rows), count)
+        for i, row in enumerate(rows):
+            self.assertEqual(
+                (row["engine"], row["passed"], row["failed"], row["compiled"]),
+                ("blood", 1, 0, int(i == 0)), row,
+            )
+            self.assertEqual(len(row["logs"]), 1)
+            self.assertTrue(row["logs"][0].endswith(" > executed"))
+
     def test_hot_runs_repeat_instead_of_caching_verdicts(self):
         self.test.write_text(
             'test("fresh",()=>{globalThis.n=(globalThis.n??0)+1; expect(globalThis.n).toBe(1)})'

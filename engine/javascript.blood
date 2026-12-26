@@ -1,0 +1,344 @@
+namespace bloodjs
+
+// A local import resolves to the exporting declaration itself. Copying its
+// value into a const would lose live bindings when the exporter reassigns it.
+priv struct JsLink { name: str, imported: bool = false }
+priv struct JsWriter {
+    out: str = "",
+    links: Map<str, JsLink> = Map.new(),
+    hidden: Vec<(str, JsLink)> = [],
+    indent: str = "",
+}
+
+priv fn js_decl(n: Node) -> bool {
+    n.op == "let" || n.op == "const" || n.op == "fn"
+}
+
+// Leave inner scopes and globals untouched. A generated module binding must
+// neither capture a free reference nor be captured by a local or parameter.
+priv fn js_reserve(nodes: Vec<Node>, id: u64, locals: Set<str>, mut taken: Set<str>, top: bool) {
+    let n = nodes[id]
+    if (n.op == "id" && !locals.contains(n.text)) || (!top && js_decl(n)) {
+        let _ = taken.insert(n.text.clone())
+    }
+    for i in 0..n.children.len() {
+        let child = n.children[i]
+        if (n.op == "fn" || n.op == "arrow" || n.op == "async_arrow") && i + 1 < n.children.len() {
+            let _ = taken.insert(nodes[child].text.clone())
+        } else {
+            js_reserve(nodes, child, locals, mut taken, false)
+        }
+    }
+}
+
+priv fn js_unique(name: str, mut taken: Set<str>, mut serial: u64) -> str {
+    // Bound the expansion of a short alias for a very long exported name.
+    let candidate = name.clone()
+    while candidate.len() > 128 || !taken.insert(candidate.clone()) {
+        serial += 1
+        candidate = "$$bp$serial"
+    }
+    candidate
+}
+
+priv fn JsWriter.hide(mut w: JsWriter, name: str) {
+    if w.links.remove(name.clone()) is .Some(link) {
+        w.hidden.push((name.clone(), link.clone()))
+    }
+}
+
+priv fn JsWriter.restore(mut w: JsWriter, size: u64) {
+    while w.hidden.len() > size {
+        let (key, link) = w.hidden.pop() ?? return
+        w.links.insert(key, link)
+    }
+}
+
+priv fn JsWriter.identifier(mut w: JsWriter, name: str) {
+    if w.links.get_view(name) is .Some(link) { w.out.push(link.name) }
+    else { w.out.push(name) }
+}
+
+priv fn JsWriter.quote(mut w: JsWriter, value: str) {
+    let quoted = std.json.encode(value)
+    w.out.push(quoted.replace("<", "\\u003c").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029"))
+}
+
+priv fn JsWriter.list(mut w: JsWriter, nodes: Vec<Node>, ids: [u64]) fails { Issue } {
+    for i in 0..ids.len() {
+        if i > 0 { w.out.push(", ") }
+        w.node(nodes, ids[i])?
+    }
+}
+
+priv fn JsWriter.block(mut w: JsWriter, nodes: Vec<Node>, id: u64) fails { Issue } {
+    let n = nodes[id]
+    let before = w.hidden.len()
+    defer w.restore(before)
+    w.out.push("{\n")
+    w.indent.push("  ")
+    if n.op == "block" {
+        // Lexical declarations shadow an import even before initialization.
+        for child in n.children { if js_decl(nodes[child]) { w.hide(nodes[child].text) } }
+        for child in n.children {
+            w.out.push(w.indent)
+            w.node(nodes, child)?
+        }
+    } else {
+        w.out.push(w.indent)
+        w.node(nodes, id)?
+    }
+    w.indent = w.indent[0..w.indent.len() - 2].clone()
+    w.out.push(w.indent)
+    w.out.push("}")
+}
+
+priv fn JsWriter.function_body(mut w: JsWriter, nodes: Vec<Node>, n: Node) fails { Issue } {
+    let before = w.hidden.len()
+    defer w.restore(before)
+    let last = n.children.len() - 1
+    w.out.push("(")
+    for i in 0..last {
+        if i > 0 { w.out.push(", ") }
+        let name = nodes[n.children[i]].text
+        w.hide(name)
+        w.out.push(name)
+    }
+    w.out.push(if n.op == "fn" { ") " } else { ") => " })
+    w.block(nodes, n.children[last])?
+}
+
+// A computed property gives an anonymous function its original .name without
+// creating another lexical binding that would break recursion or reassignment.
+priv fn JsWriter.initializer(mut w: JsWriter, nodes: Vec<Node>, name: str, id: u64) fails { Issue } {
+    let n = nodes[id]
+    let named = (n.op == "fn" || n.op == "arrow" || n.op == "async_arrow") && w.links.get_view(name) is .Some(link) && link.name != name
+    if named { w.out.push("({["); w.quote(name); w.out.push("]: ") }
+    if n.op == "fn" {
+        w.out.push("function")
+        w.function_body(nodes, n)?
+    } else { w.node(nodes, id)? }
+    if named { w.out.push("})["); w.quote(name); w.out.push("]") }
+}
+
+// The parser validates identifier, number, boolean and operator tokens.
+// Decoded string data (including keys and specifiers) always goes via quote.
+priv fn JsWriter.node(mut w: JsWriter, nodes: Vec<Node>, id: u64, header: bool = false) fails { Issue } {
+    let n = nodes[id]
+    let op = n.op
+    let c = n.children
+    if op == "block" {
+        w.block(nodes, id)?
+        w.out.push("\n")
+    } else if op == "fn" {
+        w.out.push("function ")
+        w.identifier(n.text)
+        w.function_body(nodes, n)?
+        w.out.push("\n")
+    } else if op == "arrow" || op == "async_arrow" {
+        w.out.push(if op == "async_arrow" { "(async " } else { "(" })
+        w.function_body(nodes, n)?
+        w.out.push(")")
+    } else if op == "if" || op == "while" {
+        w.out.push("$op (")
+        w.node(nodes, c[0])?
+        w.out.push(") ")
+        w.block(nodes, c[1])?
+        if c.len() == 3 {
+            w.out.push(" else ")
+            w.block(nodes, c[2])?
+        }
+        w.out.push("\n")
+    } else if op == "for" {
+        let before = w.hidden.len()
+        defer w.restore(before)
+        if js_decl(nodes[c[0]]) { w.hide(nodes[c[0]].text) }
+        w.out.push("for (")
+        w.node(nodes, c[0], true)?
+        w.out.push("; ")
+        w.node(nodes, c[1])?
+        w.out.push("; ")
+        w.node(nodes, c[2], true)?
+        w.out.push(") ")
+        w.block(nodes, c[3])?
+        w.out.push("\n")
+    } else if op == "return" || op == "throw" {
+        w.out.push(op)
+        if !c.is_empty() {
+            w.out.push(" ")
+            w.node(nodes, c[0])?
+        }
+        w.out.push(";\n")
+    } else if op == "const" || op == "let" || op == "stmt" || op == "noop" || op == "update" {
+        if op == "const" || op == "let" {
+            w.out.push("$op ")
+            w.identifier(n.text)
+            w.out.push(" = ")
+            w.initializer(nodes, n.text, c[0])?
+        } else if op == "update" {
+            w.check_write(nodes[c[0]])?
+            w.node(nodes, c[0])?
+            w.out.push(n.text)
+        } else if op == "stmt" { w.node(nodes, c[0])? }
+        if !header { w.out.push(";\n") }
+    } else if op == "id" { w.identifier(n.text) }
+    else if op == "str" { w.quote(n.text) }
+    else if op == "pattern" { w.out.push("/${n.text}/") }
+    else if op == "num" || op == "bool" { w.out.push(n.text) }
+    else if op == "null" { w.out.push("null") }
+    else if op == "array" || op == "object" {
+        w.out.push(if op == "array" { "[" } else { "({" })
+        w.list(nodes, c)?
+        w.out.push(if op == "array" { "]" } else { "})" })
+    } else if op == "pair" {
+        w.out.push("[")
+        w.quote(n.text)
+        w.out.push("]: ")
+        w.node(nodes, c[0])?
+    } else if op == "unary" {
+        w.out.push("(${n.text} ")
+        w.node(nodes, c[0])?
+        w.out.push(")")
+    } else if op == "binary" || op == "assign" || op == "ternary" {
+        if op == "assign" { w.check_write(nodes[c[0]])? }
+        w.out.push("(")
+        w.node(nodes, c[0])?
+        w.out.push(if op == "ternary" { " ? " } else { " ${n.text} " })
+        if op == "assign" && n.text == "=" { w.initializer(nodes, nodes[c[0]].text, c[1])? }
+        else { w.node(nodes, c[1])? }
+        if op == "ternary" {
+            w.out.push(" : ")
+            w.node(nodes, c[2])?
+        }
+        w.out.push(")")
+    } else if op == "call" || op == "construct" {
+        if op == "construct" { w.out.push("new ") }
+        w.node(nodes, c[0])?
+        w.out.push("(")
+        w.list(nodes, c.view_of()[1..c.len()])?
+        w.out.push(")")
+    } else if op == "index" || op == "get" {
+        w.node(nodes, c[0])?
+        w.out.push("[")
+        if op == "get" { w.quote(n.text) } else { w.node(nodes, c[1])? }
+        w.out.push("]")
+    } else {
+        fail Issue { line: n.line, message: "Unsupported JavaScript node '$op'" }
+    }
+}
+
+priv fn JsWriter.check_write(w: JsWriter, n: Node) fails { Issue } {
+    if w.links.get_view(n.text) is .Some(link) && link.imported {
+        fail Issue { line: n.line, message: "Cannot assign to import '${n.text}'" }
+    }
+}
+
+fn emit_js(program: Program) -> str fails { Issue } {
+    if program.modules.is_empty() { fail Issue { line: 0, message: "Missing entry module" } }
+    let nodes = program.nodes
+    let taken = Set.new<str>()
+    for m in program.modules {
+        let locals = Set.new<str>()
+        for b in m.imports { let _ = locals.insert(b.local.clone()) }
+        for id in nodes[m.body].children {
+            if js_decl(nodes[id]) { let _ = locals.insert(nodes[id].text.clone()) }
+        }
+        for id in nodes[m.body].children { js_reserve(nodes, id, locals, mut taken, true) }
+    }
+
+    let serial = 0u64
+    let exports: Vec<Map<str, str>> = []
+    let w = JsWriter { out: "\"use strict\";\n" }
+    for m in program.modules {
+        w.links = Map.new()
+        for b in m.imports {
+            let name = if b.index == std.u64.MAX {
+                let alias = js_unique(b.local, mut taken, mut serial)
+                w.out.push("import { ${b.name} as $alias } from ")
+                w.quote(b.source)
+                w.out.push(";\n")
+                alias
+            } else {
+                if b.index >= exports.len() { fail Issue { line: 0, message: "Invalid module order" } }
+                let .Some(link) = exports[b.index].lookup(b.name) else {
+                    fail Issue { line: 0, message: "Missing export '${b.name}'" }
+                }
+                link
+            }
+            w.links.insert(b.local.clone(), JsLink { name, imported: true })
+        }
+        let body = nodes[m.body].children
+        for id in body {
+            let n = nodes[id]
+            if js_decl(n) {
+                w.links.insert(n.text.clone(), JsLink { name: js_unique(n.text, mut taken, mut serial) })
+            }
+        }
+        // Hoist functions before the first statement. A renamed function
+        // still has a writable binding and may call itself by its old name.
+        for id in body {
+            let n = nodes[id]
+            if n.op != "fn" { continue }
+            if w.links.get_view(n.text) is .Some(link) && link.name != n.text {
+                w.out.push("let ${link.name} = ")
+                w.initializer(nodes, n.text, id)?
+                w.out.push(";\n")
+            } else { w.node(nodes, id)? }
+        }
+        for id in body { if nodes[id].op != "fn" { w.node(nodes, id)? } }
+        let names = Map.new<str, str>()
+        for name in m.exports {
+            let .Some(link) = w.links.get_view(name) else {
+                fail Issue { line: 0, message: "Missing declaration '$name'" }
+            }
+            names.insert(name.clone(), link.name.clone())
+        }
+        exports.push(names)
+    }
+    w.out.push("export {")
+    let entry = program.modules[program.modules.len() - 1]
+    for i in 0..entry.exports.len() {
+        let name = entry.exports[i]
+        if i > 0 { w.out.push(", ") }
+        if w.links.get_view(name) is .Some(link) && link.name != name {
+            w.out.push("${link.name} as ")
+        }
+        w.out.push(name)
+    }
+    w.out.push("};\n")
+    move w.out
+}
+
+test "JavaScript quotes decoded strings, keys and framework specifiers" {
+    let value = "\"; throw 1; //\n\r\0\\</script>\u{2028}\u{2029}😄"
+    let w = JsWriter {}
+    w.quote(value)
+    assert !w.out.contains("</script>") && !w.out.contains("\n")
+    assert !w.out.contains("\u{2028}") && !w.out.contains("\u{2029}")
+    assert std.json.decode<str>(w.out)? == value
+}
+
+test "JavaScript forbids writes through an imported alias after shadowing ends" {
+    let p = Program {
+        nodes: [
+            Node { op: "num", text: "1" },
+            Node { op: "let", text: "count", children: [0] },
+            Node { op: "block", children: [1] },
+            Node { op: "id", text: "n", line: 9 },
+            Node { op: "update", text: "++", children: [3] },
+            Node { op: "let", text: "n", children: [0] },
+            Node { op: "block", children: [5, 4] },
+            Node { op: "block", children: [6, 4] },
+        ],
+        modules: [
+            Module { path: "dep.js", body: 2, imports: [], exports: ["count"] },
+            Module { path: "entry.js", body: 7, imports: [Binding { source: "./dep.js", index: 0, name: "count", local: "n" }], exports: [] },
+        ],
+    }
+    let rejected = try { let _ = emit_js(p)?; false } catch {
+        Issue { line, message, .. } => line == 9 && message.contains("import"),
+    }
+    assert rejected
+    p.nodes[7].children = [6]
+    assert emit_js(p)?.contains("n++;")
+}

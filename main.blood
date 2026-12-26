@@ -15,7 +15,7 @@ shareable extern service Engine {
     fn destroy(id: u64) = "bt_destroy"
     fn trim(id: u64, count: u64) = "bt_trim"
     fn build(id: u64, slot: u64, path: [u8], src: [u8]) -> i64 = "bt_build"
-    fn run(id: u64, hot: u32, filter: [u8], links: [u8]) -> i64 = "bt_run"
+    fn run(id: u64, mode: u32, filter: [u8], links: [u8], standby: u64) -> i64 = "bt_run"
     fn copy(id: u64, mut out: [u8]) = "bt_copy"
     fn expect(path: [u8]) = "bt_expect"
     fn bundle(id: u64, path: [u8]) -> i64 = "bt_bundle"
@@ -31,6 +31,7 @@ priv fn message(id: u64, n: i64) -> str needs { Engine } {
 
 @derive(std.Json)
 struct Options {
+    blood: bool = false,
     native_only: bool = false,
     project: bool = false,
     parallel: bool = false,
@@ -55,6 +56,7 @@ priv fn options(args: Vec<str>) -> Options {
         if take_name { o.filter = a.clone(); take_name = false }
         else if paths_only { o.roots.push(a.clone()) }
         else if a == "--" { paths_only = true }
+        else if a == "--blood" { o.blood = true }
         else if a == "--native" { o.native_only = true }
         else if a == "--project" { o.project = true }
         else if a == "--parallel" { o.parallel = true }
@@ -74,6 +76,9 @@ priv fn options(args: Vec<str>) -> Options {
     if o.native_only && o.project { o.error = "Choose --native or --project" }
     if o.parallel && o.serial { o.error = "Choose --parallel or --serial" }
     if o.watch && o.stdin { o.error = "Choose --watch or --stdin" }
+    if o.blood && (o.native_only || o.project || o.parallel || o.shared || o.watch || o.hot || o.stdin) {
+        o.error = "--blood runs isolated files once and supports --json, --serial and --filter"
+    }
     if o.roots.is_empty() { o.roots.push(".") }
     o
 }
@@ -188,12 +193,31 @@ priv fn changed(file: File, check_packages: bool, mut stats: Map<str, Option<std
     false
 }
 
+// Single and Batch are one-shot processes. A single VM can exit with the
+// process. A batch releases finished VMs to bound its peak memory usage.
+@derive(Copy)
+enum RunMode { Fresh, Hot, Batch, Single }
+
+priv fn RunMode.once(mode: RunMode) -> bool {
+    mode is .Batch || mode is .Single
+}
+
+// Keep the wire values in sync with native/jsc.c.
+priv fn RunMode.code(mode: RunMode) -> u32 {
+    match mode {
+        .Fresh => 0,
+        .Hot => 1,
+        .Batch => 2,
+        .Single => 3,
+    }
+}
+
 struct Work {
     path: str,
     file: File,
     rebuild: bool,
-    hot: bool,
-    once: bool,
+    mode: RunMode,
+    standby: u64 = 0,
     filter: str,
     report: Report = Report {},
     compiled: u64 = 0,
@@ -240,7 +264,8 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
     // Slot 0 is the entry. Assign each dependency a stable index on first
     // encounter, including cycles. Recompile a slot if its path or stat changed.
     let id = work.file.id
-    let bundled = if work.once { Engine.bundle(id, work.path) } else { -1 }
+    if work.standby == 0 && !work.mode.once() && work.rebuild { Engine.begin(id) }
+    let bundled = if work.mode.once() { Engine.bundle(id, work.path) } else { -1 }
     if bundled >= 0 {
         work.compiled = bundled.to_u64()
         work.file = File { id, links: "[{}]", valid: true }
@@ -312,7 +337,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
         Engine.trim(id, modules.len())
         work.file = File { id, inputs, modules, links: std.json.encode(table), valid: true }
     }
-    let n = Engine.run(id, if work.once { 2u32 } else if work.hot { 1u32 } else { 0u32 }, work.filter, work.file.links)
+    let n = Engine.run(id, work.mode.code(), work.filter, work.file.links, work.standby)
     let text = message(id, n)
     if n <= 0 {
         work.report = Report { failed: 1, errors: [text.clone()] }
@@ -321,7 +346,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
     work.report = try { std.json.decode<Report>(text)? } catch {
         std.json.Bad { .. } => return problem(mut work, "Invalid JavaScript report", work.file.inputs.clone()),
     }
-    if !work.once {
+    if !work.mode.once() {
         work.file.resources = []
         for path in work.report.reads {
             work.file.resources.push(Input { path: path.clone(), stat: metadata(path) })
@@ -350,7 +375,7 @@ priv fn execute_group(mut group: Group) needs { Engine } {
     if compiled < 0 { return }
     group.bundled = true
     group.compiled = compiled.to_u64()
-    let n = Engine.run(group.id, 2u32, group.filter, "[{\"*\":1}]")
+    let n = Engine.run(group.id, RunMode.Batch.code(), group.filter, "[{\"*\":1}]", 0)
     let text = message(group.id, n)
     if n > 0 {
         group.reports = try { std.json.decode<Vec<Report>>(text)? } catch { std.json.Bad { .. } => [] }
@@ -428,16 +453,27 @@ priv fn clear_files(mut files: Map<str, File>) needs { Engine } {
     files = Map.new()
 }
 
-priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, force: bool) -> u8 needs { Engine, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+struct Session {
+    files: Map<str, File> = Map.new(),
+    missing: Option<str> = .None,
+    standby: u64 = 0,
+}
+
+priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engine, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let once = !o.watch && !o.stdin
     // Never carry cached resolutions across filesystem observations.
-    defer Engine.flush()
+    defer { if !once { Engine.flush() } }
     let start = std.perf.now_ns()
     let total = Summary {}
+    // Overlap VM startup with discovery. Shared bundles choose their own VMs.
+    let first = if once && !o.shared { Engine.create() } else { 0u64 }
+    if first != 0 { Engine.begin(first) }
     let discovered = try { discover(o.roots)? } catch {
         std.sys.IoError { path, .. } => {
-            if !force && missing == .Some(path.clone()) { return 2 }
-            clear_files(mut files)
-            missing = .Some(path.clone())
+            if first != 0 { Engine.destroy(first) }
+            if !force && session.missing == .Some(path.clone()) { return 2 }
+            clear_files(mut session.files)
+            session.missing = .Some(path.clone())
             total.failed = 1
             total.errors.push("Cannot read $path")
             return finish(mut total, o.json, start)?
@@ -447,16 +483,20 @@ priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, f
     for path in discovered {
         if o.native_only || Engine.selected(path) == 1 { paths.push(path.clone()) }
     }
+    if first != 0 && paths.is_empty() { Engine.destroy(first) }
+    let mode = if once {
+        if paths.len() == 1 { RunMode.Single } else { RunMode.Batch }
+    } else if o.hot { RunMode.Hot } else { RunMode.Fresh }
     let jobs: Vec<Work> = []
-    let all_files = force || missing.is_some() || paths.len() != files.len()
-    missing = .None
+    let all_files = force || session.missing.is_some() || paths.len() != session.files.len()
+    session.missing = .None
     let dirty = all_files
     let stats = Map.new<str, Option<std.sys.Stat>>()
     let next = Map.new<str, File>()
     for path in paths {
-        let file = match files.remove(path.clone()) {
+        let file = match session.files.remove(path.clone()) {
             .Some(f) => f,
-            .None => File { id: Engine.create() },
+            .None => File { id: if first != 0 && jobs.is_empty() { first } else { Engine.create() } },
         }
         let modified = changed(file, true, mut stats)
         if modified { dirty = true }
@@ -468,20 +508,22 @@ priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, f
         }
         let rebuild = modified || !file.valid
         if rebuild { total.rebuilt += 1 }
-        jobs.push(Work { path: path.clone(), file, rebuild, hot: o.hot, once: !o.watch && !o.stdin, filter: o.filter.clone() })
+        jobs.push(Work { path: path.clone(), file, rebuild, mode, filter: o.filter.clone() })
     }
-    clear_files(mut files)
-    files = next
+    clear_files(mut session.files)
+    session.files = next
     if !dirty {
         // Failed files remain candidates for the next actual edit.
-        for job in move jobs { files.insert(job.path, job.file) }
+        for job in move jobs { session.files.insert(job.path, job.file) }
         return 2
     }
-    if o.shared && !o.watch && !o.stdin && jobs.len() > 1 { share(mut jobs, o.serial) }
-    // Overlap the first VM with Go startup and bundle registration. Leave
-    // the remaining VMs to the workers so parallelism stays bounded.
-    if !jobs.is_empty() && jobs[0].once && !jobs[0].done { Engine.begin(jobs[0].file.id) }
-    for job in jobs { if job.once && !job.done { Engine.expect(job.path) } }
+    if o.shared && once && jobs.len() > 1 { share(mut jobs, o.serial) }
+    if !jobs.is_empty() {
+        // Only one worker can borrow the clean VM, even in a parallel batch.
+        jobs[0].standby = session.standby
+        if first == 0 && once && !jobs[0].done { Engine.begin(jobs[0].file.id) }
+    }
+    for job in jobs { if once && !job.done { Engine.expect(job.path) } }
     total.files = jobs.len()
     total.unchanged_files = paths.len() - jobs.len()
     // Each job owns its file graph. Split the jobs into disjoint mutable
@@ -502,7 +544,7 @@ priv fn batch(o: Options, mut files: Map<str, File>, mut missing: Option<str>, f
         total.compiled += job.compiled
         let file = move job.file
         file.failed = r.failed > 0
-        files.insert(path, file)
+        session.files.insert(path, file)
     }
     finish(mut total, o.json, start)?
 }
@@ -535,32 +577,43 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
         return 0
     }
     if o.help {
-        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --native       Only use Blood and JavaScriptCore\n  --project      Use the configured project runner\n  -t, --filter   Select test names containing the given text\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
+        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the experimental BloodJS interpreter\n  --native       Only use Blood and JavaScriptCore\n  --project      Use the configured project runner\n  -t, --filter   Select test names containing the given text\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
         return 0
+    }
+    if o.blood {
+        let paths = try { discover(o.roots)? } catch {
+            std.sys.IoError { path, .. } => return bloodjs.discovery_failure(path, o.json)?,
+        }
+        return bloodjs.run_tests(paths, o.filter, o.json)?
     }
     if !o.native_only {
         let code = Engine.project(std.json.encode(o))
         if code >= 0 { return code.to_u8() }
     }
-    let files = Map.new<str, File>()
-    defer clear_files(mut files)
-    let missing: Option<str> = .None
+    let session = Session {}
+    defer clear_files(mut session.files)
+    // Only one VM is prepared between edits, regardless of the suite size.
+    if (o.watch || o.stdin) && !o.hot {
+        session.standby = Engine.create()
+        Engine.begin(session.standby)
+    }
+    defer { if session.standby != 0 { Engine.destroy(session.standby) } }
     let status: u8 = 0
     if o.stdin {
         let buf = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut buf)? > 0 {
             for b in buf.view_of() {
-                if b == '\n' { status = batch(o, mut files, mut missing, true)? }
+                if b == '\n' { status = batch(o, mut session, true)? }
             }
             buf.clear()
         }
         return status
     }
-    status = batch(o, mut files, mut missing, true)?
+    status = batch(o, mut session, true)?
     if !o.watch { Engine.quit(status.to_i32()) }
     while o.watch {
-        watch_next(files)
-        let code = batch(o, mut files, mut missing, false)?
+        watch_next(session.files)
+        let code = batch(o, mut session, false)?
         if code != 2 { status = code }
     }
     status

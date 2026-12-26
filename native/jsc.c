@@ -228,7 +228,6 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
     return error(f, "Invalid module size or slot");
   free(f->text);
   f->text = NULL;
-  bt_begin(f);
   char *s = strndup(path, n);
   char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count, &f->text);
   if (!code) {
@@ -472,7 +471,8 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   return result(f, report, 0);
 }
 
-enum { FRESH, HOT, ONCE };
+// KEEP leaves teardown to the caller, either a standby refill or process exit.
+enum { FRESH, HOT, BATCH, KEEP };
 typedef struct {
   File *file;
   uint32_t mode;
@@ -507,16 +507,37 @@ static char *path_of(File *f) {
 // Skip destroying VMs and caches that the system reclaims at once.
 void bt_quit(int32_t status) { _exit(status); }
 
+static void renew(void *opaque) {
+  release(opaque);
+  boot(opaque);
+}
+
 int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
-               const char *links, size_t len) {
+               const char *links, size_t len, File *standby) {
   free(f->text);
   f->text = NULL;
-  join_boot(f);
-  Run run = {f, mode, filter, links, n, len, 0};
+  File *vm = standby ? standby : f;
+  join_boot(vm);
+  if (standby) {
+    // Lend only the compiled source. The file retains ownership and can
+    // disappear or change as soon as the report has been returned.
+    vm->modules = f->modules;
+    vm->count = f->count;
+  }
+  Run run = {vm, standby ? KEEP : mode, filter, links, n, len, 0};
   on_vm_thread(run_js, &run);
-  // Nothing waits for this teardown if the process exits first.
-  if (mode == ONCE && f->ctx)
+  if (standby) {
+    f->text = vm->text;
+    vm->text = NULL;
+    for (size_t i = 0; i < f->count; i++)
+      f->modules[i].factory = NULL;
+    vm->modules = NULL;
+    vm->count = 0;
+    vm->starting = start_task(renew, vm);
+  } else if (mode == BATCH && f->ctx) {
+    // Bound memory in large batches. A single final VM exits with the CLI.
     f->starting = start_task(release, f);
+  }
   if (f->bundled && run.result && f->text && !strstr(f->text, "\"failed\":0")) {
     char *url = path_of(f), *text = bt_locate(url, f->text);
     free(url);

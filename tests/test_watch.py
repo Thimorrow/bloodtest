@@ -22,10 +22,10 @@ class Watch(unittest.TestCase):
         self.test = self.root / "case.test.ts"
         self.package = self.root / "node_modules" / "watch-fixture"
 
-    def start(self, *roots):
+    def start(self, *roots, hot=True):
         self.pending = b""
         self.proc = sp.Popen(
-            [BIN, "--native", "--watch", "--hot", "--json", *roots],
+            [BIN, "--native", "--watch", *(["--hot"] if hot else []), "--json", *roots],
             cwd=self.root,
             stdin=sp.DEVNULL,
             stdout=sp.PIPE,
@@ -69,6 +69,28 @@ class Watch(unittest.TestCase):
         staged = self.root / ".next"
         staged.write_text(text)
         staged.replace(path)
+
+    def test_isolated_watch_switches_the_first_affected_file(self):
+        body = """
+          test("fresh", () => {
+            expect(globalThis.previous).toBeUndefined();
+            globalThis.previous = true;
+            expect(n).toBe(1);
+          });
+        """
+        other = self.root / "other.test.ts"
+        for path in (self.test, other):
+            path.write_text("const n = 1;" + body)
+        self.start(hot=False)
+        self.report(2, 0)
+        # A file initially run by another worker can borrow the standby VM.
+        for path in (other, self.test, other):
+            self.replace(path, "const n = 2;" + body)
+            error, = self.report(0, 1, unchanged=1)
+            self.assertIn(path.name, error)
+            self.assertIn("expected 2 toBe 1", error)
+            self.replace(path, "const n = 1;" + body)
+            self.report(1, 0, unchanged=1)
 
     def watch_package(self):
         self.test.write_text(

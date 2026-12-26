@@ -1,0 +1,411 @@
+namespace bloodjs
+
+// Only numeric expressions reach the native arithmetic operators. Test APIs
+// are resolved by import identity, never by the spelling of a local name.
+priv struct AotScope {
+    names: Set<str>,
+    functions: Map<str, u64>,
+    framework: Map<str, str>,
+}
+
+priv struct AotCode {
+    functions: str = "",
+    logs: str = "",
+    tests: str = "",
+    count: u64 = 0,
+    numbers: bool = false,
+}
+
+priv fn aot_error(line: u64, message: str) -> Issue {
+    Issue { line, message: "AOT: $message" }
+}
+
+priv fn aot_shape(node: Node, op: str, arity: u64, expected: str = "") fails { Issue } {
+    if node.op != op || node.children.len() != arity {
+        if !expected.is_empty() { fail aot_error(node.line, "Expected $expected") }
+        fail aot_error(node.line, "Invalid $op expression")
+    }
+}
+
+// Blood strings interpolate dollars. Escape them even in test names.
+priv fn aot_quote(value: str) -> str {
+    let out = "\""
+    let hex = "0123456789abcdef"
+    for c in value.chars() {
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 36 { out.push("\\x24") }
+        else if c < 32 || c == 127 {
+            out.push("\\x")
+            out.push_scalar(hex.byte(c.to_u64() / 16).to_u32())
+            out.push_scalar(hex.byte(c.to_u64() % 16).to_u32())
+        } else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn aot_literal(n: Node) -> str fails { Issue } {
+    let s = n.text
+    if s.is_empty() || (s.byte(0) != '.' && !std.text.is_ascii_digit(s.byte(0))) ||
+        (s.len() > 1 && s.byte(0) == '0' && std.text.is_ascii_digit(s.byte(1))) {
+        fail aot_error(n.line, "Expected a decimal number")
+    }
+    let value = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail aot_error(n.line, "Invalid decimal number"),
+    }
+    if value.is_infinite() { return "std.f64.INFINITY" }
+    std.text.show(value)
+}
+
+priv fn aot_expr(p: Program, scope: AotScope, params: Map<str, u64>, id: u64) -> str fails { Issue } {
+    let n = p.nodes[id]
+    let op = n.text
+    if n.op == "num" && n.children.is_empty() { return aot_literal(n)? }
+    if n.op == "id" && n.children.is_empty() {
+        if params.lookup(op) is .Some(i) { return "p$i" }
+        if scope.functions.lookup(op) is .Some(target) && p.nodes[target].op == "const" {
+            return "value_$target()"
+        }
+        fail aot_error(n.line, "Unknown numeric parameter '$op'")
+    }
+    if n.op == "unary" && (op == "+" || op == "-") {
+        aot_shape(n, "unary", 1)?
+        let arg = aot_expr(p, scope, params, n.children[0])?
+        if op == "-" { return "(-$arg)" }
+        return arg
+    }
+    if n.op == "binary" && (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
+        aot_shape(n, "binary", 2)?
+        let left = aot_expr(p, scope, params, n.children[0])?
+        let right = aot_expr(p, scope, params, n.children[1])?
+        return "($left $op $right)"
+    }
+    if n.op == "call" && !n.children.is_empty() {
+        let callee = p.nodes[n.children[0]]
+        aot_shape(callee, "id", 0, "a named numeric function")?
+        if callee.text == "Number" && !scope.names.contains("Number") && !params.contains("Number") &&
+            !scope.names.contains("process") && !params.contains("process") && n.children.len() == 2 {
+            let access = p.nodes[n.children[1]]
+            aot_shape(access, "index", 2, "process.argv[index]")?
+            let argv = p.nodes[access.children[0]]
+            aot_shape(argv, "get", 1, "process.argv")?
+            let base = p.nodes[argv.children[0]]
+            let key = p.nodes[access.children[1]]
+            if argv.text != "argv" || base.op != "id" || base.text != "process" || key.op != "num" {
+                fail aot_error(n.line, "Expected Number(process.argv[index])")
+            }
+            let index = std.num.parse_u64(key.text) ?? 0
+            if index < 2 { fail aot_error(n.line, "Argument indexes start at 2") }
+            return "input_number(${index - 2})"
+        }
+        let .Some(target) = scope.functions.lookup(callee.text) else {
+            fail aot_error(n.line, "Expected a previously defined numeric function, got '${callee.text}'")
+        }
+        if p.nodes[target].op == "const" || n.children.len() != p.nodes[target].children.len() {
+            fail aot_error(n.line, "Wrong argument count for '${callee.text}'")
+        }
+        let args: Vec<str> = []
+        for i in 1..n.children.len() {
+            args.push(aot_expr(p, scope, params, n.children[i])?)
+        }
+        return "func_$target(${std.text.join(args, ", ")})"
+    }
+    fail aot_error(n.line, "Unsupported numeric expression '${n.op} $op'")
+}
+
+priv fn aot_function(p: Program, scope: AotScope, id: u64) -> str fails { Issue } {
+    let f = p.nodes[id]
+    if f.children.is_empty() { fail aot_error(f.line, "Missing function body") }
+    let arity = f.children.len() - 1
+    let params = Map.new<str, u64>()
+    let args: Vec<str> = []
+    for i in 0..arity {
+        let arg = p.nodes[f.children[i]]
+        aot_shape(arg, "id", 0, "a named numeric parameter")?
+        if arg.text.is_empty() || scope.names.contains(arg.text) || params.contains(arg.text) {
+            fail aot_error(arg.line, "Duplicate or shadowing parameter '${arg.text}'")
+        }
+        params.insert(arg.text.clone(), i)
+        args.push("p$i: f64")
+    }
+    let body = p.nodes[f.children[arity]]
+    aot_shape(body, "block", 1, "a single return statement in a numeric function")?
+    let result = p.nodes[body.children[0]]
+    aot_shape(result, "return", 1, "return with a numeric expression")?
+    let expr = aot_expr(p, scope, params, result.children[0])?
+    let signature = std.text.join(args, ", ")
+    "priv fn func_$id($signature) -> f64 needs { std.sys.Env } { $expr }\n"
+}
+
+priv fn aot_log(p: Program, scope: AotScope, call: Node, mut code: AotCode) fails { Issue } {
+    let get = p.nodes[call.children[0]]
+    aot_shape(get, "get", 1)?
+    let base = p.nodes[get.children[0]]
+    aot_shape(base, "id", 0)?
+    if base.text != "console" || get.text != "log" {
+        fail aot_error(call.line, "Only console.log is supported here")
+    }
+    let parts: Vec<str> = []
+    for i in 1..call.children.len() {
+        let arg = p.nodes[call.children[i]]
+        if arg.op == "str" && arg.children.is_empty() {
+            if i == 1 && call.children.len() > 2 && arg.text.contains("%") {
+                fail aot_error(arg.line, "console.log format strings are unsupported")
+            }
+            parts.push(aot_quote(arg.text))
+        } else {
+            let expr = aot_expr(p, scope, Map.new(), call.children[i])?
+            parts.push("number_text($expr)")
+            code.numbers = true
+        }
+    }
+    let args = std.text.join(parts, ", ")
+    code.logs.push("    std.sys.Stdio.write_out(std.text.join([$args], \" \"))?\n    std.sys.Stdio.write_out(\"\\n\")?\n")
+}
+
+priv fn aot_test(p: Program, scope: AotScope, call: Node, mut code: AotCode) fails { Issue } {
+    aot_shape(call, "call", 3, "test(name, callback), it(name, callback) or console.log(...)")?
+    let callee = p.nodes[call.children[0]]
+    aot_shape(callee, "id", 0)?
+    let api = scope.framework.lookup(callee.text) ?? ""
+    if api != "test" && api != "it" {
+        fail aot_error(call.line, "Expected an imported test or it")
+    }
+    let name = p.nodes[call.children[1]]
+    aot_shape(name, "str", 0, "a literal test name")?
+    let callback = p.nodes[call.children[2]]
+    aot_shape(callback, "arrow", 1, "a synchronous arrow function with no parameters")?
+    let block = p.nodes[callback.children[0]]
+    aot_shape(block, "block", 1, "one expect(actual).toBe(expected) assertion per test")?
+    let stmt = p.nodes[block.children[0]]
+    if (stmt.op != "stmt" && stmt.op != "return") || stmt.children.len() != 1 {
+        fail aot_error(stmt.line, "Expected a single expect(actual).toBe(expected) assertion")
+    }
+    let assertion = p.nodes[stmt.children[0]]
+    aot_shape(assertion, "call", 2, "one argument to toBe")?
+    let matcher = p.nodes[assertion.children[0]]
+    aot_shape(matcher, "get", 1, "expect(actual).toBe(expected)")?
+    if matcher.text != "toBe" { fail aot_error(matcher.line, "Only toBe is supported") }
+    let check = p.nodes[matcher.children[0]]
+    aot_shape(check, "call", 2, "one argument to expect")?
+    let expect_id = p.nodes[check.children[0]]
+    aot_shape(expect_id, "id", 0)?
+    if (scope.framework.lookup(expect_id.text) ?? "") != "expect" {
+        fail aot_error(check.line, "Expected an imported expect")
+    }
+    let actual = aot_expr(p, scope, Map.new(), check.children[1])?
+    let expected = aot_expr(p, scope, Map.new(), assertion.children[1])?
+    let label = aot_quote("FAIL ${name.text}")
+    code.tests.push("    if !same($actual, $expected) {\n        std.sys.Stdio.eprintln($label)\n        failed += 1\n    }\n")
+    code.count += 1
+}
+
+priv fn aot_module(p: Program, m: Module, exports: Vec<Map<str, u64>>, mut code: AotCode) -> Map<str, u64> fails { Issue } {
+    if m.body >= p.nodes.len() || p.nodes[m.body].op != "block" {
+        fail aot_error(0, "Invalid module body")
+    }
+    let body = p.nodes[m.body]
+    let scope = AotScope { names: Set.new(), functions: Map.new(), framework: Map.new() }
+    let _ = scope.names.insert("console")
+    for imp in m.imports {
+        if imp.local.is_empty() || !scope.names.insert(imp.local.clone()) {
+            fail aot_error(body.line, "Duplicate or shadowing import '${imp.local}'")
+        }
+        if imp.index == std.u64.MAX {
+            if (imp.source != "bun:test" && imp.source != "vitest" && imp.source != "bloodtest") ||
+                (imp.name != "test" && imp.name != "it" && imp.name != "expect") {
+                fail aot_error(body.line, "Unsupported import '${imp.name}' from '${imp.source}'")
+            }
+            scope.framework.insert(imp.local.clone(), imp.name.clone())
+        } else {
+            if imp.index >= exports.len() || (!imp.source.starts_with("./") && !imp.source.starts_with("../")) {
+                fail aot_error(body.line, "Invalid relative import '${imp.source}'")
+            }
+            let .Some(target) = exports[imp.index].lookup(imp.name) else {
+                fail aot_error(body.line, "Unknown export '${imp.name}'")
+            }
+            scope.functions.insert(imp.local.clone(), target)
+        }
+    }
+    for id in body.children {
+        let n = p.nodes[id]
+        if n.op == "fn" || n.op == "const" {
+            if n.text.is_empty() || !scope.names.insert(n.text.clone()) {
+                fail aot_error(n.line, "Duplicate or shadowing declaration '${n.text}'")
+            }
+        } else if n.op != "stmt" && n.op != "noop" {
+            fail aot_error(n.line, "Unsupported module statement '${n.op}'")
+        }
+    }
+    // Keep references acyclic. Numeric constants are pure, and become
+    // zero-argument functions so dependencies need no runtime module loader.
+    let published = Map.new<str, u64>()
+    let statements = false
+    for id in body.children {
+        let n = p.nodes[id]
+        if n.op == "stmt" { statements = true }
+        if n.op != "fn" && n.op != "const" { continue }
+        let target = id
+        if n.op == "const" {
+            if statements { fail aot_error(n.line, "Place native constants before executable statements") }
+            aot_shape(n, "const", 1)?
+            let init = n.children[0]
+            if p.nodes[init].op == "arrow" {
+                target = init
+                code.functions.push(aot_function(p, scope, init)?)
+            } else {
+                let value = aot_expr(p, scope, Map.new(), init)?
+                code.functions.push("priv fn value_$id() -> f64 needs { std.sys.Env } { $value }\n")
+            }
+        } else { code.functions.push(aot_function(p, scope, id)?) }
+        scope.functions.insert(n.text.clone(), target)
+        if m.exports.contains(n.text) { published.insert(n.text.clone(), target) }
+    }
+    if published.len() != m.exports.len() { fail aot_error(body.line, "Invalid function exports") }
+    for id in body.children {
+        let n = p.nodes[id]
+        if n.op == "fn" || n.op == "const" { continue }
+        if n.op == "noop" { aot_shape(n, "noop", 0)?; continue }
+        aot_shape(n, "stmt", 1)?
+        let call = p.nodes[n.children[0]]
+        if call.op != "call" || call.children.is_empty() {
+            fail aot_error(n.line, "Expected console.log or a test registration")
+        }
+        if p.nodes[call.children[0]].op == "get" { aot_log(p, scope, call, mut code)? }
+        else { aot_test(p, scope, call, mut code)? }
+    }
+    published
+}
+
+// Blood and JS both print shortest round-tripping decimals, with different
+// cutoffs for scientific notation. Preserve signed zero for console output.
+priv fn aot_number_source() -> str {
+    r#"
+priv fn number_text(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x < 0.0 { "-Infinity" } else { "Infinity" } }
+    let text = std.text.show(x)
+    if text.ends_with(".0") { return text[0..text.len() - 2].clone() }
+    if !text.contains("e") { return text }
+    let parts = text.split("e")
+    let power = std.num.parse_i64(parts[1]) ?? 0
+    if power < -6 { return text }
+    if power >= 21 { return "${parts[0]}e+$power" }
+    let out = if x < 0.0 { "-" } else { "" }
+    let digits = parts[0].replace("-", "").replace(".", "")
+    if power < 0 {
+        out.push("0.")
+        for i in 1..(-power).to_u64() { out.push("0") }
+        out.push(digits)
+    } else {
+        out.push(digits)
+        for i in digits.len()..(power.to_u64() + 1) { out.push("0") }
+    }
+    out
+}
+"#
+}
+
+fn emit_blood(program: Program) -> str fails { Issue } {
+    if program.modules.is_empty() { fail aot_error(0, "Missing entry module") }
+    // The parser builds a postorder arena. Check its invariant before
+    // indexing children, including the edges followed recursively.
+    for i in 0..program.nodes.len() {
+        for child in program.nodes[i].children {
+            if child >= i { fail aot_error(program.nodes[i].line, "Invalid syntax tree") }
+        }
+    }
+    let code = AotCode {}
+    let exports: Vec<Map<str, u64>> = []
+    for m in program.modules {
+        let published = try { aot_module(program, m, exports, mut code)? } catch {
+            Issue { line, message, .. } => fail Issue { line, message: "${m.path}: $message" },
+        }
+        exports.push(move published)
+    }
+    let out = "namespace app\n\n"
+    out.push(code.functions)
+    if code.functions.contains("input_number(") || code.logs.contains("input_number(") || code.tests.contains("input_number(") {
+        out.push(r#"
+priv fn input_number(index: u64) -> f64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.arg(index) else { return std.f64.NAN }
+    let value = raw.trim()
+    if value.is_empty() { return 0.0 }
+    std.num.parse_f64(value) ?? std.f64.NAN
+}
+"#)
+    }
+    if code.numbers { out.push(aot_number_source()) }
+    if code.count > 0 {
+        out.push(r#"
+priv fn same(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+"#)
+    }
+    out.push("\npriv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {\n")
+    // Module initialization precedes execution of registered test bodies.
+    out.push(code.logs)
+    if code.count > 0 {
+        out.push("    let failed = 0u64\n")
+        out.push(code.tests)
+        out.push("    let passed = ${code.count}u64 - failed\n")
+        out.push(r#"    std.sys.Stdio.write_out("$passed passed, $failed failed\n")?
+    if failed != 0 { return 1 }
+"#)
+    }
+    out.push(r#"    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Output failed"); 2 },
+        }
+    }
+}
+"#)
+    out
+}
+
+test "AOT quotes interpolation and control characters in Blood strings" {
+    let value = "\"\\$$name\n\0😄"
+    assert aot_quote(value) == "\"\\\"\\\\\\x24name\\x0a\\x00😄\""
+}
+
+test "AOT preserves arithmetic in assertions and resolves expect by its import" {
+    let p = Program {
+        nodes: [
+            Node { op: "id", text: "spec" },
+            Node { op: "str", text: "rounding" },
+            Node { op: "id", text: "check", line: 4 },
+            Node { op: "num", text: ".1" },
+            Node { op: "num", text: ".2" },
+            Node { op: "binary", text: "+", children: [3, 4] },
+            Node { op: "call", children: [2, 5], line: 4 },
+            Node { op: "get", text: "toBe", children: [6] },
+            Node { op: "num", text: ".3" },
+            Node { op: "call", children: [7, 8] },
+            Node { op: "return", children: [9] },
+            Node { op: "block", children: [10] },
+            Node { op: "arrow", children: [11] },
+            Node { op: "call", children: [0, 1, 12] },
+            Node { op: "stmt", children: [13] },
+            Node { op: "block", children: [14] },
+        ],
+        modules: [Module {
+            path: "rounding.test.ts", body: 15, exports: [],
+            imports: [
+                Binding { source: "vitest", index: std.u64.MAX, name: "it", local: "spec" },
+                Binding { source: "vitest", index: std.u64.MAX, name: "expect", local: "check" },
+            ],
+        }],
+    }
+    assert emit_blood(p)?.contains("same((0.1 + 0.2), 0.3)")
+    p.nodes[2].text = "expect"
+    let rejected = try { let _ = emit_blood(p)?; false } catch {
+        Issue { line, message, .. } => line == 4 && message.contains("imported expect"),
+    }
+    assert rejected
+}

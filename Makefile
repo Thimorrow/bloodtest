@@ -12,12 +12,24 @@ WATCH = native/watch.c
 ARCHIVE = bloodtest-macos-arm64
 SHA256 = shasum -a 256
 endif
-.PHONY: all test check install
-all: bloodtest
+.PHONY: all test check install tools
+ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood)
+TOOLS = bloodjs bloodrun bloodpack
+all: bloodtest $(TOOLS)
+tools: $(TOOLS)
 
-install: bloodtest
+install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 755 bloodtest "$(DESTDIR)$(PREFIX)/bin/bloodtest"
+	install -m 755 bloodtest $(TOOLS) "$(DESTDIR)$(PREFIX)/bin/"
+
+bloodjs: $(ENGINE_SOURCES)
+	blood build bloodjs.main --release -o $@
+
+bloodrun: $(ENGINE_SOURCES)
+	blood build bloodjs.run.main --release -o $@
+
+bloodpack: $(ENGINE_SOURCES)
+	blood build bloodjs.pack.main --release -o $@
 
 build/libtransform.a: Makefile $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build
@@ -38,7 +50,7 @@ build/include/JavaScriptCore/JavaScript.h:
 	dir="$$(pkg-config --variable=includedir javascriptcoregtk-4.1)" && \
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
-bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood)
+bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
 	blood build --release -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)
@@ -47,12 +59,13 @@ ifeq ($(PLATFORM),Darwin)
 endif
 	mv build/bloodtest.tmp ./bloodtest
 
-check: bloodtest
+check: all
 	blood test
 
 test: check
 	node benchmarks/catalog/self-test.mjs
 	./bloodtest --native benchmarks/catalog/run.mjs
+	./bloodtest --blood examples
 	cd compiler && go test ./...
 	python3 -m unittest discover -s tests -p "*.py" -v
 
@@ -65,7 +78,11 @@ bench-reference: bloodtest
 	@if [ -z "$$BLOODTEST_RUNNERS" ]; then npm ci --prefix benchmarks/runners --ignore-scripts --no-audit --no-fund; fi
 	python3 benchmarks/catalog/reference.py
 
+.PHONY: bench-blood
+bench-blood: all
+	python3 tests/bench_blood.py
+
 .PHONY: package
-package: bloodtest
+package: all
 	./tools/package.sh
 	cd build && $(SHA256) -c $(ARCHIVE).tar.gz.sha256

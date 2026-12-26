@@ -11,6 +11,6 @@ The long-term goal is to make Bloodtest the fastest JavaScript and TypeScript te
 
 ## Later
 
-**An independent JavaScript engine in Blood** is a research goal. The current native runner embeds JavaScriptCore. A future engine would start with a small portable bytecode interpreter and an explicit list of unsupported language features. Before enabling it for real projects, measure conformance against relevant Test262 cases, isolation and failure behavior. Evaluate startup time, memory, energy use, GC pauses and throughput separately. Specialization and parallel execution must be justified by measurements on more than one workload.
+**Expand the independent BloodJS engine.** The opt-in tree interpreter and numeric native compiler share a parser. Add differential coverage for standard language behavior before extending the [supported subset](BLOODJS.md). Evaluate Test262 cases, isolation, memory, startup and throughput on multiple workloads before considering any automatic selection.
 
 **Type checking** is a separate goal. A comparison with [tsc-rs](https://github.com/pingdotgg/ts-rust) requires the same source tree, tsconfig, library definitions and detected type errors. Measure cold and incremental checks independently. Bloodtest currently transforms TypeScript for execution. It does not provide a type checker.

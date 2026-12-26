@@ -2,7 +2,7 @@
 
 ## Use JavaScriptCore for native execution
 
-Blood owns scheduling, file selection and invalidation. The system JavaScriptCore framework runs the JavaScript. This keeps the current project focused on test behavior and performance. An independent engine is a [long-term goal](ROADMAP.md).
+Blood owns scheduling, file selection and invalidation. JavaScriptCore remains the default native runtime. [BloodJS](BLOODJS.md) is opt-in because it supports a smaller language subset. It interprets a syntax tree directly. BloodPack can also lower numeric functions and assertions to standalone Blood programs. That separate build step belongs in the cost of the first run.
 
 The macOS binary is signed with the `com.apple.security.cs.allow-jit` entitlement. Without it JavaScriptCore silently falls back to its interpreter. JavaScriptCore polls for termination because its default signal-based check never stopped compiled endless loops inside this process.
 
@@ -13,6 +13,8 @@ Framework features can require the project's own loader, environment or mocking 
 ## Preserve isolation by default
 
 A separate JavaScript environment per file avoids leaking globals across files. The default rerun uses a fresh environment. The optional hot mode reuses it and must be measured separately. Both modes rebuild the module exports and run the test bodies again.
+
+Blood reserves one clean VM for the first selected file in a watch or stdin batch. The C host borrows the file's compiled sources only during execution. Before the worker tears down the old VM and creates a new one, it returns the report and drops every reference to the borrowed module table. This bounds idle memory to one prepared VM even for large suites. The first file can change between batches. Back-to-back requests wait for preparation to complete.
 
 ## Use isolated, synthetic benchmark fixtures
 

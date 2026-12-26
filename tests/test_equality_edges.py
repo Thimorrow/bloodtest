@@ -185,6 +185,95 @@ class EqualityEdges(unittest.TestCase):
             """
         )
 
+    def test_getter_changes_remaining_keys(self):
+        self.check(
+            """
+            let reads = 0;
+            const changing = {
+              get a() { delete this.b; return ++reads; },
+              b: 2,
+              c: 3,
+            };
+            expect(changing).toStrictEqual({ a: 1, b: undefined, c: 3 });
+            expect(reads).toBe(1);
+            """
+        )
+
+    def test_array_identity_and_reordered_proxy_keys(self):
+        self.check(
+            """
+            const array = Object.setPrototypeOf([1], Object.prototype);
+            differ(array, { 0: 1 });
+            const matcher = Object.setPrototypeOf([], expect.any(Array));
+            expect([[1]]).toEqual([matcher]);
+            for (const n of [3, 10, 50]) {
+              const list = range(n);
+              delete list[0];
+              list.extra = 3;
+              // A proxy can put a name before the last index, hiding a hole
+              // from a check that only looks at the key count and last key.
+              const proxy = new Proxy(list, {
+                ownKeys: () => ["extra", ...range(n - 1, i => String(i + 1)), "length"],
+              });
+              differ(proxy, [undefined, ...range(n).slice(1)]);
+            }
+            """
+        )
+
+    def test_long_arrays_with_inherited_last_index(self):
+        self.check(
+            """
+            for (const n of [2, 10, 64]) {
+              const proto = Object.create(Array.prototype);
+              Object.defineProperty(proto, n - 1, {
+                enumerable: true, get() { throw Error("read inherited index"); },
+              });
+              const sparse = Object.setPrototypeOf(range(n), proto);
+              delete sparse[n - 1];
+              const full = Object.setPrototypeOf(range(n), proto);
+              differ(sparse, full);
+              const other = Object.setPrototypeOf(range(n), proto);
+              delete other[n - 1];
+              same(sparse, other);
+            }
+            """
+        )
+
+    def test_nested_arrays_have_own_keys_and_compare_values_once(self):
+        self.check(
+            """
+            const key = Symbol("key");
+            for (const n of [0, 1, 3, 9, 10, 40]) {
+              const make = (extra) => [Object.assign(range(n), extra)];
+              differ(make({ [key]: 1 }), make({ [key]: 2 }));
+              differ(make({ [key]: 1 }), make({ [Symbol("key")]: 1 }));
+              differ(make({ x: 1 }), make({ x: 2 }));
+              expect(make({ [key]: undefined })).toEqual(make());
+              expect(make({ [key]: undefined })).not.toStrictEqual(make());
+              const hidden = Object.defineProperty(range(n), key, { value: 1 });
+              same([hidden], make());
+              let reads = 0;
+              const a = Object.defineProperty(range(n), key, {
+                enumerable: true, get() { return ++reads; },
+              });
+              expect([a]).toEqual(make({ [key]: 1 }));
+              expect(reads).toBe(1);
+            }
+            const values = [[NaN, -0, 1n, key, undefined, null]];
+            same(values, [[NaN, -0, 1n, key, undefined, null]]);
+            differ(values, [[NaN, 0, 1n, key, undefined, null]]);
+            same([[expect.any(Number), expect.any(String)]], [[1, "x"]]);
+            const loop = [[]];
+            loop[0].push(loop);
+            const other = [[]];
+            other[0].push(other);
+            same(loop, other);
+            const self = [];
+            self.push(self);
+            differ(loop, [self]);
+            """
+        )
+
     def test_shapes_across_modes(self):
         self.check(
             """

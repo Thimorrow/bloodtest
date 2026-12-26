@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 MACOS = "bloodtest-macos-arm64"
 LINUX = "bloodtest-linux-x86_64"
+TOOLS = ("bloodtest", "bloodjs", "bloodrun", "bloodpack")
 
 
 def macho(cpu=0x0100000C, kind=2, platform=1):
@@ -60,17 +61,18 @@ class Package(unittest.TestCase):
         shutil.copy(ROOT / "tools/package.sh", self.script)
         (self.root / "licenses").mkdir()
         notices = (ROOT / "THIRD_PARTY.md").read_text(encoding="utf-8")
-        self.files = ["LICENSE", "README.md", "THIRD_PARTY.md"]
+        self.files = ["LICENSE", "README.md", "BLOODJS.md", "THIRD_PARTY.md"]
         self.files.extend(re.findall(r"\((licenses/[\w.-]+)\)", notices))
         for filename in self.files:
             shutil.copyfile(ROOT / filename, self.root / filename)
         self.cli = self.root / "bloodtest"
-        self.cli.write_bytes(macho())
-        self.cli.chmod(0o700)
         self.build = self.root / "build"
         self.expect(MACOS)
 
     def expect(self, name):
+        for tool in TOOLS:
+            (self.root / tool).write_bytes(macho() if name == MACOS else elf())
+            (self.root / tool).chmod(0o700)
         self.name = name
         self.archive = self.build / (name + ".tar.gz")
         self.checksum = self.build / (self.archive.name + ".sha256")
@@ -90,7 +92,6 @@ class Package(unittest.TestCase):
         self.check_package()
 
     def test_linux_contents_checksum_and_reproducibility(self):
-        self.cli.write_bytes(elf())
         self.expect(LINUX)
         self.check_package()
         self.assertCountEqual(
@@ -98,6 +99,7 @@ class Package(unittest.TestCase):
         )
 
     def test_accepts_linux_executable_without_pie(self):
+        self.expect(LINUX)
         self.cli.write_bytes(elf(kind=2, abi=3))
         self.expect(LINUX)
         self.package()
@@ -117,7 +119,7 @@ class Package(unittest.TestCase):
         digest = hashlib.sha256(original).hexdigest()
         self.assertEqual(self.checksum.read_text(), f"{digest}  {self.archive.name}\n")
         with tarfile.open(self.archive) as tar:
-            files = ["bloodtest", *self.files]
+            files = [*TOOLS, *self.files]
             folders = [self.name, self.name + "/licenses"]
             self.assertCountEqual(
                 tar.getnames(), folders + [self.name + "/" + f for f in files]
@@ -131,7 +133,7 @@ class Package(unittest.TestCase):
                 self.assertTrue(entry.isfile())
                 filename = entry.name.split("/", 1)[1]
                 self.assertEqual(
-                    entry.mode, 0o755 if filename == "bloodtest" else 0o644
+                    entry.mode, 0o755 if filename in TOOLS else 0o644
                 )
                 self.assertEqual(
                     tar.extractfile(entry).read(), (self.root / filename).read_bytes()
@@ -140,6 +142,15 @@ class Package(unittest.TestCase):
         os.utime(self.cli, (123, 123))
         self.package()
         self.assertEqual(self.archive.read_bytes(), original)
+
+    def test_all_tools_must_be_present_and_match(self):
+        other = self.root / "bloodrun"
+        other.write_bytes(elf())
+        self.package(success=False)
+        other.unlink()
+        self.package(success=False)
+        other.symlink_to(self.cli)
+        self.package(success=False)
 
     def test_rejects_wrong_target_non_executable_and_local_paths(self):
         for data in (
