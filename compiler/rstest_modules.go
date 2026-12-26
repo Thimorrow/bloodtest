@@ -81,16 +81,6 @@ func rstestManual(name string) string {
 	return filepath.Join(dir, "__mocks__", name)
 }
 
-// Compare the actual bindings. A parameter named like an import must remain
-// ordinary user code, even when it also has a method named mock.
-func rstestBinding(x js.INode) *js.Var {
-	v, _ := x.(*js.Var)
-	for v != nil && v.Link != nil {
-		v = v.Link
-	}
-	return v
-}
-
 func rstestString(value js.IExpr) (string, bool) {
 	lit, ok := value.(*js.LiteralExpr)
 	if !ok || lit.TokenType != js.StringToken {
@@ -121,10 +111,10 @@ func (v *rstestCalls) binding(stmt js.IStmt) bool {
 	}
 	switch b := decl.List[0].Binding.(type) {
 	case *js.Var:
-		v.modules[rstestBinding(b)] = true
+		v.modules[jsBinding(b)] = true
 	case *js.BindingObject:
 		for _, item := range b.List {
-			id := rstestBinding(item.Value.Binding)
+			id := jsBinding(item.Value.Binding)
 			if id == nil || item.Value.Default != nil {
 				continue
 			}
@@ -143,11 +133,11 @@ func (v *rstestCalls) binding(stmt js.IStmt) bool {
 }
 
 func (v *rstestCalls) isUtility(x js.IExpr) bool {
-	if v.utilities[rstestBinding(x)] {
+	if v.utilities[jsBinding(x)] {
 		return true
 	}
 	dot, ok := x.(*js.DotExpr)
-	return ok && !dot.Optional && (dot.Y.String() == "rs" || dot.Y.String() == "rstest") && v.modules[rstestBinding(dot.X)]
+	return ok && !dot.Optional && (dot.Y.String() == "rs" || dot.Y.String() == "rstest") && v.modules[jsBinding(dot.X)]
 }
 
 func (v *rstestCalls) Enter(n js.INode) js.IVisitor {
@@ -347,7 +337,7 @@ func lowerRstestModules(code []byte, imports []string, alreadyAsync bool) ([]byt
 			if !ok || len(decl.List) != 1 {
 				break
 			}
-			id := rstestBinding(decl.List[0].Binding)
+			id := jsBinding(decl.List[0].Binding)
 			if id == nil || !bytes.HasPrefix(id.Name(), []byte("__")) || topCall(body[i]) != nil {
 				break
 			}

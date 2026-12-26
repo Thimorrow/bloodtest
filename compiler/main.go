@@ -247,7 +247,11 @@ func transform(path, src string) result {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{moduleEdges(path)}
 	}
-	return withProbes(buildModule(options), probes)
+	out := buildModule(options)
+	if out.ok && config.externalDependency(path) && strings.Contains(out.code, "__toESM") {
+		out, probes = externalDefaults(path, out, probes)
+	}
+	return withProbes(out, probes)
 }
 
 func buildModule(options api.BuildOptions) result {

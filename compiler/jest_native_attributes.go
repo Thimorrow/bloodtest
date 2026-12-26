@@ -35,7 +35,7 @@ func (v *jestCalls) attributeCall(call *js.CallExpr) bool {
 	if v.interop == nil {
 		return false
 	}
-	if name := jestRequireName(call); jestDataJSON(name) && !strings.HasSuffix(name, requireSuffix) {
+	if name := requireName(call); jestDataJSON(name) && !strings.HasSuffix(name, requireSuffix) {
 		call.X = &js.Var{Data: v.helper}
 		call.Args.List = []js.Arg{jestArg("jsonData"), jestArg(name)}
 		v.changed = true

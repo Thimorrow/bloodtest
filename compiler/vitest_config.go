@@ -1082,16 +1082,18 @@ func (c *vitestConfig) tsconfig() string {
 
 func (c *vitestConfig) hasAlias() bool { return c != nil && len(c.Alias) > 0 }
 
+// Dependencies outside the transform pipeline use Node's module semantics.
+func (c *vitestConfig) externalDependency(importer string) bool {
+	return c != nil && strings.Contains(importer, "/node_modules/") && !c.InlineAll && !slices.ContainsFunc(c.Inline, func(p string) bool {
+		ok, _ := regexp.MatchString(p, importer)
+		return ok
+	})
+}
+
 // alias rewrites an import. Vitest leaves installed packages to Node, which
 // knows nothing about aliases, except for those it is asked to inline.
 func (c *vitestConfig) alias(importer, spec string) string {
-	if !c.hasAlias() {
-		return spec
-	}
-	if strings.Contains(importer, "/node_modules/") && !c.InlineAll && !slices.ContainsFunc(c.Inline, func(p string) bool {
-		ok, _ := regexp.MatchString(p, importer)
-		return ok
-	}) {
+	if !c.hasAlias() || c.externalDependency(importer) {
 		return spec
 	}
 	for i := range c.Alias {

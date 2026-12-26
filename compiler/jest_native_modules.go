@@ -21,20 +21,13 @@ func mayUseJestModules(code []byte) bool {
 	return (nativeJest.Load() != nil || bytes.Contains(code, []byte("@jest/globals"))) && jestModuleMethods.Match(code)
 }
 
-func jestBinding(v *js.Var) *js.Var {
-	for v.Link != nil {
-		v = v.Link
-	}
-	return v
-}
-
 func jestRequire(x js.IExpr) bool {
 	call, ok := x.(*js.CallExpr)
 	if !ok || call.Optional || len(call.Args.List) != 1 {
 		return false
 	}
 	name, ok := call.X.(*js.Var)
-	return ok && jestBinding(name).Decl == js.NoDecl && name.String() == "require" && call.Args.List[0].Value.String() == `"@jest/globals"`
+	return ok && jsBinding(name).Decl == js.NoDecl && name.String() == "require" && call.Args.List[0].Value.String() == `"@jest/globals"`
 }
 
 type jestCalls struct {
@@ -63,12 +56,12 @@ func (v *jestCalls) globals(stmt js.IStmt) bool {
 	}
 	switch binding := item.Binding.(type) {
 	case *js.Var:
-		v.modules[jestBinding(binding)] = true
+		v.modules[jsBinding(binding)] = true
 	case *js.BindingObject:
 		for _, property := range binding.List {
 			id, ok := property.Value.Binding.(*js.Var)
 			if ok && ((property.Key != nil && property.Key.IsIdent([]byte("jest"))) || (property.Key == nil && id.String() == "jest")) {
-				v.handles[jestBinding(id)] = true
+				v.handles[jsBinding(id)] = true
 			}
 		}
 	}
@@ -78,7 +71,7 @@ func (v *jestCalls) globals(stmt js.IStmt) bool {
 func (v *jestCalls) owns(x js.IExpr) bool {
 	switch x := x.(type) {
 	case *js.Var:
-		id := jestBinding(x)
+		id := jsBinding(x)
 		return v.handles[id] || (id.Decl == js.NoDecl && id.String() == "jest" && v.config != nil && v.config.settings.Inject)
 	case *js.DotExpr:
 		if x.Optional || x.Y.String() != "jest" {
@@ -88,7 +81,7 @@ func (v *jestCalls) owns(x js.IExpr) bool {
 			return true
 		}
 		if base, ok := x.X.(*js.Var); ok {
-			id := jestBinding(base)
+			id := jsBinding(base)
 			return v.modules[id] || id.Decl == js.NoDecl && id.String() == "require" // import.meta.jest
 		}
 	}

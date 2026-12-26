@@ -26,18 +26,6 @@ func (v *jestCalls) needsInterop(code []byte) bool {
 		bytes.Contains(code, []byte("__toESM")) && bytes.Contains(code, []byte(".cjs")))
 }
 
-func jestRequireName(x js.IExpr) string {
-	call, ok := x.(*js.CallExpr)
-	if !ok || call.Optional || len(call.Args.List) != 1 || call.Args.List[0].Rest {
-		return ""
-	}
-	id, ok := call.X.(*js.Var)
-	if !ok || jestBinding(id).Decl != js.NoDecl || id.String() != "require" {
-		return ""
-	}
-	return jestString(call.Args.List[0].Value)
-}
-
 type jestInterop struct {
 	attributes          bool
 	toESM, hosts, local map[*js.Var]bool
@@ -58,7 +46,7 @@ func (i *jestInterop) createRequire(x js.IExpr) bool {
 		return false
 	}
 	id, ok := method.X.(*js.Var)
-	return ok && i.hosts[jestBinding(id)]
+	return ok && i.hosts[jsBinding(id)]
 }
 
 // Narrowly lower createRequire(import.meta.url) to the current file's own
@@ -85,13 +73,11 @@ func (v *jestCalls) interopBindings(tree *js.AST) {
 		if !ok {
 			continue
 		}
-		id = jestBinding(id)
-		if arrow, ok := item.Default.(*js.ArrowFunc); ok && bytes.HasPrefix(id.Name(), []byte("__toESM")) && len(arrow.Params.List) == 3 {
-			if flag, ok := arrow.Params.List[1].Binding.(*js.Var); ok && string(flag.Name()) == "isNodeMode" {
-				i.toESM[id] = true
-			}
+		id = jsBinding(id)
+		if esbuildInteropHelper(id, item.Default) {
+			i.toESM[id] = true
 		}
-		if host := jestRequireName(item.Default); host == "node:module" || host == "module" {
+		if host := requireName(item.Default); host == "node:module" || host == "module" {
 			i.hosts[id] = true
 		}
 		call, ok := item.Default.(*js.CallExpr)
@@ -131,9 +117,9 @@ func (v *jestCalls) interopCall(n js.INode) {
 	if !ok {
 		return
 	}
-	id = jestBinding(id)
+	id = jsBinding(id)
 	args := call.Args.List
-	if i.toESM[id] && len(args) == 1 && strings.HasSuffix(jestRequireName(args[0].Value), ".cjs") {
+	if i.toESM[id] && len(args) == 1 && strings.HasSuffix(requireName(args[0].Value), ".cjs") {
 		// In native ESM, a CJS default is always the whole module.exports,
 		// even for Babel output with a non-enumerable __esModule marker.
 		call.Args.List = append(args, js.Arg{Value: &js.LiteralExpr{TokenType: js.IntegerToken, Data: []byte("1")}})

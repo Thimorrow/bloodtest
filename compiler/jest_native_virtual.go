@@ -147,7 +147,7 @@ func (v *jestCalls) redirect(call *js.CallExpr) {
 	if len(v.virtual) == 0 || len(call.Args.List) == 0 || call.Args.List[0].Rest {
 		return
 	}
-	name := jestRequireName(call)
+	name := requireName(call)
 	if lit, ok := call.X.(*js.LiteralExpr); ok && lit.TokenType == js.ImportToken {
 		name = jestString(call.Args.List[0].Value)
 	}

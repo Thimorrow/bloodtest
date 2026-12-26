@@ -26,14 +26,6 @@ func mayUseBunModules(code []byte) bool {
 	return (bytes.Contains(code, []byte(`require("bun:test")`)) || bytes.Contains(code, []byte(`require("bun:jsc")`))) && bunModuleCandidate(code)
 }
 
-func bunVar(n js.INode) *js.Var {
-	v, _ := n.(*js.Var)
-	for v != nil && v.Link != nil {
-		v = v.Link
-	}
-	return v
-}
-
 func bunHelper(id *js.Var, prefix string, declared map[*js.Var]*js.VarDecl) bool {
 	decl := declared[id]
 	if decl == nil || len(decl.List) != 1 {
@@ -59,7 +51,7 @@ func bunRequired(call *js.CallExpr) (string, bool) {
 	if call == nil || call.Optional || len(call.Args.List) != 1 {
 		return "", false
 	}
-	id := bunVar(call.X)
+	id := jsBinding(call.X)
 	if id == nil || id.Decl != js.NoDecl || string(id.Name()) != "require" {
 		return "", false
 	}
@@ -87,15 +79,15 @@ func bunExportTable(stmt js.IStmt, declared map[*js.Var]*js.VarDecl) *js.Var {
 	if !ok || dest.Y.String() != "exports" {
 		return nil
 	}
-	owner := bunVar(dest.X)
+	owner := jsBinding(dest.X)
 	if owner == nil || owner.Decl != js.NoDecl || string(owner.Name()) != "module" {
 		return nil
 	}
 	call, ok := assign.Y.(*js.CallExpr)
-	if !ok || len(call.Args.List) != 1 || !bunHelper(bunVar(call.X), "__toCommonJS", declared) {
+	if !ok || len(call.Args.List) != 1 || !bunHelper(jsBinding(call.X), "__toCommonJS", declared) {
 		return nil
 	}
-	return bunVar(call.Args.List[0].Value)
+	return jsBinding(call.Args.List[0].Value)
 }
 
 // A non-literal exported closure/object is itself a live module binding.
@@ -110,7 +102,7 @@ type bunWrites struct {
 func (v *bunWrites) target(x js.IExpr) {
 	switch target := x.(type) {
 	case *js.Var:
-		v.writes[bunVar(target)] = true
+		v.writes[jsBinding(target)] = true
 	case *js.GroupExpr:
 		v.target(target.X)
 	case *js.ObjectExpr, *js.ArrayExpr:
@@ -160,7 +152,7 @@ func (v *bunWrites) mutable(id *js.Var, declared map[*js.Var]*js.VarDecl) bool {
 		return false
 	}
 	value := decl.List[0].Default
-	if call, ok := value.(*js.CallExpr); ok && len(call.Args.List) == 2 && bunHelper(bunVar(call.X), "__name", declared) {
+	if call, ok := value.(*js.CallExpr); ok && len(call.Args.List) == 2 && bunHelper(jsBinding(call.X), "__name", declared) {
 		value = call.Args.List[0].Value
 	}
 	switch value.(type) {
@@ -192,7 +184,7 @@ func bunDescriptor(prop js.Property, declared map[*js.Var]*js.VarDecl, imports m
 	if !ok {
 		return ""
 	}
-	if id := bunVar(ret.Value); id != nil {
+	if id := jsBinding(ret.Value); id != nil {
 		if id.Decl == js.NoDecl {
 			return ""
 		}
@@ -208,7 +200,7 @@ func bunDescriptor(prop js.Property, declared map[*js.Var]*js.VarDecl, imports m
 		return "[" + quoteJS(key) + ", " + quoteJS(local) + setter + "]"
 	}
 	if dot, ok := ret.Value.(*js.DotExpr); ok && !dot.Optional {
-		if spec, ok := imports[bunVar(dot.X)]; ok {
+		if spec, ok := imports[jsBinding(dot.X)]; ok {
 			return "[" + quoteJS(key) + ", " + quoteJS(spec) + ", " + quoteJS(dot.Y.String()) + "]"
 		}
 	}
@@ -227,7 +219,7 @@ func bunBody(code string) (string, error) {
 	for _, stmt := range tree.List {
 		if decl, ok := stmt.(*js.VarDecl); ok {
 			for _, binding := range decl.List {
-				if id := bunVar(binding.Binding); id != nil {
+				if id := jsBinding(binding.Binding); id != nil {
 					declared[id] = decl
 				}
 			}
@@ -241,12 +233,12 @@ func bunBody(code string) (string, error) {
 		if !ok || len(decl.List) != 1 {
 			continue
 		}
-		id := bunVar(decl.List[0].Binding)
+		id := jsBinding(decl.List[0].Binding)
 		call := topCall(stmt)
 		if id == nil || call == nil {
 			continue
 		}
-		namespace := bunHelper(bunVar(call.X), "__toESM", declared) && len(call.Args.List) > 0
+		namespace := bunHelper(jsBinding(call.X), "__toESM", declared) && len(call.Args.List) > 0
 		if namespace {
 			call, _ = call.Args.List[0].Value.(*js.CallExpr)
 		}
@@ -265,7 +257,7 @@ func bunBody(code string) (string, error) {
 	changed := false
 	for _, stmt := range tree.List {
 		call := topCall(stmt)
-		if table != nil && call != nil && len(call.Args.List) == 2 && bunVar(call.Args.List[0].Value) == table && bunHelper(bunVar(call.X), "__export", declared) {
+		if table != nil && call != nil && len(call.Args.List) == 2 && jsBinding(call.Args.List[0].Value) == table && bunHelper(jsBinding(call.X), "__export", declared) {
 			if object, ok := call.Args.List[1].Value.(*js.ObjectExpr); ok {
 				var descriptors []string
 				for _, prop := range object.List {
@@ -274,7 +266,7 @@ func bunBody(code string) (string, error) {
 					}
 				}
 				if len(descriptors) > 0 {
-					fmt.Fprintf(&out, "%s(%s,require.bunExports(", bunVar(call.X).Name(), table.Name())
+					fmt.Fprintf(&out, "%s(%s,require.bunExports(", jsBinding(call.X).Name(), table.Name())
 					object.JS(&out)
 					fmt.Fprintf(&out, ",[%s]));\n", strings.Join(descriptors, ","))
 					changed = true
