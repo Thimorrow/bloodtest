@@ -732,6 +732,13 @@ int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
   return run.result;
 }
 
+// Evaluate the configuration for the next batch. A clean VM can start meanwhile.
+int64_t bt_vitest(File *f, const char *options, size_t n) {
+  free(f->text);
+  f->text = bt_vitest_plan((char *)options, n);
+  return (int64_t)strlen(f->text);
+}
+
 int64_t bt_compiler_inputs(File *f, const char *path, size_t n) {
   char *name = strndup(path, n);
   free(f->text);

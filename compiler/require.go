@@ -22,20 +22,26 @@ func packageRequest(spec string) (string, api.ResolveKind) {
 
 // Enable esbuild's resolve hook but keep every dependency external. Blood
 // still owns the file graph, and host modules must keep their exact names.
-var moduleEdges = api.Plugin{Name: "module-edges", Setup: func(build api.PluginBuild) {
-	build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
-		name := a.Path
-		if !isFramework(name) && !strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") && !strings.HasPrefix(name, "/") {
-			switch a.Kind {
-			case api.ResolveJSRequireCall:
-				name += requireSuffix
-			case api.ResolveJSImportStatement:
-				// A real subpath can end in either marker. Escape it once.
-				if strings.HasSuffix(name, requireSuffix) || strings.HasSuffix(name, importSuffix) {
-					name += importSuffix
+func moduleEdges(importer string) api.Plugin {
+	config := vitest.Load()
+	return api.Plugin{Name: "module-edges", Setup: func(build api.PluginBuild) {
+		build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
+			name := a.Path
+			if a.Kind == api.ResolveJSImportStatement {
+				name = config.alias(importer, name)
+			}
+			if !isFramework(name) && !strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") && !strings.HasPrefix(name, "/") {
+				switch a.Kind {
+				case api.ResolveJSRequireCall:
+					name += requireSuffix
+				case api.ResolveJSImportStatement:
+					// A real subpath can end in either marker. Escape it once.
+					if strings.HasSuffix(name, requireSuffix) || strings.HasSuffix(name, importSuffix) {
+						name += importSuffix
+					}
 				}
 			}
-		}
-		return api.OnResolveResult{Path: name, External: true}, nil
-	})
-}}
+			return api.OnResolveResult{Path: name, External: true}, nil
+		})
+	}}
+}

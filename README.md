@@ -72,6 +72,14 @@ Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood
 
 Automatic mode reads the nearest package's test command. Simple unit tests can run natively. Projects that need framework setup can use their installed Bun, Vitest, Jest, Node, Deno, Rstest, Mocha or AVA runner. The output names the engine. A failed assertion never triggers a retry on another engine.
 
+### Vitest configuration in the native runner
+
+Use `bloodtest --config .` to discover a local Vitest or Vite configuration and run the matching tests in isolated JavaScriptCore environments. Use `bloodtest --config vitest.config.ts --json src` to select a configuration file and narrow its test list. A directory changes the working directory for the run. A file keeps the caller's working directory. Both forms support `--serial`, `--watch`, `--stdin` and name filtering.
+
+Bloodtest reads a static subset of configuration expressions, including local imports, object spreads, `defineConfig`, `mergeConfig`, path helpers and individual environment variable reads. Only use trusted configurations. Setup files run in order before each test file. Supported options include include and exclude patterns, aliases, globals, environment overrides, JSON definitions, hook ordering, timeouts and mock resets. The host still enforces its own execution limits. Test environment values are passed to the VM separately from the compiled code.
+
+The compiler recognizes basic React, server-side Svelte and TypeScript path-mapping plugin declarations. It cannot run arbitrary Vite plugins. Unsupported transforms, DOM environments, multi-project runs and global setup stop a configured run. Check stderr for options that do not apply, such as custom reporters and retries. Use `--project` when you need Vitest itself.
+
 | Option | Behavior |
 | --- | --- |
 | `--blood` | Experimental BloodJS interpreter for a single run. Supports paths, `--json`, `--serial` and name filters. |
@@ -85,6 +93,7 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 | `--serial` | Run native test files one at a time. |
 | `--parallel` | Request three Bun workers for a one-shot project run. This changes isolation. |
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
+| `--config PATH` | Apply a static Vitest configuration in the isolated native runner. |
 
 In native `--watch` and `--stdin` sessions, Bloodtest prepares one clean JavaScriptCore environment while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for that environment to be ready. Only `--hot` keeps a file's globals between runs.
 

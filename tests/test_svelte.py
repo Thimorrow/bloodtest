@@ -88,6 +88,27 @@ class Loader(Project):
         self.assertEqual(self.check(1)["compiled"], 3)
         self.assertEqual(self.check(1)["compiled"], 0)
 
+    def test_static_vitest_server_plugin(self):
+        self.write("src/A.svelte", "<b>Server</b>")
+        self.expect("src/A.svelte", "#one|server|/src/A.svelte|<b>Server</b>")
+        self.write("vitest.config.ts", """
+          import { svelte } from '@sveltejs/vite-plugin-svelte';
+          import { defineConfig } from 'vitest/config';
+          export default defineConfig({
+            plugins: [svelte({hot: !process.env.VITEST})],
+            ssr: {noExternal: [/@scope\\/.*/, "svelte"]},
+            test: {globals: true, environment: "node"}
+          });
+        """)
+        self.check(1, "--config", ".")
+        self.write("vitest.config.ts", """
+          import { svelte } from '@sveltejs/vite-plugin-svelte';
+          export default { plugins: [svelte({hot: true})] };
+        """)
+        report = self.run_cli("--config", ".")
+        self.assertEqual((report["files"], report["passed"], report["failed"]), (0, 0, 1))
+        self.assertIn("plugin", report["errors"][0])
+
     def test_modules_with_runes(self):
         self.write("a.svelte.js", "let a")
         self.expect("a.svelte.js", "#module|server|/a.svelte.js|let a")

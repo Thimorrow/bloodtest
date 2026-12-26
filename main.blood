@@ -10,6 +10,7 @@ shareable extern service Engine {
     fn settle_write(path: [u8]) = "bt_settle_write"
     fn done(w: u64) = "bt_done"
     fn package_path(id: u64, parent: [u8], name: [u8]) -> i64 = "bt_resolve"
+    fn vitest(id: u64, options: [u8]) -> i64 = "bt_vitest"
     fn compiler_inputs(id: u64, path: [u8]) -> i64 = "bt_compiler_inputs"
     fn create() -> u64 = "bt_create"
     fn begin(id: u64) = "bt_begin"
@@ -40,6 +41,7 @@ struct Options {
     parallel: bool = false,
     roots: Vec<str> = [],
     filter: str = "",
+    config: str = "",
     hot: bool = false,
     shared: bool = false,
     watch: bool = false,
@@ -54,9 +56,11 @@ struct Options {
 priv fn options(args: Vec<str>) -> Options {
     let o = Options {}
     let take_name = false
+    let take_config = false
     let paths_only = false
     for a in args {
         if take_name { o.filter = a.clone(); take_name = false }
+        else if take_config && !a.is_empty() { o.config = a.clone(); take_config = false }
         else if paths_only { o.roots.push(a.clone()) }
         else if a == "--" { paths_only = true }
         else if a == "--blood" { o.blood = true }
@@ -73,6 +77,11 @@ priv fn options(args: Vec<str>) -> Options {
         else if a == "--help" || a == "-h" { o.help = true }
         else if a == "--version" || a == "-V" { o.version = true }
         else if a == "-t" || a == "--filter" { take_name = true }
+        else if a == "--config" { take_config = true }
+        else if a.starts_with("--config=") {
+            o.config = a["--config=".len()..a.len()].clone()
+            take_config = o.config.is_empty()
+        }
         else if a.starts_with("-") { o.error = "Unknown option: $a" }
         else { o.roots.push(a.clone()) }
     }
@@ -85,6 +94,15 @@ priv fn options(args: Vec<str>) -> Options {
     }
     if o.hybrid && (o.blood || o.native_only || o.project || o.parallel || o.shared || o.watch || o.hot || o.stdin) {
         o.error = "--hybrid runs isolated files once and supports --json, --serial and --filter"
+    }
+    if take_config { o.error = "Missing argument for --config" }
+    if !o.config.is_empty() {
+        if o.blood || o.hybrid || o.project || o.parallel || o.hot || o.shared {
+            o.error = "--config runs isolated files with JavaScriptCore. It cannot be combined with --blood, --hybrid, --project, --parallel, --hot or --no-isolate"
+        }
+        o.native_only = true
+        // The configuration supplies the paths unless some are given.
+        return o
     }
     if o.roots.is_empty() { o.roots.push(".") }
     o
@@ -123,6 +141,25 @@ priv fn discover(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.s
     for path in paths.items_view() { ordered.push(path.clone()) }
     ordered.sort()
     ordered
+}
+
+// See vitestPlan in compiler/vitest_config.go.
+@derive(std.Json)
+struct Plan {
+    error: str = "",
+    files: Vec<str> = [],
+    settings: str = "",
+    serial: bool = false,
+    key: str = "",
+    inputs: Vec<str> = [],
+    notes: str = "",
+}
+
+priv fn read_config(o: Options, id: u64) -> Plan needs { Engine } {
+    let text = message(id, Engine.vitest(id, std.json.encode(o)))
+    try { std.json.decode<Plan>(text)? } catch {
+        std.json.Bad { .. } => Plan { error: "Invalid configuration result" },
+    }
 }
 
 @derive(std.Json)
@@ -229,6 +266,8 @@ struct Work {
     mode: RunMode,
     standby: u64 = 0,
     filter: str,
+    // JSON for native/runtime.js, or empty without a Vitest configuration.
+    settings: str = "",
     report: Report = Report {},
     compiled: u64 = 0,
     done: bool = false,
@@ -308,9 +347,12 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
     } else if work.rebuild {
         let inputs: Vec<Input> = []
         let modules: Vec<Module> = []
-        let paths: Vec<str> = [work.path.clone()]
+        // A generated entry loads the setup files and then the test.
+        let generated = !work.settings.is_empty()
+        let entry = if generated { "bloodtest:setup:${work.path}" } else { work.path.clone() }
+        let paths: Vec<str> = [entry.clone()]
         let slots = Map.new<str, u64>()
-        slots.insert(work.path.clone(), 0)
+        slots.insert(entry, 0)
         let table: Vec<Map<str, u64>> = []
         let i: u64 = 0
         while i < paths.len() {
@@ -319,7 +361,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
             let source = if asset { path[0..path.len() - 4].clone() } else { path.clone() }
             let stat = metadata(source)
             let source_input = inputs.len()
-            inputs.push(Input { path: source.clone(), stat })
+            if !generated || i > 0 { inputs.push(Input { path: source.clone(), stat }) }
             if stat is .Some(info) && info.kind != .File {
                 return problem(mut work, "Not a regular source file: $path", inputs)
             }
@@ -347,7 +389,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
                 let src = ""
                 let retried = false
                 let waited = false
-                while true {
+                while !generated || i > 0 {
                     if asset && path.ends_with("?url") {
                         let .Some(url) = bloodjs.asset_url(source) else {
                             return problem(mut work, "Asset outside working directory: $source", inputs)
@@ -401,7 +443,12 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
         Engine.trim(id, modules.len())
         work.file = File { id, inputs, modules, links: std.json.encode(table), valid: true }
     }
-    let n = Engine.run(id, work.mode.code(), work.filter, work.file.links, work.standby)
+    let n = if work.settings.is_empty() {
+        Engine.run(id, work.mode.code(), work.filter, work.file.links, work.standby)
+    } else {
+        let wrapped = "{\"vitest\":${work.settings},\"links\":${work.file.links}}"
+        Engine.run(id, work.mode.code(), work.filter, wrapped, work.standby)
+    }
     let text = message(id, n)
     if n <= 0 {
         work.report = Report { failed: 1, errors: [text.clone()] }
@@ -530,6 +577,8 @@ struct Session {
     files: Map<str, File> = Map.new(),
     missing: Option<str> = .None,
     standby: u64 = 0,
+    // The configuration of the previous batch in watch mode.
+    config: Plan = Plan {},
 }
 
 priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engine, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -542,7 +591,28 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     // Overlap VM startup with discovery, including the first shared group.
     let first = if once && !o.hybrid { Engine.create() } else { 0u64 }
     if first != 0 { Engine.begin(first) }
-    let discovered = try { discover(o.roots)? } catch {
+    let settings = ""
+    let serial = o.serial
+    if !o.config.is_empty() {
+        let host = if first != 0 { first } else { Engine.create() }
+        let plan = read_config(o, host)
+        if first == 0 { Engine.destroy(host) }
+        let repeated = !force && !plan.error.is_empty() && plan.error == session.config.error
+        // Compiled files, their links and their failures depend on it.
+        if plan.key != session.config.key || !plan.error.is_empty() { clear_files(mut session.files) }
+        if !plan.notes.is_empty() && plan.notes != session.config.notes { std.sys.Stdio.eprintln(plan.notes) }
+        session.config = plan
+        if !session.config.error.is_empty() {
+            if first != 0 { Engine.destroy(first) }
+            if repeated { return 2 }
+            total.failed = 1
+            total.errors.push(session.config.error.clone())
+            return finish(mut total, o.json, start)?
+        }
+        settings = session.config.settings.clone()
+        serial = serial || session.config.serial
+    }
+    let discovered = if !o.config.is_empty() { session.config.files.clone() } else { try { discover(o.roots)? } catch {
         std.sys.IoError { path, .. } => {
             if first != 0 { Engine.destroy(first) }
             if !force && session.missing == .Some(path.clone()) { return 2 }
@@ -552,7 +622,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
             total.errors.push("Cannot read $path")
             return finish(mut total, o.json, start)?
         },
-    }
+    } }
     let paths: Vec<str> = []
     for path in discovered {
         if o.native_only || o.hybrid || Engine.selected(path) == 1 { paths.push(path.clone()) }
@@ -582,7 +652,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
         }
         let rebuild = modified || !file.valid
         if rebuild { total.rebuilt += 1 }
-        jobs.push(Work { path: path.clone(), watch: o.watch, hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone() })
+        jobs.push(Work { path: path.clone(), watch: o.watch, hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone(), settings: settings.clone() })
     }
     clear_files(mut session.files)
     session.files = next
@@ -600,7 +670,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     // Let the compiler see all remaining entry points together. The
     // interpreter never sends an executed file to JavaScriptCore, even
     // after a failed test. Serial mode keeps the exact execution order.
-    let parallel = !o.serial && jobs.len() > 1
+    let parallel = !serial && jobs.len() > 1
     if o.hybrid && parallel { std.tasks.par_for_chunks_mut(mut jobs, 1, interpret_chunk) }
     let pending = 0u64
     for job in jobs {
@@ -641,10 +711,12 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     finish(mut total, o.json, start)?
 }
 
-priv fn watch_next(files: Map<str, File>) needs { Engine, std.sys.Fs } {
+priv fn watch_next(files: Map<str, File>, config: Vec<str>) needs { Engine, std.sys.Fs } {
     let w = Engine.watch()
     defer Engine.done(w)
     let seen = Set.new<str>()
+    // Every batch reads the configuration again, so these only wake it up.
+    for path in config { if seen.insert(path.clone()) { Engine.add(w, path) } }
     files.for_each { _, file =>
         for input in file.resources {
             if input.stat.is_some() && seen.insert(input.path.clone()) { Engine.add(w, input.path) }
@@ -669,7 +741,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
         return 0
     }
     if o.help {
-        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the experimental BloodJS interpreter\n  --hybrid       Choose BloodJS or JavaScriptCore before running each file\n  --native       Only use Blood and JavaScriptCore\n  --project      Use the configured project runner\n  -t, --filter   Select test names containing the given text\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
+        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the experimental BloodJS interpreter\n  --hybrid       Choose BloodJS or JavaScriptCore before running each file\n  --native       Only use Blood and JavaScriptCore\n  --project      Use the configured project runner\n  --config PATH  Apply a static Vitest configuration, without running Vitest\n  -t, --filter   Select test names containing the given text\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
         return 0
     }
     if o.blood {
@@ -704,7 +776,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
     status = batch(o, mut session, true)?
     if !o.watch { Engine.quit(status.to_i32()) }
     while o.watch {
-        watch_next(session.files)
+        watch_next(session.files, session.config.inputs)
         let code = batch(o, mut session, false)?
         if code != 2 { status = code }
     }
@@ -731,6 +803,12 @@ test "options reject ambiguous modes and incomplete filters" {
     assert !options(["--watch", "--stdin"]).error.is_empty()
     assert !options(["-t"]).error.is_empty()
     assert !options(["--unknown"]).error.is_empty()
+    assert !options(["--config"]).error.is_empty()
+    assert !options(["--config="]).error.is_empty()
+    assert !options(["--config", ""]).error.is_empty()
+    assert !options(["--config", "vitest.config.ts", "--hybrid"]).error.is_empty()
+    let configured = options(["--config=vitest.config.ts"])
+    assert configured.native_only && configured.roots.is_empty() && configured.config == "vitest.config.ts"
     let o = options(["--hot", "-t", "nested", "src"])
     assert o.hot && o.filter == "nested" && o.roots[0] == "src"
 }

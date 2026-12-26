@@ -22,7 +22,7 @@ import (
 
 type options struct {
 	Roots                                                      []string
-	Filter                                                     string
+	Filter, Config                                             string
 	Hot, Shared, Watch, Stdin, Serial, JSON, Project, Parallel bool
 }
 type project struct {

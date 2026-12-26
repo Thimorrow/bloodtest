@@ -83,6 +83,9 @@ func transform(path, src string) result {
 	if strings.HasSuffix(path, "?raw") || strings.HasSuffix(path, "?url") {
 		return module([]byte("module.exports = "+quoteJS(src)+";"), "[]")
 	}
+	if file, ok := strings.CutPrefix(path, setupEntry); ok {
+		return vitest.Load().setupModule(file)
+	}
 	if svelteFile.MatchString(path) {
 		code, err := loadSvelte(path, src)
 		if err != nil {
@@ -119,10 +122,17 @@ func transform(path, src string) result {
 		define["__filename"] = quoteJS(path)
 		define["__dirname"] = quoteJS(filepath.Dir(path))
 	}
+	config := vitest.Load()
+	if name := config.foreignEnvironment([]byte(src)); name != "" {
+		return result{info: "The test environment " + name + " is unsupported: " + path}
+	}
+	define = config.scope(define)
 	// Re-exports and JSX can introduce require calls without an import
 	// statement. Send them directly through the dependency pass.
 	leaf := (loader == api.LoaderJS || loader == api.LoaderTS) &&
-		!strings.Contains(src, "import") && !strings.Contains(src, "require") && !strings.Contains(src, "from")
+		!strings.Contains(src, "import") && !strings.Contains(src, "require") && !strings.Contains(src, "from") &&
+		// With globals, vi.mock needs no import to name a dependency.
+		(config == nil || !strings.Contains(src, "vi"))
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
 			Sourcefile: path, Loader: loader, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
@@ -148,9 +158,9 @@ func transform(path, src string) result {
 	// The output metafile calls both ESM imports and CommonJS requires
 	// "require-call". Preserve the distinction before lowering to CommonJS.
 	// Escapes can spell both the identifier and reserved suffixes.
-	if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) {
+	if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() {
 		options.Bundle = true
-		options.Plugins = []api.Plugin{moduleEdges}
+		options.Plugins = []api.Plugin{moduleEdges(path)}
 	}
 	return buildModule(options)
 }
@@ -197,7 +207,7 @@ func buildModule(options api.BuildOptions) result {
 	code := built.OutputFiles[0].Contents
 	if mayHoist(code) {
 		var err error
-		code, imports, err = hoistVitest(code, imports)
+		code, imports, err = hoistVitest(code, imports, options.Stdin.Sourcefile)
 		if err != nil {
 			return result{info: err.Error()}
 		}
@@ -224,11 +234,15 @@ type packageResolver struct {
 }
 
 func newPackageResolver() packageResolver {
+	return newPackageResolverFor(vitest.Load())
+}
+
+func newPackageResolverFor(config *vitestConfig) packageResolver {
 	// Resolve is available once plugin setup finishes. There is no need to
 	// compile a dummy entry point or retain filesystem state across edits.
 	var resolve func(string, api.ResolveOptions) api.ResolveResult
 	ctx, err := api.Context(api.BuildOptions{
-		Bundle:   true,
+		Bundle: true, TsconfigRaw: config.tsconfig(),
 		Platform: api.PlatformNeutral, MainFields: []string{"module", "main"}, LogLevel: api.LogLevelSilent,
 		Plugins: []api.Plugin{{Name: "resolve", Setup: func(build api.PluginBuild) { resolve = build.Resolve }}},
 	})

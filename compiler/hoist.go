@@ -12,7 +12,7 @@ import (
 // A module mock must be registered before any importer runs. Keep these
 // graphs in the module loader, where links identify the resolved files.
 func mayHoist(code []byte) bool {
-	return bytes.Contains(code, []byte(`require("vitest")`)) &&
+	return (bytes.Contains(code, []byte(`require("vitest")`)) || bytes.Contains(code, []byte("globalThis.vi."))) &&
 		(bytes.Contains(code, []byte(".hoisted(")) || bytes.Contains(code, []byte(".mock(")))
 }
 
@@ -33,12 +33,16 @@ func topCall(stmt js.IStmt) *js.CallExpr {
 // Inspect only esbuild's JavaScript output. TypeScript, comments and string
 // literals cannot supply fake declarations. Unsupported uses keep the
 // runtime's normal diagnostic instead of silently turning into a late mock.
-func hoistVitest(code []byte, imports []string) ([]byte, []string, error) {
+func hoistVitest(code []byte, imports []string, importer string) ([]byte, []string, error) {
 	tree, err := js.Parse(parse.NewInputBytes(code), js.Options{})
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot parse Vitest declarations: %w", err)
 	}
+	config := vitest.Load()
 	bindings := map[string]bool{}
+	if config != nil && config.settings.Globals {
+		bindings["globalThis"] = true // See vitestScope.
+	}
 	var setup, hoisted, rest []js.IStmt
 	for _, stmt := range tree.List {
 		decl, ok := stmt.(*js.VarDecl)
@@ -80,6 +84,10 @@ func hoistVitest(code []byte, imports []string) ([]byte, []string, error) {
 				return nil, nil, fmt.Errorf("vi.mock requires a literal module name and a synchronous factory")
 			}
 			name, err := strconv.Unquote(args[0].Value.String())
+			if target := config.alias(importer, name); err == nil && target != name {
+				name = target
+				args[0].Value = &js.LiteralExpr{TokenType: js.StringToken, Data: []byte(quoteJS(name))}
+			}
 			if err != nil || name == "" || isFramework(name) {
 				return nil, nil, fmt.Errorf("vi.mock requires a literal non-host module name")
 			}

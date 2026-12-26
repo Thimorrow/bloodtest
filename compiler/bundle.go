@@ -126,6 +126,14 @@ var cacheFolder = sync.OnceValue(func() *os.File {
 // Module counts fit well below the high bit of the cache field.
 const asyncHooksFlag = 1 << 31
 
+// A configuration changes how the same test file is compiled.
+func cacheID(entry string) [sha256.Size]byte {
+	if config := vitest.Load(); config != nil {
+		entry = "vitest\x00" + config.key() + "\x00" + entry
+	}
+	return sha256.Sum256([]byte(entry))
+}
+
 // The checksum covers the entry ID, module and probe counts, each NUL-terminated
 // path and fixed-width stamp, and all remaining bytes of JavaScript.
 func loadBundle(entry string) *bundle {
@@ -133,7 +141,7 @@ func loadBundle(entry string) *bundle {
 	if dir == nil {
 		return nil
 	}
-	id := sha256.Sum256([]byte(entry))
+	id := cacheID(entry)
 	data := readCache(dir, hex.EncodeToString(id[:]))
 	if len(data) <= 2*sha256.Size+8 {
 		return nil
@@ -175,7 +183,7 @@ func (b *bundle) store(entry string) {
 	if dir == nil || len(b.Probes) == 0 || len(b.code) == 0 {
 		return
 	}
-	id := sha256.Sum256([]byte(entry))
+	id := cacheID(entry)
 	size := len(id) + 8 + len(b.code) + sha256.Size
 	for path := range b.Probes {
 		size += len(path) + 1 + stampSize
@@ -236,11 +244,15 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 	start := time.Now()
 	points := make([]api.EntryPoint, len(entries))
 	plugins := []api.Plugin{assetPlugin, sveltePlugin}
+	config := vitest.Load()
+	if config.hasAlias() {
+		plugins = append([]api.Plugin{config.aliasPlugin()}, plugins...)
+	}
 	for i, entry := range entries {
-		if strings.Contains(entry, "\n") {
+		if config != nil || strings.Contains(entry, "\n") {
 			// Lazy entry functions let isolated contexts choose a single file.
 			// In shared mode the runner invokes them all in order.
-			plugins = append(plugins, sharedEntry(i, bundledFiles(entry)))
+			plugins = append(plugins, sharedEntry(i, entry, config))
 			entry = sharedName(i)
 		}
 		points[i] = api.EntryPoint{InputPath: entry, OutputPath: strconv.Itoa(i)}
@@ -252,7 +264,7 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 		EntryPointsAdvanced: points, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", TsconfigRaw: "{}",
 		KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral, MainFields: []string{"module", "main"},
-		External: frameworks,
+		External: frameworks, Define: config.scope(nil),
 		// Drop unused functions, but keep every module with side effects.
 		TreeShaking: api.TreeShakingTrue, IgnoreAnnotations: true,
 		// JavaScriptCore stores ASCII sources in half the space.
@@ -293,7 +305,7 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 			continue
 		}
 		b := &bundle{asyncHooks: track, code: file.Contents, Size: len(file.Contents), start: start}
-		if prepareModule(b.code) && b.addInputs(graph, bundledFiles(entry)) {
+		if prepareModule(b.code) && b.addInputs(graph, config.sources(bundledFiles(entry))) {
 			built[entry] = b
 		}
 	}
@@ -316,21 +328,24 @@ func bundledFiles(entry string) []string {
 
 func sharedName(i int) string { return "bloodtest-shared:" + strconv.Itoa(i) }
 
-func sharedEntry(i int, files []string) api.Plugin {
+func sharedEntry(i int, entry string, config *vitestConfig) api.Plugin {
 	return api.Plugin{Name: sharedName(i), Setup: func(build api.PluginBuild) {
 		filter := "^" + sharedName(i) + "$"
 		build.OnResolve(api.OnResolveOptions{Filter: filter}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
 			return api.OnResolveResult{Path: a.Path, Namespace: "shared"}, nil
 		})
 		build.OnLoad(api.OnLoadOptions{Filter: filter, Namespace: "shared"}, func(api.OnLoadArgs) (api.OnLoadResult, error) {
-			var code strings.Builder
-			code.WriteString("module.exports = [")
-			for _, file := range files {
-				name, _ := json.Marshal(file)
-				code.WriteString("() => require(" + string(name) + "),\n")
+			// A single file runs at once, after its setup files.
+			source := config.entrySource(entry)
+			if strings.Contains(entry, "\n") {
+				var code strings.Builder
+				code.WriteString("module.exports = [")
+				for _, file := range bundledFiles(entry) {
+					code.WriteString("() => {" + config.entrySource(file) + "},\n")
+				}
+				code.WriteString("];")
+				source = code.String()
 			}
-			code.WriteString("];")
-			source := code.String()
 			return api.OnLoadResult{Contents: &source, ResolveDir: "/", Loader: api.LoaderJS}, nil
 		})
 	}}
@@ -407,7 +422,8 @@ func (m *inputModule) read() {
 	if src, err := os.ReadFile("/" + m.name); err == nil {
 		m.readable = true
 		m.esModule = bytes.Contains(src, []byte("__esModule"))
-		m.dom = bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom"))
+		m.dom = bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom")) ||
+			vitest.Load().foreignEnvironment(src) != ""
 	}
 }
 
@@ -469,7 +485,11 @@ func (g *inputGraph) check(m *inputModule) bool {
 			}
 		}
 		if g.index != nil {
-			g.probeImport(m, dir, imp.Original)
+			spec := imp.Original
+			if imp.Kind == "import-statement" {
+				spec = vitest.Load().alias("/"+m.name, spec)
+			}
+			g.probeImport(m, dir, spec)
 		}
 		m.imports = append(m.imports, target)
 	}
@@ -621,8 +641,11 @@ func bt_finish_cache() {
 //export bt_bundle_script
 func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selector, pooled, asyncHooks *C.int) *C.char {
 	path := C.GoString(entry)
-	b := loadBundle(path)
 	*compiled = 0
+	if config := vitest.Load(); config != nil && config.Tsconfig {
+		return nil // Only the module loader resolves these mappings.
+	}
+	b := loadBundle(path)
 	if b == nil {
 		if b = batch.build(path); b == nil {
 			return nil

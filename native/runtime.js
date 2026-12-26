@@ -19,6 +19,7 @@ if (typeof WebAssembly !== "undefined") {
   };
 }
 const compileLibrary = Function; // Capture before tests can replace it.
+const now = Date.now;
 let types, streams, urls, buffer, asyncHooks, perfHooks, system;
 const systemModules = () => (system ??= createSystem(systemCall));
 function lazyGlobal(name, load) {
@@ -685,6 +686,9 @@ function promiseMatcher(name) {
 }
 return function execute(filter, factories, links, selector, trackContext) {
   if (trackContext) asyncHooks ??= createAsyncHooks();
+  // Only runs with a Vitest configuration wrap the dependency table.
+  const settings = links.vitest;
+  if (settings) links = links.links;
   const state = Object.create(null);
   mocks.beginTimers(state);
   const emptyReport = () => ({
@@ -757,6 +761,30 @@ return function execute(filter, factories, links, selector, trackContext) {
       return finish(value);
     acceptingAssertions = false;
   }
+  // Like Vitest, judge the time after a callback settles. The host ends
+  // callbacks that never do.
+  function timed(fn, limit, kind) {
+    if (!limit) return invoke(fn);
+    const start = now();
+    const check = (value) => {
+      if (now() - start >= limit)
+        throw Error(kind + " timed out in " + limit + "ms.");
+      return value;
+    };
+    const work = invoke(fn);
+    return work ? work.then(check) : check();
+  }
+  const invokeTest = settings
+    ? (fn) => timed(fn, settings.testTimeout, "Test")
+    : invoke;
+  const invokeHook = settings
+    ? (fn) => timed(fn, settings.hookTimeout, "Hook")
+    : invoke;
+  // Vitest unwinds the hooks of a suite in reverse unless told otherwise.
+  const unwind = (hooks) =>
+    settings?.hooks === "stack" ? hooks.slice().reverse() : hooks;
+  const unwindCleanups = (list) =>
+    settings?.hooks === "list" ? list : list.reverse();
   function log(...args) {
     report.logs.push(
       args.map((x) => (typeof x === "string" ? x : show(x))).join(" "),
@@ -897,6 +925,7 @@ return function execute(filter, factories, links, selector, trackContext) {
   const modules = Object.create(null);
   function framework(name) {
     if (name === "vitest") {
+      if (vitest) return vitest.api;
       vitest = createVitest(api, each, validateCallback, mocks.modules.vitest);
       // A CommonJS helper may first require Vitest inside a test.
       if (activeName !== undefined) vitest.begin(activeName);
@@ -976,6 +1005,59 @@ return function execute(filter, factories, links, selector, trackContext) {
     if (["context", "specify", "suite"].includes(key))
       globals[key].skip = (...args) =>
         (mocha ??= createMocha(api))[key].skip(...args);
+  }
+  function configure() {
+    for (const key of Object.keys(settings.defines))
+      globalThis[key] = settings.defines[key];
+    const { env } = globalThis.process;
+    Object.assign(env, settings.env);
+    // The compiler replaces import.meta.env. Three flags are booleans there.
+    const flag = (key) => key === "DEV" || key === "PROD" || key === "SSR";
+    Object.defineProperty(globalThis, "__vitest_env__", {
+      value: new Proxy(env, {
+        get: (_, key) => (flag(key) ? !!env[key] : env[key]),
+        set(_, key, value) {
+          env[key] = flag(key) ? (value ? "1" : "") : String(value);
+          return true;
+        },
+      }),
+    });
+    if (!settings.globals) return;
+    const available = framework("vitest");
+    for (const key of [
+      "suite",
+      "test",
+      "describe",
+      "it",
+      "chai",
+      "expect",
+      "assert",
+      "expectTypeOf",
+      "assertType",
+      "vitest",
+      "vi",
+      "beforeAll",
+      "afterAll",
+      "beforeEach",
+      "afterEach",
+      "onTestFinished",
+      "onTestFailed",
+    ]) {
+      const property = Object.getOwnPropertyDescriptor(available, key);
+      if (property)
+        Object.defineProperty(globalThis, key, {
+          ...property,
+          configurable: true,
+        });
+    }
+    if (!("suite" in globalThis)) globalThis.suite = describe;
+  }
+  function resetMocks() {
+    if (settings.restoreMocks) mocks.vi.restoreAllMocks();
+    if (settings.mockReset) mocks.vi.resetAllMocks();
+    if (settings.clearMocks) mocks.vi.clearAllMocks();
+    if (settings.unstubEnvs) mocks.vi.unstubAllEnvs();
+    if (settings.unstubGlobals) mocks.vi.unstubAllGlobals();
   }
   // A fresh CommonJS module table on every run, even in --hot mode.
   const cache = [];
@@ -1067,11 +1149,11 @@ return function execute(filter, factories, links, selector, trackContext) {
     const after = chain
       .slice()
       .reverse()
-      .flatMap((g) => g.afterEach);
+      .flatMap((g) => unwind(g.afterEach));
     try {
       for (const f of s.beforeAll) {
         try {
-          const cleanup = await invoke(f);
+          const cleanup = await invokeHook(f);
           if (typeof cleanup === "function") suiteCleanups.push(cleanup);
         } catch (e) {
           diagnostic(s.name + "beforeAll", e);
@@ -1091,22 +1173,23 @@ return function execute(filter, factories, links, selector, trackContext) {
         let setup = true;
         let cleanups;
         try {
+          if (settings) resetMocks();
           if (before.length)
             for (const f of before) {
-              const cleanup = await invoke(f);
+              const cleanup = await invokeHook(f);
               if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
             }
           setup = false;
-          const work = invoke(item.fn);
+          const work = invokeTest(item.fn);
           if (work) await work;
           vitest?.complete();
         } catch (e) {
           diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
         }
         if (after.length || cleanups)
-          for (const f of cleanups ? after.concat(cleanups.reverse()) : after) {
+          for (const f of cleanups ? after.concat(unwindCleanups(cleanups)) : after) {
             try {
-              await invoke(f);
+              await invokeHook(f);
             } catch (e) {
               diagnostic(item.name + " (afterEach)", e);
             }
@@ -1122,9 +1205,11 @@ return function execute(filter, factories, links, selector, trackContext) {
         else report.failed++;
       }
     } finally {
-      for (const f of s.afterAll.concat(suiteCleanups.reverse())) {
+      for (const f of unwind(s.afterAll).concat(
+        unwindCleanups(suiteCleanups),
+      )) {
         try {
-          await invoke(f);
+          await invokeHook(f);
         } catch (e) {
           diagnostic(s.name + "afterAll", e);
           // A suite-only failure still needs a nonzero exit status.
@@ -1157,6 +1242,7 @@ return function execute(filter, factories, links, selector, trackContext) {
   async function start() {
     if (!links[0]["*"]) {
       await runFile(() => {
+        if (settings) configure();
         const entry = load(0);
         if (selector) entry[selector - 1]();
       });

@@ -54,7 +54,8 @@ func resolveBatch(keys []cacheKey) map[cacheKey]string {
 		EntryPoints: probes, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", Platform: api.PlatformNeutral,
 		MainFields: []string{"module", "main"}, LogLevel: api.LogLevelSilent,
-		Plugins: []api.Plugin{plugin},
+		TsconfigRaw: vitest.Load().tsconfig(),
+		Plugins:     []api.Plugin{plugin},
 	})
 	var meta struct {
 		Inputs map[string]struct {
