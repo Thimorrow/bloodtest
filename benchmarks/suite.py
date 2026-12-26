@@ -12,6 +12,7 @@ import statistics
 import subprocess as sp
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -48,6 +49,10 @@ def validate(report, counts, engine, cache):
         paths = report.get("bloodjs_files", []) + report.get("jsc_files", [])
         if len(paths) != counts[1] or len(set(paths)) != counts[1]:
             raise ValueError("Missing or repeated hybrid file assignment")
+    validate_compilation(report, engine, cache)
+
+
+def validate_compilation(report, engine, cache):
     if engine == "bloodjs":
         return
     compiled = report.get("compiled")
@@ -57,6 +62,8 @@ def validate(report, counts, engine, cache):
         raise ValueError(f"Expected cached bundles. Recompiled {compiled} modules")
     if cache == "off" and not compiled:
         raise ValueError("Expected compilation with the cache disabled")
+    if cache == "cold" and not compiled and (engine == "blood" or report.get("jsc_files")):
+        raise ValueError("Expected compilation with an empty cache")
 
 
 def generate(root, count):
@@ -90,19 +97,30 @@ def measure(args, cache_dir):
     local.pop("BLOODTEST_NO_CACHE", None)
     runners = {"bun": (command, env), "bloodtest": (native, local)}
 
-    def run(label, cache=None):
+    def invoke(label):
         cmd, variables = runners[label]
-        start = time.perf_counter_ns()
-        process = sp.run(cmd, env=variables, cwd=args.root, capture_output=True,
-                         check=False, stdin=sp.DEVNULL, timeout=90)
-        ms = (time.perf_counter_ns() - start) / 1e6
+        # Include cache writes in process time, but exclude directory setup and cleanup.
+        private_home = TemporaryDirectory(dir=cache_dir) if args.cold else nullcontext()
+        with private_home as home:
+            if home is not None:
+                variables = dict(variables, HOME=home, XDG_CACHE_HOME=home,
+                                 BUN_RUNTIME_TRANSPILER_CACHE_PATH=home)
+                variables.pop("BLOODTEST_NO_CACHE", None)
+            start = time.perf_counter_ns()
+            process = sp.run(cmd, env=variables, cwd=args.root, capture_output=True,
+                             check=False, stdin=sp.DEVNULL, timeout=90)
+            ms = (time.perf_counter_ns() - start) / 1e6
+        return ms, process
+
+    def run(label, cache=None):
+        ms, process = invoke(label)
         if process.returncode:
             detail = (process.stdout + process.stderr)[-600:].decode(errors="replace")
             raise ValueError(f"{label} exited {process.returncode}\n{detail}")
         if label == "bun":
             return ms, bun_counts((process.stdout + process.stderr).decode(errors="replace"))
         report = json.loads(process.stdout)
-        validate(report, counts, engine, cache)
+        validate(report, counts, engine, "cold" if args.cold else cache)
         if engine == "hybrid":
             assignment = (sorted(report.get("bloodjs_files", [])), sorted(report.get("jsc_files", [])))
             if assignments and assignments[0] != assignment:
@@ -122,9 +140,8 @@ def measure(args, cache_dir):
         lib = args.root / "add.ts"
         original = lib.read_text()
         lib.write_text(original.replace("a + b", "a - b"))
-        for label, (cmd, variables) in runners.items():
-            p = sp.run(cmd, cwd=args.root, env=variables, capture_output=True,
-                       check=False, stdin=sp.DEVNULL, timeout=90)
+        for label in runners:
+            _, p = invoke(label)
             if p.returncode != 1:
                 raise ValueError(f"{label} did not reject the changed function")
             if label == "bun":
@@ -140,18 +157,20 @@ def measure(args, cache_dir):
                     or labels != [f"row {i}" for i in range(n)]
                 ):
                     raise ValueError("Unexpected Bloodtest failures")
+                if args.cold:
+                    validate_compilation(report, engine, "cold")
         lib.write_text(original)
         # The bundle writer deliberately skips sources edited in the last
-        # 20 ms. Give the repaired input a stable timestamp before warmup.
+        # 20 ms. Give the repaired input a stable timestamp before rechecking.
         time.sleep(0.05)
         if run("bun")[1] != counts:
             raise ValueError("Bun did not recover after repair")
         run("bloodtest")
-    if engine != "bloodjs" and (not assignments or assignments[0][1]):
+    if not args.cold and engine != "bloodjs" and (not assignments or assignments[0][1]):
         runners["uncached"] = (native, {**local, "BLOODTEST_NO_CACHE": "1"})
     samples = {k: [] for k in runners}
     order = list(runners)
-    for i in range(-2, args.runs):
+    for i in range(0 if args.cold else -2, args.runs):
         for label in order:
             cache = "off" if label == "uncached" else "hit"
             ms, observed = run(label, cache)
@@ -165,6 +184,7 @@ def measure(args, cache_dir):
         "bun": sp.check_output([bun, "--version"], text=True).strip(),
         "bloodtest_sha256": hashlib.sha256(BIN.read_bytes()).hexdigest(),
         "engine": engine,
+        "cold": args.cold,
         "bun_isolate": args.isolate,
         "bun_preload": bool(args.preload),
         "bloodtest_shared": args.shared,
@@ -188,6 +208,8 @@ def main():
     parser.add_argument("--root", type=Path)
     parser.add_argument("--many", type=int, help="Generate N isolated test files and verify fault and repair")
     parser.add_argument("--runs", type=int, default=21)
+    parser.add_argument("--cold", action="store_true",
+                        help="Give each process an empty private application cache. OS file caches may stay warm.")
     parser.add_argument("--engine", choices=("native", "hybrid", "blood"), default="native")
     parser.add_argument("--preload", help="Bun preload script relative to the project")
     parser.add_argument("--isolate", action="store_true", help="Pass --isolate to Bun")

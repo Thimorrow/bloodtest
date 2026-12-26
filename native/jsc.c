@@ -79,6 +79,7 @@ typedef struct {
   Module *modules;
   size_t count;
   int bundled;
+  int selector;
   char *text;
 } File;
 
@@ -225,13 +226,9 @@ static int64_t error(File *f, const char *reason) {
   return -(int64_t)strlen(f->text);
 }
 
-static void install(File *f, size_t slot, const char *path, const char *code) {
-  if (slot == f->count) {
-    f->modules = realloc(f->modules, ++f->count * sizeof(Module));
-    if (!f->modules)
-      abort();
-  } else
-    discard(&f->modules[slot]);
+// A one-shot group retains one source reference for the lifetime of the
+// process. Each VM owns its own reference and its own compiled functions.
+uintptr_t bt_prepare_source(const char *code) {
   char *body = NULL;
   if (asprintf(&body,
                "const "
@@ -242,9 +239,19 @@ static void install(File *f, size_t slot, const char *path, const char *code) {
                "return function(module,exports,require){\n%s\n}",
                strstr(code, "Deno.test") ? ",Deno" : "", code) < 0)
     abort();
-  f->modules[slot] = (Module){JSStringCreateWithUTF8CString(body),
-                              JSStringCreateWithUTF8CString(path), NULL};
+  JSStringRef source = JSStringCreateWithUTF8CString(body);
   free(body);
+  return (uintptr_t)source;
+}
+
+static void install(File *f, size_t slot, const char *path, JSStringRef source) {
+  if (slot == f->count) {
+    f->modules = realloc(f->modules, ++f->count * sizeof(Module));
+    if (!f->modules)
+      abort();
+  } else
+    discard(&f->modules[slot]);
+  f->modules[slot] = (Module){source, JSStringCreateWithUTF8CString(path), NULL};
 }
 
 void bt_begin(File *f) {
@@ -255,18 +262,23 @@ void bt_begin(File *f) {
 // Load a new file and its imports as one script. Returns the number of modules
 // compiled for it, or -1 if they have to be built one by one.
 int64_t bt_bundle(File *f, const char *path, size_t n) {
-  bt_begin(f);
   char *s = strndup(path, n);
   int compiled = 0;
-  char *code = bt_bundle_script(s, &compiled);
-  if (code) {
+  uintptr_t shared = 0;
+  f->bundled = f->selector = 0;
+  char *code = bt_bundle_script(s, &compiled, &shared, &f->selector);
+  if (!shared)
+    bt_begin(f);
+  if (code || shared) {
     s[strcspn(s, "\n")] = 0;
-    install(f, 0, s, code);
+    install(f, 0, s, shared ? JSStringRetain((JSStringRef)shared)
+                            : (JSStringRef)bt_prepare_source(code));
     f->bundled = 1;
-  }
+  } else
+    f->selector = 0;
   free(code);
   free(s);
-  return code ? compiled : -1;
+  return f->bundled ? compiled : -1;
 }
 
 // Positive byte count for the JSON import list, negative for diagnostics.
@@ -282,7 +294,7 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
     free(s);
     return -(int64_t)strlen(f->text);
   }
-  install(f, slot, s, code);
+  install(f, slot, s, (JSStringRef)bt_prepare_source(code));
   free(code);
   free(s);
   return (int64_t)strlen(f->text);
@@ -344,9 +356,10 @@ static JSValueRef library_source(JSContextRef ctx, JSObjectRef fn,
   return result;
 }
 
-static JSGlobalContextRef new_vm(void) {
+static JSGlobalContextRef new_context(JSContextGroupRef group) {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
-  first = JSGlobalContextCreate(NULL);
+  first = group ? JSGlobalContextCreateInGroup(group, NULL)
+                : JSGlobalContextCreate(NULL);
   pthread_once(&once, compile_classes);
   return first;
 }
@@ -364,7 +377,7 @@ static void compile_svelte(void *opaque) {
   static JSGlobalContextRef compiler;
   SvelteCall *call = opaque;
   if (!compiler)
-    compiler = new_vm();
+    compiler = new_context(NULL);
   JSContextGroupRef group = JSContextGetGroup(compiler);
   JSContextGroupSetExecutionTimeLimit(group, 5.0, NULL, NULL);
   JSValueRef error = NULL;
@@ -395,10 +408,9 @@ char *bt_svelte(const char *script, size_t *length, int *failed) {
   return call.text;
 }
 
-static void boot(void *opaque) {
-  File *f = opaque;
+static void bootstrap(File *f, JSContextGroupRef group) {
   JSValueRef err = NULL;
-  JSGlobalContextRef ctx = f->ctx = new_vm();
+  JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
     const char *args[] = {"librarySource", "readFile", "cryptoCall"};
@@ -427,6 +439,8 @@ static void boot(void *opaque) {
     }
   }
 }
+
+static void boot(void *opaque) { bootstrap(opaque, NULL); }
 
 // Timer callbacks run on the owning VM thread. The VM's CPU watchdog cannot
 // bound sleeps, so the timer queue also has a monotonic wall-time limit.
@@ -498,10 +512,11 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   if (!f->links)
     return error(f, "Invalid dependency table");
   JSStringRef name = string(filter, n);
-  JSValueRef args[] = {JSValueMakeString(ctx, name), f->factories, f->links};
+  JSValueRef args[] = {JSValueMakeString(ctx, name), f->factories, f->links,
+                       JSValueMakeNumber(ctx, f->selector)};
   JSStringRelease(name);
   rejected = 0;
-  JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL, 3, args, &err);
+  JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL, 4, args, &err);
   if (rejected)
     return error(f, "Unhandled promise rejection");
   if (!state || !JSValueIsObject(ctx, state))
@@ -529,17 +544,44 @@ typedef struct {
   int64_t result;
 } Run;
 
+// Files using the same read-only bundle can reuse a VM, but must have
+// fresh globals, prototypes, module tables and test APIs. Only one context
+// may use a group at a time: its watchdog and promise queue are VM-wide.
+typedef struct {
+  pthread_mutex_t lock;
+  JSContextGroupRef group;
+} Worker;
+static Worker workers[] = {
+    {PTHREAD_MUTEX_INITIALIZER, NULL}, {PTHREAD_MUTEX_INITIALIZER, NULL},
+    {PTHREAD_MUTEX_INITIALIZER, NULL}, {PTHREAD_MUTEX_INITIALIZER, NULL}};
+
 static void run_js(void *opaque) {
   Run *run = opaque;
   File *f = run->file;
+  Worker *worker = NULL;
+  if (!f->ctx && f->selector && run->mode == BATCH) {
+    size_t count = sizeof workers / sizeof *workers;
+    worker = &workers[(f->selector - 1) % count];
+    pthread_mutex_lock(&worker->lock);
+    if (!worker->group)
+      worker->group = JSContextGroupCreate();
+  }
   if (!f->ctx)
-    boot(f);
+    bootstrap(f, worker ? worker->group : NULL);
   JSContextGroupRef vm = JSContextGetGroup(f->ctx);
   JSContextGroupSetExecutionTimeLimit(vm, 5.0, NULL, NULL);
   run->result = invoke(f, run->filter, run->filter_len, run->links,
                        run->links_len);
   JSContextGroupClearExecutionTimeLimit(vm);
-  if (run->mode == FRESH || (run->mode == HOT && run->result <= 0))
+  if (worker) {
+    release(f);
+    // Discard the whole group after an interrupted or unsettled script.
+    if (run->result <= 0) {
+      JSContextGroupRelease(worker->group);
+      worker->group = NULL;
+    }
+    pthread_mutex_unlock(&worker->lock);
+  } else if (run->mode == FRESH || (run->mode == HOT && run->result <= 0))
     release(f);
 }
 

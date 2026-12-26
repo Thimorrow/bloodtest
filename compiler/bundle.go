@@ -1,6 +1,7 @@
 package main
 
 /*
+#include <stdint.h>
 #include <stdlib.h>
 */
 import "C"
@@ -28,6 +29,8 @@ import (
 // modules, because an edit then recompiles only one of them. Anything unusual
 // returns nil here and takes that path too, with its complete diagnostics.
 type bundle struct {
+	selector int // One-based lazy entry for an isolated file, or zero.
+	source   func() uintptr
 	// Every file, directory and missing path that the result depends on.
 	Probes  map[string]string
 	sources []string // Without a cache, only source names are needed for diagnostics.
@@ -184,7 +187,6 @@ func (b *bundle) store(entry string) {
 		data = append(data, 0)
 		data = append(data, s.text...)
 	}
-	b.Size = len(b.code)
 	data = append(data, b.code...)
 	sum := sha256.Sum256(data)
 	writeCache(dir, hex.EncodeToString(id[:]), append(data, sum[:]...))
@@ -217,8 +219,8 @@ func buildBundleOutputs(entries []string) map[string]*bundle {
 	plugins := []api.Plugin{sveltePlugin}
 	for i, entry := range entries {
 		if strings.Contains(entry, "\n") {
-			// Files without isolation. Requiring each of them on demand keeps the
-			// order, and evaluates a shared module only once.
+			// Lazy entry functions let isolated contexts choose a single file.
+			// In shared mode the runner invokes them all in order.
 			plugins = append(plugins, sharedEntry(i, bundledFiles(entry)))
 			entry = sharedName(i)
 		}
@@ -261,7 +263,7 @@ func buildBundleOutputs(entries []string) map[string]*bundle {
 		if mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
 			continue
 		}
-		b := &bundle{code: file.Contents, start: start}
+		b := &bundle{code: file.Contents, Size: len(file.Contents), start: start}
 		if prepareModule(b.code) && b.addInputs(graph, bundledFiles(entry)) {
 			built[entry] = b
 		}
@@ -321,6 +323,29 @@ func newInputGraph(inputs map[string]bundledFile) *inputGraph {
 	if cacheFolder() != nil {
 		g.index = make(map[string]int)
 	}
+	// On larger graphs, check source-level compatibility while other
+	// files are being read. Virtual plugin entries are not filesystem paths.
+	if len(inputs) >= 32 {
+		var work []*inputModule
+		for name := range inputs {
+			if strings.HasPrefix(name, "shared:") {
+				continue
+			}
+			m := &inputModule{name: name}
+			g.modules[name] = m
+			work = append(work, m)
+		}
+		var wg sync.WaitGroup
+		const workers = 4
+		for i := range workers {
+			wg.Go(func() {
+				for j := i; j < len(work); j += workers {
+					work[j].read()
+				}
+			})
+		}
+		wg.Wait()
+	}
 	return g
 }
 
@@ -330,12 +355,16 @@ func (g *inputGraph) module(name string) *inputModule {
 	}
 	m := &inputModule{name: name}
 	g.modules[name] = m
-	if src, err := os.ReadFile("/" + name); err == nil {
+	m.read()
+	return m
+}
+
+func (m *inputModule) read() {
+	if src, err := os.ReadFile("/" + m.name); err == nil {
 		m.readable = true
 		m.esModule = bytes.Contains(src, []byte("__esModule"))
 		m.dom = bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom"))
 	}
-	return m
 }
 
 func (g *inputGraph) probe(m *inputModule, path string) {
@@ -450,9 +479,9 @@ func (b *bundle) addInputs(g *inputGraph, entries []string) bool {
 // Test files share most of their imports. Build all files without a cached
 // bundle together, so each import is parsed once.
 type bundleBatch struct {
-	mu      sync.Mutex
+	once    sync.Once
 	entries []string
-	built   func() map[string]*bundle
+	plans   map[string]func() map[string]*bundle
 }
 
 var batch bundleBatch
@@ -463,26 +492,11 @@ func bt_expect(entry *C.char, n C.size_t) {
 }
 
 func (b *bundleBatch) build(entry string) *bundle {
-	b.mu.Lock()
-	if b.built == nil {
-		b.built = sync.OnceValue(func() map[string]*bundle {
-			// bt_bundle_script already missed on the caller's entry.
-			missing := b.entries
-			if cacheFolder() != nil {
-				missing = make([]string, 0, len(b.entries))
-				for _, path := range b.entries {
-					if path == entry || loadBundle(path) == nil {
-						missing = append(missing, path)
-					}
-				}
-			}
-			return buildBundleBatch(missing)
-		})
-	}
-	built := b.built
-	b.mu.Unlock()
-	if found, tried := built()[entry]; tried {
-		return found
+	b.once.Do(func() { b.plan(entry) })
+	if build := b.plans[entry]; build != nil {
+		if found, tried := build()[entry]; tried {
+			return found
+		}
 	}
 	// This also handles individual files from a failed shared entry.
 	return buildBundles([]string{entry})[entry]
@@ -526,11 +540,36 @@ func isFramework(name string) bool {
 	return false
 }
 
+// Freshly built scripts are immutable. Let the VM start as soon as the code
+// is ready and validate probes and publish the cache entry concurrently.
+// Bound temporary cache buffers even when many short tests finish together.
+var pendingStores sync.WaitGroup
+var storeSlots = make(chan struct{}, 4)
+
+func (b *bundle) queueStore(entry string) {
+	if len(b.Probes) == 0 || cacheFolder() == nil {
+		return
+	}
+	storeSlots <- struct{}{}
+	pendingStores.Go(func() {
+		defer func() { <-storeSlots }()
+		b.store(entry)
+	})
+}
+
+// The coordinator calls this after all workers have returned, including
+// failures. The CLI must never exit with cache writes still outstanding.
+//
+//export bt_finish_cache
+func bt_finish_cache() {
+	pendingStores.Wait()
+}
+
 // bt_bundle returns the script for a test file, or NULL to load its modules one
 // by one. compiled is zero if the script came from the cache.
 //
 //export bt_bundle_script
-func bt_bundle_script(entry *C.char, compiled *C.int) *C.char {
+func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selector *C.int) *C.char {
 	path := C.GoString(entry)
 	b := loadBundle(path)
 	*compiled = 0
@@ -539,10 +578,17 @@ func bt_bundle_script(entry *C.char, compiled *C.int) *C.char {
 			return nil
 		}
 		*compiled = C.int(b.Modules)
-		b.store(path)
+		if b.selector == 0 {
+			b.queueStore(path)
+		}
 	}
 	first, _, _ := strings.Cut(path, "\n") // Names the script in errors.
 	bundles.Store(first, b)
+	if b.selector != 0 {
+		*shared = C.uintptr_t(b.source())
+		*selector = C.int(b.selector)
+		return nil
+	}
 	return C.CString(string(b.code))
 }
 

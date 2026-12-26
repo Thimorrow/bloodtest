@@ -98,7 +98,13 @@ def prepare(name, folder):
     return command, version
 
 
-def run(name, folder, command, phase, cache=None):
+def run(name, folder, command, phase, cache=None, *, cold=False):
+    if cold:
+        with TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home, XDG_CACHE_HOME=home,
+                       BUN_RUNTIME_TRANSPILER_CACHE_PATH=home)
+            env.pop("BLOODTEST_NO_CACHE", None)
+            return invoke(name, folder, command, phase, env, cold=True)
     env = None
     if name == "bloodtest" and cache is not None:
         env = os.environ.copy()
@@ -106,6 +112,10 @@ def run(name, folder, command, phase, cache=None):
             env.pop("BLOODTEST_NO_CACHE", None)
         else:
             env["BLOODTEST_NO_CACHE"] = "1"
+    return invoke(name, folder, command, phase, env, cache)
+
+
+def invoke(name, folder, command, phase, env, cache=None, *, cold=False):
     start = time.perf_counter_ns()
     proc = subprocess.run(
         command,
@@ -135,7 +145,7 @@ def run(name, folder, command, phase, cache=None):
             raise RuntimeError(
                 f"Unexpected {name} report during {phase}: {str(report)[:600]}"
             )
-        if cache is not None and phase.startswith("sample"):
+        if (cold and name == "bloodtest") or (cache is not None and phase.startswith("sample")):
             compiled = report.get("compiled")
             if type(compiled) is not int or (compiled != 0 if cache else compiled <= 0):
                 raise RuntimeError(f"Unexpected compile count {compiled} during {phase}")
@@ -166,7 +176,9 @@ def summarize(samples):
     }
 
 
-def compare(root, names, runs, *, check_cache=False):
+def compare(root, names, runs, *, check_cache=False, cold=False):
+    if cold and check_cache:
+        raise ValueError("Cache hit checks require a retained cache")
     cases = (HERE / "cases.mjs").read_text()
     source = (HERE / "catalog.mjs").read_text()
     definition = "export function registerCatalogCases("
@@ -201,11 +213,11 @@ def compare(root, names, runs, *, check_cache=False):
             ),
             "samples_ms": [],
         }
-        run(name, folder, command, "baseline", cache)
+        run(name, folder, command, "baseline", cache, cold=cold)
         module.write_text(faulty)
-        run(name, folder, command, "fault", cache)
+        run(name, folder, command, "fault", cache, cold=cold)
         module.write_text(source)
-        run(name, folder, command, "repair", cache)
+        run(name, folder, command, "repair", cache, cold=cold)
         if check_cache:
             # A source touched during the previous 20 ms cannot be cached.
             if cache:
@@ -218,7 +230,7 @@ def compare(root, names, runs, *, check_cache=False):
     for i in range(runs):
         for label in order:
             name, folder, command, cache = engines[label]
-            elapsed = run(name, folder, command, f"sample {i + 1}", cache)
+            elapsed = run(name, folder, command, f"sample {i + 1}", cache, cold=cold)
             results[label]["samples_ms"].append(elapsed)
         # Rotate pairs of forward/reverse rounds to vary the middle positions.
         order.reverse()
@@ -230,7 +242,8 @@ def compare(root, names, runs, *, check_cache=False):
         "platform": platform.platform(),
         "mode": (
             "fresh CLI process, one file, default isolation unless flagged, "
-            "caches retained after checks, captured output, alternating order"
+            + ("empty user and Bun transpiler caches per invocation" if cold else "caches retained after checks")
+            + ", captured output, alternating order"
         ),
         "checks": "80 passed, then 64 passed / 16 minimum stock failures, then 80 passed",
         "runs": runs,
@@ -260,6 +273,8 @@ def main():
     parser.add_argument(
         "--json", action="store_true", help="include raw samples in JSON"
     )
+    parser.add_argument("--cold", action="store_true",
+                        help="Use an empty home and Bun transpiler cache for each invocation")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -270,7 +285,7 @@ def main():
             parser.error(f"unknown runner {name!r}")
     with TemporaryDirectory(prefix="bloodtest-catalog-") as directory:
         data = compare(
-            Path(directory), args.runners, 0 if args.self_test else args.runs
+            Path(directory), args.runners, 0 if args.self_test else args.runs, cold=args.cold
         )
     if args.json:
         print(json.dumps(data, indent=2))

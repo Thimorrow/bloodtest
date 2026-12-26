@@ -6,13 +6,19 @@ Build with `make -j4` and put Bun on `PATH`. The [suite harness](benchmarks/suit
 
 ```sh
 python3 benchmarks/suite.py --many 256 --engine blood
+python3 benchmarks/suite.py --cold --many 256 --engine blood
+python3 benchmarks/suite.py --cold --engine native --isolate examples
 python3 benchmarks/suite.py --engine native --isolate examples
 python3 benchmarks/suite.py --root /path/to/project --engine hybrid ./tests/unit
 ```
 
 The generated suite imports a single function from every file. The harness changes the function in its temporary project, requires every test to fail and checks the repair. For existing projects it only runs the supplied paths. It requires identical positive test and file counts with no failures or skips. This count check alone cannot prove identical coverage. Verify your project with an independent failure and repair before drawing conclusions. Use `--preload ./setup.ts` if Bun needs a preload.
 
-The harness rotates the command order, discards two warmups and checks the engine on each run. It gives Bloodtest a private bundle cache and an empty executable search path. The default `bloodtest` row requires zero compilations during sampling. The `uncached` row requires compilation with `BLOODTEST_NO_CACHE=1`. Pure BloodJS runs have no bundle cache, so they omit that row. OS file caches may be warm. The JSON includes every sample, the executable hash and the median and p95 in milliseconds. Use `--isolate` to request Bun file isolation or `--shared` for Bloodtest's optional shared VMs. These flags affect different runners.
+The harness rotates the command order and checks the engine on each run. It gives Bloodtest a private bundle cache and an empty executable search path. By default it discards two warmups. The `bloodtest` row then requires zero compilations during sampling. The `uncached` row requires compilation with `BLOODTEST_NO_CACHE=1`. Pure BloodJS runs have no bundle cache, so they omit that row.
+
+Use `--cold` to time a fresh process with empty application caches on every invocation, including the initial correctness checks. Each process gets a temporary `HOME`, `XDG_CACHE_HOME` and `BUN_RUNTIME_TRANSPILER_CACHE_PATH`. Creating and removing the directories happens outside the timer. Cache writes are included. Every run using JavaScriptCore must report fresh compilation. The operating system's file cache and project-local caches can remain warm. This option changes what code reading the user's home directory sees.
+
+The JSON includes every sample, the executable hash and the median and p95 in milliseconds. Use `--isolate` to request Bun file isolation or `--shared` for Bloodtest's optional shared environments. These flags affect different runners.
 
 Use `--require-faster` for a local performance check. It exits unsuccessfully unless all measured Bloodtest modes beat Bun on both median and p95. CI checks the results on the generated suite without a timing threshold.
 
@@ -44,13 +50,14 @@ The [synthetic parts catalog](benchmarks/catalog/README.md) runs 80 synchronous 
 ```sh
 make
 python3 benchmarks/catalog/compare.py --self-test bloodtest bloodjs bun node
+python3 benchmarks/catalog/compare.py --cold --runs 21 --json bloodtest bun
 python3 benchmarks/catalog/compare.py --runs 21 --json bloodtest bloodjs bun node deno
 python3 benchmarks/catalog/watch.py --runs 21 --json bloodtest bloodtest-hot bun
 ```
 
 Named runners are required. Leave the names out to use the available built-ins. The `bloodjs` row runs the standalone tree interpreter on source. The `bloodtest` row uses `--native` and JavaScriptCore. Each row checks the reported engine, test counts and names of the failures. Follow the [external runner setup](benchmarks/catalog/EXTERNAL.md) to add Vitest, Jest, Rstest, Mocha or AVA to the fresh-process run.
 
-`compare.py` alternates fresh CLI processes with captured output. Its measurements include startup and teardown. Each framework uses its own registration, reporter and assertion implementation. Node and Deno use Node's strict deep equality. Disk caches can remain warm. A failing process must exit with a nonzero status.
+`compare.py` alternates fresh CLI processes with captured output. Its measurements include startup and teardown. Each framework uses its own registration, reporter and assertion implementation. Node and Deno use Node's strict deep equality. Disk caches can remain warm by default. The `--cold` option uses the same temporary directories per process as the suite harness. A failing process must exit with a nonzero status.
 
 `watch.py` starts each watcher separately. The clock runs from opening the imported module for a single fixed-length write through receiving a complete report. Each report must identify the exact edit. Timed edits alternate two equivalent stock comparisons. Watchers are measured in the requested order, so reverse that order on repeat runs. Keep `bloodtest-hot` separate because it reuses globals. Both scripts include the median, nearest-rank p95, range and individual samples in their timed JSON output.
 

@@ -502,6 +502,7 @@ class Match {
 }
 class PromiseMatch {
   constructor(match, rejects) {
+    if (matcherNames) installPromiseMatchers();
     this.match = match;
     this.rejectsExpected = rejects;
   }
@@ -520,11 +521,27 @@ class AssertionPromise extends Promise {
     return super.then(ok, fail);
   }
 }
-const mocks = createMocks(Match, equal);
-// Forward only actual matchers, preserving optional arguments and validation.
-for (const name of Object.getOwnPropertyNames(Match.prototype)) {
-  if (!name.startsWith("to")) continue;
-  PromiseMatch.prototype[name] = function (...args) {
+const mocks = createMockApi(Match, equal);
+// Snapshot the built-in matcher names before tests can change the prototype.
+// Install their promise wrappers once per VM, on the first resolves or rejects.
+const defineMatcher = Object.defineProperty;
+let matcherNames = Object.getOwnPropertyNames(Match.prototype).filter((name) =>
+  name.startsWith("to"),
+);
+function installPromiseMatchers() {
+  for (let i = 0; i < matcherNames.length; i++) {
+    const name = matcherNames[i];
+    defineMatcher(PromiseMatch.prototype, name, {
+      value: promiseMatcher(name),
+      configurable: true,
+      enumerable: true,
+      writable: true,
+    });
+  }
+  matcherNames = undefined;
+}
+function promiseMatcher(name) {
+  return function (...args) {
     const { match, rejectsExpected } = this;
     const then = match.x?.then;
     if (typeof then !== "function")
@@ -555,7 +572,7 @@ for (const name of Object.getOwnPropertyNames(Match.prototype)) {
     );
   };
 }
-return function execute(filter, factories, links) {
+return function execute(filter, factories, links, selector) {
   const state = Object.create(null);
   installTimers(state);
   const emptyReport = () => ({
@@ -1002,7 +1019,10 @@ return function execute(filter, factories, links) {
   }
   async function start() {
     if (!links[0]["*"]) {
-      await runFile(() => load(0));
+      await runFile(() => {
+        const entry = load(0);
+        if (selector) entry[selector - 1]();
+      });
       state.report = JSON.stringify(report);
       return;
     }

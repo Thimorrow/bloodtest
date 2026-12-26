@@ -11,6 +11,16 @@ import (
 	"time"
 )
 
+func (b *bundleBatch) built() map[string]*bundle {
+	result := map[string]*bundle{}
+	for path, build := range b.plans {
+		if v, tried := build()[path]; tried {
+			result[path] = v
+		}
+	}
+	return result
+}
+
 func TestBundleBatchMixed(t *testing.T) {
 	dir := bundleTestDir(t)
 	entries := make([]string, 33)

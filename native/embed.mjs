@@ -20,7 +20,7 @@ const libraries = [];
 // runtime.js returns the entry point, so all top-level initializers must run first.
 let runtime =
   '"use strict";\n' +
-  ["globals", "mocks", "asymmetric", "timers"].map(source).join("\n");
+  ["globals", "mock-api", "asymmetric", "timers"].map(source).join("\n");
 function library(name, code) {
   const index = libraries.push(literal(code)) - 1;
   runtime += `\nfunction ${name}(...args) {
@@ -30,6 +30,7 @@ function library(name, code) {
   }\n`;
 }
 for (const [file, name] of [
+  ["mocks", "createMocks"],
   ["web", "createWeb"],
   ["encoding", "createEncoding"],
   ["node-test", "createNodeTest"],

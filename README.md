@@ -111,7 +111,7 @@ The project adapters use each framework's own discovery and configuration. With 
 
 ## Compile cache
 
-A single native run stores each compiled test file in the user cache directory, such as `~/Library/Caches/bloodtest`. Before every use Bloodtest checks all source files, directories and package manifests that it depends on. Test results are never cached. Set `BLOODTEST_NO_CACHE=1` to turn the cache off. You can delete the directory at any time.
+A single native run stores compiled scripts in the user cache directory, such as `~/Library/Caches/bloodtest`. Related tests can share a compiled script. Each file still runs in a fresh JavaScript environment by default. Editing one input can recompile the group. Before every use Bloodtest checks the source files, directories and package manifests the script depends on. Test results are never cached. Set `BLOODTEST_NO_CACHE=1` to turn the cache off. You can delete the directory at any time.
 
 ## Development
 

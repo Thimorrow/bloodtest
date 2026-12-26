@@ -16,6 +16,12 @@ Framework features can require the project's own loader, environment or mocking 
 
 A separate JavaScript environment per file avoids leaking globals across files. The default rerun uses a fresh environment. The optional hot mode reuses it and must be measured separately. Both modes rebuild the module exports and run the test bodies again.
 
+In one-shot runs the compiler can link a small group of related files into a single script with lazy entry functions. The import scan only guides scheduling. esbuild still resolves and validates the graph. Every file gets fresh globals, prototypes, hooks, module instances and mocks. Each context invokes only its own entry. A bounded set of JavaScriptCore VMs can host these contexts one at a time. An interrupted or unsettled script retires its VM. Explicit `--no-isolate` runs can instead invoke multiple entries in the same context.
+
+The cache validates the combined input graph, so a change can rebuild the whole group. Component compilation can run independently. Unsupported groups fall back to individual bundles or the module loader before execution of that group. Cache writes overlap execution and finish before reporting.
+
+During the initial link of a related group the compiler raises Go's garbage collection target to 400 percent to reduce repeated scans of live syntax trees. This can temporarily increase memory use. An explicit `GOGC` takes precedence. The compiler restores the previous target on return, including failed builds.
+
 Blood reserves one clean VM for the first selected file in a watch or stdin batch. The C host borrows the file's compiled sources only during execution. Before the worker tears down the old VM and creates a new one, it returns the report and drops every reference to the borrowed module table. This bounds idle memory to one prepared VM even for large suites. The first file can change between batches. Back-to-back requests wait for preparation to complete.
 
 ## Use isolated, synthetic benchmark fixtures

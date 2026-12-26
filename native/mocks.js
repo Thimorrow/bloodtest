@@ -1,17 +1,20 @@
-// Mock functions and method spies for the native runtime. Call this once per
-// VM, before the promise matchers are derived from Match.prototype.
-function createMocks(Match, equal) {
+// Loaded once per VM when a test first uses a mock or a spy.
+function createMocks(vi, intrinsics) {
+  const {
+    WeakMap,
+    Set,
+    Map: PropertyMap,
+    String: stringify,
+    defineProperty,
+    getOwnPropertyDescriptor,
+    deleteProperty,
+  } = intrinsics;
   const states = new WeakMap();
   // Weak references keep hot reruns from retaining the mocks of earlier runs.
   const mocks = new Set();
   // A spy and a stub can cover the same property in either order.
-  const changes = new Map();
+  const changes = new PropertyMap();
   const layers = new WeakMap();
-  const root = globalThis;
-  const PropertyMap = Map;
-  const stringify = String;
-  const { defineProperty, getOwnPropertyDescriptor } = Object;
-  const { deleteProperty } = Reflect;
   let order = 0;
 
   function checkImplementation(fn, optional) {
@@ -132,6 +135,7 @@ function createMocks(Match, equal) {
   }
 
   function create(initial, vitest, defaultName) {
+    checkImplementation(initial, true);
     const state = { initial, vitest, defaultName, log: undefined };
     reset(state);
     state.fn = initial;
@@ -284,156 +288,15 @@ function createMocks(Match, equal) {
     return spy;
   }
 
-  // Fail on every missing feature, even behind an optional call.
-  function guard(target, name) {
-    return new Proxy(Object.freeze(target), {
-      get(object, key) {
-        if (typeof key === "string" && !(key in object) && key !== "toJSON")
-          throw Error(
-            name + "." + key + " is unsupported. Use the project's runner.",
-          );
-        return Reflect.get(object, key);
-      },
-      // Test files can run in sloppy mode, which ignores failed writes.
-      set(_, key) {
-        throw TypeError("Cannot replace " + name + "." + String(key));
-      },
-    });
-  }
-  const isMockFunction = (x) => states.has(x);
-  function makeApi(name, vitest) {
-    return guard(
-      {
-        fn: (fn) =>
-          create(checkImplementation(fn, true), vitest, name + ".fn()"),
-        spyOn: (...args) => spyOn(vitest, ...args),
-        isMockFunction,
-        mocked: (x) => x,
-        clearAllMocks,
-        resetAllMocks,
-        restoreAllMocks,
-        ...(vitest && {
-          stubGlobal: (key, value) => stub("global", root, key, value),
-          unstubAllGlobals: () => restoreChanges("global"),
-          stubEnv: (key, value) => stub("env", root.process.env, key, value),
-          unstubAllEnvs: () => restoreChanges("env"),
-        }),
-      },
-      name,
-    );
-  }
-  const vi = makeApi("vi", true);
-  const jest = makeApi("jest", false);
-  const mock = guard(
-    Object.assign((fn) => jest.fn(fn), {
-      restore: restoreAllMocks,
-      clearAllMocks,
-    }),
-    "mock",
-  );
-
-  function stateOf(match, method) {
-    const state = states.get(match.x);
-    if (!state) throw TypeError(method + " requires a mock function or spy");
-    return state;
-  }
-  function check(match, state, ok, method, expected) {
-    const { calls } = state.log;
-    const subject = {
-      mock: state.name,
-      count: calls.length,
-      calls: calls.slice(0, 10),
-    };
-    new Match(subject, match.neg, match.track).check(ok, method, expected);
-  }
-  function count(value, minimum, method) {
-    if (!Number.isSafeInteger(value) || value < minimum)
-      throw TypeError(method + " requires an integer of at least " + minimum);
-  }
-  function noArguments(args, method) {
-    if (args.length) throw TypeError(method + " takes no arguments");
-  }
-  // Equality rejects objects that it cannot compare. That only matters if no
-  // other call matches, and then it must not decide a negated assertion.
-  function anyCall(calls, expected) {
-    let failure;
-    for (const call of calls) {
-      try {
-        if (equal(call, expected)) return true;
-      } catch (error) {
-        failure ??= { error };
-      }
-    }
-    if (failure) throw failure.error;
-    return false;
-  }
-  const matchers = {
-    toHaveBeenCalled(...args) {
-      const state = stateOf(this, "toHaveBeenCalled");
-      noArguments(args, "toHaveBeenCalled");
-      const { calls } = state.log;
-      check(this, state, calls.length > 0, "to have been called", "");
-    },
-    toHaveBeenCalledOnce(...args) {
-      const state = stateOf(this, "toHaveBeenCalledOnce");
-      noArguments(args, "toHaveBeenCalledOnce");
-      const { calls } = state.log;
-      check(this, state, calls.length === 1, "to have been called times", 1);
-    },
-    toHaveBeenCalledTimes(times) {
-      const state = stateOf(this, "toHaveBeenCalledTimes");
-      count(times, 0, "toHaveBeenCalledTimes");
-      const ok = state.log.calls.length === times;
-      check(this, state, ok, "to have been called times", times);
-    },
-    toHaveBeenCalledWith(...expected) {
-      const state = stateOf(this, "toHaveBeenCalledWith");
-      const ok = anyCall(state.log.calls, expected);
-      check(this, state, ok, "to have been called with", expected);
-    },
-    toHaveBeenCalledExactlyOnceWith(...expected) {
-      const state = stateOf(this, "toHaveBeenCalledExactlyOnceWith");
-      const { calls } = state.log;
-      const ok = calls.length === 1 && equal(calls[0], expected);
-      check(this, state, ok, "to have been called exactly once with", expected);
-    },
-    toHaveBeenLastCalledWith(...expected) {
-      const state = stateOf(this, "toHaveBeenLastCalledWith");
-      const { calls } = state.log;
-      const ok = calls.length > 0 && equal(calls[calls.length - 1], expected);
-      check(this, state, ok, "to have been last called with", expected);
-    },
-    toHaveBeenNthCalledWith(n, ...expected) {
-      const state = stateOf(this, "toHaveBeenNthCalledWith");
-      count(n, 1, "toHaveBeenNthCalledWith");
-      const { calls } = state.log;
-      const ok = calls.length >= n && equal(calls[n - 1], expected);
-      check(this, state, ok, `to have call ${n} with`, expected);
-    },
-  };
-  for (const name of Object.keys(matchers))
-    Object.defineProperty(Match.prototype, name, {
-      value: matchers[name],
-      configurable: true,
-      writable: true,
-    });
-
   return {
-    vi,
-    jest,
-    mock,
-    spyOn: jest.spyOn,
+    create,
+    spyOn,
+    states,
+    stub,
+    restoreChanges,
     clearAllMocks,
     resetAllMocks,
     restoreAllMocks,
     restoreFileState,
-    // What each framework module exports in addition to the test API. Under
-    // bun:test, vi resets mocks like jest.
-    modules: {
-      vitest: { vi, vitest: vi },
-      "@jest/globals": { jest },
-      "bun:test": { vi: makeApi("vi", false), jest, mock, spyOn: jest.spyOn },
-      bloodtest: { vi, jest, mock, spyOn: jest.spyOn },
-    },
   };
 }

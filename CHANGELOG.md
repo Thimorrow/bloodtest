@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Linked related native tests once while preserving a fresh environment per file. Overlapped cache writes and component compilation with test execution and deferred mock and promise setup.
+- Added `--cold` to the suite and catalog benchmarks to measure new processes with empty user and Bun transpiler caches.
+
 - Ran independent BloodJS files in parallel with ordered reports. Added expression dispatch, lexical slot and property lookup optimizations, compact small sets and separate build slots for parallel Make targets.
 - Started the first native VM earlier on macOS, reduced repeated deep equality and shared reporting work, and kept valid bundles when another output needs the module loader.
 - Added `benchmarks/suite.py` to compare existing and generated suites with Bun, including cache checks and an optional speed threshold.
