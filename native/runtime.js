@@ -2,7 +2,7 @@
 globalThis.global = globalThis;
 installEncoding();
 let abortTimer;
-const threadModule = installWeb((fn, delay) => abortTimer(fn, delay));
+const { threadModule, getBlobs } = installWeb((fn, delay) => abortTimer(fn, delay));
 globalThis.queueMicrotask ??= function queueMicrotask(fn) {
   if (typeof fn !== "function") throw TypeError("Expected a callback");
   Promise.resolve().then(() => {
@@ -56,7 +56,7 @@ function urlModule() {
   if (urls) return urls;
   const api = createURL();
   api.URL.createObjectURL = (blob) => {
-    if (!(blob instanceof Blob))
+    if (!(blob instanceof getBlobs().Blob) && !(typeof Blob === "function" && blob instanceof Blob))
       throw Object.assign(TypeError("Expected a Blob"), {code: "ERR_INVALID_ARG_TYPE"});
     const id = "blob:nodedata:" + cryptoModule().randomUUID();
     (objectURLs ??= new Map()).set(id, blob);
@@ -114,6 +114,12 @@ lazyGlobal("process", () => ({
   get off() { return nodeEvents().EventEmitter.prototype.off; },
   get addListener() { return nodeEvents().EventEmitter.prototype.addListener; },
   get removeListener() { return nodeEvents().EventEmitter.prototype.removeListener; },
+  get listeners() { return nodeEvents().EventEmitter.prototype.listeners; },
+  get rawListeners() { return nodeEvents().EventEmitter.prototype.rawListeners; },
+  get removeAllListeners() { return nodeEvents().EventEmitter.prototype.removeAllListeners; },
+  get eventNames() { return nodeEvents().EventEmitter.prototype.eventNames; },
+  get prependListener() { return nodeEvents().EventEmitter.prototype.prependListener; },
+  get prependOnceListener() { return nodeEvents().EventEmitter.prototype.prependOnceListener; },
   get listenerCount() { return nodeEvents().EventEmitter.prototype.listenerCount; },
   get emit() { return nodeEvents().EventEmitter.prototype.emit; },
   emitWarning(warning, type, code) {
@@ -380,7 +386,15 @@ function equalAny(a, b, mode, stack) {
         !sameEntries(a, b, strict ? "strict" : undefined, stack)
       )
         return false;
-    } else throw new UnsupportedComparison("Unsupported object in toEqual");
+    } else {
+      // Both the host URL and jsdom's URL keep their state off enumerable keys.
+      const domURL = globalThis.__bloodtest_jsdom__ && globalThis.jsdom?.window?.URL;
+      const isURL = (value) => (urls && value instanceof urls.URL) ||
+        (typeof domURL === "function" && value instanceof domURL);
+      const left = isURL(a), right = isURL(b);
+      if (left || right) return left && right && a.href === b.href;
+      throw new UnsupportedComparison("Unsupported object in toEqual");
+    }
   }
   // Object.keys already excludes non-enumerable string keys. Matching
   // positions are common for arrays and objects built from the same schema.
@@ -778,7 +792,7 @@ function promiseMatcher(name, custom) {
     );
   };
 }
-return function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths) {
+function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths) {
   if (trackContext) asyncHooks ??= createAsyncHooks();
   const selectedFramework = links.framework;
   const jestSettings = links.jest;
@@ -1169,7 +1183,10 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "node:buffer")
       return {
         Buffer: (buffer ??= createBuffer()), kMaxLength: 0xffffffff,
-        get Blob() { return Blob; }, get File() { return File; }, resolveObjectURL,
+        // jsdom replaces the window constructors, but node:buffer retains its own.
+        get Blob() { return getBlobs().Blob; },
+        get File() { return getBlobs().File; },
+        resolveObjectURL,
       };
     if (name === "node:zlib")
       return createZlib(binaryCall, framework("node:stream"), buffer);
@@ -1284,6 +1301,17 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         globals[key][mode] = (...args) => framework("mocha")[key][mode](...args);
   }
   function configure() {
+    // JSC omits the stack entirely when libraries temporarily disable
+    // frame capture. A Node error still has a name and message in that case.
+    if (!Object.hasOwn(Error.prototype, "stack")) {
+      Object.defineProperty(Error.prototype, "stack", {
+        configurable: true,
+        get() { return Error.prototype.toString.call(this); },
+        set(value) {
+          Object.defineProperty(this, "stack", { value, writable: true, configurable: true });
+        },
+      });
+    }
     // Dependencies that capture globalThis.console before the tests start
     // must observe the same spies and reporter as bare console calls.
     globalThis.console = modules["node:console"] ??= framework("node:console");
@@ -1615,7 +1643,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     try {
       text = String(error);
       const stack = error?.stack;
-      if (typeof stack === "string")
+      if (typeof stack === "string" && stack !== text)
         text += "\n" + stack.split("\n").slice(0, 3).join("\n");
     } catch {
       // A broken toString or stack getter must not abort the remaining tests.
@@ -1843,4 +1871,12 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   }
   start();
   return state;
+}
+// JSC reports unhandled rejections at the end of a microtask checkpoint.
+// The native host still fails the file if no listener handles the event.
+execute.handleRejection = (promise, reason) => {
+  const emitter = globalThis.process;
+  if (!events || !emitter?._events?.unhandledRejection) return false;
+  return events.EventEmitter.prototype.emit.call(emitter, "unhandledRejection", reason, promise);
 };
+return execute;
