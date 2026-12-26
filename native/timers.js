@@ -6,6 +6,8 @@ let timerId = 0;
 let realNextTick;
 function installTimers(state) {
   let timers, queue;
+  // The Deno sanitizer compares pending host timers at scope boundaries.
+  state.timerIds = () => timers?.keys() ?? [];
   // The host drains promise jobs between ticks. Flush work scheduled by a
   // timer before returning to the host, including recursively queued calls.
   realNextTick = (fn, ...args) => {

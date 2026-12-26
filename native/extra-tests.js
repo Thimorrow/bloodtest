@@ -1,4 +1,4 @@
-// Native subsets of AVA 8 and Deno.test on top of the runtime's test API.
+// Native subset of AVA 8 on top of the runtime's test API.
 // Anything outside a subset throws, so it can never count as a passing test.
 function createExtraTests(api, equal) {
   const unsupported = (name) =>
@@ -480,76 +480,5 @@ function createExtraTests(api, equal) {
         ? { exec: options }
         : { exec: options.exec, title: options.title },
     );
-
-  // There are no timers, resources or exits here that a sanitizer could catch.
-  const inert = [
-    "fn",
-    "ignore",
-    "name",
-    "sanitizeExit",
-    "sanitizeOps",
-    "sanitizeResources",
-  ];
-  function denoTest(ignore, [first, second, third]) {
-    let options = {},
-      name,
-      fn;
-    if (typeof first === "string") {
-      name = first;
-      if (typeof second === "function") fn = second;
-      else {
-        options = second;
-        fn = third;
-      }
-    } else if (typeof first === "function") {
-      if (second !== undefined) throw TypeError("Unexpected second argument");
-      fn = first;
-    } else {
-      options = first;
-      fn = second ?? options?.fn;
-    }
-    if (options === null || typeof options !== "object")
-      throw TypeError("Deno.test options must be an object");
-    if (options.fn != null && options.fn !== fn)
-      throw TypeError("Deno.test received two test functions");
-    if (name !== undefined && options.name != null)
-      throw TypeError("Deno.test received two names");
-    if (typeof fn !== "function") throw TypeError("Missing test function");
-    name ??= options.name ?? fn.name;
-    if (typeof name !== "string" || !name)
-      throw TypeError("Deno.test requires a non-empty name");
-    for (const key in options) {
-      const value = options[key];
-      if (
-        !inert.includes(key) &&
-        !(["only", "repeats", "retry", "timeout"].includes(key) && !value) &&
-        !(key === "permissions" && (value ?? "inherit") === "inherit")
-      )
-        throw unsupported("Deno.test option " + key);
-    }
-    if (ignore || options.ignore) api.test.skip(name);
-    // The runtime rejects callbacks that take the test context.
-    else api.test(name, fn);
-  }
-  const test = (...args) => denoTest(false, args);
-  test.ignore = (...args) => denoTest(true, args);
-  reject(test, "Deno.test.", [
-    "afterAll",
-    "afterEach",
-    "beforeAll",
-    "beforeEach",
-    "each",
-    "only",
-    "sanitizer",
-  ]);
-  const Deno = new Proxy(
-    { test },
-    {
-      get(target, key) {
-        if (typeof key === "symbol" || key in target) return target[key];
-        throw unsupported("Deno." + key);
-      },
-    },
-  );
-  return { ava, Deno };
+  return { ava };
 }

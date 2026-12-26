@@ -1019,9 +1019,15 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   // Only install this global in a module that requests Deno tests. Some
   // libraries use the presence of Deno to choose a platform.
   const globals = Object.create(api);
+  let deno;
   Object.defineProperty(globals, "Deno", {
     get() {
-      return (globalThis.Deno = (extra ??= createExtraTests(api, equal)).Deno);
+      deno ??= createDeno({
+        collecting: () => collecting,
+        origin: () => (urls ??= createURL()).pathToFileURL(testPath).href,
+        diagnostic, filter, invoke, now: hostTime, state,
+      });
+      return (globalThis.Deno = deno.Deno);
     },
   });
   globals.vi = mocks.vi;
@@ -1288,14 +1294,17 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   }
   async function runFile(load) {
     try {
+      deno?.reset();
+      if (selectedFramework === "deno") void globals.Deno;
       if (asyncHooks) asyncHooks.invoke(load);
       else load();
       collecting = false;
       jestAdapter?.select(current);
-      if (!current.items.length && !current.skipped)
+      if (!current.items.length && !current.skipped && !deno?.size)
         throw Error("No tests registered");
       report.skipped = current.skipped;
       await run(current, []);
+      if (deno?.size) await deno.run(report);
     } catch (e) {
       report.failed++;
       diagnostic("suite", e);

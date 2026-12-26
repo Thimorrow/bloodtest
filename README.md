@@ -88,7 +88,7 @@ The compiler recognizes basic React, server-side Svelte and TypeScript path-mapp
 | --- | --- |
 | `--blood` | Experimental BloodJS interpreter for a single run. Supports paths, `--json`, `--serial` and name filters. |
 | `--hybrid` | Choose an engine per file before execution. Supports the same options as `--blood` and runs files in parallel unless given `--serial`. |
-| `--framework mocha` | Use Mocha globals in an isolated JavaScriptCore run. Direct imports also work with `--native`. |
+| `--framework NAME` | Select `mocha`, `jest` or `deno` globals for an isolated JavaScriptCore run. Direct framework imports also work with `--native`. |
 | `--watch` | Run once, then react to edits. Native mode reruns affected files and outstanding failures. |
 | `--hot` | Reuse each file's JavaScript environment. Changes to globals and prototypes can survive a rerun. |
 | `--stdin` | Run the selection for each input line. Useful with `--json`. |
@@ -115,7 +115,7 @@ The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each AP
 | Bun, Vitest, Jest globals and Rstest | Registration, hooks, parameterized tests, common matchers and promise assertions. Includes Bun mocks, Jest spies, Vitest environment and global stubs, and synchronous top-level `vi.hoisted` and `vi.mock` factories for resolvable modules. |
 | Node | `node:test` registration and hooks, plus a subset of `node:assert` and `node:assert/strict`. Test contexts and child tests require Node. |
 | Mocha | Named BDD and TDD imports, callbacks with `done`, and hook aliases. |
-| AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration and ignores. No Deno permissions, AVA workers or remote imports. |
+| AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration, steps, hooks, timeouts and pending timer checks. Deno permission changes, AVA workers and remote imports are unsupported. |
 
 Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with a five-second queue limit, UTF-8 codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter covers HMAC-SHA256 and byte comparisons for test compatibility.
 

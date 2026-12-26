@@ -381,14 +381,14 @@ class ExtraNative(unittest.TestCase):
 
     def test_deno_unsupported_is_explicit(self):
         for source, message in (
-            ("Deno.test('a', t => t.step('b', () => {}))", "zero-argument"),
+            ("Deno.test('a', t => t.assertSnapshot(1))", "assertSnapshot"),
             ("Deno.test('a', function* () {})", "Generator"),
-            ("Deno.test({ name: 'a', only: true, fn() {} })", "option only"),
-            ("Deno.test({ name: 'a', timeout: 5, fn() {} })", "option timeout"),
+            ("Deno.test({ name: 'a', retry: -1, fn() {} })", "retry"),
+            ("Deno.test({ name: 'a', timeout: -1, fn() {} })", "timeout"),
             ("Deno.test({ name: 'a', permissions: 'none', fn() {} })", "permissions"),
             ("Deno.test({ name: 'a', other: 1, fn() {} })", "option other"),
-            ("Deno.test.only('a', () => {})", "Deno.test.only"),
-            ("Deno.test.beforeAll(() => {})", "Deno.test.beforeAll"),
+            ("Deno.test({ name: 'a', repeats: 0.3, fn() {} })", "repeats"),
+            ("Deno.test.beforeAll(null)", "Missing test function"),
             ("Deno.test('a', () => { Deno.readTextFileSync('b') })", "Deno.readText"),
         ):
             with self.subTest(source):
