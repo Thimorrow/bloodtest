@@ -23,8 +23,82 @@ func bunModuleCandidate(code []byte) bool {
 }
 
 func mayUseBunModules(code []byte) bool {
-	return (bytes.Contains(code, []byte(`require("bun:test")`)) || bytes.Contains(code, []byte(`require("bun:jsc")`))) && bunModuleCandidate(code)
+	if !bytes.Contains(code, []byte(`require("bun:test")`)) && !bytes.Contains(code, []byte(`require("bun:jsc")`)) {
+		return false
+	}
+	return bunModuleCandidate(code) && !onlyGlobalSpies(code)
 }
+
+// Spying on a global property does not need live ESM export cells. Check
+// esbuild's emitted host bindings, including helpers inside the bundle.
+// Any escaped namespace, alias of spyOn, or module mock keeps the linker.
+func onlyGlobalSpies(code []byte) bool {
+	if !bytes.Contains(code, []byte(".spyOn)(globalThis,")) {
+		return false
+	}
+	for _, s := range []string{"bun:jsc", "require.resolve", "bunMeta.resolveSync", "globalThis =", "eval(", "with ("} {
+		if bytes.Contains(code, []byte(s)) {
+			return false
+		}
+	}
+	tree, err := js.Parse(parse.NewInputString(string(code)), js.Options{})
+	if err != nil {
+		return false
+	}
+	v := &bunSpyUses{uses: make(map[*js.Var]int), allowed: make(map[*js.Var]int)}
+	js.Walk(v, tree)
+	if len(v.hosts) == 0 || len(v.hosts) != bytes.Count(code, []byte(`require("bun:test")`)) {
+		return false
+	}
+	for _, id := range v.hosts {
+		// The declaration itself accounts for one use.
+		if v.uses[id] != 1+v.allowed[id] {
+			return false
+		}
+	}
+	return true
+}
+
+type bunSpyUses struct {
+	hosts   []*js.Var
+	uses    map[*js.Var]int
+	allowed map[*js.Var]int
+}
+
+func (v *bunSpyUses) Enter(n js.INode) js.IVisitor {
+	switch x := n.(type) {
+	case *js.Var:
+		v.uses[jsBinding(x)]++
+	case *js.VarDecl:
+		for _, b := range x.List {
+			if id := jsBinding(b.Binding); id != nil && requireName(b.Default) == "bun:test" {
+				v.hosts = append(v.hosts, id)
+			}
+		}
+	case *js.DotExpr:
+		switch x.Y.String() {
+		case "test", "it", "describe", "expect", "beforeEach", "afterEach", "beforeAll", "afterAll":
+			v.allowed[jsBinding(x.X)]++
+		}
+	case *js.CallExpr:
+		// esbuild emits (0, import_bun_test.spyOn)(globalThis, key).
+		group, ok := x.X.(*js.GroupExpr)
+		if !ok || len(x.Args.List) != 2 || x.Args.List[0].Rest {
+			break
+		}
+		comma, ok := group.X.(*js.CommaExpr)
+		if !ok || len(comma.List) != 2 || comma.List[0].String() != "0" {
+			break
+		}
+		method, ok := comma.List[1].(*js.DotExpr)
+		target := jsBinding(x.Args.List[0].Value)
+		if ok && method.Y.String() == "spyOn" && target != nil && target.Decl == js.NoDecl && target.String() == "globalThis" {
+			v.allowed[jsBinding(method.X)]++
+		}
+	}
+	return v
+}
+func (*bunSpyUses) Exit(js.INode) {}
 
 func bunHelper(id *js.Var, prefix string, declared map[*js.Var]*js.VarDecl) bool {
 	decl := declared[id]

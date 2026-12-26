@@ -1,11 +1,39 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/evanw/esbuild/pkg/api"
 )
+
+func TestBundleBunGlobalSpies(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(dir, "client.test.ts")
+	writeFixture(t, filepath.Join(dir, "client.ts"), "export function read() { return fetch('/a') }")
+	for _, tc := range []struct {
+		src    string
+		bundle bool
+	}{
+		{`const s = spyOn(globalThis, "fetch"); s.mockReset(); test("x", () => expect(s.mock.calls.length).toBe(0));`, true},
+		{`spyOn(source, "read");`, false},
+		{`spyOn(globalThis, "fetch"); spyOn(source, "read");`, false},
+		{`spyOn(globalThis, "fetch"); mock.module("./client", () => ({}));`, false},
+		{`spyOn(globalThis, "fetch"); const f = spyOn; f(source, "read");`, false},
+		{`spyOn(globalThis, "fetch"); const b = require("bun:test"); b["mock"].module("./client", () => ({}));`, false},
+		{`function run(globalThis) { spyOn(globalThis, "read") } run(source);`, false},
+		{`spyOn(globalThis, "fetch"); require.resolve("./client");`, false},
+	} {
+		writeFixture(t, entry, `import {test, expect, spyOn, mock} from "bun:test"; import * as source from "./client";`+tc.src)
+		if got := buildBundles([]string{entry})[entry] != nil; got != tc.bundle {
+			t.Errorf("bundle = %v for %s", got, tc.src)
+		}
+	}
+}
 
 func TestBunLinkedExports(t *testing.T) {
 	src := `

@@ -47,6 +47,29 @@ class Bundle(unittest.TestCase):
         self.assertEqual(r["compiled"], compiled, r)
         return r
 
+    def test_bun_global_spy_keeps_cache_and_observes_dependency_changes(self):
+        source = self.write("client.ts", "export const read = () => fetch('/first')")
+        self.write("client.test.ts", """
+            import {test, expect, spyOn as observe} from "bun:test";
+            import {read} from "./client";
+            const network = observe(globalThis, "fetch");
+            test("global fetch", () => {
+                network.mockReturnValueOnce(12);
+                expect(read()).toBe(12);
+                expect(network.mock.calls[0][0]).toBe("/first");
+                network.mockRestore();
+            });
+        """)
+        self.check(2)
+        self.check(0)
+        source.write_text("export const read = () => fetch('/other')")
+        for compiled in (2, 0):
+            errors = self.check(compiled, passed=0, failed=1)["errors"]
+            self.assertIn("/other", errors[0])
+        source.write_text("export const read = () => fetch('/first')")
+        self.check(2)
+        self.check(0)
+
     def test_cache_sees_every_kind_of_change(self):
         self.write("a.test.ts", 'import {n} from "./lib/n"; import {p} from "pkg"; test("n", () => expect(n + p).toBe(2))')
         source = self.write("lib/n.js", "export const n = 1")
