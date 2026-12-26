@@ -74,6 +74,29 @@ class Hybrid(unittest.TestCase):
         self.assertIn("sentinel", r["errors"][0])
         self.assertIn("Unsupported conversion", r["errors"][1])
 
+    def test_batch_compiles_only_declined_files_and_shares_inputs(self):
+        dep = self.root / "shared.ts"
+        dep.write_text("export class State { static n = 1 }")
+        self.js.write_text('test("jit-free", () => { console.log("one"); expect(1).toBe(2); })')
+        native = [self.root / f"case{i}.test.ts" for i in range(6)]
+        for i, path in enumerate(native):
+            path.write_text('import {State} from "./shared";' +
+                            f'test("case {i}", () => expect(State.n).toBe(1))')
+        r = self.report(6, 1)
+        self.assertEqual(r["compiled"], 7)
+        self.assertEqual(r["bloodjs_files"], [str(self.js)])
+        self.assertEqual(r["jsc_files"], [str(p) for p in native])
+        self.assertEqual(r["logs"], [f"{self.js} > one"])
+        self.assertIn("jit-free", r["errors"][0])
+        dep.write_text("export class State { static n = 2 }")
+        r = self.report(0, 7)
+        self.assertEqual(r["logs"], [f"{self.js} > one"])
+        self.assertEqual(r["compiled"], 7)
+        dep.write_text("export const State = {n: 1}")
+        r = self.report(6, 1)
+        self.assertNotIn("jsc_files", r)
+        self.assertEqual(r["compiled"], 0)
+
     def test_reject_dom_and_bad_paths(self):
         self.js.write_text('// @vitest-environment jsdom\ntest("x", () => {});')
         self.assertIn("DOM test environment", self.report(0, 1)["errors"][0])

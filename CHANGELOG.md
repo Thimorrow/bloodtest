@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Replaced string type checks with compact value tags and added guarded numeric loop execution to BloodJS. Added a cold process benchmark with fault and repair checks.
+- Batched compilation of files assigned to JavaScriptCore in parallel hybrid runs so shared dependencies can be compiled once.
 - Extended BloodJS with nested setup and teardown hooks, named and default module exports, package manifests, Node test and assertion imports, selected read-only host APIs, typed signatures, numeric separators and more string, array and object methods.
 - Reused uncaptured lexical scopes in BloodJS so long loops and many short function calls can run within the existing memory budget.
 

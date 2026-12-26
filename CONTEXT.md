@@ -2,7 +2,7 @@
 
 The explicit `--blood` mode branches after file discovery. It calls [BloodJS](engine/main.blood) directly. The [lexer](engine/lexer.blood), [parser](engine/syntax.blood) and [module loader](engine/modules.blood) build a shared tree for [execution](engine/machine.blood), [JavaScript output](engine/javascript.blood) and [native compilation](engine/aot.blood). The standalone programs use the same package with no host FFI. See [BloodJS](BLOODJS.md) for scope.
 
-In `--hybrid` mode each file worker calls `bloodjs.try_file` before starting JavaScriptCore. Only parsing, dependency resolution and a check for selected host names may decline a file. Evaluation always returns a final report. Hybrid runs skip eager VM startup and batch compilation so that the wider compiler never receives an interpreted file. This can cost more on large uncached graphs. Both engines use the same file discovery and final aggregation.
+In `--hybrid` mode each file worker calls `bloodjs.try_file` before starting JavaScriptCore. Only parsing, dependency resolution and a check for selected host names may decline a file. Evaluation always returns a final report. Parallel runs collect declined files and batch their compilation so shared dependencies can be linked once. Serial runs choose the engine and execute each file in discovery order. Both engines use the same file discovery and final aggregation.
 
 ## JavaScriptCore and project runners
 

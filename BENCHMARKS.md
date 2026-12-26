@@ -28,6 +28,12 @@ Run `make bench-blood` with Bun 1.5.0 and Blood 0.0.23 on `PATH`. The [harness](
 
 The `executable` row measures a previously built binary. Its source is static and the native compiler may fold constant expressions. Compilation is measured separately for the original, broken and repaired inputs. Never present execution of that binary as the time to test changed source. All five modes must report 1,000 passes, 1,000 failures after changing the implementation and 1,000 passes after repair. Raw timings, versions and hashes are in `build/bloodjs-samples.json`.
 
+## Numeric loops from source
+
+Run `python3 benchmarks/numeric.py --runs 21 --json bloodjs bloodtest bun` after `make`. Add `--baseline /path/to/old/bloodjs` to include an earlier standalone executable. Each process receives the same source, an empty executable search path and fresh user and transpiler caches. The OS file cache can remain warm. Timing includes startup, parsing, execution, assertions, reporting and exit. The order rotates between samples.
+
+Each of four single-file workloads runs 36 distinct callbacks and 1,179,000 loop iterations. The tests compare the computed sums, sums of squares, affine transforms or sums of prefixes with independent integer formulas. Before timing, the harness changes the initial accumulator, checks all 36 failure names and restores the source. Use `--self-test` to run only these checks. The `bloodtest` row uses `--blood` and the standalone program uses `--test`. These results describe arithmetic loops. Use the catalog for object and collection workloads and the suite harness for projects.
+
 ## Repeatable reference run
 
 Use an idle machine with the [build prerequisites](README.md), Bun 1.5.0 and Git. Run one checkout at a time. On Linux, install the JavaScriptCoreGTK development headers. A disposable worker only needs this repository.

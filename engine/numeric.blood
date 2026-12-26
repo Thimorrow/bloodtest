@@ -1,0 +1,242 @@
+namespace bloodjs
+
+// A straight-line loop over numeric locals has no observable intermediate
+// effects. Resolve the names and validate every read and write up front,
+// then keep its values in registers until the next interpreter boundary.
+// Unsupported instructions decline before touching the VM.
+@derive(Copy, std.Eq)
+priv enum Arithmetic { Copy, Add, Sub, Mul, Div, Rem, Neg }
+@derive(Copy, std.Eq)
+priv enum Comparison { Less, LessEqual, Greater, GreaterEqual, Same, Different }
+
+@derive(Copy)
+priv struct MathOp { op: Arithmetic, out: u64, a: u64, b: u64 }
+@derive(Copy)
+priv struct NumericSlot { local: u64, reg: u64 }
+
+priv struct NumericCode {
+    slots: Vec<NumericSlot> = [],
+    values: Vec<f64> = [],
+    ops: Vec<MathOp> = [],
+    cost: u64 = 3,
+}
+
+priv fn NumericCode.register(mut code: NumericCode, value: f64) -> u64 fails { std.NotFound } {
+    let index = code.values.len()
+    if index == 64 { fail std.NotFound {} }
+    code.values.push(value)
+    index
+}
+
+priv fn NumericCode.operand(mut code: NumericCode, vm: Machine, n: Node, scope: u64, write: bool = false) -> u64 fails { std.NotFound } {
+    if n.form == Form.Number && !write { return code.register(n.numeric)? }
+    if n.form != Form.Name { fail std.NotFound {} }
+    let i = vm.find_slot(scope, n.text)
+    if i == std.u64.MAX { fail std.NotFound {} }
+    let slot = vm.locals[i].slot
+    if slot.value.kind != Kind.Number || (write && !slot.writable) { fail std.NotFound {} }
+    for known in code.slots { if known.local == i { return known.reg } }
+    let reg = code.register(slot.value.number)?
+    code.slots.push(NumericSlot { local: i, reg })
+    reg
+}
+
+priv fn arithmetic(op: str) -> Arithmetic fails { std.NotFound } {
+    match op {
+        "+" | "+=" => .Add,
+        "-" | "-=" => .Sub,
+        "*" | "*=" => .Mul,
+        "/" => .Div,
+        "%" => .Rem,
+        _ => fail std.NotFound {},
+    }
+}
+
+priv fn NumericCode.value(mut code: NumericCode, vm: Machine, p: Program, id: u64, scope: u64) -> u64 fails { std.NotFound } {
+    let n = p.nodes[id]
+    code.cost += 1
+    if n.form == Form.Binary {
+        let op = arithmetic(n.text)?
+        let a = code.value(vm, p, n.children[0], scope)?
+        let b = code.value(vm, p, n.children[1], scope)?
+        let out = code.register(0.0)?
+        code.ops.push(MathOp { op, out, a, b })
+        return out
+    }
+    if n.op == "unary" && (n.text == "-" || n.text == "+") {
+        let a = code.value(vm, p, n.children[0], scope)?
+        if n.text == "+" { return a }
+        let out = code.register(0.0)?
+        code.ops.push(MathOp { op: .Neg, out, a, b: a })
+        return out
+    }
+    code.operand(vm, n, scope)?
+}
+
+priv fn NumericCode.statement(mut code: NumericCode, vm: Machine, p: Program, id: u64, scope: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    code.cost += 1
+    if code.cost > 192 { fail std.NotFound {} }
+    if n.form == Form.PlainBlock {
+        for child in n.children { code.statement(vm, p, child, scope)? }
+    } else if n.op == "update" {
+        let out = code.operand(vm, p.nodes[n.children[0]], scope, true)?
+        let op = if n.text == "++" { Arithmetic.Add } else { Arithmetic.Sub }
+        let b = code.register(1.0)?
+        code.ops.push(MathOp { op, out, a: out, b })
+    } else if n.op == "stmt" {
+        let assign = p.nodes[n.children[0]]
+        if assign.op != "assign" { fail std.NotFound {} }
+        code.cost += 1
+        let out = code.operand(vm, p.nodes[assign.children[0]], scope, true)?
+        let start = code.ops.len()
+        let b = code.value(vm, p, assign.children[1], scope)?
+        if assign.text == "=" && code.ops.len() > start {
+            // The final operation produces a private temporary. Store it
+            // directly into the destination after reading both operands.
+            let last = code.ops.len() - 1
+            code.ops[last].out = out
+        } else {
+            let op = if assign.text == "=" { Arithmetic.Copy } else { arithmetic(assign.text)? }
+            code.ops.push(MathOp { op, out, a: out, b })
+        }
+    } else if n.op != "noop" { fail std.NotFound {} }
+}
+
+@inline(always)
+priv fn compare_numbers(op: Comparison, a: f64, b: f64) -> bool {
+    match op {
+        .Less => a < b, .LessEqual => a <= b, .Greater => a > b, .GreaterEqual => a >= b,
+        .Same => a == b, .Different => a != b,
+    }
+}
+
+@inline(always)
+priv fn apply_number(op: Arithmetic, a: f64, b: f64) -> f64 {
+    match op {
+        .Copy => b, .Add => a + b, .Sub => a - b, .Mul => a * b,
+        .Div => a / b, .Rem => a % b, .Neg => -a,
+    }
+}
+
+@inline(always)
+priv fn MathOp.execute(op: MathOp, mut values: Vec<f64>) {
+    let n = apply_number(op.op, values[op.a], values[op.b])
+    values[op.out] = n
+}
+
+// Hoist loop invariants and retain both loop-carried values in native
+// registers for a sum over a counter with up to two arithmetic transforms.
+// Check all writes, including aliases of the step and limit, before entry.
+priv fn NumericCode.reduce(mut code: NumericCode, comparison: Comparison, left: u64, right: u64, mut steps: u64) {
+    let count = code.ops.len()
+    if count < 2 || count > 4 { return }
+    let step = code.ops[count - 1]
+    let fold = code.ops[count - 2]
+    if step.out != left || step.a != left || (step.op != Arithmetic.Add && step.op != Arithmetic.Sub) { return }
+    if fold.op != Arithmetic.Add || fold.a != fold.out || fold.out == left { return }
+    for op in code.ops {
+        if op.out == right || op.out == step.b { return }
+    }
+    let source = left
+    for i in 0..(count - 2) {
+        let map = code.ops[i]
+        if map.a != source || map.b == fold.out { return }
+        // Only unnamed temporary results can be dropped on exit.
+        for slot in code.slots { if slot.reg == map.out { return } }
+        if map.b != left {
+            for op in code.ops { if map.b == op.out { return } }
+        }
+        source = map.out
+    }
+    if fold.b != source { return }
+    let first = code.ops[0]
+    let last = code.ops[1]
+    let x = code.values[first.b]
+    let y = code.values[last.b]
+    let limit = code.values[right]
+    let delta = if step.op == Arithmetic.Add { code.values[step.b] } else { -code.values[step.b] }
+    let counter = code.values[left]
+    let total = code.values[fold.out]
+    let cost = code.cost
+    while steps >= cost && compare_numbers(comparison, counter, limit) {
+        let item = counter
+        if count >= 3 { item = apply_number(first.op, item, if first.b == left { counter } else { x }) }
+        if count >= 4 { item = apply_number(last.op, item, if last.b == left { counter } else { y }) }
+        total += item
+        counter += delta
+        steps -= cost
+    }
+    code.values[left] = counter
+    code.values[fold.out] = total
+}
+
+priv fn NumericCode.run(mut code: NumericCode, comparison: Comparison, left: u64, right: u64, mut steps: u64) -> bool {
+    code.reduce(comparison, left, right, mut steps)
+    // A partial iteration might exhaust the budget at any expression.
+    // Hand it back to the interpreter to preserve its line and effects.
+    while steps >= code.cost {
+        if !compare_numbers(comparison, code.values[left], code.values[right]) {
+            steps -= 3
+            return true
+        }
+        steps -= code.cost
+        // Most loops have only a few instructions. Peel the first three
+        // so their loads and dispatches don't share a single branch site.
+        let n = code.ops.len()
+        if n > 0 { code.ops[0].execute(mut code.values) }
+        if n > 1 { code.ops[1].execute(mut code.values) }
+        if n > 2 { code.ops[2].execute(mut code.values) }
+        for i in 3..n { code.ops[i].execute(mut code.values) }
+    }
+    false
+}
+
+fn Machine.numeric_loop(mut vm: Machine, p: Program, loop_node: Node, scope: u64) -> bool {
+    // A bound on the expression depth also protects the interpreter's
+    // normal recursion guard. The planner never calls a user function.
+    if vm.depth >= 32 { return false }
+    let counted = loop_node.op == "for"
+    let guard = p.nodes[loop_node.children[if counted { 1u64 } else { 0u64 }]]
+    if guard.form != Form.Binary { return false }
+    let comparison: Comparison = match guard.text {
+        "<" => .Less, "<=" => .LessEqual, ">" => .Greater, ">=" => .GreaterEqual,
+        "===" => .Same, "!==" => .Different,
+        _ => return false,
+    }
+    let code = NumericCode {}
+    let left = code.operand(vm, p.nodes[guard.children[0]], scope) ?? return false
+    let right = code.operand(vm, p.nodes[guard.children[1]], scope) ?? return false
+    let body = loop_node.children[if counted { 3u64 } else { 1u64 }]
+    try {
+        code.statement(vm, p, body, scope)?
+        if counted { code.statement(vm, p, loop_node.children[2], scope)? }
+    } catch { std.NotFound { .. } => return false }
+    let done = code.run(comparison, left, right, mut vm.steps)
+    for slot in code.slots { vm.locals[slot.local].slot.value.number = code.values[slot.reg] }
+    done
+}
+
+test "numeric loops keep the interpreter budget, fault line and partial writes" {
+    provide { std.sys.Host } {
+        for source in [
+            "let i=0, s=1;\nwhile (i<6) {\n s+=i*3-2;\n i++;\n}",
+            "let i=7, s=1;\nfor(i=6;i>=2;i--) {\n s-=i;\n s*=i+1;\n}",
+            "let i=0, s=0;\nwhile (s<9) {\n s+=i;\n i++;\n}",
+        ] {
+            let p = parse_file(source, false)?
+            for budget in 0..110 {
+                let fast = Machine { steps: budget }
+                // At this depth the engine uses the ordinary interpreter.
+                let slow = Machine { steps: budget, depth: 32 }
+                let a = try { fast.run(p)?; "" } catch { e => e.description() }
+                let b = try { slow.run(p)?; "" } catch { e => e.description() }
+                assert a == b && fast.steps == slow.steps && fast.bytes == slow.bytes
+                assert fast.locals.len() == slow.locals.len()
+                for j in 0..fast.locals.len() {
+                    assert fast.locals[j].slot.value.same(slow.locals[j].slot.value, true)
+                }
+            }
+        }
+    }
+}
