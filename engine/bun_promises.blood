@@ -213,14 +213,101 @@ fn Machine.promise_with_resolvers(mut vm: Machine, line: u64) -> Value fails { I
     vm.record(Kind.Object, move result, line)?
 }
 
+fn Machine.promise_try(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !receiver.object_like() { fail vm.node_error(line, "", "Promise.try called on non-object")? }
+    if !receiver.promise_base() && !(receiver.kind is .Function | .Class) {
+        fail vm.node_error(line, "", "Value is not a constructor")?
+    }
+    if !vm.bun.running { vm.start_host_jobs(line)? }
+    let promise = Value {}
+    let resolve = Value {}
+    let reject = Value {}
+    if receiver.promise_base() {
+        promise = vm.bun_pending(line)?
+    } else {
+        let executor = vm.record(Kind.Builtin, Record {}, line)?
+        executor.text = "promise.capability"
+        promise = vm.construct_value(p, receiver, [executor.clone()], line)?
+        let pair = vm.heap[executor.index].items
+        if pair.len() != 2 || !pair[0].host_callable() || !pair[1].host_callable() {
+            fail vm.node_error(line, "", "Promise resolve or reject function is not callable")?
+        }
+        resolve = pair[0].clone()
+        reject = pair[1].clone()
+    }
+    // Only the callback's abrupt completion becomes a rejection.
+    let rejected = false
+    let result = try {
+        if args.is_empty() || !args[0].host_callable() { fail vm.node_error(line, "", "Callback is not a function")? }
+        vm.charge(64 * (args.len() - 1), line)?
+        vm.call(p, args[0], args.slice(1, args.len()), line)?
+    } catch {
+        Issue { thrown: true, value, message, .. } => {
+            rejected = true
+            value ?? string(message)
+        },
+        _ => ?,
+    }
+    if receiver.promise_base() { vm.bun_settle(p, promise.index, result, rejected, line)? }
+    else { let _ = vm.call(p, if rejected { reject } else { resolve }, [result], line)? }
+    promise
+}
+
+fn Machine.promise_helper(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = args.get_cloned(0) ?? Value {}
+    if target.text == "promise.capability" {
+        if !vm.heap[target.index].items.is_empty() { fail vm.node_error(line, "", "Promise executor has already been invoked")? }
+        vm.charge(144, line)?
+        vm.heap[target.index].items = [value, args.get_cloned(1) ?? Value {}]
+        return Value {}
+    }
+    // A generic then can invoke either wrapper synchronously, repeatedly,
+    // or later. Each invocation needs its own original completion.
+    if !vm.bun.running { vm.start_host_jobs(line)? }
+    let callback = vm.heap[target.index].items[0].clone()
+    let result = vm.call(p, callback, [], line)?
+    let done = vm.bun_promise(result, false, line)?
+    let source = vm.record(Kind.Object, Record { items: [value, boolean(true), boolean(target.text == "promise.finallyRejected")] }, line)?
+    let child = vm.bun_pending(line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.cleanup", index: child.index, scope: source.index, number: done.index.to_f64() }
+    vm.bun_subscribe(p, done.index, move job, line)?
+    child
+}
+
+fn Machine.generic_promise_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "then" {
+        let label = if base.kind == Kind.Object { "#<Object>" }
+            else if base.kind == Kind.Array { "[object Array]" }
+            else if base.kind == Kind.Builtin && base.text == "Promise.prototype" { "#<Promise>" }
+            else { base.display() }
+        fail vm.node_error(line, "", "Method Promise.prototype.then called on incompatible receiver $label")?
+    }
+    if !base.object_like() { fail vm.node_error(line, "", "Invalid Promise receiver")? }
+    let callback = args.get_cloned(0) ?? Value {}
+    let ok = Value {}
+    let bad = callback.clone()
+    if name == "finally" {
+        if callback.host_callable() {
+            let state = vm.record(Kind.Object, Record { items: [callback] }, line)?
+            ok = Value { kind: Kind.Builtin, text: "promise.finallyFulfilled", index: state.index }
+            bad = Value { kind: Kind.Builtin, text: "promise.finallyRejected", index: state.index }
+        } else { ok = callback.clone() }
+    }
+    let then_fn = vm.read_member(p, base, "then", line)?
+    if !then_fn.host_callable() { fail vm.node_error(line, "", "Receiver then is not a function")? }
+    vm.call(p, then_fn, [ok, bad], line, false, base)?
+}
+
 fn Machine.bun_executor(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if args.is_empty() || args[0].kind != Kind.Function || p.nodes[args[0].index].asynchronous() {
+    let executor = args.get_cloned(0) ?? Value {}
+    let capability = executor.kind == Kind.Builtin && executor.text == "promise.capability"
+    if !capability && (executor.kind != Kind.Function || p.nodes[executor.index].asynchronous()) {
         fail Issue { line, message: "Expected a synchronous Promise executor" }
     }
     let promise = vm.bun_pending(line)?
     let resolve = Value { kind: Kind.Builtin, text: "bun.fulfill", index: promise.index }
     let reject = Value { kind: Kind.Builtin, text: "bun.reject", index: promise.index }
-    try { let _ = vm.call(p, args[0], [resolve, reject], line)? } catch {
+    try { let _ = vm.call(p, executor, [resolve, reject], line)? } catch {
         Issue { thrown: true, value, message, .. } => vm.bun_settle(p, promise.index, value ?? string(message), true, line)?,
         _ => ?,
     }
@@ -230,7 +317,7 @@ fn Machine.bun_executor(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
 fn Machine.bun_then(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if base.kind != Kind.BunPromise { fail vm.node_error(line, "", "Invalid Promise receiver")? }
     let name = method["Promise.prototype.".len()..method.len()]
-    let cleanup = vm.resumable_jobs() && name == "finally"
+    let cleanup = name == "finally"
     if !cleanup && !(name is "then" | "catch") { fail Issue { line, message: "Unsupported promise method '$name'" } }
     let child = if base.text == "host.promise" { vm.host_pending(line)? } else { vm.bun_pending(line)? }
     if base.scope != 0 {
@@ -242,10 +329,7 @@ fn Machine.bun_then(mut vm: Machine, p: Program, base: Value, method: str, args:
     vm.charge(144, line)?
     for i in 0..2 {
         let handler = if i >= offset && i - offset < args.len() { args[i - offset].clone() } else { Value {} }
-        if vm.resumable_jobs() && !handler.host_callable() { handler = Value {} }
-        if !vm.resumable_jobs() && handler.kind != Kind.Undefined && !handler.callable() && !(handler.kind == Kind.Builtin && (handler.text == "bun.done" || handler.text.starts_with("promise.offline."))) {
-            fail Issue { line, message: "Expected a promise callback" }
-        }
+        if !handler.host_callable() { handler = Value {} }
         vm.heap[child.index].keys.push(handler)
     }
     let job = Value { kind: Kind.Builtin, text: if cleanup { "promise.finally" } else { "bun.react" }, scope: base.index, index: child.index, number: vm.async_context.to_f64() }

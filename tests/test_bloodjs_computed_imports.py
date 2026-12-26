@@ -140,7 +140,7 @@ class ComputedImports(unittest.TestCase):
     def test_unsupported_loads_are_fatal_only_at_use(self):
         self.write("unused.mjs", 'throw Error("initializer ran");')
         self.write("linked.mjs", "export const ok = true;")
-        for spec in ("./unused.mjs", "./absent.mjs", "node:fs", "vitest", "pkg",
+        for spec in ("node:fs", "vitest", "pkg",
                      "https://example.invalid/linked.mjs", "file://other.invalid/linked.mjs",
                      "./linked.mjs?copy", "./linked.mjs#fragment", "./sub%2Flinked.mjs",
                      "./linked.mjs%00", "./linked.mjs\0", "./linked.mjs%ZZ"):
@@ -171,13 +171,12 @@ class ComputedImports(unittest.TestCase):
             });
         """)
         self.write("b.test.ts", vitest.HEADER + """
-            test("isolated", async () => {
+            test("dynamic disk", async () => {
                 const spec = "./state.ts";
-                try { await import(spec); } catch {}
+                expect((await import(spec)).answer).toBe(42);
             });
         """)
-        errors = self.check(["a.test.ts", "b.test.ts"], (1, 1, 0), files=2)
-        self.assertIn("isolated", errors[0])
+        self.check(["a.test.ts", "b.test.ts"], (2, 0, 0), files=2)
         self.write("early.test.ts", vitest.HEADER + """
             const load = file => import(file);
             const tooEarly = await load("./state.ts");
@@ -198,7 +197,7 @@ class ComputedImports(unittest.TestCase):
             test("returned promise", () => get("./source.ts").then(ns => expect(ns.n).toBe(1)));
         """)
         errors = self.check(["limits.test.ts"], (1, 2, 0))
-        self.assertIn("linked local module", errors[0])
+        self.assertIn("Cannot read", errors[0])
         self.assertIn("specifier too long", errors[1])
 
     def test_top_level_and_thenable_remain_unsupported(self):

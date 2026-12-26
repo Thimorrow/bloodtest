@@ -3,7 +3,7 @@ namespace bloodjs
 // Only detached messages live here. A socket supplied by JS is an ordinary
 // reference. Constructing a message never opens a socket or starts a server.
 fn http_message_class(api: str) -> bool {
-    api is "node.IncomingMessage" | "node.OutgoingMessage" | "node.ServerResponse"
+    api is "node.IncomingMessage" | "node.OutgoingMessage" | "node.ServerResponse" | "node.http.Agent" | "node.https.Agent"
 }
 
 priv fn Machine.http_class(mut vm: Machine, name: str, parent: Value, line: u64) -> Value fails { Issue } {
@@ -32,6 +32,83 @@ priv fn Machine.http_class(mut vm: Machine, name: str, parent: Value, line: u64)
     class
 }
 
+priv fn Machine.http_agent_class(mut vm: Machine, parent: Value, https: bool, line: u64) -> Value fails { Issue } {
+    let class = vm.record(Kind.Class, Record { items: [parent.clone(), Value {}, string("Agent"), Value {}], prototype: parent.index }, line)?
+    class.text = if https { "node.https.Agent" } else { "node.http.Agent" }
+    let proto = vm.record(Kind.Object, Record { prototype: vm.heap[parent.index].items[3].index }, line)?
+    proto.text = "prototype"
+    proto.scope = class.index
+    vm.heap[class.index].items[3] = proto.clone()
+    vm.define_data(proto, "constructor", class, line, false)?
+    vm.define_data(class, "length", number(1.0), line, false)?
+    for method in ["call", "apply"] { vm.define_data(class, method, builtin("node.httpMessage.$method"), line, false)? }
+    if !https {
+        for method in ["destroy", "getName", "createConnection"] {
+            vm.define_data(proto, method, builtin("node.httpMessage.agent.$method"), line, false)?
+        }
+    }
+    class
+}
+
+priv fn Machine.http_agent_defaults(mut vm: Machine, https: bool, agent: Value, line: u64) fails { Issue } {
+    vm.init_emitter(agent, [], line)?
+    vm.define_data(agent, "defaultPort", number(if https { 443.0 } else { 80.0 }), line)?
+    vm.define_data(agent, "protocol", string(if https { "https:" } else { "http:" }), line)?
+    vm.define_data(agent, "keepAlive", boolean(false), line)?
+    vm.define_data(agent, "keepAliveMsecs", number(1000.0), line)?
+    vm.define_data(agent, "maxSockets", number(std.f64.INFINITY), line)?
+    vm.define_data(agent, "maxTotalSockets", number(std.f64.INFINITY), line)?
+    vm.define_data(agent, "maxFreeSockets", number(256.0), line)?
+    vm.define_data(agent, "scheduling", string("lifo"), line)?
+    for key in ["sockets", "freeSockets", "requests"] {
+        let dict = vm.dictionary(Record {}, line)?
+        vm.define_data(agent, key, dict, line)?
+    }
+    let opts = vm.record(Kind.Object, Record {}, line)?
+    vm.define_data(agent, "options", opts, line)?
+}
+
+priv fn Machine.http_agent_init(mut vm: Machine, p: Program, https: bool, agent: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.http_agent_defaults(https, agent, line)?
+    let options = args.get_cloned(0) ?? Value {}
+    if options.nullish() { return }
+    if options.kind != Kind.Object {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be of type object")?
+    }
+    vm.define_data(agent, "options", options, line)?
+    let keep_alive = vm.read_member(p, options, "keepAlive", line)?
+    if keep_alive.kind != Kind.Undefined { vm.define_data(agent, "keepAlive", boolean(keep_alive.truth()), line)? }
+    for key in ["keepAliveMsecs", "maxSockets", "maxTotalSockets", "maxFreeSockets", "defaultPort"] {
+        let val = vm.read_member(p, options, key, line)?
+        if val.kind != Kind.Undefined { vm.define_data(agent, key, val, line)? }
+    }
+    let protocol = vm.read_member(p, options, "protocol", line)?
+    if protocol.kind != Kind.Undefined { vm.define_data(agent, "protocol", protocol, line)? }
+    let scheduling = vm.read_member(p, options, "scheduling", line)?
+    if scheduling.kind != Kind.Undefined {
+        if scheduling.kind != Kind.String || !(scheduling.text is "lifo" | "fifo") {
+            fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The argument 'options.scheduling' must be one of: 'fifo', 'lifo'")?
+        }
+        vm.define_data(agent, "scheduling", scheduling, line)?
+    }
+}
+
+priv fn Machine.http_agent_get_name(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let options = args.get_cloned(0) ?? Value {}
+    if options.nullish() { return string("localhost::") }
+    if options.kind != Kind.Object {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be of type object")?
+    }
+    let host_val = vm.read_member(p, options, "host", line)?
+    let host = if !host_val.nullish() && host_val.truth() { host_val.display() } else { "localhost" }
+    let port_val = vm.read_member(p, options, "port", line)?
+    let port = if !port_val.nullish() { port_val.display() } else { "" }
+    let local_val = vm.read_member(p, options, "localAddress", line)?
+    let local = if !local_val.nullish() { local_val.display() } else { "" }
+    vm.charge(host.len() + port.len() + local.len() + 16, line)?
+    string("$host:$port:$local")
+}
+
 // Cache the original named exports separately from mutable properties on
 // the default object. Both specifiers and all modules share these classes.
 fn Machine.http_message_export(mut vm: Machine, api: str, line: u64) -> Value fails { Issue } {
@@ -40,22 +117,39 @@ fn Machine.http_message_export(mut vm: Machine, api: str, line: u64) -> Value fa
         let incoming = vm.http_class("IncomingMessage", emitter, line)?
         let outgoing = vm.http_class("OutgoingMessage", emitter, line)?
         let response = vm.http_class("ServerResponse", outgoing, line)?
-        let module = vm.record(Kind.Object, Record { items: [incoming.clone(), outgoing.clone(), response.clone()] }, line)?
+        let http_agent = vm.http_agent_class(emitter, false, line)?
+        let http_global = vm.record(Kind.Object, Record { prototype: vm.heap[http_agent.index].items[3].index }, line)?
+        http_global.text = "instance"
+        http_global.scope = http_agent.index
+        vm.http_agent_defaults(false, http_global, line)?
+        let https_agent = vm.http_agent_class(http_agent, true, line)?
+        let https_global = vm.record(Kind.Object, Record { prototype: vm.heap[https_agent.index].items[3].index }, line)?
+        https_global.text = "instance"
+        https_global.scope = https_agent.index
+        vm.http_agent_defaults(true, https_global, line)?
         let status_codes = vm.build_status_codes(line)?
-        vm.heap[module.index].items.push(status_codes.clone())
+        let module = vm.record(Kind.Object, Record { items: [incoming.clone(), outgoing.clone(), response.clone(), status_codes.clone(), http_agent.clone(), http_global.clone(), https_agent.clone(), https_global.clone()] }, line)?
         vm.define_data(module, "createServer", builtin("node.http.createServer"), line)?
         vm.define_data(module, "Server", builtin("node.http.Server"), line)?
         vm.define_data(module, "IncomingMessage", incoming, line)?
         vm.define_data(module, "OutgoingMessage", outgoing, line)?
         vm.define_data(module, "ServerResponse", response, line)?
         vm.define_data(module, "STATUS_CODES", status_codes, line)?
+        vm.define_data(module, "Agent", http_agent, line)?
+        vm.define_data(module, "globalAgent", http_global, line)?
         if vm.prior_heap > 0 { vm.escaped = true }
         vm.http_messages = module
     }
     if api == "node.httpMessages" { return vm.http_messages.clone() }
     if api == "node.http.STATUS_CODES" { return vm.heap[vm.http_messages.index].items[3].clone() }
+    if api == "node.http.globalAgent" { return vm.heap[vm.http_messages.index].items[5].clone() }
+    if api == "node.https.globalAgent" { return vm.heap[vm.http_messages.index].items[7].clone() }
     for ctor in vm.heap[vm.http_messages.index].items { if ctor.text == api { return ctor.clone() } }
     fail Issue { line, message: "Unsupported HTTP class '$api'" }
+}
+
+fn Machine.https_agent_export(mut vm: Machine, api: str, line: u64) -> Value fails { Issue } {
+    vm.http_message_export(api, line)?
 }
 
 fn http_status_codes_table() -> Vec<u64> {
@@ -125,6 +219,9 @@ fn Machine.init_http_message(mut vm: Machine, p: Program, api: str, message: Val
     vm.depth += 8
     defer { vm.depth -= 8 }
     vm.init_emitter(message, [], line)?
+    if api is "node.http.Agent" | "node.https.Agent" {
+        return vm.http_agent_init(p, api == "node.https.Agent", message, args, line)?
+    }
     let first = if args.is_empty() { Value {} } else { args[0].clone() }
     if api == "node.IncomingMessage" { return vm.http_incoming(p, message, first, line)? }
     let response = api == "node.ServerResponse"
@@ -453,6 +550,23 @@ fn Machine.http_message_call(mut vm: Machine, p: Program, receiver: Value, name:
         vm.init_http_message(p, receiver.text, first, params, line)?
         return Value {}
     }
+    if name == "node.httpMessage.agent.createConnection" {
+        fail Issue { line, message: "Network sockets are offline in BloodJS" }
+    }
+    if name == "node.httpMessage.agent.getName" {
+        return vm.http_agent_get_name(p, args, line)?
+    }
+    if name == "node.httpMessage.agent.destroy" {
+        if vm.private_slot(receiver, "node.events").is_none() {
+            fail vm.node_error(line, "ERR_INVALID_THIS", "Invalid Agent receiver")?
+        }
+        if receiver.index < vm.prior_heap { vm.escaped = true }
+        for key in ["sockets", "freeSockets", "requests"] {
+            let dict = vm.dictionary(Record {}, line)?
+            vm.define_data(receiver, key, dict, line)?
+        }
+        return Value {}
+    }
     if name == "node.httpMessage.socket" { return vm.member(receiver, "socket", line)? }
     if name == "node.httpMessage.setSocket" {
         vm.define_data(receiver, "socket", first, line, vm.private_slot(receiver, "node.http.headers").is_none())?
@@ -498,6 +612,49 @@ fn Machine.http_message_call(mut vm: Machine, p: Program, receiver: Value, name:
         vm.http_store(p, table, first, value, name == "node.httpMessage.appendHeader", line)?
     }
     receiver.clone()
+}
+
+test "http_agent and https_agent are subclassable EventEmitter classes" {
+    provide { std.sys.Host } {
+        let p = parse_file("var _x = 0;", true)?
+        let vm = Machine {}
+        vm.run(p)?
+        let emitter = vm.events_module(1)?
+        let mod_obj = vm.http_message_export("node.httpMessages", 1)?
+        let http_agent = vm.http_message_export("node.http.Agent", 1)?
+        let http_global = vm.http_message_export("node.http.globalAgent", 1)?
+        let https_agent = vm.https_agent_export("node.https.Agent", 1)?
+        let https_global = vm.https_agent_export("node.https.globalAgent", 1)?
+        assert(vm.member(mod_obj, "Agent", 1)?.same(http_agent, true))
+        assert(vm.member(mod_obj, "globalAgent", 1)?.same(http_global, true))
+        assert(vm.instance_of(http_global, http_agent, 1)?.truth())
+        assert(vm.instance_of(http_global, emitter, 1)?.truth())
+        assert(vm.instance_of(https_global, https_agent, 1)?.truth())
+        assert(vm.instance_of(https_global, http_agent, 1)?.truth())
+        assert(vm.instance_of(https_global, emitter, 1)?.truth())
+        assert(vm.member(http_global, "defaultPort", 1)?.number == 80.0)
+        assert(vm.member(http_global, "protocol", 1)?.text == "http:")
+        assert(vm.member(http_global, "maxFreeSockets", 1)?.number == 256.0)
+        assert(vm.member(http_global, "scheduling", 1)?.text == "lifo")
+        assert(vm.member(http_global, "keepAlive", 1)?.same(boolean(false), true))
+        assert(vm.member(https_global, "defaultPort", 1)?.number == 443.0)
+        assert(vm.member(https_global, "protocol", 1)?.text == "https:")
+        let opts = vm.record(Kind.Object, Record {}, 1)?
+        vm.define_data(opts, "keepAlive", boolean(true), 1)?
+        let sub = vm.construct_class(p, http_agent, [opts], 1)?
+        assert(vm.member(sub, "keepAlive", 1)?.same(boolean(true), true))
+        let destroy = vm.member(sub, "destroy", 1)?
+        assert(vm.http_message_call(p, sub, destroy.text, [], 1)?.kind == Kind.Undefined)
+        let conn_err = false
+        try { let _ = vm.http_message_call(p, sub, "node.httpMessage.agent.createConnection", [], 1)? } catch {
+            Issue { thrown: false, message, .. } => {
+                assert(message.contains("offline"))
+                conn_err = true
+            },
+            _ => assert(false),
+        }
+        assert(conn_err)
+    }
 }
 
 test "http_status_codes matches Node 24 table" {

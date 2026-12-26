@@ -10,6 +10,13 @@ struct ReadableState {
     reader: Value = Value {}, phase: ReadablePhase = .Open, reason: Value = Value {},
     transform: Option<u64> = .None,
     started: bool = false, pulling: bool = false, again: bool = false,
+    disturbed: bool = false,
+    tee_branches: Vec<u64> = [],
+    tee_parent: Option<u64> = .None,
+    tee_canceled: bool = false,
+    tee_cancel_reason: Value = Value {},
+    tee_cancel_promise: Option<u64> = .None,
+    tee_reading: bool = false,
     chunks: std.VecDeque<Value> = std.VecDeque.new(),
     reads: std.VecDeque<u64> = std.VecDeque.new(),
 }
@@ -108,8 +115,8 @@ fn Machine.web_readable_member(vm: Machine, base: Value, key: str, line: u64) ->
     if key == "constructor" { return builtin(name) }
     if name == "ReadableStream" {
         if key == "locked" { return boolean(state.reader.kind != Kind.Undefined) }
-        if key is "cancel" | "getReader" | "pipeTo" | "pipeThrough" { return builtin("$name.prototype.$key") }
-        if (key is "tee" | "values") || symbol_key(key) {
+        if key is "cancel" | "getReader" | "pipeTo" | "pipeThrough" | "tee" { return builtin("$name.prototype.$key") }
+        if key == "values" || symbol_key(key) {
             fail Issue { line, message: "Unsupported ReadableStream operation" }
         }
     } else if name == "ReadableStreamDefaultReader" {
@@ -166,7 +173,91 @@ priv fn Machine.pull_readable(mut vm: Machine, p: Program, id: u64, line: u64) n
     vm.bun_subscribe(p, input.index, move job, line)?
 }
 
+priv fn Machine.tee_pull(mut vm: Machine, p: Program, parent_id: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.web_readables[parent_id].tee_reading || vm.web_readables[parent_id].tee_branches.len() != 2 { return }
+    let b1 = vm.web_readables[parent_id].tee_branches[0]
+    let b2 = vm.web_readables[parent_id].tee_branches[1]
+    let need = (vm.web_readables[b1].phase == .Open && !vm.web_readables[b1].reads.is_empty()) ||
+        (vm.web_readables[b2].phase == .Open && !vm.web_readables[b2].reads.is_empty())
+    if !need { return }
+    vm.web_readables[parent_id].tee_reading = true
+    let read_promise = vm.read_chunk(p, parent_id, line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.stream.tee", index: parent_id, scope: read_promise.index }
+    vm.bun_subscribe(p, read_promise.index, move job, line)?
+}
+
+priv fn Machine.tee_enqueue(mut vm: Machine, p: Program, branch_id: u64, chunk: Value, line: u64) fails { Issue } {
+    if vm.web_readables[branch_id].phase != .Open { return }
+    if vm.web_readables[branch_id].reads.pop_front() is .Some(index) {
+        let data = vm.read_result(chunk, false, line)?
+        vm.bun_settle(p, index, data, false, line)?
+    } else {
+        if vm.web_readables[branch_id].chunks.len() >= 4096 { fail Issue { line, message: "ReadableStream queue limit exceeded" } }
+        vm.charge(96 + chunk.text.len(), line)?
+        vm.web_readables[branch_id].chunks.push_back(chunk.clone())
+    }
+}
+
+priv fn Machine.tee_job(mut vm: Machine, p: Program, parent_id: u64, scope: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.web_readables[parent_id].tee_reading = false
+    let rejected = vm.heap[scope].items[2].truth()
+    let branches = vm.web_readables[parent_id].tee_branches.clone()
+    if rejected {
+        let reason = vm.heap[scope].items[0].clone()
+        for b in branches { vm.finish_readable(p, b, reason, true, line)? }
+        return
+    }
+    let result = vm.heap[scope].items[0].clone()
+    let done = vm.member(result, "done", line)?.truth()
+    if done {
+        for b in branches {
+            if vm.web_readables[b].chunks.is_empty() { vm.finish_readable(p, b, Value {}, false, line)? }
+            else { vm.web_readables[b].phase = .Closing }
+        }
+        return
+    }
+    let chunk = vm.member(result, "value", line)?
+    for b in branches { vm.tee_enqueue(p, b, chunk, line)? }
+    vm.tee_pull(p, parent_id, line)?
+}
+
+priv fn Machine.tee_readable(mut vm: Machine, p: Program, parent_id: u64, line: u64) -> Value fails { Issue } {
+    let reader = vm.readable_handle("ReadableStreamDefaultReader", parent_id, line)?
+    vm.reader_closed(p, reader, line)?
+    vm.web_readables[parent_id].reader = reader
+    let b1_id = vm.web_readables.len()
+    vm.charge(640, line)?
+    let b1 = vm.readable_handle("ReadableStream", b1_id, line)?
+    let c1 = vm.readable_handle("ReadableStreamDefaultController", b1_id, line)?
+    vm.web_readables.push(ReadableState { source: Value {}, pull: Value {}, cancel: Value {}, controller: c1, high: 1.0, started: true, tee_parent: .Some(parent_id) })
+    let b2_id = vm.web_readables.len()
+    vm.charge(640, line)?
+    let b2 = vm.readable_handle("ReadableStream", b2_id, line)?
+    let c2 = vm.readable_handle("ReadableStreamDefaultController", b2_id, line)?
+    vm.web_readables.push(ReadableState { source: Value {}, pull: Value {}, cancel: Value {}, controller: c2, high: 1.0, started: true, tee_parent: .Some(parent_id) })
+    vm.web_readables[parent_id].tee_branches = [b1_id, b2_id]
+    let parent_phase = vm.web_readables[parent_id].phase
+    if parent_phase == .Errored {
+        let reason = vm.web_readables[parent_id].reason.clone()
+        vm.finish_readable(p, b1_id, reason, true, line)?
+        vm.finish_readable(p, b2_id, reason, true, line)?
+    }
+    let out = vm.data_array(2, line)?
+    vm.heap[out.index].items.push(b1)
+    vm.heap[out.index].items.push(b2)
+    out
+}
+
+fn Machine.web_readable_stream_tee(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let stream = args.get_cloned(0) ?? Value {}
+    if vm.web_stream_handle(stream).is_none() {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"stream\" argument must be an instance of ReadableStream")?
+    }
+    vm.web_readable_method(p, stream, "ReadableStream.prototype.tee", [], line)?
+}
+
 fn Machine.readable_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if job.text == "promise.stream.tee" { return vm.tee_job(p, job.index, job.scope, line)? }
     let rejected = vm.heap[job.scope].items[2].truth()
     let reason = if rejected { vm.heap[job.scope].items[0].clone() } else { Value {} }
     let id = job.index
@@ -220,6 +311,7 @@ priv fn Machine.release_reader(mut vm: Machine, p: Program, reader: Value, line:
 }
 
 priv fn Machine.read_chunk(mut vm: Machine, p: Program, id: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.web_readables[id].disturbed = true
     if vm.web_readables[id].phase == .Errored {
         let error = vm.web_readables[id].reason.clone()
         return vm.bun_promise(error, true, line)?
@@ -239,12 +331,47 @@ priv fn Machine.read_chunk(mut vm: Machine, p: Program, id: u64, line: u64) -> V
     if vm.web_readables[id].reads.len() >= 4096 { fail Issue { line, message: "ReadableStream pending read limit exceeded" } }
     let pending = vm.bun_pending(line)?
     vm.web_readables[id].reads.push_back(pending.index)
+    if vm.web_readables[id].tee_parent is .Some(parent_id) {
+        vm.tee_pull(p, parent_id, line)?
+        return pending
+    }
     if vm.web_readables[id].transform is .Some(sink) { vm.sink_advance(p, sink, line)? }
     vm.pull_readable(p, id, line)?
     pending
 }
 
 priv fn Machine.cancel_readable(mut vm: Machine, p: Program, id: u64, reason: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.web_readables[id].disturbed = true
+    if vm.web_readables[id].tee_parent is .Some(parent_id) {
+        if vm.web_readables[id].tee_canceled {
+            if vm.web_readables[parent_id].tee_cancel_promise is .Some(shared) {
+                return Value { kind: Kind.BunPromise, index: shared }
+            }
+            return vm.bun_promise(Value {}, false, line)?
+        }
+        vm.web_readables[id].tee_canceled = true
+        vm.web_readables[id].tee_cancel_reason = reason.clone()
+        vm.finish_readable(p, id, Value {}, false, line)?
+        let branches = vm.web_readables[parent_id].tee_branches.clone()
+        if branches.len() == 2 {
+            let other = if branches[0] == id { branches[1] } else { branches[0] }
+            if vm.web_readables[other].tee_canceled {
+                let reasons = vm.data_array(2, line)?
+                vm.heap[reasons.index].items.push(vm.web_readables[branches[0]].tee_cancel_reason.clone())
+                vm.heap[reasons.index].items.push(vm.web_readables[branches[1]].tee_cancel_reason.clone())
+                let parent_promise = vm.cancel_readable(p, parent_id, reasons, line)?
+                if vm.web_readables[parent_id].tee_cancel_promise is .Some(shared) {
+                    vm.web_readables[parent_id].tee_cancel_promise = .None
+                    let job = Value { kind: Kind.Builtin, text: "promise.stream.cancel", index: shared, scope: parent_promise.index }
+                    vm.bun_subscribe(p, parent_promise.index, move job, line)?
+                }
+                return parent_promise
+            }
+        }
+        let pending = vm.bun_pending(line)?
+        vm.web_readables[parent_id].tee_cancel_promise = .Some(pending.index)
+        return pending
+    }
     if vm.web_readables[id].phase == .Closed { return vm.bun_promise(Value {}, false, line)? }
     if vm.web_readables[id].phase == .Errored {
         let error = vm.web_readables[id].reason.clone()
@@ -295,6 +422,7 @@ fn Machine.web_readable_method(mut vm: Machine, p: Program, base: Value, method:
             fail locked
         }
         if key == "cancel" { return vm.cancel_readable(p, id, arg, line)? }
+        if key == "tee" { return vm.tee_readable(p, id, line)? }
         let reader = vm.readable_handle("ReadableStreamDefaultReader", id, line)?
         vm.reader_closed(p, reader, line)?
         vm.web_readables[id].reader = reader.clone()
@@ -328,4 +456,44 @@ fn Machine.web_readable_method(mut vm: Machine, p: Program, base: Value, method:
         vm.pull_readable(p, id, line)?
     }
     Value {}
+}
+
+test "web_readable_stream_tee splits chunks and propagates cancel and errors" {
+    provide { std.sys.Host } {
+        let p = parse_file("var log = []; var s = new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue('b'); c.close(); } }); var [b1, b2] = s.tee(); var s2 = new ReadableStream({ cancel(r) { log.push(r.length); } }); var [c1, c2] = s2.tee(); var s3 = new ReadableStream({ start(c) { c.error(new Error('boom')); } }); var [e1, e2] = s3.tee(); var out1 = []; var out2 = []; (async () => { const r1 = b1.getReader(); while (true) { const x = await r1.read(); if (x.done) break; out1.push(x.value); } const r2 = b2.getReader(); while (true) { const x = await r2.read(); if (x.done) break; out2.push(x.value); } let firstDone = false; const p1 = c1.cancel('r1').then(() => { firstDone = true; }); await Promise.resolve(); await Promise.resolve(); const afterOne = log.length; const afterFirstDone = firstDone; await Promise.all([p1, c2.cancel('r2')]); log.push('afterOne=' + afterOne + ':' + afterFirstDone + ':' + firstDone); let errMsg = ''; try { await e1.getReader().read(); } catch (e) { errMsg = e.message; } log.push('err=' + errMsg); })();", true)?
+        let vm = Machine {}
+        vm.start_host_jobs(1)?
+        vm.run(p)?
+        vm.bun_drain(p, 1)?
+        let out1 = vm.read(1, "out1", 1)?
+        let out2 = vm.read(1, "out2", 1)?
+        assert(vm.heap[out1.index].items.len() == 2)
+        assert(vm.heap[out1.index].items[0].text == "a")
+        assert(vm.heap[out1.index].items[1].text == "b")
+        assert(vm.heap[out2.index].items.len() == 2)
+        assert(vm.heap[out2.index].items[0].text == "a")
+        assert(vm.heap[out2.index].items[1].text == "b")
+        let log = vm.read(1, "log", 1)?
+        assert(vm.heap[log.index].items.len() == 3)
+        assert(vm.heap[log.index].items[0].number == 2.0)
+        assert(vm.heap[log.index].items[1].text == "afterOne=0:false:true")
+        assert(vm.heap[log.index].items[2].text == "err=boom")
+        // Verify helper directly + invalid arg error
+        let s_fresh = vm.new_readable(p, [], 1)?
+        assert(!vm.web_readables[s_fresh.scope].disturbed)
+        let pair = vm.web_readable_stream_tee(p, [s_fresh.clone()], 1)?
+        assert(vm.heap[pair.index].items.len() == 2)
+        assert(!vm.web_readables[s_fresh.scope].disturbed)
+        assert(vm.web_readable_member(s_fresh, "locked", 1)?.same(boolean(true), true))
+        let threw = false
+        try { let _ = vm.web_readable_stream_tee(p, [string("nope")], 1)? } catch {
+            Issue { thrown: true, value: .Some(err), .. } => {
+                assert(err.error_type == ErrorKind.Type)
+                assert(vm.heap[err.scope - 1].properties[0].value.text == "ERR_INVALID_ARG_TYPE")
+                threw = true
+            },
+            _ => assert(false),
+        }
+        assert(threw)
+    }
 }

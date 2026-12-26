@@ -4,7 +4,8 @@ namespace bloodjs
 fn Machine.enter(mut vm: Machine, parent: u64, line: u64) -> u64 fails { Issue } {
     vm.charge(96, line)?
     let scope = vm.scopes.len()
-    vm.scopes.push(Scope { parent })
+    let prog = if parent != std.u64.MAX { vm.scopes[parent].prog } else { 0 }
+    vm.scopes.push(Scope { parent, prog })
     scope
 }
 
@@ -77,6 +78,24 @@ fn Machine.read(vm: Machine, scope: u64, name: str, line: u64) -> Value fails { 
     vm.read_slot(vm.find_slot(scope, name), name, line)?
 }
 
+// Dynamic global properties live on the object itself. Adding or deleting
+// one must never shift the offsets of cached lexical bindings.
+fn Machine.global_owner(vm: Machine, name: str) -> Option<u64> {
+    let at = vm.local_slot(0, "globalThis")
+    if at == std.u64.MAX { return .None }
+    let root = vm.locals[at].slot.value
+    if root.kind == Kind.Object && root.text == "globalThis" && vm.heap[root.index].property(name).is_some() {
+        return .Some(root.index)
+    }
+    .None
+}
+
+fn Machine.global_value(vm: Machine, name: str) -> Option<Value> {
+    let .Some(index) = vm.global_owner(name) else { return .None }
+    let .Some(i) = vm.heap[index].property(name) else { return .None }
+    .Some(vm.heap[index].properties[i].value.clone())
+}
+
 // Each identifier has a fixed lexical path. All slots are reserved before
 // evaluation. Remember only distances, since calls and loop iterations
 // create new frames and tests can truncate the arenas between callbacks.
@@ -86,10 +105,12 @@ priv fn Machine.read_name(mut vm: Machine, scope: u64, id: u64, name: str, line:
     let at = scope
     if addr.offset != std.u32.MAX {
         for i in 0..addr.hops.to_u64() { at = vm.scopes[at].parent }
+        if at == 0 && vm.global_value(name) is .Some(value) { return value }
         return vm.read_lexical(vm.scopes[at].head - addr.offset.to_u64(), name, line)?
     }
     let hops = 0u64
     while at != std.u64.MAX {
+        if at == 0 && vm.global_value(name) is .Some(value) { return value }
         let i = vm.local_slot(at, name)
         if i != std.u64.MAX {
             vm.addresses[id] = Address { hops: hops.to_u32(), offset: (vm.scopes[at].head - i).to_u32() }
@@ -98,13 +119,12 @@ priv fn Machine.read_name(mut vm: Machine, scope: u64, id: u64, name: str, line:
         at = vm.scopes[at].parent
         hops += 1
     }
-    if vm.clock.active && (name is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval") { return builtin("timer.$name") }
     // A stub never changes the layout of a cached lexical scope.
     if vm.stubbed.property(name) is .Some(i) { return vm.stubbed.properties[i].value.clone() }
+    if vm.clock.active && (name is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval") { return builtin("timer.$name") }
     if vm.promise_timer(name) { return builtin("bun.$name") }
-    // A script can catch an unresolvable value read. Missing host calls
-    // and unsupported test globals must still escape assertion handlers.
-    if !vm.testing && operand != Operand.Callee {
+    // Missing host calls must still escape assertion handlers.
+    if operand != Operand.Callee && (!vm.testing || vm.vitest) {
         vm.identity += 1
         let error = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Reference, text: "$name is not defined" }
         fail Issue { line, message: "Undefined name '$name'", thrown: true, value: .Some(error) }
@@ -139,6 +159,11 @@ priv fn Machine.read_slot(vm: Machine, i: u64, name: str, line: u64) -> Value fa
 
 fn Machine.store(mut vm: Machine, scope: u64, name: str, value: Value, line: u64) fails { Issue } {
     let i = vm.find_slot(scope, name)
+    if (i == std.u64.MAX || i == vm.local_slot(0, name)) && vm.global_owner(name) is .Some(index) {
+        if index < vm.prior_heap { vm.escaped = true }
+        vm.heap[index].set_field(name, value.clone())
+        return
+    }
     if i == std.u64.MAX { fail Issue { line, message: "Undefined name '$name'" } }
     let slot = vm.locals[i].slot
     if slot.value.kind == Kind.Pending { fail vm.uninitialized(name, line) }
@@ -320,6 +345,14 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
         let value = if n.children.is_empty() { Value {} }
             else if n.text == default_local() { vm.eval_node(p, n.children[0], scope, .Ordinary, "default")? }
             else { vm.eval_node(p, n.children[0], scope, .Ordinary, n.text)? }
+        // A mock factory's exports object is available only at evaluation.
+        // Leave an ES module's missing default poisoned until it is read.
+        if n.text == "*result" && vm.local_slot(scope, "*mockDefault") != std.u64.MAX {
+            let marker = vm.member(value, "__esModule", line)?
+            if marker.kind != Kind.Boolean || !marker.truth() {
+                vm.define(scope, "*mockDefault", Slot { value: value.clone() })?
+            }
+        }
         vm.define(scope, n.text, Slot { value, writable: n.op == "let" })?
     } else if n.op == "return" {
         if n.children.is_empty() { return .Some(Value {}) }
@@ -588,7 +621,8 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
             else {
                 let prop = p.nodes[child]
                 if prop.op == "computed" {
-                    let key = vm.eval_node(p, prop.children[0], scope)?.property_key(line)?
+                    let raw_key = vm.eval_node(p, prop.children[0], scope)?
+                    let key = vm.to_property_key(p, raw_key, line)?
                     data.set_field(key, vm.eval_node(p, prop.children[1], scope, .Ordinary, key)?)
                 } else if prop.op == "prototype_value" {
                     let proto = vm.eval_node(p, prop.children[0], scope)?
@@ -681,7 +715,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
     }
     if n.op == "unary" && n.text == "typeof" {
         let arg = p.nodes[n.children[0]]
-        if arg.op == "id" && !bigint_literal(arg.text) && vm.find_slot(scope, arg.text) == std.u64.MAX && vm.stubbed.property(arg.text).is_none() &&
+        if arg.op == "id" && !bigint_literal(arg.text) && vm.find_slot(scope, arg.text) == std.u64.MAX && vm.stubbed.property(arg.text).is_none() && vm.global_owner(arg.text).is_none() &&
             !(vm.clock.active && (arg.text is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval")) && !vm.promise_timer(arg.text) { return string("undefined") }
     }
     if n.op == "computed_import" {
@@ -780,7 +814,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
     }
     if n.op == "index" {
         let key = vm.eval_node(p, n.children[1], scope)?
-        let name = key.property_key(line)?
+        let name = vm.to_property_key(p, key, line)?
         if p.nodes[n.children[0]].op == "id" && p.nodes[n.children[0]].text == "*super*" {
             let receiver = vm.read(scope, "this", line)?
             return vm.super_member(p, left, receiver, name, line, scope)?
@@ -900,7 +934,10 @@ priv fn Machine.method_expression(mut vm: Machine, p: Program, n: Node, scope: u
     }
     if p.nodes[prop.children[0]].text == "*super*" && p.nodes[prop.children[0]].op == "id" {
         let receiver = vm.read(scope, "this", line)?
-        let key = if prop.op == "index" { vm.eval_node(p, prop.children[1], scope)?.property_key(line)? } else { prop.text.clone() }
+        let key = if prop.op == "index" {
+            let raw_k = vm.eval_node(p, prop.children[1], scope)?
+            vm.to_property_key(p, raw_k, line)?
+        } else { prop.text.clone() }
         let method = vm.super_member(p, base, receiver, key, line, scope)?
         let args = vm.arguments(p, n, scope)?
         return vm.call(p, method, args, line, false, receiver)?
@@ -990,8 +1027,9 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
     }
     if vm.deprecation_state(target) is .Some(state) {
         if vm.depth >= vm.depth_limit(152) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
-        vm.depth += 8
-        defer { vm.depth -= 8 }
+        let step = if vm.large { 2u64 } else { 8u64 }
+        vm.depth += step
+        defer { vm.depth -= step }
         let original = vm.deprecated_target(state, line)?
         while vm.deprecation_state(original) is .Some(next) {
             vm.tick(line)?
@@ -1030,10 +1068,23 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
         if operand == Operand.Construct { return vm.construct_value(p, saved[0], combined, line)? }
         return vm.call(p, saved[0], combined, line, test_body, saved[1], .None, operand)?
     }
+    if vm.vitest && target.kind == Kind.Builtin && (target.text is "vi.stubGlobal" | "vi.unstubAllGlobals") {
+        return vm.vitest_global_call(p, target, args, line, receiver)?
+    }
+    // Carry the resolves mode through the asynchronous matcher dispatch.
+    if vm.vitest && target.kind == Kind.Matcher && target.scope == 2 && (target.text is "toThrow" | "toThrowError") {
+        let matcher = target.clone()
+        matcher.text = "resolves.toThrow"
+        return vm.host_call(p, matcher, args, line, receiver)?
+    }
     if target.kind == Kind.Builtin || target.kind == Kind.Matcher { return vm.host_call(p, target, args, line, receiver)? }
     if target.kind == Kind.Mock { return vm.call_mock(p, target, args, line, receiver)? }
     if target.kind is .Object | .Proxy { fail vm.node_error(line, "", "object is not callable")? }
     if target.kind != Kind.Function { fail Issue { line, message: "${target.display()} is not callable" } }
+    let fn_prog = vm.scopes[target.scope].prog
+    if fn_prog != vm.dyn_active {
+        return vm.call_in_prog(fn_prog, target, args, line, test_body, receiver, new_target, operand)?
+    }
     let f = p.nodes[target.index]
     if f.generator() && test_body { fail Issue { line, message: "Generator test callbacks are unsupported" } }
     if f.asynchronous() && !f.generator() && !test_body {
@@ -1287,7 +1338,12 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
                     if p.modules[imp.index].exported(imp.name) is .Some(name) {
                         vm.module_link(scopes[imp.index], name)?
                     } else if p.modules[imp.index].mocked {
-                        Value { kind: Kind.Import, index: std.u64.MAX, scope: imp.index, text: "${p.modules[imp.index].path} does not export '${imp.name}'" }
+                        let missing = Value { kind: Kind.Import, index: std.u64.MAX, scope: imp.index, text: "${p.modules[imp.index].path} does not export '${imp.name}'" }
+                        let source = scopes[imp.index]
+                        if imp.name == "default" && vm.local_slot(source, "*fn") != std.u64.MAX {
+                            vm.define(source, "*mockDefault", Slot { value: missing })?
+                            Value { kind: Kind.Import, index: vm.local_slot(source, "*mockDefault"), scope: source, text: "default" }
+                        } else { missing }
                     } else {
                         fail Issue { line: 0, message: "Missing export '${imp.name}'" }
                     }
