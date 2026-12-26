@@ -338,7 +338,7 @@ class Namespaces(unittest.TestCase):
         """)
         self.output("b true 1 own function\n2\n3\na/b\n")
         for source, message in (
-            ('import * as path from "node:path"; path.sep;', "unsupported import 'sep'"),
+            ('import * as path from "node:path"; path.win32;', "unsupported import 'win32'"),
             ('import * as v from "vitest"; v.vi.fn();', "unsupported test API 'vi'"),
             ('import * as v from "vitest"; console.log(v);', "only supports direct member reads"),
             ('import * as v from "vitest"; Object.keys(v);', "only supports direct member reads"),

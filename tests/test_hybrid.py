@@ -39,7 +39,8 @@ class Hybrid(unittest.TestCase):
     def test_dependency_changes_engine_before_execution(self):
         dep = self.root / "lib.ts"
         self.js.write_text('import {n} from "./lib"; test("plain", () => expect(n).toBe(5));')
-        self.jsc.write_text('import {basename} from "node:path"; test("path", () => expect(basename("/a/b")).toBe("b"));')
+        self.jsc.write_text('import {basename} from "node:path"; test("path", () => { '
+                            'expect(basename("/a/b")).toBe("b"); expect(process.env.NODE_ENV).toBe("test"); });')
         dep.write_text("export const n: number = 5;")
         r = self.report(2, 0)
         self.assertEqual(r["bloodjs_files"], [str(self.js)])

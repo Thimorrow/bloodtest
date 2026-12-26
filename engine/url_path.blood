@@ -1,0 +1,148 @@
+namespace bloodjs
+
+// path.resolve is lexical. Consult the host only for the working directory,
+// never for the target, which need not exist and may contain symlinks.
+fn posix_absolute(path: str, line: u64) -> str needs { std.sys.Fs } fails { Issue } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { .. } => fail Issue { line, message: "Cannot resolve the working directory" },
+    }
+    std.path.normalize("$cwd/$path")
+}
+
+priv fn Machine.path_argument(mut vm: Machine, args: Vec<Value>, at: u64, line: u64, key: str = "path") -> str fails { Issue } {
+    if at >= args.len() || args[at].kind != Kind.String {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"$key\" argument must be of type string")?
+    }
+    vm.spend_steps(args[at].text.len() + 1, line)?
+    args[at].text.clone()
+}
+
+priv fn Machine.join_paths(mut vm: Machine, args: Vec<Value>, resolve: bool, line: u64) -> str needs { std.sys.Fs } fails { Issue } {
+    // resolve stops at the last absolute component, ignoring earlier values.
+    let first = 0u64
+    if resolve {
+        first = args.len()
+        while first > 0 {
+            first -= 1
+            if args[first].kind == Kind.String && args[first].text.starts_with("/") { break }
+        }
+    }
+    let joined = ""
+    for i in first..args.len() {
+        let path = vm.path_argument(args, i, line)?
+        if path.is_empty() { continue }
+        vm.charge(path.len() + 1, line)?
+        if !joined.is_empty() { joined.push("/") }
+        joined.push(path)
+    }
+    if resolve { posix_absolute(joined, line)? } else { node_normalize(joined) }
+}
+
+// Component readers preserve repeated separators and do not resolve dots.
+priv fn path_leaf(path: str) -> (u64, u64) {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    (start, end)
+}
+
+priv fn path_extension(base: str) -> str {
+    if base == ".." { return "" }
+    let i = base.len()
+    while i > 1 {
+        i -= 1
+        if base.byte(i) == '.' { return base[i..base.len()].clone() }
+    }
+    ""
+}
+
+priv fn path_basename(path: str, suffix: str) -> str {
+    let (start, end) = path_leaf(path)
+    let base = path[start..end]
+    if suffix.is_empty() || utf16_len(suffix) > utf16_len(path) { return base.clone() }
+    if path == suffix { return "" }
+    if suffix.len() < base.len() && base.ends_with(suffix) {
+        return base[0..base.len() - suffix.len()].clone()
+    }
+    // A longer, partially matching suffix keeps the original trailing slashes.
+    if suffix.len() > base.len() && suffix.ends_with(base) { return path[start..path.len()].clone() }
+    base.clone()
+}
+
+priv fn Machine.parse_path(mut vm: Machine, path: str, line: u64) -> Value fails { Issue } {
+    let (start, end) = path_leaf(path)
+    let base = path[start..end]
+    let root = if path.starts_with("/") { "/" } else { "" }
+    let dir = if start > 1 { path[0..start - 1].clone() } else { root.clone() }
+    // Node's parse treats the second dot of /.. as an extension, unlike extname.
+    let ext = if path[0..end] == "/.." { "." } else { path_extension(base) }
+    vm.charge(path.len() * 2, line)?
+    let record = Record {}
+    record.append_field("root", string(root))
+    record.append_field("dir", string(dir))
+    record.append_field("base", Value { kind: Kind.String, text: base.clone() })
+    record.append_field("ext", string(ext))
+    record.append_field("name", Value { kind: Kind.String, text: base[0..base.len() - ext.len()].clone() })
+    vm.record(Kind.Object, move record, line)?
+}
+
+priv fn path_part(value: Value, line: u64) -> str fails { Issue } {
+    if !value.truth() { return "" }
+    if !value.primitive() { fail Issue { line, message: "Unsupported object conversion in path.format" } }
+    value.display()
+}
+
+priv fn Machine.format_path(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() || args[0].kind != Kind.Object {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"pathObject\" argument must be of type object")?
+    }
+    let root = vm.member(args[0], "root", line)?
+    let dir = vm.member(args[0], "dir", line)?
+    if !dir.truth() { dir = root.clone() }
+    let base = vm.member(args[0], "base", line)?
+    if !base.truth() {
+        let name = path_part(vm.member(args[0], "name", line)?, line)?
+        let ext = path_part(vm.member(args[0], "ext", line)?, line)?
+        if !ext.is_empty() && !ext.starts_with(".") { name.push(".") }
+        name.push(ext)
+        vm.charge(name.len(), line)?
+        base = string(name)
+    }
+    if !dir.truth() { return base }
+    let result = path_part(dir, line)?
+    if !dir.same(root, false) { result.push("/") }
+    result.push(path_part(base, line)?)
+    vm.charge(result.len(), line)?
+    Value { kind: Kind.String, text: result }
+}
+
+fn Machine.path_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if name == "node.path.toNamespacedPath" { return if args.is_empty() { Value {} } else { args[0].clone() } }
+    if name == "node.path.format" { return vm.format_path(args, line)? }
+    let text = if name == "node.path.join" || name == "node.path.resolve" {
+        vm.join_paths(args, name == "node.path.resolve", line)?
+    } else if name == "node.path.relative" {
+        let from = posix_absolute(vm.path_argument(args, 0, line, "from")?, line)?
+        let to = posix_absolute(vm.path_argument(args, 1, line, "to")?, line)?
+        if from == to { "" } else { std.path.relative(from, to) }
+    } else {
+        let path = vm.path_argument(args, 0, line)?
+        if name == "node.path.isAbsolute" { return boolean(path.starts_with("/")) }
+        if name == "node.path.parse" { return vm.parse_path(path, line)? }
+        if name == "node.path.dirname" { node_dirname(path) }
+        else if name == "node.path.normalize" { node_normalize(path) }
+        else if name == "node.path.extname" {
+            let (start, end) = path_leaf(path)
+            path_extension(path[start..end])
+        } else if name == "node.path.basename" {
+            let suffix = if args.len() < 2 || args[1].kind == Kind.Undefined { "" } else {
+                vm.path_argument(args, 1, line, "suffix")?
+            }
+            path_basename(path, suffix)
+        } else { fail Issue { line, message: "Unsupported call '$name'" } }
+    }
+    vm.charge(text.len() + 1, line)?
+    Value { kind: Kind.String, text }
+}
