@@ -76,6 +76,11 @@ function installDOM(host, load, options) {
     virtualConsole,
   });
   const win = dom.window;
+  // jsdom omits object URLs. Share the VM registry with node:buffer.
+  if (win.URL && !win.URL.createObjectURL) {
+    win.URL.createObjectURL = globalThis.URL.createObjectURL;
+    win.URL.revokeObjectURL = globalThis.URL.revokeObjectURL;
+  }
   const replace = new Set([
     "URL", "URLSearchParams", "AbortController", "AbortSignal", "DOMException",
     "Blob", "File", "FormData", "Event", "EventTarget", "CustomEvent",
@@ -91,6 +96,13 @@ function installDOM(host, load, options) {
     ) continue;
     // Accessors such as localStorage may throw for opaque document origins.
     // Read them only when requested. Window methods need their real receiver.
+    const property = Object.getOwnPropertyDescriptor(win, key);
+    if (typeof property?.value === "function" && /^[a-z]/.test(key)) {
+      Object.defineProperty(globalThis, key, {
+        configurable: true, writable: true, value: property.value.bind(win),
+      });
+      continue;
+    }
     let bound;
     Object.defineProperty(globalThis, key, {
       configurable: true,

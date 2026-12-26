@@ -1,4 +1,4 @@
-function createWeb(getBlobs, getForms) {
+function createWeb(getBlobs, getForms, abortTimer) {
   // The index is the legacy error code.
   const errorNames =
     ",IndexSizeError,,HierarchyRequestError,WrongDocumentError,InvalidCharacterError,,NoModificationAllowedError,NotFoundError,NotSupportedError,InUseAttributeError,InvalidStateError,SyntaxError,InvalidModificationError,NamespaceError,InvalidAccessError,,TypeMismatchError,SecurityError,NetworkError,AbortError,URLMismatchError,QuotaExceededError,TimeoutError,InvalidNodeTypeError,DataCloneError".split(
@@ -301,8 +301,16 @@ function createWeb(getBlobs, getForms) {
     static any(signals) {
       return followSignals([...signals]);
     }
-    static timeout() {
-      throw Error("AbortSignal.timeout is unsupported: there are no timers");
+    static timeout(delay) {
+      if (!abortTimer) throw Error("AbortSignal.timeout is unsupported: there are no timers");
+      if (typeof delay !== "number") throw TypeError("Expected a numeric delay");
+      if (!Number.isInteger(delay) || delay < 0 || delay > 0xffffffff)
+        throw RangeError("Invalid AbortSignal timeout");
+      const signal = new AbortSignal(secret);
+      abortTimer(() => abortSignal(signal, new DOMException(
+        "The operation was aborted due to timeout", "TimeoutError",
+      )), delay);
+      return signal;
     }
     get aborted() {
       return this.#aborted;

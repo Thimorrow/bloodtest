@@ -38,11 +38,11 @@ function installEncoding() {
 
 // A subset of the WHATWG fetch classes, built on first use. There is no
 // network. Input outside the subset throws instead of being approximated.
-function installWeb() {
+function installWeb(abortTimer) {
   let web, blobs, forms, clone, workers;
   const getBlobs = () => (blobs ??= createBlobs());
   const getForms = () => (forms ??= createForms(getBlobs));
-  const getWeb = () => (web ??= createWeb(getBlobs, getForms));
+  const getWeb = () => (web ??= createWeb(getBlobs, getForms, abortTimer));
   const getClone = () => (clone ??= createClone(() => blobs, () => workers));
   const threadModule = () => (workers ??= createWorkerThreads(
     getWeb(), getClone, fn => realNextTick(fn),
