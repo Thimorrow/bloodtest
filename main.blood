@@ -4,6 +4,7 @@ shareable extern service Engine {
     fn project(options: [u8]) -> i32 = "bt_project"
     fn selected(path: [u8]) -> i32 = "bt_selected"
     fn flush() = "bt_flush"
+    fn select_vitest(id: u64) = "bt_select_vitest"
     fn watch() -> u64 = "bt_watch"
     fn add(w: u64, path: [u8]) = "bt_add"
     fn wait(w: u64) = "bt_wait"
@@ -201,7 +202,17 @@ priv fn discover(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.s
 
 // See vitestPlan in compiler/vitest_config.go.
 @derive(std.Json)
+struct ConfigProject {
+    id: u64 = 0,
+    name: str = "",
+    files: Vec<str>,
+    settings: str,
+    serial: bool,
+}
+
+@derive(std.Json)
 struct Plan {
+    projects: Vec<ConfigProject> = [],
     error: str = "",
     files: Vec<str> = [],
     settings: str = "",
@@ -712,44 +723,90 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
             return finish(mut total, o.json, start)?
         },
     } }
-    let paths: Vec<str> = []
-    for path in discovered {
-        if o.native_only || o.hybrid || Engine.selected(path) == 1 { paths.push(path.clone()) }
+    let projects = session.config.projects.clone()
+    if projects.is_empty() {
+        let paths: Vec<str> = []
+        for path in discovered {
+            if o.native_only || o.hybrid || Engine.selected(path) == 1 { paths.push(path.clone()) }
+        }
+        projects.push(ConfigProject { files: paths, settings, serial })
     }
-    if first != 0 && paths.is_empty() { Engine.destroy(first) }
+    let count = 0u64
+    for project in projects { count += project.files.len() }
+    if first != 0 && count == 0 { Engine.destroy(first) }
     let mode = if once {
-        if paths.len() == 1 { RunMode.Single } else { RunMode.Batch }
+        if count == 1 { RunMode.Single } else { RunMode.Batch }
     } else if o.hot { RunMode.Hot } else { RunMode.Fresh }
-    let jobs: Vec<Work> = []
-    let all_files = force || session.missing.is_some() || paths.len() != session.files.len()
+    let all_files = force || session.missing.is_some() || count != session.files.len()
     session.missing = .None
     let dirty = all_files
     let stats = Map.new<str, Option<std.sys.Stat>>()
     let next = Map.new<str, File>()
-    for path in paths {
-        let file = match session.files.remove(path.clone()) {
-            .Some(f) => f,
-            .None => File { id: if first != 0 && jobs.is_empty() { first } else { Engine.create() } },
+    let selections: Vec<Selection> = []
+    // Decide which files changed across all projects before retrying any
+    // outstanding failures, including those from an unchanged sibling.
+    for project in move projects {
+        let id = project.id
+        if id != 0 && !session.files.is_empty() { Engine.select_vitest(id) }
+        let jobs: Vec<Work> = []
+        let ready = if selections.is_empty() { first } else { 0u64 }
+        for path in project.files {
+            let key = project_key(id, path)
+            let file = match session.files.remove(key.clone()) {
+                .Some(f) => f,
+                .None => File { id: if ready != 0 && jobs.is_empty() { ready } else { Engine.create() } },
+            }
+            let modified = changed(file, true, mut stats)
+            if modified { dirty = true }
+            if !all_files && !modified && !file.failed && file.valid {
+                next.insert(key, file)
+                total.unchanged_files += 1
+                continue
+            }
+            let rebuild = modified || !file.valid
+            if rebuild { total.rebuilt += 1 }
+            jobs.push(Work { path: path.clone(), watch: o.watch, hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone() })
         }
-        let modified = changed(file, true, mut stats)
-        if modified { dirty = true }
-        // Explicit and stdin runs always execute every selected test.
-        // On an edit, recheck affected files and any outstanding failures.
-        if !all_files && !modified && !file.failed && file.valid {
-            next.insert(path.clone(), file)
-            continue
-        }
-        let rebuild = modified || !file.valid
-        if rebuild { total.rebuilt += 1 }
-        jobs.push(Work { path: path.clone(), watch: o.watch, hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone(), settings: settings.clone(), framework: o.framework.clone() })
+        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, first: ready, jobs })
     }
     clear_files(mut session.files)
     session.files = next
     if !dirty {
-        // Failed files remain candidates for the next actual edit.
-        for job in move jobs { session.files.insert(job.path, job.file) }
+        for selection in move selections {
+            let id = selection.id
+            for job in move selection.jobs { session.files.insert(project_key(id, job.path), job.file) }
+        }
         return 2
     }
+    let pending_only = false
+    for selection in move selections {
+        if selection.jobs.is_empty() { continue }
+        pending_only = run_selection(o, mut session, mut total, selection)
+    }
+    finish(mut total, o.json, start, pending_only)?
+}
+
+// An entry may have different graphs and results in different projects.
+priv fn project_key(id: u64, path: str) -> str {
+    if id == 0 { path.clone() } else { "$id:$path" }
+}
+
+struct Selection {
+    id: u64,
+    name: str,
+    serial: bool,
+    first: u64,
+    jobs: Vec<Work>,
+}
+
+priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move selection: Selection) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let once = !o.watch && !o.stdin
+    let id = selection.id
+    if id != 0 { Engine.select_vitest(id) }
+    let prefix = if selection.name.is_empty() { "" } else { "[${selection.name}] " }
+    let serial = selection.serial
+    let first = selection.first
+    let jobs = move selection.jobs
     if o.shared && once && jobs.len() > 1 { share(mut jobs, o.serial) }
     if !jobs.is_empty() {
         // Only one worker can borrow the clean VM, even in a parallel batch.
@@ -770,8 +827,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
         }
         pending += 1
     }
-    total.files = jobs.len()
-    total.unchanged_files = paths.len() - jobs.len()
+    total.files += jobs.len()
     // Every selected file must confirm an actual pending declaration.
     // Filter misses, empty files and mixed adapters keep the zero-test guard.
     let node_run = o.native_only && o.framework.is_empty() && o.config.is_empty()
@@ -794,15 +850,15 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
         total.passed += r.passed
         total.failed += r.failed
         total.skipped += r.skipped
-        for line in r.errors { total.errors.push("$path > $line") }
-        for line in r.logs { total.logs.push("$path > $line") }
+        for line in r.errors { total.errors.push("$prefix$path > $line") }
+        for line in r.logs { total.logs.push("$prefix$path > $line") }
         total.compiled += job.compiled
         let file = move job.file
         file.failed = r.failed > 0
-        session.files.insert(path, file)
+        session.files.insert(project_key(id, path), file)
     }
     if once && (!o.hybrid || !total.jsc_files.is_empty()) { Engine.finish_cache() }
-    finish(mut total, o.json, start, pending_only)?
+    pending_only
 }
 
 priv fn watch_next(files: Map<str, File>, config: Vec<str>) needs { Engine, std.sys.Fs } {

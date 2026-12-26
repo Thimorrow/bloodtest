@@ -37,6 +37,8 @@ type vitestConfig struct {
 	settings         vitestSettings
 	serial           bool
 	notes            []string
+	projectName      string
+	projects         []*vitestConfig
 	vitestCompile
 }
 
@@ -83,8 +85,8 @@ var olderExcludes = []any{
 	"**/{karma,rollup,webpack,vite,vitest,jest,ava,babel,nyc,cypress,tsup,build,eslint,prettier}.config.*",
 }
 
-// usesOlderVitest looks for an installed version before 4, without running it.
-func usesOlderVitest(root string) bool {
+// Read the installed version, if any, without running the project.
+func vitestMajor(root string) int {
 	for dir := root; ; dir = filepath.Dir(dir) {
 		data, err := os.ReadFile(filepath.Join(dir, "node_modules/vitest/package.json"))
 		if err == nil {
@@ -92,10 +94,13 @@ func usesOlderVitest(root string) bool {
 			_ = json.Unmarshal(data, &pkg) // An unknown version counts as current.
 			major, _, _ := strings.Cut(pkg.Version, ".")
 			n, err := strconv.Atoi(major)
-			return err == nil && n < 4
+			if err == nil && n > 0 {
+				return n
+			}
+			return 5
 		}
 		if dir == filepath.Dir(dir) {
-			return false
+			return 5
 		}
 	}
 }
@@ -138,7 +143,8 @@ func readVitest(path, root string) (*vitestConfig, []string, error) {
 }
 
 func readVitestMode(path, root, mode string) (*vitestConfig, []string, error) {
-	older, excludes := usesOlderVitest(root), defaultExcludes
+	major := vitestMajor(root)
+	older, excludes := major < 4, defaultExcludes
 	if older {
 		excludes = olderExcludes
 	}
@@ -159,11 +165,7 @@ func readVitestMode(path, root, mode string) (*vitestConfig, []string, error) {
 	}
 	c := &vitestConfig{cwd: root, root: root, env: e.env}
 	r := &settingsReader{config: c, excludes: excludes, older: older}
-	err := r.read(value)
-	inputs = append(inputs, c.env.inputs...)
-	if c.dom != nil {
-		inputs = append(inputs, c.dom.inputs...)
-	}
+	err := r.readProjects(value, path, major, &inputs)
 	if err != nil {
 		return nil, inputs, fmt.Errorf("%s: %w", path, err)
 	}
@@ -1262,10 +1264,43 @@ func (c *vitestConfig) globs() error {
 	return nil
 }
 
+// A custom exclude replaces Vitest's defaults. When include starts with
+// src/, walking the entire package store (and every link in it) is both
+// wasteful and incorrect: unrelated unreadable entries cannot hide a test.
+func (c *vitestConfig) searchRoots() []string {
+	var roots []string
+	for _, patterns := range [][]string{c.include, c.includeSource} {
+		for _, pattern := range patterns {
+			prefix := pattern
+			if i := strings.IndexAny(pattern, "*?[{"); i >= 0 {
+				slash := strings.LastIndexByte(pattern[:i], '/')
+				if slash < 0 {
+					return nil
+				} // Wildcard in the first component.
+				prefix = pattern[:slash]
+			}
+			if !slices.Contains(roots, prefix) {
+				roots = append(roots, prefix)
+			}
+		}
+	}
+	return roots
+}
+
+func inSearchRoots(roots []string, name string) bool {
+	for _, root := range roots {
+		if root == name || strings.HasPrefix(root, name+"/") || strings.HasPrefix(name, root+"/") {
+			return true
+		}
+	}
+	return len(roots) == 0
+}
+
 // discover lists the real paths of the test files in a stable order. A
 // directory that cannot be read may hide failing tests, so it is an error.
 func (c *vitestConfig) discover() ([]string, error) {
 	found := map[string]bool{}
+	roots := c.searchRoots()
 	var walk func(dir, rel string, parents []string) error
 	walk = func(dir, rel string, parents []string) error {
 		real, err := filepath.EvalSymlinks(dir)
@@ -1285,7 +1320,7 @@ func (c *vitestConfig) discover() ([]string, error) {
 			if rel != "" {
 				name = rel + "/" + name
 			}
-			if matches(c.exclude, name) {
+			if !inSearchRoots(roots, name) || matches(c.exclude, name) {
 				continue
 			}
 			path := filepath.Join(dir, entry.Name())
@@ -1346,6 +1381,10 @@ func (c *vitestConfig) selectFiles(roots []string) ([]string, error) {
 	if len(files) == 0 {
 		return nil, fmt.Errorf("no test files in %s match test.include or test.includeSource", c.dir)
 	}
+	return filterVitestFiles(files, roots)
+}
+
+func filterVitestFiles(files, roots []string) ([]string, error) {
 	if len(roots) == 0 {
 		return files, nil
 	}
@@ -1370,13 +1409,14 @@ func (c *vitestConfig) selectFiles(roots []string) ([]string, error) {
 
 // vitestPlan is what Blood needs to run a batch.
 type vitestPlan struct {
-	Error    string   `json:"error"`
-	Files    []string `json:"files"`
-	Settings string   `json:"settings"`
-	Serial   bool     `json:"serial"`
-	Key      string   `json:"key"`    // Changes when compiled files are stale.
-	Inputs   []string `json:"inputs"` // Watched along with the tests.
-	Notes    string   `json:"notes"`
+	Projects []vitestProjectPlan `json:"projects,omitempty"`
+	Error    string              `json:"error"`
+	Files    []string            `json:"files"`
+	Settings string              `json:"settings"`
+	Serial   bool                `json:"serial"`
+	Key      string              `json:"key"`    // Changes when compiled files are stale.
+	Inputs   []string            `json:"inputs"` // Watched along with the tests.
+	Notes    string              `json:"notes"`
 }
 
 func planVitest(path, root string, roots []string, mode string) (*vitestConfig, vitestPlan) {
@@ -1386,7 +1426,15 @@ func planVitest(path, root string, roots []string, mode string) (*vitestConfig, 
 		plan.Inputs = []string{}
 	}
 	if err == nil {
-		plan.Files, err = config.selectFiles(roots)
+		if len(config.projects) > 0 {
+			err = config.planProjects(roots, &plan)
+			if err == nil {
+				return config, plan
+			}
+			plan.Projects = nil
+		} else {
+			plan.Files, err = config.selectFiles(roots)
+		}
 	}
 	if err != nil {
 		plan.Error, plan.Files = err.Error(), []string{}
@@ -1462,6 +1510,10 @@ func bt_vitest_plan(input *C.char, n C.size_t) *C.char {
 		plan = vitestPlan{Error: err.Error(), Files: []string{}, Inputs: []string{}}
 	} else {
 		config, plan = planVitest(path, configTarget.root, configTarget.roots, o.Mode)
+	}
+	vitestProjects = nil
+	if config != nil {
+		vitestProjects = config.projects
 	}
 	vitest.Store(config)
 	data, _ := json.Marshal(plan)
