@@ -26,7 +26,7 @@ if home.is_absolute() and home != Path("/"):
     local_paths.append(os.fsencode(home) + b"/")
 licenses = (
     "blood-notices.md blood.txt doublestar.txt esbuild.txt expect-type.txt "
-    "go-sys.txt go.txt json5.txt parse.txt unicode.txt web-streams-polyfill.txt"
+    "go-sys.txt go.txt json5.txt node.txt parse.txt unicode.txt web-streams-polyfill.txt"
 ).split()
 
 
