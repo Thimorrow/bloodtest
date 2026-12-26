@@ -96,6 +96,28 @@ class FrameworkSelection(unittest.TestCase):
         self.check_counts(self.cli("--native"), 4)
         self.check_counts(self.cli("--native", "--serial", "--no-isolate"), 4)
 
+    def test_only_declared_mocha_pending_can_finish_without_running_tests(self):
+        self.file.write_text("""
+            it.skip("todo", () => { throw Error("not called") });
+            describe("offline", () => {
+              before(function () { this.skip() });
+              it("also pending", () => { throw Error("not called") });
+            });
+        """)
+        report = self.cli("--framework", "mocha")
+        self.assertEqual((report["passed"], report["failed"], report["skipped"]), (0, 0, 2))
+        for args in [("-t", "missing"), ("-t", "todo")]:
+            r = self.cli("--framework=mocha", *args, status=1)
+            self.assertIn("No runnable tests matched", r["errors"])
+        for source in ["", 'describe.skip("empty", () => {})',
+                       'it.only("no body")', 'describe.only("focus", () => it.skip("todo"))',
+                       'before(() => { throw Error("broken") }); it.skip("later")']:
+            with self.subTest(source=source):
+                self.file.write_text(source)
+                self.assertGreater(self.cli("--framework=mocha", status=1)["failed"], 0)
+        self.file.write_text('require("mocha").it.skip("pending");')
+        self.assertIn("No runnable tests matched", self.cli("--native", status=1)["errors"])
+
     def test_session_keeps_selection_across_dependency_repair(self):
         self.file.write_text("""
             const value = require("./value.cjs");

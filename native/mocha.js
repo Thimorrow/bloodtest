@@ -563,6 +563,15 @@ function createMocha({
       }
     }
     await visit(suite, []);
+    if (
+      !filter &&
+      !suite.focus &&
+      count &&
+      !report.failed &&
+      !report.passed &&
+      report.skipped === count
+    )
+      report.mocha_pending = true;
   }
   return {
     api,
