@@ -1,0 +1,209 @@
+"""Offline Test262 sample and differential regression gate for standalone BloodJS."""
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+if __package__:
+    from .probes import scripts
+else:
+    from probes import scripts
+
+ROOT = Path(__file__).resolve().parent
+BASELINE = ROOT / "baseline.json"
+CORPUS = ROOT / "corpus.json"
+DONE = 'console.log("completed");'
+COMMON = """
+class Test262Error { constructor(message) { this.message = message; } }
+function $DONOTEVALUATE() { throw new Test262Error("unexpected evaluation"); }
+"""
+METHODS = """
+const assert = {
+  sameValue(a,b,message) { if (!Object.is(a,b)) throw new Test262Error(message); },
+  notSameValue(a,b,message) { if (Object.is(a,b)) throw new Test262Error(message); }
+};
+"""
+CALL = """
+function assert(value,message) { if (value !== true) throw new Test262Error(message); }
+"""
+
+
+def adapter(case):
+    source = case["source"]
+    if set(case["flags"]) - {"onlyStrict", "noStrict", "generated"}:
+        return None, "flags"
+    if case["includes"]:
+        return None, "includes"
+    if "$262" in source:
+        return None, "host API"
+    if re.search(r"\bassert\.(?!sameValue\b|notSameValue\b)", source):
+        return None, "assertion API"
+    if "assert." in source and re.search(r"\bassert\s*\(", source):
+        return None, "mixed assertions"
+    return COMMON + (METHODS if "assert." in source else CALL), None
+
+
+def variants(case):
+    if "onlyStrict" not in case["flags"]:
+        yield "sloppy", ""
+    if "noStrict" not in case["flags"]:
+        yield "strict", '"use strict";\n'
+
+
+def command(args, **kwargs):
+    return subprocess.run(args, text=True, encoding="utf8", capture_output=True,
+                          timeout=5, **kwargs)
+
+
+def oracle(source, harness):
+    proc = command(["node", ROOT / "oracle.cjs"],
+                   input=json.dumps(dict(source=source, harness=harness)))
+    proc.check_returncode()
+    return json.loads(proc.stdout)
+
+
+def classify(proc, negative, checking, expected):
+    error = proc.stderr.strip()
+    if proc.returncode not in (0, 1):
+        return "error", f"exit {proc.returncode}"
+    if proc.returncode == 1:
+        if not error.startswith("bloodjs:"):
+            return "error", "unexpected CLI diagnostic"
+        reason = re.sub(r"^bloodjs: (?:(?:.*/)?case\.js:\d+: |line \d+: )?", "", error)
+        if re.search(r"^Unsupported | (is|are) unsupported$|^Expected a supported "
+                     r"|^Invalid or unsupported | is only supported ", reason):
+            return "unsupported", reason
+        if checking and negative and negative["phase"] == "parse":
+            # --check combines parsing and linking and usually emits no error class.
+            if not reason.startswith("SyntaxError:"):
+                return "unsupported", "untyped rejection: " + reason
+            if negative["type"] == "SyntaxError":
+                return "pass", ""
+        if not checking and negative and negative["phase"] == "runtime":
+            if reason.startswith(negative["type"] + ":"):
+                return "pass", ""
+        return "fail", reason
+    if checking:
+        if negative and negative["phase"] == "parse":
+            return "fail", "accepted invalid syntax"
+        return None
+    if negative:
+        return "fail", "missing " + negative["type"]
+    if proc.stdout != expected:
+        return "fail", f"expected {expected!r}, got {proc.stdout!r}"
+    return "pass", ""
+
+
+def candidate(binary, directory, source, negative, expected):
+    (directory / "case.js").write_text(source, encoding="utf8")
+    if negative:
+        result = classify(command([binary, "--check", "case.js"], cwd=directory),
+                          negative, True, expected)
+        if result:
+            return result
+    return classify(command([binary, "case.js"], cwd=directory), negative, False, expected)
+
+
+def cases(data):
+    for path, case in data["cases"].items():
+        helper, skip = adapter(case)
+        for mode, directive in variants(case):
+            negative = case["negative"]
+            body = case["source"]
+            target = directive + ("" if negative else helper or "") + body
+            if not negative:
+                target += "\n;" + DONE
+            yield (path + "#" + mode, case["area"], skip, directive + body,
+                   data["harness"], target, negative)
+    for name, area, script in scripts():
+        yield name, area, None, script, [], script, None
+
+
+def evaluate(binary, directory, item):
+    name, area, skip, source, harness, target, negative = item
+    if skip:
+        return "skip", skip
+    ref = oracle(source, harness)
+    if (name == "test/language/expressions/compound-assignment/S11.13.2_A5.10_T1.js#sloppy"
+            and ref["negative"] == {"phase": "runtime", "type": "Test262Error"}):
+        return "skip", "Node disagrees with Test262 on with binding"
+    if ref["negative"] != negative:
+        return "error", f"oracle expected {negative}, observed {ref['negative']}"
+    expected = "completed\n"
+    if name.startswith("diff/"):
+        if len(ref["logs"]) != 1:
+            return "error", "missing oracle output"
+        expected = ref["logs"][0] + "\n"
+    return candidate(binary, directory, target, negative, expected)
+
+
+def regressions(old, new):
+    return sorted(key for key in old.keys() | new.keys()
+                  if key not in old or key not in new
+                  or (old[key] != new[key] and new[key] != "pass"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bloodjs", type=Path, default=ROOT.parents[1] / "bloodjs")
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--write-baseline", type=Path)
+    args = parser.parse_args()
+    binary = args.bloodjs.resolve()
+    data = json.loads(CORPUS.read_bytes())
+    results = {}
+    areas = defaultdict(Counter)
+    groups = defaultdict(Counter)
+    features = defaultdict(Counter)
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        for item in cases(data):
+            key, area = item[:2]
+            try:
+                status, reason = evaluate(binary, directory, item)
+            except (subprocess.SubprocessError, UnicodeError, json.JSONDecodeError) as exc:
+                status, reason = "error", type(exc).__name__
+            if key in results:
+                raise ValueError(key)
+            results[key] = dict(status=status, reason=reason, area=area)
+            areas[area][status] += 1
+            group = "differential" if key.startswith("diff/") else "positive"
+            if item[-1]:
+                group = item[-1]["phase"]
+            groups[group][status] += 1
+            if group != "differential":
+                case = data["cases"][key.rsplit("#", 1)[0]]
+                for feature in case["features"]:
+                    features[feature][status] += 1
+    statuses = {k: v["status"] for k, v in results.items()}
+    counts = Counter(statuses.values())
+    fingerprint = hashlib.sha256(
+        CORPUS.read_bytes() + (ROOT / "probes.py").read_bytes()
+    ).hexdigest()
+    baseline = dict(revision=data["revision"], sha256=fingerprint, statuses=statuses)
+    changes = []
+    if args.write_baseline:
+        if not counts["error"]:
+            args.write_baseline.write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n")
+    else:
+        old = json.loads(BASELINE.read_bytes())
+        changes = regressions(old["statuses"], statuses)
+        if old["sha256"] != fingerprint or old["revision"] != data["revision"]:
+            changes.append("corpus changed")
+    report = dict(revision=data["revision"], sha256=fingerprint, files=len(data["cases"]),
+                  node=command(["node", "-v"]).stdout.strip(),
+                  bloodjs=command([binary, "--version"]).stdout.strip(),
+                  counts=counts, groups=groups, areas=areas, features=features,
+                  results=results, regressions=changes)
+    args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(dict(counts=counts, regressions=changes)))
+    return int(bool(changes or counts["error"] or (args.strict and counts["fail"])))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

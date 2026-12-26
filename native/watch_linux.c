@@ -10,7 +10,16 @@ typedef struct {
   int queue;
 } Watch;
 
+// Closing an inotify queue can block for several milliseconds. The CLI has
+// one watch loop. Retire its previous queue after reporting the batch, before
+// subscribing again. Never consume events from an earlier filesystem view.
+static int retired = -1;
+
 uintptr_t bt_watch(void) {
+  if (retired >= 0) {
+    close(retired);
+    retired = -1;
+  }
   Watch *w = calloc(1, sizeof *w);
   if (!w)
     abort();
@@ -40,7 +49,6 @@ void bt_wait(Watch *w) {
 }
 
 void bt_done(Watch *w) {
-  if (w->queue >= 0)
-    close(w->queue);
+  retired = w->queue;
   free(w);
 }
