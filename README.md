@@ -8,7 +8,7 @@ A JavaScript and TypeScript test runner built with [Blood](https://github.com/an
 
 ## Run the examples
 
-Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Go 1.27.4, Node.js 24 with npm, and Python 3.9 or later. Bun is optional for the examples.
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Go 1.27.4, Node.js 24.22.2 with npm (see [.node-version](.node-version)), and Python 3.9 or later. Bun is optional for the examples.
 
 On macOS, install the Xcode Command Line Tools. On Ubuntu 24.04, install the Linux build tools and JavaScriptCoreGTK headers.
 
@@ -16,17 +16,20 @@ On macOS, install the Xcode Command Line Tools. On Ubuntu 24.04, install the Lin
 sudo apt-get install build-essential clang pkg-config libjavascriptcoregtk-4.1-dev
 ```
 
-Then build and run the examples on either system.
+Build from source with the pinned Node version on your PATH. The build downloads Go modules and runs `npm ci` with install scripts disabled. Use a trusted checkout. Tests and project configuration can execute code.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodtest.git
 cd bloodtest
+node --version
 make
-./bloodtest examples
-./bloodtest examples --watch --hot
+./bloodtest --native --json examples
+./bloodtest --blood --json examples
 ```
 
-Change the multiplier in [examples/math.ts](examples/math.ts) from 2 to 3 and save. Both test files rerun. Two tests fail and the zero case still passes. Restore 2 to see all three pass again. Press Ctrl+C to exit.
+Both runs should pass three tests across two files. The JSON engine is `blood` for JavaScriptCore and `bloodjs` for the experimental interpreter. Framework support varies by engine. See [engine selection](#which-engine-runs-my-tests) before running a project.
+
+Start `./bloodtest examples --watch --hot`. Change the multiplier in [examples/math.ts](examples/math.ts) from 2 to 3 and save. Both test files rerun. Two tests fail and the zero case still passes. Restore 2 to see all three pass again. Press Ctrl+C to exit.
 
 ```ts
 import { expect, test } from "bun:test";
@@ -145,7 +148,7 @@ A single native run stores compiled scripts in the user cache directory, such as
 
 ## Development
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [How it works](CONTEXT.md) · [Decisions](DECISIONS.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
+[Contributing](CONTRIBUTING.md) · [Conduct](CODE_OF_CONDUCT.md) · [Release checks](RELEASING.md) · [Security](SECURITY.md) · [How it works](CONTEXT.md) · [Decisions](DECISIONS.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 ```sh
 make test
