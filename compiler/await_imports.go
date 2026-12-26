@@ -27,6 +27,49 @@ func requireMethod(call *js.CallExpr) string {
 	return dot.Y.String()
 }
 
+// Some adapters call a generated forwarder instead of require directly.
+// Check the function body and binding because the helper can be renamed
+// when an application already uses its preferred name.
+func awaitForwarder(tree *js.AST, method string) *js.Var {
+	for _, stmt := range tree.List {
+		fn, ok := stmt.(*js.FuncDecl)
+		if !ok || fn.Name == nil || len(fn.Params.List) != 0 || len(fn.Body.List) != 1 {
+			continue
+		}
+		rest, ok := fn.Params.Rest.(*js.Var)
+		if !ok {
+			continue
+		}
+		result, ok := fn.Body.List[0].(*js.ReturnStmt)
+		if !ok {
+			continue
+		}
+		call, ok := result.Value.(*js.CallExpr)
+		if !ok || requireMethod(call) != method || len(call.Args.List) != 1 || !call.Args.List[0].Rest {
+			continue
+		}
+		if id, ok := call.Args.List[0].Value.(*js.Var); ok && jsBinding(id) == jsBinding(rest) {
+			return jsBinding(fn.Name)
+		}
+	}
+	return nil
+}
+
+func awaitAction(call *js.CallExpr, helper *js.Var) string {
+	if call == nil || helper == nil || len(call.Args.List) == 0 {
+		return ""
+	}
+	id, ok := call.X.(*js.Var)
+	if !ok || jsBinding(id) != helper {
+		return ""
+	}
+	value, ok := call.Args.List[0].Value.(*js.LiteralExpr)
+	if !ok || value.TokenType != js.StringToken {
+		return ""
+	}
+	return string(value.Data[1 : len(value.Data)-1])
+}
+
 // The first compilation is independent of every other module, including in
 // watch mode. Once the graph is known, suspend only its static ancestors.
 // Keep hoisted mock registration in the same lexical scope as the body.
@@ -45,6 +88,11 @@ func linkAwaitImports(code string, names []string) (string, error) {
 			tree.List = body.Body.List
 		}
 	}
+	rstestHelper := awaitForwarder(tree, "rstest")
+	jestHelper := awaitForwarder(tree, "jestModule")
+	if jestHelper != nil {
+		names = jestStaticImports(tree, names)
+	}
 	at := 0
 	for i, stmt := range tree.List {
 		if _, ok := stmt.(*js.DirectivePrologueStmt); ok {
@@ -59,6 +107,14 @@ func linkAwaitImports(code string, names []string) (string, error) {
 		}
 		switch requireMethod(call) {
 		case "hoisted", "mock", "prepareMocks":
+			at = i + 1
+		}
+		switch awaitAction(call, rstestHelper) {
+		case "hoisted", "mock", "mockRequire", "unmock", "unmockRequire":
+			at = i + 1
+		}
+		switch awaitAction(call, jestHelper) {
+		case "mock", "unmock", "enableAutomock", "disableAutomock", "manual":
 			at = i + 1
 		}
 	}

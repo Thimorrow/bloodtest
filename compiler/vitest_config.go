@@ -33,6 +33,7 @@ type vitestConfig struct {
 	environmentOptions any
 	environmentError   string
 	moduleEntries      map[string]bool
+	hooks              *viteHooks
 	sveltePlugin       bool
 	testing            *svelteTesting
 	include, exclude   []string
@@ -49,6 +50,7 @@ type vitestConfig struct {
 // Whatever influences the compiled scripts. It belongs to their cache key.
 type vitestCompile struct {
 	viteResolve
+	HookKey     string
 	PublicDir   string
 	InlineLimit int
 	UnscopedCSS bool
@@ -173,6 +175,9 @@ func readVitestMode(path, root, mode string) (*vitestConfig, []string, error) {
 	c := &vitestConfig{cwd: root, root: root, env: e.env}
 	r := &settingsReader{config: c, excludes: excludes, older: older}
 	err := r.readProjects(value, path, major, &inputs)
+	if err == nil {
+		c.hookInputs(inputs)
+	}
 	if err != nil {
 		return nil, inputs, fmt.Errorf("%s: %w", path, err)
 	}
@@ -264,6 +269,10 @@ func (r *settingsReader) read(value any) error {
 		return err
 	}
 	c := r.config
+	root, err = c.configureHooks(root)
+	if err != nil {
+		return err
+	}
 	c.settings = vitestSettings{Provide: map[string]any{}, AllowOnly: os.Getenv("CI") == "", Hooks: "stack", TestTimeout: 5000, HookTimeout: 10000, Defines: map[string]any{},
 		Env: map[string]string{"MODE": c.env.activeMode(), "BASE_URL": "/", "DEV": "1", "PROD": "", "SSR": "1", "TEST": "true",
 			"VITEST": "true", "VITEST_MODE": "RUN", "VITEST_POOL_ID": "1", "VITEST_WORKER_ID": "1"}}
@@ -441,6 +450,8 @@ func (r *settingsReader) plugins(v any) error {
 			if err := r.plugins(item); err != nil {
 				return err
 			}
+		case *object:
+			// Validated and installed before processing root options.
 		case svelteTesting:
 			r.config.testing = &item
 		case plugin:

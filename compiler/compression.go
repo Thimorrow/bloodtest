@@ -8,13 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 var errOutputLimit = errors.New("decompressed output exceeds maxOutputLength")
 
 // Every decoder uses the same limit, including concatenated gzip members.
 // Read one extra byte so an exact fit still checks the final checksum.
-func decompress(format string, input []byte, limit int) ([]byte, error) {
+func decompress(format string, input []byte, limit int, window uint64) ([]byte, error) {
 	if limit <= 0 || limit > maxBinaryBytes {
 		return nil, errors.New("invalid maxOutputLength")
 	}
@@ -35,6 +38,28 @@ func decompress(format string, input []byte, limit int) ([]byte, error) {
 		decoder, err = zlib.NewReader(r)
 	case "inflateRaw":
 		decoder = flate.NewReader(r)
+	case "brotliDecompress":
+		// Keep the large-window extension disabled. RFC 7932 caps the
+		// decoder's history independently of the size of its output.
+		if len(input) == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		decoder = io.NopCloser(brotli.NewReader(r))
+	case "zstdDecompress":
+		if len(input) == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		// Do not take the eager small-buffer path. Even a small input can
+		// expand far beyond the caller's limit. No background decoder jobs.
+		stream, err := zstd.NewReader(r,
+			zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
+			zstd.WithDecoderMaxMemory(maxBinaryBytes),
+			zstd.WithDecoderMaxWindow(min(window, maxBinaryBytes)),
+			zstd.WithDecodeBuffersBelow(0))
+		if err != nil {
+			return nil, err
+		}
+		decoder = stream.IOReadCloser()
 	default:
 		return nil, errors.New("unsupported decompression format")
 	}
@@ -47,6 +72,18 @@ func decompress(format string, input []byte, limit int) ([]byte, error) {
 		return nil, errOutputLimit
 	}
 	if readErr != nil {
+		if format == "zstdDecompress" {
+			switch {
+			case errors.Is(readErr, zstd.ErrMagicMismatch):
+				return nil, errors.New("ZSTD_error_prefix_unknown")
+			case errors.Is(readErr, zstd.ErrWindowSizeExceeded), errors.Is(readErr, zstd.ErrDecoderSizeExceeded):
+				return nil, errors.New("ZSTD_error_frameParameter_windowTooLarge")
+			case errors.Is(readErr, zstd.ErrCRCMismatch):
+				return nil, errors.New("ZSTD_error_checksum_wrong")
+			case errors.Is(readErr, zstd.ErrUnknownDictionary):
+				return nil, errors.New("ZSTD_error_dictionary_wrong")
+			}
+		}
 		return nil, readErr
 	}
 	return data, closeErr

@@ -13,6 +13,9 @@ function createZlib(binary, { Transform }, Buffer) {
     Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
     Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
     Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
+    ZSTD_d_windowLogMax: 100, ZSTD_error_prefix_unknown: 10,
+    ZSTD_error_frameParameter_windowTooLarge: 16, ZSTD_error_checksum_wrong: 22,
+    ZSTD_error_dictionary_wrong: 32,
   };
   const api = { constants, ...constants };
   function bytes(input) {
@@ -22,13 +25,25 @@ function createZlib(binary, { Transform }, Buffer) {
     if (input instanceof ArrayBuffer) return new Uint8Array(input);
     throw TypeError("Expected a string, ArrayBuffer or view");
   }
-  function options(opt) {
+  function options(opt, op) {
     if (opt === undefined) return {};
     if (opt === null || typeof opt !== "object") throw TypeError("Expected zlib options");
+    let windowLog = 0;
     for (const [key, value] of Object.entries(opt)) {
       if (value === undefined) continue;
       if (["level", "chunkSize", "maxOutputLength", "signal", "highWaterMark"].includes(key))
         continue;
+      if (key === "params" && op === "zstdDecompress") {
+        if (!value || typeof value !== "object") throw TypeError("Expected Zstd parameters");
+        for (const [param, n] of Object.entries(value)) {
+          if (param !== String(constants.ZSTD_d_windowLogMax))
+            throw Error("Unsupported Zstd parameter: " + param);
+          if (!Number.isInteger(n) || (n !== 0 && (n < 10 || n > 31)))
+            throw Object.assign(RangeError("Invalid Zstd window limit"), {code:"ERR_ZLIB_INITIALIZATION_FAILED"});
+          windowLog = n;
+        }
+        continue;
+      }
       if (key === "strategy" && Number.isInteger(value) && value >= 0 && value <= 4) continue;
       if (key === "flush" && value === 0) continue;
       if (key === "finishFlush" && value === 4) continue;
@@ -43,9 +58,10 @@ function createZlib(binary, { Transform }, Buffer) {
       throw RangeError("Expected chunkSize >= 64");
     if (!Number.isInteger(maxOutputLength) || maxOutputLength < 1 || maxOutputLength > maxBytes)
       throw RangeError("Invalid maxOutputLength (64 MiB limit)");
-    return opt;
+    return windowLog ? {...opt, windowLog} : opt;
   }
-  for (const name of ["Gzip", "Gunzip", "Deflate", "DeflateRaw", "Inflate", "InflateRaw", "Unzip"]) {
+  for (const name of ["Gzip", "Gunzip", "Deflate", "DeflateRaw", "Inflate", "InflateRaw",
+                       "Unzip", "BrotliDecompress", "ZstdDecompress"]) {
     const op = name[0].toLowerCase() + name.slice(1);
     const compress = name === "Gzip" || name.startsWith("Deflate");
     function run(input, opt = {}) {
@@ -58,11 +74,13 @@ function createZlib(binary, { Transform }, Buffer) {
       if (data.length > maxBytes) throw RangeError("Input exceeds 64 MiB limit");
       let result;
       try {
-        result = binary(op, data, compress ? (opt.strategy === constants.Z_HUFFMAN_ONLY ? -2 : level) : maxOutputLength);
+        const operation = op === "zstdDecompress" && opt.windowLog ? op + ":" + opt.windowLog : op;
+        result = binary(operation, data, compress ? (opt.strategy === constants.Z_HUFFMAN_ONLY ? -2 : level) : maxOutputLength);
       } catch (e) {
         if (e.message.includes("maxOutputLength"))
           throw Object.assign(RangeError(e.message), { code: "ERR_BUFFER_TOO_LARGE" });
-        e.code = e.message.includes("EOF") ? "Z_BUF_ERROR" : "Z_DATA_ERROR";
+        e.code = e.message.startsWith("ZSTD_error_") ? e.message :
+          e.message.includes("EOF") ? "Z_BUF_ERROR" : "Z_DATA_ERROR";
         e.errno = constants[e.code];
         throw e;
       }
@@ -70,9 +88,10 @@ function createZlib(binary, { Transform }, Buffer) {
         throw Object.assign(RangeError("Result exceeds maxOutputLength"), { code: "ERR_BUFFER_TOO_LARGE" });
       return Buffer.from(result.buffer);
     }
+    const configOf = opts => options(opts, op);
     function Codec(opts) {
       if (!(this instanceof Codec)) return new Codec(opts);
-      const config = { ...options(opts) };
+      const config = { ...configOf(opts) };
       let chunks = [];
       let size = 0;
       Transform.call(this, {
@@ -106,12 +125,12 @@ function createZlib(binary, { Transform }, Buffer) {
     Object.setPrototypeOf(Codec.prototype, Transform.prototype);
     api[name] = Codec;
     api["create" + name] = (opts) => new Codec(opts);
-    api[op + "Sync"] = (input, opts) => run(input, options(opts));
+    api[op + "Sync"] = (input, opts) => run(input, configOf(opts));
     api[op] = (input, opts, callback) => {
       if (typeof opts === "function") [opts, callback] = [undefined, opts];
       if (typeof callback !== "function") throw TypeError("Expected a callback");
       const data = Buffer.from(bytes(input));
-      const config = { ...options(opts) };
+      const config = { ...configOf(opts) };
       process.nextTick(() => {
         let out;
         try { out = run(data, config); }

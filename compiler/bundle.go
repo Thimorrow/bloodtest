@@ -620,7 +620,7 @@ var batch bundleBatch
 //export bt_expect
 func bt_expect(entry *C.char, n C.size_t) {
 	path := C.GoStringN(entry, C.int(n))
-	if c := vitest.Load(); c != nil && c.moduleEntries[path] {
+	if c := vitest.Load(); c != nil && (c.hooks != nil || c.moduleEntries[path]) {
 		return
 	}
 	batch.entries = append(batch.entries, path)
@@ -720,7 +720,7 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	if nativeJest.Load().modules() {
 		return nil // Per-file setup phases and Jest moduleNameMapper use graph slots.
 	}
-	if config := vitest.Load(); config != nil && (config.Tsconfig || config.environmentError != "" || config.moduleEntries[path]) {
+	if config := vitest.Load(); config != nil && (config.Tsconfig || config.environmentError != "" || config.hooks != nil || config.moduleEntries[path]) {
 		return nil // The module loader handles mapped, mocked and invalid entries.
 	}
 	b := loadBundle(path)

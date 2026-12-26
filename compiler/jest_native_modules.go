@@ -38,6 +38,7 @@ type jestCalls struct {
 	virtual          map[string]string
 	imports          []string
 	modules, handles map[*js.Var]bool
+	toESM            *js.Var
 	move             map[*js.CallExpr]bool
 	changed          bool
 	err              error
@@ -51,8 +52,20 @@ func (v *jestCalls) globals(stmt js.IStmt) bool {
 		return false
 	}
 	item := decl.List[0]
+	if helper := jsBinding(item.Binding); esbuildInteropHelper(helper, item.Default) {
+		v.toESM = helper
+	}
 	if !jestRequire(item.Default) {
-		return false
+		// Namespace imports are wrapped by esbuild's interop helper.
+		// A similarly named local function is not a Jest binding.
+		call, ok := item.Default.(*js.CallExpr)
+		if !ok || call.Optional || len(call.Args.List) < 1 || len(call.Args.List) > 2 {
+			return false
+		}
+		id, ok := call.X.(*js.Var)
+		if !ok || jsBinding(id) != v.toESM || !jestRequire(call.Args.List[0].Value) {
+			return false
+		}
 	}
 	switch binding := item.Binding.(type) {
 	case *js.Var:
@@ -96,12 +109,41 @@ func (v *jestCalls) edge(spec string, optional bool) {
 	if spec == "" || strings.HasPrefix(spec, jestVirtualPrefix) || isFramework(spec) || slices.Contains(v.imports, spec) {
 		return
 	}
+	// A mock registration needs the same slot as import() or require().
+	// It must not turn a lazy edge into a second, eager dependency.
+	if slices.Contains(v.imports, deferredEdge+spec) {
+		return
+	}
 	if optional {
 		spec = deferredEdge + spec
 	}
-	if !slices.Contains(v.imports, spec) {
-		v.imports = append(v.imports, spec)
+	v.imports = append(v.imports, spec)
+}
+
+// The graph also contains slots used only by Jest APIs such as
+// requireActual. Resolving those is necessary for dependency tracking, but
+// a top-level await in a sibling must not execute a callback's dependencies.
+// esbuild emits every eager ESM import as a top-level require call.
+type jestEagerImports map[string]bool
+
+func (seen jestEagerImports) Enter(n js.INode) js.IVisitor {
+	switch node := n.(type) {
+	case *js.FuncDecl, *js.MethodDecl, *js.ArrowFunc:
+		return nil
+	case *js.CallExpr:
+		if name := requireName(node); name != "" {
+			seen[name] = true
+		}
 	}
+	return seen
+}
+
+func (jestEagerImports) Exit(js.INode) {}
+
+func jestStaticImports(tree *js.AST, names []string) []string {
+	seen := jestEagerImports{}
+	js.Walk(seen, tree)
+	return slices.DeleteFunc(names, func(name string) bool { return !seen[name] })
 }
 
 func (v *jestCalls) manual(name string) string {

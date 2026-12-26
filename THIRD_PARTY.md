@@ -10,6 +10,9 @@ Bloodtest's original source is [MIT licensed](LICENSE). The following projects s
 | ICU decoding tables for Windows-1251, Windows-1252, Big5 and Shift JIS | Generated using the build host's Node.js TextDecoder | [Unicode](licenses/unicode.txt) |
 | Unicode host name mapping, bidirectional text and joiners | [Unicode 18 character database](https://www.unicode.org/Public/18.0.0/ucd/extracted/) and [IDNA mapping data](https://www.unicode.org/Public/18.0.0/idna/) via [generate_idna.py](tools/generate_idna.py) | [Unicode](licenses/unicode.txt) |
 | esbuild | [0.27.3](https://github.com/evanw/esbuild/tree/v0.27.3) | [MIT](licenses/esbuild.txt) |
+| Brotli decompression | [andybalholm/brotli v1.3.0](https://github.com/andybalholm/brotli/tree/v1.3.0) | [MIT](licenses/brotli.txt) |
+| Zstandard decompression and its internal Snappy reference | [klauspost/compress v1.21.0](https://github.com/klauspost/compress/tree/v1.21.0) | [upstream notices](licenses/klauspost-compress.txt) |
+| xxHash bundled in the Zstandard decoder | [zstd/internal/xxhash](https://github.com/klauspost/compress/tree/v1.21.0/zstd/internal/xxhash) | [MIT](licenses/xxhash.txt) |
 | doublestar | [4.9.1](https://github.com/bmatcuk/doublestar/tree/v4.9.1) | [MIT](licenses/doublestar.txt) |
 | json5 | [1.0.0](https://github.com/titanous/json5/tree/v1.0.0) | [license](licenses/json5.txt) |
 | parse | [v2.8.20](https://github.com/tdewolff/parse/tree/v2.8.20) | [MIT](licenses/parse.txt) |

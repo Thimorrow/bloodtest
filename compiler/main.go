@@ -125,7 +125,7 @@ func sourceLoader(path string) api.Loader {
 	return loader
 }
 
-func transform(path, src string) result {
+func transform(path, src string) (transformed result) {
 	if dom, ok := nativeJest.Load().domModule(path); ok {
 		return dom
 	}
@@ -151,6 +151,28 @@ func transform(path, src string) result {
 		}
 		return vitest.Load().setupModule(file)
 	}
+	config := vitest.Load()
+	var probes map[string]bool
+	if config != nil && config.hooks != nil && !config.externalDependency(path) {
+		probes = map[string]bool{}
+		defer func() {
+			if transformed.ok || len(probes) == 0 {
+				return
+			}
+			files := make([]string, 0, len(probes))
+			for path := range probes {
+				if file, ok := strings.CutPrefix(path, "P"); ok {
+					files = append(files, file)
+				}
+			}
+			config.hooks.failed.Store(path, files)
+		}()
+		var err error
+		src, err = config.pluginSource(path, src, probes, false)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+	}
 	if usesSvelte(path) {
 		code, err := loadSvelte(path, src)
 		if err != nil {
@@ -158,18 +180,31 @@ func transform(path, src string) result {
 		}
 		src = code
 	}
-	loader := sourceLoader(path)
+	if config != nil && config.hooks != nil && !config.externalDependency(path) {
+		var err error
+		src, err = config.pluginSource(path, src, probes, true)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+	}
+	loader := sourceLoader(virtualID(path))
 	if c := nativeJest.Load(); c != nil && c.environment.clientJS(path) {
 		loader = api.LoaderJSX
 	}
-	var probes map[string]bool
 	if loader != api.LoaderJSON && strings.Contains(src, "glob") && globCall.MatchString(src) {
 		code, inputs, err := expandGlobs(path, src, loader, vitest.Load())
 		if err != nil {
 			return result{info: err.Error()}
 		}
 		if inputs != nil {
-			src, loader, probes = code, api.LoaderJS, inputs
+			src, loader = code, api.LoaderJS
+			if probes == nil {
+				probes = inputs
+			} else {
+				for p := range inputs {
+					probes[p] = true
+				}
+			}
 		}
 	}
 	// NODE_ENV is set by the VM so vi.stubEnv can change it at runtime.
@@ -204,7 +239,6 @@ func transform(path, src string) result {
 		define["__filename"] = quoteJS(path)
 		define["__dirname"] = quoteJS(filepath.Dir(path))
 	}
-	config := vitest.Load()
 	define = config.scope(define)
 	tsconfig := denoTSConfig(path)
 	// Re-exports and JSX can introduce require calls without an import
@@ -243,7 +277,7 @@ func transform(path, src string) result {
 	if strings.Contains(src, "@rstest/core") && strings.Contains(src, "with") && strings.Contains(src, "importActual") {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{rstestAttributes(), moduleEdges(path)}
-	} else if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() || nativeJest.Load().modules() {
+	} else if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() || (config != nil && config.hooks != nil) || nativeJest.Load().modules() {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{moduleEdges(path)}
 	}
@@ -427,6 +461,9 @@ func (p packageResolver) lookup(dir, spec string) string {
 		return ""
 	}
 	name, kind := packageRequest(spec)
+	if p.config != nil && p.config.hooks != nil && strings.HasPrefix(name, viteVirtual) {
+		return name
+	}
 	dir = p.config.resolveDir(dir, name)
 	name, suffix := p.config.fileRequest(name)
 	if p.config != nil && strings.Contains(name, "?") {

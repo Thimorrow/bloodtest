@@ -82,6 +82,26 @@ The runner recognizes common React, Svelte, Svelte Testing Library and TypeScrip
 
 Use `vi.hoisted` for synchronous values, and `vi.mock` with a literal path or `import("./module")`. A full replacement can avoid compiling the original dependency tree. An earlier setup import, an `importOriginal` callback or `{ spy: true }` keeps the real module available. An unresolved target, failed factory or failed assertion is still an error.
 
+## Local Vite plugins
+
+A local object plugin can supply declarative `config`, `resolveId`, `load` and `transform` hooks. For example, add this object to the configuration's `plugins` array to provide a virtual module.
+
+```ts
+{
+  name: "test-label",
+  resolveId(id) {
+    if (id === "virtual:label") return "\0virtual:label"
+  },
+  load(id) {
+    if (id === "\0virtual:label") return "export const label = 'unit'"
+  },
+}
+```
+
+The test can then use `import { label } from "virtual:label"`. Hooks may use local constants, conditionals, supported string operations, literal return values, and objects containing `code` and an optional `map`. The loader respects `enforce` order and the `serve` or `build` filter. Load and transform hooks can read local UTF-8 files with `readFileSync`, use `existsSync`, and declare watch inputs with `this.addWatchFile`. Their generated modules stay out of the disk cache.
+
+These hooks use the same restricted expression reader as the configuration. Stateful plugin APIs, arbitrary JavaScript effects, network requests and general Rollup plugin execution are outside this subset. An unsupported operation in an active hook fails the run.
+
 ## Boundaries
 
 Check stderr for configuration options that affect presentation or retries. Use the project's own runner for real browsers, networked integration setups, arbitrary Vite plugins, global setup, custom preprocessors, coverage and snapshot updates. The native runner rejects unsupported behavior that could change test results. `--project` is an explicit choice and may run package-manager scripts.

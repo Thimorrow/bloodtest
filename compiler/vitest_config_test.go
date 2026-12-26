@@ -81,7 +81,7 @@ func TestVitestRejectsWhatItCannotApply(t *testing.T) {
 		`export default { test: { environment: "jsdom" } }`:                                                         `test.environment "jsdom"`,
 		`export default { test: { environment: process.env.NOPE ?? "happy-dom" }}`:                                  `test.environment "happy-dom"`,
 		`import x from "vite-plugin-x"; export default { plugins: [x()] }`:                                          `"vite-plugin-x"`,
-		`export default { plugins: [{ name: "mine", transform() {} }] }`:                                            `a plugin is unsupported`,
+		`export default { plugins: [{ name: "mine", buildStart() {} }] }`:                                            `a plugin is unsupported`,
 		`import p from "vite-tsconfig-paths"; export default { plugins: [p({ root: ".." })] }`:                      `options of the plugin vite-tsconfig-paths`,
 		`import { make } from "./make"; export default { resolve: { alias: make() } }`:                              `resolve.alias is not static`,
 		`import fs from "fs"; export default { resolve: { alias: { a: fs.realpathSync("a") } } }`:                   `the alias "a" has no static replacement`,

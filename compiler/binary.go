@@ -8,14 +8,25 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"errors"
+	"strconv"
+	"strings"
 	"unsafe"
 )
 
 const maxBinaryBytes = 64 << 20
 
-// binaryOperation is deliberately a closed set of standard library calls.
+// binaryOperation is deliberately a closed set of in-memory operations.
 // The host transfers byte views, never a JS object or a path to open.
 func binaryOperation(name string, input []byte, option int) ([]byte, error) {
+	// The numeric bridge argument is always the output limit for decoders.
+	// Carry the optional Zstd window bound in a validated operation suffix.
+	if raw, ok := strings.CutPrefix(name, "zstdDecompress:"); ok {
+		bits, err := strconv.Atoi(raw)
+		if err != nil || bits < 10 || bits > 31 {
+			return nil, errors.New("invalid Zstd window limit")
+		}
+		return decompress("zstdDecompress", input, option, uint64(1)<<bits)
+	}
 	switch name {
 	case "random":
 		if option < 0 || option > maxBinaryBytes {
@@ -39,8 +50,8 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 	case "sha512":
 		sum := sha512.Sum512(input)
 		return sum[:], nil
-	case "gunzip", "inflate", "inflateRaw", "unzip":
-		return decompress(name, input, option)
+	case "gunzip", "inflate", "inflateRaw", "unzip", "brotliDecompress", "zstdDecompress":
+		return decompress(name, input, option, maxBinaryBytes)
 	case "gzip", "deflate", "deflateRaw":
 		return compress(name, input, option)
 	default:

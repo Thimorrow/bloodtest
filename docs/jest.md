@@ -71,9 +71,11 @@ The native API supports nested suites, lifecycle hooks, table-driven cases, focu
 
 Use `jest.fn`, `jest.spyOn`, `jest.replaceProperty` and the mock lifecycle methods for call history and restoration. Modern fake timers include manual advancement, automatic tick intervals, `performance.now()` and frame callbacks in DOM tests. Legacy fake timers are unsupported.
 
-Use literal module names for mocks. The compiler moves standalone top-level `jest.mock` and `jest.unmock` calls ahead of static imports. `jest.doMock` runs where it is written. Factories, manual `__mocks__` files, `requireActual`, `requireMock`, module isolation and resets use the file's module graph. For ESM mocks register `jest.unstable_mockModule` before the dynamic import. A synchronous re-export cannot wait for an asynchronous mock factory. Use project mode with `--framework jest` for virtual modules referenced by other files.
+Use literal module names for mocks. The compiler moves standalone top-level `jest.mock` and `jest.unmock` calls ahead of static imports. `jest.doMock` runs where it is written. Factories, manual `__mocks__` files, `requireActual`, `requireMock`, module isolation and resets use the file's module graph. For ESM mocks register `jest.unstable_mockModule` before the dynamic import. A synchronous re-export cannot wait for an asynchronous mock factory. Use `--framework jest` for virtual modules referenced by other files.
 
 Snapshot checks are read-only. Inline expectations and existing v1 `__snapshots__/<test-file>.snap` entries are compared using the test name, optional hint and occurrence number. Snapshot files are parsed as data. Missing, invalid and mismatched entries fail the run. Unused entries are checked for a fully executed file. There is no project-wide scan for orphan files. Use the original Jest runner to create or update snapshots and for custom serializers.
+
+In the jsdom environment you can compare a rendered element, text node, comment or document fragment directly. The serializer sorts attributes and preserves child order and adjacent text nodes. A change to a checked-in snapshot is visible on the next `--stdin` run without recompiling the test.
 
 ## Boundaries
 

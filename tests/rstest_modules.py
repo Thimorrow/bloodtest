@@ -38,6 +38,25 @@ class RstestModules(unittest.TestCase):
         self.assertEqual(bool(data["errors"]), bool(failed))
         return data
 
+    def test_static_await_keeps_transitive_mocks_before_imports(self):
+        (self.root / "facade.ts").write_text("export {add} from './counter'")
+        (self.root / "async.ts").write_text("export const n = await Promise.resolve(7)")
+        self.dep.write_text("throw Error('real module ran'); export const add = n => n")
+        source = """
+          import {add} from './facade'
+          import {n} from './async'
+          const replacement = rs.hoisted(()=>({add:x=>x+1}))
+          rs.mock('./counter',()=>replacement)
+          test('await',()=>expect(add(n)).toBe(8))
+        """
+        for mode in (["--native"], ["--framework", "rstest"]):
+            self.cmd = [BIN, *mode, "--serial", "--json"]
+            self.check(source)
+            broken = source.replace("()=>replacement", "()=>{throw Error('bad factory')}")
+            self.assertIn("bad factory", self.check(broken, 0, 1)["errors"][0])
+            actual = source.replace("rs.mock('./counter',()=>replacement)", "")
+            self.assertIn("real module ran", self.check(actual, 0, 1)["errors"][0])
+
     def test_import_identity_side_effects_and_typed_mock(self):
         self.dep.write_text("throw Error('real module ran'); export const add = n => n")
         (self.root / "service.ts").write_text(

@@ -80,6 +80,33 @@ function createJestSnapshots(
   function unsupported() {
     throw TypeError("Unsupported Jest snapshot value or property matcher");
   }
+  function dom(value, indent, parents) {
+    // Match real DOM instances only. A plain object with a nodeType
+    // property is still ordinary application data.
+    const next = indent + pad;
+    const line = "\n" + next;
+    const end = "\n" + indent;
+    if (value.nodeType === 3 || value.nodeType === 8) {
+      const text = value.data.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+      return value.nodeType === 8 ? "<!--" + text + "-->" : text;
+    }
+    const fragment = value.nodeType === 11;
+    if (!fragment && value.nodeType !== 1) unsupported();
+    const tag = fragment ? "DocumentFragment" : value.tagName.toLowerCase();
+    let result = "<" + tag;
+    const names = fragment ? [] : value.getAttributeNames().sort();
+    for (const name of names)
+      result +=
+        line + name + "=" + print(value.getAttribute(name), next, parents);
+    if (!value.childNodes.length)
+      return result + (names.length ? end : " ") + "/>";
+    result += (names.length ? end : "") + ">";
+    // Keep adjacent text nodes distinct. React can split interpolations
+    // into separate nodes even when textContent is identical.
+    for (const child of value.childNodes)
+      result += line + print(child, next, parents);
+    return result + end + "</" + tag + ">";
+  }
   function print(value, indent = "", parents = new Set()) {
     if (typeof value === "string")
       return (
@@ -159,7 +186,25 @@ function createJestSnapshots(
       let open = "{",
         close = "}",
         rows;
-      if (value instanceof Map) {
+      const domType = (name) =>
+        globalThis.__bloodtest_jsdom__ &&
+        typeof globalThis[name] === "function" &&
+        value instanceof globalThis[name];
+      if (domType("Node")) return dom(value, indent, parents);
+      if (domType("NodeList") || domType("HTMLCollection")) {
+        open = value.constructor.name + " [";
+        close = "]";
+        rows = Array.from(value, child);
+      } else if (domType("NamedNodeMap") || domType("DOMStringMap")) {
+        const attributes = domType("NamedNodeMap");
+        const entries = attributes
+          ? Array.from(value, (attr) => [attr.name, attr.value])
+          : Object.entries(value);
+        open = attributes ? "NamedNodeMap {" : "DOMStringMap {";
+        rows = entries
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([key, v]) => child(key) + ": " + child(v));
+      } else if (value instanceof Map) {
         open = "Map {";
         rows = Array.from(value, ([k, v]) => child(k) + " => " + child(v));
       } else if (value instanceof Set) {

@@ -36,7 +36,11 @@ func moduleEdges(importer string) api.Plugin {
 				return api.OnResolveResult{}, err
 			}
 			if a.Kind == api.ResolveJSImportStatement || a.Kind == api.ResolveJSDynamicImport {
-				name = config.alias(importer, name)
+				var err error
+				name, err = config.resolveHook(importer, config.alias(importer, name))
+				if err != nil {
+					return api.OnResolveResult{}, err
+				}
 			}
 			if !isFramework(name) && !strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") && !strings.HasPrefix(name, "/") {
 				switch a.Kind {

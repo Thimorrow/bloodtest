@@ -118,7 +118,11 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 				}
 			}
 			name, err := strconv.Unquote(args[0].Value.String())
-			if target := config.alias(importer, name); err == nil && target != name {
+			target, hookErr := config.resolveHook(importer, config.alias(importer, name))
+			if hookErr != nil {
+				return nil, nil, hookErr
+			}
+			if err == nil && target != name {
 				name = target
 				args[0].Value = &js.LiteralExpr{TokenType: js.StringToken, Data: []byte(quoteJS(name))}
 			}

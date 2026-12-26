@@ -81,6 +81,73 @@ class JestTopLevelAwait(unittest.TestCase):
         for args in [(), ("--stdin",)]:
             self.assertIn("bad entry", self.check(0, 1, args=args)["errors"][0])
 
+    def test_namespace_mock_before_eager_async_dependencies_and_failing_factory(self):
+        dependency = self.write("dependency.ts", """
+            throw Error("real initializer executed");
+            export const value = await Promise.resolve("real");
+        """)
+        self.write("sibling.ts", "export const sibling=await Promise.resolve('ready');")
+        source = """
+            import * as api from '@jest/globals';
+            import {value} from './dependency';
+            import {sibling} from './sibling';
+            const __bloodJest = 'application variable';
+            api.jest.mock('./dependency', () => ({value:'mocked'}));
+            api.test('order', () => {
+                api.expect(__bloodJest).toBe('application variable');
+                api.expect([value,sibling]).toEqual(['mocked','ready']);
+            });
+        """
+        entry = self.write("case.test.ts", source)
+        for mode in [True, False]:
+            for args in [(), ("--stdin",)]:
+                entry.write_text(source)
+                self.check(1, globals=mode, args=args)
+                entry.write_text(source.replace("({value:'mocked'})", "{throw Error('factory failed')}"))
+                report = self.check(0, 1, globals=mode, args=args)
+                self.assertIn("factory failed", report["errors"][0])
+                self.assertNotIn("real initializer executed", report["errors"][0])
+                entry.write_text(source.replace("api.jest.mock('./dependency', () => ({value:'mocked'}));", ""))
+                report = self.check(0, 1, globals=mode, args=args)
+                self.assertIn("real initializer executed", report["errors"][0])
+        entry.write_text(source)
+        dependency.write_text("throw Error('eager synchronous dependency'); export const value=1;")
+        self.check(1)
+
+    def test_local_namespace_with_the_same_spelling_does_not_register_a_mock(self):
+        self.write("value.ts", "export const value = await Promise.resolve(7);")
+        self.write("case.test.ts", """
+            import * as api from '@jest/globals';
+            import {value} from './value';
+            function callLocal(api) { return api.jest.mock('local', () => 11); }
+            api.test('shadowed', () => {
+                api.expect(callLocal({jest:{mock: (_,f) => f()}})).toBe(11);
+                api.expect(value).toBe(7);
+            });
+        """)
+        self.check(1)
+
+    def test_dynamic_mocks_are_installed_when_the_test_runs(self):
+        self.write("async.ts", "throw Error('real async ran'); export const n=await Promise.resolve(0);")
+        self.write("sync.ts", "throw Error('real sync ran'); export const n=0;")
+        self.write("late.ts", "throw Error('requested actual');")
+        self.write("sibling.ts", "export const sibling=await Promise.resolve('ready');")
+        self.write("case.test.ts", """
+            import {test, expect, jest} from '@jest/globals';
+            import {sibling} from './sibling';
+            test('late factories', async () => {
+                expect(sibling).toBe('ready');
+                jest.doMock('./sync', () => ({n:1}));
+                jest.unstable_mockModule('./async', async () => ({n:2}));
+                expect(require('./sync').n).toBe(1);
+                expect((await import('./async')).n).toBe(2);
+                expect(() => jest.requireActual('./late')).toThrow('requested actual');
+            });
+        """)
+        for mode in [True, False]:
+            for args in [(), ("--stdin",)]:
+                self.check(1, globals=mode, args=args)
+
 
 if __name__ == "__main__":
     unittest.main()

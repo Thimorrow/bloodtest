@@ -53,6 +53,23 @@ exports[`group special 1`] = `"\`\${x}"`;
             snap.write_text(baseline)
             self.check(2, globals=False, args=args)
 
+    def test_dom_shaped_plain_data_keeps_its_fields(self):
+        self.write("record.test.js", r"""
+            test('plain data', () => {
+              const record = {nodeType: 3, data: '<value>'};
+              expect(record).toMatchInlineSnapshot(`
+                {
+                  "data": "<value>",
+                  "nodeType": 3,
+                }
+              `);
+            });
+            test('a record is not a text node', () => {
+              expect({nodeType: 3, data: 'value'}).toMatchInlineSnapshot("value");
+            });
+        """)
+        self.assertIn("snapshot mismatch", self.check(1, 1)["errors"][0])
+
     def test_inline_whitespace_errors_and_invalid_inputs(self):
         self.write("case.test.ts", r"""
             test('formatted', () => {

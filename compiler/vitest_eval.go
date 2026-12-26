@@ -143,6 +143,7 @@ type evaluator struct {
 	cwd     string
 	modules map[string]*object
 	depth   int
+	hook    *hookInvocation
 }
 
 // Bound recursion in both the configuration and its syntax tree.
@@ -157,6 +158,9 @@ func (e *evaluator) eval(x js.IExpr, scope *env) any {
 	opaque := cannot(x)
 	switch x := x.(type) {
 	case *js.LiteralExpr:
+		if e.hook != nil && x.TokenType == js.ThisToken {
+			return e.hook.receiver()
+		}
 		return literal(x)
 	case *js.GroupExpr:
 		return e.eval(x.X, scope)
@@ -436,6 +440,8 @@ func (e *evaluator) call(fn any, args []any, opaque unknown) any {
 		return opaque
 	case builtin:
 		return fn(args)
+	case hookFileOp:
+		return e.hook.file(fn, args)
 	case *closure:
 		scope := &env{fn.env, map[string]func() any{}}
 		if fn.params.Rest != nil {
@@ -449,6 +455,10 @@ func (e *evaluator) call(fn any, args []any, opaque unknown) any {
 			if !e.bind(param, v, scope) {
 				return opaque
 			}
+		}
+		if e.hook != nil {
+			result, _ := e.hookStatements(fn.body, scope)
+			return result
 		}
 		for _, stmt := range fn.body {
 			if change := mutates(stmt); change != nil {
@@ -675,6 +685,11 @@ func textOf(v any, opaque unknown) (string, any) {
 }
 
 func (e *evaluator) member(base any, key string, opaque unknown) any {
+	if e.hook != nil {
+		if v, ok := hookMember(base, key); ok {
+			return v
+		}
+	}
 	switch base := base.(type) {
 	case unknown:
 		return base
@@ -1054,6 +1069,11 @@ func (e *evaluator) module(name string, excludes []any) *object {
 	}
 	var m *object
 	switch {
+	case name == "fs":
+		m = callable(name)
+		m.set("readFileSync", hookFileOp("readFileSync"))
+		m.set("existsSync", hookFileOp("existsSync"))
+		m.set("default", m)
 	case name == "path" || name == "path/posix":
 		m = e.pathModule()
 	case name == "url":
@@ -1212,6 +1232,11 @@ func cook(raw string) (string, bool) {
 			return true
 		}
 		switch c := raw[i]; c {
+		case '0':
+			if i+1 < len(raw) && raw[i+1] >= '0' && raw[i+1] <= '9' {
+				return "", false
+			}
+			out.WriteByte(0)
 		case 'n':
 			out.WriteByte('\n')
 		case 't':
@@ -1226,7 +1251,7 @@ func cook(raw string) (string, bool) {
 			if !hex(4) {
 				return "", false
 			}
-		case 'b', 'f', 'v', '\n', '\r', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		case 'b', 'f', 'v', '\n', '\r', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 			return "", false // Not worth supporting in a path or a glob.
 		default:
 			out.WriteByte(c)
