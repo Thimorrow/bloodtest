@@ -107,5 +107,5 @@ function createDebugLog(selector, log, getInspect) {
     });
   }
 
-  return debuglog;
+  return { debuglog, format: (...args) => message(args) };
 }

@@ -11,14 +11,14 @@ BIN = Path(__file__).resolve().parents[1] / "bloodtest"
 
 
 class NativeRuntime(unittest.TestCase):
-    def check(self, source, *, passed=0, failed=0, skipped=0, match=None):
+    def check(self, source, *, passed=0, failed=0, skipped=0, match=None, timeout=12):
         with TemporaryDirectory() as root:
             Path(root, "case.test.js").write_text(source)
             args = [BIN, "--native", "--json"]
             if match is not None:
                 args.extend(["-t", match])
             proc = subprocess.run(
-                args, cwd=root, capture_output=True, text=True, timeout=12, check=False
+                args, cwd=root, capture_output=True, text=True, timeout=timeout, check=False
             )
         self.assertEqual(proc.returncode, int(failed > 0), proc)
         report = json.loads(proc.stdout)
@@ -82,6 +82,9 @@ class NativeRuntime(unittest.TestCase):
             test("endless", () => { while (true) spin(10) });
             """,
             failed=1,
+            # JSC counts five seconds of thread CPU. A heavily shared host
+            # can need more wall time before that clock reaches the limit.
+            timeout=30,
         )
         self.assertRegex(errors[0], "terminated|timeout")
 

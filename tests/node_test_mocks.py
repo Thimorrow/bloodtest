@@ -131,6 +131,36 @@ class NodeMocks(NodeContract):
           });
         """, 2)
 
+    def test_mock_date_identity_validation_and_saved_references(self):
+        self.compare("""
+          const Original = Date;
+          test("mock clock", t => {
+            const clock = t.mock.timers;
+            assert.throws(() => clock.enable({now: NaN}), {code: "ERR_INVALID_ARG_VALUE"});
+            assert.equal(Date, Original);
+            clock.enable({now: 42, apis: ["Date"]});
+            const MockDate = Date, now = Date.now;
+            assert.equal(Date.isMock, true);
+            assert.equal(Date.length, Original.length);
+            assert.equal(Date.toString(), Original.toString());
+            assert.deepEqual(Object.keys(Date), ["toString", "isMock"]);
+            assert.ok(Object.hasOwn(Date, "parse"));
+            assert.ok(Object.hasOwn(Date, "UTC"));
+            assert.equal(Date.parse, Original.parse);
+            assert.equal(Date.UTC, Original.UTC);
+            assert.equal(now(), 42);
+            assert.ok(new Original() instanceof MockDate);
+            clock.reset();
+            assert.equal(Date, Original);
+            assert.equal(now(), 0);
+            clock.enable({now: new Date(500), apis: ["Date"]});
+            clock.tick(12);
+            assert.equal(now(), 512);
+            assert.equal(new MockDate().getTime(), 512);
+            assert.equal(new MockDate(25).getTime(), 25);
+          });
+        """, 1)
+
     def test_partial_clock_jumps_and_horizon(self):
         self.compare("""
           test("clock", t => {

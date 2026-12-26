@@ -146,7 +146,7 @@ class BloodBunRegistration(unittest.TestCase):
                 it.serial("serial", () => expect(1).toBe(1));
                 it.failingIf(false)("normal", () => expect(false).toBeFalse());
             });
-        """, 3, skipped=4)
+        """, 3, skipped=3)
 
     def test_stale_done_cannot_complete_a_sibling_and_retry_cannot_hide_unsupported(self):
         result = self.check("""

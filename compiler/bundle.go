@@ -50,6 +50,7 @@ var frameworks = []string{
 	"node:querystring", "querystring",
 	"node:diagnostics_channel", "diagnostics_channel",
 	"node:util/types", "util/types",
+	"node:console", "console",
 	"node:module", "module", "node:http", "http", "node:https", "https", "node:http2", "http2",
 	"node:stream/web", "stream/web",
 	"node:constants", "constants",

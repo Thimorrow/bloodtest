@@ -346,23 +346,37 @@ function createNodeMocks(errors) {
           throw stateError(name + " is already being mocked");
         unique.add(name);
       }
+      if (Number.isNaN(now)) throw invalidValue("Invalid initial epoch");
       const clock = {
         now: time(now instanceof RealDate ? now.getTime() : now),
         queue: new Set(),
         saved: new Map(),
         selected: unique,
       };
+      // References saved by the test follow this tracker across reset and
+      // re-enable. They must not keep an old timer queue alive.
+      const currentTime = () => this.#clock?.now ?? 0;
       function Date(...args) {
-        if (!new.target) return new RealDate(clock.now).toString();
+        if (!new.target) return new RealDate(currentTime()).toString();
         return Reflect.construct(
           RealDate,
-          args.length ? args : [clock.now],
+          args.length ? args : [currentTime()],
           new.target,
         );
       }
       Date.prototype = RealDate.prototype;
-      Object.setPrototypeOf(Date, RealDate);
-      Date.now = () => clock.now;
+      for (const key of ["length", "parse", "UTC"])
+        define(Date, key, descriptor(RealDate, key));
+      define(Date, "now", {
+        ...descriptor(RealDate, "now"),
+        value: function now() {
+          return currentTime();
+        },
+      });
+      Date.toString = function toString() {
+        return RealDate.toString();
+      };
+      define(Date, "isMock", { value: true, enumerable: true });
       function schedule(callback, delay, args, repeat) {
         checkFunction(callback, "callback");
         const ms = Number(delay) || 0;

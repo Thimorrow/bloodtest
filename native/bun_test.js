@@ -2,6 +2,7 @@
 // first, then register its leaves on the native runner for filtering/reporting.
 function createBunTest(api, mocks, host) {
   const { hostTime, invoke, AssertionPromise } = host;
+  const nextTurn = globalThis.process.nextTick.bind(globalThis.process);
   const schedule = globalThis.setTimeout,
     cancel = globalThis.clearTimeout;
   let root, current, active, only, defaultTimeout, parallel;
@@ -401,6 +402,9 @@ function createBunTest(api, mocks, host) {
       await expand(item.suite);
       current = group;
     }
+    group.narrowed = group.items.some(
+      (child) => (child.flags.only && !child.flags.skip) || child.suite?.narrowed,
+    );
   }
   // The host still receives one result for every selected leaf. Start only
   // adjacent concurrent tests, bounded like Bun, and join before a serial one.
@@ -419,9 +423,14 @@ function createBunTest(api, mocks, host) {
           }
         }
       }
-      await Promise.all(
-        Array.from({ length: Math.min(batch.items.length, 20) }, worker),
-      );
+      // Bun drains already-settled Promise jobs before filling another
+      // worker slot. A host tick yields to those jobs, ahead of real timers.
+      const workers = [];
+      while (next < batch.items.length && workers.length < 20) {
+        workers.push(worker());
+        if (next < batch.items.length) await new Promise(nextTurn);
+      }
+      await Promise.all(workers);
     } finally {
       parallel = undefined;
       if (batch.timedOut)
@@ -436,38 +445,44 @@ function createBunTest(api, mocks, host) {
     });
     if (selected) batch.items.push(fn);
   }
-  function publish(group, before, after, flags) {
+  function publish(group, before, after, flags, batches = {}) {
     for (const key of ["beforeAll", "afterAll"])
       for (const h of group[key]) api[key](() => suiteHook(h));
     before = before.concat(group.beforeEach);
     after = group.afterEach.concat(after);
-    let batch;
     for (const item of group.items) {
       const options = item.flags;
       const skip = flags.skip || options.skip;
-      const focus = flags.only || options.only;
+      const focus = options.only || (flags.only && !group.narrowed);
       const concurrent =
         options.concurrent || (flags.concurrent && !options.serial);
       const failing = flags.failing || options.failing;
-      if (!concurrent || item.suite) batch = undefined;
       if (item.suite) {
+        // beforeEach and afterEach travel with each leaf, so a plain suite
+        // does not split a concurrent batch. Suite-wide hooks are barriers.
+        const barrier = item.suite.beforeAll.length || item.suite.afterAll.length;
+        if (barrier) batches.current = undefined;
         api.describe(item.name, () =>
           publish(item.suite, before, after, {
             skip,
             only: focus,
             concurrent,
             failing,
-          }),
+          }, batches),
         );
+        if (barrier) batches.current = undefined;
       } else if (only && !focus) continue;
       else if (skip) api.test.skip(item.name);
       else {
         if (failing) item.flags = { ...options, failing };
         const fn = () => run(item, before, after);
         if (concurrent) {
-          batch ??= { items: [], errors: new Map() };
-          concurrentTest(batch, item.name, fn);
-        } else api.test(item.name, fn);
+          batches.current ??= { items: [], errors: new Map() };
+          concurrentTest(batches.current, item.name, fn);
+        } else {
+          batches.current = undefined;
+          api.test(item.name, fn);
+        }
       }
     }
   }

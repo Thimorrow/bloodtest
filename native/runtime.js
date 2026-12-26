@@ -91,6 +91,7 @@ function cwd() {
 lazyGlobal("process", () => ({
   cwd,
   argv: ["bloodtest"],
+  versions: { bloodtest: bloodtestVersion },
   execArgv: [],
   nextTick(fn, ...args) {
     realNextTick(fn, ...args);
@@ -1130,14 +1131,15 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
+    if (name === "node:console")
+      return createConsole(console, (modules["node:util"] ??= framework("node:util")));
     if (name === "node:util/types")
       return (modules["node:util"] ??= framework("node:util")).types;
     if (name === "node:util") {
-      const debuglog = createDebugLog(settings?.env?.NODE_DEBUG, log,
-        () => (events ??= createEvents(log, realNextTick)).inspect);
+      const helpers = createUtil(() => (events ??= createEvents(log, realNextTick)));
+      const { debuglog, format } = createDebugLog(settings?.env?.NODE_DEBUG, log, () => helpers.inspect);
       return {
-        ...createUtil(() => (events ??= createEvents(log, realNextTick))),
-        TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
+        ...helpers, format, TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
         inherits(child, parent) {
           if (typeof child !== "function" || typeof parent !== "function" ||
               !child.prototype || !parent.prototype)
@@ -1364,6 +1366,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "dns/promises",
           "util",
           "util/types",
+          "console",
           "assert",
         ].includes(name)
       )

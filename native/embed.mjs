@@ -22,9 +22,11 @@ async function compact(code) {
 // when a file actually uses that API. The index never comes from user code.
 const literal = (code) => JSON.stringify(code).replaceAll("?", "\\?");
 const libraries = [];
+const release = readFileSync("package.blood", "utf8").match(/^\s*version:\s*"([^"]+)"/m);
+if (!release) throw Error("Missing Bloodtest package version");
 // runtime.js returns the entry point, so all top-level initializers must run first.
 let runtime =
-  '"use strict";\n' +
+  '"use strict";\n' + "const bloodtestVersion = " + JSON.stringify(release[1]) + ";\n" +
   ["globals", "mock-api", "asymmetric", "timers"].map(source).join("\n");
 function library(name, code) {
   const index = libraries.push(literal(code)) - 1;
@@ -79,6 +81,7 @@ for (const [file, name] of [
   ["diagnostics-channel", "createDiagnostics"],
   ["debuglog", "createDebugLog"],
   ["util", "createUtil"],
+  ["console", "createConsole"],
 ]) {
   library(
     name,
