@@ -1365,7 +1365,10 @@ func (e *evaluator) program(code []byte, excludes []any) (any, error) {
 	if exported == nil {
 		return nil, fmt.Errorf("the configuration has no default export")
 	}
-	value := exported()
+	return e.configValue(exported()), nil
+}
+
+func (e *evaluator) configValue(value any) any {
 	if fn, ok := value.(*closure); ok {
 		arg := newObject()
 		arg.set("mode", e.env.activeMode())
@@ -1374,5 +1377,5 @@ func (e *evaluator) program(code []byte, excludes []any) (any, error) {
 		arg.set("isPreview", false)
 		value = e.call(fn, []any{arg}, unknown{"the configuration function does more than return a value"})
 	}
-	return value, nil
+	return value
 }

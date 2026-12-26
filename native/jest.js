@@ -3,6 +3,9 @@
 function createJest(api, host) {
   const { validateCallback, hostTime, show } = host;
   const settings = host.settings ?? {};
+  // Keep the host scheduler independent of jest.useFakeTimers().
+  const schedule = globalThis.setTimeout,
+    cancel = globalThis.clearTimeout;
   let timeout = settings.testTimeout ?? 5000;
   let context;
   let focused = false;
@@ -28,7 +31,15 @@ function createJest(api, host) {
       throw TypeError("Expected a non-negative timeout");
     return ms;
   }
-  const assertions = host.createJestExpect(api.expect, host, guard);
+  let bound;
+  const assertions = host.createJestExpect(
+    api.expect,
+    {
+      ...host,
+      track: (job) => host.track(bound ? bound(job) : job),
+    },
+    guard,
+  );
   const spies = host.createJestMocks(
     host.mocks,
     guard,
@@ -37,6 +48,7 @@ function createJest(api, host) {
     },
     settings.fakeTimers,
     host.registry,
+    host.warn,
   );
 
   // Keep the call outside the promise executor. A synchronous exception
@@ -74,26 +86,48 @@ function createJest(api, host) {
     return () => {
       const start = hostTime(),
         limit = ms ?? timeout;
+      const expired = () =>
+        Error(
+          "Jest " + (hook ? "hook" : "test") + " timed out in " + limit + "ms",
+        );
       const check = () => {
-        if (limit && hostTime() - start >= limit)
-          throw Error(
-            "Jest " +
-              (hook ? "hook" : "test") +
-              " timed out in " +
-              limit +
-              "ms",
+        if (limit && hostTime() - start >= limit) throw expired();
+      };
+      // Bound the callback and each tracked assertion. A pending
+      // unobserved assertion would otherwise stall the scheduler's drain.
+      const wait = (job) => {
+        if (!limit) return Promise.resolve(job);
+        let id;
+        const deadline = new Promise((_, reject) => {
+          id = schedule(
+            () => reject(expired()),
+            Math.max(1, limit - (hostTime() - start)),
           );
+        });
+        return Promise.race([job, deadline]).finally(() => cancel(id));
       };
       const receiver = context ?? {};
-      const value =
-        fn.length > args.length
-          ? withDone(fn, args, receiver)
-          : fn.call(receiver, ...args);
-      if (typeof value?.then === "function")
-        return Promise.resolve(value).then(check);
-      if (!hook && value !== undefined)
-        throw Error("Jest tests must return a Promise or undefined");
-      check();
+      bound = wait;
+      let asynchronous = false;
+      try {
+        const value =
+          fn.length > args.length
+            ? withDone(fn, args, receiver)
+            : fn.call(receiver, ...args);
+        if (typeof value?.then === "function") {
+          asynchronous = true;
+          return wait(value)
+            .then(check)
+            .finally(() => {
+              bound = undefined;
+            });
+        }
+        if (!hook && value !== undefined)
+          throw Error("Jest tests must return a Promise or undefined");
+        check();
+      } finally {
+        if (!asynchronous) bound = undefined;
+      }
     };
   }
   function title(value) {
@@ -119,40 +153,117 @@ function createJest(api, host) {
       );
     return result;
   }
-  function format(template, row, args, index) {
-    let pos = 0;
-    return title(template).replace(
-      /%[%#$sifdjopO]|\$(#|[a-zA-Z_]\w*(?:\.\w+)*)/g,
-      (token, path) => {
-        if (path === "#" || token === "%#") return String(index);
-        if (token === "%$") return String(index + 1);
-        if (token === "%%") return "%";
-        if (path) {
-          let v = row;
-          for (const key of path.split(".")) {
-            if (v == null || !Object.hasOwn(v, key)) return token;
-            v = v[key];
-          }
-          return typeof v === "object" ? show(v) : String(v);
-        }
-        if (pos >= args.length) return token;
-        const value = args[pos++];
-        switch (token) {
-          case "%s":
-            return String(value);
-          case "%i":
-            return String(parseInt(value, 10));
-          case "%f":
-            return String(parseFloat(value));
-          case "%d":
-            return String(Number(value));
-          default:
-            return show(value);
-        }
-      },
+  // The rendered name is also the key for external snapshots. Keep
+  // nested values shallow and substitute object keys literally, even if
+  // they contain punctuation that would have meaning in a regexp.
+  function pretty(v, nested = false) {
+    if (typeof v === "function")
+      return "[Function " + (v.name || "anonymous") + "]";
+    if (typeof v === "string") return JSON.stringify(v);
+    if (typeof v === "bigint") return v + "n";
+    if (Object.is(v, -0)) return "-0";
+    if (v === null || typeof v !== "object") return String(v);
+    if (v instanceof RegExp) return String(v);
+    if (v instanceof Date)
+      return Number.isNaN(+v) ? "Date { NaN }" : v.toISOString();
+    if (Array.isArray(v))
+      return nested
+        ? "[Array]"
+        : "[" + v.map((item) => pretty(item, true)).join(", ") + "]";
+    if (nested) return "[Object]";
+    return (
+      "{" +
+      Object.keys(v)
+        .sort()
+        .map((key) => JSON.stringify(key) + ": " + pretty(v[key], true))
+        .join(", ") +
+      "}"
     );
   }
-  function registration(suite, mode) {
+  function variables(text, row, index) {
+    const keys = Object.keys(row)
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+    let result = "";
+    for (let i = 0; i < text.length; ) {
+      const start = text.indexOf("$", i);
+      if (start < 0) return result + text.slice(i);
+      result += text.slice(i, start);
+      i = start + 1;
+      if (text[i] === "#") {
+        result += index;
+        i++;
+        continue;
+      }
+      const key = keys.find((k) => text.startsWith(k, i));
+      if (!key) {
+        result += "$";
+        continue;
+      }
+      i += key.length;
+      let value = row[key];
+      while (text[i] === ".") {
+        const part = /^\.(\w+)/.exec(text.slice(i));
+        if (!part) break;
+        i += part[0].length;
+        if (value != null && Object.hasOwn(value, part[1]))
+          value = value[part[1]];
+      }
+      result +=
+        value !== null && ["object", "function"].includes(typeof value)
+          ? pretty(value)
+          : String(value);
+    }
+    return result;
+  }
+  function format(template, row, args, index) {
+    let pos = 0;
+    const text = title(template);
+    if (
+      row !== null &&
+      typeof row === "object" &&
+      !Array.isArray(row) &&
+      !/%[sifdjopO]/.test(text)
+    )
+      return variables(text, row, index).replaceAll("%%", "%");
+    return text.replace(/%[%#$sifdjopO]/g, (token) => {
+      if (token === "%#") return String(index);
+      if (token === "%$") return String(index + 1);
+      if (token === "%%") return "%";
+      if (pos >= args.length) return token;
+      const value = args[pos++];
+      switch (token) {
+        case "%p":
+          return pretty(value);
+        case "%j":
+          try {
+            return String(
+              JSON.stringify(value, (_, v) =>
+                typeof v === "bigint" ? v + "n" : v,
+              ),
+            );
+          } catch (error) {
+            if (
+              error instanceof TypeError &&
+              /cyclic|circular/i.test(error.message)
+            )
+              return "[Circular]";
+            throw error;
+          }
+        case "%s":
+          return String(value);
+        case "%i":
+          return String(parseInt(value, 10));
+        case "%f":
+          return String(parseFloat(value));
+        case "%d":
+          return String(Number(value));
+        default:
+          return show(value);
+      }
+    });
+  }
+  function registration(suite, mode, failing = false) {
     function add(name, fn, ms, args) {
       name = title(name);
       const skip = mode === "skip",
@@ -174,7 +285,8 @@ function createJest(api, host) {
         });
       }
       if (skip) return api.test.skip(name);
-      const invoke = runnable(fn, args, ms, false);
+      const body = runnable(fn, args, ms, false);
+      const invoke = failing ? () => assertions.failing(body) : body;
       if (focus) {
         hasFocus = true;
         only.add(invoke);
@@ -193,7 +305,8 @@ function createJest(api, host) {
           add(format(template, row, args, i), fn, ms, args);
         });
       };
-    if (!mode) {
+    if (!suite && !failing) register.failing = registration(false, mode, true);
+    if (!mode && !failing) {
       register.skip = registration(suite, "skip");
       register.only = registration(suite, "only");
       if (!suite)

@@ -3,6 +3,7 @@
 function createJestSnapshots(
   { equal, Asymmetric, getFS, getPath, snapshotFormat },
   samples,
+  mismatch,
 ) {
   const format = snapshotFormat ?? {};
   const pad = " ".repeat(format.indent ?? 2);
@@ -96,6 +97,18 @@ function createJestSnapshots(
       const { name, arg, inverse } = sample;
       if (name === "any") return "Any<" + arg.name + ">";
       if (name === "anything") return "Anything";
+      if (name === "arrayOf")
+        return (
+          (inverse ? "NotArrayOf " : "ArrayOf ") + print(arg, indent, parents)
+        );
+      if (name === "closeTo")
+        return (
+          (inverse ? "NumberNotCloseTo " : "NumberCloseTo ") +
+          String(arg) +
+          " (" +
+          sample.precision +
+          (sample.precision === 1 ? " digit)" : " digits)")
+        );
       const names = {
         stringMatching: "StringMatching",
         stringContaining: "StringContaining",
@@ -277,7 +290,7 @@ function createJestSnapshots(
         typeof value !== "object" ||
         !equal(value, args[0], "subset")
       )
-        throw Error("Jest snapshot properties do not match: " + key);
+        throw mismatch(Error("Jest snapshot properties do not match: " + key));
       value = merge(value, args[0]);
     }
     const expected = inline ? unindent(text) : read().get(key);
@@ -286,13 +299,15 @@ function createJestSnapshots(
     let actual = print(value).replace(/\r\n?/g, "\n");
     if (actual.includes("\n")) actual = "\n" + actual + "\n";
     if (actual !== expected)
-      throw Error(
-        "Jest snapshot mismatch: " +
-          key +
-          "\nExpected: " +
-          expected +
-          "\nReceived: " +
-          actual,
+      throw mismatch(
+        Error(
+          "Jest snapshot mismatch: " +
+            key +
+            "\nExpected: " +
+            expected +
+            "\nReceived: " +
+            actual,
+        ),
       );
   }
   return {

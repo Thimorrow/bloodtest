@@ -55,7 +55,7 @@ func (r *settingsReader) readWithInputs(value any, inputs *[]string) error {
 
 // Resolve and validate every child before starting a single test. A bad last
 // project must not leave the user with a partial green report.
-func (r *settingsReader) readProjects(value any, path string, major int, inputs *[]string) error {
+func (r *settingsReader) readProjects(value any, path string, major int, inputs *[]string, ancestors ...string) error {
 	root, err := section("the configuration", value)
 	if err != nil {
 		return err
@@ -82,9 +82,20 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 	parent = withoutOptions(root, "root", "test")
 	parent.set("test", withoutOptions(test, "name", "projects", "root"))
 	c := r.config
-	names := map[string]bool{}
+	entries, locations, err := projectLocations(c.root, entries, inputs)
+	if err != nil {
+		return fmt.Errorf("test.projects: %w", err)
+	}
+	if len(ancestors) > 64 {
+		return fmt.Errorf("test.projects nesting is too deep")
+	}
 	for index, entry := range entries {
 		label := fmt.Sprintf("test.projects[%d]", index)
+		if _, function := entry.(*closure); function {
+			e := &evaluator{cwd: c.cwd, env: viteEnv{mode: c.env.mode}, modules: map[string]*object{}}
+			entry = e.configValue(entry)
+			*inputs = append(*inputs, e.env.inputs...)
+		}
 		child, ok := entry.(*object)
 		if !ok || child.open != "" {
 			return unsupported(label, entry)
@@ -96,21 +107,10 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 		if options.get("projects") != nil {
 			return unsupported(label+".test.projects", options.get("projects"))
 		}
-		name := strconv.Itoa(index)
-		if v := options.get("name"); v != nil {
-			if obj, ok := v.(*object); ok {
-				v = obj.get("label")
-			}
-			s, ok := v.(string)
-			if !ok || s == "" || strings.ContainsAny(s, "\n\r\x00") {
-				return fmt.Errorf("%s.test.name must be a non-empty string", label)
-			}
-			name = s
+		name, err := projectName(options.get("name"), strconv.Itoa(index))
+		if err != nil {
+			return fmt.Errorf("%s: %w", label, err)
 		}
-		if names[name] {
-			return fmt.Errorf("duplicate test.projects name %q", name)
-		}
-		names[name] = true
 		// Vitest 4 and earlier only inherit the declaring config on opt-in.
 		base := newObject()
 		inherit := major >= 5
@@ -122,16 +122,9 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 			file := realPath(absolute(c.root, v))
 			inherit = file == realPath(path)
 			if !inherit {
-				e := &evaluator{cwd: c.cwd, env: viteEnv{mode: c.env.mode}, modules: map[string]*object{}}
-				val, files, err := e.loadConfig(file, r.excludes)
-				*inputs = append(*inputs, files...)
-				*inputs = append(*inputs, e.env.inputs...)
+				base, err = r.projectFile(file, inputs)
 				if err != nil {
 					return fmt.Errorf("%s.extends %q: %w", label, v, err)
-				}
-				base, err = section(label+".extends", val)
-				if err != nil {
-					return err
 				}
 			}
 		default:
@@ -143,17 +136,64 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 		merged := mergeObjects(base, withoutOptions(child, "extends"), "")
 		// Read settings anew; neither edits nor aliases in one project
 		// should mutate any of its siblings.
-		sub := &vitestConfig{cwd: c.cwd, root: c.root, env: viteEnv{mode: c.env.mode}, projectName: name}
+		sub := &vitestConfig{cwd: c.cwd, root: c.root, env: viteEnv{mode: c.env.mode}}
 		reader := settingsReader{config: sub, excludes: r.excludes, older: r.older}
 		if err := reader.readWithInputs(merged, inputs); err != nil {
 			return fmt.Errorf("%s (%s): %w", label, name, err)
 		}
-		// Root environment values are also defaults for independent projects.
-		defaults := maps.Clone(c.settings.Env)
-		maps.Copy(defaults, sub.settings.Env)
-		sub.settings.Env = defaults
-		c.projects = append(c.projects, sub)
+		if err := c.addProject(name, sub); err != nil {
+			return err
+		}
 	}
+	if err := r.fileProjects(locations, path, major, inputs, ancestors); err != nil {
+		return fmt.Errorf("test.projects: %w", err)
+	}
+	if len(c.projects) == 0 {
+		return fmt.Errorf("test.projects did not match any project")
+	}
+	return nil
+}
+
+func projectName(v any, fallback string) (string, error) {
+	if v == nil {
+		return fallback, nil
+	}
+	if obj, ok := v.(*object); ok {
+		v = obj.get("label")
+	}
+	name, ok := v.(string)
+	if !ok || name == "" || strings.ContainsAny(name, "\n\r\x00") {
+		return "", fmt.Errorf("test.name must be a non-empty string")
+	}
+	return name, nil
+}
+
+func (c *vitestConfig) addProject(name string, sub *vitestConfig) error {
+	if len(sub.projects) > 0 {
+		for _, child := range sub.projects {
+			child.serial = child.serial || sub.serial
+			label := name + " (" + child.projectName + ")"
+			if child.declaringProject {
+				label = name
+				child.declaringProject = false
+			}
+			if err := c.addProject(label, child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, other := range c.projects {
+		if other.projectName == name {
+			return fmt.Errorf("duplicate test.projects name %q", name)
+		}
+	}
+	// Root environment values are also defaults for independent projects.
+	defaults := maps.Clone(c.settings.Env)
+	maps.Copy(defaults, sub.settings.Env)
+	sub.settings.Env = defaults
+	sub.projectName = name
+	c.projects = append(c.projects, sub)
 	return nil
 }
 
@@ -166,6 +206,22 @@ type vitestProjectPlan struct {
 }
 
 func (c *vitestConfig) planProjects(roots []string, plan *vitestPlan) error {
+	if len(c.projects) == 0 {
+		files, err := c.selectFiles(roots)
+		if err != nil {
+			return err
+		}
+		groups, err := c.testEnvironments(files, &plan.Inputs)
+		if err != nil {
+			return err
+		}
+		if len(groups) == 1 && groups[0].config == c {
+			plan.Files = files
+			return nil
+		}
+		c.planEnvironments(groups, plan)
+		return nil
+	}
 	var all []string
 	files := make([][]string, len(c.projects))
 	for index, child := range c.projects {
@@ -190,19 +246,42 @@ func (c *vitestConfig) planProjects(roots []string, plan *vitestPlan) error {
 	for _, file := range all {
 		selected[file] = true
 	}
-	key := sha256.New()
-	notes := slices.Clone(c.notes)
+	var groups []environmentGroup
 	for index, child := range c.projects {
 		list := slices.DeleteFunc(files[index], func(file string) bool { return !selected[file] })
 		if len(list) == 0 {
 			continue
 		}
+		parts, err := child.testEnvironments(list, &plan.Inputs)
+		if err != nil {
+			return err
+		}
+		groups = append(groups, parts...)
+	}
+	c.planEnvironments(groups, plan)
+	return nil
+}
+
+// Environment groups share the same isolation and scheduling boundaries as
+// projects. Configuration errors from a single docblock stay file failures.
+func (c *vitestConfig) planEnvironments(groups []environmentGroup, plan *vitestPlan) {
+	key := sha256.New()
+	notes := slices.Clone(c.notes)
+	c.projects = nil
+	for index, group := range groups {
+		child := group.config
+		if child == c {
+			copy := *c
+			copy.projects = nil
+			child = &copy
+		}
+		c.projects = append(c.projects, child)
 		settings, _ := json.Marshal(child.settings)
-		project := vitestProjectPlan{ID: index + 1, Name: child.projectName, Files: list, Settings: string(settings), Serial: c.serial || child.serial}
+		project := vitestProjectPlan{ID: index + 1, Name: child.projectName, Files: group.files, Settings: string(settings), Serial: c.serial || child.serial}
 		plan.Projects = append(plan.Projects, project)
 		// The watch state is keyed by project and path. Invalidate the
 		// entire selection on edits, removals or reordered projects.
-		_ = json.NewEncoder(key).Encode([]any{project, child.key(), child.domKey()})
+		_ = json.NewEncoder(key).Encode([]any{project, child.key(), child.domKey(), child.environmentError})
 		for _, note := range child.notes {
 			if !slices.Contains(notes, note) {
 				notes = append(notes, note)
@@ -213,5 +292,4 @@ func (c *vitestConfig) planProjects(roots []string, plan *vitestPlan) error {
 	if len(notes) > 0 {
 		plan.Notes = "Not applied by the native engine: " + strings.Join(notes, ", ")
 	}
-	return nil
 }

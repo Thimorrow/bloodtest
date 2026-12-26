@@ -26,19 +26,23 @@ import (
 // setting is either applied, irrelevant to the results, or an error. All of
 // this happens before the first test starts and nothing is retried elsewhere.
 type vitestConfig struct {
-	cwd, root, dir   string
-	env              viteEnv
-	dom              *domProgram
-	domOptions       string
-	sveltePlugin     bool
-	testing          *svelteTesting
-	include, exclude []string
-	includeSource    []string
-	settings         vitestSettings
-	serial           bool
-	notes            []string
-	projectName      string
-	projects         []*vitestConfig
+	cwd, root, dir     string
+	env                viteEnv
+	dom                *domProgram
+	domOptions         string
+	environmentOptions any
+	environmentError   string
+	moduleEntries      map[string]bool
+	sveltePlugin       bool
+	testing            *svelteTesting
+	include, exclude   []string
+	includeSource      []string
+	settings           vitestSettings
+	serial             bool
+	notes              []string
+	projectName        string
+	declaringProject   bool
+	projects           []*vitestConfig
 	vitestCompile
 }
 
@@ -288,6 +292,7 @@ func (r *settingsReader) read(value any) error {
 	}
 	c.PublicDir, c.InlineLimit = filepath.Join(c.root, "public"), 4096
 	c.Client = test.get("environment") == "jsdom"
+	c.environmentOptions = test.get("environmentOptions")
 	if c.Client {
 		c.settings.Env["SSR"] = ""
 	}
@@ -1132,23 +1137,6 @@ func (c *vitestConfig) sources(files []string) []string {
 	return slices.Concat(c.Setup, files)
 }
 
-// Vitest lets a comment select the environment of a single file.
-var environmentComment = regexp.MustCompile(`@(?:vitest|jest)-environment\s+([\w-]+)\b`)
-
-func (c *vitestConfig) foreignEnvironment(src []byte) string {
-	if c == nil {
-		return ""
-	}
-	expected := "node"
-	if c.Client {
-		expected = "jsdom"
-	}
-	if m := environmentComment.FindSubmatch(src); m != nil && string(m[1]) != expected {
-		return string(m[1])
-	}
-	return ""
-}
-
 // A source module can be a test in one isolated VM and a normal dependency
 // in another. Access the test API lazily and only in the actual entry. Leave
 // import.meta.vitest undefined in the bundler's defines so that esbuild's
@@ -1161,6 +1149,9 @@ func sourceGlobal(path string) string {
 const setupEntry = "bloodtest:setup:"
 
 func (c *vitestConfig) setupModule(file string) result {
+	if c.environmentError != "" {
+		return result{info: c.environmentError}
+	}
 	imports, _ := json.Marshal(c.sources([]string{file}))
 	code := "Object.defineProperty(globalThis," + quoteJS(sourceGlobal(file)) + ",{get:()=>require(\"vitest\")});" + "require.sequence(" + string(imports) + ");"
 	return result{code: c.bootstrap(code), info: string(imports), ok: true}
@@ -1426,18 +1417,13 @@ func planVitest(path, root string, roots []string, mode string) (*vitestConfig, 
 		plan.Inputs = []string{}
 	}
 	if err == nil {
-		if len(config.projects) > 0 {
-			err = config.planProjects(roots, &plan)
-			if err == nil {
-				return config, plan
-			}
-			plan.Projects = nil
-		} else {
-			plan.Files, err = config.selectFiles(roots)
+		err = config.planProjects(roots, &plan)
+		if err == nil && len(plan.Projects) > 0 {
+			return config, plan
 		}
 	}
 	if err != nil {
-		plan.Error, plan.Files = err.Error(), []string{}
+		plan.Error, plan.Files, plan.Projects = err.Error(), []string{}, nil
 		return nil, plan
 	}
 	settings, _ := json.Marshal(config.settings)

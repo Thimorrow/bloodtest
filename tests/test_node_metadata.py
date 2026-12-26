@@ -13,9 +13,10 @@ else:
 PROBE = r"""
 import http, {Agent, validateHeaderName, validateHeaderValue} from "node:http";
 import https from "https";
-import {constants} from "http2";
+import {constants as http2Constants} from "http2";
 import {createRequire, isBuiltin, builtinModules} from "node:module";
 import {readFileSync} from "node:fs";
+import constants from "node:constants";
 
 function probe() {
   const agent = new Agent({keepAlive:true, maxSockets:3});
@@ -25,10 +26,12 @@ function probe() {
     agent.protocol, agent.defaultPort, agent.maxSockets, agent.keepAlive,
     agent.getName({host:"site",port:91,localAddress:"here",family:4,socketPath:"/x"}),
     new https.Agent().defaultPort, https.globalAgent.protocol,
-    http.METHODS.includes("PATCH"), http.STATUS_CODES[206], constants.HTTP2_HEADER_PATH,
+    http.METHODS.includes("PATCH"), http.STATUS_CODES[206], http2Constants.HTTP2_HEADER_PATH,
     get("fs").readFileSync === readFileSync, get("fs") === get("node:fs"),
     createRequire(new URL(import.meta.url)).resolve("node:fs"),
     get("module").Module === get("node:module"),
+    Object.isFrozen(constants), constants.O_RDONLY, constants.EACCES, constants.SIGTERM,
+    get("constants") === constants,
     names.map(n => [isBuiltin(n), builtinModules.includes(n)]),
   ];
   agent.destroy();

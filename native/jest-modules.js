@@ -6,6 +6,7 @@ function createJestModules(jest, { links, load, builtin, swap, automock }) {
     esm = new Map(),
     active = new Set();
   let mocks = new Map(),
+    jsonModules = new Map(),
     namespaces = new Map();
   let isolated = false;
   function actual(id) {
@@ -100,7 +101,9 @@ function createJestModules(jest, { links, load, builtin, swap, automock }) {
     return rule === undefined ? automock && Number.isInteger(id) : rule.enabled;
   }
   function external(name) {
-    return name.startsWith("node:") || name.startsWith("bloodtest:jest:virtual:");
+    return (
+      name.startsWith("node:") || name.startsWith("bloodtest:jest:virtual:")
+    );
   }
   function target(index, name) {
     if (external(name)) return name;
@@ -111,7 +114,78 @@ function createJestModules(jest, { links, load, builtin, swap, automock }) {
       throw Error("Cannot resolve Jest module " + name);
     return id;
   }
+  function jsonData(name) {
+    if (jsonModules.has(name)) return jsonModules.get(name);
+    const comma = name.indexOf(",");
+    const [mime, ...parameters] = name.slice(5, comma).toLowerCase().split(";");
+    if (comma < 0 || mime !== "application/json")
+      throw TypeError("Unsupported data module " + mime);
+    let text = decodeURIComponent(name.slice(comma + 1));
+    if (parameters.includes("base64"))
+      text = builtin("node:buffer")
+        .Buffer.from(text, "base64")
+        .toString("utf8");
+    const entry = jsonNamespace(JSON.parse(text));
+    jsonModules.set(name, entry);
+    return entry;
+  }
+  function jsonNamespace(value) {
+    return Object.freeze(
+      Object.create(null, {
+        default: { value, enumerable: true },
+        [Symbol.toStringTag]: { value: "Module" },
+      }),
+    );
+  }
+  // Reject invalid metadata before evaluating the target. JSON is parsed
+  // as data and has a default export only, even when it has a "default" key.
+  async function importWith(index, name, options, loadDynamic) {
+    name = String(name);
+    if (
+      options !== undefined &&
+      (options === null || typeof options !== "object")
+    )
+      throw TypeError("Expected an object for import options");
+    const attributes =
+      options && "with" in options ? options.with : options?.assert;
+    const data = /^data:application\/json(?:;|,)/i.test(name);
+    const json = data || name.endsWith(".json");
+    if (attributes !== undefined) {
+      if (attributes === null || typeof attributes !== "object")
+        throw TypeError("Expected an import attributes object");
+      for (const key of Object.keys(attributes)) {
+        const value = attributes[key];
+        if (typeof value !== "string")
+          throw TypeError("Expected a string import attribute");
+        if (key !== "type")
+          throw Object.assign(
+            TypeError("Unsupported import attribute " + key),
+            { code: "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED" },
+          );
+        if (value !== "json" || !json)
+          throw Object.assign(
+            TypeError(
+              "Module " + name + " is not of type " + JSON.stringify(value),
+            ),
+            { code: "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE" },
+          );
+      }
+    }
+    if (data) return jsonData(name);
+    if (!json) return loadDynamic(name);
+    const id = Object.hasOwn(links[index], name)
+      ? links[index][name]
+      : undefined;
+    if (!Number.isInteger(id) || esm.has(id)) return loadDynamic(name);
+    if (!jsonModules.has(id)) {
+      const value = wants(id) ? mocked(id, rules.get(id)) : load(id);
+      jsonModules.set(id, jsonNamespace(value));
+    }
+    return jsonModules.get(id);
+  }
   function invoke(index, action, name, manual, arg) {
+    if (action === "jsonData") return jsonData(name).default;
+    if (action === "import") return importWith(index, name, manual, arg);
     if (action === "enableAutomock" || action === "disableAutomock") {
       automock = action === "enableAutomock";
       return jest;
@@ -206,6 +280,7 @@ function createJestModules(jest, { links, load, builtin, swap, automock }) {
   function reset() {
     swap();
     mocks = new Map();
+    jsonModules = new Map();
     namespaces = new Map();
     return jest;
   }
@@ -214,13 +289,16 @@ function createJestModules(jest, { links, load, builtin, swap, automock }) {
     if (typeof callback !== "function") throw TypeError("Expected a callback");
     const restore = swap();
     const previous = mocks,
+      previousJSON = jsonModules,
       previousNamespaces = namespaces;
     mocks = new Map();
+    jsonModules = new Map();
     namespaces = new Map();
     isolated = true;
     function finish() {
       restore();
       mocks = previous;
+      jsonModules = previousJSON;
       namespaces = previousNamespaces;
       isolated = false;
     }

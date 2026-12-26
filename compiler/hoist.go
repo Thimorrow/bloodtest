@@ -5,10 +5,34 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/tdewolff/parse/v2"
 	"github.com/tdewolff/parse/v2/js"
 )
+
+// These are graph hints, never runtime property names. Two NULs and an
+// absolute path already represent a compiler probe. A non-path third byte
+// identifies a resolved factory instead. Originals precede replacements
+// so two aliases of one physical module can never hide an importOriginal.
+const (
+	mockReplacement = "\x00\x00+"
+	mockOriginal    = "\x00\x00-"
+)
+
+// A zero-argument arrow never sees the factory's importOriginal argument.
+// Ordinary functions can also access it through arguments. Unknown factory
+// values, rest parameters, partial mocks and spies retain the original graph.
+func replacesModule(factory js.IExpr, code []byte) bool {
+	switch fn := factory.(type) {
+	case *js.ArrowFunc:
+		return len(fn.Params.List) == 0 && fn.Params.Rest == nil
+	case *js.FuncDecl:
+		return len(fn.Params.List) == 0 && fn.Params.Rest == nil &&
+			!bytes.Contains(code, []byte("arguments")) && !bytes.Contains(code, []byte("eval"))
+	}
+	return false
+}
 
 // A module mock must be registered before any importer runs. Keep these
 // graphs in the module loader, where links identify the resolved files.
@@ -45,7 +69,8 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 		bindings["globalThis"] = true // See vitestScope.
 	}
 	var setup, hoisted, rest []js.IStmt
-	var async bool
+	var async, earlyImport bool
+	var originals, replacements []string
 	for _, stmt := range tree.List {
 		decl, ok := stmt.(*js.VarDecl)
 		if !ok || len(decl.List) != 1 {
@@ -97,8 +122,13 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 				name = target
 				args[0].Value = &js.LiteralExpr{TokenType: js.StringToken, Data: []byte(quoteJS(name))}
 			}
-			if err != nil || name == "" || isFramework(name) {
+			if err != nil || name == "" || strings.IndexByte(name, 0) >= 0 || isFramework(name) {
 				return nil, nil, fmt.Errorf("vi.mock requires a literal non-host module name")
+			}
+			if replacesModule(args[1].Value, code) {
+				replacements = append(replacements, mockReplacement+name)
+			} else {
+				originals = append(originals, mockOriginal+name)
 			}
 			if !slices.Contains(imports, name) && !slices.Contains(imports, deferredEdge+name) {
 				// A mock registration alone isn't an import. Its factory must
@@ -118,6 +148,11 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 				async = true
 				call.Args.List = append(args, js.Arg{Value: &js.LiteralExpr{TokenType: js.TrueToken, Data: []byte("true")}})
 			}
+		} else {
+			// A vi.hoisted callback may itself load a dependency before a
+			// later registration. Preserve that evaluation and diagnostic.
+			text := call.String()
+			earlyImport = earlyImport || strings.Contains(text, "require") || strings.Contains(text, "import(")
 		}
 		// The module's own require knows the importer and its dependency slots.
 		method.X = &js.Var{Data: []byte("require")}
@@ -153,6 +188,9 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 		}})
 	}
 	tree.List = append(list, rest[i:]...)
+	if len(replacements) > 0 && !earlyImport {
+		imports = slices.Concat(originals, replacements, imports)
+	}
 	if async && !alreadyAsync {
 		return []byte("require.asyncModule(async () => {\n" + tree.JSString() + "\n});"), imports, nil
 	}

@@ -459,8 +459,8 @@ class Match {
     return new PromiseMatch(match, true);
   }
   check(ok, method, expected) {
-    if (Boolean(ok) === this.neg)
-      throw Error(
+    if (Boolean(ok) === this.neg) {
+      const error = Error(
         "expected " +
           show(this.x) +
           (this.neg ? " not " : " ") +
@@ -468,6 +468,11 @@ class Match {
           " " +
           show(expected),
       );
+      // A Jest failing test may consume assertion failures, never loader
+      // or capability errors. Mock matchers forward the same tracker.
+      this.track?.mismatch?.(error);
+      throw error;
+    }
   }
   toBeInstanceOf(x) {
     this.check(this.x instanceof x, "to be instance of", x.name);
@@ -1015,7 +1020,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "@jest/globals") {
       if (!jestAdapter) {
         jestAdapter = createJest(api, {
-          createJestExpect, createJestMocks, validateCallback, hostTime,
+          createJestExpect, createJestMocks, validateCallback, hostTime, warn: console.warn,
           createJestSnapshots, getFS: () => framework("node:fs"),
           settings: jestSettings, snapshotFormat: jestSettings?.snapshotFormat,
           registry: jestRegistry,
@@ -1078,6 +1083,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "node:dns") return systemModules().dns;
     if (name === "node:dns/promises") return systemModules().dns.promises;
     if (name === "node:url") return urlModule();
+    if (name === "node:querystring")
+      return createQueryString(() => (buffer ??= createBuffer()));
     if (name === "node:buffer")
       return {
         Buffer: (buffer ??= createBuffer()), kMaxLength: 0xffffffff,
@@ -1096,6 +1103,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       return name === "node:fs" ? fs : fs.promises;
     }
     if (name === "node:process") return globalThis.process;
+    if (name === "node:constants") return loadConstants();
     if (name === "node:module")
       return loadModule(
         (id) => {
@@ -1287,6 +1295,10 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
   }
   function initialize(index, module, canAwait, original = false) {
+    // IDs beyond the physical graph are owned by complete Vitest factories.
+    // Never return empty exports if one is reached before registration.
+    if (index >= links.length)
+      throw Error("Cannot load an original module before its vi.mock registration");
     function require(name, dynamic = false) {
       const stub = rstestModules?.find(index, name);
       if (stub) return stub.read();
@@ -1305,6 +1317,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "path",
           "path/posix",
           "url",
+          "querystring",
           "fs",
           "fs/promises",
           "buffer",
@@ -1315,6 +1328,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "stream",
           "stream/promises",
           "stream/web",
+          "constants",
           "zlib",
           "module",
           "http",

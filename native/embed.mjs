@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { METHODS, STATUS_CODES } from "node:http";
 import { constants as http2 } from "node:http2";
 import { builtinModules } from "node:module";
+import constants from "node:constants";
 import { decoderTables } from "./encoding-tables.mjs";
 
 const source = (name) => readFileSync(`native/${name}.js`, "utf8");
@@ -62,7 +63,7 @@ for (const [file, name] of [
   ["ava-snapshots", "createAvaSnapshots"],
   ["deno", "createDeno"],
   ["mocha", "createMocha"],
-  ["url", "createURL"],
+  ["url", "createURLModule"],
   ["path", "createPath"],
   ["buffer", "createBuffer"],
   ["fs", "createFS"],
@@ -73,6 +74,7 @@ for (const [file, name] of [
   ["crypto", "createCrypto"],
   ["async-hooks", "createAsyncHooks"],
   ["perf-hooks", "createPerfHooks"],
+  ["querystring", "createQueryString"],
 ]) {
   library(
     name,
@@ -122,6 +124,7 @@ const tableSource = JSON.stringify(decoderTables()).replace(
 library("loadDecoderTables", "const tables = " + tableSource + "; return () => tables;");
 // Copy the build host's public metadata once. Keep the tables out of the
 // bootstrap and allocate fresh mutable exports for each file.
+library("loadConstants", `"use strict"; return () => Object.freeze(${JSON.stringify(constants)});`);
 library("loadModule", await compact(
   '"use strict";' + source("module") +
   `\nreturn (load, toFilePath) => createModule(${JSON.stringify(builtinModules)}, load, toFilePath);`,
@@ -130,6 +133,11 @@ library("loadHTTP", await compact(
   '"use strict";' + source("http") +
   `\nreturn Events => createHTTP(Events, ${JSON.stringify({METHODS, STATUS_CODES})}, ${JSON.stringify(http2)});`,
 ));
+// Keep Unicode host mappings out of both the bootstrap and ASCII-only URLs.
+library("createIDNA", await compact(
+  '"use strict";' + source("url-idna-data") + "\n" + source("url-idna") + "\nreturn createIDNA;",
+));
+runtime += "\nfunction createURL() { return createURLModule(createIDNA); }\n";
 runtime += "\n" + source("runtime");
 writeFileSync(
   "build/runtime.h",

@@ -11,7 +11,33 @@ function createJestExpect(base, host, guard) {
   ]);
   let snapshots;
   function snapshotFile() {
-    return (snapshots ??= host.createJestSnapshots(host, samples));
+    return (snapshots ??= host.createJestSnapshots(host, samples, mismatch));
+  }
+  // test.failing is deliberately conservative. Invert verified assertion
+  // mismatches only. Missing APIs, malformed snapshots, timeouts and host
+  // errors must never turn an unsupported suite green.
+  let anticipated;
+  function mismatch(error) {
+    anticipated?.add(error);
+    return error;
+  }
+  async function failing(body) {
+    const errors = state.suppressedErrors;
+    const start = errors.length;
+    const known = (anticipated = new WeakSet());
+    let caught = false;
+    try {
+      await body();
+    } catch (error) {
+      if (!known.has(error)) throw error;
+      caught = true;
+    } finally {
+      anticipated = undefined;
+    }
+    const suppressed = errors.splice(start);
+    for (const error of suppressed) if (!known.has(error)) throw error;
+    if (!caught && !suppressed.length)
+      throw Error("Failing test passed even though it was expected to fail");
   }
   function finish(report) {
     try {
@@ -130,7 +156,7 @@ function createJestExpect(base, host, guard) {
         typeof result.message === "function"
           ? result.message()
           : result.message;
-      throw Error(msg ?? "Matcher failed: " + name);
+      throw mismatch(Error(msg ?? "Matcher failed: " + name));
     }
   }
   function run(name, received, args, neg, promise) {
@@ -166,6 +192,8 @@ function createJestExpect(base, host, guard) {
       }
       const match = base(received);
       const target = neg ? match.not : match;
+      if (anticipated)
+        target.track = Object.assign((job) => track(job), { mismatch });
       if (name === "toContain" && typeof received !== "string") {
         // Jest uses strict equality here. In particular NaN is never found.
         target.check(
@@ -209,11 +237,13 @@ function createJestExpect(base, host, guard) {
           const value = new Promise((ok, fail) => then.call(input, ok, fail));
           const check = (v) => run(name, v, args, neg, promise);
           const wrong = (v) => {
-            throw Error(
-              "Expected promise to " +
-                (promise === "rejects" ? "reject" : "resolve") +
-                ", got the opposite with " +
-                show(v),
+            throw mismatch(
+              Error(
+                "Expected promise to " +
+                  (promise === "rejects" ? "reject" : "resolve") +
+                  ", got the opposite with " +
+                  show(v),
+              ),
             );
           };
           return track(
@@ -252,19 +282,52 @@ function createJestExpect(base, host, guard) {
     ]) {
       const create = dest[name];
       dest[name] = (arg) => {
-        const matcher = create(arg);
+        let matcher = create(arg);
+        // Jest treats typeof null as "object" for any(Object) and an
+        // empty arrayContaining sample as a vacuous match.
+        if (name === "any" && arg === Object)
+          matcher = new Asymmetric(
+            name,
+            (value) => typeof value === "object",
+            neg,
+          );
+        if (name === "arrayContaining")
+          matcher = new Asymmetric(
+            name,
+            (value) =>
+              arg.length === 0 ||
+              (Array.isArray(value) &&
+                arg.every((item) => value.some((entry) => equal(entry, item)))),
+            neg,
+          );
         samples.set(matcher, { name, arg, inverse: neg });
         return matcher;
       };
     }
-    dest.arrayOf = (sample) =>
-      new Asymmetric(
+    dest.arrayOf = (sample) => {
+      const matcher = new Asymmetric(
         "arrayOf",
         (value) =>
           Array.isArray(value) && value.every((item) => equal(item, sample)),
         neg,
       );
+      samples.set(matcher, { name: "arrayOf", arg: sample, inverse: neg });
+      return matcher;
+    };
+    const close = dest.closeTo;
+    dest.closeTo = (number, precision = 2) => {
+      if (typeof number !== "number" || typeof precision !== "number")
+        throw TypeError("expect.closeTo requires numbers");
+      const matcher = close(number, precision);
+      samples.set(matcher, {
+        name: "closeTo",
+        arg: number,
+        inverse: neg,
+        precision,
+      });
+      return matcher;
+    };
   }
   expect.not = guard(expect.not, "expect.not");
-  return { expect: guard(expect, "expect"), begin, end, finish };
+  return { expect: guard(expect, "expect"), begin, end, finish, failing };
 }

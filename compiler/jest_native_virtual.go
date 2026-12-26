@@ -144,7 +144,7 @@ func (v *jestCalls) virtualEdges() {
 }
 
 func (v *jestCalls) redirect(call *js.CallExpr) {
-	if len(v.virtual) == 0 || len(call.Args.List) != 1 || call.Args.List[0].Rest {
+	if len(v.virtual) == 0 || len(call.Args.List) == 0 || call.Args.List[0].Rest {
 		return
 	}
 	name := jestRequireName(call)

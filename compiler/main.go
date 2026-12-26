@@ -169,12 +169,6 @@ func transform(path, src string) result {
 		define["__dirname"] = quoteJS(filepath.Dir(path))
 	}
 	config := vitest.Load()
-	if name := config.foreignEnvironment([]byte(src)); name != "" {
-		if name == "jsdom" || name == "happy-dom" {
-			return result{info: "DOM test environment is unsupported: " + name + " in " + path}
-		}
-		return result{info: "The test environment " + name + " is unsupported: " + path}
-	}
 	define = config.scope(define)
 	tsconfig := denoTSConfig(path)
 	// Re-exports and JSX can introduce require calls without an import

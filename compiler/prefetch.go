@@ -24,6 +24,16 @@ func (p *prefetcher) imports(path, info string) {
 		return
 	}
 	dir := filepath.Dir(path)
+	// Register the whole replacement set before scheduling any sibling.
+	// These are hints only: an earlier setup or another file may still load
+	// and compile the actual module on demand.
+	for _, spec := range specs {
+		if name, ok := strings.CutPrefix(spec, mockReplacement); ok {
+			if target := guessModule(dir, name); target != "" {
+				p.seen.Store(target, true)
+			}
+		}
+	}
 	for _, spec := range specs {
 		if strings.HasPrefix(spec, compilerProbe) {
 			continue
@@ -60,7 +70,7 @@ func guessModule(dir, spec string) string {
 	if isFramework(spec) {
 		return ""
 	}
-	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") && !strings.HasPrefix(spec, "/") {
+	if vitest.Load() != nil || (!strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") && !strings.HasPrefix(spec, "/")) {
 		return resolved.get(dir, spec)
 	}
 	base := spec

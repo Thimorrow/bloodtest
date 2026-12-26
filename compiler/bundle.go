@@ -47,8 +47,10 @@ var frameworks = []string{
 	"node:test", "node:assert", "node:assert/strict", "assert/strict", "ava", "mocha",
 	"node:async_hooks", "async_hooks", "node:perf_hooks", "perf_hooks",
 	"node:zlib", "zlib",
+	"node:querystring", "querystring",
 	"node:module", "module", "node:http", "http", "node:https", "https", "node:http2", "http2",
 	"node:stream/web", "stream/web",
+	"node:constants", "constants",
 	"node:timers", "timers", "node:timers/promises", "timers/promises",
 	"node:events", "node:stream", "node:stream/promises", "events", "stream", "stream/promises", "process",
 	"node:net", "net", "node:os", "os", "node:dns", "dns", "node:dns/promises", "dns/promises",
@@ -448,9 +450,7 @@ func (m *inputModule) read() {
 	if src, err := os.ReadFile("/" + m.name); err == nil {
 		m.readable = true
 		m.esModule = bytes.Contains(src, []byte("__esModule"))
-		if c := vitest.Load(); c != nil {
-			m.dom = c.foreignEnvironment(src) != ""
-		} else {
+		if vitest.Load() == nil {
 			m.dom = bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom"))
 		}
 	}
@@ -604,7 +604,11 @@ var batch bundleBatch
 
 //export bt_expect
 func bt_expect(entry *C.char, n C.size_t) {
-	batch.entries = append(batch.entries, C.GoStringN(entry, C.int(n)))
+	path := C.GoStringN(entry, C.int(n))
+	if c := vitest.Load(); c != nil && c.moduleEntries[path] {
+		return
+	}
+	batch.entries = append(batch.entries, path)
 }
 
 func (b *bundleBatch) build(entry string) *bundle {
@@ -701,8 +705,8 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	if nativeJest.Load().modules() {
 		return nil // Per-file setup phases and Jest moduleNameMapper use graph slots.
 	}
-	if config := vitest.Load(); config != nil && config.Tsconfig {
-		return nil // Only the module loader resolves these mappings.
+	if config := vitest.Load(); config != nil && (config.Tsconfig || config.environmentError != "" || config.moduleEntries[path]) {
+		return nil // The module loader handles mapped, mocked and invalid entries.
 	}
 	b := loadBundle(path)
 	if b == nil {

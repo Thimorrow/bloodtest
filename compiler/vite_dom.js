@@ -37,8 +37,24 @@ function installDOM(host, load, options) {
     }
   }
 
+  // webidl-conversions reads SharedArrayBuffer.prototype while jsdom loads.
+  // Some JSC builds support real shared Wasm memory without exposing the
+  // constructor globally. Keep it local to the project's jsdom bundle.
+  function sharedBuffers() {
+    if (typeof globalThis.SharedArrayBuffer === "function")
+      return globalThis.SharedArrayBuffer;
+    try {
+      const { buffer } = new WebAssembly.Memory({ initial: 0, maximum: 1, shared: true });
+      if (Object.prototype.toString.call(buffer) === "[object SharedArrayBuffer]")
+        return buffer.constructor;
+    } catch {
+      // Older JSC builds may reject shared Wasm memories altogether.
+    }
+    return undefined;
+  }
+
   const module = { exports: {} };
-  load(module, module.exports, offline);
+  load(module, module.exports, offline, sharedBuffers());
   const { JSDOM, VirtualConsole } = module.exports;
   const virtualConsole = new VirtualConsole();
   // jsdom reports event handler exceptions outside dispatchEvent(). Sending

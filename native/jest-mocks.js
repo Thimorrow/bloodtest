@@ -1,11 +1,27 @@
 // The framework handle is local to this file. The call log and timer queue
 // belong to the VM so that the ordinary spy matchers see the very same calls.
-function createJestMocks(mocks, guard, setTimeoutLimit, defaults, registry) {
+function createJestMocks(
+  mocks,
+  guard,
+  setTimeoutLimit,
+  defaults,
+  registry,
+  warn,
+) {
   const base = mocks.jest;
   const restorers = new Set();
   const replaced = new WeakMap();
+  const accessors = new WeakMap();
   function decorate(mock) {
     if (Object.hasOwn(mock, "withImplementation")) return mock;
+    const details = mocks.load().states.get(mock);
+    if (!details.vitest) {
+      details.defaultName = details.name = "jest.fn()";
+      Object.defineProperty(mock, "name", {
+        value: "mockConstructor",
+        configurable: true,
+      });
+    }
     Object.defineProperties(mock, {
       _isMockFunction: { value: true },
       withImplementation: {
@@ -95,17 +111,31 @@ function createJestMocks(mocks, guard, setTimeoutLimit, defaults, registry) {
     if (base.isMockFunction(d[access])) return d[access];
     const spy = decorate(base.fn(d[access]));
     const other = access === "get" ? "set" : "get";
-    const original = Object.getOwnPropertyDescriptor(object, key);
+    let keys = accessors.get(object);
+    if (!keys) accessors.set(object, (keys = new Map()));
+    const record = keys.get(key) ?? {
+      own: Object.getOwnPropertyDescriptor(object, key),
+      original: d,
+    };
     Object.defineProperty(object, key, { ...d, [access]: spy });
-    // Preserve a second spy installed on the other half of the descriptor.
+    keys.set(key, record);
+    record[access] = spy;
+    // Keep the first descriptor until both halves are restored. An
+    // inherited accessor should not leave an own property behind.
     function restore() {
       if (!restorers.delete(restore)) return;
-      const current = Object.getOwnPropertyDescriptor(object, key);
-      if (!original && current?.[other] === d[other]) {
-        if (!Reflect.deleteProperty(object, key))
-          throw Error("Cannot restore " + String(key));
-      } else
-        Object.defineProperty(object, key, { ...d, [other]: current?.[other] });
+      delete record[access];
+      if (record[other]) {
+        Object.defineProperty(object, key, {
+          ...record.original,
+          [other]: record[other],
+        });
+        return;
+      }
+      keys.delete(key);
+      if (record.own) Object.defineProperty(object, key, record.own);
+      else if (!Reflect.deleteProperty(object, key))
+        throw Error("Cannot restore " + String(key));
     }
     restorers.add(restore);
     spy.mockRestore = () => {
@@ -155,7 +185,18 @@ function createJestMocks(mocks, guard, setTimeoutLimit, defaults, registry) {
     mocks.vi.useFakeTimers({ now, loopLimit: timerLimit ?? 100000, toFake });
     return jest;
   }
+  function enabled(name) {
+    if (mocks.vi.isFakeTimers()) return true;
+    warn(
+      "jest." +
+        name +
+        "() was called without fake timers. Call jest.useFakeTimers() first.",
+    );
+    return false;
+  }
   function advance(steps, async) {
+    if (!enabled("advanceTimersToNextTimer"))
+      return async ? Promise.resolve() : jest;
     if (!Number.isSafeInteger(steps) || steps < 0)
       throw RangeError("Expected a non-negative timer count");
     const timers = mocks.timers();
@@ -191,14 +232,21 @@ function createJestMocks(mocks, guard, setTimeoutLimit, defaults, registry) {
     },
     now: () => Date.now(),
     useFakeTimers,
-    getTimerCount: mocks.vi.getTimerCount,
+    getTimerCount: () =>
+      enabled("getTimerCount") ? mocks.vi.getTimerCount() : 0,
+    runAllImmediates() {
+      throw TypeError(
+        "`jest.runAllImmediates()` is only available when using legacy fake timers.",
+      );
+    },
     getRealSystemTime: mocks.vi.getRealSystemTime,
     runOnlyPendingTimers() {
-      mocks.timers().pending(true, false);
+      if (enabled("runOnlyPendingTimers")) mocks.timers().pending(true, false);
       return jest;
     },
     async runOnlyPendingTimersAsync() {
-      await mocks.timers().pending(true, true);
+      if (enabled("runOnlyPendingTimersAsync"))
+        await mocks.timers().pending(true, true);
     },
     advanceTimersToNextTimer: (steps = 1) => advance(steps, false),
     advanceTimersToNextTimerAsync: (steps = 1) => advance(steps, true),
@@ -211,13 +259,13 @@ function createJestMocks(mocks, guard, setTimeoutLimit, defaults, registry) {
     "setSystemTime",
   ]) {
     api[name] = (...args) => {
-      mocks.vi[name](...args);
+      if (name === "useRealTimers" || enabled(name)) mocks.vi[name](...args);
       return jest;
     };
   }
   for (const name of ["advanceTimersByTimeAsync", "runAllTimersAsync"]) {
     api[name] = async (...args) => {
-      await mocks.vi[name](...args);
+      if (enabled(name)) await mocks.vi[name](...args);
     };
   }
   const jest = guard(api, "jest");

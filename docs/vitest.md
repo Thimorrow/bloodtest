@@ -1,0 +1,85 @@
+# Running Vitest projects natively
+
+From the project directory, run `bloodtest --framework vitest --json`. Bloodtest discovers a local `vitest.config.*` or `vite.config.*`, or uses Vitest defaults when neither exists. An explicit `--config` requires a readable configuration. A broken configuration or failing test ends the native run with a nonzero exit code.
+
+Bloodtest uses its linked esbuild compiler and an isolated JavaScriptCore environment per test file. The JSON report identifies this path as `"engine":"blood"`. No Node executable, Vitest process or Vite server is started. The project still needs its application dependencies and any compilers or DOM packages used by the tests. Run only trusted projects.
+
+| Command | Effect |
+| --- | --- |
+| `bloodtest --framework vitest src` | Run matching files under `src`, with default discovery if no configuration exists. |
+| `bloodtest --config . --watch` | Require a local configuration and rerun affected files and outstanding failures on edits. |
+| `bloodtest --config packages/web --serial` | Use that directory as the working directory and execute files one at a time. |
+| `bloodtest --config vitest.config.ts --mode qa -t login` | Keep the current working directory, read the named configuration and select test names containing `login`. |
+
+Use `--stdin --json` to request a fresh run for each newline. Do not combine configured Vitest runs with `--project`, `--hot`, `--no-isolate`, `--hybrid` or `--blood`.
+
+## A small example
+
+Save this configuration as `vitest.config.ts`.
+
+```ts
+import { defineConfig } from "vitest/config"
+
+export default defineConfig({
+  resolve: { alias: { "@": import.meta.dirname + "/src" } },
+  test: {
+    env: { CHANNEL: "test" },
+    projects: [
+      { extends: true, test: { name: "logic", include: ["src/**/*.test.ts"] } },
+      { extends: true, test: { name: "views", include: ["src/**/*.spec.ts"], environment: "jsdom" } },
+    ],
+  },
+})
+```
+
+With jsdom installed in the project, these two files exercise separate environments in one invocation.
+
+```ts
+// src/channel.test.ts
+import { expect, test } from "vitest"
+
+test("logic runs on the server", () => {
+  expect(import.meta.env.SSR).toBe(true)
+  expect(process.env.CHANNEL).toBe("test")
+  expect(typeof document).toBe("undefined")
+})
+```
+
+```ts
+// src/button.spec.ts
+import { expect, test } from "vitest"
+
+test("click", () => {
+  const button = document.createElement("button")
+  button.addEventListener("click", () => { button.textContent = "Saved" })
+  button.click()
+  expect(button.textContent).toBe("Saved")
+})
+```
+
+Run `bloodtest --config . --json`. The report should show two files, two passes, zero failures and zero skips. To check failure reporting, change the text assigned by the listener and leave the expectation intact. The error starts with `[views]`.
+
+## Configuration and discovery
+
+The native reader understands declarative configuration, local imports, object spreads, `defineConfig`, `defineProject`, `mergeConfig`, path helpers and individual environment lookups. A directory argument searches for Vitest configuration before Vite configuration. A file argument keeps the caller's working directory. Use `root`, `test.dir`, `test.include`, `test.exclude` and `test.includeSource` to control discovery. Explicit file and directory arguments narrow that selection. Every requested path must match at least one selected file.
+
+- `test.projects` accepts inline definitions, project directories, Vite or Vitest configuration files and glob patterns with exclusions. The runner validates all projects before executing tests. A file included in two projects counts twice, with separate setup, module state, aliases and environment. Use `extends: true` for explicit inheritance across Vitest versions. Without an installed Vitest package, the native reader uses Vitest 5 defaults.
+- Setup files execute in order in each fresh test environment. Imported test APIs work without globals. Set `test.globals` to expose them globally. Test and hook timeouts remain subject to the native host's execution limits.
+- Vite mode defaults to `test`. The loader reads `.env`, `.env.local` and their mode-specific variants from the configured `envDir`. Keep secrets outside `envPrefix` (normally `VITE_`). Values explicitly selected by `loadEnv`, `test.env` or `define` can also reach the tests. Runtime environment values are passed separately from compiled scripts.
+- A file can select `node` or `jsdom` with `// @vitest-environment jsdom` or the corresponding Jest comment. A single-line JSON object following `@vitest-environment-options` replaces the configured options for that file. An imported helper's comment does not change the entry's environment.
+
+## Modules and components
+
+The configured loader handles aliases, custom extensions, dependency deduplication, separate client and server export conditions, root-relative paths, public assets, JSON and CSS modules. CSS processing is disabled. Imports using `?raw` read UTF-8 text. Media imports support URLs and explicit `?inline` or `?no-inline` selection. Linked files outside the project root can have `/@fs/` URLs.
+
+Use literal patterns with `import.meta.glob`. For example, `import.meta.glob(["./messages/*.txt", "!./messages/draft.txt"], { eager: true, query: "?raw", import: "default" })` loads a map of strings. Lazy imports, named exports, aliases, `base` and `exhaustive` are supported. Watch mode tracks directories so a new matching file can change a previously empty result.
+
+A source file using `import.meta.vitest` needs a matching `test.includeSource` pattern. The API is visible in the selected entry only. Top-level await works in test entries, setup files and dynamically imported modules. A synchronous load cannot consume an unfinished asynchronous module.
+
+The runner recognizes common React, Svelte, Svelte Testing Library and TypeScript path-mapping plugin declarations. For component tests install the project's Svelte 5 compiler, jsdom and testing dependencies locally. The Svelte plugin enables runes in names such as `Counter.svelte.test.ts`. The Node environment also exposes web events and abort signals. The jsdom environment uses its own document, selectors, events and storage. Mock network requests.
+
+Use `vi.hoisted` for synchronous values, and `vi.mock` with a literal path or `import("./module")`. A full replacement can avoid compiling the original dependency tree. An earlier setup import, an `importOriginal` callback or `{ spy: true }` keeps the real module available. An unresolved target, failed factory or failed assertion is still an error.
+
+## Boundaries
+
+Check stderr for configuration options that affect presentation or retries. Use the project's own runner for real browsers, networked integration setups, arbitrary Vite plugins, global setup, custom preprocessors, coverage and snapshot updates. The native runner rejects unsupported behavior that could change test results. `--project` is an explicit choice and may run package-manager scripts.

@@ -22,6 +22,7 @@ func (c *jestConfig) esmImporter(file string) bool {
 
 func (v *jestCalls) needsInterop(code []byte) bool {
 	return v.config.esmImporter(v.importer) && (bytes.Contains(code, []byte("createRequire")) ||
+		bytes.Contains(code, []byte("import(")) || bytes.Contains(code, []byte("data:application/json")) ||
 		bytes.Contains(code, []byte("__toESM")) && bytes.Contains(code, []byte(".cjs")))
 }
 
@@ -38,6 +39,7 @@ func jestRequireName(x js.IExpr) string {
 }
 
 type jestInterop struct {
+	attributes          bool
 	toESM, hosts, local map[*js.Var]bool
 	edges               map[string]string
 }
@@ -68,6 +70,10 @@ func (v *jestCalls) interopBindings(tree *js.AST) {
 		local: map[*js.Var]bool{}, edges: map[string]string{},
 	}
 	v.interop = i
+	v.imports = slices.DeleteFunc(v.imports, func(edge string) bool {
+		name := strings.TrimPrefix(edge, deferredEdge)
+		return jestDataJSON(name) && !strings.HasSuffix(name, requireSuffix)
+	})
 	self := url.URL{Scheme: "file", Path: v.importer}
 	for _, stmt := range tree.List {
 		decl, ok := stmt.(*js.VarDecl)
@@ -102,6 +108,9 @@ func (v *jestCalls) interopBindings(tree *js.AST) {
 // A caller may retain the require function or reassign a variable holding
 // it. Preserve its builtin resolution and load only statically known edges.
 func (v *jestCalls) emitLocal(out *bytes.Buffer) {
+	if v.interop != nil && v.interop.attributes {
+		fmt.Fprintf(out, "\nfunction %sImport(name, options) { return require.jestModule(\"import\", name, options, require.dynamic); }\n", v.helper)
+	}
 	if v.interop == nil || len(v.interop.local) == 0 {
 		return
 	}

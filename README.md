@@ -76,18 +76,16 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 
 ### Vitest configuration in the native runner
 
-Use `bloodtest --config .` to discover a local Vitest or Vite configuration and run the matching tests in isolated JavaScriptCore environments. Use `bloodtest --config vitest.config.ts --json src` to select a configuration file and narrow its test list. A directory changes the working directory for the run. A file keeps the caller's working directory. Both forms support `--serial`, `--watch`, `--stdin` and name filtering.
+Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment. The report shows `"engine":"blood"`. No Node or Vitest process is started.
 
-Bloodtest reads a static subset of configuration expressions, including local imports, object spreads, `defineConfig`, `mergeConfig`, path helpers and individual environment variable reads. Only use trusted configurations. Setup files run in order before each test file. Supported options include include and exclude patterns, aliases, globals, environment overrides, JSON definitions, hook ordering, timeouts and mock resets. The host still enforces its own execution limits. Test environment values are passed to the VM separately from the compiled code.
-
-The configured loader supports root-relative assets, public directories, CSS module class names with CSS processing disabled, server export conditions and custom extensions. It reads Vite environment files for the selected mode. Variables matching `envPrefix` (by default `VITE_`) and selected values from `loadEnv` can reach the tests. Keep secrets outside those prefixes. Source tests using `import.meta.vitest` require `test.includeSource`.
-
-The compiler recognizes basic React, Svelte, Svelte Testing Library and TypeScript path-mapping plugin declarations. With `test.environment: "jsdom"`, the native runner embeds the project's installed jsdom package. This supports local component rendering and DOM events. Network access, browser script execution and arbitrary Vite plugins are unsupported. Multi-project runs and global setup still require the project runner. Check stderr for options that do not apply.
+The configured loader supports multiple test projects, setup files, aliases, environment files, assets, CSS module class names and `import.meta.glob`. It can render Svelte 5 components with the project's installed compiler and jsdom. See [Native Vitest](docs/vitest.md) for a runnable example, file-level environments, module mocks, watch behavior and limits.
 
 | Option | Behavior |
 | --- | --- |
 | `--blood` | Experimental BloodJS interpreter for a single run. Supports paths, `--json`, `--serial` and name filters. |
 | `--hybrid` | Choose an engine per file before execution. Supports the same options as `--blood` and runs files in parallel unless given `--serial`. |
+| `--framework vitest` | Use native Vitest discovery with an optional configuration. |
+| `--mode NAME` | Select the Vite environment mode with `--framework vitest` or `--config`. Defaults to `test`. |
 | `--framework NAME` | Select `mocha`, `jest`, `rstest`, `bun` or `deno` globals for an isolated JavaScriptCore run. Direct framework imports also work with `--native`. |
 | `--watch` | Run once, then react to edits. Native mode reruns affected files and outstanding failures. |
 | `--hot` | Reuse each file's JavaScript environment. Changes to globals and prototypes can survive a rerun. |
@@ -102,22 +100,22 @@ The compiler recognizes basic React, Svelte, Svelte Testing Library and TypeScri
 
 In native `--watch` and `--stdin` sessions, Bloodtest prepares one clean JavaScriptCore environment while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for that environment to be ready. Only `--hot` keeps a file's globals between runs.
 
-Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for DOM environments, snapshot updates, coverage and custom setup scripts.
+Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates, coverage and global setup.
 
 Relative Vite asset imports work with `--native`, `--blood` and `--hybrid`. Use `import text from "./message.po?raw"` for UTF-8 data and `import url from "./image.png?url"` for a URL rooted at the working directory. URL imports must stay under that root. Assets are tracked separately from ordinary imports of the same file.
 
 ### Native compatibility
 
-The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each API with an empty executable search path. It checks all 16 expected failures after a change, then all 80 passes after repair. JavaScriptCore covers all eight adapters. BloodJS also runs the Bun, Vitest, Jest and Rstest forms. This covers common APIs. Framework plugins, reporters and configuration still need their own runner.
+The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each API with an empty executable search path. It checks all 16 expected failures after a change, then all 80 passes after repair. JavaScriptCore covers all eight adapters. BloodJS also runs the Bun, Vitest, Jest and Rstest forms. This covers common APIs. Custom reporters and unsupported plugins still need the project runner.
 
 | Test source | Native support |
 | --- | --- |
-| Bun, Vitest, Jest globals and Rstest | Registration, hooks, parameterized tests, common matchers and promise assertions. Includes Bun mocks, Jest spies, Vitest environment and global stubs, and synchronous top-level `vi.hoisted` and `vi.mock` factories for resolvable modules. |
+| Bun, Vitest, Jest globals and Rstest | Registration, hooks, parameterized tests, common matchers and promise assertions. Includes Bun mocks, Jest spies, Vitest environment and global stubs, synchronous `vi.hoisted` values and synchronous or asynchronous `vi.mock` factories for resolvable modules. |
 | Node | `node:test` registration, contexts, nested tests, plans, common mocks and hooks, plus a subset of `node:assert` and `node:assert/strict`. |
 | Mocha | BDD and TDD imports and globals, `done`, suite and test hooks, context, timeouts, retries and pending tests. |
 | AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration, steps, hooks, timeouts and pending timer checks. Deno permission changes, AVA workers and remote imports are unsupported. |
 
-Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with a five-second queue limit, text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter includes SHA digests, HMAC-SHA256, byte comparisons, random bytes and UUIDs. The Web Crypto subset includes `getRandomValues`, `randomUUID` and `subtle.digest`.
+Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with a five-second queue limit, text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers, `EventTarget`, custom and message events, and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter includes SHA digests, HMAC-SHA256, byte comparisons, random bytes and UUIDs. The Web Crypto subset includes `getRandomValues`, `randomUUID` and `subtle.digest`.
 
 The Node adapter also handles `EventEmitter`, `process.nextTick`, in-memory readable and writable streams, transforms, pipes, async iteration and the promise versions of `pipeline` and `finished`. It can convert between Node and web readable streams. Web writers, stream composition, `Readable.map` and `Readable.filter` are unsupported. Buffer operations include concatenation, comparison, UTF-8, UTF-16LE, Latin-1, ASCII, hex and base64.
 

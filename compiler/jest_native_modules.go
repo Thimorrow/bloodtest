@@ -131,6 +131,9 @@ func (v *jestCalls) Enter(n js.INode) js.IVisitor {
 		return v
 	}
 	v.redirect(call)
+	if v.attributeCall(call) {
+		return v
+	}
 	method, ok := call.X.(*js.DotExpr)
 	if !ok || method.Optional || !v.owns(method.X) {
 		return v

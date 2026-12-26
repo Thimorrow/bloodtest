@@ -1,0 +1,97 @@
+namespace bloodjs
+
+// A Bun callback owns its jobs until it settles. Only modules importing
+// bun:test or opting in with --framework bun see these names. Locals win.
+fn Machine.bun_environment(mut vm: Machine, m: Module, parent: u64) -> u64 fails { Issue } {
+    if !vm.bun.explicit {
+        let used = for imp in m.imports { if imp.source == "bun:test" { break true } } else { false }
+        if !used { return parent }
+    }
+    let scope = vm.enter(parent, 0)?
+    for name in ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "queueMicrotask", "process"] {
+        vm.define(scope, name, Slot { value: builtin("bun.$name") })?
+    }
+    scope
+}
+
+fn Machine.bun_timer(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if !vm.bun.running { fail Issue { line, message: "Bun timers require a running callback" } }
+    if name == "bun.clearTimeout" || name == "bun.clearImmediate" {
+        if args.is_empty() || args[0].kind != Kind.Number { return Value {} }
+        vm.spend_steps(vm.bun.events.timers.len(), line)?
+        for i in 0..vm.bun.events.timers.len() {
+            if vm.bun.events.timers[i].at >= 3 && vm.bun.events.timers[i].id.to_f64() == args[0].number {
+                let _ = vm.bun.events.timers.swap_remove(i) ?? return Value {}
+                break
+            }
+        }
+        return Value {}
+    }
+    if args.is_empty() || !((args[0].kind == Kind.Function && !p.nodes[args[0].index].asynchronous()) ||
+        (args[0].kind == Kind.Builtin && args[0].text == "bun.done")) {
+        fail Issue { line, message: "Bun timers require a synchronous callback or done" }
+    }
+    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending Bun timers" } }
+    let timer = name == "bun.setTimeout"
+    let micro = name == "bun.queueMicrotask"
+    let tick = name == "bun.nextTick"
+    let first = if micro { args.len() } else if timer && args.len() > 1 { 2u64 } else { 1u64 }
+    let delay = if timer && args.len() > 1 { args[1].numeric(line)? } else { 0.0 }
+    let wait = if delay >= 1.0 && delay <= 2147483647.0 { delay.trunc().to_u64() } else { 1u64 }
+    // nextTick runs ahead of microtasks at the end of a synchronous turn.
+    // A nextTick created by an await continuation follows that microtask turn.
+    let now = std.perf.now_ns()
+    let at = if tick { if vm.bun.resumed { 2u64 } else { 0u64 } }
+        else if micro { 1u64 } else if !timer { 3u64 } else { now + wait * 1000000 }
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+    vm.bun.events.next += 1
+    let id = vm.bun.events.next
+    vm.charge(192 + 72 * (args.len() - first), line)?
+    vm.bun.events.timers.push(MochaTimer { id, at, callback: args[0].clone(), args: args.slice(first, args.len()) })
+    if micro || tick { Value {} } else { number(id.to_f64()) }
+}
+
+priv fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let job = vm.bun.events.timers.swap_remove(index) ?? fail Issue { line, message: "Invalid Bun timer queue" }
+    let resumed = vm.bun.resumed
+    vm.bun.resumed = false
+    defer { vm.bun.resumed = resumed }
+    let result = vm.call(p, job.callback, job.args, line)?
+    if (result.kind == Kind.Object || result.kind == Kind.Namespace) && vm.heap[result.index].property("then").is_some() {
+        fail Issue { line, message: "Bun timer thenables are unsupported" }
+    }
+}
+
+// The continuation itself is a microtask. Do not drain a second generation
+// of queued microtasks ahead of it. Timer deadlines cannot overtake it.
+fn Machine.bun_checkpoint(mut vm: Machine, p: Program, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let fence = vm.bun.events.next
+    while !vm.bun.events.timers.is_empty() {
+        vm.spend_steps(vm.bun.events.timers.len(), line)?
+        let index = vm.bun.events.earliest()
+        let at = vm.bun.events.timers[index].at
+        if at > 1 || (at == 1 && vm.bun.events.timers[index].id > fence) { break }
+        vm.bun_dispatch(p, index, line)?
+    }
+    vm.bun.resumed = true
+}
+
+fn Machine.bun_drain(mut vm: Machine, p: Program, start: u64, timeout: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let deadline = if timeout == 0 { std.u64.MAX } else { start + timeout * 1000000 }
+    while !vm.bun.events.timers.is_empty() {
+        vm.spend_steps(vm.bun.events.timers.len(), line)?
+        let index = vm.bun.events.earliest()
+        let at = vm.bun.events.timers[index].at
+        if at >= 3 && (vm.bun.token == 0 || vm.bun.settled) {
+            fail Issue { line, message: "A pending Bun timer needs a matching done() callback" }
+        }
+        let wake = if at > deadline { deadline } else { at }
+        let now = std.perf.now_ns()
+        if wake > vm.bun.events.limit || now > vm.bun.events.limit {
+            fail Issue { line, message: "Bun timer queue exceeded the five-second file limit" }
+        }
+        if wake > now { std.time.sleep(std.time.nanos(wake - now)) }
+        if std.perf.now_ns() >= deadline { fail Issue { line, message: "Bun callback timed out after ${timeout}ms" } }
+        vm.bun_dispatch(p, index, line)?
+    }
+}

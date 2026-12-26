@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -54,6 +55,25 @@ func loadDOM(entry string) (*domProgram, error) {
 		return d, nil
 	}
 	offline := api.Plugin{Name: "jsdom-offline", Setup: func(build api.PluginBuild) {
+		// jsdom 27 reads the user-agent stylesheet relative to the helper's
+		// own directory. Keep CommonJS paths per module, including in symlinks.
+		build.OnLoad(api.OnLoadOptions{Filter: `/jsdom/.*\.c?js$`, Namespace: "file"}, func(a api.OnLoadArgs) (api.OnLoadResult, error) {
+			raw, err := os.ReadFile(a.Path)
+			if err != nil {
+				return api.OnLoadResult{}, err
+			}
+			code, dir := string(raw), filepath.Dir(a.Path)
+			result := api.OnLoadResult{Contents: &code, Loader: api.LoaderJS, ResolveDir: dir}
+			if strings.Contains(code, "__dirname") || strings.Contains(code, "__filename") {
+				transformed := api.Transform(code, api.TransformOptions{
+					Sourcefile: a.Path, Target: api.ESNext, LogLevel: api.LogLevelSilent,
+					Define: map[string]string{"__dirname": quoteJS(dir), "__filename": quoteJS(a.Path)},
+				})
+				result.Errors = transformed.Errors
+				code = string(transformed.Code)
+			}
+			return result, nil
+		})
 		build.OnResolve(api.OnResolveOptions{Filter: `/helpers/http-request(\.js)?$`}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
 			if strings.Contains(a.Importer, "/jsdom/lib/jsdom/") {
 				return api.OnResolveResult{External: true, Path: "bloodtest:http-request"}, nil
@@ -62,11 +82,18 @@ func loadDOM(entry string) (*domProgram, error) {
 		})
 	}}
 	out := api.Build(api.BuildOptions{
-		EntryPoints: []string{entry}, Bundle: true, Write: false, Metafile: true,
+		// A separate CommonJS entry keeps jsdom's "use strict" directive
+		// in its own module. CSSOM also contains non-strict CommonJS code.
+		Stdin:  &api.StdinOptions{Contents: "module.exports = require(" + quoteJS(entry) + ")", ResolveDir: "/"},
+		Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", Charset: api.CharsetASCII, Platform: api.PlatformNode,
 		Format: api.FormatCommonJS, Target: api.ESNext, TsconfigRaw: "{}", LogLevel: api.LogLevelSilent,
 		External: []string{"canvas", "ws", "form-data", "http-proxy-agent", "https-proxy-agent", "./xhr-sync-worker.js"},
 		Plugins:  []api.Plugin{offline}, LegalComments: api.LegalCommentsNone, MinifyWhitespace: true,
+		// Prefer browser-safe exports when the DOM's dependencies offer them
+		// (e.g. lru-cache without Node's diagnostics channels). Preserve esbuild's
+		// implicit module condition. Application imports use their own settings.
+		Conditions: []string{"browser", "module"},
 		// Testing Library recognizes DOM nodes by their constructor names.
 		KeepNames: true,
 	})
@@ -80,8 +107,17 @@ func loadDOM(entry string) (*domProgram, error) {
 	d := &domProgram{entry: entry, code: string(out.OutputFiles[0].Contents), stamps: map[string]string{}}
 	d.key = fmt.Sprintf("%x", sha256.Sum256(out.OutputFiles[0].Contents))
 	d.lines = strings.Count(domAdapter, "\n") + strings.Count(d.code, "\n") + 3
+	// jsdom 27 reads this CSS file at runtime, outside esbuild's metafile.
+	// Its stamp must also invalidate an otherwise unchanged DOM program.
+	stylesheet := filepath.Join(filepath.Dir(entry), "jsdom/browser/default-stylesheet.css")
+	if exists(stylesheet) {
+		inputs = append(inputs, stylesheet)
+	}
 	// Include package manifests and directory entries in the watch checks.
 	for _, path := range inputs {
+		if path == "/<stdin>" {
+			continue
+		}
 		d.stamps[path] = ""
 		for dir := filepath.Dir(path); dir != "/"; dir = filepath.Dir(dir) {
 			if _, ok := d.stamps[dir]; ok {
@@ -96,6 +132,9 @@ func loadDOM(entry string) (*domProgram, error) {
 	}
 	for path := range d.stamps {
 		d.stamps[path] = readStamp(path).text
+		if path == stylesheet {
+			d.key += fmt.Sprintf(":%x", d.stamps[path])
+		}
 		d.inputs = append(d.inputs, path)
 	}
 	slices.Sort(d.inputs)
@@ -161,7 +200,7 @@ func (c *vitestConfig) bootstrap(script string) string {
 	if c == nil || c.dom == nil {
 		return script
 	}
-	return "(()=>{" + domAdapter + "\ninstallDOM(require,function(module,exports,require){" + c.dom.code + "\n}," + c.domOptions + ");})();\n" + script
+	return "(()=>{" + domAdapter + "\ninstallDOM(require,function(module,exports,require,SharedArrayBuffer){" + c.dom.code + "\n}," + c.domOptions + ");})();\n" + script
 }
 
 func (c *vitestConfig) domKey() string {

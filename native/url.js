@@ -1,6 +1,8 @@
 // This factory runs only when a test first requests a URL API. Parsing a
 // file URL is separate from permission to convert it to a local POSIX path.
-function createURL() {
+function createURLModule(loadIDNA) {
+  let unicode;
+  const idna = () => (unicode ??= loadIDNA());
   const text = (value) => `${value}`.replace(/[\ud800-\udfff]/gu, "\ufffd");
   const escape = (c) =>
     "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0");
@@ -240,8 +242,10 @@ function createURL() {
 
   function hostname(raw, protocol) {
     if (raw.startsWith("[")) return ipv6(raw);
-    if (/[\0\t\n\r #\/:<>?@\[\\\]^|]/.test(raw)) reject();
-    if (!special(protocol)) return encode(raw, /[\0-\x1f\x7f-\u{10ffff}]/gu);
+    if (!special(protocol)) {
+      if (/[\0\t\n\r #\/:<>?@\[\\\]^|]/.test(raw)) reject();
+      return encode(raw, /[\0-\x1f\x7f-\u{10ffff}]/gu);
+    }
     if (!raw && protocol === "file:") return "";
     if (raw.includes("%")) {
       try {
@@ -251,8 +255,11 @@ function createURL() {
         throw error;
       }
     }
-    if (/[^\x00-\x7f]/.test(raw)) reject();
-    const domain = raw.toLowerCase();
+    // The URL Standard takes the non-strict ASCII path even if a literal
+    // xn-- label would fail Unicode validation. Ordinary URLs load no tables.
+    const domain = /[^\x00-\x7f]/.test(raw)
+      ? idna().toASCII(raw)
+      : raw.toLowerCase();
     if (!domain || /[\0- #%\/:<>?@\[\\\]^|\x7f]/.test(domain)) reject();
     if (protocol === "file:" && domain === "localhost") return "";
     return ipv4(domain);
@@ -460,8 +467,12 @@ function createURL() {
   }
 
   const initialized = Symbol("parsed URL");
+  let readURL;
   class URL {
     #url;
+    static {
+      readURL = (input) => input.#url;
+    }
     #params;
     constructor(input, base = undefined) {
       this.#url = input === initialized ? base : parse(arguments);
@@ -592,6 +603,92 @@ function createURL() {
     }
   }
 
+  function domain(args, unicode) {
+    if (!args.length)
+      throw Object.assign(
+        TypeError('The "domain" argument must be specified'),
+        {
+          code: "ERR_MISSING_ARGS",
+        },
+      );
+    const input = clean(text(args[0])).split(/[\/\\?#]/, 1)[0];
+    try {
+      const host = hostname(input, "http:");
+      return unicode ? unicodeHost(host) : host;
+    } catch (error) {
+      if (error === invalid) return "";
+      throw error;
+    }
+  }
+  function domainToASCII(value) {
+    return domain(arguments, false);
+  }
+  function domainToUnicode(value) {
+    return domain(arguments, true);
+  }
+  function unicodeHost(host) {
+    return host.includes("xn--") ? idna().toUnicode(host) : host;
+  }
+
+  function invalidType(name, type) {
+    return Object.assign(
+      TypeError('The "' + name + '" argument must be ' + type),
+      {
+        code: "ERR_INVALID_ARG_TYPE",
+      },
+    );
+  }
+
+  // This adapter accepts WHATWG URLs. Keep empty '?' and '#' delimiters by
+  // formatting the record itself rather than reconstructing it from getters.
+  function format(input, options) {
+    if (!(input instanceof URL)) throw invalidType("url", "an instance of URL");
+    if (options != null && typeof options !== "object")
+      throw invalidType("options", "of type object");
+    const record = { ...readURL(input) };
+    if (!(options?.auth ?? true)) record.username = record.password = "";
+    if (!(options?.fragment ?? true)) record.fragment = "";
+    if (!(options?.search ?? true)) record.query = "";
+    if (options?.unicode && record.hostname)
+      record.hostname = unicodeHost(record.hostname);
+    return serialize(record);
+  }
+
+  function urlToHttpOptions(url) {
+    if (!url || typeof url !== "object" || Array.isArray(url))
+      throw invalidType("url", "of type object");
+    const {
+      protocol,
+      hostname,
+      hash,
+      search,
+      pathname,
+      href,
+      port,
+      username,
+      password,
+    } = url;
+    const result = {
+      __proto__: null,
+      ...url,
+      protocol,
+      hostname:
+        typeof hostname === "string" && hostname.startsWith("[")
+          ? hostname.slice(1, -1)
+          : hostname,
+      hash,
+      search,
+      pathname,
+      path: (pathname || "") + (search || ""),
+      href,
+    };
+    if (port !== "") result.port = Number(port);
+    if (username || password)
+      result.auth =
+        decodeURIComponent(username) + ":" + decodeURIComponent(password);
+    return result;
+  }
+
   function fileURLToPath(input, options) {
     const url = typeof input === "string" ? new URL(input) : input;
     if (
@@ -620,5 +717,14 @@ function createURL() {
     );
     return new URL("file://" + encoded);
   }
-  return { URL, URLSearchParams, fileURLToPath, pathToFileURL };
+  return {
+    URL,
+    URLSearchParams,
+    fileURLToPath,
+    pathToFileURL,
+    domainToASCII,
+    domainToUnicode,
+    format,
+    urlToHttpOptions,
+  };
 }
