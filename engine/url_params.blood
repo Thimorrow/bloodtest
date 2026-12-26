@@ -1,0 +1,254 @@
+namespace bloodjs
+
+// A URL and its searchParams have distinct JS identities but share one heap
+// index. The URL fields live in properties, the ordered pairs in keys/items.
+// This avoids backlinks into callback-local storage and keeps iterators live.
+priv fn decode_query_part(text: str) -> str {
+    let value = ""
+    try {
+        std.url.decode_component(text, mut value)?
+        return value
+    } catch { std.Malformed { .. } => return decode_damaged_query(text) }
+}
+
+priv fn decode_damaged_query(text: str) -> str {
+    // Forms keep malformed percent signs and replace ill-formed UTF-8.
+    // fileURLToPath and decodeURIComponent must instead reject those inputs.
+    let bytes = Vec.with_capacity<u8>(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' && i + 2 < text.len() &&
+            std.enc.hex_nibble(text.byte(i + 1)) is .Some(hi) &&
+            std.enc.hex_nibble(text.byte(i + 2)) is .Some(lo) {
+            bytes.push((hi << 4) | lo)
+            i += 3
+        } else {
+            bytes.push(if b == '+' { ' ' } else { b })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn Machine.add_param(mut vm: Machine, index: u64, move key: str, move value: str, line: u64) fails { Issue } {
+    let cost = 128 + key.len() + value.len()
+    vm.charge(cost, line)?
+    if index < vm.prior_heap { vm.retained += cost }
+    vm.heap[index].keys.push(Value { kind: Kind.String, text: key })
+    vm.heap[index].items.push(Value { kind: Kind.String, text: value })
+}
+
+fn Machine.parse_query(mut vm: Machine, index: u64, text: str, line: u64) fails { Issue } {
+    vm.spend_steps(text.len(), line)?
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == '&' { i += 1; continue }
+        let start = i
+        while i < text.len() && text.byte(i) != '&' && text.byte(i) != '=' { i += 1 }
+        let key = decode_query_part(text[start..i])
+        let value = ""
+        if i < text.len() && text.byte(i) == '=' {
+            i += 1
+            let at = i
+            while i < text.len() && text.byte(i) != '&' { i += 1 }
+            value = decode_query_part(text[at..i])
+        }
+        vm.add_param(index, move key, move value, line)?
+    }
+}
+
+fn Machine.query_text(mut vm: Machine, index: u64, line: u64) -> str fails { Issue } {
+    let text = ""
+    for i in 0..vm.heap[index].items.len() {
+        let key = vm.heap[index].keys[i].text
+        let value = vm.heap[index].items[i].text
+        vm.spend_steps(1 + key.len() + value.len(), line)?
+        let start = text.len()
+        if i > 0 { text.push("&") }
+        std.url.push_query(mut text, key, value)
+        vm.charge(text.len() - start, line)?
+    }
+    text
+}
+
+priv fn Machine.bad_pair(mut vm: Machine, line: u64) -> Issue fails { Issue } {
+    vm.node_error(line, "ERR_INVALID_TUPLE", "Each query pair must be an iterable [name, value] tuple")?
+}
+
+priv fn iterable_pair(kind: Kind) -> bool {
+    kind is .Array | .Set | .Map | .Iterator | .Params
+}
+
+fn Machine.new_params(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let params = vm.record(Kind.Params, Record {}, line)?
+    if args.is_empty() || args[0].kind == Kind.Undefined || args[0].kind == Kind.Url { return params }
+    let input = args[0]
+    if input.primitive() {
+        let raw = input.display()
+        let start = if raw.starts_with("?") { 1u64 } else { 0u64 }
+        vm.parse_query(params.index, raw[start..raw.len()], line)?
+        return params
+    }
+    if input.kind == Kind.Params {
+        for i in 0..vm.heap[input.index].items.len() {
+            let key = vm.heap[input.index].keys[i].text.clone()
+            let value = vm.heap[input.index].items[i].text.clone()
+            vm.spend_steps(key.len() + value.len() + 1, line)?
+            vm.add_param(params.index, move key, move value, line)?
+        }
+        return params
+    }
+    let source = if input.kind == Kind.Object || input.kind == Kind.Namespace {
+        vm.object_api("Object.entries", [input.clone()], line)?
+    } else if iterable_pair(input.kind) { input.clone() }
+    else { fail Issue { line, message: "Unsupported URLSearchParams initializer" } }
+    let cursor = 0u64
+    while true {
+        let .Some(pair) = vm.next_item(source, mut cursor, line)? else { break }
+        if !iterable_pair(pair.kind) { fail vm.bad_pair(line)? }
+        let at = 0u64
+        let .Some(first) = vm.next_item(pair, mut at, line)? else { fail vm.bad_pair(line)? }
+        let .Some(second) = vm.next_item(pair, mut at, line)? else { fail vm.bad_pair(line)? }
+        if vm.next_item(pair, mut at, line)?.is_some() { fail vm.bad_pair(line)? }
+        let key = vm.url_string(first, line)?
+        let value = vm.url_string(second, line)?
+        vm.add_param(params.index, move key, move value, line)?
+    }
+    params
+}
+
+fn Machine.params_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if key == "size" { return number(vm.heap[base.index].items.len().to_f64()) }
+    if key == "constructor" { return builtin("URLSearchParams") }
+    if key is "append" | "delete" | "entries" | "forEach" | "get" | "getAll" | "has" |
+        "keys" | "set" | "sort" | "toString" | "values" { return builtin("URLSearchParams.prototype.$key") }
+    fail Issue { line, message: "Unsupported URLSearchParams property '$key'" }
+}
+
+// UTF-16 sorts astral characters before BMP values above the surrogate range.
+// Stable sorting preserves all repeated keys in insertion order.
+priv fn query_rank(c: u32) -> u32 {
+    if c >= 0xe000 && c <= 0xffff { c + 0x110000 } else { c }
+}
+
+priv fn query_order(a: str, b: str) -> std.Ordering {
+    let i = 0u64
+    while i < a.len() && i < b.len() {
+        let x = std.text.decode_char(a, i)
+        let y = std.text.decode_char(b, i)
+        if x.c != y.c { return query_rank(x.c).cmp(query_rank(y.c)) }
+        i += x.len
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn Machine.sort_params(mut vm: Machine, index: u64, line: u64) fails { Issue } {
+    let count = vm.heap[index].items.len()
+    if count < 2 { return }
+    let levels = 64 - count.leading_zeros()
+    vm.charge(count * 136, line)?
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        vm.spend_steps((vm.heap[index].keys[i].text.len() + 1) * levels, line)?
+        order.push(i)
+    }
+    let keys = std.mem.take(mut vm.heap[index].keys)
+    let values = std.mem.take(mut vm.heap[index].items)
+    order.sort_by { a, b => query_order(keys[a].text, keys[b].text) }
+    for i in order {
+        vm.heap[index].keys.push(std.mem.replace(mut keys[i], Value {}))
+        vm.heap[index].items.push(std.mem.replace(mut values[i], Value {}))
+    }
+}
+
+priv fn Machine.read_params(mut vm: Machine, index: u64, name: str, key: str, match_value: bool, value: str, line: u64) -> Value fails { Issue } {
+    let data = Record {}
+    for i in 0..vm.heap[index].items.len() {
+        vm.tick(line)?
+        if vm.heap[index].keys[i].text != key { continue }
+        let item = vm.heap[index].items[i]
+        if name == "has" {
+            if !match_value || item.text == value { return boolean(true) }
+        } else {
+            vm.charge(item.text.len(), line)?
+            if name == "get" { return item.clone() }
+            data.items.push(item.clone())
+        }
+    }
+    if name == "getAll" { return vm.record(Kind.Array, move data, line)? }
+    if name == "get" { return Value { kind: Kind.Null } }
+    boolean(false)
+}
+
+// Compact in a single pass so deleting many duplicate keys is linear.
+// A set replaces the first matching value in place and removes the rest.
+priv fn Machine.edit_params(mut vm: Machine, index: u64, set: bool, key: str, match_value: bool, value: str, line: u64) fails { Issue } {
+    let count = vm.heap[index].items.len()
+    vm.spend_steps(count, line)?
+    let out = 0u64
+    let found = false
+    for i in 0..count {
+        if vm.heap[index].keys[i].text == key && (set || !match_value || vm.heap[index].items[i].text == value) {
+            if !set || found { continue }
+            found = true
+            vm.charge(value.len(), line)?
+            if index < vm.prior_heap { vm.retained += value.len() }
+            vm.heap[index].items[i] = string(value)
+        }
+        if out != i {
+            vm.heap[index].keys.swap(out, i)
+            vm.heap[index].items.swap(out, i)
+        }
+        out += 1
+    }
+    vm.heap[index].keys.truncate(out)
+    vm.heap[index].items.truncate(out)
+    if set && !found { vm.add_param(index, key.clone(), value.clone(), line)? }
+}
+
+priv fn Machine.visit_params(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if args.is_empty() || (!args[0].callable() && args[0].kind != Kind.Builtin) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function")?
+    }
+    let index = base.index
+    let i = 0u64
+    let fields: Vec<Value> = [Value {}, Value {}, base.clone()]
+    // Re-read length and values after each callback, which may edit the URL.
+    while i < vm.heap[index].items.len() {
+        vm.tick(line)?
+        fields[0] = vm.heap[index].items[i].clone()
+        fields[1] = vm.heap[index].keys[i].clone()
+        let _ = vm.call(p, args[0], fields, line)?
+        i += 1
+    }
+}
+
+fn Machine.params_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let index = base.index
+    if name == "toString" { return Value { kind: Kind.String, text: vm.query_text(index, line)? } }
+    if name == "keys" || name == "values" || name == "entries" { return vm.collection_method(base, name, [], line)? }
+    if name == "forEach" {
+        vm.visit_params(p, base, args, line)?
+        return Value {}
+    }
+    if name == "sort" { vm.sort_params(index, line)? }
+    else {
+        if !(name is "append" | "set" | "get" | "getAll" | "delete" | "has") {
+            fail Issue { line, message: "Unsupported URLSearchParams method '$name'" }
+        }
+        let write = name == "append" || name == "set"
+        if write && args.len() < 2 {
+            fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"name\" and \"value\" arguments must be specified")?
+        }
+        if args.is_empty() { fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"name\" argument must be specified")? }
+        let key = vm.url_string(args[0], line)?
+        let match_value = (name == "delete" || name == "has") && args.len() > 1 && args[1].kind != Kind.Undefined
+        let value = if write || match_value { vm.url_string(args[1], line)? } else { "" }
+        if name == "append" { vm.add_param(index, move key, move value, line)? }
+        else if name == "set" || name == "delete" { vm.edit_params(index, write, key, match_value, value, line)? }
+        else { return vm.read_params(index, name, key, match_value, value, line)? }
+    }
+    if !vm.heap[index].properties.is_empty() { vm.sync_query(index, line)? }
+    Value {}
+}

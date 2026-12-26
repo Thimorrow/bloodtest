@@ -273,7 +273,7 @@ class Modules(unittest.TestCase):
         self.write(dep_mjs="export const a = 1; export default 1;", dep_ts="export const a = 1;")
         for source, message in (
             ('import("./dep.mjs");', "Dynamic import"),
-            ("import.meta.url;", "import.meta"),
+            ("import.meta.env;", "import.meta"),
             ('import {"a" as b} from "./dep.mjs";', "String import"),
             ('const a = 1; export {a as "b"};', "String import"),
             ("export default class {}", "class exports"),

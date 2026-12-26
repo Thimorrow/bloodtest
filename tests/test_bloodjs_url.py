@@ -102,3 +102,114 @@ class PosixPath(URLCase):
             report = self.report(mode, 1, 1)
             self.assertIn("missing method", report["errors"][0])
             self.assertIn("missing", report["errors"][0])
+
+
+
+class ModuleURL(URLCase):
+    def test_resource_paths_belong_to_the_defining_module(self):
+        helper = self.entry.parent / "deeper" / "asset.mjs"
+        helper.parent.mkdir()
+        (self.entry.parent / "a #?% ü.txt").write_text("contents")
+        helper.write_text("""
+            import {fileURLToPath} from "node:url";
+            import {readFileSync} from "node:fs";
+            export const own = import.meta.url;
+            export const resource = new URL("../a%20%23%3F%25%20ü.txt?mode=1#hash", own);
+            export function get() {
+                return [import.meta.url, fileURLToPath(resource), readFileSync(resource, "utf8"),
+                        readFileSync(resource, {encoding: "utf-8"})];
+            }
+        """)
+        source = """
+            import {get, resource, own} from "./deeper/asset.mjs";
+            import {dirname, resolve} from "node:path";
+            import {fileURLToPath, pathToFileURL, URL as NodeURL} from "node:url";
+            const URL = "local binding";
+            function results() {
+                const filename = fileURLToPath(import.meta.url);
+                const path = resolve(dirname(filename), "a #?% ü.txt");
+                const link = pathToFileURL(path);
+                return [import.meta.url, own, get(), URL, path, resource.href, link.href,
+                        resource.pathname, new NodeURL(".", link).href, link.toJSON()];
+            }
+        """
+        self.compare(source)
+        # Omit the expected absolute paths injected by compare() when inspecting portability.
+        self.entry.write_text(source + "\nconsole.log(JSON.stringify(results()));\n")
+        expected = self.cli(NODE, self.entry).stdout
+        bundle = self.root / "dist" / "app.mjs"
+        bundle.parent.mkdir()
+        self.cli("bloodpack", self.entry, "-o", bundle)
+        content = bundle.read_text()
+        self.assertNotIn(str(self.root), content)
+        self.assertNotIn(self.root.name.split()[-1], content)
+        # Rebase paths from the emitted file. No source module is needed at runtime.
+        helper.unlink()
+        self.entry.unlink()
+        self.assertEqual(self.cli(NODE, bundle).stdout, expected)
+        moved = self.root / "moved"
+        moved.mkdir()
+        (self.root / "dist").rename(moved / "dist")
+        (self.root / "nested").rename(moved / "nested")
+        output = self.cli(NODE, moved / "dist" / "app.mjs").stdout
+        self.assertEqual(output, expected.replace("/nested/", "/moved/nested/"))
+
+    def test_repair_after_bad_fixture_and_failure_does_not_retry(self):
+        data = self.entry.parent / "fixture #%.txt"
+        self.entry.write_text("""
+            import {fileURLToPath} from "node:url";
+            import {readFileSync} from "node:fs";
+            import {dirname, join} from "node:path";
+            import {test, expect} from "vitest";
+            const fixture = new URL("./fixture%20%23%25.txt", import.meta.url);
+            test("module-relative", () => {
+                expect(fileURLToPath(fixture)).toBe(join(dirname(fileURLToPath(import.meta.url)), "fixture #%.txt"));
+            });
+            test("contents", () => {
+                console.log("read");
+                expect(readFileSync(fixture, "utf8")).toBe("hello");
+            });
+        """)
+        for mode in ("--blood", "--hybrid"):
+            for text in ("hello", "wrong", "hello"):
+                data.write_text(text)
+                failed = int(text == "wrong")
+                report = self.report(mode, 2 - failed, failed)
+                self.assertEqual(report["logs"], [f"{self.entry} > read"])
+                if failed:
+                    self.assertIn("contents", report["errors"][0])
+
+    def test_posix_file_urls_match_node(self):
+        self.compare(r"""
+            import url, {pathToFileURL, fileURLToPath} from "node:url";
+            import * as other from "url";
+            function results() {
+                const files = [".", "", "./", "x/y/..", "../here", "dir///", "/tmp/input #?%20",
+                    "/é☃/💡.ts", "/:/~[]!@#$%&'()*+,;=<>{}|\\^\t\n", "/dir/./a/../", "/%2F/%2e"];
+                const urls = ["file:./x", "file://LOCALHOST/tmp/a?foo#bar", "file:///a//b/%2e/../c/",
+                    "file:///C:/", "file:////a////", "file:///a+b/%5C/%252F/%00",
+                    "file:///space here/name%3F%23", "file:///é/", "file:///%F0%9F%92%A1"];
+                return [other.pathToFileURL === pathToFileURL, url.URL === URL, url.fileURLToPath === fileURLToPath,
+                    files.map(p => {
+                        const u = pathToFileURL(p);
+                        return [u.href, fileURLToPath(u), fileURLToPath(u.href + "?q#f"), u.toString()];
+                    }),
+                    urls.map(s => [fileURLToPath(s), fileURLToPath(new other.URL(s))])];
+            }
+        """)
+
+    def test_invalid_urls_are_catchable(self):
+        self.compare("""
+            import {fileURLToPath, pathToFileURL} from "node:url";
+            function report(fn) {
+                try { fn(); return "unexpected success"; }
+                catch (err) { return [err.name, err.code || ""]; }
+            }
+            function results() {
+                return ["relative", "http://", "https://x:65536/", "http://[xyz]", "file://host/a",
+                        "file:///%2F", "file:///x%2f", "file:///%FF", "file:///%", "https://x/", {href:"file:///a"}]
+                        .map(s => report(() => fileURLToPath(s)))
+                        .concat([report(() => pathToFileURL(1)), report(() => new URL("relative")),
+                                 report(() => new URL("https://a/", "invalid-base"))]);
+            }
+        """)
