@@ -54,10 +54,12 @@ class NativeCatalog(unittest.TestCase):
                     with self.subTest(phase=phase):
                         (folder / "catalog.mjs").write_text(code)
                         self.check_report(folder, FAULTS if phase == "fault" else [])
+                        if name in ("bun", "vitest", "jest", "rstest"):
+                            self.check_report(folder, FAULTS if phase == "fault" else [], "--blood")
 
-    def check_report(self, folder, failures):
+    def check_report(self, folder, failures, mode="--native"):
         proc = subprocess.run(
-            [ROOT / "bloodtest", "--native", "--json", ENTRY],
+            [ROOT / "bloodtest", mode, "--json", ENTRY],
             cwd=folder,
             env={**os.environ, "PATH": "", "BLOODTEST_NO_CACHE": "1"},
             capture_output=True, text=True, timeout=15, check=False,
@@ -67,7 +69,8 @@ class NativeCatalog(unittest.TestCase):
         passed, failed = 80 - len(failures), len(failures)
         keys = ("engine", "files", "passed", "failed", "skipped")
         counts = tuple(report[k] for k in keys)
-        self.assertEqual(counts, ("blood", 1, passed, failed, 0), report)
+        engine = "bloodjs" if mode == "--blood" else "blood"
+        self.assertEqual(counts, (engine, 1, passed, failed, 0), report)
         marker = f"BLOODTEST_CATALOG {passed} {failed} [{'|'.join(failures)}]"
         self.assertEqual([line.split(" > ")[-1] for line in report["logs"]], [marker])
         names = [e.partition(" > ")[2].partition(": ")[0] for e in report["errors"]]

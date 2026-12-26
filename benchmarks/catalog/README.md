@@ -39,3 +39,7 @@ All data and code are synthetic and original. [MIT license](LICENSE).
 
 From the repository root, run `./bloodtest --native benchmarks/catalog/run.mjs`.
 The explicit entry filename keeps the benchmark out of normal test discovery.
+
+Run `./bloodjs --test --json benchmarks/catalog/run.mjs` for the independent
+interpreter. Use `python3 benchmarks/catalog/compare.py --self-test bloodjs bloodtest bun`
+to check all three runners against the same temporary fault and repair.

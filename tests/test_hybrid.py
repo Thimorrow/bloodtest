@@ -1,0 +1,90 @@
+"""Both engines run in-process. No project CLI may mask a failure."""
+
+import json
+import os
+import subprocess as sp
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+BIN = Path(__file__).resolve().parents[1] / "bloodtest"
+
+
+class Hybrid(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.js = self.root / "a.test.ts"
+        self.jsc = self.root / "b.test.ts"
+
+    def cli(self, *args, status=0):
+        proc = sp.run(
+            [BIN, "--hybrid", *args], cwd=self.root, capture_output=True, check=False,
+            text=True, timeout=20, env={**os.environ, "PATH": ""},
+        )
+        self.assertEqual(proc.returncode, status, proc)
+        return proc
+
+    def report(self, passed, failed, *args):
+        r = json.loads(self.cli("--json", *args, status=int(failed > 0)).stdout)
+        self.assertEqual((r["engine"], r["passed"], r["failed"]), ("hybrid", passed, failed), r)
+        a = r.get("bloodjs_files", [])
+        b = r.get("jsc_files", [])
+        self.assertEqual(r["files"], len(set(a + b)), r)
+        self.assertEqual(r["files"], len(a) + len(b), r)
+        self.assertEqual(len(r["errors"]), failed, r)
+        return r
+
+    def test_dependency_changes_engine_before_execution(self):
+        dep = self.root / "lib.ts"
+        self.js.write_text('import {n} from "./lib"; test("plain", () => expect(n).toBe(5));')
+        self.jsc.write_text('import {basename} from "node:path"; test("path", () => expect(basename("/a/b")).toBe("b"));')
+        dep.write_text("export const n: number = 5;")
+        r = self.report(2, 0)
+        self.assertEqual(r["bloodjs_files"], [str(self.js)])
+        self.assertEqual(r["jsc_files"], [str(self.jsc)])
+        dep.write_text("class Foo { static n = 6; } export const n = Foo.n;")
+        r = self.report(1, 1, "--serial")
+        self.assertEqual(r["jsc_files"], [str(self.js), str(self.jsc)])
+        self.assertIn("plain", r["errors"][0])
+        dep.write_text("export const n: number = 5;")
+        self.assertEqual(self.report(2, 0)["bloodjs_files"], [str(self.js)])
+        output = self.cli().stdout
+        self.assertIn("BloodJS  " + str(self.js), output)
+        self.assertIn("JavaScriptCore  " + str(self.jsc), output)
+
+    def test_filter_applies_to_the_combined_result(self):
+        self.js.write_text('test("math", () => expect(1).toBe(1))')
+        self.jsc.write_text('test("env", () => expect(process.env.NODE_ENV).toBe("test"))')
+        for name in ("env", "math"):
+            r = self.report(1, 0, "-t", name)
+            self.assertEqual(r["skipped"], 1, r)
+        self.assertIn("No runnable tests", self.report(0, 1, "-t", "missing")["errors"][0])
+
+    def test_interpreter_failure_is_final(self):
+        self.js.write_text("""
+            test("sentinel", () => { console.log("one"); expect(1).toBe(2); });
+            test("unsupported", () => expect([1].slice(0)).toEqual([1]));
+        """)
+        r = self.report(0, 2)
+        self.assertEqual(r["bloodjs_files"], [str(self.js)])
+        self.assertEqual(r["compiled"], 0)
+        self.assertEqual(r["logs"], [f"{self.js} > one"])
+        self.assertIn("sentinel", r["errors"][0])
+        self.assertIn("Unsupported array", r["errors"][1])
+
+    def test_reject_dom_and_bad_paths(self):
+        self.js.write_text('// @vitest-environment jsdom\ntest("x", () => {});')
+        self.assertIn("DOM test environment", self.report(0, 1)["errors"][0])
+        self.assertIn("Cannot read", self.report(0, 1, "missing.ts")["errors"][0])
+
+    def test_conflicting_flags(self):
+        for flag in ("--native", "--blood", "--watch", "--project", "--parallel",
+                     "--stdin", "--hot", "--no-isolate"):
+            with self.subTest(flag=flag):
+                self.assertIn("--hybrid", self.cli(flag, status=2).stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

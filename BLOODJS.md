@@ -16,16 +16,22 @@ These experimental programs share one parser and module loader written in Blood.
 | `bloodpack entry.ts --compile -o app` | Compile an executable for the current host. |
 | `bloodjs --test --json file.test.ts` | Run explicit test files with the standalone interpreter. |
 | `bloodtest --blood --json -t name tests/` | Discover files and filter tests with the same interpreter in the full CLI. |
+| `bloodtest --hybrid --json tests/` | Select BloodJS or JavaScriptCore per file and report the paths assigned to each. |
 
 ## Interpreter scope
 
 The interpreter walks the parsed tree. It represents lexical environments and objects by indexes into a per-run arena. Each test file has its own arena. Tests in one file share that file's variables. Only run trusted code. Execution, allocation, recursion and input limits guard against runaway programs, without providing a security sandbox.
 
 - Read `.js`, `.mjs`, `.ts` and `.mts` files. Use named relative imports, optional aliases and named `export const`, `export let` or `export function` declarations. Local dependencies run once per graph, in dependency order. Directory index files and TypeScript counterparts of `.js` imports are supported.
-- Use decimal numbers, quoted strings, booleans, null, undefined, arrays, object literals, property reads, expressions, lexical declarations, named functions, arrows, closures, return, if, for, while and throw. Arrays support `map`, `filter`, `forEach`, `reduce`, `includes` and length. Selected string, Set and Math operations are available. Regular expressions support ASCII literals, simple classes, ranges, anchors, dot and greedy `?`, `*` and `+`, without flags.
-- Annotations can use `number`, `string`, `boolean`, `void`, `any`, `unknown` and arrays of those types. Types are erased.
+- Use decimal numbers, strings, untagged templates with primitive substitutions, booleans, null, undefined, arrays and object literals. Syntax includes optional chaining, nullish coalescing, flat destructuring, array and object spread, property assignment, lexical declarations, functions, arrows, default parameters and closures.
+- Control flow includes `if`, `for`, `for…of`, `while`, `break`, `continue`, `return` and `try/catch/finally`. Code can catch explicit throws and matcher failures. Unsupported operations and exhausted resource budgets still fail the test.
+- Arrays support `Array.from`, `map`, `flatMap`, `filter`, `forEach`, `find`, `findIndex`, `some`, `every`, `reduce`, `includes`, `push`, primitive `join` and default ASCII string sorting. Map and Set support construction from iterables, keyed reads, insertion, size and live single-use iterators. Equality compares entries and handles cyclic objects.
+- Selected string and Math operations are available. Regular expressions support ASCII literals, simple classes, ranges, anchors, dot and greedy `?`, `*` and `+`, without flags.
+- TypeScript support includes type-only imports, inline type imports, type aliases, named and generic references, simple object annotations, indexed access types, arrays, unions and intersections. Types are erased. No type declarations are fetched or checked.
 - In test mode, import `test`, `it`, `describe` and `expect` from `bun:test`, `vitest`, `@jest/globals`, `@rstest/core` or `bloodtest`, or use the globals. The runner collects callbacks before execution. It supports skips, simple `test.each` rows, negation, identity, deep equality, numeric comparisons, length, containment and explicit throws. Async test arrows can directly await `Promise.resolve(primitive)` or `Promise.reject(reason)`. There is no general event loop.
-- There is no general Node or browser API, package resolver, dynamic import, cyclic module loading, JSX, template literal interpolation, destructuring, class system, prototype emulation, TypeScript generics, mock framework or full JavaScript coercion model. The interpreter is not ECMAScript-conformant. Use `bloodtest --native` for the wider JavaScriptCore path and `--project` for a configured framework.
+- There is no general Node or browser API, package resolver, dynamic import, cyclic module loading, JSX, tagged template support, class system, prototype emulation, mock framework or full JavaScript coercion model. The interpreter is not ECMAScript-conformant. Use `bloodtest --native` for the wider JavaScriptCore path and `--project` for a configured framework.
+
+The test runner budgets two million interpreter steps per callback and twenty million across callbacks in one file. It releases temporary objects and locals between callbacks when references have not escaped into shared state. Workloads with long-lived graphs can reach the allocation limit. A limit breach is a failure.
 
 BloodPack preserves supported test framework imports in the ES module. A bundle with external test imports still needs a compatible host. Otherwise local sources and their annotations are removed as dependencies. Ordinary ES modules run with the semantics of the target runtime.
 

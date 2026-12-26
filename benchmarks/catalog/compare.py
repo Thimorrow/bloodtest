@@ -23,6 +23,7 @@ const expect = actual => ({ toEqual: expected => deepStrictEqual(actual, expecte
 """
 BUILTINS = {
     "bloodtest": (["--native", "--json"], ""),
+    "bloodjs": (["--test", "--json"], ""),
     "bun": (["test"], "import { test, expect } from 'bun:test';\n"),
     "node": (["--test"], "import { test } from 'node:test';\n" + NODE_ASSERT),
     "deno": (["test"], "const { test } = Deno;\n" + NODE_ASSERT),
@@ -73,16 +74,16 @@ def prepare(name, folder):
         if hasattr(external, "version"):
             return command, external.version(name)
     else:
-        binary = shutil.which(str(ROOT / name) if name == "bloodtest" else name)
+        binary = shutil.which(str(ROOT / name) if name in ("bloodtest", "bloodjs") else name)
         if not binary:
             raise FileNotFoundError(f"{name} executable unavailable")
         flags, imports = BUILTINS[name]
         command = [str(Path(binary).absolute()), *flags, ENTRY]
         (folder / ENTRY).write_text(imports + (HERE / "run.mjs").read_text())
-        if name == "bloodtest":
+        if name in ("bloodtest", "bloodjs"):
             version = subprocess.check_output(
                 [binary, "--version"], text=True, timeout=15
-            ).strip().removeprefix("bloodtest ")
+            ).strip().removeprefix(name + " ")
             digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()[:12]
             return command, f"{version}, binary sha256 {digest}"
     version = (
@@ -120,7 +121,7 @@ def run(name, folder, command, phase, cache=None):
     passed, failed = 80 - len(failures), len(failures)
     expected = f"BLOODTEST_CATALOG {passed} {failed} [{'|'.join(failures)}]"
     output = proc.stdout
-    if name == "bloodtest":
+    if name in ("bloodtest", "bloodjs"):
         try:
             report = json.loads(output)
         except ValueError as error:
@@ -129,8 +130,11 @@ def run(name, folder, command, phase, cache=None):
                 f"Invalid native report during {phase}\n{detail}"
             ) from error
         keys = ("engine", "files", "passed", "failed", "skipped")
-        if tuple(report.get(k) for k in keys) != ("blood", 1, passed, failed, 0):
-            raise RuntimeError(f"Unexpected native engine or counts during {phase}")
+        engine = "bloodjs" if name == "bloodjs" else "blood"
+        if tuple(report.get(k) for k in keys) != (engine, 1, passed, failed, 0):
+            raise RuntimeError(
+                f"Unexpected {name} report during {phase}: {str(report)[:600]}"
+            )
         if cache is not None and phase.startswith("sample"):
             compiled = report.get("compiled")
             if type(compiled) is not int or (compiled != 0 if cache else compiled <= 0):
@@ -242,7 +246,7 @@ def main():
         nargs="*",
         metavar="RUNNER",
         help=(
-            "Require the named runners. Defaults to available bloodtest bun node deno. "
+            "Require the named runners. Defaults to available bloodtest bloodjs bun node deno. "
             "Optional adapters include " + " ".join(OPTIONAL)
         ),
     )

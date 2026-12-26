@@ -32,6 +32,7 @@ priv fn message(id: u64, n: i64) -> str needs { Engine } {
 @derive(std.Json)
 struct Options {
     blood: bool = false,
+    hybrid: bool = false,
     native_only: bool = false,
     project: bool = false,
     parallel: bool = false,
@@ -57,6 +58,7 @@ priv fn options(args: Vec<str>) -> Options {
         else if paths_only { o.roots.push(a.clone()) }
         else if a == "--" { paths_only = true }
         else if a == "--blood" { o.blood = true }
+        else if a == "--hybrid" { o.hybrid = true }
         else if a == "--native" { o.native_only = true }
         else if a == "--project" { o.project = true }
         else if a == "--parallel" { o.parallel = true }
@@ -78,6 +80,9 @@ priv fn options(args: Vec<str>) -> Options {
     if o.watch && o.stdin { o.error = "Choose --watch or --stdin" }
     if o.blood && (o.native_only || o.project || o.parallel || o.shared || o.watch || o.hot || o.stdin) {
         o.error = "--blood runs isolated files once and supports --json, --serial and --filter"
+    }
+    if o.hybrid && (o.blood || o.native_only || o.project || o.parallel || o.shared || o.watch || o.hot || o.stdin) {
+        o.error = "--hybrid runs isolated files once and supports --json, --serial and --filter"
     }
     if o.roots.is_empty() { o.roots.push(".") }
     o
@@ -214,6 +219,8 @@ priv fn RunMode.code(mode: RunMode) -> u32 {
 
 struct Work {
     path: str,
+    hybrid: bool = false,
+    interpreted: bool = false,
     file: File,
     rebuild: bool,
     mode: RunMode,
@@ -261,6 +268,11 @@ priv fn resolve(id: u64, parent: str, name: str, mut inputs: Vec<Input>) -> Opti
 }
 
 priv fn execute(mut work: Work) needs { Engine, std.sys.Fs } {
+    if work.hybrid && bloodjs.try_file(work.path, work.filter) is .Some(r) {
+        work.interpreted = true
+        work.report = Report { passed: r.passed, failed: r.failed, skipped: r.skipped, errors: r.errors.clone(), logs: r.logs.clone() }
+        return
+    }
     // Slot 0 is the entry. Assign each dependency a stable index on first
     // encounter, including cycles. Recompile a slot if its path or stat changed.
     let id = work.file.id
@@ -420,6 +432,10 @@ priv fn share(mut jobs: Vec<Work>, serial: bool) needs { Engine, std.tasks.Tasks
 @derive(std.Json)
 struct Summary {
     engine: str = "blood",
+    @std.Json(omit_empty)
+    bloodjs_files: Vec<str> = [],
+    @std.Json(omit_empty)
+    jsc_files: Vec<str> = [],
     passed: u64 = 0,
     failed: u64 = 0,
     skipped: u64 = 0,
@@ -443,7 +459,9 @@ priv fn finish(mut total: Summary, json: bool, start: u64) -> u8 needs { std.sys
     } else {
         for line in total.logs { std.sys.Stdio.write_out("$line\n")? }
         for line in total.errors { std.sys.Stdio.eprintln("FAIL $line") }
-        std.sys.Stdio.write_out("blood · ${total.passed} passed, ${total.failed} failed, ${total.skipped} skipped | ${total.files} files, ${total.unchanged_files} unchanged, ${total.rebuilt} rebuilt | ${total.elapsed_us} µs\n")?
+        for path in total.bloodjs_files { std.sys.Stdio.write_out("BloodJS  $path\n")? }
+        for path in total.jsc_files { std.sys.Stdio.write_out("JavaScriptCore  $path\n")? }
+        std.sys.Stdio.write_out("${total.engine} · ${total.passed} passed, ${total.failed} failed, ${total.skipped} skipped | ${total.files} files, ${total.unchanged_files} unchanged, ${total.rebuilt} rebuilt | ${total.elapsed_us} µs\n")?
     }
     if total.failed == 0 { 0 } else { 1 }
 }
@@ -465,8 +483,9 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     defer { if !once { Engine.flush() } }
     let start = std.perf.now_ns()
     let total = Summary {}
+    if o.hybrid { total.engine = "hybrid" }
     // Overlap VM startup with discovery. Shared bundles choose their own VMs.
-    let first = if once && !o.shared { Engine.create() } else { 0u64 }
+    let first = if once && !o.shared && !o.hybrid { Engine.create() } else { 0u64 }
     if first != 0 { Engine.begin(first) }
     let discovered = try { discover(o.roots)? } catch {
         std.sys.IoError { path, .. } => {
@@ -481,7 +500,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     }
     let paths: Vec<str> = []
     for path in discovered {
-        if o.native_only || Engine.selected(path) == 1 { paths.push(path.clone()) }
+        if o.native_only || o.hybrid || Engine.selected(path) == 1 { paths.push(path.clone()) }
     }
     if first != 0 && paths.is_empty() { Engine.destroy(first) }
     let mode = if once {
@@ -508,7 +527,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
         }
         let rebuild = modified || !file.valid
         if rebuild { total.rebuilt += 1 }
-        jobs.push(Work { path: path.clone(), file, rebuild, mode, filter: o.filter.clone() })
+        jobs.push(Work { path: path.clone(), hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone() })
     }
     clear_files(mut session.files)
     session.files = next
@@ -521,9 +540,11 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     if !jobs.is_empty() {
         // Only one worker can borrow the clean VM, even in a parallel batch.
         jobs[0].standby = session.standby
-        if first == 0 && once && !jobs[0].done { Engine.begin(jobs[0].file.id) }
+        if first == 0 && once && !o.hybrid && !jobs[0].done { Engine.begin(jobs[0].file.id) }
     }
-    for job in jobs { if once && !job.done { Engine.expect(job.path) } }
+    // Hybrid workers choose the engine while loading their graph. Registering
+    // them here would also send BloodJS sources to the batch compiler.
+    for job in jobs { if once && !o.hybrid && !job.done { Engine.expect(job.path) } }
     total.files = jobs.len()
     total.unchanged_files = paths.len() - jobs.len()
     // Each job owns its file graph. Split the jobs into disjoint mutable
@@ -535,6 +556,10 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     }
     for job in move jobs {
         let path = move job.path
+        if o.hybrid {
+            if job.interpreted { total.bloodjs_files.push(path.clone()) }
+            else { total.jsc_files.push(path.clone()) }
+        }
         let r = move job.report
         total.passed += r.passed
         total.failed += r.failed
@@ -577,7 +602,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
         return 0
     }
     if o.help {
-        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the experimental BloodJS interpreter\n  --native       Only use Blood and JavaScriptCore\n  --project      Use the configured project runner\n  -t, --filter   Select test names containing the given text\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
+        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the experimental BloodJS interpreter\n  --hybrid       Choose BloodJS or JavaScriptCore before running each file\n  --native       Only use Blood and JavaScriptCore\n  --project      Use the configured project runner\n  -t, --filter   Select test names containing the given text\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
         return 0
     }
     if o.blood {
@@ -586,7 +611,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
         }
         return bloodjs.run_tests(paths, o.filter, o.json)?
     }
-    if !o.native_only {
+    if !o.native_only && !o.hybrid {
         let code = Engine.project(std.json.encode(o))
         if code >= 0 { return code.to_u8() }
     }

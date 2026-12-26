@@ -65,6 +65,7 @@ check: all
 test: check
 	node benchmarks/catalog/self-test.mjs
 	./bloodtest --native benchmarks/catalog/run.mjs
+	python3 benchmarks/catalog/compare.py --self-test bloodjs
 	./bloodtest --blood examples
 	cd compiler && go test ./...
 	python3 -m unittest discover -s tests -p "*.py" -v

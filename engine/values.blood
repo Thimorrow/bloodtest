@@ -9,18 +9,58 @@ struct Value {
     index: u64 = 0,
     scope: u64 = 0,
 }
-struct Record { fields: Map<str, Value> = Map.new(), items: Vec<Value> = [] }
+struct Property { name: str, value: Value }
+struct Record {
+    fields: Map<str, u64> = Map.new(),
+    properties: Vec<Property> = [],
+    items: Vec<Value> = [],
+    keys: Vec<Value> = [],
+}
+// Literal objects usually have few fields. Keep them densely in insertion
+// order, then add a name index for wide objects. Collections use the same
+// index storage for their own keys and never expose them as properties.
+fn Record.property(r: Record, name: str) -> Option<u64> {
+    if !r.fields.is_empty() { return r.fields.lookup(name) }
+    for i in 0..r.properties.len() {
+        if r.properties[i].name == name { return .Some(i) }
+    }
+    .None
+}
+fn Record.set_field(mut r: Record, name: str, move value: Value) {
+    if r.property(name) is .Some(i) {
+        r.properties[i].value = value
+        return
+    }
+    let i = r.properties.len()
+    r.properties.push(Property { name: name.clone(), value })
+    if i == 11 {
+        for j in 0..r.properties.len() { r.fields.insert(r.properties[j].name.clone(), j) }
+    } else if i > 11 { r.fields.insert(name.clone(), i) }
+}
 struct Slot { value: Value, writable: bool = false }
-struct Scope { parent: u64, slots: Map<str, Slot> = Map.new() }
+struct Local { name: str, slot: Slot, previous: u64 }
+struct Scope {
+    parent: u64,
+    head: u64 = std.u64.MAX,
+    size: u64 = 0,
+    index: Map<str, u64> = Map.new(),
+}
 struct Case { name: str, callback: Value, args: Vec<Value> = [] }
 struct Machine {
     process: Value = Value {},
     scopes: Vec<Scope> = [],
+    locals: Vec<Local> = [],
+    argument_pool: Vec<Vec<Value>> = [],
     heap: Vec<Record> = [],
     cases: Vec<Case> = [],
     logs: Vec<str> = [],
     testing: bool = false,
     collecting: bool = false,
+    prior_scopes: u64 = 0,
+    prior_locals: u64 = 0,
+    prior_heap: u64 = 0,
+    escaped: bool = false,
+    retained: u64 = 0,
     suite: str = "",
     filter: str = "",
     skipped: u64 = 0,
@@ -34,6 +74,7 @@ fn number(n: f64) -> Value { Value { kind: "number", number: n } }
 fn boolean(b: bool) -> Value { Value { kind: "boolean", number: if b { 1.0 } else { 0.0 } } }
 fn string(s: str) -> Value { Value { kind: "string", text: s.clone() } }
 fn builtin(s: str) -> Value { Value { kind: "builtin", text: s.clone() } }
+fn Value.nullish(v: Value) -> bool { v.kind == "undefined" || v.kind == "null" }
 fn Value.truth(v: Value) -> bool {
     if v.kind == "number" || v.kind == "boolean" { return v.number != 0.0 && !v.number.is_nan() }
     if v.kind == "string" { return !v.text.is_empty() }
@@ -110,7 +151,7 @@ fn Machine.tick(mut vm: Machine, line: u64) fails { Issue } {
 }
 fn Machine.record(mut vm: Machine, kind: str, move data: Record, line: u64) -> Value fails { Issue } {
     let index = vm.heap.len()
-    vm.charge(96 + data.items.len() * 64 + data.fields.len() * 96, line)?
+    vm.charge(96 + data.items.len() * 64 + data.properties.len() * 96, line)?
     vm.heap.push(data)
     Value { kind: kind.clone(), index }
 }
@@ -137,30 +178,41 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
         }
         return "[${std.text.join(parts, ", ")}]"
     }
-    for key in rec.fields.keys_view() {
+    for prop in rec.properties {
         if parts.len() == 32 { parts.push("..."); break }
-        if rec.fields.get_view(key) is .Some(item) {
-            parts.push("${std.json.encode(key)}: ${vm.format_value(item, depth + 1, mut remaining)}")
-        }
+        parts.push("${std.json.encode(prop.name)}: ${vm.format_value(prop.value, depth + 1, mut remaining)}")
     }
     "{${std.text.join(parts, ", ")}}"
 }
-fn deep_equal(heap: Vec<Record>, a: Value, b: Value, depth: u64, strict: bool, mut budget: u64) -> bool fails { Issue } {
-    if budget == 0 || depth > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
+fn deep_equal(heap: Vec<Record>, a: Value, b: Value, strict: bool, mut budget: u64, mut stack: Vec<(u64, u64)>) -> bool fails { Issue } {
+    if budget == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
     budget -= 1
-    if a.same(b, true) { return true }
     if a.kind != b.kind { return false }
     if a.kind == "pattern" || a.kind == "error" { return a.text == b.text }
-    if a.kind != "object" && a.kind != "array" && a.kind != "set" { return false }
+    if a.kind != "object" && a.kind != "array" && a.kind != "set" && a.kind != "map" { return a.same(b, true) }
+    // Track ancestors only. Sharing a noncyclic child need not be identical.
+    for pair in stack {
+        if pair.0 == a.index || pair.1 == b.index { return pair.0 == a.index && pair.1 == b.index }
+    }
+    if a.index == b.index { return true }
+    let depth = stack.len()
+    stack.push((a.index, b.index))
+    defer stack.truncate(depth)
     let x = heap[a.index]
     let y = heap[b.index]
-    if x.items.len() != y.items.len() || (strict && x.fields.len() != y.fields.len()) { return false }
-    if a.kind == "set" {
+    if x.items.len() != y.items.len() || (strict && x.properties.len() != y.properties.len()) { return false }
+    if a.kind == "set" || a.kind == "map" {
         let used = Vec.filled<bool>(y.items.len(), false)
-        for item in x.items {
-            let matched = for i in 0..y.items.len() {
-                if !used[i] && deep_equal(heap, item, y.items[i], depth + 1, strict, mut budget)? {
+        let start = 0u64
+        for j in 0..x.items.len() {
+            let matched = for i in start..y.items.len() {
+                if budget == 0 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
+                budget -= 1
+                if used[i] { continue }
+                if a.kind == "map" && !deep_equal(heap, x.keys[j], y.keys[i], strict, mut budget, mut stack)? { continue }
+                if deep_equal(heap, x.items[j], y.items[i], strict, mut budget, mut stack)? {
                     used[i] = true
+                    while start < used.len() && used[start] { start += 1 }
                     break true
                 }
             } else { false }
@@ -169,19 +221,18 @@ fn deep_equal(heap: Vec<Record>, a: Value, b: Value, depth: u64, strict: bool, m
         return true
     }
     for i in 0..x.items.len() {
-        if !deep_equal(heap, x.items[i], y.items[i], depth + 1, strict, mut budget)? { return false }
+        if !deep_equal(heap, x.items[i], y.items[i], strict, mut budget, mut stack)? { return false }
     }
-    for key in x.fields.keys_view() {
-        let .Some(left) = x.fields.get_view(key) else { return false }
-        let .Some(right) = y.fields.get_view(key) else {
-            if !strict && left.kind == "undefined" { continue }
+    for prop in x.properties {
+        let .Some(i) = y.property(prop.name) else {
+            if !strict && prop.value.kind == "undefined" { continue }
             return false
         }
-        if !deep_equal(heap, left, right, depth + 1, strict, mut budget)? { return false }
+        if !deep_equal(heap, prop.value, y.properties[i].value, strict, mut budget, mut stack)? { return false }
     }
     if !strict {
-        for key in y.fields.keys_view() {
-            if !x.fields.contains(key) && y.fields.get_view(key) is .Some(value) && value.kind != "undefined" { return false }
+        for prop in y.properties {
+            if prop.value.kind != "undefined" && x.property(prop.name).is_none() { return false }
         }
     }
     true

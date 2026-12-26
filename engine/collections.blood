@@ -1,0 +1,133 @@
+namespace bloodjs
+
+// Record.fields indexes the ordered items. Encode type before payload so
+// strings never collide with numbers, builtins or heap references. SameValueZero
+// equates all NaNs and both zeros. Other numbers need their exact bits.
+priv fn Machine.collection_key(mut vm: Machine, key: Value, line: u64) -> str fails { Issue } {
+    vm.tick(line)?
+    vm.charge(key.text.len() + 1, line)?
+    if key.kind == "string" { return "s:${key.text}" }
+    if key.kind == "number" {
+        if key.number.is_nan() { return "n:NaN" }
+        if key.number == 0.0 { return "n:0" }
+        return "n:${key.number.to_bits()}"
+    }
+    if key.kind == "boolean" || key.kind == "null" || key.kind == "undefined" { return key.display() }
+    if key.kind == "builtin" { return "builtin:${key.text}" }
+    // A function's node and scope can be shared by distinct closures.
+    if key.kind == "function" { return "function:${key.number.to_u64()}" }
+    if key.kind == "expect" || key.kind == "matcher" {
+        return "${key.kind}:${key.index}:${key.number.to_u64()}:${key.text}"
+    }
+    "${key.kind}:${key.index}"
+}
+
+// Keep the actual Map keys reachable even when the index encodes only identity.
+// Overwriting a value preserves its slot and the key's first insertion order.
+priv fn Machine.collection_put(mut vm: Machine, base: Value, key: Value, value: Value, line: u64) fails { Issue } {
+    let token = vm.collection_key(key, line)?
+    if base.index < vm.prior_heap && (!key.primitive() || !value.primitive()) { vm.escaped = true }
+    if vm.heap[base.index].fields.lookup(token) is .Some(at) {
+        if base.kind == "map" { vm.heap[base.index].items[at] = value.clone() }
+        return
+    }
+    let is_map = base.kind == "map"
+    // Match Machine.record's field and item charges for incremental growth.
+    let cost = 96 + 64 + (if is_map { 64u64 } else { 0u64 })
+    vm.charge(cost, line)?
+    if base.index < vm.prior_heap { vm.retained += cost + key.text.len() + 1 }
+    let at = vm.heap[base.index].items.len()
+    vm.heap[base.index].fields.insert(token, at)
+    let member = if key.kind == "number" && key.number == 0.0 { number(0.0) } else { key.clone() }
+    if is_map {
+        vm.heap[base.index].keys.push(member)
+        vm.heap[base.index].items.push(value.clone())
+    } else { vm.heap[base.index].items.push(member) }
+}
+
+fn Machine.new_collection(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let result = vm.record(if name == "Set" { "set" } else { "map" }, Record {}, line)?
+    if args.is_empty() || args[0].kind == "null" || args[0].kind == "undefined" { return result }
+    let cursor = 0u64
+    while true {
+        let .Some(item) = vm.next_item(args[0], mut cursor, line)? else { break }
+        if name == "Set" {
+            vm.collection_put(result, item, Value {}, line)?
+        } else {
+            if item.kind != "array" && item.kind != "object" {
+                fail Issue { line, message: "Expected a Map entry object" }
+            }
+            let key = vm.member(item, "0", line)?
+            let value = vm.member(item, "1", line)?
+            vm.collection_put(result, key, value, line)?
+        }
+    }
+    result
+}
+
+// Iterator copies share a heap cursor. Read from the source on every step so
+// updates and appends are visible until the iterator first reports completion.
+fn Machine.collection_next(mut vm: Machine, iterator: Value, line: u64) -> Option<Value> fails { Issue } {
+    vm.tick(line)?
+    let index = iterator.index
+    if vm.heap[index].items.is_empty() { return .None }
+    let source = vm.heap[index].items[0].index
+    let at = vm.heap[index].items[1].number.to_u64()
+    if at == vm.heap[source].items.len() {
+        vm.heap[index].items.clear()
+        return .None
+    }
+    vm.heap[index].items[1] = number((at + 1).to_f64())
+    let value = vm.heap[source].items[at].clone()
+    if iterator.text == "values" { return .Some(value) }
+    let key = if vm.heap[index].items[0].kind == "map" { vm.heap[source].keys[at].clone() } else { value.clone() }
+    if iterator.text == "keys" { return .Some(key) }
+    .Some(vm.record("array", Record { items: [key, value] }, line)?)
+}
+
+fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if base.kind == "iterator" {
+        if name != "next" || !args.is_empty() { fail Issue { line, message: "Unsupported iterator method or arguments for '$name'" } }
+        let item = vm.collection_next(base, line)?
+        let rec = Record {}
+        rec.set_field("done", boolean(item.is_none()))
+        rec.set_field("value", item ?? Value {})
+        return vm.record("object", move rec, line)?
+    }
+    if (name == "values" || name == "keys" || name == "entries") && args.is_empty() {
+        let iterator = vm.record("iterator", Record { items: [base.clone(), number(0.0)] }, line)?
+        iterator.text = name.clone()
+        return iterator
+    }
+    let key = if args.is_empty() { Value {} } else { args[0].clone() }
+    if name == "has" || (base.kind == "map" && name == "get") {
+        let token = vm.collection_key(key, line)?
+        if name == "has" { return boolean(vm.heap[base.index].fields.contains(token)) }
+        if vm.heap[base.index].fields.lookup(token) is .Some(slot) {
+            return vm.heap[base.index].items[slot].clone()
+        }
+        return Value {}
+    }
+    if (base.kind == "map" && name == "set") || (base.kind == "set" && name == "add") {
+        let value = if args.len() < 2 { Value {} } else { args[1].clone() }
+        vm.collection_put(base, key, value, line)?
+        return base.clone()
+    }
+    fail Issue { line, message: "Unsupported ${base.kind} method or arguments for '$name'" }
+}
+
+test "collection growth and iterator steps respect the machine limits" {
+    let vm = Machine {}
+    let map = vm.new_collection("Map", [], 1)?
+    let iter = vm.collection_method(map, "values", [], 1)?
+    vm.bytes = 16
+    let rejected = try { vm.collection_put(map, number(1.0), number(2.0), 2)?; false } catch {
+        Issue { line, message, .. } => line == 2 && message.contains("allocation limit"),
+    }
+    assert rejected && vm.heap[map.index].items.is_empty() && vm.heap[map.index].fields.is_empty()
+    vm.steps = 0
+    let exhausted = try { let _ = vm.collection_next(iter, 3)?; false } catch {
+        Issue { line, message, .. } => line == 3 && message.contains("execution limit"),
+    }
+    assert exhausted
+}

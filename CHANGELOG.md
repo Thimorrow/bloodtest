@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added opt-in `--hybrid` selection with per-file engine reports and no retries after execution begins.
+- Extended BloodJS and BloodPack with templates, typed imports, default parameters, destructuring, optional chains, iteration, mutation and exception handling. Added ordered Map and Set iterators and deep comparison of cyclic data.
+- Reduced temporary allocations for lexical scopes, object literals and call arguments. Added the standalone interpreter to the catalog fault and repair checks.
 - Added BloodJS, a standalone interpreter in Blood, and the explicit `bloodtest --blood` test engine.
 - Added BloodRun for JS and TS entry files and BloodPack for ES modules, generated Blood source and standalone numeric executables.
 - Added source and native compilation checks, including runtime inputs, failure and repair, and `make bench-blood`.

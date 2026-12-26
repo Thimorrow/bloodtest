@@ -66,6 +66,8 @@ The default destination is `~/.local/bin/bloodtest`. Add that directory to your 
 
 Use `./bloodtest --blood --json examples` for the opt-in BloodJS interpreter. It runs each selected file in a fresh environment and reports `"engine":"bloodjs"`. Unsupported code fails the run. There is no retry on a different engine. The standalone command `./bloodjs --test --json examples/simple.test.ts` takes explicit files and uses the same interpreter.
 
+Try `./bloodtest --hybrid --json tests/` to mix BloodJS and JavaScriptCore in one run. Each file gets a fresh environment. Bloodtest first tries to parse and link the file and its imports in BloodJS. A graph that cannot be loaded there, or that references selected host APIs such as `process` or `fetch`, goes to JavaScriptCore before any module runs. The report lists paths under `bloodjs_files` and `jsc_files`, omitting empty lists. Runtime errors and failed assertions are final. This selection cannot predict every unsupported method. Use `--native` directly for code outside the [BloodJS subset](BLOODJS.md).
+
 Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
 
 Automatic mode reads the nearest package's test command. Simple unit tests can run natively. Projects that need framework setup can use their installed Bun, Vitest, Jest, Node, Deno, Rstest, Mocha or AVA runner. The output names the engine. A failed assertion never triggers a retry on another engine.
@@ -73,6 +75,7 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 | Option | Behavior |
 | --- | --- |
 | `--blood` | Experimental BloodJS interpreter for a single run. Supports paths, `--json`, `--serial` and name filters. |
+| `--hybrid` | Choose an engine per file before execution. Supports the same options as `--blood` and runs files in parallel unless given `--serial`. |
 | `--watch` | Run once, then react to edits. Native mode reruns affected files and outstanding failures. |
 | `--hot` | Reuse each file's JavaScript environment. Changes to globals and prototypes can survive a rerun. |
 | `--stdin` | Run the selection for each input line. Useful with `--json`. |
@@ -89,7 +92,7 @@ Only run trusted projects. Loading a test file, an installed compiler or a frame
 
 ### Native compatibility
 
-The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each API with an empty executable search path. It checks all 16 expected failures after a change, then all 80 passes after repair. This covers common APIs. Framework plugins, reporters and configuration still need their own runner.
+The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each API with an empty executable search path. It checks all 16 expected failures after a change, then all 80 passes after repair. JavaScriptCore covers all eight adapters. BloodJS also runs the Bun, Vitest, Jest and Rstest forms. This covers common APIs. Framework plugins, reporters and configuration still need their own runner.
 
 | Test source | Native support |
 | --- | --- |
