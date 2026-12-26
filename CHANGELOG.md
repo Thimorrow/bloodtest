@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Extended native Rstest registration, fixtures, mocks and assertion checks. Added read-only Jest snapshots and Mocha context, timeout and retry handling.
 - Added an offline jsdom environment and Svelte Testing Library rendering to configured native runs using locally installed packages.
 - Added native AVA hooks, parallel tests and macros. Extended `Buffer` integer reads and added legacy text decoders loaded on demand.
 - Extended native Jest and Deno globals and added URL, URLSearchParams and module-relative file URL support to BloodJS.

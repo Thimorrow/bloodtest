@@ -38,6 +38,7 @@ for (const [file, name] of [
   ["jest", "createJest"],
   ["jest-mocks", "createJestMocks"],
   ["jest-expect", "createJestExpect"],
+  ["jest-snapshots", "createJestSnapshots"],
   ["web", "createWeb"],
   ["blob", "createBlobs"],
   ["form-data", "createForms"],
@@ -65,6 +66,18 @@ for (const [file, name] of [
     await compact(`"use strict"; ${source(file)}\nreturn ${name};`),
   );
 }
+// These helpers share the Rstest adapter's private scope. Other frameworks
+// neither parse them on VM startup nor install their matchers or globals.
+library(
+  "createRstest",
+  await compact(
+    '"use strict";\n' +
+      ["rstest", "rstest-cases", "rstest-fixtures", "rstest-expect", "rstest-mocks"]
+        .map(source)
+        .join("\n") +
+      "\nreturn createRstest;",
+  ),
+);
 for (const [name, pkg] of [
   ["loadTypes", "expect-type"],
   ["loadStreams", "web-streams-polyfill"],

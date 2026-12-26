@@ -20,10 +20,28 @@ function installTimers(state) {
     while (queue?.length) {
       const batch = queue;
       queue = [];
-      for (const { fn, args } of batch) fn(...args);
+      for (let i = 0; i < batch.length; i++) {
+        const { fn, args } = batch[i];
+        try {
+          fn(...args);
+        } catch (error) {
+          // Preserve the rest of this batch ahead of any nested ticks.
+          queue = batch.slice(i + 1).concat(queue);
+          throw error;
+        }
+      }
     }
   }
   function tick() {
+    try {
+      return step();
+    } catch (error) {
+      if (!state.onTimerError) throw error;
+      state.onTimerError(error);
+      return 0;
+    }
+  }
+  function step() {
     if (queue?.length) {
       drain();
       return 0;

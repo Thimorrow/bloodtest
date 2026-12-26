@@ -1,10 +1,25 @@
 // Each file owns its matchers. Never patch the shared Match prototype:
 // in a reused VM a different file may import another framework.
-function createJestExpect(
-  base,
-  { equal, Asymmetric, show, track, getPath },
-  guard,
-) {
+function createJestExpect(base, host, guard) {
+  const { equal, Asymmetric, show, track, getPath } = host;
+  const samples = new WeakMap();
+  const snapshotMethods = new Set([
+    "toMatchSnapshot",
+    "toMatchInlineSnapshot",
+    "toThrowErrorMatchingSnapshot",
+    "toThrowErrorMatchingInlineSnapshot",
+  ]);
+  let snapshots;
+  function snapshotFile() {
+    return (snapshots ??= host.createJestSnapshots(host, samples));
+  }
+  function finish(report) {
+    try {
+      if (!report.skipped && !report.failed) snapshotFile().verify();
+    } finally {
+      snapshots = undefined;
+    }
+  }
   let state;
   const custom = new Map();
   const prototype = Object.getPrototypeOf(base(undefined));
@@ -131,6 +146,14 @@ function createJestExpect(
           owner.numPassingAsserts++;
         });
       validateResult(name, neg, result);
+    } else if (snapshotMethods.has(name)) {
+      if (neg) throw Error("Snapshot matchers cannot be used with not");
+      try {
+        snapshotFile().match(name, received, args, promise, owner);
+      } catch (error) {
+        owner.suppressedErrors.push(error);
+        return;
+      }
     } else {
       if (
         promise === "rejects" &&
@@ -164,7 +187,11 @@ function createJestExpect(
           return matcher(received, false, name);
         if (typeof name !== "string" || name === "then" || name === "toJSON")
           return;
-        if (!methods.has(name) && !custom.has(name))
+        if (
+          !methods.has(name) &&
+          !custom.has(name) &&
+          !snapshotMethods.has(name)
+        )
           throw Error("Unsupported Jest matcher: " + name);
         return (...args) => {
           if (!promise) {
@@ -215,6 +242,21 @@ function createJestExpect(
   });
   for (const neg of [true, false]) {
     const dest = neg ? expect.not : expect;
+    for (const name of [
+      "any",
+      "anything",
+      "objectContaining",
+      "arrayContaining",
+      "stringMatching",
+      "stringContaining",
+    ]) {
+      const create = dest[name];
+      dest[name] = (arg) => {
+        const matcher = create(arg);
+        samples.set(matcher, { name, arg, inverse: neg });
+        return matcher;
+      };
+    }
     dest.arrayOf = (sample) =>
       new Asymmetric(
         "arrayOf",
@@ -224,5 +266,5 @@ function createJestExpect(
       );
   }
   expect.not = guard(expect.not, "expect.not");
-  return { expect: guard(expect, "expect"), begin, end };
+  return { expect: guard(expect, "expect"), begin, end, finish };
 }

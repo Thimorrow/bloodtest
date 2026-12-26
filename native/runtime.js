@@ -933,11 +933,13 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   let node, ava, mocha, paths, fs, vitest, activeName, events, stream;
   const modules = Object.create(null);
   let jestAdapter;
+  let rstest;
   function framework(name) {
     if (name === "@jest/globals") {
       if (!jestAdapter) {
         jestAdapter = createJest(api, {
           createJestExpect, createJestMocks, validateCallback, hostTime,
+          createJestSnapshots, getFS: () => framework("node:fs"),
           mocks, equal, Asymmetric, show, track, getPath: () => testPath,
         });
         if (activeName !== undefined) jestAdapter.begin(activeName);
@@ -951,9 +953,13 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       if (activeName !== undefined) vitest.begin(activeName);
       return vitest.api;
     }
-    if (Object.hasOwn(mocks.modules, name) || name === "@rstest/core") {
-      const tools =
-        name === "@rstest/core" ? { rstest: mocks.vi } : mocks.modules[name];
+    if (name === "@rstest/core")
+      return (rstest ??= createRstest({
+        api, vi: mocks.vi, equal, Asymmetric, UnsupportedComparison,
+        invoke, track, hostTime, path: () => testPath,
+      })).api;
+    if (Object.hasOwn(mocks.modules, name)) {
+      const tools = mocks.modules[name];
       return Object.defineProperties(
         { ...tools },
         Object.getOwnPropertyDescriptors(api),
@@ -968,7 +974,17 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         path: () => testPath,
         fileURL: (path) => (urls ??= createURL()).pathToFileURL(path).href,
       })).test;
-    if (name === "mocha") return (mocha ??= createMocha(api, () => testPath));
+    if (name === "mocha") {
+      mocha ??= createMocha({
+        current() {
+          if (!collecting) throw Error("Cannot register Mocha callbacks after collection");
+          return current;
+        },
+        describe, file: () => testPath, invoke, diagnostic, filter,
+        now: hostTime, state, schedule: setTimeout, cancel: clearTimeout,
+      });
+      return mocha.api;
+    }
     if (name === "node:async_hooks") {
       if (!trackContext)
         throw Error("async_hooks requires a literal import or require");
@@ -1057,8 +1073,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   ]) {
     globals[key] = (...args) => framework("mocha")[key](...args);
     if (["context", "specify", "suite"].includes(key))
-      globals[key].skip = (...args) =>
-        framework("mocha")[key].skip(...args);
+      for (const mode of ["skip", "only"])
+        globals[key][mode] = (...args) => framework("mocha")[key][mode](...args);
   }
   function configure() {
     for (const key of Object.keys(settings.defines))
@@ -1302,17 +1318,25 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   }
   async function runFile(load) {
     try {
+      mocha?.reset();
       ava?.reset();
       deno?.reset();
       if (selectedFramework === "deno") void globals.Deno;
       if (asyncHooks) asyncHooks.invoke(load);
       else load();
       collecting = false;
+      if (rstest?.registered) {
+        if (current.items.length || current.skipped || deno?.size || ava?.hasTests)
+          throw Error("Cannot mix Rstest and other test registrations in one file");
+        await rstest.run(report, filter, diagnostic);
+        return;
+      }
       jestAdapter?.select(current);
       if (!current.items.length && !current.skipped && !deno?.size && !ava?.hasTests)
         throw Error("No tests registered");
       report.skipped = current.skipped;
-      await run(current, []);
+      if (mocha?.registered) await mocha.run(current, report);
+      else await run(current, []);
       if (ava?.hasTests) await ava.run(report, filter, diagnostic);
       if (deno?.size) await deno.run(report);
     } catch (e) {
@@ -1320,10 +1344,16 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       diagnostic("suite", e);
     } finally {
       try {
-        jestAdapter?.cleanup();
+        jestAdapter?.cleanup(report);
       } catch (e) {
         report.failed++;
         diagnostic("Jest cleanup", e);
+      }
+      try {
+        rstest?.reset();
+      } catch (e) {
+        report.failed++;
+        diagnostic("Rstest cleanup", e);
       }
       try {
         mocks.restoreFileState();
@@ -1337,6 +1367,11 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (!links[0]["*"]) {
       await runFile(() => {
         if (settings) configure();
+        if (selectedFramework === "rstest") {
+          const selected = framework("@rstest/core");
+          Object.assign(globals, selected);
+          Object.assign(globalThis, selected);
+        }
         if (selectedFramework === "jest") {
           const api = framework("@jest/globals");
           Object.assign(globals, api);
@@ -1346,11 +1381,16 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           const api = framework("mocha");
           Object.assign(globals, api);
           Object.assign(globalThis, api);
+          // Mocha provides no assertion library. A missing plugin must not
+          // silently call the built-in expect with a different signature.
+          Object.defineProperty(globals, "expect", { get: () => globalThis.expect });
         }
         const entry = load(0);
         if (selector) entry[selector - 1]();
       });
-      state.report = JSON.stringify(report);
+      if (mocha)
+        Object.defineProperty(state, "report", { get: () => JSON.stringify(report) });
+      else state.report = JSON.stringify(report);
       return;
     }
     // Without isolation, several files share one global and their modules.

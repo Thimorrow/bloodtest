@@ -243,9 +243,13 @@ function createJest(api, host) {
       context = undefined;
       assertions.end();
     },
-    cleanup() {
-      spies.restoreProperties();
-      hasFocus = false;
+    cleanup(report) {
+      try {
+        assertions.finish(report);
+      } finally {
+        spies.restoreProperties();
+        hasFocus = false;
+      }
     },
   };
 }
