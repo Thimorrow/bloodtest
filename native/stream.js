@@ -1,6 +1,6 @@
 // Node streams over in-memory data. The state machine, event order and error
 // codes follow Node 24. There is no file, socket or process behind any stream.
-function createStream(events, Buffer) {
+function createStream(events, Buffer, { StringDecoder, encodingName, toBuffer }) {
   const {
     EventEmitter,
     AbortError,
@@ -66,37 +66,6 @@ function createStream(events, Buffer) {
     return error;
   }
 
-  // Chunks and encodings. Buffer decides which encodings it can convert and
-  // throws for the others.
-  const encodings = {
-    utf8: "utf8",
-    "utf-8": "utf8",
-    ucs2: "utf16le",
-    "ucs-2": "utf16le",
-    utf16le: "utf16le",
-    "utf-16le": "utf16le",
-    latin1: "latin1",
-    binary: "latin1",
-    base64: "base64",
-    base64url: "base64url",
-    hex: "hex",
-    ascii: "ascii",
-  };
-  function encodingName(value) {
-    const key = String(value).toLowerCase();
-    if (typeof value !== "string" || !Object.hasOwn(encodings, key))
-      throw failure(
-        TypeError,
-        "ERR_UNKNOWN_ENCODING",
-        "Unknown encoding: " + value,
-      );
-    return encodings[key];
-  }
-  function toBuffer(view) {
-    return Buffer.isBuffer(view)
-      ? view
-      : Buffer.from(view.buffer, view.byteOffset, view.byteLength);
-  }
   function invalidChunk(chunk) {
     return invalidType(
       "chunk",
@@ -107,45 +76,6 @@ function createStream(events, Buffer) {
   function concat(chunks, length) {
     if (chunks.length === 1) return chunks[0];
     return Buffer.concat(chunks, length);
-  }
-  // Join characters that are split over several chunks.
-  function createDecoder(label) {
-    const encoding = encodingName(label);
-    if (encoding === "utf8") {
-      let decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-      return {
-        encoding,
-        write: (chunk) =>
-          typeof chunk === "string"
-            ? chunk
-            : decoder.decode(chunk, { stream: true }),
-        end: () => decoder.decode(),
-      };
-    }
-    Buffer.alloc(0).toString(encoding);
-    const size = encoding.startsWith("base64") ? 3 : encoding === "utf16le" ? 2 : 1;
-    let rest = Buffer.alloc(0);
-    return {
-      encoding,
-      write(chunk) {
-        if (typeof chunk === "string") return chunk;
-        const all = rest.length
-          ? concat([rest, chunk], rest.length + chunk.length)
-          : chunk;
-        let end = all.length - (all.length % size);
-        // Don't split a surrogate pair across two consumer callbacks.
-        if (encoding === "utf16le" && end >= 2 && (all[end - 1] & 0xfc) === 0xd8)
-          end -= 2;
-        // Copy the tail, since the producer may reuse its chunk.
-        rest = Buffer.from(all.subarray(end));
-        return all.subarray(0, end).toString(encoding);
-      },
-      end() {
-        const text = rest.toString(encoding);
-        rest = Buffer.alloc(0);
-        return text;
-      },
-    };
   }
 
   let byteLimit = 65536,
@@ -531,7 +461,7 @@ function createStream(events, Buffer) {
       },
     );
     if (options?.encoding) {
-      this.decoder = createDecoder(options.encoding);
+      this.decoder = new StringDecoder(options.encoding);
       this.encoding = this.decoder.encoding;
     }
   }
@@ -716,7 +646,7 @@ function createStream(events, Buffer) {
   };
   Readable.prototype.setEncoding = function setEncoding(encoding) {
     const state = this._readableState;
-    const decoder = createDecoder(encoding);
+    const decoder = new StringDecoder(encoding);
     let text = "";
     for (const chunk of state.buffer) text += decoder.write(chunk);
     if (state.ended) text += decoder.end();

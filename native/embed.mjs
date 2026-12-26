@@ -74,6 +74,7 @@ for (const [file, name] of [
   ["system", "createSystem"],
   ["events", "createEvents"],
   ["stream", "createStream"],
+  ["string-decoder", "createStringDecoder"],
   ["zlib", "createZlib"],
   ["crypto", "createCrypto"],
   ["async-hooks", "createAsyncHooks"],

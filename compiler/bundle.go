@@ -54,6 +54,7 @@ var frameworks = []string{
 	"node:worker_threads", "worker_threads",
 	"node:module", "module", "node:http", "http", "node:https", "https", "node:http2", "http2",
 	"node:stream/web", "stream/web",
+	"node:string_decoder", "string_decoder",
 	"node:constants", "constants",
 	"node:timers", "timers", "node:timers/promises", "timers/promises",
 	"node:events", "node:stream", "node:stream/promises", "events", "stream", "stream/promises", "process",

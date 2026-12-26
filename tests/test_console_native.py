@@ -89,12 +89,15 @@ class NativeConsole(unittest.TestCase):
         self.check(
             """
             import reporter, {Console} from "console";
+            import {version} from "node:process";
             test("module identity and version", () => {
               expect(require("node:console")).toBe(reporter);
               expect(reporter).toBe(console);
               expect(reporter.Console).toBe(Console);
               expect(require("node:process").versions).toBe(process.versions);
               expect(process.versions.bloodtest).toBe(VERSION);
+              expect(process.version).toBe("v" + VERSION);
+              expect(version).toBe(process.version);
               expect(process.versions.node).toBeUndefined();
               expect(process.versions.icu).toBeUndefined();
               expect(() => new Console({})).toThrow(TypeError);

@@ -89,6 +89,10 @@ let outputStream, writeOutput, outputs, events, stream;
 const nodeEvents = () => (events ??= createEvents(
   (...args) => writeOutput(...args), (...args) => realNextTick(...args),
 ));
+let decoders;
+const nodeDecoders = () => (decoders ??= createStringDecoder(
+  nodeEvents(), (buffer ??= createBuffer()),
+));
 // A test VM has its own environment. Never inherit secrets from the host.
 function cwd() {
   const dir = fsCall();
@@ -98,6 +102,7 @@ function cwd() {
 lazyGlobal("process", () => ({
   cwd,
   argv: ["bloodtest"],
+  version: "v" + bloodtestVersion,
   versions: { bloodtest: bloodtestVersion },
   execArgv: [],
   get stdout() { return outputStream(1); },
@@ -1190,10 +1195,13 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "node:events")
       return nodeEvents().EventEmitter;
     if (name === "node:stream/web") return (streams ??= loadStreams());
+    if (name === "node:string_decoder")
+      return { StringDecoder: nodeDecoders().StringDecoder };
     if (name === "node:stream" || name === "node:stream/promises") {
       stream ??= createStream(
         nodeEvents(),
         (buffer ??= createBuffer()),
+        nodeDecoders(),
       );
       return name === "node:stream" ? stream : stream.promises;
     }
@@ -1420,6 +1428,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "stream",
           "stream/promises",
           "stream/web",
+          "string_decoder",
           "constants",
           "zlib",
           "module",
