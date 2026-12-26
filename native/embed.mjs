@@ -47,6 +47,7 @@ for (const [file, name] of [
   ["bun_test", "createBunTest"],
   ["bun_expect", "createBunExpect"],
   ["bun_mocks", "createBunMocks"],
+  ["bun_modules", "createBunModules"],
   ["jest-snapshots", "createJestSnapshots"],
   ["web", "createWeb"],
   ["blob", "createBlobs"],
@@ -77,6 +78,7 @@ for (const [file, name] of [
   ["querystring", "createQueryString"],
   ["diagnostics-channel", "createDiagnostics"],
   ["debuglog", "createDebugLog"],
+  ["util", "createUtil"],
 ]) {
   library(
     name,

@@ -407,6 +407,7 @@ function createJest(api, host) {
       try {
         assertions.finish(report);
       } finally {
+        spies.stopDriver();
         spies.restoreProperties();
         hasFocus = false;
       }

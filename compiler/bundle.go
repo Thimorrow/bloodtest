@@ -49,6 +49,7 @@ var frameworks = []string{
 	"node:zlib", "zlib",
 	"node:querystring", "querystring",
 	"node:diagnostics_channel", "diagnostics_channel",
+	"node:util/types", "util/types",
 	"node:module", "module", "node:http", "http", "node:https", "https", "node:http2", "http2",
 	"node:stream/web", "stream/web",
 	"node:constants", "constants",
@@ -320,7 +321,7 @@ outputs:
 		entry := entries[i]
 		built[entry] = nil // Remember a rejected output so it isn't compiled again.
 		// CommonJS file paths need an individual source location.
-		if mayUseJestModules(file.Contents) || usesRstestModules(file.Contents) || mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
+		if mayUseBunModules(file.Contents) || mayUseJestModules(file.Contents) || usesRstestModules(file.Contents) || mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
 			continue
 		}
 		output, ok := meta.Outputs[strings.TrimPrefix(file.Path, "/")]

@@ -740,7 +740,7 @@ function promiseMatcher(name) {
     );
   };
 }
-return function execute(filter, factories, links, selector, trackContext, entryPath) {
+return function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths) {
   if (trackContext) asyncHooks ??= createAsyncHooks();
   const selectedFramework = links.framework;
   const jestSettings = links.jest;
@@ -1004,9 +1004,9 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     if (name === "bun:test") {
       bun ??= createBunTest(api, mocks, {
-        hostTime, equal, show, AssertionPromise, createBunExpect, createBunMocks,
+        hostTime, equal, show, Asymmetric, AssertionPromise, createBunExpect, createBunMocks,
         state, timerIds: state.timerIds, track, heapCall,
-        url: urlModule,
+        url: urlModule, modules: bunModules,
         register(name, fn) {
           const previous = current.runnable;
           test(name, fn);
@@ -1032,7 +1032,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     if (name === "vitest") {
       if (vitest) return vitest.api;
-      vitest = createVitest(api, each, validateCallback, mocks.modules.vitest);
+      vitest = createVitest(api, each, validateCallback, mocks.modules.vitest, settings);
       // A CommonJS helper may first require Vitest inside a test.
       if (activeName !== undefined) vitest.begin(activeName);
       return vitest.api;
@@ -1130,10 +1130,13 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
+    if (name === "node:util/types")
+      return (modules["node:util"] ??= framework("node:util")).types;
     if (name === "node:util") {
       const debuglog = createDebugLog(settings?.env?.NODE_DEBUG, log,
         () => (events ??= createEvents(log, realNextTick)).inspect);
       return {
+        ...createUtil(() => (events ??= createEvents(log, realNextTick))),
         TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
         inherits(child, parent) {
           if (typeof child !== "function" || typeof parent !== "function" ||
@@ -1246,6 +1249,16 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   }
   // A fresh CommonJS module table on every run, even in --hot mode.
   let cache = [];
+  const bunModules = bunPaths && createBunModules({
+    links, paths: bunPaths, cached: (i) => cache[i], pending: (i) => evaluations?.has(i),
+    path: framework("node:path"),
+    isBuiltin: framework("node:module").isBuiltin,
+    fileURLToPath: (url) => urlModule().fileURLToPath(url),
+    unsupported(name) {
+      if (bun) bun.unsupported(name);
+      throw Error("Unsupported bun:test API: " + name);
+    },
+  });
   let importModule;
   let rstestModules;
   let vitestModules;
@@ -1305,6 +1318,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (index >= links.length)
       throw Error("Cannot load an original module before its vi.mock registration");
     function require(name, dynamic = false) {
+      const replacement = bunModules?.find(index, name);
+      if (replacement) return bunModules.read(replacement, false);
       const stub = rstestModules?.find(index, name);
       if (stub) return stub.read();
       if (Object.hasOwn(links[index], name)) {
@@ -1348,6 +1363,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "dns",
           "dns/promises",
           "util",
+          "util/types",
           "assert",
         ].includes(name)
       )
@@ -1360,14 +1376,20 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       }
       const value = (modules[name] ??= framework(name));
       if (!value) throw Error("Unsupported import " + name);
+      if (bunModules && name.startsWith("node:")) bunModules.loaded(name, value);
       return value;
+    }
+    if (bunModules) {
+      require.resolve = (name) => bunModules.resolve(index, name);
+      require.bunExports = (getters, descriptors) => bunModules.exportsFor(index, getters, descriptors);
+      require.bunAlias = (namespace, name) => bunModules.alias(index, name, namespace);
     }
     let bunMeta;
     Object.defineProperty(require, "bunMeta", {
       get() {
         if (selectedFramework !== "bun" && !modules["bun:test"] && !modules["bun:jsc"])
           return {};
-        return (bunMeta ??= bun.moduleMeta());
+        return (bunMeta ??= bun.moduleMeta(require.resolve));
       },
     });
     require.hoisted = hoisted;
@@ -1396,6 +1418,11 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       );
     }
     require.dynamic = (name) => {
+      if (bunModules) {
+        const replacement = bunModules.find(index, name);
+        if (replacement) return bunModules.dynamic(replacement);
+        return importDependency(name).then((value) => bunModules.alias(index, name, value, true));
+      }
       if (vitestModules)
         return Promise.resolve().then(() => vitestModules.prepare(links[index][name]))
           .then(() => importDependency(name));
@@ -1456,6 +1483,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     require.prepareMocks = () => vitestModules.prepare(index);
     const factory = typeof factories === "function" ? factories(index) : factories[index];
     factory(globals, console)(module, module.exports, require);
+    if (bunModules) bunModules.loaded(index, module.exports);
     return module.exports;
   }
   function diagnostic(name, error) {
@@ -1575,6 +1603,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         return;
       }
       jestAdapter?.select(current);
+      if (vitest?.select(current, report) === false) return;
       if (!current.items.length && !current.skipped && !deno?.size && !ava?.hasTests && !node?.runner?.registered)
         throw Error("No tests registered");
       report.skipped = current.skipped;

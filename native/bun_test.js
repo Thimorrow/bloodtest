@@ -490,7 +490,14 @@ function createBunTest(api, mocks, host) {
   function setDefaultTimeout(ms) {
     defaultTimeout = count(ms, "timeout");
   }
-  const tools = host.createBunMocks(mocks, guard, setDefaultTimeout);
+  const tools = host.createBunMocks(mocks, guard, setDefaultTimeout, {
+    register(name, factory) {
+      if (!host.modules) unsupported("mock.module without a native module graph");
+      const origin = host.url().fileURLToPath(jsc.callerSourceOrigin());
+      host.modules.register(origin, name, factory);
+    },
+    binding: (object, key) => host.modules?.binding(object, key),
+  });
   function provide(name, value) {
     if (!(name in globalThis))
       mocks.load().stub("bun", globalThis, name, value);
@@ -518,6 +525,20 @@ function createBunTest(api, mocks, host) {
   );
   function installHost() {
     tools.activate();
+    // Some embedded JSC builds expose native shared memory to WebAssembly
+    // without publishing its constructor globally. Never substitute an
+    // ordinary ArrayBuffer when the engine lacks real shared storage.
+    if (!("SharedArrayBuffer" in globalThis) && typeof globalThis.WebAssembly?.Memory === "function") {
+      let shared;
+      try {
+        shared = new WebAssembly.Memory({ initial: 0, maximum: 1, shared: true }).buffer;
+      } catch {
+        // A platform may disable shared WebAssembly memory altogether.
+      }
+      if (Object.prototype.toString.call(shared) === "[object SharedArrayBuffer]" &&
+          typeof shared.constructor === "function" && shared.constructor !== ArrayBuffer)
+        provide("SharedArrayBuffer", shared.constructor);
+    }
     provide("setImmediate", (fn, ...args) => schedule(fn, 0, ...args));
     provide("clearImmediate", cancel);
     provide(
@@ -590,15 +611,16 @@ function createBunTest(api, mocks, host) {
   return {
     api: exposed,
     jsc,
-    moduleMeta() {
+    unsupported,
+    moduleMeta(resolveSync) {
       const path = host.url().fileURLToPath(jsc.callerSourceOrigin());
       const slash = path.lastIndexOf("/");
-      return Object.freeze({ path, dir: path.slice(0, slash) || "/", file: path.slice(slash + 1) });
+      return Object.freeze({ path, dir: path.slice(0, slash) || "/", file: path.slice(slash + 1), resolveSync });
     },
     install,
     installHost,
     collect,
     reset,
-    restore: tools.restoreAllMocks,
+    restore: tools.finish,
   };
 }

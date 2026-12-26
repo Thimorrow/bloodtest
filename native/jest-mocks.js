@@ -9,6 +9,10 @@ function createJestMocks(
   warn,
 ) {
   const base = mocks.jest;
+  const startInterval = globalThis.setInterval,
+    stopInterval = globalThis.clearInterval;
+  const cancelReal = globalThis.clearTimeout;
+  let driver;
   const restorers = new Set();
   const replaced = new WeakMap();
   const accessors = new WeakMap();
@@ -163,9 +167,102 @@ function createJestMocks(
     }
     return jest;
   }
+  // These timers are driven by the host queue, even when the global
+  // scheduler is faked. No interval may outlive its clock or the file.
+  function stopDriver() {
+    if (driver !== undefined) stopInterval(driver);
+    driver = undefined;
+  }
+  function setTimerTickMode({ mode, delta = 20 }) {
+    if (!enabled("setTimerTickMode")) return;
+    if (!["manual", "nextAsync", "interval"].includes(mode))
+      throw TypeError("Invalid Jest timer tick mode");
+    if (
+      mode === "interval" &&
+      (!Number.isSafeInteger(delta) || delta < 1 || delta > 2147483647)
+    )
+      throw TypeError("Expected a positive timer interval");
+    stopDriver();
+    if (mode === "manual") return;
+    driver = startInterval(
+      () => {
+        if (!mocks.vi.isFakeTimers()) return stopDriver();
+        if (mode === "nextAsync") mocks.timers().pending(false, false);
+        else mocks.vi.advanceTimersByTime(delta);
+      },
+      mode === "nextAsync" ? 1 : delta,
+    );
+  }
+  function nextFrame() {
+    return 16 - (mocks.timers().elapsed() % 16);
+  }
+  function installClockExtras(exclude) {
+    const timers = mocks.timers();
+    function replace(key, value) {
+      if (!exclude?.includes(key))
+        mocks.load().stub("timer", globalThis, key, value);
+    }
+    function clear(id) {
+      if (!timers.cancel(id)) cancelReal(id);
+    }
+    replace("clearTimeout", clear);
+    replace("clearInterval", clear);
+    replace("setImmediate", (fn, ...args) => timers.schedule(fn, 0, ...args));
+    replace("clearImmediate", clear);
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      replace("requestAnimationFrame", (fn) => {
+        if (typeof fn !== "function")
+          throw TypeError("Expected a frame callback");
+        return timers.schedule(() => fn(timers.elapsed()), nextFrame());
+      });
+      replace("cancelAnimationFrame", clear);
+    }
+    if (!exclude?.includes("performance")) {
+      let entries = [];
+      replace("performance", {
+        timeOrigin: +timers.getMockedSystemTime(),
+        now: timers.elapsed,
+        mark(name, options = {}) {
+          const startTime = options.startTime ?? timers.elapsed();
+          if (!Number.isFinite(startTime) || startTime < 0)
+            throw TypeError("Invalid mark time");
+          const mark = {
+            name: String(name),
+            entryType: "mark",
+            startTime,
+            duration: 0,
+            detail: options.detail ?? null,
+          };
+          entries.push(mark);
+          return mark;
+        },
+        clearMarks(name) {
+          entries =
+            name === undefined
+              ? []
+              : entries.filter((mark) => mark.name !== String(name));
+        },
+        getEntries: () => entries.slice(),
+        getEntriesByName: (name, type) =>
+          entries.filter(
+            (mark) =>
+              mark.name === name &&
+              (type === undefined || type === mark.entryType),
+          ),
+        getEntriesByType: (type) =>
+          entries.filter((mark) => type === mark.entryType),
+      });
+    }
+  }
   function useFakeTimers(options = {}) {
     const { enableGlobally, ...clock } = defaults ?? {};
-    const { now, timerLimit, doNotFake, ...other } = { ...clock, ...options };
+    const {
+      now,
+      timerLimit,
+      doNotFake,
+      advanceTimers = false,
+      ...other
+    } = { ...clock, ...options };
     if (Object.keys(other).length)
       throw Error("Unsupported Jest timer configuration");
     const keys = [
@@ -175,14 +272,42 @@ function createJestMocks(
       "setInterval",
       "clearInterval",
     ];
+    const supported = [
+      ...keys,
+      "performance",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+      "setImmediate",
+      "clearImmediate",
+    ];
     if (
       doNotFake !== undefined &&
-      (!Array.isArray(doNotFake) || doNotFake.some((k) => !keys.includes(k)))
+      (!Array.isArray(doNotFake) ||
+        doNotFake.some((k) => !supported.includes(k)))
     )
       throw TypeError("Unsupported doNotFake selection");
     const toFake = keys.filter((k) => !doNotFake?.includes(k));
     if (!toFake.length) throw Error("Cannot exclude every fake timer");
+    if (
+      typeof advanceTimers !== "boolean" &&
+      (!Number.isSafeInteger(advanceTimers) ||
+        advanceTimers < 1 ||
+        advanceTimers > 2147483647)
+    )
+      throw TypeError("advanceTimers must be a boolean or a positive interval");
     mocks.vi.useFakeTimers({ now, loopLimit: timerLimit ?? 100000, toFake });
+    stopDriver();
+    try {
+      installClockExtras(doNotFake);
+      if (advanceTimers !== false)
+        setTimerTickMode({
+          mode: "interval",
+          delta: advanceTimers === true ? 20 : advanceTimers,
+        });
+    } catch (error) {
+      mocks.vi.useRealTimers();
+      throw error;
+    }
     return jest;
   }
   function enabled(name) {
@@ -230,7 +355,15 @@ function createJestMocks(
       setTimeoutLimit(ms);
       return jest;
     },
-    now: () => Date.now(),
+    now: () =>
+      mocks.vi.isFakeTimers()
+        ? +mocks.timers().getMockedSystemTime()
+        : Date.now(),
+    setTimerTickMode,
+    advanceTimersToNextFrame() {
+      if (enabled("advanceTimersToNextFrame"))
+        mocks.vi.advanceTimersByTime(nextFrame());
+    },
     useFakeTimers,
     getTimerCount: () =>
       enabled("getTimerCount") ? mocks.vi.getTimerCount() : 0,
@@ -259,6 +392,7 @@ function createJestMocks(
     "setSystemTime",
   ]) {
     api[name] = (...args) => {
+      if (name === "useRealTimers") stopDriver();
       if (name === "useRealTimers" || enabled(name)) mocks.vi[name](...args);
       return jest;
     };
@@ -269,5 +403,5 @@ function createJestMocks(
     };
   }
   const jest = guard(api, "jest");
-  return { jest, restoreProperties };
+  return { jest, restoreProperties, stopDriver };
 }

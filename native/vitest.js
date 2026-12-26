@@ -1,6 +1,6 @@
 // Each native file executes tests serially. Only the Vitest adapter supplies
 // a context; the other adapters keep their own callback arity rules.
-function createVitest(api, each, checkCallback, tools) {
+function createVitest(api, each, checkCallback, tools, settings) {
   let active;
 
   function guard(target, label) {
@@ -87,11 +87,69 @@ function createVitest(api, each, checkCallback, tools) {
       "Vitest context",
     ));
   }
-  function test(name, fn, options) {
+  // Keep the focus tree separate from the shared runner. Each level can
+  // narrow selection again, even inside a focused describe block.
+  const focus = { parent: null };
+  let branch = focus;
+  const membership = new WeakMap();
+  function mark(only) {
+    if (only)
+      for (let group = branch; group; group = group.parent) group.focused = true;
+    return { only, parent: branch };
+  }
+  function test(name, fn, options, only = false) {
     if (options !== undefined)
       throw TypeError("Vitest test options are unsupported");
     callback(fn);
-    api.test(name, () => fn(context()));
+    const invoke = () => fn(context());
+    membership.set(invoke, mark(only));
+    api.test(name, invoke);
+  }
+  function group(name, fn, only, skip) {
+    checkCallback(fn, 0);
+    const register = skip ? api.describe.skip : api.describe;
+    return register(name, () => {
+      const parent = branch;
+      branch = mark(only);
+      branch.name = name;
+      try {
+        return fn();
+      } finally {
+        branch = parent;
+      }
+    });
+  }
+  function selected(item) {
+    if (!item) return false;
+    for (; item.parent; item = item.parent)
+      if (item.parent.focused && !item.only && !item.focused) return false;
+    return true;
+  }
+  function narrow(suite, failures) {
+    const previous = suite.runnable;
+    suite.runnable = 0;
+    suite.items = suite.items.filter((item) => {
+      if (item.items) {
+        narrow(item, failures);
+        suite.runnable += item.runnable;
+        return true;
+      }
+      const leaf = membership.get(item.fn);
+      if (!selected(leaf)) return false;
+      if (failures) {
+        const reason = ": Unexpected .only modifier (test.allowOnly is false)";
+        for (let group = leaf.parent; group; group = group.parent) {
+          if (!group.only) continue;
+          if (!group.reported) failures.push(group.name + reason);
+          group.reported = true;
+          return false;
+        }
+        failures.push(item.name + reason);
+      }
+      suite.runnable++;
+      return true;
+    });
+    suite.skipped += previous - suite.runnable;
   }
   function hook(register) {
     return (fn, options) => {
@@ -110,11 +168,17 @@ function createVitest(api, each, checkCallback, tools) {
   }
   test.todo = api.test.todo;
   test.for = each(test, true);
+  test.only = (name, fn, options) => test(name, fn, options, true);
+  test.only.each = each(test.only);
+  test.only.for = each(test.only, true);
   const it = conditional(test, api.test.skip);
   const describe = conditional(
-    (...args) => api.describe(...args),
-    api.describe.skip,
+    (name, fn) => group(name, fn, false, false),
+    (name, fn) => group(name, fn, false, true),
   );
+  describe.only = (name, fn) => group(name, fn, true, false);
+  describe.only.each = each(describe.only);
+  describe.skip.each = each(describe.skip);
   const exports = Object.defineProperties(
     { ...tools },
     Object.getOwnPropertyDescriptors(api),
@@ -131,6 +195,10 @@ function createVitest(api, each, checkCallback, tools) {
     onTestFailed: (fn, options) =>
       register("onTestFailed", active, fn, options),
     expect: makeExpect(),
+    inject(key) {
+      const values = settings?.provide;
+      return values && Object.hasOwn(values, key) ? values[key] : undefined;
+    },
   });
 
   async function finish(test, invoke, fail) {
@@ -152,6 +220,17 @@ function createVitest(api, each, checkCallback, tools) {
   }
   return {
     api: guard(exports, "vitest"),
+    select(suite, report) {
+      if (!focus.focused) return;
+      const forbidden = settings?.allowOnly === false;
+      narrow(suite, forbidden ? report.errors : null);
+      if (forbidden) {
+        if (!report.errors.length) report.errors.push("Unexpected .only modifier (test.allowOnly is false)");
+        report.failed += suite.runnable || 1;
+        report.skipped = suite.skipped;
+        return false;
+      }
+    },
     begin(name) {
       active = {
         name,
@@ -173,6 +252,8 @@ function createVitest(api, each, checkCallback, tools) {
           throw Error("Expected " + required + " assertions, got " + count);
         if (some && !count) throw Error("Expected at least one assertion");
       }
+      if (settings?.requireAssertions && !active.global.count && !active.local.count)
+        throw Error("Expected at least one assertion (test.expect.requireAssertions)");
       active.result.state = "pass";
     },
     end(invoke, fail) {

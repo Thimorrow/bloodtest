@@ -120,6 +120,26 @@ class NativeVite(ViteProject, unittest.TestCase):
         self.write("pkg/src/fig ü.png", b"\x00\x9f")
         self.cli()
 
+    def test_css_modules_from_esm_packages_and_module_extensions(self):
+        self.write("package.json", '{"type":"module"}')
+        self.write("vite.config.ts", "export default {}")
+        self.write("view.module.css", ".red {color:red}")
+        for ext in ("ts", "js", "mts", "mjs", "cts"):
+            self.write("view.test." + ext, """
+              import {test, expect} from "vitest"
+              import styles from "./view.module.css"
+              import * as ns from "./view.module.css"
+              test("style",()=>{
+                expect(styles.red).toBe("_red_301c75")
+                expect(ns.default).toBe(styles)
+              })
+            """)
+        self.cli(passed=5)
+        self.cli(passed=5, stdin=True)
+        self.write("vite.config.ts", "export default {test:{css:{modules:{classNameStrategy:'non-scoped'}}}}")
+        for stdin in (False, True):
+            self.assertIn("red", self.cli(passed=0, failed=5, stdin=stdin)["errors"][0])
+
     def test_public_override_and_invalid_queries(self):
         self.write("vite.config.ts", "export default {test:{globals:true}}")
         self.write("data.ts", 'throw Error("this is raw data")')

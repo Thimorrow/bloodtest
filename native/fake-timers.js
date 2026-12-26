@@ -107,6 +107,7 @@ function createFakeTimers(vi, host, mocks) {
       clearTimeout: cancel,
       clearInterval: cancel,
     };
+    current.setTimeout = replacements.setTimeout;
     if (toFake !== undefined) {
       if (!Array.isArray(toFake)) throw TypeError("toFake must be an array");
       for (const key of toFake)
@@ -271,6 +272,11 @@ function createFakeTimers(vi, host, mocks) {
     useFakeTimers,
     useRealTimers,
     isFakeTimers: () => !!clock?.queue,
+    // Use this clock for framework-specific deadlines, even if Date or
+    // the global timeout function was explicitly excluded from faking.
+    elapsed: () => active().elapsed,
+    schedule: (fn, delay, ...args) => active().setTimeout(fn, delay, ...args),
+    cancel: (id) => active().queue.delete(Number(id)),
     setSystemTime,
     getMockedSystemTime: () => (clock ? new RealDate(wallTime(clock)) : null),
     getTimerCount: () => active().queue.size,

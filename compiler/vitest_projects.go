@@ -192,6 +192,9 @@ func (c *vitestConfig) addProject(name string, sub *vitestConfig) error {
 	defaults := maps.Clone(c.settings.Env)
 	maps.Copy(defaults, sub.settings.Env)
 	sub.settings.Env = defaults
+	supplied := maps.Clone(c.settings.Provide)
+	maps.Copy(supplied, sub.settings.Provide)
+	sub.settings.Provide = supplied
 	sub.projectName = name
 	c.projects = append(c.projects, sub)
 	return nil

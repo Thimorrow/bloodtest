@@ -63,17 +63,20 @@ type vitestCompile struct {
 
 // Read by native/runtime.js before the first setup file.
 type vitestSettings struct {
-	Env           map[string]string `json:"env"`
-	Defines       map[string]any    `json:"defines"`
-	Globals       bool              `json:"globals"`
-	Hooks         string            `json:"hooks"`
-	TestTimeout   float64           `json:"testTimeout"`
-	HookTimeout   float64           `json:"hookTimeout"`
-	ClearMocks    bool              `json:"clearMocks"`
-	MockReset     bool              `json:"mockReset"`
-	RestoreMocks  bool              `json:"restoreMocks"`
-	UnstubEnvs    bool              `json:"unstubEnvs"`
-	UnstubGlobals bool              `json:"unstubGlobals"`
+	Provide           map[string]any    `json:"provide"`
+	RequireAssertions bool              `json:"requireAssertions"`
+	AllowOnly         bool              `json:"allowOnly"`
+	Env               map[string]string `json:"env"`
+	Defines           map[string]any    `json:"defines"`
+	Globals           bool              `json:"globals"`
+	Hooks             string            `json:"hooks"`
+	TestTimeout       float64           `json:"testTimeout"`
+	HookTimeout       float64           `json:"hookTimeout"`
+	ClearMocks        bool              `json:"clearMocks"`
+	MockReset         bool              `json:"mockReset"`
+	RestoreMocks      bool              `json:"restoreMocks"`
+	UnstubEnvs        bool              `json:"unstubEnvs"`
+	UnstubGlobals     bool              `json:"unstubGlobals"`
 }
 
 // The coordinator replaces this between batches. Compiler workers read it.
@@ -261,7 +264,7 @@ func (r *settingsReader) read(value any) error {
 		return err
 	}
 	c := r.config
-	c.settings = vitestSettings{Hooks: "stack", TestTimeout: 5000, HookTimeout: 10000, Defines: map[string]any{},
+	c.settings = vitestSettings{Provide: map[string]any{}, AllowOnly: os.Getenv("CI") == "", Hooks: "stack", TestTimeout: 5000, HookTimeout: 10000, Defines: map[string]any{},
 		Env: map[string]string{"MODE": c.env.activeMode(), "BASE_URL": "/", "DEV": "1", "PROD": "", "SSR": "1", "TEST": "true",
 			"VITEST": "true", "VITEST_MODE": "RUN", "VITEST_POOL_ID": "1", "VITEST_WORKER_ID": "1"}}
 	test, err := section("test", root.get("test"))
@@ -605,6 +608,17 @@ func (r *settingsReader) test(key string, v any) error {
 			}
 		}
 		return nil
+	case "provide":
+		o, err := section(name, v)
+		if err != nil {
+			return err
+		}
+		value, problem := plain(o)
+		if problem != nil {
+			return fmt.Errorf("%s must contain static JSON values: %s", name, describe(problem))
+		}
+		c.settings.Provide = value.(map[string]any)
+		return nil
 	case "env":
 		env, err := section(name, v)
 		if err != nil {
@@ -676,15 +690,12 @@ func (r *settingsReader) test(key string, v any) error {
 		if err != nil {
 			return err
 		}
-		if required := o.get("requireAssertions"); !off(required) {
-			return unsupported(name+".requireAssertions", required)
-		}
-		return nil
+		c.settings.RequireAssertions, err = boolean(name+".requireAssertions", o.get("requireAssertions"), false)
+		return err
 	case "allowOnly":
-		if v == true {
-			return nil
-		}
-		return unsupported(name, v)
+		value, err := boolean(name, v, true)
+		c.settings.AllowOnly = value
+		return err
 	case "deps":
 		return r.deps(name, v)
 	case "server":

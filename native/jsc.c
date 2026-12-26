@@ -70,14 +70,14 @@ static void on_vm_thread(void (*fn)(void *), void *arg) {
 typedef struct {
   char *path, *source, *error;
   size_t len;
-  bool track;
+  bool track, bun;
 } Deferred;
 
 typedef struct {
-  JSStringRef source, url, lowered;
+  JSStringRef source, url, lowered, bun_linked;
   JSObjectRef factory;
   int async_hooks;
-  bool has_async;
+  bool has_async, bun_modules, has_exports;
   Deferred *pending;
 } Module;
 
@@ -90,6 +90,7 @@ typedef struct {
   Module *modules;
   size_t count, capacity, deferred;
   int async_hooks;
+  bool bun_modules;
   int bundled;
   int selector;
   int pooled;
@@ -230,6 +231,8 @@ static void discard(Module *m) {
     JSStringRelease(m->source);
   if (m->lowered)
     JSStringRelease(m->lowered);
+  if (m->bun_linked)
+    JSStringRelease(m->bun_linked);
   if (m->url)
     JSStringRelease(m->url);
   *m = (Module){0};
@@ -331,6 +334,7 @@ int64_t bt_bundle(File *f, const char *path, size_t n) {
   int compiled = 0;
   uintptr_t shared = 0;
   f->bundled = f->selector = f->pooled = f->async_hooks = 0;
+  f->bun_modules = false;
   char *code = bt_bundle_script(s, &compiled, &shared, &f->selector, &f->pooled,
                                 &f->async_hooks);
   if (!f->pooled)
@@ -395,9 +399,9 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
       abort();
     return 2;
   }
-  int async_hooks = 0;
+  int async_hooks = 0, bun_modules = 0;
   char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count,
-                          &f->text, &async_hooks);
+                          &f->text, &async_hooks, &bun_modules);
   if (!code) {
     free(s);
     return -(int64_t)strlen(f->text);
@@ -405,6 +409,8 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
   install(f, slot, s, (JSStringRef)bt_prepare_source(code));
   f->modules[slot].async_hooks = async_hooks;
   f->modules[slot].has_async = strstr(code, "async") != NULL;
+  f->modules[slot].bun_modules = bun_modules;
+  f->modules[slot].has_exports = strstr(code, "__export") || strstr(code, "__toESM");
   free(code);
   free(s);
   return (int64_t)strlen(f->text);
@@ -443,6 +449,9 @@ int64_t bt_await_imports(File *f, size_t slot, const char *names, size_t n) {
   if (m->lowered)
     JSStringRelease(m->lowered);
   m->lowered = NULL;
+  if (m->bun_linked)
+    JSStringRelease(m->bun_linked);
+  m->bun_linked = NULL;
   m->has_async = true;
   m->factory = NULL;
   free(code);
@@ -666,7 +675,7 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
   }
 }
 
-static bool lower_module(Module *m, char **error);
+static bool lower_module(Module *m, bool track, bool bun, char **error);
 
 // Run Go on its own stack. This worker never enters a JS context, and
 // the caller joins it before using the newly installed source.
@@ -678,8 +687,8 @@ static void compile_deferred(void *opaque) {
     return;
   m->source = (JSStringRef)bt_prepare_source(code);
   m->has_async = strstr(code, "async") != NULL;
-  if (p->track)
-    lower_module(m, &p->error);
+  m->has_exports = strstr(code, "__export") || strstr(code, "__toESM");
+  lower_module(m, p->track, p->bun, &p->error);
   free(code);
 }
 
@@ -694,6 +703,7 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
     Deferred *p = m->pending;
     if (!p->error) {
       p->track = f->async_hooks;
+      p->bun = f->bun_modules;
       wait_task(start_task(compile_deferred, m));
       --f->deferred;
     }
@@ -705,7 +715,9 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
     discard_pending(p);
     m->pending = NULL;
   }
-  JSStringRef code = f->async_hooks && m->lowered ? m->lowered : m->source;
+  JSStringRef code = f->bun_modules && m->bun_linked ? m->bun_linked : m->source;
+  if (f->async_hooks && m->lowered)
+    code = m->lowered;
   JSObjectRef fn = function(f->ctx, code, m->url, 2,
                             (const char *[]){"api", "console"}, err);
   if (!fn || *err)
@@ -756,13 +768,27 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   }
   if (!f->links)
     return error(f, "Invalid dependency table");
+  // The graph already owns canonical paths. Do not expose the factory table
+  // or ask a JS callback to compile or resolve files.
+  JSValueRef paths = JSValueMakeUndefined(ctx);
+  if (f->bun_modules) {
+    JSObjectRef table = JSObjectMake(ctx, NULL, NULL);
+    JSObjectSetPrototype(ctx, table, JSValueMakeNull(ctx));
+    for (size_t i = 0; i < f->count; i++) {
+      JSObjectSetPropertyAtIndex(ctx, table, (unsigned)i,
+                                 JSValueMakeString(ctx, f->modules[i].url), &err);
+      if (err)
+        return result(f, err, 1);
+    }
+    paths = table;
+  }
   JSStringRef name = string(filter, n);
   JSObjectRef factories = lazy ? JSObjectMakeFunctionWithCallback(ctx, NULL, requested_factory)
                                 : f->factories;
   JSValueRef args[] = {JSValueMakeString(ctx, name), factories, f->links,
                        JSValueMakeNumber(ctx, f->selector),
                        JSValueMakeBoolean(ctx, f->async_hooks),
-                       JSValueMakeString(ctx, f->modules[0].url)};
+                       JSValueMakeString(ctx, f->modules[0].url), paths};
   JSStringRelease(name);
   rejected = 0;
   JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL,
@@ -862,37 +888,66 @@ static void renew(void *opaque) {
   boot(opaque);
 }
 
-static bool lower_module(Module *m, char **error) {
-  if (m->lowered || !m->has_async)
-    return true;
-  size_t cap = JSStringGetMaximumUTF8CStringSize(m->source);
+// Link Bun export cells before lowering async functions. Both transforms
+// happen on the compiler thread, including for deferred leaf modules.
+static JSStringRef transform_factory(JSStringRef original, char **error,
+                                     char *(*transform)(char *, char **)) {
+  size_t cap = JSStringGetMaximumUTF8CStringSize(original);
   char *source = malloc(cap);
-  if (!source || !JSStringGetUTF8CString(m->source, source, cap))
+  if (!source || !JSStringGetUTF8CString(original, source, cap))
     abort();
-  char *code = bt_lower_async(source, error);
+  char *code = transform(source, error);
   free(source);
   if (*error)
-    return false;
-  m->lowered = code ? JSStringCreateWithUTF8CString(code)
-                    : JSStringRetain(m->source);
+    return NULL;
+  JSStringRef result = code ? JSStringCreateWithUTF8CString(code)
+                            : JSStringRetain(original);
   free(code);
-  return true;
+  return result;
 }
 
-// Only the module loader discovers async_hooks after compiling individual
-// files. Keep both versions across edits. Switching modes in a hot VM also
-// invalidates cached factories and any saved references to Promise.then.
+static bool lower_module(Module *m, bool track, bool bun, char **error) {
+  if (!m->source)
+    return true; // Deferred until compile_deferred installs the source.
+  if (bun && m->has_exports && !m->bun_linked) {
+    m->bun_linked = transform_factory(m->source, error, bt_link_bun);
+    if (!m->bun_linked)
+      return false;
+  }
+  if (!track || !m->has_async || m->lowered)
+    return true;
+  JSStringRef source = bun && m->bun_linked ? m->bun_linked : m->source;
+  m->lowered = transform_factory(source, error, bt_lower_async);
+  return m->lowered != NULL;
+}
+
+// Switching modes in a hot VM invalidates its factories and any derived
+// async source, since the original and the linked source may differ.
 static bool prepare_context(File *f) {
   int track = 0;
-  for (size_t i = 0; i < f->count; i++)
+  bool bun = false;
+  for (size_t i = 0; i < f->count; i++) {
     track |= f->modules[i].async_hooks;
-  if (track != f->async_hooks && f->links)
+    bun |= f->modules[i].bun_modules;
+  }
+  bool changed = bun != f->bun_modules;
+  if ((track != f->async_hooks || changed) && f->links)
     reset(f);
   f->async_hooks = track;
-  if (!track)
+  f->bun_modules = bun;
+  if (changed) {
+    for (size_t i = 0; i < f->count; i++) {
+      Module *m = &f->modules[i];
+      if (m->lowered) {
+        JSStringRelease(m->lowered);
+        m->lowered = NULL;
+      }
+    }
+  }
+  if (!track && !bun)
     return true;
   for (size_t i = 0; i < f->count; i++)
-    if (!lower_module(&f->modules[i], &f->text))
+    if (!lower_module(&f->modules[i], track, bun, &f->text))
       return false;
   return true;
 }
@@ -909,6 +964,7 @@ int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
     // Lend only the compiled source. The file retains ownership and can
     // disappear or change as soon as the report has been returned.
     vm->async_hooks = f->async_hooks;
+    vm->bun_modules = f->bun_modules;
     vm->modules = f->modules;
     vm->count = f->count;
   }

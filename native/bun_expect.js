@@ -116,7 +116,64 @@ function createBunExpect(base, host) {
         row("Received number of calls:", calls.length),
     );
   }
-  function apply(value, neg, name, args, label) {
+  const extensions = new Map();
+  const inverse = Object.assign(Object.create(null), base.not);
+  const utils = Object.freeze({
+    printReceived: show,
+    printExpected: show,
+    stringify: show,
+    matcherHint: (name, value = "received", expected = "expected") =>
+      "expect(" + value + ")." + name + "(" + expected + ")",
+  });
+  function context(isNot, promise) {
+    return { isNot, promise, equals: (a, b) => equal(a, b), utils };
+  }
+  function checked(name, result) {
+    if (result === null || typeof result !== "object" || !("pass" in result))
+      throw TypeError("Unexpected return from matcher function " + name);
+    return Boolean(result.pass);
+  }
+  function extend(matchers) {
+    if (!matchers || typeof matchers !== "object" || Array.isArray(matchers))
+      throw TypeError("expect.extend expects an object of matcher functions");
+    const entries = Object.entries(matchers);
+    for (const [name, fn] of entries) {
+      if (typeof fn !== "function" || ["__proto__", "prototype", "constructor",
+          "then", "toJSON", "not", "resolves", "rejects", "extend", "assertions", "hasAssertions"].includes(name) ||
+          Object.getOwnPropertyDescriptor(expect, name)?.configurable === false)
+        throw TypeError("Invalid matcher: " + name);
+    }
+    for (const [name, fn] of entries) {
+      extensions.set(name, fn);
+      const asymmetric = (neg) => (...args) => new host.Asymmetric(
+        name,
+        (actual) => {
+          const result = fn.call(context(neg, ""), actual, ...args);
+          if (typeof result?.then === "function") {
+            Promise.resolve(result).catch(() => {});
+            unsupported("async asymmetric matcher " + name);
+          }
+          return checked(name, result);
+        },
+        neg,
+      );
+      Object.defineProperty(expect, name, {
+        value: asymmetric(false), writable: true, enumerable: true, configurable: true,
+      });
+      inverse[name] = asymmetric(true);
+    }
+  }
+  function apply(value, neg, name, args, label, mode = "") {
+    if (extensions.has(name)) {
+      const result = extensions.get(name).call(context(neg, mode), value, ...args);
+      const validate = (outcome) => {
+        if (checked(name, outcome) !== neg) return;
+        const message = typeof outcome.message === "function" ? outcome.message() : outcome.message;
+        throw Error((label || "") + "\n\n" + (message ?? "No message was specified for this matcher."));
+      };
+      if (typeof result?.then === "function") return Promise.resolve(result).then(validate);
+      return validate(result);
+    }
     const original = base(value);
     const match = neg ? original.not : original;
     if (Object.hasOwn(aliases, name)) name = aliases[name];
@@ -149,8 +206,8 @@ function createBunExpect(base, host) {
     ) {
       if (!host.isMock(value))
         throw TypeError("Expected value must be a mock function");
-      if (args.length < (name === "toHaveNthReturnedWith" ? 2 : 1))
-        throw TypeError(name + " requires an expected value");
+      // Bun compares an omitted return value with undefined. The shared
+      // matcher still validates the call number for the Nth variant.
     }
     try {
       return match[name](...args);
@@ -173,6 +230,7 @@ function createBunExpect(base, host) {
           if (!mode && (key === "resolves" || key === "rejects"))
             return chain(value, neg, key, label);
           if (
+            !extensions.has(key) &&
             !Object.hasOwn(tests, key) &&
             !Object.hasOwn(aliases, key) &&
             key !== "pass" &&
@@ -184,7 +242,10 @@ function createBunExpect(base, host) {
           return (...args) => {
             const state = host.state();
             if (state) state.count++;
-            if (!mode) return apply(value, neg, key, args, label);
+            if (!mode) {
+              const result = apply(value, neg, key, args, label);
+              return typeof result?.then === "function" ? host.track(result) : result;
+            }
             const rejects = mode === "rejects";
             const pending =
               rejects && typeof value === "function" ? value() : value;
@@ -197,7 +258,7 @@ function createBunExpect(base, host) {
                   throw reason;
                 };
               }
-              return apply(x, neg, key, args, label);
+              return apply(x, neg, key, args, label, mode);
             }
             function wrong(x) {
               throw Error("Expected " + mode + " but received " + show(x));
@@ -227,7 +288,8 @@ function createBunExpect(base, host) {
     );
   }
   Object.assign(expect, base, {
-    not: guard(base.not, "expect.not"),
+    not: guard(inverse, "expect.not"),
+    extend,
     assertions(n) {
       if (!Number.isSafeInteger(n) || n < 0)
         throw TypeError("expect.assertions requires a non-negative integer");

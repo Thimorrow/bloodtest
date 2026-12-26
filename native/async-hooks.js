@@ -4,7 +4,11 @@
 // from an untracked VM job (e.g. async code compiled by eval).
 function createAsyncHooks() {
   const root = new Map();
-  let current;
+  // Resource ids belong to this realm. Promise jobs share the uninstrumented
+  // id 0, while explicit resources and scheduled callbacks get their own id.
+  const entry = { id: 1, trigger: 0, owner: {} };
+  const promiseJob = { id: 0, trigger: 0, owner: {} };
+  let current, active = entry, serial = 1;
   function context() {
     if (!current)
       throw Error(
@@ -12,22 +16,91 @@ function createAsyncHooks() {
       );
     return current;
   }
-  function call(frame, fn, receiver, args) {
-    const previous = current;
+  function call(frame, fn, receiver, args, resource = active) {
+    const previous = current, caller = active;
     current = frame;
+    active = resource;
     try {
       return Reflect.apply(fn, receiver, args);
     } finally {
       // Restore the caller immediately, even when fn returned a pending Promise.
       current = previous;
+      active = caller;
     }
   }
-  function capture(fn) {
+  function capture(fn, resource = { id: ++serial, trigger: active.id, owner: {} }) {
     const frame = current;
     return function (...args) {
-      return call(frame, fn, this, args);
+      return call(frame, fn, this, args, resource);
     };
   }
+  function executionAsyncId() {
+    context();
+    return active.id;
+  }
+  function triggerAsyncId() {
+    context();
+    return active.trigger;
+  }
+  function executionAsyncResource() {
+    context();
+    return active.owner;
+  }
+  function invalidType(name, type) {
+    throw Object.assign(TypeError('The "' + name + '" argument must be of type ' + type), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+
+  class AsyncResource {
+    #frame;
+    #resource;
+    constructor(type, options = {}) {
+      if (typeof type !== "string") invalidType("type", "string");
+      const supplied = typeof options === "number" ? options : options.triggerAsyncId;
+      const trigger = supplied === undefined ? executionAsyncId() : supplied;
+      if (!Number.isSafeInteger(trigger) || trigger < -1)
+        throw Object.assign(RangeError("Invalid triggerAsyncId value: " + trigger), {
+          code: "ERR_INVALID_ASYNC_ID",
+        });
+      // Store scopes are immutable maps. Keep the references to their actual
+      // values, so changes to a request object remain visible after scheduling.
+      this.#frame = context();
+      this.#resource = { id: ++serial, trigger, owner: this };
+    }
+    asyncId() {
+      return this.#resource.id;
+    }
+    triggerAsyncId() {
+      return this.#resource.trigger;
+    }
+    runInAsyncScope(fn, receiver, ...args) {
+      return call(this.#frame, fn, receiver, args, this.#resource);
+    }
+    bind(fn, receiver) {
+      if (typeof fn !== "function") invalidType("fn", "function");
+      const resource = this;
+      const callback = receiver === undefined
+        ? function bound(...args) {
+            return resource.runInAsyncScope(fn, this, ...args);
+          }
+        : this.runInAsyncScope.bind(this, fn, receiver);
+      Object.defineProperty(callback, "length", { value: fn.length });
+      // The legacy property is writable, but replacing it never redirects
+      // the binding away from its original execution context.
+      callback.asyncResource = resource;
+      return callback;
+    }
+    static bind(fn, type, receiver) {
+      return new AsyncResource(type || fn.name || "bound-anonymous-fn").bind(fn, receiver);
+    }
+    emitDestroy() {
+      // No createHook observers are installed. Node keeps scope execution
+      // available after this notification, including for previously bound fns.
+      return this;
+    }
+  }
+
   class AsyncLocalStorage {
     #default;
     constructor({ defaultValue, name = "" } = {}) {
@@ -50,19 +123,17 @@ function createAsyncHooks() {
     }
     static bind(fn) {
       if (typeof fn !== "function") throw TypeError("Expected a callback");
-      context();
-      return Object.defineProperty(capture(fn), "length", { value: fn.length });
+      return AsyncResource.bind(fn);
     }
     static snapshot() {
-      const frame = context();
-      return (fn, ...args) => call(frame, fn, undefined, args);
+      return AsyncResource.bind((fn, ...args) => Reflect.apply(fn, undefined, args));
     }
   }
   // Capture where each reaction is registered, not where the promise was
   // created or resolved. Non-functions must retain Promise pass-through.
   const originalThen = Promise.prototype.then;
   function reaction(fn) {
-    return current && typeof fn === "function" ? capture(fn) : fn;
+    return current && typeof fn === "function" ? capture(fn, promiseJob) : fn;
   }
   Promise.prototype.then = function then(fulfilled, rejected) {
     return originalThen.call(this, reaction(fulfilled), reaction(rejected));
@@ -90,7 +161,7 @@ function createAsyncHooks() {
             if (typeof method === "function")
               return originalResolve.call(this, {
                 then(ok, fail) {
-                  return call(frame, method, value, [ok, fail]);
+                  return call(frame, method, value, [ok, fail], promiseJob);
                 },
               });
             break;
@@ -103,10 +174,10 @@ function createAsyncHooks() {
     return originalResolve.call(this, value);
   };
   return {
-    module: { AsyncLocalStorage },
+    module: { AsyncLocalStorage, AsyncResource, executionAsyncId, triggerAsyncId, executionAsyncResource },
     capture,
     invoke(fn) {
-      const value = call(root, fn, undefined, []);
+      const value = call(root, fn, undefined, [], entry);
       // Lowered async generators lose the function tag used by collection.
       // An unconsumed iterator would pass without running the test body.
       if (

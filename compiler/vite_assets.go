@@ -56,7 +56,7 @@ func (c *vitestConfig) fileRequest(spec string) (string, string) {
 	return c.rootPath(name), suffix
 }
 
-func (c *vitestConfig) assetModule(path, suffix, raw string) (string, error) {
+func (c *vitestConfig) assetModule(path, suffix, raw string, bundled bool) (string, error) {
 	if suffix == "?raw" {
 		return "module.exports = " + quoteJS(raw) + ";", nil
 	}
@@ -76,7 +76,13 @@ func (c *vitestConfig) assetModule(path, suffix, raw string) (string, error) {
 			sum := sha1.Sum([]byte(rel))
 			name = fmt.Sprintf(`"_" + key + "_%x"`, sum[:3])
 		}
-		return `module.exports = {__esModule:true, default:new Proxy(Object.create(null), {get(_, key) {return ` + name + `;}})};`, nil
+		// Give the linker a real default export. Node-style importers
+		// (.mjs, .mts, type:module) otherwise wrap the proxy twice.
+		proxy := `new Proxy(Object.create(null), {get(_, key) {return ` + name + `;}})`
+		if bundled {
+			return "export default " + proxy + ";", nil
+		}
+		return "module.exports = {__esModule:true, default:" + proxy + "};", nil
 	}
 	url, err := c.assetURL(path, suffix)
 	if err != nil {
@@ -178,6 +184,6 @@ func (c *vitestConfig) loadAsset(a api.OnLoadArgs) (api.OnLoadResult, error) {
 		}
 		raw = string(data)
 	}
-	code, err := c.assetModule(path, suffix, raw)
+	code, err := c.assetModule(path, suffix, raw, true)
 	return api.OnLoadResult{Contents: &code, Loader: api.LoaderJS}, err
 }

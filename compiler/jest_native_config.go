@@ -317,6 +317,13 @@ func (c *jestConfig) read(o *object) error {
 						if _, ok := val.(bool); !ok {
 							return fmt.Errorf("invalid Jest fakeTimers.enableGlobally")
 						}
+					case "advanceTimers":
+						if _, ok := val.(bool); !ok {
+							n, ok := val.(float64)
+							if !ok || n < 1 || n > math.MaxInt32 || n != math.Trunc(n) {
+								return fmt.Errorf("invalid Jest fakeTimers.advanceTimers")
+							}
+						}
 					case "now", "timerLimit", "doNotFake":
 					default:
 						return fmt.Errorf("unsupported Jest fakeTimers.%s", field)

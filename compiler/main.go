@@ -20,6 +20,7 @@ func bt_flush() {
 	ahead.clear()
 	compiled.clear()
 	asyncFactories.clear()
+	bunFactories.clear()
 	svelteOutputs.clear()
 	resolved.clear()
 }
@@ -27,6 +28,7 @@ func bt_flush() {
 type result struct {
 	code, info string
 	asyncHooks bool
+	bunModules bool
 	ok         bool // A type-only module can succeed with empty code.
 }
 
@@ -45,7 +47,7 @@ func bt_glob_changed(data *C.char, length C.size_t) C.int {
 }
 
 //export bt_compile
-func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char, asyncHooks *C.int) *C.char {
+func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char, asyncHooks, bunModules *C.int) *C.char {
 	path := C.GoString(filename)
 	src := C.GoStringN(source, length)
 	out := compiled.get(path, src)
@@ -55,6 +57,9 @@ func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, mes
 	}
 	if out.asyncHooks {
 		*asyncHooks = 1
+	}
+	if out.bunModules {
+		*bunModules = 1
 	}
 	if added != 0 {
 		ahead.imports(path, out.info)
@@ -72,7 +77,7 @@ func bt_compile_leaf(filename *C.char, source *C.char, length C.int, message **C
 		*message = C.CString(out.info)
 		return nil
 	}
-	if out.asyncHooks || (out.info != "[]" && out.info != quoteJS([]string{asyncModuleEdge})) {
+	if out.asyncHooks || out.bunModules || (out.info != "[]" && out.info != quoteJS([]string{asyncModuleEdge})) {
 		*message = C.CString("Unexpected dependency in a deferred leaf module")
 		return nil
 	}
@@ -130,7 +135,7 @@ func transform(path, src string) result {
 	if c := vitest.Load(); c != nil && len(path) >= 4 && path[len(path)-4] == '?' {
 		switch suffix := path[len(path)-4:]; suffix {
 		case "?url", "?raw", "?css", "?str", "?inl", "?ext":
-			code, err := c.assetModule(path[:len(path)-4], suffix, src)
+			code, err := c.assetModule(path[:len(path)-4], suffix, src, false)
 			if err != nil {
 				return result{info: err.Error()}
 			}
@@ -184,7 +189,7 @@ func transform(path, src string) result {
 		} else {
 			// Resolve Bun's aliases in the requesting VM, not in the shared
 			// compile cache. Non-Bun modules see no Bun-only values.
-			for _, key := range []string{"path", "dir", "file"} {
+			for _, key := range []string{"path", "dir", "file", "resolveSync"} {
 				define["import.meta."+key] = "require.bunMeta." + key
 			}
 		}
@@ -263,7 +268,7 @@ func buildModule(options api.BuildOptions) result {
 		return result{info: "Invalid compiler output"}
 	}
 	imports := []string{}
-	var asyncHooks, dynamic bool
+	var asyncHooks, dynamic, bunAPI bool
 	// ESM imports become require() calls in the output. The original edges
 	// identify optional CommonJS loads. Static imports always take priority.
 	deferred := make(map[string]bool)
@@ -279,12 +284,24 @@ func buildModule(options api.BuildOptions) result {
 	seen := make(map[string]bool)
 	for _, output := range meta.Outputs {
 		for _, imp := range output.Imports {
+			if imp.Path == "bun:test" || imp.Path == "bun:jsc" {
+				bunAPI = true
+			}
+		}
+		for _, imp := range output.Imports {
 			if strings.IndexByte(imp.Path, 0) >= 0 {
 				return result{info: "Invalid import: NUL in module specifier"}
 			}
 			switch imp.Kind {
 			case "dynamic-import":
 				dynamic = true
+				if _, known := deferred[imp.Path]; !known {
+					deferred[imp.Path] = true
+				}
+			case "require-resolve":
+				if !bunAPI {
+					return result{info: "Unsupported import: " + imp.Path}
+				}
 				if _, known := deferred[imp.Path]; !known {
 					deferred[imp.Path] = true
 				}
@@ -350,6 +367,7 @@ func buildModule(options api.BuildOptions) result {
 	data, _ := json.Marshal(imports)
 	result := module(code, string(data))
 	result.asyncHooks = asyncHooks
+	result.bunModules = bunAPI && bunModuleCandidate(code)
 	return result
 }
 
