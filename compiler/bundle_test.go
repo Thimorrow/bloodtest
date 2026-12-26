@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +12,7 @@ import (
 // Files built together share their module checks. Each must still get the code,
 // probes and module count it gets when built alone.
 func TestSharedBuildMatchesSeparateBuilds(t *testing.T) {
+	bundleTestDir(t) // Exercise persistent probes even with BLOODTEST_NO_CACHE set.
 	entries := bundleProject(t, 3, 12)
 	dir := filepath.Dir(filepath.Dir(entries[0]))
 	writeFixture(t, filepath.Join(dir, "node_modules", "@scope", "old", "index.js"), `exports.old = 1`)
@@ -93,5 +96,52 @@ func TestSharedCommonJSDefaultExport(t *testing.T) {
 	}
 	if len(buildBundles(entries[1:])) != 1 {
 		t.Error("require does not depend on the default export")
+	}
+}
+
+func TestUncachedBundleSources(t *testing.T) {
+	dir := bundleTestDir(t)
+	entry, peer := filepath.Join(dir, "a.test.ts"), filepath.Join(dir, "b.test.ts")
+	lib := filepath.Join(dir, "shared.ts")
+	writeFixture(t, lib, "export function fail() { throw new Error('marker') }")
+	writeFixture(t, entry, "import {fail} from './shared'; fail()")
+	writeFixture(t, peer, "import {fail} from './shared'; fail()")
+	entries := []string{entry, peer, entry + "\n" + peer + "\n"}
+	cached := buildBundles(entries)
+	cacheFolder = func() *os.File { return nil }
+	cold := buildBundles(entries)
+	for i, path := range entries {
+		got, want := cold[path], cached[path]
+		if got == nil || want == nil || string(got.code) != string(want.code) || got.Modules != want.Modules || got.Probes != nil || len(got.sources) != got.Modules {
+			t.Fatalf("entry %d: unexpected uncached bundle", i)
+		}
+		name, _, _ := strings.Cut(path, "\n")
+		before, _, ok := strings.Cut(string(got.code), "throw new Error")
+		if !ok {
+			t.Fatal("missing throw")
+		}
+		report := fmt.Sprintf("%s:%d:8", name, strings.Count(before, "\n")+bundleLineOffset)
+		if location := got.locate(name, report); !strings.HasPrefix(location, lib+":") || location != want.locate(name, report) {
+			t.Errorf("entry %d: wrong location %q", i, location)
+		}
+	}
+}
+
+func TestUncachedBatchKeepsSupportedPeers(t *testing.T) {
+	dir := bundleTestDir(t)
+	cacheFolder = func() *os.File { return nil }
+	good, bad := filepath.Join(dir, "good.ts"), filepath.Join(dir, "bad.ts")
+	lib := filepath.Join(dir, "lib.ts")
+	writeFixture(t, good, "console.log('good')")
+	writeFixture(t, bad, "import './lib'")
+	for _, src := range []string{"// @vitest-environment jsdom\nconsole.log(1)", "console.log(__filename)", "console.log('repaired')"} {
+		writeFixture(t, lib, src)
+		built := buildBundleBatch([]string{good, bad})
+		if built[good] == nil {
+			t.Fatal("discarded good peer")
+		}
+		if b, tried := built[bad]; !tried || (b != nil) != strings.Contains(src, "repaired") {
+			t.Fatalf("incorrect fallback for %q", src)
+		}
 	}
 }

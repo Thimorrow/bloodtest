@@ -121,6 +121,7 @@ static void reset(File *f) {
     on_vm_thread(release, f);
 }
 
+static pthread_once_t options_once = PTHREAD_ONCE_INIT;
 static void set_options(void) {
   // Go owns the signals that JSC uses to stop JIT code. Poll in loops instead,
   // so the time limit still ends them. JSC reads this before its first VM.
@@ -129,13 +130,60 @@ static void set_options(void) {
   setenv("JSC_smallHeapSize", "67108864", 0);
 }
 
-uintptr_t bt_create(void) {
-  static pthread_once_t once = PTHREAD_ONCE_INIT;
-  pthread_once(&once, set_options);
+static File *new_file(void) {
+  pthread_once(&options_once, set_options);
   File *f = calloc(1, sizeof *f);
   if (!f)
     abort();
-  return (uintptr_t)f;
+  return f;
+}
+
+#ifdef __APPLE__
+// Darwin passes the program arguments to image initializers. For an explicit
+// one-shot native run we can start one clean VM while the other runtimes
+// initialize. No path is opened and no project code runs on this thread.
+// The Blood coordinator calls bt_create serially before dispatching jobs.
+static File *first_file;
+__attribute__((constructor)) static void prepare_native(int argc, char **argv) {
+  bool native = false, hybrid = false, shared = false;
+  for (int i = 1; i < argc; ++i) {
+    const char *arg = argv[i];
+    if (!strcmp(arg, "--"))
+      break;
+    if (!strcmp(arg, "--native"))
+      native = true;
+    else if (!strcmp(arg, "--hybrid"))
+      hybrid = true;
+    else if (!strcmp(arg, "--no-isolate"))
+      shared = true;
+    else if (!strcmp(arg, "-t") || !strcmp(arg, "--filter")) {
+      if (++i == argc)
+        return;
+    } else if (*arg == '-' && strcmp(arg, "--json") && strcmp(arg, "--serial"))
+      return;
+  }
+  if (native == hybrid || (hybrid && shared))
+    return;
+  // The final optimizing tier often finishes after a short CLI has exited.
+  // Keep the baseline and DFG JITs. Respect the user's JSC tuning and leave
+  // persistent sessions at their normal thresholds.
+  setenv("JSC_useFTLJIT", "0", 0);
+  if (hybrid)
+    return;
+  first_file = new_file();
+  first_file->starting = start_task(boot, first_file);
+}
+#endif
+
+uintptr_t bt_create(void) {
+#ifdef __APPLE__
+  if (first_file) {
+    File *f = first_file;
+    first_file = NULL;
+    return (uintptr_t)f;
+  }
+#endif
+  return (uintptr_t)new_file();
 }
 
 static void discard(Module *m) {

@@ -147,6 +147,17 @@ class Bundle(unittest.TestCase):
         self.write("b.test.ts", 'test("b", () => { Promise.reject(Error("lost")) })')
         self.assertGreater(self.run_cli("--serial", "--no-isolate")["failed"], 0)
 
+    def test_completed_shared_reports_survive_late_pending_files(self):
+        for i in range(35):
+            self.write(f"{i:02}.test.ts", f'test("file {i}", () => console.log("ran {i}"))')
+        self.write("35.test.ts", 'test("pending", () => new Promise(() => {}))')
+        self.write("36.test.ts", 'test("unreached", () => console.log("unexpected"))')
+        r = self.run_cli("--no-isolate", "--serial")
+        self.assertEqual((r["passed"], r["failed"], r["files"]), (35, 2, 37), r)
+        self.assertEqual([x.split(" > ")[-1] for x in r["logs"]], [f"ran {i}" for i in range(35)])
+        self.assertIn("35.test.ts", r["errors"][0])
+        self.assertIn("36.test.ts", r["errors"][1])
+
     def test_first_classes_in_parallel_files(self):
         for i in range(16):
             self.write(f"{i}.test.ts", "class A {} test('a', () => { new A() })")

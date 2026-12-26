@@ -20,7 +20,7 @@ These experimental programs share one parser and module loader written in Blood.
 
 ## Interpreter scope
 
-The interpreter walks the parsed tree. It represents lexical environments and objects by indexes into a per-run arena. Each test file has its own arena. Tests in one file share that file's variables. Only run trusted code. Execution, allocation, recursion and input limits guard against runaway programs, without providing a security sandbox.
+The interpreter walks the parsed tree. It represents lexical environments and objects by indexes into a per-run arena. Each test file has its own arena. Tests in one file share that file's variables. Multiple files run in parallel by default. Reports retain the supplied file order, or discovery order for Bloodtest. Pass `--serial` to Bloodtest or after `--test` in BloodJS and BloodRun to process one file at a time. Only run trusted code. Execution, allocation, recursion and input limits guard against runaway programs, without providing a security sandbox.
 
 - Read `.js`, `.mjs`, `.ts` and `.mts` files. Use named relative imports, optional aliases and named `export const`, `export let` or `export function` declarations. Local dependencies run once per graph, in dependency order. Directory index files and TypeScript counterparts of `.js` imports are supported.
 - Use decimal numbers, strings, untagged templates with primitive substitutions, booleans, null, undefined, arrays and object literals. Syntax includes optional chaining, nullish coalescing, flat destructuring, array and object spread, property assignment, lexical declarations, functions, arrows, default parameters and closures.

@@ -64,7 +64,7 @@ The default destination is `~/.local/bin/bloodtest`. Add that directory to your 
 
 ## Which engine runs my tests?
 
-Use `./bloodtest --blood --json examples` for the opt-in BloodJS interpreter. It runs each selected file in a fresh environment and reports `"engine":"bloodjs"`. Unsupported code fails the run. There is no retry on a different engine. The standalone command `./bloodjs --test --json examples/simple.test.ts` takes explicit files and uses the same interpreter.
+Use `./bloodtest --blood --json examples` for the opt-in BloodJS interpreter. It runs independent files in parallel, keeps their output in discovery order and reports `"engine":"bloodjs"`. Use `--serial` for one file at a time. Unsupported code fails the run. There is no retry on a different engine. The standalone command `./bloodjs --test --json examples/simple.test.ts` takes explicit files and uses the same interpreter.
 
 Try `./bloodtest --hybrid --json tests/` to mix BloodJS and JavaScriptCore in one run. Each file gets a fresh environment. Bloodtest first tries to parse and link the file and its imports in BloodJS. A graph that cannot be loaded there, or that references selected host APIs such as `process` or `fetch`, goes to JavaScriptCore before any module runs. The report lists paths under `bloodjs_files` and `jsc_files`, omitting empty lists. Runtime errors and failed assertions are final. This selection cannot predict every unsupported method. Use `--native` directly for code outside the [BloodJS subset](BLOODJS.md).
 

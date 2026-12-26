@@ -22,14 +22,16 @@ install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 755 bloodtest $(TOOLS) "$(DESTDIR)$(PREFIX)/bin/"
 
+# A Blood build takes ownership of its compiler slot. Give the four entry
+# points separate slots so make -j cannot cancel a sibling compilation.
 bloodjs: $(ENGINE_SOURCES)
-	blood build bloodjs.main --release -o $@
+	blood build bloodjs.main --slot $@ --release -o $@
 
 bloodrun: $(ENGINE_SOURCES)
-	blood build bloodjs.run.main --release -o $@
+	blood build bloodjs.run.main --slot $@ --release -o $@
 
 bloodpack: $(ENGINE_SOURCES)
-	blood build bloodjs.pack.main --release -o $@
+	blood build bloodjs.pack.main --slot $@ --release -o $@
 
 build/libtransform.a: Makefile $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build
@@ -51,7 +53,7 @@ build/include/JavaScriptCore/JavaScript.h:
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
 bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
-	blood build --release -o build/bloodtest.unstripped
+	blood build --slot $@ --release -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)
 	codesign --force --sign - --entitlements native/jit.plist build/bloodtest.tmp

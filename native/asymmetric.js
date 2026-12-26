@@ -1,5 +1,7 @@
 // A distinct prototype keeps matchers out of the plain-data equality path.
+let hasAsymmetric = false;
 function Asymmetric(name, test, inverse) {
+  hasAsymmetric = true;
   this.asymmetricMatch = inverse ? (value) => !test(value) : test;
   this.toJSON = () => (inverse ? "expect.not." : "expect.") + name;
 }

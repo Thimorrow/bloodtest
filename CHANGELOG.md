@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Ran independent BloodJS files in parallel with ordered reports. Added expression dispatch, lexical slot and property lookup optimizations, compact small sets and separate build slots for parallel Make targets.
+- Started the first native VM earlier on macOS, reduced repeated deep equality and shared reporting work, and kept valid bundles when another output needs the module loader.
+- Added `benchmarks/suite.py` to compare existing and generated suites with Bun, including cache checks and an optional speed threshold.
 - Added opt-in `--hybrid` selection with per-file engine reports and no retries after execution begins.
 - Extended BloodJS and BloodPack with templates, typed imports, default parameters, destructuring, optional chains, iteration, mutation and exception handling. Added ordered Map and Set iterators and deep comparison of cyclic data.
 - Reduced temporary allocations for lexical scopes, object literals and call arguments. Added the standalone interpreter to the catalog fault and repair checks.

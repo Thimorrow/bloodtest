@@ -50,17 +50,25 @@ func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, mes
 }
 
 func module(code []byte, imports string) result {
+	if !prepareModule(code) {
+		return result{info: "Invalid compiler output: NUL in generated JavaScript"}
+	}
+	return result{code: string(code), info: imports, ok: true}
+}
+
+// Bundles can keep esbuild's bytes without a round trip through a string.
+func prepareModule(code []byte) bool {
 	// C strings cannot carry raw NULs, which can survive in regex literals
 	// and tagged templates. Never silently truncate a test or its assertions.
 	if bytes.IndexByte(code, 0) >= 0 {
-		return result{info: "Invalid compiler output: NUL in generated JavaScript"}
+		return false
 	}
 	// The CommonJS factory wraps the code inside a function, where a
 	// leading hashbang is invalid. Keep its line for diagnostics.
 	if bytes.HasPrefix(code, []byte("#!")) {
 		copy(code, "//")
 	}
-	return result{code: string(code), info: imports, ok: true}
+	return true
 }
 
 func diagnostics(messages []api.Message) result {

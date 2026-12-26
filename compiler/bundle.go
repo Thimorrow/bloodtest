@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 type bundle struct {
 	// Every file, directory and missing path that the result depends on.
 	Probes  map[string]string
+	sources []string // Without a cache, only source names are needed for diagnostics.
 	Modules int
 	Size    int
 	code    []byte
@@ -198,6 +200,18 @@ type bundledFile struct {
 
 // buildBundles returns nothing if any entry has a problem.
 func buildBundles(entries []string) map[string]*bundle {
+	built := buildBundleOutputs(entries)
+	for _, b := range built {
+		if b == nil {
+			return nil
+		}
+	}
+	return built
+}
+
+// A build error invalidates the batch. Once esbuild succeeds, a file that
+// needs the module loader need not force a rebuild of its healthy peers.
+func buildBundleOutputs(entries []string) map[string]*bundle {
 	start := time.Now()
 	points := make([]api.EntryPoint, len(entries))
 	plugins := []api.Plugin{sveltePlugin}
@@ -235,22 +249,22 @@ func buildBundles(entries []string) map[string]*bundle {
 		}
 	}
 	graph := newInputGraph(meta.Inputs)
-	built := map[string]*bundle{}
+	built := make(map[string]*bundle, len(entries))
 	for _, file := range out.OutputFiles {
+		i, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(file.Path), ".js"))
+		if err != nil || i < 0 || i >= len(entries) {
+			return nil
+		}
+		entry := entries[i]
+		built[entry] = nil // Remember a rejected output so it isn't compiled again.
 		// CommonJS file paths need an individual source location.
 		if mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
-			return nil
+			continue
 		}
-		i, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(file.Path), ".js"))
-		code := module(file.Contents, "")
-		if err != nil || i >= len(entries) || !code.ok {
-			return nil
+		b := &bundle{code: file.Contents, start: start}
+		if prepareModule(b.code) && b.addInputs(graph, bundledFiles(entry)) {
+			built[entry] = b
 		}
-		b := &bundle{code: []byte(code.code), start: start}
-		if !b.addInputs(graph, bundledFiles(entries[i])) {
-			return nil
-		}
-		built[entries[i]] = b
 	}
 	return built
 }
@@ -299,10 +313,15 @@ type inputModule struct {
 	checked, supported bool // Set by check, like the fields below.
 	probes             []int
 	imports            []*inputModule
+	seen               *bundle // Last traversal to visit this module.
 }
 
 func newInputGraph(inputs map[string]bundledFile) *inputGraph {
-	return &inputGraph{inputs: inputs, modules: map[string]*inputModule{}, index: map[string]int{}}
+	g := &inputGraph{inputs: inputs, modules: make(map[string]*inputModule, len(inputs))}
+	if cacheFolder() != nil {
+		g.index = make(map[string]int)
+	}
+	return g
 }
 
 func (g *inputGraph) module(name string) *inputModule {
@@ -340,17 +359,20 @@ func (g *inputGraph) check(m *inputModule) bool {
 	if !known || !m.readable || m.dom {
 		return false
 	}
-	path := "/" + m.name
-	dir := filepath.Dir(path)
-	g.probe(m, path)
-	g.probe(m, dir)
-	for _, probe := range svelteProbes(path) {
-		g.probe(m, probe)
-	}
-	for up := dir; ; up = filepath.Dir(up) {
-		g.probe(m, filepath.Join(up, "package.json"))
-		if up == "/" {
-			break
+	var dir string
+	if g.index != nil {
+		path := "/" + m.name
+		dir = filepath.Dir(path)
+		g.probe(m, path)
+		g.probe(m, dir)
+		for _, probe := range svelteProbes(path) {
+			g.probe(m, probe)
+		}
+		for up := dir; ; up = filepath.Dir(up) {
+			g.probe(m, filepath.Join(up, "package.json"))
+			if up == "/" {
+				break
+			}
 		}
 	}
 	for _, imp := range input.Imports {
@@ -367,7 +389,9 @@ func (g *inputGraph) check(m *inputModule) bool {
 				return false
 			}
 		}
-		g.probeImport(m, dir, imp.Original)
+		if g.index != nil {
+			g.probeImport(m, dir, imp.Original)
+		}
 		m.imports = append(m.imports, target)
 	}
 	m.supported = true
@@ -378,10 +402,9 @@ func (g *inputGraph) check(m *inputModule) bool {
 // behaves like its separate modules.
 func (b *bundle) addInputs(g *inputGraph, entries []string) bool {
 	var queue []*inputModule
-	seen := map[*inputModule]bool{}
 	add := func(m *inputModule) {
-		if !seen[m] {
-			seen[m] = true
+		if m.seen != b {
+			m.seen = b
 			queue = append(queue, m)
 		}
 	}
@@ -397,6 +420,13 @@ func (b *bundle) addInputs(g *inputGraph, entries []string) bool {
 		}
 	}
 	b.Modules = len(queue)
+	if g.index == nil {
+		b.sources = make([]string, len(queue))
+		for i, m := range queue {
+			b.sources[i] = m.name
+		}
+		return true
+	}
 	// Modules share most probes, so collect them before filling the map.
 	used := make([]bool, len(g.probes))
 	count := 0
@@ -547,7 +577,7 @@ func (b *bundle) locate(entry, report string) string {
 			if !ok {
 				continue
 			}
-			if _, input := b.Probes["/"+name]; input {
+			if _, input := b.Probes["/"+name]; input || slices.Contains(b.sources, name) {
 				return quote("/"+name) + ":" + strconv.Itoa(line-bundleLineOffset-i-1) + ":"
 			}
 		}

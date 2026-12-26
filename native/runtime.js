@@ -128,15 +128,16 @@ function sameEntries(a, b, mode, stack) {
   return true;
 }
 function dense(list, n) {
-  // For short arrays one enumeration covers indices, names and symbols.
-  // The mandatory length property is the only allowed non-index key.
+  // An empty array with only its mandatory length is trivially dense.
   if (!n) return Reflect.ownKeys(list).length === 1;
   if (n < 10) {
-    const keys = Reflect.ownKeys(list);
-    if (keys.length !== n + 1 || keys[n] !== "length") return false;
+    // Enumerate only visible strings. Check every position since proxies
+    // can reorder keys or supply a named property in place of a hole.
+    const keys = Object.keys(list);
+    if (keys.length !== n) return false;
     for (let i = 0; i < n; i++)
-      if (keys[i] !== String(i) || !enumerable(list, i)) return false;
-    return true;
+      if (keys[i] !== String(i)) return false;
+    return !Object.getOwnPropertySymbols(list).length;
   }
   // Avoid allocating a large key array. Inherited indices come after all
   // own keys, so a last index supplied by the prototype must disqualify it.
@@ -167,8 +168,12 @@ function sameCycle(a, b, stack) {
 // equalAny before reading any value. A getter may answer differently the next
 // time, so no part of a comparison may be repeated by another path.
 function equal(a, b, mode, stack) {
-  const asymmetric = matchAsymmetric(a, b);
-  if (asymmetric !== undefined) return asymmetric;
+  // Avoid prototype walks until a matcher has actually been constructed.
+  // Keep the flag for the lifetime of the VM, including hot reruns.
+  if (hasAsymmetric) {
+    const asymmetric = matchAsymmetric(a, b);
+    if (asymmetric !== undefined) return asymmetric;
+  }
   if (!a || !b || typeof a !== "object" || typeof b !== "object")
     return Object.is(a, b);
   stack ??= [];
@@ -196,7 +201,8 @@ function equal(a, b, mode, stack) {
       if (!equalObjects(a, b, mode, stack)) return false;
     } else if (!equalAny(a, b, mode, stack)) return false;
   }
-  stack.length -= 2;
+  stack.pop();
+  stack.pop();
   return true;
 }
 // Keep indexed loads separate from named property loads for JavaScriptCore.
@@ -1002,15 +1008,18 @@ return function execute(filter, factories, links) {
     }
     // Without isolation, several files share one global and their modules.
     const reports = [];
-    state.report = "[]";
+    // The host reads once, after draining promises and timers. Keep completed
+    // results available even if a later file never settles. Encoding each
+    // prefix here would serialize the first file once per file in the group.
+    Object.defineProperty(state, "report", {
+      get: () => JSON.stringify(reports),
+    });
     for (const file of load(0)) {
       report = emptyReport();
       current = suite("", false);
       collecting = true;
       await runFile(file);
       reports.push(report);
-      // Files after one that never settles are missing here.
-      state.report = JSON.stringify(reports);
     }
   }
   start();

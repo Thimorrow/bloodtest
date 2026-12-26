@@ -1,5 +1,21 @@
 # Reproducing the benchmarks
 
+## Compare a suite with Bun
+
+Build with `make -j4` and put Bun on `PATH`. The [suite harness](benchmarks/suite.py) can generate test files or run an existing trusted project. These examples use 21 measured processes per mode by default.
+
+```sh
+python3 benchmarks/suite.py --many 256 --engine blood
+python3 benchmarks/suite.py --engine native --isolate examples
+python3 benchmarks/suite.py --root /path/to/project --engine hybrid ./tests/unit
+```
+
+The generated suite imports a single function from every file. The harness changes the function in its temporary project, requires every test to fail and checks the repair. For existing projects it only runs the supplied paths. It requires identical positive test and file counts with no failures or skips. This count check alone cannot prove identical coverage. Verify your project with an independent failure and repair before drawing conclusions. Use `--preload ./setup.ts` if Bun needs a preload.
+
+The harness rotates the command order, discards two warmups and checks the engine on each run. It gives Bloodtest a private bundle cache and an empty executable search path. The default `bloodtest` row requires zero compilations during sampling. The `uncached` row requires compilation with `BLOODTEST_NO_CACHE=1`. Pure BloodJS runs have no bundle cache, so they omit that row. OS file caches may be warm. The JSON includes every sample, the executable hash and the median and p95 in milliseconds. Use `--isolate` to request Bun file isolation or `--shared` for Bloodtest's optional shared VMs. These flags affect different runners.
+
+Use `--require-faster` for a local performance check. It exits unsuccessfully unless all measured Bloodtest modes beat Bun on both median and p95. CI checks the results on the generated suite without a timing threshold.
+
 ## BloodJS and native compilation
 
 Run `make bench-blood` with Bun 1.5.0 and Blood 0.0.23 on `PATH`. The [harness](tests/bench_blood.py) reuses the 1,000-case arithmetic fixture below. It runs the same TypeScript source in Bun, the Bloodtest JavaScriptCore mode, Bloodtest with `--blood` and standalone BloodJS. Each process starts fresh. Three warmups precede 31 samples per runner, in rotating order. Change the sample count with `RUNS=51 make bench-blood`.

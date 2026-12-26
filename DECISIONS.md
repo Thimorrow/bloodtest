@@ -6,6 +6,8 @@ Blood owns scheduling, file selection and invalidation. JavaScriptCore remains t
 
 The macOS binary is signed with the `com.apple.security.cs.allow-jit` entitlement. Without it JavaScriptCore silently falls back to its interpreter. JavaScriptCore polls for termination because its default signal-based check never stopped compiled endless loops inside this process.
 
+On macOS, explicit one-shot `--native` runs can prepare their first clean VM during process initialization. This work never opens project files. Short `--native` and `--hybrid` processes keep the baseline and DFG JIT tiers and skip the expensive final FTL tier by default. Set `JSC_useFTLJIT=1` to try the final tier on large CPU-bound suites. Watch and stdin sessions retain their system defaults.
+
 ## Select the runner before execution
 
 Framework features can require the project's own loader, environment or mocking semantics. Automatic selection happens before execution. An assertion failure never triggers another runner. Reports identify the engine and benchmarks require the requested engine explicitly.

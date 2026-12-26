@@ -9,7 +9,7 @@ func buildBundleBatch(entries []string) map[string]*bundle {
 	if len(entries) == 0 {
 		return nil
 	}
-	if built := buildBundles(entries); built != nil {
+	if built := buildBundleOutputs(entries); built != nil {
 		return built
 	}
 	if len(entries) == 1 {
@@ -29,7 +29,7 @@ func buildBundleBatch(entries []string) map[string]*bundle {
 			return entries[i*len(entries)/groups : (i+1)*len(entries)/groups]
 		}
 		for i := range parts {
-			wg.Go(func() { parts[i] = buildBundles(group(i)) })
+			wg.Go(func() { parts[i] = buildBundleOutputs(group(i)) })
 		}
 		wg.Wait()
 		failures := 0

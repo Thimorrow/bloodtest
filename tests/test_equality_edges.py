@@ -45,6 +45,18 @@ class EqualityEdges(unittest.TestCase):
             (proc.returncode, report["passed"], report["failed"]), (0, 1, 0), report
         )
 
+    def test_matchers_created_during_comparison(self):
+        self.check(
+            """
+            for (let i = 0; i < 100; ++i) same([i], [i]);
+            const expected = { get item() { return expect.any(Number); } };
+            expect({item: 42}).toEqual(expected);
+            expect({item: "42"}).not.toEqual(expected);
+            const derived = Object.create(expect.stringContaining("es"));
+            expect(["test"]).toEqual([derived]);
+            """
+        )
+
     def test_sparse_arrays_with_extra_properties(self):
         # Both sizes matter: short and long arrays list their keys differently.
         self.check(
