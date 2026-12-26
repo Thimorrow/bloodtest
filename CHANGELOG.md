@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added bounded JSON parsing and serialization, UTC dates and distinct error types to BloodJS. Fixed argument storage for the JavaScriptCore bootstrap.
 - Added synchronous Vitest mock functions, call order and argument checks, and return matchers to the standalone interpreter.
 - Added native Node events, in-memory streams, process ticks and more Buffer operations. Expanded POSIX path support in the standalone interpreter.
 - Added literal dynamic imports to the native module loader. Missing optional dependencies can be installed and removed in watch mode without editing the importer.

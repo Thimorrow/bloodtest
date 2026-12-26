@@ -20,6 +20,8 @@ These experimental programs share one parser and module loader written in Blood.
 
 ## Interpreter scope
 
+The interpreter can parse and serialize JSON, including Unicode, nested values, indentation and an array of selected keys. It accepts numeric timestamps and ISO dates with explicit time zones, supports UTC getters, `Date.UTC`, `toISOString` and date serialization. Use a wider runtime for the current time, local date conversion, JSON revivers, function replacers and custom `toJSON` methods.
+
 The interpreter walks the parsed tree. It represents lexical environments and objects by indexes into a per-run arena. Each test file has its own arena. Tests in one file share that file's variables. Multiple files run in parallel by default. Reports retain the supplied file order, or discovery order for Bloodtest. Pass `--serial` to Bloodtest or after `--test` in BloodJS and BloodRun to process one file at a time. Only run trusted code. Execution, allocation, recursion and input limits guard against runaway programs, without providing a security sandbox.
 
 - Read `.js`, `.mjs`, `.ts` and `.mts` files. Use default, named, namespace and side-effect imports, export lists and named or star re-exports. Each dependency runs once in dependency order. A default expression captures a value. A named export stays live. Relative imports can use directory index files and TypeScript counterparts of `.js` paths.
