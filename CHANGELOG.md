@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added live module namespaces and star re-exports to BloodJS and BloodPack. Ambiguous named imports fail before module execution.
 - Added native `--config` support for static Vitest configuration, including ordered setup files, discovery, aliases, globals and environment settings. Added offline address classification and operating-system information.
 - Added native Vitest contexts, assertion plans, lifecycle callbacks, more matchers, read-only inline snapshots and fake timers. Added Vite `?raw` and `?url` imports to both engines.
 - Extended JavaScriptCore with read-only filesystem promises, async-local context, a monotonic performance clock, Blob and File, multipart bodies, base64 and structured cloning.

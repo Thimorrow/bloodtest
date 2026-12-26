@@ -2,7 +2,9 @@ namespace bloodjs
 
 // A local import resolves to the exporting declaration itself. Copying its
 // value into a const would lose live bindings when the exporter reassigns it.
-priv struct JsLink { name: str, imported: bool = false }
+// A live link can change after its module has run. A namespace reads it through
+// a getter and stores every other export as a plain value.
+priv struct JsLink { name: str, imported: bool = false, live: bool = false }
 priv struct JsWriter {
     out: str = "",
     links: Map<str, JsLink> = Map.new(),
@@ -34,6 +36,15 @@ priv fn js_reserve(nodes: Vec<Node>, id: u64, locals: Set<str>, mut taken: Set<s
             js_reserve(nodes, child, locals, mut taken, false)
         }
     }
+}
+
+priv fn js_writes(nodes: Vec<Node>, id: u64, mut written: Set<str>) {
+    let n = nodes[id]
+    if n.op == "assign" || n.op == "update" {
+        let target = nodes[n.children[0]]
+        if target.op == "id" { let _ = written.insert(target.text.clone()) }
+    }
+    for child in n.children { js_writes(nodes, child, mut written) }
 }
 
 priv fn js_unique(name: str, mut taken: Set<str>, mut serial: u64) -> str {
@@ -300,6 +311,21 @@ priv fn JsWriter.check_write(w: JsWriter, n: Node) fails { Issue } {
     }
 }
 
+// Match a module namespace object: sorted names, no prototype, a hidden tag
+// and a frozen shape. Frozen data and getters both reject writes in a module.
+priv fn JsWriter.namespace(mut w: JsWriter, name: str, m: Module, links: Map<str, JsLink>) fails { Issue } {
+    w.out.push("const $name = Object.freeze(Object.defineProperty({__proto__: null")
+    for key in m.sorted_exports() {
+        let .Some(link) = links.get_view(key) else {
+            fail Issue { line: 0, message: "Missing export '$key'" }
+        }
+        w.out.push(if link.live { ", get [" } else { ", [" })
+        w.quote(key)
+        w.out.push(if link.live { "]() { return ${link.name}; }" } else { "]: ${link.name}" })
+    }
+    w.out.push("}, Symbol.toStringTag, {value: \"Module\"}));\n")
+}
+
 fn emit_js(program: Program) -> str fails { Issue } {
     if program.modules.is_empty() { fail Issue { line: 0, message: "Missing entry module" } }
     let nodes = program.nodes
@@ -311,10 +337,15 @@ fn emit_js(program: Program) -> str fails { Issue } {
             for name in move declared_names(nodes, id) { let _ = locals.insert(name) }
         }
         for id in nodes[m.body].children { js_reserve(nodes, id, locals, mut taken, true) }
+        // A namespace needs both globals, even if a module redeclares them.
+        for b in m.imports {
+            if b.name == "*" { let _ = taken.insert("Object"); let _ = taken.insert("Symbol") }
+        }
     }
 
     let serial = 0u64
-    let exports: Vec<Map<str, str>> = []
+    let exports: Vec<Map<str, JsLink>> = []
+    let namespaces = Map.new<u64, str>()
     let w = JsWriter { out: "\"use strict\";\n" }
     for m in program.modules {
         w.links = Map.new()
@@ -323,25 +354,38 @@ fn emit_js(program: Program) -> str fails { Issue } {
                 if b.index == std.u64.MAX { w.out.push("import "); w.quote(b.source); w.out.push(";\n") }
                 continue
             }
-            let name = if b.index == std.u64.MAX {
+            let link = if b.index == std.u64.MAX {
                 let alias = js_unique(b.local, mut taken, mut serial)
                 w.out.push("import { ${b.name} as $alias } from ")
                 w.quote(b.source)
                 w.out.push(";\n")
-                alias
+                JsLink { name: alias, live: true }
             } else {
                 if b.index >= exports.len() { fail Issue { line: 0, message: "Invalid module order" } }
-                let .Some(link) = exports[b.index].lookup(b.name) else {
+                if b.name == "*" {
+                    if !namespaces.contains(b.index) {
+                        let name = js_unique(b.local, mut taken, mut serial)
+                        w.namespace(name, program.modules[b.index], exports[b.index])?
+                        namespaces.insert(b.index, name)
+                    }
+                    let name = namespaces.get_cloned(b.index) ?? ""
+                    w.links.insert(b.local.clone(), JsLink { name, imported: true })
+                    continue
+                }
+                let .Some(link) = exports[b.index].get_cloned(b.name) else {
                     fail Issue { line: 0, message: "Missing export '${b.name}'" }
                 }
                 link
             }
-            w.links.insert(b.local.clone(), JsLink { name, imported: true })
+            link.imported = true
+            w.links.insert(b.local.clone(), link)
         }
         let body = nodes[m.body].children
+        let written = Set.new<str>()
+        js_writes(nodes, m.body, mut written)
         for id in body {
             for name in declared_names(nodes, id) {
-                w.links.insert(name.clone(), JsLink { name: js_unique(name, mut taken, mut serial) })
+                w.links.insert(name.clone(), JsLink { name: js_unique(name, mut taken, mut serial), live: written.contains(name) })
             }
         }
         // Hoist functions before the first statement. A renamed function
@@ -356,12 +400,12 @@ fn emit_js(program: Program) -> str fails { Issue } {
             } else { w.node(nodes, id)? }
         }
         for id in body { if nodes[id].op != "fn" { w.node(nodes, id)? } }
-        let names = Map.new<str, str>()
+        let names = Map.new<str, JsLink>()
         for item in m.exports {
             let .Some(link) = w.links.get_view(item.local) else {
                 fail Issue { line: 0, message: "Missing declaration '${item.local}'" }
             }
-            names.insert(item.name.clone(), link.name.clone())
+            names.insert(item.name.clone(), link.to_owned())
         }
         exports.push(names)
     }

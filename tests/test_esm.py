@@ -272,10 +272,6 @@ class Modules(unittest.TestCase):
     def test_unsupported_forms_fail_before_execution(self):
         self.write(dep_mjs="export const a = 1; export default 1;", dep_ts="export const a = 1;")
         for source, message in (
-            ('import * as ns from "./dep.mjs";', "Namespace imports"),
-            ('import d, * as ns from "./dep.mjs";', "Namespace imports"),
-            ('export * from "./dep.mjs";', "Star exports"),
-            ('export * as ns from "./dep.mjs";', "Star exports"),
             ('import("./dep.mjs");', "Dynamic import"),
             ("import.meta.url;", "import.meta"),
             ('import {"a" as b} from "./dep.mjs";', "String import"),
