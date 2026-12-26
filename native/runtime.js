@@ -1058,7 +1058,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   let jestAdapter, bun;
   let rstest;
   let nodeTimers;
-  let http;
+  let http, home, loopback;
+  function localNetwork() {
+    return loopback ??= createLoopback(
+      systemModules().net, framework("node:stream"), nodeEvents().EventEmitter,
+      realNextTick, buffer ??= createBuffer(),
+    );
+  }
   function framework(name) {
     if (name === "node:test" || name === "node:timers" || name === "node:timers/promises") {
       if (!nodeTimers) {
@@ -1152,8 +1158,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     }
     if (name === "node:perf_hooks")
       return (perfHooks ??= createPerfHooks(hostTime));
-    if (name === "node:net") return systemModules().net;
-    if (name === "node:tls") return loadTLS(buffer ??= createBuffer());
+    if (name === "node:net") return settings ? localNetwork().net : systemModules().net;
+    if (name === "node:tls") {
+      const tls = loadTLS(buffer ??= createBuffer());
+      if (settings) tls.connect = localNetwork().tlsConnect;
+      return tls;
+    }
     if (name === "node:tty") {
       // stdout and stderr go to the reporter. Neither is a terminal.
       function unavailable() { throw Error("Native terminal streams are unsupported"); }
@@ -1173,7 +1183,20 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         spawn: unavailable, spawnSync: unavailable,
       };
     }
-    if (name === "node:os") return systemModules().os;
+    if (name === "node:os") {
+      const os = systemModules().os;
+      if (!settings && !jestSettings && selectedFramework !== "bun") return os;
+      // An SDK may probe config files in the home directory. Never resolve
+      // its default against the account running Bloodtest.
+      return {
+        ...os,
+        homedir() {
+          return process.env.HOME || (home ??= framework("node:fs").mkdtempSync(
+            framework("node:path").join(os.tmpdir(), "bloodtest-home-"),
+          ));
+        },
+      };
+    }
     if (name === "node:dns") return systemModules().dns;
     if (name === "node:dns/promises") return systemModules().dns.promises;
     if (name === "node:url") return urlModule();
@@ -1220,8 +1243,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         (url) => urlModule().fileURLToPath(url),
         sharpBinding,
       );
-    if (name === "node:http" || name === "node:https" || name === "node:http2")
-      return (http ??= loadHTTP(framework("node:events")))[name.slice(5)];
+    if (name === "node:http" || name === "node:https" || name === "node:http2") {
+      if (!http) {
+        http = loadHTTP(framework("node:events"));
+        if (settings) Object.assign(http.http, localNetwork().http(http.http));
+      }
+      return http[name.slice(5)];
+    }
     if (name === "node:events")
       return nodeEvents().EventEmitter;
     if (name === "node:stream/web") return (streams ??= loadStreams());

@@ -1,6 +1,6 @@
 import { build, transform } from "esbuild";
 import { readFileSync, writeFileSync } from "node:fs";
-import { METHODS, STATUS_CODES } from "node:http";
+import { METHODS, STATUS_CODES, maxHeaderSize } from "node:http";
 import { constants as http2 } from "node:http2";
 import * as tls from "node:tls";
 import { builtinModules } from "node:module";
@@ -73,6 +73,7 @@ for (const [file, name] of [
   ["fs", "createFS"],
   ["temp-fs", "createTempFS"],
   ["system", "createSystem"],
+  ["loopback", "createLoopback"],
   ["events", "createEvents"],
   ["stream", "createStream"],
   ["string-decoder", "createStringDecoder"],
@@ -142,7 +143,7 @@ library("loadModule", await compact(
 ));
 library("loadHTTP", await compact(
   '"use strict";' + source("http") +
-  `\nreturn Events => createHTTP(Events, ${JSON.stringify({METHODS, STATUS_CODES})}, ${JSON.stringify(http2)});`,
+  `\nreturn Events => createHTTP(Events, ${JSON.stringify({METHODS, STATUS_CODES, maxHeaderSize})}, ${JSON.stringify(http2)});`,
 ));
 // Embed public build-time defaults only. No certificates or local trust store.
 const tlsDefaults = Object.fromEntries([
