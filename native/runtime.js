@@ -930,7 +930,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     expect[name] = create(false);
     expect.not[name] = create(true);
   }
-  let node, extra, mocha, paths, fs, vitest, activeName, events, stream;
+  let node, ava, mocha, paths, fs, vitest, activeName, events, stream;
   const modules = Object.create(null);
   let jestAdapter;
   function framework(name) {
@@ -959,7 +959,15 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         Object.getOwnPropertyDescriptors(api),
       );
     }
-    if (name === "ava") return (extra ??= createExtraTests(api, equal)).ava;
+    if (name === "ava")
+      return (ava ??= createAva(api, equal, {
+        collecting: () => collecting,
+        invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
+        now: hostTime,
+        show,
+        path: () => testPath,
+        fileURL: (path) => (urls ??= createURL()).pathToFileURL(path).href,
+      })).test;
     if (name === "mocha") return (mocha ??= createMocha(api, () => testPath));
     if (name === "node:async_hooks") {
       if (!trackContext)
@@ -1294,16 +1302,18 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   }
   async function runFile(load) {
     try {
+      ava?.reset();
       deno?.reset();
       if (selectedFramework === "deno") void globals.Deno;
       if (asyncHooks) asyncHooks.invoke(load);
       else load();
       collecting = false;
       jestAdapter?.select(current);
-      if (!current.items.length && !current.skipped && !deno?.size)
+      if (!current.items.length && !current.skipped && !deno?.size && !ava?.hasTests)
         throw Error("No tests registered");
       report.skipped = current.skipped;
       await run(current, []);
+      if (ava?.hasTests) await ava.run(report, filter, diagnostic);
       if (deno?.size) await deno.run(report);
     } catch (e) {
       report.failed++;

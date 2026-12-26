@@ -45,7 +45,7 @@ for (const [file, name] of [
   ["node-test", "createNodeTest"],
   ["node-equality", "sameNodeValue"],
   ["inline-snapshot", "checkInlineSnapshot"],
-  ["extra-tests", "createExtraTests"],
+  ["ava", "createAva"],
   ["deno", "createDeno"],
   ["mocha", "createMocha"],
   ["url", "createURL"],

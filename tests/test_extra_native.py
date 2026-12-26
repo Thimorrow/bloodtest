@@ -314,31 +314,23 @@ class ExtraNative(unittest.TestCase):
                 self.check_rejected(source, message, self.ava)
 
     def test_ava_unsupported_is_explicit(self):
-        names = ("before", "after", "beforeEach", "afterEach", "only", "failing")
-        for name in names + ("serial.before", "skipIf", "runIf"):
-            with self.subTest(name):
-                source = f"test('a', t => t.pass()); test.{name}('b', t => t.pass())"
-                self.check_rejected(source, f"test.{name} is not supported")
-        self.check_rejected(
-            "test('a', t => t.pass()); test.serial('b', t => t.pass())",
-            "after a concurrent test",
-        )
         for body in (
             "t.snapshot(1)",
-            "t.log(1)",
-            "t.timeout(9)",
-            "t.try(() => {})",
-            "t.snapshot.skip()",
-            "t.teardown({})",
-            "t.notDeepEqual(new Number(1), 2n ** 2n === 4n && new Number(2))",
-            "t.notDeepEqual(new ArrayBuffer(1), new ArrayBuffer(2))",
+            "t.notDeepEqual({ *[Symbol.iterator]() {} }, {})",
         ):
             with self.subTest(body):
                 # Swallowing the error must not turn the test green.
                 source = f"test('a', t => {{ t.pass(); try {{ {body} }} catch {{}} }})"
                 self.check_rejected(source, "not supported")
         self.check_rejected(
-            "test('a', t => { t.pass(); return { subscribe() {} } })", "not supported"
+            "test('a', t => { t.pass(); return { subscribe() {} } })", "did not settle"
+        )
+        self.check_rejected(
+            "test('a', t => { t.pass(); t.teardown({}) })", "function or disposable"
+        )
+        self.check_rejected(
+            "test('a', async t => { t.pass(); await t.try(() => {}) })",
+            "committed or discarded",
         )
 
     def test_ava_serial_filter_and_files(self):
