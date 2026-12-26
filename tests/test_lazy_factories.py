@@ -76,6 +76,33 @@ class ModuleFactories(ViteProject, unittest.TestCase):
         self.write("one.test.ts", self.source.replace("[23,1,16,5,0]", "[24]"))
         self.assertIn("untouched branch", batch(0, 1)["errors"][0])
 
+    def test_lazy_leaf_later_reached_statically_waits_for_evaluation(self):
+        self.write("part10.ts", "export const value = await Promise.resolve(10)")
+        # registry is visited first, then middle and the delayed leaf. A
+        # deeper static importer of the same URL is discovered afterwards.
+        self.write("middle.ts", "export {value} from './deeper'")
+        self.write("deeper.ts", "export {value} from './part10'")
+        self.write("one.test.ts", """
+          import {parts} from "./registry"
+          import {value} from "./middle"
+          test("ready", async () => {
+            expect(value).toBe(10)
+            expect(await parts[10]()).toEqual({value})
+          })
+        """)
+        for module in ("middle", "registry"):
+            proc = subprocess.run(
+                [BIN, "--native", "--json"], cwd=self.root, env=self.env, check=False,
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc)
+            self.assertEqual(json.loads(proc.stdout)["passed"], 1)
+            if module == "middle":
+                self.write("one.test.ts", """
+                  import {parts} from "./registry"
+                  test("lazy", async () => expect((await parts[10]()).value).toBe(10))
+                """)
+
     def test_import_on_later_hot_run_and_cross_file_isolation(self):
         self.write("one.test.ts", """
           import {test, expect} from "vitest"

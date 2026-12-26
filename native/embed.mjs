@@ -75,6 +75,8 @@ for (const [file, name] of [
   ["async-hooks", "createAsyncHooks"],
   ["perf-hooks", "createPerfHooks"],
   ["querystring", "createQueryString"],
+  ["diagnostics-channel", "createDiagnostics"],
+  ["debuglog", "createDebugLog"],
 ]) {
   library(
     name,

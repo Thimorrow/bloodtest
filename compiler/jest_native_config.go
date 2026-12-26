@@ -38,12 +38,14 @@ type jestConfig struct {
 	esmExtensions   []string
 	modulePackage   bool
 	hasESM          bool
+	environment     jestEnvironment
 	notes           []string
 	settings        jestSettings
 }
 
 type jestSettings struct {
 	Inject       bool           `json:"injectGlobals"`
+	DOM          bool           `json:"dom,omitempty"`
 	Globals      map[string]any `json:"globals,omitempty"`
 	Setup        []string       `json:"setupFiles,omitempty"`
 	After        []string       `json:"setupFilesAfterEnv,omitempty"`
@@ -62,15 +64,26 @@ type jestSettings struct {
 var nativeJest atomic.Pointer[jestConfig]
 
 func (c *jestConfig) modules() bool {
-	return c != nil && (c.hasESM || len(c.virtual) != 0 || len(c.mapping) > 0 || len(c.manual) > 0 || c.settings.Automock || c.settings.ResetModules || len(c.settings.Setup) > 0 || len(c.settings.After) > 0)
+	return c != nil && (c.settings.DOM || c.hasESM || len(c.virtual) != 0 || len(c.mapping) > 0 || len(c.manual) > 0 || c.settings.Automock || c.settings.ResetModules || len(c.settings.Setup) > 0 || len(c.settings.After) > 0)
 }
 
 func (c *jestConfig) setupModule(file string) result {
 	// The host runs both setup phases before the entry, including async
 	// exported setup functions. All files still have normal graph slots.
 	imports := slices.Concat(c.settings.Setup, c.settings.After, []string{file})
+	code := "require.sequence([" + quoteJS(file) + "]);"
+	if c.settings.DOM {
+		// Slot zero installs the environment before setupFiles. The host
+		// starts the test module after setupFilesAfterEnv has settled.
+		code = "module.exports=()=>{" + code + "};"
+		if options := c.environment.files[file]; options != "" {
+			entry := c.environment.program.entry
+			imports = append(imports, entry)
+			code = "require(" + quoteJS(entry) + ")(" + options + ");" + code
+		}
+	}
 	data, _ := json.Marshal(imports)
-	return module([]byte("require.sequence(["+quoteJS(file)+"]);"), string(data))
+	return module([]byte(code), string(data))
 }
 
 func (c *jestConfig) alias(spec string) string {
@@ -246,19 +259,9 @@ func (c *jestConfig) read(o *object) error {
 			if !off(v) {
 				c.notes = append(c.notes, key)
 			}
-		case "testEnvironment":
-			if v != "node" && v != "jest-environment-node" {
-				return fmt.Errorf("unsupported Jest testEnvironment (only node is supported)")
-			}
-		case "testEnvironmentOptions":
-			obj, err := section(key, v)
-			if err != nil {
+		case "testEnvironment", "testEnvironmentOptions":
+			if err := c.environment.read(key, v); err != nil {
 				return err
-			}
-			for _, k := range obj.keys {
-				if k != "url" {
-					return fmt.Errorf("unsupported Jest testEnvironmentOptions.%s", k)
-				}
 			}
 		case "injectGlobals", "clearMocks", "resetMocks", "restoreMocks", "automock", "resetModules":
 			val, err := boolean(key, v, false)
@@ -532,7 +535,7 @@ func planJest(cwd string, roots []string) (*jestConfig, vitestPlan, error) {
 		var pkg struct{ Type string }
 		c.modulePackage = json.Unmarshal(data, &pkg) == nil && pkg.Type == "module"
 	}
-	for _, file := range slices.Concat(files, c.settings.Setup, c.settings.After) {
+	for index, file := range slices.Concat(files, c.settings.Setup, c.settings.After) {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, plan, err
@@ -541,9 +544,14 @@ func planJest(cwd string, roots []string) (*jestConfig, vitestPlan, error) {
 			return nil, plan, err
 		}
 		c.hasESM = c.hasESM || c.esmImporter(file) && (bytes.Contains(data, []byte("import")) || bytes.Contains(data, []byte("export")))
-		if env := jestDocEnvironment.FindSubmatch(data); env != nil && string(env[1]) != "node" && string(env[1]) != "jest-environment-node" {
-			return nil, plan, fmt.Errorf("unsupported Jest environment %s in %s", env[1], file)
+		if index < len(files) {
+			if err = c.environment.selectFile(file, data); err != nil {
+				return nil, plan, err
+			}
 		}
+	}
+	if err = c.prepareEnvironment(&plan); err != nil {
+		return nil, plan, err
 	}
 	plan.Files = files
 	settings, err := json.Marshal(c.settings)
@@ -551,7 +559,7 @@ func planJest(cwd string, roots []string) (*jestConfig, vitestPlan, error) {
 		return nil, plan, err
 	}
 	plan.Settings = string(settings)
-	mapper, _ := json.Marshal([]any{c.mapping, c.manual, c.virtual, c.modulePackage, c.esmExtensions, c.hasESM})
+	mapper, _ := json.Marshal([]any{c.mapping, c.manual, c.virtual, c.modulePackage, c.esmExtensions, c.hasESM, c.environment.key()})
 	plan.Key = fmt.Sprintf("jest:%x", sha256.Sum256(append(settings, mapper...)))
 	if len(c.notes) > 0 {
 		plan.Notes = "Jest options not applied: " + strings.Join(c.notes, ", ")

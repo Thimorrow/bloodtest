@@ -366,6 +366,7 @@ function createJest(api, host) {
         }
       }
       globalThis.process.env.JEST_WORKER_ID = "1";
+      const startTests = settings.dom ? entry() : entry;
       if (settings.automock) host.registry();
       for (const [key, value] of Object.entries(settings.globals ?? {}))
         Object.defineProperty(globalThis, key, {
@@ -385,7 +386,7 @@ function createJest(api, host) {
       }
       if (settings.fakeTimers?.enableGlobally) spies.jest.useFakeTimers();
       if (settings.setupFilesAfterEnv) await setup(settings.setupFilesAfterEnv);
-      entry();
+      startTests();
     },
     select,
     begin(name, fn) {

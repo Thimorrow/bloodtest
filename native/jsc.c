@@ -410,6 +410,45 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
   return (int64_t)strlen(f->text);
 }
 
+// When a later static edge also names a deferred leaf, inspect it before
+// linking. bt_build copies both inputs before replacing the old slot.
+int64_t bt_materialize(File *f, size_t slot) {
+  if (slot >= f->count || !f->modules[slot].pending)
+    return 0;
+  Deferred *p = f->modules[slot].pending;
+  --f->deferred;
+  return bt_build(f, slot, p->path, strlen(p->path), p->source, p->len, 0);
+}
+
+// Blood calls this only for parents of a statically imported async module.
+// A deferred source is a leaf and has no import list to link.
+int64_t bt_await_imports(File *f, size_t slot, const char *names, size_t n) {
+  if (slot >= f->count || n > INT32_MAX)
+    return error(f, "Invalid async module slot");
+  Module *m = &f->modules[slot];
+  if (!m->source)
+    return 0;
+  free(f->text);
+  f->text = NULL;
+  size_t cap = JSStringGetMaximumUTF8CStringSize(m->source);
+  char *source = malloc(cap);
+  if (!source || !JSStringGetUTF8CString(m->source, source, cap))
+    abort();
+  char *code = bt_link_await_imports(source, (char *)names, n, &f->text);
+  free(source);
+  if (!code)
+    return -(int64_t)strlen(f->text);
+  JSStringRelease(m->source);
+  m->source = (JSStringRef)bt_prepare_source(code);
+  if (m->lowered)
+    JSStringRelease(m->lowered);
+  m->lowered = NULL;
+  m->has_async = true;
+  m->factory = NULL;
+  free(code);
+  return 0;
+}
+
 static int64_t result(File *f, JSValueRef value, int failed) {
   JSStringRef str = value ? JSValueToStringCopy(f->ctx, value, NULL) : NULL;
   if (!str)
@@ -634,22 +673,13 @@ static bool lower_module(Module *m, char **error);
 static void compile_deferred(void *opaque) {
   Module *m = opaque;
   Deferred *p = m->pending;
-  char *imports = NULL;
-  int hooks = 0;
-  char *code = bt_compile(p->path, p->source, (int)p->len, 0, &imports, &hooks);
-  if (!code) {
-    p->error = imports;
+  char *code = bt_compile_leaf(p->path, p->source, (int)p->len, &p->error);
+  if (!code)
     return;
-  }
-  if (hooks || strcmp(imports, "[]")) {
-    p->error = strdup("Unexpected dependency in a deferred leaf module");
-  } else {
-    m->source = (JSStringRef)bt_prepare_source(code);
-    m->has_async = strstr(code, "async") != NULL;
-    if (p->track)
-      lower_module(m, &p->error);
-  }
-  free(imports);
+  m->source = (JSStringRef)bt_prepare_source(code);
+  m->has_async = strstr(code, "async") != NULL;
+  if (p->track)
+    lower_module(m, &p->error);
   free(code);
 }
 

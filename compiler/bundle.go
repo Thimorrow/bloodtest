@@ -48,6 +48,7 @@ var frameworks = []string{
 	"node:async_hooks", "async_hooks", "node:perf_hooks", "perf_hooks",
 	"node:zlib", "zlib",
 	"node:querystring", "querystring",
+	"node:diagnostics_channel", "diagnostics_channel",
 	"node:module", "module", "node:http", "http", "node:https", "https", "node:http2", "http2",
 	"node:stream/web", "stream/web",
 	"node:constants", "constants",

@@ -74,7 +74,7 @@ The configured loader handles aliases, custom extensions, dependency deduplicati
 
 Use literal patterns with `import.meta.glob`. For example, `import.meta.glob(["./messages/*.txt", "!./messages/draft.txt"], { eager: true, query: "?raw", import: "default" })` loads a map of strings. Lazy imports, named exports, aliases, `base` and `exhaustive` are supported. Watch mode tracks directories so a new matching file can change a previously empty result.
 
-A source file using `import.meta.vitest` needs a matching `test.includeSource` pattern. The API is visible in the selected entry only. Top-level await works in test entries, setup files and dynamically imported modules. A synchronous load cannot consume an unfinished asynchronous module.
+A source file using `import.meta.vitest` needs a matching `test.includeSource` pattern. The API is visible in the selected entry only. Top-level await works in test entries, setup files, static ESM dependencies and dynamic imports. CommonJS `require` cannot consume an unfinished asynchronous module. A static import cycle through an asynchronous module fails with a diagnostic.
 
 The runner recognizes common React, Svelte, Svelte Testing Library and TypeScript path-mapping plugin declarations. For component tests install the project's Svelte 5 compiler, jsdom and testing dependencies locally. The Svelte plugin enables runes in names such as `Counter.svelte.test.ts`. The Node environment also exposes web events and abort signals. The jsdom environment uses its own document, selectors, events and storage. Mock network requests.
 

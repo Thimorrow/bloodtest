@@ -1083,6 +1083,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "node:dns") return systemModules().dns;
     if (name === "node:dns/promises") return systemModules().dns.promises;
     if (name === "node:url") return urlModule();
+    if (name === "node:diagnostics_channel")
+      return createDiagnostics(realNextTick, () => (events ??= createEvents(log, realNextTick)));
     if (name === "node:querystring")
       return createQueryString(() => (buffer ??= createBuffer()));
     if (name === "node:buffer")
@@ -1128,9 +1130,11 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
-    if (name === "node:util")
+    if (name === "node:util") {
+      const debuglog = createDebugLog(settings?.env?.NODE_DEBUG, log,
+        () => (events ??= createEvents(log, realNextTick)).inspect);
       return {
-        TextEncoder, TextDecoder, isDeepStrictEqual,
+        TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
         inherits(child, parent) {
           if (typeof child !== "function" || typeof parent !== "function" ||
               !child.prototype || !parent.prototype)
@@ -1141,6 +1145,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           Object.setPrototypeOf(child.prototype, parent.prototype);
         },
       };
+    }
     if (name === "node:crypto") return cryptoModule();
     if (name.startsWith("node:") || name === "assert/strict")
       return (node ??= createNodeTest(equal, {
@@ -1270,9 +1275,9 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       throw TypeError("Asynchronous module factories are unsupported");
     return value;
   }
-  // Only entries, setup files and dynamic imports can suspend evaluation.
+  // Static importers can also suspend after the graph has been linked.
   // Never treat arbitrary CommonJS exports (including thenables) as jobs.
-  let evaluations;
+  let evaluations, linking;
   function trackModule(index, promise) {
     const jobs = (evaluations ??= new Map());
     jobs.set(index, promise.then(() => { jobs.delete(index); }));
@@ -1318,6 +1323,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "path/posix",
           "url",
           "querystring",
+          "diagnostics_channel",
           "fs",
           "fs/promises",
           "buffer",
@@ -1395,9 +1401,29 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           .then(() => importDependency(name));
       return importDependency(name);
     };
+    require.staticImports = (names) => {
+      linking ??= new Set();
+      linking.add(index);
+      const pending = [];
+      try {
+        for (const name of names) {
+          const slot = links[index][name];
+          if (linking.has(slot))
+            throw Error("Cyclic static import with top-level await: " + name);
+          // Start siblings in source order. Only evaluation jobs are awaited,
+          // never a value exported by a CommonJS thenable.
+          require(name, true);
+          const job = evaluations?.get(slot);
+          if (job) pending.push(job);
+        }
+      } finally {
+        linking.delete(index);
+      }
+      return Promise.all(pending);
+    };
     require.asyncModule = (start) => {
       if (!canAwait)
-        throw Error("Static import of a module with top-level await is unsupported");
+        throw Error("Cannot synchronously require a module with top-level await");
       if (original) module.pending = start();
       else trackModule(index, start());
     };
@@ -1625,6 +1651,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           }, () => {
             const entry = load(0, true);
             if (selector) entry[selector - 1]();
+            return entry;
           });
         }
         if (selectedFramework === "mocha") {

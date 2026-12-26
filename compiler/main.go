@@ -54,6 +54,23 @@ func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, mes
 	return C.CString(out.code)
 }
 
+// A deferred leaf can suspend its own evaluation but cannot change the
+// already resolved graph. Verify that invariant again at compilation time.
+//
+//export bt_compile_leaf
+func bt_compile_leaf(filename *C.char, source *C.char, length C.int, message **C.char) *C.char {
+	out := compiled.get(C.GoString(filename), C.GoStringN(source, length))
+	if !out.ok {
+		*message = C.CString(out.info)
+		return nil
+	}
+	if out.asyncHooks || (out.info != "[]" && out.info != quoteJS([]string{asyncModuleEdge})) {
+		*message = C.CString("Unexpected dependency in a deferred leaf module")
+		return nil
+	}
+	return C.CString(out.code)
+}
+
 func module(code []byte, imports string) result {
 	if !prepareModule(code) {
 		return result{info: "Invalid compiler output: NUL in generated JavaScript"}
@@ -96,6 +113,9 @@ func sourceLoader(path string) api.Loader {
 }
 
 func transform(path, src string) result {
+	if dom, ok := nativeJest.Load().domModule(path); ok {
+		return dom
+	}
 	if c := vitest.Load(); c != nil && c.dom != nil && c.dom.entry == path {
 		return module([]byte("module.exports = globalThis.__bloodtest_jsdom__;"), "[]")
 	}
@@ -126,6 +146,9 @@ func transform(path, src string) result {
 		src = code
 	}
 	loader := sourceLoader(path)
+	if c := nativeJest.Load(); c != nil && c.environment.clientJS(path) {
+		loader = api.LoaderJSX
+	}
 	var probes map[string]bool
 	if loader != api.LoaderJSON && strings.Contains(src, "glob") && globCall.MatchString(src) {
 		code, inputs, err := expandGlobs(path, src, loader, vitest.Load())
@@ -312,6 +335,9 @@ func buildModule(options api.BuildOptions) result {
 		if err != nil {
 			return result{info: err.Error()}
 		}
+	}
+	if markers != nil || bytes.HasPrefix(code, []byte("require.asyncModule(")) {
+		imports = append(imports, asyncModuleEdge)
 	}
 	data, _ := json.Marshal(imports)
 	result := module(code, string(data))
