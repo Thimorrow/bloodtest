@@ -1,6 +1,6 @@
 // Register Mocha's BDD and TDD interfaces on the native suite tree. Capture
 // the original functions before the caller installs any globals.
-function createMocha(api) {
+function createMocha(api, getPath) {
   const { describe: group, test: add } = api;
   let suite = { ctx: {}, fullTitle: () => "" };
 
@@ -13,6 +13,7 @@ function createMocha(api) {
     const prefix = suite.fullTitle();
     return {
       title: checkTitle(title),
+      file: getPath(),
       parent: suite,
       fullTitle: () => (prefix ? prefix + " " : "") + title,
     };

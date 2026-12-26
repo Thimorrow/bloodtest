@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added explicit Mocha globals via `--framework mocha`, file identity for native adapters, more Node assertions and JavaScript `using` declarations.
 - Extended native Vite configuration with environment files, assets, CSS module names, package resolution options and in-source tests.
 - Added bounded JSON parsing and serialization, UTC dates and distinct error types to BloodJS. Fixed argument storage for the JavaScriptCore bootstrap.
 - Added synchronous Vitest mock functions, call order and argument checks, and return matchers to the standalone interpreter.

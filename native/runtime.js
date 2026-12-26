@@ -687,11 +687,16 @@ function promiseMatcher(name) {
     );
   };
 }
-return function execute(filter, factories, links, selector, trackContext) {
+return function execute(filter, factories, links, selector, trackContext, entryPath) {
   if (trackContext) asyncHooks ??= createAsyncHooks();
-  // Only runs with a Vitest configuration wrap the dependency table.
+  const selectedFramework = links.framework;
   const settings = links.vitest;
-  if (settings) links = links.links;
+  if (settings || selectedFramework) links = links.links;
+  // Only the module loader prefixes the entry with a virtual setup module.
+  const setupPrefix = "bloodtest:setup:";
+  let testPath = settings && entryPath.startsWith(setupPrefix)
+    ? entryPath.slice(setupPrefix.length)
+    : entryPath;
   const state = Object.create(null);
   mocks.beginTimers(state);
   const emptyReport = () => ({
@@ -944,7 +949,7 @@ return function execute(filter, factories, links, selector, trackContext) {
       );
     }
     if (name === "ava") return (extra ??= createExtraTests(api, equal)).ava;
-    if (name === "mocha") return (mocha ??= createMocha(api));
+    if (name === "mocha") return (mocha ??= createMocha(api, () => testPath));
     if (name === "node:async_hooks") {
       if (!trackContext)
         throw Error("async_hooks requires a literal import or require");
@@ -1025,10 +1030,10 @@ return function execute(filter, factories, links, selector, trackContext) {
     "setup",
     "teardown",
   ]) {
-    globals[key] = (...args) => (mocha ??= createMocha(api))[key](...args);
+    globals[key] = (...args) => framework("mocha")[key](...args);
     if (["context", "specify", "suite"].includes(key))
       globals[key].skip = (...args) =>
-        (mocha ??= createMocha(api))[key].skip(...args);
+        framework("mocha")[key].skip(...args);
   }
   function configure() {
     for (const key of Object.keys(settings.defines))
@@ -1290,6 +1295,11 @@ return function execute(filter, factories, links, selector, trackContext) {
     if (!links[0]["*"]) {
       await runFile(() => {
         if (settings) configure();
+        if (selectedFramework === "mocha") {
+          const api = framework("mocha");
+          Object.assign(globals, api);
+          Object.assign(globalThis, api);
+        }
         const entry = load(0);
         if (selector) entry[selector - 1]();
       });
@@ -1305,6 +1315,7 @@ return function execute(filter, factories, links, selector, trackContext) {
       get: () => JSON.stringify(reports),
     });
     for (const file of load(0)) {
+      testPath = links[0]["*"][reports.length];
       report = emptyReport();
       current = suite("", false);
       collecting = true;

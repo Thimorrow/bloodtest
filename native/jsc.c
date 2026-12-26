@@ -566,10 +566,12 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   JSStringRef name = string(filter, n);
   JSValueRef args[] = {JSValueMakeString(ctx, name), f->factories, f->links,
                        JSValueMakeNumber(ctx, f->selector),
-                       JSValueMakeBoolean(ctx, f->async_hooks)};
+                       JSValueMakeBoolean(ctx, f->async_hooks),
+                       JSValueMakeString(ctx, f->modules[0].url)};
   JSStringRelease(name);
   rejected = 0;
-  JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL, 5, args, &err);
+  JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL,
+                                           sizeof args / sizeof *args, args, &err);
   if (rejected)
     return error(f, "Unhandled promise rejection");
   if (!state || !JSValueIsObject(ctx, state))
