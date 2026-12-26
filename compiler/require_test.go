@@ -15,7 +15,7 @@ func TestRequireModuleEdges(t *testing.T) {
 		const path = require("node:path")
 		test("mixed", () => console.log(n, cjs, other, path, import.meta.url, require("dual")))
 	`)
-	if !got.ok || got.info != `["dual","dual (require)","./relative"]` {
+	if !got.ok || got.info != `["dual","\u0000dual (require)","\u0000./relative"]` {
 		t.Fatalf("wrong module edges: %+v", got)
 	}
 	for _, call := range []string{`require("dual")`, `require("dual (require)")`, `require("./relative")`, `require("node:path")`, `require("vitest")`, `"file:///work/mixed.ts"`} {
@@ -23,9 +23,24 @@ func TestRequireModuleEdges(t *testing.T) {
 			t.Errorf("missing %s in %s", call, got.code)
 		}
 	}
-	for _, src := range []string{`import("dual")`, `require.resolve("dual")`} {
-		if got := transform("x.js", `require("dual");`+src); got.ok || !strings.Contains(got.info, "Unsupported import: dual") {
-			t.Errorf("unexpected result for %q: %+v", src, got)
+	if got := transform("x.js", `require("dual");require.resolve("dual")`); got.ok || !strings.Contains(got.info, "Unsupported import: dual") {
+		t.Errorf("unexpected resolution: %+v", got)
+	}
+}
+
+func TestDeferredModuleEdges(t *testing.T) {
+	for _, tc := range []struct{ src, want string }{
+		{`import("./optional")`, `["\u0000./optional"]`},
+		{`require("./present"); import "./present";`, `["./present"]`},
+		{`import("./both"); import "./both";`, `["./both"]`},
+		{`import("./both"); require("./both");`, `["\u0000./both"]`},
+		{`import("dual"); require("dual")`, `["\u0000dual","\u0000dual (require)"]`},
+		{`import("dual/sub (require)")`, `["\u0000dual/sub (require) (import)"]`},
+		{`import("node:fs"); import("vitest")`, `[]`},
+	} {
+		got := transform("x.js", tc.src)
+		if !got.ok || got.info != tc.want {
+			t.Errorf("%s: imports %q, want %q", tc.src, got.info, tc.want)
 		}
 	}
 }
@@ -60,7 +75,7 @@ func TestRequireConditionalExportsAcrossScans(t *testing.T) {
 
 func TestRequireLiteralSuffixes(t *testing.T) {
 	got := transform("x.js", `import "dual/sub (require)"; import "dual/sub (import)"; require("dual/sub")`)
-	if !got.ok || got.info != `["dual/sub (require) (import)","dual/sub (import) (import)","dual/sub (require)"]` {
+	if !got.ok || got.info != `["dual/sub (require) (import)","dual/sub (import) (import)","\u0000dual/sub (require)"]` {
 		t.Fatalf("specifier collision: %+v", got)
 	}
 }

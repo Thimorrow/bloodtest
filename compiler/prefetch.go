@@ -25,6 +25,7 @@ func (p *prefetcher) imports(path, info string) {
 	}
 	dir := filepath.Dir(path)
 	for _, spec := range specs {
+		spec = strings.TrimPrefix(spec, deferredEdge)
 		if _, seen := p.seen.LoadOrStore(cacheKey{dir, spec}, true); seen {
 			continue
 		}
@@ -59,7 +60,10 @@ func guessModule(dir, spec string) string {
 	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") && !strings.HasPrefix(spec, "/") {
 		return resolved.get(dir, spec)
 	}
-	base := filepath.Join(dir, spec)
+	base := spec
+	if !filepath.IsAbs(base) {
+		base = filepath.Join(dir, spec)
+	}
 	if stem, ok := strings.CutSuffix(base, ".js"); ok && !exists(base) {
 		base = stem
 	}

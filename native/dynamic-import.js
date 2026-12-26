@@ -1,0 +1,44 @@
+// Created only when a file actually evaluates import(). A fresh promise
+// is returned on each call, but the namespace (or evaluation error) belongs
+// to the module, even when two specifiers resolve to the same file.
+function createImporter() {
+  const namespaces = new Map();
+  return function importModule(links, require, name) {
+    return Promise.resolve().then(() => {
+      if (typeof name !== "string")
+        throw TypeError("Expected a literal dynamic import");
+      let target = Object.hasOwn(links, name) ? links[name] : undefined;
+      // Host aliases (e.g. fs and node:fs) share the same exports object.
+      const host = target === undefined;
+      if (host) target = require(name, true);
+      if (target === null) return require(name, true);
+      const known = namespaces.get(target);
+      if (known) {
+        if ("error" in known) throw known.error;
+        return known.namespace;
+      }
+      try {
+        const value = host ? target : require(name, true);
+        const esm = value?.__esModule === true || (host && name === "vitest");
+        const keys = value && ["object", "function"].includes(typeof value)
+          ? Object.keys(value)
+          : [];
+        if (!esm && !keys.includes("default")) keys.push("default");
+        const namespace = Object.create(null);
+        for (const key of keys.sort()) {
+          Object.defineProperty(namespace, key, {
+            enumerable: true,
+            get: !esm && key === "default" ? () => value : () => value[key],
+          });
+        }
+        Object.defineProperty(namespace, Symbol.toStringTag, { value: "Module" });
+        Object.preventExtensions(namespace);
+        namespaces.set(target, { namespace });
+        return namespace;
+      } catch (error) {
+        namespaces.set(target, { error });
+        throw error;
+      }
+    });
+  };
+}

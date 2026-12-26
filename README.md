@@ -70,6 +70,8 @@ Try `./bloodtest --hybrid --json tests/` to mix BloodJS and JavaScriptCore in on
 
 Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
 
+The native module loader supports literal `import("./file")` calls and CommonJS `require`. Dynamic imports share a live namespace for each resolved module. A missing optional dependency raises an error when the call executes. Static imports still fail during linking. Watch mode tracks missing paths as well as installed packages. The loader can still compile dependencies ahead of time. Computed module paths and import attributes are outside this subset.
+
 Automatic mode reads the nearest package's test command. Simple unit tests can run natively. Projects that need framework setup can use their installed Bun, Vitest, Jest, Node, Deno, Rstest, Mocha or AVA runner. The output names the engine. A failed assertion never triggers a retry on another engine.
 
 ### Vitest configuration in the native runner

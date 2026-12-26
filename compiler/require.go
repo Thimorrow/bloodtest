@@ -11,6 +11,9 @@ import (
 const (
 	requireSuffix = " (require)"
 	importSuffix  = " (import)"
+	// Only used in the JSON dependency list. A real specifier containing
+	// NUL is rejected first. Blood removes this tag before any C call.
+	deferredEdge = "\x00"
 )
 
 func packageRequest(spec string) (string, api.ResolveKind) {
@@ -27,14 +30,14 @@ func moduleEdges(importer string) api.Plugin {
 	return api.Plugin{Name: "module-edges", Setup: func(build api.PluginBuild) {
 		build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
 			name := a.Path
-			if a.Kind == api.ResolveJSImportStatement {
+			if a.Kind == api.ResolveJSImportStatement || a.Kind == api.ResolveJSDynamicImport {
 				name = config.alias(importer, name)
 			}
 			if !isFramework(name) && !strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") && !strings.HasPrefix(name, "/") {
 				switch a.Kind {
 				case api.ResolveJSRequireCall:
 					name += requireSuffix
-				case api.ResolveJSImportStatement:
+				case api.ResolveJSImportStatement, api.ResolveJSDynamicImport:
 					// A real subpath can end in either marker. Escape it once.
 					if strings.HasSuffix(name, requireSuffix) || strings.HasSuffix(name, importSuffix) {
 						name += importSuffix

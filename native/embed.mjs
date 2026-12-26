@@ -31,6 +31,7 @@ function library(name, code) {
 }
 for (const [file, name] of [
   ["mocks", "createMocks"],
+  ["dynamic-import", "createImporter"],
   ["fake-timers", "createFakeTimers"],
   ["vitest", "createVitest"],
   ["web", "createWeb"],

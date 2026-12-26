@@ -132,6 +132,26 @@ class Watch(unittest.TestCase):
         self.start()
         self.report(1, 0)
 
+    def test_optional_require_can_be_installed_and_removed(self):
+        self.test.write_text("""
+          test("optional", () => {
+            let actual;
+            try { actual = require("watch-fixture").n; }
+            catch (e) { if (e.code !== "MODULE_NOT_FOUND") throw e; }
+            expect(actual).toBeUndefined();
+          });
+        """)
+        self.start()
+        self.report(1, 0)
+        stage = self.root / ".prepared"
+        stage.mkdir()
+        (stage / "index.js").write_text("exports.n = 1")
+        self.package.parent.mkdir()
+        stage.rename(self.package)
+        self.assertIn("toBeUndefined", self.report(0, 1)[0])
+        self.package.rename(stage)
+        self.report(1, 0)
+
     def test_package_entry_changes_with_both_targets_present(self):
         self.package.mkdir(parents=True)
         (self.package / "good.js").write_text("export const n=1")

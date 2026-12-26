@@ -14,11 +14,11 @@ import (
 func TestTransformImports(t *testing.T) {
 	for _, tc := range []struct{ name, path, src, want string }{
 		{"leaf", "leaf.ts", `export const n: number = 7`, "[]"},
-		{"mixed", "test.ts", `import "./init"; import type {T} from "./types"; export {x} from "./lib"; require("pkg")`, `["./init","./lib","pkg (require)"]`},
+		{"mixed", "test.ts", `import "./init"; import type {T} from "./types"; export {x} from "./lib"; require("pkg")`, `["./init","./lib","\u0000pkg (require)"]`},
 		{"re-export", "index.js", `export * from "./dep"`, `["./dep"]`},
-		{"duplicates", "test.cjs", `require("./a"); require("./b"); require("./a")`, `["./a","./b"]`},
+		{"duplicates", "test.cjs", `require("./a"); require("./b"); require("./a")`, `["\u0000./a","\u0000./b"]`},
 		{"generated", "view.tsx", `/** @jsxRuntime automatic */ const view = <span />`, `["react/jsx-runtime"]`},
-		{"escaped require", "test.js", `requ\u0069re("./dep")`, `["./dep"]`},
+		{"escaped require", "test.js", `requ\u0069re("./dep")`, `["\u0000./dep"]`},
 		{"shadowed require", "test.js", `function f(require) { return require("ignored") }`, "[]"},
 		{"not imports", "test.js", `/* import "./ignored" */ console.log('require("ignored")')`, "[]"},
 		{"json", "data.json", `{"message":"import or require"}`, "[]"},
@@ -60,7 +60,7 @@ func TestTransformLoaders(t *testing.T) {
 
 func TestTransformDiagnostics(t *testing.T) {
 	for _, tc := range []struct{ src, want string }{
-		{`import("./dynamic")`, "Unsupported import: ./dynamic"},
+		{`import("./bad\u0000path")`, "NUL"},
 		{`require("pkg"); require.resolve("pkg")`, "Unsupported import: pkg"},
 		{`require("pkg\u0000other")`, "NUL"},
 		{"const re = /\x00/; throw Error('missed')", "NUL"},

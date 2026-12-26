@@ -70,6 +70,102 @@ class ConditionalExports(unittest.TestCase):
         self.target("two.cjs")
         self.assertEqual(read()["passed"], 1)
 
+    def test_dynamic_namespaces_are_live_lazy_and_cached(self):
+        self.src.write_text("""
+          globalThis.loaded = (globalThis.loaded || 0) + 1;
+          export let n = 2; export function inc() { n++; }
+        """)
+        self.test.write_text("""
+          import {test, expect} from "vitest";
+          const __bloodImport = 12;
+          const read = require => import("./math");
+          test("lazy", async () => {
+            const first = read(null);
+            expect(globalThis.loaded).toBeUndefined();
+            const [a, b] = await Promise.all([first, import("./math.ts")]);
+            expect(__bloodImport).toBe(12);
+            expect(globalThis.loaded).toBe(1);
+            expect(a).toBe(b);
+            expect(Object.getPrototypeOf(a)).toBeNull();
+            expect(Object.keys(a)).toEqual(["inc", "n"]);
+            expect(Object.isExtensible(a)).toBe(false);
+            expect(Object.prototype.toString.call(a)).toBe("[object Module]");
+            expect(Reflect.set(a, "n", 8)).toBe(false);
+            a.inc();
+            expect(b.n).toBe(3);
+            expect((await import("dual")).n).toBe(1);
+            expect(require("dual").n).toBe(2);
+            expect(await import("node:path")).toBe(await import("path"));
+          });
+        """)
+        self.assertEqual(self.once("--native")["passed"], 1)
+        read = self.start("--native", "--stdin")
+        self.assertEqual(read()["passed"], 1)
+        self.assertEqual(read()["passed"], 1)
+        self.src.write_text(self.src.read_text().replace("n = 2", "n = 5"))
+        self.assertIn("expected 6 toBe 3", read()["errors"][0])
+        self.src.write_text(self.src.read_text().replace("n = 5", "n = 2"))
+        self.assertEqual(read()["passed"], 1)
+
+    def test_missing_optional_dependencies_fail_on_use(self):
+        self.test.write_text("""
+          function optional() { return require("not-installed"); }
+          function relative() { return require("./not-yet"); }
+          const late = () => import("missing-lazy");
+          test("unrelated", () => expect(1).toBe(1));
+          test("optional", async () => {
+            for (const load of [optional, relative]) {
+              let code;
+              try { load(); } catch (e) { code = e.code; }
+              expect(code).toBe("MODULE_NOT_FOUND");
+            }
+            const rejected = late();
+            expect(typeof rejected.then).toBe("function");
+            expect(await rejected.catch(e => e.code)).toBe("ERR_MODULE_NOT_FOUND");
+          });
+          test("actually missing", () => optional());
+          test("missing import", () => late());
+        """)
+        report = self.once("--native", status=1)
+        self.assertEqual((report["passed"], report["failed"]), (2, 2), report)
+        self.assertIn("Cannot resolve not-installed", report["errors"][0])
+        self.assertIn("Cannot resolve missing-lazy", report["errors"][1])
+        self.test.write_text('import "./not-yet";\n' + self.test.read_text())
+        report = self.once("--native", status=1)
+        self.assertEqual((report["passed"], report["failed"]), (0, 1), report)
+        self.assertIn("Cannot resolve ./not-yet", report["errors"][0])
+
+    def test_errors_are_cached_for_import_but_commonjs_retries(self):
+        (self.root / "bad.cjs").write_text("""
+          globalThis.attempt = (globalThis.attempt || 0) + 1;
+          exports.partial = true;
+          throw Error("broke " + globalThis.attempt);
+        """)
+        self.test.write_text("""
+          test("call again", async () => {
+            const a = await import("./bad.cjs").catch(e => e);
+            const b = await import("./bad.cjs").catch(e => e);
+            expect(a.message).toBe("broke 1");
+            expect(a).toBe(b);
+            expect(() => require("./bad.cjs")).toThrow("broke 2");
+            expect(() => require("./bad.cjs")).toThrow("broke 3");
+          });
+        """)
+        self.assertEqual(self.once("--native")["passed"], 1)
+
+    def test_dynamic_repair_without_touching_importer(self):
+        self.test.write_text("""
+          const load = () => import("./later");
+          test("later", async () => expect((await load()).default).toBe(5));
+        """)
+        read = self.start("--native", "--stdin")
+        self.assertIn("Cannot resolve ./later", read()["errors"][0])
+        later = self.root / "later.cjs"
+        later.write_text("module.exports = 5;")
+        self.assertEqual(read()["passed"], 1)
+        later.unlink()
+        self.assertIn("Cannot resolve ./later", read()["errors"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -170,24 +170,41 @@ func buildModule(options api.BuildOptions) result {
 	if messages := append(built.Errors, built.Warnings...); len(messages) != 0 {
 		return diagnostics(messages)
 	}
-	var meta struct{ Outputs map[string]Output }
+	var meta struct{ Inputs, Outputs map[string]Output }
 	if json.Unmarshal([]byte(built.Metafile), &meta) != nil || len(built.OutputFiles) != 1 || len(meta.Outputs) != 1 {
 		return result{info: "Invalid compiler output"}
 	}
 	imports := []string{}
-	var asyncHooks, lazyHost bool
+	var asyncHooks, dynamic bool
+	// ESM imports become require() calls in the output. The original edges
+	// identify optional CommonJS loads. Static imports always take priority.
+	deferred := make(map[string]bool)
+	for _, input := range meta.Inputs {
+		for _, imp := range input.Imports {
+			if imp.Kind == "import-statement" {
+				deferred[imp.Path] = false
+			} else if _, known := deferred[imp.Path]; !known {
+				deferred[imp.Path] = true
+			}
+		}
+	}
 	seen := make(map[string]bool)
 	for _, output := range meta.Outputs {
 		for _, imp := range output.Imports {
 			if strings.IndexByte(imp.Path, 0) >= 0 {
 				return result{info: "Invalid import: NUL in module specifier"}
 			}
-			if imp.Kind == "dynamic-import" && options.Supported == nil &&
-				(asyncHooksModule(imp.Path) || imp.Path == "perf_hooks" || imp.Path == "node:perf_hooks") {
-				lazyHost = true
-				continue
-			}
-			if imp.Kind != "require-call" {
+			switch imp.Kind {
+			case "dynamic-import":
+				dynamic = true
+				if _, known := deferred[imp.Path]; !known {
+					deferred[imp.Path] = true
+				}
+			case "require-call":
+				if !options.Bundle {
+					deferred[imp.Path] = false
+				}
+			default:
 				return result{info: "Unsupported import: " + imp.Path}
 			}
 			asyncHooks = asyncHooks || asyncHooksModule(imp.Path)
@@ -198,16 +215,22 @@ func buildModule(options api.BuildOptions) result {
 			}
 		}
 	}
-	// Only lower literal dynamic imports of these host modules. Validate
-	// every other import before changing esbuild's handling of import().
-	if lazyHost {
-		options.Supported = map[string]bool{"dynamic-import": false}
-		return buildModule(options)
+	for i, name := range imports {
+		if deferred[name] {
+			imports[i] = deferredEdge + name
+		}
 	}
 	code := built.OutputFiles[0].Contents
 	if mayHoist(code) {
 		var err error
 		code, imports, err = hoistVitest(code, imports, options.Stdin.Sourcefile)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+	}
+	if dynamic {
+		var err error
+		code, err = lowerDynamicImports(code)
 		if err != nil {
 			return result{info: err.Error()}
 		}

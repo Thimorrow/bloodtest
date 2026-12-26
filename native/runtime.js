@@ -1062,6 +1062,7 @@ return function execute(filter, factories, links, selector, trackContext) {
   }
   // A fresh CommonJS module table on every run, even in --hot mode.
   const cache = [];
+  let importModule;
   let replacements;
   function hoisted(factory) {
     if (typeof factory !== "function" || arguments.length !== 1)
@@ -1074,6 +1075,15 @@ return function execute(filter, factories, links, selector, trackContext) {
   function load(index) {
     if (cache[index]) return cache[index].exports;
     const module = (cache[index] = { exports: {} });
+    try {
+      return initialize(index, module);
+    } catch (error) {
+      // Partial exports are observable during a cycle, never after failure.
+      delete cache[index];
+      throw error;
+    }
+  }
+  function initialize(index, module) {
     if (replacements?.has(index)) {
       const replacement = hoisted(replacements.get(index));
       if (!replacement || typeof replacement !== "object")
@@ -1086,8 +1096,15 @@ return function execute(filter, factories, links, selector, trackContext) {
         Object.defineProperty(exports, "__esModule", { value: true });
       return (module.exports = exports);
     }
-    function require(name) {
-      if (Object.hasOwn(links[index], name)) return load(links[index][name]);
+    function require(name, dynamic = false) {
+      if (Object.hasOwn(links[index], name)) {
+        const target = links[index][name];
+        if (target !== null) return load(target);
+        const path = name.replace(/ \((?:require|import)\)$/, "");
+        const error = Error("Cannot resolve " + path);
+        error.code = dynamic ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
+        throw error;
+      }
       if (
         [
           "path",
@@ -1113,6 +1130,8 @@ return function execute(filter, factories, links, selector, trackContext) {
       return value;
     }
     require.hoisted = hoisted;
+    require.dynamic = (name) =>
+      (importModule ??= createImporter())(links[index], require, name);
     require.mock = (name, factory) => {
       const target = links[index][name];
       if (
