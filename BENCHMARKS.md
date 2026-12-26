@@ -34,6 +34,8 @@ Run `python3 benchmarks/numeric.py --runs 21 --json bloodjs bloodtest bun` after
 
 Each of four single-file workloads runs 36 distinct callbacks and 1,179,000 loop iterations. The tests compare the computed sums, sums of squares, affine transforms or sums of prefixes with independent integer formulas. Before timing, the harness changes the initial accumulator, checks all 36 failure names and restores the source. Use `--self-test` to run only these checks. The `bloodtest` row uses `--blood` and the standalone program uses `--test`. These results describe arithmetic loops. Use the catalog for object and collection workloads and the suite harness for projects.
 
+These iteration counts describe the JavaScript source. BloodJS can sum bounded integer polynomials in a single calculation. It checks all intermediate magnitudes, counter dependencies and the instruction budget before taking that path. It runs the last iteration normally. Results on these loops say little about workloads that allocate or compare objects.
+
 ## Repeatable reference run
 
 Use an idle machine with the [build prerequisites](README.md), Bun 1.5.0 and Git. Run one checkout at a time. On Linux, install the JavaScriptCoreGTK development headers. A disposable worker only needs this repository.

@@ -123,6 +123,45 @@ class NumericLoops(unittest.TestCase):
                         self.assertIn("expected 449985001 toBe 449985000", r["errors"][0])
 
     @unittest.skipUnless(NODE, "requires Node for differential checks")
+    def test_long_integer_recurrences_and_declines_match_node(self):
+        rng = random.Random(90145)
+        statements = [
+            "a+=i; b+=a; c+=b;", "a+=i*i; b-=a;", "a+=i*k+c; b+=a;",
+            "a-=(i-3)*(i+1); b+=i;", "a=i*k; b+=a+3; c-=b;",
+            "a=i*-1; b-=a;", "a=i*k; b+=k; c=i-a;",
+            # Updates that must keep their original evaluation order.
+            "a+=b; b+=i;", "a+=i; a-=k; b+=a;", "a+=a; b+=a;",
+            "a+=i*i*i; b+=a;", "a+=i/3; b+=a;", "a+=i%5; b+=a;",
+            "a+=i*9007199254740991; b+=i;", "a+=i*(k+0.125); b+=a;",
+            "a+=i; b+=i*i; c=a+b;", "a=i; b+=i; c+=a;",
+        ]
+        bodies = []
+        for n in range(153):
+            start = rng.randrange(-125, 64)
+            distance = rng.randrange(64, 280)
+            delta = rng.choice([1, -1])
+            end = start + delta * distance
+            comparison = rng.choice(["<", "<="] if delta > 0 else [">", ">="])
+            initial = rng.choice(["-8", "0", "1", "3", "-0", "9007199254740991"])
+            body = statements[n % len(statements)]
+            bodies.append(f"""{{
+              let a={initial}, b={rng.randrange(-5, 6)}, c=1, k={rng.randrange(-6, 8)}, i={start};
+              for (;i {comparison} {end};i += {delta}) {{ {body} }}
+              console.log(a===a, a%997, b%197, c%179, i, Object.is(a,-0), Object.is(b,-0));
+            }}""")
+        # A negative zero produced only on the last iteration is observable.
+        bodies.append("let i=-95,x=5;for(;i<=0;i++)x=i * -1;console.log(Object.is(x,-0));")
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "series.mjs"
+            path.write_text("\n".join(bodies))
+            actual = execute(JS, path)
+            reference = execute(NODE, path)
+            self.assertEqual(actual.returncode, 0, actual.stderr)
+            self.assertEqual(reference.returncode, 0, reference.stderr)
+            self.assertEqual(len(actual.stdout.splitlines()), len(bodies))
+            self.assertEqual(actual.stdout, reference.stdout)
+
+    @unittest.skipUnless(NODE, "requires Node for differential checks")
     def test_generated_numeric_programs_match_node(self):
         rng = random.Random(3491)
         bodies = []

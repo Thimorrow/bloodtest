@@ -171,7 +171,102 @@ priv fn NumericCode.reduce(mut code: NumericCode, comparison: Comparison, left: 
     code.values[fold.out] = total
 }
 
+// A straight-line loop can evaluate many exact integer updates at once.
+// Represent a register at iteration k in the binomial basis
+// a + b*k + c*choose(k,2) + d*choose(k,3). Summation shifts coefficients,
+// which also works when a later update reads an earlier running total.
+@derive(Copy)
+priv struct Series { a: f64, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0 }
+
+priv fn Series.scale(p: Series, x: f64) -> Series {
+    Series { a: p.a * x, b: p.b * x, c: p.c * x, d: p.d * x }
+}
+
+priv fn Series.add(p: Series, q: Series) -> Series {
+    Series { a: p.a + q.a, b: p.b + q.b, c: p.c + q.c, d: p.d + q.d }
+}
+
+priv fn Series.bound(p: Series, weights: Series) -> f64 {
+    p.a.abs() + p.b.abs() * weights.b + p.c.abs() * weights.c + p.d.abs() * weights.d
+}
+
+priv fn Series.at(p: Series, weights: Series) -> f64 {
+    p.a + p.b * weights.b + p.c * weights.c + p.d * weights.d
+}
+
+// Reserve three guard bits for coefficient arithmetic. A bound on the
+// absolute terms covers every intermediate integer, even after cancellation.
+priv const EXACT_BOUND: f64 = 1125899906842624.0
+
+priv fn series_op(op: MathOp, x: Series, y: Series, weights: Series) -> Option<Series> {
+    if op.b == op.out { return .None }
+    if op.op == Arithmetic.Copy { return .Some(y) }
+    if op.a == op.out {
+        if (op.op != Arithmetic.Add && op.op != Arithmetic.Sub) || y.d != 0.0 { return .None }
+        let term = if op.op == Arithmetic.Sub { y.scale(-1.0) } else { y }
+        return .Some(Series { a: x.a + term.a, b: term.a + term.b, c: term.b + term.c, d: term.c })
+    }
+    if op.op == Arithmetic.Add { return .Some(x.add(y)) }
+    if op.op == Arithmetic.Sub { return .Some(x.add(y.scale(-1.0))) }
+    if op.op == Arithmetic.Neg { return .Some(x.scale(-1.0)) }
+    if op.op != Arithmetic.Mul || x.bound(weights) * y.bound(weights) > EXACT_BOUND { return .None }
+    if x.b == 0.0 && x.c == 0.0 && x.d == 0.0 { return .Some(y.scale(x.a)) }
+    if y.b == 0.0 && y.c == 0.0 && y.d == 0.0 { return .Some(x.scale(y.a)) }
+    if x.c != 0.0 || x.d != 0.0 || y.c != 0.0 || y.d != 0.0 { return .None }
+    return .Some(Series { a: x.a * y.a, b: x.a * y.b + x.b * y.a + x.b * y.b, c: 2.0 * x.b * y.b })
+}
+
+priv fn NumericCode.advance_exact(mut code: NumericCode, comparison: Comparison, left: u64, right: u64, mut steps: u64) {
+    let count = code.ops.len()
+    if count < 2 || count > 16 { return }
+    let step = code.ops[count - 1]
+    if step.out != left || step.a != left || (step.op != Arithmetic.Add && step.op != Arithmetic.Sub) { return }
+    let delta = if step.op == Arithmetic.Add { code.values[step.b] } else { -code.values[step.b] }
+    let start = code.values[left]
+    let end = code.values[right]
+    let distance = if delta == 1.0 && (comparison == Comparison.Less || comparison == Comparison.LessEqual) {
+        end - start
+    } else if delta == -1.0 && (comparison == Comparison.Greater || comparison == Comparison.GreaterEqual) {
+        start - end
+    } else { return }
+    // With this cap, n*(n-1)*(n-2) is exact before division by six.
+    if !distance.is_finite() || distance < 64.0 || distance > 131071.0 { return }
+    for value in code.values {
+        if value.abs() > EXACT_BOUND || value.trunc() != value || (value == 0.0 && value.to_bits() != 0) { return }
+    }
+    let total = distance.to_u64()
+    if comparison == Comparison.LessEqual || comparison == Comparison.GreaterEqual { total += 1 }
+    if total * code.cost > steps || left == right || left == step.b { return }
+    // Execute the last iteration normally. This preserves signed zeros in
+    // temporaries and the precise location of a failing final guard.
+    let k = (total - 2).to_f64()
+    let weights = Series { a: 1.0, b: k, c: k * (k - 1.0) / 2.0, d: k * (k - 1.0) * (k - 2.0) / 6.0 }
+    let state = Vec.with_capacity<Series>(code.values.len())
+    for value in code.values { state.push(Series { a: value }) }
+    state[left].b = delta
+    for i in 0..(count - 1) {
+        let op = code.ops[i]
+        if op.out == left || op.out == right || op.out == step.b { return }
+        // Each destination has a single writer. A read before its writer
+        // would introduce a recurrence outside the supported prefix sums.
+        for j in (i + 1)..(count - 1) {
+            let later = code.ops[j].out
+            if later == op.out || later == op.b || (op.op != Arithmetic.Copy && later == op.a) { return }
+        }
+        let result = series_op(op, state[op.a], state[op.b], weights) ?? return
+        if result.bound(weights) > EXACT_BOUND { return }
+        state[op.out] = result
+    }
+    for i in 0..(count - 1) {
+        let out = code.ops[i].out
+        code.values[out] = state[out].at(weights)
+    }
+    code.values[left] = start + delta * (total - 1).to_f64()
+    steps -= (total - 1) * code.cost
+}
+
 priv fn NumericCode.run(mut code: NumericCode, comparison: Comparison, left: u64, right: u64, mut steps: u64) -> bool {
+    code.advance_exact(comparison, left, right, mut steps)
     code.reduce(comparison, left, right, mut steps)
     // A partial iteration might exhaust the budget at any expression.
     // Hand it back to the interpreter to preserve its line and effects.
@@ -215,6 +310,33 @@ fn Machine.numeric_loop(mut vm: Machine, p: Program, loop_node: Node, scope: u64
     let done = code.run(comparison, left, right, mut vm.steps)
     for slot in code.slots { vm.locals[slot.local].slot.value.number = code.values[slot.reg] }
     done
+}
+
+test "integer series leave one iteration and decline inexact or incomplete work" {
+    // a += i; b += a; i++ with n=100. After 99 iterations the next
+    // counter is 99 and the two prefixes are C(99,2) and C(100,3).
+    let code = NumericCode {
+        cost: 9,
+        values: [0.0, 100.0, 1.0, 0.0, 0.0],
+        ops: [
+            MathOp { op: .Add, a: 3, b: 0, out: 3 },
+            MathOp { op: .Add, a: 4, b: 3, out: 4 },
+            MathOp { op: .Add, a: 0, b: 2, out: 0 },
+        ],
+    }
+    let steps = 899u64
+    code.advance_exact(.Less, 0, 1, mut steps)
+    assert steps == 899 && code.values[0] == 0.0
+    steps = 903
+    code.values[3] = 0.5
+    code.advance_exact(.Less, 0, 1, mut steps)
+    assert steps == 903 && code.values[3] == 0.5
+    code.values[3] = 0.0
+    code.advance_exact(.Less, 0, 1, mut steps)
+    assert steps == 12 && code.values[0] == 99.0
+    assert code.values[3] == 4851.0 && code.values[4] == 161700.0
+    assert code.run(.Less, 0, 1, mut steps) == false
+    assert steps == 3 && code.values[3] == 4950.0 && code.values[4] == 166650.0
 }
 
 test "numeric loops keep the interpreter budget, fault line and partial writes" {
