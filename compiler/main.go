@@ -161,10 +161,11 @@ func transform(path, src string) result {
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 		})
 		if messages := append(r.Errors, r.Warnings...); len(messages) != 0 {
-			return diagnostics(messages)
-		}
-		// Check emitted code too, e.g. for an escaped require identifier.
-		if loader == api.LoaderJSON || !bytes.Contains(r.Code, []byte("require")) && !bytes.Contains(r.Code, []byte("import(")) {
+			if !needsTopLevelAwait(messages) {
+				return diagnostics(messages)
+			}
+			// Check emitted code too, e.g. for an escaped require identifier.
+		} else if loader == api.LoaderJSON || !bytes.Contains(r.Code, []byte("require")) && !bytes.Contains(r.Code, []byte("import(")) {
 			return module(r.Code, "[]")
 		}
 	}
@@ -188,6 +189,14 @@ func transform(path, src string) result {
 
 func buildModule(options api.BuildOptions) result {
 	built := buildViteModule(options)
+	var markers *awaitMarkers
+	if options.Stdin != nil && needsTopLevelAwait(built.Errors) {
+		var err error
+		built, markers, err = prepareAwait(options)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+	}
 	if messages := append(built.Errors, built.Warnings...); len(messages) != 0 {
 		return diagnostics(messages)
 	}
@@ -252,6 +261,13 @@ func buildModule(options api.BuildOptions) result {
 	if dynamic {
 		var err error
 		code, err = lowerDynamicImports(code)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+	}
+	if markers != nil {
+		var err error
+		code, err = markers.finish(code)
 		if err != nil {
 			return result{info: err.Error()}
 		}

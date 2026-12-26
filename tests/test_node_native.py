@@ -63,19 +63,22 @@ class NodeNative(unittest.TestCase):
             'test(function named() {}); test("x", () => {});', passed=1, skipped=1, match="named"
         )
 
-    def test_skip_and_todo_never_run_or_pass(self):
+    def test_skips_do_not_run_and_todos_cannot_pass(self):
         self.check(
             """
             test("sentinel", () => {});
-            const bad = () => { throw Error("must not run") };
-            test.skip("a", bad); test.todo("b", bad); test.todo("c");
-            test("d", { skip: true }, bad); test("e", { todo: "later" }, bad);
+            const bad = () => { console.log("unexpected"); throw Error("must not run") };
+            const todo = () => { console.log("todo"); throw Error("not ready") };
+            test.skip("a", bad); test.todo("b", todo); test.todo("c");
+            test("d", { skip: true }, bad); test("e", { todo: "later" }, todo);
             test("f", { skip: "" }, bad); test.skip("g", { skip: false }, bad);
-            describe.skip("h", bad); describe.todo("i", bad);
+            describe.skip("h", bad); describe.todo("i", () => it("todo child", todo));
             describe("j", { skip: "why" }, bad);
             """,
-            skipped=10, passed=1,
+            # Suites themselves are not tests. Blood folds Node TODO into skipped.
+            skipped=8, passed=1,
         )
+        self.assertEqual(self.logs, ["todo", "todo", "todo"])
 
     def test_hooks_run_in_the_order_of_node(self):
         source = """
@@ -151,14 +154,11 @@ class NodeNative(unittest.TestCase):
 
     def test_unsupported_use_in_a_test_fails_even_if_caught(self):
         for use in [
-            't.test("child", () => {})',
-            "t.mock",
-            "t.name = 1",
-            '"after" in t',
-            'test("child", () => {})',
+            "t.mock.module('missing')",
+            "t.assert.snapshot({})",
+            "t.assert.fileSnapshot(1, 'fake')",
             'describe("child", () => {})',
-            "after(() => {})",
-            "test.mock.fn()",
+            "test.mock.module('missing')",
             "test.run()",
             "new assert.CallTracker()",
         ]:
@@ -174,26 +174,18 @@ class NodeNative(unittest.TestCase):
 
     def test_unsupported_registration_fails_the_file(self):
         for use in [
-            'test("x", { timeout: 5 }, () => {})',
-            'test("x", { only: true }, () => {})',
-            'test("x", { concurrency: false }, () => {})',
             'test("x", { skip: 1 }, () => {})',
+            'test("x", { unknownOption: true }, () => {})',
+            'test("x", { retries: 3 }, () => {})',
+            'before(() => {}, { unknownOption: 5 })',
             'test("x", () => {}, 5000)',
-            'test("x", (t, done) => done())',
             'test("x", function* () {})',
             'test("x", async function* () {})',
             'test("x")',
             'test(5, () => {})',
-            'test.only("x", () => {})',
-            'describe.only("x", () => {})',
             'describe("x", { concurrency: true }, () => {})',
-            'describe("x", async () => {})',
-            'describe("x", async () => { throw 1 })',
-            'describe("x", (s) => { s.name })',
-            "before(() => {}, { timeout: 5 })",
-            "before((t, done) => done())",
             "beforeEach(null)",
-            "test.mock.method({}, 'x')",
+            "test.mock.module('missing')",
             "test.snapshot.setResolveSnapshotPath(() => {})",
         ]:
             with self.subTest(use):
@@ -215,11 +207,12 @@ class NodeNative(unittest.TestCase):
 
     def test_shared_files_do_not_leak_failures(self):
         reports = self.execute(
-            IMPORTS + 'test("a", () => {}); test("b", { timeout: 1 }, () => {});',
-            IMPORTS + 'test("c", (t) => { try { t.mock } catch {} });',
+            IMPORTS + 'test("b", { timeout: 3 }, () => new Promise(() => {}));',
+            IMPORTS + 'test("c", (t) => { try { t.assert.snapshot({}) } catch {} });',
             IMPORTS + 'test("d", () => {});',
         )
         self.assertEqual((reports["passed"], reports["failed"]), (1, 2), reports)
+        self.assertIn("b: Error: test timed out", reports["errors"][0])
         self.assertIn("c: ", reports["errors"][1])
 
     def test_node_deep_comparisons_and_assert_instances(self):

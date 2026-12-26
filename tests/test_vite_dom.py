@@ -4,7 +4,10 @@ import os
 import unittest
 from pathlib import Path
 
-from test_vite_native import ViteProject
+if __package__:
+    from .test_vite_native import ViteProject
+else:
+    from test_vite_native import ViteProject
 
 JSDOM = os.environ.get("BLOODTEST_JSDOM")
 SVELTE_TESTING = os.environ.get("BLOODTEST_SVELTE_TESTING")

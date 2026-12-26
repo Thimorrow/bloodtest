@@ -1,7 +1,7 @@
 // Created only when a file actually evaluates import(). A fresh promise
 // is returned on each call, but the namespace (or evaluation error) belongs
 // to the module, even when two specifiers resolve to the same file.
-function createImporter() {
+function createImporter(evaluation) {
   const namespaces = new Map();
   return function importModule(links, require, name) {
     return Promise.resolve().then(() => {
@@ -19,20 +19,13 @@ function createImporter() {
       }
       try {
         const value = host ? target : require(name, true);
-        const esm = value?.__esModule === true || (host && name === "vitest");
-        const keys = value && ["object", "function"].includes(typeof value)
-          ? Object.keys(value)
-          : [];
-        if (!esm && !keys.includes("default")) keys.push("default");
-        const namespace = Object.create(null);
-        for (const key of keys.sort()) {
-          Object.defineProperty(namespace, key, {
-            enumerable: true,
-            get: !esm && key === "default" ? () => value : () => value[key],
-          });
+        const pending = !host && evaluation(target);
+        if (pending) {
+          const result = pending.then(() => namespaceOf(require(name, true), false));
+          namespaces.set(target, { namespace: result });
+          return result;
         }
-        Object.defineProperty(namespace, Symbol.toStringTag, { value: "Module" });
-        Object.preventExtensions(namespace);
+        const namespace = namespaceOf(value, host && name === "vitest");
         namespaces.set(target, { namespace });
         return namespace;
       } catch (error) {
@@ -41,4 +34,21 @@ function createImporter() {
       }
     });
   };
+  function namespaceOf(value, vitest) {
+    const esm = value?.__esModule === true || vitest;
+    const keys = value && ["object", "function"].includes(typeof value)
+      ? Object.keys(value)
+      : [];
+    if (!esm && !keys.includes("default")) keys.push("default");
+    const namespace = Object.create(null);
+    for (const key of keys.sort()) {
+      Object.defineProperty(namespace, key, {
+        enumerable: true,
+        get: !esm && key === "default" ? () => value : () => value[key],
+      });
+    }
+    Object.defineProperty(namespace, Symbol.toStringTag, { value: "Module" });
+    Object.preventExtensions(namespace);
+    return namespace;
+  }
 }

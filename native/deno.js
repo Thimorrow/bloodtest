@@ -23,8 +23,10 @@ function createDeno({
       throw TypeError("Generator callbacks are unsupported");
     return fn;
   }
-  let tests, hooks, defaults;
+  let tests, hooks, defaults, events;
   function reset() {
+    events?.restore();
+    events = denoFileEvents();
     tests = [];
     hooks = { beforeAll: [], beforeEach: [], afterEach: [], afterAll: [] };
     defaults = {
@@ -400,9 +402,27 @@ function createDeno({
     if (only)
       fail("Deno.test.only", Error("Test suite contains focused tests"));
   }
+  // Expose the VM's locale only to files using the Deno host. As in Deno,
+  // user code can temporarily redefine navigator.language and restore it.
+  if (!("navigator" in globalThis)) {
+    let locale;
+    const navigator = Object.create({
+      get language() {
+        return (locale ??= new Intl.NumberFormat().resolvedOptions().locale);
+      },
+      get languages() {
+        return [this.language];
+      },
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      value: navigator,
+      configurable: true,
+    });
+  }
   const Deno = new Proxy(
     {
       test,
+      inspect: denoInspect,
       noColor: true,
       exit(code = 0) {
         throw Error("Test case attempted to exit with exit code: " + code);
@@ -410,9 +430,7 @@ function createDeno({
     },
     {
       get(target, key) {
-        // @std/internal/format explicitly handles hosts without an inspector.
-        if (typeof key === "symbol" || key in target || key === "inspect")
-          return target[key];
+        if (typeof key === "symbol" || key in target) return target[key];
         throw unsupported("Deno." + key);
       },
     },
@@ -421,8 +439,271 @@ function createDeno({
     Deno,
     reset,
     run,
+    load() {
+      events?.dispatch("load");
+    },
+    unload() {
+      try {
+        try {
+          events?.dispatch("beforeunload");
+        } finally {
+          events?.dispatch("unload");
+        }
+      } finally {
+        events?.restore();
+        events = undefined;
+      }
+    },
     get size() {
       return tests.length;
+    },
+  };
+}
+
+// @std/assert supplies its own comparison and diff. This is the inspection
+// subset used for human-readable labels and plain, non-ANSI diff output.
+function denoInspect(input, options = {}) {
+  const {
+    depth = 4,
+    breakLength = 80,
+    compact = true,
+    sorted = false,
+    trailingComma = false,
+    iterableLimit = 100,
+    strAbbreviateSize = 10000,
+    customInspect = true,
+    getters = false,
+  } = options;
+  if (options.colors || options.showProxy || options.showHidden)
+    throw Error("Colored, proxy and hidden-property inspection is unsupported");
+  const ancestors = new Map();
+  let reference = 0;
+  function quote(text) {
+    const choices = options.quotes ?? ['"', "'", "`"];
+    const mark =
+      choices.find(
+        (c) => !text.includes(c) && !(c === "`" && text.includes("${")),
+      ) ?? choices[0];
+    const short = text.slice(0, strAbbreviateSize);
+    const escaped = short.replace(/[\x00-\x1f\x7f-\x9f\\"'`]/g, (c) => {
+      if (c === mark || c === "\\") return "\\" + c;
+      if (c === '"' || c === "'" || c === "`") return c;
+      const literal = JSON.stringify(c).slice(1, -1);
+      return literal.length === 2
+        ? literal
+        : "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0");
+    });
+    const extra = text.length - short.length;
+    return (
+      mark +
+      escaped +
+      mark +
+      (extra
+        ? "... " + extra + " more character" + (extra === 1 ? "" : "s")
+        : "")
+    );
+  }
+  function visit(x, level) {
+    if (typeof x === "string") return quote(x);
+    if (typeof x === "bigint") return x + "n";
+    if (Object.is(x, -0)) return "-0";
+    if (typeof x === "function")
+      return "[Function" + (x.name ? ": " + x.name : " (anonymous)") + "]";
+    if (!x || typeof x !== "object") return String(x);
+    if (ancestors.has(x)) {
+      const ref = ancestors.get(x) || ++reference;
+      ancestors.set(x, ref);
+      return "[Circular *" + ref + "]";
+    }
+    const proto = Object.getPrototypeOf(x);
+    const type = proto?.constructor?.name || "Object";
+    if (level > depth) return "[" + type + "]";
+    ancestors.set(x, 0);
+    const child = (value) => visit(value, level + 1);
+    let value;
+    try {
+      const custom = customInspect && x[Symbol.for("Deno.customInspect")];
+      if (typeof custom === "function") {
+        const rendered = custom.call(x, child, options);
+        value = typeof rendered === "string" ? rendered : child(rendered);
+      } else if (x instanceof Date)
+        value = Number.isNaN(+x) ? "Invalid Date" : x.toISOString();
+      else if (x instanceof RegExp || x instanceof Error) value = String(x);
+      else {
+        const array = Array.isArray(x);
+        const typed = ArrayBuffer.isView(x) && !(x instanceof DataView);
+        const sequence = array || typed;
+        const map = x instanceof Map;
+        const entries = [];
+        let prefix = "";
+        if (sequence || map || x instanceof Set) {
+          const size = sequence ? x.length : x.size;
+          if (!array) prefix = type + "(" + size + ") ";
+          let i = 0;
+          while (sequence && i < Math.min(size, iterableLimit)) {
+            if (array && !Object.hasOwn(x, i)) {
+              let start = i++;
+              while (i < Math.min(size, iterableLimit) && !Object.hasOwn(x, i))
+                i++;
+              entries.push(
+                "<" +
+                  (i - start) +
+                  " empty item" +
+                  (i - start === 1 ? "" : "s") +
+                  ">",
+              );
+            } else entries.push(child(x[i++]));
+          }
+          if (!sequence)
+            for (const item of x) {
+              if (i >= iterableLimit) break;
+              entries.push(
+                map ? child(item[0]) + " => " + child(item[1]) : child(item),
+              );
+              i++;
+            }
+          if (i < size)
+            entries.push(
+              "... " + (size - i) + " more item" + (size - i === 1 ? "" : "s"),
+            );
+        } else {
+          prefix =
+            proto === null
+              ? "[Object: null prototype] "
+              : type === "Object"
+                ? ""
+                : type + " ";
+          for (const key of Reflect.ownKeys(x)) {
+            const prop = Object.getOwnPropertyDescriptor(x, key);
+            if (!prop?.enumerable) continue;
+            const label =
+              typeof key === "symbol"
+                ? "[" + String(key) + "]"
+                : /^[A-Za-z_$][\w$]*$/.test(key)
+                  ? key
+                  : quote(key);
+            const rendered =
+              "value" in prop
+                ? child(prop.value)
+                : !prop.get
+                  ? "[Setter]"
+                  : getters
+                    ? child(x[key])
+                    : prop.set
+                      ? "[Getter/Setter]"
+                      : "[Getter]";
+            entries.push(label + ": " + rendered);
+          }
+        }
+        if (sorted && !sequence) entries.sort();
+        const open = prefix + (sequence ? "[" : "{"),
+          end = sequence ? "]" : "}";
+        const line = open + " " + entries.join(", ") + " " + end;
+        if (!entries.length) value = open + end;
+        else if (
+          compact &&
+          !line.includes("\n") &&
+          line.length + level * 2 <= breakLength
+        )
+          value = line;
+        else {
+          const indent = "  ".repeat(level);
+          const sep = "\n" + indent + "  ";
+          value =
+            open +
+            sep +
+            entries.join("," + sep) +
+            (trailingComma ? "," : "") +
+            "\n" +
+            indent +
+            end;
+        }
+      }
+      const ref = ancestors.get(x);
+      return ref ? "<ref *" + ref + "> " + value : value;
+    } finally {
+      ancestors.delete(x);
+    }
+  }
+  return visit(input, 0);
+}
+
+// The Deno test worker dispatches these three events once per file. A callback
+// registered on a shared or hot VM must not outlive the file that created it.
+function denoFileEvents() {
+  if ("addEventListener" in globalThis) return;
+  const listeners = new Map();
+  const saved = new Map();
+  function install(key, props) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, ...props });
+  }
+  function lookup(type) {
+    const list = listeners.get(type);
+    if (!list) throw Error("Unsupported Deno file event: " + type);
+    return list;
+  }
+  function addEventListener(type, fn, options) {
+    if (fn == null) return;
+    if (options?.signal || options?.capture || options === true)
+      throw Error("Unsupported Deno event listener options");
+    if (typeof fn !== "function" && typeof fn.handleEvent !== "function")
+      throw TypeError("Expected an event listener");
+    const list = lookup(type);
+    if (!list.has(fn)) list.set(fn, { once: !!options?.once });
+  }
+  function removeEventListener(type, fn) {
+    lookup(type).delete(fn);
+  }
+  for (const type of ["load", "beforeunload", "unload"]) {
+    const list = new Map();
+    listeners.set(type, list);
+    let listener = null;
+    const dispatch = (ev) => listener.call(globalThis, ev);
+    install("on" + type, {
+      get: () => listener,
+      set(fn) {
+        listener = typeof fn === "function" ? fn : null;
+        if (listener) addEventListener(type, dispatch);
+        else list.delete(dispatch);
+      },
+    });
+  }
+  install("addEventListener", { value: addEventListener, writable: true });
+  install("removeEventListener", {
+    value: removeEventListener,
+    writable: true,
+  });
+  return {
+    dispatch(type) {
+      const list = lookup(type);
+      let stopped = false;
+      const event = {
+        type,
+        target: globalThis,
+        currentTarget: globalThis,
+        cancelable: type === "beforeunload",
+        defaultPrevented: false,
+        preventDefault() {
+          if (this.cancelable) this.defaultPrevented = true;
+        },
+        stopImmediatePropagation() {
+          stopped = true;
+        },
+      };
+      for (const [fn, entry] of [...list]) {
+        if (list.get(fn) !== entry) continue;
+        if (entry.once) list.delete(fn);
+        if (typeof fn === "function") fn.call(globalThis, event);
+        else fn.handleEvent(event);
+        if (stopped) break;
+      }
+    },
+    restore() {
+      for (const [name, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else delete globalThis[name];
+      }
     },
   };
 }

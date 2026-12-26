@@ -1,0 +1,318 @@
+// Bun shares the matchers' weak state table, but has its own function
+// prototype, implementation queue, property spies and disposal semantics.
+function createBunMocks(mocks, guard, setDefaultTimeout) {
+  const { states } = mocks.load();
+  const functions = new Set(),
+    spies = new Map();
+  let order = 0;
+  function state(fn) {
+    const data = states.get(fn);
+    if (!data?.bun) {
+      const error = TypeError("Expected a Mock function as this");
+      error.code = "ERR_INVALID_THIS";
+      throw error;
+    }
+    return data;
+  }
+  function history() {
+    return Object.defineProperty(
+      {
+        calls: [],
+        contexts: [],
+        instances: [],
+        results: [],
+        invocationCallOrder: [],
+      },
+      "lastCall",
+      {
+        get() {
+          return this.calls.at(-1);
+        },
+      },
+    );
+  }
+  function implementation(fn) {
+    if (fn && typeof fn !== "function")
+      throw TypeError("Expected mock implementation to be callable");
+    return { fn: fn || undefined };
+  }
+  function configure(fn, value, once) {
+    const data = state(fn);
+    if (once) data.once.push(value);
+    else data.default = value;
+    return fn;
+  }
+  function restore(fn) {
+    const descriptor = spies.get(fn);
+    if (!descriptor) return;
+    const { object, key, own } = descriptor;
+    if (own) Object.defineProperty(object, key, own);
+    else if (!Reflect.deleteProperty(object, key))
+      throw TypeError("Cannot restore " + String(key));
+    spies.delete(fn);
+  }
+  const methods = {
+    get mock() {
+      return state(this).log;
+    },
+    set mock(_) {
+      throw TypeError("Cannot replace mock history");
+    },
+    get _isMockFunction() {
+      return true;
+    },
+    getMockName() {
+      return state(this).name;
+    },
+    mockName(name) {
+      const data = state(this);
+      if (name) {
+        data.name = String(name);
+        Object.defineProperty(this, "name", {
+          value: data.name,
+          configurable: true,
+        });
+      }
+      return this;
+    },
+    getMockImplementation() {
+      const data = state(this);
+      return (data.once[0] ?? data.default)?.fn;
+    },
+    mockClear() {
+      state(this).log = history();
+      return this;
+    },
+    mockReset() {
+      const data = state(this);
+      data.log = history();
+      data.once = [];
+      data.default = undefined;
+      return this;
+    },
+    mockRestore() {
+      methods.mockReset.call(this);
+      restore(this);
+      return this;
+    },
+    mockImplementation(fn) {
+      return configure(this, implementation(fn));
+    },
+    mockImplementationOnce(fn) {
+      return configure(this, implementation(fn), true);
+    },
+    mockReturnValue(value) {
+      return configure(this, { value });
+    },
+    mockReturnValueOnce(value) {
+      return configure(this, { value }, true);
+    },
+    mockResolvedValue(value) {
+      return configure(this, { resolve: true, value });
+    },
+    mockResolvedValueOnce(value) {
+      return configure(this, { resolve: true, value }, true);
+    },
+    mockRejectedValue(value) {
+      return configure(this, { reject: true, value });
+    },
+    mockRejectedValueOnce(value) {
+      return configure(this, { reject: true, value }, true);
+    },
+    mockReturnThis() {
+      return configure(this, { self: true });
+    },
+    withImplementation(fn, callback) {
+      const data = state(this),
+        temporary = implementation(fn);
+      if (!temporary.fn || typeof callback !== "function")
+        throw TypeError("withImplementation requires two functions");
+      const original = data.default,
+        queue = data.once;
+      const undo = () => {
+        data.default = original;
+        data.once = queue;
+      };
+      data.default = temporary;
+      data.once = [];
+      try {
+        const value = callback();
+        if (typeof value?.then === "function")
+          return Promise.resolve(value).finally(undo);
+      } catch (error) {
+        undo();
+        throw error;
+      }
+      undo();
+    },
+  };
+  Object.defineProperty(methods, Symbol.dispose, {
+    value: methods.mockRestore,
+  });
+  Object.setPrototypeOf(methods, Function.prototype);
+  function create(initial, name) {
+    const callable = typeof initial === "function";
+    const data = {
+      bun: true,
+      name: name ?? (callable ? initial.name : "mockConstructor"),
+      log: history(),
+      once: [],
+      default: callable ? { fn: initial } : { value: initial },
+    };
+    function fn(...args) {
+      const { calls, contexts, results, invocationCallOrder } = data.log;
+      calls.push(args);
+      contexts.push(this);
+      invocationCallOrder.push(++order);
+      // The callback can recursively invoke, clear or restore the mock.
+      const result = { type: "incomplete", value: undefined };
+      results.push(result);
+      const next = data.once.shift() ?? data.default;
+      try {
+        let value;
+        if (next?.fn) value = Reflect.apply(next.fn, this, args);
+        else if (next?.self) value = this;
+        else if (next?.resolve) value = Promise.resolve(next.value);
+        else if (next?.reject) value = Promise.reject(next.value);
+        else value = next?.value;
+        result.type = "return";
+        result.value = value;
+        return value;
+      } catch (error) {
+        result.type = "throw";
+        result.value = error;
+        throw error;
+      }
+    }
+    Object.setPrototypeOf(fn, methods);
+    Object.defineProperties(fn, {
+      name: { value: data.name, configurable: true },
+      length: { value: callable ? initial.length : 0, configurable: true },
+    });
+    states.set(fn, data);
+    functions.add(new WeakRef(fn));
+    return fn;
+  }
+  function spyOn(object, key) {
+    if (Object(object) !== object || arguments.length !== 2)
+      throw TypeError("spyOn requires an object and a key");
+    if (typeof key !== "symbol") key = String(key);
+    const own = Object.getOwnPropertyDescriptor(object, key);
+    let descriptor = own;
+    for (
+      let p = Object.getPrototypeOf(object);
+      p && !descriptor;
+      p = Object.getPrototypeOf(p)
+    )
+      descriptor = Object.getOwnPropertyDescriptor(p, key);
+    if (descriptor && !("value" in descriptor)) {
+      if (spies.has(descriptor.get)) return descriptor.get;
+      throw Error(
+        "spyOn(target, prop) does not support accessor properties yet",
+      );
+    }
+    const original = descriptor?.value;
+    if (states.has(original)) return original;
+    const method = typeof original === "function";
+    const spy = create(original, method ? original.name : "mockedFunction");
+    const flags = {
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? true,
+    };
+    Object.defineProperty(
+      object,
+      key,
+      method
+        ? { ...(own ?? { ...flags, writable: true }), value: spy }
+        : { ...flags, get: spy, set: spy },
+    );
+    spies.set(spy, { object, key, own });
+    return spy;
+  }
+  function each(method) {
+    for (const ref of functions) {
+      const fn = ref.deref();
+      if (fn) method.call(fn);
+      else functions.delete(ref);
+    }
+  }
+  function restoreAllMocks() {
+    let failure;
+    for (const fn of [...spies.keys()].reverse()) {
+      try {
+        methods.mockRestore.call(fn);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure) throw failure.error;
+  }
+  const clearAllMocks = () => each(methods.mockClear);
+  const mock = guard(
+    Object.assign((fn) => create(fn), {
+      restore: restoreAllMocks,
+      clearAllMocks,
+    }),
+    "mock",
+  );
+  function handle(name) {
+    const result = {
+      fn: mock,
+      spyOn,
+      clearAllMocks,
+      restoreAllMocks,
+      resetAllMocks: () => each(methods.mockReset),
+      isMockFunction: (fn) => states.has(fn),
+      mocked: (value) => value,
+      isFakeTimers: () => mocks.vi.isFakeTimers(),
+      getTimerCount: () => mocks.vi.getTimerCount(),
+      runOnlyPendingTimers() {
+        mocks.timers().pending(true, false);
+        return self();
+      },
+      advanceTimersToNextTimer(steps = 1) {
+        if (!Number.isSafeInteger(steps) || steps < 0)
+          throw RangeError("Expected a non-negative timer count");
+        const timers = mocks.timers();
+        for (let i = 0; i < steps && timers.getTimerCount(); i++)
+          timers.pending(false, false);
+        return self();
+      },
+    };
+    const self = () => (name === "jest" ? mocks.fileJest : vi);
+    if (name === "jest") {
+      result.now = () => Date.now();
+      result.setTimeout = setDefaultTimeout;
+      result.setSystemTime = (time) => {
+        setSystemTime(time);
+        return self();
+      };
+    }
+    for (const key of [
+      "useFakeTimers",
+      "useRealTimers",
+      "advanceTimersByTime",
+      "runAllTimers",
+      "clearAllTimers",
+    ])
+      result[key] = (...args) => {
+        mocks.vi[key](...args);
+        return self();
+      };
+    return guard(result, name);
+  }
+  function setSystemTime(time) {
+    if (time === undefined && !mocks.vi.isFakeTimers())
+      mocks.vi.useRealTimers();
+    else mocks.vi.setSystemTime(time);
+  }
+  const vi = handle("vi"),
+    jest = handle("jest");
+  return {
+    api: { mock, spyOn, vi, jest: mocks.fileJest, setSystemTime },
+    activate() {
+      mocks.useBunJest(jest);
+    },
+    restoreAllMocks,
+  };
+}

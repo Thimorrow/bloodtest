@@ -196,6 +196,64 @@ class NativeDeno(unittest.TestCase):
         for message in ("leak", "timer", "exit", "Deno.env"):
             self.assertIn(message, errors)
 
+    def test_denoland_inspection_and_locale(self):
+        self.check(r"""
+        import { strictEqual as eq } from "node:assert/strict";
+        Deno.test("labels", () => {
+          eq(Deno.inspect(-0), "-0");
+          eq(Deno.inspect(2n), "2n");
+          eq(Deno.inspect({key:[1, undefined, "a"]}), '{ key: [ 1, undefined, "a" ] }');
+          eq(Deno.inspect(new Map([[1, "b"]])), 'Map(1) { 1 => "b" }');
+          eq(Deno.inspect({z:2,a:1}, {sorted:true, compact:false, trailingComma:true}),
+             "{\n  a: 1,\n  z: 2,\n}");
+          const cycle = {}; cycle.self = cycle;
+          eq(Deno.inspect(cycle), "<ref *1> { self: [Circular *1] }");
+          const custom = { [Symbol.for("Deno.customInspect")](inspect) {
+            return "container " + inspect([1, 2]);
+          }};
+          eq(Deno.inspect(custom), "container [ 1, 2 ]");
+          let calls = 0;
+          eq(Deno.inspect({ get sample() { calls++; return 42; } }), "{ sample: [Getter] }");
+          eq(calls, 0);
+          eq(navigator.language, Intl.NumberFormat().resolvedOptions().locale);
+          eq(navigator.languages[0], navigator.language);
+        });
+        """, (1, 0, 0))
+
+    def test_worker_lifecycle_is_per_file(self):
+        source = """
+        const order = [];
+        const removed = () => { throw Error("removed") };
+        addEventListener("load", removed);
+        removeEventListener("load", removed);
+        addEventListener("load", e => order.push(e.type));
+        globalThis.onload = () => Deno.test("late", () => order.push("late"));
+        Deno.test.beforeAll(() => order.push("setup"));
+        Deno.test("main", () => order.push("main"));
+        Deno.test.afterAll(() => order.push("done"));
+        addEventListener("beforeunload", e => {
+          e.preventDefault();
+          if (!e.defaultPrevented) throw Error("not cancelable");
+          order.push(e.type);
+        });
+        addEventListener("unload", e => order.push(e.type), { once: true });
+        globalThis.onunload = () => console.log(order.join(","));
+        """
+        for flags in ((), ("--stdin", "--hot"), ("--no-isolate",)):
+            with self.subTest(flags=flags):
+                shared = "--no-isolate" in flags
+                _, logs = self.check(
+                    source, (3 if shared else 2, 0, 0), *flags,
+                    other=['Deno.test("other", () => {});'] if shared else [],
+                    repeat=2 if "--hot" in flags else 1,
+                )
+                self.assertEqual(logs, ["load,setup,main,late,done,beforeunload,unload"])
+        errors, _ = self.check("""
+        Deno.test("body", () => {});
+        globalThis.onunload = () => { throw Error("unfinished cleanup") };
+        """, (1, 1, 0))
+        self.assertIn("unfinished cleanup", errors)
+
     def test_explicit_framework_and_no_global_leak(self):
         self.check('const { test } = Deno; test("ok", () => {});', (1, 0, 0), "--framework=deno")
         self.check('test("ordinary", () => { if ("Deno" in globalThis) throw Error("leak") });', (1, 0, 0))

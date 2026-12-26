@@ -20,6 +20,12 @@ function results() {
     new URL("http://10.0.0.1:8080/a"),
     new URL("http://localhost:80"),
     new URL("../app/page.tsx", "file:///tmp/a%20b/tests/demo.test.ts"),
+    ...["file://server/path", "file://LOCALHOST/a", "file://127.0.0.1/x",
+        "file://src/components/App.tsx?start=10", "file:///C:/test", "file:///C:/..",
+        "file://D:/a/../b", "file:///c|/dir/%2e%2e/../../readme", "file:///x/C:/../a",
+        "file://SERVER/C:/../a", "file:////src/test"].map(s => new URL(s)),
+    ...["../../../file", "/root", "/d:/foo", "//OTHER/new", "?v"]
+      .map(s => new URL(s, "file:///C:/dir/leaf")),
     ...["", "?", "#", "#a b", "?t=✓#new", "../x//y", "./%2e./z", "/../x/.",
         "//OTHER.test:8080/a", "β 😀/%23/%25?q='hi'"].map(s => new URL(s, base))
   ];
@@ -105,6 +111,31 @@ class NativeURL(unittest.TestCase):
             report,
         )
 
+    def test_file_urls_require_a_local_host_for_access(self):
+        self.check(
+            IMPORTS
+            + """
+            import { readFileSync } from "node:fs";
+            import { readFile } from "node:fs/promises";
+            test("host is part of the URL and cannot be dropped by fs", async () => {
+              const local = new URL(import.meta.url);
+              expect(readFileSync(local, "utf8")).toContain("node:fs/promises");
+              const remote = new URL("file://SERVER" + local.pathname + "?start=10");
+              expect(remote.hostname).toBe("server");
+              expect(remote.origin).toBe("null");
+              expect(remote.searchParams.get("start")).toBe("10");
+              expect(new URL("sibling", remote).hostname).toBe("server");
+              for (const input of [remote, remote.href, "file://127.0.0.1/x", "file://server/path"])
+                expect(() => fileURLToPath(input)).toThrow(TypeError);
+              expect(() => readFileSync(remote)).toThrow(TypeError);
+              await expect(readFile(remote)).rejects.toThrow(TypeError);
+              expect(fileURLToPath("file://localhost/dir")).toBe("/dir");
+              expect(fileURLToPath("file:///C:/..")).toBe("/C:/");
+            });
+            """,
+            passed=1,
+        )
+
     def test_reject_unsupported_inputs(self):
         self.check(
             IMPORTS
@@ -112,7 +143,7 @@ class NativeURL(unittest.TestCase):
             test("reject unsupported URLs and paths", () => {
               for (const bad of ["relative", "data:,hi", "ftp://x", "http://", "http://127.1/",
                 "https://x:65536", "http://user:pass@x", "http://[::1]", "https://é.test",
-                "file://server/path", "file:///C:/test", "file:///C:/.."])
+                "file://server:80/path", "file://host:/path", "file://user@host/path"])
                 expect(() => new URL(bad)).toThrow(TypeError);
               for (const bad of ["http://x/", "file:///a%2fb", "file:///a%2Fb", {href: "file:///x"}])
                 expect(() => fileURLToPath(bad)).toThrow(TypeError);

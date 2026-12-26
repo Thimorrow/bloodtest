@@ -1,4 +1,5 @@
-// Local POSIX files and HTTP(S) with ASCII hostnames or dotted IPv4.
+// File and HTTP(S) URLs with ASCII hostnames or dotted IPv4. Converting a
+// file URL into a POSIX path is a separate, local-only operation.
 // Supports edits to pathname and searchParams.
 function createURL() {
   const text = (value) => `${value}`.replace(/[\ud800-\udfff]/gu, "\ufffd");
@@ -129,9 +130,8 @@ function createURL() {
 
   function authority(protocol, host) {
     if (protocol === "file:") {
-      if (host && host.toLowerCase() !== "localhost")
-        throw TypeError("Expected a local file URL");
-      return ["", ""];
+      if (!host || host.toLowerCase() === "localhost") return ["", ""];
+      if (host.includes(":")) throw TypeError("A file URL cannot have a port");
     }
     const match = /^([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)(?::(\d*))?$/.exec(
       host.toLowerCase(),
@@ -157,13 +157,20 @@ function createURL() {
     ];
   }
 
-  function normalize(path, filePath = false) {
+  const drive = (part) => /^[a-z][:|]$/i.test(part);
+  function normalize(path, filePath = false, fileURL = false) {
     const parts = [];
     let trailing = path.endsWith("/");
     for (const part of path.slice(1).split("/")) {
       const dot = filePath ? part : part.replace(/%2e/gi, ".");
-      if (dot === "..") parts.pop();
-      else if (dot !== "." && (!filePath || part)) parts.push(part);
+      if (dot === "..") {
+        // A Windows drive is a root only as the first file-URL segment.
+        if (!(fileURL && parts.length === 1 && drive(parts[0]))) parts.pop();
+      } else if (dot !== "." && (!filePath || part)) {
+        parts.push(
+          fileURL && !parts.length && drive(part) ? part[0] + ":" : part,
+        );
+      }
       if (!filePath) trailing = dot === "." || dot === "..";
     }
     if (trailing && parts.length) parts.push("");
@@ -213,26 +220,35 @@ function createURL() {
       )
         throw TypeError("Invalid or unsupported URL");
       const relative = !scheme && host === undefined;
+      const file = protocol === "file:";
+      const driveHost = file && host !== undefined && drive(host);
       this.protocol = protocol;
       [this.hostname, this.port] = authority(
         protocol,
-        relative ? parent.host : (host ?? ""),
+        driveHost ? "" : relative ? parent.host : (host ?? ""),
       );
       this.host = this.hostname + (this.port && ":" + this.port);
       this.origin = protocol === "file:" ? "null" : protocol + "//" + this.host;
       this.username = this.password = "";
-      let resolved = path || "/";
+      let resolved = driveHost ? "/" + host + path : path || "/";
       if (relative && !path.startsWith("/")) {
         const dir = parent.pathname.slice(
           0,
           parent.pathname.lastIndexOf("/") + 1,
         );
         resolved = path ? dir + path : parent.pathname;
+      } else if (
+        relative &&
+        file &&
+        /^\/[a-z]:(?:\/|$)/i.test(parent.pathname) &&
+        !/^\/[a-z][:|](?:\/|$)/i.test(path)
+      ) {
+        resolved = parent.pathname.slice(0, 3) + path;
       }
-      if (protocol === "file:" && /\/[a-z][:|](?:\/|$)/i.test(resolved))
-        throw TypeError("Windows drive URLs are unsupported");
       this.#path = normalize(
         encode(resolved, /[\0- "<>^`{}\x7f-\u{10ffff}]/gu),
+        false,
+        file,
       );
       this.#query =
         query === undefined && relative && !path
@@ -256,6 +272,8 @@ function createURL() {
           path.startsWith("/") ? path : "/" + path,
           /[\0- "#<>?^`{}\x7f-\u{10ffff}]/gu,
         ),
+        false,
+        this.protocol === "file:",
       );
     }
     get search() {
@@ -301,6 +319,10 @@ function createURL() {
       /%2f/i.test(url.pathname)
     )
       throw TypeError("Expected a local file URL without encoded slashes");
+    if (url.hostname)
+      throw Object.assign(TypeError("Expected a local file URL"), {
+        code: "ERR_INVALID_FILE_URL_HOST",
+      });
     return decodeURIComponent(url.pathname);
   }
   function pathToFileURL(path, options) {

@@ -88,7 +88,7 @@ The compiler recognizes basic React, Svelte, Svelte Testing Library and TypeScri
 | --- | --- |
 | `--blood` | Experimental BloodJS interpreter for a single run. Supports paths, `--json`, `--serial` and name filters. |
 | `--hybrid` | Choose an engine per file before execution. Supports the same options as `--blood` and runs files in parallel unless given `--serial`. |
-| `--framework NAME` | Select `mocha`, `jest`, `rstest` or `deno` globals for an isolated JavaScriptCore run. Direct framework imports also work with `--native`. |
+| `--framework NAME` | Select `mocha`, `jest`, `rstest`, `bun` or `deno` globals for an isolated JavaScriptCore run. Direct framework imports also work with `--native`. |
 | `--watch` | Run once, then react to edits. Native mode reruns affected files and outstanding failures. |
 | `--hot` | Reuse each file's JavaScript environment. Changes to globals and prototypes can survive a rerun. |
 | `--stdin` | Run the selection for each input line. Useful with `--json`. |
@@ -113,7 +113,7 @@ The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each AP
 | Test source | Native support |
 | --- | --- |
 | Bun, Vitest, Jest globals and Rstest | Registration, hooks, parameterized tests, common matchers and promise assertions. Includes Bun mocks, Jest spies, Vitest environment and global stubs, and synchronous top-level `vi.hoisted` and `vi.mock` factories for resolvable modules. |
-| Node | `node:test` registration and hooks, plus a subset of `node:assert` and `node:assert/strict`. Test contexts and child tests require Node. |
+| Node | `node:test` registration, contexts, nested tests, plans, common mocks and hooks, plus a subset of `node:assert` and `node:assert/strict`. |
 | Mocha | BDD and TDD imports and globals, `done`, suite and test hooks, context, timeouts, retries and pending tests. |
 | AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration, steps, hooks, timeouts and pending timer checks. Deno permission changes, AVA workers and remote imports are unsupported. |
 

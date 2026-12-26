@@ -1,33 +1,19 @@
 // A native subset of node:test and node:assert on top of the Bloodtest API.
 // equal(a, b, "node") is the comparison from runtime.js. The result maps
 // module names to CommonJS exports. Everything outside the subset throws.
-function createNodeTest(api, equal) {
+function createNodeTest(equal, host) {
   "use strict";
   const NONE = Symbol("nothing thrown");
-  // Callbacks in progress, and the first unsupported use among them. Code under
-  // test may catch the error, for example in assert.throws. It must fail anyway.
-  let running = 0;
-  let violation;
+  let runner;
 
-  function record(error) {
-    if (running) violation ??= error;
-    else
-      try {
-        // While collecting, a failing test survives a try block around an import.
-        api.test("unsupported node:test feature", () => {
-          throw error;
-        });
-      } catch {
-        // Collection is over, so the caller reports the error itself.
-      }
+  // Preserve the capability error even inside assert.throws or a user catch.
+  function unsupported(what) {
+    const error = Error(
+      what + " is unsupported by native node:test. Use --project.",
+    );
+    (runner ??= create()).violate(error);
     return error;
   }
-  function unsupported(what) {
-    return record(
-      Error(what + " is unsupported by native node:test. Use --project."),
-    );
-  }
-  // Importing or passing on an unsupported value is harmless. Using it is not.
   function trap(what) {
     const handler = {};
     for (const name of Object.getOwnPropertyNames(Reflect))
@@ -38,129 +24,6 @@ function createNodeTest(api, equal) {
       };
     return new Proxy(function () {}, handler);
   }
-
-  function checkCallback(fn, what) {
-    if (typeof fn !== "function")
-      throw unsupported(what + " without a callback function");
-    if (fn.length > 1) throw unsupported(what + " with a done callback");
-    if (Object.prototype.toString.call(fn).endsWith("GeneratorFunction]"))
-      throw unsupported(what + " with a generator callback");
-  }
-  function checkOptions(options, allowed, what) {
-    if (options === undefined || options === null) return {};
-    if (typeof options !== "object")
-      throw unsupported(what + " with options of type " + typeof options);
-    for (const key in options) {
-      const value = options[key];
-      if (value === undefined) continue;
-      if (!allowed.includes(key)) throw unsupported(what + " option " + key);
-      if (typeof value !== "boolean" && typeof value !== "string")
-        throw unsupported(what + " option " + key + " of type " + typeof value);
-    }
-    return options;
-  }
-  // The return value is dropped: Bloodtest would call a function as a cleanup.
-  function guard(fn, context) {
-    function finish() {
-      running--;
-      const error = violation;
-      violation = undefined;
-      if (error) throw error;
-    }
-    function abort(error) {
-      running--;
-      violation = undefined;
-      throw error;
-    }
-    async function settle(value) {
-      try {
-        await value;
-      } catch (error) {
-        abort(error);
-      }
-      finish();
-    }
-    return () => {
-      let value;
-      running++;
-      try {
-        value = fn.call(context, context);
-      } catch (error) {
-        abort(error);
-      }
-      if (value && (typeof value === "object" || typeof value === "function"))
-        return settle(value);
-      finish();
-    };
-  }
-
-  const testContext = trap("The test context");
-  const suiteContext = trap("The suite context");
-  function register(what, run, forced) {
-    return function (...args) {
-      if (running) throw unsupported(what + " inside a running test or hook");
-      let name = typeof args[0] === "string" ? args.shift() : "";
-      const options = checkOptions(
-        typeof args[0] === "function" ? undefined : args.shift(),
-        ["skip", "todo"],
-        what,
-      );
-      const fn = args.shift();
-      if (args.length) throw unsupported(what + " with extra arguments");
-      name ||= (typeof fn === "function" && fn.name) || "<anonymous>";
-      // Like Node, an empty reason still skips. The body does not run, not even
-      // for todo, and a suite counts as a single skipped test.
-      const { skip = false, todo = false } = options;
-      if (forced || skip !== false || todo !== false) {
-        api.test.skip(name);
-        return;
-      }
-      checkCallback(fn, what);
-      run(name, fn);
-    };
-  }
-  function runTest(name, fn) {
-    api.test(name, guard(fn, testContext));
-  }
-  function runSuite(name, fn) {
-    api.describe(name, () => {
-      const value = fn.call(suiteContext, suiteContext);
-      if (typeof value?.then === "function") {
-        // Report this error instead of a later rejection.
-        Promise.resolve(value).catch(() => {});
-        throw unsupported("An async describe");
-      }
-    });
-  }
-  function hook(what, add) {
-    return function (fn, options, ...rest) {
-      if (running) throw unsupported(what + " inside a running test or hook");
-      checkOptions(options, [], what);
-      if (rest.length) throw unsupported(what + " with extra arguments");
-      checkCallback(fn, what);
-      add(guard(fn, testContext));
-    };
-  }
-  const test = register("test", runTest);
-  const describe = register("describe", runSuite);
-  for (const [name, fn] of Object.entries({ test, describe })) {
-    fn.skip = register(name + ".skip", undefined, true);
-    fn.todo = register(name + ".todo", undefined, true);
-    fn.only = trap(name + ".only");
-    fn.expectFailure = trap(name + ".expectFailure");
-  }
-  Object.assign(test, {
-    test,
-    it: test,
-    describe,
-    suite: describe,
-    before: hook("before", api.beforeAll),
-    after: hook("after", api.afterAll),
-    beforeEach: hook("beforeEach", api.beforeEach),
-    afterEach: hook("afterEach", api.afterEach),
-  });
-  for (const name of ["mock", "snapshot", "assert", "run", "getTestContext"])
-    test[name] = trap(name);
 
   function show(x) {
     try {
@@ -746,9 +609,18 @@ function createNodeTest(api, equal) {
   }
   legacy.Assert = strict.Assert = Assert;
 
+  function create() {
+    return host.runner(host, legacy, { unsupported, trap, invalid });
+  }
   // CommonJS exports without __esModule: a default import is the whole value.
+  // Importing just assert never has to compile the test scheduler.
   return {
-    "node:test": test,
+    get runner() {
+      return runner;
+    },
+    get "node:test"() {
+      return (runner ??= create()).test;
+    },
     "node:assert": legacy,
     "node:assert/strict": strict,
     "assert/strict": strict,

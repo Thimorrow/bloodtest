@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added native Bun test registration, Node subtests and mock timers, Deno lifecycle callbacks, and top-level await in test entries, setup files and dynamically imported modules.
 - Added SHA digests, random bytes and UUIDs backed by Go's standard library. Deno can load local import maps and workspace exports without a network connection.
 - Extended native Rstest registration, fixtures, mocks and assertion checks. Added read-only Jest snapshots and Mocha context, timeout and retry handling.
 - Added an offline jsdom environment and Svelte Testing Library rendering to configured native runs using locally installed packages.

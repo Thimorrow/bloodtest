@@ -941,9 +941,23 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   }
   let node, ava, mocha, paths, fs, vitest, activeName, events, stream;
   const modules = Object.create(null);
-  let jestAdapter;
+  let jestAdapter, bun;
   let rstest;
   function framework(name) {
+    if (name === "bun:test") {
+      bun ??= createBunTest(api, mocks, {
+        hostTime, equal, show, AssertionPromise, createBunExpect, createBunMocks,
+        state, timerIds: state.timerIds, track,
+        register(name, fn) {
+          const previous = current.runnable;
+          test(name, fn);
+          return current.runnable > previous;
+        },
+        invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
+      });
+      bun.installHost();
+      return bun.api;
+    }
     if (name === "@jest/globals") {
       if (!jestAdapter) {
         jestAdapter = createJest(api, {
@@ -1043,7 +1057,11 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       };
     if (name === "node:crypto") return cryptoModule();
     if (name.startsWith("node:") || name === "assert/strict")
-      return (node ??= createNodeTest(api, equal))[name];
+      return (node ??= createNodeTest(equal, {
+        runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic,
+        path: () => testPath,
+        collecting: () => collecting,
+      }))[name];
   }
   // Only install this global in a module that requests Deno tests. Some
   // libraries use the presence of Deno to choose a platform.
@@ -1060,7 +1078,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     },
   });
   globals.vi = mocks.vi;
-  globals.jest = mocks.jest;
+  globals.jest = mocks.fileJest;
   for (const key of [
     "context",
     "xdescribe",
@@ -1146,18 +1164,29 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       throw TypeError("Asynchronous module factories are unsupported");
     return value;
   }
-  function load(index) {
-    if (cache[index]) return cache[index].exports;
+  // Only entries, setup files and dynamic imports can suspend evaluation.
+  // Never treat arbitrary CommonJS exports (including thenables) as jobs.
+  let evaluations;
+  function trackModule(index, promise) {
+    const jobs = (evaluations ??= new Map());
+    jobs.set(index, promise.then(() => { jobs.delete(index); }));
+  }
+  function load(index, canAwait = false) {
+    if (cache[index]) {
+      if (!canAwait && evaluations?.has(index))
+        throw Error("Cannot synchronously load a module with pending top-level await");
+      return cache[index].exports;
+    }
     const module = (cache[index] = { exports: {} });
     try {
-      return initialize(index, module);
+      return initialize(index, module, canAwait);
     } catch (error) {
       // Partial exports are observable during a cycle, never after failure.
       delete cache[index];
       throw error;
     }
   }
-  function initialize(index, module) {
+  function initialize(index, module, canAwait) {
     if (replacements?.has(index)) {
       const replacement = hoisted(replacements.get(index));
       if (!replacement || typeof replacement !== "object")
@@ -1173,7 +1202,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     function require(name, dynamic = false) {
       if (Object.hasOwn(links[index], name)) {
         const target = links[index][name];
-        if (target !== null) return load(target);
+        if (target !== null) return load(target, dynamic);
         const path = name.replace(/ \((?:require|import)\)$/, "");
         const error = Error("Cannot resolve " + path);
         error.code = dynamic ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
@@ -1209,7 +1238,27 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     require.hoisted = hoisted;
     require.dynamic = (name) =>
-      (importModule ??= createImporter())(links[index], require, name);
+      (importModule ??= createImporter((target) => evaluations?.get(target)))(
+        links[index], require, name,
+      );
+    require.asyncModule = (start) => {
+      if (!canAwait)
+        throw Error("Static import of a module with top-level await is unsupported");
+      trackModule(index, start());
+    };
+    if (settings && index === 0) require.sequence = (names) => {
+      let i = 0;
+      function next() {
+        while (i < names.length) {
+          const slot = links[index][names[i++]];
+          load(slot, true);
+          const pending = evaluations?.get(slot);
+          if (pending) return pending.then(next);
+        }
+      }
+      const pending = next();
+      if (pending) trackModule(index, pending);
+    };
     require.mock = (name, factory) => {
       const target = links[index][name];
       if (
@@ -1329,25 +1378,36 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       if (selectedFramework === "deno") void globals.Deno;
       if (asyncHooks) asyncHooks.invoke(load);
       else load();
+      const startup = evaluations?.get(0);
+      if (startup) await startup;
+      deno?.load();
+      if (bun) await bun.collect();
       collecting = false;
       if (rstest?.registered) {
-        if (current.items.length || current.skipped || deno?.size || ava?.hasTests)
+        if (current.items.length || current.skipped || deno?.size || ava?.hasTests || node?.runner?.registered)
           throw Error("Cannot mix Rstest and other test registrations in one file");
         await rstest.run(report, filter, diagnostic);
         return;
       }
       jestAdapter?.select(current);
-      if (!current.items.length && !current.skipped && !deno?.size && !ava?.hasTests)
+      if (!current.items.length && !current.skipped && !deno?.size && !ava?.hasTests && !node?.runner?.registered)
         throw Error("No tests registered");
       report.skipped = current.skipped;
       if (mocha?.registered) await mocha.run(current, report);
       else await run(current, []);
       if (ava?.hasTests) await ava.run(report, filter, diagnostic);
       if (deno?.size) await deno.run(report);
+      if (node?.runner) await node.runner.run(report);
     } catch (e) {
       report.failed++;
       diagnostic("suite", e);
     } finally {
+      try {
+        deno?.unload();
+      } catch (e) {
+        report.failed++;
+        diagnostic("Deno unload", e);
+      }
       try {
         jestAdapter?.cleanup(report);
       } catch (e) {
@@ -1360,8 +1420,22 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         report.failed++;
         diagnostic("Rstest cleanup", e);
       }
+      if (bun) {
+        bun.reset();
+        delete modules["bun:test"];
+        try {
+          bun.restore();
+        } catch (e) {
+          report.failed++;
+          diagnostic("Bun cleanup", e);
+        }
+      }
       try {
-        mocks.restoreFileState();
+        try {
+          node?.runner?.reset();
+        } finally {
+          mocks.restoreFileState();
+        }
       } catch (e) {
         report.failed++;
         diagnostic("restoreFileState", e);
@@ -1377,6 +1451,10 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           Object.assign(globals, selected);
           Object.assign(globalThis, selected);
         }
+        if (selectedFramework === "bun") {
+          framework("bun:test");
+          bun.install(globals);
+        }
         if (selectedFramework === "jest") {
           const api = framework("@jest/globals");
           Object.assign(globals, api);
@@ -1390,7 +1468,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           // silently call the built-in expect with a different signature.
           Object.defineProperty(globals, "expect", { get: () => globalThis.expect });
         }
-        const entry = load(0);
+        const entry = load(0, true);
         if (selector) entry[selector - 1]();
       });
       if (mocha)

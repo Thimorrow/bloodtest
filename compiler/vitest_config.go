@@ -1145,7 +1145,7 @@ const setupEntry = "bloodtest:setup:"
 
 func (c *vitestConfig) setupModule(file string) result {
 	imports, _ := json.Marshal(c.sources([]string{file}))
-	code := "Object.defineProperty(globalThis," + quoteJS(sourceGlobal(file)) + ",{get:()=>require(\"vitest\")});" + c.entrySource(file)
+	code := "Object.defineProperty(globalThis," + quoteJS(sourceGlobal(file)) + ",{get:()=>require(\"vitest\")});" + "require.sequence(" + string(imports) + ");"
 	return result{code: c.bootstrap(code), info: string(imports), ok: true}
 }
 

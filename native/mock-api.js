@@ -29,6 +29,7 @@ function createMockApi(Match, equal, UnsupportedComparison) {
     mocks?.restoreAllMocks();
   }
   function restoreFileState() {
+    host.bunJest = undefined;
     try {
       host.fake?.useRealTimers();
     } finally {
@@ -95,6 +96,14 @@ function createMockApi(Match, equal, UnsupportedComparison) {
   }
   const vi = makeApi("vi", true);
   const jest = makeApi("jest", false);
+  // Factories bind the global before evaluating imports. Keep that handle
+  // stable and direct only the current file's Bun alias to bun:test.
+  const fileJest = new Proxy({ ...jest }, {
+    get: (_, key) => (host?.bunJest ?? jest)[key],
+    set: (_, key) => { throw TypeError("Cannot replace jest." + String(key)); },
+    defineProperty: () => false,
+    deleteProperty: () => false,
+  });
   const mock = guard(
     Object.assign((fn) => jest.fn(fn), {
       restore: restoreAllMocks,
@@ -287,18 +296,18 @@ function createMockApi(Match, equal, UnsupportedComparison) {
     },
     vi,
     jest,
+    fileJest,
+    useBunJest(api) { host.bunJest = api; },
     mock,
     spyOn: jest.spyOn,
     clearAllMocks,
     resetAllMocks,
     restoreAllMocks,
     restoreFileState,
-    // What each framework module exports in addition to the test API. Under
-    // bun:test, vi resets mocks like jest.
+    // What each framework module exports in addition to the test API.
     modules: {
       vitest: { vi, vitest: vi },
       "@jest/globals": { jest },
-      "bun:test": { vi: makeApi("vi", false), jest, mock, spyOn: jest.spyOn },
       bloodtest: { vi, jest, mock, spyOn: jest.spyOn },
     },
   };

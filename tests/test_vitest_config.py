@@ -270,7 +270,7 @@ class VitestConfig(unittest.TestCase):
             ('throw Error("broken setup")', "broken setup"),
             ('import "./absent"', "absent"),
             ("const =", "setup.ts"),
-            ("await Promise.resolve()", "await"),
+            ('await Promise.reject(Error("setup await failed"))', "setup await failed"),
             ('import { missing } from "./lib"; missing()', "missing"),
             ('Promise.reject(Error("late"))', "rejection"),
         ):
