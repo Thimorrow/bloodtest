@@ -2,7 +2,7 @@ namespace bloodjs
 
 @derive(Copy, std.Eq)
 enum Kind {
-    Undefined, Null, Number, Boolean, String, Object, Array,
+    Undefined, Null, Number, Boolean, String, BigInt, Object, Array,
     Function, Builtin, Error, Map, Set, Pattern, Iterator,
     Expect, Matcher, Each, Break, Continue, Pending, Import,
     Short, Class, Namespace, Mock, Date, Url, Params, Symbol, Ava, BunPromise, Buffer, Bytes, DataView, Stream, Png,
@@ -11,7 +11,7 @@ enum Kind {
 fn Kind.name(k: Kind) -> str {
     match k {
         .Undefined => "undefined", .Null => "null", .Number => "number",
-        .Boolean => "boolean", .String => "string", .Object => "object",
+        .BigInt => "bigint", .Boolean => "boolean", .String => "string", .Object => "object",
         .Array => "array", .Function => "function", .Builtin => "builtin",
         .Error => "error", .Map => "map", .Set => "set",
         .Pattern => "pattern", .Iterator => "iterator", .Expect => "expect",
@@ -45,7 +45,11 @@ struct Value {
     index: u64 = 0,
     scope: u64 = 0,
 }
-struct Property { name: str, value: Value }
+struct Property {
+    name: str, value: Value,
+    enumerable: bool = true, writable: bool = true, configurable: bool = true,
+    accessor: bool = false, setters: Vec<Value> = [],
+}
 // Only wide scopes, wide objects and keyed collections need a hash
 // table. Keep the table itself out of every small arena entry.
 struct NameIndex { tables: Vec<Map<str, u64>> = [] }
@@ -62,6 +66,8 @@ fn NameIndex.insert(mut index: NameIndex, move name: str, offset: u64) {
 }
 
 struct Record {
+    prototype: u64 = std.u64.MAX,
+    frozen: bool = false,
     fields: NameIndex = NameIndex {},
     properties: Vec<Property> = [],
     items: Vec<Value> = [],
@@ -79,7 +85,8 @@ fn Record.property(r: Record, name: str) -> Option<u64> {
 }
 fn Record.set_field(mut r: Record, name: str, move value: Value) {
     if r.property(name) is .Some(i) {
-        r.properties[i].value = value
+        if r.properties[i].accessor { r.properties[i] = Property { name: name.clone(), value } }
+        else { r.properties[i].value = value }
         return
     }
     r.append_field(name, move value)
@@ -104,6 +111,11 @@ struct Case { name: str, callback: Value, args: Vec<Value> = [] }
 @derive(Copy)
 struct Address { hops: u32 = 0, offset: u32 = std.u32.MAX }
 struct Machine {
+    async_context: u64 = 0,
+    functions: Map<u64, u64> = Map.new(),
+    object_proto: Value = Value {},
+    error_proto: Value = Value {},
+    symbol_values: Map<str, Value> = Map.new(),
     addresses: Vec<Address> = [],
     process: Value = Value {},
     scopes: Vec<Scope> = [],
@@ -143,6 +155,8 @@ struct Machine {
     bytes: u64 = 16777216,
     depth: u64 = 0,
     identity: u64 = 0,
+    symbols: NameIndex = NameIndex {},
+    template_sites: Map<u64, u64> = Map.new(),
     rng: std.rand.Rng = std.rand.seeded(0),
     buffers: Vec<Vec<u8>> = [],
     views: Vec<ByteView> = [],
@@ -159,6 +173,7 @@ fn builtin(s: str) -> Value { Value { kind: Kind.Builtin, text: s.clone() } }
 fn Value.nullish(v: Value) -> bool { v.kind == Kind.Undefined || v.kind == Kind.Null }
 fn Value.truth(v: Value) -> bool {
     if v.kind == Kind.Number || v.kind == Kind.Boolean { return v.number != 0.0 && !v.number.is_nan() }
+    if v.kind == Kind.BigInt { return v.text != "0" }
     if v.kind == Kind.String { return !v.text.is_empty() }
     v.kind != Kind.Undefined && v.kind != Kind.Null
 }
@@ -205,7 +220,7 @@ fn number_text(n: f64) -> str {
 fn Value.display(v: Value) -> str {
     if v.kind == Kind.Pattern { return "/${v.text}/${v.flags.names()}" }
     if v.kind == Kind.Number { return number_text(v.number) }
-    if v.kind == Kind.String { return v.text.clone() }
+    if v.kind is .String | .BigInt { return v.text.clone() }
     if v.kind == Kind.Symbol { return "Symbol(${v.text})" }
     if v.kind == Kind.Error { return "${v.error_type.name()}: ${v.text}" }
     if v.kind == Kind.Date { return date_text(v.number) }
@@ -289,18 +304,19 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
         return "[${std.text.join(parts, ", ")}]"
     }
     for prop in rec.properties {
+        if !prop.enumerable || symbol_key(prop.name) { continue }
         if parts.len() == 32 { parts.push("..."); break }
         let value = settled(vm.locals, prop.value)
-        parts.push("${std.json.encode(prop.name)}: ${vm.format_value(value, depth + 1, mut remaining)}")
+        parts.push("${std.json.encode(key_string(prop.name))}: ${vm.format_value(value, depth + 1, mut remaining)}")
     }
     let body = "{${std.text.join(parts, ", ")}}"
     if val.kind == Kind.Namespace { "[Module] $body" } else { body }
 }
 @derive(Copy, std.Eq)
-enum Equality { Loose, Strict, Node, Ava }
+enum Equality { Loose, Strict, Bun, BunStrict, Node, Ava }
 
 fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>) -> bool fails { Issue } {
-    let strict = mode != Equality.Loose
+    let strict = mode != Equality.Loose && mode != Equality.Bun
     if budget == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
     budget -= 1
     if a.kind == Kind.Import || b.kind == Kind.Import {
@@ -327,7 +343,10 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     if a.kind == Kind.Error {
         return a.text == b.text && (mode != Equality.Ava || a.error_type == b.error_type)
     }
-    if a.kind == Kind.Date { return a.number == b.number || (a.number.is_nan() && b.number.is_nan()) }
+    if a.kind == Kind.Date {
+        if mode is .Bun | .BunStrict { return a.index == b.index || a.number == b.number }
+        return a.number == b.number || (a.number.is_nan() && b.number.is_nan())
+    }
     if a.kind == Kind.Url { return heap[a.index].href() == heap[b.index].href() }
     if a.kind == Kind.Params {
         let x = heap[a.index]
@@ -351,8 +370,21 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     defer stack.truncate(depth)
     let x = heap[a.index]
     let y = heap[b.index]
-    if x.items.len() != y.items.len() || (strict && x.properties.len() != y.properties.len()) { return false }
+    let common = x.items.len()
+    if common != y.items.len() {
+        if mode != Equality.Bun || a.kind != Kind.Array { return false }
+        // Only trailing holes and undefined may be absent on the other side.
+        common = std.num.min(x.items.len(), y.items.len())
+        let end = std.num.max(x.items.len(), y.items.len())
+        for i in common..end {
+            if budget == 0 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
+            budget -= 1
+            if i < x.items.len() && x.items[i].kind != Kind.Undefined { return false }
+            if i < y.items.len() && y.items[i].kind != Kind.Undefined { return false }
+        }
+    }
     if a.kind == Kind.Set || a.kind == Kind.Map {
+        if !a.text.is_empty() || !b.text.is_empty() { return false }
         if mode == Equality.Ava {
             // AVA compares Map entries and Set values in iteration order.
             for i in 0..x.items.len() {
@@ -390,21 +422,24 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         }
         return true
     }
-    for i in 0..x.items.len() {
+    for i in 0..common {
         if strict && x.items[i].hole() != y.items[i].hole() { return false }
         if !deep_equal(heap, locals, x.items[i], y.items[i], mode, mut budget, mut stack)? { return false }
     }
+    // Only enumerable own keys participate in structural equality. A
+    // hidden property on the other side is equivalent to an absent one.
     for prop in x.properties {
-        let .Some(i) = y.property(prop.name) else {
-            if !strict && prop.value.kind == Kind.Undefined { continue }
-            return false
-        }
-        if !deep_equal(heap, locals, prop.value, y.properties[i].value, mode, mut budget, mut stack)? { return false }
+        if !prop.enumerable { continue }
+        if prop.accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
+        if y.property(prop.name) is .Some(i) && y.properties[i].enumerable {
+            if y.properties[i].accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
+            if !deep_equal(heap, locals, prop.value, y.properties[i].value, mode, mut budget, mut stack)? { return false }
+        } else if strict || prop.value.kind != Kind.Undefined { return false }
     }
-    if !strict {
-        for prop in y.properties {
-            if prop.value.kind != Kind.Undefined && x.property(prop.name).is_none() { return false }
-        }
+    for prop in y.properties {
+        if !prop.enumerable || (!strict && prop.value.kind == Kind.Undefined) { continue }
+        let .Some(i) = x.property(prop.name) else { return false }
+        if !x.properties[i].enumerable { return false }
     }
     true
 }

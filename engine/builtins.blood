@@ -19,6 +19,12 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         return vm.ava_member(base, key, line)?
     }
     if base.kind == Kind.Builtin {
+        if base.text == "node.AsyncLocalStorage" && key == "snapshot" { return builtin("node.snapshot") }
+        if base.text == "Object" && key == "prototype" { return vm.object_proto.clone() }
+        if base.text == "Error" && key == "prototype" { return vm.error_proto.clone() }
+        if base.text == "Error" && key == "captureStackTrace" { return Value {} }
+        if base.text == "Reflect" && key == "ownKeys" { return builtin("Reflect.ownKeys") }
+        if base.text == "Symbol" && key == "hasInstance" { return has_instance_symbol() }
         if base.text.starts_with("Deno.") { return deno_member(base.text, key, line)? }
         if vm.mocha.enabled && base.text == "Date" && key == "now" { return builtin("mocha.now") }
         if base.text == "mocha.api" || base.text == "mocha.assert" { return mocha_export(base.text, key, line)? }
@@ -27,10 +33,20 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         }
         if base.text == "node.assert" && node_binding("node:assert/strict", key) is .Some(name) { return builtin(name) }
         if base.text == "node.path" && key != "default" && node_binding("node:path", key) is .Some(name) { return node_value(name) }
-        if base.text == "node.fs" && (key is "readFileSync" | "createReadStream") { return builtin("node.$key") }
+        if base.text == "node.fs" && (key is "readFileSync" | "createReadStream" | "readdirSync") { return builtin("node.$key") }
         if base.text == "node.url" && key != "default" && node_binding("node:url", key) is .Some(name) { return node_value(name) }
         if base.text == "URL" && (key is "canParse" | "parse") { return builtin("URL.$key") }
         if vm.bun.running && base.text == "Promise" && (key is "resolve" | "reject") { return builtin("bun.Promise.$key") }
+        if base.text == "Buffer" && (key is "byteLength" | "from") { return builtin("Buffer.$key") }
+        if base.text == "Symbol" {
+            if key is "for" | "keyFor" { return builtin("Symbol.$key") }
+            if key == "toStringTag" { return tag_symbol() }
+        }
+        if base.text.ends_with(".prototype") && key == "constructor" { return builtin(base.text[0..base.text.len() - 10].clone()) }
+        if (base.text == "Function" || base.error_base()) && key == "prototype" { return builtin("${base.text}.prototype") }
+        if base.text.ends_with(".prototype") && symbol_key(key) { return Value {} }
+        if base.text == "Object.prototype" && key == "hasOwnProperty" { return builtin("Object.hasOwnProperty") }
+        if base.text == "Object.propertyIsEnumerable" && key == "call" { return builtin("Object.enumerable") }
         if base.text == "Object.hasOwnProperty" && key == "call" { return builtin("Object.hasOwn") }
         if base.text == "String" && (key is "fromCharCode" | "fromCodePoint") { return builtin("String.$key") }
         if base.text == "Number" {
@@ -96,11 +112,28 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             _ => {},
         }
     }
+    if (base.kind == Kind.Set || base.kind == Kind.Map) && key == "size" && !base.text.is_empty() { return Value {} }
     if (base.kind == Kind.Set || base.kind == Kind.Map) && key == "size" { return number(vm.heap[base.index].items.len().to_f64()) }
+    if base.kind == Kind.Function {
+        if vm.functions.lookup(base.number.to_u64()) is .Some(id) && vm.heap[id].property(key) is .Some(i) {
+            return vm.heap[id].properties[i].read_value()
+        }
+        return Value {}
+    }
     if base.kind == Kind.Class { return vm.class_property(base, key, true, line)? }
     if base.kind == Kind.Object {
-        if vm.heap[base.index].property(key) is .Some(i) { return vm.heap[base.index].properties[i].value.clone() }
-        if base.instance() { return vm.class_property(Value { kind: Kind.Class, index: base.scope }, key, false, line)? }
+        if vm.lookup_property(base.index, key, line)? is .Some(at) { return vm.heap[at.0].properties[at.1].read_value() }
+        if base.text == "globalThis" {
+            if vm.stubbed.property(key) is .Some(i) { return vm.stubbed.properties[i].value.clone() }
+            let at = vm.find_slot(0, key)
+            if at != std.u64.MAX { return vm.locals[at].slot.value.clone() }
+        }
+        if base.index == vm.object_proto.index && key == "constructor" { return builtin("Object") }
+        if base.index == vm.error_proto.index && key == "constructor" { return builtin("Error") }
+        if base.index == vm.object_proto.index && (key is "hasOwnProperty" | "propertyIsEnumerable") { return builtin("Object.$key") }
+        if base.text == "dirent" && (key is "isFile" | "isDirectory" | "isSymbolicLink") {
+            return builtin("dirent.$key")
+        }
         if base.text == "mocha" { return vm.mocha_member(base, key) }
         return Value {}
     }
@@ -119,8 +152,10 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if base.kind == Kind.Array && (key is "index" | "input" | "groups" | "indices") { return Value {} }
         if key == "length" { return number(length(base, vm.heap, line)?.to_f64()) }
         let .Some(index) = property_index(key) else {
-            // Numeric keys outside the indexed range are absent. Unknown
-            // named members may be unsupported prototype properties.
+            // A missing property is undefined even on a boxed string.
+            // Keep unsupported prototype reads explicit instead of silently
+            // treating a real method as absent during feature detection.
+            if base.kind == Kind.String && !string_prototype_key(key) { return Value {} }
             if !key.is_empty() && (key.byte(0) == '-' || std.text.is_ascii_digit(key.byte(0))) { return Value {} }
             fail Issue { line, message: "Unsupported ${base.kind.name()} property '$key'" }
         }
@@ -210,10 +245,16 @@ priv fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<
         else if name == "toMatchInlineSnapshot" && vm.vitest { check = vm.inline_snapshot(actual, expected, neg, line)? }
         else if name == "toMatchObject" { check = vm.jest_subset(actual, expected, line)? }
         else if name == "toContainEqual" { check = vm.jest_contains(actual, expected, line)? }
-        else if name == "toMatch" { check = vm.text_matches(actual, expected, line)? }
+        else if name == "toMatch" {
+            if target.scope == 1 && actual.kind == Kind.String && expected.kind == Kind.Pattern {
+                check = vm.search_pattern(expected, actual.text, line)?.is_some()
+            } else { check = vm.text_matches(actual, expected, line)? }
+        }
         else if name == "toEqual" || name == "toStrictEqual" {
             let stack: Vec<(u64, u64)> = []
-            let mode = if name == "toStrictEqual" { Equality.Strict } else { Equality.Loose }
+            let mode = if target.scope == 1 {
+                if name == "toStrictEqual" { Equality.BunStrict } else { Equality.Bun }
+            } else if name == "toStrictEqual" { Equality.Strict } else { Equality.Loose }
             check = deep_equal(vm.heap, vm.locals, actual, expected, mode, mut vm.steps, mut stack)?
         } else if name == "toHaveLength" {
             if expected.kind != Kind.Number || expected.number < 0.0 || expected.number.trunc() != expected.number {
@@ -252,6 +293,13 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         return Value {}
     }
     let name = target.text
+    if name == "BigInt" && args.len() == 1 { return vm.decimal_integer(args[0], line)? }
+    if name == "Buffer.byteLength" || name == "Buffer.from" { return vm.utf8_buffer(name, args, line)? }
+    if name == "Symbol.for" { return vm.register_symbol(args, line)? }
+    if name == "Symbol.keyFor" {
+        if args.is_empty() || args[0].kind != Kind.Symbol { fail vm.node_error(line, "", "Expected a symbol")? }
+        return if args[0].scope == 2 { string(args[0].text) } else { Value {} }
+    }
     if name == "Symbol" {
         // scope distinguishes an omitted description from the empty string.
         if args.len() > 1 || (!args.is_empty() && !args[0].primitive()) {
@@ -261,7 +309,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         let text = if described { args[0].display() } else { "" }
         vm.charge(text.len() + 64, line)?
         vm.identity += 1
-        return Value { kind: Kind.Symbol, index: vm.identity, text, scope: if described { 1u64 } else { 0u64 } }
+        return vm.remember_symbol(Value { kind: Kind.Symbol, index: vm.identity, text, scope: if described { 1u64 } else { 0u64 } }, line)?
     }
     // Function exists for type matchers. Dynamic code evaluation is unsupported.
     if name == "Function" { fail Issue { line, message: "Dynamic functions are unsupported" } }
@@ -276,7 +324,17 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name.starts_with("timer.") { return vm.virtual_timer(name, args, line)? }
     if name.starts_with("vi.") { return vm.vi_call(p, name, args, line)? }
     if name == "Date" || name.starts_with("Date.") { return vm.date_call(name, args, line)? }
+    if name == "node.snapshot" && args.is_empty() {
+        vm.identity += 1
+        return Value { kind: Kind.Builtin, text: "node.restore", index: vm.identity, scope: vm.async_context }
+    }
+    if name == "node.restore" && !args.is_empty() {
+        return vm.in_context(p, target.scope, args[0], args.slice(1, args.len()), line)?
+    }
     if name.starts_with("node.") { return vm.node_call(p, name, args, line)? }
+    if name == "JSON.stringify" && args.len() >= 2 && args[1].kind == Kind.Function && (args[0].kind is .Array | .Object) {
+        return vm.json_with_replacer(p, args, line)?
+    }
     if name is "JSON.parse" | "JSON.stringify" { return vm.json_api(name, args, line)? }
     if name is "URL.parse" | "URL.canParse" { return vm.url_parse(name, args, line)? }
     if name is "URL" | "URLSearchParams" {
@@ -293,7 +351,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name is "encodeURI" | "decodeURI" | "encodeURIComponent" | "decodeURIComponent" { return vm.uri_call(name, args, line)? }
     if name is "String.fromCharCode" | "String.fromCodePoint" { return vm.from_codes(args, name == "String.fromCodePoint", line)? }
     if name == "RegExp" { return vm.new_pattern(args, false, line)? }
-    if name == "Error" { return vm.construct(target, args, line)? }
+    if target.error_base() { return vm.construct(target, args, line)? }
     if name == "test.each" {
         if args.len() != 1 || args[0].kind != Kind.Array || vm.heap[args[0].index].items.is_empty() {
             fail Issue { line, message: "test.each expects a nonempty array" }
@@ -340,10 +398,27 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         } else { vm.skipped += 1 }
         return Value {}
     }
-    if name == "Object.assign" { return vm.assign_object(args, line)? }
+    if (name is "Object.getOwnPropertyNames" | "Object.hasOwn") && !args.is_empty() && args[0].kind == Kind.Function {
+        let _ = vm.function_object(p, args[0], line)?
+    }
+    if name == "Object.getOwnPropertyNames" { return vm.object_api(name, args, line)? }
+    if name is "Object.getOwnPropertySymbols" | "Object.defineProperty" | "Object.defineProperties" | "Object.getOwnPropertyDescriptors" |
+        "Object.getOwnPropertyDescriptor" | "Object.getPrototypeOf" | "Object.create" | "Object.freeze" | "Reflect.ownKeys" {
+        return vm.descriptor_api(p, name, args, line)?
+    }
+    if name == "Object.enumerable" && args.len() == 2 && args[0].kind == Kind.Object {
+        let data = vm.heap[args[0].index]
+        let .Some(i) = data.property(args[1].property_key(line)?) else { return boolean(false) }
+        return boolean(data.properties[i].enumerable)
+    }
+    if name == "Object.assign" { return vm.assign_object(p, args, line)? }
     if name == "Object.is" && args.len() == 2 { return boolean(args[0].same(args[1], true)) }
     if name == "Object.keys" || name == "Object.values" || name == "Object.entries" ||
         name == "Object.hasOwn" || name == "Object.fromEntries" {
+        if !args.is_empty() && args[0].kind == Kind.Object && (name is "Object.values" | "Object.entries") &&
+            vm.heap[args[0].index].has_accessors() {
+            return vm.accessor_entries(p, args[0], name, line)?
+        }
         return vm.object_api(name, args, line)?
     }
     if name == "Array.isArray" && args.len() == 1 { return boolean(args[0].kind == Kind.Array) }

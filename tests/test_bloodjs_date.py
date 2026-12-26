@@ -190,10 +190,15 @@ class Dates(unittest.TestCase):
             assert.throws(() => new Date(NaN).toISOString(), /RangeError: Invalid time value/);
           });
           test("rejected", () => expect(day).toEqual(new Date(0)));
-          test("clock", () => expect(() => Date.now()).toThrow());
+          test("clock", () => {
+            const start = Date.now();
+            expect(start).toBeGreaterThan(0);
+            expect(new Date().getTime()).toBeGreaterThanOrEqual(start);
+          });
+          test("local", () => expect(() => new Date().getHours()).toThrow());
         """
         r = self.run_tests("--blood", {"a.test.ts": code}, 1)
-        self.assertEqual((r["engine"], r["passed"], r["failed"]), ("bloodjs", 1, 2), r)
+        self.assertEqual((r["engine"], r["passed"], r["failed"]), ("bloodjs", 2, 2), r)
         self.assertIn("2024-01-01T00:00:00.000Z toEqual 1970-01-01T00:00:00.000Z", r["errors"][0])
         self.assertIn("no clock", r["errors"][1])
 

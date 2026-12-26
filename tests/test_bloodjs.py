@@ -171,7 +171,7 @@ class BloodJS(unittest.TestCase):
             test("would pass", () => { console.log("executed"); });
         """
         for source in (
-            passing + "class Unsupported { field = 1; }",
+            passing + "class Unsupported { #field = 1; }",
             'import {value} from "./missing";' + passing,
             'import {absent} from "./lib";' + passing,
         ):
@@ -180,7 +180,7 @@ class BloodJS(unittest.TestCase):
                 self.assertEqual(self.report(0, 1)["logs"], [])
 
     def test_cli_errors_do_not_fall_through(self):
-        bad = 'console.log("executed"); class Unsupported { field = 1; }'
+        bad = 'console.log("executed"); class Unsupported { #field = 1; }'
         self.write("entry.ts", bad)
         for args in (
             ("bloodjs", "-e", bad),

@@ -210,6 +210,13 @@ function createBunExpect(base, host) {
       // matcher still validates the call number for the Nth variant.
     }
     try {
+      if (name === "toEqual" || name === "toStrictEqual") {
+        const mode = name === "toEqual" ? "bun" : "bunStrict";
+        return match.check(equal(value, args[0], mode), name, args[0]);
+      }
+      // Bun tests the caller's RegExp, including its current lastIndex.
+      if (name === "toMatch" && typeof value === "string" && args[0] instanceof RegExp)
+        return match.check(args[0].test(value), "to match", args[0]);
       return match[name](...args);
     } catch (error) {
       if (!label || !(error instanceof Error)) throw error;

@@ -116,6 +116,8 @@ The experimental `--blood` and standalone `bloodjs --test` modes recognize a ser
 
 The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each API with an empty executable search path. It checks all 16 expected failures after a change, then all 80 passes after repair. JavaScriptCore covers all eight adapters. BloodJS also runs the Bun, Vitest, Jest and Rstest forms. This covers common APIs. Custom reporters and unsupported plugins still need the project runner.
 
+With `bun:test` imports or the Bun globals preset, both engines treat two distinct invalid dates as unequal. `toEqual` allows trailing undefined array entries where `toStrictEqual` requires the same length. `toMatch` reads and updates the cursor of a global or sticky RegExp. Run `python3 tests/test_bun_matcher_parity.py` after building to exercise these cases. With Bun on PATH, the [comparison tests](tests/test_bun_matcher_parity.py) also check the names of failing tests against Bun.
+
 | Test source | Native support |
 | --- | --- |
 | Bun, Vitest, Jest globals and Rstest | Registration, hooks, parameterized tests, common matchers and promise assertions. Includes Bun mocks, Jest spies, Vitest environment and global stubs, synchronous `vi.hoisted` values and synchronous or asynchronous `vi.mock` factories for resolvable modules. |

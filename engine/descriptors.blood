@@ -1,0 +1,232 @@
+namespace bloodjs
+
+fn Value.intrinsic_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Object" | "Error") }
+fn Value.object_like(v: Value) -> bool { !v.primitive() && !(v.kind is .Symbol | .BigInt) }
+fn has_instance_symbol() -> Value { Value { kind: Kind.Symbol, index: std.u64.MAX, scope: 1, text: "Symbol.hasInstance" } }
+
+// Retain the exact decimal digits. Arithmetic on BigInts is not implemented.
+fn Machine.decimal_integer(mut vm: Machine, arg: Value, line: u64) -> Value fails { Issue } {
+    if !(arg.kind is .String | .Number) { fail Issue { line, message: "Expected a decimal integer" } }
+    let s = arg.display().trim().clone()
+    vm.charge(s.len(), line)?
+    let start = if s.starts_with("-") || s.starts_with("+") { 1u64 } else { 0u64 }
+    if start == s.len() { fail Issue { line, message: "Invalid decimal integer" } }
+    for i in start..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { fail Issue { line, message: "Invalid decimal integer" } }
+    }
+    while start < s.len() && s.byte(start) == '0' { start += 1 }
+    let text = if start == s.len() { "0" } else if s.starts_with("-") { "-${s[start..s.len()]}" } else { s[start..s.len()].clone() }
+    Value { kind: Kind.BigInt, text }
+}
+
+// Keep the rare setter out of the inline storage of every data property.
+fn Property.setter(prop: Property) -> Value {
+    if prop.setters.is_empty() { Value {} } else { prop.setters[0].clone() }
+}
+
+fn Property.read_value(prop: Property) -> Value {
+    let value = prop.value.clone()
+    if prop.accessor && value.kind == Kind.Function {
+        value.text = if value.text == "bound" { "bound_getter" } else { "getter" }
+    }
+    value
+}
+
+fn Record.accessor(mut data: Record, key: str, getter: bool, move method: Value) {
+    let i = data.property(key) ?? data.properties.len()
+    if i == data.properties.len() { data.append_field(key, Value {}) }
+    if !data.properties[i].accessor { data.properties[i] = Property { name: key.clone(), value: Value {}, accessor: true, writable: false } }
+    if getter { data.properties[i].value = method }
+    else { data.properties[i].setters = [method] }
+}
+
+fn Machine.lookup_property(vm: Machine, index: u64, key: str, line: u64) -> Option<(u64, u64)> fails { Issue } {
+    let current = index
+    for depth in 0..128 {
+        if vm.heap[current].property(key) is .Some(i) { return .Some((current, i)) }
+        current = vm.heap[current].prototype
+        if current == std.u64.MAX { return .None }
+    }
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
+fn Machine.property_descriptor(mut vm: Machine, prop: Property, line: u64) -> Value fails { Issue } {
+    let data = Record {}
+    if prop.accessor {
+        data.append_field("get", prop.value.clone())
+        data.append_field("set", prop.setter())
+    } else {
+        data.append_field("value", prop.value.clone())
+        data.append_field("writable", boolean(prop.writable))
+    }
+    data.append_field("enumerable", boolean(prop.enumerable))
+    data.append_field("configurable", boolean(prop.configurable))
+    vm.record(Kind.Object, move data, line)?
+}
+
+priv fn Machine.define_property(mut vm: Machine, index: u64, key: str, desc: Value, line: u64) fails { Issue } {
+    if desc.kind != Kind.Object { fail vm.node_error(line, "", "Expected a property descriptor")? }
+    let at = vm.heap[index].property(key) ?? vm.heap[index].properties.len()
+    let fresh = at == vm.heap[index].properties.len()
+    if fresh && vm.heap[index].frozen { fail vm.node_error(line, "", "Object is frozen")? }
+    let prop = if fresh { Property { name: key.clone(), value: Value {}, writable: false, enumerable: false, configurable: false } }
+        else { vm.heap[index].properties[at].clone() }
+    let fields = vm.heap[desc.index]
+    let accessor = fields.property("get").is_some() || fields.property("set").is_some()
+    let data = fields.property("value").is_some() || fields.property("writable").is_some()
+    if accessor && data { fail vm.node_error(line, "", "Invalid property descriptor")? }
+    if (accessor || data) && accessor != prop.accessor {
+        prop.accessor = accessor
+        prop.value = Value {}
+        prop.setters.clear()
+        prop.writable = false
+    }
+    vm.spend_steps(fields.properties.len(), line)?
+    for field in fields.properties {
+        if field.accessor { fail Issue { line, message: "Unsupported accessor in descriptor" } }
+        match field.name {
+            "configurable" => prop.configurable = field.value.truth(),
+            "enumerable" => prop.enumerable = field.value.truth(),
+            "writable" => prop.writable = field.value.truth(),
+            "value" => prop.value = field.value.clone(),
+            "get" | "set" => {
+                if field.value.kind != Kind.Function && field.value.kind != Kind.Undefined {
+                    fail vm.node_error(line, "", "Expected an accessor function")?
+                }
+                if field.name == "get" { prop.value = field.value.clone() }
+                else { prop.setters = [field.value.clone()] }
+            },
+            _ => {},
+        }
+    }
+    if !fresh {
+        let old = vm.heap[index].properties[at]
+        if !old.configurable && (prop.configurable || old.enumerable != prop.enumerable || old.accessor != prop.accessor ||
+            (!old.writable && (prop.writable || !old.value.same(prop.value, true))) ||
+            (old.accessor && !old.setter().same(prop.setter(), true))) {
+            fail vm.node_error(line, "", "Cannot redefine property '$key'")?
+        }
+    } else {
+        vm.charge(96 + key.len(), line)?
+        vm.heap[index].append_field(key, Value {})
+    }
+    if index < vm.prior_heap { vm.escaped = true }
+    vm.heap[index].properties[at] = prop
+}
+
+fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() { fail Issue { line, message: "Missing target for $name" } }
+    let base = args[0].clone()
+    if name == "Object.getPrototypeOf" { return vm.prototype(base, line)? }
+    if name == "Object.create" {
+        if base.kind == Kind.Null { base = vm.dictionary(Record {}, line)? }
+        else if base.kind is .Object | .Function { base = vm.with_prototype(p, base, line)? }
+        else { fail vm.node_error(line, "", "Expected an object or null prototype")? }
+        if args.len() == 1 { return base }
+    }
+    if base.kind == Kind.Class && name == "Object.defineProperty" && args.len() == 3 && args[1].text == "name" {
+        let value = vm.member(args[2], "value", line)?
+        if value.kind != Kind.String { fail Issue { line, message: "Expected a string class name" } }
+        vm.heap[base.index].items[2] = value
+        return base
+    }
+    let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
+        else if base.kind == Kind.Object || base.kind == Kind.Class { base.index }
+        else { fail Issue { line, message: "Unsupported ${base.kind.name()} target for $name" } }
+    if name == "Object.freeze" {
+        vm.spend_steps(vm.heap[index].properties.len(), line)?
+        vm.heap[index].frozen = true
+        for prop in mut vm.heap[index].properties { prop.configurable = false; prop.writable = false }
+        return base
+    }
+    if name is "Reflect.ownKeys" | "Object.getOwnPropertySymbols" | "Object.getOwnPropertyDescriptors" {
+        if name == "Object.getOwnPropertyDescriptors" {
+            let data = Record {}
+            for i in 0..vm.heap[index].properties.len() {
+                let prop = vm.heap[index].properties[i].clone()
+                vm.tick(line)?
+                data.append_field(prop.name, vm.property_descriptor(prop, line)?)
+            }
+            return vm.record(Kind.Object, move data, line)?
+        }
+        let keys = if name == "Reflect.ownKeys" { vm.object_api("Object.getOwnPropertyNames", args, line)? }
+            else { vm.data_array(0, line)? }
+        vm.spend_steps(vm.heap[index].properties.len(), line)?
+        for i in 0..vm.heap[index].properties.len() {
+            let prop = vm.heap[index].properties[i]
+            if !symbol_key(prop.name) { continue }
+            let .Some(symbol) = vm.symbol_values.lookup(prop.name) else { fail Issue { line, message: "Missing symbol identity" } }
+            let item = symbol.clone()
+            vm.charge(64 + item.text.len(), line)?
+            vm.heap[keys.index].items.push(item)
+        }
+        return keys
+    }
+    if args.len() < 2 { fail Issue { line, message: "Missing argument for $name" } }
+    if name == "Object.defineProperties" || name == "Object.create" {
+        if args[1].kind != Kind.Object { fail Issue { line, message: "Expected descriptors" } }
+        let fields = vm.heap[args[1].index].properties.clone()
+        for field in fields {
+            if field.enumerable { vm.define_property(index, field.name, field.value, line)? }
+        }
+        return base
+    }
+    let key = args[1].property_key(line)?
+    if name == "Object.getOwnPropertyDescriptor" {
+        let .Some(at) = vm.heap[index].property(key) else { return Value {} }
+        let prop = vm.heap[index].properties[at].clone()
+        return vm.property_descriptor(prop, line)?
+    }
+    if args.len() < 3 { fail Issue { line, message: "Missing property descriptor" } }
+    vm.define_property(index, key, args[2], line)?
+    base
+}
+
+fn Machine.assign_ref(mut vm: Machine, p: Program, target: Reference, value: Value, scope: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let .Some(base) = target.receiver else { return vm.store(scope, target.name, value, line)? }
+    if base.kind != Kind.Function && base.kind != Kind.Object && base.kind != Kind.Class { return vm.write_ref(target, value, scope, line)? }
+    let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? } else { base.index }
+    if vm.lookup_property(index, target.name, line)? is .Some(found) {
+        let prop = vm.heap[found.0].properties[found.1]
+        if prop.accessor {
+            let setter = prop.setter()
+            if setter.kind == Kind.Undefined { fail vm.node_error(line, "", "Cannot write to a getter without a setter")? }
+            let method = setter.clone()
+            let _ = vm.call(p, method, [value.clone()], line, false, base)?
+            return
+        }
+        if !prop.writable { fail vm.node_error(line, "", "Cannot write to read-only property '${target.name}'")? }
+    }
+    if vm.heap[index].frozen { fail vm.node_error(line, "", "Object is frozen")? }
+    if base.kind == Kind.Function {
+        let obj = Value { kind: Kind.Object, index }
+        return vm.write_ref(Reference { name: target.name.clone(), receiver: .Some(obj) }, value, scope, line)?
+    }
+    vm.write_ref(target, value, scope, line)?
+}
+
+fn Record.has_accessors(data: Record) -> bool {
+    for prop in data.properties { if prop.accessor { return true } }
+    false
+}
+
+fn Machine.copy_fields(mut vm: Machine, p: Program, mut data: Record, source: Value, excluded: Vec<str>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if source.kind != Kind.Object { fail Issue { line, message: "Expected an object for property spread" } }
+    vm.spend_steps(vm.heap[source.index].properties.len(), line)?
+    // Snapshot keys before invoking getters. A getter may mutate the object.
+    if vm.heap[source.index].has_accessors() {
+        let names: Vec<str> = []
+        for prop in vm.heap[source.index].properties { names.push(prop.name.clone()) }
+        for key in names {
+            if excluded.contains(key) { continue }
+            let .Some(at) = vm.heap[source.index].property(key) else { continue }
+            if vm.heap[source.index].properties[at].enumerable {
+                data.set_field(key, vm.read_member(p, source, key, line)?)
+            }
+        }
+        return
+    }
+    for prop in vm.heap[source.index].properties {
+        if prop.enumerable && !excluded.contains(prop.name) { data.set_field(prop.name, prop.value.clone()) }
+    }
+}

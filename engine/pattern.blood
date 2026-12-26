@@ -41,7 +41,7 @@ fn regex_flags(text: str, line: u64) -> RegexFlags fails { Issue } {
 // offsets already recorded for non-ASCII subjects, without expanding sets.
 @derive(Copy)
 struct PatternAtom {
-    low: u64 = 0, high: u64 = 0, extra: u8 = 0, op: u8 = 0, negated: bool = false,
+    low: u64 = 0, high: u64 = 0, extra: u8 = 0, op: u8 = 0, negated: bool = false, marks: u8 = 0,
     ranges: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0], count: u64 = 0,
 }
 
@@ -50,7 +50,7 @@ priv fn PatternAtom.include(mut atom: PatternAtom, first: u32, last: u32, pos: P
         for b in first.to_u64()..std.num.min(128u64, last.to_u64() + 1) { atom.add(b.to_u8()) }
     }
     if last < 128 { return }
-    if last > 65535 || (first <= 0xdfff && last >= 0xd800) || pos.flags.ignore_case {
+    if last > 65535 || (pos.flags.unicode && first <= 0xdfff && last >= 0xd800) || pos.flags.ignore_case {
         fail Issue { line: pos.line, message: "Unsupported non-BMP, surrogate or case-insensitive pattern range" }
     }
     if atom.count == 8 { fail Issue { line: pos.line, message: "Too many Unicode ranges in character class" } }
@@ -102,8 +102,18 @@ priv fn is_group(pattern: str, i: u64) -> bool {
 fn PatternAtom.accepts(atom: PatternAtom, input: RegexText, i: u64) -> bool {
     let b = input.byte(i)
     if b >= 128 {
-        if atom.count > 0 && input.offsets[i] != std.u32.MAX {
-            let c = std.text.decode_char(input.text, input.offsets[i].to_u64()).c
+        if atom.count > 0 || atom.marks != 0 {
+            // Without /u the second UTF-16 unit has no UTF-8 byte offset.
+            let low = input.offsets[i] == std.u32.MAX
+            let offset = if low { input.offsets[i - 1] } else { input.offsets[i] }
+            let c: u32 = std.text.decode_char(input.text, offset.to_u64()).c
+            if c > 65535 && input.units.is_empty() {
+                c = if low { 0xdc00 + ((c - 65536) & 1023) } else { 0xd800 + ((c - 65536) >> 10) }
+            }
+            if atom.marks != 0 {
+                let bit = if unicode_mark(c) { 1u8 } else { 2u8 }
+                if (atom.marks & bit) != 0 { return !atom.negated }
+            }
             for j in 0..atom.count {
                 let range = atom.ranges[j]
                 if c >= (range >> 16) && c <= (range & 65535) { return !atom.negated }
@@ -118,6 +128,18 @@ fn PatternAtom.accepts(atom: PatternAtom, input: RegexText, i: u64) -> bool {
 
 @derive(Copy)
 struct PatternCursor { at: u64 = 0, line: u64, flags: RegexFlags }
+
+priv fn PatternCursor.mark_class(mut pos: PatternCursor, s: str, mut atom: PatternAtom) -> bool {
+    if !pos.flags.unicode || s.byte(pos.at) != '\\' || pos.at + 1 >= s.len() { return false }
+    let kind = s.byte(pos.at + 1)
+    if kind != 'p' && kind != 'P' { return false }
+    if s.matches_at(pos.at + 2, "{M}") { pos.at += 5 }
+    else if s.matches_at(pos.at + 2, "{Mark}") { pos.at += 8 }
+    else { return false }
+    if kind == 'p' { atom.marks |= 1 }
+    else { atom.marks |= 2; atom.low = std.u64.MAX; atom.high = std.u64.MAX }
+    true
+}
 
 priv fn PatternCursor.literal(mut pos: PatternCursor, s: str) -> u32 fails { Issue } {
     let b = s.byte(pos.at)
@@ -161,9 +183,9 @@ priv fn PatternCursor.charset(mut pos: PatternCursor, s: str) -> PatternAtom fai
             pos.at += 1
             return atom
         }
-        if is_group(s, pos.at) {
-            atom.add_class(s.byte(pos.at + 1))
-            pos.at += 2
+        let group = is_group(s, pos.at)
+        if group || pos.mark_class(s, mut atom) {
+            if group { atom.add_class(s.byte(pos.at + 1)); pos.at += 2 }
             if pos.at + 1 < s.len() && s.byte(pos.at) == '-' && s.byte(pos.at + 1) != ']' {
                 fail Issue { line: pos.line, message: "Unsupported regular expression range" }
             }
@@ -197,6 +219,7 @@ fn PatternCursor.unit(mut pos: PatternCursor, s: str) -> PatternAtom fails { Iss
         fail Issue { line: pos.line, message: "Invalid escape in Unicode pattern" }
     }
     let atom = PatternAtom {}
+    if pos.mark_class(s, mut atom) { return atom }
     if b == '[' { atom = pos.charset(s)? }
     else if b == '.' {
         pos.at += 1
@@ -205,7 +228,7 @@ fn PatternCursor.unit(mut pos: PatternCursor, s: str) -> PatternAtom fails { Iss
     } else if is_group(s, pos.at) {
         atom.add_class(s.byte(pos.at + 1))
         pos.at += 2
-    } else if b is '*' | '+' | '?' | '(' | ')' | '{' | '}' | '|' | ']' {
+    } else if b is '*' | '+' | '?' | '(' | ')' | '{' | '}' | '|' || (b == ']' && pos.flags.unicode) {
         fail Issue { line: pos.line, message: "Invalid or unsupported regular expression operator '${s[pos.at..pos.at + 1]}'" }
     } else {
         let value = pos.literal(s)?
@@ -582,4 +605,11 @@ test "regular expressions accept Unicode subjects and reject excessive work" {
         }
         assert rejected
     }
+}
+
+fn literal_pattern(source: str) -> bool {
+    for i in 0..source.len() {
+        if source.byte(i) is '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' { return false }
+    }
+    true
 }

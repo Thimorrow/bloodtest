@@ -191,8 +191,8 @@ class Algorithms(unittest.TestCase):
             }
             test("backtrack", () => expect(visit(99)).toBe(100));
         """, large=True)
-        self.suite('test("unsupported", () => { const m = new WeakMap(); expect(m).toBeDefined(); });',
-                   passed=0, failed=1, large=True, pngjs=True, message="WeakMap")
+        self.suite('test("unsupported", () => { const m = new WeakRef({}); expect(m).toBeDefined(); });',
+                   passed=0, failed=1, large=True, pngjs=True, message="WeakRef")
 
     def test_png_filters_and_failure_repair(self):
         # Each row reconstructs the same two opaque pixels. Sub, Up, Average

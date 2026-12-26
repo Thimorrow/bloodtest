@@ -10,8 +10,7 @@ fn Machine.reference(mut vm: Machine, p: Program, id: u64, scope: u64) -> Refere
     let name = n.text.clone()
     if n.op == "index" {
         let v = vm.eval_node(p, n.children[1], scope)?
-        if !v.primitive() { fail Issue { line: n.line, message: "Unsupported property key" } }
-        name = v.display()
+        name = v.property_key(n.line)?
     }
     Reference { name, receiver: .Some(base) }
 }
@@ -41,18 +40,25 @@ fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u6
         let error = Value { kind: Kind.Error, text, index: vm.identity }
         fail Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
     }
+    if base.kind == Kind.Class {
+        if target.name == "prototype" || vm.member(base, target.name, line)?.is_getter() {
+            fail vm.node_error(line, "", "Cannot write to a read-only class property")?
+        }
+        return vm.define_data(base, target.name, value, line)?
+    }
     if base.index < vm.prior_heap { vm.escaped = true }
     if base.kind == Kind.Object && target.name != "__proto__" {
+        if !base.text.is_empty() && vm.member(base, target.name, line)?.is_getter() {
+            fail vm.node_error(line, "", "Cannot write to a getter without a setter")?
+        }
         if vm.heap[base.index].property(target.name).is_none() {
-            if base.instance() && vm.member(base, target.name, line)?.is_getter() {
-                fail vm.node_error(line, "", "Cannot write to a getter without a setter")?
-            }
             vm.charge(96 + target.name.len(), line)?
         }
         vm.heap[base.index].set_field(target.name, value.clone())
         return
     }
     if base.kind == Kind.Array {
+        if base.text == "template" { fail vm.node_error(line, "", "Cannot write to a frozen template")? }
         let size = vm.heap[base.index].items.len()
         if property_index(target.name) is .Some(i) {
             if i >= size {
@@ -74,11 +80,15 @@ fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u6
 
 fn Machine.reserve_bindings(mut vm: Machine, p: Program, id: u64, scope: u64, fresh: bool = true) fails { Issue } {
     let n = p.nodes[id]
-    if n.op == "pattern_default" { return vm.reserve_bindings(p, n.children[0], scope, fresh)? }
+    if n.op is "pattern_default" | "rest_pattern" { return vm.reserve_bindings(p, n.children[0], scope, fresh)? }
     if n.op == "binding" {
         for field in n.children {
             if p.nodes[field].op == "elision" { continue }
             let target = p.nodes[field].children[0]
+            if p.nodes[target].op == "binding" {
+                vm.reserve_bindings(p, target, scope, fresh)?
+                continue
+            }
             let pending = Slot { value: Value { kind: Kind.Pending } }
             if fresh { vm.append_local(scope, p.nodes[target].text, move pending)? }
             else { vm.define(scope, p.nodes[target].text, move pending)? }
@@ -90,6 +100,7 @@ fn Machine.reserve_bindings(mut vm: Machine, p: Program, id: u64, scope: u64, fr
 // default can call back into JS. Keep offsets, never borrows across a call.
 fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, writable: bool, first: u64 = std.u64.MAX) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let n = p.nodes[id]
+    if n.op == "rest_pattern" { return vm.bind(p, n.children[0], input, scope, writable, first)? }
     if n.op == "pattern_default" {
         let value = if input.kind == Kind.Undefined { vm.eval_node(p, n.children[1], scope)? } else { input.clone() }
         return vm.bind(p, n.children[0], value, scope, writable, first)?
@@ -112,7 +123,13 @@ fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, 
             }
             // A matching field position is only a hint. Aliases, missing
             // keys and reordered objects still use the actual property name.
-            let value = if item.op == "rest" {
+            let value = if item.op == "rest" && n.text == "object" {
+                let excluded: Vec<str> = []
+                for j in 0..i { excluded.push(string_key(p.nodes[n.children[j]].text)) }
+                let data = Record {}
+                vm.copy_fields(p, mut data, input, excluded, item.line)?
+                vm.record(Kind.Object, move data, item.line)?
+            } else if item.op == "rest" {
                 let tail = Record {}
                 while true {
                     let .Some(v) = vm.next_item(input, mut cursor, item.line)? else { break }
@@ -123,13 +140,15 @@ fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, 
             } else if n.text == "array" {
                 vm.next_item(input, mut cursor, item.line)? ?? Value {}
             } else if input.kind == Kind.Object && i < vm.heap[input.index].properties.len() &&
-                vm.heap[input.index].properties[i].name == item.text {
+                vm.heap[input.index].properties[i].name == string_key(item.text) && !vm.heap[input.index].properties[i].accessor {
                 vm.heap[input.index].properties[i].value.clone()
-            } else { vm.read_member(p, input, item.text, item.line)? }
+            } else { vm.read_member(p, input, string_key(item.text), item.line)? }
             if next != std.u64.MAX && p.nodes[item.children[0]].form == Form.Name {
                 vm.locals[next].slot = Slot { value, writable }
             } else { vm.bind(p, item.children[0], value, scope, writable, next)? }
-            if next != std.u64.MAX { next += 1 }
+            if next != std.u64.MAX {
+                next += if p.nodes[item.children[0]].op == "binding" { binding_names(p.nodes, item.children[0]).len() } else { 1u64 }
+            }
         }
     } else {
         let value = if n.op == "default" && input.kind == Kind.Undefined {

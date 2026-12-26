@@ -4,7 +4,12 @@ fn same_zero(a: Value, b: Value) -> bool {
     a.same(b, false) || (a.kind == Kind.Number && b.kind == Kind.Number && a.number.is_nan() && b.number.is_nan())
 }
 
-fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
+    if constructor.kind == Kind.Builtin && constructor.text == "node.AsyncLocalStorage" && args.is_empty() {
+        let storage = vm.record(Kind.Object, Record {}, line)?
+        storage.text = "node.storage"
+        return storage
+    }
     if constructor.kind == Kind.Builtin && constructor.text == "node.PNG" && args.is_empty() {
         return vm.record(Kind.Png, Record {}, line)?
     }
@@ -14,12 +19,21 @@ fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line
     if constructor.kind == Kind.Builtin && constructor.text == "RegExp" { return vm.new_pattern(args, true, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "URL" { return vm.url_parse("URL", args, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "URLSearchParams" { return vm.new_params(args, line)? }
-    if constructor.kind == Kind.Builtin && (constructor.text is "Error" | "TypeError" | "RangeError") && args.len() <= 1 {
+    if constructor.error_base() && args.len() <= 1 {
         if args.len() == 1 && !args[0].primitive() { fail Issue { line, message: "Expected primitive error message" } }
         vm.identity += 1
         let text = if args.is_empty() || args[0].kind == Kind.Undefined { "" } else { args[0].display() }
-        let error_type = if constructor.text == "TypeError" { ErrorKind.Type } else if constructor.text == "RangeError" { ErrorKind.Range } else { ErrorKind.Generic }
+        let error_type = if constructor.text == "TypeError" { ErrorKind.Type } else if constructor.text == "RangeError" { ErrorKind.Range } else if constructor.text == "SyntaxError" { ErrorKind.Syntax } else { ErrorKind.Generic }
         return Value { kind: Kind.Error, text, index: vm.identity, error_type }
+    }
+    if constructor.kind == Kind.Builtin && (constructor.text is "WeakMap" | "WeakSet") {
+        let result = vm.new_collection(if constructor.text == "WeakMap" { "Map" } else { "Set" }, args, line)?
+        result.text = constructor.text.clone()
+        for key in vm.heap[result.index].keys { if !key.object_like() { fail vm.node_error(line, "", "Invalid weak map key")? } }
+        if result.kind == Kind.Set {
+            for key in vm.heap[result.index].items { if !key.object_like() { fail vm.node_error(line, "", "Invalid weak set value")? } }
+        }
+        return result
     }
     if constructor.kind == Kind.Builtin && (constructor.text == "Map" || constructor.text == "Set") {
         return vm.new_collection(constructor.text, args, line)?
@@ -99,12 +113,30 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
 }
 
 fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if base.kind == Kind.Object && base.text == "node.storage" { return vm.storage_method(p, base, name, args, line)? }
+    if base.kind == Kind.Object && base.text == "node.hash" { return vm.hash_method(base, name, args, line)? }
+    if base.kind == Kind.Array && base.text == "template" && (name is "sort" | "push" | "pop" | "shift" | "unshift" | "splice" | "fill" | "reverse") {
+        fail vm.node_error(line, "", "Cannot modify a frozen template")?
+    }
+    if base.kind == Kind.Iterator && base.text == "generator" && name == "next" {
+        let data = Record {}
+        let done = vm.heap[base.index].items.is_empty()
+        let value = Value {}
+        if !done {
+            let fn_value = vm.heap[base.index].items[0].clone()
+            vm.heap[base.index].items.clear()
+            value = vm.eval_node(p, p.nodes[fn_value.index].children[0], fn_value.scope)?
+        }
+        data.append_field("done", boolean(done))
+        data.append_field("value", move value)
+        return vm.record(Kind.Object, move data, line)?
+    }
     if base.byte_view() { return vm.byte_method(base, name, args, line)? }
     if base.kind == Kind.BunPromise { return vm.bun_then(p, base, name, args, line)? }
     if base.kind == Kind.Url { return vm.url_method(base, name, line)? }
     if base.kind == Kind.Params { return vm.params_method(p, base, name, args, line)? }
     if base.kind == Kind.Array && name == "sort" { return vm.sort_array(p, base, args, line)? }
-    if base.kind == Kind.Array && name == "flat" && args.is_empty() {
+    if base.kind == Kind.Array && name == "flat" && (args.is_empty() || (args.len() == 1 && args[0].kind == Kind.Number && args[0].number == 1.0)) {
         let rec = Record {}
         for i in 0..vm.heap[base.index].items.len() {
             let item = vm.heap[base.index].items[i].clone()
@@ -136,10 +168,18 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
         return vm.replace_callback(p, base, args[0], args[1], line)?
     }
     if base.kind == Kind.String { return vm.string_method(base.text, name, args, line)? }
+    if base.kind == Kind.Pattern && name == "toString" { return string(base.display()) }
     if base.kind == Kind.Pattern && name == "exec" && args.len() == 1 && args[0].kind == Kind.String {
         return vm.match_text(args[0].text, base, name, line)?
     }
     if base.kind == Kind.Pattern && name == "test" && args.len() == 1 && args[0].kind == Kind.String {
+        // An exact literal with no cursor or folding can search UTF-8 bytes
+        // directly. No match offsets or capture registers are observable.
+        if !base.flags.global && !base.flags.sticky && !base.flags.ignore_case && literal_pattern(base.text) {
+            let text = args[0].text
+            vm.spend_steps(base.text.len() + text.len() / 64 + 1, line)?
+            return boolean(text.contains(base.text))
+        }
         return boolean(vm.search_pattern(base, args[0].text, line)?.is_some())
     }
     if base.kind == Kind.Set || base.kind == Kind.Map || base.kind == Kind.Iterator {

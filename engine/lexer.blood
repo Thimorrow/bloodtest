@@ -2,11 +2,22 @@ namespace bloodjs
 
 struct Token { kind: str, text: str, line: u64, flags: RegexFlags = RegexFlags {} }
 
+// The static configuration grammar does not permit calls through tags.
 @derive(Copy)
-priv struct LexCursor { at: u64 = 0, line: u64 = 1 }
+enum LexMode { Static, JavaScript, TypeScript }
+
+@derive(Copy)
+priv struct LexCursor { mode: LexMode = .Static, at: u64 = 0, line: u64 = 1 }
 
 priv fn lex_byte(s: str, at: u64) -> u8 {
     if at < s.len() { s.byte(at) } else { 0 }
+}
+
+priv fn latin_letter(s: str, at: u64) -> bool {
+    let c = std.text.decode_char(s, at).c
+    // Latin-1 letters (excluding multiplication and division signs) and
+    // Latin Extended A and B are all two-byte scalars in UTF-8.
+    (c >= 192 && c <= 591 && c != 215 && c != 247) || c == 170 || c == 181 || c == 186
 }
 
 priv fn lex_id_start(b: u8) -> bool {
@@ -320,18 +331,58 @@ priv fn template_tag(tokens: Vec<Token>) -> bool {
     prev.text == "]" || prev.text == "?."
 }
 
+// TypeScript may place type arguments between a name and a tag. Do not
+// lower the template to string addition before the parser sees that call.
+priv fn typed_tag(tokens: Vec<Token>) -> bool {
+    if tokens.is_empty() { return false }
+    let end = tokens[tokens.len() - 1]
+    if end.kind != "op" || !(end.text is ">" | ">>" | ">>>") { return false }
+    let level = 0u64
+    let at = tokens.len()
+    while at > 0 {
+        at -= 1
+        let t = tokens[at]
+        if t.kind != "op" { continue }
+        if t.text is ">" | ">>" | ">>>" { level += t.text.len() }
+        else if t.text == "<" {
+            level -= 1
+            if level == 0 { return at > 0 && tokens[at - 1].kind == "id" }
+        } else if t.text is ";" | "==" | "===" | "=" | "&&" | "||" | "+" | "/" | "*" { return false }
+    }
+    false
+}
+
 // Lower `a${x}b` to ("a" + (x) + "b"). Keep even an empty head to
 // force string addition, and group each substitution independently.
 priv fn LexCursor.template(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, depth: u64) fails { Issue } {
     let line = pos.line
-    if template_tag(tokens) { fail Issue { line, message: "Tagged templates are unsupported" } }
+    let generic = pos.mode is .TypeScript && typed_tag(tokens)
+    let tagged = generic || template_tag(tokens)
+    // Let the parser distinguish a grouped function from a call ending in ')'.
+    if tagged && (pos.mode is .Static || (!generic && tokens[tokens.len() - 1].kind != "id" &&
+        tokens[tokens.len() - 1].text != ")")) {
+        fail Issue { line, message: "Tagged templates require a named tag" }
+    }
     if depth >= 96 { fail Issue { line, message: "Template nesting limit reached" } }
-    tokens.push(Token { kind: "op", text: "(", line })
+    if !tagged { tokens.push(Token { kind: "op", text: "(", line }) }
     pos.at += 1
     let head = true
     while true {
         let start = pos.line
+        let begin = pos.at
         let text = pos.string_part(source, '`', line)?
+        if tagged {
+            let last = source.byte(pos.at) == '`'
+            let raw = source[begin..pos.at].clone().replace("\r\n", "\n").replace("\r", "\n")
+            tokens.push(Token { kind: if last { "tag_end" } else { "tag_part" }, text, line: start })
+            tokens.push(Token { kind: "raw", text: raw, line: start })
+            if last { pos.at += 1; return }
+            tokens.push(Token { kind: "op", text: "(", line: pos.line })
+            pos.at += 2
+            pos.scan(source, mut tokens, depth + 1)?
+            tokens.push(Token { kind: "op", text: ")", line: pos.line })
+            continue
+        }
         if head || !text.is_empty() {
             if !head { tokens.push(Token { kind: "op", text: "+", line: start }) }
             tokens.push(Token { kind: "str", text, line: start })
@@ -396,12 +447,13 @@ priv fn LexCursor.scan(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, 
             tokens.push(Token { kind: "str", text, line })
             continue
         }
-        let kind = if lex_id_start(b) {
-            pos.at += 1
+        let kind = if lex_id_start(b) || (b >= 128 && latin_letter(source, start)) {
+            pos.at += if b < 128 { 1u64 } else { 2u64 }
             while pos.at < source.len() {
                 let next = source.byte(pos.at)
-                if !lex_id_start(next) && !std.text.is_ascii_digit(next) { break }
-                pos.at += 1
+                if lex_id_start(next) || std.text.is_ascii_digit(next) { pos.at += 1 }
+                else if next >= 128 && latin_letter(source, pos.at) { pos.at += 2 }
+                else { break }
             }
             "id"
         } else if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(lex_byte(source, start + 1))) {
@@ -422,9 +474,9 @@ priv fn LexCursor.scan(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, 
     if depth > 0 { fail Issue { line: opening, message: "Unterminated template substitution" } }
 }
 
-fn tokenize(source: str) -> Vec<Token> fails { Issue } {
+fn tokenize(source: str, mode: LexMode = .Static) -> Vec<Token> fails { Issue } {
     let tokens: Vec<Token> = []
-    let pos = LexCursor {}
+    let pos = LexCursor { mode }
     pos.scan(source, mut tokens, 0)?
     tokens.push(Token { kind: "eof", text: "", line: pos.line })
     tokens

@@ -261,9 +261,10 @@ function equal(a, b, mode, stack) {
   if (cycle !== undefined) return cycle;
   if (a === b) return true;
   stack.push(a, b);
+  const checkPrototype = mode === "strict" || mode === "bunStrict" || mode === "node";
   if (Array.isArray(a) && Array.isArray(b)) {
     if (
-      (mode === "strict" || mode === "node") &&
+      checkPrototype &&
       Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)
     )
       return false;
@@ -271,7 +272,7 @@ function equal(a, b, mode, stack) {
   } else {
     const pa = Object.getPrototypeOf(a),
       pb = Object.getPrototypeOf(b);
-    if ((mode === "strict" || mode === "node") && pa !== pb) return false;
+    if (checkPrototype && pa !== pb) return false;
     if (
       pa === Object.prototype &&
       pb === Object.prototype &&
@@ -289,7 +290,9 @@ function equal(a, b, mode, stack) {
 // Identical objects still need the ancestor check, even in a dense array.
 function equalArrays(a, b, mode, stack) {
   const n = a.length;
-  if (n !== b.length) return false;
+  // Bun's loose comparison treats absent indices like undefined. The
+  // enumerable-key walker also handles sparse arrays and extra properties.
+  if (n !== b.length) return mode === "bun" && equalAny(a, b, mode, stack);
   if (!dense(a, n) || !dense(b, n)) return equalAny(a, b, mode, stack);
   for (let i = 0; i < n; i++) {
     const left = a[i],
@@ -330,7 +333,8 @@ function equalObjects(a, b, mode, stack) {
 class UnsupportedComparison extends Error {}
 function equalAny(a, b, mode, stack) {
   const node = mode === "node" || mode === "nodeSkipPrototype";
-  const strict = mode === "strict" || node;
+  const bun = mode === "bun" || mode === "bunStrict";
+  const strict = mode === "strict" || mode === "bunStrict" || node;
   const pa = Object.getPrototypeOf(a),
     pb = Object.getPrototypeOf(b);
   if (
@@ -348,7 +352,7 @@ function equalAny(a, b, mode, stack) {
     return true;
   }
   if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
+    if (!Array.isArray(b) || (mode !== "bun" && a.length !== b.length)) return false;
   } else if (Array.isArray(b)) return false;
   else if (node || (a instanceof Error && b instanceof Error)) {
     if (!node && pa !== pb) return false;
@@ -368,7 +372,7 @@ function equalAny(a, b, mode, stack) {
     (pb !== Object.prototype && pb !== null)
   ) {
     if (a instanceof Date || b instanceof Date)
-      return a instanceof Date && b instanceof Date && Object.is(+a, +b);
+      return a instanceof Date && b instanceof Date && (bun ? +a === +b : Object.is(+a, +b));
     if (a instanceof RegExp || b instanceof RegExp)
       return (
         a instanceof RegExp && b instanceof RegExp && String(a) === String(b)
@@ -383,7 +387,7 @@ function equalAny(a, b, mode, stack) {
       if (
         pa !== pb ||
         a.size !== b.size ||
-        !sameEntries(a, b, strict ? "strict" : undefined, stack)
+        !sameEntries(a, b, bun ? mode : strict ? "strict" : undefined, stack)
       )
         return false;
     } else {

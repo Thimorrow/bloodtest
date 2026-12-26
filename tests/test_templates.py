@@ -1,4 +1,4 @@
-"""Untagged templates across the standalone BloodJS tools."""
+"""Template literals across the standalone BloodJS tools."""
 
 import json
 import os
@@ -28,6 +28,16 @@ class Templates(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, result)
         return result
+
+    def test_grouped_function_tags_keep_raw_and_cooked_values(self):
+        source = r"""
+            (function(parts) {
+                console.log(parts[0] === "\uFEFFtest", parts.raw[0] === "\\uFEFFtest");
+            })`\uFEFFtest`;
+            console.log(((parts, n) => parts[0] + n + parts[1])`before${42}after`);
+        """
+        for binary in ("bloodjs", "bloodrun"):
+            self.assertEqual(self.cli(binary, "-e", source).stdout, "true true\nbefore42after\n")
 
     def test_grouping_primitive_conversion_and_evaluation_order(self):
         source = """
@@ -104,8 +114,8 @@ done`;
             "`open", "`${1}", "`${}`", "`${/* } */}`", "`${1 +}`", "`${1) + (2}`",
             "`${1; 2}`", "`${x?.}`", "`${/* unterminated", "`${`open",
             r"`\xZZ`", r"`\u{}`", r"`\8`", r"`\01`", r"`\uD800`",
-            "tag`x`", "obj.return /* comment */ `x`", "obj[key]`x`", "fn()`x`",
-            "(tag)`x`", "obj.if(x)`x`", "let x = {}`x`", "`a``b`", "`${tag`x`}`", "String.raw`${1}`",
+            "tag?.`x`", "obj?.return /* comment */ `x`", "obj[key]`x`", "fn()`x`",
+            "(tag)`x`", "obj.if(x)`x`", "let x = {}`x`", "`a``b`", "`${tag`${}`}`", "String.raw`${1 +}`",
             "`${" * 120 + "1" + "}`" * 120,
         ):
             with self.subTest(expr=expr):

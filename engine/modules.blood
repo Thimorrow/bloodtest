@@ -1,7 +1,9 @@
 namespace bloodjs
 
 // Resolve first, then evaluate in dependency order. A diamond shares one
-// module instance. A cycle needs live ESM bindings, so reject it explicitly.
+// module instance. Back edges to local named exports can be linked when
+// the ancestor finishes. Namespace and re-export cycles need a fixed point.
+struct BackEdge { path: str, module: u64, binding: u64 }
 struct Loader {
     test_entry: str = "",
     factories: Map<str, Factory> = Map.new(),
@@ -11,6 +13,7 @@ struct Loader {
     linked: Vec<Linked> = [],
     starred: u64 = 0,
     done: Map<str, u64> = Map.new(),
+    back_edges: Vec<BackEdge> = [],
     active: Set<str> = Set.new(),
     bytes: u64 = 0,
 }
@@ -65,7 +68,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         try {
             if loader.config.root.is_empty() { parse_file(source, typed)? }
             else {
-                let parser = Parser { tokens: tokenize(source)?, typed, vite: true }
+                let parser = Parser { tokens: tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })?, typed, vite: true }
                 parser.program()?
             }
         } catch {
@@ -87,8 +90,13 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     m.body += offset
     if path == loader.test_entry { loader.prepare_mocks(mut m)? }
     let previous = ""
+    let ancestor = ""
+    let pending: Vec<(str, u64)> = []
+    let next = 0u64
     let index = std.u64.MAX
     for imp in mut m.imports {
+        let at = next
+        next += 1
         if imp.index != std.u64.MAX { continue }
         // Only substitute a named host binding when the caller opts in.
         // Otherwise resolve the project's own package like any other import.
@@ -130,8 +138,17 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             if imp.source.ends_with(".json") && !target.ends_with(".json") {
                 fail Issue { line: 0, message: "$path: expected a JSON file for '${imp.source}'" }
             }
-            index = loader.load(target)?
+            ancestor = if loader.active.contains(target) { target.clone() } else { "" }
+            if ancestor.is_empty() { index = loader.load(target)? }
             previous = imp.source.clone()
+        }
+        if !ancestor.is_empty() {
+            if path == ancestor || imp.name.is_empty() || imp.name == "*" { fail Issue { line: 0, message: "Cyclic import of $ancestor" } }
+            for item in m.exports {
+                if item.local == imp.local { fail Issue { line: 0, message: "Cyclic import of $ancestor" } }
+            }
+            pending.push((ancestor.clone(), at))
+            continue
         }
         if !imp.name.is_empty() && imp.name != "*" {
             let .Some(origin) = loader.linked[index].names.get_view(imp.name) else {
@@ -145,9 +162,22 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     }
     loader.link(mut m)?
     let index = loader.program.modules.len()
+    for edge in pending {
+        loader.back_edges.push(BackEdge { path: edge.0.clone(), module: index, binding: edge.1 })
+    }
     loader.program.modules.push(m)
     let _ = loader.active.remove(path.clone())
     loader.done.insert(path.clone(), index)
+    if loader.active.is_empty() && !loader.back_edges.is_empty() {
+        for edge in loader.back_edges {
+            let target = loader.done.lookup(edge.path) ?? fail Issue { line: 0, message: "Unresolved cyclic import" }
+            let name = loader.program.modules[edge.module].imports[edge.binding].name.clone()
+            let origin = loader.linked[target].names.get_cloned(name) ?? fail Issue { line: 0, message: "${edge.path} does not export '$name'" }
+            if origin.module != target { fail Issue { line: 0, message: "Cyclic import of ${edge.path}" } }
+            loader.program.modules[edge.module].imports[edge.binding].index = target
+        }
+        loader.back_edges.clear()
+    }
     index
 }
 
@@ -184,6 +214,24 @@ fn Loader.resolve_import(loader: Loader, parent: str, spec: str) -> str needs { 
             return find_module("/entry", ".$path")?
         }
     }
+    // Parent paths are already canonical. An exact module already in
+    // this graph needs no more stat/realpath calls. Only strip *leading*
+    // dot components, since an internal directory can be a symlink.
+    if (spec.starts_with("./") || spec.starts_with("../")) && !asset_request(spec) {
+        let dir = std.path.parent(parent) ?? "."
+        let at = 0u64
+        while at < spec.len() {
+            if spec.matches_at(at, "./") { at += 2 }
+            else if spec.matches_at(at, "../") {
+                dir = std.path.parent(dir) ?? "/"
+                at += 3
+            } else { break }
+        }
+        if at < spec.len() && spec.byte(at) != '/' {
+            let path = std.path.join(dir, spec[at..spec.len()].clone())
+            if loader.done.contains(path) || loader.active.contains(path) { return path }
+        }
+    }
     find_module(parent, spec)?
 }
 
@@ -202,4 +250,15 @@ fn load_file(path: str, options: LoadOptions = LoadOptions {}) -> Program needs 
     if options.test_entry { loader.test_entry = resolved.clone() }
     let _ = loader.load(resolved, options.mocha_entry)?
     loader.program
+}
+
+// Both emitters require dependency order and cannot represent back edges.
+fn Program.require_acyclic(p: Program) fails { Issue } {
+    for i in 0..p.modules.len() {
+        for imp in p.modules[i].imports {
+            if imp.index != std.u64.MAX && imp.index >= i {
+                fail Issue { line: 0, message: "Cyclic import of ${imp.source}" }
+            }
+        }
+    }
 }

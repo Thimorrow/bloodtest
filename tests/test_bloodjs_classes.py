@@ -33,6 +33,20 @@ class Classes(unittest.TestCase):
             with self.subTest(binary=binary):
                 self.assertEqual(self.cli(ROOT / binary, entry).stdout, expected)
 
+    def test_function_as_prototype_does_not_make_an_instance_callable(self):
+        self.compare("""
+            function Parent() {}
+            function Child() {}
+            Parent.value = 7;
+            Child.prototype = Parent;
+            const child = new Child();
+            console.log(child.value, Object.getPrototypeOf(child) === Parent);
+            console.log(child instanceof Child, child instanceof Object);
+            Parent.value = 9;
+            console.log(child.value, Object.create(Parent).value);
+            try { child(); } catch (e) { console.log(e instanceof TypeError); }
+        """, "7 true\ntrue true\n9 9\ntrue\n")
+
     def test_import_identity_super_getters_and_new_target(self):
         (self.root / "base.mjs").write_text("""
             export default class Counter {
@@ -116,7 +130,7 @@ class Classes(unittest.TestCase):
         for source in (
             "class Bad { constructor() {} constructor() {} }",
             "class Bad { get x(n) { return n; } }",
-            "class Bad { field = 1; }",
+            "class Bad { #field = 1; }",
             "class Bad { constructor() { super(); } }",
             "class Base {} class Bad extends Base { constructor() { this.x = 1; super(); } } new Bad();",
             "class Base {} class Bad extends Base { constructor() {} } new Bad();",

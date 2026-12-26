@@ -1,42 +1,100 @@
 namespace bloodjs
 
-// Each class is a heap record with [base, constructor, name]. The record
-// stores methods once, separately from enumerable instance properties.
+// Class items hold the base, constructor, name and prototype. Instance field
+// definitions retain the computed key, initializer node and lexical scope.
 fn Value.instance(v: Value) -> bool { v.kind == Kind.Object && v.text == "instance" }
-fn Value.is_getter(v: Value) -> bool { v.kind == Kind.Function && v.text == "getter" }
+fn Value.is_getter(v: Value) -> bool { v.kind == Kind.Function && (v.text is "getter" | "bound_getter") }
+fn Value.error_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Error" | "RangeError" | "TypeError" | "SyntaxError") }
 
-fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value fails { Issue } {
+fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let parent = p.nodes[n.children[0]]
     let base = if parent.op == "noop" { Value {} } else { vm.read(scope, parent.text, n.line)? }
-    if parent.op != "noop" && base.kind != Kind.Class { fail Issue { line: n.line, message: "Expected a supported base class" } }
+    if parent.op != "noop" && base.kind != Kind.Class && !base.error_base() && !base.intrinsic_base() { fail Issue { line: n.line, message: "Expected a supported base class" } }
     let inner = vm.enter(scope, n.line)?
-    let data = Record { items: [base.clone(), Value {}, string(n.text)] }
+    vm.append_local(inner, n.text, Slot { value: Value { kind: Kind.Pending } })?
+    vm.append_local(inner, "*super*", Slot { value: base.clone() })?
+    let result = vm.record(Kind.Class, Record { items: [base, Value {}, string(n.text), Value {}] }, n.line)?
+    let proto = vm.record(Kind.Object, Record {}, n.line)?
+    let ancestor = vm.heap[result.index].items[0].clone()
+    if ancestor.kind == Kind.Class {
+        vm.heap[result.index].prototype = ancestor.index
+        vm.heap[proto.index].prototype = vm.heap[ancestor.index].items[3].index
+    } else if ancestor.error_base() { vm.heap[proto.index].prototype = vm.error_proto.index }
+    proto.text = "prototype"
+    proto.scope = result.index
+    vm.heap[result.index].items[3] = proto.clone()
+    vm.define_data(proto, "constructor", result, n.line, false)?
+    vm.append_local(inner, "*class*", Slot { value: result.clone() })?
+    let statics: Vec<Value> = []
     for i in 1..n.children.len() {
         let member = p.nodes[n.children[i]]
-        let method = vm.function_value(member.children[0], inner)
-        if member.op is "getter" | "static_get" { method.text = "getter" }
-        if member.op == "method" && member.text == "constructor" { data.items[1] = method }
-        else {
-            let prefix = if member.op is "static_method" | "static_get" { "s" } else { "i" }
-            data.append_field("$prefix${member.text}", method)
+        let key = if member.children.len() == 2 {
+            vm.eval_node(p, member.children[0], inner)?.property_key(member.line)?
+        } else { member.text.clone() }
+        let shared = member.op.starts_with("static_")
+        if shared && key == "prototype" { fail vm.node_error(member.line, "", "Invalid static property 'prototype'")? }
+        let id = member.children[member.children.len() - 1]
+        if member.op is "field" | "static_field" {
+            vm.charge(64 + key.len(), member.line)?
+            let field = Value { text: key, index: id, scope: inner }
+            if shared { statics.push(field) } else { vm.heap[result.index].keys.push(field) }
+            if inner >= vm.captured { vm.captured = inner + 1 }
+            continue
         }
+        let method = vm.function_value(id, inner)
+        if member.op is "getter" | "static_get" | "setter" | "static_set" {
+            let index = if shared { result.index } else { proto.index }
+            vm.charge(96 + key.len(), member.line)?
+            vm.heap[index].accessor(key, member.op is "getter" | "static_get", move method)
+            if vm.heap[index].property(key) is .Some(at) { vm.heap[index].properties[at].enumerable = false }
+            continue
+        }
+        if member.op == "method" && member.text == "constructor" { vm.heap[result.index].items[1] = method }
+        else if shared { vm.define_data(result, key, method, member.line, false)? }
+        else { vm.define_data(proto, key, method, member.line, false)? }
     }
-    let result = vm.record(Kind.Class, move data, n.line)?
-    vm.append_local(inner, n.text, Slot { value: result.clone() })?
-    vm.append_local(inner, "*super*", Slot { value: base })?
+    // Methods and all computed names are ready before the first static initializer.
+    vm.define(inner, n.text, Slot { value: result.clone() })?
+    for field in statics { vm.initialize_field(p, field, result)? }
     result
+}
+
+fn Machine.define_data(mut vm: Machine, receiver: Value, key: str, value: Value, line: u64, enumerable: bool = true) fails { Issue } {
+    if receiver.kind != Kind.Object && receiver.kind != Kind.Class { fail Issue { line, message: "Unsupported field receiver" } }
+    if receiver.index < vm.prior_heap { vm.escaped = true }
+    if vm.heap[receiver.index].property(key).is_none() { vm.charge(96 + key.len(), line)? }
+    vm.heap[receiver.index].set_field(key, value.clone())
+    if vm.heap[receiver.index].property(key) is .Some(at) { vm.heap[receiver.index].properties[at].enumerable = enumerable }
+}
+
+priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, receiver: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[field.index]
+    let value = if n.op == "noop" { Value {} } else {
+        let local = vm.enter(field.scope, n.line)?
+        let first = vm.locals.len()
+        defer vm.leave(local, first)
+        vm.append_local(local, "this", Slot { value: receiver.clone() })?
+        vm.eval_node(p, field.index, local)?
+    }
+    vm.define_data(receiver, field.text, value, n.line)?
+}
+
+fn Machine.instance_fields(mut vm: Machine, p: Program, class: Value, receiver: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    for i in 0..vm.heap[class.index].keys.len() {
+        let field = vm.heap[class.index].keys[i].clone()
+        vm.initialize_field(p, field, receiver)?
+    }
 }
 
 fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, line: u64) -> Value fails { Issue } {
     if class.kind != Kind.Class { fail Issue { line, message: "Missing base class" } }
-    if !shared && key == "constructor" { return class.clone() }
-    let name = if shared { "s$key" } else { "i$key" }
     let current = class.clone()
     for depth in 0..128 {
         let data = vm.heap[current.index]
-        if data.property(name) is .Some(i) { return data.properties[i].value.clone() }
+        let index = if shared { current.index } else { data.items[3].index }
+        if vm.heap[index].property(key) is .Some(i) { return vm.heap[index].properties[i].read_value() }
         if shared && key == "name" { return data.items[2].clone() }
-        if shared && key == "prototype" { fail Issue { line, message: "Class prototypes cannot be inspected" } }
+        if shared && key == "prototype" { return data.items[3].clone() }
         if data.items[0].kind != Kind.Class { return Value {} }
         current = data.items[0].clone()
     }
@@ -48,6 +106,9 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
         vm.expand_calls(base.index, line)?
         vm.mocks[base.index].exposed = true
     }
+    if base.kind == Kind.Function && (key is "prototype" | "name" | "length") {
+        let _ = vm.function_object(p, base, line)?
+    }
     let value = vm.member(base, key, line)?
     if value.is_getter() { return vm.call(p, value, [], line, false, base)? }
     value
@@ -55,34 +116,56 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
 
 fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let current = class.clone()
+    let pending: Vec<Value> = []
+    let value = receiver.clone()
     while current.kind == Kind.Class {
         vm.tick(line)?
         let ctor = vm.heap[current.index].items[1].clone()
-        if ctor.kind == Kind.Function { return vm.call(p, ctor, args, line, false, receiver, .Some(receiver.scope))? }
-        current = vm.heap[current.index].items[0].clone()
+        let parent = vm.heap[current.index].items[0].clone()
+        if parent.kind == Kind.Undefined { vm.instance_fields(p, current, receiver)? }
+        if ctor.kind == Kind.Function {
+            value = vm.call(p, ctor, args, line, false, receiver, .Some(receiver.scope))?
+            break
+        }
+        if parent.kind == Kind.Undefined { break }
+        if pending.len() >= 128 { fail Issue { line, message: "Class inheritance limit exceeded" } }
+        pending.push(current)
+        current = parent
     }
-    receiver.clone()
+    if current.error_base() {
+        let error = vm.construct(current, args, line)?
+        if !args.is_empty() && args[0].kind != Kind.Undefined { vm.define_data(receiver, "message", string(error.text), line, false)? }
+    }
+    // An implicit derived constructor forwards all arguments and initializes
+    // its fields only once the parent's constructor has returned.
+    for i in 0..pending.len() { vm.instance_fields(p, pending[pending.len() - 1 - i], value)? }
+    value
 }
 
 fn Machine.instance_of(mut vm: Machine, value: Value, class: Value, line: u64) -> Value fails { Issue } {
-    if class.kind == Kind.Builtin && (class.text is "Error" | "RangeError" | "TypeError") {
+    if class.kind == Kind.Builtin && !class.error_base() { return vm.builtin_instance(value, class, line)? }
+    if class.error_base() && !value.instance() {
         return boolean(value.kind == Kind.Error && (class.text == "Error" || class.text == value.error_type.name()))
     }
-    if class.kind != Kind.Class { fail Issue { line, message: "Expected a class after instanceof" } }
+    if class.kind != Kind.Class && !class.error_base() { fail Issue { line, message: "Expected a class after instanceof" } }
+    if class.kind == Kind.Class {
+        let proto = vm.heap[class.index].items[3].clone()
+        return boolean(vm.inherits(value, proto, line)?)
+    }
     if !value.instance() { return boolean(false) }
     let current = Value { kind: Kind.Class, index: value.scope }
     while current.kind == Kind.Class {
         vm.tick(line)?
-        if current.index == class.index { return boolean(true) }
         current = vm.heap[current.index].items[0].clone()
     }
-    boolean(false)
+    boolean(class.error_base() && current.error_base() && (class.text == "Error" || class.text == current.text))
 }
 
 fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Value fails { Issue } {
     let .Some(base) = target.receiver else { fail Issue { line, message: "Expected an object property" } }
     if base.kind != Kind.Object { fail Issue { line, message: "Only object property deletion is supported" } }
     let .Some(index) = vm.heap[base.index].property(target.name) else { return boolean(true) }
+    if !vm.heap[base.index].properties[index].configurable { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
     let size = vm.heap[base.index].properties.len()
     vm.spend_steps(size, line)?
     let _ = vm.heap[base.index].properties.remove(index) ?? fail Issue { line, message: "Invalid property index" }
@@ -97,7 +180,7 @@ fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Val
 // A super lookup starts at the declaring class's base. Both a getter and a
 // method still receive the actual instance, even on an indirect subclass.
 fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let member = vm.class_property(parent, key, false, line)?
+    let member = vm.class_property(parent, key, receiver.kind == Kind.Class, line)?
     if member.is_getter() { return vm.call(p, member, [], line, false, receiver)? }
     member
 }

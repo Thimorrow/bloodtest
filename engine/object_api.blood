@@ -13,16 +13,17 @@ fn property_index(key: str) -> Option<u64> {
 }
 
 priv fn Machine.object_key(mut vm: Machine, value: Value, line: u64) -> str fails { Issue } {
-    if !value.primitive() { fail Issue { line, message: "Unsupported Object property key" } }
+    if !value.primitive() && value.kind != Kind.Symbol { fail Issue { line, message: "Unsupported Object property key" } }
     vm.spend_steps(value.text.len(), line)?
     vm.charge(value.text.len(), line)?
-    value.display()
+    value.property_key(line)?
 }
 
 priv fn Machine.object_has_own(mut vm: Machine, base: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let input = if args.len() < 2 { Value {} } else { args[1].clone() }
     let key = vm.object_key(input, line)?
-    if base.kind == Kind.Object || base.kind == Kind.Namespace { return boolean(vm.heap[base.index].property(key).is_some()) }
+    if base.kind == Kind.Class && (key is "name" | "prototype" | "length") { return boolean(true) }
+    if base.kind == Kind.Object || base.kind == Kind.Namespace || base.kind == Kind.Class { return boolean(vm.heap[base.index].property(key).is_some()) }
     if base.kind == Kind.Bytes {
         let .Some(index) = property_index(key) else { return boolean(false) }
         return boolean(index < vm.views[base.index].size)
@@ -42,16 +43,18 @@ priv fn Machine.add_enumerated(mut vm: Machine, result: Value, name: str, move k
     let item = if name == "Object.values" { value } else {
         vm.charge(key.len(), line)?
         let label = Value { kind: Kind.String, text: key }
-        if name == "Object.keys" { label }
+        if name is "Object.keys" | "Object.getOwnPropertyNames" { label }
         else { vm.record(Kind.Array, Record { items: [label, value] }, line)? }
     }
     vm.heap[result.index].items.push(item)
 }
 
 priv fn Machine.enumerate_field(mut vm: Machine, result: Value, name: str, base: Value, at: u64, line: u64) fails { Issue } {
-    let key = if name == "Object.values" { "" } else { vm.heap[base.index].properties[at].name.clone() }
-    let value = if name == "Object.keys" { Value {} } else {
+    if (name != "Object.getOwnPropertyNames" && !vm.heap[base.index].properties[at].enumerable) || symbol_key(vm.heap[base.index].properties[at].name) { return }
+    let key = if name == "Object.values" { "" } else { key_string(vm.heap[base.index].properties[at].name) }
+    let value = if name is "Object.keys" | "Object.getOwnPropertyNames" { Value {} } else {
         let current = settled(vm.locals, vm.heap[base.index].properties[at].value)
+        if current.is_getter() { fail Issue { line, message: "Unsupported getter during enumeration" } }
         vm.charge(current.text.len(), line)?
         current
     }
@@ -84,7 +87,7 @@ priv fn Machine.enumerate_record(mut vm: Machine, base: Value, name: str, line: 
 }
 
 priv fn Machine.object_enumerate(mut vm: Machine, base: Value, name: str, line: u64) -> Value fails { Issue } {
-    if base.kind == Kind.Object || base.kind == Kind.Namespace { return vm.enumerate_record(base, name, line)? }
+    if base.kind == Kind.Object || base.kind == Kind.Namespace || base.kind == Kind.Class { return vm.enumerate_record(base, name, line)? }
     if base.kind == Kind.Bytes {
         let v = vm.views[base.index]
         let result = vm.data_array(v.size, line)?
@@ -159,7 +162,15 @@ priv fn Machine.object_from_entries(mut vm: Machine, source: Value, line: u64) -
 fn Machine.object_api(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let base = if args.is_empty() { Value {} } else { args[0].clone() }
     if name == "Object.fromEntries" { return vm.object_from_entries(base, line)? }
-    if base.kind != Kind.Object && base.kind != Kind.Array && base.kind != Kind.String &&
+    if base.kind == Kind.Function {
+        if name == "Object.hasOwn" && args.len() > 1 && args[1].kind == Kind.String && (args[1].text is "name" | "length") { return boolean(true) }
+        let .Some(index) = vm.functions.lookup(base.number.to_u64()) else {
+            if name == "Object.hasOwn" { return boolean(false) }
+            return vm.data_array(0, line)?
+        }
+        base = Value { kind: Kind.Object, index }
+    }
+    if base.kind != Kind.Object && base.kind != Kind.Class && base.kind != Kind.Array && base.kind != Kind.String &&
         base.kind != Kind.Number && base.kind != Kind.Boolean && base.kind != Kind.Map &&
         base.kind != Kind.Set && base.kind != Kind.Iterator && base.kind != Kind.Namespace &&
         base.kind != Kind.Url && base.kind != Kind.Params {
@@ -169,22 +180,40 @@ fn Machine.object_api(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -
     vm.object_enumerate(base, name, line)?
 }
 
-fn Machine.assign_object(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    if args.is_empty() || args[0].kind != Kind.Object || args[0].instance() {
-        fail Issue { line, message: "Object.assign requires a plain target" }
+fn Machine.assign_object(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || !(args[0].kind is .Object | .Function | .Class) {
+        fail Issue { line, message: "Object.assign requires an object target" }
     }
     let result = args[0]
     for i in 1..args.len() {
         let source = args[i]
         if source.nullish() { continue }
-        if source.kind != Kind.Object || source.instance() { fail Issue { line, message: "Expected a plain source" } }
-        if source.index == result.index { continue }
+        if source.kind != Kind.Object && source.kind != Kind.Class { fail Issue { line, message: "Expected an object source" } }
         vm.spend_steps(vm.heap[source.index].properties.len(), line)?
-        for j in 0..vm.heap[source.index].properties.len() {
-            let item = vm.heap[source.index].properties[j].clone()
-            vm.charge(item.value.text.len(), line)?
-            vm.write_ref(Reference { receiver: .Some(result.clone()), name: item.name.clone() }, item.value, 0, line)?
+        let keys: Vec<str> = []
+        for prop in vm.heap[source.index].properties { keys.push(prop.name.clone()) }
+        for key in keys {
+            let .Some(at) = vm.heap[source.index].property(key) else { continue }
+            if !vm.heap[source.index].properties[at].enumerable { continue }
+            let value = vm.read_member(p, source, key, line)?
+            vm.charge(value.text.len(), line)?
+            vm.assign_ref(p, Reference { receiver: .Some(result.clone()), name: key.clone() }, value, 0, line)?
         }
     }
     result.clone()
+}
+
+// Resolve getters with the original receiver. A previous getter may have
+// deleted a later property, so keep a snapshot of names, not heap borrows.
+fn Machine.accessor_entries(mut vm: Machine, p: Program, base: Value, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let keys = vm.object_api("Object.keys", [base.clone()], line)?
+    let result = vm.data_array(vm.heap[keys.index].items.len(), line)?
+    for i in 0..vm.heap[keys.index].items.len() {
+        let key = vm.heap[keys.index].items[i].text.clone()
+        let .Some(at) = vm.heap[base.index].property(string_key(key)) else { continue }
+        if !vm.heap[base.index].properties[at].enumerable { continue }
+        let value = vm.read_member(p, base, string_key(key), line)?
+        vm.add_enumerated(result, name, move key, move value, line)?
+    }
+    result
 }

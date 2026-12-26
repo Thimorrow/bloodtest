@@ -58,9 +58,9 @@ class BloodSymbols(unittest.TestCase):
     def test_unsupported_conversions_cannot_satisfy_an_assertion(self):
         data = self.run_file("""
             test("code", () => expect(() => Function("return 1")).toThrow());
-            test("key", () => { const s = Symbol(); const a = {}; a[s] = "x"; });
+            test("key", () => { const s = Symbol(); const a = {}; a[s] = "x"; a[{}] = "bad"; });
             test("implicit", () => Symbol() + "!");
-            test("registry", () => Symbol.for("name"));
+            test("registry", () => Symbol.for(Symbol("name")));
         """, 0, 4)
         self.assertEqual(len(data["errors"]), 4)
         self.assertIn("Dynamic functions are unsupported", data["errors"][0])
