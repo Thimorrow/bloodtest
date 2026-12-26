@@ -739,7 +739,7 @@ function installPromiseMatchers() {
   }
   matcherNames = undefined;
 }
-function promiseMatcher(name) {
+function promiseMatcher(name, custom) {
   return function (...args) {
     const { match, rejectsExpected } = this;
     const then = match.x?.then;
@@ -764,7 +764,8 @@ function promiseMatcher(name) {
           };
         } else if (typeof value !== "function") value = () => {};
       }
-      return new Match(value, match.neg, match.track)[name](...args);
+      const settled = new Match(value, match.neg, match.track);
+      return custom ? custom(settled, ...args) : settled[name](...args);
     }
     function wrong(value) {
       const message = rejectsExpected
@@ -1085,7 +1086,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     if (name === "vitest") {
       if (vitest) return vitest.api;
-      vitest = createVitest(api, (register, ctx) => each(register, ctx, true), validateCallback, mocks.modules.vitest, settings,
+      vitest = createVitest(api, (register, ctx) => each(register, ctx, true), validateCallback, mocks.modules.vitest, settings, promiseMatcher,
         (file) => {
           const path = framework("node:path");
           const name = path.resolve(path.dirname(testPath), file);

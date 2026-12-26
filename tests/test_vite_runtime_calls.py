@@ -54,11 +54,14 @@ class RuntimeCalls(ViteProject, unittest.TestCase):
             expect(() => AbortSignal.timeout(-1)).toThrow()
             expect(() => AbortSignal.timeout("2")).toThrow()
             const unused = AbortSignal.timeout(60000)
+            const long = [0x80000000, 0xffffffff].map(ms => AbortSignal.timeout(ms))
+            expect(() => AbortSignal.timeout(0x100000000)).toThrow()
             const signal = AbortSignal.timeout(5)
             await new Promise(resolve => signal.addEventListener("abort", resolve))
             expect(signal.aborted).toBe(true)
             expect(signal.reason.name).toBe("TimeoutError")
             expect(unused.aborted).toBe(false)
+            expect(long.map(s => s.aborted)).toEqual([false, false])
             let n = 0
             clearImmediate(setImmediate(() => n++))
             await new Promise(resolve => setImmediate(resolve))
@@ -92,6 +95,26 @@ class RuntimeCalls(ViteProject, unittest.TestCase):
         report(3, 2)
         (self.root / "src/value.txt").unlink()
         self.assertIn("ENOENT", self.cli(passed=1, failed=4)["errors"][0])
+
+    def test_file_snapshots_through_promise_matchers(self):
+        self.write("src/value.txt", "expected")
+        self.write("src/promise.test.ts", """
+          test("resolved", async () => {
+            await expect(Promise.resolve("expected")).resolves.toMatchFileSnapshot("./value.txt")
+          })
+          test("rejected", async () => {
+            await expect(Promise.reject("expected")).rejects.toMatchFileSnapshot("./value.txt")
+          })
+          test("unawaited mismatch", () => {
+            expect(Promise.resolve("wrong")).resolves.toMatchFileSnapshot("./value.txt")
+          })
+          test("wrong settlement", async () => {
+            await expect(Promise.reject("expected")).resolves.toMatchFileSnapshot("./value.txt")
+          })
+        """)
+        errors = self.cli(passed=2, failed=2)["errors"]
+        self.assertIn("File snapshot mismatch", errors[0])
+        self.assertIn("expected promise to resolve", errors[1])
 
     def test_literal_calls_follow_importer_and_preserve_original(self):
         self.write("lib/source.ts", """

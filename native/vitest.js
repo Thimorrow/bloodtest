@@ -1,7 +1,18 @@
 // Each native file executes tests serially. Only the Vitest adapter supplies
 // a context; the other adapters keep their own callback arity rules.
-function createVitest(api, each, checkCallback, tools, settings, readSnapshot) {
+function createVitest(api, each, checkCallback, tools, settings, promiseMatcher, readSnapshot) {
   let active;
+
+  // The promise wrapper tracks its own result, including unawaited
+  // mismatches. Keep the comparison synchronous to avoid tracking it twice.
+  const promiseSnapshot = promiseMatcher("toMatchFileSnapshot", checkSnapshot);
+  function checkSnapshot(match, file, ...extra) {
+    if (match.neg || typeof match.x !== "string" || typeof file !== "string" || extra.length)
+      throw TypeError("toMatchFileSnapshot requires text and a file path");
+    let expected = readSnapshot(file);
+    if (!match.x.includes("\r\n")) expected = expected.replace(/\r\n/g, "\n");
+    if (match.x !== expected) throw Error("File snapshot mismatch: " + file);
+  }
 
   function guard(target, label) {
     return new Proxy(target, {
@@ -11,14 +22,10 @@ function createVitest(api, each, checkCallback, tools, settings, readSnapshot) {
             typeof path === "string" && object.x != null && Object.hasOwn(object.x, path)
               ? [path] : path, ...args,
           );
-        if (label === "expect()" && key === "toMatchFileSnapshot" && "x" in object)
-          return (file, ...extra) => object.track(Promise.resolve().then(() => {
-            if (object.neg || typeof object.x !== "string" || typeof file !== "string" || extra.length)
-              throw TypeError("toMatchFileSnapshot requires text and a file path");
-            let expected = readSnapshot(file);
-            if (!object.x.includes("\r\n")) expected = expected.replace(/\r\n/g, "\n");
-            if (object.x !== expected) throw Error("File snapshot mismatch: " + file);
-          }));
+        if (label === "expect()" && key === "toMatchFileSnapshot") {
+          if (!("x" in object)) return promiseSnapshot.bind(object);
+          return (...args) => object.track(Promise.resolve().then(() => checkSnapshot(object, ...args)));
+        }
         if (
           typeof key === "string" &&
           !(key in object) &&

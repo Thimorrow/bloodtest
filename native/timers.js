@@ -91,7 +91,9 @@ function installTimers(state) {
   // Timeout signals use the real host queue, even with fake test timers.
   // An unobserved signal must not keep an otherwise finished file alive.
   state.abortTimer = (fn, delay) => {
-    const id = schedule(false, fn, delay, []);
+    // AbortSignal already validated an unsigned 32-bit delay. The normal
+    // setTimeout scheduler clamps values above INT32_MAX to one millisecond.
+    const id = enqueue(false, fn, delay, []);
     timers.get(id).abort = true;
   };
   // Only Node modules need object handles, ref/unref and immediate jobs.
