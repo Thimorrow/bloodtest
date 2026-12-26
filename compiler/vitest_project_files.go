@@ -157,7 +157,7 @@ func projectLocations(root string, entries []any, inputs *[]string) ([]any, []pr
 }
 
 func (r *settingsReader) projectFile(file string, inputs *[]string) (*object, error) {
-	e := &evaluator{cwd: r.config.cwd, env: viteEnv{mode: r.config.env.mode}, modules: map[string]*object{}}
+	e := &evaluator{cwd: r.config.cwd, env: viteEnv{mode: r.config.env.mode}, modules: map[string]*object{}, viteConfig: true}
 	value, files, err := e.loadConfig(file, r.excludes)
 	*inputs = append(*inputs, files...)
 	*inputs = append(*inputs, e.env.inputs...)

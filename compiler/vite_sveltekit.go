@@ -227,6 +227,13 @@ func (c *vitestConfig) resolveViteImport(importer, spec string) (string, error) 
 		if c.Client && (name == "$app/server" || strings.HasPrefix(name, "$app/server/")) {
 			return "", fmt.Errorf("server-only SvelteKit import %s in a client test", spec)
 		}
+		// Framework integrations can live under node_modules and still
+		// need Kit's own modules. Do not expose project aliases to them.
+		if c.externalDependency(importer) {
+			if suffix, ok := strings.CutPrefix(spec, "$app/"); ok && filepath.IsLocal(suffix) {
+				return filepath.Join(c.KitRuntime, "app", suffix), nil
+			}
+		}
 	}
 	return c.resolveHook(importer, c.alias(importer, spec))
 }

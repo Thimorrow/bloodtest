@@ -102,6 +102,17 @@ lazyGlobal("process", () => ({
   execArgv: [],
   get stdout() { return outputStream(1); },
   get stderr() { return outputStream(2); },
+  // These listeners belong to this VM. Do not bind to host process events.
+  get on() { return nodeEvents().EventEmitter.prototype.on; },
+  get once() { return nodeEvents().EventEmitter.prototype.once; },
+  get off() { return nodeEvents().EventEmitter.prototype.off; },
+  get addListener() { return nodeEvents().EventEmitter.prototype.addListener; },
+  get removeListener() { return nodeEvents().EventEmitter.prototype.removeListener; },
+  get listenerCount() { return nodeEvents().EventEmitter.prototype.listenerCount; },
+  get emit() { return nodeEvents().EventEmitter.prototype.emit; },
+  emitWarning(warning, type, code) {
+    nodeEvents().emitWarning(globalThis.process, warning, type, code);
+  },
   nextTick(fn, ...args) {
     realNextTick(fn, ...args);
   },

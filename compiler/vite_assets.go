@@ -26,7 +26,9 @@ func (c *vitestConfig) fileRequest(spec string) (string, string) {
 		return spec, ""
 	}
 	name, query, hasQuery := strings.Cut(spec, "?")
-	if strings.ContainsAny(name, "#\x00") {
+	// A leading # can name a package.json "imports" entry. A second #
+	// (or one after a path) is a fragment, never part of a disk path.
+	if name == "#" || strings.HasPrefix(name, "#/") || strings.ContainsAny(strings.TrimPrefix(name, "#"), "#\x00") {
 		return spec, ""
 	}
 	suffix := ""

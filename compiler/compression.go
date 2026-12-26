@@ -17,7 +17,7 @@ var errOutputLimit = errors.New("decompressed output exceeds maxOutputLength")
 
 // Every decoder uses the same limit, including concatenated gzip members.
 // Read one extra byte so an exact fit still checks the final checksum.
-func decompress(format string, input []byte, limit int, window uint64) ([]byte, error) {
+func decompress(format string, input []byte, limit int, window uint64, syncFlush bool) ([]byte, error) {
 	if limit <= 0 || limit > maxBinaryBytes {
 		return nil, errors.New("invalid maxOutputLength")
 	}
@@ -33,6 +33,15 @@ func decompress(format string, input []byte, limit int, window uint64) ([]byte, 
 	var err error
 	switch format {
 	case "gunzip":
+		// gzip.NewReader waits for ten bytes before checking its header.
+		// Even a partial response must reject a known bad magic or flags.
+		if syncFlush && len(input) < 10 {
+			if len(input) >= 2 && (input[0] != 0x1f || input[1] != 0x8b) ||
+				len(input) >= 4 && (input[2] != 8 || input[3]&0xe0 != 0) {
+				return nil, gzip.ErrHeader
+			}
+			return nil, nil
+		}
 		decoder, err = gzip.NewReader(r)
 	case "inflate":
 		decoder, err = zlib.NewReader(r)
@@ -64,12 +73,20 @@ func decompress(format string, input []byte, limit int, window uint64) ([]byte, 
 		return nil, errors.New("unsupported decompression format")
 	}
 	if err != nil {
+		if syncFlush && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	data, readErr := io.ReadAll(io.LimitReader(decoder, int64(limit)+1))
 	closeErr := decoder.Close()
 	if len(data) > limit {
 		return nil, errOutputLimit
+	}
+	// Only explicit Z_SYNC_FLUSH may return a partial prefix. Checksum
+	// errors, malformed data and output limits remain fatal.
+	if syncFlush && errors.Is(readErr, io.ErrUnexpectedEOF) && (closeErr == nil || errors.Is(closeErr, io.ErrUnexpectedEOF)) {
+		return data, nil
 	}
 	if readErr != nil {
 		if format == "zstdDecompress" {

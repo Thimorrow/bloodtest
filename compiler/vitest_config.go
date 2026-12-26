@@ -164,7 +164,7 @@ func readVitestMode(path, root, mode string, projects ...string) (*vitestConfig,
 	if older {
 		excludes = olderExcludes
 	}
-	e := &evaluator{cwd: root, env: viteEnv{mode: mode}, modules: map[string]*object{}}
+	e := &evaluator{cwd: root, env: viteEnv{mode: mode}, modules: map[string]*object{}, viteConfig: true}
 	var value any = newObject()
 	var inputs []string
 	if path != "" {

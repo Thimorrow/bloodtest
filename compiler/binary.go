@@ -25,7 +25,7 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 		if err != nil || bits < 10 || bits > 31 {
 			return nil, errors.New("invalid Zstd window limit")
 		}
-		return decompress("zstdDecompress", input, option, uint64(1)<<bits)
+		return decompress("zstdDecompress", input, option, uint64(1)<<bits, false)
 	}
 	switch name {
 	case "random":
@@ -51,7 +51,9 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 		sum := sha512.Sum512(input)
 		return sum[:], nil
 	case "gunzip", "inflate", "inflateRaw", "unzip", "brotliDecompress", "zstdDecompress":
-		return decompress(name, input, option, maxBinaryBytes)
+		return decompress(name, input, option, maxBinaryBytes, false)
+	case "gunzip:sync", "inflate:sync", "inflateRaw:sync", "unzip:sync":
+		return decompress(strings.TrimSuffix(name, ":sync"), input, option, maxBinaryBytes, true)
 	case "gzip", "deflate", "deflateRaw":
 		return compress(name, input, option)
 	default:

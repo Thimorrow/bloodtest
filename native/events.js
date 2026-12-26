@@ -573,8 +573,43 @@ function createEvents(warn, nextTick) {
     },
   });
 
+  // Deliver process warnings through the VM's reporter and event queue.
+  // An Error supplied by a caller retains its identity and custom fields.
+  function emitWarning(target, warning, type, code) {
+    let detail;
+    if (type !== null && typeof type === "object" && !Array.isArray(type)) {
+      ({ type, code, detail } = type);
+    } else if (typeof type === "function") {
+      type = code = undefined;
+    } else if (typeof code === "function") code = undefined;
+    if (type !== undefined && typeof type !== "string")
+      throw invalidType("type", "of type string", type);
+    if (code !== undefined && typeof code !== "string")
+      throw invalidType("code", "of type string", code);
+    if (typeof warning === "string") {
+      warning = Object.assign(Error(warning), { name: type || "Warning" });
+      if (code !== undefined) warning.code = code;
+      if (typeof detail === "string") warning.detail = detail;
+    } else if (!(warning instanceof Error))
+      throw invalidType("warning", "of type string or an instance of Error", warning);
+    if (warning.name === "DeprecationWarning") {
+      if (target.noDeprecation) return;
+      if (target.throwDeprecation) {
+        nextTick(() => { throw warning; });
+        return;
+      }
+    }
+    // A fully synchronous test can finish without a timer turn. Record
+    // output now and dispatch the event asynchronously like Node does.
+    const prefix = warning.code ? "[" + warning.code + "] " : "";
+    const extra = warning.detail ? "\n" + warning.detail : "";
+    warn(prefix + String(warning) + extra);
+    nextTick(() => target.emit("warning", warning));
+  }
+
   return {
     EventEmitter,
+    emitWarning,
     AbortError,
     kRejection,
     nextTick,

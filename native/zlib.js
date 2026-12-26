@@ -45,6 +45,8 @@ function createZlib(binary, { Transform }, Buffer) {
         continue;
       }
       if (key === "strategy" && Number.isInteger(value) && value >= 0 && value <= 4) continue;
+      if ((key === "flush" || key === "finishFlush") && value === constants.Z_SYNC_FLUSH &&
+          ["gunzip", "inflate", "inflateRaw", "unzip"].includes(op)) continue;
       if (key === "flush" && value === 0) continue;
       if (key === "finishFlush" && value === 4) continue;
       if (key === "windowBits" && value === 15) continue;
@@ -74,7 +76,9 @@ function createZlib(binary, { Transform }, Buffer) {
       if (data.length > maxBytes) throw RangeError("Input exceeds 64 MiB limit");
       let result;
       try {
-        const operation = op === "zstdDecompress" && opt.windowLog ? op + ":" + opt.windowLog : op;
+        let operation = op;
+        if (op === "zstdDecompress" && opt.windowLog) operation += ":" + opt.windowLog;
+        else if (opt.finishFlush === constants.Z_SYNC_FLUSH) operation += ":sync";
         result = binary(operation, data, compress ? (opt.strategy === constants.Z_HUFFMAN_ONLY ? -2 : level) : maxOutputLength);
       } catch (e) {
         if (e.message.includes("maxOutputLength"))

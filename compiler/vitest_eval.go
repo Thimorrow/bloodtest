@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/evanw/esbuild/pkg/api"
@@ -139,12 +140,13 @@ func (e *env) lookup(name string) (func() any, bool) {
 }
 
 type evaluator struct {
-	env     viteEnv
-	cwd     string
-	modules map[string]*object
-	depth   int
-	hook    *hookInvocation
-	reads   *configReads
+	env        viteEnv
+	cwd        string
+	modules    map[string]*object
+	depth      int
+	hook       *hookInvocation
+	reads      *configReads
+	viteConfig bool
 }
 
 // Bound recursion in both the configuration and its syntax tree.
@@ -1301,6 +1303,12 @@ var nodeModules = strings.Fields(`assert buffer child_process crypto events fs f
 // loadConfig links a configuration with its local imports and returns the
 // value of its default export, along with every file that it consists of.
 func (e *evaluator) loadConfig(path string, excludes []any) (value any, inputs []string, err error) {
+	var mu sync.Mutex
+	var manifests []string
+	defer func() {
+		slices.Sort(manifests)
+		inputs = append(inputs, slices.Compact(manifests)...)
+	}()
 	source := api.Plugin{Name: "config-source", Setup: func(build api.PluginBuild) {
 		build.OnResolve(api.OnResolveOptions{Filter: `^[^./]`}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
 			if a.Kind == api.ResolveEntryPoint {
@@ -1328,6 +1336,18 @@ func (e *evaluator) loadConfig(path string, excludes []any) (value any, inputs [
 				},
 			})
 			code := string(out.Code)
+			if e.viteConfig && len(out.Errors) == 0 {
+				normalized, files, err := viteCommonJS(a.Path, code)
+				if len(files) > 0 {
+					mu.Lock()
+					manifests = append(manifests, files...)
+					mu.Unlock()
+				}
+				if err != nil {
+					return api.OnLoadResult{}, err
+				}
+				code = normalized
+			}
 			return api.OnLoadResult{Contents: &code, Loader: api.LoaderJS, Errors: out.Errors}, nil
 		})
 	}}
