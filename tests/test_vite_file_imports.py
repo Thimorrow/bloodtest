@@ -42,6 +42,44 @@ class FileImports(ViteProject, unittest.TestCase):
         self.cli()
         self.cli(stdin=True)
 
+    def test_bad_glob_base_is_handled_at_runtime(self):
+        self.write("regular", "not a directory")
+        self.write("check.test.ts", """
+          import {globSync} from "node:fs"
+          const load = (name: string) => import(name)
+          function unused() { return globSync("*.ts", {cwd: "regular"}) }
+          test("runtime glob", async () => {
+            expect(globSync("regular/*.ts")).toEqual([])
+            expect((await load("node:path")).join("a", "b")).toBe("a/b")
+          })
+        """)
+        self.cli()
+        self.write("plugins/one.ts", "export const n = 42")
+        self.write("mixed.test.ts", """
+          import fs from "node:fs"
+          const load = name => import(name)
+          test("another glob can still load", async () => {
+            const names = fs.globSync("plugins/*.ts")
+            expect(fs.globSync("regular/*.ts")).toEqual([])
+            expect((await load("./" + names[0])).n).toBe(42)
+          })
+        """)
+        self.cli(passed=2)
+
+    def test_computed_import_without_literal_dynamic_edges(self):
+        self.write("value.ts", "export const n = 42")
+        self.write("other.ts", "throw Error('must not discover unrelated files')")
+        self.write("computed.test.ts", """
+          import * as value from "./value"
+          const load = name => import(name)
+          test("linked targets only", async () => {
+            expect((await load("./value")).n).toBe(value.n)
+            await expect(load("./other")).rejects.toThrow("Unsupported import ./other")
+          })
+        """)
+        self.cli()
+        self.cli(stdin=True)
+
     def test_growth_removal_failure_and_repair(self):
         self.write("test.test.ts", """
           import fs from 'fs'

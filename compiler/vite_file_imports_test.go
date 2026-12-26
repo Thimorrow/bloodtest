@@ -48,3 +48,18 @@ func TestDiscoveredFilesStayInsideRoot(t *testing.T) {
 		t.Fatalf("%v %v %s", err, probes, got)
 	}
 }
+
+func TestFailedFileDiscoveryDiscardsPartialWalk(t *testing.T) {
+	root := realPath(t.TempDir())
+	if err := os.WriteFile(filepath.Join(root, "first.ts"), []byte("export default 1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", filepath.Join(root, "last.ts")); err != nil {
+		t.Fatal(err)
+	}
+	src := `import fs from "node:fs"; fs.globSync("*.ts",{cwd:import.meta.dirname}); import(name)`
+	got, probes, err := expandFileImports(filepath.Join(root, "load.ts"), src, api.LoaderTS, &vitestConfig{root: root})
+	if err != nil || probes != nil || got != src {
+		t.Fatalf("failed walk expanded imports: %v %v %s", err, probes, got)
+	}
+}

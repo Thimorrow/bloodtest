@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -204,9 +205,13 @@ func expandFileImports(file, src string, loader api.Loader, config *vitestConfig
 		if !ok {
 			continue
 		}
-		if err := globs.collect(p, nil, false, matches); err != nil {
-			return "", nil, err
+		// Discovery is speculative. Leave errors to the runtime glob, which
+		// might be caught or never called. Discard partial walks as well.
+		candidates := map[string]bool{}
+		if err := globs.collect(p, nil, false, candidates); err != nil {
+			continue
 		}
+		maps.Copy(matches, candidates)
 		patterns = append(patterns, p)
 	}
 	if len(patterns) == 0 {

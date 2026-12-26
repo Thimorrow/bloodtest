@@ -427,6 +427,15 @@ func buildModule(options api.BuildOptions) result {
 			return result{info: err.Error()}
 		}
 	}
+	// A computed import has no metafile entry. Configured Vitest files
+	// still need the VM loader for builtins and previously linked targets,
+	// even when filesystem discovery found no literal imports.
+	if !dynamic && bytes.Contains(code, []byte("import(")) {
+		if c := vitest.Load(); c != nil && options.Stdin != nil {
+			file := options.Stdin.Sourcefile
+			dynamic = within(c.root, file) && !c.externalDependency(file)
+		}
+	}
 	if dynamic {
 		var err error
 		code, err = lowerDynamicImports(code)

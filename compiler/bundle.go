@@ -326,7 +326,7 @@ outputs:
 		entry := entries[i]
 		built[entry] = nil // Remember a rejected output so it isn't compiled again.
 		// Computed import() calls are absent from esbuild's import list.
-		if config != nil && bytes.Contains(file.Contents, []byte("globSync")) && bytes.Contains(file.Contents, []byte("import(")) {
+		if config != nil && bytes.Contains(file.Contents, []byte("import(")) {
 			continue
 		}
 		// CommonJS file paths need an individual source location.
