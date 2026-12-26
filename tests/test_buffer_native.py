@@ -37,6 +37,9 @@ class NativeBuffer(unittest.TestCase):
               const results = [];
               for (const [encoding, inputs] of [
                 ["UTF-8", ["", "\ufeffA\0é€😀", "\ud800!\udfff"]],
+                ["latin1", ["hi\0Éÿ", "😀ß"]],
+                ["ASCII", ["hi\0Éÿ", "😀ß"]],
+                ["ucs-2", ["\ufeff\0Éÿ", "€😀", "\ud800!\udfff"]],
                 ["hex", ["0", "Ab01f", "00fgff", "abcd 1"]],
                 ["base64", ["YQ==", "YWI", "YWJj", " +/8=\n", "-_8", "a!a=bc"]],
                 ["BASE64URL", ["-_8=", "+/8", "a", "Z g\n=="]]
@@ -47,7 +50,7 @@ class NativeBuffer(unittest.TestCase):
                 }
               }
               const raw = Buffer.from([0xfb, 0xff, 0xe2, 0x82, 65, 0]);
-              for (const e of ["utf8", "hex", "base64", "base64url"])
+              for (const e of ["utf8", "hex", "base64", "base64url", "latin1", "ascii", "binary", "utf-16le"])
                 for (let i = 0; i <= raw.length; i++)
                   results.push(raw.toString(e, -1, i), raw.toString(e, i, 99));
               const words = new Uint16Array([0x1234, 0xabcd]);
@@ -84,14 +87,38 @@ class NativeBuffer(unittest.TestCase):
               expect(() => Buffer.alloc(-1)).toThrow(RangeError);
               expect(() => Buffer.alloc("3")).toThrow(TypeError);
               expect(() => Buffer.from(2)).toThrow(TypeError);
-              expect(() => Buffer.from("abc", "latin1")).toThrow(TypeError);
-              expect(() => Buffer.alloc(1).toString("ascii")).toThrow(TypeError);
-              expect(() => Buffer.byteLength("abc", "utf16le")).toThrow(TypeError);
+              expect(() => Buffer.from("abc", "unknown")).toThrow(TypeError);
+              expect(() => Buffer.alloc(1).toString("utf32")).toThrow(TypeError);
+              expect(() => Buffer.byteLength(7)).toThrow(TypeError);
               expect(() => Buffer.alloc(3, "zz", "hex")).toThrow(TypeError);
             });
             """,
             passed=2,
         )
+
+    def test_concat_compare_and_encodings(self):
+        self.check("""
+            test("raw bytes", () => {
+              const a = Buffer.from([1, 2, 3]).subarray(1);
+              const b = Uint8Array.of(4, 5);
+              const c = Buffer.concat([a, b]);
+              a[0] = 77;
+              expect([...c]).toEqual([2, 3, 4, 5]);
+              expect(Buffer.isBuffer(c)).toBe(true);
+              expect(JSON.parse(JSON.stringify(c))).toEqual({type:"Buffer", data:[2,3,4,5]});
+              expect(Buffer.compare(c, b)).toBe(-1);
+              expect(Buffer.compare(b, b.subarray(0, 1))).toBe(1);
+              expect(c.slice(2).equals(b)).toBe(true);
+              expect([...Buffer.concat([a,b], 3)]).toEqual([77,3,4]);
+              expect([...Buffer.concat([b], 3)]).toEqual([4,5,0]);
+              expect(Buffer.concat([], 23)).toHaveLength(0);
+              expect(Buffer.isEncoding("BiNaRy")).toBe(true);
+              expect(Buffer.isEncoding("utf32")).toBe(false);
+              expect(() => Buffer.concat([b, {}], 1)).toThrow(TypeError);
+              expect(() => Buffer.concat([a], -1)).toThrow(RangeError);
+              expect(() => Buffer.compare({}, a)).toThrow(TypeError);
+            });
+        """, passed=1)
 
 
 if __name__ == "__main__":

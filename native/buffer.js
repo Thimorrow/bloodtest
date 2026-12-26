@@ -11,6 +11,16 @@ function createBuffer() {
       case "utf8":
       case "utf-8":
         return "";
+      case "ascii":
+        return "ascii";
+      case "binary":
+      case "latin1":
+        return "latin1";
+      case "ucs2":
+      case "ucs-2":
+      case "utf16le":
+      case "utf-16le":
+        return "utf16le";
       case "hex":
         return hex;
       case "base64":
@@ -32,6 +42,16 @@ function createBuffer() {
 
   function decode(text, chars) {
     if (!chars) return new Buffer(encoder.encode(text).buffer);
+    if (chars === "latin1" || chars === "ascii" || chars === "utf16le") {
+      const wide = chars === "utf16le";
+      const out = new Buffer(text.length * (wide ? 2 : 1));
+      for (let i = 0, j = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        out[j++] = code;
+        if (wide) out[j++] = code >> 8;
+      }
+      return out;
+    }
     const width = chars === hex ? 4 : 6;
     const out = new Buffer(Math.floor((text.length * width) / 8));
     let bits = 0,
@@ -91,6 +111,56 @@ function createBuffer() {
       return value instanceof Buffer;
     }
 
+    static isEncoding(name) {
+      if (typeof name !== "string" || !name) return false;
+      try {
+        alphabet(name);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    static concat(list, length) {
+      if (!Array.isArray(list)) throw TypeError("Expected an array of buffers");
+      if (!list.length) return Buffer.alloc(0);
+      if (length !== undefined) {
+        if (typeof length !== "number") throw TypeError("Expected a numeric length");
+        if (!Number.isSafeInteger(length) || length < 0 || length > 0xffffffff)
+          throw RangeError("Invalid buffer length");
+      }
+      let total = 0;
+      for (const item of list) {
+        if (!(item instanceof Uint8Array)) throw TypeError("Expected Uint8Array or Buffer");
+        total += item.length;
+      }
+      const result = Buffer.alloc(length ?? total);
+      let offset = 0;
+      for (const item of list) {
+        const remaining = result.length - offset;
+        if (!remaining) break;
+        result.set(item.length <= remaining ? item : item.subarray(0, remaining), offset);
+        offset += Math.min(item.length, remaining);
+      }
+      return result;
+    }
+
+    static compare(a, b) {
+      if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array))
+        throw TypeError("Expected Uint8Array or Buffer");
+      for (let i = 0, n = Math.min(a.length, b.length); i < n; i++)
+        if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+      return Math.sign(a.length - b.length);
+    }
+
+    equals(other) {
+      return Buffer.compare(this, other) === 0;
+    }
+
+    toJSON() {
+      return { type: "Buffer", data: Array.from(this) };
+    }
+
     static byteLength(value, encoding) {
       if (isStorage(value) || ArrayBuffer.isView(value))
         return value.byteLength;
@@ -98,6 +168,8 @@ function createBuffer() {
         throw TypeError("Expected a string, ArrayBuffer or view");
       const chars = alphabet(encoding);
       if (!chars) return encoder.encode(value).length;
+      if (chars === "latin1" || chars === "ascii") return value.length;
+      if (chars === "utf16le") return value.length * 2;
       if (chars === hex) return Math.floor(value.length / 2);
       // Like Node, estimate from the input length even for malformed data.
       const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
@@ -112,6 +184,19 @@ function createBuffer() {
       const chars = alphabet(encoding);
       const bytes = this.subarray(Math.max(0, start), Math.max(0, end));
       if (!chars) return decoder.decode(bytes);
+      if (chars === "ascii" || chars === "latin1" || chars === "utf16le") {
+        // Node treats UTF-16 as raw code units here. Preserve lone
+        // surrogates and discard an unmatched final byte.
+        let text = "";
+        if (chars === "utf16le") {
+          for (let i = 0; i + 1 < bytes.length; i += 2)
+            text += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+        } else {
+          const mask = chars === "ascii" ? 127 : 255;
+          for (const byte of bytes) text += String.fromCharCode(byte & mask);
+        }
+        return text;
+      }
       const width = chars === hex ? 4 : 6;
       let bits = 0,
         pending = 0,

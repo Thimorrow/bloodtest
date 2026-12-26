@@ -56,6 +56,9 @@ function cwd() {
 }
 lazyGlobal("process", () => ({
   cwd,
+  nextTick(fn, ...args) {
+    realNextTick(fn, ...args);
+  },
   get platform() { return systemModules().os.platform(); },
   get arch() { return systemModules().os.arch(); },
   env: Object.assign(Object.create(null), { NODE_ENV: "test" }),
@@ -922,7 +925,7 @@ return function execute(filter, factories, links, selector, trackContext) {
     expect[name] = create(false);
     expect.not[name] = create(true);
   }
-  let node, extra, mocha, paths, fs, vitest, activeName;
+  let node, extra, mocha, paths, fs, vitest, activeName, events, stream;
   const modules = Object.create(null);
   function framework(name) {
     if (name === "vitest") {
@@ -965,10 +968,30 @@ return function execute(filter, factories, links, selector, trackContext) {
       return name === "node:fs" ? fs : fs.promises;
     }
     if (name === "node:process") return globalThis.process;
+    if (name === "node:events")
+      return (events ??= createEvents(log, realNextTick)).EventEmitter;
+    if (name === "node:stream" || name === "node:stream/promises") {
+      stream ??= createStream(
+        (events ??= createEvents(log, realNextTick)),
+        (buffer ??= createBuffer()),
+      );
+      return name === "node:stream" ? stream : stream.promises;
+    }
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
     if (name === "node:util")
-      return { TextEncoder, TextDecoder, isDeepStrictEqual };
+      return {
+        TextEncoder, TextDecoder, isDeepStrictEqual,
+        inherits(child, parent) {
+          if (typeof child !== "function" || typeof parent !== "function" ||
+              !child.prototype || !parent.prototype)
+            throw TypeError("Expected two constructors with prototypes");
+          Object.defineProperty(child, "super_", {
+            value: parent, writable: true, configurable: true,
+          });
+          Object.setPrototypeOf(child.prototype, parent.prototype);
+        },
+      };
     if (name === "node:crypto")
       return createCrypto(
         (a, b) => cryptoCall(false, a, b),
@@ -1116,6 +1139,10 @@ return function execute(filter, factories, links, selector, trackContext) {
           "crypto",
           "async_hooks",
           "perf_hooks",
+          "events",
+          "stream",
+          "stream/promises",
+          "process",
           "net",
           "os",
           "dns",

@@ -6,6 +6,7 @@ Bloodtest's original source is [MIT licensed](LICENSE). The following projects s
 | --- | --- | --- |
 | Blood runtime and standard library | [Blood 0.0.23](https://github.com/anomalyco/blood/tree/v0.0.23) | [MIT](licenses/blood.txt), [upstream notices](licenses/blood-notices.md), [Unicode](licenses/unicode.txt) |
 | Go runtime and standard library | [Go 1.27.4](https://github.com/golang/go/tree/go1.27.4) | [BSD](licenses/go.txt) |
+| Node.js behavior and source reference for events and streams | [Node.js 24.22.2](https://github.com/nodejs/node/tree/v24.22.2) | [MIT](licenses/node.txt) |
 | esbuild | [0.27.3](https://github.com/evanw/esbuild/tree/v0.27.3) | [MIT](licenses/esbuild.txt) |
 | doublestar | [4.9.1](https://github.com/bmatcuk/doublestar/tree/v4.9.1) | [MIT](licenses/doublestar.txt) |
 | json5 | [1.0.0](https://github.com/titanous/json5/tree/v1.0.0) | [license](licenses/json5.txt) |

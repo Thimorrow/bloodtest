@@ -3,9 +3,30 @@
 const RealDate = Date;
 const clock = RealDate.now;
 let timerId = 0;
+let realNextTick;
 function installTimers(state) {
-  let timers;
+  let timers, queue;
+  // The host drains promise jobs between ticks. Flush work scheduled by a
+  // timer before returning to the host, including recursively queued calls.
+  realNextTick = (fn, ...args) => {
+    if (typeof fn !== "function") throw TypeError("Expected a callback");
+    queue ??= [];
+    queue.push({ fn: asyncHooks ? asyncHooks.capture(fn) : fn, args });
+    state.tick = tick;
+  };
+  function drain() {
+    while (queue?.length) {
+      const batch = queue;
+      queue = [];
+      for (const { fn, args } of batch) fn(...args);
+    }
+  }
   function tick() {
+    if (queue?.length) {
+      drain();
+      return 0;
+    }
+    if (!timers?.size) return -1;
     let next;
     for (const timer of timers.values())
       if (!next || timer.at < next.at) next = timer;
@@ -16,6 +37,7 @@ function installTimers(state) {
     else timers.delete(next.id);
     const { callback, args } = next;
     callback(...args);
+    drain();
     return 0;
   }
   function schedule(repeat, callback, delay, args) {

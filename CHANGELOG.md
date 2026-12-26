@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added native Node events, in-memory streams, process ticks and more Buffer operations. Expanded POSIX path support in the standalone interpreter.
 - Added literal dynamic imports to the native module loader. Missing optional dependencies can be installed and removed in watch mode without editing the importer.
 - Fixed cancellation between watched runs. Added the Node `global` alias and preserved the async context of deferred queries resolved with `Promise.resolve`.
 - Added live module namespaces and star re-exports to BloodJS and BloodPack. Ambiguous named imports fail before module execution.
