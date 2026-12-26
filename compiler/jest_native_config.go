@@ -195,7 +195,22 @@ func jestObject(path string, data []byte) (*object, error) {
 	return section("Jest configuration", result)
 }
 
-func findJestConfig(root string) (*object, []string, error) {
+// Jest stops at the nearest config or package boundary. Keep explicit
+// selections relative to the invocation directory, even when rootDir moves.
+func findJestConfig(cwd string) (string, *object, []string, error) {
+	for root := cwd; ; root = filepath.Dir(root) {
+		base, options, inputs, err := readJestDirectory(root)
+		if err != nil || len(inputs) != 0 {
+			return base, options, inputs, err
+		}
+		if filepath.Dir(root) == root {
+			return cwd, newObject(), []string{}, nil
+		}
+	}
+}
+
+func readJestDirectory(root string) (string, *object, []string, error) {
+	base := root
 	inputs := []string{}
 	var found *object
 	for _, name := range []string{"jest.config.js", "jest.config.ts", "jest.config.mjs", "jest.config.cjs", "jest.config.cts", "jest.config.mts", "jest.config.json", "package.json"} {
@@ -206,32 +221,45 @@ func findJestConfig(root string) (*object, []string, error) {
 		}
 		inputs = append(inputs, path)
 		if err != nil {
-			return nil, inputs, err
+			return base, nil, inputs, err
 		}
 		if name == "package.json" {
 			var pkg struct {
 				Jest json.RawMessage `json:"jest"`
 			}
 			if err = json.Unmarshal(data, &pkg); err != nil {
-				return nil, inputs, err
+				return base, nil, inputs, err
 			}
 			if len(pkg.Jest) == 0 {
 				continue
 			}
 			data = pkg.Jest
+			if data[0] == '"' {
+				var target string
+				if err = json.Unmarshal(data, &target); err != nil || target == "" {
+					return base, nil, inputs, fmt.Errorf("invalid Jest config path in %s", path)
+				}
+				path = absolute(root, target)
+				base = filepath.Dir(path)
+				inputs = append(inputs, path)
+				data, err = os.ReadFile(path)
+				if err != nil {
+					return base, nil, inputs, fmt.Errorf("Jest config: %w", err)
+				}
+			}
 		}
 		if found != nil {
-			return nil, inputs, fmt.Errorf("multiple Jest configurations in %s", root)
+			return base, nil, inputs, fmt.Errorf("multiple Jest configurations in %s", root)
 		}
 		found, err = jestObject(path, data)
 		if err != nil {
-			return nil, inputs, err
+			return base, nil, inputs, err
 		}
 	}
 	if found == nil {
 		found = newObject()
 	}
-	return found, inputs, nil
+	return base, found, inputs, nil
 }
 
 func jestStrings(name string, v any) ([]string, error) {
@@ -541,12 +569,12 @@ func (c *jestConfig) files(cwd string, paths []string) ([]string, error) {
 
 func planJest(cwd string, roots []string) (*jestConfig, vitestPlan, error) {
 	plan := vitestPlan{Files: []string{}, Inputs: []string{}}
-	options, inputs, err := findJestConfig(cwd)
+	root, options, inputs, err := findJestConfig(cwd)
 	plan.Inputs = inputs
 	if err != nil {
 		return nil, plan, err
 	}
-	c := &jestConfig{root: cwd}
+	c := &jestConfig{root: root}
 	if err = c.read(options); err != nil {
 		return nil, plan, err
 	}
@@ -554,7 +582,7 @@ func planJest(cwd string, roots []string) (*jestConfig, vitestPlan, error) {
 	if err != nil {
 		return nil, plan, err
 	}
-	if data, err := os.ReadFile(filepath.Join(cwd, "package.json")); err == nil {
+	if data, err := os.ReadFile(filepath.Join(c.root, "package.json")); err == nil {
 		var pkg struct{ Type string }
 		c.modulePackage = json.Unmarshal(data, &pkg) == nil && pkg.Type == "module"
 	}

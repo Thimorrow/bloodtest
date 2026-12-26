@@ -1,11 +1,31 @@
 // Each native file executes tests serially. Only the Vitest adapter supplies
 // a context; the other adapters keep their own callback arity rules.
-function createVitest(api, each, checkCallback, tools, settings) {
+function createVitest(api, each, checkCallback, tools, settings, promiseMatcher, readSnapshot) {
   let active;
+
+  // The promise wrapper tracks its own result, including unawaited
+  // mismatches. Keep the comparison synchronous to avoid tracking it twice.
+  const promiseSnapshot = promiseMatcher("toMatchFileSnapshot", checkSnapshot);
+  function checkSnapshot(match, file, ...extra) {
+    if (match.neg || typeof match.x !== "string" || typeof file !== "string" || extra.length)
+      throw TypeError("toMatchFileSnapshot requires text and a file path");
+    let expected = readSnapshot(file);
+    if (!match.x.includes("\r\n")) expected = expected.replace(/\r\n/g, "\n");
+    if (match.x !== expected) throw Error("File snapshot mismatch: " + file);
+  }
 
   function guard(target, label) {
     return new Proxy(target, {
       get(object, key, receiver) {
+        if (label === "expect()" && key === "toHaveProperty" && "x" in object)
+          return (path, ...args) => object.toHaveProperty(
+            typeof path === "string" && object.x != null && Object.hasOwn(object.x, path)
+              ? [path] : path, ...args,
+          );
+        if (label === "expect()" && key === "toMatchFileSnapshot") {
+          if (!("x" in object)) return promiseSnapshot.bind(object);
+          return (...args) => object.track(Promise.resolve().then(() => checkSnapshot(object, ...args)));
+        }
         if (
           typeof key === "string" &&
           !(key in object) &&
@@ -97,11 +117,22 @@ function createVitest(api, each, checkCallback, tools, settings) {
       for (let group = branch; group; group = group.parent) group.focused = true;
     return { only, parent: branch };
   }
+  const timeouts = new WeakMap();
+  function setTimeoutOption(fn, options) {
+    if (options === undefined) return;
+    if (options && typeof options === "object" && !Array.isArray(options) &&
+        Object.keys(options).length === 1 && Object.hasOwn(options, "timeout"))
+      options = options.timeout;
+    if (!Number.isSafeInteger(options) || options < 0)
+      throw TypeError("Expected a non-negative Vitest timeout");
+    timeouts.set(fn, options);
+  }
   function test(name, fn, options, only = false) {
-    if (options !== undefined)
-      throw TypeError("Vitest test options are unsupported");
+    if (typeof options === "function" && typeof fn !== "function")
+      [fn, options] = [options, fn];
     callback(fn);
     const invoke = () => fn(context());
+    setTimeoutOption(invoke, options);
     membership.set(invoke, mark(only));
     api.test(name, invoke);
   }
@@ -151,12 +182,12 @@ function createVitest(api, each, checkCallback, tools, settings) {
     });
     suite.skipped += previous - suite.runnable;
   }
-  function hook(register) {
+  function hook(register, suite = false) {
     return (fn, options) => {
-      if (options !== undefined)
-        throw TypeError("Vitest hook options are unsupported");
-      callback(fn);
-      register(() => fn(context()));
+      callback(fn, suite ? 0 : 1);
+      const invoke = suite ? () => fn() : () => fn(context());
+      setTimeoutOption(invoke, options);
+      register(invoke);
     };
   }
   function conditional(register, skip) {
@@ -183,7 +214,15 @@ function createVitest(api, each, checkCallback, tools, settings) {
     { ...tools },
     Object.getOwnPropertyDescriptors(api),
   );
+  function assert(value, message) {
+    if (!value) throw Error(message || "Assertion failed");
+  }
+  assert.ok = assert;
+  assert.fail = (message) => { throw Error(message || "Explicit failure"); };
   Object.assign(exports, {
+    assert: guard(assert, "assert"),
+    beforeAll: hook(api.beforeAll, true),
+    afterAll: hook(api.afterAll, true),
     test: it,
     it,
     describe,
@@ -220,6 +259,7 @@ function createVitest(api, each, checkCallback, tools, settings) {
   }
   return {
     api: guard(exports, "vitest"),
+    timeout: (fn) => timeouts.get(fn),
     select(suite, report) {
       if (!focus.focused) return;
       const forbidden = settings?.allowOnly === false;

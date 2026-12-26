@@ -1,7 +1,8 @@
 "use strict";
 globalThis.global = globalThis;
 installEncoding();
-const threadModule = installWeb();
+let abortTimer;
+const threadModule = installWeb((fn, delay) => abortTimer(fn, delay));
 globalThis.queueMicrotask ??= function queueMicrotask(fn) {
   if (typeof fn !== "function") throw TypeError("Expected a callback");
   Promise.resolve().then(() => {
@@ -738,7 +739,7 @@ function installPromiseMatchers() {
   }
   matcherNames = undefined;
 }
-function promiseMatcher(name) {
+function promiseMatcher(name, custom) {
   return function (...args) {
     const { match, rejectsExpected } = this;
     const then = match.x?.then;
@@ -763,7 +764,8 @@ function promiseMatcher(name) {
           };
         } else if (typeof value !== "function") value = () => {};
       }
-      return new Match(value, match.neg, match.track)[name](...args);
+      const settled = new Match(value, match.neg, match.track);
+      return custom ? custom(settled, ...args) : settled[name](...args);
     }
     function wrong(value) {
       const message = rejectsExpected
@@ -790,6 +792,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     : entryPath;
   const state = Object.create(null);
   mocks.beginTimers(state);
+  abortTimer = state.abortTimer;
   const emptyReport = () => ({
     passed: 0,
     failed: 0,
@@ -874,12 +877,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     const work = invoke(fn);
     return work ? work.then(check) : check();
   }
-  const invokeTest = settings
-    ? (fn) => timed(fn, settings.testTimeout, "Test")
-    : invoke;
-  const invokeHook = settings
-    ? (fn) => timed(fn, settings.hookTimeout, "Hook")
-    : invoke;
+  const invokeTest = (fn) => timed(fn, vitest?.timeout(fn) ?? settings?.testTimeout, "Test");
+  const invokeHook = (fn) => timed(fn, vitest?.timeout(fn) ?? settings?.hookTimeout, "Hook");
   // Vitest unwinds the hooks of a suite in reverse unless told otherwise.
   const unwind = (hooks) =>
     settings?.hooks === "stack" ? hooks.slice().reverse() : hooks;
@@ -972,17 +971,18 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     group(name, fn, false);
   }
   describe.skip = (name, fn) => group(name, fn, true);
-  function each(register, withContext = false) {
+  function each(register, withContext = false, vitestRows = false) {
     return (rows) => (template, fn) => {
       if (!Array.isArray(rows) || !rows.length || Object.hasOwn(rows, "raw"))
         throw TypeError("each requires a non-empty array of rows");
       if (typeof fn !== "function") throw TypeError("each requires a callback");
+      const spread = !vitestRows || rows.every(Array.isArray);
       for (const [i, row] of rows.entries()) {
         const args = Array.isArray(row) ? row : [row];
         // Validate the callback before the wrapper hides its arity.
         checkCallback(
           fn,
-          withContext ? 2 : args.length,
+          withContext ? 2 : spread ? args.length : 1,
           register === test.skip,
         );
         let pos = 0;
@@ -997,7 +997,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
             return token === "%s" ? String(v) : show(v);
           },
         );
-        register(name, withContext ? (ctx) => fn(row, ctx) : () => fn(...args));
+        register(name, withContext ? (ctx) => fn(row, ctx) : spread ? () => fn(...args) : () => fn(row));
       }
     };
   }
@@ -1086,7 +1086,12 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     if (name === "vitest") {
       if (vitest) return vitest.api;
-      vitest = createVitest(api, each, validateCallback, mocks.modules.vitest, settings);
+      vitest = createVitest(api, (register, ctx) => each(register, ctx, true), validateCallback, mocks.modules.vitest, settings, promiseMatcher,
+        (file) => {
+          const path = framework("node:path");
+          const name = path.resolve(path.dirname(testPath), file);
+          return framework("node:fs").readFileSync(name, "utf8");
+        });
       // A CommonJS helper may first require Vitest inside a test.
       if (activeName !== undefined) vitest.begin(activeName);
       return vitest.api;
@@ -1175,6 +1180,11 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         (path) => urlModule().fileURLToPath(path),
         () => (buffer ??= createBuffer()),
         () => framework("node:stream").Readable,
+        settings || jestSettings || selectedFramework === "bun" ? (helpers) =>
+          createTempFS({
+            ...helpers, path: framework("node:path"),
+            tmpdir: systemModules().os.tmpdir, random: cryptoModule().randomUUID,
+          }) : undefined,
       );
       return name === "node:fs" ? fs : fs.promises;
     }
@@ -1274,6 +1284,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         globals[key][mode] = (...args) => framework("mocha")[key][mode](...args);
   }
   function configure() {
+    // jsdom FileReader and Node-oriented helpers schedule immediate jobs.
+    framework("node:timers");
     for (const key of Object.keys(settings.defines))
       globalThis[key] = settings.defines[key];
     const { env } = globalThis.process;
@@ -1369,10 +1381,16 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   }
   // Static importers can also suspend after the graph has been linked.
   // Never treat arbitrary CommonJS exports (including thenables) as jobs.
-  let evaluations, linking;
+  let evaluations, linking, failedEvaluations;
   function trackModule(index, promise) {
     const jobs = (evaluations ??= new Map());
-    jobs.set(index, promise.then(() => { jobs.delete(index); }));
+    const job = promise.then(() => { jobs.delete(index); }, (error) => {
+      // Keep rejections observable on repeat imports, but a settled
+      // failure must not block a later doUnmock or resetModules.
+      (failedEvaluations ??= new WeakSet()).add(job);
+      throw error;
+    });
+    jobs.set(index, job);
   }
   function load(index, canAwait = false) {
     if (cache[index]) {
@@ -1560,13 +1578,27 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       const pending = next();
       if (pending) trackModule(index, pending);
     };
-    require.mock = (name, factory, delayed) => {
-      if (!collecting) throw Error("vi.mock must be registered before tests run");
-      vitestModules ??= createVitestModules({
+    function vitestRegistry() {
+      return vitestModules ??= createVitestModules({
         links, load, cache, initialize, vi: mocks.vi, trackModule,
         evaluation: (id) => evaluations?.get(id),
+        pending(id) {
+          if (!evaluations?.size) return false;
+          if (id !== undefined) return evaluations.has(id) && !failedEvaluations?.has(evaluations.get(id));
+          for (const job of evaluations.values()) if (!failedEvaluations?.has(job)) return true;
+          return false;
+        },
+        forget(id) {
+          if (id === undefined) evaluations?.clear();
+          else evaluations?.delete(id);
+          importModule?.forget(id);
+        },
       });
-      vitestModules.register(index, name, factory, delayed);
+    }
+    require.vitest = (...args) => vitestRegistry().request(index, ...args);
+    require.mock = (name, factory, delayed) => {
+      if (!collecting) throw Error("vi.mock must be registered before tests run");
+      vitestRegistry().register(index, name, factory, delayed);
     };
     require.prepareMocks = () => vitestModules.prepare(index);
     const factory = typeof factories === "function" ? factories(index) : factories[index];

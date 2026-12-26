@@ -1,6 +1,7 @@
 // Both module spellings and fs.promises share this adapter. Promise methods
 // run on the VM thread and turn validation and host failures into rejections.
-function createFS(host, reads, fileURLToPath, getBuffer, getReadable) {
+function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary) {
+  const temp = temporary?.({ filename, options, getBuffer });
   function filename(path) {
     if (typeof path !== "string") path = fileURLToPath(path);
     if (path.includes("\0"))
@@ -12,6 +13,10 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable) {
 
   let recorded, seen;
   function call(operation, path, mode) {
+    if (temp) return temp.read(operation, path, mode, () => disk(operation, path, mode));
+    return disk(operation, path, mode);
+  }
+  function disk(operation, path, mode) {
     // Shared VMs switch reports between files. Record even failed probes so
     // creating a missing fixture or directory invalidates the right test.
     const current = reads();
@@ -168,15 +173,23 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable) {
   function readdirSync(path, opts) {
     const { encoding, withFileTypes = false, recursive = false } =
       options(opts, "encoding", "withFileTypes", "recursive");
-    if (recursive !== false || typeof withFileTypes !== "boolean")
+    if (typeof recursive !== "boolean" || (recursive && !temp) || typeof withFileTypes !== "boolean")
       throw TypeError("Unsupported readdir options");
     const encode = nameEncoding(encoding);
     path = filename(path);
-    const entries = call("readdir", path);
-    entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    return entries.map(([name, mode]) =>
-      withFileTypes ? new Dirent(encode(name), path, mode) : encode(name),
-    );
+    const result = [], dirs = [[path, ""]];
+    while (dirs.length) {
+      const [parent, prefix] = dirs.pop();
+      const entries = call("readdir", parent);
+      entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      for (const [name, mode] of entries) {
+        result.push(withFileTypes ? new Dirent(encode(name), parent, mode) : encode(prefix + name));
+        // Never follow symlinks, including links back to a parent.
+        if (recursive && (mode & 0o170000) === 0o040000)
+          dirs.push([parent.replace(/\/$/, "") + "/" + name, prefix + name + "/"]);
+      }
+    }
+    return result;
   }
 
   const constants = Object.freeze({ F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 });
@@ -272,7 +285,12 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable) {
     async realpath(...args) { return realpathSync(...args); },
     async *glob(...args) { yield* globSync(...args); },
   };
+  if (temp) {
+    for (const [name, fn] of Object.entries(temp.methods))
+      promises[name.slice(0, -4)] = async (...args) => fn(...args);
+  }
   return {
+    ...temp?.methods,
     promises, constants, Stats, Dirent, readFileSync, readdirSync, statSync,
     accessSync, existsSync, realpathSync, globSync, createReadStream,
   };

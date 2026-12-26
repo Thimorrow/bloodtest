@@ -3,7 +3,7 @@
 // to the module, even when two specifiers resolve to the same file.
 function createImporter(evaluation) {
   const namespaces = new Map();
-  return function importModule(links, require, name, nodeCJS = false) {
+  function importModule(links, require, name, nodeCJS = false) {
     return Promise.resolve().then(() => {
       if (typeof name !== "string")
         throw TypeError("Expected a literal dynamic import");
@@ -33,7 +33,9 @@ function createImporter(evaluation) {
         throw error;
       }
     });
-  };
+  }
+  importModule.forget = (id) => id === undefined ? namespaces.clear() : namespaces.delete(id);
+  return importModule;
   function namespaceOf(value, vitest, nodeCJS) {
     const esm = (!nodeCJS && value?.__esModule === true) || vitest;
     const keys = value && ["object", "function"].includes(typeof value)

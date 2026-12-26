@@ -49,7 +49,7 @@ function installTimers(state) {
     if (!timers?.size) return -1;
     let next, referenced = false;
     for (const timer of timers.values()) {
-      if (!timer.unref) referenced = true;
+      if (!timer.unref && (!timer.abort || state.report === undefined)) referenced = true;
       if (!next || timer.at < next.at) next = timer;
     }
     if (!referenced && !state.keepTimers?.()) return -1;
@@ -87,6 +87,14 @@ function installTimers(state) {
     schedule(true, fn, delay, args);
   globalThis.clearTimeout = globalThis.clearInterval = (id) => {
     timers?.delete(Number(id));
+  };
+  // Timeout signals use the real host queue, even with fake test timers.
+  // An unobserved signal must not keep an otherwise finished file alive.
+  state.abortTimer = (fn, delay) => {
+    // AbortSignal already validated an unsigned 32-bit delay. The normal
+    // setTimeout scheduler clamps values above INT32_MAX to one millisecond.
+    const id = enqueue(false, fn, delay, []);
+    timers.get(id).abort = true;
   };
   // Only Node modules need object handles, ref/unref and immediate jobs.
   const original = {

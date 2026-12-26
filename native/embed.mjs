@@ -71,6 +71,7 @@ for (const [file, name] of [
   ["path", "createPath"],
   ["buffer", "createBuffer"],
   ["fs", "createFS"],
+  ["temp-fs", "createTempFS"],
   ["system", "createSystem"],
   ["events", "createEvents"],
   ["stream", "createStream"],

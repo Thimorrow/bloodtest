@@ -35,11 +35,26 @@ func replacesModule(factory js.IExpr, code []byte) bool {
 	return false
 }
 
+// Only a directly returned import is necessarily an asynchronous factory.
+// A string or an exported function containing import() is not one.
+func returnsImport(body []js.IStmt) bool {
+	for _, stmt := range body {
+		if ret, ok := stmt.(*js.ReturnStmt); ok {
+			if call, ok := ret.Value.(*js.CallExpr); ok {
+				if op, ok := call.X.(*js.LiteralExpr); ok && op.TokenType == js.ImportToken {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // A module mock must be registered before any importer runs. Keep these
 // graphs in the module loader, where links identify the resolved files.
 func mayHoist(code []byte) bool {
 	return (bytes.Contains(code, []byte(`require("vitest")`)) || bytes.Contains(code, []byte("globalThis.vi."))) &&
-		(bytes.Contains(code, []byte(".hoisted(")) || bytes.Contains(code, []byte(".mock(")))
+		(bytes.Contains(code, []byte(".hoisted(")) || bytes.Contains(code, []byte(".mock(")) || runtimeVitestCalls(code))
 }
 
 func topCall(stmt js.IStmt) *js.CallExpr {
@@ -72,6 +87,13 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 	var setup, hoisted, rest []js.IStmt
 	var async, earlyImport bool
 	var originals, replacements []string
+	var runtimeCalls bool
+	if runtimeVitestCalls(code) {
+		imports, originals, runtimeCalls, err = lowerVitestCalls(tree, code, imports, importer)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	for _, stmt := range tree.List {
 		decl, ok := stmt.(*js.VarDecl)
 		if !ok || len(decl.List) != 1 {
@@ -145,9 +167,9 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 			var delayed bool
 			switch factory := args[1].Value.(type) {
 			case *js.ArrowFunc:
-				delayed = factory.Async
+				delayed = factory.Async || returnsImport(factory.Body.List)
 			case *js.FuncDecl:
-				delayed = factory.Async
+				delayed = factory.Async || returnsImport(factory.Body.List)
 			}
 			if delayed {
 				async = true
@@ -164,6 +186,9 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 		hoisted = append(hoisted, stmt)
 	}
 	if len(hoisted) == 0 {
+		if runtimeCalls {
+			return []byte(tree.JSString()), slices.Concat(originals, imports), nil
+		}
 		return code, imports, nil
 	}
 	// Keep the directive prologue and the helpers emitted by esbuild before

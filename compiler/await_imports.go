@@ -78,14 +78,20 @@ func linkAwaitImports(code string, names []string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot parse an async importer: %w", err)
 	}
-	if len(tree.List) == 1 {
+	// lowerDynamicImports appends a hoisted forwarder after an async
+	// factory. Keep it alongside that factory rather than nesting two
+	// evaluation jobs and waiting before vi.mock can register.
+	if len(tree.List) > 0 && !slices.ContainsFunc(tree.List[1:], func(stmt js.IStmt) bool {
+		_, ok := stmt.(*js.FuncDecl)
+		return !ok
+	}) {
 		call := topCall(tree.List[0])
 		if requireMethod(call) == "asyncModule" && len(call.Args.List) == 1 {
 			body, ok := call.Args.List[0].Value.(*js.ArrowFunc)
 			if !ok || !body.Async || len(body.Params.List) != 0 {
 				return "", fmt.Errorf("invalid async module factory")
 			}
-			tree.List = body.Body.List
+			tree.List = slices.Concat(body.Body.List, tree.List[1:])
 		}
 	}
 	rstestHelper := awaitForwarder(tree, "rstest")
