@@ -57,6 +57,9 @@ func newPackageCache() *packageCache {
 func (c *packageCache) lookup(dir, spec string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if target, matched := resolveDenoImport(dir, spec); matched {
+		return target
+	}
 	c.once.Do(func() {
 		c.resolver = newPackageResolver()
 		c.targets = resolveBatch(c.previous)
@@ -70,6 +73,7 @@ func (c *packageCache) lookup(dir, spec string) string {
 func (c *packageCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	denoDirectories.Clear()
 	c.resolver.close()
 	c.resolver = packageResolver{}
 	// Retain just the lookup requests, never resolved paths or filesystem

@@ -248,6 +248,8 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 	config := vitest.Load()
 	if config != nil {
 		plugins = append([]api.Plugin{config.resolvePlugin()}, plugins...)
+	} else {
+		plugins = append(plugins, denoImportPlugin)
 	}
 	for i, entry := range entries {
 		if config != nil || strings.Contains(entry, "\n") {
@@ -608,6 +610,7 @@ func (g *inputGraph) probeImport(m *inputModule, dir, spec string) {
 		g.probe(m, filepath.Dir(filepath.Join(dir, spec)))
 		return
 	}
+	g.probeDeno(m, dir)
 	parts := strings.SplitN(spec, "/", 3)
 	name := parts[0]
 	if strings.HasPrefix(spec, "@") && len(parts) > 1 {
