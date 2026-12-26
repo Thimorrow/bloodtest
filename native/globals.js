@@ -32,7 +32,10 @@ function installEncoding() {
 // A subset of the WHATWG fetch classes, built on first use. There is no
 // network. Input outside the subset throws instead of being approximated.
 function installWeb() {
-  let web;
+  let web, blobs, forms;
+  const getBlobs = () => (blobs ??= createBlobs());
+  const getForms = () => (forms ??= createForms(getBlobs));
+  const getWeb = () => (web ??= createWeb(getBlobs, getForms));
   function define(key, value, enumerable) {
     Object.defineProperty(globalThis, key, {
       value,
@@ -41,28 +44,34 @@ function installWeb() {
       writable: true,
     });
   }
+  function lazy(key, load, enumerable = false) {
+    if (!(key in globalThis))
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        enumerable,
+        get() {
+          const value = load();
+          define(key, value, enumerable);
+          return value;
+        },
+        set(value) {
+          define(key, value, enumerable);
+        },
+      });
+  }
   for (const key of [
     "AbortController",
     "AbortSignal",
     "DOMException",
-    "FormData",
     "Headers",
     "Request",
     "Response",
-  ]) {
-    if (!(key in globalThis))
-      Object.defineProperty(globalThis, key, {
-        configurable: true,
-        get() {
-          web ??= createWeb();
-          define(key, web[key], false);
-          return web[key];
-        },
-        set(value) {
-          define(key, value, false);
-        },
-      });
-  }
+  ]) lazy(key, () => getWeb()[key]);
+  for (const key of ["Blob", "File"]) lazy(key, () => getBlobs()[key]);
+  lazy("FormData", () => getForms().FormData);
+  lazy("structuredClone", () => createClone(() => blobs), true);
+  for (const key of ["atob", "btoa"])
+    lazy(key, () => createEncoding()[key], true);
   if (!("fetch" in globalThis))
     define(
       "fetch",

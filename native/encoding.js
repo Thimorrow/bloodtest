@@ -1,5 +1,34 @@
 function createEncoding() {
-  return { encoder, decoder };
+  return { encoder, decoder, atob, btoa };
+
+  function invalidCharacter() {
+    throw new DOMException("Invalid character", "InvalidCharacterError");
+  }
+  function btoa(input) {
+    if (!arguments.length) throw TypeError("Expected a binary string");
+    const text = `${input}`;
+    const bytes = Buffer.alloc(text.length);
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code > 255) invalidCharacter();
+      bytes[i] = code;
+    }
+    return bytes.toString("base64");
+  }
+  function atob(input) {
+    if (!arguments.length) throw TypeError("Expected a base64 string");
+    // Validate before using Buffer's more permissive base64 decoder.
+    let text = `${input}`.replace(/[\t\n\f\r ]/g, "");
+    if (text.length % 4 === 0) text = text.replace(/={1,2}$/, "");
+    if (text.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(text))
+      invalidCharacter();
+    const bytes = Buffer.from(text, "base64");
+    let result = "";
+    for (let i = 0; i < bytes.length; i += 4096)
+      result += String.fromCharCode(...bytes.subarray(i, i + 4096));
+    return result;
+  }
+
   function utf8Length(source) {
     let size = 0;
     for (let i = 0; i < source.length; i++) {

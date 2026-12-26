@@ -11,9 +11,17 @@ function createURL() {
       .replace(/[!'()~]/g, escape)
       .replace(/%20/g, "+");
   const decode = (s) =>
-    decodeURIComponent(
-      s.replace(/\+/g, " ").replace(/%(?![\da-f]{2})/gi, "%25"),
-    );
+    s.replace(/\+/g, " ").replace(/(?:%[\da-f]{2})+/gi, (run) => {
+      try {
+        return decodeURIComponent(run);
+      } catch {
+        // Form decoding replaces malformed UTF-8 rather than throwing.
+        const bytes = new Uint8Array(run.length / 3);
+        for (let i = 0; i < bytes.length; i++)
+          bytes[i] = parseInt(run.slice(i * 3 + 1, i * 3 + 3), 16);
+        return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+      }
+    });
   const changed = new WeakMap();
 
   function keyOf(args) {
@@ -162,7 +170,26 @@ function createURL() {
     return "/" + parts.join("/");
   }
 
+  function parse(args) {
+    if (!args.length) throw TypeError("Expected a URL");
+    // String conversion can run user code. Only parse failures become null.
+    const input = text(args[0]);
+    const base = args[1] === undefined ? undefined : text(args[1]);
+    try {
+      return new URL(input, base);
+    } catch (error) {
+      if (error instanceof TypeError) return null;
+      throw error;
+    }
+  }
+
   class URL {
+    static canParse(input, base = undefined) {
+      return parse(arguments) !== null;
+    }
+    static parse(input, base = undefined) {
+      return parse(arguments);
+    }
     #path;
     #query;
     #fragment;

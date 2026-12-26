@@ -1,4 +1,4 @@
-function createWeb() {
+function createWeb(getBlobs, getForms) {
   // The index is the legacy error code.
   const errorNames =
     ",IndexSizeError,,HierarchyRequestError,WrongDocumentError,InvalidCharacterError,,NoModificationAllowedError,NotFoundError,NotSupportedError,InUseAttributeError,InvalidStateError,SyntaxError,InvalidModificationError,NamespaceError,InvalidAccessError,,TypeMismatchError,SecurityError,NetworkError,AbortError,URLMismatchError,,TimeoutError,InvalidNodeTypeError,DataCloneError".split(
@@ -182,56 +182,6 @@ function createWeb() {
   function isObject(x) {
     return (typeof x === "object" && x !== null) || typeof x === "function";
   }
-  // Form fields from an application/x-www-form-urlencoded request.
-  class FormData {
-    #values = new URLSearchParams();
-    constructor(form) {
-      if (form !== undefined) throw TypeError("HTML forms require a DOM");
-    }
-    append(name, value) {
-      if (
-        arguments.length !== 2 ||
-        (typeof value === "object" && value !== null)
-      )
-        throw TypeError("Only text fields are supported");
-      this.#values.append(name, value);
-    }
-    set(name, value) {
-      if (
-        arguments.length !== 2 ||
-        (typeof value === "object" && value !== null)
-      )
-        throw TypeError("Only text fields are supported");
-      this.#values.set(name, value);
-    }
-    get(key) {
-      return this.#values.get(key);
-    }
-    getAll(key) {
-      return this.#values.getAll(key);
-    }
-    has(key) {
-      return this.#values.has(key);
-    }
-    delete(key) {
-      this.#values.delete(key);
-    }
-    entries() {
-      return this.#values.entries();
-    }
-    keys() {
-      return this.#values.keys();
-    }
-    values() {
-      return this.#values.values();
-    }
-    [Symbol.iterator]() {
-      return this.entries();
-    }
-    forEach(fn, receiver) {
-      this.#values.forEach((value, key) => fn.call(receiver, value, key, this));
-    }
-  }
   class Headers {
     #map = new Map();
     constructor(init) {
@@ -318,6 +268,12 @@ function createWeb() {
         new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice(),
       ];
     const tag = Object.prototype.toString.call(body).slice(8, -1);
+    if (tag === "Blob" || tag === "File") {
+      const data = getBlobs().bytesOf(body);
+      if (data) return [data, body.type];
+    }
+    if (tag === "FormData" && body instanceof getForms().FormData)
+      return getForms().encode(body);
     if (tag === "ReadableStream" && body instanceof ReadableStream) {
       if (body.locked) throw TypeError("Stream is locked");
       return [body];
@@ -465,19 +421,23 @@ function createWeb() {
       return (await this.bytes()).buffer;
     }
     async blob() {
-      throw Error("blob() is unsupported");
+      const bytes = await this.bytes();
+      const header = this.#headers.get("content-type") ?? "";
+      const type = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+\s*(?:;|$)/.test(header)
+        ? header.replace(/;\s+/g, ";") : "";
+      const { Blob } = getBlobs();
+      return new Blob([bytes], { type });
     }
     async formData() {
-      const type = this.#headers
-        .get("content-type")
-        ?.split(";")[0]
-        .trim()
-        .toLowerCase();
+      const bytes = await this.bytes();
+      const header = this.#headers.get("content-type") ?? "";
+      const type = header.split(";")[0].trim().toLowerCase();
+      if (type === "multipart/form-data") return getForms().multipart(bytes, header);
       if (type !== "application/x-www-form-urlencoded")
-        throw Error("Only URL-encoded form bodies are supported");
+        throw TypeError("Expected a form content type");
+      const { FormData } = getForms();
       const form = new FormData();
-      const text = await this.text();
-      for (const [key, value] of new URLSearchParams("?" + text))
+      for (const [key, value] of new URLSearchParams("?" + decode(bytes)))
         form.append(key, value);
       return form;
     }
@@ -670,7 +630,6 @@ function createWeb() {
     AbortController,
     AbortSignal,
     DOMException,
-    FormData,
     Headers,
     Request,
     Response,

@@ -241,8 +241,10 @@ check("unsupported input is refused", async () => {
   throws("TypeError", () => new Request(url, { referrerPolicy: "origin" }));
   for (const tag of ["Blob", "FormData", "ReadableStream"])
     throws("Error", () => new Response({ [Symbol.toStringTag]: tag }));
-  await rejects("Error", new Response("").blob());
-  await rejects("Error", new Response("").formData());
+  const empty = new Response("");
+  same((await empty.blob()).size, 0);
+  await rejects("TypeError", empty.blob());
+  await rejects("TypeError", new Response("").formData());
   throws("Error", () => AbortSignal.timeout(1));
   await rejects("Error", fetch(url));
   await fetch(url).catch((e) => same(e.message, "fetch is unsupported: there is no network. Mock it."));
@@ -257,10 +259,17 @@ check("byte readers", async () => {
 """
 
 LAZY = """
-installWeb();
-const names = ["AbortController", "AbortSignal", "DOMException", "Headers", "Request", "Response"];
+const names = ["AbortController", "AbortSignal", "DOMException", "Headers", "Request", "Response",
+  "Blob", "File", "FormData", "btoa", "atob", "structuredClone"];
 const own = (key) => Object.getOwnPropertyDescriptor(globalThis, key);
-if (names.some((name) => !own(name).get)) throw Error("not lazy");
+// Apple's jsc shell supplies atob and btoa. Preserve any host definitions.
+const existing = new Map(names.filter(key => key in globalThis).map(key => [key, globalThis[key]]));
+installWeb();
+for (const name of names) {
+  if (existing.has(name)) {
+    if (existing.get(name) !== globalThis[name]) throw Error("replaced " + name);
+  } else if (!own(name)?.get) throw Error("not lazy: " + name);
+}
 globalThis.Headers = 1;
 if (Headers !== 1 || Request !== Request || own("Request").get || !own("Response").get)
   throw Error("wrong replacement");
@@ -297,7 +306,8 @@ class Web(unittest.TestCase):
         streams = ROOT / "node_modules/web-streams-polyfill/dist/ponyfill.js"
         web = (ROOT / "native/globals.js").read_text()
         web += (ROOT / "native/encoding.js").read_text() + "\ninstallEncoding();\n"
-        web += (ROOT / "native/web.js").read_text()
+        for name in ["blob", "form-data", "clone", "web"]:
+            web += (ROOT / f"native/{name}.js").read_text()
         return (
             f"{web}\n{{\n{LAZY}}}\n"
             "globalThis.ReadableStream = (() => { const module = { exports: {} }, exports = module.exports;\n"
