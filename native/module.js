@@ -28,7 +28,10 @@ function createModule(builtinModules, load, toFilePath, sharpBinding) {
       binding[key] = (options, callback) => {
         if (typeof callback !== "function") throw TypeError("Expected sharp callback");
         const job = { __proto__: null, ...options };
-        if (job.fileOut || job.booleanFileIn || job.withIccProfile) noFiles();
+        // withMetadata() selects the built-in sRGB profile implicitly.
+        if (job.fileOut || job.booleanFileIn ||
+            (job.withIccProfile && !["srgb", "p3", "cmyk"].includes(job.withIccProfile)))
+          noFiles();
         job.input = input(job.input);
         if (job.boolean) job.boolean = input(job.boolean);
         if (job.join) job.join = job.join.map(input);

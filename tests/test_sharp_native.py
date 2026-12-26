@@ -82,6 +82,26 @@ class NativeSharp(SharpProject, unittest.TestCase):
         self.write("image.test.ts", script)
         self.cli(stdin=True)
 
+    def test_builtin_colour_profiles_and_metadata_stay_in_memory(self):
+        self.write("profiles.test.ts", """
+          import sharp from "sharp"
+          const image = () => sharp({create:{width:8,height:4,channels:3,background:"red"}})
+          test("built-in colour profiles", async () => {
+            for (const profile of ["srgb", "p3", "cmyk"]) {
+              const jpg = await image().withIccProfile(profile).jpeg().toBuffer()
+              expect((await sharp(jpg).metadata()).hasProfile).toBe(true)
+            }
+            const png = await image().withMetadata().png().toBuffer()
+            expect((await sharp(png).metadata()).hasProfile).toBe(true)
+          })
+          test("custom profiles remain disabled", async () => {
+            for (const path of ["/tmp/custom.icc", "./srgb", "p3.icc"])
+              await expect(image().withIccProfile(path).png().toBuffer())
+                .rejects.toThrow("in-memory")
+          })
+        """)
+        self.cli(passed=2)
+
     def test_callbacks_invalid_input_and_disk_operations(self):
         self.write("errors.test.ts", """
           import sharp from "sharp"
