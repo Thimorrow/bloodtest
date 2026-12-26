@@ -1,0 +1,495 @@
+namespace bloodjs
+
+// Synchronous Vitest mocks. A mock value holds an offset into vm.mocks. Its
+// text selects the function itself (empty), its state ("mock") or a method.
+@derive(Copy, std.Eq)
+priv enum Effect { Default, Call, Return, Throw }
+priv struct Behavior { effect: Effect = Effect.Default, value: Value = Value {} }
+
+struct Mock {
+    // Heap length at creation. A mock dies with the region that owns it.
+    born: u64,
+    name: str = "vi.fn()",
+    calls: Value,
+    results: Value,
+    order: Value,
+    initial: Behavior,
+    current: Behavior,
+    // Consumed entries stay in front of next until the queue drains.
+    once: Vec<Behavior> = [],
+    next: u64 = 0,
+}
+
+fn Value.is_mock(v: Value) -> bool { v.kind == Kind.Mock && v.text.is_empty() }
+fn Value.callable(v: Value) -> bool { v.kind == Kind.Function || (v.kind == Kind.Mock && v.text != "mock") }
+
+fn vi_source(source: str) -> bool { source == "vitest" || source == "bloodtest" }
+
+fn vi_api(name: str) -> bool {
+    name is "fn" | "isMockFunction" | "mocked" | "clearAllMocks" | "resetAllMocks" | "restoreAllMocks"
+}
+
+priv fn mock_method_name(name: str) -> bool {
+    name is "mockClear" | "mockReset" | "mockRestore" | "mockName" | "getMockName" | "getMockImplementation" |
+        "mockImplementation" | "mockImplementationOnce" | "mockReturnValue" | "mockReturnValueOnce" |
+        "mockThrow" | "mockThrowOnce"
+}
+
+fn Machine.mock_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if base.text.is_empty() {
+        if key == "mock" || mock_method_name(key) { return Value { kind: Kind.Mock, index: base.index, text: key.clone() } }
+        fail Issue { line, message: "Unsupported mock property '$key'" }
+    }
+    if base.text != "mock" { fail Issue { line, message: "Unsupported property '$key' of ${base.text}" } }
+    let state = vm.mocks[base.index]
+    match key {
+        "calls" => state.calls.clone(),
+        "results" => state.results.clone(),
+        "invocationCallOrder" => state.order.clone(),
+        "lastCall" => {
+            let calls = vm.heap[state.calls.index].items
+            if calls.is_empty() { Value {} } else { calls[calls.len() - 1].clone() }
+        },
+        _ => fail Issue { line, message: "Unsupported mock state '$key'" },
+    }
+}
+
+// A mock from an earlier region now refers to something in this one. Keep
+// the current region, just like any other write to shared state.
+priv fn Machine.touch_mock(mut vm: Machine, at: u64) {
+    if vm.mocks[at].born < vm.prior_heap { vm.escaped = true }
+}
+
+// The heap has just been cut back to its prior length.
+fn Machine.release_mocks(mut vm: Machine) {
+    let live = vm.mocks.len()
+    while live > 0 && vm.mocks[live - 1].born >= vm.prior_heap { live -= 1 }
+    vm.mocks.truncate(live)
+}
+
+priv fn Machine.implementation(vm: Machine, p: Program, value: Value, line: u64) -> Behavior fails { Issue } {
+    if value.kind == Kind.Undefined { return Behavior {} }
+    if value.kind == Kind.Function && p.nodes[value.index].op == "async_arrow" {
+        fail Issue { line, message: "Async mock implementations are unsupported" }
+    }
+    let host = value.kind == Kind.Builtin && !(value.text is "vi" | "Math" | "console" | "node.path")
+    if !host && !value.callable() {
+        fail Issue { line, message: "Expected a function as mock implementation, got ${vm.render(value)}" }
+    }
+    Behavior { effect: Effect.Call, value: value.clone() }
+}
+
+priv fn Machine.new_mock(mut vm: Machine, initial: Behavior, line: u64) -> Value fails { Issue } {
+    vm.charge(512, line)?
+    let born = vm.heap.len()
+    let calls = vm.record(Kind.Array, Record {}, line)?
+    let results = vm.record(Kind.Array, Record {}, line)?
+    let order = vm.record(Kind.Array, Record {}, line)?
+    let index = vm.mocks.len()
+    vm.mocks.push(Mock { born, calls, results, order, initial: initial.clone(), current: initial.clone() })
+    Value { kind: Kind.Mock, index }
+}
+
+// Install new arrays. A log saved before the clear keeps its contents.
+priv fn Machine.clear_mock(mut vm: Machine, at: u64, line: u64) fails { Issue } {
+    vm.touch_mock(at)
+    let calls = vm.record(Kind.Array, Record {}, line)?
+    let results = vm.record(Kind.Array, Record {}, line)?
+    let order = vm.record(Kind.Array, Record {}, line)?
+    vm.mocks[at].calls = calls
+    vm.mocks[at].results = results
+    vm.mocks[at].order = order
+}
+
+// The initial implementation is as old as the mock itself.
+priv fn Machine.reset_behavior(mut vm: Machine, at: u64) {
+    let initial = vm.mocks[at].initial.clone()
+    vm.mocks[at].current = initial
+    vm.mocks[at].once.clear()
+    vm.mocks[at].next = 0
+    vm.mocks[at].name = "vi.fn()"
+}
+
+priv fn Machine.each_mock(mut vm: Machine, reset: bool, line: u64) fails { Issue } {
+    for at in 0..vm.mocks.len() {
+        vm.tick(line)?
+        let used = !vm.heap[vm.mocks[at].calls.index].items.is_empty() ||
+            !vm.heap[vm.mocks[at].results.index].items.is_empty() ||
+            !vm.heap[vm.mocks[at].order.index].items.is_empty()
+        if used { vm.clear_mock(at, line)? }
+        if reset { vm.reset_behavior(at) }
+    }
+}
+
+fn Machine.vi_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if name is "vi.clearAllMocks" | "vi.resetAllMocks" | "vi.restoreAllMocks" {
+        if !args.is_empty() { fail Issue { line, message: "$name expects no arguments" } }
+        // Restoring only affects spies, and vi.spyOn is unsupported.
+        if name != "vi.restoreAllMocks" { vm.each_mock(name == "vi.resetAllMocks", line)? }
+        return builtin("vi")
+    }
+    if name == "vi.fn" {
+        if args.len() > 1 { fail Issue { line, message: "vi.fn expects at most one implementation" } }
+        if args.is_empty() { return vm.new_mock(Behavior {}, line)? }
+        if args[0].is_mock() { return args[0].clone() }
+        let initial = vm.implementation(p, args[0], line)?
+        return vm.new_mock(initial, line)?
+    }
+    if args.len() != 1 { fail Issue { line, message: "$name requires one argument" } }
+    if name == "vi.isMockFunction" { return boolean(args[0].is_mock()) }
+    if name == "vi.mocked" { return args[0].clone() }
+    fail Issue { line, message: "Unsupported call '$name'" }
+}
+
+priv fn Machine.program_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) fails { Issue } {
+    let name = target.text
+    let value = if args.is_empty() { Value {} } else { args[0].clone() }
+    let behavior = if name.starts_with("mockImplementation") { vm.implementation(p, value, line)? }
+        else if name.starts_with("mockThrow") { Behavior { effect: Effect.Throw, value } }
+        else { Behavior { effect: Effect.Return, value } }
+    vm.charge(96 + behavior.value.text.len(), line)?
+    vm.touch_mock(target.index)
+    if name.ends_with("Once") { vm.mocks[target.index].once.push(behavior) }
+    else { vm.mocks[target.index].current = behavior }
+}
+
+priv fn Machine.mock_method(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let name = target.text
+    let at = target.index
+    let setter = name.starts_with("mockImplementation") || name.starts_with("mockReturn") || name.starts_with("mockThrow")
+    let limit = if setter || name == "mockName" { 1u64 } else { 0u64 }
+    if args.len() > limit { fail Issue { line, message: "$name received too many arguments" } }
+    if setter { vm.program_mock(p, target, args, line)? }
+    else if name == "mockName" {
+        if args.is_empty() || args[0].kind != Kind.String { fail Issue { line, message: "mockName expects a string" } }
+        vm.charge(args[0].text.len(), line)?
+        vm.touch_mock(at)
+        vm.mocks[at].name = args[0].text.clone()
+    } else if name == "getMockName" {
+        let label = vm.mocks[at].name
+        return string(if label.is_empty() { "vi.fn()" } else { label })
+    } else if name == "getMockImplementation" {
+        // Vitest reports what the next call will run.
+        let queued = vm.mocks[at].next
+        let behavior = if queued < vm.mocks[at].once.len() && vm.mocks[at].once[queued].effect != Effect.Default {
+            vm.mocks[at].once[queued].clone()
+        } else { vm.mocks[at].current.clone() }
+        return match behavior.effect {
+            .Default | .Call => behavior.value.clone(),
+            _ => fail Issue { line, message: "getMockImplementation cannot represent a fixed result" },
+        }
+    } else {
+        vm.clear_mock(at, line)?
+        if name != "mockClear" { vm.reset_behavior(at) }
+        if name == "mockRestore" { return Value {} }
+    }
+    Value { kind: Kind.Mock, index: at }
+}
+
+priv fn Machine.next_behavior(mut vm: Machine, at: u64) -> Behavior {
+    let next = vm.mocks[at].next
+    if next < vm.mocks[at].once.len() {
+        let behavior = vm.mocks[at].once[next].clone()
+        vm.mocks[at].next = next + 1
+        if next + 1 == vm.mocks[at].once.len() {
+            vm.mocks[at].once.clear()
+            vm.mocks[at].next = 0
+        }
+        // An undefined one-time implementation uses up its turn only.
+        if behavior.effect != Effect.Default { return behavior }
+    }
+    vm.mocks[at].current.clone()
+}
+
+priv fn Machine.perform(mut vm: Machine, p: Program, behavior: Behavior, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    match behavior.effect {
+        .Default => Value {},
+        .Return => behavior.value.clone(),
+        .Call => vm.call(p, behavior.value, args, line)?,
+        .Throw => fail Issue { line, message: vm.render(behavior.value), thrown: true, value: .Some(behavior.value.clone()) },
+    }
+}
+
+fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if target.text == "mock" { fail Issue { line, message: "Mock state is not callable" } }
+    if !target.text.is_empty() { return vm.mock_method(p, target, args, line)? }
+    vm.tick(line)?
+    // Mocks can call each other without evaluating an expression.
+    if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+
+    let at = target.index
+    vm.touch_mock(at)
+    for arg in args { vm.charge(arg.text.len(), line)? }
+    vm.charge(3 * 64, line)?
+    let call = vm.record(Kind.Array, Record { items: args.clone() }, line)?
+    let entry = Record { properties: Vec.with_capacity<Property>(2) }
+    entry.append_field("type", string("incomplete"))
+    entry.append_field("value", Value {})
+    let result = vm.record(Kind.Object, move entry, line)?
+    let record = result.index
+    // Hold offsets. The implementation can clear this mock or grow the heap.
+    let calls = vm.mocks[at].calls.index
+    let results = vm.mocks[at].results.index
+    let order = vm.mocks[at].order.index
+    vm.invocations += 1
+    vm.heap[calls].items.push(call)
+    vm.heap[results].items.push(result)
+    vm.heap[order].items.push(number(vm.invocations.to_f64()))
+
+    let behavior = vm.next_behavior(at)
+    let done = try { vm.perform(p, behavior, args, line)? }
+    if done is .Err(e) {
+        // An unsupported operation or exhausted budget is not a JS throw.
+        if e.thrown {
+            let error = e.value.clone() ?? string(e.message)
+            vm.charge(error.text.len(), line)?
+            vm.heap[record].set_field("type", string("throw"))
+            vm.heap[record].set_field("value", error)
+        }
+        fail e.clone()
+    }
+    let value = done?
+    vm.charge(value.text.len(), line)?
+    vm.heap[record].set_field("type", string("return"))
+    vm.heap[record].set_field("value", value.clone())
+    value
+}
+
+@derive(Copy, std.Eq)
+enum MockCheck {
+    Called, Once, Times, With, Last, Nth, Exactly, Before, After,
+    Returned, ReturnedTimes, ReturnedWith, LastReturned, NthReturned,
+}
+
+fn mock_check(name: str) -> Option<MockCheck> {
+    match name {
+        "toHaveBeenCalled" | "toBeCalled" => .Some(MockCheck.Called),
+        "toHaveBeenCalledOnce" => .Some(MockCheck.Once),
+        "toHaveBeenCalledTimes" | "toBeCalledTimes" => .Some(MockCheck.Times),
+        "toHaveBeenCalledWith" | "toBeCalledWith" => .Some(MockCheck.With),
+        "toHaveBeenLastCalledWith" | "lastCalledWith" => .Some(MockCheck.Last),
+        "toHaveBeenNthCalledWith" | "nthCalledWith" => .Some(MockCheck.Nth),
+        "toHaveBeenCalledExactlyOnceWith" => .Some(MockCheck.Exactly),
+        "toHaveBeenCalledBefore" => .Some(MockCheck.Before),
+        "toHaveBeenCalledAfter" => .Some(MockCheck.After),
+        "toHaveReturned" | "toReturn" => .Some(MockCheck.Returned),
+        "toHaveReturnedTimes" | "toReturnTimes" => .Some(MockCheck.ReturnedTimes),
+        "toHaveReturnedWith" | "toReturnWith" => .Some(MockCheck.ReturnedWith),
+        "toHaveLastReturnedWith" | "lastReturnedWith" => .Some(MockCheck.LastReturned),
+        "toHaveNthReturnedWith" | "nthReturnedWith" => .Some(MockCheck.NthReturned),
+        _ => .None,
+    }
+}
+
+// The single place where call matchers compare values.
+priv fn Machine.mock_equal(mut vm: Machine, a: Value, b: Value) -> bool fails { Issue } {
+    let stack: Vec<(u64, u64)> = []
+    deep_equal(vm.heap, vm.locals, a, b, Equality.Loose, mut vm.steps, mut stack)?
+}
+
+priv fn Machine.call_matches(mut vm: Machine, calls: u64, at: u64, args: Vec<Value>, from: u64, line: u64) -> bool fails { Issue } {
+    vm.tick(line)?
+    let call = vm.heap[calls].items[at].clone()
+    if call.kind != Kind.Array || vm.heap[call.index].items.len() != args.len() - from { return false }
+    for i in from..args.len() {
+        let actual = vm.heap[call.index].items[i - from].clone()
+        if !vm.mock_equal(actual, args[i])? { return false }
+    }
+    true
+}
+
+priv fn Machine.result_type(vm: Machine, result: Value) -> str {
+    if result.kind != Kind.Object { return "" }
+    if vm.heap[result.index].property("type") is .Some(i) { return vm.heap[result.index].properties[i].value.text.clone() }
+    ""
+}
+
+priv fn Machine.result_matches(mut vm: Machine, results: u64, at: u64, expected: Value, line: u64) -> bool fails { Issue } {
+    vm.tick(line)?
+    let result = vm.heap[results].items[at].clone()
+    if vm.result_type(result) != "return" { return false }
+    let value = vm.member(result, "value", line)?
+    vm.mock_equal(value, expected)?
+}
+
+priv fn Machine.first_call(vm: Machine, mock: Value) -> f64 {
+    let order = vm.heap[vm.mocks[mock.index].order.index].items
+    if order.is_empty() { 0.0 } else { order[0].number }
+}
+
+priv fn Machine.mock_count(vm: Machine, name: str, value: Value, minimum: f64, line: u64) -> f64 fails { Issue } {
+    if value.kind != Kind.Number || value.number.is_nan() || value.number.is_infinite() ||
+        value.number.trunc() != value.number || value.number < minimum {
+        fail Issue { line, message: "$name requires an integer of at least ${number_text(minimum)}, got ${vm.render(value)}" }
+    }
+    value.number
+}
+
+fn Machine.mock_assertion(mut vm: Machine, check: MockCheck, target: Value, actual: Value, args: Vec<Value>, line: u64) fails { Issue } {
+    let name = target.text
+    if !actual.is_mock() { fail Issue { line, message: "$name requires a mock function, got ${vm.render(actual)}" } }
+    let size = args.len()
+    let valid = match check {
+        .Called | .Once | .Returned => size == 0,
+        .Times | .ReturnedTimes | .ReturnedWith | .LastReturned => size == 1,
+        .NthReturned => size == 2,
+        .Before | .After => size == 1 || size == 2,
+        .Nth => size >= 1,
+        .With | .Last | .Exactly => true,
+    }
+    if !valid { fail Issue { line, message: "Invalid number of arguments for $name" } }
+
+    // Matching cannot run user code. Read single entries from both logs in
+    // place, since copying them would make repeated assertions quadratic.
+    let calls = vm.mocks[actual.index].calls.index
+    let results = vm.mocks[actual.index].results.index
+    let count = vm.heap[calls].items.len()
+    let ended = vm.heap[results].items.len()
+    let pass = match check {
+        .Called => count > 0,
+        .Once => count == 1,
+        .Times => count.to_f64() == vm.mock_count(name, args[0], 0.0, line)?,
+        .With | .Exactly => (check == MockCheck.With || count == 1) && for i in 0..count {
+            if vm.call_matches(calls, i, args, 0, line)? { break true }
+        } else { false },
+        .Last => count > 0 && vm.call_matches(calls, count - 1, args, 0, line)?,
+        .Nth => {
+            let n = vm.mock_count(name, args[0], 1.0, line)?
+            n <= count.to_f64() && vm.call_matches(calls, n.to_u64() - 1, args, 1, line)?
+        },
+        .Before | .After => {
+            if !args[0].is_mock() { fail Issue { line, message: "$name requires another mock function" } }
+            if size == 2 && args[1].kind != Kind.Boolean { fail Issue { line, message: "$name expects a boolean flag" } }
+            let first = vm.first_call(if check == MockCheck.Before { actual } else { args[0] })
+            let second = vm.first_call(if check == MockCheck.Before { args[0] } else { actual })
+            if first == 0.0 { size == 2 && !args[1].truth() } else { second != 0.0 && first < second }
+        },
+        .Returned | .ReturnedTimes => {
+            // Like Vitest, count a call that is still running.
+            let returned = 0u64
+            vm.spend_steps(ended, line)?
+            for i in 0..ended { if vm.result_type(vm.heap[results].items[i]) != "throw" { returned += 1 } }
+            if check == MockCheck.Returned { returned > 0 }
+            else { returned.to_f64() == vm.mock_count(name, args[0], 0.0, line)? }
+        },
+        .ReturnedWith => for i in 0..ended {
+            if vm.result_matches(results, i, args[0], line)? { break true }
+        } else { false },
+        .LastReturned => ended > 0 && vm.result_matches(results, ended - 1, args[0], line)?,
+        .NthReturned => {
+            let n = vm.mock_count(name, args[0], 1.0, line)?
+            n <= ended.to_f64() && vm.result_matches(results, n.to_u64() - 1, args[1], line)?
+        },
+    }
+    if pass != (target.number == 1.0) { return }
+    let expected: Vec<str> = []
+    for arg in args { expected.push(vm.render(arg)) }
+    let op = if target.number == 1.0 { "not.$name" } else { name.clone() }
+    let state = vm.mocks[actual.index]
+    let received = if check is .Returned | .ReturnedTimes | .ReturnedWith | .LastReturned | .NthReturned {
+        "results: ${vm.render(state.results)}"
+    } else { "calls: ${vm.render(state.calls)}" }
+    fail Issue { line, message: "expected ${state.name} $op(${std.text.join(expected, ", ")}), received $count $received", thrown: true }
+}
+
+// Hybrid mode can only pick an engine before any module runs. Accept a file
+// that uses vi if every reference to it is a direct call this engine has, and
+// if its assertions, promises and mock methods stay inside the subset.
+priv fn known_matcher(name: str) -> bool {
+    mock_check(name).is_some() || name is "not" | "toBe" | "toEqual" | "toStrictEqual" | "toThrow" |
+        "toBeTruthy" | "toBeFalsy" | "toBeNull" | "toBeDefined" | "toBeUndefined" | "toBeNaN" |
+        "toHaveLength" | "toContain" | "toBeLessThan" | "toBeGreaterThan" |
+        "toBeLessThanOrEqual" | "toBeGreaterThanOrEqual"
+}
+
+priv fn names_call(nodes: Vec<Node>, id: u64, name: str) -> bool {
+    let n = nodes[id]
+    n.op == "call" && nodes[n.children[0]].op == "id" && nodes[n.children[0]].text == name
+}
+
+// Await only accepts Promise.resolve(value) and Promise.reject(reason).
+priv fn settled_promise(nodes: Vec<Node>, id: u64) -> bool {
+    let n = nodes[id]
+    if n.op != "call" || n.children.len() != 2 { return false }
+    let member = nodes[n.children[0]]
+    member.op == "get" && (member.text is "resolve" | "reject") &&
+        nodes[member.children[0]].op == "id" && nodes[member.children[0]].text == "Promise"
+}
+
+fn mocks_supported(p: Program) -> bool {
+    let names = Set.new<str>()
+    let _ = names.insert("vi")
+    let used = false
+    for m in p.modules {
+        for imp in m.imports {
+            if imp.index != std.u64.MAX || imp.name != "vi" { continue }
+            used = true
+            let _ = names.insert(imp.local.clone())
+        }
+        // Another module could then use vi under any name.
+        for item in m.exports { if names.contains(item.local) { return false } }
+    }
+    let seen = 0u64
+    for n in p.nodes { if n.op == "id" && names.contains(n.text) { seen += 1 } }
+    if !used && seen == 0 { return true }
+
+    let direct = 0u64
+    let promises = 0u64
+    let awaited = 0u64
+    for n in p.nodes {
+        if n.op == "id" && n.text == "Promise" { promises += 1 }
+        if n.op == "unary" && n.text == "await" {
+            if !settled_promise(p.nodes, n.children[0]) { return false }
+            awaited += 1
+        }
+        if n.op == "call" && p.nodes[n.children[0]].op == "get" &&
+            (p.nodes[n.children[0]].text is "fn" | "mockImplementation" | "mockImplementationOnce") {
+            for arg in n.children { if p.nodes[arg].op == "async_arrow" { return false } }
+        }
+        if n.op != "get" { continue }
+        if n.text is "mockResolvedValue" | "mockResolvedValueOnce" | "mockRejectedValue" | "mockRejectedValueOnce" |
+            "mockReturnThis" | "withImplementation" { return false }
+        let base = p.nodes[n.children[0]]
+        if base.op == "id" {
+            if names.contains(base.text) {
+                if !vi_api(n.text) { return false }
+                direct += 1
+            }
+            if base.text == "expect" { return false }
+        }
+        if base.op == "get" && base.text == "mock" && (n.text is "contexts" | "instances" | "settledResults") { return false }
+        let subject = if base.op == "get" && base.text == "not" { base.children[0] } else { n.children[0] }
+        if names_call(p.nodes, subject, "expect") && !known_matcher(n.text) { return false }
+    }
+    direct == seen && promises == awaited
+}
+
+test "hybrid preflight accepts only programs inside the mock subset" {
+    let accepted = [
+        "test('x', () => expect(1).toMatchObject({}));",
+        "import {vi} from 'vitest'; const f = vi.fn(() => 1); expect(f).not.toHaveBeenCalled();",
+        "import {vi as v} from 'vitest'; v.fn().mockReturnValueOnce(1).mock.calls; v.clearAllMocks();",
+        "vi.fn(); test('x', async () => { await Promise.resolve(1); });",
+    ]
+    for source in accepted {
+        let p = parse_file(source, true)?
+        assert mocks_supported(p)
+    }
+    let declined = [
+        "vi.spyOn({}, 'a');", "vi.useFakeTimers();", "vi['fn']();", "const {fn} = vi;", "const v = vi;",
+        "import {vi as v} from 'vitest'; v.mock('./a');", "import {vi as v} from 'vitest'; const w = v;",
+        "import {vi} from 'vitest'; export {vi};", "export {vi as mocker} from 'vitest';",
+        "vi.fn().mockResolvedValue(1);", "vi.fn().mockRejectedValueOnce(1);", "vi.fn().mockReturnThis();",
+        "vi.fn().withImplementation(() => 1, () => {});", "vi.fn(async () => 1);",
+        "vi.fn().mockImplementationOnce(async () => 1);", "vi.fn(() => Promise.resolve(1));",
+        "const f = vi.fn(); test('x', async () => { await f(); });", "vi.fn().mock.contexts;",
+        "vi.fn().mock.settledResults;", "expect(vi.fn()).toHaveBeenCalledWith(expect.any(Number));",
+        "expect(vi.fn()).toHaveResolved();", "vi.fn(); expect({}).not.toMatchObject({a: 1});",
+    ]
+    for source in declined {
+        let p = parse_file(source, true)?
+        assert !mocks_supported(p)
+    }
+}

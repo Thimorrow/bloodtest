@@ -36,6 +36,28 @@ class Hybrid(unittest.TestCase):
         self.assertEqual(len(r["errors"]), failed, r)
         return r
 
+    def test_vitest_namespace_uses_the_right_mock_engine(self):
+        self.js.write_text("""
+          import * as v from 'vitest';
+          v.test('mock', () => {
+            const add = v.vi.fn(x => x + 1);
+            v.expect(add(2)).toBe(3);
+            v.expect(add).toHaveBeenCalledWith(2);
+          });
+        """)
+        self.jsc.write_text("""
+          import * as v from 'vitest';
+          v.test('spy', () => {
+            const x = {inc: n => n+1};
+            const spy = v.vi.spyOn(x, 'inc');
+            v.expect(x.inc(3)).toBe(4);
+            v.expect(spy).toHaveBeenCalledOnce();
+          });
+        """)
+        r = self.report(2, 0)
+        self.assertEqual(r["bloodjs_files"], [str(self.js)])
+        self.assertEqual(r["jsc_files"], [str(self.jsc)])
+
     def test_dependency_changes_engine_before_execution(self):
         dep = self.root / "lib.ts"
         self.js.write_text('import {n} from "./lib"; test("plain", () => expect(n).toBe(5));')
