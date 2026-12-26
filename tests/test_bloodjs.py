@@ -51,6 +51,26 @@ class BloodJS(unittest.TestCase):
         self.assertIsInstance(data["logs"], list)
         return data
 
+    def test_uninitialized_let_and_number_constants(self):
+        self.write("entry.ts", """
+            let x: number, y = 2;
+            console.log(x, y, Number.isNaN(Number.NaN), Number.POSITIVE_INFINITY,
+                        Number.NEGATIVE_INFINITY, Number.MIN_VALUE > 0,
+                        Number.MAX_VALUE < Infinity, 1 + Number.EPSILON > 1,
+                        Number.MIN_SAFE_INTEGER + Number.MAX_SAFE_INTEGER);
+            for (let i; i === undefined; i = 3) { x = y + 1; }
+            console.log(x);
+        """)
+        result = self.cli("bloodrun", "./entry.ts")
+        self.assertEqual(result.stdout, "undefined 2 true Infinity -Infinity true true true 0\n3\n")
+        self.cli("bloodpack", "./entry.ts", "-o", "./bundle.mjs")
+        if NODE:
+            self.assertEqual(result.stdout, self.cli(NODE, "./bundle.mjs").stdout)
+        self.assertIn("before initialization",
+                      self.cli("bloodjs", "-e", "console.log(x); let x;", fails=True).stderr)
+        self.cli("bloodjs", "-e", "const x;", fails=True)
+        self.cli("bloodjs", "-e", "let {x};", fails=True)
+
     def test_eval_and_node_parity(self):
         code = """
             const row = {label: "sum", items: [2, 3, 5], active: true};
@@ -260,7 +280,7 @@ class BloodJS(unittest.TestCase):
             "const n = 1; n += 1;",
             "const n = 1; const n = 2;",
             "const x = 1; -" + "(" * 150 + "x" + ")" * 150,
-            "console.log(/abc/g);",
+            "console.log(/abc/gg);",
         ):
             with self.subTest(code=code[:40]):
                 r = self.cli("bloodjs", "-e", code, fails=True)

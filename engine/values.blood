@@ -25,14 +25,30 @@ fn Kind.name(k: Kind) -> str {
 // pointers into a Vec that may grow during a nested call.
 struct Value {
     kind: Kind = Kind.Undefined,
+    flags: RegexFlags = RegexFlags {},
     text: str = "",
     number: f64 = 0.0,
     index: u64 = 0,
     scope: u64 = 0,
 }
 struct Property { name: str, value: Value }
+// Only wide scopes, wide objects and keyed collections need a hash
+// table. Keep the table itself out of every small arena entry.
+struct NameIndex { tables: Vec<Map<str, u64>> = [] }
+
+fn NameIndex.is_empty(index: NameIndex) -> bool { index.tables.is_empty() }
+fn NameIndex.lookup(index: NameIndex, name: str) -> Option<u64> {
+    if index.tables.is_empty() { return .None }
+    index.tables[0].lookup(name)
+}
+fn NameIndex.contains(index: NameIndex, name: str) -> bool { index.lookup(name).is_some() }
+fn NameIndex.insert(mut index: NameIndex, move name: str, offset: u64) {
+    if index.tables.is_empty() { index.tables = [Map.new<str, u64>()] }
+    index.tables[0].insert(name, offset)
+}
+
 struct Record {
-    fields: Map<str, u64> = Map.new(),
+    fields: NameIndex = NameIndex {},
     properties: Vec<Property> = [],
     items: Vec<Value> = [],
     keys: Vec<Value> = [],
@@ -54,6 +70,7 @@ fn Record.set_field(mut r: Record, name: str, move value: Value) {
     }
     r.append_field(name, move value)
 }
+@inline(always)
 fn Record.append_field(mut r: Record, name: str, move value: Value) {
     let i = r.properties.len()
     r.properties.push(Property { name: name.clone(), value })
@@ -67,7 +84,7 @@ struct Scope {
     parent: u64,
     head: u64 = std.u64.MAX,
     size: u64 = 0,
-    index: Map<str, u64> = Map.new(),
+    index: NameIndex = NameIndex {},
 }
 struct Case { name: str, callback: Value, args: Vec<Value> = [] }
 @derive(Copy)
@@ -80,6 +97,7 @@ struct Machine {
     // End of the arena prefix that can be referenced by a closure.
     captured: u64 = 0,
     argument_pool: Vec<Vec<Value>> = [],
+    empty_properties: Vec<Vec<Property>> = [],
     heap: Vec<Record> = [],
     cases: Vec<Case> = [],
     logs: Vec<str> = [],
@@ -99,8 +117,11 @@ struct Machine {
     identity: u64 = 0,
 }
 
+@inline(always)
 fn number(n: f64) -> Value { Value { kind: Kind.Number, number: n } }
+@inline(always)
 fn boolean(b: bool) -> Value { Value { kind: Kind.Boolean, number: if b { 1.0 } else { 0.0 } } }
+@inline(always)
 fn string(s: str) -> Value { Value { kind: Kind.String, text: s.clone() } }
 fn builtin(s: str) -> Value { Value { kind: Kind.Builtin, text: s.clone() } }
 fn Value.nullish(v: Value) -> bool { v.kind == Kind.Undefined || v.kind == Kind.Null }
@@ -150,15 +171,18 @@ fn number_text(n: f64) -> str {
     out
 }
 fn Value.display(v: Value) -> str {
+    if v.kind == Kind.Pattern { return "/${v.text}/${v.flags.names()}" }
     if v.kind == Kind.Number { return number_text(v.number) }
     if v.kind == Kind.String { return v.text.clone() }
     if v.kind == Kind.Error { return "Error: ${v.text}" }
     if v.kind == Kind.Boolean { return if v.truth() { "true" } else { "false" } }
     v.kind.name()
 }
+@inline(always)
 fn Value.primitive(v: Value) -> bool {
     v.kind == Kind.Number || v.kind == Kind.Boolean || v.kind == Kind.String || v.kind == Kind.Null || v.kind == Kind.Undefined
 }
+@inline(always)
 fn Value.same(a: Value, b: Value, object_is: bool) -> bool {
     if a.kind != b.kind { return false }
     if a.kind == Kind.Number && object_is {
@@ -170,6 +194,7 @@ fn Value.same(a: Value, b: Value, object_is: bool) -> bool {
     a.text == b.text && a.number == b.number && a.index == b.index && a.scope == b.scope
 }
 
+@inline(always)
 fn Machine.charge(mut vm: Machine, n: u64, line: u64) fails { Issue } {
     if vm.bytes < n { vm.bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
     vm.bytes -= n
@@ -182,6 +207,7 @@ fn Machine.spend_steps(mut vm: Machine, count: u64, line: u64) fails { Issue } {
     vm.steps -= count
 }
 
+@inline(always)
 fn Machine.tick(mut vm: Machine, line: u64) fails { Issue } {
     if vm.steps == 0 { fail Issue { line, message: "BloodJS execution limit exceeded" } }
     vm.steps -= 1
@@ -221,11 +247,18 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
     }
     "{${std.text.join(parts, ", ")}}"
 }
-fn deep_equal(heap: Vec<Record>, a: Value, b: Value, strict: bool, mut budget: u64, mut stack: Vec<(u64, u64)>) -> bool fails { Issue } {
+@derive(Copy, std.Eq)
+enum Equality { Loose, Strict, Node }
+
+fn deep_equal(heap: Vec<Record>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>) -> bool fails { Issue } {
+    let strict = mode != Equality.Loose
     if budget == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
     budget -= 1
     if a.kind != b.kind { return false }
-    if a.kind == Kind.Pattern || a.kind == Kind.Error { return a.text == b.text }
+    if a.kind == Kind.Pattern {
+        return a.text == b.text && a.flags == b.flags && (mode != Equality.Node || heap[a.index].items[0].same(heap[b.index].items[0], true))
+    }
+    if a.kind == Kind.Error { return a.text == b.text }
     if a.kind != Kind.Object && a.kind != Kind.Array && a.kind != Kind.Set && a.kind != Kind.Map { return a.same(b, true) }
     // Track ancestors only. Sharing a noncyclic child need not be identical.
     for pair in stack {
@@ -246,8 +279,8 @@ fn deep_equal(heap: Vec<Record>, a: Value, b: Value, strict: bool, mut budget: u
                 if budget == 0 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
                 budget -= 1
                 if used[i] { continue }
-                if a.kind == Kind.Map && !deep_equal(heap, x.keys[j], y.keys[i], strict, mut budget, mut stack)? { continue }
-                if deep_equal(heap, x.items[j], y.items[i], strict, mut budget, mut stack)? {
+                if a.kind == Kind.Map && !deep_equal(heap, x.keys[j], y.keys[i], mode, mut budget, mut stack)? { continue }
+                if deep_equal(heap, x.items[j], y.items[i], mode, mut budget, mut stack)? {
                     used[i] = true
                     while start < used.len() && used[start] { start += 1 }
                     break true
@@ -258,14 +291,14 @@ fn deep_equal(heap: Vec<Record>, a: Value, b: Value, strict: bool, mut budget: u
         return true
     }
     for i in 0..x.items.len() {
-        if !deep_equal(heap, x.items[i], y.items[i], strict, mut budget, mut stack)? { return false }
+        if !deep_equal(heap, x.items[i], y.items[i], mode, mut budget, mut stack)? { return false }
     }
     for prop in x.properties {
         let .Some(i) = y.property(prop.name) else {
             if !strict && prop.value.kind == Kind.Undefined { continue }
             return false
         }
-        if !deep_equal(heap, prop.value, y.properties[i].value, strict, mut budget, mut stack)? { return false }
+        if !deep_equal(heap, prop.value, y.properties[i].value, mode, mut budget, mut stack)? { return false }
     }
     if !strict {
         for prop in y.properties {
@@ -293,8 +326,8 @@ fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Va
         if op == "<=" { return boolean(a.text <= b.text) }
         if op == ">=" { return boolean(a.text >= b.text) }
     }
-    let x = a.numeric(line)?
-    let y = b.numeric(line)?
+    let x = if a.kind == Kind.Number { a.number } else { a.numeric(line)? }
+    let y = if b.kind == Kind.Number { b.number } else { b.numeric(line)? }
     if op == "+" { return number(x + y) }
     if op == "-" { return number(x - y) }
     if op == "*" { return number(x * y) }

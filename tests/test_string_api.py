@@ -39,6 +39,95 @@ class StringAPI(unittest.TestCase):
         if fragment:
             self.assertIn(fragment, proc.stderr)
 
+    def test_last_index_of_with_utf16_positions(self):
+        out = self.assert_matches_node("""
+            const s = "a😀😄a😀";
+            for (const pos of [undefined, NaN, -Infinity, -2, 0, 1, 2, 3, 5, 6, 7, Infinity]) {
+                console.log(s.lastIndexOf("😀", pos), s.lastIndexOf("", pos),
+                            s.lastIndexOf("a😀", pos), s.lastIndexOf("😄a", pos));
+            }
+            console.log("aaaaa".lastIndexOf("aa", 1), "abc".lastIndexOf("x"));
+        """)
+        self.assertEqual(out.splitlines()[0], "6 8 5 3")
+        self.assertEqual(out.splitlines()[-1], "1 -1")
+        self.assert_rejected('"x".lastIndexOf({})')
+
+    def test_english_collation(self):
+        out = self.assert_matches_node("""
+            const options = {numeric:true, sensitivity:"base"};
+            const names = ["zz", "A", "B", "a", "Z", "aA", "Aa", "-"];
+            console.log(names.sort((a,b) => a.localeCompare(b, "en-US")).join(","));
+            console.log("file2".localeCompare("file10"), "a2".localeCompare("A02", "en", options),
+                        "A2".localeCompare("a10", undefined, options),
+                        "a01-0".localeCompare("a1-2", undefined, options));
+            console.log("2".localeCompare("10000000000000000000000", "en", options));
+        """)
+        self.assertEqual(out.splitlines(), ["-,a,A,aA,Aa,B,Z,zz", "1 0 -1 -1", "-1"])
+        for expr in ['"f".localeCompare("g", "fr")', '"a".localeCompare("à")',
+                     '"a".localeCompare("A", "en", {caseFirst:"upper"})']:
+            self.assert_rejected(expr, "localeCompare")
+
+    def test_regexp_flags_cursor_and_replacements(self):
+        actual = self.assert_matches_node(r"""
+            const r = /[a-z]\w*/ig, other = r;
+            console.log(r.source, r.flags, r.global, r.ignoreCase, r.sticky);
+            for (let i=0; i<3; i++) console.log(other.test("a1 !BC_2"), r.lastIndex);
+            r.lastIndex = 5.7;
+            console.log(r.test("x!y! A"), r.lastIndex);
+            r.lastIndex = Infinity;
+            console.log(r.test("xyz"), r.lastIndex);
+            r.lastIndex = 4;
+            console.log("one two".replace(r, "*"), r.lastIndex);
+            r.lastIndex = 5;
+            console.log("abc1,ABC2".split(r).join("-"), r.lastIndex);
+            const y = /a/y;
+            console.log(y.test("baa"), y.lastIndex);
+            y.lastIndex = 1;
+            console.log("baa".replace(y, "_"), y.lastIndex, y.test("baa"), y.lastIndex);
+            console.log("0102".replaceAll(/\d/g, "."), "bab".replace(/a*/g, "x"),
+                        "abac".replace(/a/gy, "x"), "ABC\ncat".replace(/^cat$/im, "ok"));
+            console.log(/\bword\b/i.test("_word"), /\Boo\B/.test("food"),
+                        /[^\dA-Z_]/i.test("a0_"), /[\S\s]/.test("\n"), /\D/.test("1a"));
+        """)
+        self.assertIn("true 2\ntrue 8\nfalse 0\n", actual)
+        self.assertIn(".... xbxxbx xbac ABC\nok", actual)
+
+    def test_regexp_unicode_input_and_zero_length(self):
+        actual = self.assert_matches_node(r"""
+            for (const re of [/./g, /./gu]) {
+                for (let i=0; i<4; i++) console.log(re.test("😄x"), re.lastIndex);
+            }
+            const r = /a*/g;
+            console.log(r.test("x"), r.lastIndex, r.test("x"), r.lastIndex);
+            console.log("a😄b".replace(/./gu, "x"), "é&🧪".replace(/&/g, "and"));
+            console.log("😄a\u00a0ü2".split(/[\s\d]/u).length);
+            console.log("a😄b".replace(/x*/gu, "_"), "a😄b".split(/x*/u).join("/"));
+            console.log(/a.b/s.test("a\u2028b"), /^b/m.test("a\u2029b"),
+                        /a.b/.test("a\u2028b"), /\s/.test("\uFEFF"), /\S/.test("ä"));
+            console.log(/s/iu.test("ſ"), /k/iu.test("K"), /\w/iu.test("ſ"), /s/i.test("ſ"));
+        """)
+        self.assertIn("xxx éand🧪\n", actual)
+        self.assertIn("_a_😄_b_ a/😄/b\n", actual)
+        self.assert_rejected('"😄".split(/x*/)', "surrogate")
+        for invalid in ["/a/gig", "/a/q", "/a/1", r"/\-/u", r"/[\w-z]/", r"/[a-\d]/"]:
+            self.assert_rejected(invalid)
+
+    def test_regexp_literals_survive_bundling(self):
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp) / "entry.ts"
+            out = Path(tmp) / "out.mjs"
+            src.write_text(r"""
+                import assert from "node:assert/strict";
+                const r = /\d+[a-z]/ig;
+                assert.match("123A", r);
+                assert.notDeepStrictEqual({r}, {r: /\d+[a-z]/gi});
+                console.log(r.flags, r.lastIndex);
+            """)
+            self.assertEqual(self.cli("bloodjs", src).stdout, "gi 4\n")
+            self.cli("bloodpack", src, "-o", out)
+            if NODE:
+                self.assertEqual(self.cli(NODE, out).stdout, "gi 4\n")
+
     def test_split_strings_and_limits_parity(self):
         out = self.assert_matches_node(r"""
             const show = arr => console.log(arr.length + ":" + arr.map(s => "<" + s + ">").join("|"));
@@ -324,11 +413,11 @@ class StringAPI(unittest.TestCase):
         for code in (
             '"abc".split(/a|b/)',
             '"abc".split(/(a)/)',
-            '"abc".split(/\\d+/)',
-            '"abc".split(/[\\w]+/)',
+            '"abc".split(/\\p+/)',
+            '"abc".split(/[\\k]+/)',
             '"abc".split(/[\\s-a]/)',
             '"abc".split(/[a-\\s]/)',
-            '"abc".split(/a+/, 0); "é".split(/\\s+/, 0)',
+            '"abc".split(/a+/, 0); "é".split(/\\s+/gg, 0)',
             '"a b".split(/é/)',
             '"abc".split(1)',
             '"abc".split(null)',

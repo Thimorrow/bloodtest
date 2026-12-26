@@ -33,6 +33,40 @@ class ArrayAPI(unittest.TestCase):
         if NODE:
             self.assertEqual(output, self.cli(NODE, "-e", source).stdout)
 
+    def test_array_iterators_and_reverse_search(self):
+        self.parity("""
+            const xs = ["a", "b", "a", undefined, "a"];
+            const it = xs.entries();
+            console.log(it.next().value.join(":"));
+            xs[1] = "changed";
+            xs.push("z");
+            for (const [i, x] of it) console.log(i, x);
+            xs.push("later");
+            console.log(it.next().done, [...xs.keys()].join(","), [...xs.values()].join("/"));
+            console.log(xs.lastIndexOf("a"), xs.lastIndexOf("a", -4),
+                        xs.lastIndexOf("a", undefined), xs.lastIndexOf("a", -Infinity),
+                        xs.lastIndexOf("a", Infinity), xs.lastIndexOf(), [NaN].lastIndexOf(NaN));
+            console.log(xs[-1], xs[1.2], xs["00"], "abc"[-1], "abc"[1.5]);
+        """, [
+            "0:a", "1 changed", "2 a", "3 undefined", "4 a", "5 z",
+            "true 0,1,2,3,4,5,6 a/changed/a//a/z/later", "4 2 0 -1 4 3 -1",
+            "undefined undefined undefined undefined undefined",
+        ])
+
+    def test_nested_callbacks_reuse_arguments_safely(self):
+        self.parity("""
+            const out = Array.from({length: 4}, (x, i) => [i, i+1].map((v,j,arr) => {
+                return () => v + j + arr[0];
+            }));
+            console.log(out.map(row => row.map(f => f()).join("/")).join(","));
+            const keys = [];
+            for (const {b: label, a} of [{a:1,b:2}, {b:4,a:3}, {b:6}]) {
+                keys.push(() => label + "/" + a);
+            }
+            console.log(keys.map(read => read()).join(","));
+            console.log([1, 2, 3].reduce((s, v, i, a) => s+v+i+a[0], 0));
+        """, ["0/2,2/4,4/6,6/8", "2/1,4/3,6/undefined", "12"])
+
     def test_array_offsets_identity_and_shallow_copies(self):
         self.parity("""
             const item = {id: 1};
