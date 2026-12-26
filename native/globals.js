@@ -1,3 +1,8 @@
+// Match esbuild's fallback keys on engines without explicit resource management.
+for (const name of ["dispose", "asyncDispose"])
+  if (!(name in Symbol))
+    Object.defineProperty(Symbol, name, { value: Symbol.for("Symbol." + name) });
+
 function installEncoding() {
   function lazy(name, create) {
     if (name in globalThis) return;

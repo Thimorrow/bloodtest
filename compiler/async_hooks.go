@@ -11,9 +11,14 @@ func asyncHooksModule(name string) bool {
 	return name == "node:async_hooks" || name == "async_hooks"
 }
 
-// Native await bypasses Promise.prototype.then. Keep all other syntax at
-// ESNext, but expose continuations in this graph as Promise reactions.
+// The JavaScriptCore versions we target don't all parse using declarations.
+// Apply this to leaf transforms, linked modules and both bundle passes.
+var jscFeatures = map[string]bool{"using": false}
+
+// Native await bypasses Promise.prototype.then. Also expose continuations
+// in this graph as Promise reactions.
 var asyncFeatures = map[string]bool{
+	"using":       false,
 	"async-await": false, "async-generator": false, "for-await": false,
 }
 

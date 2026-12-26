@@ -258,9 +258,14 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 		}
 		points[i] = api.EntryPoint{InputPath: entry, OutputPath: strconv.Itoa(i)}
 	}
+	// A nil override still marks the first pass for async_hooks below.
+	features := supported
+	if features == nil {
+		features = jscFeatures
+	}
 	out := api.Build(api.BuildOptions{
 		Plugins:             plugins,
-		Supported:           supported,
+		Supported:           features,
 		JSX:                 api.JSXAutomatic,
 		EntryPointsAdvanced: points, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", TsconfigRaw: "{}",

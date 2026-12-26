@@ -151,7 +151,7 @@ func transform(path, src string) result {
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
 			Sourcefile: path, Loader: loader, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
-			Define: define, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
+			Define: define, Supported: jscFeatures, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 		})
 		if messages := append(r.Errors, r.Warnings...); len(messages) != 0 {
@@ -166,7 +166,7 @@ func transform(path, src string) result {
 		Stdin: &api.StdinOptions{Contents: src, Sourcefile: path, Loader: loader},
 		JSX:   api.JSXAutomatic,
 		Write: false, Metafile: true, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
-		Define: define,
+		Define: define, Supported: jscFeatures,
 		Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 		LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 	}
