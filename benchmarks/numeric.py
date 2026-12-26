@@ -67,7 +67,10 @@ def validate(name, proc, fault):
             if not re.search(rf"(?m)^[ \t]*{re.escape(line)}[ \t]*$", output):
                 raise ValueError(f"missing {line!r}")
         failures = re.findall(r"(?m)^\(fail\) (reduction \d+)(?: \[.*\])?$", output)
-        if fault and output.count("expect(received).toBe(expected)") != failed:
+        # GitHub Actions emits a second copy of each error in a workflow
+        # annotation. Count only the original diagnostic lines.
+        diagnostics = re.findall(r"(?m)^error: expect\(received\)\.toBe\(expected\)$", output)
+        if len(diagnostics) != failed:
             raise ValueError("unexpected failure reason")
         lines = output.splitlines()
     else:
