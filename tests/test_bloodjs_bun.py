@@ -105,7 +105,7 @@ class BloodBunMocks(unittest.TestCase):
         report = self.check("""
             test("wrong", () => { const f = mock(() => 8); f(); expect(f).toHaveReturnedWith(7); });
             test("implementation", () => { mock(() => { throw Error("broken"); })(); });
-            test("async", () => mock(async () => 1));
+            test("async", () => mock(async () => { await Promise.resolve(1); return 1; }));
             test("invalid spy", () => spyOn({field: 2}, "field"));
             test("invalid module", () => mock.module("./absent", () => ({})));
             test("following", () => expect(true).toBeTruthy());
@@ -138,7 +138,7 @@ class BloodBunMocks(unittest.TestCase):
             test("wrong type", () => expect([2]).toEqual([expect.any(String)]));
             test("wrong negation", () => expect(3).not.toBeOdd());
             test("invalid bound", () => expect(5).not.toBeWithin(1));
-            test("capability", () => expect(() => mock(async () => 1)).toThrow(/unsupported/));
+            test("capability", () => expect(() => mock(async () => { await Promise.resolve(1); return 1; })).toThrow(/unsupported/));
         """, 2, 4)
         for index, name in enumerate(("wrong type", "wrong negation", "invalid bound", "capability")):
             self.assertIn(name + ":", data["errors"][index])

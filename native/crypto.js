@@ -70,10 +70,15 @@ function createCrypto(hmac, timingSafe, binary) {
       "-" + s.slice(16, 20) + "-" + s.slice(20);
   }
 
+  // Advertise only digests implemented by this native bridge. Callers may
+  // freely modify the array returned by getHashes without changing support.
+  const hashNames = ["sha1", "sha224", "sha256", "sha384", "sha512"];
+  function getHashes() { return hashNames.slice(); }
+
   function hashName(name) {
     if (typeof name !== "string") throw TypeError("Expected a digest name");
     name = name.toLowerCase().replace(/^sha-/, "sha");
-    if (!["sha1", "sha224", "sha256", "sha384", "sha512"].includes(name))
+    if (!hashNames.includes(name))
       throw Error("Unsupported digest: " + name);
     return name;
   }
@@ -188,7 +193,7 @@ function createCrypto(hmac, timingSafe, binary) {
   }
 
   return {
-    createHash, createHmac, timingSafeEqual, getRandomValues, randomBytes,
+    getHashes, createHash, createHmac, timingSafeEqual, getRandomValues, randomBytes,
     randomFillSync, randomUUID, subtle, webcrypto,
   };
 }

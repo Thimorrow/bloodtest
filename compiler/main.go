@@ -277,18 +277,28 @@ func transform(path, src string) (transformed result) {
 	if strings.Contains(src, "@rstest/core") && strings.Contains(src, "with") && strings.Contains(src, "importActual") {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{rstestAttributes(), moduleEdges(path)}
-	} else if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() || (config != nil && config.hooks != nil) || nativeJest.Load().modules() {
+	} else if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() || (config != nil && (config.hooks != nil || config.Lingui)) || nativeJest.Load().modules() {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{moduleEdges(path)}
 	}
 	out := buildModule(options)
-	if out.ok && config.externalDependency(path) && strings.Contains(out.code, "__toESM") {
+	external := config.externalDependency(path) || config == nil && nativeJest.Load() == nil && strings.Contains(path, "/node_modules/")
+	if out.ok && external && strings.Contains(out.code, "__toESM") {
 		out, probes = externalDefaults(path, out, probes)
 	}
 	return withProbes(out, probes)
 }
 
 func buildModule(options api.BuildOptions) result {
+	// Template require() expressions otherwise use the process working
+	// directory. Give esbuild the importer's own base and keep every
+	// matching file external so the VM can load each independently.
+	if options.Bundle && options.Stdin != nil && filepath.IsAbs(options.Stdin.Sourcefile) {
+		input := *options.Stdin
+		input.ResolveDir = filepath.Dir(input.Sourcefile)
+		options.Stdin = &input
+		options.External = []string{"*"}
+	}
 	built := buildViteModule(options)
 	var markers *awaitMarkers
 	if options.Stdin != nil && needsTopLevelAwait(built.Errors) {
@@ -310,8 +320,17 @@ func buildModule(options api.BuildOptions) result {
 	// ESM imports become require() calls in the output. The original edges
 	// identify optional CommonJS loads. Static imports always take priority.
 	deferred := make(map[string]bool)
+	var computed map[string]bool
 	for _, input := range meta.Inputs {
 		for _, imp := range input.Imports {
+			if options.Bundle && imp.Kind == "import-statement" && localGlob(imp.Path) && strings.Contains(imp.Path, "*") {
+				if computed == nil {
+					computed = make(map[string]bool)
+				}
+				if err := trackRequireGlob(options.Stdin.Sourcefile, imp.Path, computed); err != nil {
+					return result{info: err.Error()}
+				}
+			}
 			if imp.Kind == "import-statement" {
 				deferred[imp.Path] = false
 			} else if _, known := deferred[imp.Path]; !known {
@@ -346,6 +365,8 @@ func buildModule(options api.BuildOptions) result {
 			case "require-call":
 				if !options.Bundle {
 					deferred[imp.Path] = false
+				} else if _, known := deferred[imp.Path]; !known && computed != nil {
+					deferred[imp.Path] = true
 				}
 			default:
 				return result{info: "Unsupported import: " + imp.Path}
@@ -406,7 +427,7 @@ func buildModule(options api.BuildOptions) result {
 	result := module(code, string(data))
 	result.asyncHooks = asyncHooks
 	result.bunModules = bunAPI && bunModuleCandidate(code)
-	return result
+	return withProbes(result, computed)
 }
 
 func main() {}

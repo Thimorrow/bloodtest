@@ -1,21 +1,36 @@
 function createWeb(getBlobs, getForms) {
   // The index is the legacy error code.
   const errorNames =
-    ",IndexSizeError,,HierarchyRequestError,WrongDocumentError,InvalidCharacterError,,NoModificationAllowedError,NotFoundError,NotSupportedError,InUseAttributeError,InvalidStateError,SyntaxError,InvalidModificationError,NamespaceError,InvalidAccessError,,TypeMismatchError,SecurityError,NetworkError,AbortError,URLMismatchError,,TimeoutError,InvalidNodeTypeError,DataCloneError".split(
+    ",IndexSizeError,,HierarchyRequestError,WrongDocumentError,InvalidCharacterError,,NoModificationAllowedError,NotFoundError,NotSupportedError,InUseAttributeError,InvalidStateError,SyntaxError,InvalidModificationError,NamespaceError,InvalidAccessError,,TypeMismatchError,SecurityError,NetworkError,AbortError,URLMismatchError,QuotaExceededError,TimeoutError,InvalidNodeTypeError,DataCloneError".split(
       ",",
     );
+  // Web IDL attributes are branded prototype accessors. The legacy
+  // constants are enumerable on both the constructor and the prototype.
   class DOMException extends Error {
+    #name;
+    #message;
     constructor(message = "", name = "Error") {
-      super(message);
-      Object.defineProperty(this, "name", {
-        value: String(name),
-        configurable: true,
-      });
+      super();
+      this.#message = `${message}`;
+      this.#name = `${name}`;
     }
-    get code() {
-      return this.name ? Math.max(0, errorNames.indexOf(this.name)) : 0;
-    }
+    get name() { return this.#name; }
+    get message() { return this.#message; }
+    get code() { return Math.max(0, errorNames.indexOf(this.#name)); }
   }
+  for (const key of ["name", "message", "code"])
+    Object.defineProperty(DOMException.prototype, key, { enumerable: true });
+  const legacy = [
+    "INDEX_SIZE", "DOMSTRING_SIZE", "HIERARCHY_REQUEST", "WRONG_DOCUMENT",
+    "INVALID_CHARACTER", "NO_DATA_ALLOWED", "NO_MODIFICATION_ALLOWED",
+    "NOT_FOUND", "NOT_SUPPORTED", "INUSE_ATTRIBUTE", "INVALID_STATE", "SYNTAX",
+    "INVALID_MODIFICATION", "NAMESPACE", "INVALID_ACCESS", "VALIDATION",
+    "TYPE_MISMATCH", "SECURITY", "NETWORK", "ABORT", "URL_MISMATCH",
+    "QUOTA_EXCEEDED", "TIMEOUT", "INVALID_NODE_TYPE", "DATA_CLONE",
+  ];
+  for (const [i, key] of legacy.entries())
+    for (const target of [DOMException, DOMException.prototype])
+      Object.defineProperty(target, key + "_ERR", { value: i + 1, enumerable: true });
 
   // Node has EventTarget without a DOM tree. The jsdom environment replaces
   // these constructors with the document's own realm before running setup.

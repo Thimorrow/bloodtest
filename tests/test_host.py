@@ -16,7 +16,7 @@ class Host(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
-    def check(self, source, *, reruns=0, failed=0, passed=0):
+    def check(self, source, *, reruns=0, failed=0, passed=0, logs=None):
         (self.root / "host.test.ts").write_text(source)
         args = [BIN, "--native", "--json"]
         if reruns:
@@ -30,6 +30,8 @@ class Host(unittest.TestCase):
         self.assertEqual(len(rows), reruns or 1)
         for line in rows:
             report = json.loads(line)
+            if logs is not None:
+                self.assertEqual(report["logs"], [f"{self.root / 'host.test.ts'} > {line}" for line in logs], report)
             self.assertEqual(
                 (report["engine"], report["passed"], report["failed"], report["skipped"]),
                 ("blood", passed, failed, 0), report,

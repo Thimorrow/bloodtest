@@ -2,6 +2,7 @@ import { build, transform } from "esbuild";
 import { readFileSync, writeFileSync } from "node:fs";
 import { METHODS, STATUS_CODES } from "node:http";
 import { constants as http2 } from "node:http2";
+import * as tls from "node:tls";
 import { builtinModules } from "node:module";
 import constants from "node:constants";
 import { decoderTables } from "./encoding-tables.mjs";
@@ -82,6 +83,7 @@ for (const [file, name] of [
   ["debuglog", "createDebugLog"],
   ["util", "createUtil"],
   ["console", "createConsole"],
+  ["worker-threads", "createWorkerThreads"],
 ]) {
   library(
     name,
@@ -139,6 +141,15 @@ library("loadModule", await compact(
 library("loadHTTP", await compact(
   '"use strict";' + source("http") +
   `\nreturn Events => createHTTP(Events, ${JSON.stringify({METHODS, STATUS_CODES})}, ${JSON.stringify(http2)});`,
+));
+// Embed public build-time defaults only. No certificates or local trust store.
+const tlsDefaults = Object.fromEntries([
+  "CLIENT_RENEG_LIMIT", "CLIENT_RENEG_WINDOW", "DEFAULT_CIPHERS",
+  "DEFAULT_ECDH_CURVE", "DEFAULT_MIN_VERSION", "DEFAULT_MAX_VERSION",
+].map((key) => [key, tls[key]]));
+library("loadTLS", await compact(
+  '"use strict";' + source("tls") +
+  `\nreturn Buffer => createTLS(Buffer, ${JSON.stringify(tlsDefaults)}, ${JSON.stringify(tls.getCiphers())});`,
 ));
 // Keep Unicode host mappings out of both the bootstrap and ASCII-only URLs.
 library("createIDNA", await compact(

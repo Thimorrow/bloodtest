@@ -82,12 +82,76 @@ class NativeSystem(unittest.TestCase):
           });
         """, passed=1)
 
+    def test_public_tls_defaults_and_protocol_bytes_without_sockets(self):
+        js = """
+          const tls = require("node:tls");
+          function facts() {
+            const out = {};
+            tls.convertALPNProtocols(["h2", "http/1.1", "ü"], out);
+            return [tls.DEFAULT_MIN_VERSION, tls.DEFAULT_MAX_VERSION, tls.DEFAULT_ECDH_CURVE,
+                    tls.getCiphers().includes("tls_aes_128_gcm_sha256"), [...out.ALPNProtocols]];
+          }
+        """
+        expected = sp.check_output(["node", "-e", js + "console.log(JSON.stringify(facts()))"],
+                                   cwd=self.root, text=True, timeout=15)
+        self.check(js + """
+          test("offline metadata", () => {
+            expect(require("tls")).toBe(tls);
+            expect(facts()).toEqual(REFERENCE);
+            const list = tls.getCiphers();
+            list.length = 0;
+            expect(tls.getCiphers().length).toBeGreaterThan(0);
+            const input = Uint8Array.of(9, 2, 104, 50, 9);
+            const out = {};
+            tls.convertALPNProtocols(input.subarray(1,4), out);
+            input[2] = 45;
+            expect([...out.ALPNProtocols]).toEqual([2,104,50]);
+            expect(() => tls.convertALPNProtocols([""], {})).toThrow(TypeError);
+            expect(() => tls.convertALPNProtocols(["ü".repeat(128)], {})).toThrow(RangeError);
+            expect(() => tls.convertALPNProtocols(Uint8Array.of(2,1), {})).toThrow(TypeError);
+            for (const fn of [tls.connect, tls.createServer, tls.createSecureContext,
+                              tls.checkServerIdentity, () => new tls.TLSSocket()])
+              expect(() => fn()).toThrow("offline");
+          });
+        """.replace("REFERENCE", expected.strip()), passed=1, reruns=2)
+
+    def test_child_process_import_never_enables_execution(self):
+        self.check("""
+          import child from "node:child_process";
+          test("no execution", () => {
+            expect(child).toBe(require("child_process"));
+            for (const name of ["spawn", "spawnSync", "exec", "execSync",
+                                "execFile", "execFileSync", "fork", "ChildProcess"]) {
+              expect(() => child[name]("unused")).toThrow("child processes are unsupported");
+            }
+          });
+        """, passed=1)
+
+    def test_stdio_is_reported_without_corrupting_hot_json_output(self):
+        source = """
+          import {Writable} from "node:stream";
+          import {isatty} from "tty";
+          test("output", async () => {
+            const out = globalThis.savedOutput ??= process.stdout;
+            expect(process.stdout).toBe(out);
+            expect(process.stderr.fd).toBe(2);
+            expect(out.fd).toBe(1);
+            expect(out).toBeInstanceOf(Writable);
+            expect(isatty(out.fd)).toBe(false);
+            expect(process.stderr).toBe(process.stderr);
+            await new Promise(resolve => out.write("hello\\n", resolve));
+            process.stderr.write(Buffer.from("bye"));
+          });
+        """
+        self.check(source, passed=1, reruns=2, logs=["hello", "bye"])
+
     def test_unused_optional_require_and_explicit_rejection(self):
-        for module in ["tls", "node:child_process"]:
-            source = f"function optional() {{ return require('{module}'); }}\n"
+        for call, message in [('require("tls").connect()', "offline"),
+                              ('require("node:child_process").spawn("unused")', "unsupported")]:
+            source = f"function optional() {{ return {call}; }}\n"
             self.check(source + "test('ordinary', () => expect(2).toBe(2))", passed=1)
             errors = self.check(source + "test('unsupported', () => optional())", failed=1)
-            self.assertIn("Unsupported import", errors[0])
+            self.assertIn(message, errors[0])
 
 
 if __name__ == "__main__":

@@ -118,7 +118,7 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 				}
 			}
 			name, err := strconv.Unquote(args[0].Value.String())
-			target, hookErr := config.resolveHook(importer, config.alias(importer, name))
+			target, hookErr := config.resolveViteImport(importer, name)
 			if hookErr != nil {
 				return nil, nil, hookErr
 			}

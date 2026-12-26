@@ -1033,6 +1033,14 @@ func firstArg(args []any) any {
 // compiler. Options can change that, so only the bare call is understood.
 func pluginModule(name string) *object {
 	m := callable(name)
+	if name == "@sveltejs/kit/vite" {
+		m.set("sveltekit", builtin(kitDeclaration))
+		return m
+	}
+	if name == "@lingui/vite-plugin" {
+		m.set("lingui", builtin(linguiDeclaration))
+		return m
+	}
 	export := "default"
 	if name == "@testing-library/svelte/vite" {
 		m.set("svelteTesting", builtin(testingOptions))
@@ -1058,7 +1066,8 @@ func pluginModule(name string) *object {
 }
 
 func hasPluginModule(name string) bool {
-	return name == "@testing-library/svelte/vite" || name == "vite-tsconfig-paths" || name == "@vitejs/plugin-react" ||
+	return name == "@sveltejs/kit/vite" || name == "@tailwindcss/vite" || name == "@lingui/vite-plugin" ||
+		name == "@testing-library/svelte/vite" || name == "vite-tsconfig-paths" || name == "@vitejs/plugin-react" ||
 		name == "@vitejs/plugin-react-swc" || name == "@sveltejs/vite-plugin-svelte"
 }
 

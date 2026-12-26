@@ -1,6 +1,6 @@
 // Node utility helpers for the single JavaScriptCore realm. Built-in
 // accessors check internal slots rather than trusting Symbol.toStringTag.
-function createUtil(getEvents) {
+function createUtil(getEvents, warn) {
   function accepts(method, value) {
     if (!method || value === null || typeof value !== "object") return false;
     try {
@@ -148,5 +148,29 @@ function createUtil(getEvents) {
     return getEvents().inspect(value);
   }
   inspect.custom = customInspect;
-  return { types, inspect, promisify };
+  const warnedCodes = new Set();
+  function deprecate(fn, message, code) {
+    if (typeof fn !== "function" || (code !== undefined && typeof code !== "string"))
+      throw Object.assign(TypeError("Invalid deprecation arguments"), { code: "ERR_INVALID_ARG_TYPE" });
+    if (process.noDeprecation) return fn;
+    let warned = false;
+    function deprecated(...args) {
+      if (!warned && (code === undefined || !warnedCodes.has(code))) {
+        warned = true;
+        if (code !== undefined) warnedCodes.add(code);
+        const warning = Object.assign(Error(message), { name: "DeprecationWarning" });
+        if (code !== undefined) warning.code = code;
+        if (process.throwDeprecation) throw warning;
+        if (typeof process.emitWarning === "function") process.emitWarning(warning);
+        else warn(String(warning));
+      }
+      if (new.target) return Reflect.construct(fn, args, new.target);
+      return Reflect.apply(fn, this, args);
+    }
+    Object.setPrototypeOf(deprecated, fn);
+    if (fn.prototype) deprecated.prototype = fn.prototype;
+    Object.defineProperty(deprecated, "length", { value: fn.length, configurable: true });
+    return deprecated;
+  }
+  return { types, inspect, promisify, deprecate };
 }

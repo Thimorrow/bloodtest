@@ -49,6 +49,9 @@ type vitestConfig struct {
 
 // Whatever influences the compiled scripts. It belongs to their cache key.
 type vitestCompile struct {
+	KitRuntime string
+	Lingui     bool
+	External   []string
 	viteResolve
 	HookKey     string
 	PublicDir   string
@@ -401,6 +404,19 @@ func (r *settingsReader) vite(key string, v any) error {
 				}
 				continue
 			}
+			if name == "external" {
+				list, err := stringList("ssr.external", option)
+				if err != nil {
+					return err
+				}
+				for _, pkg := range list {
+					if pkg == "" || strings.HasPrefix(pkg, ".") || strings.HasPrefix(pkg, "/") {
+						return unsupported("ssr.external", pkg)
+					}
+					c.External = append(c.External, pkg)
+				}
+				continue
+			}
 			if name != "noExternal" {
 				return unsupported("ssr."+name, option)
 			}
@@ -452,9 +468,26 @@ func (r *settingsReader) plugins(v any) error {
 			}
 		case *object:
 			// Validated and installed before processing root options.
+		case kitPlugin:
+			if err := r.config.setupKit(item.options); err != nil {
+				return err
+			}
+		case linguiPlugin:
+			if item.configPath != "" {
+				file := absolute(r.config.cwd, item.configPath)
+				r.config.env.inputs = append(r.config.env.inputs, file)
+				if !exists(file) {
+					return fmt.Errorf("cannot read Lingui configuration %s", file)
+				}
+			}
+			r.config.Lingui = true
+			r.config.notes = append(r.config.notes, "Lingui catalog compilation (catalog imports are rejected)")
 		case svelteTesting:
 			r.config.testing = &item
 		case plugin:
+			if item.name == "@tailwindcss/vite" {
+				r.config.notes = append(r.config.notes, "Tailwind CSS generation (CSS processing is disabled)")
+			}
 			if item.name == "@sveltejs/vite-plugin-svelte" {
 				r.config.sveltePlugin = true
 			}
@@ -1095,7 +1128,20 @@ func (c *vitestConfig) hasAlias() bool { return c != nil && len(c.Alias) > 0 }
 
 // Dependencies outside the transform pipeline use Node's module semantics.
 func (c *vitestConfig) externalDependency(importer string) bool {
-	return c != nil && strings.Contains(importer, "/node_modules/") && !c.InlineAll && !slices.ContainsFunc(c.Inline, func(p string) bool {
+	if c == nil {
+		return false
+	}
+	const boundary = "/node_modules/"
+	i := strings.LastIndex(importer, boundary)
+	if i < 0 {
+		return false
+	}
+	for _, pkg := range c.External {
+		if strings.HasPrefix(importer[i+len(boundary):], pkg+"/") {
+			return true
+		}
+	}
+	return !c.InlineAll && !slices.ContainsFunc(c.Inline, func(p string) bool {
 		ok, _ := regexp.MatchString(p, importer)
 		return ok
 	})
@@ -1131,6 +1177,14 @@ var vitestScope = func() map[string]string {
 func (c *vitestConfig) scope(define map[string]string) map[string]string {
 	if c == nil {
 		return define
+	}
+	if c.KitRuntime != "" {
+		if define == nil {
+			define = map[string]string{}
+		}
+		define["__SVELTEKIT_PAYLOAD__"] = "globalThis.__sveltekit_dev"
+		define["__SVELTEKIT_PATHS_ORIGIN__"] = "undefined"
+		define["import.meta.hot"] = "undefined"
 	}
 	if define == nil {
 		return vitestScope

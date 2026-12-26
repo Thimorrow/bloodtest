@@ -39,10 +39,15 @@ function installEncoding() {
 // A subset of the WHATWG fetch classes, built on first use. There is no
 // network. Input outside the subset throws instead of being approximated.
 function installWeb() {
-  let web, blobs, forms;
+  let web, blobs, forms, clone, workers;
   const getBlobs = () => (blobs ??= createBlobs());
   const getForms = () => (forms ??= createForms(getBlobs));
   const getWeb = () => (web ??= createWeb(getBlobs, getForms));
+  const getClone = () => (clone ??= createClone(() => blobs, () => workers));
+  const threadModule = () => (workers ??= createWorkerThreads(
+    getWeb(), getClone, fn => realNextTick(fn),
+    fn => asyncHooks ? asyncHooks.capture(fn) : fn,
+  )).api;
   function define(key, value, enumerable) {
     Object.defineProperty(globalThis, key, {
       value,
@@ -81,7 +86,10 @@ function installWeb() {
   ]) lazy(key, () => getWeb()[key]);
   for (const key of ["Blob", "File"]) lazy(key, () => getBlobs()[key]);
   lazy("FormData", () => getForms().FormData);
-  lazy("structuredClone", () => createClone(() => blobs), true);
+  lazy("structuredClone", getClone, true);
+  if (typeof createWorkerThreads === "function")
+    for (const key of ["MessageChannel", "MessagePort"])
+      lazy(key, () => threadModule()[key]);
   for (const key of ["atob", "btoa"])
     lazy(key, () => createEncoding()[key], true);
   if (!("fetch" in globalThis))
@@ -92,4 +100,5 @@ function installWeb() {
       },
       true,
     );
+  return threadModule;
 }

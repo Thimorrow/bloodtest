@@ -268,64 +268,96 @@ function createJestExpect(base, host, guard) {
     setState: (extra) => {
       Object.assign(state, extra);
     },
-    not: { ...base.not },
+    not: {},
   });
+  const isString = (value) =>
+    typeof value === "string" || value instanceof String;
+  const isNumber = (value) =>
+    typeof value === "number" || value instanceof Number;
   for (const neg of [true, false]) {
     const dest = neg ? expect.not : expect;
-    for (const name of [
-      "any",
-      "anything",
-      "objectContaining",
-      "arrayContaining",
-      "stringMatching",
-      "stringContaining",
-    ]) {
-      const create = dest[name];
-      dest[name] = (arg) => {
-        let matcher = create(arg);
-        // Jest treats typeof null as "object" for any(Object) and an
-        // empty arrayContaining sample as a vacuous match.
-        if (name === "any" && arg === Object)
-          matcher = new Asymmetric(
-            name,
-            (value) => typeof value === "object",
-            neg,
-          );
-        if (name === "arrayContaining")
-          matcher = new Asymmetric(
-            name,
-            (value) =>
-              arg.length === 0 ||
-              (Array.isArray(value) &&
-                arg.every((item) => value.some((entry) => equal(entry, item)))),
-            neg,
-          );
-        samples.set(matcher, { name, arg, inverse: neg });
-        return matcher;
+    function remember(matcher, name, arg, precision) {
+      samples.set(matcher, { name, arg, inverse: neg, precision });
+      return matcher;
+    }
+    function sample(name, arg, test, precision) {
+      return remember(new Asymmetric(name, test, neg), name, arg, precision);
+    }
+    if (!neg) {
+      dest.anything = () => remember(base.anything(), "anything");
+      dest.any = (type) => {
+        if (type === Object)
+          return sample("any", type, (value) => typeof value === "object");
+        if (type === Array) return sample("any", type, Array.isArray);
+        return remember(base.any(type), "any", type);
       };
     }
-    dest.arrayOf = (sample) => {
-      const matcher = new Asymmetric(
-        "arrayOf",
-        (value) =>
-          Array.isArray(value) && value.every((item) => equal(item, sample)),
-        neg,
-      );
-      samples.set(matcher, { name: "arrayOf", arg: sample, inverse: neg });
-      return matcher;
+    dest.objectContaining = (arg) => {
+      const matcher = (neg ? base.not : base).objectContaining(arg);
+      const matches = matcher.asymmetricMatch;
+      // The input guard precedes inversion in Jest. A null value has no
+      // properties but still matches an empty object sample.
+      matcher.asymmetricMatch = (value) =>
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        matches(value ?? Object.create(null));
+      return remember(matcher, "objectContaining", arg);
     };
-    const close = dest.closeTo;
+    dest.arrayContaining = (arg) => {
+      if (!Array.isArray(arg))
+        throw TypeError("arrayContaining requires an array");
+      return sample(
+        "arrayContaining",
+        arg,
+        (value) =>
+          arg.length === 0 ||
+          (Array.isArray(value) &&
+            arg.every((item) => value.some((entry) => equal(entry, item)))),
+      );
+    };
+    dest.arrayOf = (arg) =>
+      sample(
+        "arrayOf",
+        arg,
+        (value) =>
+          Array.isArray(value) && value.every((item) => equal(item, arg)),
+      );
+    dest.stringMatching = (arg) => {
+      if (!isString(arg) && !(arg instanceof RegExp))
+        throw TypeError("stringMatching requires a string or RegExp");
+      // The copy owns lastIndex across repeated matches. Do not reset the
+      // cursor or write back to the caller's RegExp.
+      const pattern = new RegExp(arg);
+      return sample(
+        "stringMatching",
+        pattern,
+        (value) => isString(value) && pattern.test(value),
+      );
+    };
+    dest.stringContaining = (arg) => {
+      if (!isString(arg)) throw TypeError("stringContaining requires a string");
+      return sample(
+        "stringContaining",
+        arg,
+        (value) => isString(value) && value.includes(arg),
+      );
+    };
     dest.closeTo = (number, precision = 2) => {
-      if (typeof number !== "number" || typeof precision !== "number")
+      if (!isNumber(number) || !isNumber(precision))
         throw TypeError("expect.closeTo requires numbers");
-      const matcher = close(number, precision);
-      samples.set(matcher, {
-        name: "closeTo",
-        arg: number,
-        inverse: neg,
+      return sample(
+        "closeTo",
+        number,
+        (value) => {
+          if (!isNumber(value)) return neg;
+          return (
+            ((number === Infinity || number === -Infinity) &&
+              value === number) ||
+            Math.abs(value - number) < 10 ** -precision / 2
+          );
+        },
         precision,
-      });
-      return matcher;
+      );
     };
   }
   expect.not = guard(expect.not, "expect.not");

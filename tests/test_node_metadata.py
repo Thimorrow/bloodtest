@@ -75,7 +75,9 @@ class NodeMetadata(unittest.TestCase):
           import http2 from "node:http2"
           test("offline", () => {
             const load = createRequire("/")
-            expect(() => load("worker_threads")).toThrow("Unsupported import")
+            expect(() => load("cluster")).toThrow("Unsupported import")
+            expect(() => new (load("worker_threads").Worker)("throw Error('must not run')", {eval:true}))
+              .toThrow("offline")
             expect(() => load("./side-effect")).toThrow("only supports builtins")
             expect(() => http.createServer()).toThrow("offline")
             expect(() => https.get("https://example.invalid")).toThrow("offline")

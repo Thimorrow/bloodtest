@@ -82,6 +82,14 @@ The runner recognizes common React, Svelte, Svelte Testing Library and TypeScrip
 
 Use `vi.hoisted` for synchronous values, and `vi.mock` with a literal path or `import("./module")`. A full replacement can avoid compiling the original dependency tree. An earlier setup import, an `importOriginal` callback or `{ spy: true }` keeps the real module available. An unresolved target, failed factory or failed assertion is still an error.
 
+## SvelteKit projects
+
+With `sveltekit()` from `@sveltejs/kit/vite`, Bloodtest resolves modules such as `$app/env`, `$app/state` and `$app/navigation` from the project's installed SvelteKit 3 runtime. It reads package subpath imports and static Kit options for paths, version, aliases, assets and output directories. A jsdom document alone does not select Kit's browser exports. Use `svelteTesting()` from `@testing-library/svelte/vite` in the client project to enable them.
+
+Imports that need generated modules require existing Kit development output in `.svelte-kit/generated/dev` or the configured output directory. Bloodtest does not start a development server, generate routes or run adapters. It rejects private Kit environment imports and client imports of `$app/server`. A missing runtime or required generated file is an error.
+
+`ssr.external` accepts a list of packages and takes precedence over `ssr.noExternal` for those packages. Tailwind and Lingui plugin declarations are recognized for tests without CSS generation or catalog compilation. The runner reports these limitations on stderr and rejects catalog imports requiring compilation. A literal `?raw` import still reads the source text.
+
 ## Local Vite plugins
 
 A local object plugin can supply declarative `config`, `resolveId`, `load` and `transform` hooks. For example, add this object to the configuration's `plugins` array to provide a virtual module.

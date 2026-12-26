@@ -105,6 +105,29 @@ class RealDOM(ViteProject, unittest.TestCase):
           }}}}
         """)
 
+    def test_async_local_storage_preserves_dom_and_application_context(self):
+        source = """
+          import {AsyncLocalStorage} from "node:async_hooks"
+          const store = new AsyncLocalStorage<string>()
+          test("context after await", async () => {
+            const node = document.createElement("section")
+            await store.run("known", async () => {
+              await Promise.resolve()
+              node.textContent = store.getStore()
+              expect(node.textContent).toBe("known")
+            })
+            expect(store.getStore()).toBeUndefined()
+          })
+        """
+        self.write("context.test.ts", source)
+        self.cli()
+        report = self.session()
+        report()
+        self.write("context.test.ts", source.replace('toBe("known")', 'toBe("wrong")'))
+        self.assertIn("context after await", report(0, 1)["errors"][0])
+        self.write("context.test.ts", source)
+        report()
+
     def test_events_storage_selectors_and_errors(self):
         source = """
           import {JSDOM} from "jsdom"

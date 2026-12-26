@@ -13,6 +13,27 @@ else:
 class NativeUtil(unittest.TestCase):
     check = test_runtime.NativeRuntime.check
 
+    def test_deprecation_wrapper_preserves_calls_and_warns_once(self):
+        self.check("""
+          import {deprecate} from "node:util";
+          import tty from "tty";
+          test("wrapper", () => {
+            const warnings = [];
+            process.emitWarning = warning => warnings.push([warning.name, warning.code, warning.message]);
+            function Model(value) { this.value = value; return this; }
+            const Old = deprecate(Model, "changed", "DEP001");
+            const receiver = {};
+            expect(Old.call(receiver, 3)).toBe(receiver);
+            expect(receiver.value).toBe(3);
+            expect(new Old(4)).toBeInstanceOf(Model);
+            expect(deprecate(() => 5, "changed", "DEP001")()).toBe(5);
+            expect(warnings).toEqual([["DeprecationWarning", "DEP001", "changed"]]);
+            expect(tty).toBe(require("node:tty"));
+            expect(tty.isatty(1)).toBe(false);
+            expect(() => new tty.ReadStream(0)).toThrow("unsupported");
+          });
+        """, passed=1)
+
     def test_internal_slots_and_view_types_match_node(self):
         source = """
           const {types} = require("node:util");

@@ -47,7 +47,10 @@ func lowerAsyncFactory(_ string, src string) result {
 //export bt_lower_async
 func bt_lower_async(source *C.char, message **C.char) *C.char {
 	src := C.GoString(source)
-	if !strings.Contains(src, "async") {
+	// The generated DOM initializer is compiled separately from application
+	// modules. jsdom inspects native async generator prototypes at startup.
+	// Lowering that bundle would replace them with ordinary functions.
+	if !strings.Contains(src, "async") || strings.Contains(src, domAdapter) {
 		return nil
 	}
 	out := asyncFactories.get("", src)

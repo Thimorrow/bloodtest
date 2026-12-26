@@ -51,15 +51,15 @@ var frameworks = []string{
 	"node:diagnostics_channel", "diagnostics_channel",
 	"node:util/types", "util/types",
 	"node:console", "console",
+	"node:worker_threads", "worker_threads",
 	"node:module", "module", "node:http", "http", "node:https", "https", "node:http2", "http2",
 	"node:stream/web", "stream/web",
 	"node:constants", "constants",
 	"node:timers", "timers", "node:timers/promises", "timers/promises",
 	"node:events", "node:stream", "node:stream/promises", "events", "stream", "stream/promises", "process",
-	"node:net", "net", "node:os", "os", "node:dns", "dns", "node:dns/promises", "dns/promises",
-	// Keep literal lazy requires in optional Node code lazy. The VM
-	// rejects these unsupported host modules if that branch runs.
-	"node:tls", "tls", "node:child_process", "child_process",
+	"node:net", "net", "node:tls", "tls", "node:os", "os", "node:dns", "dns", "node:dns/promises", "dns/promises",
+	// Optional transports can load their bindings. Starting a process fails.
+	"node:child_process", "child_process", "node:tty", "tty",
 	"node:fs", "node:fs/promises", "node:url", "node:buffer", "node:crypto",
 	"node:path", "node:path/posix", "node:process", "node:util",
 	"fs", "fs/promises", "buffer", "crypto", "path", "path/posix", "url", "util", "assert",
@@ -531,6 +531,10 @@ func (g *inputGraph) check(m *inputModule) bool {
 			return false
 		}
 		if imp.External {
+			// A computed local require needs directory probes for new matches.
+			if localGlob(imp.Path) && strings.Contains(imp.Path, "*") {
+				return false
+			}
 			// A JSC stack frame must identify the actual calling module,
 			// not the test entry chosen for an inlined dependency.
 			if imp.Path == "bun:jsc" {
@@ -620,7 +624,7 @@ var batch bundleBatch
 //export bt_expect
 func bt_expect(entry *C.char, n C.size_t) {
 	path := C.GoStringN(entry, C.int(n))
-	if c := vitest.Load(); c != nil && (c.hooks != nil || c.moduleEntries[path]) {
+	if c := vitest.Load(); c != nil && (c.hooks != nil || c.Lingui || c.KitRuntime != "" || c.moduleEntries[path]) {
 		return
 	}
 	batch.entries = append(batch.entries, path)
@@ -720,7 +724,7 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	if nativeJest.Load().modules() {
 		return nil // Per-file setup phases and Jest moduleNameMapper use graph slots.
 	}
-	if config := vitest.Load(); config != nil && (config.Tsconfig || config.environmentError != "" || config.hooks != nil || config.moduleEntries[path]) {
+	if config := vitest.Load(); config != nil && (config.Tsconfig || config.environmentError != "" || config.hooks != nil || config.Lingui || config.KitRuntime != "" || config.moduleEntries[path]) {
 		return nil // The module loader handles mapped, mocked and invalid entries.
 	}
 	b := loadBundle(path)

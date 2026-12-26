@@ -1,4 +1,4 @@
-function createClone(getBlobs) {
+function createClone(getBlobs, threadState = () => undefined) {
   const errorTypes = {
     Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
   };
@@ -42,6 +42,7 @@ function createClone(getBlobs) {
           !transfer ||
           !(item instanceof ArrayBuffer) ||
           detached(item) ||
+          threadState()?.noTransfer.has(item) ||
           transfers.has(item)
         ) fail();
         transfers.add(item);
@@ -89,6 +90,7 @@ function createClone(getBlobs) {
             })
           : new Blob([input], { type: input.type });
       } else if (input instanceof Error) {
+        if (threadState()?.noClone.has(input)) fail();
         if (input instanceof DOMException)
           out = new DOMException(input.message, input.name);
         else {
@@ -114,7 +116,8 @@ function createClone(getBlobs) {
         out = Object(BigInt.prototype.valueOf.call(input));
       else {
         const array = Array.isArray(input);
-        if (!array && Object.prototype.toString.call(input) !== "[object Object]")
+        if (!array && (threadState()?.noClone.has(input) ||
+                       Object.prototype.toString.call(input) !== "[object Object]"))
           fail();
         out = array ? new Array(input.length) : {};
         seen.set(input, out);
@@ -133,7 +136,8 @@ function createClone(getBlobs) {
 
     const result = copy(value);
     // A throwing getter or unsupported value must not detach any buffers.
-    for (const item of transfers) if (detached(item)) fail();
+    for (const item of transfers)
+      if (detached(item) || threadState()?.noTransfer.has(item)) fail();
     for (const item of transfers) {
       try {
         transfer.call(item, 0);

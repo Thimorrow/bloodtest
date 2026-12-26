@@ -27,6 +27,21 @@ const range = (n, f = (i) => i) => Array.from({ length: n }, (_, i) => f(i));
 
 
 class EqualityEdges(unittest.TestCase):
+    def test_binary_views_keep_type_offset_contents_and_custom_keys(self):
+        self.check("""
+          same(Buffer.from("abc"), Buffer.from("abc"));
+          differ(Buffer.from([0,2]), Buffer.from([0,3]));
+          differ(Buffer.from([1]), Uint8Array.of(1));
+          same(Uint8Array.of(1,2).subarray(1), Uint8Array.of(2));
+          differ(Uint8Array.of(1), Int8Array.of(1));
+          differ(Uint8Array.of(2), [2]);
+          same(Float64Array.of(NaN), Float64Array.of(NaN));
+          differ(Float64Array.of(0), Float64Array.of(-0));
+          differ(Object.assign(Uint8Array.of(1), {label:"x"}), Uint8Array.of(1));
+          same(new DataView(Uint8Array.of(4,5).buffer,1), new DataView(Uint8Array.of(5).buffer));
+          expect(Uint8Array.of(2).buffer).not.toStrictEqual(Uint8Array.of(1).buffer);
+        """)
+
     def check(self, body):
         with TemporaryDirectory() as root:
             Path(root, "case.test.js").write_text(

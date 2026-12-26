@@ -1,7 +1,7 @@
 "use strict";
 globalThis.global = globalThis;
 installEncoding();
-installWeb();
+const threadModule = installWeb();
 globalThis.queueMicrotask ??= function queueMicrotask(fn) {
   if (typeof fn !== "function") throw TypeError("Expected a callback");
   Promise.resolve().then(() => {
@@ -82,6 +82,13 @@ lazyGlobal(
   "performance",
   () => (perfHooks ??= createPerfHooks(hostTime)).performance,
 );
+// Keep output in the reporter, including writes through a retained stream
+// in hot mode. The host stdout can carry machine-readable reports.
+let outputStream, writeOutput, outputs, events, stream;
+// A retained stream must enqueue callbacks on the current run's timer queue.
+const nodeEvents = () => (events ??= createEvents(
+  (...args) => writeOutput(...args), (...args) => realNextTick(...args),
+));
 // A test VM has its own environment. Never inherit secrets from the host.
 function cwd() {
   const dir = fsCall();
@@ -93,6 +100,8 @@ lazyGlobal("process", () => ({
   argv: ["bloodtest"],
   versions: { bloodtest: bloodtestVersion },
   execArgv: [],
+  get stdout() { return outputStream(1); },
+  get stderr() { return outputStream(2); },
   nextTick(fn, ...args) {
     realNextTick(fn, ...args);
   },
@@ -321,6 +330,16 @@ function equalAny(a, b, mode, stack) {
   else if (node || (a instanceof Error && b instanceof Error)) {
     if (!node && pa !== pb) return false;
     if (!sameNodeValue(a, b, mode, stack, equal, sameEntries)) return false;
+  } else if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (pa !== pb || !ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return false;
+    // Typed-array indices are enumerable. The normal walker compares
+    // elements (including NaN and signed zero) and any custom properties.
+    // DataView has no indexed keys, so compare just its visible bytes.
+    if (a instanceof DataView || b instanceof DataView) {
+      if (!sameNodeValue(a, b, mode, stack, equal, sameEntries)) return false;
+    } else if (a.length !== b.length) return false;
+  } else if (a instanceof ArrayBuffer || b instanceof ArrayBuffer) {
+    if (pa !== pb || !sameNodeValue(a, b, mode, stack, equal, sameEntries)) return false;
   } else if (
     (pa !== Object.prototype && pa !== null) ||
     (pb !== Object.prototype && pb !== null)
@@ -855,6 +874,23 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     );
   }
   const console = { log, error: log, warn: log, info: log, debug: log };
+  writeOutput = log;
+  outputStream = (fd) => {
+    outputs ??= [];
+    if (!outputs[fd]) {
+      const { Writable } = framework("node:stream");
+      const stream = new Writable({
+        write(bytes, encoding, done) {
+          writeOutput(bytes.toString().replace(/\r?\n$/, ""));
+          done();
+        },
+      });
+      stream.fd = fd;
+      stream._isStdio = true;
+      outputs[fd] = stream;
+    }
+    return outputs[fd];
+  };
   function suite(name, skip) {
     return {
       name,
@@ -985,7 +1021,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     expect[name] = create(false);
     expect.not[name] = create(true);
   }
-  let node, ava, mocha, paths, fs, vitest, activeName, events, stream;
+  let node, ava, mocha, paths, fs, vitest, activeName;
   const modules = Object.create(null);
   let jestAdapter, bun;
   let rstest;
@@ -1080,12 +1116,32 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "node:perf_hooks")
       return (perfHooks ??= createPerfHooks(hostTime));
     if (name === "node:net") return systemModules().net;
+    if (name === "node:tls") return loadTLS(buffer ??= createBuffer());
+    if (name === "node:tty") {
+      // stdout and stderr go to the reporter. Neither is a terminal.
+      function unavailable() { throw Error("Native terminal streams are unsupported"); }
+      return { isatty: () => false, ReadStream: unavailable, WriteStream: unavailable };
+    }
+    if (name === "node:child_process") {
+      // Dependencies may import an optional transport at module scope.
+      // A call must fail before any command or callback can run.
+      function unavailable() {
+        throw Object.assign(Error("Native child processes are unsupported"), {
+          code: "ERR_NOT_IMPLEMENTED",
+        });
+      }
+      return {
+        ChildProcess: unavailable, exec: unavailable, execSync: unavailable,
+        execFile: unavailable, execFileSync: unavailable, fork: unavailable,
+        spawn: unavailable, spawnSync: unavailable,
+      };
+    }
     if (name === "node:os") return systemModules().os;
     if (name === "node:dns") return systemModules().dns;
     if (name === "node:dns/promises") return systemModules().dns.promises;
     if (name === "node:url") return urlModule();
     if (name === "node:diagnostics_channel")
-      return createDiagnostics(realNextTick, () => (events ??= createEvents(log, realNextTick)));
+      return createDiagnostics(realNextTick, nodeEvents);
     if (name === "node:querystring")
       return createQueryString(() => (buffer ??= createBuffer()));
     if (name === "node:buffer")
@@ -1120,23 +1176,24 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "node:http" || name === "node:https" || name === "node:http2")
       return (http ??= loadHTTP(framework("node:events")))[name.slice(5)];
     if (name === "node:events")
-      return (events ??= createEvents(log, realNextTick)).EventEmitter;
+      return nodeEvents().EventEmitter;
     if (name === "node:stream/web") return (streams ??= loadStreams());
     if (name === "node:stream" || name === "node:stream/promises") {
       stream ??= createStream(
-        (events ??= createEvents(log, realNextTick)),
+        nodeEvents(),
         (buffer ??= createBuffer()),
       );
       return name === "node:stream" ? stream : stream.promises;
     }
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
+    if (name === "node:worker_threads") return threadModule();
     if (name === "node:console")
       return createConsole(console, (modules["node:util"] ??= framework("node:util")));
     if (name === "node:util/types")
       return (modules["node:util"] ??= framework("node:util")).types;
     if (name === "node:util") {
-      const helpers = createUtil(() => (events ??= createEvents(log, realNextTick)));
+      const helpers = createUtil(nodeEvents, console.warn);
       const { debuglog, format } = createDebugLog(settings?.env?.NODE_DEBUG, log, () => helpers.inspect);
       return {
         ...helpers, format, TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
@@ -1361,12 +1418,16 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "timers/promises",
           "process",
           "net",
+          "tls",
+          "tty",
+          "child_process",
           "os",
           "dns",
           "dns/promises",
           "util",
           "util/types",
           "console",
+          "worker_threads",
           "assert",
         ].includes(name)
       )

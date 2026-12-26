@@ -37,7 +37,7 @@ func moduleEdges(importer string) api.Plugin {
 			}
 			if a.Kind == api.ResolveJSImportStatement || a.Kind == api.ResolveJSDynamicImport {
 				var err error
-				name, err = config.resolveHook(importer, config.alias(importer, name))
+				name, err = config.resolveViteImport(importer, name)
 				if err != nil {
 					return api.OnResolveResult{}, err
 				}

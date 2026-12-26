@@ -166,6 +166,39 @@ class ConditionalExports(unittest.TestCase):
         later.unlink()
         self.assertIn("Cannot resolve ./later", read()["errors"][0])
 
+    def test_computed_requires_are_lazy_and_track_nested_matches(self):
+        self.test.write_text("""
+          import { n } from "dual"
+          const other = require("dual")
+          function pick(version: string) { return require(`./versions/${version}/build/lib.js`) }
+          test("version", () => {
+            expect([n, other.n]).toEqual([1, 2])
+            expect(pick("one").value).toBe(11)
+            expect(pick("one")).toBe(pick("one"))
+            expect(pick("two").value).toBe(22)
+          })
+        """)
+        for version in ("one", "unused"):
+            directory = self.root / "versions" / version / "build"
+            directory.mkdir(parents=True)
+            (directory / "lib.js").write_text(
+                "exports.value = 11" if version == "one" else "throw Error('unused loaded')"
+            )
+        read = self.start("--native", "--stdin")
+        self.assertIn("two", read()["errors"][0])
+        selected = self.root / "versions/two/build/lib.js"
+        selected.parent.mkdir(parents=True)
+        selected.write_text("exports.value = 22")
+        self.assertEqual(read()["passed"], 1)
+        self.assertEqual(read()["compiled"], 0)
+        self.assertEqual(self.once("--native")["passed"], 1)
+        selected.write_text("exports.value = 21")
+        self.assertIn("expected 21 toBe 22", read()["errors"][0])
+        selected.unlink()
+        self.assertIn("two", read()["errors"][0])
+        selected.write_text("exports.value = 22")
+        self.assertEqual(read()["passed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

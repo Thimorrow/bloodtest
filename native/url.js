@@ -26,22 +26,68 @@ function createURLModule(loadIDNA) {
     });
   const changed = new WeakMap();
 
+  function missing(name) {
+    throw Object.assign(TypeError("The " + name + " must be specified"), {
+      code: "ERR_MISSING_ARGS",
+    });
+  }
   function keyOf(args) {
-    if (!args.length) throw TypeError("Expected a query name");
+    if (!args.length) missing('"name" argument');
     return text(args[0]);
   }
+  function tupleError() {
+    throw Object.assign(TypeError("Expected an iterable [name, value] tuple"), {
+      code: "ERR_INVALID_TUPLE",
+    });
+  }
 
-  let resetParams;
+  // Node's iterators read the live list on every next(), even if an earlier
+  // next() saw the end. Replacing url.search does not replace the iterator.
+  let resetParams, pairsOf;
+  class QueryIterator {
+    #params;
+    #kind;
+    #index = 0;
+    constructor(params, kind) {
+      pairsOf(params);
+      this.#params = params;
+      this.#kind = kind;
+    }
+    next() {
+      const pair = pairsOf(this.#params)[this.#index];
+      if (!pair) return { value: undefined, done: true };
+      this.#index++;
+      return {
+        value: this.#kind === 2 ? [...pair] : pair[this.#kind],
+        done: false,
+      };
+    }
+  }
+  const iterator = QueryIterator.prototype;
+  Object.setPrototypeOf(
+    iterator,
+    Object.getPrototypeOf(Object.getPrototypeOf([].values())),
+  );
+  delete iterator.constructor;
+  Object.defineProperty(iterator, "next", { enumerable: true });
+  Object.defineProperty(iterator, Symbol.toStringTag, {
+    value: "URLSearchParams Iterator",
+    configurable: true,
+  });
+
   class URLSearchParams {
     #pairs = [];
     static {
+      pairsOf = (params) => params.#pairs;
       resetParams = (params, query) => {
         params.#pairs = new URLSearchParams(query).#pairs;
       };
     }
     constructor(init = "") {
-      if (init == null) return;
-      if (typeof init !== "object") {
+      if (
+        init === null ||
+        (typeof init !== "object" && typeof init !== "function")
+      ) {
         for (const field of text(init).replace(/^\?/, "").split("&")) {
           if (!field) continue;
           const i = field.indexOf("=");
@@ -51,17 +97,32 @@ function createURLModule(loadIDNA) {
               : [decode(field.slice(0, i)), decode(field.slice(i + 1))],
           );
         }
-      } else if (init[Symbol.iterator] != null) {
-        for (const pair of init) {
-          if (typeof pair !== "object")
-            throw TypeError("Expected a query pair");
-          const items = [...pair];
-          if (items.length !== 2) throw TypeError("Expected a query pair");
-          this.#pairs.push(items.map(text));
-        }
       } else {
-        for (const key of Object.keys(init))
-          this.#pairs.push([text(key), text(init[key])]);
+        const iterate = init[Symbol.iterator];
+        if (iterate != null) {
+          // Fetch the iterator method once, including for user-defined getters.
+          const iterable = {
+            [Symbol.iterator]: () => Reflect.apply(iterate, init, []),
+          };
+          for (const pair of iterable) {
+            if (
+              Object(pair) !== pair ||
+              typeof pair[Symbol.iterator] !== "function"
+            )
+              tupleError();
+            const items = [...pair];
+            if (items.length !== 2) tupleError();
+            this.#pairs.push(items.map(text));
+          }
+        } else {
+          // Distinct UTF-16 keys can become the same scalar string. Keep
+          // their first position but the last value, as Web IDL records do.
+          const normalized = new Map();
+          for (const key of Reflect.ownKeys(init))
+            if (Object.prototype.propertyIsEnumerable.call(init, key))
+              normalized.set(text(key), text(init[key]));
+          this.#pairs = [...normalized];
+        }
       }
     }
     get [Symbol.toStringTag]() {
@@ -70,21 +131,22 @@ function createURLModule(loadIDNA) {
     get size() {
       return this.#pairs.length;
     }
-    *entries() {
-      for (let i = 0; i < this.#pairs.length; i++) yield [...this.#pairs[i]];
+    entries() {
+      return new QueryIterator(this, 2);
     }
-    *keys() {
-      for (const [k] of this) yield k;
+    keys() {
+      return new QueryIterator(this, 0);
     }
-    *values() {
-      for (const [, v] of this) yield v;
+    values() {
+      return new QueryIterator(this, 1);
     }
-    [Symbol.iterator]() {
-      return this.entries();
-    }
-    forEach(fn, receiver) {
-      if (typeof fn !== "function") throw TypeError("Expected a callback");
-      for (const [k, v] of this) fn.call(receiver, v, k, this);
+    forEach(fn, receiver = undefined) {
+      if (typeof fn !== "function")
+        throw invalidType("callback", "of type function");
+      for (let i = 0; i < this.#pairs.length; i++) {
+        const [key, value] = this.#pairs[i];
+        Reflect.apply(fn, receiver, [value, key, this]);
+      }
     }
     get(name) {
       const key = keyOf(arguments);
@@ -94,7 +156,7 @@ function createURLModule(loadIDNA) {
       const key = keyOf(arguments);
       return this.#pairs.filter(([k]) => k === key).map(([, v]) => v);
     }
-    has(name, value) {
+    has(name, value = undefined) {
       const key = keyOf(arguments),
         val = value === undefined ? undefined : text(value);
       return this.#pairs.some(
@@ -102,12 +164,12 @@ function createURLModule(loadIDNA) {
       );
     }
     append(name, value) {
-      if (arguments.length < 2) throw TypeError("Expected name and value");
+      if (arguments.length < 2) missing('"name" and "value" arguments');
       this.#pairs.push([text(name), text(value)]);
       changed.get(this)?.();
     }
     set(name, value) {
-      if (arguments.length < 2) throw TypeError("Expected name and value");
+      if (arguments.length < 2) missing('"name" and "value" arguments');
       const key = text(name),
         val = text(value);
       const first = this.#pairs.find(([k]) => k === key);
@@ -118,7 +180,7 @@ function createURLModule(loadIDNA) {
       );
       changed.get(this)?.();
     }
-    delete(name, value) {
+    delete(name, value = undefined) {
       const key = keyOf(arguments),
         val = value === undefined ? undefined : text(value);
       this.#pairs = this.#pairs.filter(
@@ -602,6 +664,16 @@ function createURLModule(loadIDNA) {
       return serialize(this.#url);
     }
   }
+
+  for (const proto of [URL.prototype, URLSearchParams.prototype])
+    for (const key of Object.getOwnPropertyNames(proto))
+      if (key !== "constructor")
+        Object.defineProperty(proto, key, { enumerable: true });
+  Object.defineProperty(URLSearchParams.prototype, Symbol.iterator, {
+    value: URLSearchParams.prototype.entries,
+    writable: true,
+    configurable: true,
+  });
 
   function domain(args, unicode) {
     if (!args.length)

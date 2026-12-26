@@ -109,6 +109,10 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
         // A replaced module need not run its real dependencies. They
         // participate only if the factory explicitly asks for the original.
         if (item && !item.spy) continue;
+        // A setup may start preparing an entry before the entry's own
+        // full replacements are registered. Such IDs have no disk edges.
+        // The entry prepares them again after hoisting its declarations.
+        if (id >= links.length) continue;
         const row = links[id];
         const names = Object.keys(row);
         for (let i = names.length - 1; i >= 0; --i) {

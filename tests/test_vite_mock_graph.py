@@ -73,6 +73,19 @@ class CompleteMocks(ViteProject, unittest.TestCase):
         run()
         self.cli()
 
+    def test_async_setup_can_prepare_an_entry_with_its_own_full_replacement(self):
+        self.write("vite.config.ts", "export default {test:{globals:true,setupFiles:['./before.ts']}}")
+        self.write("before.ts", "vi.mock('./first', async () => ({status:'ready'}))")
+        self.write("first.ts", "throw Error('wrong setup dependency')")
+        self.write("app.test.ts", """
+           import {status} from './first'
+           import {n} from './facade'
+           vi.mock('./original',()=>({n:3}))
+           test('both',()=>expect([status,n]).toEqual(['ready',3]))
+        """)
+        self.cli()
+        self.cli(stdin=True)
+
     def test_partial_spy_or_ambiguous_mocks_keep_original(self):
         for factory in [
             "async (original)=>({...await original(),n:4})",
