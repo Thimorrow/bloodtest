@@ -97,7 +97,12 @@ class ViteGlob(ViteProject, unittest.TestCase):
         self.assertEqual(report(passed=1, failed=1)["files"], 2)
         de = self.write("src/locales/de/messages.ts", 'export const label="de"')
         self.assertEqual(report()["unchanged_files"], 1)
-        en = self.write("src/locales/en/messages.js", 'export const label="en"')
+        # A slow editor creates the directory and writes a temporary file
+        # before the rename. Neither step changes the expanded glob. Wait
+        # across a rescan so a stale passing report cannot hide in the pipe.
+        staged = self.write("src/locales/en/messages.js.tmp", 'export const label="en"')
+        time.sleep(0.65)
+        en = staged.rename(staged.with_suffix(""))
         self.assertIn("available", report(0, 1)["errors"][0])
         en.unlink()
         self.assertEqual(report()["files"], 1)

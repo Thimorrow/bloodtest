@@ -36,6 +36,14 @@ type Import struct {
 }
 type Output struct{ Imports []Import }
 
+//export bt_glob_changed
+func bt_glob_changed(data *C.char, length C.size_t) C.int {
+	if globChanged([]byte(C.GoStringN(data, C.int(length)))) {
+		return 1
+	}
+	return 0
+}
+
 //export bt_compile
 func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char, asyncHooks *C.int) *C.char {
 	path := C.GoString(filename)

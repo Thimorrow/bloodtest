@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -256,6 +257,13 @@ func (v *viteGlobs) render(call *js.CallExpr) (string, error) {
 		files = append(files, file)
 	}
 	slices.Sort(files)
+	if v.lazy == nil {
+		// In the module loader, directories wake the watcher. Only the
+		// actual match set should invalidate an importer. Absolute paths
+		// cannot collide with this non-path compiler marker.
+		q := globWatch{v.file, positive, negative, opts.exhaustive, globDigest(files)}
+		v.probes["G"+quoteJS(q)] = true
+	}
 	var props []string
 	for i, file := range files {
 		if strings.ContainsAny(file, "?#") {
@@ -321,7 +329,40 @@ func relativeName(dir, file string) (string, error) {
 	return s, err
 }
 
-type globPattern struct{ dir, match string }
+type globPattern struct{ Dir, Match string }
+
+type globWatch struct {
+	File               string
+	Positive, Negative []globPattern
+	All                bool
+	Digest             string
+}
+
+func globDigest(paths []string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(quoteJS(paths))))
+}
+
+// Reuse the exact resolved patterns and exclusions of this importer. A new
+// directory covered by a wildcard may still be empty during an atomic save.
+func globChanged(data []byte) bool {
+	var q globWatch
+	if json.Unmarshal(data, &q) != nil {
+		return true
+	}
+	v := viteGlobs{file: q.File, probes: map[string]bool{}}
+	matches := map[string]bool{}
+	for _, p := range q.Positive {
+		if err := v.collect(p, q.Negative, q.All, matches); err != nil {
+			return true
+		}
+	}
+	files := make([]string, 0, len(matches))
+	for file := range matches {
+		files = append(files, file)
+	}
+	slices.Sort(files)
+	return globDigest(files) != q.Digest
+}
 
 func (v *viteGlobs) pattern(base, pattern string) (globPattern, error) {
 	resolved := v.config.alias(v.file, pattern)
@@ -372,8 +413,8 @@ func (f globFS) ReadDir(name string) ([]fs.DirEntry, error) {
 }
 
 func (v *viteGlobs) collect(p globPattern, negative []globPattern, all bool, matches map[string]bool) error {
-	v.probes[p.dir] = true
-	info, err := os.Stat(p.dir)
+	v.probes[p.Dir] = true
+	info, err := os.Stat(p.Dir)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -381,11 +422,11 @@ func (v *viteGlobs) collect(p globPattern, negative []globPattern, all bool, mat
 		return err
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("glob base %q is not a directory", p.dir)
+		return fmt.Errorf("glob base %q is not a directory", p.Dir)
 	}
-	tree := globFS{os.DirFS(p.dir), p.dir, all, v.probes}
-	return doublestar.GlobWalk(tree, p.match, func(rel string, d fs.DirEntry) error {
-		file := filepath.Join(p.dir, rel)
+	tree := globFS{os.DirFS(p.Dir), p.Dir, all, v.probes}
+	return doublestar.GlobWalk(tree, p.Match, func(rel string, d fs.DirEntry) error {
+		file := filepath.Join(p.Dir, rel)
 		if file == v.file || d.IsDir() {
 			return nil
 		}
@@ -401,8 +442,8 @@ func (v *viteGlobs) collect(p globPattern, negative []globPattern, all bool, mat
 			return nil
 		}
 		for _, no := range negative {
-			local, err := filepath.Rel(no.dir, file)
-			if err == nil && filepath.IsLocal(local) && doublestar.MatchUnvalidated(no.match, local) {
+			local, err := filepath.Rel(no.Dir, file)
+			if err == nil && filepath.IsLocal(local) && doublestar.MatchUnvalidated(no.Match, local) {
 				return nil
 			}
 		}

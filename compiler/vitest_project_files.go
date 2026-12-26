@@ -45,8 +45,8 @@ func projectPattern(root, value string) (globPattern, error) {
 }
 
 func globProjectFiles(p globPattern, negative []globPattern, probes map[string]bool) ([]string, error) {
-	probes[p.dir] = true
-	stat, err := os.Stat(p.dir)
+	probes[p.Dir] = true
+	stat, err := os.Stat(p.Dir)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -54,18 +54,18 @@ func globProjectFiles(p globPattern, negative []globPattern, probes map[string]b
 		return nil, err
 	}
 	if !stat.IsDir() {
-		return nil, fmt.Errorf("%s is not a directory", p.dir)
+		return nil, fmt.Errorf("%s is not a directory", p.Dir)
 	}
-	tree := projectTree{globFS{os.DirFS(p.dir), p.dir, true, probes}}
+	tree := projectTree{globFS{os.DirFS(p.Dir), p.Dir, true, probes}}
 	var files []string
-	err = doublestar.GlobWalk(tree, p.match, func(rel string, d fs.DirEntry) error {
-		path := filepath.Join(p.dir, rel)
+	err = doublestar.GlobWalk(tree, p.Match, func(rel string, d fs.DirEntry) error {
+		path := filepath.Join(p.Dir, rel)
 		for _, no := range negative {
-			name, err := filepath.Rel(no.dir, path)
+			name, err := filepath.Rel(no.Dir, path)
 			if err != nil {
 				return err
 			}
-			if ok, _ := doublestar.Match(no.match, name); ok && filepath.IsLocal(name) {
+			if ok, _ := doublestar.Match(no.Match, name); ok && filepath.IsLocal(name) {
 				return nil
 			}
 		}
