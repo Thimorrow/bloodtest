@@ -367,7 +367,9 @@ static JSStringRef string(const char *p, size_t n) {
 
 static JSObjectRef function(JSContextRef ctx, JSStringRef code, JSStringRef url,
                             size_t n, const char **args, JSValueRef *err) {
-  JSStringRef keys[4];
+  // Both callers pass a small, fixed list. Bootstrap needs one key per
+  // host function, which is more than the two parameters of a module.
+  JSStringRef keys[n ? n : 1];
   for (size_t i = 0; i < n; i++)
     keys[i] = JSStringCreateWithUTF8CString(args[i]);
   JSObjectRef fn = JSObjectMakeFunction(ctx, NULL, n, keys, code, url, 1, err);
