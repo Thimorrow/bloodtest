@@ -4,6 +4,7 @@
 #include "../build/libtransform.h"
 #include "../build/runtime.h"
 #include <JavaScriptCore/JavaScript.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -636,13 +637,59 @@ char *bt_svelte(const char *script, size_t *length, int *failed) {
   return call.text;
 }
 
+// The optional bridge exports the Node-API symbols used by one trusted
+// addon. Both paths come only from the launching host, never from JS or
+// project configuration. Keep both libraries resident for JSC finalizers.
+typedef JSValueRef (*SharpInit)(JSContextRef, const char *, JSValueRef *);
+static pthread_once_t sharp_once = PTHREAD_ONCE_INIT;
+static SharpInit sharp_init;
+static const char *sharp_addon;
+static char *sharp_failure;
+
+static void load_sharp_bridge(void) {
+  const char *bridge = getenv("BLOODTEST_SHARP_BRIDGE");
+  const char *addon = getenv("BLOODTEST_SHARP_ADDON");
+  if (!bridge || !addon || bridge[0] != '/' || addon[0] != '/') {
+    sharp_failure = strdup("Both sharp paths must be absolute");
+    return;
+  }
+#ifdef __APPLE__
+  const char *filename = "sharp-darwin-arm64-0.35.5.node";
+#else
+  const char *filename = "sharp-linux-x64-0.35.5.node";
+#endif
+  if (strcmp(strrchr(addon, '/') + 1, filename)) {
+    sharp_failure = strdup("Expected the platform binary for sharp 0.35.5");
+    return;
+  }
+  void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
+  if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
+  if (sharp_init) {
+    sharp_addon = strdup(addon);
+  } else {
+    const char *reason = dlerror();
+    sharp_failure = strdup(reason ? reason : "Invalid sharp bridge");
+  }
+}
+
+static JSValueRef sharp_binding(JSContextRef ctx, JSObjectRef fn,
+                                JSObjectRef self, size_t argc,
+                                const JSValueRef args[], JSValueRef *error) {
+  pthread_once(&sharp_once, load_sharp_bridge);
+  if (sharp_init) return sharp_init(ctx, sharp_addon, error);
+  JSValueRef message = text_value(ctx, sharp_failure);
+  *error = JSObjectMakeError(ctx, 1, &message, NULL);
+  return JSValueMakeUndefined(ctx);
+}
+
 static void bootstrap(File *f, JSContextGroupRef group) {
   JSValueRef err = NULL;
   JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
     const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime",
-                          "systemCall", "binaryCall", "heapCall", "beginCallback"};
+                          "systemCall", "binaryCall", "heapCall", "beginCallback",
+                          "sharpBinding"};
     const size_t count = sizeof args / sizeof *args;
     JSObjectRef initialize = function(ctx, code, NULL, count, args, &err);
     if (initialize) {
@@ -654,7 +701,10 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           JSObjectMakeFunctionWithCallback(ctx, NULL, system_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, binary_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, heap_call),
-          JSObjectMakeFunctionWithCallback(ctx, NULL, begin_callback)};
+          JSObjectMakeFunctionWithCallback(ctx, NULL, begin_callback),
+          getenv("BLOODTEST_SHARP_BRIDGE")
+              ? JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding)
+              : JSValueMakeUndefined(ctx)};
       _Static_assert(sizeof host / sizeof *host == sizeof args / sizeof *args,
                      "Host argument count must match the runtime bootstrap");
       JSValueRef fn =

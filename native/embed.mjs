@@ -138,7 +138,7 @@ library("loadDecoderTables", "const tables = " + tableSource + "; return () => t
 library("loadConstants", `"use strict"; return () => Object.freeze(${JSON.stringify(constants)});`);
 library("loadModule", await compact(
   '"use strict";' + source("module") +
-  `\nreturn (load, toFilePath) => createModule(${JSON.stringify(builtinModules)}, load, toFilePath);`,
+  `\nreturn (load, toFilePath, sharp) => createModule(${JSON.stringify(builtinModules)}, load, toFilePath, sharp);`,
 ));
 library("loadHTTP", await compact(
   '"use strict";' + source("http") +

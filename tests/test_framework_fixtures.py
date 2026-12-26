@@ -79,6 +79,48 @@ class FrameworkFixtures(unittest.TestCase):
                     self.assertFalse(Path(line.split(" > ")[-1]).exists())
                 self.assertEqual((root / "original").read_text(), "unchanged")
 
+    def test_temporary_write_streams(self):
+        for framework, module in [("vitest", "vitest"), ("bun", "bun:test"), ("jest", "@jest/globals")]:
+            with self.subTest(framework=framework), TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "original").write_text("unchanged")
+                (root / "stream.test.ts").write_text(f'import {{test, expect}} from "{module}"\n' + """
+                  import fs from "node:fs"
+                  import {Readable} from "node:stream"
+                  import {pipeline} from "node:stream/promises"
+                  import {tmpdir} from "node:os"
+                  import {join} from "node:path"
+                  test("temporary upload", async () => {
+                    const dir = fs.mkdtempSync(join(tmpdir(), "stream-"))
+                    const path = join(dir, "upload")
+                    console.log(path)
+                    const out = fs.createWriteStream(path, {flags:"wx", highWaterMark:1})
+                    const chunk = Buffer.from([8,1,2,9]).subarray(1,3)
+                    await pipeline(Readable.from([chunk, "ü", Buffer.alloc(40, 4)]), out)
+                    chunk.fill(0)
+                    expect(out.pending).toBe(false)
+                    expect(out.bytesWritten).toBe(44)
+                    const data = fs.readFileSync(path)
+                    expect([...data.subarray(0,4)]).toEqual([1,2,195,188])
+                    expect(data[43]).toBe(4)
+                    await expect(pipeline(Readable.from(["replacement"]),
+                      fs.createWriteStream(path, {flags:"wx"}))).rejects.toThrow("EEXIST")
+                    expect(fs.statSync(path).size).toBe(44)
+                    await pipeline(Readable.from([]), fs.createWriteStream(path))
+                    expect(fs.statSync(path).size).toBe(0)
+                    fs.rmSync(dir, {recursive:true})
+                  })
+                  test("no host writes", async () => {
+                    await expect(pipeline(Readable.from(["bad"]),
+                      fs.createWriteStream("original"))).rejects.toThrow("EROFS")
+                    expect(() => fs.createWriteStream("original",{flags:"r+"})).toThrow()
+                    expect(fs.promises.createWriteStream).toBeUndefined()
+                  })
+                """)
+                report = self.run_native(root, framework, (2, 0, 0))
+                self.assertFalse(Path(report["logs"][0].split(" > ")[-1]).exists())
+                self.assertEqual((root / "original").read_text(), "unchanged")
+
     def test_recursive_real_fixtures_and_failed_assertion(self):
         with TemporaryDirectory() as d:
             root = Path(d)

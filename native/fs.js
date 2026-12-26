@@ -290,7 +290,7 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
       promises[name.slice(0, -4)] = async (...args) => fn(...args);
   }
   return {
-    ...temp?.methods,
+    ...temp?.methods, ...(temp && { createWriteStream: temp.createWriteStream }),
     promises, constants, Stats, Dirent, readFileSync, readdirSync, statSync,
     accessSync, existsSync, realpathSync, globSync, createReadStream,
   };

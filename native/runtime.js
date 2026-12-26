@@ -1201,6 +1201,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         settings || jestSettings || selectedFramework === "bun" ? (helpers) =>
           createTempFS({
             ...helpers, path: framework("node:path"),
+            getWritable: () => framework("node:stream").Writable,
             tmpdir: systemModules().os.tmpdir, random: cryptoModule().randomUUID,
           }) : undefined,
       );
@@ -1217,6 +1218,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           return value;
         },
         (url) => urlModule().fileURLToPath(url),
+        sharpBinding,
       );
     if (name === "node:http" || name === "node:https" || name === "node:http2")
       return (http ??= loadHTTP(framework("node:events")))[name.slice(5)];
