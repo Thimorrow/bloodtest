@@ -1,6 +1,6 @@
 // Both module spellings and fs.promises share this adapter. Promise methods
 // run on the VM thread and turn validation and host failures into rejections.
-function createFS(host, reads, fileURLToPath, getBuffer) {
+function createFS(host, reads, fileURLToPath, getBuffer, getReadable) {
   function filename(path) {
     if (typeof path !== "string") path = fileURLToPath(path);
     if (path.includes("\0"))
@@ -69,6 +69,51 @@ function createFS(host, reads, fileURLToPath, getBuffer) {
       return text;
     }
     return data.toString(encoding);
+  }
+
+  // Keep the host read-only and use the normal read operation for watch
+  // tracking. Deliver the buffered file in bounded chunks on demand.
+  function createReadStream(path, opts) {
+    const config = options(opts, "encoding", "flags", "start", "end",
+      "highWaterMark", "signal", "emitClose", "autoClose");
+    const { start = 0, end = Infinity, flags = "r", highWaterMark = 65536 } = config;
+    if (flags !== "r" || config.autoClose === false)
+      throw TypeError("Only read-only streams with automatic close are supported");
+    if (!Number.isSafeInteger(start) || start < 0 || start > end ||
+        (end !== Infinity && !Number.isSafeInteger(end)) ||
+        !Number.isSafeInteger(highWaterMark) || highWaterMark < 0)
+      throw RangeError("Invalid file stream range");
+    const name = filename(path);
+    const Readable = getReadable();
+    let data, cursor = start;
+    const reader = new Readable({
+      encoding: config.encoding, highWaterMark, signal: config.signal,
+      emitClose: config.emitClose,
+      read(size) {
+        if (!data) {
+          try { data = readFileSync(name); }
+          catch (error) { this.destroy(error); return; }
+          this.pending = false;
+          this.emit("ready");
+        }
+        const stop = Math.min(data.length, end + 1);
+        if (cursor < stop) {
+          const next = Math.min(cursor + Math.max(1, size), stop);
+          const bytes = data.subarray(cursor, next);
+          this.bytesRead += bytes.length;
+          cursor = next;
+          this.push(bytes);
+        }
+        if (cursor >= stop) {
+          data = undefined;
+          this.push(null);
+        }
+      },
+    });
+    reader.path = name;
+    reader.bytesRead = 0;
+    reader.pending = true;
+    return reader;
   }
 
   // POSIX mode type bits are the same on Darwin and Linux.
@@ -229,6 +274,6 @@ function createFS(host, reads, fileURLToPath, getBuffer) {
   };
   return {
     promises, constants, Stats, Dirent, readFileSync, readdirSync, statSync,
-    accessSync, existsSync, realpathSync, globSync,
+    accessSync, existsSync, realpathSync, globSync, createReadStream,
   };
 }

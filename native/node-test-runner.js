@@ -11,6 +11,7 @@ function createNodeRunner(host, assert, errors) {
   const waiting = new WeakSet();
   const states = new WeakMap();
   let root, collecting, invoking, report, fileError;
+  let waitingForPlan = 0;
   const current = () => invoking ?? active[active.length - 1];
   let tracker, fileMock;
   function createTracker() {
@@ -52,12 +53,19 @@ function createNodeRunner(host, assert, errors) {
   async function checkPlan({ plan: p }) {
     if (p.wait && p.actual < p.expected) {
       let timer;
-      await new Promise((resolve) => {
-        p.resolve = resolve;
-        if (p.wait !== true && p.wait !== Infinity)
-          timer = setTimeout(resolve, p.wait);
-      });
-      if (timer !== undefined) clearTimeout(timer);
+      waitingForPlan++;
+      try {
+        await new Promise((resolve) => {
+          p.resolve = resolve;
+          if (p.wait !== true && p.wait !== Infinity)
+            timer = setTimeout(resolve, p.wait);
+        });
+        if (p.thrown) throw p.thrown.error;
+      } finally {
+        waitingForPlan--;
+        p.resolve = undefined;
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
     if (p.actual !== p.expected)
       throw Error(
@@ -412,6 +420,30 @@ function createNodeRunner(host, assert, errors) {
   });
   for (const key of ["snapshot", "run"]) test[key] = trap("test." + key);
 
+  // Route synchronous exceptions from real timer callbacks to the test or
+  // hook that scheduled them. A late exception must still reach the host.
+  function captureTimer(fn) {
+    const frame = current();
+    if (!frame) return fn;
+    return function (...args) {
+      const previous = invoking;
+      invoking = frame;
+      try {
+        return Reflect.apply(fn, this, args);
+      } catch (error) {
+        const { target } = frame;
+        if (target.closed) throw error;
+        if (frame.reject) frame.reject(error);
+        else if (target.plan?.resolve) {
+          target.plan.thrown = { error };
+          target.plan.resolve();
+        } else throw error;
+      } finally {
+        invoking = previous;
+      }
+    };
+  }
+
   // The host timer references are captured before user code can mock Date
   // or replace global timers. A callback and a promise cannot share a test.
   async function invoke(owner, target, entry) {
@@ -480,12 +512,17 @@ function createNodeRunner(host, assert, errors) {
         Promise.resolve(value).catch(() => {});
         throw Error("passed a callback but also returned a Promise");
       }
-      if (races.length) await Promise.race([completion ?? value, ...races]);
-      else if (done || (value != null && typeof value.then === "function"))
-        await (completion ?? value);
+      if (done || (value != null && typeof value.then === "function"))
+        races.push(
+          new Promise((_, reject) => {
+            frame.reject = reject;
+          }),
+        );
+      if (races.length) await Promise.race([...races, completion ?? value]);
       if (target.violation && target.violation !== priorViolation)
         throw target.violation;
     } finally {
+      frame.reject = undefined;
       active.splice(active.indexOf(frame), 1);
       if (timer !== undefined) clearTimeout(timer);
       if (cancel) signal.removeEventListener("abort", cancel);
@@ -637,6 +674,10 @@ function createNodeRunner(host, assert, errors) {
     test,
     reset,
     violate,
+    captureTimer,
+    get waitingForPlan() {
+      return waitingForPlan !== 0;
+    },
     get registered() {
       return root.children.length > 0 || !!fileError;
     },

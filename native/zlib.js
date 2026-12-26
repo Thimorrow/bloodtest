@@ -1,0 +1,124 @@
+// Whole-buffer compression and bounded, buffered Transform streams. The
+// native decoder enforces the output limit before allocating the JS view.
+function createZlib(binary, { Transform }, Buffer) {
+  const maxBytes = 64 * 1024 * 1024;
+  const constants = {
+    Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3,
+    Z_FINISH: 4, Z_BLOCK: 5, Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2,
+    Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_MEM_ERROR: -4,
+    Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6, Z_NO_COMPRESSION: 0,
+    Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
+    Z_DEFAULT_STRATEGY: 0, Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3,
+    Z_FIXED: 4, Z_MIN_CHUNK: 64, Z_DEFAULT_CHUNK: 16384, Z_MAX_CHUNK: Infinity,
+    Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
+    Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
+    Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
+  };
+  const api = { constants, ...constants };
+  function bytes(input) {
+    if (typeof input === "string") return Buffer.from(input);
+    if (ArrayBuffer.isView(input))
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    throw TypeError("Expected a string, ArrayBuffer or view");
+  }
+  function options(opt) {
+    if (opt === undefined) return {};
+    if (opt === null || typeof opt !== "object") throw TypeError("Expected zlib options");
+    for (const [key, value] of Object.entries(opt)) {
+      if (value === undefined) continue;
+      if (["level", "chunkSize", "maxOutputLength", "signal", "highWaterMark"].includes(key))
+        continue;
+      if (key === "strategy" && Number.isInteger(value) && value >= 0 && value <= 4) continue;
+      if (key === "flush" && value === 0) continue;
+      if (key === "finishFlush" && value === 4) continue;
+      if (key === "windowBits" && value === 15) continue;
+      if (key === "memLevel" && value === 8) continue;
+      throw Error("Unsupported zlib option: " + key);
+    }
+    const { level = -1, chunkSize = 16384, maxOutputLength = maxBytes } = opt;
+    if (!Number.isInteger(level) || level < -1 || level > 9)
+      throw RangeError("Invalid compression level");
+    if (!Number.isInteger(chunkSize) || chunkSize < 64)
+      throw RangeError("Expected chunkSize >= 64");
+    if (!Number.isInteger(maxOutputLength) || maxOutputLength < 1 || maxOutputLength > maxBytes)
+      throw RangeError("Invalid maxOutputLength (64 MiB limit)");
+    return opt;
+  }
+  for (const name of ["Gzip", "Gunzip", "Deflate", "DeflateRaw", "Inflate", "InflateRaw", "Unzip"]) {
+    const op = name[0].toLowerCase() + name.slice(1);
+    const compress = name === "Gzip" || name.startsWith("Deflate");
+    function run(input, opt = {}) {
+      const { level = -1, maxOutputLength = maxBytes } = opt;
+      // Some codecs create the matching encoder even when only reading.
+      // Decline unsupported encoding strategies before producing any bytes.
+      if (compress && opt.strategy && opt.strategy !== constants.Z_HUFFMAN_ONLY)
+        throw Error("Unsupported compression strategy: " + opt.strategy);
+      const data = bytes(input);
+      if (data.length > maxBytes) throw RangeError("Input exceeds 64 MiB limit");
+      let result;
+      try {
+        result = binary(op, data, compress ? (opt.strategy === constants.Z_HUFFMAN_ONLY ? -2 : level) : maxOutputLength);
+      } catch (e) {
+        if (e.message.includes("maxOutputLength"))
+          throw Object.assign(RangeError(e.message), { code: "ERR_BUFFER_TOO_LARGE" });
+        e.code = e.message.includes("EOF") ? "Z_BUF_ERROR" : "Z_DATA_ERROR";
+        e.errno = constants[e.code];
+        throw e;
+      }
+      if (result.length > maxOutputLength)
+        throw Object.assign(RangeError("Result exceeds maxOutputLength"), { code: "ERR_BUFFER_TOO_LARGE" });
+      return Buffer.from(result.buffer);
+    }
+    function Codec(opts) {
+      if (!(this instanceof Codec)) return new Codec(opts);
+      const config = { ...options(opts) };
+      let chunks = [];
+      let size = 0;
+      Transform.call(this, {
+        signal: config.signal,
+        highWaterMark: config.highWaterMark,
+        transform(chunk, encoding, done) {
+          if (chunk.length > maxBytes - size)
+            return done(RangeError("Input exceeds 64 MiB limit"));
+          chunks.push(Buffer.from(chunk));
+          size += chunk.length;
+          done();
+        },
+        flush(done) {
+          let output;
+          try {
+            output = run(Buffer.concat(chunks, size), config);
+          } catch (e) {
+            return done(e);
+          } finally {
+            chunks = null;
+          }
+          this.bytesWritten = size;
+          const step = config.chunkSize ?? 16384;
+          for (let i = 0; i < output.length; i += step)
+            this.push(output.subarray(i, i + step));
+          done();
+        },
+      });
+    }
+    Object.defineProperty(Codec, "name", { value: name });
+    Object.setPrototypeOf(Codec.prototype, Transform.prototype);
+    api[name] = Codec;
+    api["create" + name] = (opts) => new Codec(opts);
+    api[op + "Sync"] = (input, opts) => run(input, options(opts));
+    api[op] = (input, opts, callback) => {
+      if (typeof opts === "function") [opts, callback] = [undefined, opts];
+      if (typeof callback !== "function") throw TypeError("Expected a callback");
+      const data = Buffer.from(bytes(input));
+      const config = { ...options(opts) };
+      process.nextTick(() => {
+        let out;
+        try { out = run(data, config); }
+        catch (error) { callback(error); return; }
+        callback(null, out);
+      });
+    };
+  }
+  return api;
+}

@@ -46,6 +46,8 @@ var frameworks = []string{
 	"vitest", "bun:test", "bloodtest", "@jest/globals", "@rstest/core",
 	"node:test", "node:assert", "node:assert/strict", "assert/strict", "ava", "mocha",
 	"node:async_hooks", "async_hooks", "node:perf_hooks", "perf_hooks",
+	"node:zlib", "zlib",
+	"node:timers", "timers", "node:timers/promises", "timers/promises",
 	"node:events", "node:stream", "node:stream/promises", "events", "stream", "stream/promises", "process",
 	"node:net", "net", "node:os", "os", "node:dns", "dns", "node:dns/promises", "dns/promises",
 	// Keep literal lazy requires in optional Node code lazy. The VM

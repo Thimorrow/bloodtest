@@ -100,6 +100,40 @@ function createBuffer() {
     return value;
   }
 
+  function search(bytes, value, offset, encoding, reverse) {
+    if (typeof offset === "string") {
+      encoding = offset;
+      offset = undefined;
+    }
+    let start = Math.trunc(+offset);
+    if (Number.isNaN(start)) start = reverse ? bytes.length : 0;
+    if (start < 0) start += bytes.length;
+    const seek = reverse ? Uint8Array.prototype.lastIndexOf : Uint8Array.prototype.indexOf;
+    if (typeof value === "number") {
+      if (reverse && start < 0) return -1;
+      return seek.call(bytes, value & 255, Math.max(0, start));
+    }
+    if (typeof value === "string") value = Buffer.from(value, encoding);
+    if (!(value instanceof Uint8Array))
+      throw TypeError("Expected a number, string, Buffer or Uint8Array");
+    if (!value.length) return Math.min(bytes.length, Math.max(0, start));
+    const wide = typeof encoding === "string" && /^(ucs-?2|utf-?16le)$/i.test(encoding);
+    const last = bytes.length - value.length;
+    let pos = reverse ? Math.min(last, start) : Math.max(0, start);
+    if (wide) pos -= pos % 2;
+    while (pos >= 0 && pos <= last) {
+      pos = seek.call(bytes, value[0], pos);
+      if (pos < 0 || pos > last) break;
+      if (!wide || pos % 2 === 0) {
+        let i = 1;
+        while (i < value.length && bytes[pos + i] === value[i]) i++;
+        if (i === value.length) return pos;
+      }
+      pos += reverse ? -1 : 1;
+    }
+    return -1;
+  }
+
   class Buffer extends Uint8Array {
     static from(value, encodingOrOffset, length) {
       if (typeof value === "string")
@@ -199,6 +233,30 @@ function createBuffer() {
 
     slice(start, end) {
       return this.subarray(start, end);
+    }
+
+    indexOf(value, offset, encoding) {
+      return search(this, value, offset, encoding, false);
+    }
+    lastIndexOf(value, offset, encoding) {
+      return search(this, value, offset, encoding, true);
+    }
+    includes(value, offset, encoding) {
+      return this.indexOf(value, offset, encoding) !== -1;
+    }
+
+    copy(target, at = 0, start = 0, end = this.length) {
+      if (!(target instanceof Uint8Array)) throw TypeError("Expected Uint8Array or Buffer");
+      at = Math.trunc(Number(at)) || 0;
+      start = Math.trunc(Number(start)) || 0;
+      end = Math.trunc(Number(end)) || 0;
+      if (at < 0 || start < 0 || start > this.length || end < 0)
+        throw RangeError("Invalid buffer copy range");
+      const length = Math.min(target.length - at, this.length - start, end - start);
+      if (length <= 0) return 0;
+      // TypedArray.set handles both overlapping and disjoint views.
+      target.set(this.subarray(start, start + length), at);
+      return length;
     }
 
     toString(encoding, start = 0, end = this.length) {

@@ -47,10 +47,12 @@ function installTimers(state) {
       return 0;
     }
     if (!timers?.size) return -1;
-    let next;
-    for (const timer of timers.values())
+    let next, referenced = false;
+    for (const timer of timers.values()) {
+      if (!timer.unref) referenced = true;
       if (!next || timer.at < next.at) next = timer;
-    if (!next) return -1;
+    }
+    if (!referenced && !state.keepTimers?.()) return -1;
     const now = clock();
     if (now < next.at) return next.at - now;
     if (next.interval) next.at = now + next.interval;
@@ -86,6 +88,19 @@ function installTimers(state) {
   globalThis.clearTimeout = globalThis.clearInterval = (id) => {
     timers?.delete(Number(id));
   };
+  // Only Node modules need object handles, ref/unref and immediate jobs.
+  const original = {
+    setTimeout, setInterval, clearTimeout, clearInterval,
+    setImmediate: globalThis.setImmediate, clearImmediate: globalThis.clearImmediate,
+  };
+  state.nodeTimers = (capture) => createNodeTimers({
+    original, schedule, capture, cancel: original.clearTimeout,
+    immediate: (fn) => enqueue(false, fn, 0, []),
+    reference(id, on) {
+      const timer = timers?.get(id);
+      if (timer) timer.unref = !on;
+    },
+  });
   // Keep the host scheduler available even while the globals are replaced.
   return {
     RealDate,

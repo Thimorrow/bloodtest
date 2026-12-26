@@ -943,7 +943,15 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   const modules = Object.create(null);
   let jestAdapter, bun;
   let rstest;
+  let nodeTimers;
   function framework(name) {
+    if (name === "node:test" || name === "node:timers" || name === "node:timers/promises") {
+      if (!nodeTimers) {
+        state.keepTimers = () => node?.runner?.waitingForPlan;
+        nodeTimers = state.nodeTimers((fn) => node?.runner?.captureTimer(fn) ?? fn);
+      }
+      if (name !== "node:test") return name === "node:timers" ? nodeTimers : nodeTimers.promises;
+    }
     if (name === "bun:test") {
       bun ??= createBunTest(api, mocks, {
         hostTime, equal, show, AssertionPromise, createBunExpect, createBunMocks,
@@ -1020,13 +1028,17 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "node:dns") return systemModules().dns;
     if (name === "node:dns/promises") return systemModules().dns.promises;
     if (name === "node:url") return (urls ??= createURL());
-    if (name === "node:buffer") return { Buffer: (buffer ??= createBuffer()) };
+    if (name === "node:buffer")
+      return { Buffer: (buffer ??= createBuffer()), kMaxLength: 0xffffffff };
+    if (name === "node:zlib")
+      return createZlib(binaryCall, framework("node:stream"), buffer);
     if (name === "node:fs" || name === "node:fs/promises") {
       fs ??= createFS(
         fsCall,
         () => report.reads,
         (path) => (urls ??= createURL()).fileURLToPath(path),
         () => (buffer ??= createBuffer()),
+        () => framework("node:stream").Readable,
       );
       return name === "node:fs" ? fs : fs.promises;
     }
@@ -1222,6 +1234,9 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "events",
           "stream",
           "stream/promises",
+          "zlib",
+          "timers",
+          "timers/promises",
           "process",
           "net",
           "os",

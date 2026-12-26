@@ -1,0 +1,83 @@
+package main
+
+import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
+	"errors"
+	"fmt"
+	"io"
+)
+
+var errOutputLimit = errors.New("decompressed output exceeds maxOutputLength")
+
+// Every decoder uses the same limit, including concatenated gzip members.
+// Read one extra byte so an exact fit still checks the final checksum.
+func decompress(format string, input []byte, limit int) ([]byte, error) {
+	if limit <= 0 || limit > maxBinaryBytes {
+		return nil, errors.New("invalid maxOutputLength")
+	}
+	if format == "unzip" {
+		if bytes.HasPrefix(input, []byte{0x1f, 0x8b}) {
+			format = "gunzip"
+		} else {
+			format = "inflate"
+		}
+	}
+	r := bytes.NewReader(input)
+	var decoder io.ReadCloser
+	var err error
+	switch format {
+	case "gunzip":
+		decoder, err = gzip.NewReader(r)
+	case "inflate":
+		decoder, err = zlib.NewReader(r)
+	case "inflateRaw":
+		decoder = flate.NewReader(r)
+	default:
+		return nil, errors.New("unsupported decompression format")
+	}
+	if err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(decoder, int64(limit)+1))
+	closeErr := decoder.Close()
+	if len(data) > limit {
+		return nil, errOutputLimit
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	return data, closeErr
+}
+
+func compress(format string, input []byte, level int) ([]byte, error) {
+	var b bytes.Buffer
+	var encoder io.WriteCloser
+	var err error
+	switch format {
+	case "gzip":
+		encoder, err = gzip.NewWriterLevel(&b, level)
+	case "deflate":
+		encoder, err = zlib.NewWriterLevel(&b, level)
+	case "deflateRaw":
+		encoder, err = flate.NewWriter(&b, level)
+	default:
+		return nil, errors.New("unsupported compression format")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := encoder.Write(input); err != nil {
+		encoder.Close()
+		return nil, err
+	}
+	if err := encoder.Close(); err != nil {
+		return nil, err
+	}
+	if b.Len() > maxBinaryBytes {
+		return nil, fmt.Errorf("compressed data exceeds %d bytes", maxBinaryBytes)
+	}
+	return b.Bytes(), nil
+}

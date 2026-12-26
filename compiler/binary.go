@@ -39,6 +39,10 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 	case "sha512":
 		sum := sha512.Sum512(input)
 		return sum[:], nil
+	case "gunzip", "inflate", "inflateRaw", "unzip":
+		return decompress(name, input, option)
+	case "gzip", "deflate", "deflateRaw":
+		return compress(name, input, option)
 	default:
 		return nil, errors.New("unsupported binary operation")
 	}
