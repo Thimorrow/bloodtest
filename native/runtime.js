@@ -19,7 +19,8 @@ if (typeof WebAssembly !== "undefined") {
   };
 }
 const compileLibrary = Function; // Capture before tests can replace it.
-let types, streams, urls, buffer, asyncHooks, perfHooks;
+let types, streams, urls, buffer, asyncHooks, perfHooks, system;
+const systemModules = () => (system ??= createSystem(systemCall));
 function lazyGlobal(name, load) {
   function set(value) {
     Object.defineProperty(globalThis, name, {
@@ -54,6 +55,8 @@ function cwd() {
 }
 lazyGlobal("process", () => ({
   cwd,
+  get platform() { return systemModules().os.platform(); },
+  get arch() { return systemModules().os.arch(); },
   env: Object.assign(Object.create(null), { NODE_ENV: "test" }),
 }));
 for (const key of [
@@ -916,6 +919,10 @@ return function execute(filter, factories, links, selector, trackContext) {
     }
     if (name === "node:perf_hooks")
       return (perfHooks ??= createPerfHooks(hostTime));
+    if (name === "node:net") return systemModules().net;
+    if (name === "node:os") return systemModules().os;
+    if (name === "node:dns") return systemModules().dns;
+    if (name === "node:dns/promises") return systemModules().dns.promises;
     if (name === "node:url") return (urls ??= createURL());
     if (name === "node:buffer") return { Buffer: (buffer ??= createBuffer()) };
     if (name === "node:fs" || name === "node:fs/promises") {
@@ -1009,6 +1016,10 @@ return function execute(filter, factories, links, selector, trackContext) {
           "crypto",
           "async_hooks",
           "perf_hooks",
+          "net",
+          "os",
+          "dns",
+          "dns/promises",
           "util",
           "assert",
         ].includes(name)

@@ -47,6 +47,7 @@ for (const [file, name] of [
   ["path", "createPath"],
   ["buffer", "createBuffer"],
   ["fs", "createFS"],
+  ["system", "createSystem"],
   ["crypto", "createCrypto"],
   ["async-hooks", "createAsyncHooks"],
   ["perf-hooks", "createPerfHooks"],

@@ -2,7 +2,9 @@
 // File access is read-only. Keep callbacks independent of the module resolver.
 #include <errno.h>
 #include <fcntl.h>
+#include <arpa/inet.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 
 static char *argument(JSContextRef ctx, JSValueRef value) {
   if (!JSValueIsString(ctx, value))
@@ -28,6 +30,41 @@ static JSValueRef text_value(JSContextRef ctx, const char *text) {
   JSValueRef value = JSValueMakeString(ctx, string);
   JSStringRelease(string);
   return value;
+}
+
+// Only numeric address parsing, never DNS resolution or socket creation.
+static JSValueRef system_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                              size_t argc, const JSValueRef args[], JSValueRef *error) {
+  if (!argc) {
+    struct utsname host = {0};
+    if (uname(&host)) return JSValueMakeUndefined(ctx);
+    const char *temp = getenv("TMPDIR");
+    if (!temp || !*temp) temp = getenv("TMP");
+    if (!temp || !*temp) temp = getenv("TEMP");
+    JSValueRef data[] = {
+        text_value(ctx, host.sysname), text_value(ctx, host.machine),
+        text_value(ctx, host.release), text_value(ctx, temp && *temp ? temp : "/tmp"),
+        JSValueMakeNumber(ctx, sysconf(_SC_NPROCESSORS_ONLN))};
+    return JSObjectMakeArray(ctx, sizeof data / sizeof *data, data, error);
+  }
+  char *input = argument(ctx, args[0]);
+  if (!input) return JSValueMakeNull(ctx);
+  unsigned char bytes[16];
+  int family = strchr(input, ':') ? AF_INET6 : AF_INET;
+  int parsed = inet_pton(family, input, bytes);
+  free(input);
+  if (parsed != 1) return JSValueMakeNull(ctx);
+  char canonical[INET6_ADDRSTRLEN], hex[33];
+  if (!inet_ntop(family, bytes, canonical, sizeof canonical))
+    return JSValueMakeNull(ctx);
+  int n = family == AF_INET6 ? 16 : 4;
+  for (int i = 0; i < n; i++) {
+    hex[2*i] = "0123456789abcdef"[bytes[i] >> 4];
+    hex[2*i+1] = "0123456789abcdef"[bytes[i] & 15];
+  }
+  hex[2*n] = 0;
+  JSValueRef pair[] = {text_value(ctx, canonical), text_value(ctx, hex)};
+  return JSObjectMakeArray(ctx, 2, pair, error);
 }
 
 // Do not enter Go on a thread whose stack is scanned by JavaScriptCore.

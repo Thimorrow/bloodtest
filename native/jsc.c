@@ -457,16 +457,20 @@ static void bootstrap(File *f, JSContextGroupRef group) {
   JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
-    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime"};
-    JSObjectRef initialize = function(ctx, code, NULL, 4, args, &err);
+    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime", "systemCall"};
+    const size_t count = sizeof args / sizeof *args;
+    JSObjectRef initialize = function(ctx, code, NULL, count, args, &err);
     if (initialize) {
       JSValueRef host[] = {
           JSObjectMakeFunctionWithCallback(ctx, NULL, library_source),
           JSObjectMakeFunctionWithCallback(ctx, NULL, fs_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, crypto_call),
-          JSObjectMakeFunctionWithCallback(ctx, NULL, host_time)};
+          JSObjectMakeFunctionWithCallback(ctx, NULL, host_time),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, system_call)};
+      _Static_assert(sizeof host / sizeof *host == sizeof args / sizeof *args,
+                     "Host argument count must match the runtime bootstrap");
       JSValueRef fn =
-          JSObjectCallAsFunction(ctx, initialize, NULL, 4, host, &err);
+          JSObjectCallAsFunction(ctx, initialize, NULL, count, host, &err);
       if (fn && JSValueIsObject(ctx, fn))
         f->run = (JSObjectRef)fn;
     }
