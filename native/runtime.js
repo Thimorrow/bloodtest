@@ -880,9 +880,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   // Like Vitest, judge the time after a callback settles. The host ends
   // callbacks that never do.
   function timed(fn, limit, kind) {
-    if (!limit) return invoke(fn);
     // Measure real elapsed time regardless of fake timers or wall clock changes.
-    const start = hostTime();
+    if (!settings && !limit) return invoke(fn);
+    const start = settings ? beginCallback(limit) : hostTime();
+    if (!limit) return invoke(fn);
     const check = (value) => {
       if (hostTime() - start >= limit)
         throw Error(kind + " timed out in " + limit + "ms.");
@@ -1847,6 +1848,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         const entry = load(0, true);
         if (selector) entry[selector - 1]();
       });
+      if (settings) {
+        beginCallback(0);
+        state.finishTimers();
+      }
       if (mocha)
         Object.defineProperty(state, "report", { get: () => JSON.stringify(report) });
       else state.report = JSON.stringify(report);

@@ -5,7 +5,11 @@ const clock = RealDate.now;
 let timerId = 0;
 let realNextTick;
 function installTimers(state) {
-  let timers, queue;
+  let timers, queue, cutoff;
+  // Vitest tears down the file environment after its final hooks. Drain
+  // nextTick, immediates and the first timer turn for late errors, without
+  // keeping the finished file alive for background intervals or timeouts.
+  state.finishTimers = () => { cutoff = clock() + 1; };
   // The Deno sanitizer compares pending host timers at scope boundaries.
   state.timerIds = () => timers?.keys() ?? [];
   // The host drains promise jobs between ticks. Flush work scheduled by a
@@ -53,9 +57,10 @@ function installTimers(state) {
       if (!next || timer.at < next.at) next = timer;
     }
     if (!referenced && !state.keepTimers?.()) return -1;
+    if (cutoff !== undefined && next.at > cutoff) return -1;
     const now = clock();
     if (now < next.at) return next.at - now;
-    if (next.interval) next.at = now + next.interval;
+    if (next.interval && cutoff === undefined) next.at = now + next.interval;
     else timers.delete(next.id);
     const { callback, args } = next;
     callback(...args);
