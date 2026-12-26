@@ -39,6 +39,33 @@ class Collections(unittest.TestCase):
             "false undefined", "true true", "true",
         ])
 
+    def test_reclaimed_buffers_cannot_change_retained_values(self):
+        with TemporaryDirectory() as tmp:
+            file = Path(tmp) / "reuse.test.js"
+            file.write_text("""
+                let keep;
+                test("retained", () => {
+                    const object = {marker:7};
+                    keep = [[object], new Set([object, object]).values()];
+                });
+                for (let i=0; i<128; ++i) {
+                    test("fresh " + i, () => {
+                        const values = [];
+                        expect(values.length).toBe(0);
+                        values.push(i, i, 1000+i);
+                        const set = new Set(values);
+                        expect([...set]).toEqual([i, 1000+i]);
+                        expect(keep[0][0].marker).toBe(7);
+                    });
+                }
+                test("still live", () => {
+                    expect(keep[1].next().value).toBe(keep[0][0]);
+                    expect(keep[1].next().done).toBe(true);
+                });
+            """)
+            result = json.loads(self.cli("--test", "--json", file)[0])
+            self.assertEqual((result["passed"], result["failed"]), (130, 0), result)
+
     def test_reference_identity_and_chaining(self):
         output = self.cli("-e", """
             const a = {id: 1};
