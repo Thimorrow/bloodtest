@@ -86,6 +86,7 @@ fn commonjs_dependency(path: str, file: Program, empty_export: bool) -> bool nee
 // has no adapter for the requested capability.
 priv fn core_require(spec: str) -> bool {
     if spec.starts_with("node:") || host_module(spec) { return true }
+    if spec.ends_with("/") { return false }
     let name = spec[0..(spec.find("/") ?? spec.len())]
     name is "assert" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" |
         "constants" | "crypto" | "dgram" | "diagnostics_channel" | "dns" | "domain" | "events" |
@@ -99,7 +100,8 @@ priv fn core_require(spec: str) -> bool {
 // requests. Preserve the lazy failure of an unavailable optional dependency.
 priv fn require_path(parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
     if !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec) {
-        let target = resolve_package(parent, spec, ViteConfig {}, true)?
+        let lookup = if spec.ends_with("/") && !spec.ends_with("//") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
+        let target = resolve_package(parent, lookup, ViteConfig {}, true)?
         if target.ends_with(".js") || target.ends_with(".cjs") { return .Some(target) }
         return .None
     }
@@ -292,12 +294,80 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Va
         if spec == "node:test" && vm.testing { return builtin("nodeTest") }
         // Use the same allowlisted adapters and VM-local state as ESM.
         // A CommonJS require must never invoke the host package loader.
-        if node_module(spec) && !(spec is "node:test" | "node:child_process" | "child_process") && node_binding(spec, "default") is .Some(name) {
+        if node_module(spec) && spec != "node:test" && node_binding(spec, "default") is .Some(name) {
             return vm.require_builtin(name, line)?
         }
         fail Issue { line, message: "Missing or unsupported CommonJS require('$spec') from ${p.nodes[owner].text}" }
     }
     fail Issue { line, message: "CommonJS require needs one local string literal" }
+}
+
+priv fn resolve_inside_bound(bound: str, path: str) -> bool {
+    if bound.is_empty() || path == bound { return true }
+    if bound == "/" { return path.starts_with("/") }
+    path.starts_with("$bound/")
+}
+
+// Implements require.resolve(spec) for CommonJS wrappers.
+// Supports core modules, relative paths, and node_modules packages (including trailing-slash).
+// Note: requires builtins.blood hook for "commonjs.require" member "resolve" and call dispatch.
+fn Machine.require_resolve(mut vm: Machine, p: Program, owner: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if args.is_empty() || args[0].kind != Kind.String {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"id\" argument must be of type string")?
+    }
+    let spec = args[0].text
+    if spec.is_empty() {
+        fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The argument 'id' must be a non-empty string")?
+    }
+    vm.spend_steps(spec.len(), line)?
+    if spec.contains("\0") || spec.len() > 4096 {
+        fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
+    }
+    if core_require(spec) {
+        if spec == "node:test" && vm.testing { return string(spec) }
+        if spec != "node:test" && spec != "bloodjs:png" && (!offline_module(spec).is_empty() || node_module(spec)) {
+            return string(spec)
+        }
+        fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
+    }
+    if owner >= p.nodes.len() {
+        fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
+    }
+    let parent = p.nodes[owner].text
+    let dir = std.path.parent(parent) ?? ""
+    if dir.is_empty() {
+        fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
+    }
+    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") {
+        let entry_path = if p.modules.is_empty() { parent.clone() } else { p.modules[p.modules.len() - 1].path.clone() }
+        let entry_dir = std.path.parent(entry_path) ?? ""
+        let bound = if !entry_dir.is_empty() && resolve_inside_bound(entry_dir, dir) {
+            entry_dir
+        } else {
+            let scope = package_scope(dir, parent) ?? .None
+            if scope is .Some(pkg) { pkg.dir.clone() } else { dir.clone() }
+        }
+        let found: Option<str> = if spec.starts_with("/") {
+            if spec.contains("?") || spec.contains("#") || spec.contains("\\") { .None }
+            else {
+                let target = std.path.normalize(spec)
+                if !resolve_inside_bound(bound, target) { .None }
+                else if (source_file(target) ?? .None) is .Some(path) && resolve_inside_bound(bound, path) { .Some(path) }
+                else { .None }
+            }
+        } else {
+            require_relative(dir, spec)
+        }
+        if found is .Some(path) && resolve_inside_bound(bound, path) {
+            return string(path)
+        }
+        fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
+    }
+    let lookup = if spec.ends_with("/") && !spec.ends_with("//") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
+    let target = try { resolve_package(parent, lookup, ViteConfig {}, true)? } catch {
+        Issue { .. } => fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?,
+    }
+    string(target)
 }
 
 fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {

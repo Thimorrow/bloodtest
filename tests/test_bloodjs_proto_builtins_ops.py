@@ -332,8 +332,10 @@ class ProtoBuiltinsOps(unittest.TestCase):
                 try { fn(); console.log("miss"); } catch (e) { console.log(e.name); }
             }
         """)
-        # Date still prefers toString over valueOf (and local toString is unsupported in BloodJS).
-        self.assert_rejected("new Date(0) + 1", "Unsupported date method 'toString'")
+        # Date prefers string coercion in + (UTC in BloodJS), while local toString() remains rejected.
+        self.assert_rejected("new Date(0).toString()", "Unsupported date method 'toString'")
+        p = self.cli(BLOODJS, "-e", "console.log(new Date(0) + 1)")
+        self.assertEqual(p.stdout, "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)1\n")
 
 
 if __name__ == "__main__":

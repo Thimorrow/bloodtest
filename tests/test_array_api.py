@@ -233,17 +233,18 @@ class ArrayAPI(unittest.TestCase):
             test("bad offset", () => expect(() => [1].at([])).toThrow());
             test("bad comparator", () => expect(() => [].sort(null)).toThrow());
             test("bad return", () => expect(() => [2, 1].sort(() => ({}))).toThrow());
-            test("bad key", () => expect(() => Object.hasOwn({}, [])).toThrow());
+            test("array key coerces", () => { expect(Object.hasOwn({ "": 1 }, [])).toBe(true); });
+            test("bad key", () => expect(() => Object.hasOwn({}, Object.create(null))).toThrow());
             test("bad entry", () => expect(() => Object.fromEntries([1])).toThrow());
             test("bad input", () => Object.keys(null));
             test("surrogate", () => Object.values("😀"));
         """, encoding="utf-8")
         report = json.loads(self.cli("bloodjs", "--test", "--json", case, status=1).stdout)
-        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 1, 8))
+        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 2, 8))
         self.assertEqual(len(report["errors"]), 8)
         for error, expected in zip(report["errors"], [
             "uncaught", "Unsupported conversion", "Expected a synchronous sort comparator",
-            "Unsupported conversion", "Unsupported Object property key",
+            "Unsupported conversion", "Unsupported property key",
             "Expected an Object.fromEntries entry object", "Unsupported null input",
             "isolated UTF-16 surrogate",
         ]):

@@ -236,8 +236,13 @@ class CommonJS(unittest.TestCase):
 
     def test_core_require_never_selects_a_disk_package(self):
         self.write("node_modules/child_process/index.js", 'throw Error("shadowed");')
-        self.write("dep.cjs", 'require("child_process");')
-        self.check('import "./dep.cjs";', passed=0, error="require('child_process')")
+        self.write("node_modules/cluster/index.js", 'throw Error("shadowed");')
+        self.write("dep.cjs", 'module.exports = require("child_process");')
+        self.check('import cp from "node:child_process"; import cjs from "./dep.cjs"; test("same", () => expect(cjs).toBe(cp));')
+        self.write("dep.cjs", 'require("child_process").execSync("echo blocked");')
+        self.check('import "./dep.cjs";', passed=0, error="Child processes are unsupported in BloodJS")
+        self.write("dep.cjs", 'require("cluster");')
+        self.check('import "./dep.cjs";', passed=0, error="require('cluster')")
 
     def test_only_absent_packages_are_catchable(self):
         self.write("dep.cjs", """
@@ -375,7 +380,7 @@ class CommonJS(unittest.TestCase):
         self.write("esm.mjs", "export default 1;")
         for body, error in (
             ('const path = "./other.cjs"; require(path);', "local string literal"),
-            ('require("node:child_process");', "require('node:child_process')"),
+            ('require("node:inspector");', "require('node:inspector')"),
             ('require("another-pkg");', "require('another-pkg')"),
             ('require("./esm.mjs");', "require('./esm.mjs')"),
             ('require("./loop.cjs"); throw Error("cycle failure");', "cycle failure"),

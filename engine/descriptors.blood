@@ -263,20 +263,64 @@ priv fn Machine.seed_error_property(mut vm: Machine, base: Value, index: u64, ke
     }
 }
 
+priv fn builtin_record_key(name: str) -> str { "\0builtin\0$name" }
+
+fn Machine.builtin_record(vm: Machine, name: str) -> Option<u64> {
+    if vm.builtin_spies.is_empty() { return .None }
+    let v = vm.builtin_spies.get_cloned(builtin_record_key(name)) ?? return .None
+    if v.kind == Kind.Object { .Some(v.index) } else { .None }
+}
+
+priv fn Machine.ensure_builtin_record(mut vm: Machine, name: str, line: u64) -> u64 fails { Issue } {
+    if vm.builtin_record(name) is .Some(i) { return i }
+    let obj = vm.record(Kind.Object, Record {}, line)?
+    vm.charge(name.len() + 48, line)?
+    vm.builtin_spies.insert(builtin_record_key(name), obj.clone())
+    if vm.prior_heap > 0 { vm.escaped = true }
+    obj.index
+}
+
+priv fn Machine.seed_builtin_property(mut vm: Machine, base: Value, index: u64, key: str, line: u64) fails { Issue } {
+    if vm.heap[index].property(key).is_some() { return }
+    let .Some(enumerable) = builtin_enumerability(base.text, key, line)? else { return }
+    let desc = vm.builtin_descriptor(base, key, enumerable, line)?
+    let fields = vm.heap[desc.index]
+    let accessor = fields.property("get").is_some() || fields.property("set").is_some()
+    let prop = Property { name: key.clone(), value: Value {}, accessor, writable: false, enumerable: false, configurable: false }
+    for f in fields.properties {
+        match f.name {
+            "configurable" => prop.configurable = f.value.truth(),
+            "enumerable" => prop.enumerable = f.value.truth(),
+            "writable" => prop.writable = f.value.truth(),
+            "value" => prop.value = f.value.clone(),
+            "get" => prop.value = f.value.clone(),
+            "set" => prop.setters = [f.value.clone()],
+            _ => {},
+        }
+    }
+    vm.charge(96 + key.len(), line)?
+    vm.heap[index].append_field(key, Value {})
+    let at = vm.heap[index].properties.len() - 1
+    vm.heap[index].properties[at] = prop
+}
+
 fn Machine.reflect_define(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() || !args[0].object_like() { fail vm.node_error(line, "", "Reflect.defineProperty called on non-object")? }
     let base = args[0]
     let is_coll = base.kind is .Map | .Set
     let is_error = base.kind == Kind.Error
+    let is_builtin = base.kind == Kind.Builtin && !base.promisified()
     let key = if args.len() < 2 { "undefined" } else { vm.to_property_key(p, args[1], line)? }
     if args.len() < 3 || args[2].kind != Kind.Object { fail vm.node_error(line, "", "Expected a property descriptor")? }
     let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
         else if base.kind == Kind.Object && (vm.heap[base.index].ordinary || base.instance() || base.text == "prototype") { base.index }
         else if is_coll { base.index }
         else if is_error { vm.ensure_error_record(base, line)? }
+        else if is_builtin { vm.ensure_builtin_record(base.text, line)? }
         else if base.kind == Kind.Class && base.text.is_empty() { base.index }
         else { fail Issue { line, message: "Unsupported Reflect.defineProperty target" } }
     if is_error { vm.seed_error_property(base, index, key, line)? }
+    if is_builtin { vm.seed_builtin_property(base, index, key, line)? }
     let input = args[2]
     let fields = Record {}
     for name in ["enumerable", "configurable", "value", "writable", "get", "set"] {
@@ -299,7 +343,8 @@ priv fn builtin_ctor_length(name: str) -> Option<f64> {
         "TextEncoder" | "TextDecoder" | "Blob" | "FormData" | "MessagePort" | "MessageChannel" | "DOMException" => .Some(0.0),
         "Object" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" |
         "Function" | "Array" | "Promise" | "String" | "Number" | "Boolean" |
-        "BigInt" | "ArrayBuffer" | "DataView" | "Request" | "Event" | "URL" |
+        "BigInt" | "ArrayBuffer" | "DataView" | "Request" | "Event" | "CustomEvent" | "URL" |
+        "ByteLengthQueuingStrategy" | "CountQueuingStrategy" |
         "StringDecoder" | "EvalError" | "URIError" | "SharedArrayBuffer" | "WeakRef" | "FinalizationRegistry" => .Some(1.0),
         "RegExp" | "File" | "AggregateError" | "Proxy" => .Some(2.0),
         "Buffer" | "Float16Array" | "Uint8Array" | "Int8Array" | "Uint8ClampedArray" |
@@ -397,6 +442,7 @@ priv fn builtin_symbols(name: str) -> Vec<Value> {
     if name == "Buffer" { symbols.push(Value { kind: Kind.Symbol, index: std.u64.MAX - 20, scope: 1, text: "kIsEncodingSymbol" }) }
     if name == "EventTarget" { symbols.push(Value { kind: Kind.Symbol, index: std.u64.MAX - 21, scope: 1, text: "nodejs.event_target" }) }
     if name == "AbortController" { symbols.push(Value { kind: Kind.Symbol, index: std.u64.MAX - 22, scope: 1, text: "kMakeTransferable" }) }
+    if name == "Function.prototype" { symbols.push(has_instance_symbol()) }
     symbols
 }
 
@@ -472,6 +518,8 @@ priv fn Machine.builtin_descriptor(mut vm: Machine, base: Value, key: str, enume
         (target == "Math" && (key is "E" | "LN10" | "LN2" | "LOG10E" | "LOG2E" | "PI" | "SQRT1_2" | "SQRT2")) ||
         (key is "arguments" | "caller") || (target == "node.buffer" && key == "constants") ||
         (target == "Event" && (key is "NONE" | "CAPTURING_PHASE" | "AT_TARGET" | "BUBBLING_PHASE")) ||
+        (target == "DOMException" && dom_exception_constant(key).is_some()) ||
+        (target == "Function.prototype" && symbol_key(key) && key == has_instance_symbol().property_key(line)?) ||
         (target == "Symbol" && (key is "asyncIterator" | "hasInstance" | "isConcatSpreadable" | "iterator" | "match" | "matchAll" | "replace" | "search" | "species" | "split" | "toPrimitive" | "toStringTag" | "unscopables" | "dispose" | "asyncDispose")) ||
         key == "BYTES_PER_ELEMENT"
     let writable = !readonly_fixed && !(key is "name" | "length") && key != tag_symbol().property_key(line)? ||
@@ -629,8 +677,13 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
         fail Issue { line, message: "Unsupported array target for $name" }
     }
     if base.kind == Kind.Builtin && !base.promisified() {
+        let rec_opt = vm.builtin_record(base.text)
         if name == "Object.getOwnPropertyDescriptor" {
             let key = if args.len() > 1 { vm.to_property_key(p, args[1], line)? } else { "undefined" }
+            if rec_opt is .Some(rec_idx) && vm.heap[rec_idx].property(key) is .Some(at) {
+                let prop = vm.heap[rec_idx].properties[at].clone()
+                return vm.property_descriptor(prop, line)?
+            }
             let .Some(enumerable) = builtin_enumerability(base.text, key, line)? else {
                 // Some prototype members are resolved lazily by the host.
                 if !base.text.ends_with(".prototype") { return Value {} }
@@ -651,6 +704,21 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
                 vm.charge(64 + item.text.len(), line)?
                 vm.heap[result.index].items.push(item)
             }
+            if rec_opt is .Some(rec_idx) {
+                for i in 0..vm.heap[rec_idx].properties.len() {
+                    let prop = vm.heap[rec_idx].properties[i]
+                    if !symbol_key(prop.name) { continue }
+                    let .Some(symbol) = vm.symbol_values.lookup(prop.name) else { continue }
+                    let item = symbol.clone()
+                    let seen = for existing in vm.heap[result.index].items {
+                        if existing.kind == Kind.Symbol && existing.same(item, true) { break true }
+                    } else { false }
+                    if !seen {
+                        vm.charge(64 + item.text.len(), line)?
+                        vm.heap[result.index].items.push(item)
+                    }
+                }
+            }
             return result
         }
         if name == "Object.getOwnPropertyDescriptors" {
@@ -658,12 +726,30 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
             for spec in builtin_keys(base.text) {
                 vm.tick(line)?
                 let key = builtin_key_name(spec)
-                data.append_field(key, vm.builtin_descriptor(base, key, spec.starts_with("+"), line)?)
+                if rec_opt is .Some(rec_idx) && vm.heap[rec_idx].property(key) is .Some(at) {
+                    let prop = vm.heap[rec_idx].properties[at].clone()
+                    data.append_field(key, vm.property_descriptor(prop, line)?)
+                } else {
+                    data.append_field(key, vm.builtin_descriptor(base, key, spec.starts_with("+"), line)?)
+                }
             }
             for symbol in builtin_symbols(base.text) {
                 let item = vm.remember_symbol(symbol.clone(), line)?
                 let key = item.property_key(line)?
-                data.append_field(key, vm.builtin_descriptor(base, key, builtin_enumerability(base.text, key, line)? ?? false, line)?)
+                if rec_opt is .Some(rec_idx) && vm.heap[rec_idx].property(key) is .Some(at) {
+                    let prop = vm.heap[rec_idx].properties[at].clone()
+                    data.append_field(key, vm.property_descriptor(prop, line)?)
+                } else {
+                    data.append_field(key, vm.builtin_descriptor(base, key, builtin_enumerability(base.text, key, line)? ?? false, line)?)
+                }
+            }
+            if rec_opt is .Some(rec_idx) {
+                for i in 0..vm.heap[rec_idx].properties.len() {
+                    let prop = vm.heap[rec_idx].properties[i].clone()
+                    if data.property(prop.name).is_none() {
+                        data.append_field(prop.name, vm.property_descriptor(prop, line)?)
+                    }
+                }
             }
             return vm.record(Kind.Object, move data, line)?
         }
@@ -693,9 +779,11 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
     }
     let is_coll = base.kind is .Map | .Set
     let is_error = base.kind == Kind.Error
+    let is_builtin = base.kind == Kind.Builtin && !base.promisified()
     let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
         else if base.kind == Kind.Object || base.kind == Kind.Class || base.kind == Kind.Pattern || base.kind == Kind.BunPromise || is_coll || base.promisified() { base.index }
         else if is_error { vm.ensure_error_record(base, line)? }
+        else if is_builtin { vm.ensure_builtin_record(base.text, line)? }
         else { fail Issue { line, message: "Unsupported ${base.kind.name()} target for $name" } }
     if name is "Object.freeze" | "Object.seal" {
         vm.spend_steps(vm.heap[index].properties.len(), line)?
@@ -751,6 +839,7 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
         for field in fields {
             if field.enumerable {
                 if is_error { vm.seed_error_property(base, index, field.name, line)? }
+                if is_builtin { vm.seed_builtin_property(base, index, field.name, line)? }
                 vm.define_property(index, field.name, field.value, line, is_coll)?
             }
         }
@@ -775,6 +864,7 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
     if base.kind == Kind.Pattern && key == "lastIndex" { fail Issue { line, message: "Unsupported RegExp cursor descriptor change" } }
     if args.len() < 3 { fail Issue { line, message: "Missing property descriptor" } }
     if is_error { vm.seed_error_property(base, index, key, line)? }
+    if is_builtin { vm.seed_builtin_property(base, index, key, line)? }
     vm.define_property(index, key, args[2], line, is_coll)?
     base
 }
