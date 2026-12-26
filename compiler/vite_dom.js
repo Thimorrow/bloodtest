@@ -60,6 +60,12 @@ function installDOM(host, load, options) {
   // jsdom reports event handler exceptions outside dispatchEvent(). Sending
   // them to console.error alone would turn a failed assertion into a pass.
   virtualConsole.on("jsdomError", (error) => {
+    // Invalid or newer CSS is a parser diagnostic. jsdom drops that
+    // stylesheet and continues. Keep the warning, never throw CSS text.
+    if (error.type === "css parsing" || error.type === "css-parsing") {
+      console.warn(error.message);
+      return;
+    }
     throw error.detail ?? error.cause ?? error;
   });
   const { html = "<!DOCTYPE html>", ...settings } = options;
@@ -74,11 +80,13 @@ function installDOM(host, load, options) {
     "URL", "URLSearchParams", "AbortController", "AbortSignal", "DOMException",
     "Blob", "File", "FormData", "Event", "EventTarget", "CustomEvent",
     "MessageEvent", "CloseEvent",
+    "addEventListener", "removeEventListener", "dispatchEvent",
   ]);
   const aliases = new Set(["window", "self", "top", "parent"]);
-  for (const key of Object.getOwnPropertyNames(win)) {
+  // EventTarget methods are inherited from Window's prototype.
+  for (const key of new Set([...Object.getOwnPropertyNames(win), ...replace])) {
     if (
-      aliases.has(key) || key.startsWith("_") ||
+      !(key in win) || aliases.has(key) || key.startsWith("_") ||
       (key in globalThis && !replace.has(key))
     ) continue;
     // Accessors such as localStorage may throw for opaque document origins.

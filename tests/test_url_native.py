@@ -148,7 +148,9 @@ class NativeURL(unittest.TestCase):
               for (const bad of ["http://x/", "file:///a%2fb", "file:///a%2Fb", {href: "file:///x"}])
                 expect(() => fileURLToPath(bad)).toThrow(TypeError);
               expect(() => fileURLToPath("file:///%FF")).toThrow(URIError);
-              expect(() => pathToFileURL("relative")).toThrow(TypeError);
+              expect(() => pathToFileURL("relative", {windows:true})).toThrow(TypeError);
+              expect(() => pathToFileURL(42)).toThrow(TypeError);
+              expect(fileURLToPath(pathToFileURL("relative"))).toBe(process.cwd() + "/relative");
               for (const bad of [[["x"]], ["ab"]])
                 expect(() => new URLSearchParams(bad)).toThrow(TypeError);
             });

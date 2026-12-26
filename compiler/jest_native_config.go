@@ -16,10 +16,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
-	"github.com/bmatcuk/doublestar/v4"
 	"github.com/evanw/esbuild/pkg/api"
 	"github.com/tdewolff/parse/v2"
 	"github.com/tdewolff/parse/v2/js"
@@ -28,19 +28,20 @@ import (
 // Only --framework jest selects this plan. A plain import of @jest/globals
 // does not opt a project into configuration discovery or setup execution.
 type jestConfig struct {
-	root            string
-	restrictRoots   bool
-	roots, patterns []string
-	tests, ignore   []*regexp.Regexp
-	mapping         []aliasRule
-	manual          map[string]string
-	virtual         map[string]bool
-	esmExtensions   []string
-	modulePackage   bool
-	hasESM          bool
-	environment     jestEnvironment
-	notes           []string
-	settings        jestSettings
+	root          string
+	restrictRoots bool
+	roots         []string
+	patterns      []jestGlob
+	tests, ignore []*regexp.Regexp
+	mapping       []jestMapping
+	manual        map[string]string
+	virtual       map[string]bool
+	esmExtensions []string
+	modulePackage bool
+	hasESM        bool
+	environment   jestEnvironment
+	notes         []string
+	settings      jestSettings
 }
 
 type jestSettings struct {
@@ -86,13 +87,31 @@ func (c *jestConfig) setupModule(file string) result {
 	return module([]byte(code), string(data))
 }
 
+type jestMapping struct {
+	Pattern, Target string
+	pattern         *regexp.Regexp
+}
+
+var jestGroup = regexp.MustCompile(`\$[0-9]+`)
+
+// A pattern selects the whole replacement module even for a suffix match
+// such as a CSS extension. Only numbered captures carry source text over.
 func (c *jestConfig) alias(spec string) string {
-	if c != nil {
-		for i := range c.mapping {
-			if mapped, ok := c.mapping[i].apply(spec); ok {
-				return mapped
-			}
+	if c == nil {
+		return spec
+	}
+	for _, rule := range c.mapping {
+		matches := rule.pattern.FindStringSubmatch(spec)
+		if matches == nil {
+			continue
 		}
+		return jestGroup.ReplaceAllStringFunc(rule.Target, func(ref string) string {
+			i, err := strconv.Atoi(ref[1:])
+			if err != nil || i >= len(matches) {
+				return ""
+			}
+			return matches[i]
+		})
 	}
 	return spec
 }
@@ -369,12 +388,9 @@ func (c *jestConfig) read(o *object) error {
 					neg := strings.HasPrefix(path, "!")
 					path = strings.TrimPrefix(path, "!")
 					path = strings.TrimPrefix(path, c.root+"/")
-					glob, err := convertGlob(path)
+					glob, err := compileJestGlob(path, neg)
 					if err != nil {
 						return fmt.Errorf("Jest testMatch: %w", err)
-					}
-					if neg {
-						glob = "!" + glob
 					}
 					c.patterns = append(c.patterns, glob)
 				case "testRegex", "testPathIgnorePatterns":
@@ -418,10 +434,10 @@ func (c *jestConfig) read(o *object) error {
 					return err
 				}
 				target, ok := obj.values[expr].(string)
-				if !ok || target == "" || strings.ContainsRune(target, 0) || strings.Contains(groupReference.ReplaceAllString(target, ""), "$") || regexp.MustCompile(`\$[1-9]\d`).MatchString(target) {
+				if !ok || target == "" || strings.ContainsRune(target, 0) {
 					return fmt.Errorf("unsupported Jest moduleNameMapper replacement for %s", expr)
 				}
-				c.mapping = append(c.mapping, aliasRule{Pattern: expr, pattern: pattern, Replacement: c.expand(target)})
+				c.mapping = append(c.mapping, jestMapping{Pattern: expr, pattern: pattern, Target: c.expand(target)})
 			}
 		case "collectCoverage", "transform", "globalSetup", "globalTeardown", "snapshotSerializers", "projects", "randomize", "passWithNoTests":
 			if !off(v) {
@@ -439,8 +455,8 @@ func (c *jestConfig) read(o *object) error {
 
 // Match common Jest 30 defaults, including files below __tests__ that have
 // no .test suffix. Do not scan symlinked trees or installed dependencies.
-var jestDefaultFile = regexp.MustCompile(`(?:^|/)(?:__tests__/.+|(.*\.)?(?:test|spec))\.[cm]?[jt]sx?$`)
-var jestSource = regexp.MustCompile(`\.[cm]?[jt]sx?$`)
+var jestDefaultFile = regexp.MustCompile(`(?:^|/)(?:__tests__/.+|(.*\.)?(?:test|spec)+)\.[cm]?[jt]sx?$`)
+var jestSource = regexp.MustCompile(`\.(?:[cm]?[jt]s|[jt]sx|json)$`)
 
 func (c *jestConfig) selected(path string) bool {
 	if !jestSource.MatchString(path) {
@@ -461,14 +477,14 @@ func (c *jestConfig) selected(path string) bool {
 	if err != nil {
 		return false
 	}
-	selected := strings.HasPrefix(c.patterns[0], "!")
-	for _, pat := range c.patterns {
-		glob, negative := strings.CutPrefix(pat, "!")
-		if match, _ := doublestar.Match(glob, rel); match {
-			selected = !negative
+	// Only lists made entirely of exclusions select unmatched files.
+	// When several rules match, the last matching rule wins.
+	for _, pat := range slices.Backward(c.patterns) {
+		if pat.matches(rel) {
+			return !pat.negative
 		}
 	}
-	return selected
+	return !slices.ContainsFunc(c.patterns, func(p jestGlob) bool { return !p.negative })
 }
 
 func insideJestDir(path, dir string) bool {

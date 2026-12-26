@@ -1,0 +1,451 @@
+namespace bloodjs
+
+// The standalone interpreter has no event loop. A step must be directly
+// awaited and shares the execution budget of the test that called it.
+struct DenoCase {
+    name: str = "",
+    body: Value = Value {},
+    args: Vec<Value> = [],
+    ignore: bool = false,
+    only: bool = false,
+    retry: u64 = 0,
+    repeats: u64 = 0,
+}
+
+struct DenoFile {
+    cases: Vec<DenoCase> = [],
+    before_all: Vec<Value> = [],
+    before_each: Vec<Value> = [],
+    after_each: Vec<Value> = [],
+    after_all: Vec<Value> = [],
+}
+
+struct DenoFrame {
+    context: Value = Value {},
+    token: u64 = 0,
+    label: str = "",
+    returned: u64 = std.u64.MAX,
+}
+struct DenoState {
+    file: DenoFile = DenoFile {},
+    frame: DenoFrame = DenoFrame {},
+    steps: Results = Results {},
+    origin: str = "",
+    host: Value = Value {},
+}
+
+priv fn deno_file(p: Program) -> bool {
+    for n in p.nodes {
+        if n.op == "get" && n.text == "test" && p.nodes[n.children[0]].op == "id" && p.nodes[n.children[0]].text == "Deno" {
+            return true
+        }
+        if n.op == "unpack" && p.nodes[n.children[1]].op == "id" && p.nodes[n.children[1]].text == "Deno" {
+            return true
+        }
+    }
+    false
+}
+
+fn Machine.deno_global(mut vm: Machine, p: Program, global: u64) fails { Issue } {
+    if !deno_file(p) { return }
+    let rec = Record {}
+    rec.set_field("test", builtin("Deno.test"))
+    rec.set_field("noColor", boolean(true))
+    let obj = vm.record(Kind.Object, move rec, 0)?
+    vm.define(global, "Deno", Slot { value: obj })?
+    vm.deno.origin = file_href(p.modules[p.modules.len() - 1].path)
+    // Only expose the three file events here. Code requiring other globals
+    // must continue to fail instead of observing an incomplete global object.
+    let uses = 0u64
+    let events = 0u64
+    for node in p.nodes {
+        if node.op == "id" && node.text == "globalThis" { uses += 1 }
+        if node.op == "get" && (node.text is "onload" | "onunload" | "onbeforeunload") {
+            let base = p.nodes[node.children[0]]
+            if base.op == "id" && base.text == "globalThis" { events += 1 }
+        }
+    }
+    if uses != 0 && uses == events {
+        let obj = vm.record(Kind.Object, Record {}, 0)?
+        vm.deno.host = obj.clone()
+        vm.define(global, "globalThis", Slot { value: obj })?
+    }
+}
+
+fn Machine.deno_event(mut vm: Machine, p: Program, key: str) needs { std.sys.Fs } fails { Issue } {
+    if vm.deno.host.kind != Kind.Object { return }
+    let callback = vm.member(vm.deno.host, key, 0)?
+    if callback.nullish() { return }
+    if callback.kind != Kind.Function || p.nodes[callback.index].children.len() != 1 {
+        fail Issue { line: 0, message: "BloodJS supports only zero-argument Deno file events" }
+    }
+    let _ = vm.call(p, callback, [], 0, true)?
+}
+
+fn deno_member(name: str, key: str, line: u64) -> Value fails { Issue } {
+    if key == "each" && name is "Deno.test" | "Deno.test.ignore" | "Deno.test.only" { return builtin("$name.each") }
+    if name == "Deno.test" && (hook_name(key) || key is "only" | "ignore" | "sanitizer") {
+        return builtin("Deno.test.$key")
+    }
+    fail Issue { line, message: "Unsupported BloodJS API $name.$key" }
+}
+
+priv fn count_option(v: Value, name: str, line: u64) -> u64 fails { Issue } {
+    if v.nullish() { return 0 }
+    if v.kind != Kind.Number || v.number < 0.0 || v.number > 9007199254740991.0 || v.number.trunc() != v.number {
+        fail Issue { line, message: "Deno.test $name must be a non-negative integer" }
+    }
+    v.number.to_u64()
+}
+
+priv fn Machine.deno_definition(mut vm: Machine, p: Program, args: Vec<Value>, step: bool, line: u64) -> DenoCase fails { Issue } {
+    if args.is_empty() || args.len() > 3 { fail Issue { line, message: "Expected a Deno test definition" } }
+    let item = DenoCase {}
+    let first = args[0]
+    let options = Value {}
+    let named = false
+    if first.kind == Kind.String {
+        named = true
+        item.name = first.text.clone()
+        if args.len() == 2 { item.body = args[1].clone() }
+        else if args.len() == 3 && !step { options = args[1].clone(); item.body = args[2].clone() }
+        else { fail Issue { line, message: "Expected a test name and a function" } }
+    } else if first.kind == Kind.Function && args.len() == 1 {
+        item.body = first.clone()
+    } else if first.kind == Kind.Object && (args.len() == 1 || (!step && args.len() == 2)) {
+        options = first.clone()
+        if args.len() == 2 { item.body = args[1].clone() }
+    } else { fail Issue { line, message: "Invalid Deno test definition" } }
+    if options.kind != Kind.Undefined || args.len() == 3 {
+        if options.kind != Kind.Object { fail Issue { line, message: "Expected an options object" } }
+        for field in vm.heap[options.index].properties {
+            let v = field.value
+            match field.name {
+                "name" => {
+                    if named || v.kind != Kind.String { fail Issue { line, message: "Invalid or duplicate Deno test name" } }
+                    item.name = v.text.clone()
+                    named = true
+                },
+                "fn" => {
+                    if args.len() > 1 { fail Issue { line, message: "Deno.test received two test functions" } }
+                    item.body = v.clone()
+                },
+                "ignore" => item.ignore = v.truth(),
+                "only" if !step => item.only = v.truth(),
+                "retry" if !step => item.retry = count_option(v, field.name, line)?,
+                "repeats" if !step => item.repeats = count_option(v, field.name, line)?,
+                "timeout" if !step => {
+                    if count_option(v, field.name, line)? != 0 { fail Issue { line, message: "Deno timeout is unsupported in BloodJS" } }
+                },
+                "sanitizeExit" | "sanitizeOps" | "sanitizeResources" => {},
+                "permissions" if !step && (v.nullish() || (v.kind == Kind.String && v.text == "inherit")) => {},
+                _ => fail Issue { line, message: "Unsupported Deno option '${field.name}' in BloodJS" },
+            }
+        }
+    }
+    if item.body.kind != Kind.Function { fail Issue { line, message: "Missing Deno test function" } }
+    if !named {
+        if step && options.kind == Kind.Object { fail Issue { line, message: "Expected a named Deno step" } }
+        item.name = p.nodes[item.body.index].text.clone()
+        // Inferred JS function names come from a direct initializer. Never
+        // rename a reference after assigning its function to another binding.
+        if item.name.is_empty() {
+            vm.spend_steps(p.nodes.len(), line)?
+            for n in p.nodes {
+                if (n.op is "let" | "const" | "pair") && !n.children.is_empty() && n.children[0] == item.body.index {
+                    item.name = n.text.clone()
+                    break
+                }
+            }
+        }
+    }
+    if item.name.is_empty() { fail Issue { line, message: "Deno.test requires a non-empty name" } }
+    item
+}
+
+fn Machine.deno_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let name = target.text
+    if name == "Deno.step" { fail Issue { line, message: "BloodJS requires direct await t.step(...)" } }
+    if !vm.collecting { fail Issue { line, message: "Cannot register Deno tests after collection. Use t.step()" } }
+    if name is "Deno.test.each" | "Deno.test.ignore.each" | "Deno.test.only.each" {
+        if args.len() != 1 || args[0].kind != Kind.Array { fail Issue { line, message: "Deno.test.each requires an array" } }
+        let mode = if name == "Deno.test.ignore.each" { "Deno.rows.ignore" }
+            else if name == "Deno.test.only.each" { "Deno.rows.only" } else { "Deno.rows" }
+        return Value { kind: Kind.Builtin, text: mode, index: args[0].index }
+    }
+    if name.starts_with("Deno.rows") {
+        vm.deno_table(p, target, args, line)?
+        return Value {}
+    }
+    if name is "Deno.test" | "Deno.test.ignore" | "Deno.test.only" {
+        let item = vm.deno_definition(p, args, false, line)?
+        item.ignore = item.ignore || name == "Deno.test.ignore"
+        item.only = item.only || name == "Deno.test.only"
+        vm.charge(item.name.len() + 160, line)?
+        vm.deno.file.cases.push(item)
+        return Value {}
+    }
+    if name == "Deno.test.sanitizer" && args.len() == 1 && args[0].kind == Kind.Object {
+        // This interpreter cannot create timers, handles or subprocesses.
+        for opt in vm.heap[args[0].index].properties {
+            if opt.name != "ops" && opt.name != "resources" { fail Issue { line, message: "Invalid sanitizer option '${opt.name}'" } }
+        }
+        return Value {}
+    }
+    if args.len() != 1 || args[0].kind != Kind.Function { fail Issue { line, message: "$name expects one callback" } }
+    vm.charge(72, line)?
+    match name {
+        "Deno.test.beforeAll" => vm.deno.file.before_all.push(args[0].clone()),
+        "Deno.test.beforeEach" => vm.deno.file.before_each.push(args[0].clone()),
+        "Deno.test.afterEach" => vm.deno.file.after_each.push(args[0].clone()),
+        "Deno.test.afterAll" => vm.deno.file.after_all.push(args[0].clone()),
+        _ => fail Issue { line, message: "Unsupported Deno API '$name'" },
+    }
+    Value {}
+}
+
+priv fn Machine.deno_context(mut vm: Machine, name: str, line: u64) -> Value fails { Issue } {
+    vm.identity += 1
+    let token = vm.identity
+    let current = vm.deno.frame
+    let label = if current.token == 0 { name.clone() } else { "${current.label} > $name" }
+    vm.charge(label.len() + name.len() + vm.deno.origin.len(), line)?
+    let rec = Record {}
+    rec.set_field("name", string(name))
+    rec.set_field("parent", current.context.clone())
+    rec.set_field("origin", string(vm.deno.origin))
+    rec.set_field("step", Value { kind: Kind.Builtin, text: "Deno.step", index: token })
+    let context = vm.record(Kind.Object, move rec, line)?
+    vm.deno.frame = DenoFrame { context: context.clone(), token, label }
+    context
+}
+
+// A directly returned step or settled promise is equivalent to awaiting it
+// here. Do not extend that shortcut to an arbitrary nested function call.
+priv fn deno_returned(p: Program, callback: Value) -> u64 {
+    let children = p.nodes[callback.index].children
+    let body = p.nodes[children[children.len() - 1]]
+    if body.children.is_empty() { return std.u64.MAX }
+    let id = body.children[body.children.len() - 1]
+    let stmt = p.nodes[id]
+    if stmt.op != "return" || stmt.children.is_empty() { return std.u64.MAX }
+    let call = p.nodes[stmt.children[0]]
+    if call.form != Form.Method { return std.u64.MAX }
+    let prop = p.nodes[call.children[0]]
+    if prop.text == "step" && children.len() > 1 {
+        let base = p.nodes[prop.children[0]]
+        let parameter = p.nodes[children[children.len() - 2]]
+        if base.op == "id" && parameter.op == "id" && base.text == parameter.text { return id }
+    }
+    if prop.text is "resolve" | "reject" {
+        let base = p.nodes[prop.children[0]]
+        if base.op == "id" && base.text == "Promise" && call.children.len() <= 2 { return id }
+    }
+    std.u64.MAX
+}
+
+fn Machine.deno_result(mut vm: Machine, p: Program, id: u64, scope: u64, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let call = p.nodes[id]
+    let prop = p.nodes[call.children[0]]
+    if prop.text == "step" {
+        let target = vm.eval_node(p, call.children[0], scope)?
+        let args: Vec<Value> = []
+        for i in 1..call.children.len() { args.push(vm.eval_node(p, call.children[i], scope)?) }
+        return vm.deno_step(p, target, args, line)?
+    }
+    let base = vm.read(scope, "Promise", line)?
+    if base.kind != Kind.Builtin || base.text != "Promise" { return vm.eval_node(p, id, scope)? }
+    let value = if call.children.len() == 2 { vm.eval_node(p, call.children[1], scope)? } else { Value {} }
+    if prop.text == "reject" { fail Issue { line, message: "Rejected: ${vm.render(value)}" } }
+    if !value.primitive() { fail Issue { line, message: "Expected a primitive Promise.resolve value" } }
+    value
+}
+
+priv fn Machine.deno_step(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if target.kind != Kind.Builtin || target.text != "Deno.step" || target.index != vm.deno.frame.token {
+        fail Issue { line, message: "Expected a step of the current Deno test" }
+    }
+    let item = vm.deno_definition(p, args, true, line)?
+    if item.ignore { vm.deno.steps.skipped += 1; return boolean(false) }
+    let saved = vm.deno.frame.clone()
+    let context = vm.deno_context(item.name, line)?
+    vm.deno.frame.returned = deno_returned(p, item.body)
+    defer { vm.deno.frame = saved }
+    let failures = vm.deno.steps.failed
+    let error: Option<str> = try {
+        let value = vm.call(p, item.body, [context], line, true)?
+        if (value.kind == Kind.Object || value.kind == Kind.Namespace) && vm.heap[value.index].property("then").is_some() {
+            fail Issue { line, message: "Returned thenables are unsupported" }
+        }
+        if vm.deno.steps.failed > failures { .Some("A nested test step failed") } else { .None }
+    } catch { e => .Some(e.description()) }
+    if error is .Some(message) {
+        let diagnostic = "${vm.deno.frame.label}: $message"
+        vm.charge(diagnostic.len() + 24, line)?
+        vm.retained += diagnostic.len() + 24
+        vm.deno.steps.failure(diagnostic)
+        return boolean(false)
+    }
+    vm.deno.steps.passed += 1
+    boolean(true)
+}
+
+priv fn TestRun.deno_hooks(mut run: TestRun, hooks: Vec<Value>, reverse: bool) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    for i in 0..hooks.len() {
+        let index = if reverse { hooks.len() - i - 1 } else { i }
+        run.vm.deno.frame.returned = deno_returned(run.program, hooks[index])
+        defer { run.vm.deno.frame.returned = std.u64.MAX }
+        let _ = run.invoke(hooks[index], [])?
+    }
+}
+
+priv fn TestRun.deno_attempt(mut run: TestRun, suite: DenoFile, item: DenoCase) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    run.vm.deno.steps = Results {}
+    let error: Option<str> = .None
+    try {
+        run.deno_hooks(suite.before_each, false)?
+        let args = item.args.clone()
+        if run.program.nodes[item.body.index].children.len() > args.len() + 1 {
+            args.push(run.vm.deno_context(item.name, 0)?)
+        }
+        run.vm.deno.frame.returned = deno_returned(run.program, item.body)
+        let _ = run.invoke(item.body, args)?
+        if run.vm.deno.steps.failed != 0 { error = .Some("A test step failed") }
+    } catch { e => error = .Some(e.description()) }
+    run.vm.deno.frame = DenoFrame {}
+    try {
+        run.deno_hooks(suite.after_each, true)?
+    } catch { e => if error.is_none() { error = .Some(e.description()) } }
+    error
+}
+
+priv fn TestRun.deno_case(mut run: TestRun, mut r: Results, suite: DenoFile, item: DenoCase) needs { std.sys.Fs, std.sys.Clock } {
+    let prefix = run.prefix.to_owned()
+    let failure: Option<str> = .None
+    for repeat in 0..(item.repeats + 1) {
+        failure = run.deno_attempt(suite, item)
+        let retries = 0u64
+        while failure.is_some() && retries < item.retry && run.remaining > 0 && run.vm.bytes > 0 {
+            retries += 1
+            failure = run.deno_attempt(suite, item)
+        }
+        let steps = std.mem.replace(mut run.vm.deno.steps, Results {})
+        r.passed += steps.passed
+        r.skipped += steps.skipped
+        for message in steps.errors { r.failure("${prefix}$message") }
+        if failure.is_some() { break }
+    }
+    if failure is .Some(text) { r.failure("${prefix}${item.name}: $text") }
+    else { r.passed += 1 }
+}
+
+fn TestRun.deno_cases(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys.Clock } {
+    if run.vm.deno.file.cases.is_empty() { return }
+    let suite = std.mem.replace(mut run.vm.deno.file, DenoFile {})
+    run.deno_suite(mut r, suite)
+}
+
+priv fn TestRun.deno_suite(mut run: TestRun, mut r: Results, suite: DenoFile) needs { std.sys.Fs, std.sys.Clock } {
+    let prefix = run.prefix.to_owned()
+    let only = for item in suite.cases {
+        if item.only && run.vm.selected(item.name) { break true }
+    } else { false }
+    let ready = true
+    try { run.deno_hooks(suite.before_all, false)? } catch {
+        e => {
+            r.failure("${prefix}Deno.test.beforeAll: ${e.description()}")
+            ready = false
+        },
+    }
+    for i in 0..suite.cases.len() {
+        let item = suite.cases[i]
+        if !ready || item.ignore || (only && !item.only) || !run.vm.selected(item.name) {
+            r.skipped += 1
+        } else {
+            run.deno_case(mut r, suite, item)
+            if run.remaining == 0 || run.vm.bytes == 0 {
+                r.failure("${prefix}File resource limit exceeded")
+                ready = false
+            }
+        }
+    }
+    try { run.deno_hooks(suite.after_all, true)? } catch {
+        e => r.failure("${prefix}Deno.test.afterAll: ${e.description()}"),
+    }
+    for event in ["onbeforeunload", "onunload"] {
+        try { run.vm.deno_event(run.program, event)? } catch {
+            e => r.failure("${prefix}Deno $event: ${e.description()}"),
+        }
+    }
+    if only { r.failure("${prefix}Deno.test.only: Test suite contains focused tests") }
+}
+
+// Keep Deno's final context argument out of the name interpolation. Only the
+// row's values are consumed by printf tokens, even when a test takes no args.
+priv fn deno_word(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_'
+}
+
+priv fn Machine.deno_row_title(mut vm: Machine, template: str, row: Value, args: Vec<Value>, index: u64, line: u64) -> str fails { Issue } {
+    vm.spend_steps(template.len(), line)?
+    let name = ""
+    let pos = 0u64
+    let at = 0u64
+    while at < template.len() {
+        let start = at
+        while at < template.len() && template.byte(at) != '%' && template.byte(at) != '$' { at += 1 }
+        name.push(template[start..at])
+        if at == template.len() { break }
+        let symbol = template.byte(at)
+        at += 1
+        if at == template.len() { name.push(template[at - 1..at]); break }
+        let spec = template.byte(at)
+        if symbol == '$' {
+            if !deno_word(spec) { name.push("$$"); continue }
+            let value = row.clone()
+            while true {
+                let key = at
+                while at < template.len() && deno_word(template.byte(at)) { at += 1 }
+                if !value.nullish() { value = vm.member(value, template[key..at].clone(), line)? }
+                if at + 1 >= template.len() || template.byte(at) != '.' || !deno_word(template.byte(at + 1)) { break }
+                at += 1
+            }
+            if !value.primitive() { fail Issue { line, message: "Expected a primitive Deno table label" } }
+            name.push(value.display())
+        } else if spec == '%' { name.push("%"); at += 1 }
+        else if spec == '#' { name.push("$index"); at += 1 }
+        else if spec is 's' | 'd' | 'i' | 'f' | 'j' | 'o' | 'O' {
+            let value = if pos < args.len() { args[pos].clone() } else { Value {} }
+            pos += 1
+            at += 1
+            if spec == 'd' || spec == 'i' || spec == 'f' {
+                let n = value.numeric(line)?
+                name.push(number_text(if spec == 'f' { n } else { n.trunc() }))
+            } else if value.primitive() { name.push(value.display()) }
+            else if spec != 's' {
+                let json = vm.json_api("JSON.stringify", [value], line)?
+                name.push(json.display())
+            } else { fail Issue { line, message: "Deno %s labels require primitive values" } }
+        } else { name.push("%") }
+        if name.len() > vm.bytes { fail Issue { line, message: "Deno table label exceeds allocation limit" } }
+    }
+    name
+}
+
+priv fn Machine.deno_table(mut vm: Machine, p: Program, table: Value, args: Vec<Value>, line: u64) fails { Issue } {
+    if args.is_empty() || args[0].kind != Kind.String { fail Issue { line, message: "Expected a Deno.test.each template" } }
+    let template = vm.deno_definition(p, args, false, line)?
+    for i in 0..vm.heap[table.index].items.len() {
+        let row = vm.heap[table.index].items[i].clone()
+        let count = if row.kind == Kind.Array { vm.heap[row.index].items.len() } else { 1u64 }
+        vm.charge(160 + 64 * count, line)?
+        let item = template.clone()
+        item.ignore = item.ignore || table.text == "Deno.rows.ignore"
+        item.only = item.only || table.text == "Deno.rows.only"
+        item.args = if row.kind == Kind.Array { vm.heap[row.index].items.clone() } else { [row.clone()] }
+        item.name = vm.deno_row_title(template.name, row, item.args, i, line)?
+        if item.name.is_empty() { fail Issue { line, message: "Deno.test requires a non-empty name" } }
+        vm.charge(item.name.len(), line)?
+        vm.deno.file.cases.push(item)
+    }
+}

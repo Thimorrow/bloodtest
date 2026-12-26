@@ -1,6 +1,6 @@
 // This factory runs only when a test first requests a URL API. Parsing a
 // file URL is separate from permission to convert it to a local POSIX path.
-function createURLModule(loadIDNA) {
+function createURLModule(loadIDNA, cwd, getBuffer) {
   let unicode;
   const idna = () => (unicode ??= loadIDNA());
   const text = (value) => `${value}`.replace(/[\ud800-\udfff]/gu, "\ufffd");
@@ -761,31 +761,60 @@ function createURLModule(loadIDNA) {
     return result;
   }
 
-  function fileURLToPath(input, options) {
-    const url = typeof input === "string" ? new URL(input) : input;
-    if (
-      options !== undefined ||
-      !(url instanceof URL) ||
-      url.protocol !== "file:" ||
-      /%2f/i.test(url.pathname)
-    )
-      throw TypeError("Expected a local file URL without encoded slashes");
+  function posixOnly(options) {
+    if (options?.windows)
+      throw TypeError("Only POSIX file URL paths are supported");
+  }
+
+  function localPath(input, options) {
+    posixOnly(options);
+    if (typeof input !== "string" && !(input instanceof URL))
+      throw invalidType("path", "of type string or an instance of URL");
+    // Read the internal record, including the host, even if a subclass or
+    // an own property shadows a URL getter.
+    const url = typeof input === "string" ? parse([input]) : readURL(input);
+    if (url.protocol !== "file:")
+      throw Object.assign(TypeError("The URL must be of scheme file"), {
+        code: "ERR_INVALID_URL_SCHEME",
+      });
     if (url.hostname)
       throw Object.assign(TypeError("Expected a local file URL"), {
         code: "ERR_INVALID_FILE_URL_HOST",
       });
-    return decodeURIComponent(url.pathname);
+    return url.path;
   }
+
+  function fileURLToPath(input, options) {
+    const path = localPath(input, options);
+    if (/%2f/i.test(path))
+      throw Object.assign(
+        TypeError("File URL path must not include encoded / characters"),
+        {
+          code: "ERR_INVALID_FILE_URL_PATH",
+        },
+      );
+    return decodeURIComponent(path);
+  }
+
+  function fileURLToPathBuffer(input, options) {
+    // A serialized file path is ASCII. The byte API decodes each valid
+    // triplet once and keeps incomplete escapes and non-UTF-8 bytes intact.
+    const path = localPath(input, options);
+    const bytes = path.replace(/%([\da-f]{2})/gi, (_, pair) =>
+      String.fromCharCode(parseInt(pair, 16)),
+    );
+    return getBuffer().from(bytes, "latin1");
+  }
+
   function pathToFileURL(path, options) {
-    if (
-      options !== undefined ||
-      typeof path !== "string" ||
-      !path.startsWith("/")
-    )
-      throw TypeError("Expected an absolute POSIX path");
+    if (typeof path !== "string") throw invalidType("path", "of type string");
+    posixOnly(options);
+    if (!path.startsWith("/")) path = cwd() + "/" + (path || ".");
+    // Node escapes NUL and whitespace before parsing. The URL parser then
+    // trims other trailing C0 controls and escapes interior ones.
     const encoded = encode(
       normalize(text(path), true),
-      /[\0- "#%<>?\[\\\]^`{|}~\x7f-\u{10ffff}]/gu,
+      /[\0\t\n\r "#%<>?\[\\\]^`{|}~\x7f-\u{10ffff}]/gu,
     );
     return new URL("file://" + encoded);
   }
@@ -793,6 +822,7 @@ function createURLModule(loadIDNA) {
     URL,
     URLSearchParams,
     fileURLToPath,
+    fileURLToPathBuffer,
     pathToFileURL,
     domainToASCII,
     domainToUnicode,

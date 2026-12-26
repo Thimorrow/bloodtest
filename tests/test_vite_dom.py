@@ -75,6 +75,19 @@ class DOMConfig(ViteProject, unittest.TestCase):
         self.assertEqual(r["logs"], [])
         self.assertIn("broken jsdom", r["errors"][0])
 
+    def test_css_parser_diagnostics_are_visible_without_swallowing_handler_errors(self):
+        self.write("app.test.ts", 'test("still checking",()=>expect(document.ready).toBe(true))')
+        module = self.MODULE.replace("this.window =", """
+          options.virtualConsole.jsdomError({type: "TYPE", message: "CSS diagnostic", detail:"plain CSS"})
+          this.window =
+        """)
+        for kind in ("css parsing", "css-parsing"):
+            self.write("node_modules/jsdom/index.js", module.replace("TYPE", kind))
+            self.assertIn("CSS diagnostic", str(self.cli()["logs"]))
+        self.write("node_modules/jsdom/index.js",
+                   module.replace("TYPE", "unhandled-exception").replace('"plain CSS"', 'Error("listener failed")'))
+        self.assertIn("listener failed", self.cli(passed=0, failed=1)["errors"][0])
+
     def test_esm_defaults_are_not_wrapped_twice(self):
         self.write("vite.config.ts", "export default {}")
         self.write("esm.mjs", "export default () => 1")
@@ -104,6 +117,31 @@ class RealDOM(ViteProject, unittest.TestCase):
             url:"https://ui.test/app",html:'<!DOCTYPE html><body><main></main></body>'
           }}}}
         """)
+
+    def test_inherited_window_event_methods_are_bound_and_failures_propagate(self):
+        source = """
+          test("window events", () => {
+            const values = []
+            const handler = event => values.push(event.detail)
+            const dispatch = dispatchEvent
+            addEventListener("mark", handler)
+            window.dispatchEvent(new CustomEvent("mark", {detail: 1}))
+            window.removeEventListener("mark", handler)
+            dispatch(new CustomEvent("mark", {detail: 2}))
+            expect(values).toEqual([1])
+            addEventListener("once", handler, {once:true})
+            dispatch(new CustomEvent("once", {detail: 3}))
+            dispatch(new CustomEvent("once", {detail: 4}))
+            expect(values).toEqual([1,3])
+          })
+        """
+        self.write("window.test.ts", source)
+        report = self.session()
+        report()
+        self.write("window.test.ts", source.replace("values.push(event.detail)", "{throw Error('window failed')}"))
+        self.assertIn("window failed", report(0, 1)["errors"][0])
+        self.write("window.test.ts", source)
+        report()
 
     def test_async_local_storage_preserves_dom_and_application_context(self):
         source = """

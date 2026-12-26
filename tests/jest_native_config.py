@@ -17,6 +17,59 @@ class JestConfig(unittest.TestCase):
     write = jest_native.NativeJest.write
     check = jest_native.NativeJest.check
 
+    def test_mapper_selects_the_whole_module_and_expands_captures(self):
+        self.write("package.json", json.dumps({"jest": {"moduleNameMapper": {
+            r"\.css$": "<rootDir>/style.js",
+            r"palette/(\w+)": "<rootDir>/colors/$1.js",
+            r"^(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)$": "<rootDir>/$10.js",
+            r"^palette/": "<rootDir>/unused.js",
+        }}}))
+        target = self.write("style.js", "module.exports = 'color';")
+        self.write("colors/blue.js", "module.exports = 'blue';")
+        self.write("j.js", "module.exports = 'last';")
+        self.write("map.test.js", """
+            test('style', () => expect(require('./nested/app.css')).toBe('color'));
+            test('subpath', () => expect(require('prefix/palette/blue.css.js')).toBe('blue'));
+            test('priority', () => expect(require('palette/blue')).toBe('blue'));
+            test('capture', () => expect(require('abcdefghij')).toBe('last'));
+        """)
+        for value in ("color", "fault", "color"):
+            target.write_text("module.exports = '" + value + "';")
+            failed = int(value == "fault")
+            result = self.check(4 - failed, failed)
+            if failed:
+                self.assertIn("style:", result["errors"][0])
+
+    def test_match_lists_and_explicit_default_patterns(self):
+        source = "test('selected', () => expect(true).toBe(true));"
+        for name in ("src/__tests__/plain.js", "src/a.test.js", "src/b.spec.ts",
+                     "src/test.js", "sub/z.testspec.jsx", "src/skip.test.js", "testtest.cjs"):
+            self.write(name, source)
+        self.write("src/unused.js", "throw Error('helper was selected')")
+        self.write("src/unsupported.test.mtsx", "throw Error('unsupported extension')")
+        self.check(7, files=7)
+        for globs, total in [
+            (["**/__tests__/**/*.?([mc])[jt]s?(x)", "**/?(*.)+(spec|test).?([mc])[jt]s?(x)"], 7),
+            (["!**/skip.test.js", "**/src/*.test.js"], 2),
+            (["**/src/*.test.js", "!**/skip.test.js"], 1),
+            (["**/src/*.test.js", "!**/src/**", "**/src/skip.test.js"], 1),
+            (["<rootDir>/src/**/+(spec|test).js"], 1),
+        ]:
+            with self.subTest(globs=globs):
+                self.write("package.json", json.dumps({"jest": {"testMatch": globs}}))
+                self.check(total, files=total, args=("--stdin",))
+        for invalid in ("**/+(test|spec.js", "**/+(abc)[.js", "**/(+test).js"):
+            self.write("package.json", json.dumps({"jest": {"testMatch": [invalid]}}))
+            self.assertIn("testMatch", self.check(0, 1, files=0)["errors"][0])
+
+    def test_exclusions_alone_do_not_silently_drop_a_selected_empty_suite(self):
+        self.write("package.json", json.dumps({"jest": {"testMatch": ["!**/skip.test.js"]}}))
+        self.write("skip.test.js", "throw Error('excluded')")
+        self.write("ok.test.js", "test('ok', () => expect(1).toBe(1))")
+        result = self.check(1, 1, files=2)
+        self.assertIn("package.json", result["errors"][0])
+        self.assertIn("No tests registered", result["errors"][0])
+
     def test_setup_order_aliases_and_isolation(self):
         self.write("jest.config.ts", """
             import type {Config} from 'jest';

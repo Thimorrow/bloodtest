@@ -60,7 +60,9 @@ export default {
 }
 ```
 
-- Without explicit patterns, discovery includes files in `__tests__` and common `.test` and `.spec` filenames. `roots`, `testMatch` or `testRegex`, and `testPathIgnorePatterns` also constrain explicit paths. Regular expressions use Go's regexp syntax. Each mapper rule takes a single string replacement.
+- Without explicit patterns, discovery includes files in `__tests__` and common `.test` and `.spec` filenames. `roots`, `testMatch` or `testRegex`, and `testPathIgnorePatterns` also constrain explicit paths. Regular expressions use Go's regexp syntax.
+- The last matching `testMatch` rule wins. Put exclusions after inclusions. With only exclusions, even `package.json` can become an empty test suite. Use a positive pattern such as `**/*.test.ts` to limit the search. Repeated filename groups such as `+(spec|test)` are supported.
+- The first matching `moduleNameMapper` rule supplies the entire destination, including any numbered capture substitutions. For example, `"\\.css$": "<rootDir>/style.js"` maps both `./theme.css` and `./nested/app.css` to the same module. Each rule accepts one replacement string.
 - `setupFiles` run before the test API is installed. `setupFilesAfterEnv` run after it. Bloodtest waits for asynchronous setup functions exported by CommonJS and for top-level await in setup and entry modules. With `injectGlobals: false`, import the API from `@jest/globals`.
 - `clearMocks`, `resetMocks`, `restoreMocks` and `resetModules` take effect before user `beforeEach` hooks. Promise tests and callbacks taking `done` have real deadlines even under fake timers. The host also enforces its own execution and timer queue limits.
 - The default environment is `node`. For DOM tests install `jsdom` locally and set `testEnvironment: "jsdom"`, or add a leading `/** @jest-environment jsdom */` docblock. Individual files can opt back into `node`. The DOM is created before setup. Options include `url`, `html`, `referrer`, `contentType`, `pretendToBeVisual`, `storageQuota` and `includeNodeLocations`. Network clients, browser script execution and custom environment classes are unsupported.
@@ -79,6 +81,8 @@ In the jsdom environment you can compare a rendered element, text node, comment 
 
 ## Boundaries
 
-The experimental BloodJS interpreter supports a smaller synchronous subset, including named imports from `@jest/globals`, globals, function mocks, simple method spies, assertion counts and common matchers. Use `--blood` or standalone `bloodjs --test` with explicit files. Jest project configuration, DOM setup, module mocking and Jest snapshots require the JavaScriptCore path. Unsupported syntax or interpreter limits can fail a file before any test runs.
+The experimental BloodJS interpreter supports a smaller synchronous subset, including named imports from `@jest/globals`, globals, function mocks, simple method spies, assertion counts and common matchers. Use `--blood` or standalone `bloodjs --test` with explicit files. In this interpreter `expect.stringMatching` rejects global and sticky regular expressions because a comparison cannot update their search position. Jest project configuration, DOM setup, module mocking and Jest snapshots require the JavaScriptCore path. Unsupported syntax or interpreter limits can fail a file before any test runs.
+
+The native runner reports a failure if every selected case is skipped. Jest can exit successfully in that situation. Flow annotations in JavaScript files that require a Babel preset are unsupported. Use TypeScript extensions for TypeScript source.
 
 Run only trusted projects. Native execution can read local files and execute project dependencies. Use the installed Jest runner for arbitrary transforms, multi-project scheduling, coverage, custom reporters or other unsupported features. `--project` explicitly allows the configured project command to run.

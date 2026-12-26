@@ -155,7 +155,7 @@ library("loadTLS", await compact(
 library("createIDNA", await compact(
   '"use strict";' + source("url-idna-data") + "\n" + source("url-idna") + "\nreturn createIDNA;",
 ));
-runtime += "\nfunction createURL() { return createURLModule(createIDNA); }\n";
+runtime += "\nfunction createURL() { return createURLModule(createIDNA, cwd, () => (buffer ??= createBuffer())); }\n";
 runtime += "\n" + source("runtime");
 writeFileSync(
   "build/runtime.h",
