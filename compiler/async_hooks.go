@@ -22,6 +22,24 @@ var asyncFeatures = map[string]bool{
 	"async-await": false, "async-generator": false, "for-await": false,
 }
 
+// Two entries can import the same async graph. Transform its compiled
+// source once per batch, while keeping VM objects private to each file.
+var asyncFactories = cache[result]{build: lowerAsyncFactory}
+
+func lowerAsyncFactory(_ string, src string) result {
+	out := api.Transform(src, api.TransformOptions{
+		Supported: asyncFeatures, Target: api.ESNext, Charset: api.CharsetUTF8,
+		TreeShaking: api.TreeShakingFalse, LogLevel: api.LogLevelSilent,
+	})
+	if messages := append(out.Errors, out.Warnings...); len(messages) != 0 {
+		return diagnostics(messages)
+	}
+	if !prepareModule(out.Code) {
+		return result{info: "Invalid async factory: NUL in generated JavaScript"}
+	}
+	return result{ok: true, code: string(out.Code)}
+}
+
 // Watch mode and module mocks discover imports one module at a time. Once
 // the entire graph is linked we can lower just its async factories. The
 // native host retains the originals for later edits removing async_hooks.
@@ -32,17 +50,10 @@ func bt_lower_async(source *C.char, message **C.char) *C.char {
 	if !strings.Contains(src, "async") {
 		return nil
 	}
-	out := api.Transform(src, api.TransformOptions{
-		Supported: asyncFeatures, Target: api.ESNext, Charset: api.CharsetUTF8,
-		TreeShaking: api.TreeShakingFalse, LogLevel: api.LogLevelSilent,
-	})
-	if messages := append(out.Errors, out.Warnings...); len(messages) != 0 {
-		*message = C.CString(diagnostics(messages).info)
+	out := asyncFactories.get("", src)
+	if !out.ok {
+		*message = C.CString(out.info)
 		return nil
 	}
-	if !prepareModule(out.Code) {
-		*message = C.CString("Invalid async factory: NUL in generated JavaScript")
-		return nil
-	}
-	return C.CString(string(out.Code))
+	return C.CString(out.code)
 }

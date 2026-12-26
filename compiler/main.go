@@ -19,6 +19,7 @@ import (
 func bt_flush() {
 	ahead.clear()
 	compiled.clear()
+	asyncFactories.clear()
 	svelteOutputs.clear()
 	resolved.clear()
 }

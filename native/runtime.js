@@ -1414,7 +1414,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       vitestModules.register(index, name, factory, delayed);
     };
     require.prepareMocks = () => vitestModules.prepare(index);
-    factories[index](globals, console)(module, module.exports, require);
+    const factory = typeof factories === "function" ? factories(index) : factories[index];
+    factory(globals, console)(module, module.exports, require);
     return module.exports;
   }
   function diagnostic(name, error) {

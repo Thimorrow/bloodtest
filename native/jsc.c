@@ -71,6 +71,7 @@ typedef struct {
   JSStringRef source, url, lowered;
   JSObjectRef factory;
   int async_hooks;
+  bool has_async;
 } Module;
 
 // A Blood job exclusively owns one VM for the duration of a batch.
@@ -80,7 +81,7 @@ typedef struct {
   JSObjectRef run, factories;
   JSValueRef links;
   Module *modules;
-  size_t count;
+  size_t count, capacity;
   int async_hooks;
   int bundled;
   int selector;
@@ -269,9 +270,16 @@ uintptr_t bt_prepare_source(const char *code) {
 
 static void install(File *f, size_t slot, const char *path, JSStringRef source) {
   if (slot == f->count) {
-    f->modules = realloc(f->modules, ++f->count * sizeof(Module));
-    if (!f->modules)
-      abort();
+    if (slot == f->capacity) {
+      size_t capacity = slot ? slot * 2 : 1;
+      if (capacity <= slot || capacity > SIZE_MAX / sizeof(Module))
+        abort();
+      f->modules = realloc(f->modules, capacity * sizeof(Module));
+      if (!f->modules)
+        abort();
+      f->capacity = capacity;
+    }
+    f->count++;
   } else
     discard(&f->modules[slot]);
   f->modules[slot] =
@@ -340,6 +348,7 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
   }
   install(f, slot, s, (JSStringRef)bt_prepare_source(code));
   f->modules[slot].async_hooks = async_hooks;
+  f->modules[slot].has_async = strstr(code, "async") != NULL;
   free(code);
   free(s);
   return (int64_t)strlen(f->text);
@@ -507,7 +516,10 @@ static void bootstrap(File *f, JSContextGroupRef group) {
     if (!f->run)
       return;
     JSValueProtect(ctx, f->run);
-    f->factories = JSObjectMakeArray(ctx, 0, NULL, &err);
+    // Test code may install indexed setters on built-in prototypes while
+    // later imports are still pending. Never write through such a setter.
+    f->factories = JSObjectMake(ctx, NULL, NULL);
+    JSObjectSetPrototype(ctx, f->factories, JSValueMakeNull(ctx));
     JSValueProtect(ctx, f->factories);
     JSGlobalContextSetUnhandledRejectionCallback(
         ctx, JSObjectMakeFunctionWithCallback(ctx, NULL, unhandled), &err);
@@ -559,26 +571,53 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
   }
 }
 
+// Factories live only in their file's realm. A module that is never imported
+// at run time (a lazy import or a mock) needs no JavaScriptCore compilation.
+// The compiler thread still validates source and owns all Go calls.
+static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
+  Module *m = &f->modules[index];
+  if (m->factory)
+    return m->factory;
+  JSStringRef code = f->async_hooks && m->lowered ? m->lowered : m->source;
+  JSObjectRef fn = function(f->ctx, code, m->url, 2,
+                            (const char *[]){"api", "console"}, err);
+  if (!fn || *err)
+    return NULL;
+  // Root the function in the protected, private table before retaining
+  // its address. install() clears the pointer on every source change.
+  JSObjectSetPropertyAtIndex(f->ctx, f->factories, (unsigned)index, fn, err);
+  if (*err)
+    return NULL;
+  m->factory = fn;
+  return fn;
+}
+
+static _Thread_local File *running_file;
+static JSValueRef requested_factory(JSContextRef ctx, JSObjectRef fn,
+                                    JSObjectRef self, size_t argc,
+                                    const JSValueRef args[], JSValueRef *err) {
+  File *f = running_file;
+  if (!f || argc != 1 || !JSValueIsNumber(ctx, args[0]))
+    return JSValueMakeUndefined(ctx);
+  double index = JSValueToNumber(ctx, args[0], err);
+  if (!(index >= 0 && index < f->count && index <= UINT32_MAX) ||
+      index != (unsigned)index)
+    return JSValueMakeUndefined(ctx);
+  JSObjectRef result = make_factory(f, (size_t)index, err);
+  return result ? result : JSValueMakeUndefined(ctx);
+}
+
 static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
                       size_t len) {
   JSValueRef err = NULL;
   JSGlobalContextRef ctx = f->ctx;
   if (!f->run)
     return error(f, "Could not initialize JavaScriptCore");
-  for (size_t i = 0; i < f->count; i++) {
-    Module *m = &f->modules[i];
-    if (m->factory)
-      continue;
-    JSStringRef source = f->async_hooks && m->lowered ? m->lowered : m->source;
-    m->factory = function(ctx, source, m->url, 2,
-                          (const char *[]){"api", "console"}, &err);
-    if (!m->factory)
-      return result(f, err, 1);
-    JSObjectSetPropertyAtIndex(ctx, f->factories, (unsigned)i, m->factory,
-                               &err);
-    if (err)
-      return result(f, err, 1);
-  }
+  bool lazy = f->count >= 16;
+  if (!lazy)
+    for (size_t i = 0; i < f->count; ++i)
+      if (!make_factory(f, i, &err))
+        return result(f, err, 1);
   if (len) {
     if (f->links)
       JSValueUnprotect(ctx, f->links);
@@ -591,7 +630,9 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   if (!f->links)
     return error(f, "Invalid dependency table");
   JSStringRef name = string(filter, n);
-  JSValueRef args[] = {JSValueMakeString(ctx, name), f->factories, f->links,
+  JSObjectRef factories = lazy ? JSObjectMakeFunctionWithCallback(ctx, NULL, requested_factory)
+                                : f->factories;
+  JSValueRef args[] = {JSValueMakeString(ctx, name), factories, f->links,
                        JSValueMakeNumber(ctx, f->selector),
                        JSValueMakeBoolean(ctx, f->async_hooks),
                        JSValueMakeString(ctx, f->modules[0].url)};
@@ -658,8 +699,10 @@ static void run_js(void *opaque) {
     bootstrap(f, worker ? worker->group : NULL);
   JSContextGroupRef vm = JSContextGetGroup(f->ctx);
   JSContextGroupSetExecutionTimeLimit(vm, 5.0, NULL, NULL);
+  running_file = f;
   run->result = invoke(f, run->filter, run->filter_len, run->links,
                        run->links_len);
+  running_file = NULL;
   JSContextGroupClearExecutionTimeLimit(vm);
   if (worker) {
     release(f);
@@ -706,7 +749,7 @@ static bool prepare_context(File *f) {
     return true;
   for (size_t i = 0; i < f->count; i++) {
     Module *m = &f->modules[i];
-    if (m->lowered)
+    if (m->lowered || !m->has_async)
       continue;
     size_t cap = JSStringGetMaximumUTF8CStringSize(m->source);
     char *source = malloc(cap);
