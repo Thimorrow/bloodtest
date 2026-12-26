@@ -99,7 +99,7 @@ class Watch(unittest.TestCase):
         self.start()
         self.report(1, 0)
         with dependency.open("w") as out:
-            sleep(0.002)
+            sleep(0.012)
             out.write("export const n=2")
         self.assertIn("expected 2 toBe 1", self.report(0, 1)[0])
         # A genuinely empty file still invalidates its importer.

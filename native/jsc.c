@@ -262,9 +262,19 @@ void bt_begin(File *f) {
 
 // An in-place save can wake the watcher between truncate and write.
 // Only a previously loaded source observed empty gets this grace period.
-void bt_settle_write(void) {
-  const struct timespec delay = {0, 8000000};
-  nanosleep(&delay, NULL);
+void bt_settle_write(const char *path, size_t n) {
+  char *name = strndup(path, n);
+  if (!name)
+    abort();
+  struct stat st;
+  for (int i = 0; i < 50; i++) {
+    if (stat(name, &st) || !S_ISREG(st.st_mode) || st.st_size != 0)
+      break;
+    struct timespec delay = {0, 1000000};
+    while (nanosleep(&delay, &delay) && errno == EINTR) {
+    }
+  }
+  free(name);
 }
 
 // Load a new file and its imports as one script. Returns the number of modules
