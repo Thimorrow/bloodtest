@@ -1,6 +1,6 @@
 # Contributing to Bloodtest
 
-Start with a [small reproducible issue](https://github.com/Thimorrow/bloodtest/issues/new/choose) or an existing issue. Discuss changes to test semantics or engine selection before implementing a large feature. Please be respectful, focus review on behavior, and use [private reporting](SECURITY.md) for security issues.
+Start with a [small reproducible issue](https://github.com/Thimorrow/bloodtest/issues/new/choose) or an existing issue. Discuss changes to test semantics or engine selection before implementing a large feature. Follow the [code of conduct](CODE_OF_CONDUCT.md) and use [private reporting](SECURITY.md) for security issues.
 
 ## Test a change
 
@@ -14,5 +14,7 @@ Follow [the build instructions](README.md#run-the-examples) for macOS or Linux. 
 For performance work, compare identical inputs, expected failures, isolation and setup. Separate fresh processes from reruns. Report sample counts, versions and variability. The time taken by a project runner belongs to that runner.
 
 To run the optional integration tests, install the [locked runner packages](benchmarks/catalog/EXTERNAL.md#set-up-once) outside the checkout. With `BLOODTEST_RUNNERS` exported, run `BLOODTEST_RSTEST_MODULES="$BLOODTEST_RUNNERS/node_modules" make test`. The default build has no dependency on those frameworks.
+
+Only submit material you have the right to share. For imported fixtures or code, record the upstream revision, retain license notices and describe changes. Use synthetic data for reproductions.
 
 By contributing, you agree to make your contribution available under the [MIT license](LICENSE).

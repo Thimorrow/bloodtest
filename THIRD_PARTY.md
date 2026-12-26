@@ -21,3 +21,9 @@ Bloodtest's original source is [MIT licensed](LICENSE). The following projects s
 | web-streams-polyfill | [4.2.0](https://www.npmjs.com/package/web-streams-polyfill/v/4.2.0) | [MIT](licenses/web-streams-polyfill.txt) |
 
 The two JavaScript dependencies are bundled and minified at build time. The upstream Blood notices cover its broader distribution. The project does not redistribute Apple's JavaScriptCore framework or the external project runners.
+
+## Source tree and test data
+
+The Unicode 17.0 character marks in `engine/unicode_marks.blood` also use the [Unicode license](licenses/unicode.txt).
+
+The source checkout includes a [pinned Test262 sample](tests/test262/README.md) with two harness scripts under the [Test262 BSD terms](tests/test262/LICENSE). Preserve the original headers and license when redistributing it. The [synthetic catalog](benchmarks/catalog/README.md) has its own [MIT notice](benchmarks/catalog/LICENSE). Neither fixture set is part of the binary archive. Optional comparison runners are installed separately.
