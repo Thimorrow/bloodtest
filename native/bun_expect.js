@@ -2,6 +2,8 @@
 function createBunExpect(base, host) {
   const { equal, guard, show, unsupported } = host;
   const aliases = {
+    toReturn: "toHaveReturned",
+    toReturnTimes: "toHaveReturnedTimes",
     lastCalledWith: "toHaveBeenLastCalledWith",
     nthCalledWith: "toHaveBeenNthCalledWith",
     lastReturnedWith: "toHaveLastReturnedWith",
@@ -79,10 +81,47 @@ function createBunExpect(base, host) {
     toContainValue: (x, value) =>
       Object.values(x).some((item) => equal(item, value)),
   };
+  function returns(value, neg, name, args) {
+    if (!host.isMock(value))
+      throw TypeError("Expected value must be a mock function");
+    const count = name === "toHaveReturnedTimes";
+    if (
+      count
+        ? args.length !== 1 || !Number.isSafeInteger(args[0]) || args[0] < 0
+        : args.length
+    )
+      throw TypeError("Invalid arguments for " + name);
+    const { results, calls } = value.mock;
+    const returned = results.filter(
+      (result) => result.type === "return",
+    ).length;
+    if ((count ? returned === args[0] : returned > 0) !== neg) return;
+    const op = count ? (neg ? "!=" : "==") : neg ? "<" : ">=";
+    // Bun 1.3 spells this label "succesful" in its public diagnostics.
+    // Keep the text and column alignment for tests snapshotting the failure.
+    const expected =
+      "Expected number of succesful returns: " +
+      op +
+      " " +
+      (count ? args[0] : 1);
+    const row = (label, n) => label.padEnd(expected.length - 1) + n + "\n";
+    throw Error(
+      "expect(received)." +
+        (neg ? "not." : "") +
+        name +
+        "(expected)\n\n" +
+        expected +
+        "\n" +
+        row("Received number of succesful returns:", returned) +
+        row("Received number of calls:", calls.length),
+    );
+  }
   function apply(value, neg, name, args, label) {
     const original = base(value);
     const match = neg ? original.not : original;
     if (Object.hasOwn(aliases, name)) name = aliases[name];
+    if (name === "toHaveReturned" || name === "toHaveReturnedTimes")
+      return returns(value, neg, name, args);
     if (name === "pass" || name === "fail") {
       const [message] = args;
       if (message !== undefined && typeof message !== "string")

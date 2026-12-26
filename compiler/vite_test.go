@@ -109,6 +109,6 @@ func TestViteAssetLimitsAndEncoding(t *testing.T) {
 		}
 	}
 	if _, err := c.assetURL(filepath.Join(dir, "..", "outside.png"), "?url"); err == nil {
-		t.Fatal("URL outside root")
+		t.Fatal("missing external file")
 	}
 }

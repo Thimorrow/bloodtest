@@ -30,6 +30,7 @@ func moduleEdges(importer string) api.Plugin {
 	return api.Plugin{Name: "module-edges", Setup: func(build api.PluginBuild) {
 		build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
 			name := a.Path
+			name = nativeJest.Load().alias(name)
 			if a.Kind == api.ResolveJSImportStatement || a.Kind == api.ResolveJSDynamicImport {
 				name = config.alias(importer, name)
 			}

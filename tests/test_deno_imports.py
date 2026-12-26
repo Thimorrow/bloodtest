@@ -79,6 +79,23 @@ class DenoImports(unittest.TestCase):
         self.assertEqual(proc.returncode, int(failed > 0), proc)
         return self.result(proc.stdout, passed, failed)
 
+    def test_strict_receiver_in_bundles_and_module_graphs(self):
+        self.write("lib/getter.ts", """
+        export function key() { return this; }
+        export function nested() { return function () { return this; }; }
+        """)
+        self.case.write_text("""
+        import { key, nested } from "../lib/getter.ts";
+        Deno.test("strict receiver", function () {
+          if (this !== undefined || key() !== undefined || nested()() !== undefined)
+            throw Error("non-strict call");
+          const receiver = {};
+          if (key.call(receiver) !== receiver) throw Error("lost explicit receiver");
+        });
+        """)
+        self.once(1)
+        self.once(1, 0, "--stdin")
+
     def test_workspace_uses_actual_local_assertions(self):
         source = self.case.read_bytes()
         self.once(2)

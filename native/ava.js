@@ -50,6 +50,12 @@ function createAva(api, equal, host) {
     for (const key in x) if (!Object.hasOwn(x, key)) return null;
     return tag;
   }
+  function chunks(bytes) {
+    const result = [];
+    for (let i = 0; i < bytes.length; i += 4096)
+      result.push(String.fromCharCode(...bytes.subarray(i, i + 4096)));
+    return result;
+  }
   function plain(x, seen) {
     if (x === null || (typeof x !== "object" && typeof x !== "function"))
       return x;
@@ -74,9 +80,7 @@ function createAva(api, equal, host) {
         x instanceof ArrayBuffer
           ? new Uint8Array(x)
           : new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
-      node.items = [];
-      for (let i = 0; i < bytes.length; i += 4096)
-        node.items.push(String.fromCharCode(...bytes.subarray(i, i + 4096)));
+      node.items = chunks(bytes);
       length = x.length ?? 0;
     } else if (/^(Arguments|ArrayBuffer|DataView|Map|Set|global)$/.test(tag))
       throw unsupported("Deep comparison of " + tag + " values");
@@ -243,7 +247,10 @@ function createAva(api, equal, host) {
       message.lastIndex = 0;
       if (!message.test(error.message))
         throw Error("expected message to match " + message + ": " + error);
-    } else if (message && Reflect.apply(message, wanted, [error.message]) === false)
+    } else if (
+      message &&
+      Reflect.apply(message, wanted, [error.message]) === false
+    )
       throw Error("message was rejected: " + error);
   }
 
@@ -313,6 +320,8 @@ function createAva(api, equal, host) {
   async function execute(task, ref, { suffix = "", setup, passed } = {}) {
     const { fn, args, hook } = task;
     const title = task.title + suffix;
+    const snapshotTitle = task.snapshotTitle ?? title;
+    let snapshotIndex = task.snapshotIndex ?? 0;
     const teardowns = [];
     const logs = [];
     let failure, unsupportedFailure, binding;
@@ -553,14 +562,58 @@ function createAva(api, equal, host) {
       timer = setTimeout(expire, Math.min(period, 2147483647));
     };
     t.timeout.clear = clear;
-    t.snapshot = () => {
-      throw fail(
-        "snapshot",
-        undefined,
-        hook ? "can only be used in tests" : unsupported("t.snapshot"),
-      );
+    t.snapshot = (value, options, label) => {
+      if (hook) throw fail("snapshot", undefined, "can only be used in tests");
+      if (typeof options === "object") {
+        const format = options?.formatAsCodeBlock;
+        if (
+          !options ||
+          typeof value !== "string" ||
+          ![null, Object.prototype].includes(Object.getPrototypeOf(options)) ||
+          Reflect.ownKeys(options).length !== 1 ||
+          !Object.hasOwn(options, "formatAsCodeBlock") ||
+          !(
+            format === true ||
+            (typeof format === "string" && format && !/[\n\r`]/.test(format))
+          )
+        )
+          throw fail(
+            "snapshot",
+            undefined,
+            "invalid formatAsCodeBlock options",
+          );
+      } else label = options;
+      checkMessage("snapshot", label);
+      if (label === "")
+        throw fail("snapshot", undefined, "empty snapshot label");
+      let recorded;
+      try {
+        if (!readSnapshot) {
+          const path = host.path();
+          const name = path.slice(path.lastIndexOf("/") + 1);
+          readSnapshot = host.snapshots(
+            snapshotDirectory() + "/" + name + ".snap",
+            chunks,
+          );
+        }
+        recorded = readSnapshot(snapshotTitle, snapshotIndex++);
+      } catch (error) {
+        const reason =
+          error?.code === "ENOENT"
+            ? unsupported("Recording new AVA snapshots")
+            : new Unsupported(error?.message ?? "Invalid AVA snapshot");
+        throw fail("snapshot", label, reason);
+      }
+      try {
+        if (!equal(plain(value, new Map()), recorded, "strict"))
+          throw Error("Did not match snapshot " + snapshotIndex);
+      } catch (error) {
+        throw fail("snapshot", label, error);
+      }
+      return pass();
     };
     t.snapshot.skip = () => {
+      snapshotIndex++;
       record();
     };
     t.teardown = (callback) => {
@@ -611,6 +664,8 @@ function createAva(api, equal, host) {
       unique(attempt.title);
       attempts++;
       unresolved++;
+      attempt.snapshotTitle = snapshotTitle;
+      attempt.snapshotIndex = snapshotIndex;
       const result = await execute(attempt, copy(ref));
       if (result.unsupportedFailure) save(result.unsupportedFailure);
       let decision;
@@ -630,6 +685,9 @@ function createAva(api, equal, host) {
         if (retainLogs) logs.push(...result.logs);
         if (commit) {
           count++;
+          if (snapshotIndex !== attempt.snapshotIndex)
+            save(Error("Cannot commit concurrent snapshot assertions"));
+          else snapshotIndex = result.snapshotIndex;
           if (!result.passed) save(result.error);
         }
         refresh();
@@ -720,14 +778,16 @@ function createAva(api, equal, host) {
     return {
       title,
       logs,
+      snapshotIndex,
       passed: !failure,
       error: failure?.error,
       unsupportedFailure,
     };
   }
 
-  let titles, hooks, tests, completion;
+  let titles, hooks, tests, completion, readSnapshot;
   function reset() {
+    readSnapshot = undefined;
     titles = new Set();
     hooks = {
       before: [],
@@ -808,23 +868,26 @@ function createAva(api, equal, host) {
         ? { exec: options }
         : { exec: options.exec, title: options.title },
     );
+  function snapshotDirectory() {
+    const file = host.path();
+    const dir = file.slice(0, file.lastIndexOf("/")) || "/";
+    const root = process.cwd();
+    const parts = dir.startsWith(root + "/")
+      ? dir.slice(root.length + 1).split("/")
+      : [];
+    const suffix = parts.includes("__tests__")
+      ? "/__snapshots__"
+      : parts.includes("tests") || parts.includes("test")
+        ? "/snapshots"
+        : "";
+    return dir + suffix;
+  }
   test.meta = Object.freeze({
     get file() {
       return host.fileURL(host.path());
     },
     get snapshotDirectory() {
-      const file = host.path();
-      const dir = file.slice(0, file.lastIndexOf("/")) || "/";
-      const root = process.cwd();
-      const parts = dir.startsWith(root + "/")
-        ? dir.slice(root.length + 1).split("/")
-        : [];
-      const suffix = parts.includes("__tests__")
-        ? "/__snapshots__"
-        : parts.includes("tests") || parts.includes("test")
-          ? "/snapshots"
-          : "";
-      return host.fileURL(dir + suffix);
+      return host.fileURL(snapshotDirectory());
     },
     debugMode: false,
   });

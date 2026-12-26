@@ -79,6 +79,21 @@ func diagnostics(messages []api.Message) result {
 	return result{info: strings.Join(api.FormatMessages(messages, api.FormatMessagesOptions{Kind: api.ErrorMessage}), "")}
 }
 
+func sourceLoader(path string) api.Loader {
+	loader := api.LoaderJS
+	switch filepath.Ext(path) {
+	case ".ts", ".mts", ".cts":
+		loader = api.LoaderTS
+	case ".tsx":
+		loader = api.LoaderTSX
+	case ".jsx":
+		loader = api.LoaderJSX
+	case ".json":
+		loader = api.LoaderJSON
+	}
+	return loader
+}
+
 func transform(path, src string) result {
 	if c := vitest.Load(); c != nil && c.dom != nil && c.dom.entry == path {
 		return module([]byte("module.exports = globalThis.__bloodtest_jsdom__;"), "[]")
@@ -97,6 +112,9 @@ func transform(path, src string) result {
 		return module([]byte("module.exports = "+quoteJS(src)+";"), "[]")
 	}
 	if file, ok := strings.CutPrefix(path, setupEntry); ok {
+		if c := nativeJest.Load(); c != nil {
+			return c.setupModule(file)
+		}
 		return vitest.Load().setupModule(file)
 	}
 	if svelteFile.MatchString(path) {
@@ -106,16 +124,16 @@ func transform(path, src string) result {
 		}
 		src = code
 	}
-	loader := api.LoaderJS
-	switch filepath.Ext(path) {
-	case ".ts", ".mts", ".cts":
-		loader = api.LoaderTS
-	case ".tsx":
-		loader = api.LoaderTSX
-	case ".jsx":
-		loader = api.LoaderJSX
-	case ".json":
-		loader = api.LoaderJSON
+	loader := sourceLoader(path)
+	var probes map[string]bool
+	if loader != api.LoaderJSON && strings.Contains(src, "glob") && globCall.MatchString(src) {
+		code, inputs, err := expandGlobs(path, src, loader, vitest.Load())
+		if err != nil {
+			return result{info: err.Error()}
+		}
+		if inputs != nil {
+			src, loader, probes = code, api.LoaderJS, inputs
+		}
 	}
 	// NODE_ENV is set by the VM so vi.stubEnv can change it at runtime.
 	var define map[string]string
@@ -131,6 +149,9 @@ func transform(path, src string) result {
 		define["import.meta.filename"] = quoteJS(path)
 		if vitest.Load() != nil {
 			define["import.meta.vitest"] = "globalThis." + sourceGlobal(path)
+		}
+		if nativeJest.Load() != nil || strings.Contains(src, "@jest/globals") {
+			define["import.meta.jest"] = "require.jest"
 		}
 	}
 	if strings.Contains(src, "__dirname") || strings.Contains(src, "__filename") {
@@ -148,16 +169,18 @@ func transform(path, src string) result {
 		return result{info: "The test environment " + name + " is unsupported: " + path}
 	}
 	define = config.scope(define)
+	tsconfig := denoTSConfig(path)
 	// Re-exports and JSX can introduce require calls without an import
 	// statement. Send them directly through the dependency pass.
 	leaf := (loader == api.LoaderJS || loader == api.LoaderTS) &&
 		!strings.Contains(src, "import") && !strings.Contains(src, "require") && !strings.Contains(src, "from") &&
 		// With globals, vi.mock needs no import to name a dependency.
-		(config == nil || !strings.Contains(src, "vi"))
+		(config == nil || !strings.Contains(src, "vi")) &&
+		(nativeJest.Load() == nil || !strings.Contains(src, "jest"))
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
 			Sourcefile: path, Loader: loader, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
-			Define: define, Supported: jscFeatures, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
+			Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 		})
 		if messages := append(r.Errors, r.Warnings...); len(messages) != 0 {
@@ -166,25 +189,28 @@ func transform(path, src string) result {
 			}
 			// Check emitted code too, e.g. for an escaped require identifier.
 		} else if loader == api.LoaderJSON || !bytes.Contains(r.Code, []byte("require")) && !bytes.Contains(r.Code, []byte("import(")) {
-			return module(r.Code, "[]")
+			return withProbes(module(r.Code, "[]"), probes)
 		}
 	}
 	options := api.BuildOptions{
 		Stdin: &api.StdinOptions{Contents: src, Sourcefile: path, Loader: loader},
 		JSX:   api.JSXAutomatic,
 		Write: false, Metafile: true, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
-		Define: define, Supported: jscFeatures,
+		Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig,
 		Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 		LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 	}
 	// The output metafile calls both ESM imports and CommonJS requires
 	// "require-call". Preserve the distinction before lowering to CommonJS.
 	// Escapes can spell both the identifier and reserved suffixes.
-	if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() {
+	if strings.Contains(src, "@rstest/core") && strings.Contains(src, "with") && strings.Contains(src, "importActual") {
+		options.Bundle = true
+		options.Plugins = []api.Plugin{rstestAttributes(), moduleEdges(path)}
+	} else if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() || nativeJest.Load().modules() {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{moduleEdges(path)}
 	}
-	return buildModule(options)
+	return withProbes(buildModule(options), probes)
 }
 
 func buildModule(options api.BuildOptions) result {
@@ -251,6 +277,20 @@ func buildModule(options api.BuildOptions) result {
 		}
 	}
 	code := built.OutputFiles[0].Contents
+	if nativeJest.Load() != nil || mayUseJestModules(code) {
+		var err error
+		code, imports, err = lowerJestModules(code, imports, options.Stdin.Sourcefile)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+	}
+	if usesRstestModules(code) {
+		var err error
+		code, imports, err = lowerRstestModules(code, imports, markers != nil)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+	}
 	if mayHoist(code) {
 		var err error
 		code, imports, err = hoistVitest(code, imports, options.Stdin.Sourcefile)

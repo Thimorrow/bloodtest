@@ -115,36 +115,51 @@ func metafileInputs(metafile string) ([]string, error) {
 
 var configExtensions = []string{"ts", "mts", "cts", "js", "mjs", "cjs"}
 
+var missingViteConfig = errors.New("no vitest.config or vite.config file")
+
 func findConfig(dir string) (string, error) {
 	for _, name := range []string{"vitest.config.", "vite.config."} {
 		for _, ext := range configExtensions {
-			if path := filepath.Join(dir, name+ext); exists(path) {
+			path := filepath.Join(dir, name+ext)
+			if _, err := os.Lstat(path); err == nil {
 				return path, nil
+			} else if !os.IsNotExist(err) {
+				return "", err
 			}
 		}
 	}
-	return "", fmt.Errorf("no vitest.config or vite.config file in %s", dir)
+	return "", fmt.Errorf("%w in %s", missingViteConfig, dir)
 }
 
 // readVitest evaluates a configuration for the root directory that Vitest
 // would use when started there.
 func readVitest(path, root string) (*vitestConfig, []string, error) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("cannot read the configuration %s", path)
-	}
+	return readVitestMode(path, root, "test")
+}
+
+func readVitestMode(path, root, mode string) (*vitestConfig, []string, error) {
 	older, excludes := usesOlderVitest(root), defaultExcludes
 	if older {
 		excludes = olderExcludes
 	}
-	e := &evaluator{cwd: root, modules: map[string]*object{}}
-	value, inputs, err := e.loadConfig(path, excludes)
-	if err != nil {
-		return nil, inputs, fmt.Errorf("%s: %w", path, err)
+	e := &evaluator{cwd: root, env: viteEnv{mode: mode}, modules: map[string]*object{}}
+	var value any = newObject()
+	var inputs []string
+	if path != "" {
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, nil, fmt.Errorf("cannot read the configuration %s", path)
+		}
+		value, inputs, err = e.loadConfig(path, excludes)
+		if err != nil {
+			return nil, inputs, fmt.Errorf("%s: %w", path, err)
+		}
+	} else {
+		path = "Vitest defaults"
 	}
 	c := &vitestConfig{cwd: root, root: root, env: e.env}
 	r := &settingsReader{config: c, excludes: excludes, older: older}
-	err = r.read(value)
+	err := r.read(value)
 	inputs = append(inputs, c.env.inputs...)
 	if c.dom != nil {
 		inputs = append(inputs, c.dom.inputs...)
@@ -1364,8 +1379,8 @@ type vitestPlan struct {
 	Notes    string   `json:"notes"`
 }
 
-func planVitest(path, root string, roots []string) (*vitestConfig, vitestPlan) {
-	config, inputs, err := readVitest(path, root)
+func planVitest(path, root string, roots []string, mode string) (*vitestConfig, vitestPlan) {
+	config, inputs, err := readVitestMode(path, root, mode)
 	plan := vitestPlan{Inputs: inputs, Files: []string{}}
 	if plan.Inputs == nil {
 		plan.Inputs = []string{}
@@ -1425,21 +1440,28 @@ func locateConfig(o options) error {
 
 //export bt_vitest_plan
 func bt_vitest_plan(input *C.char, n C.size_t) *C.char {
-	var o options
+	var o struct {
+		options
+		Mode     string
+		Implicit bool `json:"implicit_config"`
+	}
 	var plan vitestPlan
 	var config *vitestConfig
 	err := json.Unmarshal([]byte(C.GoStringN(input, C.int(n))), &o)
 	if err == nil {
-		err = locateConfig(o)
+		err = locateConfig(o.options)
 	}
 	path := configTarget.path
 	if err == nil && path == "" {
 		path, err = findConfig(configTarget.root)
+		if o.Implicit && errors.Is(err, missingViteConfig) {
+			err = nil
+		}
 	}
 	if err != nil {
 		plan = vitestPlan{Error: err.Error(), Files: []string{}, Inputs: []string{}}
 	} else {
-		config, plan = planVitest(path, configTarget.root, configTarget.roots)
+		config, plan = planVitest(path, configTarget.root, configTarget.roots, o.Mode)
 	}
 	vitest.Store(config)
 	data, _ := json.Marshal(plan)

@@ -100,3 +100,19 @@ func TestNativeDenoImportMapCacheAndBatch(t *testing.T) {
 		t.Error("missed repair", got)
 	}
 }
+
+func TestNativeDenoStrictIsScoped(t *testing.T) {
+	bt_flush()
+	t.Cleanup(bt_flush)
+	dir := bundleTestDir(t)
+	plain := writeProjectFile(t, dir, "other/test.js", "test('plain', function () {})")
+	writeProjectFile(t, dir, "deno/deno.json", "{}")
+	native := writeProjectFile(t, dir, "deno/test.ts", "Deno.test('esm', function () {})")
+	common := writeProjectFile(t, dir, "deno/other.cjs", "module.exports = {}")
+	if denoTSConfig(native) == "{}" || denoTSConfig(plain) != "{}" || denoTSConfig(common) != "{}" {
+		t.Fatal("strict mode leaked out of Deno's source files")
+	}
+	if denoTSConfig(native, plain) != "" || denoTSConfig(native+"\n"+plain+"\n") != "" {
+		t.Fatal("mixed batches must keep the original modes")
+	}
+}

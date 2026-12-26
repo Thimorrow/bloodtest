@@ -170,7 +170,7 @@ func (c *vitestConfig) localFile(dir, name string) string {
 
 // Dedupe and aliases need the same resolution logic in a one-shot bundle
 // and in the per-module loader used for watch and stdin.
-func (c *vitestConfig) resolvePlugin() api.Plugin {
+func (c *vitestConfig) resolvePlugin(sources *viteBundleSources) api.Plugin {
 	type resolved struct{}
 	return api.Plugin{Name: "vite-resolve", Setup: func(build api.PluginBuild) {
 		if c.dom != nil {
@@ -187,6 +187,12 @@ func (c *vitestConfig) resolvePlugin() api.Plugin {
 			if _, again := a.PluginData.(resolved); again || a.Namespace != "file" ||
 				a.Kind != api.ResolveJSImportStatement && a.Kind != api.ResolveJSDynamicImport && a.Kind != api.ResolveJSRequireCall {
 				return api.OnResolveResult{}, nil
+			}
+			// Do not compile a large optional dependency of a discarded
+			// component. The linker will tell us if the application still
+			// needs the import, in which case we use the per-module loader.
+			if a.Kind == api.ResolveJSDynamicImport && !sources.globEdge(a.Importer, a.Path) {
+				return api.OnResolveResult{Path: a.Path, External: true}, nil
 			}
 			target := a.Path
 			if a.Kind != api.ResolveJSRequireCall {

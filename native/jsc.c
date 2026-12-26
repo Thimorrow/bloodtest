@@ -389,6 +389,30 @@ static void compile_classes(void) {
   JSStringRelease(code);
 }
 
+// These optional JSC exports let bun:jsc report real heap statistics.
+// Never replace a requested synchronous collection with a no-op.
+#ifdef __APPLE__
+#define BT_OPTIONAL_JSC __attribute__((weak_import))
+#else
+#define BT_OPTIONAL_JSC __attribute__((weak))
+#endif
+extern JSObjectRef JSGetMemoryUsageStatistics(JSContextRef) BT_OPTIONAL_JSC;
+extern void JSSynchronousGarbageCollectForDebugging(JSContextRef) BT_OPTIONAL_JSC;
+
+static JSValueRef heap_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                            size_t argc, const JSValueRef args[], JSValueRef *err) {
+  if (!JSGetMemoryUsageStatistics)
+    return JSValueMakeUndefined(ctx);
+  if (argc && JSValueToBoolean(ctx, args[0])) {
+    if (!JSSynchronousGarbageCollectForDebugging)
+      return JSValueMakeUndefined(ctx);
+    JSSynchronousGarbageCollectForDebugging(ctx);
+  } else if (argc) {
+    JSGarbageCollect(ctx);
+  }
+  return JSGetMemoryUsageStatistics(ctx);
+}
+
 static JSValueRef library_source(JSContextRef ctx, JSObjectRef fn,
                                  JSObjectRef self, size_t argc,
                                  const JSValueRef args[], JSValueRef *error) {
@@ -460,7 +484,7 @@ static void bootstrap(File *f, JSContextGroupRef group) {
   JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
-    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime", "systemCall", "binaryCall"};
+    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime", "systemCall", "binaryCall", "heapCall"};
     const size_t count = sizeof args / sizeof *args;
     JSObjectRef initialize = function(ctx, code, NULL, count, args, &err);
     if (initialize) {
@@ -470,7 +494,8 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           JSObjectMakeFunctionWithCallback(ctx, NULL, crypto_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, host_time),
           JSObjectMakeFunctionWithCallback(ctx, NULL, system_call),
-          JSObjectMakeFunctionWithCallback(ctx, NULL, binary_call)};
+          JSObjectMakeFunctionWithCallback(ctx, NULL, binary_call),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, heap_call)};
       _Static_assert(sizeof host / sizeof *host == sizeof args / sizeof *args,
                      "Host argument count must match the runtime bootstrap");
       JSValueRef fn =
@@ -742,6 +767,12 @@ int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
 int64_t bt_vitest(File *f, const char *options, size_t n) {
   free(f->text);
   f->text = bt_vitest_plan((char *)options, n);
+  return (int64_t)strlen(f->text);
+}
+
+int64_t bt_jest(File *f, const char *options, size_t n) {
+  free(f->text);
+  f->text = bt_jest_plan((char *)options, n);
   return (int64_t)strlen(f->text);
 }
 

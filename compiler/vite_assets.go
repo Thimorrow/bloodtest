@@ -90,8 +90,14 @@ func (c *vitestConfig) assetURL(path, suffix string) (string, error) {
 	if c.PublicDir != "" && within(c.PublicDir, path) {
 		root = c.PublicDir
 	}
-	if !within(root, path) {
-		return "", fmt.Errorf("asset outside Vite root: %s", path)
+	// Linked packages in a workspace frequently resolve outside the app
+	// root. Vitest uses Vite's /@fs/ URLs for these local files.
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("asset is not an absolute file: %s", path)
+	}
+	external := !within(root, path)
+	if external && !exists(path) {
+		return "", fmt.Errorf("cannot read external Vite asset %s", path)
 	}
 	if suffix == "?inl" || suffix != "?ext" && strings.HasSuffix(path, ".svg") {
 		data, err := os.ReadFile(path)
@@ -103,6 +109,9 @@ func (c *vitestConfig) assetURL(path, suffix string) (string, error) {
 		}
 	}
 	rel, err := filepath.Rel(root, path)
+	if external {
+		rel = "@fs" + path
+	}
 	if err != nil {
 		return "", err
 	}

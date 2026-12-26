@@ -37,6 +37,7 @@ for (const [file, name] of [
   ["vitest", "createVitest"],
   ["jest", "createJest"],
   ["jest-mocks", "createJestMocks"],
+  ["jest-modules", "createJestModules"],
   ["jest-expect", "createJestExpect"],
   ["bun_test", "createBunTest"],
   ["bun_expect", "createBunExpect"],
@@ -54,6 +55,7 @@ for (const [file, name] of [
   ["node-equality", "sameNodeValue"],
   ["inline-snapshot", "checkInlineSnapshot"],
   ["ava", "createAva"],
+  ["ava-snapshots", "createAvaSnapshots"],
   ["deno", "createDeno"],
   ["mocha", "createMocha"],
   ["url", "createURL"],
@@ -79,7 +81,7 @@ library(
   "createRstest",
   await compact(
     '"use strict";\n' +
-      ["rstest", "rstest-cases", "rstest-fixtures", "rstest-expect", "rstest-mocks"]
+      ["rstest", "rstest-cases", "rstest-fixtures", "rstest-expect", "rstest-mocks", "rstest-modules"]
         .map(source)
         .join("\n") +
       "\nreturn createRstest;",

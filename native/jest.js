@@ -2,7 +2,8 @@
 // tree, promise tracking, diagnostics and the file isolation policy intact.
 function createJest(api, host) {
   const { validateCallback, hostTime, show } = host;
-  let timeout = 5000;
+  const settings = host.settings ?? {};
+  let timeout = settings.testTimeout ?? 5000;
   let context;
   let focused = false;
   let hasFocus = false;
@@ -28,9 +29,15 @@ function createJest(api, host) {
     return ms;
   }
   const assertions = host.createJestExpect(api.expect, host, guard);
-  const spies = host.createJestMocks(host.mocks, guard, (ms) => {
-    timeout = duration(ms);
-  });
+  const spies = host.createJestMocks(
+    host.mocks,
+    guard,
+    (ms) => {
+      timeout = duration(ms);
+    },
+    settings.fakeTimers,
+    host.registry,
+  );
 
   // Keep the call outside the promise executor. A synchronous exception
   // after done() must still fail the test, as must a second completion.
@@ -234,10 +241,49 @@ function createJest(api, host) {
   }
   return {
     api: guard(exports, "@jest/globals"),
+    async start(globals, load, entry) {
+      // setupFiles see the configured data and module-local jest, but the
+      // test environment and hooks do not exist until the second phase.
+      async function setup(files) {
+        for (const path of files) {
+          const setup = load(path);
+          if (setup.pending) await setup.pending;
+          const value = setup.exports();
+          if (typeof value === "function") await value();
+        }
+      }
+      globalThis.process.env.JEST_WORKER_ID = "1";
+      if (settings.automock) host.registry();
+      for (const [key, value] of Object.entries(settings.globals ?? {}))
+        Object.defineProperty(globalThis, key, {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      for (const key of [...Object.keys(globals), ...Object.keys(exports)])
+        globals[key] = undefined;
+      if (settings.injectGlobals) globals.jest = spies.jest;
+      if (settings.setupFiles) await setup(settings.setupFiles);
+      if (settings.injectGlobals) {
+        Object.assign(globals, exports);
+        for (const [key, value] of Object.entries(exports))
+          if (key !== "jest") globalThis[key] = value;
+      }
+      if (settings.fakeTimers?.enableGlobally) spies.jest.useFakeTimers();
+      if (settings.setupFilesAfterEnv) await setup(settings.setupFilesAfterEnv);
+      entry();
+    },
     select,
     begin(name, fn) {
       context = {};
       assertions.begin(names.get(fn) ?? name.replaceAll(" > ", " "));
+    },
+    beforeEach() {
+      if (settings.resetModules) spies.jest.resetModules();
+      if (settings.clearMocks) spies.jest.clearAllMocks();
+      if (settings.resetMocks) spies.jest.resetAllMocks();
+      if (settings.restoreMocks) spies.jest.restoreAllMocks();
     },
     end() {
       context = undefined;

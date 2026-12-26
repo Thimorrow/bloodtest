@@ -2,6 +2,10 @@
 // recognize these functions too. Implementation queues belong to Rstest:
 // a temporary replacement hides the whole queue until its callback settles.
 function rstestMocks(vi, config) {
+  const internal = Symbol("Rstest implementation");
+  const instance = Symbol("Rstest instance");
+  const lookup = Function.call.bind(WeakMap.prototype.get);
+  const remember = Function.call.bind(WeakMap.prototype.set);
   const functions = new Set(),
     accessors = new Map();
   function each(method) {
@@ -12,12 +16,14 @@ function rstestMocks(vi, config) {
     }
     return rs;
   }
-  function decorate(mock, initial, name) {
+  function decorate(mock, initial, name, parent) {
     const { mockClear, mockRestore, mockImplementation } = mock;
     const fresh = () => ({ fn: initial, once: [] });
     let state = fresh();
     let settled = [];
+    const take = () => (state.once.length ? state.once.shift() : state.fn);
     Object.defineProperties(mock, {
+      [internal]: { value: { take, history: () => settled } },
       _isMockFunction: { value: true },
       [Symbol.dispose]: {
         value: () => mock.mockRestore(),
@@ -27,13 +33,45 @@ function rstestMocks(vi, config) {
       get: () => settled.slice(),
     });
     function dispatch(...args) {
+      if (new.target && mock.prototype) {
+        Object.setPrototypeOf(this, mock.prototype);
+        if (mock[internal].classMock)
+          Object.defineProperty(this, instance, { value: {}, configurable: true });
+      }
+      if (!parent) return apply(this, args, new.target, take());
+      // An instance can override the method locally, but its call must also
+      // appear exactly once in the prototype log, with the same order ID.
+      const log = parent.mock;
+      const index = log.calls.length;
+      log.calls.push(args);
+      log.contexts.push(this);
+      log.instances.push(this);
+      log.invocationCallOrder.push(mock.mock.invocationCallOrder.at(-1));
+      const results = log.results;
+      results.push({ type: "incomplete", value: undefined });
+      try {
+        const value = apply(
+          this,
+          args,
+          new.target,
+          take() ?? parent[internal].take(),
+          index,
+        );
+        results[index] = { type: "return", value };
+        return value;
+      } catch (error) {
+        results[index] = { type: "throw", value: error };
+        throw error;
+      }
+    }
+    function apply(receiver, args, constructing, fn, parentIndex) {
       const calls = settled,
         index = mock.mock.calls.length - 1;
-      const fn = state.once.length ? state.once.shift() : state.fn;
+      const parentCalls = parent?.[internal].history();
       let value;
       if (fn) {
-        if (new.target && fn.prototype) value = Reflect.construct(fn, args);
-        else value = Reflect.apply(fn, this, args);
+        if (constructing && fn.prototype) value = Reflect.construct(fn, args);
+        else value = Reflect.apply(fn, receiver, args);
       }
       if (
         value &&
@@ -44,13 +82,13 @@ function rstestMocks(vi, config) {
         if (typeof then === "function")
           then.call(
             value,
-            (value) => {
-              calls[index] = { type: "fulfilled", value };
-            },
-            (value) => {
-              calls[index] = { type: "rejected", value };
-            },
+            (value) => record("fulfilled", value),
+            (value) => record("rejected", value),
           );
+        function record(type, value) {
+          calls[index] = { type, value };
+          if (parentCalls) parentCalls[parentIndex] = calls[index];
+        }
       }
       return value;
     }
@@ -81,7 +119,8 @@ function rstestMocks(vi, config) {
         set(function () {
           return this;
         }, false),
-      getMockImplementation: () => state.once[0] ?? state.fn,
+      getMockImplementation: () =>
+        state.once.at(-1) ?? state.fn ?? parent?.getMockImplementation(),
       withImplementation(fn, cb) {
         if (typeof fn !== "function" || typeof cb !== "function")
           throw TypeError("withImplementation needs two functions");
@@ -142,23 +181,18 @@ function rstestMocks(vi, config) {
         );
       throw TypeError("Cannot redefine property: " + String(key));
     }
-    if (access === undefined && "value" in descriptor) {
-      const original = descriptor.value;
-      if (vi.isMockFunction(original)) return original;
-      return decorate(vi.spyOn(obj, key), original, String(key));
-    }
     if (access !== undefined && access !== "get" && access !== "set")
       throw TypeError("Expected 'get' or 'set'");
     const original = access ? descriptor[access] : obj[key];
     if (typeof original !== "function") throw TypeError("Expected a callable property");
     if (vi.isMockFunction(original)) return original;
     const spy = fn(original).mockName(String(key));
-    const slot = access ?? "get";
-    const replacement = access ? spy : () => spy;
+    const slot = access ?? ("value" in descriptor ? "value" : "get");
+    const replacement = access || slot === "value" ? spy : () => spy;
     Object.defineProperty(obj, key, {
       ...descriptor,
       [slot]: replacement,
-      configurable: true,
+      configurable: own?.configurable ?? true,
     });
     accessors.set(spy, () => {
       accessors.delete(spy);
@@ -169,7 +203,11 @@ function rstestMocks(vi, config) {
         Object.getPrototypeOf(obj) ?? {},
         key,
       );
-      if (!own && restored.get === inherited?.get && restored.set === inherited?.set)
+      if (
+        !own &&
+        (slot === "value" ||
+          (restored.get === inherited?.get && restored.set === inherited?.set))
+      )
         delete obj[key];
       else Object.defineProperty(obj, key, restored);
     });
@@ -177,13 +215,40 @@ function rstestMocks(vi, config) {
   }
   function restoreAllMocks() {
     for (const restore of [...accessors.values()].reverse()) restore();
-    vi.restoreAllMocks();
     return rs;
+  }
+  function prototypeMethod(proto, key, descriptor, method) {
+    const instances = new WeakMap();
+    Object.defineProperty(proto, key, {
+      enumerable: descriptor.enumerable,
+      configurable: true,
+      get() {
+        if (this === proto || this == null) return method;
+        const identity = this[instance] ?? this;
+        let bound = lookup(instances, identity);
+        if (!bound) {
+          bound = decorate(vi.fn(), undefined, method.getMockName(), method);
+          for (const key of Object.keys(method))
+            if (!Object.hasOwn(bound, key)) bound[key] = method[key];
+          remember(instances, identity, bound);
+        }
+        return bound;
+      },
+      set(value) {
+        Object.defineProperty(this, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+    });
   }
   function mockObject(source, { spy = false } = {}) {
     const seen = new Map();
-    function copy(value) {
+    function copy(value, prototype = false) {
       if (!value || !["object", "function"].includes(typeof value)) return value;
+      if (typeof value === "function" && value[internal]) return value;
       if (seen.has(value)) return seen.get(value);
       const callable = typeof value === "function";
       const array = Array.isArray(value);
@@ -213,13 +278,20 @@ function rstestMocks(vi, config) {
         if (callable && ["name", "length", "caller", "arguments"].includes(key)) continue;
         if (array && key === "length") continue;
         const desc = Object.getOwnPropertyDescriptor(value, key);
-        if ("value" in desc) desc.value = copy(desc.value);
-        else {
+        if ("value" in desc) {
+          desc.value = copy(desc.value, callable && key === "prototype");
+          if (prototype && key !== "constructor" && typeof desc.value === "function") {
+            prototypeMethod(result, key, desc, desc.value);
+            continue;
+          }
+        } else {
           if (desc.get) desc.get = fn(spy ? desc.get : undefined);
           if (desc.set) desc.set = fn(spy ? desc.set : undefined);
         }
-        if (callable && key === "prototype") result.prototype = desc.value;
-        else Object.defineProperty(result, key, desc);
+        if (callable && key === "prototype") {
+          result.prototype = desc.value;
+          result[internal].classMock = true;
+        } else Object.defineProperty(result, key, desc);
       }
       return result;
     }

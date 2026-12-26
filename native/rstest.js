@@ -470,6 +470,7 @@ function createRstest(host) {
   return {
     api,
     run,
+    modules: (host) => rstestModules(rs, host),
     get registered() {
       return (
         root.items.length ||

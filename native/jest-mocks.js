@@ -1,6 +1,6 @@
 // The framework handle is local to this file. The call log and timer queue
 // belong to the VM so that the ordinary spy matchers see the very same calls.
-function createJestMocks(mocks, guard, setTimeoutLimit) {
+function createJestMocks(mocks, guard, setTimeoutLimit, defaults, registry) {
   const base = mocks.jest;
   const restorers = new Set();
   const replaced = new WeakMap();
@@ -134,7 +134,8 @@ function createJestMocks(mocks, guard, setTimeoutLimit) {
     return jest;
   }
   function useFakeTimers(options = {}) {
-    const { now, timerLimit, doNotFake, ...other } = options;
+    const { enableGlobally, ...clock } = defaults ?? {};
+    const { now, timerLimit, doNotFake, ...other } = { ...clock, ...options };
     if (Object.keys(other).length)
       throw Error("Unsupported Jest timer configuration");
     const keys = [
@@ -172,6 +173,9 @@ function createJestMocks(mocks, guard, setTimeoutLimit) {
     fn: (fn) => decorate(base.fn(fn)),
     spyOn,
     replaceProperty,
+    resetModules: () => registry().reset(),
+    isolateModules: (fn) => registry().isolate(fn, false),
+    isolateModulesAsync: (fn) => registry().isolate(fn, true),
     restoreAllMocks,
     clearAllMocks() {
       base.clearAllMocks();

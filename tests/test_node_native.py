@@ -183,7 +183,7 @@ class NodeNative(unittest.TestCase):
             'test("x", async function* () {})',
             'test("x")',
             'test(5, () => {})',
-            'describe("x", { concurrency: true }, () => {})',
+            'describe("x", { concurrency: 0 }, () => {})',
             "beforeEach(null)",
             "test.mock.module('missing')",
             "test.snapshot.setResolveSnapshotPath(() => {})",

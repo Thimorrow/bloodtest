@@ -25,6 +25,9 @@ func (p *prefetcher) imports(path, info string) {
 	}
 	dir := filepath.Dir(path)
 	for _, spec := range specs {
+		if strings.HasPrefix(spec, compilerProbe) {
+			continue
+		}
 		spec = strings.TrimPrefix(spec, deferredEdge)
 		if _, seen := p.seen.LoadOrStore(cacheKey{dir, spec}, true); seen {
 			continue

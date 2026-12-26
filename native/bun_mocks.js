@@ -45,7 +45,12 @@ function createBunMocks(mocks, guard, setDefaultTimeout) {
   function restore(fn) {
     const descriptor = spies.get(fn);
     if (!descriptor) return;
-    const { object, key, own } = descriptor;
+    const { target, key, own } = descriptor;
+    const object = target.deref();
+    if (!object) {
+      spies.delete(fn);
+      return;
+    }
     if (own) Object.defineProperty(object, key, own);
     else if (!Reflect.deleteProperty(object, key))
       throw TypeError("Cannot restore " + String(key));
@@ -57,6 +62,9 @@ function createBunMocks(mocks, guard, setDefaultTimeout) {
     },
     set mock(_) {
       throw TypeError("Cannot replace mock history");
+    },
+    get _protoImpl() {
+      return methods.getMockImplementation.call(this);
     },
     get _isMockFunction() {
       return true;
@@ -152,9 +160,16 @@ function createBunMocks(mocks, guard, setDefaultTimeout) {
   Object.setPrototypeOf(methods, Function.prototype);
   function create(initial, name) {
     const callable = typeof initial === "function";
+    // A callable can install throwing accessors for both metadata fields.
+    const sourceName =
+      callable && Object.getOwnPropertyDescriptor(initial, "name")?.value;
+    const arity =
+      callable && Object.getOwnPropertyDescriptor(initial, "length")?.value;
     const data = {
       bun: true,
-      name: name ?? (callable ? initial.name : "mockConstructor"),
+      name:
+        name ??
+        (typeof sourceName === "string" ? sourceName : "mockConstructor"),
       log: history(),
       once: [],
       default: callable ? { fn: initial } : { value: initial },
@@ -187,7 +202,10 @@ function createBunMocks(mocks, guard, setDefaultTimeout) {
     Object.setPrototypeOf(fn, methods);
     Object.defineProperties(fn, {
       name: { value: data.name, configurable: true },
-      length: { value: callable ? initial.length : 0, configurable: true },
+      length: {
+        value: Number.isSafeInteger(arity) && arity >= 0 ? arity : 0,
+        configurable: true,
+      },
     });
     states.set(fn, data);
     functions.add(new WeakRef(fn));
@@ -214,7 +232,7 @@ function createBunMocks(mocks, guard, setDefaultTimeout) {
     const original = descriptor?.value;
     if (states.has(original)) return original;
     const method = typeof original === "function";
-    const spy = create(original, method ? original.name : "mockedFunction");
+    const spy = create(original, method ? undefined : "mockedFunction");
     const flags = {
       configurable: true,
       enumerable: descriptor?.enumerable ?? true,
@@ -226,7 +244,7 @@ function createBunMocks(mocks, guard, setDefaultTimeout) {
         ? { ...(own ?? { ...flags, writable: true }), value: spy }
         : { ...flags, get: spy, set: spy },
     );
-    spies.set(spy, { object, key, own });
+    spies.set(spy, { target: new WeakRef(object), key, own });
     return spy;
   }
   function each(method) {

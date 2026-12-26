@@ -495,6 +495,27 @@ function createBunTest(api, mocks, host) {
     if (!(name in globalThis))
       mocks.load().stub("bun", globalThis, name, value);
   }
+  const Stack = Error;
+  function heap(...args) {
+    const stats = host.heapCall(...args);
+    if (!stats || typeof stats.heapSize !== "number")
+      unsupported("heap statistics or synchronous GC on this JavaScriptCore");
+    return stats;
+  }
+  const jsc = guard(
+    {
+      heapStats: () => heap(),
+      callerSourceOrigin() {
+        // The per-module loader assigns the absolute source name to each JSC
+        // factory. Internal frames have no URL. Keep colons in POSIX filenames.
+        const trace = new Stack().stack;
+        const frame = /^[^@\n]*@(\/[^\n]*):\d+:\d+$/m.exec(trace);
+        if (!frame) unsupported("callerSourceOrigin without a module frame");
+        return host.url().pathToFileURL(frame[1]).href;
+      },
+    },
+    "bun:jsc",
+  );
   function installHost() {
     tools.activate();
     provide("setImmediate", (fn, ...args) => schedule(fn, 0, ...args));
@@ -503,6 +524,18 @@ function createBunTest(api, mocks, host) {
       "Bun",
       guard(
         {
+          fileURLToPath: (url) => host.url().fileURLToPath(url),
+          pathToFileURL: (path) => host.url().pathToFileURL(path),
+          jest(path) {
+            if (typeof path !== "string")
+              throw TypeError("Bun.jest() expects a string filename");
+            if (!path.startsWith("/"))
+              throw Error("Bun.jest() expects an absolute file path");
+            return exposed;
+          },
+          gc(sync = false) {
+            return heap(Boolean(sync)).heapSize;
+          },
           sleep(delay) {
             const ms =
               delay instanceof Date ? Math.max(0, +delay - Date.now()) : delay;
@@ -556,6 +589,7 @@ function createBunTest(api, mocks, host) {
   }
   return {
     api: exposed,
+    jsc,
     install,
     installHost,
     collect,

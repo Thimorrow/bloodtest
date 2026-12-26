@@ -699,11 +699,12 @@ function promiseMatcher(name) {
 return function execute(filter, factories, links, selector, trackContext, entryPath) {
   if (trackContext) asyncHooks ??= createAsyncHooks();
   const selectedFramework = links.framework;
+  const jestSettings = links.jest;
   const settings = links.vitest;
   if (settings || selectedFramework) links = links.links;
   // Only the module loader prefixes the entry with a virtual setup module.
   const setupPrefix = "bloodtest:setup:";
-  let testPath = settings && entryPath.startsWith(setupPrefix)
+  let testPath = (settings || jestSettings) && entryPath.startsWith(setupPrefix)
     ? entryPath.slice(setupPrefix.length)
     : entryPath;
   const state = Object.create(null);
@@ -952,10 +953,15 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       }
       if (name !== "node:test") return name === "node:timers" ? nodeTimers : nodeTimers.promises;
     }
+    if (name === "bun:jsc") {
+      framework("bun:test");
+      return bun.jsc;
+    }
     if (name === "bun:test") {
       bun ??= createBunTest(api, mocks, {
         hostTime, equal, show, AssertionPromise, createBunExpect, createBunMocks,
-        state, timerIds: state.timerIds, track,
+        state, timerIds: state.timerIds, track, heapCall,
+        url: () => (urls ??= createURL()),
         register(name, fn) {
           const previous = current.runnable;
           test(name, fn);
@@ -971,6 +977,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         jestAdapter = createJest(api, {
           createJestExpect, createJestMocks, validateCallback, hostTime,
           createJestSnapshots, getFS: () => framework("node:fs"),
+          settings: jestSettings, snapshotFormat: jestSettings?.snapshotFormat,
+          registry: jestRegistry,
           mocks, equal, Asymmetric, show, track, getPath: () => testPath,
         });
         if (activeName !== undefined) jestAdapter.begin(activeName);
@@ -1004,6 +1012,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         show,
         path: () => testPath,
         fileURL: (path) => (urls ??= createURL()).pathToFileURL(path).href,
+        snapshots: (path, chunks) =>
+          createAvaSnapshots(framework("node:fs").readFileSync(path), binaryCall, chunks),
       })).test;
     if (name === "mocha") {
       mocha ??= createMocha({
@@ -1071,6 +1081,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name.startsWith("node:") || name === "assert/strict")
       return (node ??= createNodeTest(equal, {
         runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic,
+        invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
         path: () => testPath,
         collecting: () => collecting,
       }))[name];
@@ -1165,9 +1176,28 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (settings.unstubGlobals) mocks.vi.unstubAllGlobals();
   }
   // A fresh CommonJS module table on every run, even in --hot mode.
-  const cache = [];
+  let cache = [];
   let importModule;
+  let rstestModules;
   let replacements;
+  let jestModules;
+  function jestRegistry() {
+    return jestModules ??= createJestModules(framework("@jest/globals").jest, {
+      links, load, automock: jestSettings?.automock,
+      builtin: (name) => modules[name] ??= framework(name),
+      swap() {
+        const previous = cache, importer = importModule, pending = evaluations;
+        cache = [];
+        importModule = undefined;
+        evaluations = undefined;
+        return () => {
+          cache = previous;
+          importModule = importer;
+          evaluations = pending;
+        };
+      },
+    });
+  }
   function hoisted(factory) {
     if (typeof factory !== "function" || arguments.length !== 1)
       throw TypeError("Expected a synchronous factory");
@@ -1191,6 +1221,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     }
     const module = (cache[index] = { exports: {} });
     try {
+      if (rstestModules) return rstestModules.initialize(index, module, canAwait);
       return initialize(index, module, canAwait);
     } catch (error) {
       // Partial exports are observable during a cycle, never after failure.
@@ -1212,8 +1243,12 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       return (module.exports = exports);
     }
     function require(name, dynamic = false) {
+      const stub = rstestModules?.find(index, name);
+      if (stub) return stub.read();
       if (Object.hasOwn(links[index], name)) {
         const target = links[index][name];
+        if (jestModules && (!jestSettings || index !== 0) && jestModules.wants(target))
+          return jestModules.get(target);
         if (target !== null) return load(target, dynamic);
         const path = name.replace(/ \((?:require|import)\)$/, "");
         const error = Error("Cannot resolve " + path);
@@ -1247,12 +1282,30 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         ].includes(name)
       )
         name = "node:" + name;
+      if (jestModules?.wants(name)) return jestModules.get(name);
       const value = (modules[name] ??= framework(name));
       if (!value) throw Error("Unsupported import " + name);
       return value;
     }
     require.hoisted = hoisted;
+    Object.defineProperty(require, "jest", { get: () => framework("@jest/globals").jest });
+    require.jestModule = (...args) => jestRegistry().invoke(index, ...args);
+    require.rstest = (...args) => {
+      if (!rstest) throw Error("Rstest module API used outside @rstest/core");
+      rstestModules ??= rstest.modules({
+        links, load, cache, initialize,
+        evaluation: (id) => evaluations?.get(id),
+        clear() {
+          if (evaluations?.size) throw Error("Cannot reset modules during top-level await");
+          cache.length = 1;
+          importModule = undefined;
+        },
+      });
+      return rstestModules.request(index, ...args);
+    };
     require.dynamic = (name) =>
+      rstestModules?.find(index, name)?.dynamic() ??
+      jestModules?.dynamic(index, name) ??
       (importModule ??= createImporter((target) => evaluations?.get(target)))(
         links[index], require, name,
       );
@@ -1261,7 +1314,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         throw Error("Static import of a module with top-level await is unsupported");
       trackModule(index, start());
     };
-    if (settings && index === 0) require.sequence = (names) => {
+    if ((settings || jestSettings) && index === 0) require.sequence = (names) => {
       let i = 0;
       function next() {
         while (i < names.length) {
@@ -1337,6 +1390,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         let cleanups;
         try {
           if (settings) resetMocks();
+          jestAdapter?.beforeEach();
           if (before.length)
             for (const f of before) {
               const cleanup = await invokeHook(f);
@@ -1391,8 +1445,8 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       ava?.reset();
       deno?.reset();
       if (selectedFramework === "deno") void globals.Deno;
-      if (asyncHooks) asyncHooks.invoke(load);
-      else load();
+      const ready = asyncHooks ? asyncHooks.invoke(load) : load();
+      if (jestSettings && ready) await ready;
       const startup = evaluations?.get(0);
       if (startup) await startup;
       deno?.load();
@@ -1438,6 +1492,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       if (bun) {
         bun.reset();
         delete modules["bun:test"];
+        delete modules["bun:jsc"];
         try {
           bun.restore();
         } catch (e) {
@@ -1471,9 +1526,15 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           bun.install(globals);
         }
         if (selectedFramework === "jest") {
-          const api = framework("@jest/globals");
-          Object.assign(globals, api);
-          Object.assign(globalThis, api);
+          framework("@jest/globals");
+          return jestAdapter.start(globals, (path) => {
+            const slot = links[0][path];
+            load(slot, true);
+            return { pending: evaluations?.get(slot), exports: () => load(slot) };
+          }, () => {
+            const entry = load(0, true);
+            if (selector) entry[selector - 1]();
+          });
         }
         if (selectedFramework === "mocha") {
           const api = framework("mocha");

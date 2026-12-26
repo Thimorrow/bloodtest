@@ -12,7 +12,21 @@ function createNodeRunner(host, assert, errors) {
   const states = new WeakMap();
   let root, collecting, invoking, report, fileError;
   let waitingForPlan = 0;
-  const current = () => invoking ?? active[active.length - 1];
+  // An explicit context is always unambiguous. Native async continuation
+  // jobs do not expose their originating Promise in JavaScriptCore, so do
+  // not guess a global current context while sibling jobs overlap.
+  function current() {
+    if (invoking) return invoking;
+    const frame = active[active.length - 1];
+    if (active.length < 2) return frame;
+    for (const other of active) {
+      let ancestor = frame.target;
+      while (ancestor && ancestor !== other.target) ancestor = ancestor.parent;
+      if (!ancestor) return;
+    }
+    return frame;
+  }
+  const call = host.invoke ?? ((fn) => fn());
   let tracker, fileMock;
   function createTracker() {
     return (tracker ??= host.mocks(errors))();
@@ -24,7 +38,7 @@ function createNodeRunner(host, assert, errors) {
     else fileError ??= error;
   }
   function count(n) {
-    if (typeof n !== "number") throw invalid("count", "a number", n);
+    if (typeof n !== "number") throw invalid("count", "of type number", n);
     if (!Number.isInteger(n) || n < 0 || n > 0xffffffff)
       throw Object.assign(RangeError("count must be a non-negative integer"), {
         code: "ERR_OUT_OF_RANGE",
@@ -42,8 +56,23 @@ function createNodeRunner(host, assert, errors) {
   function setPlan(row, n, options = {}) {
     count(n);
     if (row.plan) throw Error("cannot set plan more than once");
+    if (!options || typeof options !== "object" || Array.isArray(options))
+      throw invalid("options", "of type object", options);
     const { wait = false } = options;
-    if (typeof wait !== "boolean") duration(wait, "wait");
+    if (typeof wait !== "boolean") {
+      if (typeof wait !== "number")
+        throw Object.assign(
+          TypeError(
+            'The "options.wait" property must be one of type boolean or number. Received type ' +
+              typeof wait,
+          ),
+          { code: "ERR_INVALID_ARG_TYPE" },
+        );
+      if (!(wait >= 0 && wait <= 2147483647))
+        throw Object.assign(RangeError("options.wait is out of range"), {
+          code: "ERR_OUT_OF_RANGE",
+        });
+    }
     row.plan = { expected: n, actual: 0, wait };
   }
   function increment(row) {
@@ -57,10 +86,18 @@ function createNodeRunner(host, assert, errors) {
       try {
         await new Promise((resolve) => {
           p.resolve = resolve;
-          if (p.wait !== true && p.wait !== Infinity)
-            timer = setTimeout(resolve, p.wait);
+          if (p.wait !== true) timer = setTimeout(resolve, p.wait);
         });
         if (p.thrown) throw p.thrown.error;
+        if (p.actual < p.expected)
+          throw Error(
+            "plan timed out after " +
+              p.wait +
+              "ms with " +
+              p.actual +
+              " assertions when expecting " +
+              p.expected,
+          );
       } finally {
         waitingForPlan--;
         p.resolve = undefined;
@@ -229,6 +266,7 @@ function createNodeRunner(host, assert, errors) {
       todo:
         parent?.todo || (options.todo !== undefined && options.todo !== false),
       timeout: options.timeout ?? parent?.timeout,
+      concurrency: options.concurrency ?? parent?.concurrency ?? false,
       tags: [...new Set([...(parent?.tags ?? []), ...(options.tags ?? [])])],
       hooks: { before: [], after: [], beforeEach: [], afterEach: [] },
       children: [],
@@ -289,7 +327,8 @@ function createNodeRunner(host, assert, errors) {
       else if (
         !hook &&
         key === "concurrency" &&
-        (value === false || value === 1)
+        (typeof value === "boolean" ||
+          (Number.isSafeInteger(value) && value >= 1))
       )
         continue;
       else if (!hook && key === "plan") count(value);
@@ -366,7 +405,7 @@ function createNodeRunner(host, assert, errors) {
             throw unsupported("Thenable returned by synchronous suite");
           }
         } catch (error) {
-          if (!row.todo) throw error;
+          row.buildError = { error };
         } finally {
           collecting = previous;
         }
@@ -401,9 +440,15 @@ function createNodeRunner(host, assert, errors) {
     test,
     describe,
     suite: describe,
-    getTestContext: () =>
-      current()?.owner.context ??
-      (collecting !== root ? collecting?.context : undefined),
+    getTestContext() {
+      const currentFrame = current();
+      if (!currentFrame && active.length)
+        throw unsupported("getTestContext across concurrent async callbacks");
+      return (
+        currentFrame?.owner.context ??
+        (collecting !== root ? collecting?.context : undefined)
+      );
+    },
     assert: {
       register(name, fn) {
         if (typeof name !== "string") throw invalid("name", "a string", name);
@@ -502,9 +547,9 @@ function createNodeRunner(host, assert, errors) {
     try {
       invoking = frame;
       try {
-        value = done
-          ? fn.call(context, context, done)
-          : fn.call(context, context);
+        value = call(() =>
+          done ? fn.call(context, context, done) : fn.call(context, context),
+        );
       } finally {
         invoking = previous;
       }
@@ -550,9 +595,9 @@ function createNodeRunner(host, assert, errors) {
       collecting = suite;
       try {
         const context = new SuiteContext(suite);
-        await suite.fn.call(context, context);
+        await call(() => suite.fn.call(context, context));
       } catch (error) {
-        if (!suite.todo) throw error;
+        suite.buildError = { error };
       } finally {
         collecting = root;
       }
@@ -628,13 +673,13 @@ function createNodeRunner(host, assert, errors) {
     row.resolve?.();
   }
   async function executeSuite(row) {
-    const previous = report.failed;
-    if (row.hooks.before.length) await hooks(row, row, "before");
+    if (row.buildError) fail(row, row.buildError.error);
+    else if (row.hooks.before.length) await hooks(row, row, "before");
     if (row.failed) for (const child of row.children) cancelled(child);
     else await drain(row);
     if (row === root) row.passed = !row.failed && !row.failures;
     if (row.hooks.after.length) await hooks(row, row, "after");
-    if (row.failed && report.failed === previous) report.failed++;
+    if (row.failed && (!row.todo || row.violation)) root.suiteFailure = true;
     if (row.failures) row.failed = true;
   }
   async function execute(row) {
@@ -656,19 +701,48 @@ function createNodeRunner(host, assert, errors) {
       row.resolve?.();
     }
   }
+  // Registration can append children while earlier ones are still pending.
+  // Fill free slots on registration and on completion. The parent's Promise
+  // covers every child, including children started without awaiting t.test.
   function drain(parent) {
-    if (!parent.pending) {
-      parent.pending = (async () => {
-        if (parent.setup) await parent.setup;
-        while (parent.cursor < parent.children.length) {
-          const row = parent.children[parent.cursor++];
-          if (parent.failed) cancelled(row);
-          else await execute(row);
-        }
-        parent.pending = undefined;
-      })();
+    if (parent.pending) {
+      if (parent.pump) parent.pump();
+      return parent.pending;
     }
-    return parent.pending;
+    const limit =
+      parent.concurrency === true ? Infinity : parent.concurrency || 1;
+    let running = 0,
+      finish,
+      reject;
+    const pending = (parent.pending = new Promise((ok, fail) => {
+      finish = ok;
+      reject = fail;
+    }));
+    function pump() {
+      while (running < limit && parent.cursor < parent.children.length) {
+        const child = parent.children[parent.cursor++];
+        if (parent.failed) {
+          cancelled(child);
+          continue;
+        }
+        running++;
+        execute(child).then(() => {
+          running--;
+          pump();
+        }, reject);
+      }
+      if (!running) {
+        parent.pending = parent.pump = undefined;
+        finish();
+      }
+    }
+    function start() {
+      parent.pump = pump;
+      pump();
+    }
+    if (parent.setup) parent.setup.then(start, reject);
+    else start();
+    return pending;
   }
   return {
     test,
@@ -683,6 +757,9 @@ function createNodeRunner(host, assert, errors) {
     },
     async run(result) {
       report = result;
+      // Preserve the empty-selection error for other frameworks and filters.
+      const onlyNode =
+        !filter && !report.skipped && !report.passed && !report.failed;
       // In shared mode reset() ran while the previous file was current.
       root.file = host.path();
       await build(root);
@@ -692,6 +769,10 @@ function createNodeRunner(host, assert, errors) {
         diagnostic("node:test", fileError);
         report.failed++;
       }
+      // Suite-only errors have no leaf to count but must fail the process.
+      if (root.suiteFailure && !report.failed) report.failed++;
+      if (onlyNode && report.skipped && !report.passed && !report.failed)
+        report.node_pending = true;
       root.closed = true;
       root.controller?.abort();
     },
