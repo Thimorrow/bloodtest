@@ -1,0 +1,612 @@
+namespace bloodjs
+
+// Each interpreted file owns a Mocha tree. Keep handles in the ordinary JS
+// heap, so tests, hooks and user closures all see the same objects.
+struct Mocha {
+    explicit: bool = false,
+    enabled: bool = false,
+    file: str = "",
+    origin: i64 = 0,
+    start: u64 = 0,
+    group: MochaSuite = MochaSuite {},
+    parents: Vec<Value> = [],
+    events: MochaEvents = MochaEvents {},
+    turn: u64 = 0,
+    waiting: bool = false,
+    called: bool = false,
+    done_error: str = "",
+    hook_error: Value = Value {},
+    skipping: bool = false,
+    running: bool = false,
+}
+
+struct MochaSuite {
+    handle: Value = Value {},
+    ctx: Value = Value {},
+    prefix: str = "",
+    pending: bool = false,
+    only: bool = false,
+    focus: bool = false,
+    direct_only: bool = false,
+    children: Vec<MochaSuite> = [],
+    tests: Vec<MochaItem> = [],
+    before: Vec<MochaItem> = [],
+    after: Vec<MochaItem> = [],
+    setup: Vec<MochaItem> = [],
+    teardown: Vec<MochaItem> = [],
+}
+
+struct MochaItem {
+    handle: Value,
+    callback: Value,
+    name: str,
+    pending: bool = false,
+    only: bool = false,
+}
+
+fn mocha_source(p: Program) -> bool {
+    for m in p.modules {
+        for imp in m.imports { if imp.source == "mocha" { return true } }
+    }
+    false
+}
+
+fn mocha_binding(name: str) -> str {
+    match name {
+        "describe" | "context" | "suite" => "mocha.suite",
+        "xdescribe" | "xcontext" => "mocha.suite.skip",
+        "it" | "specify" | "test" => "mocha.test",
+        "xit" | "xspecify" => "mocha.test.skip",
+        "before" | "suiteSetup" => "mocha.before",
+        "after" | "suiteTeardown" => "mocha.after",
+        "beforeEach" | "setup" => "mocha.beforeEach",
+        "afterEach" | "teardown" => "mocha.afterEach",
+        _ => "",
+    }
+}
+
+// Only the explicit Mocha entry can request these literal host modules.
+// In particular, never treat legacy assert.equal as strict equality.
+fn mocha_require(name: str, line: u64) -> Value fails { Issue } {
+    if name == "mocha" { return builtin("mocha.api") }
+    if name is "node:assert" | "assert" { return builtin("mocha.assert") }
+    if name is "node:assert/strict" | "assert/strict" { return builtin("node.assert") }
+    if name is "node:path" | "path" | "node:path/posix" | "path/posix" { return builtin("node.path") }
+    fail Issue { line, message: "Unsupported Mocha require('$name') in BloodJS" }
+}
+
+fn mocha_export(module: str, key: str, line: u64) -> Value fails { Issue } {
+    if module == "mocha.api" {
+        let name = mocha_binding(key)
+        if !name.is_empty() { return builtin(name) }
+    } else if !(key is "equal" | "notEqual" | "deepEqual" | "notDeepEqual" | "default") {
+        if node_binding("node:assert/strict", key) is .Some(name) { return builtin(name) }
+    }
+    fail Issue { line, message: "Unsupported $module.$key in BloodJS" }
+}
+
+fn Machine.mocha_globals(mut vm: Machine, p: Program, global: u64) fails { Issue } {
+    for m in p.modules {
+        for imp in m.imports {
+            if (imp.source is "node:test" | "ava") || (framework(imp.source) && imp.source != "mocha" && imp.name != "expect") {
+                fail Issue { line: 0, message: "Cannot mix Mocha with another test API in BloodJS" }
+            }
+        }
+    }
+    vm.mocha.file = p.modules[p.modules.len() - 1].path.clone()
+    vm.mocha.group = vm.mocha_suite("", false, false, 0)?
+    for name in ["describe", "context", "suite", "xdescribe", "xcontext", "it", "specify", "test",
+        "xit", "xspecify", "before", "after", "beforeEach", "afterEach", "setup", "teardown", "suiteSetup", "suiteTeardown"] {
+        vm.define(global, name, Slot { value: builtin(mocha_binding(name)) })?
+    }
+    let process = Record {}
+    process.append_field("nextTick", builtin("mocha.nextTick"))
+    let process_value = vm.record(Kind.Object, move process, 0)?
+    vm.define(global, "process", Slot { value: process_value })?
+    vm.define(global, "setTimeout", Slot { value: builtin("mocha.setTimeout") })?
+    vm.define(global, "clearTimeout", Slot { value: builtin("mocha.clearTimeout") })?
+    if !vm.mocha.explicit { vm.define(global, "expect", Slot { value: builtin("expect") })? }
+}
+
+priv fn Machine.mocha_handle(mut vm: Machine, title: str, kind: str, ctx: Value, pending: bool, line: u64) -> Value fails { Issue } {
+    let parent = vm.mocha.group.handle.clone()
+    let root = parent.kind == Kind.Undefined
+    let rec = Record {}
+    vm.charge(title.len() + vm.mocha.file.len(), line)?
+    rec.append_field("title", string(title))
+    rec.append_field("parent", parent.clone())
+    rec.append_field("ctx", ctx.clone())
+    rec.append_field("file", if root { Value {} } else { string(vm.mocha.file) })
+    rec.append_field("root", boolean(root))
+    rec.append_field("pending", boolean(pending))
+    rec.append_field("_timeout", if root { number(2000.0) } else { vm.member(parent, "_timeout", line)? })
+    rec.append_field("_slow", if root { number(75.0) } else { vm.member(parent, "_slow", line)? })
+    rec.append_field("_retries", if root { number(-1.0) } else { vm.member(parent, "_retries", line)? })
+    if kind == "suite" {
+        rec.append_field("tests", vm.record(Kind.Array, Record {}, line)?)
+        rec.append_field("suites", vm.record(Kind.Array, Record {}, line)?)
+    } else {
+        rec.append_field("type", string(kind))
+        rec.append_field("state", Value {})
+        rec.append_field("_currentRetry", number(0.0))
+        rec.append_field("duration", Value {})
+        if kind == "test" { rec.append_field("_retriedTest", Value {}) }
+    }
+    let handle = vm.record(Kind.Object, move rec, line)?
+    handle.text = "mocha"
+    if !root && kind != "hook" {
+        let list = vm.member(parent, if kind == "test" { "tests" } else { "suites" }, line)?
+        if list.kind != Kind.Array { fail Issue { line, message: "Invalid Mocha suite" } }
+        vm.charge(64, line)?
+        vm.heap[list.index].items.push(handle.clone())
+    }
+    handle
+}
+
+priv fn Machine.mocha_suite(mut vm: Machine, title: str, skip: bool, only: bool, line: u64) -> MochaSuite fails { Issue } {
+    let inherited = vm.mocha.group.ctx.clone()
+    let prefix = if inherited.kind == Kind.Undefined { "" } else { "${vm.mocha.group.prefix}$title > " }
+    vm.charge(512 + prefix.len(), line)?
+    let data = Record {}
+    data.append_field("test", Value {})
+    data.append_field("currentTest", Value {})
+    let ctx = vm.record(Kind.Object, move data, line)?
+    ctx.text = "mocha"
+    vm.mocha.parents.push(inherited)
+    ctx.scope = vm.mocha.parents.len()
+    let pending = skip || vm.mocha.group.pending
+    let handle = vm.mocha_handle(title, "suite", ctx, pending, line)?
+    MochaSuite { handle, ctx, prefix, pending, only }
+}
+
+// A child's context inherits live fields from its parent. Writes always
+// target the receiver, so assignments in a child cannot change its parent.
+fn Machine.mocha_member(vm: Machine, base: Value, key: str) -> Value {
+    if base.scope != 0 {
+        let parent = vm.mocha.parents[base.scope - 1].clone()
+        while parent.kind == Kind.Object {
+            let rec = vm.heap[parent.index]
+            if rec.property(key) is .Some(at) { return rec.properties[at].value.clone() }
+            parent = vm.mocha.parents[parent.scope - 1].clone()
+        }
+    }
+    let shared = key is "timeout" | "slow" | "retries" | "skip"
+    let available = if base.scope != 0 { key == "runnable" }
+        else { key is "fullTitle" | "titlePath" | "isPassed" | "isFailed" | "isPending" | "currentRetry" | "retriedTest" | "error" }
+    if shared || available {
+        return Value { kind: Kind.Builtin, text: "mocha.method.$key", index: base.index, scope: base.scope }
+    }
+    Value {}
+}
+
+priv fn mocha_ms(value: Value, line: u64) -> f64 fails { Issue } {
+    if value.kind == Kind.Number && !value.number.is_nan() && !value.number.is_infinite() { return value.number }
+    if value.kind == Kind.String {
+        let text = value.text.trim()
+        let end = 0u64
+        while end < text.len() && (std.text.is_ascii_digit(text.byte(end)) || text.byte(end) == '.' || text.byte(end) == '-') { end += 1 }
+        let scale = match text[end..text.len()].trim() {
+            "" | "ms" | "msec" | "milliseconds" | "millisecond" => 1.0,
+            "s" | "sec" | "seconds" | "second" => 1000.0,
+            "m" | "min" | "minutes" | "minute" => 60000.0,
+            "h" | "hours" | "hour" => 3600000.0,
+            _ => fail Issue { line, message: "Unsupported Mocha duration unit" },
+        }
+        let amount = try { std.num.parse_f64(text[0..end])? } catch {
+            std.Malformed { .. } => fail Issue { line, message: "Invalid Mocha duration" },
+        }
+        return amount * scale
+    }
+    fail Issue { line, message: "Expected a Mocha duration" }
+}
+
+priv fn Machine.mocha_titles(mut vm: Machine, handle: Value, line: u64) -> Vec<str> fails { Issue } {
+    let path: Vec<str> = []
+    let item = handle.clone()
+    while item.kind == Kind.Object && item.text == "mocha" && !vm.member(item, "root", line)?.truth() {
+        if path.len() > 160 { fail Issue { line, message: "Invalid Mocha parent chain" } }
+        let title = vm.member(item, "title", line)?.text
+        vm.charge(title.len() + 24, line)?
+        if !title.is_empty() || vm.member(item, "type", line)?.kind == Kind.String { path.push(title.clone()) }
+        item = vm.member(item, "parent", line)?
+    }
+    let result: Vec<str> = []
+    for i in 0..path.len() { result.push(path[path.len() - i - 1].clone()) }
+    result
+}
+
+priv fn Machine.mocha_timeout(mut vm: Machine, handle: Value, ms: f64, depth: u64, line: u64) fails { Issue } {
+    if handle.kind != Kind.Object || handle.text != "mocha" || depth > 160 { fail Issue { line, message: "Invalid Mocha handle" } }
+    vm.tick(line)?
+    vm.heap[handle.index].set_field("_timeout", number(ms))
+    for key in ["suites", "tests"] {
+        let group = vm.member(handle, key, line)?
+        if group.kind == Kind.Array {
+            for i in 0..vm.heap[group.index].items.len() {
+                let sub = vm.heap[group.index].items[i].clone()
+                vm.mocha_timeout(sub, ms, depth + 1, line)?
+            }
+        }
+    }
+}
+
+priv fn Machine.mocha_method(mut vm: Machine, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let receiver = Value { kind: Kind.Object, text: "mocha", index: target.index, scope: target.scope }
+    let handle = if receiver.scope == 0 { receiver.clone() } else { vm.member(receiver, "test", line)? }
+    if handle.kind != Kind.Object || handle.text != "mocha" { fail Issue { line, message: "No active Mocha callback" } }
+    let key = target.text["mocha.method.".len()..target.text.len()]
+    if key == "runnable" { return handle }
+    if key == "skip" {
+        if !vm.mocha.running { fail Issue { line, message: "this.skip requires a running Mocha callback" } }
+        vm.mocha.skipping = true
+        fail Issue { line, message: "Mocha pending" }
+    }
+    if key == "currentRetry" { return vm.member(handle, "_currentRetry", line)? }
+    if key == "retriedTest" { return vm.member(handle, "_retriedTest", line)? }
+    if key == "error" {
+        if vm.member(handle, "type", line)?.text != "hook" || !vm.mocha.running {
+            fail Issue { line, message: "Expected an active Mocha hook" }
+        }
+        if args.is_empty() { return std.mem.replace(mut vm.mocha.hook_error, Value {}) }
+        vm.mocha.hook_error = args[0].clone()
+        if !args[0].primitive() { vm.escaped = true }
+        return Value {}
+    }
+    if key == "isPending" { return vm.member(handle, "pending", line)? }
+    if key == "isPassed" || key == "isFailed" {
+        let state = vm.member(handle, "state", line)?
+        return boolean(state.text == if key == "isPassed" { "passed" } else { "failed" })
+    }
+    if key == "fullTitle" || key == "titlePath" {
+        let path = vm.mocha_titles(handle, line)?
+        if key == "fullTitle" { return string(std.text.join(path, " ")) }
+        let rec = Record {}
+        for title in path { rec.items.push(string(title)) }
+        return vm.record(Kind.Array, move rec, line)?
+    }
+    if args.is_empty() { return vm.member(handle, "_$key", line)? }
+    if args.len() != 1 { fail Issue { line, message: "Mocha $key expects one value" } }
+    if key == "retries" {
+        let n = args[0]
+        if n.kind != Kind.Number || n.number < -1.0 || n.number > 10000.0 || n.number.trunc() != n.number {
+            fail Issue { line, message: "Unsupported Mocha retry count" }
+        }
+        vm.heap[handle.index].set_field("_retries", n.clone())
+    } else {
+        let ms = mocha_ms(args[0], line)?
+        if key == "timeout" { vm.mocha_timeout(handle, if ms <= 0.0 || ms >= 2147483647.0 { 0.0 } else { ms }, 0, line)? }
+        else { vm.heap[handle.index].set_field("_slow", number(ms)) }
+    }
+    receiver
+}
+
+priv fn mocha_arity(p: Program, fn_value: Value, line: u64) -> u64 fails { Issue } {
+    if fn_value.kind != Kind.Function { fail Issue { line, message: "Expected a Mocha callback" } }
+    let node = p.nodes[fn_value.index]
+    let count = node.children.len() - 1
+    for i in 0..count {
+        if p.nodes[node.children[i]].op == "default" { return i }
+    }
+    count
+}
+
+fn Machine.mocha_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let name = target.text
+    if name == "mocha.now" {
+        let elapsed = (std.perf.now_ns() - vm.mocha.start).to_i64()
+        return number(((vm.mocha.origin + elapsed) / 1000000).to_f64())
+    }
+    if name == "mocha.assert" { return vm.node_call(p, "node.assert", args, line)? }
+    if name.starts_with("mocha.method.") { return vm.mocha_method(target, args, line)? }
+    if name is "mocha.setTimeout" | "mocha.clearTimeout" | "mocha.nextTick" {
+        return vm.mocha_timer(name, args, line)?
+    }
+    if name == "mocha.done" {
+        vm.mocha_done(target.index, args, line)?
+        return Value {}
+    }
+    if !vm.collecting || !vm.mocha.enabled { fail Issue { line, message: "Cannot register Mocha callbacks after collection" } }
+    let suite = name.starts_with("mocha.suite")
+    let body = name.starts_with("mocha.test")
+    if !suite && !body && !(name is "mocha.before" | "mocha.after" | "mocha.beforeEach" | "mocha.afterEach") {
+        fail Issue { line, message: "Unsupported Mocha call '$name'" }
+    }
+    let skip = name.ends_with(".skip")
+    let only = name.ends_with(".only")
+    let named = !args.is_empty() && args[0].kind == Kind.String
+    if (suite || body) && !named { fail Issue { line, message: "Mocha requires a title" } }
+    let at = if named { 1u64 } else { 0u64 }
+    let title = if named { args[0].text.clone() } else { name["mocha.".len()..name.len()].clone() }
+    let callback = if args.len() > at { args[at].clone() } else { Value {} }
+    let label = "${vm.mocha.group.prefix}$title"
+    vm.charge(264 + label.len(), line)?
+    if suite {
+        if !skip && callback.kind == Kind.Undefined { fail Issue { line, message: "Mocha suite '$title' requires a callback" } }
+        if !(skip && callback.kind == Kind.Undefined) && (mocha_arity(p, callback, line)? > 0 || p.nodes[callback.index].asynchronous()) {
+            fail Issue { line, message: "Expected a synchronous Mocha suite callback" }
+        }
+        let child = vm.mocha_suite(title, skip, only, line)?
+        let handle = child.handle.clone()
+        let parent = std.mem.replace(mut vm.mocha.group, move child)
+        defer {
+            let group = std.mem.replace(mut vm.mocha.group, move parent)
+            if group.only || group.focus { vm.mocha.group.focus = true }
+            vm.mocha.group.children.push(group)
+        }
+        if callback.kind != Kind.Undefined {
+            let returned = vm.call(p, callback, [], line, false, handle)?
+            if (returned.kind == Kind.Object || returned.kind == Kind.Namespace) && vm.heap[returned.index].property("then").is_some() {
+                fail Issue { line, message: "async describe is unsupported" }
+            }
+        }
+        return handle
+    }
+    let pending = vm.mocha.group.pending || (body && (skip || callback.nullish()))
+    if !pending {
+        let arity = mocha_arity(p, callback, line)?
+        if arity > 1 { fail Issue { line, message: "Mocha accepts at most one done argument" } }
+        if arity == 1 && p.nodes[callback.index].asynchronous() {
+            fail Issue { line, message: "Mocha callback cannot use done() and return a promise" }
+        }
+    }
+    let ctx = vm.mocha.group.ctx.clone()
+    let display = if body { title.clone() } else {
+        let phase = match name {
+            "mocha.before" => "before all", "mocha.after" => "after all",
+            "mocha.beforeEach" => "before each", _ => "after each",
+        }
+        let suffix = if named { ": $title" } else { "" }
+        "\"$phase\" hook$suffix"
+    }
+    let handle = vm.mocha_handle(display, if body { "test" } else { "hook" }, ctx, pending, line)?
+    if !pending { vm.heap[handle.index].set_field("fn", callback.clone()) }
+    let item = MochaItem { handle: handle.clone(), callback, name: label, pending, only }
+    if body {
+        if only { vm.mocha.group.direct_only = true; vm.mocha.group.focus = true }
+        vm.mocha.group.tests.push(item)
+    } else if !pending {
+        match name {
+            "mocha.before" => vm.mocha.group.before.push(item),
+            "mocha.after" => vm.mocha.group.after.push(item),
+            "mocha.beforeEach" => vm.mocha.group.setup.push(item),
+            _ => vm.mocha.group.teardown.push(item),
+        }
+    }
+    handle
+}
+
+// Determine exclusivity before applying a name filter. A direct test.only
+// outranks every nested suite. Count filtered cases using Bloodtest's policy.
+priv fn MochaSuite.select(mut s: MochaSuite, filter: str, mut r: Results) -> u64 {
+    let count = 0u64
+    let tests = std.mem.take(mut s.tests)
+    for item in move tests {
+        if s.focus && !item.only { continue }
+        if !filter.is_empty() && !item.name.contains(filter) && !item.name.replace(" > ", " ").contains(filter) {
+            r.skipped += 1
+            continue
+        }
+        s.tests.push(item)
+        count += 1
+    }
+    let children = std.mem.take(mut s.children)
+    for child in move children {
+        if s.direct_only || (s.focus && !child.only && !child.focus) { continue }
+        let found = child.select(filter, mut r)
+        if found > 0 { s.children.push(child); count += found }
+    }
+    count
+}
+
+@derive(Copy, std.Eq)
+priv enum MochaResult { Passed, Failed, Skipped }
+
+priv fn TestRun.mocha_invoke(mut run: TestRun, item: MochaItem, ctx: Value, current: Value) -> MochaResult needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = run.program.nodes[item.callback.index].line
+    let expects_done = mocha_arity(run.program, item.callback, line)? == 1
+    run.vm.heap[ctx.index].set_field("test", item.handle.clone())
+    run.vm.heap[ctx.index].set_field("currentTest", current.clone())
+    if expects_done {
+        run.vm.charge(item.name.len() + 40, line)?
+        run.vm.mocha.events.signals.push(MochaSignal { name: item.name.clone() })
+        run.vm.mocha.turn = run.vm.mocha.events.signals.len()
+    }
+    run.vm.mocha.waiting = expects_done
+    run.vm.mocha.called = false
+    run.vm.mocha.done_error = ""
+    run.vm.mocha.hook_error = Value {}
+    run.vm.mocha.skipping = false
+    run.vm.mocha.running = true
+    let args: Vec<Value> = []
+    if expects_done { args.push(Value { kind: Kind.Builtin, text: "mocha.done", index: run.vm.mocha.turn }) }
+    let start = std.perf.now_ns()
+    defer {
+        run.vm.mocha.waiting = false
+        run.vm.mocha.running = false
+        run.vm.heap[ctx.index].set_field("currentTest", Value {})
+        run.vm.heap[item.handle.index].set_field("duration", number((std.perf.now_ns() - start).to_f64() / 1000000.0))
+    }
+    try {
+        let _ = run.invoke(item.callback, args, false, ctx)?
+        run.mocha_events(item.handle, start, line)?
+    } catch {
+        Issue { message: "Mocha pending", .. } if run.vm.mocha.skipping && run.vm.mocha.done_error.is_empty() => return .Skipped,
+        _ => ?,
+    }
+    if expects_done && !run.vm.mocha.called {
+        fail Issue { line, message: "Mocha done() was not called and no timers remain" }
+    }
+    if !run.vm.mocha.done_error.is_empty() { fail Issue { line, message: run.vm.mocha.done_error.clone(), thrown: true } }
+    let limit = run.vm.member(item.handle, "_timeout", line)?.number
+    if limit > 0.0 && (std.perf.now_ns() - start).to_f64() > limit * 1000000.0 {
+        fail Issue { line, message: "Timeout of ${number_text(limit)}ms exceeded" }
+    }
+    .Passed
+}
+
+priv fn TestRun.mocha_hooks(mut run: TestRun, mut r: Results, hooks: Vec<MochaItem>, ctx: Value, current: Value, phase: str, label: str) -> MochaResult needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..hooks.len() {
+        let result = try { run.mocha_invoke(hooks[i], ctx, current)? } catch {
+            e => {
+                run.diagnostic(mut r, "${run.prefix}$label ($phase): ${e.description()}")
+                r.failed += 1
+                return .Failed
+            },
+        }
+        if run.vm.mocha.hook_error.truth() {
+            let error = run.vm.render(run.vm.mocha.hook_error)
+            if current.kind == Kind.Object { run.vm.heap[current.index].set_field("state", string("failed")) }
+            run.diagnostic(mut r, "${run.prefix}$label ($phase): $error")
+            r.failed += 1
+        }
+        if result == .Skipped {
+            if phase == "after" {
+                run.diagnostic(mut r, "${run.prefix}$label (after): `this.skip` forbidden")
+                r.failed += 1
+                return .Failed
+            }
+            if phase != "afterEach" { return .Skipped }
+        }
+    }
+    .Passed
+}
+
+@derive(Copy)
+priv struct MochaHooks {
+    ctx: view Value,
+    setup: view Vec<MochaItem>,
+    teardown: view Vec<MochaItem>,
+}
+
+priv fn TestRun.mocha_test(mut run: TestRun, mut r: Results, current: MochaItem, chain: Vec<MochaHooks>) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let handle = current.handle.clone()
+    if current.pending {
+        run.vm.heap[handle.index].set_field("state", string("pending"))
+        r.skipped += 1
+        return std.u64.MAX
+    }
+    let attempt = 0u64
+    while true {
+        let stop = std.u64.MAX
+        let last = chain.len()
+        let skipped = false
+        let retry = false
+        run.vm.heap[handle.index].set_field("_currentRetry", number(attempt.to_f64()))
+        for i in 0..chain.len() {
+            let level = chain[i]
+            let status = run.mocha_hooks(mut r, level.setup, level.ctx, handle, "beforeEach", current.name)
+            if status == .Passed { continue }
+            last = i + 1
+            if status == .Skipped { skipped = true } else { stop = i }
+            break
+        }
+        if !skipped && stop == std.u64.MAX {
+            try {
+                let active = MochaItem { handle: handle.clone(), callback: current.callback.clone(), name: current.name.clone() }
+                let status = run.mocha_invoke(active, chain[chain.len() - 1].ctx, Value {})?
+                skipped = status == .Skipped
+                if !skipped {
+                    run.vm.heap[handle.index].set_field("state", string("passed"))
+                    r.passed += 1
+                }
+            } catch {
+                e => {
+                    let rec = run.vm.heap[handle.index]
+                    let limit = if rec.property("_retries") is .Some(i) { rec.properties[i].value.number } else { 0.0 }
+                    // Never let retries conceal an unsupported operation.
+                    if e.thrown && attempt.to_f64() < limit { retry = true }
+                    else {
+                        run.vm.heap[handle.index].set_field("state", string("failed"))
+                        r.failed += 1
+                        run.diagnostic(mut r, "${run.prefix}${current.name}: ${e.description()}")
+                    }
+                },
+            }
+        }
+        if skipped {
+            run.vm.heap[handle.index].set_field("pending", boolean(true))
+            run.vm.heap[handle.index].set_field("state", string("pending"))
+            r.skipped += 1
+        }
+        for i in 0..last {
+            let at = last - i - 1
+            let level = chain[at]
+            if run.mocha_hooks(mut r, level.teardown, level.ctx, handle, "afterEach", current.name) == .Failed { stop = at }
+        }
+        if !retry || stop != std.u64.MAX { return stop }
+        // A retry gets a distinct test object and shares its suite context.
+        // Preserve the original handle for retriedTest() and saved references.
+        handle = try { run.vm.mocha_retry(current.handle, handle)? } catch {
+            e => { r.failure("${run.prefix}${e.description()}"); return 0 },
+        }
+        attempt += 1
+    }
+    std.u64.MAX
+}
+
+priv fn Machine.mocha_retry(mut vm: Machine, original: Value, old: Value) -> Value fails { Issue } {
+    let parent = vm.member(old, "parent", 0)?
+    let tests = vm.member(parent, "tests", 0)?
+    if tests.kind != Kind.Array { fail Issue { line: 0, message: "Invalid Mocha test list" } }
+    let record = vm.heap[old.index].clone()
+    let next = vm.record(Kind.Object, move record, 0)?
+    next.text = "mocha"
+    vm.heap[next.index].set_field("_retriedTest", original.clone())
+    vm.heap[next.index].set_field("duration", Value {})
+    for i in 0..vm.heap[tests.index].items.len() {
+        if vm.heap[tests.index].items[i].same(old, true) {
+            vm.heap[tests.index].items[i] = next.clone()
+            return next
+        }
+    }
+    fail Issue { line: 0, message: "Missing retried Mocha test" }
+}
+
+priv fn TestRun.mocha_group(mut run: TestRun, mut r: Results, group: MochaSuite, parents: Vec<MochaHooks>) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let chain = parents.clone()
+    chain.push(MochaHooks { ctx: group.ctx, setup: group.setup, teardown: group.teardown })
+    let label = if group.prefix.is_empty() { "root" } else { group.prefix[0..group.prefix.len() - 3].clone() }
+    let first = if group.tests.is_empty() { Value {} } else { group.tests[0].handle.clone() }
+    let last = if group.tests.is_empty() { Value {} } else { group.tests[group.tests.len() - 1].handle.clone() }
+    defer {
+        if !group.pending { let _ = run.mocha_hooks(mut r, group.after, group.ctx, last, "after", label) }
+    }
+    let status = if group.pending { MochaResult.Skipped } else { run.mocha_hooks(mut r, group.before, group.ctx, first, "before", label) }
+    if status == .Failed { return std.u64.MAX }
+    if status == .Skipped {
+        r.skipped += group.mocha_count()
+        return std.u64.MAX
+    }
+    for i in 0..group.tests.len() {
+        if run.remaining == 0 || run.vm.bytes == 0 {
+            r.failure("${run.prefix}File resource limit exceeded")
+            return 0
+        }
+        let stop = run.mocha_test(mut r, group.tests[i], chain)
+        if stop != std.u64.MAX { return if stop == parents.len() { std.u64.MAX } else { stop } }
+    }
+    for i in 0..group.children.len() {
+        let stop = run.mocha_group(mut r, group.children[i], chain)
+        if stop != std.u64.MAX { return if stop == parents.len() { std.u64.MAX } else { stop } }
+    }
+    std.u64.MAX
+}
+
+priv fn MochaSuite.mocha_count(s: MochaSuite) -> u64 {
+    let count = s.tests.len()
+    for child in s.children { count += child.mocha_count() }
+    count
+}
+
+fn TestRun.mocha_execute(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys.Clock } {
+    if !run.vm.cases.is_empty() {
+        r.failure("${run.prefix}Cannot mix Mocha with another test API")
+        return
+    }
+    let root = std.mem.replace(mut run.vm.mocha.group, MochaSuite {})
+    if root.mocha_count() == 0 { r.failure("${run.prefix}No tests registered"); return }
+    if root.select(run.vm.filter, mut r) > 0 {
+        let _ = run.mocha_group(mut r, root, [])
+        run.mocha_drain(mut r)
+    }
+}

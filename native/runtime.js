@@ -1287,6 +1287,14 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       if (!value) throw Error("Unsupported import " + name);
       return value;
     }
+    let bunMeta;
+    Object.defineProperty(require, "bunMeta", {
+      get() {
+        if (selectedFramework !== "bun" && !modules["bun:test"] && !modules["bun:jsc"])
+          return {};
+        return (bunMeta ??= bun.moduleMeta());
+      },
+    });
     require.hoisted = hoisted;
     Object.defineProperty(require, "jest", { get: () => framework("@jest/globals").jest });
     require.jestModule = (...args) => jestRegistry().invoke(index, ...args);

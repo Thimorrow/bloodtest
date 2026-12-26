@@ -202,25 +202,29 @@ function createURL() {
     #fragment;
     #params;
     constructor(input, base) {
-      const parent = base === undefined ? null : new URL(base);
       const raw = text(input)
         .replace(/^[\0- ]+|[\0- ]+$/g, "")
         .replace(/[\t\n\r]/g, "");
-      const [, scheme, host, path, query, hash] =
-        /^(?:([a-z][a-z0-9+.-]*:))?(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/is.exec(
-          raw,
-        );
+      const parent = base === undefined ? null : new URL(base);
+      const [, scheme, rest, query, hash] =
+        /^(?:([a-z][a-z0-9+.-]*:))?([^?#]*)(\?[^#]*)?(#.*)?$/is.exec(raw);
       const protocol = scheme?.toLowerCase() ?? parent?.protocol;
-      if (
-        !["http:", "https:", "file:"].includes(protocol) ||
-        path.includes("\\") ||
-        (scheme &&
-          host === undefined &&
-          !(protocol === "file:" && path.startsWith("/")))
-      )
+      if (!["http:", "https:", "file:"].includes(protocol))
         throw TypeError("Invalid or unsupported URL");
-      const relative = !scheme && host === undefined;
       const file = protocol === "file:";
+      // With the same special scheme, a single slash still resolves against
+      // the base. Only HTTP(S) ignores extra slashes before the authority.
+      let path = rest.replace(/\\/g, "/");
+      const relative = parent?.protocol === protocol && !path.startsWith("//");
+      let host;
+      if (!relative && (!file || path.startsWith("//"))) {
+        const location = file ? path.slice(2) : path.replace(/^\/+/, "");
+        const end = location.indexOf("/");
+        host = end < 0 ? location : location.slice(0, end);
+        path = end < 0 ? "" : location.slice(end);
+      } else if (!relative) {
+        if (!path.startsWith("/")) path = "/" + path;
+      }
       const driveHost = file && host !== undefined && drive(host);
       this.protocol = protocol;
       [this.hostname, this.port] = authority(
@@ -231,7 +235,9 @@ function createURL() {
       this.origin = protocol === "file:" ? "null" : protocol + "//" + this.host;
       this.username = this.password = "";
       let resolved = driveHost ? "/" + host + path : path || "/";
-      if (relative && !path.startsWith("/")) {
+      if (relative && file && /^[a-z][:|](?:\/|$)/i.test(path)) {
+        resolved = "/" + path;
+      } else if (relative && !path.startsWith("/")) {
         const dir = parent.pathname.slice(
           0,
           parent.pathname.lastIndexOf("/") + 1,

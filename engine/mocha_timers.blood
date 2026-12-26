@@ -1,0 +1,126 @@
+namespace bloodjs
+
+// A small per-file queue for callback-style Mocha tests. Times are real,
+// monotonic deadlines. No Promise executor or general Node event loop runs.
+struct MochaTimer {
+    id: u64,
+    at: u64,
+    callback: Value,
+    args: Vec<Value>,
+}
+
+struct MochaSignal {
+    name: str,
+    expired: bool = false,
+    duplicate: bool = false,
+}
+
+struct MochaEvents {
+    timers: Vec<MochaTimer> = [],
+    signals: Vec<MochaSignal> = [],
+    next: u64 = 0,
+    limit: u64 = 0,
+    dispatching: bool = false,
+}
+
+fn Machine.mocha_timer(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if name == "mocha.clearTimeout" {
+        if args.is_empty() || args[0].kind != Kind.Number { return Value {} }
+        for i in 0..vm.mocha.events.timers.len() {
+            if vm.mocha.events.timers[i].id.to_f64() == args[0].number {
+                let _ = vm.mocha.events.timers.swap_remove(i) ?? return Value {}
+                break
+            }
+        }
+        return Value {}
+    }
+    if !vm.mocha.running && !vm.mocha.events.dispatching {
+        fail Issue { line, message: "BloodJS supports timers inside Mocha callbacks only" }
+    }
+    if args.is_empty() || (args[0].kind != Kind.Function && !(args[0].kind == Kind.Builtin && args[0].text == "mocha.done")) {
+        fail Issue { line, message: "Expected a timer callback" }
+    }
+    if vm.mocha.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending timers" } }
+    let tick = name == "mocha.nextTick"
+    let delay = if tick || args.len() < 2 { 0.0 } else { args[1].numeric(line)? }
+    let wait = if delay >= 1.0 && delay <= 2147483647.0 { delay.trunc().to_u64() } else { 1u64 }
+    let now = std.perf.now_ns()
+    if vm.mocha.events.limit == 0 { vm.mocha.events.limit = now + 5000000000 }
+    vm.mocha.events.next += 1
+    let id = vm.mocha.events.next
+    let first = if tick || args.len() < 2 { 1u64 } else { 2u64 }
+    vm.charge(192 + 64 * (args.len() - first), line)?
+    let at = if tick { 0u64 } else { now + wait * 1000000 }
+    vm.mocha.events.timers.push(MochaTimer { id, at, callback: args[0].clone(), args: args.slice(first, args.len()) })
+    // The timer may hold a closure or arguments allocated in this callback.
+    vm.escaped = true
+    if tick { Value {} } else { number(id.to_f64()) }
+}
+
+// A completion token identifies one attempt, even if a stale timer fires
+// during a later test. Only a timed-out attempt may ignore a late callback.
+fn Machine.mocha_done(mut vm: Machine, token: u64, args: Vec<Value>, line: u64) fails { Issue } {
+    if token == 0 || token > vm.mocha.events.signals.len() { fail Issue { line, message: "Invalid Mocha done() callback" } }
+    if vm.mocha.events.signals[token - 1].expired { return }
+    if !vm.mocha.waiting || token != vm.mocha.turn || vm.mocha.called {
+        if token == vm.mocha.turn && vm.mocha.waiting && !vm.mocha.events.dispatching {
+            fail Issue { line, message: "done() called multiple times" }
+        }
+        vm.mocha.events.signals[token - 1].duplicate = true
+        return
+    }
+    vm.mocha.called = true
+    if !args.is_empty() && args[0].truth() {
+        let text = vm.render(args[0])
+        // An exception caught around done(err) must not hide a failure.
+        vm.mocha.done_error = if args[0].kind == Kind.Error { text } else { "done() called with non-Error: $text" }
+    }
+}
+
+priv fn MochaEvents.earliest(q: MochaEvents) -> u64 {
+    let best = 0u64
+    for i in 1..q.timers.len() {
+        let a = q.timers[i]
+        let b = q.timers[best]
+        if a.at < b.at || (a.at == b.at && a.id < b.id) { best = i }
+    }
+    best
+}
+
+fn TestRun.mocha_events(mut run: TestRun, item: Value, start: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let drain = item.kind == Kind.Undefined
+    while !run.vm.mocha.events.timers.is_empty() {
+        let at = run.vm.mocha.events.earliest()
+        let deadline = run.vm.mocha.events.timers[at].at
+        if !drain && deadline != 0 && (!run.vm.mocha.waiting || run.vm.mocha.called) { break }
+        let limit = if drain { 0.0 } else { run.vm.member(item, "_timeout", line)?.number }
+        let timeout = if limit > 0.0 && limit < 2147483647.0 { start + (limit * 1000000.0).to_u64() } else { std.u64.MAX }
+        let wake = if deadline > timeout { timeout } else { deadline }
+        let now = std.perf.now_ns()
+        if wake > run.vm.mocha.events.limit || now > run.vm.mocha.events.limit {
+            run.vm.mocha.events.timers.clear()
+            fail Issue { line, message: "Mocha timer queue exceeded the five-second limit" }
+        }
+        if wake > now {
+            std.time.sleep(std.time.nanos(wake - now))
+        }
+        if deadline > timeout {
+            run.vm.mocha.events.signals[run.vm.mocha.turn - 1].expired = true
+            fail Issue { line, message: "Timeout of ${number_text(limit)}ms exceeded", thrown: true }
+        }
+        let timer = run.vm.mocha.events.timers.swap_remove(at) ?? fail Issue { line, message: "Invalid timer queue" }
+        run.vm.mocha.events.dispatching = true
+        defer { run.vm.mocha.events.dispatching = false }
+        let _ = run.invoke(timer.callback, timer.args)?
+    }
+}
+
+fn TestRun.mocha_drain(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys.Clock } {
+    try { run.mocha_events(Value {}, 0, 0)? } catch {
+        e => r.failure("${run.prefix}timer: ${e.description()}"),
+    }
+    let signals = std.mem.take(mut run.vm.mocha.events.signals)
+    for signal in move signals {
+        if signal.duplicate { r.failure("${run.prefix}${signal.name}: done() called multiple times") }
+    }
+}

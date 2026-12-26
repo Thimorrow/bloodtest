@@ -149,6 +149,12 @@ func transform(path, src string) result {
 		define["import.meta.filename"] = quoteJS(path)
 		if vitest.Load() != nil {
 			define["import.meta.vitest"] = "globalThis." + sourceGlobal(path)
+		} else {
+			// Resolve Bun's aliases in the requesting VM, not in the shared
+			// compile cache. Non-Bun modules see no Bun-only values.
+			for _, key := range []string{"path", "dir", "file"} {
+				define["import.meta."+key] = "require.bunMeta." + key
+			}
 		}
 		if nativeJest.Load() != nil || strings.Contains(src, "@jest/globals") {
 			define["import.meta.jest"] = "require.jest"

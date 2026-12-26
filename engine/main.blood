@@ -21,20 +21,27 @@ fn Results.failure(mut r: Results, text: str) {
     r.errors.push(text.clone())
 }
 
-priv fn Results.file(mut r: Results, program: Program, prefix: str, filter: str) needs { std.sys.Fs } fails { Issue } {
-    let vm = Machine { testing: true, filter: filter.clone() }
+priv fn Results.file(mut r: Results, program: Program, prefix: str, filter: str, mocha: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let vm = Machine { testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
+    if mocha || mocha_source(program) {
+        vm.mocha.enabled = true
+        vm.mocha.origin = std.sys.Clock.wall().ns
+        vm.mocha.start = std.perf.now_ns()
+    }
     vm.run(program)?
     r.skipped += vm.skipped
-    if vm.cases.is_empty() && vm.ava.tests.is_empty() && vm.skipped == 0 { r.failure("${prefix}No tests registered") }
+    if !vm.mocha.enabled && vm.cases.is_empty() && vm.ava.tests.is_empty() && vm.skipped == 0 { r.failure("${prefix}No tests registered") }
+    let unfocused = vm.mocha.enabled && !vm.mocha.group.focus
     let run = TestRun { program, prefix, vm }
     run.execute(mut r)
     if !run.vm.ava.tests.is_empty() { run.execute_ava(mut r)? }
     for line in run.vm.logs { r.logs.push("$prefix$line") }
+    unfocused
 }
 
 // Only decline before running module initializers. Once evaluation starts,
 // every error is final, even an unsupported operation in a callback.
-pub fn try_file(path: str, filter: str) -> Option<Results> needs { std.sys.Fs } {
+pub fn try_file(path: str, filter: str) -> Option<Results> needs { std.sys.Fs, std.sys.Clock } {
     let program = try { load_file(path)? } catch { Issue { .. } => return .None }
     if !ava_supported(program) || !mocks_supported(program) { return .None }
     // Newly accepted Bun mocks opt into the interpreter with --blood. The
@@ -54,29 +61,37 @@ pub fn try_file(path: str, filter: str) -> Option<Results> needs { std.sys.Fs } 
     if date_unsupported(program.nodes) { return .None }
     if !json_static(program) { return .None }
     let result = Results { files: 1 }
-    try { result.file(program, "", filter)? } catch { e => result.failure(e.description()) }
+    try { let _ = result.file(program, "", filter)? } catch { e => result.failure(e.description()) }
     .Some(result)
 }
 
-priv fn Results.run_path(mut r: Results, path: str, filter: str) needs { std.sys.Fs } {
-    try { r.file(load_file(path)?, "$path > ", filter)? } catch { e => r.failure("$path > ${e.description()}") }
+priv fn Results.run_path(mut r: Results, path: str, options: TestOptions) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try { r.file(load_file(path, options.mocha)?, "$path > ", options.filter, options.mocha)? } catch {
+        e => { r.failure("$path > ${e.description()}"); false },
+    }
 }
 
-pub struct TestOptions { filter: str = "", json: bool = false, serial: bool = false }
+pub struct TestOptions { filter: str = "", json: bool = false, serial: bool = false, mocha: bool = false }
 
-pub fn run_tests(files: Vec<str>, options: TestOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run_tests(files: Vec<str>, options: TestOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let r = Results { files: files.len() }
+    let pending_only = options.mocha && options.filter.is_empty()
     if options.serial || files.len() <= 1 {
-        for path in files { r.run_path(path, options.filter) }
+        for path in files {
+            let unfocused = r.run_path(path, options)
+            pending_only = pending_only && unfocused
+        }
     } else {
         // Every file has its own module graph, VM and budget. Keep callbacks
         // in order within a file and aggregate reports in discovery order.
         let reports = std.tasks.par_map_dynamic(files, 1) { path =>
             let result = Results {}
-            result.run_path(path, options.filter)
-            result
+            let unfocused = result.run_path(path, options)
+            (result, unfocused)
         }
-        for item in move reports {
+        for row in move reports {
+            let (item, unfocused) = row
+            pending_only = pending_only && unfocused
             r.passed += item.passed
             r.failed += item.failed
             r.skipped += item.skipped
@@ -84,7 +99,7 @@ pub fn run_tests(files: Vec<str>, options: TestOptions) -> u8 needs { std.sys.Fs
             for log in move item.logs { r.logs.push(log) }
         }
     }
-    if r.passed == 0 && r.failed == 0 { r.failure("No runnable tests matched") }
+    if r.passed == 0 && r.failed == 0 && !(pending_only && r.skipped > 0) { r.failure("No runnable tests matched") }
     r.print(options.json)?
 }
 
@@ -104,7 +119,7 @@ priv fn Results.print(r: Results, json: bool) -> u8 needs { std.sys.Stdio } fail
     if r.failed == 0 { 0 } else { 1 }
 }
 
-priv fn evaluate(args: Vec<str>, tool: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Issue, std.sys.IoError } {
+priv fn evaluate(args: Vec<str>, tool: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Issue, std.sys.IoError } {
     if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
         std.sys.Stdio.write_out("$tool 0.1.0\n")?
         return 0
@@ -158,7 +173,7 @@ priv fn evaluate(args: Vec<str>, tool: str) -> u8 needs { std.sys.Fs, std.sys.St
     0
 }
 
-fn start(tool: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+fn start(tool: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     try { evaluate(std.os.args(), tool)? } catch {
         Issue { line, message, .. } => {
             if line == 0 { std.sys.Stdio.eprintln("$tool: $message") }

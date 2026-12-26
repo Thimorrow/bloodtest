@@ -590,6 +590,11 @@ function createBunTest(api, mocks, host) {
   return {
     api: exposed,
     jsc,
+    moduleMeta() {
+      const path = host.url().fileURLToPath(jsc.callerSourceOrigin());
+      const slash = path.lastIndexOf("/");
+      return Object.freeze({ path, dir: path.slice(0, slash) || "/", file: path.slice(slash + 1) });
+    },
     install,
     installHost,
     collect,
