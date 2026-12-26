@@ -8,6 +8,7 @@ Bloodtest's original source is [MIT licensed](LICENSE). The following projects s
 | Go runtime and standard library | [Go 1.27.4](https://github.com/golang/go/tree/go1.27.4) | [BSD](licenses/go.txt) |
 | Node.js behavior and source reference for events and streams | [Node.js 24.22.2](https://github.com/nodejs/node/tree/v24.22.2) | [MIT](licenses/node.txt) |
 | ICU decoding tables for Windows-1251, Windows-1252, Big5 and Shift JIS | Generated using the build host's Node.js TextDecoder | [Unicode](licenses/unicode.txt) |
+| Unicode host name checks for bidirectional text and joiners | [Unicode 18 character database](https://www.unicode.org/Public/18.0.0/ucd/extracted/) via [generate_idna.py](tools/generate_idna.py) | [Unicode](licenses/unicode.txt) |
 | esbuild | [0.27.3](https://github.com/evanw/esbuild/tree/v0.27.3) | [MIT](licenses/esbuild.txt) |
 | doublestar | [4.9.1](https://github.com/bmatcuk/doublestar/tree/v4.9.1) | [MIT](licenses/doublestar.txt) |
 | json5 | [1.0.0](https://github.com/titanous/json5/tree/v1.0.0) | [license](licenses/json5.txt) |

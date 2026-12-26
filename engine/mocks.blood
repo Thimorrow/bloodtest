@@ -1,14 +1,19 @@
 namespace bloodjs
 
-// Synchronous Vitest mocks. A mock value holds an offset into vm.mocks. Its
+// Synchronous mocks. A mock value holds an offset into vm.mocks. Its
 // text selects the function itself (empty), its state ("mock") or a method.
 @derive(Copy, std.Eq)
-priv enum Effect { Default, Call, Return, Throw }
+priv enum Effect { Default, Call, Return, Throw, Receiver }
 priv struct Behavior { effect: Effect = Effect.Default, value: Value = Value {} }
 
 struct Mock {
     // Heap length at creation. A mock dies with the region that owns it.
     born: u64,
+    owner: MockOwner = MockOwner.Vitest,
+    instances: u64 = 0,
+    history: u64 = 0,
+    contexts: u64 = 0,
+    spy: Option<MockSpy> = .None,
     name: str = "vi.fn()",
     calls: Value,
     results: Value,
@@ -37,6 +42,12 @@ priv fn mock_method_name(name: str) -> bool {
 
 fn Machine.mock_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
     if base.text.is_empty() {
+        if vm.mocks[base.index].owner != MockOwner.Vitest {
+            if key == "mock" { return Value { kind: Kind.Object, index: vm.mocks[base.index].history } }
+            if key == "_isMockFunction" { return boolean(true) }
+            if key == "name" { return string(vm.mocks[base.index].name) }
+            if key is "withImplementation" | "mockReturnThis" { return Value { kind: Kind.Mock, index: base.index, text: key.clone() } }
+        }
         if key == "mock" || mock_method_name(key) { return Value { kind: Kind.Mock, index: base.index, text: key.clone() } }
         fail Issue { line, message: "Unsupported mock property '$key'" }
     }
@@ -90,6 +101,17 @@ priv fn Machine.new_mock(mut vm: Machine, initial: Behavior, line: u64) -> Value
     Value { kind: Kind.Mock, index }
 }
 
+fn Machine.owned_mock(mut vm: Machine, p: Program, owner: MockOwner, value: Value, name: str, line: u64) -> Value fails { Issue } {
+    let initial = if value.callable() || value.kind == Kind.Builtin { vm.implementation(p, value, line)? }
+        else { Behavior { effect: Effect.Return, value: value.clone() } }
+    vm.charge(name.len() + value.text.len(), line)?
+    let callback = vm.new_mock(initial, line)?
+    vm.mocks[callback.index].owner = owner
+    vm.mocks[callback.index].name = name.clone()
+    vm.mock_history(callback.index, line)?
+    callback
+}
+
 // Install new arrays. A log saved before the clear keeps its contents.
 priv fn Machine.clear_mock(mut vm: Machine, at: u64, line: u64) fails { Issue } {
     vm.touch_mock(at)
@@ -99,24 +121,26 @@ priv fn Machine.clear_mock(mut vm: Machine, at: u64, line: u64) fails { Issue } 
     vm.mocks[at].calls = calls
     vm.mocks[at].results = results
     vm.mocks[at].order = order
+    if vm.mocks[at].owner != MockOwner.Vitest { vm.mock_history(at, line)? }
 }
 
 // The initial implementation is as old as the mock itself.
 priv fn Machine.reset_behavior(mut vm: Machine, at: u64) {
     let initial = vm.mocks[at].initial.clone()
-    vm.mocks[at].current = initial
+    vm.mocks[at].current = if vm.mocks[at].owner != MockOwner.Vitest { Behavior {} } else { initial }
     vm.mocks[at].once.clear()
     vm.mocks[at].next = 0
-    vm.mocks[at].name = "vi.fn()"
+    if vm.mocks[at].owner == MockOwner.Vitest { vm.mocks[at].name = "vi.fn()" }
 }
 
-priv fn Machine.each_mock(mut vm: Machine, reset: bool, line: u64) fails { Issue } {
+fn Machine.each_mock(mut vm: Machine, reset: bool, line: u64, owner: MockOwner = MockOwner.Vitest) fails { Issue } {
     for at in 0..vm.mocks.len() {
         vm.tick(line)?
+        if vm.mocks[at].owner != owner { continue }
         let used = !vm.heap[vm.mocks[at].calls.index].items.is_empty() ||
             !vm.heap[vm.mocks[at].results.index].items.is_empty() ||
             !vm.heap[vm.mocks[at].order.index].items.is_empty()
-        if used { vm.clear_mock(at, line)? }
+        if used || owner != MockOwner.Vitest { vm.clear_mock(at, line)? }
         if reset { vm.reset_behavior(at) }
     }
 }
@@ -145,6 +169,7 @@ priv fn Machine.program_mock(mut vm: Machine, p: Program, target: Value, args: V
     let name = target.text
     let value = if args.is_empty() { Value {} } else { args[0].clone() }
     let behavior = if name.starts_with("mockImplementation") { vm.implementation(p, value, line)? }
+        else if name == "mockReturnThis" { Behavior { effect: Effect.Receiver } }
         else if name.starts_with("mockThrow") { Behavior { effect: Effect.Throw, value } }
         else { Behavior { effect: Effect.Return, value } }
     vm.charge(96 + behavior.value.text.len(), line)?
@@ -157,7 +182,7 @@ priv fn Machine.mock_method(mut vm: Machine, p: Program, target: Value, args: Ve
     let name = target.text
     let at = target.index
     let setter = name.starts_with("mockImplementation") || name.starts_with("mockReturn") || name.starts_with("mockThrow")
-    let limit = if setter || name == "mockName" { 1u64 } else { 0u64 }
+    let limit = if name == "mockReturnThis" { 0u64 } else if setter || name == "mockName" { 1u64 } else { 0u64 }
     if args.len() > limit { fail Issue { line, message: "$name received too many arguments" } }
     if setter { vm.program_mock(p, target, args, line)? }
     else if name == "mockName" {
@@ -167,6 +192,7 @@ priv fn Machine.mock_method(mut vm: Machine, p: Program, target: Value, args: Ve
         vm.mocks[at].name = args[0].text.clone()
     } else if name == "getMockName" {
         let label = vm.mocks[at].name
+        if vm.mocks[at].owner != MockOwner.Vitest { return string(label) }
         return string(if label.is_empty() { "vi.fn()" } else { label })
     } else if name == "getMockImplementation" {
         // Vitest reports what the next call will run.
@@ -174,6 +200,7 @@ priv fn Machine.mock_method(mut vm: Machine, p: Program, target: Value, args: Ve
         let behavior = if queued < vm.mocks[at].once.len() && vm.mocks[at].once[queued].effect != Effect.Default {
             vm.mocks[at].once[queued].clone()
         } else { vm.mocks[at].current.clone() }
+        if vm.mocks[at].owner != MockOwner.Vitest && behavior.effect != Effect.Call { return Value {} }
         return match behavior.effect {
             .Default | .Call => behavior.value.clone(),
             _ => fail Issue { line, message: "getMockImplementation cannot represent a fixed result" },
@@ -181,7 +208,11 @@ priv fn Machine.mock_method(mut vm: Machine, p: Program, target: Value, args: Ve
     } else {
         vm.clear_mock(at, line)?
         if name != "mockClear" { vm.reset_behavior(at) }
-        if name == "mockRestore" { return Value {} }
+        if name == "mockRestore" {
+            if vm.mocks[at].owner == MockOwner.Vitest { return Value {} }
+            vm.restore_spy(at)
+            if vm.mocks[at].owner == MockOwner.Jest { return Value {} }
+        }
     }
     Value { kind: Kind.Mock, index: at }
 }
@@ -201,17 +232,40 @@ priv fn Machine.next_behavior(mut vm: Machine, at: u64) -> Behavior {
     vm.mocks[at].current.clone()
 }
 
-priv fn Machine.perform(mut vm: Machine, p: Program, behavior: Behavior, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+priv fn Machine.perform(mut vm: Machine, p: Program, behavior: Behavior, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs } fails { Issue } {
     match behavior.effect {
         .Default => Value {},
         .Return => behavior.value.clone(),
-        .Call => vm.call(p, behavior.value, args, line)?,
+        .Call => vm.call(p, behavior.value, args, line, false, receiver)?,
+        .Receiver => receiver.clone(),
         .Throw => fail Issue { line, message: vm.render(behavior.value), thrown: true, value: .Some(behavior.value.clone()) },
     }
 }
 
-fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+priv fn Machine.temporary_mock(mut vm: Machine, p: Program, at: u64, args: Vec<Value>, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if args.len() != 2 || !args[0].callable() || !args[1].callable() {
+        fail Issue { line, message: "withImplementation requires two functions" }
+    }
+    let temporary = vm.implementation(p, args[0], line)?
+    vm.touch_mock(at)
+    let saved = std.mem.replace(mut vm.mocks[at].current, move temporary)
+    let once = std.mem.take(mut vm.mocks[at].once)
+    let next = vm.mocks[at].next
+    vm.mocks[at].next = 0
+    defer {
+        vm.mocks[at].current = saved
+        vm.mocks[at].once = once
+        vm.mocks[at].next = next
+    }
+    let _ = vm.call(p, args[1], [], line)?
+}
+
+fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value = Value {}) -> Value needs { std.sys.Fs } fails { Issue } {
     if target.text == "mock" { fail Issue { line, message: "Mock state is not callable" } }
+    if target.text == "withImplementation" {
+        vm.temporary_mock(p, target.index, args, line)?
+        return Value {}
+    }
     if !target.text.is_empty() { return vm.mock_method(p, target, args, line)? }
     vm.tick(line)?
     // Mocks can call each other without evaluating an expression.
@@ -234,12 +288,24 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     let results = vm.mocks[at].results.index
     let order = vm.mocks[at].order.index
     vm.invocations += 1
+    if vm.mocks[at].owner != MockOwner.Vitest {
+        vm.charge(64 + receiver.text.len(), line)?
+        let log = vm.mocks[at].history
+        let contexts = vm.mocks[at].contexts
+        vm.heap[log].set_field("lastCall", call.clone())
+        vm.heap[contexts].items.push(receiver.clone())
+        if vm.mocks[at].owner == MockOwner.Jest {
+            vm.charge(64 + receiver.text.len(), line)?
+            let instances = vm.mocks[at].instances
+            vm.heap[instances].items.push(receiver.clone())
+        }
+    }
     vm.heap[calls].items.push(call)
     vm.heap[results].items.push(result)
     vm.heap[order].items.push(number(vm.invocations.to_f64()))
 
     let behavior = vm.next_behavior(at)
-    let done = try { vm.perform(p, behavior, args, line)? }
+    let done = try { vm.perform(p, behavior, args, line, receiver)? }
     if done is .Err(e) {
         // An unsupported operation or exhausted budget is not a JS throw.
         if e.thrown {

@@ -243,7 +243,7 @@ function createAva(api, equal, host) {
       message.lastIndex = 0;
       if (!message.test(error.message))
         throw Error("expected message to match " + message + ": " + error);
-    } else if (message && message(error.message) === false)
+    } else if (message && Reflect.apply(message, wanted, [error.message]) === false)
       throw Error("message was rejected: " + error);
   }
 

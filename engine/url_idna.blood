@@ -1,0 +1,136 @@
+namespace bloodjs
+
+// Blood's WHATWG parser handles mapping, NFC and Punycode. Check contextual
+// joiners and right-to-left labels on the mapped scalars (RFC 5892 A.1/A.2
+// and RFC 5893 section 2). The lookup table is generated, not host-dependent.
+priv fn idna_properties(ch: u32) -> u32 {
+    let lo = 0u64
+    let hi = IDNA_RANGES.len
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if (IDNA_RANGES[mid] >> 7) <= ch { lo = mid } else { hi = mid }
+    }
+    IDNA_RANGES[lo] & 127
+}
+
+priv fn valid_label(label: str) -> bool {
+    let virama = false
+    let left_joining = false
+    let need_right = false
+    let first = 0u32
+    let last = 0u32
+    let classes = 0u32
+    for ch in label.chars() {
+        let bits = idna_properties(ch)
+        // Joining type: 0 other, 1 transparent, 2 left, 3 right, 4 dual.
+        let joining = bits & 7
+        if need_right && joining != 1 {
+            if joining != 3 && joining != 4 { return false }
+            need_right = false
+        }
+        if ch == 0x200d && !virama { return false }
+        if ch == 0x200c && !virama {
+            if !left_joining { return false }
+            need_right = true
+        }
+        if joining != 1 { left_joining = joining == 2 || joining == 4 }
+        virama = (bits & 8) != 0
+
+        // Bidi class: 1 L, 2 R/AL, 3 EN, 4 AN, 5 NSM, 0 neutral.
+        let bidi = bits >> 4
+        if classes == 0 { first = bidi }
+        if bidi != 5 { last = bidi }
+        classes |= 1u32 << bidi
+    }
+    if need_right { return false }
+    let rtl = (classes & ((1u32 << 2) | (1u32 << 4))) != 0
+    if !rtl { return true }
+    let mixed_digits = (classes & (1u32 << 3)) != 0 && (classes & (1u32 << 4)) != 0
+    first == 2 && (last == 2 || last == 3 || last == 4) && (classes & (1u32 << 1)) == 0 && !mixed_digits
+}
+
+priv fn decoded_label(label: str) -> Option<str> {
+    let options = std.url.IdnaOptions { verify_dns_length: false, check_hyphens: false }
+    let decoded = std.url.domain_to_unicode_with(label, options) ?? return .None
+    if valid_label(decoded) { .Some(decoded) } else { .None }
+}
+
+fn unicode_domain(host: str) -> str {
+    if !host.contains("xn--") { return host.clone() }
+    let labels: Vec<str> = []
+    for label in host.split(".") {
+        if label.starts_with("xn--") { labels.push(decoded_label(label) ?? label.clone()) }
+        else { labels.push(label.clone()) }
+    }
+    std.text.join(labels, ".")
+}
+
+// The WHATWG non-strict ASCII path intentionally accepts opaque xn-- labels.
+// Only trigger Unicode validation for an actual non-ASCII domain. Credentials,
+// query values and paths containing Unicode do not affect that choice.
+priv fn unicode_authority(raw: str) -> bool {
+    if raw.is_ascii() && !raw.contains("%") { return false }
+    let text = raw.replace("\t", "").replace("\r", "").replace("\n", "")
+    let i = 0u64
+    while i < text.len() && text.byte(i) <= 32 { i += 1 }
+    let start = i
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ':' { start = i + 1; break }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { break }
+        i += 1
+    }
+    while start < text.len() && (text.byte(start) is '/' | '\\') { start += 1 }
+    i = start
+    while i < text.len() && !(text.byte(i) is '/' | '\\' | '?' | '#') {
+        if text.byte(i) == '@' { start = i + 1 }
+        i += 1
+    }
+    let domain = text[start..i]
+    if !domain.is_ascii() { return true }
+    let decoded = ""
+    try { std.url.decode_segment(domain, mut decoded)? } catch { std.Malformed { .. } => return false }
+    !decoded.is_ascii()
+}
+
+fn validate_url_host(url: std.url.Url, raw: str) fails { std.Malformed } {
+    if !special_scheme(url.scheme) || !url.host.contains("xn--") || !unicode_authority(raw) { return }
+    for label in url.host.split(".") {
+        if label.starts_with("xn--") && decoded_label(label).is_none() { fail std.Malformed { at: 0 } }
+    }
+}
+
+fn parse_web_url(text: str) -> std.url.Url fails { std.Malformed } {
+    let url = std.url.parse(text)?
+    validate_url_host(url, text)?
+    url
+}
+
+fn resolve_web_url(base: str, input: str) -> std.url.Url fails { std.Malformed } {
+    let parent = parse_web_url(base)?
+    let url = parent.resolve(input)?
+    if parent.host != url.host || input.contains("//") || input.contains("\\\\") { validate_url_host(url, input)? }
+    url
+}
+
+// node:url accepts a host, not a complete URL. A path/query ends the host,
+// while credentials or a port are invalid here.
+priv fn domain_host(text: str) -> str {
+    let input = text.replace("\t", "").replace("\n", "").replace("\r", "")
+    let end = 0u64
+    while end < input.len() && !(input.byte(end) is '/' | '\\' | '?' | '#') { end += 1 }
+    let host = input[0..end]
+    if host.is_empty() || host.contains("@") || (host.contains(":") && !(host.starts_with("[") && host.ends_with("]"))) {
+        return ""
+    }
+    let parsed = parse_web_url("http://$host/") ?? return ""
+    parsed.host.clone()
+}
+
+fn Machine.domain_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() { fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"domain\" argument must be specified")? }
+    let ascii = domain_host(vm.url_string(args[0], line)?)
+    let text = if name == "node.domainToUnicode" { unicode_domain(ascii) } else { ascii }
+    vm.charge(text.len() + 1, line)?
+    Value { kind: Kind.String, text }
+}

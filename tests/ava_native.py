@@ -333,6 +333,20 @@ class NativeAVA(unittest.TestCase):
         self.assertCountEqual([e.partition(": ")[0] for e in result["errors"]], ["wrong byte", "same box"])
         self.reference((2, 2, 0))
 
+    def test_exception_message_predicate_receiver(self):
+        source = """
+          test('predicate', async t => {
+            const expected = {
+              name: 'Error',
+              message(text) { return this.name === 'Error' && text === 'marker'; },
+            };
+            t.throws(() => { throw Error('marker'); }, expected);
+            await t.throwsAsync(async () => { throw Error('marker'); }, expected);
+          });
+        """
+        self.native(source, (1, 0, 0))
+        self.reference((1, 0, 0))
+
     def test_dependency_fault_and_repair(self):
         dep = self.write("value.js", "export const add = (a, b) => a + b;")
         source = """

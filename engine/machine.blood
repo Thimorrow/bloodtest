@@ -119,7 +119,8 @@ fn Machine.store(mut vm: Machine, scope: u64, name: str, value: Value, line: u64
     if !slot.writable || slot.value.kind == Kind.Pending {
         fail Issue { line, message: "Cannot assign to '$name'" }
     }
-    if i < vm.prior_locals && !value.primitive() { vm.escaped = true }
+    // AVA's t is an invocation token. It cannot retain a heap index.
+    if i < vm.prior_locals && !value.primitive() && !(value.kind == Kind.Ava && value.text == "context") { vm.escaped = true }
     vm.locals[i].slot.value = value.clone()
 }
 
@@ -143,9 +144,11 @@ priv fn Machine.declare_block(mut vm: Machine, p: Program, id: u64, scope: u64) 
     for i in p.nodes[id].children {
         let n = p.nodes[i]
         if n.op == "unpack" { vm.reserve_bindings(p, n.children[0], scope, false)? }
-        if n.op == "fn" || n.op == "let" || n.op == "const" {
+        if n.op is "fn" | "let" | "const" | "var" {
             if vm.local_slot(scope, n.text) != std.u64.MAX { fail Issue { line: n.line, message: "Duplicate declaration '${n.text}'" } }
-            let v = if n.op == "fn" { vm.function_value(i, scope) } else { Value { kind: Kind.Pending } }
+            // A var binding is already writable and undefined on entry.
+            let v = if n.op == "fn" { vm.function_value(i, scope) }
+                else if n.op == "var" { Value {} } else { Value { kind: Kind.Pending } }
             vm.append_local(scope, n.text, Slot { value: v, writable: n.op != "const" })?
         }
     }
@@ -168,6 +171,11 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
     if n.op == "unpack" {
         let value = vm.eval_node(p, n.children[1], scope)?
         vm.bind(p, n.children[0], value, scope, n.text == "let")?
+    } else if n.op == "var" {
+        if !n.children.is_empty() {
+            let value = vm.eval_node(p, n.children[0], scope)?
+            vm.store(scope, n.text, value, line)?
+        }
     } else if n.op == "let" || n.op == "const" {
         let value = if n.children.is_empty() { Value {} } else { vm.eval_node(p, n.children[0], scope)? }
         vm.define(scope, n.text, Slot { value, writable: n.op == "let" })?
@@ -356,6 +364,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
         }
         return vm.record(Kind.Object, move data, line)?
     }
+    if n.op == "json" { return vm.json_api("JSON.parse", [string(n.text)], line)? }
     if n.op == "pattern" {
         let re = vm.record(Kind.Pattern, Record { items: [number(0.0)] }, line)?
         re.text = n.text.clone()
@@ -394,6 +403,13 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
         }
         return vm.record(if n.op == "object" { Kind.Object } else { Kind.Array }, move data, line)?
     }
+    if n.op == "prefix_update" {
+        let target = vm.reference(p, n.children[0], scope)?
+        let old = vm.deref(target, scope, line)?.numeric(line)?
+        let next = number(if n.text == "++" { old + 1.0 } else { old - 1.0 })
+        vm.write_ref(target, next, scope, line)?
+        return next
+    }
     if n.op == "assign" {
         let target = vm.reference(p, n.children[0], scope)?
         let old = if n.text == "=" { Value {} } else { vm.deref(target, scope, line)? }
@@ -430,6 +446,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
         if n.text == "void" { return Value {} }
         if n.text == "!" { return boolean(!left.truth()) }
         if n.text == "typeof" {
+            if left.kind == Kind.Symbol { return string("symbol") }
             if left.kind == Kind.Builtin { return string(if host_object(left.text) { "object" } else { "function" }) }
             if left.kind == Kind.Mock && left.callable() { return string("function") }
             if !left.primitive() && left.kind != Kind.Function { return string("object") }
@@ -460,7 +477,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
 fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, test_body: bool = false, receiver: Value = Value {}) -> Value needs { std.sys.Fs } fails { Issue } {
     if target.kind == Kind.Each { return vm.register_table(p, target, args, line)? }
     if target.kind == Kind.Builtin || target.kind == Kind.Matcher { return vm.host_call(p, target, args, line)? }
-    if target.kind == Kind.Mock { return vm.call_mock(p, target, args, line)? }
+    if target.kind == Kind.Mock { return vm.call_mock(p, target, args, line, receiver)? }
     if target.kind != Kind.Function { fail Issue { line, message: "${target.display()} is not callable" } }
     let f = p.nodes[target.index]
     if f.asynchronous() && !test_body { fail Issue { line, message: "Only test callbacks may be async" } }
@@ -513,7 +530,9 @@ fn Machine.link(vm: Machine, scope: u64, name: str) -> Value {
 fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs } fails { Issue } {
     vm.addresses = Vec.filled<Address>(p.nodes.len(), Address {})
     let global = vm.enter(std.u64.MAX, 0)?
-    for name in ["console", "Math", "Number", "String", "Boolean", "Error", "Set", "Map", "Object", "Array", "Promise", "Date", "JSON", "URL", "URLSearchParams", "RegExp"] {
+    for name in ["console", "Math", "Number", "String", "Boolean", "Error", "Set", "Map", "Object", "Array",
+        "Promise", "Date", "JSON", "URL", "URLSearchParams", "RegExp", "Symbol", "Function",
+        "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent"] {
         vm.define(global, name, Slot { value: builtin(name) })?
     }
     vm.define(global, "NaN", Slot { value: number(std.f64.NAN) })?
@@ -558,7 +577,10 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs } fails { Issue }
             } else if imp.index == std.u64.MAX {
                 if !vm.testing { fail Issue { line: 0, message: "Run test imports with bloodtest --blood" } }
                 if imp.name.is_empty() { continue }
-                builtin(imp.name)
+                if imp.source == "ava" {
+                    vm.ava.file = p.modules[p.modules.len() - 1].path.clone()
+                    builtin(if imp.name == "default" { "ava.test" } else { "ava.complete" })
+                } else if imp.source == "bun:test" { bun_binding(imp.name) } else { builtin(imp.name) }
             } else {
                 if imp.name.is_empty() { continue }
                 if imp.name == "*" {

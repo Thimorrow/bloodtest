@@ -5,7 +5,7 @@ enum Kind {
     Undefined, Null, Number, Boolean, String, Object, Array,
     Function, Builtin, Error, Map, Set, Pattern, Iterator,
     Expect, Matcher, Each, Break, Continue, Pending, Import,
-    Short, Namespace, Mock, Date, Url, Params,
+    Short, Namespace, Mock, Date, Url, Params, Symbol, Ava,
 }
 
 fn Kind.name(k: Kind) -> str {
@@ -18,7 +18,7 @@ fn Kind.name(k: Kind) -> str {
         .Matcher => "matcher", .Each => "each", .Break => "break",
         .Continue => "continue", .Pending => "pending", .Import => "import",
         .Short => "short", .Namespace => "namespace", .Mock => "mock", .Date => "date",
-        .Url => "URL", .Params => "URLSearchParams",
+        .Url => "URL", .Params => "URLSearchParams", .Symbol => "symbol", .Ava => "object",
     }
 }
 
@@ -37,6 +37,7 @@ struct Value {
     kind: Kind = Kind.Undefined,
     // Error.scope, when nonzero, is the one-based index of a details record.
     error_type: ErrorKind = ErrorKind.Generic,
+    null_prototype: bool = false,
     flags: RegexFlags = RegexFlags {},
     text: str = "",
     number: f64 = 0.0,
@@ -113,6 +114,7 @@ struct Machine {
     heap: Vec<Record> = [],
     cases: Vec<Case> = [],
     mocks: Vec<Mock> = [],
+    ava: AvaState = AvaState {},
     invocations: u64 = 0,
     logs: Vec<str> = [],
     testing: bool = false,
@@ -188,6 +190,7 @@ fn Value.display(v: Value) -> str {
     if v.kind == Kind.Pattern { return "/${v.text}/${v.flags.names()}" }
     if v.kind == Kind.Number { return number_text(v.number) }
     if v.kind == Kind.String { return v.text.clone() }
+    if v.kind == Kind.Symbol { return "Symbol(${v.text})" }
     if v.kind == Kind.Error { return "${v.error_type.name()}: ${v.text}" }
     if v.kind == Kind.Date { return date_text(v.number) }
     if v.kind == Kind.Boolean { return if v.truth() { "true" } else { "false" } }
@@ -195,6 +198,8 @@ fn Value.display(v: Value) -> str {
 }
 @inline(always)
 fn Value.primitive(v: Value) -> bool {
+    // Symbols have identity and no implicit string or numeric conversion.
+    // Keep them out of callers that coerce ordinary primitives.
     v.kind == Kind.Number || v.kind == Kind.Boolean || v.kind == Kind.String || v.kind == Kind.Null || v.kind == Kind.Undefined
 }
 @inline(always)
@@ -235,6 +240,14 @@ fn Machine.record(mut vm: Machine, kind: Kind, move data: Record, line: u64) -> 
     vm.heap.push(data)
     Value { kind, index }
 }
+// Named regular expression groups and node:url HTTP options are dictionaries
+// without Object.prototype. Their own properties are otherwise ordinary.
+fn Machine.dictionary(mut vm: Machine, move data: Record, line: u64) -> Value fails { Issue } {
+    let result = vm.record(Kind.Object, move data, line)?
+    result.null_prototype = true
+    result
+}
+
 fn Machine.render(vm: Machine, val: Value) -> str {
     let remaining = 512u64
     vm.format_value(val, 0, mut remaining)
@@ -267,22 +280,26 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
     if val.kind == Kind.Namespace { "[Module] $body" } else { body }
 }
 @derive(Copy, std.Eq)
-enum Equality { Loose, Strict, Node }
+enum Equality { Loose, Strict, Node, Ava }
 
 fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>) -> bool fails { Issue } {
     let strict = mode != Equality.Loose
     if budget == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
     budget -= 1
+    if mode != Equality.Node && b.kind == Kind.Object && b.text.starts_with("bun.any") { return bun_asymmetric(a, b) }
     if (a.kind == Kind.Mock && a.text == "mock") || (b.kind == Kind.Mock && b.text == "mock") {
         // The state has members this engine cannot provide.
         if a.same(b, true) { return true }
         fail Issue { line: 0, message: "Unsupported comparison of mock state. Compare its calls or results" }
     }
     if a.kind != b.kind { return false }
+    if strict && a.null_prototype != b.null_prototype { return false }
     if a.kind == Kind.Pattern {
         return a.text == b.text && a.flags == b.flags && (mode != Equality.Node || heap[a.index].items[0].same(heap[b.index].items[0], true))
     }
-    if a.kind == Kind.Error { return a.text == b.text }
+    if a.kind == Kind.Error {
+        return a.text == b.text && (mode != Equality.Ava || a.error_type == b.error_type)
+    }
     if a.kind == Kind.Date { return a.number == b.number || (a.number.is_nan() && b.number.is_nan()) }
     if a.kind == Kind.Url { return heap[a.index].href() == heap[b.index].href() }
     if a.kind == Kind.Params {
@@ -309,6 +326,14 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     let y = heap[b.index]
     if x.items.len() != y.items.len() || (strict && x.properties.len() != y.properties.len()) { return false }
     if a.kind == Kind.Set || a.kind == Kind.Map {
+        if mode == Equality.Ava {
+            // AVA compares Map entries and Set values in iteration order.
+            for i in 0..x.items.len() {
+                if a.kind == Kind.Map && !deep_equal(heap, locals, x.keys[i], y.keys[i], mode, mut budget, mut stack)? { return false }
+                if !deep_equal(heap, locals, x.items[i], y.items[i], mode, mut budget, mut stack)? { return false }
+            }
+            return true
+        }
         let used = Vec.filled<bool>(y.items.len(), false)
         let start = 0u64
         for j in 0..x.items.len() {
@@ -358,6 +383,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
 
 fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Value fails { Issue } {
     if op == "===" || op == "!==" { return boolean(a.same(b, false) == (op == "===")) }
+    if op == "in" { return boolean(vm.property_in(a, b, line)?) }
     if op == "+" && ((a.kind is .Url | .Params) || (b.kind is .Url | .Params)) {
         let left = vm.url_string(a, line)?
         let right = vm.url_string(b, line)?
