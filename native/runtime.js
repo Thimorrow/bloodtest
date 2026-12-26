@@ -65,6 +65,8 @@ function cwd() {
 }
 lazyGlobal("process", () => ({
   cwd,
+  argv: ["bloodtest"],
+  execArgv: [],
   nextTick(fn, ...args) {
     realNextTick(fn, ...args);
   },
@@ -945,6 +947,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   let jestAdapter, bun;
   let rstest;
   let nodeTimers;
+  let http;
   function framework(name) {
     if (name === "node:test" || name === "node:timers" || name === "node:timers/promises") {
       if (!nodeTimers) {
@@ -1053,6 +1056,18 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       return name === "node:fs" ? fs : fs.promises;
     }
     if (name === "node:process") return globalThis.process;
+    if (name === "node:module")
+      return loadModule(
+        (id) => {
+          if (!id.startsWith("node:")) id = "node:" + id;
+          const value = (modules[id] ??= framework(id));
+          if (!value) throw Error("Unsupported import " + id);
+          return value;
+        },
+        (url) => (urls ??= createURL()).fileURLToPath(url),
+      );
+    if (name === "node:http" || name === "node:https" || name === "node:http2")
+      return (http ??= loadHTTP(framework("node:events")))[name.slice(5)];
     if (name === "node:events")
       return (events ??= createEvents(log, realNextTick)).EventEmitter;
     if (name === "node:stream" || name === "node:stream/promises") {
@@ -1270,6 +1285,10 @@ return function execute(filter, factories, links, selector, trackContext, entryP
           "stream",
           "stream/promises",
           "zlib",
+          "module",
+          "http",
+          "https",
+          "http2",
           "timers",
           "timers/promises",
           "process",

@@ -79,7 +79,7 @@ function createBuffer() {
     return written === out.length ? out : out.subarray(0, written);
   }
 
-  function readInteger(bytes, offset, length, little, signed) {
+  function checkRange(bytes, offset, length) {
     if (typeof length !== "number" || typeof offset !== "number")
       throw Object.assign(TypeError("Expected numeric offset and byteLength"), {
         code: "ERR_INVALID_ARG_TYPE",
@@ -92,6 +92,26 @@ function createBuffer() {
       });
     if (!Number.isInteger(offset) || offset < 0 || offset > bytes.length - length)
       throw Object.assign(RangeError("Invalid offset"), { code: "ERR_OUT_OF_RANGE" });
+  }
+
+  function writeInteger(bytes, value, offset, length, little, signed) {
+    value = +value;
+    checkRange(bytes, offset, length);
+    const modulus = 2 ** (length * 8);
+    const bound = signed ? modulus / 2 : modulus;
+    if (value < (signed ? -bound : 0) || value > bound - 1)
+      throw Object.assign(RangeError("Invalid integer value"), { code: "ERR_OUT_OF_RANGE" });
+    value = Math.trunc(value);
+    if (value < 0) value += modulus;
+    for (let i = 0; i < length; i++) {
+      bytes[offset + (little ? i : length - 1 - i)] = value;
+      value = Math.floor(value / 256);
+    }
+    return offset + length;
+  }
+
+  function readInteger(bytes, offset, length, little, signed) {
+    checkRange(bytes, offset, length);
     // Multiplication keeps the high bits of 40- and 48-bit readings.
     let value = 0;
     for (let i = 0; i < length; i++)
@@ -160,6 +180,16 @@ function createBuffer() {
       if (!pattern.length) throw TypeError("Invalid Buffer fill");
       for (let i = 0; i < out.length; i++) out[i] = pattern[i % pattern.length];
       return out;
+    }
+
+    // JavaScriptCore zeroes its backing stores. Never expose a previous
+    // allocation from another test through either Node allocator.
+    static allocUnsafe(size) {
+      return Buffer.alloc(size);
+    }
+
+    static allocUnsafeSlow(size) {
+      return Buffer.alloc(size);
     }
 
     static isBuffer(value) {
@@ -259,6 +289,31 @@ function createBuffer() {
       return length;
     }
 
+    write(text, offset = 0, length, encoding) {
+      if (typeof text !== "string") throw TypeError("Expected text to write");
+      if (typeof offset === "string" && length === undefined) {
+        encoding = offset;
+        offset = 0;
+      } else if (typeof length === "string") {
+        encoding = length;
+        length = undefined;
+      }
+      if (length === undefined) length = this.length - offset;
+      if (typeof offset !== "number" || typeof length !== "number")
+        throw TypeError("Expected numeric offset and length");
+      if (!Number.isInteger(offset) || offset < 0 || offset > this.length ||
+          !Number.isInteger(length) || length < 0 || length > this.length)
+        throw RangeError("Invalid write range");
+      const target = this.subarray(offset, offset + length);
+      const chars = alphabet(encoding || "utf8");
+      if (!chars) return encoder.encodeInto(text, target).written;
+      const bytes = decode(text, chars);
+      let n = Math.min(bytes.length, target.length);
+      if (chars === "utf16le") n -= n % 2;
+      target.set(bytes.subarray(0, n));
+      return n;
+    }
+
     toString(encoding, start = 0, end = this.length) {
       const chars = alphabet(encoding);
       const bytes = this.subarray(Math.max(0, start), Math.max(0, end));
@@ -303,11 +358,16 @@ function createBuffer() {
         const fn = size
           ? function (offset = 0) { return readInteger(this, offset, size, little, signed); }
           : function (offset, length) { return readInteger(this, offset, length, little, signed); };
-        Object.defineProperty(fn, "name", { value: name });
-        const descriptor = { value: fn, writable: true, configurable: true };
-        Object.defineProperty(Buffer.prototype, name, descriptor);
-        if (!signed)
-          Object.defineProperty(Buffer.prototype, name.replace("UInt", "Uint"), descriptor);
+        const writer = size
+          ? function (value, offset = 0) { return writeInteger(this, value, offset, size, little, signed); }
+          : function (value, offset, length) { return writeInteger(this, value, offset, length, little, signed); };
+        for (const [key, value] of [[name, fn], [name.replace("read", "write"), writer]]) {
+          Object.defineProperty(value, "name", { value: key });
+          const descriptor = { value, writable: true, configurable: true };
+          Object.defineProperty(Buffer.prototype, key, descriptor);
+          if (!signed)
+            Object.defineProperty(Buffer.prototype, key.replace("UInt", "Uint"), descriptor);
+        }
       }
     }
   return Buffer;

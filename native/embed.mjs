@@ -1,5 +1,8 @@
 import { build, transform } from "esbuild";
 import { readFileSync, writeFileSync } from "node:fs";
+import { METHODS, STATUS_CODES } from "node:http";
+import { constants as http2 } from "node:http2";
+import { builtinModules } from "node:module";
 import { decoderTables } from "./encoding-tables.mjs";
 
 const source = (name) => readFileSync(`native/${name}.js`, "utf8");
@@ -116,6 +119,16 @@ const tableSource = JSON.stringify(decoderTables()).replace(
   c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
 );
 library("loadDecoderTables", "const tables = " + tableSource + "; return () => tables;");
+// Copy the build host's public metadata once. Keep the tables out of the
+// bootstrap and allocate fresh mutable exports for each file.
+library("loadModule", await compact(
+  '"use strict";' + source("module") +
+  `\nreturn (load, toFilePath) => createModule(${JSON.stringify(builtinModules)}, load, toFilePath);`,
+));
+library("loadHTTP", await compact(
+  '"use strict";' + source("http") +
+  `\nreturn Events => createHTTP(Events, ${JSON.stringify({METHODS, STATUS_CODES})}, ${JSON.stringify(http2)});`,
+));
 runtime += "\n" + source("runtime");
 writeFileSync(
   "build/runtime.h",

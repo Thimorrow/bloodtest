@@ -65,6 +65,25 @@ class NativeBuffer(unittest.TestCase):
               for (const args of [[0, 0], [1, 6], [0, 7], [0, 1.2], [], [null, 2], [0, "2"]]) {
                 try { raw.readUintBE(...args); } catch (e) { results.push(e.name, e.code); }
               }
+              for (const order of ["BE", "LE"]) {
+                for (let width = 1; width <= 6; width++) {
+                  const b = Buffer.alloc(10, 0xa5).subarray(1, 9);
+                  for (const sign of ["Int", "UInt", "Uint"]) {
+                    const max = 2 ** (width * 8 - (sign === "Int" ? 1 : 0));
+                    for (const n of [0, 1, 2.4, max - 1, sign === "Int" ? -max : max - 2]) {
+                      results.push(b["write" + sign + order](n, 1, width), b.toString("hex"));
+                    }
+                    try { b["write" + sign + order](max, 1, width); }
+                    catch (e) { results.push(e.name, e.code); }
+                  }
+                }
+              }
+              for (const enc of ["utf8", "ucs2", "ascii", "base64", "hex"]) {
+                for (let n = 0; n < 9; n++) {
+                  const b = Buffer.alloc(9, 0xff);
+                  results.push(b.write("14é😀ab", 1, n, enc), b.toString("hex"));
+                }
+              }
               for (const e of ["utf8", "hex", "base64", "base64url", "latin1", "ascii", "binary", "utf-16le"])
                 for (let i = 0; i <= raw.length; i++)
                   results.push(raw.toString(e, -1, i), raw.toString(e, i, 99));

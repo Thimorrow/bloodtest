@@ -47,6 +47,7 @@ var frameworks = []string{
 	"node:test", "node:assert", "node:assert/strict", "assert/strict", "ava", "mocha",
 	"node:async_hooks", "async_hooks", "node:perf_hooks", "perf_hooks",
 	"node:zlib", "zlib",
+	"node:module", "module", "node:http", "http", "node:https", "https", "node:http2", "http2",
 	"node:timers", "timers", "node:timers/promises", "timers/promises",
 	"node:events", "node:stream", "node:stream/promises", "events", "stream", "stream/promises", "process",
 	"node:net", "net", "node:os", "os", "node:dns", "dns", "node:dns/promises", "dns/promises",
