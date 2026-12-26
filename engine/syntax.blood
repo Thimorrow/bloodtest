@@ -12,6 +12,7 @@ struct Node {
     form: Form = Form.Other,
     text: str = "",
     numeric: f64 = 0.0,
+    async_decl: bool = false,
     optional: bool = false,
     grouped: bool = false,
     flags: RegexFlags = RegexFlags {},
@@ -21,7 +22,7 @@ struct Node {
 
 fn Node.owns_this(n: Node) -> bool { n.op is "fn" | "function" | "async_function" }
 fn Node.function_node(n: Node) -> bool { n.owns_this() || n.op is "arrow" | "async_arrow" }
-fn Node.asynchronous(n: Node) -> bool { n.op is "async_arrow" | "async_function" }
+fn Node.asynchronous(n: Node) -> bool { n.async_decl || n.op is "async_arrow" | "async_function" }
 
 // An export names a module binding. A side effect import has empty names. The
 // name '*' imports the module namespace. Without a local it is a star export,
@@ -42,6 +43,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: u64 = 0,
     typed: bool,
+    vite: bool = false,
     nodes: Vec<Node> = [],
     heights: Vec<u64> = [],
     depth: u64 = 0,
@@ -165,6 +167,10 @@ priv fn Parser.binding(mut p: Parser) -> u64 fails { Issue } {
     let names = Set.new<str>()
     while !p.eat(end) {
         let at = p.line()
+        if array && p.eat(",") {
+            fields.push(p.put("elision", at)?)
+            continue
+        }
         if array && p.eat("...") {
             let name = p.name()?
             if !names.insert(name.clone()) { fail p.error("Duplicate rest binding") }
@@ -192,7 +198,9 @@ fn binding_names(nodes: Vec<Node>, id: u64) -> Vec<str> {
     if n.op == "pattern_default" { return binding_names(nodes, n.children[0]) }
     if n.op != "binding" { return [n.text.clone()] }
     let names: Vec<str> = []
-    for field in n.children { names.push(nodes[nodes[field].children[0]].text.clone()) }
+    for field in n.children {
+        if nodes[field].op != "elision" { names.push(nodes[nodes[field].children[0]].text.clone()) }
+    }
     names
 }
 
@@ -202,6 +210,14 @@ priv fn Parser.params(mut p: Parser) -> Vec<u64> fails { Issue } {
     p.need("(")?
     while !p.eat(")") {
         let line = p.line()
+        if p.eat("...") {
+            let name = p.name()?
+            if !names.insert(name.clone()) { fail p.error("Duplicate rest parameter") }
+            p.annotation()?
+            args.push(p.put("rest_param", line, name)?)
+            p.need(")")?
+            break
+        }
         let param = p.binding()?
         for name in binding_names(p.nodes, param) {
             if !names.insert(name.clone()) { fail p.error("Duplicate parameter '$name'") }
@@ -308,7 +324,23 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     }
     if p.meta_start() {
         p.pos += 2
-        if !p.eat("meta") || !p.eat(".") || !p.eat("url") {
+        p.need("meta")?
+        p.need(".")?
+        if p.vite && p.eat("env") { return p.put("id", line, "*import.meta.env*")? }
+        if p.vite && p.eat("glob") {
+            p.need("(")?
+            let pattern = p.config_text()?
+            p.need(",")?
+            p.need("{")?
+            p.need("eager")?
+            p.need(":")?
+            p.need("true")?
+            let _ = p.eat(",")
+            p.need("}")?
+            p.need(")")?
+            return p.put("vite_glob", line, pattern)?
+        }
+        if !p.eat("url") {
             fail p.error("Only import.meta.url is supported")
         }
         p.uses_url = true
@@ -392,14 +424,16 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
                 p.need(",")?
                 continue
             }
+            let asynchronous = p.at("async") && p.tokens[p.pos + 1].kind == "id" && p.tokens[p.pos + 1].line == at
+            if asynchronous { p.pos += 1 }
             let key = p.tokens[p.pos].clone()
             if key.kind != "id" && key.kind != "str" { fail p.error("Expected property name") }
             if key.text == "__proto__" { fail p.error("Unsupported __proto__ property") }
             p.pos += 1
-            let val = if p.eat(":") { p.expr(1)? } else if p.at("(") {
+            let val = if !asynchronous && p.eat(":") { p.expr(1)? } else if asynchronous || p.at("(") {
                 let args = p.params()?
-                args.push(p.function_block()?)
-                p.put("function", at, "", move args)?
+                args.push(p.function_block(asynchronous)?)
+                p.put(if asynchronous { "async_function" } else { "function" }, at, "", move args)?
             } else if key.kind == "id" && !reserved(key.text) { p.put("id", at, key.text)? } else { fail p.error("Expected ':'") }
             pairs.push(p.put("pair", at, key.text, [val])?)
             if p.eat("}") { break }
@@ -465,8 +499,14 @@ priv fn Parser.expr(mut p: Parser, min: u64) -> u64 fails { Issue } {
     defer { p.depth -= 1 }
     if min == 1 && p.at("async") && p.tokens[p.pos + 1].text != "function" {
         p.pos += 1
+        if p.typed { p.type_parameters()? }
         if p.line() != p.tokens[p.pos - 1].line || !p.arrow_start() { fail p.error("Expected async arrow function") }
         return p.arrow(true)?
+    }
+    if min == 1 && p.typed && p.at("<") {
+        p.type_parameters()?
+        if !p.at("(") { fail p.error("Expected generic arrow parameters") }
+        return p.arrow(false)?
     }
     if min == 1 && p.arrow_start() { return p.arrow(false)? }
     let lhs = p.postfix()?
@@ -703,14 +743,15 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         if p.at("let") || p.at("const") {
             let kind = p.tokens[p.pos].text.clone()
             let next = p.tokens[p.pos + 1]
-            if next.text == "{" || next.text == "[" || (next.kind == "id" && p.tokens[p.pos + 2].text == "of") {
+            if next.text == "{" || next.text == "[" || (next.kind == "id" && (p.tokens[p.pos + 2].text is "of" | "in")) {
                 p.pos += 1
                 let target = p.binding()?
-                p.need("of")?
+                let keys = p.eat("in")
+                if !keys { p.need("of")? }
                 let iterable = p.expr(1)?
                 p.need(")")?
                 let body = p.loop_body()?
-                return p.put("for_of", line, kind, [target, iterable, body])?
+                return p.put(if keys { "for_in" } else { "for_of" }, line, kind, [target, iterable, body])?
             }
         }
         let init = if p.at("let") || p.at("const") { p.declaration()? } else if p.at(";") { p.put("noop", line)? } else { p.simple()? }
@@ -940,6 +981,20 @@ priv fn Parser.body_item(mut p: Parser, mut body: Vec<u64>, exported: bool, var_
         body.push(decl)
         return
     }
+    if p.at("async") && p.tokens[p.pos + 1].text == "function" && p.tokens[p.pos + 1].kind == "id" &&
+        p.tokens[p.pos + 1].line == p.line() {
+        let line = p.line()
+        p.pos += 2
+        let name = p.name()?
+        if p.typed { p.type_parameters()? }
+        let args = p.params()?
+        args.push(p.function_block(true)?)
+        let id = p.put("fn", line, name, move args)?
+        p.nodes[id].async_decl = true
+        if exported { p.publish(name, name, line)? }
+        body.push(id)
+        return
+    }
     if exported && !p.at("function") { fail p.error("Expected a named export declaration") }
     let stmt = p.statement()?
     if exported {
@@ -1047,6 +1102,10 @@ fn declared_names(nodes: Vec<Node>, id: u64) -> Vec<str> {
 
 fn parse_file(source: str, typed: bool) -> Program fails { Issue } {
     let p = Parser { tokens: tokenize(source)?, typed }
+    p.program()?
+}
+
+fn Parser.program(move p: Parser) -> Program fails { Issue } {
     let body = p.module_body()?
     let m = Module { path: "", body, imports: move p.imports, exports: move p.exports, uses_url: p.uses_url }
     Program { nodes: move p.nodes, modules: [m] }

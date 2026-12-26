@@ -53,7 +53,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if base.text == "expect" && (key is "assertions" | "hasAssertions" | "any" | "anything" | "not") { return builtin("expect.$key") }
         if (base.text is "expect" | "expect.not") && jest_sample_name(key) { return builtin("${base.text}.$key") }
         if base.text == "vi" {
-            if !vi_api(key) { fail Issue { line, message: "Unsupported API vi.$key" } }
+            if !vi_api(key) && !(key is "spyOn" | "stubGlobal" | "unstubAllGlobals") && !virtual_api(key) { fail Issue { line, message: "Unsupported API vi.$key" } }
             return builtin("vi.$key")
         }
         if base.text == "describe" && key == "skip" { return builtin("describe.skip") }
@@ -106,12 +106,15 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
     }
     if base.kind == Kind.Namespace { return vm.namespace_member(base, key, line)? }
     if base.kind == Kind.Expect {
+        if vm.vitest && base.scope == 0 && (key is "resolves" | "rejects") {
+            return Value { kind: Kind.Expect, index: base.index, scope: if key == "resolves" { 2u64 } else { 3u64 }, number: base.number }
+        }
         if key == "not" { return Value { kind: Kind.Expect, index: base.index, scope: base.scope, number: 1.0 - base.number } }
         return Value { kind: Kind.Matcher, index: base.index, scope: base.scope, number: base.number, text: key.clone() }
     }
     if base.kind == Kind.Array || base.kind == Kind.String {
         if base.kind == Kind.Array && vm.heap[base.index].property(key) is .Some(i) {
-            return vm.heap[base.index].properties[i].value.clone()
+            return settled(vm.locals, vm.heap[base.index].properties[i].value)
         }
         if base.kind == Kind.Array && (key is "index" | "input" | "groups" | "indices") { return Value {} }
         if key == "length" { return number(length(base, vm.heap, line)?.to_f64()) }
@@ -146,6 +149,25 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
 
 priv fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let actual = vm.heap[target.index].items[0].clone()
+    if target.scope == 2 || target.scope == 3 {
+        if actual.kind != Kind.BunPromise { fail Issue { line, message: "Expected a promise for resolves or rejects" } }
+        // Wait for settlement without treating an unrelated job's exception
+        // as the rejection of the promise under test.
+        vm.heap[actual.index].items[1] = boolean(true)
+        if vm.heap[actual.index].items[0].kind == Kind.Pending { vm.bun_until(p, actual, line)? }
+        else { vm.bun_checkpoint(p, line)? }
+        let rejected = vm.heap[actual.index].items[2].truth()
+        if rejected != (target.scope == 3) { fail Issue { line, message: "Unexpected promise settlement", thrown: true } }
+        actual = vm.heap[actual.index].items[0].clone()
+        if rejected && target.text == "toThrow" {
+            if args.len() > 1 || (!args.is_empty() && !(args[0].kind is .String | .Pattern)) {
+                fail Issue { line, message: "rejects.toThrow expects a string or RegExp" }
+            }
+            let ok = actual.kind == Kind.Error && (args.is_empty() || vm.text_matches(string(actual.text), args[0], line)?)
+            if ok == (target.number == 1.0) { fail Issue { line, message: "Unexpected rejection: ${vm.render(actual)}", thrown: true } }
+            return
+        }
+    }
     let name = target.text
     let error_pattern = name == "toThrow" && args.len() == 1 && (args[0].kind is .Pattern | .Error)
     if (target.scope == 1 || error_pattern) && vm.bun_check(p, actual, name, args, line)? is .Some(ok) {
@@ -185,6 +207,7 @@ priv fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<
         if args.len() != 1 { fail Issue { line, message: "$name requires one argument" } }
         let expected = args[0]
         if name == "toBe" { check = actual.same(expected, true) }
+        else if name == "toMatchInlineSnapshot" && vm.vitest { check = vm.inline_snapshot(actual, expected, neg, line)? }
         else if name == "toMatchObject" { check = vm.jest_subset(actual, expected, line)? }
         else if name == "toContainEqual" { check = vm.jest_contains(actual, expected, line)? }
         else if name == "toMatch" { check = vm.text_matches(actual, expected, line)? }
@@ -225,6 +248,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if target.kind == Kind.Matcher {
         if vm.plan.active { vm.plan.count += 1 }
         vm.assertion(p, target, args, line)?
+        if target.scope == 2 || target.scope == 3 { return vm.bun_promise(Value {}, false, line)? }
         return Value {}
     }
     let name = target.text
@@ -249,6 +273,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name.starts_with("jest.") { return vm.jest_call(p, name, args, line)? }
     if name is "expect.assertions" | "expect.hasAssertions" { return vm.plan.set(name, args, line)? }
     if name.starts_with("expect.") && name != "expect.not" { return vm.jest_sample(name, args, line)? }
+    if name.starts_with("timer.") { return vm.virtual_timer(name, args, line)? }
     if name.starts_with("vi.") { return vm.vi_call(p, name, args, line)? }
     if name == "Date" || name.starts_with("Date.") { return vm.date_call(name, args, line)? }
     if name.starts_with("node.") { return vm.node_call(p, name, args, line)? }
@@ -275,7 +300,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         }
         return Value { kind: Kind.Each, index: args[0].index }
     }
-    if name == "console.log" {
+    if name == "console.log" || (vm.vitest && (name is "console.warn" | "console.error" | "console.info" | "console.debug")) {
         let parts: Vec<str> = []
         for v in args {
             let text = vm.render(v)
@@ -315,6 +340,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         } else { vm.skipped += 1 }
         return Value {}
     }
+    if name == "Object.assign" { return vm.assign_object(args, line)? }
     if name == "Object.is" && args.len() == 2 { return boolean(args[0].same(args[1], true)) }
     if name == "Object.keys" || name == "Object.values" || name == "Object.entries" ||
         name == "Object.hasOwn" || name == "Object.fromEntries" {

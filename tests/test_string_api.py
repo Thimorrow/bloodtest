@@ -420,7 +420,7 @@ class StringAPI(unittest.TestCase):
             '"abc".split(/[\\s-a]/)',
             '"abc".split(/[a-\\s]/)',
             '"abc".split(/a+/, 0); "é".split(/\\s+/gg, 0)',
-            '"a b".split(/é/)',
+            '"a b".split(/é/i)',
             '"abc".split(1)',
             '"abc".split(null)',
             '"abc".split({}, 1)',
