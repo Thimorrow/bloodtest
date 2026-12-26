@@ -40,6 +40,43 @@ class NativeMocks(unittest.TestCase):
         self.assertEqual(len(report["errors"]), failed, report)
         return report["errors"]
 
+    def test_vitest_accessor_spies(self):
+        self.check("""
+          import {vi, test, expect} from "vitest";
+          test("inherited descriptor and receiver", () => {
+            const proto = {
+              get value() { return this.number; },
+              set value(v) { this.number = v; }
+            };
+            const obj = Object.create(proto);
+            const get = vi.spyOn(obj, "value", "get").mockReturnValueOnce(8);
+            const set = vi.spyOn(obj, "value", "set");
+            obj.value = 4;
+            expect(obj.value).toBe(8);
+            expect(obj.value).toBe(4);
+            expect(get.mock.contexts[0]).toBe(obj);
+            set.mockRestore();
+            obj.value = 9;
+            expect(obj.value).toBe(9);
+            expect(get).toHaveBeenCalledTimes(3);
+            get.mockRestore();
+            expect(Object.hasOwn(obj, "value")).toBe(false);
+          });
+          test("own property, no eager call, restore and invalid inputs", () => {
+            const obj = { get value() { throw Error("original"); } };
+            const before = Object.getOwnPropertyDescriptor(obj, "value");
+            vi.spyOn(obj, "value", "get").mockReturnValue(3);
+            expect(obj.value).toBe(3);
+            vi.restoreAllMocks();
+            expect(Object.getOwnPropertyDescriptor(obj, "value")).toEqual(before);
+            expect(() => obj.value).toThrow("original");
+            const setter = vi.spyOn(obj, "value", "set");
+            obj.value = 12;
+            expect(setter).toHaveBeenCalledWith(12);
+            setter.mockRestore();
+          });
+        """, passed=2)
+
     def test_fetch_spy(self):
         self.check(
             """
@@ -446,6 +483,7 @@ class NativeMocks(unittest.TestCase):
             "vi.spyOn({}, 'missing')",
             "vi.spyOn({ a: 1 }, 'a')",
             "vi.spyOn(Object.freeze({ a() {} }), 'a')",
+            "vi.spyOn(Object.freeze({get value() { return 1; }}), 'value', 'get')",
             "vi.spyOn(null, 'a')",
         ]
         source = 'import { jest, mock, test, vi } from "bloodtest";\n' + "".join(

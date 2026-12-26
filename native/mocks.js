@@ -54,14 +54,14 @@ function createMocks(vi, intrinsics) {
     state.fn = state.vitest ? state.initial : undefined;
     state.name = state.defaultName;
   }
-  function remember(kind, object, key, original, mock) {
+  function remember(kind, object, key, original, mock, access) {
     let properties = layers.get(object);
     if (!properties) layers.set(object, (properties = new PropertyMap()));
     let stack = properties.get(key);
     if (!stack) properties.set(key, (stack = []));
     // Repeated stubs must keep the descriptor from before the first call.
     if (!mock && stack.at(-1)?.kind === kind) return;
-    const change = { kind, object, key, original, stack };
+    const change = { kind, object, key, original, stack, access };
     stack.push(change);
     changes.set(mock ?? change, change);
   }
@@ -73,7 +73,9 @@ function createMocks(vi, intrinsics) {
     const index = stack.lastIndexOf(change);
     stack.splice(index, 1);
     // Removing a covered layer changes what the next restore should expose.
-    if (index < stack.length) {
+    // Vitest accessor spies restore the entire descriptor they observed,
+    // including the opposite half if it had already been spied on.
+    if (index < stack.length && !(change.access && stack[index].access)) {
       stack[index].original = original;
       return;
     }
@@ -249,11 +251,20 @@ function createMocks(vi, intrinsics) {
       throw TypeError("spyOn requires an object or function");
     const label = String(key);
     if (typeof key !== "symbol") key = label;
-    if (accessType !== undefined)
-      throw Error("spyOn does not support getters or setters: " + label);
     const own = Object.getOwnPropertyDescriptor(object, key);
     const found = own ?? findDescriptor(object, key);
     if (!found) throw Error("spyOn cannot find the property " + label);
+    if (accessType !== undefined) {
+      if (!vitest || (accessType !== "get" && accessType !== "set") || "value" in found)
+        throw TypeError("spyOn requires an existing getter or setter: " + label);
+      if (states.has(found[accessType])) return found[accessType];
+      if (own && !own.configurable)
+        throw TypeError("spyOn cannot replace the read-only property " + label);
+      const spy = create(found[accessType], true, label);
+      defineProperty(object, key, { ...found, configurable: true, [accessType]: spy });
+      remember("spy", object, key, own, spy, accessType);
+      return spy;
+    }
     if (!("value" in found))
       throw Error(
         "spyOn does not support accessors or module exports: " + label,
