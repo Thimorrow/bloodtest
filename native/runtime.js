@@ -1,4 +1,5 @@
 "use strict";
+globalThis.global = globalThis;
 installEncoding();
 installWeb();
 globalThis.queueMicrotask ??= function queueMicrotask(fn) {

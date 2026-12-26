@@ -67,6 +67,41 @@ function createAsyncHooks() {
   Promise.prototype.then = function then(fulfilled, rejected) {
     return originalThen.call(this, reaction(fulfilled), reaction(rejected));
   };
+  // JSC calls a thenable's method in a separate VM job. Capture the frame
+  // when the value is resolved, not when it was created or later awaited.
+  // Leave native promises and accessors to JSC so identity is preserved
+  // and a getter is never invoked twice by the adapter.
+  const originalResolve = Promise.resolve;
+  Promise.resolve = function resolve(value) {
+    const frame = current;
+    if (
+      frame &&
+      this === Promise &&
+      value !== null &&
+      (typeof value === "object" || typeof value === "function")
+    ) {
+      try {
+        if (!(value instanceof Promise) && "then" in value) {
+          let proto = value;
+          for (let i = 0; proto && i < 64; i++, proto = Object.getPrototypeOf(proto)) {
+            const descriptor = Object.getOwnPropertyDescriptor(proto, "then");
+            if (!descriptor) continue;
+            const method = descriptor.value;
+            if (typeof method === "function")
+              return originalResolve.call(this, {
+                then(ok, fail) {
+                  return call(frame, method, value, [ok, fail]);
+                },
+              });
+            break;
+          }
+        }
+      } catch {
+        // A proxy can throw on inspection. Resolve the original normally.
+      }
+    }
+    return originalResolve.call(this, value);
+  };
   return {
     module: { AsyncLocalStorage },
     capture,

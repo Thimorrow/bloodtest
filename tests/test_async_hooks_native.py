@@ -203,6 +203,42 @@ class NativeAsyncHooks(unittest.TestCase):
         self.assertIn("rejected", errors[1])
         self.assertIn("toBe", errors[2])
 
+    def test_thenable_jobs_capture_resolution_context(self):
+        self.check("""
+            import {AsyncLocalStorage} from "node:async_hooks";
+            const s = new AsyncLocalStorage();
+            class Query {
+              constructor(n) { this.n = n; }
+              then(ok) { ok([this.n, s.getStore()]); }
+            }
+            test("deferred then uses its receiver and original frame", async () => {
+              let ran = false;
+              const lazy = Object.freeze({then(ok) { ran = true; ok(s.getStore()); }});
+              const left = s.run("a", () => Promise.resolve(lazy));
+              const right = s.run("b", () => s.run("inner", () => Promise.resolve(lazy)));
+              expect(ran).toBe(false);
+              expect(await Promise.all([left, right])).toEqual(["a", "inner"]);
+              await s.run("query", async () => {
+                expect(await new Query(42)).toEqual([42, "query"]);
+                expect(await {then(resolve) { resolve(s.getStore()); }}).toBe("query");
+              });
+              expect(s.getStore()).toBeUndefined();
+            });
+            test("throws, rejections, identity and one getter read", async () => {
+              const error = Error("rejected");
+              const native = Promise.resolve(7);
+              let reads = 0;
+              const data = {get then() { reads++; return undefined; }};
+              await s.run(1, async () => {
+                expect(Promise.resolve(native)).toBe(native);
+                expect(await Promise.resolve(data)).toBe(data);
+                expect(reads).toBe(1);
+                await expect(Promise.resolve({then() { throw error; }})).rejects.toBe(error);
+                await expect(Promise.resolve({then(ok, fail) { fail(s.getStore()); }})).rejects.toBe(1);
+              });
+            });
+        """, passed=2)
+
     def test_unknown_jobs_and_unsupported_apis_fail(self):
         errors = self.check(
             """
@@ -210,20 +246,16 @@ class NativeAsyncHooks(unittest.TestCase):
             const s = new hooks.AsyncLocalStorage();
             test("native await", () => s.run(1, Function("s",
               "return (async () => { await 0; return s.getStore() })()"), s));
-            test("thenable assimilation", () => s.run(1, async () => {
-              await {then(resolve) { resolve(s.getStore()) }};
-            }));
             test("unsupported hooks", () => hooks.createHook({}));
             test("async generator", async function* () { throw Error("not executed") });
             test("unsupported perf API", () => require("perf_hooks").performance.mark("x"));
             """,
-            failed=5,
+            failed=4,
         )
         self.assertIn("untracked JavaScriptCore job", errors[0])
-        self.assertIn("untracked JavaScriptCore job", errors[1])
-        self.assertIn("createHook", errors[2])
-        self.assertIn("Generator callbacks are unsupported", errors[3])
-        self.assertIn("mark", errors[4])
+        self.assertIn("createHook", errors[1])
+        self.assertIn("Generator callbacks are unsupported", errors[2])
+        self.assertIn("mark", errors[3])
 
     def test_detached_rejection_fails_the_file(self):
         errors = self.check(

@@ -50,6 +50,8 @@ class NativeSystem(unittest.TestCase):
         expected = json.loads(sp.check_output(["node", ref], cwd=self.root, text=True, timeout=15))
         test = SAMPLE + """
         test("offline", async () => {
+          expect(global).toBe(globalThis);
+          expect(global.process).toBe(process);
           expect(require("net")).toBe(require("node:net"));
           expect(require("os")).toBe(require("node:os"));
           expect(require("node:dns").promises).toBe(require("dns/promises"));
