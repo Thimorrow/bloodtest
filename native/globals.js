@@ -100,5 +100,5 @@ function installWeb(abortTimer) {
       },
       true,
     );
-  return threadModule;
+  return { threadModule, getBlobs };
 }

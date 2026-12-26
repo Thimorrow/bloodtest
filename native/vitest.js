@@ -118,31 +118,35 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
     return { only, parent: branch };
   }
   const timeouts = new WeakMap();
-  function setTimeoutOption(fn, options) {
+  function timeoutOption(options) {
     if (options === undefined) return;
     if (options && typeof options === "object" && !Array.isArray(options) &&
         Object.keys(options).length === 1 && Object.hasOwn(options, "timeout"))
       options = options.timeout;
     if (!Number.isSafeInteger(options) || options < 0)
       throw TypeError("Expected a non-negative Vitest timeout");
-    timeouts.set(fn, options);
+    return options;
   }
   function test(name, fn, options, only = false) {
     if (typeof options === "function" && typeof fn !== "function")
       [fn, options] = [options, fn];
     callback(fn);
     const invoke = () => fn(context());
-    setTimeoutOption(invoke, options);
+    timeouts.set(invoke, timeoutOption(options) ?? branch.timeout);
     membership.set(invoke, mark(only));
     api.test(name, invoke);
   }
-  function group(name, fn, only, skip) {
+  function group(name, fn, options, only, skip) {
+    if (typeof options === "function" && typeof fn !== "function")
+      [fn, options] = [options, fn];
+    const timeout = timeoutOption(options) ?? branch.timeout;
     checkCallback(fn, 0);
     const register = skip ? api.describe.skip : api.describe;
     return register(name, () => {
       const parent = branch;
       branch = mark(only);
       branch.name = name;
+      branch.timeout = timeout;
       try {
         return fn();
       } finally {
@@ -186,7 +190,7 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
     return (fn, options) => {
       callback(fn, suite ? 0 : 1);
       const invoke = suite ? () => fn() : () => fn(context());
-      setTimeoutOption(invoke, options);
+      timeouts.set(invoke, timeoutOption(options));
       register(invoke);
     };
   }
@@ -204,10 +208,10 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
   test.only.for = each(test.only, true);
   const it = conditional(test, api.test.skip);
   const describe = conditional(
-    (name, fn) => group(name, fn, false, false),
-    (name, fn) => group(name, fn, false, true),
+    (name, fn, options) => group(name, fn, options, false, false),
+    (name, fn, options) => group(name, fn, options, false, true),
   );
-  describe.only = (name, fn) => group(name, fn, true, false);
+  describe.only = (name, fn, options) => group(name, fn, options, true, false);
   describe.only.each = each(describe.only);
   describe.skip.each = each(describe.skip);
   const exports = Object.defineProperties(

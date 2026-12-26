@@ -325,6 +325,10 @@ outputs:
 		}
 		entry := entries[i]
 		built[entry] = nil // Remember a rejected output so it isn't compiled again.
+		// Computed import() calls are absent from esbuild's import list.
+		if config != nil && bytes.Contains(file.Contents, []byte("import(")) {
+			continue
+		}
 		// CommonJS file paths need an individual source location.
 		if mayUseBunModules(file.Contents) || mayUseJestModules(file.Contents) || usesRstestModules(file.Contents) || mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
 			continue

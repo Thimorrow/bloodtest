@@ -97,10 +97,25 @@ typedef struct {
   char *text;
 } File;
 
+static _Thread_local File *running_file;
 static _Thread_local int rejected;
 static JSValueRef unhandled(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                             size_t argc, const JSValueRef args[],
                             JSValueRef *error) {
+  File *f = running_file;
+  if (f && f->ctx == ctx && argc == 2) {
+    JSStringRef key = JSStringCreateWithUTF8CString("handleRejection");
+    JSValueRef exception = NULL;
+    JSValueRef handler = JSObjectGetProperty(ctx, f->run, key, &exception);
+    JSStringRelease(key);
+    if (!exception && handler && JSValueIsObject(ctx, handler) &&
+        JSObjectIsFunction(ctx, (JSObjectRef)handler)) {
+      JSValueRef handled = JSObjectCallAsFunction(
+          ctx, (JSObjectRef)handler, NULL, argc, args, &exception);
+      if (!exception && handled && JSValueToBoolean(ctx, handled))
+        return JSValueMakeUndefined(ctx);
+    }
+  }
   rejected = 1;
   return JSValueMakeUndefined(ctx);
 }
@@ -731,7 +746,6 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
   return fn;
 }
 
-static _Thread_local File *running_file;
 static JSValueRef requested_factory(JSContextRef ctx, JSObjectRef fn,
                                     JSObjectRef self, size_t argc,
                                     const JSValueRef args[], JSValueRef *err) {

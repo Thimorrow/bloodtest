@@ -12,8 +12,9 @@ import (
 // Esbuild's CommonJS lowering creates a new wrapper on every invocation.
 // Rewrite just the import calls in its JS output, never strings or comments.
 type dynamicCalls struct {
-	helper []byte
-	err    error
+	helper  []byte
+	changed bool
+	err     error
 }
 
 func (v *dynamicCalls) Enter(n js.INode) js.IVisitor {
@@ -30,6 +31,7 @@ func (v *dynamicCalls) Enter(n js.INode) js.IVisitor {
 		return nil
 	}
 	call.X = &js.Var{Data: v.helper}
+	v.changed = true
 	return v
 }
 
@@ -49,6 +51,9 @@ func lowerDynamicImports(code []byte) ([]byte, error) {
 	js.Walk(v, tree)
 	if v.err != nil {
 		return nil, v.err
+	}
+	if !v.changed {
+		return code, nil
 	}
 	var out bytes.Buffer
 	tree.JS(&out)

@@ -194,6 +194,19 @@ func transform(path, src string) (transformed result) {
 	if c := nativeJest.Load(); c != nil && c.environment.clientJS(path) {
 		loader = api.LoaderJSX
 	}
+	if config != nil && loader != api.LoaderJSON && strings.Contains(src, "globSync") && strings.Contains(src, "import") && within(config.root, path) && !config.externalDependency(path) {
+		code, inputs, err := expandFileImports(path, src, loader, config)
+		if err != nil {
+			return result{info: err.Error()}
+		}
+		if inputs != nil {
+			src, loader = code, api.LoaderJS
+			for p := range probes {
+				inputs[p] = true
+			}
+			probes = inputs
+		}
+	}
 	if loader != api.LoaderJSON && strings.Contains(src, "glob") && globCall.MatchString(src) {
 		code, inputs, err := expandGlobs(path, src, loader, vitest.Load())
 		if err != nil {
@@ -412,6 +425,15 @@ func buildModule(options api.BuildOptions) result {
 		code, imports, err = hoistVitest(code, imports, options.Stdin.Sourcefile, markers != nil)
 		if err != nil {
 			return result{info: err.Error()}
+		}
+	}
+	// A computed import has no metafile entry. Configured Vitest files
+	// still need the VM loader for builtins and previously linked targets,
+	// even when filesystem discovery found no literal imports.
+	if !dynamic && bytes.Contains(code, []byte("import(")) {
+		if c := vitest.Load(); c != nil && options.Stdin != nil {
+			file := options.Stdin.Sourcefile
+			dynamic = within(c.root, file) && !c.externalDependency(file)
 		}
 	}
 	if dynamic {
