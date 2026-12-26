@@ -165,7 +165,9 @@ func (c *vitestConfig) configureHooks(root *object) (*object, error) {
 			env.set("mode", c.env.activeMode())
 			env.set("isSsrBuild", false)
 			env.set("isPreview", false)
-			v, err := h.call(c, nil, root, env)
+			probes := map[string]bool{}
+			v, err := h.call(c, probes, root, env)
+			c.env.inputs = append(c.env.inputs, configFilePaths(probes)...)
 			if err != nil {
 				return nil, err
 			}

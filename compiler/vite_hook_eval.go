@@ -5,6 +5,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/tdewolff/parse/v2/js"
@@ -177,6 +178,9 @@ func hookPattern(r regex) (*regexp.Regexp, error) {
 func hookStringMethod(input, key string) any {
 	return builtin(func(args []any) any {
 		bad := unknown{"unsupported string operation " + key}
+		if key == "slice" {
+			return sliceText(input, args)
+		}
 		if len(args) == 0 {
 			switch key {
 			case "trim":
@@ -245,9 +249,15 @@ var jsReplacement = regexp.MustCompile("\\$[&$'`<0-9]")
 
 func hookMember(base any, key string) (any, bool) {
 	switch v := base.(type) {
+	case fixedSet:
+		if key == "has" {
+			return builtin(v.has), true
+		}
 	case string:
 		switch key {
-		case "startsWith", "endsWith", "includes", "trim", "replace", "replaceAll", "toLowerCase", "toUpperCase":
+		case "length":
+			return float64(len(utf16.Encode([]rune(v)))), true
+		case "slice", "startsWith", "endsWith", "includes", "trim", "replace", "replaceAll", "toLowerCase", "toUpperCase":
 			return hookStringMethod(v, key), true
 		}
 	case regex:

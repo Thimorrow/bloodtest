@@ -53,8 +53,9 @@ func (r *settingsReader) readWithInputs(value any, inputs *[]string) error {
 	return err
 }
 
-// Resolve and validate every child before starting a single test. A bad last
-// project must not leave the user with a partial green report.
+// Resolve and validate every selected child before starting a single test.
+// A bad last project must not produce a partial green report. Explicit
+// selection can exclude a browser project before its provider is needed.
 func (r *settingsReader) readProjects(value any, path string, major int, inputs *[]string, ancestors ...string) error {
 	root, err := section("the configuration", value)
 	if err != nil {
@@ -65,6 +66,17 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 		return err
 	}
 	if test.get("projects") == nil {
+		// File projects are already selected by their explicit or package
+		// name. A standalone configuration can also declare test.name.
+		if len(ancestors) == 0 && r.filter.active() {
+			name, err := projectName(test.get("name"), "")
+			if err != nil {
+				return err
+			}
+			if !r.filter.matches(name) {
+				return r.filter.noMatch()
+			}
+		}
 		return r.readWithInputs(root, inputs)
 	}
 	entries, ok := test.get("projects").([]any)
@@ -93,7 +105,11 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 		label := fmt.Sprintf("test.projects[%d]", index)
 		if _, function := entry.(*closure); function {
 			e := &evaluator{cwd: c.cwd, env: viteEnv{mode: c.env.mode}, modules: map[string]*object{}}
+			e.beginReads()
 			entry = e.configValue(entry)
+			if err := e.finishReads(inputs); err != nil {
+				return fmt.Errorf("%s: %w", label, err)
+			}
 			*inputs = append(*inputs, e.env.inputs...)
 		}
 		child, ok := entry.(*object)
@@ -110,6 +126,9 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 		name, err := projectName(options.get("name"), strconv.Itoa(index))
 		if err != nil {
 			return fmt.Errorf("%s: %w", label, err)
+		}
+		if !r.filter.matches(name) {
+			continue
 		}
 		// Vitest 4 and earlier only inherit the declaring config on opt-in.
 		base := newObject()
@@ -149,6 +168,12 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 		return fmt.Errorf("test.projects: %w", err)
 	}
 	if len(c.projects) == 0 {
+		if r.filter.active() {
+			if len(ancestors) != 0 {
+				return nil // No child selected in this container.
+			}
+			return r.filter.noMatch()
+		}
 		return fmt.Errorf("test.projects did not match any project")
 	}
 	return nil

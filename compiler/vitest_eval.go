@@ -144,6 +144,7 @@ type evaluator struct {
 	modules map[string]*object
 	depth   int
 	hook    *hookInvocation
+	reads   *configReads
 }
 
 // Bound recursion in both the configuration and its syntax tree.
@@ -295,10 +296,13 @@ func (e *evaluator) eval(x js.IExpr, scope *env) any {
 		if failure != nil {
 			return failure
 		}
-		if _, ok := e.eval(name, scope).(urlClass); !ok {
-			return opaque
+		switch e.eval(name, scope).(type) {
+		case urlClass:
+			return newURL(args, opaque)
+		case setClass:
+			return stringSet(args, opaque)
 		}
-		return newURL(args, opaque)
+		return opaque
 	case *js.ArrowFunc:
 		return &closure{x.Async, x.Params, x.Body.List, scope}
 	case *js.FuncDecl:
@@ -379,7 +383,7 @@ func (e *evaluator) args(list js.Args, scope *env) ([]any, any) {
 // initializer whose own result is unused. Functions only matter when called.
 type mutation struct{ found js.INode }
 
-var mutators = strings.Fields("push pop shift unshift splice sort reverse fill copyWithin")
+var mutators = strings.Fields("push pop shift unshift splice sort reverse fill copyWithin add delete clear")
 
 func (m *mutation) Enter(n js.INode) js.IVisitor {
 	switch n := n.(type) {
@@ -428,7 +432,7 @@ func mutates(stmt js.IStmt) js.INode {
 	return m.found
 }
 
-// call runs a function whose body only declares constants and returns.
+// Outside hooks, a function can declare constants, validate and return.
 func (e *evaluator) call(fn any, args []any, opaque unknown) any {
 	if e.depth++; e.depth > maxEvalDepth {
 		e.depth--
@@ -441,7 +445,7 @@ func (e *evaluator) call(fn any, args []any, opaque unknown) any {
 	case builtin:
 		return fn(args)
 	case hookFileOp:
-		return e.hook.file(fn, args)
+		return e.readFile(fn, args)
 	case *closure:
 		scope := &env{fn.env, map[string]func() any{}}
 		if fn.params.Rest != nil {
@@ -471,6 +475,10 @@ func (e *evaluator) call(fn any, args []any, opaque unknown) any {
 				}
 			case *js.FuncDecl:
 				e.declareFunc(s, scope)
+			case *js.IfStmt:
+				if failure := e.guard(s, scope, opaque); failure != nil {
+					return failure
+				}
 			case *js.ReturnStmt:
 				if s.Value == nil {
 					return nil
@@ -514,6 +522,14 @@ func (e *evaluator) declare(decl *js.VarDecl, scope *env) bool {
 			}
 			return e.eval(item.Default, scope)
 		})
+		if e.reads != nil && e.modules["fs"] != nil {
+			if scope.parent == nil {
+				// Wait for hoisted function declarations from the bundle.
+				e.reads.pending = append(e.reads.pending, value)
+			} else {
+				value() // Bound by the current call's recursion limit.
+			}
+		}
 		if !e.bindLazy(item.Binding, value, scope) {
 			return false
 		}
@@ -601,6 +617,12 @@ func (e *evaluator) binary(x *js.BinaryExpr, scope *env, opaque unknown) any {
 		return u
 	}
 	switch x.Op {
+	case js.SubToken:
+		a, aNumber := left.(float64)
+		b, bNumber := right.(float64)
+		if aNumber && bNumber {
+			return a - b
+		}
 	case js.AddToken:
 		a, aNumber := left.(float64)
 		b, bNumber := right.(float64)
@@ -685,10 +707,8 @@ func textOf(v any, opaque unknown) (string, any) {
 }
 
 func (e *evaluator) member(base any, key string, opaque unknown) any {
-	if e.hook != nil {
-		if v, ok := hookMember(base, key); ok {
-			return v
-		}
+	if v, ok := hookMember(base, key); ok {
+		return v
 	}
 	switch base := base.(type) {
 	case unknown:
@@ -786,11 +806,14 @@ func (e *evaluator) global(name string) any {
 		return math.Inf(1)
 	case "URL":
 		return urlClass{}
+	case "Set":
+		return setClass{}
 	case "process":
 		return e.process()
 	case "JSON":
 		m := newObject()
 		m.open = "an unsupported member of JSON"
+		m.set("parse", builtin(e.parseData))
 		m.set("stringify", builtin(func(args []any) any {
 			if len(args) != 1 {
 				return unknown{}
@@ -1321,7 +1344,11 @@ func (e *evaluator) loadConfig(path string, excludes []any) (value any, inputs [
 	if inputs, err = metafileInputs(out.Metafile); err != nil || len(out.OutputFiles) != 1 {
 		return nil, []string{path}, fmt.Errorf("invalid compiler output")
 	}
+	e.beginReads()
 	value, err = e.program(out.OutputFiles[0].Contents, excludes)
+	if readErr := e.finishReads(&inputs); err == nil {
+		err = readErr
+	}
 	return value, inputs, err
 }
 

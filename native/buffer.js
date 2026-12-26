@@ -348,6 +348,34 @@ function createBuffer() {
       return result;
     }
   }
+  // Node's encoding-specific slice methods take byte offsets. They are
+  // stricter than toString() for non-empty ranges past the end of a view.
+  function sliceIndex(value, fallback) {
+    if (value === undefined) return fallback;
+    const index = Math.trunc(value) || 0;
+    if (index < 0)
+      throw Object.assign(RangeError("Index out of range"), { code: "ERR_OUT_OF_RANGE" });
+    // The host converts both bounds to signed 64-bit integers first.
+    return Math.min(index, 2 ** 63);
+  }
+  const decodeSlice = Buffer.prototype.toString;
+  for (const encoding of ["utf8", "ucs2", "ascii", "latin1", "hex", "base64", "base64url"]) {
+    Buffer.prototype[encoding + "Slice"] = function (start, end) {
+      if (!ArrayBuffer.isView(this))
+        throw Object.assign(TypeError("argument must be a buffer"), { code: "ERR_INVALID_ARG_TYPE" });
+      const length = this.byteLength;
+      if (!length) return "";
+      start = sliceIndex(start, 0);
+      end = sliceIndex(end, length);
+      if (end <= start) return "";
+      if (end > length)
+        throw Object.assign(RangeError("Index out of range"), { code: "ERR_OUT_OF_RANGE" });
+      const bytes = this instanceof Uint8Array
+        ? this
+        : new Uint8Array(this.buffer, this.byteOffset, length);
+      return decodeSlice.call(bytes, encoding, start, end);
+    };
+  }
   for (const signed of [false, true])
     for (const little of [false, true]) {
       const base = signed ? "readInt" : "readUInt";

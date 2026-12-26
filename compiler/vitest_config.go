@@ -154,7 +154,11 @@ func readVitest(path, root string) (*vitestConfig, []string, error) {
 	return readVitestMode(path, root, "test")
 }
 
-func readVitestMode(path, root, mode string) (*vitestConfig, []string, error) {
+func readVitestMode(path, root, mode string, projects ...string) (*vitestConfig, []string, error) {
+	filter, err := compileProjectFilter(projects)
+	if err != nil {
+		return nil, nil, err
+	}
 	major := vitestMajor(root)
 	older, excludes := major < 4, defaultExcludes
 	if older {
@@ -176,8 +180,8 @@ func readVitestMode(path, root, mode string) (*vitestConfig, []string, error) {
 		path = "Vitest defaults"
 	}
 	c := &vitestConfig{cwd: root, root: root, env: e.env}
-	r := &settingsReader{config: c, excludes: excludes, older: older}
-	err := r.readProjects(value, path, major, &inputs)
+	r := &settingsReader{config: c, excludes: excludes, older: older, filter: filter}
+	err = r.readProjects(value, path, major, &inputs)
 	if err == nil {
 		c.hookInputs(inputs)
 	}
@@ -188,6 +192,7 @@ func readVitestMode(path, root, mode string) (*vitestConfig, []string, error) {
 }
 
 type settingsReader struct {
+	filter   projectFilter
 	config   *vitestConfig
 	excludes []any
 	older    bool
@@ -1488,8 +1493,8 @@ type vitestPlan struct {
 	Notes    string              `json:"notes"`
 }
 
-func planVitest(path, root string, roots []string, mode string) (*vitestConfig, vitestPlan) {
-	config, inputs, err := readVitestMode(path, root, mode)
+func planVitest(path, root string, roots []string, mode string, projects ...string) (*vitestConfig, vitestPlan) {
+	config, inputs, err := readVitestMode(path, root, mode, projects...)
 	plan := vitestPlan{Inputs: inputs, Files: []string{}}
 	if plan.Inputs == nil {
 		plan.Inputs = []string{}
@@ -1555,7 +1560,8 @@ func bt_vitest_plan(input *C.char, n C.size_t) *C.char {
 	var o struct {
 		options
 		Mode     string
-		Implicit bool `json:"implicit_config"`
+		Implicit bool     `json:"implicit_config"`
+		Projects []string `json:"vitest_projects"`
 	}
 	var plan vitestPlan
 	var config *vitestConfig
@@ -1573,7 +1579,7 @@ func bt_vitest_plan(input *C.char, n C.size_t) *C.char {
 	if err != nil {
 		plan = vitestPlan{Error: err.Error(), Files: []string{}, Inputs: []string{}}
 	} else {
-		config, plan = planVitest(path, configTarget.root, configTarget.roots, o.Mode)
+		config, plan = planVitest(path, configTarget.root, configTarget.roots, o.Mode, o.Projects...)
 	}
 	vitestProjects = nil
 	if config != nil {

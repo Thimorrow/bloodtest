@@ -406,7 +406,20 @@ function createStream(events, Buffer) {
       (strict === false && state.ended && state.length === 0)
     );
   }
+  function webReadable(stream) {
+    return (
+      typeof stream?.getReader === "function" &&
+      stream instanceof ReadableStream
+    );
+  }
+  function webWritable(stream) {
+    return (
+      typeof stream?.getWriter === "function" &&
+      stream instanceof WritableStream
+    );
+  }
   function isReadable(stream) {
+    if (webReadable(stream)) return stream._state === "readable";
     if (typeof stream?.readable !== "boolean") return null;
     if (isDestroyed(stream)) return false;
     return (
@@ -416,6 +429,7 @@ function createStream(events, Buffer) {
     );
   }
   function isWritable(stream) {
+    if (webWritable(stream)) return stream._state === "writable";
     if (typeof stream?.writable !== "boolean") return null;
     if (isDestroyed(stream)) return false;
     return (
@@ -430,6 +444,8 @@ function createStream(events, Buffer) {
     return isReadable(stream) !== true && isWritable(stream) !== true;
   }
   function isErrored(stream) {
+    if (webReadable(stream) || webWritable(stream))
+      return stream._state === "errored";
     return Boolean(
       stream &&
       (stream.readableErrored ??
@@ -439,6 +455,7 @@ function createStream(events, Buffer) {
     );
   }
   function isDisturbed(stream) {
+    if (webReadable(stream)) return stream._disturbed;
     return Boolean(
       stream && (stream.readableDidRead ?? stream.readableAborted),
     );
@@ -1948,16 +1965,86 @@ function createStream(events, Buffer) {
       state?.autoDestroy && state.emitClose && state.closed === false,
     );
   }
+  // A reader's closed promise would lock the stream, and releasing the
+  // lock would reject it early. Observe only the selected instances of the
+  // pinned web-streams-polyfill instead. Restore the original data property
+  // after the last listener leaves. Never read or drain the stream here.
+  const webObservers = new WeakMap();
+  function observeWeb(stream, notify) {
+    let observers = webObservers.get(stream);
+    if (!observers) {
+      const field = Object.getOwnPropertyDescriptor(stream, "_state");
+      if (!field?.configurable || !field.writable)
+        throw unsupported("stream.finished() with an unobservable web stream");
+      const listeners = new Set();
+      const read = () => field.value;
+      function restore() {
+        webObservers.delete(stream);
+        const current = Object.getOwnPropertyDescriptor(stream, "_state");
+        if (current?.configurable && current.get === read)
+          Object.defineProperty(stream, "_state", field);
+      }
+      Object.defineProperty(stream, "_state", {
+        configurable: true,
+        enumerable: field.enumerable,
+        get: read,
+        set(state) {
+          field.value = state;
+          if (state !== "closed" && state !== "errored") return;
+          restore();
+          // On readable errors the polyfill sets _storedError immediately
+          // after changing _state. Let it finish before notifying callers.
+          for (const listener of listeners) listener();
+          listeners.clear();
+        },
+      });
+      observers = { listeners, restore };
+      webObservers.set(stream, observers);
+    }
+    const { listeners, restore } = observers;
+    listeners.add(notify);
+    return () => {
+      if (listeners.delete(notify) && !listeners.size) restore();
+    };
+  }
+  function webFinished(stream, signal, callback) {
+    let called = false;
+    let stopSignal, stopWatching;
+    function cleanup() {
+      called = true;
+      stopSignal?.();
+      stopWatching?.();
+    }
+    function done(error) {
+      if (called) return;
+      cleanup();
+      callback.call(stream, error);
+    }
+    const abort = () => done(aborted(signal));
+    const notify = () => done(stream._storedError);
+    if (signal?.aborted) nextTick(abort);
+    else {
+      if (stream._state === "closed" || stream._state === "errored")
+        nextTick(notify);
+      else {
+        // Register each reaction in the caller's async context. A different
+        // request can be the one that eventually closes this stream.
+        let resolve;
+        const closed = new Promise((done) => { resolve = done; });
+        stopWatching = observeWeb(stream, resolve);
+        closed.then(() => nextTick(notify));
+      }
+      if (signal) stopSignal = onAbort(signal, abort);
+    }
+    return cleanup;
+  }
   function eos(stream, options, callback) {
     if (options == null) options = {};
     else checkObject(options, "options");
     checkFunction(callback, "callback");
     checkSignal(options.signal, "options.signal");
-    if (
-      typeof stream?.getReader === "function" ||
-      typeof stream?.getWriter === "function"
-    )
-      throw unsupported("stream.finished() with a web stream");
+    if (webReadable(stream) || webWritable(stream))
+      return webFinished(stream, options.signal, callback);
     if (!isNodeStream(stream))
       throw invalidType(
         "stream",

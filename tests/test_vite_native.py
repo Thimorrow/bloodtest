@@ -43,9 +43,9 @@ class ViteProject:
                          ("blood", passed, failed, skipped), data)
         return data
 
-    def session(self, watch=False):
+    def session(self, watch=False, options=()):
         proc = subprocess.Popen(
-            [BIN, "--json", "--config", ".", "--watch" if watch else "--stdin"], cwd=self.root,
+            [BIN, "--json", "--config", ".", *options, "--watch" if watch else "--stdin"], cwd=self.root,
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.PIPE,
         )
         self.addCleanup(proc.wait)

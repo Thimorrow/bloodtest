@@ -89,6 +89,7 @@ The configured loader supports multiple test projects, setup files, aliases, env
 | `--blood` | Experimental BloodJS interpreter for a single run. Supports paths, `--json`, `--serial` and name filters. |
 | `--hybrid` | Choose an engine per file before execution. Supports the same options as `--blood` and runs files in parallel unless given `--serial`. |
 | `--framework vitest` | Use native Vitest discovery with an optional configuration. |
+| `--vitest-project NAME` | Select a native Vitest project by name. Repeat for multiple names, use `*` for wildcards and `!` for exclusions. |
 | `--mode NAME` | Select the Vite environment mode with `--framework vitest` or `--config`. Defaults to `test`. |
 | `--framework NAME` | Select `mocha`, `jest`, `rstest`, `bun` or `deno` globals for an isolated JavaScriptCore run. Direct framework imports also work with `--native`. |
 | `--rstest-config PATH` | Read a static Rstest config file or discover one in a directory. Runs isolated files with their configured setup, aliases, environment and filters. |

@@ -211,8 +211,13 @@ func (r *settingsReader) fileProjects(locations []projectLocation, path string, 
 		if err != nil {
 			return err
 		}
+		declaring := loc.file != "" && loc.file == realPath(path)
+		container := !declaring && test.get("projects") != nil
+		if !r.filter.accepts(name, container) {
+			continue
+		}
 		var sub *vitestConfig
-		if loc.file != "" && loc.file == realPath(path) {
+		if declaring {
 			// A direct reference to the declaring file runs its own tests too.
 			copy := *c
 			copy.projects = nil
@@ -221,8 +226,14 @@ func (r *settingsReader) fileProjects(locations []projectLocation, path string, 
 		} else {
 			sub = &vitestConfig{cwd: c.cwd, root: loc.dir, env: viteEnv{mode: c.env.mode}}
 			reader := settingsReader{config: sub, excludes: r.excludes, older: r.older}
+			if container {
+				reader.filter = r.filter.nested(name)
+			}
 			if err := reader.readProjects(value, loc.file, major, inputs, append(ancestors, realPath(path))...); err != nil {
 				return fmt.Errorf("%s: %w", loc.dir, err)
+			}
+			if container && len(sub.projects) == 0 {
+				continue // A filtered container is never a leaf project.
 			}
 		}
 		if err := c.addProject(name, sub); err != nil {
