@@ -32,6 +32,7 @@ function sameNodeValue(a, b, mode, stack, equal, sameEntries) {
     return true;
   }
   switch (tag) {
+    case "[object Arguments]":
     case "[object Object]":
       return true; // Including user classes with the same prototype.
     case "[object Map]":
@@ -71,6 +72,13 @@ function sameNodeValue(a, b, mode, stack, equal, sameEntries) {
     case "[object URL]":
       return a.href === b.href;
     default:
+      // A user-defined tag alone does not make an ordinary record exotic.
+      // Its enumerable keys (including the tag) are compared by the caller.
+      if (
+        Object.hasOwn(a, Symbol.toStringTag) &&
+        Object.hasOwn(b, Symbol.toStringTag)
+      )
+        return true;
       throw TypeError("Unsupported object in isDeepStrictEqual: " + tag);
   }
 }

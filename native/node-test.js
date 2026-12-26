@@ -1,5 +1,5 @@
 // A native subset of node:test and node:assert on top of the Bloodtest API.
-// equal(a, b, "strict") is the comparison from runtime.js. The result maps
+// equal(a, b, "node") is the comparison from runtime.js. The result maps
 // module names to CommonJS exports. Everything outside the subset throws.
 function createNodeTest(api, equal) {
   "use strict";
@@ -227,52 +227,171 @@ function createNodeTest(api, equal) {
     throw error;
   }
 
-  // equal() rejects class instances itself. Reject here what it would accept or
-  // refuse in a different way from Node: cycles, exotic objects with a plain
-  // prototype, and extra state on dates and regular expressions.
-  function inspect(x, path, done) {
-    if (x === null || typeof x !== "object" || done.has(x)) return;
-    if (path.has(x)) throw unsupported("Deep equality of cyclic objects");
-    const proto = Object.getPrototypeOf(x);
-    const collection = x instanceof Map || x instanceof Set;
-    if (x instanceof Date || x instanceof RegExp) {
-      const keys = Reflect.ownKeys(x).filter((key) => key !== "lastIndex");
-      if (keys.length || x.lastIndex)
-        throw unsupported("Deep equality of a Date or RegExp with extra state");
-      return;
-    }
-    if (!Array.isArray(x) && !collection) {
-      if (proto !== Object.prototype && proto !== null) return;
-      const tag = Object.prototype.toString.call(x);
-      if (tag !== "[object Object]" && !enumerable(x, Symbol.toStringTag))
-        throw unsupported("Deep equality of " + tag);
-    }
-    path.add(x);
-    if (collection)
-      for (const [key, value] of x.entries()) {
-        inspect(key, path, done);
-        inspect(value, path, done);
-      }
-    for (const key of Reflect.ownKeys(x))
-      if (enumerable(x, key)) inspect(x[key], path, done);
-    path.delete(x);
-    done.add(x);
-  }
-  function enumerable(x, key) {
-    return Object.prototype.propertyIsEnumerable.call(x, key);
-  }
+  // Strict assertions and util.isDeepStrictEqual use the same intrinsic-aware
+  // comparison, including cyclic objects. Do not visit getters in a pre-pass.
+  const skipPrototype = new WeakSet();
   function deep(a, b) {
+    return equal(a, b, skipPrototype.has(this) ? "nodeSkipPrototype" : "node");
+  }
+
+  // Node's legacy deepEqual and partialDeepStrictEqual differ from both
+  // expect.toEqual and toMatchObject. Partial comparison is asymmetric and
+  // accepts an ordered subsequence in an array or a sequence of bytes.
+  function compare(a, b, partial, pairs = []) {
     if (Object.is(a, b)) return true;
-    if (!a || !b || typeof a !== "object" || typeof b !== "object")
-      return false;
-    const done = new Set();
-    inspect(a, new Set(), done);
-    inspect(b, new Set(), done);
+    const left = a !== null && typeof a === "object";
+    const right = b !== null && typeof b === "object";
+    if (!left || !right) return !partial && !left && !right && loose(a, b);
+    const tag = Object.prototype.toString.call(a);
+    if (tag !== Object.prototype.toString.call(b)) return false;
+    for (let i = 0; i < pairs.length; i += 2)
+      if (pairs[i] === a || pairs[i + 1] === b)
+        return pairs[i] === a && pairs[i + 1] === b;
+
+    const same = (x, y) => compare(x, y, partial, pairs);
+    let indexed = false;
+    pairs.push(a, b);
     try {
-      return equal(a, b, "strict");
-    } catch (error) {
-      throw record(error);
+      if (Array.isArray(a)) {
+        if (!Array.isArray(b) || a.length < b.length) return false;
+        if (partial) {
+          if (!subsequence(a, b, same)) return false;
+          indexed = true;
+        } else if (a.length !== b.length) return false;
+      } else if (a instanceof Map || a instanceof Set) {
+        if (a.size < b.size || (!partial && a.size !== b.size)) return false;
+        const map = a instanceof Map;
+        // A matched key cannot satisfy another entry, even when two distinct
+        // objects compare equal or when coercion maps '1' and 1 together.
+        const remaining = new Set(a.keys());
+        for (const key of b.keys()) {
+          const matches = (x) =>
+            same(x, key) && (!map || same(a.get(x), b.get(key)));
+          if (remaining.has(key) && matches(key)) {
+            remaining.delete(key);
+            continue;
+          }
+          let found = false;
+          for (const k of remaining) {
+            if (!matches(k)) continue;
+            remaining.delete(k);
+            found = true;
+            break;
+          }
+          if (!found) return false;
+        }
+      } else if (
+        ArrayBuffer.isView(a) ||
+        a instanceof ArrayBuffer ||
+        tag === "[object SharedArrayBuffer]"
+      ) {
+        indexed = true;
+        const bytes = (x) =>
+          ArrayBuffer.isView(x)
+            ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength)
+            : new Uint8Array(x);
+        if (
+          !partial &&
+          (a instanceof Float32Array || a instanceof Float64Array)
+        ) {
+          if (a.length !== b.length) return false;
+          for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        } else if (partial) {
+          if (!subsequence(bytes(a), bytes(b), Object.is)) return false;
+        } else {
+          const x = bytes(a),
+            y = bytes(b);
+          if (x.length !== y.length) return false;
+          for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+        }
+      } else if (a instanceof Error) {
+        if (a.name !== b.name || a.message !== b.message) return false;
+        for (const key of ["cause", "errors"]) {
+          if (partial && !Object.hasOwn(b, key)) continue;
+          if (
+            Object.hasOwn(a, key) !== Object.hasOwn(b, key) ||
+            !same(a[key], b[key])
+          )
+            return false;
+        }
+      } else if (a instanceof RegExp) {
+        if (
+          a.source !== b.source ||
+          a.flags !== b.flags ||
+          a.lastIndex !== b.lastIndex
+        )
+          return false;
+      } else if (a instanceof Date) {
+        const time = Date.prototype.getTime;
+        if (!Object.is(time.call(a), time.call(b))) return false;
+      } else if (
+        a instanceof WeakSet ||
+        a instanceof WeakMap ||
+        a instanceof Promise
+      ) {
+        return false;
+      } else if (tag === "[object URL]") {
+        if (a.href !== b.href) return false;
+      } else if (
+        /^\[object (Number|String|Symbol|BigInt|Boolean)\]$/.test(tag)
+      ) {
+        const unbox = globalThis[tag.slice(8, -1)].prototype.valueOf;
+        if (!Object.is(unbox.call(a), unbox.call(b))) return false;
+      } else if (
+        tag !== "[object Object]" &&
+        tag !== "[object Arguments]" &&
+        !Object.hasOwn(a, Symbol.toStringTag)
+      ) {
+        throw unsupported("Deep equality of " + tag);
+      }
+      const keys = Object.keys(b);
+      if (!partial && keys.length !== Object.keys(a).length) return false;
+      if (partial)
+        keys.push(
+          ...Object.getOwnPropertySymbols(b).filter((key) =>
+            Object.prototype.propertyIsEnumerable.call(b, key),
+          ),
+        );
+      for (const key of keys) {
+        if (
+          indexed &&
+          typeof key === "string" &&
+          String(key >>> 0) === key &&
+          key !== "4294967295"
+        )
+          continue;
+        if (
+          !Object.prototype.propertyIsEnumerable.call(a, key) ||
+          !same(a[key], b[key])
+        )
+          return false;
+      }
+      return true;
+    } finally {
+      pairs.length -= 2;
     }
+  }
+
+  function subsequence(a, b, same) {
+    if (a.length < b.length) return false;
+    let i = 0,
+      sparse = false;
+    for (let j = 0; j < b.length; j++) {
+      // Once a hole is encountered only present elements need a match.
+      if (!Object.hasOwn(b, j)) {
+        sparse = true;
+        continue;
+      }
+      while (i < a.length) {
+        if (!Object.hasOwn(a, i)) sparse = true;
+        else if (same(a[i], b[j])) break;
+        i++;
+        if (!sparse && a.length - i < b.length - j) return false;
+      }
+      if (i === a.length) return false;
+      i++;
+    }
+    return true;
   }
 
   function comparison(operator, compare, wanted, phrase) {
@@ -282,7 +401,7 @@ function createNodeTest(api, equal) {
           "ERR_MISSING_ARGS",
           'The "actual" and "expected" arguments must be specified',
         );
-      if (compare(actual, expected) !== wanted)
+      if (compare.call(this, actual, expected) !== wanted)
         fail(
           assertion,
           operator,
@@ -512,10 +631,25 @@ function createNodeTest(api, equal) {
     notStrictEqual,
     deepStrictEqual,
     notDeepStrictEqual,
+    partialDeepStrictEqual: comparison(
+      "partialDeepStrictEqual",
+      (a, b) => compare(a, b, true),
+      true,
+      "to partially deep-equal",
+    ),
     match: pattern("match", true),
     doesNotMatch: pattern("doesNotMatch", false),
     fail(message) {
-      if (arguments.length > 1) throw unsupported("assert.fail with operands");
+      if (arguments.length > 1) {
+        const [actual, expected, text, operator] = arguments;
+        fail(
+          shared.fail,
+          arguments.length === 2 ? "!=" : operator || "fail",
+          actual,
+          expected,
+          text,
+        );
+      }
       fail(shared.fail, "fail", undefined, undefined, message, "Failed");
     },
     ifError(value) {
@@ -557,8 +691,7 @@ function createNodeTest(api, equal) {
       );
     },
   };
-  for (const name of ["partialDeepStrictEqual", "CallTracker", "Assert"])
-    shared[name] = trap("assert." + name);
+  shared.CallTracker = trap("assert.CallTracker");
 
   const strict = Object.assign(truthy(), shared, {
     equal: strictEqual,
@@ -567,13 +700,52 @@ function createNodeTest(api, equal) {
     notDeepEqual: notDeepStrictEqual,
   });
   strict.strict = strict;
-  const legacy = Object.assign(truthy(), shared, {
+  const legacy = Object.assign(shared.ok, shared, {
     equal: comparison("==", loose, true, "to loosely equal"),
     notEqual: comparison("!=", loose, false, "not to loosely equal"),
-    deepEqual: trap("Loose assert.deepEqual"),
-    notDeepEqual: trap("Loose assert.notDeepEqual"),
+    deepEqual: comparison(
+      "deepEqual",
+      (a, b) => compare(a, b, false),
+      true,
+      "to loosely deep-equal",
+    ),
+    notDeepEqual: comparison(
+      "notDeepEqual",
+      (a, b) => compare(a, b, false),
+      false,
+      "not to loosely deep-equal",
+    ),
     strict,
   });
+  class Assert {
+    constructor(options) {
+      const {
+        diff = "simple",
+        strict = true,
+        skipPrototype: skip,
+      } = options ?? {};
+      if (diff !== "simple" && diff !== "full")
+        throw argumentError("ERR_INVALID_ARG_VALUE", "Invalid options.diff");
+      if (skip) skipPrototype.add(this);
+      this.AssertionError = AssertionError;
+      if (strict) {
+        this.equal = this.strictEqual;
+        this.notEqual = this.notStrictEqual;
+        this.deepEqual = this.deepStrictEqual;
+        this.notDeepEqual = this.notDeepStrictEqual;
+      }
+    }
+  }
+  for (const [name, value] of Object.entries(legacy)) {
+    if (["AssertionError", "CallTracker", "strict"].includes(name)) continue;
+    Object.defineProperty(Assert.prototype, name, {
+      value,
+      writable: true,
+      configurable: true,
+    });
+  }
+  legacy.Assert = strict.Assert = Assert;
+
   // CommonJS exports without __esModule: a default import is the whole value.
   return {
     "node:test": test,

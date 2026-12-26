@@ -1,6 +1,7 @@
 """Exercise the compiled CLI, including differential assertion checks with Node."""
 
 import json
+import os
 import shutil
 import subprocess
 import unittest
@@ -24,7 +25,10 @@ class NodeNative(unittest.TestCase):
             args = [BIN, "--native", "--json", "--serial", "--no-isolate"]
             if match:
                 args.extend(["-t", match])
-            proc = subprocess.run(args, cwd=tmp, capture_output=True, text=True, timeout=30, check=False)
+            env = {**os.environ, "PATH": "", "HOME": tmp, "XDG_CACHE_HOME": tmp,
+                   "BLOODTEST_NO_CACHE": "1"}
+            proc = subprocess.run(args, cwd=tmp, env=env, capture_output=True, text=True,
+                                  timeout=30, check=False)
         report = json.loads(proc.stdout)
         self.assertEqual(proc.returncode, int(report["failed"] > 0), proc)
         self.assertEqual(report["engine"], "blood")
@@ -157,10 +161,6 @@ class NodeNative(unittest.TestCase):
             "test.mock.fn()",
             "test.run()",
             "new assert.CallTracker()",
-            "assert.partialDeepStrictEqual({}, {})",
-            'require("node:assert").deepEqual(1, "1")',
-            "class A {} assert.notDeepEqual(new A(), new A())",
-            "const a = new Map(); a.set(1, a); assert.deepEqual(a, new Map())",
         ]:
             for source in [
                 f'test("x", (t) => {{ {use} }});',
@@ -221,6 +221,49 @@ class NodeNative(unittest.TestCase):
         )
         self.assertEqual((reports["passed"], reports["failed"]), (1, 2), reports)
         self.assertIn("c: ", reports["errors"][1])
+
+    def test_node_deep_comparisons_and_assert_instances(self):
+        self.check(
+            """
+            const legacy = require("node:assert");
+            class A { constructor(n = 1) { this.n = n } }
+            class B extends A {}
+            test("reference cycles", () => {
+              const a = new Map(), b = new Map();
+              a.set(1, a); b.set(1, b);
+              assert.deepEqual(a, b);
+              assert.throws(() => assert.deepEqual(a, new Map()), assert.AssertionError);
+              const x = {}, y = {};
+              x.next = x; y.next = y;
+              assert.deepStrictEqual(x, y);
+              assert.notDeepStrictEqual(x, { next: {} });
+            });
+            test("prototypes and getters", () => {
+              let calls = 0;
+              const obj = { get n() { return ++calls; } };
+              assert.deepStrictEqual(obj, { n: 1 });
+              assert.strictEqual(calls, 1);
+              assert.deepEqual(new A(), new A());
+              assert.throws(() => assert.notDeepEqual(new A(), new A()), { code: "ERR_ASSERTION" });
+              assert.notDeepStrictEqual(new A(), new B());
+              new assert.Assert({ skipPrototype: true }).deepStrictEqual(new A(), new B());
+              const loose = new legacy.Assert({ strict: false });
+              loose.deepEqual({ n: 1 }, { n: "1" });
+              legacy.deepEqual(1, "1");
+              legacy.notDeepEqual([1], [2]);
+              assert.throws(() => loose.deepStrictEqual(1, "1"), { operator: "deepStrictEqual" });
+            });
+            test("ordered partial match", () => {
+              assert.partialDeepStrictEqual({}, {});
+              assert.partialDeepStrictEqual({rows:[1, 2, {x: 2, y: 3}]}, {rows:[1, {x: 2}]});
+              assert.throws(() => assert.partialDeepStrictEqual([1, 2], [2, 1]),
+                { code: "ERR_ASSERTION", operator: "partialDeepStrictEqual" });
+              assert.throws(() => assert.partialDeepStrictEqual([1, 2], [1, 1]),
+                { code: "ERR_ASSERTION" });
+            });
+            """,
+            passed=3,
+        )
 
     def test_module_shapes(self):
         self.check(
@@ -356,6 +399,43 @@ assert.rejects() | assert.rejects(5) | assert.rejects(boom) | assert.rejects(() 
 assert.rejects({then() {}}) | assert.rejects({then(a, b) { b(1) }, catch() {}})
 assert.doesNotReject(boom) | assert.doesNotReject(() => 5) | assert.doesNotReject(5)
 """.strip().replace("\n", " | ").split(" | ")
+
+# The legacy comparison ignores prototypes and uses loose primitive equality.
+# A partial comparison accepts only an ordered subsequence and distinct entries.
+PAIRS = [
+    ("1", '"1"'), ("NaN", "NaN"), ("-0", "0"), ("1n", "1"), ("null", "undefined"),
+    ("new Number(1)", "1"), ("new Number(-0)", "new Number(0)"),
+    ("{x:1}", '{x:"1"}'), ("{x:undefined}", "{}"), ("Object.create(null)", "{}"),
+    ("{[Symbol.iterator]:1}", "{[Symbol.iterator]:2}"),
+    ("[{x:1,y:2}]", "[{x:1}]"), ("[1,2,3]", "[1,3]"), ("[1,2,3]", "[3,1]"),
+    ("[,1]", "[1,,]"), ("[1,2,3]", "[1,1]"), ("[,]", "[undefined]"), ("[1,2]", "[,2]"),
+    ("new Map([[{x:1,y:2},3]])", "new Map([[{x:1},3]])"),
+    ("new Map([[1,0]])", 'new Map([["1","0"]])'),
+    ("new Set([1,2])", 'new Set(["2",1])'), ("new Set([{n:1},{n:2}])", "new Set([{n:1},{n:1}])"),
+    ("new Set([{n:1, k:1}])", "new Set([{n:1}])"),
+    ("new Date(NaN)", "new Date(NaN)"), ("new Date(5)", "new Date(6)"),
+    ("new TypeError('a')", "new Error('a')"),
+    ("new Error('a',{cause:1})", "new Error('a')"),
+    ("Object.assign(/x/g,{lastIndex:1})", "/x/g"),
+    ("new Uint8Array([1,2,3])", "new Uint8Array([1,3])"),
+    ("new Uint8Array([1,2])", "new Int8Array([1,2])"),
+    ("new DataView(Uint8Array.of(1,2).buffer,1)", "new DataView(Uint8Array.of(2).buffer)"),
+    ("new Float64Array([NaN])", "new Float64Array([NaN])"),
+    ("new WeakSet()", "new WeakSet()"), ("Promise.resolve(1)", "Promise.resolve(1)"),
+]
+CASES += [
+    f"{call}({left}, {right})"
+    for call in ("legacy.deepEqual", "legacy.notDeepEqual", "assert.deepStrictEqual",
+                 "assert.partialDeepStrictEqual")
+    for a, b in PAIRS
+    for left, right in dict.fromkeys(((a, b), (b, a)))
+]
+CASES += [
+    'new assert.Assert({diff:"bad"})', "assert.partialDeepStrictEqual()",
+    'new assert.Assert({strict:false}).equal(1,"1")', 'new assert.Assert().equal(1,"1")',
+    "assert.fail(1, 2)", "assert.fail(1, 2, 'bad')", "assert.fail(1, 2, null, 'op')",
+]
+
 
 if __name__ == "__main__":
     unittest.main()
