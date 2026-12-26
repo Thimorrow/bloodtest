@@ -80,6 +80,9 @@ func diagnostics(messages []api.Message) result {
 }
 
 func transform(path, src string) result {
+	if c := vitest.Load(); c != nil && c.dom != nil && c.dom.entry == path {
+		return module([]byte("module.exports = globalThis.__bloodtest_jsdom__;"), "[]")
+	}
 	if c := vitest.Load(); c != nil && len(path) >= 4 && path[len(path)-4] == '?' {
 		switch suffix := path[len(path)-4:]; suffix {
 		case "?url", "?raw", "?css", "?str", "?inl", "?ext":
@@ -139,6 +142,9 @@ func transform(path, src string) result {
 	}
 	config := vitest.Load()
 	if name := config.foreignEnvironment([]byte(src)); name != "" {
+		if name == "jsdom" || name == "happy-dom" {
+			return result{info: "DOM test environment is unsupported: " + name + " in " + path}
+		}
 		return result{info: "The test environment " + name + " is unsupported: " + path}
 	}
 	define = config.scope(define)
@@ -181,7 +187,7 @@ func transform(path, src string) result {
 }
 
 func buildModule(options api.BuildOptions) result {
-	built := api.Build(options)
+	built := buildViteModule(options)
 	if messages := append(built.Errors, built.Warnings...); len(messages) != 0 {
 		return diagnostics(messages)
 	}

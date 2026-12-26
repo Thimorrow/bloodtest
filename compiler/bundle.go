@@ -428,8 +428,11 @@ func (m *inputModule) read() {
 	if src, err := os.ReadFile("/" + m.name); err == nil {
 		m.readable = true
 		m.esModule = bytes.Contains(src, []byte("__esModule"))
-		m.dom = bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom")) ||
-			vitest.Load().foreignEnvironment(src) != ""
+		if c := vitest.Load(); c != nil {
+			m.dom = c.foreignEnvironment(src) != ""
+		} else {
+			m.dom = bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom"))
+		}
 	}
 }
 
@@ -692,7 +695,7 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 		*selector = C.int(b.selector)
 		return nil
 	}
-	return C.CString(string(b.code))
+	return C.CString(vitest.Load().bootstrap(string(b.code)))
 }
 
 // bt_locate points error locations at the bundled module they came from. As
@@ -720,6 +723,9 @@ func (b *bundle) locate(entry, report string) string {
 		line, err := strconv.Atoi(at.FindStringSubmatch(match)[1])
 		if err != nil {
 			return match
+		}
+		if c := vitest.Load(); c != nil && c.dom != nil {
+			line -= c.dom.lines
 		}
 		for i := min(line-bundleLineOffset, len(lines)) - 1; i >= 0; i-- {
 			name, ok := strings.CutPrefix(lines[i], "// ")

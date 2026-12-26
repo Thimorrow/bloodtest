@@ -28,6 +28,10 @@ import (
 type vitestConfig struct {
 	cwd, root, dir   string
 	env              viteEnv
+	dom              *domProgram
+	domOptions       string
+	sveltePlugin     bool
+	testing          *svelteTesting
 	include, exclude []string
 	includeSource    []string
 	settings         vitestSettings
@@ -142,6 +146,9 @@ func readVitest(path, root string) (*vitestConfig, []string, error) {
 	r := &settingsReader{config: c, excludes: excludes, older: older}
 	err = r.read(value)
 	inputs = append(inputs, c.env.inputs...)
+	if c.dom != nil {
+		inputs = append(inputs, c.dom.inputs...)
+	}
 	if err != nil {
 		return nil, inputs, fmt.Errorf("%s: %w", path, err)
 	}
@@ -263,6 +270,10 @@ func (r *settingsReader) read(value any) error {
 		}
 	}
 	c.PublicDir, c.InlineLimit = filepath.Join(c.root, "public"), 4096
+	c.Client = test.get("environment") == "jsdom"
+	if c.Client {
+		c.settings.Env["SSR"] = ""
+	}
 	c.Production = os.Getenv("NODE_ENV") == "production"
 	if c.Production {
 		c.settings.Env["DEV"], c.settings.Env["PROD"] = "", "1"
@@ -290,6 +301,12 @@ func (r *settingsReader) read(value any) error {
 		for _, pattern := range r.excludes {
 			c.exclude = append(c.exclude, pattern.(string))
 		}
+	}
+	if err := c.prepareSvelte(); err != nil {
+		return err
+	}
+	if err := c.prepareDOM(test); err != nil {
+		return err
 	}
 	if err := c.globs(); err != nil {
 		return err
@@ -399,7 +416,12 @@ func (r *settingsReader) plugins(v any) error {
 			if err := r.plugins(item); err != nil {
 				return err
 			}
+		case svelteTesting:
+			r.config.testing = &item
 		case plugin:
+			if item.name == "@sveltejs/vite-plugin-svelte" {
+				r.config.sveltePlugin = true
+			}
 			if item.name == "vite-tsconfig-paths" {
 				r.config.Tsconfig = true
 			}
@@ -519,10 +541,10 @@ func (r *settingsReader) test(key string, v any) error {
 		}
 		return nil
 	case "environment":
-		if v == "node" {
+		if v == "node" || v == "jsdom" {
 			return nil
 		}
-		return fmt.Errorf("%s %s is unsupported by the native engine. Only \"node\" is available. %s", name, describe(v), useVitest)
+		return fmt.Errorf("%s %s is unsupported by the native engine. Use \"node\" or an installed jsdom. %s", name, describe(v), useVitest)
 	case "include", "exclude", "includeSource":
 		list, err := stringList(name, v)
 		if err != nil {
@@ -1100,7 +1122,11 @@ func (c *vitestConfig) foreignEnvironment(src []byte) string {
 	if c == nil {
 		return ""
 	}
-	if m := environmentComment.FindSubmatch(src); m != nil && string(m[1]) != "node" {
+	expected := "node"
+	if c.Client {
+		expected = "jsdom"
+	}
+	if m := environmentComment.FindSubmatch(src); m != nil && string(m[1]) != expected {
 		return string(m[1])
 	}
 	return ""
@@ -1120,7 +1146,7 @@ const setupEntry = "bloodtest:setup:"
 func (c *vitestConfig) setupModule(file string) result {
 	imports, _ := json.Marshal(c.sources([]string{file}))
 	code := "Object.defineProperty(globalThis," + quoteJS(sourceGlobal(file)) + ",{get:()=>require(\"vitest\")});" + c.entrySource(file)
-	return result{code: code, info: string(imports), ok: true}
+	return result{code: c.bootstrap(code), info: string(imports), ok: true}
 }
 
 func (c *vitestConfig) key() string {
@@ -1353,7 +1379,7 @@ func planVitest(path, root string, roots []string) (*vitestConfig, vitestPlan) {
 	}
 	settings, _ := json.Marshal(config.settings)
 	plan.Settings, plan.Serial = string(settings), config.serial
-	plan.Key = fmt.Sprintf("%x", sha256.Sum256(append(settings, config.key()...)))
+	plan.Key = fmt.Sprintf("%x", sha256.Sum256(append(settings, (config.key()+config.domKey())...)))
 	if len(config.notes) > 0 {
 		plan.Notes = "Not applied by the native engine: " + strings.Join(config.notes, ", ")
 	}

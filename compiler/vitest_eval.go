@@ -1019,6 +1019,10 @@ func firstArg(args []any) any {
 func pluginModule(name string) *object {
 	m := callable(name)
 	export := "default"
+	if name == "@testing-library/svelte/vite" {
+		m.set("svelteTesting", builtin(testingOptions))
+		return m
+	}
 	if name == "@sveltejs/vite-plugin-svelte" {
 		export = "svelte"
 	}
@@ -1039,7 +1043,7 @@ func pluginModule(name string) *object {
 }
 
 func hasPluginModule(name string) bool {
-	return name == "vite-tsconfig-paths" || name == "@vitejs/plugin-react" ||
+	return name == "@testing-library/svelte/vite" || name == "vite-tsconfig-paths" || name == "@vitejs/plugin-react" ||
 		name == "@vitejs/plugin-react-swc" || name == "@sveltejs/vite-plugin-svelte"
 }
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added an offline jsdom environment and Svelte Testing Library rendering to configured native runs using locally installed packages.
 - Added native AVA hooks, parallel tests and macros. Extended `Buffer` integer reads and added legacy text decoders loaded on demand.
 - Extended native Jest and Deno globals and added URL, URLSearchParams and module-relative file URL support to BloodJS.
 - Added explicit Mocha globals via `--framework mocha`, file identity for native adapters, more Node assertions and JavaScript `using` declarations.

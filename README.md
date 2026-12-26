@@ -82,7 +82,7 @@ Bloodtest reads a static subset of configuration expressions, including local im
 
 The configured loader supports root-relative assets, public directories, CSS module class names with CSS processing disabled, server export conditions and custom extensions. It reads Vite environment files for the selected mode. Variables matching `envPrefix` (by default `VITE_`) and selected values from `loadEnv` can reach the tests. Keep secrets outside those prefixes. Source tests using `import.meta.vitest` require `test.includeSource`.
 
-The compiler recognizes basic React, server-side Svelte and TypeScript path-mapping plugin declarations. It cannot run arbitrary Vite plugins. Unsupported transforms, DOM environments, multi-project runs and global setup stop a configured run. Check stderr for options that do not apply, such as custom reporters and retries. Use `--project` when you need Vitest itself.
+The compiler recognizes basic React, Svelte, Svelte Testing Library and TypeScript path-mapping plugin declarations. With `test.environment: "jsdom"`, the native runner embeds the project's installed jsdom package. This supports local component rendering and DOM events. Network access, browser script execution and arbitrary Vite plugins are unsupported. Multi-project runs and global setup still require the project runner. Check stderr for options that do not apply.
 
 | Option | Behavior |
 | --- | --- |
@@ -125,7 +125,7 @@ The Vitest adapter supports a test context with a local `expect`, assertion coun
 
 Both `node:fs` and `node:fs/promises` can read files and list directories, query metadata, resolve paths and match simple POSIX globs. Promise methods perform the read synchronously on the VM thread. Graphs importing `node:async_hooks` use a transform that carries `AsyncLocalStorage` through supported promise reactions, awaits and timers. `Promise.resolve` also captures the current context for ordinary objects with a `then` method. Accessor-based thenables and dynamically generated async code can bypass that transform and fail if they access the store in an untracked job.
 
-For server rendering, install Svelte 5 or React in the project. Bloodtest runs the project's Svelte compiler in JavaScriptCore and prefers React DOM's web-streams server entry when available. JSX uses the automatic transform. Custom preprocessors and browser mounting require the project runner.
+For server rendering, install Svelte 5 or React in the project. Bloodtest runs the project's Svelte compiler in JavaScriptCore and prefers React DOM's web-streams server entry when available. JSX uses the automatic transform. Use the project runner for custom preprocessors and real browser tests.
 
 Native tests can return or await promises, use `.resolves` and `.rejects`, and return cleanup functions from setup hooks. Always await asynchronous work. A detached callback can run after its test and report an error against a later test. The native runtime supports byte-buffer WebAssembly compilation through the synchronous JavaScriptCore constructors.
 

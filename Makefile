@@ -33,7 +33,7 @@ bloodrun: $(ENGINE_SOURCES)
 bloodpack: $(ENGINE_SOURCES)
 	blood build bloodjs.pack.main --slot $@ --release -o $@
 
-build/libtransform.a: Makefile $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
+build/libtransform.a: Makefile $(wildcard compiler/*.js) $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build
 	cd compiler && $(CGO_ENV) go build -trimpath -buildvcs=false -buildmode=c-archive -o ../build/libtransform.a .
 

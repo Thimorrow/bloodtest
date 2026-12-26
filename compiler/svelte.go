@@ -30,8 +30,7 @@ const svelteFilter = `\.svelte(\.[jt]s)?$|/svelte/src/internal/server/render-con
 
 var svelteFile = regexp.MustCompile(svelteFilter)
 
-// sveltePlugin compiles components for the server with the Svelte version that
-// the project has installed. Tests render them as static HTML.
+// Use the project compiler for both server rendering and jsdom client tests.
 var sveltePlugin = api.Plugin{Name: "svelte", Setup: func(build api.PluginBuild) {
 	build.OnLoad(api.OnLoadOptions{Filter: svelteFilter, Namespace: "file"}, func(a api.OnLoadArgs) (api.OnLoadResult, error) {
 		src, err := os.ReadFile(a.Path)
@@ -82,8 +81,12 @@ func compileSvelte(path, src string) (string, error) {
 		}
 		src = string(out.Code)
 	}
+	generate := "server"
+	if c := vitest.Load(); c != nil && c.Client {
+		generate = "client"
+	}
 	return svelte.compile(compiler, method, src, map[string]string{
-		"filename": path, "rootDir": svelteRoot(path), "generate": "server",
+		"filename": path, "rootDir": svelteRoot(path), "generate": generate,
 	})
 }
 

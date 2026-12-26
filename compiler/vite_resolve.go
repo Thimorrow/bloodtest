@@ -173,6 +173,15 @@ func (c *vitestConfig) localFile(dir, name string) string {
 func (c *vitestConfig) resolvePlugin() api.Plugin {
 	type resolved struct{}
 	return api.Plugin{Name: "vite-resolve", Setup: func(build api.PluginBuild) {
+		if c.dom != nil {
+			build.OnLoad(api.OnLoadOptions{Filter: ".*/jsdom/.*", Namespace: "file"}, func(a api.OnLoadArgs) (api.OnLoadResult, error) {
+				if a.Path != c.dom.entry {
+					return api.OnLoadResult{}, nil
+				}
+				source := "module.exports = globalThis.__bloodtest_jsdom__;"
+				return api.OnLoadResult{Contents: &source, Loader: api.LoaderJS}, nil
+			})
+		}
 		build.OnLoad(api.OnLoadOptions{Filter: ".*", Namespace: viteAssetNamespace}, c.loadAsset)
 		build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
 			if _, again := a.PluginData.(resolved); again || a.Namespace != "file" ||
@@ -202,4 +211,31 @@ func (c *vitestConfig) resolvePlugin() api.Plugin {
 			return api.OnResolveResult{Path: r.Path, External: r.External, Namespace: r.Namespace, Errors: r.Errors, Warnings: r.Warnings}, nil
 		})
 	}}
+}
+
+// For .mjs/.mts esbuild normally treats every external dependency as a Node
+// CommonJS module, wrapping even our ESM namespaces in an extra default.
+// Vitest uses __esModule interop instead. Supply a neutral source extension
+// for this lowering pass only. Module identity, URLs and errors keep the
+// original path.
+func buildViteModule(options api.BuildOptions) api.BuildResult {
+	if vitest.Load() == nil || options.Stdin == nil {
+		return api.Build(options)
+	}
+	path := options.Stdin.Sourcefile
+	if !strings.HasSuffix(path, ".mjs") && !strings.HasSuffix(path, ".mts") {
+		return api.Build(options)
+	}
+	input := *options.Stdin
+	input.Sourcefile = path + ".js"
+	options.Stdin = &input
+	out := api.Build(options)
+	for _, messages := range [][]api.Message{out.Errors, out.Warnings} {
+		for _, msg := range messages {
+			if msg.Location != nil && msg.Location.File == input.Sourcefile {
+				msg.Location.File = path
+			}
+		}
+	}
+	return out
 }

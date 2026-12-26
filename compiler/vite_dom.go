@@ -1,0 +1,172 @@
+package main
+
+import (
+	"crypto/sha256"
+	_ "embed"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/evanw/esbuild/pkg/api"
+)
+
+//go:embed vite_dom.js
+var domAdapter string
+
+// Only immutable code is shared. Each file constructs its own DOM and runs
+// jsdom itself in its own VM before setup files or application code.
+type domProgram struct {
+	entry  string
+	code   string
+	key    string
+	lines  int
+	inputs []string
+	stamps map[string]string
+}
+
+var domCache struct {
+	sync.Mutex
+	program *domProgram
+}
+
+func (d *domProgram) current(entry string) bool {
+	if d == nil || d.entry != entry {
+		return false
+	}
+	for path, old := range d.stamps {
+		if old == "" || readStamp(path).text != old {
+			return false
+		}
+	}
+	return true
+}
+
+// jsdom imports optional network clients at module scope. Do not initialize
+// them (or a Node process) just to create a document. The adapter throws if
+// a test attempts to use those clients. Keep the project's DOM, parser,
+// event dispatch, CSS, storage and selector implementations intact.
+func loadDOM(entry string) (*domProgram, error) {
+	domCache.Lock()
+	defer domCache.Unlock()
+	if d := domCache.program; d.current(entry) {
+		return d, nil
+	}
+	offline := api.Plugin{Name: "jsdom-offline", Setup: func(build api.PluginBuild) {
+		build.OnResolve(api.OnResolveOptions{Filter: `/helpers/http-request(\.js)?$`}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
+			if strings.Contains(a.Importer, "/jsdom/lib/jsdom/") {
+				return api.OnResolveResult{External: true, Path: "bloodtest:http-request"}, nil
+			}
+			return api.OnResolveResult{}, nil
+		})
+	}}
+	out := api.Build(api.BuildOptions{
+		EntryPoints: []string{entry}, Bundle: true, Write: false, Metafile: true,
+		AbsWorkingDir: "/", Outdir: "/out", Charset: api.CharsetASCII, Platform: api.PlatformNode,
+		Format: api.FormatCommonJS, Target: api.ESNext, TsconfigRaw: "{}", LogLevel: api.LogLevelSilent,
+		External: []string{"canvas", "ws", "form-data", "http-proxy-agent", "https-proxy-agent", "./xhr-sync-worker.js"},
+		Plugins:  []api.Plugin{offline}, LegalComments: api.LegalCommentsNone, MinifyWhitespace: true,
+		// Testing Library recognizes DOM nodes by their constructor names.
+		KeepNames: true,
+	})
+	if len(out.Errors) > 0 {
+		return nil, fmt.Errorf("cannot bundle jsdom: %s", diagnostics(out.Errors).info)
+	}
+	inputs, err := metafileInputs(out.Metafile)
+	if err != nil || len(out.OutputFiles) != 1 || !prepareModule(out.OutputFiles[0].Contents) {
+		return nil, fmt.Errorf("invalid jsdom compiler output")
+	}
+	d := &domProgram{entry: entry, code: string(out.OutputFiles[0].Contents), stamps: map[string]string{}}
+	d.key = fmt.Sprintf("%x", sha256.Sum256(out.OutputFiles[0].Contents))
+	d.lines = strings.Count(domAdapter, "\n") + strings.Count(d.code, "\n") + 3
+	// Include package manifests and directory entries in the watch checks.
+	for _, path := range inputs {
+		d.stamps[path] = ""
+		for dir := filepath.Dir(path); dir != "/"; dir = filepath.Dir(dir) {
+			if _, ok := d.stamps[dir]; ok {
+				break
+			}
+			d.stamps[dir] = ""
+			d.stamps[filepath.Join(dir, "package.json")] = ""
+			if filepath.Base(dir) == "node_modules" {
+				break
+			}
+		}
+	}
+	for path := range d.stamps {
+		d.stamps[path] = readStamp(path).text
+		d.inputs = append(d.inputs, path)
+	}
+	slices.Sort(d.inputs)
+	domCache.program = d
+	return d, nil
+}
+
+func (c *vitestConfig) prepareDOM(test *object) error {
+	if !c.Client {
+		return nil
+	}
+	env, err := section("test.environmentOptions", test.get("environmentOptions"))
+	if err != nil {
+		return err
+	}
+	opts, err := section("test.environmentOptions.jsdom", env.get("jsdom"))
+	if err != nil {
+		return err
+	}
+	for _, key := range opts.keys {
+		v := opts.get(key)
+		if v == nil {
+			continue
+		}
+		switch key {
+		case "html", "url", "referrer", "contentType":
+			if _, ok := v.(string); ok {
+				continue
+			}
+		case "includeNodeLocations", "pretendToBeVisual":
+			if _, ok := v.(bool); ok {
+				continue
+			}
+		case "storageQuota":
+			if _, ok := v.(float64); ok {
+				continue
+			}
+		}
+		return unsupported("test.environmentOptions.jsdom."+key, v)
+	}
+	options, problem := plain(opts)
+	if problem != nil {
+		return fmt.Errorf("cannot apply jsdom options: %s", describe(problem))
+	}
+	resolver := newPackageResolverFor(nil)
+	entry := resolver.lookup(c.root, "jsdom")
+	resolver.close()
+	if entry == "" {
+		return fmt.Errorf(`test.environment "jsdom" requires jsdom installed in the project. %s`, useVitest)
+	}
+	d, err := loadDOM(entry)
+	if err != nil {
+		return err
+	}
+	c.dom = d
+	c.domOptions = quoteJS(options)
+	return nil
+}
+
+// Add this after loading the compiled test from disk. Neither jsdom options
+// nor a copy of the entire DOM implementation belongs in each cache entry.
+func (c *vitestConfig) bootstrap(script string) string {
+	if c == nil || c.dom == nil {
+		return script
+	}
+	return "(()=>{" + domAdapter + "\ninstallDOM(require,function(module,exports,require){" + c.dom.code + "\n}," + c.domOptions + ");})();\n" + script
+}
+
+func (c *vitestConfig) domKey() string {
+	if c.dom == nil {
+		return ""
+	}
+	return c.domOptions + c.dom.key
+}
