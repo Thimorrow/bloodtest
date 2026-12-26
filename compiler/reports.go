@@ -337,6 +337,16 @@ func terminalInput() bool {
 }
 
 func (p *project) run(exe string) int {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	code, _ := p.runWithSignals(exe, sig)
+	return code
+}
+
+// The boolean identifies a signal delivered to Bloodtest itself. A child
+// can independently exit with code 130 and still needs a new run on edits.
+func (p *project) runWithSignals(exe string, sig <-chan os.Signal) (int, bool) {
 	start := time.Now()
 	args := append([]string{}, p.args...)
 	var path string
@@ -344,7 +354,7 @@ func (p *project) run(exe string) int {
 		dir, err := os.MkdirTemp("", "bloodtest-")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			return 2
+			return 2, false
 		}
 		defer os.RemoveAll(dir)
 		path = filepath.Join(dir, "results")
@@ -357,14 +367,14 @@ func (p *project) run(exe string) int {
 			flags, err := avaReporter(path)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
-				return 2
+				return 2, false
 			}
 			args = append(args, flags...)
 		case "rstest":
 			reporter, err := rstestReporter(path)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
-				return 2
+				return 2, false
 			}
 			args = append(args, "--reporter="+reporter)
 		case "bun":
@@ -376,13 +386,13 @@ func (p *project) run(exe string) int {
 		case "node":
 			if p.opts.Watch {
 				fmt.Fprintln(os.Stderr, "Use node --test --watch without --json")
-				return 2
+				return 2, false
 			}
 			args = append([]string{"--test-reporter=junit", "--test-reporter-destination=" + path,
 				"--test-reporter=dot", "--test-reporter-destination=stdout"}, args...)
 		default:
 			fmt.Fprintln(os.Stderr, "JSON output is unsupported for this script")
-			return 2
+			return 2, false
 		}
 	}
 	cmd := exec.Command(exe, args...)
@@ -396,7 +406,7 @@ func (p *project) run(exe string) int {
 			out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
-				return 2
+				return 2, false
 			}
 			defer out.Close()
 			cmd.Stdout = out
@@ -413,12 +423,14 @@ func (p *project) run(exe string) int {
 	if group {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sig)
+	select {
+	case <-sig:
+		return 130, true
+	default:
+	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return 2, false
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -500,7 +512,7 @@ func (p *project) run(exe string) int {
 				// The leader may exit before a worker that ignored the signal.
 				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			}
-			return 130
+			return 130, true
 		case <-ticks:
 			emit(false)
 		case err := <-done:
@@ -513,7 +525,7 @@ func (p *project) run(exe string) int {
 			if p.opts.JSON {
 				emit(true)
 			}
-			return code
+			return code, false
 		}
 	}
 }

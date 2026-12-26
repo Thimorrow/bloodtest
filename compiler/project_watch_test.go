@@ -274,21 +274,51 @@ func TestWatchRunsInterrupt(t *testing.T) {
 			}
 		})
 		t.Run("running "+sig.String(), func(t *testing.T) {
-			s := startWatch(t, `trap 'touch "$STATE/stopped"; exit 0' INT TERM
-touch "$STATE/ready"
-while :; do sleep 0.01; done`)
+			// A foreground sleep can intercept SIGINT before a shell trap
+			// runs. Use only builtins between the readiness handshake and
+			// receipt, and record which signal actually reached the runner.
+			s := startWatch(t, `trap 'printf INT > "$STATE/stopped"; exit 0' INT
+trap 'printf TERM > "$STATE/stopped"; exit 0' TERM
+: > "$STATE/ready"
+while :; do :; done`)
 			s.waitFor("ready")
 			s.cmd.Process.Signal(sig)
 			if code := s.wait(); code != 130 {
 				t.Fatalf("exit %d", code)
 			}
-			s.waitFor("stopped")
+			want := map[syscall.Signal]string{syscall.SIGINT: "INT", syscall.SIGTERM: "TERM"}[sig]
+			stopped, err := os.ReadFile(filepath.Join(s.state, "stopped"))
+			if err != nil || string(stopped) != want {
+				t.Fatalf("runner received %q, want %s (read: %v, stderr: %s)", stopped, want, err, s.stderr.String())
+			}
 			raw, _ := os.ReadFile(filepath.Join(s.state, "runs"))
 			if string(raw) != "run\n" {
 				t.Fatalf("started again: %q", raw)
 			}
 		})
 	}
+}
+
+func TestWatchStopsBeforeStartingAnotherRunner(t *testing.T) {
+	dir := t.TempDir()
+	p := &project{dir, "vitest", []string{"-c", "echo run > started"}, options{JSON: true}}
+	sig := make(chan os.Signal, 1)
+	sig <- syscall.SIGINT
+	if !p.runWatched("/bin/sh", sig) {
+		t.Fatal("ignored queued interrupt")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "started")); !os.IsNotExist(err) {
+		t.Fatalf("launched a runner after cancellation: %v", err)
+	}
+}
+
+func TestWatchRunnerExitCodeIsNotAnInterrupt(t *testing.T) {
+	s := startWatch(t, `[ "$n" != 1 ] || { rmdir "$STATE/running"; exit 130; }`)
+	if r := s.next(); r.Failed == 0 {
+		t.Fatalf("exit 130 passed: %+v", r)
+	}
+	s.write("value.txt", "2")
+	s.passes(2)
 }
 
 func TestWatchScope(t *testing.T) {

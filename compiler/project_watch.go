@@ -159,7 +159,7 @@ func changedFile(old, next map[string]watchedFile) string {
 }
 
 // runWatched returns true if a signal arrived before the run was over.
-func (p *project) runWatched(exe string, sig chan os.Signal) bool {
+func (p *project) runWatched(exe string, sig <-chan os.Signal) bool {
 	// Some runners pass after ignoring a removed path. Never let that look green.
 	for _, path := range append([]string{exe}, p.opts.Roots...) {
 		if _, err := os.Stat(path); err != nil {
@@ -169,29 +169,11 @@ func (p *project) runWatched(exe string, sig chan os.Signal) bool {
 			return false
 		}
 	}
-	done := make(chan struct{})
-	go func() {
-		p.run(exe)
-		close(done)
-	}()
-	select {
-	case <-done:
-		select {
-		case <-sig:
-			return true
-		default:
-			return false
-		}
-	case s := <-sig:
-		select {
-		case <-done:
-		case <-time.After(50 * time.Millisecond):
-			// run may have started listening just too late. A repeat is harmless.
-			syscall.Kill(syscall.Getpid(), s.(syscall.Signal))
-			<-done
-		}
-		return true
-	}
+	// Keep the same subscription between idle scans and active runs.
+	// A second signal.Notify races with startup and would require
+	// signalling this entire process again if it missed the interrupt.
+	_, interrupted := p.runWithSignals(exe, sig)
+	return interrupted
 }
 
 // watchRuns repeats a one-shot run after edits, for runners whose own watch
