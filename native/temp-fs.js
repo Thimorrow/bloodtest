@@ -1,6 +1,6 @@
 // One tree per isolated framework execution. Only mkdtemp can create a
 // root, and no mutation is ever passed to the read-only POSIX host.
-function createTempFS({ path, tmpdir, random, filename, options, getBuffer }) {
+function createTempFS({ path, tmpdir, random, filename, options, getBuffer, getWritable }) {
   const roots = new Map();
   let inode = 0;
   function node(mode, data) {
@@ -131,6 +131,50 @@ function createTempFS({ path, tmpdir, random, filename, options, getBuffer }) {
     if (old && flag.startsWith("a")) bytes = Buffer.concat([old.data, bytes]);
     parent.data.set(key, node(0o100644, bytes));
   }
+  // Keep the opened node, just as a descriptor continues to point to
+  // the same file if its directory entry is subsequently removed.
+  function createWriteStream(name, opts) {
+    name = filename(name);
+    const { flags = "w", highWaterMark, encoding, signal, emitClose } =
+      options(opts, "flags", "highWaterMark", "encoding", "signal", "emitClose");
+    if (flags !== "w" && flags !== "wx") throw TypeError("Unsupported write stream flags");
+    const Writable = getWritable();
+    let file, storage;
+    const stream = new Writable({
+      highWaterMark, defaultEncoding: encoding, signal, emitClose,
+      construct(done) {
+        writeFileSync(name, "", { flag: flags });
+        file = lookup(name, "open", locate(name));
+        storage = file.data;
+        this.pending = false;
+        this.emit("ready");
+        done();
+      },
+      write(chunk, _, done) {
+        try {
+          const start = file.data.length;
+          const size = start + chunk.byteLength;
+          if (size > storage.length) {
+            const next = new Uint8Array(Math.max(size, storage.length * 2));
+            next.set(file.data);
+            storage = next;
+          }
+          storage.set(chunk, start);
+          file.data = storage.subarray(0, size);
+          file.time = Date.now();
+          this.bytesWritten = size;
+        } catch (error) {
+          done(error);
+          return;
+        }
+        done();
+      },
+    });
+    stream.path = name;
+    stream.pending = true;
+    stream.bytesWritten = 0;
+    return stream;
+  }
   function rmSync(name, opts) {
     name = filename(name);
     const { recursive = false, force = false } = options(opts, "recursive", "force");
@@ -148,5 +192,5 @@ function createTempFS({ path, tmpdir, random, filename, options, getBuffer }) {
     if (!location.parts.length) roots.set(location.root, undefined);
     else lookup(name, "rm", location, true).data.delete(location.parts.at(-1));
   }
-  return { read, methods: { mkdtempSync, mkdirSync, writeFileSync, rmSync } };
+  return { read, createWriteStream, methods: { mkdtempSync, mkdirSync, writeFileSync, rmSync } };
 }
