@@ -12,6 +12,11 @@ struct Mock {
     owner: MockOwner = MockOwner.Vitest,
     instances: u64 = 0,
     history: u64 = 0,
+    // A contiguous suffix of empty Jest calls with undefined receiver and
+    // result is losslessly represented by its first sequence number and size.
+    empty_start: u64 = 0,
+    empty_count: u64 = 0,
+    exposed: bool = false,
     contexts: u64 = 0,
     spy: Option<MockSpy> = .None,
     name: str = "vi.fn()",
@@ -46,7 +51,10 @@ fn Machine.mock_member(vm: Machine, base: Value, key: str, line: u64) -> Value f
             return Value { kind: Kind.Mock, index: base.index, text: key.clone() }
         }
         if vm.mocks[base.index].owner != MockOwner.Vitest {
-            if key == "mock" { return Value { kind: Kind.Object, index: vm.mocks[base.index].history } }
+            if key == "mock" {
+                if vm.mocks[base.index].empty_count != 0 { fail Issue { line, message: "Expected expanded mock history" } }
+                return Value { kind: Kind.Object, index: vm.mocks[base.index].history }
+            }
             if key == "_isMockFunction" { return boolean(true) }
             if vm.mocks[base.index].owner == MockOwner.Jest {
                 if key == "name" { return string("mockConstructor") }
@@ -128,6 +136,8 @@ priv fn Machine.clear_mock(mut vm: Machine, at: u64, line: u64) fails { Issue } 
     let calls = vm.record(Kind.Array, Record {}, line)?
     let results = vm.record(Kind.Array, Record {}, line)?
     let order = vm.record(Kind.Array, Record {}, line)?
+    vm.mocks[at].empty_count = 0
+    vm.mocks[at].exposed = false
     vm.mocks[at].calls = calls
     vm.mocks[at].results = results
     vm.mocks[at].order = order
@@ -304,6 +314,19 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
 
     let at = target.index
     vm.touch_mock(at)
+    if vm.large && vm.mocks[at].owner == MockOwner.Jest && !vm.mocks[at].exposed {
+        let state = vm.mocks[at]
+        let contiguous = state.empty_count == 0 || state.empty_start + state.empty_count == vm.invocations + 1
+        let idle = state.current.effect == Effect.Default ||
+            (state.current.effect == Effect.Return && state.current.value.kind == Kind.Undefined)
+        if contiguous && idle && state.once.is_empty() && args.is_empty() && receiver.kind == Kind.Undefined {
+            vm.invocations += 1
+            if vm.mocks[at].empty_count == 0 { vm.mocks[at].empty_start = vm.invocations }
+            vm.mocks[at].empty_count += 1
+            return Value {}
+        }
+        vm.expand_calls(at, line)?
+    }
     for arg in args { vm.charge(arg.text.len(), line)? }
     vm.charge(3 * 64, line)?
     let call = vm.record(Kind.Array, Record { items: args.clone() }, line)?
@@ -438,9 +461,13 @@ fn Machine.mock_assertion(mut vm: Machine, check: MockCheck, target: Value, actu
 
     // Matching cannot run user code. Read single entries from both logs in
     // place, since copying them would make repeated assertions quadratic.
+    if !(check is .Called | .Once | .Times) {
+        vm.expand_calls(actual.index, line)?
+        if (check is .Before | .After) && args[0].is_mock() { vm.expand_calls(args[0].index, line)? }
+    }
     let calls = vm.mocks[actual.index].calls.index
     let results = vm.mocks[actual.index].results.index
-    let count = vm.heap[calls].items.len()
+    let count = vm.heap[calls].items.len() + vm.mocks[actual.index].empty_count
     let ended = vm.heap[results].items.len()
     let pass = match check {
         .Called => count > 0,
@@ -590,4 +617,30 @@ test "hybrid preflight accepts only programs inside the mock subset" {
         let p = parse_file(source, true)?
         assert !mocks_supported(p)
     }
+}
+
+// A history read needs distinct call arrays and result objects. Once a user
+// can hold a reference to the arrays, all future calls update them eagerly.
+fn Machine.expand_calls(mut vm: Machine, at: u64, line: u64) fails { Issue } {
+    let count = vm.mocks[at].empty_count
+    if count == 0 { return }
+    vm.touch_mock(at)
+    vm.spend_steps(count, line)?
+    if count > vm.bytes / 704 { fail Issue { line, message: "BloodJS allocation limit exceeded expanding mock history" } }
+    vm.charge(320 * count, line)?
+    for i in 0..count {
+        let call = vm.record(Kind.Array, Record {}, line)?
+        let entry = Record {}
+        entry.append_field("type", string("return"))
+        entry.append_field("value", Value {})
+        let result = vm.record(Kind.Object, move entry, line)?
+        let order = vm.mocks[at].empty_start + i
+        vm.heap[vm.mocks[at].calls.index].items.push(call.clone())
+        vm.heap[vm.mocks[at].results.index].items.push(result)
+        vm.heap[vm.mocks[at].order.index].items.push(number(order.to_f64()))
+        vm.heap[vm.mocks[at].instances].items.push(Value {})
+        vm.heap[vm.mocks[at].contexts].items.push(Value {})
+        vm.heap[vm.mocks[at].history].set_field("lastCall", call)
+    }
+    vm.mocks[at].empty_count = 0
 }

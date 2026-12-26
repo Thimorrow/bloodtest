@@ -167,6 +167,25 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
         return vm.block(p, id, local)?
     }
     if n.op == "break" || n.op == "continue" { return .Some(Value { kind: if n.op == "break" { Kind.Break } else { Kind.Continue } }) }
+    if n.op == "switch" {
+        let subject = vm.eval_node(p, n.children[0], scope)?
+        let start = n.children.len()
+        for i in 1..n.children.len() {
+            let key = p.nodes[n.children[i]].children[0]
+            if p.nodes[key].op == "noop" { start = i; continue }
+            if subject.same(vm.eval_node(p, key, scope)?, false) { start = i; break }
+        }
+        for i in start..n.children.len() {
+            let arm = p.nodes[n.children[i]]
+            for j in 1..arm.children.len() {
+                if vm.execute(p, arm.children[j], scope)? is .Some(out) {
+                    if out.kind == Kind.Break { return .None }
+                    return .Some(out)
+                }
+            }
+        }
+        return .None
+    }
     if n.op == "try" { return vm.attempt(p, n, scope)? }
     if n.op == "unpack" {
         let value = vm.eval_node(p, n.children[1], scope)?
@@ -187,7 +206,14 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
         let error = vm.eval_node(p, n.children[0], scope)?
         fail Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
     } else if n.op == "stmt" {
-        let _ = vm.eval_node(p, n.children[0], scope)?
+        // A discarded assignment to a lexical name needs neither a reference
+        // nor a second expression frame around the RHS. Keep the step charge.
+        let expr = p.nodes[n.children[0]]
+        if expr.op == "assign" && expr.text == "=" && p.nodes[expr.children[0]].form == Form.Name {
+            vm.tick(expr.line)?
+            let value = vm.eval_node(p, expr.children[1], scope)?
+            vm.store(scope, p.nodes[expr.children[0]].text, value, expr.line)?
+        } else { let _ = vm.eval_node(p, n.children[0], scope)? }
     } else if n.op == "update" {
         let target = vm.reference(p, n.children[0], scope)?
         let old = vm.deref(p, target, scope, line)?.numeric(line)?
@@ -212,6 +238,7 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
         defer vm.leave(header, saved)
         vm.reserve_bindings(p, n.children[0], header)?
         let source = vm.eval_node(p, n.children[1], header)?
+        if source.kind == Kind.Map { source = vm.collection_method(source, "entries", [], line)? }
         let cursor = 0u64
         while true {
             let .Some(item) = vm.next_item(source, mut cursor, line)? else { break }
@@ -347,12 +374,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
             return vm.eval_node(p, n.children[1], scope)?
         }
         let right = vm.eval_node(p, n.children[1], scope)?
-        if (n.text is "<" | ">" | "<=" | ">=") && (left.kind == Kind.Object || right.kind == Kind.Object) {
-            let a = vm.object_primitive(p, left, false, line)?
-            let b = vm.object_primitive(p, right, false, line)?
-            return vm.binary(n.text, a, b, line)?
-        }
-        return vm.binary(n.text, left, right, line)?
+        return vm.operation(p, n.text, left, right, line)?
     }
     if n.form == Form.Method {
         let prop = p.nodes[n.children[0]]
@@ -360,7 +382,15 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
             (n.children.len() == 1 || (n.children.len() == 2 && p.nodes[n.children[1]].op != "spread"))
         let base = vm.eval_node(p, prop.children[0], scope, fills)?
         if base.kind == Kind.Short || (prop.optional && base.nullish()) { return Value { kind: Kind.Short } }
-        if (base.kind is .Number | .String | .Boolean) && prop.op == "get" && prop.text == "toString" && n.children.len() == 1 {
+        if base.kind == Kind.Number && (prop.text is "toFixed" | "toString") {
+            let args = vm.arguments(p, n, scope)?
+            return vm.number_method(base.number, prop.text, args, line)?
+        }
+        if base.kind == Kind.Function && prop.text == "bind" {
+            let args = vm.arguments(p, n, scope)?
+            return vm.bound_function(base, args, line)?
+        }
+        if (base.kind is .String | .Boolean) && prop.op == "get" && prop.text == "toString" && n.children.len() == 1 {
             return string(base.display())
         }
         if p.nodes[prop.children[0]].text == "*super*" && p.nodes[prop.children[0]].op == "id" {
@@ -369,14 +399,14 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
             let args = vm.arguments(p, n, scope)?
             return vm.call(p, method, args, line, false, receiver)?
         }
-        let special = base.kind == Kind.BunPromise || base.kind == Kind.Array || base.kind == Kind.String || base.kind == Kind.Pattern ||
+        let special = base.byte_view() || base.kind == Kind.BunPromise || base.kind == Kind.Array || base.kind == Kind.String || base.kind == Kind.Pattern ||
             base.kind == Kind.Set || base.kind == Kind.Map || base.kind == Kind.Iterator ||
             base.kind == Kind.Date || base.kind == Kind.Url || base.kind == Kind.Params
         let computed = prop.op == "index"
         let method = if computed {
             let key = vm.eval_node(p, prop.children[1], scope)?
             if !key.primitive() { fail Issue { line, message: "Unsupported property key" } }
-            if base.kind == Kind.Url || base.kind == Kind.Params {
+            if base.byte_view() || base.kind == Kind.Url || base.kind == Kind.Params {
                 let name = key.display()
                 let args = vm.arguments(p, n, scope)?
                 defer { args.clear(); vm.argument_pool.push(move args) }
@@ -457,7 +487,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
         // Evaluate the source first. Resolve each target just before reading
         // its element, so earlier writes can affect later keys and values.
         let source = vm.eval_node(p, n.children[1], scope)?
-        if !(source.kind is .Array | .String | .Map | .Set | .Params) {
+        if !(source.kind is .Array | .Bytes | .String | .Map | .Set | .Params) {
             fail Issue { line, message: "Unsupported destructuring source" }
         }
         let cursor = 0u64
@@ -472,7 +502,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
         let target = vm.reference(p, n.children[0], scope)?
         let old = if n.text == "=" { Value {} } else { vm.deref(p, target, scope, line)? }
         let rhs = vm.eval_node(p, n.children[1], scope)?
-        if n.text != "=" { rhs = vm.binary(n.text[0..n.text.len() - 1], old, rhs, line)? }
+        if n.text != "=" { rhs = vm.operation(p, n.text[0..n.text.len() - 1], old, rhs, line)? }
         vm.write_ref(target, rhs, scope, line)?
         return rhs
     }
@@ -581,11 +611,24 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
 }
 
 fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, test_body: bool = false, receiver: Value = Value {}, new_target: Option<u64> = .None) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.kind == Kind.Builtin && (target.text is "node.pipe" | "node.on") {
+        return vm.stream_method(p, receiver, target.text, args, line)?
+    }
     if target.kind == Kind.Class { fail vm.node_error(line, "", "Class constructor cannot be invoked without new")? }
     if target.kind == Kind.Each { return vm.register_table(p, target, args, line)? }
     if target.kind == Kind.Builtin || target.kind == Kind.Matcher { return vm.host_call(p, target, args, line)? }
     if target.kind == Kind.Mock { return vm.call_mock(p, target, args, line, receiver)? }
     if target.kind != Kind.Function { fail Issue { line, message: "${target.display()} is not callable" } }
+    if target.text == "bound" {
+        if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 1
+        defer { vm.depth -= 1 }
+        let saved = vm.heap[target.scope].items.clone()
+        let combined = saved.slice(2, saved.len())
+        vm.charge(64 * (combined.len() + args.len()), line)?
+        for arg in args { combined.push(arg.clone()) }
+        return vm.call(p, saved[0], combined, line, test_body, saved[1])?
+    }
     let f = p.nodes[target.index]
     if f.asynchronous() && !test_body { fail Issue { line, message: "Only test callbacks may be async" } }
     let scope = vm.enter(target.scope, line)?
@@ -620,7 +663,8 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
             next += 1
         } else {
             vm.bind(p, f.children[i], value, scope, true, next)?
-            next += if param.op == "binding" { param.children.len() } else { 1u64 }
+            next += if param.op == "binding" { param.children.len() }
+                else if param.op == "pattern_default" { p.nodes[param.children[0]].children.len() } else { 1u64 }
         }
     }
     // Closures created by a default parameter cannot see body declarations.
@@ -648,11 +692,12 @@ fn Machine.link(vm: Machine, scope: u64, name: str) -> Value {
 }
 
 fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.rng = std.rand.seeded(std.perf.now_ns())
     vm.addresses = Vec.filled<Address>(p.nodes.len(), Address {})
     let global = vm.enter(std.u64.MAX, 0)?
     for name in ["console", "Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "Set", "Map", "Object", "Array",
-        "Promise", "Date", "JSON", "URL", "URLSearchParams", "RegExp", "Symbol", "Function",
-        "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent"] {
+        "ArrayBuffer", "DataView", "Uint8Array", "Promise", "Date", "JSON", "URL", "URLSearchParams", "RegExp", "Symbol", "Function",
+        "parseInt", "parseFloat", "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent"] {
         vm.define(global, name, Slot { value: builtin(name) })?
     }
     vm.define(global, "NaN", Slot { value: number(std.f64.NAN) })?
