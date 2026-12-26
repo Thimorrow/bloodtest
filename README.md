@@ -80,6 +80,8 @@ Use `bloodtest --config .` to discover a local Vitest or Vite configuration and 
 
 Bloodtest reads a static subset of configuration expressions, including local imports, object spreads, `defineConfig`, `mergeConfig`, path helpers and individual environment variable reads. Only use trusted configurations. Setup files run in order before each test file. Supported options include include and exclude patterns, aliases, globals, environment overrides, JSON definitions, hook ordering, timeouts and mock resets. The host still enforces its own execution limits. Test environment values are passed to the VM separately from the compiled code.
 
+The configured loader supports root-relative assets, public directories, CSS module class names with CSS processing disabled, server export conditions and custom extensions. It reads Vite environment files for the selected mode. Variables matching `envPrefix` (by default `VITE_`) and selected values from `loadEnv` can reach the tests. Keep secrets outside those prefixes. Source tests using `import.meta.vitest` require `test.includeSource`.
+
 The compiler recognizes basic React, server-side Svelte and TypeScript path-mapping plugin declarations. It cannot run arbitrary Vite plugins. Unsupported transforms, DOM environments, multi-project runs and global setup stop a configured run. Check stderr for options that do not apply, such as custom reporters and retries. Use `--project` when you need Vitest itself.
 
 | Option | Behavior |

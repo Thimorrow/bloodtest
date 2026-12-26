@@ -20,7 +20,6 @@ import (
 	"sync/atomic"
 
 	"github.com/bmatcuk/doublestar/v4"
-	"github.com/evanw/esbuild/pkg/api"
 )
 
 // Native support for a Vitest configuration, requested with --config. Each
@@ -28,7 +27,9 @@ import (
 // this happens before the first test starts and nothing is retried elsewhere.
 type vitestConfig struct {
 	cwd, root, dir   string
+	env              viteEnv
 	include, exclude []string
+	includeSource    []string
 	settings         vitestSettings
 	serial           bool
 	notes            []string
@@ -37,8 +38,12 @@ type vitestConfig struct {
 
 // Whatever influences the compiled scripts. It belongs to their cache key.
 type vitestCompile struct {
-	Setup []string
-	Alias []aliasRule
+	viteResolve
+	PublicDir   string
+	InlineLimit int
+	UnscopedCSS bool
+	Setup       []string
+	Alias       []aliasRule
 	// Packages that Vitest transforms, so that aliases apply inside them.
 	InlineAll bool
 	Inline    []string
@@ -133,9 +138,11 @@ func readVitest(path, root string) (*vitestConfig, []string, error) {
 	if err != nil {
 		return nil, inputs, fmt.Errorf("%s: %w", path, err)
 	}
-	c := &vitestConfig{cwd: root, root: root}
+	c := &vitestConfig{cwd: root, root: root, env: e.env}
 	r := &settingsReader{config: c, excludes: excludes, older: older}
-	if err := r.read(value); err != nil {
+	err = r.read(value)
+	inputs = append(inputs, c.env.inputs...)
+	if err != nil {
 		return nil, inputs, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, inputs, nil
@@ -209,9 +216,9 @@ func stringList(name string, v any) ([]string, error) {
 
 // These settings only concern servers, builds or the presentation of results.
 var ignoredVite = strings.Fields(`build server preview optimizeDeps logLevel customLogger clearScreen cacheDir
-	publicDir appType worker css html devtools builder future legacy envDir envPrefix`)
+	appType worker css html devtools builder future legacy envDir envPrefix`)
 var ignoredTest = strings.Fields(`name watch ui open uiBase api silent hideSkippedTests logHeapUsage
-	slowTestThreshold printConsoleTrace disableConsoleIntercept css cache forceRerunTriggers
+	slowTestThreshold printConsoleTrace disableConsoleIntercept cache forceRerunTriggers
 	watchTriggerPatterns includeTaskLocation attachmentsDir teardownTimeout maxConcurrency chaiConfig benchmark
 	inspect inspectBrk inspector fsModuleCache vmMemoryLimit environmentOptions update expandSnapshotDiff onStackTrace`)
 
@@ -227,7 +234,7 @@ func (r *settingsReader) read(value any) error {
 	}
 	c := r.config
 	c.settings = vitestSettings{Hooks: "stack", TestTimeout: 5000, HookTimeout: 10000, Defines: map[string]any{},
-		Env: map[string]string{"MODE": "test", "BASE_URL": "/", "DEV": "1", "PROD": "", "SSR": "1", "TEST": "true",
+		Env: map[string]string{"MODE": c.env.activeMode(), "BASE_URL": "/", "DEV": "1", "PROD": "", "SSR": "1", "TEST": "true",
 			"VITEST": "true", "VITEST_MODE": "RUN", "VITEST_POOL_ID": "1", "VITEST_WORKER_ID": "1"}}
 	test, err := section("test", root.get("test"))
 	if err != nil {
@@ -255,6 +262,14 @@ func (r *settingsReader) read(value any) error {
 			}
 		}
 	}
+	c.PublicDir, c.InlineLimit = filepath.Join(c.root, "public"), 4096
+	c.Production = os.Getenv("NODE_ENV") == "production"
+	if c.Production {
+		c.settings.Env["DEV"], c.settings.Env["PROD"] = "", "1"
+	}
+	if err := c.applyEnv(root); err != nil {
+		return err
+	}
 	for _, key := range root.keys {
 		if err := r.vite(key, root.values[key]); err != nil {
 			return err
@@ -279,30 +294,42 @@ func (r *settingsReader) read(value any) error {
 	if err := c.globs(); err != nil {
 		return err
 	}
-	for _, name := range []string{".env", ".env.local", ".env.test", ".env.test.local"} {
-		if data, err := os.ReadFile(filepath.Join(c.root, name)); err == nil && viteVariable.Match(data) {
-			c.notes = append(c.notes, "the VITE_ variables of "+name+" (list them in test.env)")
-		}
-	}
 	return r.aliases(root, test)
 }
-
-var viteVariable = regexp.MustCompile(`(?m)^\s*(?:export\s+)?VITE_`)
 
 func (r *settingsReader) vite(key string, v any) error {
 	c := r.config
 	switch {
 	case key == "test" || key == "root" || v == nil:
 		return nil
+	case key == "publicDir":
+		if v == false {
+			c.PublicDir = ""
+			return nil
+		}
+		if path, ok := v.(string); ok {
+			c.PublicDir = realPath(absolute(c.root, path))
+			return nil
+		}
+	case key == "build":
+		if build, ok := v.(*object); ok && build.get("assetsInlineLimit") != nil {
+			n, ok := build.get("assetsInlineLimit").(float64)
+			if !ok || n < 0 || n > 1<<53 {
+				return unsupported("build.assetsInlineLimit", build.get("assetsInlineLimit"))
+			}
+			c.InlineLimit = int(n)
+		}
+		return nil
 	case slices.Contains(ignoredVite, key):
 		return nil
 	case key == "base":
-		if base, ok := v.(string); ok {
-			c.settings.Env["BASE_URL"] = base
+		// Vitest serves tests from /, even if the Vite build has another base.
+		if _, ok := v.(string); ok {
 			return nil
 		}
 	case key == "mode":
-		if v == "test" {
+		// Vitest selects test mode before loading a Vite configuration.
+		if _, ok := v.(string); ok {
 			return nil
 		}
 	case key == "plugins":
@@ -315,6 +342,12 @@ func (r *settingsReader) vite(key string, v any) error {
 		for _, name := range ssr.keys {
 			option := ssr.get(name)
 			if off(option) {
+				continue
+			}
+			if name == "resolve" {
+				if err := r.resolve("ssr.resolve", option); err != nil {
+					return err
+				}
 				continue
 			}
 			if name != "noExternal" {
@@ -332,21 +365,7 @@ func (r *settingsReader) vite(key string, v any) error {
 	case key == "define":
 		return r.defines(v)
 	case key == "resolve":
-		resolve, err := section(key, v)
-		if err != nil {
-			return err
-		}
-		for _, name := range resolve.keys {
-			option := resolve.values[name]
-			switch {
-			case name == "alias" || off(option):
-			case name == "tsconfigPaths" && option == true:
-				c.Tsconfig = true
-			default:
-				return unsupported("resolve."+name, option)
-			}
-		}
-		return nil
+		return r.resolve(key, v)
 	case key == "esbuild" || key == "oxc":
 		o, err := section(key, v)
 		if err != nil {
@@ -468,12 +487,43 @@ func (r *settingsReader) test(key string, v any) error {
 	switch key {
 	case "root", "alias": // Handled with the root directory and resolve.alias.
 		return nil
+	case "css":
+		if v == false {
+			return nil
+		}
+		css, err := section(name, v)
+		if err != nil {
+			return unsupported(name, v)
+		}
+		for _, k := range css.keys {
+			if k == "exclude" {
+				continue
+			}
+			if k != "modules" {
+				if !off(css.get(k)) {
+					return unsupported(name+"."+k, css.get(k))
+				}
+				continue
+			}
+			m, err := section(name+".modules", css.get(k))
+			if err != nil {
+				return err
+			}
+			for _, prop := range m.keys {
+				opt := m.get(prop)
+				if prop != "classNameStrategy" || (opt != "stable" && opt != "non-scoped") {
+					return unsupported(name+".modules."+prop, opt)
+				}
+				c.UnscopedCSS = opt == "non-scoped"
+			}
+		}
+		return nil
 	case "environment":
 		if v == "node" {
 			return nil
 		}
 		return fmt.Errorf("%s %s is unsupported by the native engine. Only \"node\" is available. %s", name, describe(v), useVitest)
-	case "include", "exclude":
+	case "include", "exclude", "includeSource":
 		list, err := stringList(name, v)
 		if err != nil {
 			return err
@@ -481,7 +531,9 @@ func (r *settingsReader) test(key string, v any) error {
 		if list == nil {
 			list = []string{}
 		}
-		if key == "include" {
+		if key == "includeSource" {
+			c.includeSource = list
+		} else if key == "include" {
 			c.include = list
 		} else {
 			c.exclude = list
@@ -995,29 +1047,6 @@ func (c *vitestConfig) alias(importer, spec string) string {
 	return spec
 }
 
-// The bundler applies aliases before anything else looks at an import.
-func (c *vitestConfig) aliasPlugin() api.Plugin {
-	type resolved struct{}
-	return api.Plugin{Name: "alias", Setup: func(build api.PluginBuild) {
-		build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
-			if _, again := a.PluginData.(resolved); again || a.Namespace != "file" ||
-				a.Kind != api.ResolveJSImportStatement && a.Kind != api.ResolveJSDynamicImport {
-				return api.OnResolveResult{}, nil
-			}
-			target := c.alias(a.Importer, a.Path)
-			if target == a.Path {
-				return api.OnResolveResult{}, nil
-			}
-			if isFramework(target) {
-				return api.OnResolveResult{Path: target, External: true}, nil
-			}
-			r := build.Resolve(target, api.ResolveOptions{ResolveDir: a.ResolveDir, Importer: a.Importer,
-				Namespace: a.Namespace, Kind: a.Kind, PluginData: resolved{}})
-			return api.OnResolveResult{Path: r.Path, External: r.External, Namespace: r.Namespace, Errors: r.Errors, Warnings: r.Warnings}, nil
-		})
-	}}
-}
-
 // The native module wrapper has the test API of several frameworks in scope.
 // Vitest has globals instead, and only on request. A setup file can also
 // assign its own, such as globalThis.jest = vi.
@@ -1028,7 +1057,6 @@ var vitestScope = func() map[string]string {
 		names[name] = "globalThis." + name
 	}
 	names["import.meta.env"] = "globalThis.__vitest_env__"
-	names["import.meta.vitest"] = "undefined" // Set only for tests within sources.
 	return names
 }()
 
@@ -1078,16 +1106,28 @@ func (c *vitestConfig) foreignEnvironment(src []byte) string {
 	return ""
 }
 
+// A source module can be a test in one isolated VM and a normal dependency
+// in another. Access the test API lazily and only in the actual entry. Leave
+// import.meta.vitest undefined in the bundler's defines so that esbuild's
+// import.meta warning selects the per-file loader for such graphs.
+func sourceGlobal(path string) string {
+	return fmt.Sprintf("__bloodtest_vitest_%x", sha256.Sum256([]byte(path)))
+}
+
 // The module loader has a generated module in slot zero. See main.blood.
 const setupEntry = "bloodtest:setup:"
 
 func (c *vitestConfig) setupModule(file string) result {
 	imports, _ := json.Marshal(c.sources([]string{file}))
-	return result{code: c.entrySource(file), info: string(imports), ok: true}
+	code := "Object.defineProperty(globalThis," + quoteJS(sourceGlobal(file)) + ",{get:()=>require(\"vitest\")});" + c.entrySource(file)
+	return result{code: code, info: string(imports), ok: true}
 }
 
-func (c *vitestCompile) key() string {
-	data, _ := json.Marshal(c)
+func (c *vitestConfig) key() string {
+	data, _ := json.Marshal(struct {
+		Root string
+		vitestCompile
+	}{c.root, c.vitestCompile})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
@@ -1170,6 +1210,13 @@ func (c *vitestConfig) globs() error {
 		}
 		exclude[i] = p
 	}
+	for i, pattern := range c.includeSource {
+		p, err := convertGlob(pattern)
+		if err != nil {
+			return fmt.Errorf("test.includeSource: %w", err)
+		}
+		c.includeSource[i] = p
+	}
 	c.include, c.exclude = include, exclude
 	return nil
 }
@@ -1217,7 +1264,19 @@ func (c *vitestConfig) discover() ([]string, error) {
 				if err := walk(path, name, parents); err != nil {
 					return err
 				}
-			case mode.IsRegular() && matches(c.include, name):
+			case mode.IsRegular():
+				if !matches(c.include, name) {
+					if !matches(c.includeSource, name) {
+						continue
+					}
+					data, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					if !strings.Contains(string(data), "import.meta.vitest") {
+						continue
+					}
+				}
 				real, err := filepath.EvalSymlinks(path)
 				if err != nil {
 					return err
@@ -1244,7 +1303,7 @@ func (c *vitestConfig) selectFiles(roots []string) ([]string, error) {
 		return nil, err
 	}
 	if len(files) == 0 {
-		return nil, fmt.Errorf("no test files in %s match test.include", c.dir)
+		return nil, fmt.Errorf("no test files in %s match test.include or test.includeSource", c.dir)
 	}
 	if len(roots) == 0 {
 		return files, nil

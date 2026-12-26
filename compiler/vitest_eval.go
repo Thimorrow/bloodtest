@@ -92,6 +92,8 @@ func describe(v any) string {
 		return "a function"
 	case plugin:
 		return "the plugin " + v.name
+	case configEnv:
+		return "unprefixed loadEnv as a whole. Read single variables instead"
 	case hostEnv:
 		return "process.env as a whole. Read single variables instead"
 	case *object:
@@ -137,6 +139,7 @@ func (e *env) lookup(name string) (func() any, bool) {
 }
 
 type evaluator struct {
+	env     viteEnv
 	cwd     string
 	modules map[string]*object
 	depth   int
@@ -677,6 +680,14 @@ func (e *evaluator) member(base any, key string, opaque unknown) any {
 		return base
 	case *object:
 		return base.get(key)
+	case configEnv:
+		if v := hostVariable(key); v != nil {
+			return v
+		}
+		if v, ok := base.files[key]; ok {
+			return v
+		}
+		return nil
 	case hostEnv:
 		return hostVariable(key)
 	case fileURL:
@@ -1052,6 +1063,7 @@ func (e *evaluator) module(name string, excludes []any) *object {
 		m.set("mergeConfig", builtin(mergeConfig))
 		if name == "vite" {
 			m.set("normalizePath", m.get("defineConfig"))
+			m.set("loadEnv", builtin(e.loadEnv))
 			break
 		}
 		m.set("defineProject", builtin(firstArg))
@@ -1352,7 +1364,7 @@ func (e *evaluator) program(code []byte, excludes []any) (any, error) {
 	value := exported()
 	if fn, ok := value.(*closure); ok {
 		arg := newObject()
-		arg.set("mode", "test")
+		arg.set("mode", e.env.activeMode())
 		arg.set("command", "serve")
 		arg.set("isSsrBuild", false)
 		arg.set("isPreview", false)

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Extended native Vite configuration with environment files, assets, CSS module names, package resolution options and in-source tests.
 - Added bounded JSON parsing and serialization, UTC dates and distinct error types to BloodJS. Fixed argument storage for the JavaScriptCore bootstrap.
 - Added synchronous Vitest mock functions, call order and argument checks, and return matchers to the standalone interpreter.
 - Added native Node events, in-memory streams, process ticks and more Buffer operations. Expanded POSIX path support in the standalone interpreter.

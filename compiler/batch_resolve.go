@@ -15,6 +15,22 @@ import (
 // the targets: the compiler only needs paths here, never their source code.
 // A missing package or unfamiliar edge falls back to the ordinary resolver.
 func resolveBatch(keys []cacheKey) map[cacheKey]string {
+	config := vitest.Load()
+	if config != nil {
+		// Local paths and query imports use the configured file resolver.
+		// A missing one must not disable the package scan for all peers.
+		var packages []cacheKey
+		for _, key := range keys {
+			name, _ := packageRequest(key.input)
+			if strings.HasPrefix(name, ".") || filepath.IsAbs(name) || strings.Contains(name, "?") {
+				continue
+			}
+			if _, suffix := config.fileRequest(name); suffix == "" {
+				packages = append(packages, key)
+			}
+		}
+		keys = packages
+	}
 	if len(keys) < 4 {
 		return nil
 	}
@@ -41,7 +57,7 @@ func resolveBatch(keys []cacheKey) map[cacheKey]string {
 			if kind == api.ResolveJSRequireCall {
 				source = "require(" + string(encoded) + ")"
 			}
-			return api.OnLoadResult{ResolveDir: key.path, Contents: &source, Loader: api.LoaderJS}, nil
+			return api.OnLoadResult{ResolveDir: config.resolveDir(key.path, name), Contents: &source, Loader: api.LoaderJS}, nil
 		})
 		build.OnLoad(api.OnLoadOptions{Filter: ".*", Namespace: "file"}, func(api.OnLoadArgs) (api.OnLoadResult, error) {
 			empty := ""
@@ -54,8 +70,8 @@ func resolveBatch(keys []cacheKey) map[cacheKey]string {
 		EntryPoints: probes, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", Platform: api.PlatformNeutral,
 		MainFields: []string{"module", "main"}, LogLevel: api.LogLevelSilent,
-		TsconfigRaw: vitest.Load().tsconfig(),
-		Plugins:     []api.Plugin{plugin},
+		TsconfigRaw: config.tsconfig(), Conditions: config.conditions(), ResolveExtensions: config.extensions(),
+		Plugins: []api.Plugin{plugin},
 	})
 	var meta struct {
 		Inputs map[string]struct {

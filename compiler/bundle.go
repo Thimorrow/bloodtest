@@ -246,8 +246,8 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 	points := make([]api.EntryPoint, len(entries))
 	plugins := []api.Plugin{assetPlugin, sveltePlugin}
 	config := vitest.Load()
-	if config.hasAlias() {
-		plugins = append([]api.Plugin{config.aliasPlugin()}, plugins...)
+	if config != nil {
+		plugins = append([]api.Plugin{config.resolvePlugin()}, plugins...)
 	}
 	for i, entry := range entries {
 		if config != nil || strings.Contains(entry, "\n") {
@@ -265,7 +265,7 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 		EntryPointsAdvanced: points, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", TsconfigRaw: "{}",
 		KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral, MainFields: []string{"module", "main"},
-		External: frameworks, Define: config.scope(nil),
+		External: frameworks, Define: config.scope(nil), Conditions: config.conditions(), ResolveExtensions: config.extensions(),
 		// Drop unused functions, but keep every module with side effects.
 		TreeShaking: api.TreeShakingTrue, IgnoreAnnotations: true,
 		// JavaScriptCore stores ASCII sources in half the space.
@@ -414,7 +414,7 @@ func (g *inputGraph) module(name string) *inputModule {
 }
 
 func (m *inputModule) read() {
-	if strings.HasPrefix(m.name, rawNamespace+":/") {
+	if strings.HasPrefix(m.name, rawNamespace+":/") || strings.HasPrefix(m.name, viteAssetNamespace+":/") {
 		// The asset plugin already read this file. DOM directives and
 		// CommonJS markers inside the returned text are just data.
 		m.readable = true
@@ -452,6 +452,13 @@ func (g *inputGraph) check(m *inputModule) bool {
 	var dir string
 	if g.index != nil {
 		path := "/" + m.name
+		if file, ok := strings.CutPrefix(m.name, viteAssetNamespace+":"); ok {
+			file = file[:len(file)-4]
+			g.probe(m, file)
+			g.probe(m, filepath.Dir(file))
+			m.supported = true
+			return true
+		}
 		if raw, ok := strings.CutPrefix(m.name, rawNamespace+":"); ok {
 			g.probe(m, raw)
 			g.probe(m, filepath.Dir(raw))
@@ -490,7 +497,7 @@ func (g *inputGraph) check(m *inputModule) bool {
 			if imp.Kind == "import-statement" {
 				spec = vitest.Load().alias("/"+m.name, spec)
 			}
-			g.probeImport(m, dir, spec)
+			g.probeImport(m, vitest.Load().resolveDir(dir, spec), spec)
 		}
 		m.imports = append(m.imports, target)
 	}
@@ -576,6 +583,15 @@ func (b *bundleBatch) build(entry string) *bundle {
 // probeImport records where a new file or package could take precedence.
 func (g *inputGraph) probeImport(m *inputModule, dir, spec string) {
 	if strings.HasPrefix(spec, "/") {
+		if c := vitest.Load(); c != nil && !within(c.root, spec) {
+			// A later public file takes precedence over a root-relative
+			// asset, even if neither the importer nor the old target changed.
+			name, _, _ := strings.Cut(spec, "?")
+			if c.PublicDir != "" {
+				g.probe(m, filepath.Join(c.PublicDir, name))
+			}
+			g.probe(m, filepath.Dir(filepath.Join(c.root, name)))
+		}
 		g.probe(m, filepath.Dir(spec))
 		return
 	}

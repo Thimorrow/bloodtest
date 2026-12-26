@@ -80,6 +80,16 @@ func diagnostics(messages []api.Message) result {
 }
 
 func transform(path, src string) result {
+	if c := vitest.Load(); c != nil && len(path) >= 4 && path[len(path)-4] == '?' {
+		switch suffix := path[len(path)-4:]; suffix {
+		case "?url", "?raw", "?css", "?str", "?inl", "?ext":
+			code, err := c.assetModule(path[:len(path)-4], suffix, src)
+			if err != nil {
+				return result{info: err.Error()}
+			}
+			return module([]byte(code), "[]")
+		}
+	}
 	if strings.HasSuffix(path, "?raw") || strings.HasSuffix(path, "?url") {
 		return module([]byte("module.exports = "+quoteJS(src)+";"), "[]")
 	}
@@ -114,6 +124,11 @@ func transform(path, src string) result {
 		}
 		u := url.URL{Scheme: "file", Path: path}
 		define["import.meta.url"] = quoteJS(u.String())
+		define["import.meta.dirname"] = quoteJS(filepath.Dir(path))
+		define["import.meta.filename"] = quoteJS(path)
+		if vitest.Load() != nil {
+			define["import.meta.vitest"] = "globalThis." + sourceGlobal(path)
+		}
 	}
 	if strings.Contains(src, "__dirname") || strings.Contains(src, "__filename") {
 		if define == nil {
@@ -252,6 +267,7 @@ func bt_package(base, name *C.char) *C.char {
 }
 
 type packageResolver struct {
+	config  *vitestConfig
 	ctx     api.BuildContext
 	resolve func(string, api.ResolveOptions) api.ResolveResult
 }
@@ -265,14 +281,14 @@ func newPackageResolverFor(config *vitestConfig) packageResolver {
 	// compile a dummy entry point or retain filesystem state across edits.
 	var resolve func(string, api.ResolveOptions) api.ResolveResult
 	ctx, err := api.Context(api.BuildOptions{
-		Bundle: true, TsconfigRaw: config.tsconfig(),
+		Bundle: true, TsconfigRaw: config.tsconfig(), Conditions: config.conditions(), ResolveExtensions: config.extensions(),
 		Platform: api.PlatformNeutral, MainFields: []string{"module", "main"}, LogLevel: api.LogLevelSilent,
 		Plugins: []api.Plugin{{Name: "resolve", Setup: func(build api.PluginBuild) { resolve = build.Resolve }}},
 	})
 	if err != nil {
 		return packageResolver{}
 	}
-	return packageResolver{ctx, resolve}
+	return packageResolver{config, ctx, resolve}
 }
 
 func (p packageResolver) close() {
@@ -292,17 +308,25 @@ func (p packageResolver) lookup(dir, spec string) string {
 		return ""
 	}
 	name, kind := packageRequest(spec)
+	dir = p.config.resolveDir(dir, name)
+	name, suffix := p.config.fileRequest(name)
+	if p.config != nil && strings.Contains(name, "?") {
+		return ""
+	}
+	if file := p.config.localFile(dir, name); file != "" {
+		return file + suffix
+	}
 	// React's web-streams server entry runs without Node's async_hooks
 	// and stream implementations. Prefer it when the package exports it.
-	if name == "react-dom/server" {
+	if name == "react-dom/server" && suffix == "" {
 		edge := p.resolve("react-dom/server.edge", api.ResolveOptions{ResolveDir: dir, Kind: kind})
 		if len(edge.Errors) == 0 && !edge.External && edge.Namespace == "file" {
 			return edge.Path
 		}
 	}
 	r := p.resolve(name, api.ResolveOptions{ResolveDir: dir, Kind: kind})
-	if len(r.Errors) != 0 || r.External || r.Namespace != "file" {
+	if len(r.Errors) != 0 || r.External || r.Namespace != "file" || p.config != nil && r.Suffix != "" {
 		return ""
 	}
-	return r.Path
+	return r.Path + suffix
 }

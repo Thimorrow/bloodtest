@@ -423,7 +423,8 @@ class VitestConfig(unittest.TestCase):
         self.write(".env", "VITE_KEY=1\n")
         self.write("vitest.config.ts", "export default { test: { retry: 2, reporters: ['junit'], coverage: { provider: 'v8' } } }")
         report = self.check(passed=1)
-        for name in ("test.retry", "test.reporters", ".env"):
+        self.assertNotIn(".env", report["stderr"])
+        for name in ("test.retry", "test.reporters"):
             self.assertIn(name, report["stderr"])
         self.assertNotIn("coverage", report["stderr"])
 
