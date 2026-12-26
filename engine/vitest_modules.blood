@@ -1,0 +1,135 @@
+namespace bloodjs
+
+// Only a directly imported vi in a test entry can register static mocks.
+// Move the declarations into a real module scope before linking the graph.
+// The factory is a closure there, called only when its target is imported.
+struct Factory { prelude: u64, local: str, keys: Vec<str>, line: u64 }
+
+priv fn factory_keys(nodes: Vec<Node>, id: u64) -> Vec<str> fails { Issue } {
+    let f = nodes[id]
+    let bad = Issue { line: f.line, message: "vi.mock requires a synchronous zero-argument factory returning an object literal" }
+    if !f.function_node() || f.asynchronous() || f.children.len() != 1 { fail bad }
+    let body = nodes[f.children[0]]
+    if body.children.len() != 1 { fail bad }
+    let result = nodes[body.children[0]]
+    if result.op != "return" || result.children.len() != 1 { fail bad }
+    let object = nodes[result.children[0]]
+    if object.form != Form.Fields || object.children.len() > 512 { fail bad }
+    let keys: Vec<str> = []
+    for field in object.children {
+        let key = nodes[field].text
+        if key.is_empty() || key == "then" { fail bad }
+        keys.push(key.clone())
+    }
+    keys
+}
+
+fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } fails { Issue } {
+    let api = for imp in m.imports {
+        if imp.source == "vitest" && imp.name == "vi" { break imp.clone() }
+    } else { return }
+    let index = loader.program.modules.len()
+    let prelude = Module { path: m.path.clone(), body: 0, imports: [api.clone()], exports: [], uses_url: m.uses_url }
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    let body = loader.program.nodes[m.body].children.clone()
+    for id in body {
+        let stmt = loader.program.nodes[id]
+        after.push(id)
+        if !(stmt.op is "stmt" | "const" | "unpack") || stmt.children.is_empty() { continue }
+        let call_id = stmt.children[stmt.children.len() - 1]
+        let call = loader.program.nodes[call_id]
+        if call.op != "call" || call.optional { continue }
+        let member = loader.program.nodes[call.children[0]]
+        if member.op != "get" || member.optional || !(member.text is "mock" | "hoisted") { continue }
+        let base = loader.program.nodes[member.children[0]]
+        if base.op != "id" || base.text != api.local { continue }
+        let line = call.line
+        let _ = after.pop() ?? fail vite_error("Invalid mock statement")
+        if member.text == "hoisted" {
+            if call.children.len() != 2 || !loader.program.nodes[call.children[1]].function_node() ||
+                loader.program.nodes[call.children[1]].asynchronous() || (stmt.op == "unpack" && stmt.text != "const") {
+                fail Issue { line, message: "Expected a synchronous vi.hoisted callback" }
+            }
+            for name in declared_names(loader.program.nodes, id) {
+                prelude.exports.push(Export { name: name.clone(), local: name.clone(), line })
+                m.imports.push(Binding { source: "*prelude*", name: name.clone(), local: name.clone(), index })
+            }
+            let callback = call.children[1]
+            loader.program.nodes[call_id] = Node { op: "call", children: [callback], line }
+            before.push(id)
+            continue
+        }
+        if stmt.op != "stmt" || call.children.len() != 3 || loader.program.nodes[call.children[1]].op != "str" {
+            fail Issue { line, message: "vi.mock requires a literal module and a factory" }
+        }
+        let spec = loader.program.nodes[call.children[1]].text.clone()
+        if host_module(spec) { fail Issue { line, message: "Cannot mock a host module" } }
+        let target = loader.resolve_import(m.path, spec)?
+        if loader.done.contains(target) || loader.active.contains(target) || loader.factories.contains(target) {
+            fail Issue { line, message: "Duplicate or already loaded vi.mock target '$spec'" }
+        }
+        let factory = call.children[2]
+        let keys = factory_keys(loader.program.nodes, factory)?
+        let local = "*factory$id"
+        loader.factories.insert(target, Factory { prelude: index, local: local.clone(), keys, line })
+        prelude.exports.push(Export { name: local.clone(), local: local.clone(), line })
+        before.push(loader.program.nodes.len())
+        loader.program.nodes.push(Node { op: "const", text: local, children: [factory], line })
+    }
+    if before.is_empty() { return }
+    loader.program.nodes[m.body].children = after
+    prelude.body = loader.program.nodes.len()
+    loader.program.nodes.push(Node { op: "block", children: before })
+    loader.link(mut prelude)?
+    loader.program.modules.push(prelude)
+}
+
+fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 fails { Issue } {
+    let line = factory.line
+    let nodes = loader.program.nodes.len()
+    if nodes + 4 + 3 * factory.keys.len() > 500000 || loader.done.len() >= 512 { fail vite_error("Mock graph too large") }
+    let imp = Binding { source: "*prelude*", name: factory.local.clone(), local: "*fn", index: factory.prelude }
+    let m = Module { path: path.clone(), body: 0, imports: [imp], exports: [] }
+    let body: Vec<u64> = [nodes + 2]
+    loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*fn", line })
+    loader.program.nodes.push(Node { op: "call", children: [nodes], line })
+    loader.program.nodes.push(Node { op: "const", text: "*result", children: [nodes + 1], line })
+    for name in factory.keys {
+        let at = loader.program.nodes.len()
+        let local = "*export$at"
+        loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*result", line })
+        loader.program.nodes.push(Node { op: "get", form: Form.Member, text: name.clone(), children: [at], line })
+        loader.program.nodes.push(Node { op: "const", text: local.clone(), children: [at + 1], line })
+        m.exports.push(Export { name: name.clone(), local, line })
+        body.push(at + 2)
+    }
+    m.body = loader.program.nodes.len()
+    loader.program.nodes.push(Node { op: "block", children: body, line })
+    loader.link(mut m)?
+    let index = loader.program.modules.len()
+    loader.program.modules.push(m)
+    loader.done.insert(path.clone(), index)
+    index
+}
+
+// An already static import has no deferred initializer. Reuse its canonical
+// namespace on a direct await instead of eagerly executing new dependencies.
+fn Module.link_awaits(mut m: Module, mut nodes: Vec<Node>, configured: bool) {
+    if !configured && !(for imp in m.imports { if imp.source == "vitest" { break true } } else { false }) { return }
+    let linked = Set.new<str>()
+    for imp in m.imports { if !host_module(imp.source) { let _ = linked.insert(imp.source.clone()) } }
+    let names = Map.new<str, str>()
+    for node in mut nodes {
+        if node.op != "dynamic_import" || !linked.contains(node.text) { continue }
+        let local = if names.get_cloned(node.text) is .Some(name) { name.clone() }
+        else {
+            let name = "*await${names.len()}"
+            m.imports.push(Binding { source: node.text.clone(), index: std.u64.MAX, name: "*", local: name.clone() })
+            names.insert(node.text.clone(), name.clone())
+            name
+        }
+        node.op = "linked_import"
+        node.text = local
+    }
+}

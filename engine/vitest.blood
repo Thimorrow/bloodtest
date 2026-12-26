@@ -1,0 +1,119 @@
+namespace bloodjs
+
+// Keep wall time separate from scheduler time: setSystemTime changes the
+// clock observed by JS without moving any outstanding deadline.
+struct VirtualClock {
+    active: bool = false,
+    elapsed: u64 = 0,
+    epoch: f64 = 0.0,
+    events: MochaEvents = MochaEvents {},
+}
+
+fn virtual_api(key: str) -> bool {
+    key is "useFakeTimers" | "useRealTimers" | "isFakeTimers" | "advanceTimersByTime" |
+        "setSystemTime" | "getTimerCount" | "clearAllTimers" | "runAllTimers"
+}
+
+fn Machine.virtual_timer(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if !vm.clock.active { fail Issue { line, message: "Use vi.useFakeTimers() before scheduling timers" } }
+    if name == "timer.clearTimeout" {
+        if args.is_empty() || args[0].kind != Kind.Number { return Value {} }
+        vm.spend_steps(vm.clock.events.timers.len(), line)?
+        for i in 0..vm.clock.events.timers.len() {
+            if vm.clock.events.timers[i].id.to_f64() == args[0].number {
+                let _ = vm.clock.events.timers.swap_remove(i) ?? return Value {}
+                break
+            }
+        }
+        return Value {}
+    }
+    if args.is_empty() || !args[0].callable() { fail Issue { line, message: "Expected a synchronous timer callback" } }
+    if vm.clock.events.timers.len() >= 4096 { fail Issue { line, message: "Virtual timer queue limit exceeded" } }
+    let delay = if args.len() < 2 { 0.0 } else { args[1].numeric(line)? }
+    if !delay.is_finite() || delay < 0.0 || delay > 2147483647.0 { fail Issue { line, message: "Unsupported timer delay" } }
+    let wait = if delay < 1.0 && vm.clock.events.dispatching { 1u64 } else { delay.trunc().to_u64() }
+    let at = vm.clock.elapsed + wait
+    let first = std.num.min(2u64, args.len())
+    vm.charge(192 + 72 * (args.len() - first), line)?
+    vm.clock.events.next += 1
+    let id = vm.clock.events.next
+    vm.clock.events.timers.push(MochaTimer { id, at, callback: args[0].clone(), args: args.slice(first, args.len()) })
+    vm.escaped = true
+    number(id.to_f64())
+}
+
+fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let one = name is "vi.setSystemTime" | "vi.advanceTimersByTime"
+    if args.len() != (if one { 1u64 } else { 0u64 }) { fail Issue { line, message: "Unsupported arguments to $name" } }
+    if name == "vi.isFakeTimers" { return boolean(vm.clock.active) }
+    if name == "vi.useFakeTimers" || name == "vi.useRealTimers" {
+        if vm.clock.events.dispatching { fail Issue { line, message: "Cannot replace a running clock" } }
+        if name == "vi.useFakeTimers" && !vm.clock.active {
+            vm.clock.epoch = (std.sys.Clock.wall().ns / 1000000).to_f64()
+            vm.clock.elapsed = 0
+            vm.clock.active = true
+        } else if name == "vi.useRealTimers" {
+            vm.clock.events.timers.clear()
+            vm.clock.active = false
+        }
+        return builtin("vi")
+    }
+    if !vm.clock.active { fail Issue { line, message: "$name requires vi.useFakeTimers()" } }
+    if name == "vi.getTimerCount" { return number(vm.clock.events.timers.len().to_f64()) }
+    if name == "vi.clearAllTimers" { vm.clock.events.timers.clear(); return builtin("vi") }
+    if name == "vi.setSystemTime" {
+        let time = if args[0].kind == Kind.Date { args[0].number } else { vm.new_date(args, line)?.number }
+        if !time.is_finite() { fail Issue { line, message: "Invalid system time" } }
+        vm.clock.epoch = time - vm.clock.elapsed.to_f64()
+        return builtin("vi")
+    }
+    if vm.clock.events.dispatching { fail Issue { line, message: "Nested timer advancement is unsupported" } }
+    let all = name == "vi.runAllTimers"
+    let delta = if all { 0.0 } else { args[0].numeric(line)? }
+    if !delta.is_finite() || delta < 0.0 || delta > 2147483647.0 || delta != delta.trunc() {
+        fail Issue { line, message: "Expected a nonnegative integer timer advance" }
+    }
+    let end = vm.clock.elapsed + delta.to_u64()
+    vm.clock.events.dispatching = true
+    defer { vm.clock.events.dispatching = false }
+    let count = 0u64
+    while !vm.clock.events.timers.is_empty() {
+        vm.spend_steps(vm.clock.events.timers.len(), line)?
+        let i = vm.clock.events.earliest()
+        if !all && vm.clock.events.timers[i].at > end { break }
+        if count == 10000 { fail Issue { line, message: "Virtual timer execution limit exceeded" } }
+        count += 1
+        let job = vm.clock.events.timers.swap_remove(i) ?? fail Issue { line, message: "Invalid timer queue" }
+        vm.clock.elapsed = job.at
+        let _ = vm.call(p, job.callback, job.args, line)?
+    }
+    if !all { vm.clock.elapsed = end }
+    builtin("vi")
+}
+
+// Compare an existing string snapshot. Preserve payload whitespace and
+// remove only the indentation shared by every nonempty snapshot line.
+fn Machine.inline_snapshot(mut vm: Machine, actual: Value, expected: Value, negated: bool, line: u64) -> bool fails { Issue } {
+    if actual.kind != Kind.String || expected.kind != Kind.String || negated {
+        fail Issue { line, message: "Expected a positive inline string snapshot" }
+    }
+    let size = expected.text.len() + actual.text.len()
+    vm.charge(size * 3, line)?
+    vm.spend_steps(size, line)?
+    let rendered = actual.text.replace("\r\n", "\n").replace("\r", "\n")
+    let quoted = "\"$rendered\""
+    if !expected.text.starts_with("\n") { return expected.text == quoted }
+    if expected.text.len() > 65536 { fail Issue { line, message: "Inline snapshot limit exceeded" } }
+    let lines = expected.text.split("\n")
+    if lines.len() < 3 || !lines[lines.len() - 1].trim().is_empty() { return false }
+    let indent = lines[1].len() - lines[1].trim_start().len()
+    let prefix = lines[1][0..indent]
+    let text = ""
+    for i in 1..lines.len() - 1 {
+        if i > 1 { text.push("\n") }
+        if lines[i].is_empty() { continue }
+        if !lines[i].starts_with(prefix) { return false }
+        text.push(lines[i][indent..lines[i].len()])
+    }
+    text == quoted
+}

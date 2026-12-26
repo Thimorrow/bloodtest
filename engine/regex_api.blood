@@ -5,12 +5,21 @@ namespace bloodjs
 priv fn constructor_pattern(raw: str, line: u64) -> str fails { Issue } {
     if raw.is_empty() { return "(?:)" }
     if raw.len() > 4096 { fail Issue { line, message: "Regular expression too long" } }
-    if !raw.is_ascii() { fail Issue { line, message: "Regular expression patterns require ASCII" } }
+
     let out = ""
     let bracket = false
     let escaped = false
-    for i in 0..raw.len() {
+    let i = 0u64
+    while i < raw.len() {
+        let ch = std.text.decode_char(raw, i)
         let c = raw.byte(i)
+        i += ch.len
+        if c >= 128 {
+            if ch.c == 0x2028 || ch.c == 0x2029 { fail Issue { line, message: "Unsupported pattern line separator" } }
+            out.push_char(ch.c)
+            escaped = false
+            continue
+        }
         if c == '\n' || c == '\r' {
             if !escaped { out.push("\\") }
             out.push(if c == '\n' { "n" } else { "r" })
@@ -51,7 +60,7 @@ fn Machine.new_pattern(mut vm: Machine, args: Vec<Value>, construct: bool, line:
 fn Machine.pattern_code(mut vm: Machine, re: Value, line: u64) -> RegexCode fails { Issue } {
     let code = compile_pattern(re.text, line, re.flags)?
     vm.spend_steps(code.work + re.text.len(), line)?
-    if code.steps.len() * 64 > vm.bytes { fail Issue { line, message: "Regular expression allocation limit exceeded" } }
+    if code.steps.len() * 96 > vm.bytes { fail Issue { line, message: "Regular expression allocation limit exceeded" } }
     code
 }
 
@@ -66,7 +75,7 @@ fn Machine.capture(mut vm: Machine, doc: RegexText, slots: Vec<u64>, group: u64,
     Value { kind: Kind.String, text: doc.text[a..b].clone() }
 }
 
-priv fn Machine.match_array(mut vm: Machine, doc: RegexText, slots: Vec<u64>, code: RegexCode, line: u64) -> Value fails { Issue } {
+fn Machine.captures(mut vm: Machine, doc: RegexText, slots: Vec<u64>, code: RegexCode, line: u64) -> (Record, Value) fails { Issue } {
     let data = Record { items: Vec.with_capacity<Value>(code.names.len()) }
     let named = Record {}
     for i in 0..code.names.len() {
@@ -78,9 +87,15 @@ priv fn Machine.match_array(mut vm: Machine, doc: RegexText, slots: Vec<u64>, co
         data.items.push(item)
     }
     let groups = if named.properties.is_empty() { Value {} } else { vm.dictionary(move named, line)? }
-    vm.charge(doc.text.len(), line)?
+    (data, groups)
+}
+
+priv fn Machine.match_array(mut vm: Machine, doc: RegexText, slots: Vec<u64>, code: RegexCode, line: u64, shared: Value = Value {}) -> Value fails { Issue } {
+    let (data, groups) = vm.captures(doc, slots, code, line)?
+    if shared.kind == Kind.Undefined { vm.charge(doc.text.len(), line)? }
     data.append_field("index", number(doc.position(slots[0]).to_f64()))
-    data.append_field("input", Value { kind: Kind.String, text: doc.text.to_owned() })
+    data.append_field("input", if shared.kind == Kind.Import { shared.clone() }
+        else { Value { kind: Kind.String, text: doc.text.to_owned() } })
     data.append_field("groups", groups)
     vm.record(Kind.Array, move data, line)?
 }
@@ -104,15 +119,29 @@ fn Machine.match_text(mut vm: Machine, text: str, re: Value, method: str, line: 
         let .Some(hit) = code.search(doc, 0, re.flags.sticky, mut vm)? else { return number(-1.0) }
         return number(doc.position(hit[0]).to_f64())
     }
-    if method == "match" && re.flags.global {
-        vm.heap[re.index].items[0] = number(0.0)
-        let from = 0u64
+    if method == "matchAll" || (method == "match" && re.flags.global) {
+        let all = method == "matchAll"
+        if !all { vm.heap[re.index].items[0] = number(0.0) }
+        let from = doc.start(vm.heap[re.index].items[0].number)
         let result = Record {}
+        // All matches expose the same immutable input string. Reuse an
+        // arena slot instead of copying a whole document per capture.
+        let shared = if all {
+            vm.charge(text.len(), line)?
+            let scope = vm.enter(std.u64.MAX, line)?
+            vm.append_local(scope, "input", Slot { value: string(text) })?
+            vm.captured = scope + 1
+            vm.link(scope, "input")
+        } else { Value {} }
         while from <= doc.len() {
             let .Some(hit) = code.search(doc, from, re.flags.sticky, mut vm)? else { break }
             if result.items.len() >= vm.bytes / 64 { fail Issue { line, message: "BloodJS allocation limit exceeded" } }
-            result.items.push(vm.capture(doc, hit, 0, line)?)
+            result.items.push(if all { vm.match_array(doc, hit, code, line, shared)? } else { vm.capture(doc, hit, 0, line)? })
             from = if hit[0] == hit[1] { hit[1] + 1 } else { hit[1] }
+        }
+        if all {
+            let matches = vm.record(Kind.Array, move result, line)?
+            return vm.collection_method(matches, "values", [], line)?
         }
         if result.items.is_empty() { return Value { kind: Kind.Null } }
         return vm.record(Kind.Array, move result, line)?

@@ -1,0 +1,250 @@
+namespace bloodjs
+
+// A closed grammar for the standalone CLI. Never run the configuration,
+// load plugins or read the host's .env files.
+pub struct ViteConfig {
+    root: str = "",
+    globals: bool = false,
+    setup: Vec<str> = [],
+    aliases: Vec<(str, str)> = [],
+    env: Vec<(str, str)> = [],
+    include: Vec<str> = ["**/*.{test,spec}.{js,ts,mjs,mts,jsx,tsx,cjs,cts}"],
+    exclude: Vec<str> = ["**/node_modules/**", "**/.git/**"],
+}
+
+fn vite_error(message: str) -> Issue { Issue { line: 0, message: "Vitest configuration: $message" } }
+
+fn Parser.config_text(mut p: Parser) -> str fails { Issue } {
+    if p.tokens[p.pos].kind != "str" { fail p.error("Expected a literal configuration string") }
+    p.pos += 1
+    let s = p.tokens[p.pos - 1].text
+    if s.is_empty() || s.contains("\0") { fail p.error("Invalid configuration string") }
+    s.clone()
+}
+
+priv fn Parser.config_list(mut p: Parser) -> Vec<str> fails { Issue } {
+    p.need("[")?
+    let values: Vec<str> = []
+    while !p.eat("]") {
+        if values.len() >= 128 { fail p.error("Too many configuration entries") }
+        values.push(p.config_text()?)
+        if p.eat("]") { break }
+        p.need(",")?
+    }
+    values
+}
+
+priv fn Parser.config_object(mut p: Parser, mut cfg: ViteConfig, section: str) fails { Issue } {
+    p.need("{")?
+    let seen = Set.new<str>()
+    while !p.eat("}") {
+        let key = if p.tokens[p.pos].kind == "str" { p.config_text()? } else { p.name(true)? }
+        if !seen.insert(key.clone()) || seen.len() > 128 { fail p.error("Duplicate or excessive configuration keys") }
+        p.need(":")?
+        if section == "alias" {
+            let path = p.config_text()?
+            if !path.starts_with("/") { fail p.error("Alias targets must be absolute paths") }
+            cfg.aliases.push((key, path))
+        } else if section == "env" {
+            if !key.starts_with("VITE_") { fail p.error("Only VITE_ environment keys are supported") }
+            cfg.env.push((key, p.config_text()?))
+        } else if (section == "" && (key is "test" | "resolve")) || (section == "resolve" && key == "alias") ||
+            (section == "test" && key == "env") {
+            p.config_object(mut cfg, key)?
+        } else if section == "test" && key == "include" { cfg.include = p.config_list()? }
+        else if section == "test" && key == "exclude" { cfg.exclude = p.config_list()? }
+        else if section == "test" && key == "globals" {
+            if p.eat("true") { cfg.globals = true } else { p.need("false")? }
+        } else if section == "test" && key == "environment" {
+            if p.config_text()? != "node" { fail p.error("Only the node environment is supported") }
+        } else if section == "test" && key == "setupFiles" {
+            cfg.setup = if p.at("[") { p.config_list()? } else { [p.config_text()?] }
+        } else { fail p.error("Unsupported Vitest configuration key '$key'") }
+        if p.eat("}") { break }
+        p.need(",")?
+    }
+}
+
+fn vite_config(path: str) -> ViteConfig needs { std.sys.Fs } fails { Issue } {
+    let root = std.sys.Fs.resolve(".") ?? fail vite_error("Cannot resolve working directory")
+    let source = try { std.sys.Fs.read_regular_bounded(path, 65536)?.to_str()? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail vite_error("Cannot read $path (64 KiB maximum)"),
+    }
+    let p = Parser { tokens: tokenize(source)?, typed: true }
+    let cfg = ViteConfig { root }
+    let wrapped = p.eat("import")
+    if wrapped {
+        p.need("{")?
+        p.need("defineConfig")?
+        let _ = p.eat(",")
+        p.need("}")?
+        p.need("from")?
+        let source = p.config_text()?
+        if source != "vitest/config" && source != "vite" { fail vite_error("Unsupported configuration import") }
+        p.end()?
+    }
+    p.need("export")?
+    p.need("default")?
+    if wrapped { p.need("defineConfig")?; p.need("(")? }
+    p.config_object(mut cfg, "")?
+    if wrapped { let _ = p.eat(","); p.need(")")? }
+    let _ = p.eat(";")
+    if p.tokens[p.pos].kind != "eof" { fail vite_error("Unexpected configuration code") }
+    cfg
+}
+
+// Supported patterns have a literal directory prefix, optional **/ and
+// one filename wildcard. Expand brace lists once, before visiting files.
+priv struct VitePattern { prefix: str, recursive: bool, head: str, tail: str, wildcard: bool }
+
+priv fn expand_pattern(pattern: str, mut out: Vec<VitePattern>, depth: u64 = 0) fails { Issue } {
+    if depth > 4 || out.len() >= 128 || pattern.len() > 1024 { fail vite_error("Glob expansion limit exceeded") }
+    let start = pattern.find("{") ?? std.u64.MAX
+    if start != std.u64.MAX {
+        let end = pattern.find("}") ?? fail vite_error("Invalid glob '$pattern'")
+        if end <= start + 1 { fail vite_error("Invalid glob '$pattern'") }
+        let list = pattern[start + 1..end].clone()
+        let choices = list.split(",")
+        if choices.len() < 2 { fail vite_error("Expected a brace list") }
+        for item in choices {
+            if item.is_empty() || item.contains("{") { fail vite_error("Invalid brace list") }
+            expand_pattern("${pattern[0..start]}$item${pattern[end + 1..pattern.len()]}", mut out, depth + 1)?
+        }
+        return
+    }
+    for op in ["?", "[", "]", "!", "(", ")", "}", "\\", "//"] {
+        if pattern.contains(op) { fail vite_error("Unsupported glob '$pattern'") }
+    }
+    let path = if pattern.starts_with("./") { pattern[2..pattern.len()].clone() } else { pattern.clone() }
+    let parts = path.split("/")
+    let prefix = ""
+    let recursive = false
+    for i in 0..parts.len() - 1 {
+        let part = parts[i]
+        if part == "**" && !recursive { recursive = true; continue }
+        if recursive || part.is_empty() || part == ".." || part == "." || part.contains("*") {
+            fail vite_error("Unsupported glob directory '$part'")
+        }
+        prefix.push("$part/")
+    }
+    let leaf = parts[parts.len() - 1]
+    let pair = leaf.split("*")
+    if leaf.is_empty() || pair.len() > 2 { fail vite_error("Unsupported glob filename '$leaf'") }
+    let tail = if pair.len() == 2 { pair[1].clone() } else { "" }
+    out.push(VitePattern { prefix, recursive, head: pair[0].clone(), tail, wildcard: pair.len() == 2 })
+}
+
+priv fn VitePattern.matches(p: VitePattern, path: str, leaf: str) -> bool {
+    if !path.starts_with(p.prefix) || (!p.recursive && p.prefix.len() + leaf.len() != path.len()) { return false }
+    if !p.wildcard { return leaf == p.head }
+    leaf.len() >= p.head.len() + p.tail.len() && leaf.starts_with(p.head) && leaf.ends_with(p.tail)
+}
+
+priv struct ViteScan {
+    include: Vec<VitePattern> = [],
+    exclude: Vec<VitePattern> = [],
+    ignored: Vec<str> = [],
+    files: Vec<str> = [],
+    visited: u64 = 0,
+    glob: bool = false,
+}
+
+priv fn ViteScan.visit(mut scan: ViteScan, root: str, prefix: str, depth: u64) needs { std.sys.Fs } fails { Issue } {
+    if depth > 48 { fail vite_error("Discovery depth limit exceeded") }
+    let dir = "$root/$prefix"
+    let entries = std.sys.Fs.list(dir) ?? fail vite_error("Cannot list $dir")
+    for entry in entries {
+        scan.visited += 1
+        if scan.visited > 100000 { fail vite_error("Discovery entry limit exceeded") }
+        let name = entry.name
+        let path = "$prefix$name"
+        if scan.glob && (name.starts_with(".") || name == "node_modules") { continue }
+        if entry.kind == .Symlink {
+            for pattern in scan.include {
+                let descend = pattern.prefix.starts_with("$path/") || (pattern.recursive && prefix.starts_with(pattern.prefix))
+                if pattern.matches(path, name) || (descend && !scan.ignored.contains(name)) {
+                    fail vite_error("Symbolic link in discovery path: $path")
+                }
+            }
+        }
+        if entry.kind == .Dir {
+            if scan.ignored.contains(name) { continue }
+            for pattern in scan.include {
+                if pattern.prefix.starts_with("$path/") || (pattern.recursive && prefix.starts_with(pattern.prefix)) {
+                    scan.visit(root, "$path/", depth + 1)?
+                    break
+                }
+            }
+        } else if entry.kind == .File {
+            if for pattern in scan.exclude { if pattern.matches(path, name) { break true } } else { false } { continue }
+            for pattern in scan.include {
+                if !pattern.matches(path, name) { continue }
+                if scan.files.len() >= 4096 { fail vite_error("Too many matching files") }
+                scan.files.push(path.clone())
+                break
+            }
+        }
+    }
+}
+
+fn ViteConfig.discover(cfg: ViteConfig) -> Vec<str> needs { std.sys.Fs } fails { Issue } {
+    let scan = ViteScan {}
+    for pattern in cfg.include { expand_pattern(pattern, mut scan.include)? }
+    for pattern in cfg.exclude {
+        if pattern.starts_with("**/") && pattern.ends_with("/**") && pattern.len() > 6 {
+            let dir = pattern[3..pattern.len() - 3]
+            if dir.contains("?") || dir.contains("[") || dir.contains("!") { fail vite_error("Invalid excluded directory") }
+            if dir.contains("/") || dir.contains("*") || dir.contains("{") { fail vite_error("Expected a literal excluded directory") }
+            scan.ignored.push(dir.clone())
+        } else { expand_pattern(pattern, mut scan.exclude)? }
+    }
+    scan.visit(cfg.root, "", 0)?
+    scan.files.sort()
+    move scan.files
+}
+
+// Turn eager globs into ordinary namespace imports before linking. Their
+// values share the same live slots and identity as explicit imports.
+fn ViteConfig.expand_globs(cfg: ViteConfig, mut nodes: Vec<Node>, mut m: Module) needs { std.sys.Fs } fails { Issue } {
+    let dir = std.path.parent(m.path) ?? fail vite_error("Invalid module path")
+    let size = nodes.len()
+    let count = 0u64
+    for i in 0..size {
+        if nodes[i].op != "vite_glob" { continue }
+        count += 1
+        if count > 32 { fail vite_error("Too many globs") }
+        let pattern = nodes[i].text.clone()
+        if !pattern.starts_with("./") || !(dir == cfg.root || dir.starts_with("${cfg.root}/")) {
+            fail vite_error("Globs must be project-relative ./ paths")
+        }
+        let scan = ViteScan { glob: true }
+        expand_pattern(pattern, mut scan.include)?
+        scan.visit(dir, "", 0)?
+        scan.files.sort()
+        let line = nodes[i].line
+        let fields: Vec<u64> = []
+        for file in scan.files {
+            if nodes.len() > size + 2048 { fail vite_error("Too many glob imports") }
+            if "$dir/$file" == m.path { continue }
+            let source = "./$file"
+            let local = "*glob${nodes.len()}"
+            m.imports.push(Binding { source: source.clone(), name: "*", local: local.clone(), index: std.u64.MAX })
+            let id = nodes.len()
+            nodes.push(Node { op: "id", form: Form.Name, text: local, line })
+            fields.push(id + 1)
+            nodes.push(Node { op: "pair", text: source, children: [id], line })
+        }
+        nodes[i] = Node { op: "object", form: Form.Fields, line, children: fields }
+    }
+}
+
+fn ViteConfig.environment(cfg: ViteConfig) -> Record {
+    let data = Record {}
+    data.set_field("MODE", string("test"))
+    data.set_field("BASE_URL", string("/"))
+    data.set_field("DEV", boolean(true))
+    data.set_field("PROD", boolean(false))
+    data.set_field("SSR", boolean(true))
+    for item in cfg.env { data.set_field(item.0, string(item.1)) }
+    data
+}

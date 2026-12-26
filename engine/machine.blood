@@ -98,6 +98,9 @@ priv fn Machine.read_name(mut vm: Machine, scope: u64, id: u64, name: str, line:
         at = vm.scopes[at].parent
         hops += 1
     }
+    if vm.clock.active && (name is "setTimeout" | "clearTimeout") { return builtin("timer.$name") }
+    // A stub never changes the layout of a cached lexical scope.
+    if vm.stubbed.property(name) is .Some(i) { return vm.stubbed.properties[i].value.clone() }
     fail Issue { line, message: "Undefined name '$name'" }
 }
 
@@ -232,16 +235,22 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
                 if result.kind != Kind.Continue { return .Some(result) }
             }
         }
-    } else if n.op == "for_of" {
+    } else if n.op is "for_of" | "for_in" {
         let header = vm.enter(scope, line)?
         let saved = vm.locals.len()
         defer vm.leave(header, saved)
         vm.reserve_bindings(p, n.children[0], header)?
-        let source = vm.eval_node(p, n.children[1], header)?
-        if source.kind == Kind.Map { source = vm.collection_method(source, "entries", [], line)? }
+        let original = vm.eval_node(p, n.children[1], header)?
+        let source = if n.op == "for_in" {
+            if original.nullish() { return .None }
+            vm.object_api("Object.keys", [original.clone()], line)?
+        } else if original.kind == Kind.Map { vm.collection_method(original, "entries", [], line)? }
+        else if original.kind == Kind.Set { vm.collection_method(original, "values", [], line)? }
+        else { original.clone() }
         let cursor = 0u64
         while true {
             let .Some(item) = vm.next_item(source, mut cursor, line)? else { break }
+            if n.op == "for_in" && !vm.object_api("Object.hasOwn", [original.clone(), item.clone()], line)?.truth() { continue }
             let local = vm.enter(scope, line)?
             let first = vm.locals.len()
             defer vm.leave(local, first)
@@ -508,14 +517,25 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
     }
     if n.op == "unary" && n.text == "typeof" {
         let arg = p.nodes[n.children[0]]
-        if arg.op == "id" && vm.find_slot(scope, arg.text) == std.u64.MAX { return string("undefined") }
+        if arg.op == "id" && vm.find_slot(scope, arg.text) == std.u64.MAX && vm.stubbed.property(arg.text).is_none() &&
+            !(vm.clock.active && (arg.text is "setTimeout" | "clearTimeout")) { return string("undefined") }
     }
     if n.op == "dynamic_import" { fail Issue { line, message: "Dynamic imports must be directly awaited" } }
     if n.op == "unary" && n.text == "await" {
         // A primitive cannot be a thenable. Only resume inline if there
         // is no queued work that has to run before this continuation.
         let call = p.nodes[n.children[0]]
+        if call.op == "linked_import" {
+            vm.tick(line)?
+            let ns = vm.read(scope, call.text, line)?
+            if ns.kind != Kind.Namespace || vm.heap[ns.index].property("then").is_some() {
+                fail Issue { line, message: "Unsupported dynamic namespace" }
+            }
+            if vm.bun.running { vm.bun_checkpoint(p, line)? }
+            return ns
+        }
         if call.op == "dynamic_import" {
+            if vm.vitest { fail Issue { line, message: "Dynamic import requires a static import of '${call.text}'" } }
             vm.tick(line)?
             return vm.bun_import(p, call.text, line)?
         }
@@ -630,6 +650,10 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
         return vm.call(p, saved[0], combined, line, test_body, saved[1])?
     }
     let f = p.nodes[target.index]
+    if f.asynchronous() && !test_body && vm.vitest && vm.bun.running {
+        vm.bun_immediate(p, f.children[f.children.len() - 1], line)?
+        return vm.bun_async_mock(p, target, args, line, receiver)?
+    }
     if f.asynchronous() && !test_body { fail Issue { line, message: "Only test callbacks may be async" } }
     let scope = vm.enter(target.scope, line)?
     let count = f.children.len() - 1
@@ -655,16 +679,21 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
     }
     let next = first_param
     for i in 0..count {
-        let value = if i < args.len() { args[i].clone() } else { Value {} }
         let param = p.nodes[f.children[i]]
+        let value = if param.op == "rest_param" {
+            let start = std.num.min(i, args.len())
+            vm.record(Kind.Array, Record { items: args.slice(start, args.len()) }, line)?
+        } else if i < args.len() { args[i].clone() } else { Value {} }
         if !separate { vm.append_local(scope, param.text, Slot { value, writable: true })? }
         else if param.form == Form.Name {
             vm.locals[next].slot = Slot { value, writable: true }
             next += 1
         } else {
             vm.bind(p, f.children[i], value, scope, true, next)?
-            next += if param.op == "binding" { param.children.len() }
-                else if param.op == "pattern_default" { p.nodes[param.children[0]].children.len() } else { 1u64 }
+            let binding = if param.op == "pattern_default" { p.nodes[param.children[0]] } else { param }
+            if binding.op == "binding" {
+                for field in binding.children { if p.nodes[field].op != "elision" { next += 1 } }
+            } else { next += 1 }
         }
     }
     // Closures created by a default parameter cannot see body declarations.
@@ -695,7 +724,20 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     vm.rng = std.rand.seeded(std.perf.now_ns())
     vm.addresses = Vec.filled<Address>(p.nodes.len(), Address {})
     let global = vm.enter(std.u64.MAX, 0)?
-    for name in ["console", "Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "Set", "Map", "Object", "Array",
+    vm.vitest = vm.vite_env.kind == Kind.Object
+    if vm.testing {
+        for m in p.modules {
+            for imp in m.imports { if imp.source == "vitest" { vm.vitest = true } }
+        }
+    }
+    let console = builtin("console")
+    if vm.vitest {
+        let data = Record {}
+        for method in ["log", "warn", "error", "info", "debug"] { data.append_field(method, builtin("console.$method")) }
+        console = vm.record(Kind.Object, move data, 0)?
+    }
+    vm.define(global, "console", Slot { value: console })?
+    for name in ["Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "Set", "Map", "Object", "Array",
         "ArrayBuffer", "DataView", "Uint8Array", "Promise", "Date", "JSON", "URL", "URLSearchParams", "RegExp", "Symbol", "Function",
         "parseInt", "parseFloat", "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent"] {
         vm.define(global, name, Slot { value: builtin(name) })?
@@ -710,13 +752,16 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
         vm.bun_globals(p, global)?
     } else if vm.testing && vm.mocha.enabled {
         vm.mocha_globals(p, global)?
-    } else if vm.testing {
+    } else if vm.testing && vm.vite_globals {
         for name in ["test", "it", "expect", "describe", "beforeAll", "afterAll", "beforeEach", "afterEach"] {
             vm.define(global, name, Slot { value: builtin(name) })?
         }
         vm.define(global, "vi", Slot { value: builtin("vi") })?
         vm.define(global, "jest", Slot { value: builtin("jest") })?
         if p.uses_deno { vm.deno_global(p, global)? }
+    }
+    if vm.vite_env.kind == Kind.Object {
+        vm.define(global, "*import.meta.env*", Slot { value: vm.vite_env.clone() })?
     }
     vm.collecting = vm.testing
     defer { vm.collecting = false }
