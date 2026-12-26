@@ -148,7 +148,9 @@ class Dates(unittest.TestCase):
                      "Thu, 01 Jan 1970 00:00:00 GMT"):
             with self.subTest(text=text):
                 self.rejects(f"new Date({json.dumps(text)})", "Unsupported date string")
-        for name in ("getHours", "getFullYear", "getTimezoneOffset", "toString", "toLocaleDateString", "setTime"):
+        self.compare('console.log(new Date(0).toLocaleDateString("en-US", {timeZone:"UTC"}))', ["1/1/1970"])
+        self.rejects('new Date(0).toLocaleDateString("en-US", {timeZone:"Europe/London"})', "Unsupported Intl timeZone")
+        for name in ("getHours", "getFullYear", "getTimezoneOffset", "toString", "toDateString", "setTime"):
             with self.subTest(name=name):
                 self.rejects(f"new Date(0).{name}()", f"Unsupported date method '{name}'")
 
@@ -156,7 +158,7 @@ class Dates(unittest.TestCase):
         # Adding to a date produces its local string, not a number.
         for code in ("new Date(0) + 1", "1 + new Date(0)", "new Date(0) + new Date(0)", "new Date(0) + ''",
                      "`${new Date(0)}`", "String(new Date(0))", "({})[new Date(0)]", "Date.parse(new Date(0))",
-                     "new Date([])", "new Date({})", "new Date(0).getTime", "const d = new Date(0); d.x = 1",
+                     "new Date([])", "new Date({})", "const d = new Date(0); d.x = 1",
                      "try { new Date(0).getHours() } catch { console.log('hidden') }"):
             with self.subTest(code=code):
                 self.rejects(code, "Unsupported")

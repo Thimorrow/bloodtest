@@ -1,5 +1,8 @@
 namespace bloodjs
 
+@derive(Copy, std.Eq)
+enum NodeMode { Strict, Loose, SkipPrototype }
+
 // Carry the backing stores through the existing Node comparison, even when
 // byte views occur inside arrays, Maps or Sets. A comparison cannot mutate them.
 @derive(Copy)
@@ -7,16 +10,20 @@ struct NodeComparison {
     buffers: view Vec<Vec<u8>>,
     views: view Vec<ByteView>,
     object_proto: u64,
-    skip_prototype: bool,
+    mode: NodeMode,
     line: u64,
 }
 
 fn Machine.node_deep_strict_equal(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let a = if args.is_empty() { Value {} } else { args[0].clone() }
     let b = if args.len() < 2 { Value {} } else { args[1].clone() }
+    let mode = if args.len() > 2 && args[2].truth() { NodeMode.SkipPrototype } else { NodeMode.Strict }
+    boolean(vm.node_compare(a, b, mode, line)?)
+}
+
+fn Machine.node_compare(mut vm: Machine, a: Value, b: Value, mode: NodeMode, line: u64) -> bool fails { Issue } {
     let options = NodeComparison {
-        buffers: vm.buffers, views: vm.views, object_proto: vm.object_proto.index,
-        skip_prototype: args.len() > 2 && args[2].truth(), line,
+        buffers: vm.buffers, views: vm.views, object_proto: vm.object_proto.index, mode, line,
     }
     let stack: Vec<(u64, u64)> = []
     // Only the adapter can allocate a JavaScript error after the comparison
@@ -26,7 +33,7 @@ fn Machine.node_deep_strict_equal(mut vm: Machine, args: Vec<Value>, line: u64) 
             fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "argument must be a buffer")?,
         _ => ?,
     }
-    boolean(result)
+    result
 }
 
 // Node 24 compares constructors inherited from the prototype, not an
@@ -55,10 +62,14 @@ priv fn NodeComparison.constructor(options: NodeComparison, heap: Vec<Record>, v
 }
 
 fn NodeComparison.special(options: NodeComparison, heap: Vec<Record>, a: Value, b: Value, mut budget: u64) -> Option<bool> fails { Issue } {
+    if options.mode == NodeMode.Loose && (!a.object_like() || !b.object_like()) {
+        if a.object_like() || b.object_like() { return .Some(false) }
+        return .Some(assert_primitives(a, b, mut budget, options.line)?)
+    }
     if a.kind != b.kind {
         // With constructor checks disabled Node 24 reaches its byte comparator
         // for DataView vs an equal-length ArrayBuffer, but not the reverse.
-        if options.skip_prototype && a.kind == Kind.DataView {
+        if options.mode == NodeMode.SkipPrototype && a.kind == Kind.DataView {
             let size = options.views[a.index].size
             let invalid = b.kind == Kind.Buffer && options.buffers[b.index].len() == size
             if b.kind == Kind.Object && heap[b.index].property("byteLength") is .Some(i) {
@@ -72,18 +83,18 @@ fn NodeComparison.special(options: NodeComparison, heap: Vec<Record>, a: Value, 
     }
     if a.same(b, true) { return .Some(true) }
     if a.kind == Kind.Object {
-        if !options.skip_prototype {
+        if options.mode == NodeMode.Strict {
             if a.null_prototype != b.null_prototype { return .Some(false) }
             let left = options.constructor(heap, a, mut budget)?
             let right = options.constructor(heap, b, mut budget)?
             if !left.same(right, false) { return .Some(false) }
         }
-        if (a.text is "node.hash" | "node.storage") || (b.text is "node.hash" | "node.storage") {
+        if (a.text is "node.hash" | "node.storage" | "node.cipher") || (b.text is "node.hash" | "node.storage" | "node.cipher") {
             fail Issue { line: options.line, message: "Unsupported comparison of opaque Node objects" }
         }
     }
     if a.kind == Kind.Buffer || a.byte_view() {
-        if !options.skip_prototype && a.text != b.text { return .Some(false) }
+        if options.mode == NodeMode.Strict && a.text != b.text { return .Some(false) }
         let x = node_byte_view(a, options.buffers, options.views)
         let y = node_byte_view(b, options.buffers, options.views)
         if x.size != y.size { return .Some(false) }
@@ -106,4 +117,222 @@ fn NodeComparison.special(options: NodeComparison, heap: Vec<Record>, a: Value, 
     // URLSearchParams has no enumerable own state in Node 24.
     if a.kind == Kind.Params { return .Some(true) }
     .None
+}
+
+// Inspect VM brands, never user-supplied property names or constructors.
+fn util_type_check(name: str) -> bool {
+    name is "isAnyArrayBuffer" | "isArrayBuffer" | "isArrayBufferView" | "isDataView" |
+        "isTypedArray" | "isUint8Array" | "isUint32Array" | "isFloat32Array" |
+        "isBigInt64Array" | "isBigUint64Array" | "isDate" | "isRegExp" | "isPromise" |
+        "isNativeError" | "isMap" | "isSet" | "isWeakMap" | "isWeakSet" | "isArgumentsObject" |
+        "isModuleNamespaceObject" | "isGeneratorObject" | "isAsyncFunction" | "isGeneratorFunction"
+}
+
+priv fn Machine.is_native_error(vm: Machine, v: Value) -> bool {
+    if v.kind == Kind.Error { return true }
+    if v.kind == Kind.Object && v.instance() {
+        let current = Value { kind: Kind.Class, index: v.scope }
+        for depth in 0..128 {
+            current = vm.heap[current.index].items[0].clone()
+            if current.error_base() { return true }
+            if current.kind != Kind.Class { break }
+        }
+    }
+    false
+}
+
+fn node_type_check(vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let v = if args.is_empty() { Value {} } else { args[0].clone() }
+    boolean(match name {
+        "isAnyArrayBuffer" | "isArrayBuffer" => v.kind == Kind.Buffer,
+        "isArrayBufferView" => v.byte_view(),
+        "isDataView" => v.kind == Kind.DataView,
+        "isTypedArray" => v.typed_array(),
+        "isUint8Array" => v.kind == Kind.Bytes,
+        "isUint32Array" => v.kind == Kind.Uint32,
+        "isFloat32Array" => v.kind == Kind.Float32,
+        "isBigInt64Array" => v.kind == Kind.BigInt64,
+        "isBigUint64Array" => v.kind == Kind.BigUint64,
+        "isDate" => v.kind == Kind.Date,
+        "isRegExp" => v.kind == Kind.Pattern,
+        "isPromise" => v.kind == Kind.BunPromise,
+        "isNativeError" => vm.is_native_error(v),
+        "isMap" => v.kind == Kind.Map && v.text.is_empty(),
+        "isSet" => v.kind == Kind.Set && v.text.is_empty(),
+        "isWeakMap" => v.kind == Kind.Map && v.text == "WeakMap",
+        "isWeakSet" => v.kind == Kind.Set && v.text == "WeakSet",
+        "isArgumentsObject" => v.kind == Kind.Object && v.text == "arguments",
+        "isModuleNamespaceObject" => v.kind == Kind.Namespace,
+        "isGeneratorObject" => v.generator_iterator() || v.async_generator(),
+        "isAsyncFunction" => v.kind == Kind.Function && v.text != "bound" && p.nodes[v.index].asynchronous(),
+        "isGeneratorFunction" => v.kind == Kind.Function && v.text != "bound" && p.nodes[v.index].generator(),
+        _ => fail Issue { line, message: "Unsupported util.types check '$name'" },
+    })
+}
+
+priv fn Machine.format_inspect(mut vm: Machine, p: Program, value: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try { vm.node_inspect(p, [value.clone()], line)?.text } catch {
+        Issue { message: "Unsupported util.inspect value", .. } => vm.render(value),
+        Issue { message: "Unsupported long util.inspect array", .. } => vm.render(value),
+        _ => ?,
+    }
+}
+
+priv fn Machine.format_number_arg(mut vm: Machine, arg: Value, mode: u8, line: u64) -> str fails { Issue } {
+    if arg.kind == Kind.Symbol { return "NaN" }
+    if arg.kind == Kind.BigInt {
+        return if mode == 'f' { arg.text.clone() } else { "${arg.text}n" }
+    }
+    if mode == 'd' {
+        return number_text(vm.array_number(arg, line)?)
+    }
+    let parsed = if mode == 'i' {
+        vm.parse_number("parseInt", [arg.clone()], line)?
+    } else {
+        vm.parse_number("parseFloat", [arg.clone()], line)?
+    }
+    number_text(parsed.number)
+}
+
+priv fn Machine.format_json_arg(mut vm: Machine, p: Program, arg: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let encoded = try { vm.js_stringify(p, [arg.clone()], line)? } catch {
+        issue => {
+            if issue.thrown && (issue.message.contains("circular") || issue.message.contains("Circular")) {
+                return "[Circular]"
+            }
+            fail issue
+        },
+    }
+    if encoded.kind == Kind.String { encoded.text.clone() } else { "undefined" }
+}
+
+fn Machine.util_format_string(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { return "" }
+    let first = args[0].clone()
+    if first.kind != Kind.String {
+        let parts: Vec<str> = []
+        for arg in args {
+            let s = if arg.kind == Kind.String { arg.text.clone() }
+                else if arg.kind == Kind.BigInt { "${arg.text}n" }
+                else if arg.kind is .Object | .Array | .Function { vm.format_inspect(p, arg, line)? }
+                else { vm.render(arg) }
+            vm.charge(s.len() + 8, line)?
+            parts.push(s)
+        }
+        return std.text.join(parts, " ")
+    }
+    let fmt = first.text
+    vm.spend_steps(fmt.len() + args.len(), line)?
+    let out = ""
+    let arg_i = 1u64
+    let i = 0u64
+    let last = 0u64
+    while i + 1 < fmt.len() {
+        if fmt.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        let spec = fmt.byte(i + 1)
+        if spec == '%' {
+            if i > last { out.push(fmt[last..i]) }
+            out.push("%")
+            i += 2
+            last = i
+            continue
+        }
+        if arg_i >= args.len() {
+            i += 1
+            continue
+        }
+        let replacement = match spec {
+            's' => {
+                let a = args[arg_i].clone()
+                arg_i += 1
+                if a.kind == Kind.BigInt { "${a.text}n" }
+                else if a.kind is .Object | .Array { vm.format_inspect(p, a, line)? }
+                else { a.display() }
+            },
+            'd' | 'i' | 'f' => {
+                let a = args[arg_i].clone()
+                arg_i += 1
+                vm.format_number_arg(a, spec, line)?
+            },
+            'j' => {
+                let a = args[arg_i].clone()
+                arg_i += 1
+                vm.format_json_arg(p, a, line)?
+            },
+            'o' | 'O' => {
+                let a = args[arg_i].clone()
+                arg_i += 1
+                vm.format_inspect(p, a, line)?
+            },
+            _ => {
+                i += 1
+                continue
+            },
+        }
+        if i > last { out.push(fmt[last..i]) }
+        vm.charge(replacement.len() + 8, line)?
+        out.push(replacement)
+        i += 2
+        last = i
+    }
+    if last < fmt.len() {
+        let tail = fmt[last..fmt.len()]
+        vm.charge(tail.len() + 8, line)?
+        out.push(tail)
+    }
+    while arg_i < args.len() {
+        let a = args[arg_i].clone()
+        arg_i += 1
+        let extra = if a.kind == Kind.String { a.text.clone() }
+            else if a.kind == Kind.BigInt { "${a.text}n" }
+            else if a.kind is .Object | .Array | .Function { vm.format_inspect(p, a, line)? }
+            else { vm.render(a) }
+        vm.charge(extra.len() + 8, line)?
+        out.push(" ")
+        out.push(extra)
+    }
+    out
+}
+
+fn Machine.node_format(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    string(vm.util_format_string(p, args, line)?)
+}
+
+fn Machine.node_format_with_options(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || !args[0].object_like() || args[0].callable() || args[0].kind == Kind.Builtin {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"inspectOptions\" argument must be of type object")?
+    }
+    let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+    string(vm.util_format_string(p, rest, line)?)
+}
+
+test "node_format_with_options validates options and formats args" {
+    provide { std.sys.Host } {
+        let p = parse_file("function cb() {}", true)?
+        let vm = Machine {}
+        vm.run(p)?
+        let opts = vm.record(Kind.Object, Record {}, 1)?
+        let arr = vm.data_array(0, 1)?
+        let cb = vm.read(1, "cb", 1)?
+        assert(vm.node_format_with_options(p, [opts.clone()], 1)?.text == "")
+        assert(vm.node_format_with_options(p, [opts.clone(), string("hi %s %d"), string("world"), number(42.0)], 1)?.text == "hi world 42")
+        assert(vm.node_format_with_options(p, [arr, string("a"), number(3.0)], 1)?.text == "a 3")
+        let empty_args: Vec<Value> = []
+        let bad_cases: Vec<Vec<Value>> = [empty_args, [Value {}], [Value { kind: Kind.Null }], [string("x")], [number(1.0)], [boolean(true)], [cb]]
+        for bad in bad_cases {
+            let threw = false
+            try { let _ = vm.node_format_with_options(p, bad, 1)? } catch {
+                Issue { thrown: true, value: .Some(err), .. } => {
+                    assert(err.error_type == ErrorKind.Type)
+                    assert(vm.heap[err.scope - 1].properties[0].value.text == "ERR_INVALID_ARG_TYPE")
+                    threw = true
+                },
+                _ => assert(false),
+            }
+            assert(threw)
+        }
+    }
 }

@@ -1,0 +1,210 @@
+namespace bloodjs
+
+// Resolve each operation on its receiver. Subclasses can override on, emit,
+// write, pause and resume, including while a pipe is active.
+priv fn Machine.stream_invoke(mut vm: Machine, p: Program, owner: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let method = vm.read_member(p, owner, name, line)?
+    vm.call(p, method, args, line, false, owner)?
+}
+
+// Each pipe owns its registrations. Removing one pipe leaves other pipes
+// and user listeners on both endpoints intact.
+priv fn Machine.stream_listeners(mut vm: Machine, p: Program, id: u64, remove: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let endpoints = vm.heap[id].items.slice(0, 2)
+    let end = vm.heap[id].items[2].truth()
+    for spec in [(true, "data", "data"), (false, "drain", "drain"),
+                 (true, "end", "end"), (true, "close", "close"),
+                 (true, "error", "error"), (false, "error", "error"),
+                 (true, "end", "cleanup"), (true, "close", "cleanup"), (false, "close", "cleanup")] {
+        let (input, event, op) = spec
+        if !end && (op is "end" | "close") { continue }
+        let owner = endpoints[if input { 0u64 } else { 1u64 }]
+        let method = if remove { "removeListener" } else if event == "error" { "prependListener" } else { "on" }
+        let callback = Value { kind: Kind.Builtin, text: "node.stream.$op", index: id }
+        let _ = vm.stream_invoke(p, owner, method, [string(event), callback], line)?
+    }
+}
+
+fn Machine.stream_is_errored(mut vm: Machine, s: Value, line: u64) -> bool fails { Issue } {
+    if s.kind == Kind.Readable {
+        let state = vm.heap[s.index].items
+        return state[2].text == "failed" || !state[3].nullish()
+    }
+    if s.kind != Kind.Object { return false }
+    if vm.web_stream_handle(s) is .Some(handle) {
+        return vm.web_readables[handle.scope].phase == ReadablePhase.Errored
+    }
+    if s.text == "WritableStream" {
+        return vm.writables[s.scope].phase == ReadablePhase.Errored
+    }
+    let is_incoming = if vm.http_messages.kind == Kind.Object {
+        let incoming = vm.heap[vm.http_messages.index].items[0].clone()
+        vm.instance_of(s, incoming, line)?.truth()
+    } else { false }
+    if vm.private_slot(s, "node.duplex").is_some() || vm.private_slot(s, "node.reader").is_some() ||
+        s.text == "node.WriteStream" || vm.private_slot(s, "node.http.headers").is_some() || is_incoming {
+        return !vm.member(s, "errored", line)?.nullish()
+    }
+    for key in ["_readableState", "_writableState"] {
+        let st = vm.member(s, key, line)?
+        if st.kind == Kind.Object {
+            let err = vm.member(st, "errored", line)?
+            if !err.nullish() && err.truth() { return true }
+            if vm.member(st, "errorEmitted", line)?.truth() { return true }
+        }
+    }
+    false
+}
+
+fn Machine.stream_is_readable(mut vm: Machine, s: Value, line: u64) -> Value fails { Issue } {
+    if s.kind == Kind.Readable {
+        return boolean(vm.heap[s.index].items[2].text == "open")
+    }
+    if s.kind != Kind.Object { return Value { kind: Kind.Null } }
+    if vm.web_stream_handle(s) is .Some(handle) {
+        return boolean(vm.web_readables[handle.scope].phase == ReadablePhase.Open)
+    }
+    if s.text == "WritableStream" { return Value { kind: Kind.Null } }
+    let readable = vm.member(s, "readable", line)?
+    if readable.kind != Kind.Boolean { return Value { kind: Kind.Null } }
+    let is_node_readable = false
+    if vm.private_slot(s, "node.duplex") is .Some(slot) {
+        let state = vm.heap[slot.0].properties[slot.1].value.index
+        if vm.heap[state].duplex_field("sink").truth() { return Value { kind: Kind.Null } }
+        is_node_readable = true
+    } else if vm.private_slot(s, "node.reader").is_some() {
+        is_node_readable = true
+    } else if vm.http_messages.kind == Kind.Object {
+        let incoming = vm.heap[vm.http_messages.index].items[0].clone()
+        is_node_readable = vm.instance_of(s, incoming, line)?.truth()
+    }
+    if !is_node_readable { return boolean(false) }
+    if vm.member(s, "destroyed", line)?.truth() { return boolean(false) }
+    if vm.member(s, "readableEnded", line)?.truth() { return boolean(false) }
+    boolean(readable.truth())
+}
+
+fn Machine.stream_call(mut vm: Machine, p: Program, receiver: Value, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text
+    if name == "node.stream.isErrored" {
+        return boolean(vm.stream_is_errored(args.get_cloned(0) ?? Value {}, line)?)
+    }
+    if name == "node.stream.isReadable" {
+        return vm.stream_is_readable(args.get_cloned(0) ?? Value {}, line)?
+    }
+    if vm.depth >= 152 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 8
+    defer { vm.depth -= 8 }
+    if name == "node.stream.pipe" {
+        if args.is_empty() || args[0].kind != Kind.Object {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a pipe destination")?
+        }
+        let dest = args[0]
+        let end = !vm.read_member(p, dest, "_isStdio", line)?.truth()
+        if end && args.len() > 1 && !args[1].nullish() {
+            if args[1].kind != Kind.Object { fail Issue { line, message: "Expected Stream.pipe options" } }
+            end = !vm.read_member(p, args[1], "end", line)?.same(boolean(false), true)
+        }
+        let state = vm.record(Kind.Object, Record { items: [receiver.clone(), dest.clone(), boolean(end), boolean(false), boolean(false)] }, line)?
+        vm.stream_listeners(p, state.index, false, line)?
+        let _ = vm.stream_invoke(p, dest, "emit", [string("pipe"), receiver.clone()], line)?
+        return dest.clone()
+    }
+    let id = target.index
+    let source = vm.heap[id].items[0].clone()
+    let dest = vm.heap[id].items[1].clone()
+    let value = if args.is_empty() { Value {} } else { args[0].clone() }
+    if name == "node.stream.data" {
+        if vm.read_member(p, dest, "writable", line)?.truth() {
+            let ready = vm.stream_invoke(p, dest, "write", [value], line)?
+            if ready.same(boolean(false), true) {
+                let pause = vm.read_member(p, source, "pause", line)?
+                if pause.truth() { let _ = vm.call(p, pause, [], line, false, source)? }
+            }
+        }
+    } else if name == "node.stream.drain" {
+        if vm.read_member(p, source, "readable", line)?.truth() {
+            let resume = vm.read_member(p, source, "resume", line)?
+            if resume.truth() { let _ = vm.call(p, resume, [], line, false, source)? }
+        }
+    } else if name is "node.stream.end" | "node.stream.close" {
+        // end() may synchronously trigger another close on the source.
+        if vm.heap[id].items[3].truth() { return Value {} }
+        vm.heap[id].items[3] = boolean(true)
+        if name == "node.stream.end" { let _ = vm.stream_invoke(p, dest, "end", [], line)? }
+        else {
+            let destroy = vm.read_member(p, dest, "destroy", line)?
+            if destroy.callable() || destroy.kind == Kind.Builtin { let _ = vm.call(p, destroy, [], line, false, dest)? }
+        }
+    } else {
+        if !vm.heap[id].items[4].truth() {
+            vm.heap[id].items[4] = boolean(true)
+            vm.stream_listeners(p, id, true, line)?
+        }
+        if name == "node.stream.error" {
+            let count = vm.stream_invoke(p, receiver, "listenerCount", [string("error")], line)?
+            if count.same(number(0.0), true) {
+                let _ = vm.stream_invoke(p, receiver, "emit", [string("error"), value], line)?
+            }
+        }
+    }
+    Value {}
+}
+
+test "stream_is_errored and stream_is_readable match Node 24 semantics" {
+    provide { std.sys.Host } {
+        let p = parse_file("", true)?
+        let vm = Machine {}
+        vm.run(p)?
+        for bad in [Value {}, Value { kind: Kind.Null }, number(42.0), string("hi")] {
+            assert(!vm.stream_is_errored(bad, 1)?)
+            assert(vm.stream_is_readable(bad, 1)?.kind == Kind.Null)
+        }
+        let plain = vm.record(Kind.Object, Record {}, 1)?
+        assert(!vm.stream_is_errored(plain, 1)?)
+        assert(vm.stream_is_readable(plain, 1)?.kind == Kind.Null)
+        let fake_r = vm.record(Kind.Object, Record {}, 1)?
+        vm.heap[fake_r.index].set_field("readable", boolean(true))
+        assert(vm.stream_is_readable(fake_r, 1)?.same(boolean(false), true))
+        let fake_err = vm.record(Kind.Object, Record {}, 1)?
+        vm.heap[fake_err.index].set_field("errored", string("boom"))
+        assert(!vm.stream_is_errored(fake_err, 1)?)
+        let rs_state = vm.record(Kind.Object, Record {}, 1)?
+        vm.heap[rs_state.index].set_field("errored", string("boom"))
+        let rs_fake = vm.record(Kind.Object, Record {}, 1)?
+        vm.heap[rs_fake.index].set_field("_readableState", rs_state)
+        assert(vm.stream_is_errored(rs_fake, 1)?)
+
+        let r_ctor = vm.stream_constructor("node.Readable", 1)?
+        let r = vm.duplex_instance(r_ctor, [], 1)?
+        assert(!vm.stream_is_errored(r, 1)?)
+        assert(vm.stream_is_readable(r, 1)?.same(boolean(true), true))
+        vm.duplex_destroy(r, Value {}, 1, false)?
+        assert(!vm.stream_is_errored(r, 1)?)
+        assert(vm.stream_is_readable(r, 1)?.same(boolean(false), true))
+
+        let r_err = vm.duplex_instance(r_ctor, [], 1)?
+        let err = vm.construct(builtin("Error"), [string("fail")], 1)?
+        vm.duplex_destroy(r_err, err, 1, false)?
+        assert(vm.stream_is_errored(r_err, 1)?)
+        assert(vm.stream_is_readable(r_err, 1)?.same(boolean(false), true))
+
+        let w_ctor = vm.stream_constructor("node.Writable", 1)?
+        let w = vm.duplex_instance(w_ctor, [], 1)?
+        assert(!vm.stream_is_errored(w, 1)?)
+        assert(vm.stream_is_readable(w, 1)?.kind == Kind.Null)
+
+        let d_ctor = vm.stream_constructor("node.Duplex", 1)?
+        let d = vm.duplex_instance(d_ctor, [], 1)?
+        assert(!vm.stream_is_errored(d, 1)?)
+        assert(vm.stream_is_readable(d, 1)?.same(boolean(true), true))
+
+        let pt_ctor = vm.stream_constructor("node.PassThrough", 1)?
+        let pt = vm.duplex_instance(pt_ctor, [], 1)?
+        assert(vm.stream_is_readable(pt, 1)?.same(boolean(true), true))
+
+        let t_ctor = vm.stream_constructor("node.Transform", 1)?
+        let t = vm.duplex_instance(t_ctor, [], 1)?
+        assert(vm.stream_is_readable(t, 1)?.same(boolean(true), true))
+    }
+}

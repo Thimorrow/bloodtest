@@ -1,0 +1,331 @@
+namespace bloodjs
+
+// Count-based default streams. The three JS objects have separate identities
+// and point to one VM-local state. Never borrow the state across JS callbacks.
+@derive(Copy, std.Eq)
+enum ReadablePhase { Open, Closing, Closed, Errored }
+
+struct ReadableState {
+    source: Value, pull: Value, cancel: Value, controller: Value, high: f64,
+    reader: Value = Value {}, phase: ReadablePhase = .Open, reason: Value = Value {},
+    transform: Option<u64> = .None,
+    started: bool = false, pulling: bool = false, again: bool = false,
+    chunks: std.VecDeque<Value> = std.VecDeque.new(),
+    reads: std.VecDeque<u64> = std.VecDeque.new(),
+}
+
+fn uses_readable(p: Program) -> bool {
+    for m in p.modules {
+        for imp in m.imports { if imp.source is "node:stream/web" | "stream/web" { return true } }
+    }
+    for node in p.nodes { if (node.text is "ReadableStream" | "WritableStream" | "TransformStream" | "AbortSignal") && (node.op is "id" | "get" | "str") { return true } }
+    false
+}
+
+fn Machine.readable_handle(mut vm: Machine, name: str, id: u64, line: u64) -> Value fails { Issue } {
+    let v = vm.record(Kind.Object, Record {}, line)?
+    v.text = name.clone()
+    v.scope = id
+    v
+}
+
+fn Machine.source_callback(mut vm: Machine, p: Program, source: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if source.kind == Kind.Undefined { return Value {} }
+    let f = vm.read_member(p, source, key, line)?
+    if f.kind != Kind.Undefined && !f.callable() {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a function for source.$key")?
+    }
+    f
+}
+
+// Sync start exceptions leave the constructor. Pull/cancel exceptions and
+// async failures become rejections. Even plain return values resume in a job.
+priv fn Machine.source_result(mut vm: Machine, p: Program, id: u64, callback: Value, arg: Value, start: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if callback.kind == Kind.Undefined { return vm.bun_promise(Value {}, false, line)? }
+    let source = vm.web_readables[id].source.clone()
+    let asynchronous = callback.kind == Kind.Function && p.nodes[callback.index].asynchronous()
+    let result = try {
+        if asynchronous { vm.call(p, callback, [arg.clone()], line, true, source, .None, .AsyncHelper)? }
+        else { vm.call(p, callback, [arg.clone()], line, false, source)? }
+    } catch {
+        error => {
+            if !error.thrown || (start && !asynchronous) { fail error }
+            return vm.bun_promise(error.value ?? string(error.message), true, line)?
+        },
+    }
+    vm.bun_promise(result, false, line)?
+}
+
+fn Machine.new_readable(mut vm: Machine, p: Program, args: Vec<Value>, line: u64, default_high: f64 = 1.0) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let source = args.get_cloned(0) ?? Value {}
+    let strategy = args.get_cloned(1) ?? Value {}
+    if source.kind != Kind.Undefined && source.kind != Kind.Object {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a ReadableStream source object")?
+    }
+    let high = default_high
+    if !strategy.nullish() {
+        if strategy.kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a queuing strategy")? }
+        if vm.read_member(p, strategy, "size", line)?.kind != Kind.Undefined {
+            fail Issue { line, message: "Unsupported ReadableStream custom size queuing strategy" }
+        }
+        let mark = vm.read_member(p, strategy, "highWaterMark", line)?
+        if mark.kind != Kind.Undefined {
+            high = vm.array_number(mark, line)?
+            if high.is_nan() || high < 0.0 { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid highWaterMark", "RangeError")? }
+            if high > 4096.0 { fail Issue { line, message: "ReadableStream highWaterMark limit exceeded" } }
+        }
+    }
+    if source.kind == Kind.Object && vm.read_member(p, source, "type", line)?.kind != Kind.Undefined {
+        fail Issue { line, message: "Unsupported ReadableStream source type (byte streams and BYOB)" }
+    }
+    let start = vm.source_callback(p, source, "start", line)?
+    let pull = vm.source_callback(p, source, "pull", line)?
+    let cancel = vm.source_callback(p, source, "cancel", line)?
+    let id = vm.web_readables.len()
+    vm.charge(640, line)?
+    let stream = vm.readable_handle("ReadableStream", id, line)?
+    let controller = vm.readable_handle("ReadableStreamDefaultController", id, line)?
+    vm.web_readables.push(ReadableState { source, pull, cancel, controller: controller.clone(), high })
+    let input = vm.source_result(p, id, start, controller, true, line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.stream.start", index: id, scope: input.index }
+    vm.bun_subscribe(p, input.index, move job, line)?
+    stream
+}
+
+// A class instance keeps its most-derived identity and a private stream
+// handle. Its fields and its inherited methods share the same reader lock.
+fn Machine.web_stream_handle(vm: Machine, value: Value) -> Option<Value> {
+    if value.kind != Kind.Object { return .None }
+    if value.text == "ReadableStream" { return .Some(value.clone()) }
+    if !value.instance() { return .None }
+    let slot = vm.private_slot(value, "web.readableStream") ?? return .None
+    .Some(vm.heap[slot.0].properties[slot.1].value.clone())
+}
+
+fn Machine.web_readable_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    let state = vm.web_readables[base.scope]
+    let name = base.text
+    if key == "constructor" { return builtin(name) }
+    if name == "ReadableStream" {
+        if key == "locked" { return boolean(state.reader.kind != Kind.Undefined) }
+        if key is "cancel" | "getReader" | "pipeTo" | "pipeThrough" { return builtin("$name.prototype.$key") }
+        if (key is "tee" | "values") || symbol_key(key) {
+            fail Issue { line, message: "Unsupported ReadableStream operation" }
+        }
+    } else if name == "ReadableStreamDefaultReader" {
+        if key == "closed" { return vm.heap[base.index].items[0].clone() }
+        if key is "cancel" | "read" | "releaseLock" { return builtin("$name.prototype.$key") }
+    } else {
+        if key == "desiredSize" {
+            if state.phase == .Errored { return Value { kind: Kind.Null } }
+            if state.phase == .Closed { return number(0.0) }
+            return number(state.high - state.chunks.len().to_f64())
+        }
+        if key is "enqueue" | "close" | "error" { return builtin("$name.prototype.$key") }
+    }
+    Value {}
+}
+
+priv fn Machine.read_result(mut vm: Machine, value: Value, done: bool, line: u64) -> Value fails { Issue } {
+    let data = Record {}
+    data.append_field("value", value.clone())
+    data.append_field("done", boolean(done))
+    vm.record(Kind.Object, move data, line)?
+}
+
+priv fn Machine.settle_reads(mut vm: Machine, p: Program, id: u64, reason: Value, rejected: bool, line: u64) fails { Issue } {
+    while vm.web_readables[id].reads.pop_front() is .Some(index) {
+        if rejected { vm.bun_settle(p, index, reason, true, line)? }
+        else {
+            let end = vm.read_result(Value {}, true, line)?
+            vm.bun_settle(p, index, end, false, line)?
+        }
+    }
+}
+
+priv fn Machine.finish_readable(mut vm: Machine, p: Program, id: u64, reason: Value, rejected: bool, line: u64) fails { Issue } {
+    if vm.web_readables[id].phase is .Closed | .Errored { return }
+    vm.web_readables[id].phase = if rejected { ReadablePhase.Errored } else { ReadablePhase.Closed }
+    vm.web_readables[id].reason = reason.clone()
+    vm.web_readables[id].chunks.clear()
+    let reader = vm.web_readables[id].reader.clone()
+    if reader.kind == Kind.Undefined { return }
+    vm.bun_settle(p, vm.heap[reader.index].items[0].index, reason, rejected, line)?
+    vm.settle_reads(p, id, reason, rejected, line)?
+}
+
+priv fn Machine.pull_readable(mut vm: Machine, p: Program, id: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.web_readables[id].started || vm.web_readables[id].phase != .Open || vm.web_readables[id].pull.kind == Kind.Undefined { return }
+    if vm.web_readables[id].reads.is_empty() && vm.web_readables[id].chunks.len().to_f64() >= vm.web_readables[id].high { return }
+    if vm.web_readables[id].pulling { vm.web_readables[id].again = true; return }
+    vm.web_readables[id].pulling = true
+    let callback = vm.web_readables[id].pull.clone()
+    let controller = vm.web_readables[id].controller.clone()
+    let input = vm.source_result(p, id, callback, controller, false, line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.stream.pull", index: id, scope: input.index }
+    vm.bun_subscribe(p, input.index, move job, line)?
+}
+
+fn Machine.readable_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let rejected = vm.heap[job.scope].items[2].truth()
+    let reason = if rejected { vm.heap[job.scope].items[0].clone() } else { Value {} }
+    let id = job.index
+    if job.text == "promise.stream.cancel" { return vm.bun_settle(p, id, reason, rejected, line)? }
+    if job.text == "promise.stream.cancel_tx" {
+        let pending = vm.heap[id].items[0].index
+        let err = vm.heap[id].items[1].clone()
+        let sink = vm.heap[id].items[2].number.to_u64()
+        vm.bun_settle(p, pending, reason, rejected, line)?
+        vm.sink_error(p, sink, if rejected { reason } else { err }, line)?
+        return
+    }
+    if rejected { return vm.finish_readable(p, id, reason, true, line)? }
+    if job.text == "promise.stream.start" { vm.web_readables[id].started = true }
+    else {
+        vm.web_readables[id].pulling = false
+        if !vm.web_readables[id].again { return }
+        vm.web_readables[id].again = false
+    }
+    vm.pull_readable(p, id, line)?
+}
+
+priv fn Machine.reader_closed(mut vm: Machine, p: Program, reader: Value, line: u64) fails { Issue } {
+    vm.charge(72, line)?
+    let pending = Value { kind: Kind.Pending, text: "reader.closed" }
+    let closed = vm.record(Kind.BunPromise, Record { items: [pending, boolean(true), boolean(false)] }, line)?
+    vm.heap[reader.index].items = [closed.clone()]
+    let phase = vm.web_readables[reader.scope].phase
+    if phase is .Closed | .Errored {
+        let reason = vm.web_readables[reader.scope].reason.clone()
+        vm.bun_settle(p, closed.index, reason, phase == .Errored, line)?
+    }
+}
+
+priv fn Machine.release_reader(mut vm: Machine, p: Program, reader: Value, line: u64) fails { Issue } {
+    let issue = vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: Reader released")?
+    let error = issue.value ?? string(issue.message)
+    let closed = vm.heap[reader.index].items[0].index
+    if vm.heap[closed].items[0].kind == Kind.Pending {
+        vm.bun_settle(p, closed, error, true, line)?
+    } else {
+        let replacement = vm.bun_promise(error, true, line)?
+        vm.heap[replacement.index].items[1] = boolean(true)
+        vm.heap[reader.index].items[0] = replacement
+    }
+    vm.web_readables[reader.scope].reader = Value {}
+    if !vm.web_readables[reader.scope].reads.is_empty() {
+        let bad = vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: Releasing reader")?
+        vm.settle_reads(p, reader.scope, bad.value ?? string(bad.message), true, line)?
+    }
+}
+
+priv fn Machine.read_chunk(mut vm: Machine, p: Program, id: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.web_readables[id].phase == .Errored {
+        let error = vm.web_readables[id].reason.clone()
+        return vm.bun_promise(error, true, line)?
+    }
+    if vm.web_readables[id].phase == .Closed {
+        let end = vm.read_result(Value {}, true, line)?
+        return vm.bun_promise(end, false, line)?
+    }
+    if vm.web_readables[id].chunks.pop_front() is .Some(chunk) {
+        if vm.web_readables[id].chunks.is_empty() && vm.web_readables[id].phase == .Closing {
+            vm.finish_readable(p, id, Value {}, false, line)?
+        } else { vm.pull_readable(p, id, line)? }
+        if vm.web_readables[id].transform is .Some(sink) { vm.sink_advance(p, sink, line)? }
+        let result = vm.read_result(chunk, false, line)?
+        return vm.bun_promise(result, false, line)?
+    }
+    if vm.web_readables[id].reads.len() >= 4096 { fail Issue { line, message: "ReadableStream pending read limit exceeded" } }
+    let pending = vm.bun_pending(line)?
+    vm.web_readables[id].reads.push_back(pending.index)
+    if vm.web_readables[id].transform is .Some(sink) { vm.sink_advance(p, sink, line)? }
+    vm.pull_readable(p, id, line)?
+    pending
+}
+
+priv fn Machine.cancel_readable(mut vm: Machine, p: Program, id: u64, reason: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.web_readables[id].phase == .Closed { return vm.bun_promise(Value {}, false, line)? }
+    if vm.web_readables[id].phase == .Errored {
+        let error = vm.web_readables[id].reason.clone()
+        return vm.bun_promise(error, true, line)?
+    }
+    vm.finish_readable(p, id, Value {}, false, line)?
+    let callback = vm.web_readables[id].cancel.clone()
+    let input = vm.source_result(p, id, callback, reason, false, line)?
+    let result = vm.bun_pending(line)?
+    if vm.web_readables[id].transform is .Some(sink) {
+        let rec = vm.record(Kind.Object, Record { items: [result.clone(), reason.clone(), number(sink.to_f64())] }, line)?
+        let job = Value { kind: Kind.Builtin, text: "promise.stream.cancel_tx", index: rec.index, scope: input.index }
+        vm.bun_subscribe(p, input.index, move job, line)?
+        return result
+    }
+    let job = Value { kind: Kind.Builtin, text: "promise.stream.cancel", index: result.index, scope: input.index }
+    vm.bun_subscribe(p, input.index, move job, line)?
+    result
+}
+
+fn Machine.web_readable_method(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let split = method.find(".prototype.") ?? fail Issue { line, message: "Invalid stream method" }
+    let owner = method[0..split].clone()
+    let key = method[split + 11..method.len()].clone()
+    let promise = key is "cancel" | "read" | "pipeTo"
+    let handle = if owner == "ReadableStream" { vm.web_stream_handle(base) ?? base.clone() } else { base.clone() }
+    if handle.kind != Kind.Object || handle.text != owner {
+        let bad = vm.node_error(line, "ERR_INVALID_THIS", "Value of \"this\" must be of type $owner")?
+        if promise { return vm.bun_promise(bad.value ?? string(bad.message), true, line)? }
+        fail bad
+    }
+    vm.depth += 3
+    defer { vm.depth -= 3 }
+    if base.index < vm.prior_heap { vm.escaped = true }
+    let id = handle.scope
+    let arg = args.get_cloned(0) ?? Value {}
+    if owner == "ReadableStream" {
+        if key is "pipeTo" | "pipeThrough" { return vm.pipe_stream(p, handle, key, args, line)? }
+        if key == "getReader" && !arg.nullish() {
+            if arg.kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected reader options")? }
+            if vm.read_member(p, arg, "mode", line)?.kind != Kind.Undefined {
+                fail Issue { line, message: "Unsupported ReadableStream reader mode (BYOB)" }
+            }
+        }
+        if vm.web_readables[id].reader.kind != Kind.Undefined {
+            let locked = vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: ReadableStream is locked")?
+            if promise { return vm.bun_promise(locked.value ?? string(locked.message), true, line)? }
+            fail locked
+        }
+        if key == "cancel" { return vm.cancel_readable(p, id, arg, line)? }
+        let reader = vm.readable_handle("ReadableStreamDefaultReader", id, line)?
+        vm.reader_closed(p, reader, line)?
+        vm.web_readables[id].reader = reader.clone()
+        return reader
+    }
+    if owner == "ReadableStreamDefaultReader" {
+        if !vm.web_readables[id].reader.same(base, false) {
+            if key == "releaseLock" { return Value {} }
+            let bad = vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: The reader is not attached to a stream")?
+            return vm.bun_promise(bad.value ?? string(bad.message), true, line)?
+        }
+        if key == "cancel" { return vm.cancel_readable(p, id, arg, line)? }
+        if key == "read" { return vm.read_chunk(p, id, line)? }
+        vm.release_reader(p, base, line)?
+    } else if key == "error" {
+        vm.finish_readable(p, id, arg, true, line)?
+    } else if vm.web_readables[id].phase != .Open {
+        fail vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: Controller is already closed")?
+    } else if key == "close" {
+        if vm.web_readables[id].chunks.is_empty() { vm.finish_readable(p, id, Value {}, false, line)? }
+        else { vm.web_readables[id].phase = .Closing }
+    } else {
+        if vm.web_readables[id].reads.pop_front() is .Some(index) {
+            let data = vm.read_result(arg, false, line)?
+            vm.bun_settle(p, index, data, false, line)?
+        } else {
+            if vm.web_readables[id].chunks.len() >= 4096 { fail Issue { line, message: "ReadableStream queue limit exceeded" } }
+            vm.charge(96 + arg.text.len(), line)?
+            vm.web_readables[id].chunks.push_back(arg)
+        }
+        vm.pull_readable(p, id, line)?
+    }
+    Value {}
+}

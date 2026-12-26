@@ -29,6 +29,25 @@ class Templates(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result)
         return result
 
+    def test_case_expression_and_keyword_named_tag(self):
+        source = """
+            const tags = {case: parts => parts[0]};
+            function label(x) {
+                switch (x) {
+                    case `"`: return "quote";
+                    case `a${1}`: return tags.case`hit`;
+                    default: return "miss";
+                }
+            }
+            console.log(label('"'), label('a1'), label('b'));
+        """
+        path = self.root / "switch.mjs"
+        path.write_text(source)
+        for tool in ("bloodjs", "bloodrun"):
+            self.assertEqual(self.cli(tool, path).stdout, "quote hit miss\n")
+        if NODE:
+            self.assertEqual(self.cli(NODE, path).stdout, "quote hit miss\n")
+
     def check_case(self, source, error=None, suffix="ts"):
         path = self.root / ("literal.test." + suffix)
         path.write_text('import {test, expect} from "vitest";\n' + source, encoding="utf-8")
@@ -161,8 +180,7 @@ class Templates(unittest.TestCase):
         self.assertEqual(self.cli("bloodjs", "-e", source).stdout, expected)
         if NODE:
             self.assertEqual(self.cli(NODE, "-e", source).stdout, expected)
-        failed = self.cli("bloodjs", "-p", "`${{x: 1}}`", fails=True)
-        self.assertIn("Unsupported object conversion", failed.stderr)
+        self.assertEqual(self.cli("bloodjs", "-p", "`${{x: 1}}`").stdout, "[object Object]\n")
 
     def test_cooked_escapes_and_line_terminators(self):
         source = r"`\` \${name} \\${2} $ // /* \x41\u0042\u{1F604}\uD83D\uDE04\t\n`"
@@ -217,7 +235,7 @@ done`;
         for expr in (
             "`open", "`${1}", "`${}`", "`${/* } */}`", "`${1 +}`", "`${1) + (2}`",
             "`${1; 2}`", "`${x?.}`", "`${/* unterminated", "`${`open",
-            r"`\xZZ`", r"`\u{}`", r"`\8`", r"`\01`", r"`\uD800`",
+            r"`\xZZ`", r"`\u{}`", r"`\8`", r"`\01`", r"`\uD80Z`",
             "tag?.`x`", "obj?.return /* comment */ `x`", "obj[key]`x`", "fn()`x`",
             "(tag)`x`", "obj.if(x)`x`", "let x = {}`x`", "`a``b`", "`${tag`${}`}`", "String.raw`${1 +}`",
             "`${" * 120 + "1" + "}`" * 120,

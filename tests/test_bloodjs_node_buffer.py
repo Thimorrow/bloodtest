@@ -196,8 +196,72 @@ class NodeBuffer(unittest.TestCase):
     def test_views_and_concat(self):
         self.run_js(VIEWS, 2)
 
+    def test_write_boundaries_and_allocators(self):
+        self.run_js(HEADER + """
+            test("allocation and sharing", () => {
+                for (const alloc of [Buffer.allocUnsafe, Buffer.allocUnsafeSlow]) {
+                    const dst = alloc(4);
+                    assert.equal(Buffer.isBuffer(dst), true);
+                    assert.equal(dst.write("ab12ef34", "hex"), 4);
+                    const part = dst.subarray(1, 3);
+                    assert.equal(part.write("abc", 0, 2), 2);
+                    assert.equal(dst.toString("hex"), "ab616234");
+                }
+            });
+            test("truncation and offsets", () => {
+                const dst = Buffer.alloc(6);
+                assert.equal(dst.write("x😀", 0, 4), 1);
+                assert.equal(dst.write("é", 2, "utf8"), 2);
+                assert.equal(dst.write("ab", 4, 3, "utf16le"), 2);
+                assert.equal(dst.toString("hex"), "7800c3a96100");
+                assert.equal(dst.write("Zg==", 5, "base64"), 1);
+                assert.equal(dst.write("X", 6), 0);
+                assert.equal(dst[5], 102);
+                assert.throws(() => dst.write("bad", 0.5));
+                assert.throws(() => dst.write("bad", 7));
+                assert.throws(() => dst.write("bad", 0, 7));
+                assert.throws(() => dst.write("bad", "xyz"));
+            });
+        """, 2)
+        self.run_js(HEADER + """
+            test("the VM never exposes reclaimed bytes", () => {
+                assert.equal(Buffer.allocUnsafe(3).toString("hex"), "000000");
+                assert.equal(Buffer.allocUnsafeSlow(3).toString("hex"), "000000");
+            });
+        """, 1, compare=False)
+
     def test_errors(self):
         self.run_js(ERRORS, 1)
+
+    def test_fixed_width_integers_and_subarray_limits(self):
+        body = []
+        for width in (1, 2, 4):
+            bits = width * 8
+            for byteorder in ("big", "little"):
+                suffix = "" if width == 1 else ("BE" if byteorder == "big" else "LE")
+                for kind in ("Int", "UInt", "Uint"):
+                    signed = kind == "Int"
+                    method = f"{kind}{bits}{suffix}"
+                    high = 2 ** (bits - signed) - 1
+                    low = -(high + 1) if signed else 0
+                    for value in (low, min(high, 0x12345678), high):
+                        encoded = value.to_bytes(width, byteorder, signed=signed).hex()
+                        body.extend([
+                            f"assert.equal(view.write{method}({value}, 1), {width + 1});",
+                            f"assert.equal(view.read{method}(1), {value});",
+                            f'assert.equal(view.toString("hex", 1, {width + 1}), "{encoded}");',
+                        ])
+                    body.append(f"assert.throws(() => view.write{method}({high + 1}));")
+                    body.append(f"assert.throws(() => view.read{method}(5));")
+        self.run_js(HEADER + """
+            test("integer views", () => {
+                const bytes = Buffer.alloc(7, 42);
+                const view = bytes.subarray(1, 6);
+        """ + "\n".join(body) + """
+                assert.equal(bytes[0], 42);
+                assert.equal(bytes[6], 42);
+            });
+        """, 1)
 
     def test_byte_vectors(self):
         # Cover the full byte range and all base64 padding lengths.

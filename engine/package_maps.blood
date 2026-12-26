@@ -1,45 +1,133 @@
 namespace bloodjs
 
-struct PackageRequest { spec: str, config: view ViteConfig }
+struct PackageRequest {
+    spec: str,
+    config: view ViteConfig,
+    commonjs: bool = false,
+    resolve_only: bool = false,
+    // Only imports can redirect to a bare package in the declaring scope.
+    imports: Option<PackageScope> = .None,
+}
+
+// This is the only resolution error an enclosing imports array may skip.
+struct InvalidExport { spec: str }
 
 // Conditions enable branches, never reorder them. Only --config switches
 // from the Node ESM conditions to the configured Vite conditions.
 priv fn PackageRequest.matches(req: PackageRequest, key: str) -> bool {
+    if req.commonjs { return key is "require" | "node" | "default" | "module-sync" | "node-addons" }
     if key is "import" | "default" { return true }
     if req.config.root.is_empty() { return key is "node" | "module-sync" | "node-addons" }
     req.config.conditions.contains(key)
 }
 
-// Resolve conditions in declaration order. Only an unmatched nested
-// condition falls through. Null and invalid targets stop resolution.
-priv fn PackageRequest.condition(req: PackageRequest, value: std.json.Value, depth: u64) -> Option<str> fails { Issue } {
+// Only invalid package targets can be skipped by an array. An unsupported
+// but otherwise selected path still has to pass the stricter package_part
+// and real-path checks. Never try the next file on a resolution failure.
+priv enum PackageTarget { Unmatched, Blocked, Invalid(str), Path(str) }
+
+priv fn PackageRequest.invalid_target(req: PackageRequest, path: str) -> bool {
+    if !path.starts_with("./") {
+        if req.imports.is_none() || path.starts_with("/") || path.starts_with("../") { return true }
+        // Imports may also redirect to package names, but not absolute URLs.
+        if path.contains(":") {
+            return try { let _ = std.url.parse(path)?; true } catch { std.Malformed { .. } => false }
+        }
+        return false
+    }
+    // Decode one segment at a time for traversal checks only. Encoded
+    // separators and other unsupported URL syntax remain terminal errors.
+    let normalized = path.replace("\\", "/")
+    let parts = normalized.split("/")
+    for i in 1..parts.len() {
+        let decoded = ""
+        std.url.decode_segment(parts[i], mut decoded) ?? continue
+        if decoded is "." | ".." || (decoded.len() == 12 && std.text.lower(decoded) == "node_modules") { return true }
+    }
+    false
+}
+
+priv fn PackageRequest.string_target(req: PackageRequest, target: str, capture: str, mut remaining: u64) -> PackageTarget needs { std.sys.Fs } fails { Issue } {
+    if target.len() > 4098 { fail package_error(req.spec, "Package target too long") }
+    if req.invalid_target(target) { return .Invalid(req.spec.clone()) }
+    let path = if capture.is_empty() { target.clone() } else {
+        // Bound repeated substitutions before allocating the expanded path.
+        let length = target.len()
+        for i in 0..target.len() {
+            if target.byte(i) == '*' { length += capture.len() - 1 }
+            if length > 4096 { fail package_error(req.spec, "Package target too long") }
+        }
+        target.replace("*", capture)
+    }
+    if path.starts_with("./") {
+        if !package_part(path[2..path.len()]) {
+            fail package_error(req.spec, if req.imports.is_some() { "Invalid import target" } else { "Invalid export target" })
+        }
+        return .Path(path)
+    }
+    let .Some(scope) = req.imports else { fail package_error(req.spec, "Invalid export target") }
+    if path.starts_with(".") || !package_part(path) || node_module(path) {
+        fail package_error(req.spec, "Invalid import target")
+    }
+    // The metadata resolver handles the target as a URL and can resolve a missing file.
+    if req.resolve_only { return .Path(path) }
+    // An external package may itself have an invalid exports target. Keep
+    // this distinct from a missing package, blocked export or unreadable file.
+    if remaining == 0 { fail package_error(req.spec, "Too many external package targets") }
+    remaining -= 1
+    let dep = PackageRequest { spec: path, config: req.config, commonjs: req.commonjs }
+    try { .Path(dep.resolve_bare(scope.dir, req.imports)?) } catch {
+        InvalidExport { spec } => .Invalid(spec),
+        _ => ?,
+    }
+}
+
+priv fn PackageRequest.condition(req: PackageRequest, value: std.json.Value, capture: str, depth: u64, mut remaining: u64) -> PackageTarget needs { std.sys.Fs } fails { Issue } {
     if depth > 16 { fail package_error(req.spec, "Too many package conditions") }
-    if value is .Str { value: target } { return .Some(target.clone()) }
-    if value.is_null() { fail package_error(req.spec, if req.spec.starts_with("#") { "Blocked import" } else { "Blocked export" }) }
+    if value is .Str { value: target } { return req.string_target(target, capture, mut remaining)? }
+    if value.is_null() { return .Blocked }
+    if value is .List { items } {
+        if items.len() == 0 { return .Blocked }
+        // Null clears an earlier invalid target. Unmatched conditions leave
+        // the last result intact, even through nested arrays.
+        let last: PackageTarget = .Unmatched
+        for i in 0..items.len() {
+            let found = req.condition(items.get(i), capture, depth + 1, mut remaining)?
+            if found is .Path(_) { return found }
+            if !(found is .Unmatched) { last = found }
+        }
+        return last
+    }
     if value is .Object { keys, values } {
+        // Only the outer exports object distinguishes subpaths from
+        // conditions. All nested keys are conditions, even dotted ones.
         for i in 0..keys.len() {
-            let key = keys.get(i)
-            if key.starts_with(".") || property_index(key).is_some() {
-                fail package_error(req.spec, "Invalid package condition")
-            }
+            if property_index(keys.get(i)).is_some() { fail package_error(req.spec, "Invalid package condition") }
         }
         for i in 0..keys.len() {
             if req.matches(keys.get(i)) {
-                let found = req.condition(values.get(i), depth + 1)?
-                if found.is_some() { return found }
+                let found = req.condition(values.get(i), capture, depth + 1, mut remaining)?
+                if !(found is .Unmatched) { return found }
             }
         }
-        return .None
+        return .Unmatched
     }
-    fail package_error(req.spec, "Unsupported package target")
+    .Invalid(req.spec.clone())
+}
+
+priv fn PackageRequest.target(req: PackageRequest, value: std.json.Value, capture: str = "") -> PackageTarget needs { std.sys.Fs } fails { Issue } {
+    // Bound repeated dependency searches when an imports array contains
+    // many bare names with invalid exports. Local entries need no I/O.
+    let remaining = 64u64
+    req.condition(value, capture, 0, mut remaining)?
 }
 
 // Select one key before inspecting its conditions or the filesystem.
 // Exact matches win, then the longest prefix, then the longest suffix.
-priv fn PackageRequest.select_target(req: PackageRequest, map: std.json.Value, request: str) -> Option<str> fails { Issue } {
-    let .Object { keys, .. } = map else { return .None }
+priv fn PackageRequest.select_target(req: PackageRequest, map: std.json.Value, request: str) -> PackageTarget needs { std.sys.Fs } fails { Issue } {
+    let .Object { keys, .. } = map else { return .Unmatched }
     if !request.contains("*") && map.get_view(request) is .Some(target) {
-        return req.condition(target, 0)?
+        return req.target(target)?
     }
     let best = ""
     let prefix = 0u64
@@ -54,21 +142,14 @@ priv fn PackageRequest.select_target(req: PackageRequest, map: std.json.Value, r
             prefix = star
         }
     }
-    if best.is_empty() { return .None }
-    let .Some(target) = map.get_view(best) else { return .None }
+    if best.is_empty() { return .Unmatched }
+    let .Some(target) = map.get_view(best) else { return .Unmatched }
     let capture = request[prefix..request.len() - (best.len() - prefix - 1)]
     if !package_part(capture) { fail package_error(req.spec, "Invalid package pattern match") }
-    let .Some(path) = req.condition(target, 0)? else { return .None }
-    // Bound repeated substitutions before allocating the expanded path.
-    let length = path.len()
-    for i in 0..path.len() {
-        if path.byte(i) == '*' { length += capture.len() - 1 }
-        if length > 4096 { fail package_error(req.spec, "Package target too long") }
-    }
-    .Some(path.replace("*", capture))
+    req.target(target, capture)?
 }
 
-fn PackageRequest.export_target(req: PackageRequest, exports: std.json.Value, subpath: str) -> str fails { Issue } {
+fn PackageRequest.export_target(req: PackageRequest, exports: std.json.Value, subpath: str) -> str needs { std.sys.Fs } fails { Issue, InvalidExport } {
     let paths = false
     if exports is .Object { keys, .. } {
         let conditions = false
@@ -77,24 +158,25 @@ fn PackageRequest.export_target(req: PackageRequest, exports: std.json.Value, su
         }
         if paths && conditions { fail package_error(req.spec, "Mixed subpaths and conditions") }
     }
-    let selected: Option<str> = if paths { req.select_target(exports, subpath)? }
-        else if subpath == "." { req.condition(exports, 0)? }
-        else { .None }
-    let .Some(path) = selected else { fail package_error(req.spec, "Missing package export") }
-    if !path.starts_with("./") || !package_part(path[2..path.len()]) {
-        fail package_error(req.spec, "Invalid export target")
+    let selected: PackageTarget = if paths { req.select_target(exports, subpath)? }
+        else if subpath == "." { req.target(exports)? }
+        else { .Unmatched }
+    match selected {
+        .Path(path) => path,
+        .Unmatched => fail package_error(req.spec, "Missing package export"),
+        .Blocked => fail package_error(req.spec, "Blocked export"),
+        .Invalid(spec) => fail InvalidExport { spec },
     }
-    path
 }
 
-fn PackageRequest.import_target(req: PackageRequest, manifest: std.json.Value) -> str fails { Issue } {
+fn PackageRequest.import_target(req: PackageRequest) -> str needs { std.sys.Fs } fails { Issue } {
     let missing = package_error(req.spec, "Missing package import")
-    let .Some(imports) = manifest.get_view("imports") else { fail missing }
-    let .Some(path) = req.select_target(imports, req.spec)? else { fail missing }
-    if path.starts_with("./") {
-        if package_part(path[2..path.len()]) { return path }
-    } else if !path.starts_with(".") && package_part(path) && !node_module(path) {
-        return path
+    let .Some(scope) = req.imports else { fail missing }
+    let .Some(imports) = scope.manifest.get_view("imports") else { fail missing }
+    match req.select_target(imports, req.spec)? {
+        .Path(path) => if !req.resolve_only && path.starts_with("./") { req.mapped_file(scope.dir, path)? } else { path },
+        .Unmatched => fail missing,
+        .Blocked => fail package_error(req.spec, "Blocked import"),
+        .Invalid(spec) => fail package_error(spec, if spec == req.spec { "Invalid import target" } else { "Invalid export target" }),
     }
-    fail package_error(req.spec, "Invalid import target")
 }

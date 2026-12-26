@@ -8,6 +8,19 @@ fn Machine.item_buffer(mut vm: Machine, minimum: u64) -> Vec<Value> {
     Vec.with_capacity<Value>(minimum)
 }
 
+// A user-defined iterable may forward Symbol.iterator to a collection
+// or to an existing iterator. Use the same cursor as .values()/.entries().
+fn Value.collection_iterable(v: Value) -> bool {
+    v.typed_array() || (v.kind is .Array | .Iterator | .Params) || ((v.kind is .Map | .Set) && v.text.is_empty()) || v.is_form_data()
+}
+
+fn Machine.collection_iterator(mut vm: Machine, receiver: Value, line: u64) -> Value fails { Issue } {
+    if !receiver.collection_iterable() { fail vm.node_error(line, "", "Invalid iterator receiver")? }
+    if receiver.kind == Kind.Iterator { return receiver.clone() }
+    let name = if receiver.kind is .Map | .Params || receiver.is_form_data() { "entries" } else { "values" }
+    vm.collection_method(receiver, name, [], line)?
+}
+
 // The cursor is an index, not a borrowed element. Appending to the source
 // from a loop body can reallocate its storage, and must extend iteration.
 fn Machine.next_item(mut vm: Machine, source: Value, mut cursor: u64, line: u64) -> Option<Value> fails { Issue } {
@@ -16,14 +29,20 @@ fn Machine.next_item(mut vm: Machine, source: Value, mut cursor: u64, line: u64)
     }
     if source.kind == Kind.Iterator { return vm.collection_next(source, line)? }
     vm.tick(line)?
-    if source.kind == Kind.Bytes {
-        let v = vm.views[source.index]
-        if cursor >= v.size { return .None }
-        let item = vm.buffers[v.buffer][v.start + cursor]
+    if source.kind == Kind.Object && source.text == "arguments" {
+        let size = vm.member(source, "length", line)?.numeric(line)?
+        if !(cursor.to_f64() < size.trunc()) { return .None }
+        let value = vm.member(source, "$cursor", line)?
         cursor += 1
-        return .Some(number(item.to_f64()))
+        return .Some(value)
     }
-    if source.kind == Kind.Map || source.kind == Kind.Params {
+    if source.typed_array() {
+        if cursor >= vm.typed_length(source) { return .None }
+        let item = vm.typed_value(source, cursor)
+        cursor += 1
+        return .Some(item)
+    }
+    if source.kind is .Map | .Params | .Headers || source.is_form_data() {
         if cursor >= vm.heap[source.index].items.len() { return .None }
         let pair = Record { items: [vm.heap[source.index].keys[cursor].clone(), vm.heap[source.index].items[cursor].clone()] }
         cursor += 1
@@ -46,7 +65,7 @@ fn Machine.next_item(mut vm: Machine, source: Value, mut cursor: u64, line: u64)
 
 fn Machine.spread(mut vm: Machine, mut data: Record, kind: str, source: Value, line: u64) fails { Issue } {
     if kind == "object" {
-        if source.kind is .Undefined | .Null | .Url | .Params | .Boolean | .Number { return }
+        if source.kind is .Undefined | .Null | .Url | .Params | .Headers | .Request | .Response | .Event | .EventTarget | .AbortSignal | .AbortController | .Boolean | .Number { return }
         if source.kind == Kind.Namespace {
             for i in 0..vm.heap[source.index].properties.len() {
                 let name = vm.heap[source.index].properties[i].name.clone()
@@ -54,7 +73,18 @@ fn Machine.spread(mut vm: Machine, mut data: Record, kind: str, source: Value, l
             }
             return
         }
-        if source.kind != Kind.Object { fail Issue { line, message: "Expected an object for property spread" } }
+        if source.kind == Kind.Array {
+            vm.spend_steps(vm.heap[source.index].items.len(), line)?
+            for i in 0..vm.heap[source.index].items.len() {
+                let value = vm.heap[source.index].items[i]
+                if !value.hole() { data.set_field("$i", value.clone()) }
+            }
+            for prop in vm.heap[source.index].properties {
+                if prop.enumerable { data.set_field(prop.name, prop.value.clone()) }
+            }
+            return
+        }
+        if source.kind != Kind.Object && !(source.kind is .Map | .Set) { fail Issue { line, message: "Expected an object for property spread" } }
         for prop in vm.heap[source.index].properties {
             if !prop.enumerable { continue }
             if prop.value.is_getter() { fail Issue { line, message: "Unsupported getter in spread" } }
@@ -71,32 +101,38 @@ fn Machine.spread(mut vm: Machine, mut data: Record, kind: str, source: Value, l
 }
 
 fn Machine.array_from(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if args.is_empty() || args.len() > 2 || (args.len() == 2 && !args[1].callable()) {
-        fail Issue { line, message: "Expected Array.from(source[, callback])" }
-    }
-    let source = args[0]
+    // Account for reentry through the native operation and its callback.
+    if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 2
+    defer { vm.depth -= 2 }
+    let mapped = args.len() > 1 && args[1].kind != Kind.Undefined
+    if mapped && !args[1].array_callback() { fail vm.node_error(line, "", "Expected a callable Array.from callback")? }
+    if args.is_empty() || args[0].nullish() { fail vm.node_error(line, "", "Expected an Array.from source")? }
+    let receiver = if args.len() > 2 { args[2].clone() } else { Value {} }
+    let source = vm.class_iterator(p, args[0], line)? ?? args[0].clone()
     let cursor = 0u64
     let rec = Record {}
     let count = if source.kind == Kind.Object {
-        let n = vm.member(source, "length", line)?.numeric(line)?
+        let n = vm.array_number(vm.read_member(p, source, "length", line)?, line)?
         if n > 250000.0 { fail Issue { line, message: "Array length limit exceeded" } }
         if n > 0.0 { n.trunc().to_u64() } else { 0u64 }
     } else { 0u64 }
-    let params: Vec<Value> = if args.len() == 2 { [Value {}, Value {}] } else { [] }
+    let params: Vec<Value> = if mapped { [Value {}, Value {}] } else { [] }
     while true {
         let i = rec.items.len()
         let next = if source.kind == Kind.Object {
             if i >= count { break }
-            vm.member(source, "$i", line)?
+            vm.tick(line)?
+            vm.read_member(p, source, "$i", line)?
         } else {
             let .Some(v) = vm.iterator_item(p, source, mut cursor, line)? else { break }
             v
         }
         if i >= vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
-        if args.len() == 2 {
+        if mapped {
             params[0] = next
             params[1] = number(i.to_f64())
-            rec.items.push(vm.call(p, args[1], params, line)?)
+            rec.items.push(vm.call(p, args[1], params, line, false, receiver)?)
         } else { rec.items.push(next) }
     }
     vm.record(Kind.Array, move rec, line)?
@@ -105,9 +141,23 @@ fn Machine.array_from(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) 
 fn Machine.array_change(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let index = base.index
     if name == "reverse" {
-        vm.spend_steps(vm.heap[index].items.len(), line)?
+        let count = vm.heap[index].items.len()
+        if vm.heap[index].frozen && count > 1 {
+            fail vm.node_error(line, "", "Cannot assign to read only property '0' of object '[object Array]'")?
+        }
+        vm.spend_steps(count, line)?
         vm.heap[index].items.reverse()
         return base.clone()
+    }
+    if name == "push" || name == "unshift" {
+        let count = vm.heap[index].items.len()
+        if vm.heap[index].frozen {
+            let field = if args.is_empty() { "length" } else { "$count" }
+            fail vm.node_error(line, "", "Cannot assign to read only property '$field' of object '[object Array]'")?
+        }
+        if !args.is_empty() && !vm.heap[index].extensible {
+            fail vm.node_error(line, "", "Cannot add property $count, object is not extensible")?
+        }
     }
     if index < vm.prior_heap && (name is "push" | "unshift") {
         for item in args { if !item.primitive() { vm.escaped = true } }
@@ -129,6 +179,10 @@ fn Machine.array_change(mut vm: Machine, base: Value, name: str, args: Vec<Value
         return number(vm.heap[index].items.len().to_f64())
     }
     if name == "sort" && args.is_empty() {
+        let count = vm.heap[index].items.len()
+        if vm.heap[index].frozen && count > 1 {
+            fail vm.node_error(line, "", "Cannot assign to read only property '0' of object '[object Array]'")?
+        }
         for v in vm.heap[index].items {
             if v.kind != Kind.String || !v.text.is_ascii() {
                 fail Issue { line, message: "Default sort requires ASCII strings" }
@@ -141,10 +195,10 @@ fn Machine.array_change(mut vm: Machine, base: Value, name: str, args: Vec<Value
 }
 
 fn Machine.join_items(mut vm: Machine, base: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    if args.len() > 1 || (args.len() == 1 && args[0].kind != Kind.String) {
+    if args.len() > 1 || (args.len() == 1 && args[0].kind != Kind.String && args[0].kind != Kind.Undefined) {
         fail Issue { line, message: "Expected a string separator" }
     }
-    let separator = if args.is_empty() { "," } else { args[0].text.clone() }
+    let separator = if args.is_empty() || args[0].kind == Kind.Undefined { "," } else { args[0].text.clone() }
     let text = ""
     for i in 0..vm.heap[base.index].items.len() {
         if i != 0 { vm.charge(separator.len(), line)?; text.push(separator) }
@@ -161,9 +215,18 @@ fn Machine.join_items(mut vm: Machine, base: Value, args: Vec<Value>, line: u64)
 // A toString method may shrink the receiver or change a later entry.
 // Snapshot only length and re-read each element after any user call.
 fn Machine.join_js(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let sep_args: Vec<Value> = if args.is_empty() || args[0].kind == Kind.Undefined {
+        []
+    } else if args[0].kind == Kind.String {
+        [args[0].clone()]
+    } else if args[0].kind == Kind.Symbol {
+        fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")?
+    } else {
+        [string(vm.string_value(p, args[0], line)?.text)]
+    }
     let count = vm.heap[base.index].items.len()
     let objects = for item in vm.heap[base.index].items { if item.kind == Kind.Object { break true } } else { false }
-    if !objects { return vm.join_items(base, args, line)? }
+    if !objects { return vm.join_items(base, sep_args, line)? }
     let copy = vm.data_array(count, line)?
     vm.spend_steps(count, line)?
     for i in 0..count {
@@ -171,7 +234,7 @@ fn Machine.join_js(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, l
         let value = if item.kind == Kind.Object { string(vm.object_primitive(p, item, true, line)?.display()) } else { item }
         vm.heap[copy.index].items.push(value)
     }
-    vm.join_items(copy, args, line)?
+    vm.join_items(copy, sep_args, line)?
 }
 
 fn Machine.flatten_into(mut vm: Machine, mut data: Record, array: Value, line: u64) fails { Issue } {

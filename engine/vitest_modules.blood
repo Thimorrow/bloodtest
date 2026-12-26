@@ -5,7 +5,379 @@ namespace bloodjs
 // The factory is a closure there, called only when its target is imported.
 struct Factory {
     prelude: u64, local: str, line: u64, keys: Vec<str> = [],
-    original: bool = false, spread: bool = false,
+    original: bool = false, spread: bool = false, spy: bool = false,
+}
+
+priv fn is_spy_option(nodes: Vec<Node>, id: u64) -> bool {
+    let n = nodes[id]
+    if n.op != "object" || n.children.len() != 1 { return false }
+    let pair = nodes[n.children[0]]
+    if pair.op != "pair" || pair.text != "spy" || pair.children.len() != 1 { return false }
+    let val = nodes[pair.children[0]]
+    val.op == "bool" && val.text == "true"
+}
+
+priv fn collect_refs(nodes: Vec<Node>, id: u64, nested_only: bool, in_fn: bool, mut out: Set<str>) {
+    let n = nodes[id]
+    let next_fn = in_fn || n.function_node()
+    if n.op == "id" && (!nested_only || in_fn) && !n.text.is_empty() {
+        let _ = out.insert(n.text.clone())
+    }
+    if n.op == "pair" {
+        for child in n.children { collect_refs(nodes, child, nested_only, next_fn, mut out) }
+        return
+    }
+    for child in n.children { collect_refs(nodes, child, nested_only, next_fn, mut out) }
+}
+
+priv fn collect_eager_refs(nodes: Vec<Node>, id: u64, mut out: Set<str>) {
+    let n = nodes[id]
+    if n.function_node() { return }
+    if n.op == "id" && !n.text.is_empty() {
+        let _ = out.insert(n.text.clone())
+    }
+    for child in n.children { collect_eager_refs(nodes, child, mut out) }
+}
+
+priv struct Prebind {
+    name: str,
+    kind: str,
+    line: u64,
+}
+
+priv fn mk_id(mut nodes: Vec<Node>, name: str, line: u64) -> u64 {
+    let id = nodes.len()
+    nodes.push(Node { op: "id", form: Form.Name, text: name.clone(), line })
+    id
+}
+
+priv fn mk_call(mut nodes: Vec<Node>, callee: str, args: Vec<u64>, line: u64) -> u64 {
+    let children: Vec<u64> = [mk_id(mut nodes, callee, line)]
+    for a in args { children.push(a) }
+    let id = nodes.len()
+    nodes.push(Node { op: "call", children, line })
+    id
+}
+
+priv fn mk_undef(mut nodes: Vec<Node>, line: u64) -> u64 {
+    let zero = nodes.len()
+    nodes.push(Node { op: "num", form: Form.Number, numeric: 0.0, line })
+    let id = nodes.len()
+    nodes.push(Node { op: "unary", text: "void", children: [zero], line })
+    id
+}
+
+priv fn push_shadow_names(nodes: Vec<Node>, id: u64, mut shadowed: Set<str>, mut undo: Vec<str>) {
+    for name in declared_names(nodes, id) {
+        if shadowed.insert(name.clone()) { undo.push(name.clone()) }
+    }
+}
+
+priv fn push_binding_shadow(nodes: Vec<Node>, id: u64, mut shadowed: Set<str>, mut undo: Vec<str>) {
+    for name in binding_names(nodes, id) {
+        if shadowed.insert(name.clone()) { undo.push(name.clone()) }
+    }
+}
+
+priv fn pop_shadow(mut shadowed: Set<str>, undo: Vec<str>) {
+    for name in undo { let _ = shadowed.remove(name) }
+}
+
+priv fn rewrite_pattern_exprs(mut nodes: Vec<Node>, id: u64, read_set: Set<str>, write_set: Set<str>, mut shadowed: Set<str>) {
+    let op = nodes[id].op.clone()
+    let children = nodes[id].children.clone()
+    if op == "binding" || op == "object_targets" {
+        for c in children { rewrite_pattern_exprs(mut nodes, c, read_set, write_set, mut shadowed) }
+    } else if op == "field" || op == "rest_pattern" || op == "rest_param" {
+        if !children.is_empty() { rewrite_pattern_exprs(mut nodes, children[0], read_set, write_set, mut shadowed) }
+    } else if op == "computed_field" {
+        if children.len() >= 2 {
+            rewrite_pattern_exprs(mut nodes, children[0], read_set, write_set, mut shadowed)
+            rewrite_refs(mut nodes, children[1], read_set, write_set, mut shadowed)
+        }
+    } else if op == "pattern_default" {
+        if children.len() >= 2 {
+            rewrite_pattern_exprs(mut nodes, children[0], read_set, write_set, mut shadowed)
+            rewrite_refs(mut nodes, children[1], read_set, write_set, mut shadowed)
+        }
+    } else if op == "default" {
+        if !children.is_empty() { rewrite_refs(mut nodes, children[0], read_set, write_set, mut shadowed) }
+    }
+}
+
+priv fn rename_binding(mut nodes: Vec<Node>, id: u64, renames: Map<str, str>) {
+    let op = nodes[id].op.clone()
+    let children = nodes[id].children.clone()
+    if op == "id" || op == "default" {
+        let name = nodes[id].text.clone()
+        if renames.get_cloned(name) is .Some(next) { nodes[id].text = next }
+        return
+    }
+    if op == "pattern_default" || op == "computed_field" {
+        if !children.is_empty() { rename_binding(mut nodes, children[0], renames) }
+        return
+    }
+    for c in children { rename_binding(mut nodes, c, renames) }
+}
+
+priv fn rewrite_refs(mut nodes: Vec<Node>, id: u64, read_set: Set<str>, write_set: Set<str>, mut shadowed: Set<str>) {
+    let op = nodes[id].op.clone()
+    let text = nodes[id].text.clone()
+    let line = nodes[id].line
+    let children = nodes[id].children.clone()
+
+    if op == "id" {
+        if !text.is_empty() && !shadowed.contains(text) && read_set.contains(text) {
+            let fn_id = mk_id(mut nodes, "*get_$text", line)
+            nodes[id] = Node { op: "call", children: [fn_id], line }
+        }
+        return
+    }
+
+    if op == "assign" && children.len() == 2 {
+        rewrite_refs(mut nodes, children[1], read_set, write_set, mut shadowed)
+        let lhs_id = children[0]
+        let lhs_op = nodes[lhs_id].op.clone()
+        let lhs_text = nodes[lhs_id].text.clone()
+        if lhs_op == "id" {
+            if !lhs_text.is_empty() && !shadowed.contains(lhs_text) && write_set.contains(lhs_text) {
+                if text == "=" {
+                    let fn_id = mk_id(mut nodes, "*set_$lhs_text", line)
+                    nodes[id] = Node { op: "call", children: [fn_id, children[1]], line }
+                } else if text is "||=" | "&&=" | "??=" {
+                    let logic = text[0..text.len() - 1].clone()
+                    let get_call = mk_call(mut nodes, "*get_$lhs_text", [], line)
+                    let set_call = mk_call(mut nodes, "*set_$lhs_text", [children[1]], line)
+                    nodes[id] = Node { op: "binary", form: Form.Binary, text: logic, children: [get_call, set_call], line }
+                } else {
+                    let bin_op = text[0..text.len() - 1].clone()
+                    let get_call = mk_call(mut nodes, "*get_$lhs_text", [], line)
+                    let bin_id = nodes.len()
+                    nodes.push(Node { op: "binary", form: Form.Binary, text: bin_op, children: [get_call, children[1]], line })
+                    let fn_id = mk_id(mut nodes, "*set_$lhs_text", line)
+                    nodes[id] = Node { op: "call", children: [fn_id, bin_id], line }
+                }
+            }
+            return
+        }
+        if lhs_op == "binding" || lhs_op == "object_targets" {
+            rewrite_pattern_exprs(mut nodes, lhs_id, read_set, write_set, mut shadowed)
+        } else {
+            rewrite_refs(mut nodes, lhs_id, read_set, write_set, mut shadowed)
+        }
+        return
+    }
+
+    if (op is "prefix_update" | "postfix_update" | "update") && !children.is_empty() {
+        let tgt_id = children[0]
+        let tgt_op = nodes[tgt_id].op.clone()
+        let tgt_text = nodes[tgt_id].text.clone()
+        if tgt_op == "id" {
+            if !tgt_text.is_empty() && !shadowed.contains(tgt_text) && write_set.contains(tgt_text) {
+                let bin_op = if text == "++" { "+" } else { "-" }
+                let undo_op = if text == "++" { "-" } else { "+" }
+                let one = nodes.len()
+                nodes.push(Node { op: "num", form: Form.Number, numeric: 1.0, line })
+                let get_call = mk_call(mut nodes, "*get_$tgt_text", [], line)
+                let next_val = nodes.len()
+                nodes.push(Node { op: "binary", form: Form.Binary, text: bin_op, children: [get_call, one], line })
+                let set_call = mk_call(mut nodes, "*set_$tgt_text", [next_val], line)
+                if op == "update" {
+                    nodes[id] = Node { op: "stmt", children: [set_call], line }
+                } else if op == "prefix_update" {
+                    let fn_id = mk_id(mut nodes, "*set_$tgt_text", line)
+                    nodes[id] = Node { op: "call", children: [fn_id, next_val], line }
+                } else {
+                    let one2 = nodes.len()
+                    nodes.push(Node { op: "num", form: Form.Number, numeric: 1.0, line })
+                    nodes[id] = Node { op: "binary", form: Form.Binary, text: undo_op, children: [set_call, one2], line }
+                }
+            }
+            return
+        }
+        rewrite_refs(mut nodes, tgt_id, read_set, write_set, mut shadowed)
+        return
+    }
+
+    if nodes[id].function_node() && !children.is_empty() {
+        let undo: Vec<str> = []
+        if !text.is_empty() && shadowed.insert(text.clone()) { undo.push(text.clone()) }
+        let body_pos = children.len() - 1
+        for i in 0..body_pos {
+            let pid = children[i]
+            rewrite_pattern_exprs(mut nodes, pid, read_set, write_set, mut shadowed)
+            push_binding_shadow(nodes, pid, mut shadowed, mut undo)
+        }
+        rewrite_refs(mut nodes, children[body_pos], read_set, write_set, mut shadowed)
+        pop_shadow(mut shadowed, undo)
+        return
+    }
+
+    if op == "block" {
+        let undo: Vec<str> = []
+        for c in children { push_shadow_names(nodes, c, mut shadowed, mut undo) }
+        for c in children { rewrite_refs(mut nodes, c, read_set, write_set, mut shadowed) }
+        pop_shadow(mut shadowed, undo)
+        return
+    }
+
+    if op == "for" && children.len() == 4 {
+        let undo: Vec<str> = []
+        push_shadow_names(nodes, children[0], mut shadowed, mut undo)
+        for c in children { rewrite_refs(mut nodes, c, read_set, write_set, mut shadowed) }
+        pop_shadow(mut shadowed, undo)
+        return
+    }
+
+    if (op is "for_of" | "for_in" | "for_await") && children.len() == 3 {
+        let undo: Vec<str> = []
+        if !text.is_empty() {
+            push_binding_shadow(nodes, children[0], mut shadowed, mut undo)
+            rewrite_pattern_exprs(mut nodes, children[0], read_set, write_set, mut shadowed)
+        } else {
+            rewrite_refs(mut nodes, children[0], read_set, write_set, mut shadowed)
+        }
+        rewrite_refs(mut nodes, children[1], read_set, write_set, mut shadowed)
+        rewrite_refs(mut nodes, children[2], read_set, write_set, mut shadowed)
+        pop_shadow(mut shadowed, undo)
+        return
+    }
+
+    if op == "try" && children.len() == 3 {
+        rewrite_refs(mut nodes, children[0], read_set, write_set, mut shadowed)
+        let undo: Vec<str> = []
+        if !text.is_empty() && shadowed.insert(text.clone()) { undo.push(text.clone()) }
+        rewrite_refs(mut nodes, children[1], read_set, write_set, mut shadowed)
+        pop_shadow(mut shadowed, undo)
+        rewrite_refs(mut nodes, children[2], read_set, write_set, mut shadowed)
+        return
+    }
+
+    if op == "unpack" || op == "var_unpack" {
+        if children.len() >= 2 {
+            rewrite_pattern_exprs(mut nodes, children[0], read_set, write_set, mut shadowed)
+            rewrite_refs(mut nodes, children[1], read_set, write_set, mut shadowed)
+        }
+        return
+    }
+
+    if op == "class" {
+        let undo: Vec<str> = []
+        if !text.is_empty() && shadowed.insert(text.clone()) { undo.push(text.clone()) }
+        for c in children { rewrite_refs(mut nodes, c, read_set, write_set, mut shadowed) }
+        pop_shadow(mut shadowed, undo)
+        return
+    }
+
+    if op == "binding" || op == "object_targets" {
+        rewrite_pattern_exprs(mut nodes, id, read_set, write_set, mut shadowed)
+        return
+    }
+
+    for c in children { rewrite_refs(mut nodes, c, read_set, write_set, mut shadowed) }
+}
+
+priv fn emit_prebind(mut nodes: Vec<Node>, pb: Prebind, mut out: Vec<u64>) {
+    let line = pb.line
+    let name = pb.name
+    let tdz_name = "*tdz_$name"
+    let set_name = "*set_$name"
+    let get_name = "*get_$name"
+    let param_name = "*v"
+
+    // let *tdz_<name> = (pb.kind != "var");
+    let init_flag = nodes.len()
+    let is_tdz = pb.kind != "var"
+    nodes.push(Node { op: "bool", text: if is_tdz { "true" } else { "false" }, line })
+    let tdz_decl = nodes.len()
+    nodes.push(Node { op: "let", text: tdz_name.clone(), children: [init_flag], line })
+    out.push(tdz_decl)
+
+    // let <name>;
+    let var_decl = nodes.len()
+    nodes.push(Node { op: "let", text: name.clone(), children: [], line })
+    out.push(var_decl)
+
+    // function *set_<name>(*v) { *tdz_<name> = false; <name> = *v; return *v; }
+    let s_param = mk_id(mut nodes, param_name, line)
+    let f_val = nodes.len()
+    nodes.push(Node { op: "bool", text: "false", line })
+    let tdz_lhs = mk_id(mut nodes, tdz_name, line)
+    let tdz_assign = nodes.len()
+    nodes.push(Node { op: "assign", text: "=", children: [tdz_lhs, f_val], line })
+    let tdz_stmt = nodes.len()
+    nodes.push(Node { op: "stmt", children: [tdz_assign], line })
+    let x_lhs = mk_id(mut nodes, name, line)
+    let v_rhs = mk_id(mut nodes, param_name, line)
+    let x_assign = nodes.len()
+    nodes.push(Node { op: "assign", text: "=", children: [x_lhs, v_rhs], line })
+    let x_stmt = nodes.len()
+    nodes.push(Node { op: "stmt", children: [x_assign], line })
+    let ret_v = mk_id(mut nodes, param_name, line)
+    let s_ret = nodes.len()
+    nodes.push(Node { op: "return", children: [ret_v], line })
+    let s_body = nodes.len()
+    nodes.push(Node { op: "block", children: [tdz_stmt, x_stmt, s_ret], line })
+    let set_fn = nodes.len()
+    nodes.push(Node { op: "fn", text: set_name, children: [s_param, s_body], line })
+    out.push(set_fn)
+
+    // function *get_<name>() {
+    //   if (*tdz_<name>) { throw new ReferenceError("Cannot access '<name>' before initialization"); }
+    //   return <name>;
+    // }
+    let g_cond = mk_id(mut nodes, tdz_name, line)
+    let re_id = mk_id(mut nodes, "ReferenceError", line)
+    let msg_id = nodes.len()
+    nodes.push(Node { op: "str", form: Form.String, text: "Cannot access '$name' before initialization", line })
+    let err_new = nodes.len()
+    nodes.push(Node { op: "construct", text: "custom", children: [re_id, msg_id], line })
+    let throw_id = nodes.len()
+    nodes.push(Node { op: "throw", children: [err_new], line })
+    let if_body = nodes.len()
+    nodes.push(Node { op: "block", children: [throw_id], line })
+    let if_id = nodes.len()
+    nodes.push(Node { op: "if", children: [g_cond, if_body], line })
+    let g_ret_val = mk_id(mut nodes, name, line)
+    let g_ret = nodes.len()
+    nodes.push(Node { op: "return", children: [g_ret_val], line })
+    let g_body = nodes.len()
+    nodes.push(Node { op: "block", children: [if_id, g_ret], line })
+    let get_fn = nodes.len()
+    nodes.push(Node { op: "fn", text: get_name, children: [g_body], line })
+    out.push(get_fn)
+}
+
+priv fn is_pure_init(nodes: Vec<Node>, id: u64, depth: u64 = 0) -> bool {
+    if depth > 16 { return false }
+    let n = nodes[id]
+    if n.op is "num" | "str" | "bool" | "null" | "undefined" { return true }
+    if n.op == "array" {
+        for c in n.children { if !is_pure_init(nodes, c, depth + 1) { return false } }
+        return true
+    }
+    if n.op == "object" {
+        for c in n.children {
+            let p = nodes[c]
+            if p.op != "pair" || p.children.len() != 1 || !is_pure_init(nodes, p.children[0], depth + 1) { return false }
+        }
+        return true
+    }
+    if n.op == "new" && n.children.len() == 1 {
+        let target = nodes[n.children[0]]
+        if target.op == "id" && (target.text is "Map" | "Set") { return true }
+    }
+    false
+}
+
+priv fn factory_body_refs(nodes: Vec<Node>, id: u64, nested_only: bool, mut out: Set<str>) {
+    let n = nodes[id]
+    if n.function_node() && !n.children.is_empty() {
+        let body = n.children[n.children.len() - 1]
+        collect_refs(nodes, body, nested_only, false, mut out)
+    } else {
+        collect_refs(nodes, id, nested_only, false, mut out)
+    }
 }
 
 // Recognize the awaited call itself, never search through conditionals,
@@ -84,7 +456,7 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
         if imp.source == "vitest" && imp.name == "vi" { break imp.clone() }
     } else { return }
     let index = loader.program.modules.len()
-    let prelude = Module { path: m.path.clone(), body: 0, imports: [api.clone()], exports: [], uses_url: m.uses_url }
+    let prelude = Module { path: m.path.clone(), body: 0, imports: [api.clone()], exports: [], meta: m.meta }
     let before: Vec<u64> = []
     let after: Vec<u64> = []
     let body = loader.program.nodes[m.body].children.clone()
@@ -120,20 +492,228 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
         }
         let spec = loader.program.nodes[call.children[1]].text.clone()
         if host_module(spec) { fail Issue { line, message: "Cannot mock a host module" } }
-        let target = loader.resolve_import(m.path, spec)?
+        let virtual_mock = false
+        let target = try { loader.resolve_import(m.path, spec)? } catch {
+            err => {
+                let bare = !spec.is_empty() && !spec.starts_with("./") && !spec.starts_with("../") &&
+                    !spec.starts_with("/") && !spec.contains("\0")
+                if !bare || is_spy_option(loader.program.nodes, call.children[2]) { fail err }
+                virtual_mock = true
+                "*virtual_mock*:$spec"
+            },
+        }
         if loader.done.contains(target) || loader.active.contains(target) || loader.factories.contains(target) {
             fail Issue { line, message: "Duplicate or already loaded vi.mock target '$spec'" }
+        }
+        if is_spy_option(loader.program.nodes, call.children[2]) {
+            loader.factories.insert(target, Factory { prelude: index, local: "", line, original: true, spread: true, spy: true })
+            continue
         }
         let factory = call.children[2]
         let local = "*factory$id"
         let entry = Factory { prelude: index, local: local.clone(), line }
         entry.analyze(mut loader.program.nodes, factory, api.local, spec)?
+        if virtual_mock && entry.original {
+            fail Issue { line, message: "Cannot import original module for unresolvable vi.mock target '$spec'" }
+        }
         loader.factories.insert(target, entry)
         prelude.exports.push(Export { name: local.clone(), local: local.clone(), line })
         before.push(loader.program.nodes.len())
         loader.program.nodes.push(Node { op: "const", text: local, children: [factory], line })
     }
-    if before.is_empty() { return }
+    if before.is_empty() {
+        loader.program.nodes[m.body].children = after
+        return
+    }
+    // Hoist top-level helper function declarations (matching JS hoisting)
+    // and pure container consts referenced only inside nested callbacks of
+    // mock factories so factory helpers share state with the test module.
+    let hoisted_fns: Vec<u64> = []
+    let hoisted_consts: Vec<u64> = []
+    let direct_refs: Set<str> = Set.new()
+    let nested_refs: Set<str> = Set.new()
+    let eager_refs: Set<str> = Set.new()
+    let moved: Set<u64> = Set.new()
+    for stmt_id in before {
+        let s = loader.program.nodes[stmt_id]
+        if s.op == "const" && s.text.starts_with("*factory") && !s.children.is_empty() {
+            let fn_node = loader.program.nodes[s.children[0]]
+            if fn_node.function_node() && !fn_node.children.is_empty() {
+                let body_id = fn_node.children[fn_node.children.len() - 1]
+                collect_eager_refs(loader.program.nodes, body_id, mut eager_refs)
+            }
+            factory_body_refs(loader.program.nodes, s.children[0], false, mut direct_refs)
+            factory_body_refs(loader.program.nodes, s.children[0], true, mut nested_refs)
+        } else {
+            collect_eager_refs(loader.program.nodes, stmt_id, mut eager_refs)
+            collect_refs(loader.program.nodes, stmt_id, false, false, mut direct_refs)
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for stmt_id in after {
+            if moved.contains(stmt_id) { continue }
+            let s = loader.program.nodes[stmt_id]
+            if (s.op is "fn" | "generator_decl") && !s.text.is_empty() && (direct_refs.contains(s.text) || nested_refs.contains(s.text)) {
+                let _ = moved.insert(stmt_id)
+                hoisted_fns.push(stmt_id)
+                collect_refs(loader.program.nodes, stmt_id, false, false, mut nested_refs)
+                changed = true
+            }
+        }
+    }
+    for stmt_id in after {
+        if moved.contains(stmt_id) { continue }
+        let s = loader.program.nodes[stmt_id]
+        if s.op == "const" && !s.text.is_empty() && nested_refs.contains(s.text) && !eager_refs.contains(s.text) && !s.children.is_empty() &&
+            is_pure_init(loader.program.nodes, s.children[0]) {
+            let _ = moved.insert(stmt_id)
+            hoisted_consts.push(stmt_id)
+        }
+    }
+    let ordered: Vec<u64> = []
+    if !moved.is_empty() {
+        let kept: Vec<u64> = []
+        for stmt_id in after { if !moved.contains(stmt_id) { kept.push(stmt_id) } }
+        after = kept
+        for stmt_id in hoisted_consts {
+            let name = loader.program.nodes[stmt_id].text.clone()
+            let line = loader.program.nodes[stmt_id].line
+            prelude.exports.push(Export { name: name.clone(), local: name.clone(), line })
+            m.imports.push(Binding { source: "*prelude*", name: name.clone(), local: name, index })
+            ordered.push(stmt_id)
+        }
+        for stmt_id in hoisted_fns {
+            let name = loader.program.nodes[stmt_id].text.clone()
+            let line = loader.program.nodes[stmt_id].line
+            prelude.exports.push(Export { name: name.clone(), local: name.clone(), line })
+            m.imports.push(Binding { source: "*prelude*", name: name.clone(), local: name, index })
+            ordered.push(stmt_id)
+        }
+    }
+    for stmt_id in before { ordered.push(stmt_id) }
+    before = ordered
+
+    // Pre-bind top-level const/let/var/unpack names referenced by hoisted
+    // vi.mock factories (or hoisted helper functions) in the prelude scope
+    // with TDZ guards for const/let so closures read live values after module
+    // initialization while eager reads inside a factory still throw TDZ.
+    let prelude_exported = Set.new<str>()
+    for exp in prelude.exports { let _ = prelude_exported.insert(exp.name.clone()) }
+    let prebinds: Vec<Prebind> = []
+    let prebind_map = Map.new<str, str>()
+    for stmt_id in after {
+        let s = loader.program.nodes[stmt_id]
+        if s.op is "const" | "let" | "var" {
+            let name = s.text.clone()
+            if !name.is_empty() && (direct_refs.contains(name) || nested_refs.contains(name)) &&
+                !prelude_exported.contains(name) && !prebind_map.contains(name) {
+                prebind_map.insert(name.clone(), s.op.clone())
+                prebinds.push(Prebind { name, kind: s.op.clone(), line: s.line })
+            }
+        } else if s.op is "unpack" | "var_unpack" {
+            let kind = if s.op == "var_unpack" { "var" } else { s.text.clone() }
+            let dnames = declared_names(loader.program.nodes, stmt_id)
+            for name in dnames {
+                if !name.is_empty() && (direct_refs.contains(name) || nested_refs.contains(name)) &&
+                    !prelude_exported.contains(name) && !prebind_map.contains(name) {
+                    prebind_map.insert(name.clone(), kind.clone())
+                    prebinds.push(Prebind { name: name.clone(), kind: kind.clone(), line: s.line })
+                }
+            }
+        }
+    }
+    if !prebinds.is_empty() {
+        let prelude_reads = Set.new<str>()
+        let prelude_writes = Set.new<str>()
+        let mod_reads = Set.new<str>()
+        let mod_writes = Set.new<str>()
+        let prebind_stmts: Vec<u64> = []
+        for pb in prebinds {
+            let name = pb.name.clone()
+            let line = pb.line
+            let _ = prelude_reads.insert(name.clone())
+            let _ = prelude_writes.insert(name.clone())
+            if pb.kind == "let" { let _ = mod_reads.insert(name.clone()) }
+            if pb.kind != "const" { let _ = mod_writes.insert(name.clone()) }
+            let set_name = "*set_$name"
+            let get_name = "*get_$name"
+            prelude.exports.push(Export { name: name.clone(), local: name.clone(), line })
+            prelude.exports.push(Export { name: set_name.clone(), local: set_name.clone(), line })
+            prelude.exports.push(Export { name: get_name.clone(), local: get_name.clone(), line })
+            if pb.kind != "const" {
+                m.imports.push(Binding { source: "*prelude*", name: name.clone(), local: name.clone(), index })
+            }
+            m.imports.push(Binding { source: "*prelude*", name: set_name.clone(), local: set_name, index })
+            m.imports.push(Binding { source: "*prelude*", name: get_name.clone(), local: get_name, index })
+            emit_prebind(mut loader.program.nodes, pb, mut prebind_stmts)
+        }
+        let empty_shadow = Set.new<str>()
+        for stmt_id in before {
+            rewrite_refs(mut loader.program.nodes, stmt_id, prelude_reads, prelude_writes, mut empty_shadow)
+        }
+        let new_before: Vec<u64> = []
+        for stmt_id in prebind_stmts { new_before.push(stmt_id) }
+        for stmt_id in before { new_before.push(stmt_id) }
+        before = new_before
+
+        let new_after: Vec<u64> = []
+        for stmt_id in after {
+            let op = loader.program.nodes[stmt_id].op.clone()
+            let text = loader.program.nodes[stmt_id].text.clone()
+            let line = loader.program.nodes[stmt_id].line
+            let children = loader.program.nodes[stmt_id].children.clone()
+            if (op is "const" | "let" | "var") && prebind_map.get_cloned(text) is .Some(kind) {
+                let init_id = if children.is_empty() {
+                    mk_undef(mut loader.program.nodes, line)
+                } else {
+                    rewrite_refs(mut loader.program.nodes, children[0], mod_reads, mod_writes, mut empty_shadow)
+                    children[0]
+                }
+                let set_call = mk_call(mut loader.program.nodes, "*set_$text", [init_id], line)
+                if kind == "const" {
+                    loader.program.nodes[stmt_id].children = [set_call]
+                } else {
+                    loader.program.nodes[stmt_id] = Node { op: "stmt", children: [set_call], line }
+                }
+                new_after.push(stmt_id)
+                continue
+            }
+            if (op is "unpack" | "var_unpack") && children.len() >= 2 {
+                rewrite_pattern_exprs(mut loader.program.nodes, children[0], mod_reads, mod_writes, mut empty_shadow)
+                rewrite_refs(mut loader.program.nodes, children[1], mod_reads, mod_writes, mut empty_shadow)
+                let names = declared_names(loader.program.nodes, stmt_id)
+                let sync_names: Vec<str> = []
+                let renames = Map.new<str, str>()
+                for name in names {
+                    if prebind_map.get_view(name) is .Some(kind) {
+                        sync_names.push(name.clone())
+                        if kind != "const" {
+                            renames.insert(name.clone(), "*u_${name}_$stmt_id")
+                        }
+                    }
+                }
+                if !renames.is_empty() {
+                    rename_binding(mut loader.program.nodes, children[0], renames)
+                }
+                new_after.push(stmt_id)
+                for name in sync_names {
+                    let src_name = renames.get_cloned(name) ?? name.clone()
+                    let src_id = mk_id(mut loader.program.nodes, src_name, line)
+                    let set_call = mk_call(mut loader.program.nodes, "*set_$name", [src_id], line)
+                    let sync_stmt = loader.program.nodes.len()
+                    loader.program.nodes.push(Node { op: "stmt", children: [set_call], line })
+                    new_after.push(sync_stmt)
+                }
+                continue
+            }
+            rewrite_refs(mut loader.program.nodes, stmt_id, mod_reads, mod_writes, mut empty_shadow)
+            new_after.push(stmt_id)
+        }
+        after = new_after
+    }
+
     loader.program.nodes[m.body].children = after
     prelude.body = loader.program.nodes.len()
     loader.program.nodes.push(Node { op: "block", children: before })
@@ -143,31 +723,45 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
 
 fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 needs { std.sys.Fs } fails { Issue } {
     let line = factory.line
-    let imp = Binding { source: "*prelude*", name: factory.local.clone(), local: "*fn", index: factory.prelude }
-    let invoke = Binding { source: "vitest", name: "*vitest.factory", local: "*invoke", index: std.u64.MAX }
-    let m = Module { path: path.clone(), body: 0, imports: [imp, invoke], exports: [] }
+    let m = if factory.spy {
+        let invoke = Binding { source: "vitest", name: "*vitest.spy", local: "*invoke", index: std.u64.MAX }
+        Module { path: path.clone(), body: 0, imports: [invoke], exports: [], mocked: true }
+    } else {
+        let imp = Binding { source: "*prelude*", name: factory.local.clone(), local: "*fn", index: factory.prelude }
+        let invoke = Binding { source: "vitest", name: "*vitest.factory", local: "*invoke", index: std.u64.MAX }
+        Module { path: path.clone(), body: 0, imports: [imp, invoke], exports: [], mocked: true }
+    }
     let keys = factory.keys.clone()
     if factory.original {
         m.vitest_start = loader.program.modules.len()
         let original = loader.load(path)?
         m.imports.push(Binding { source: path.clone(), name: "*", local: "*original", index: original })
         if factory.spread {
+            let key_limit = if loader.large { 2048 } else { 512 }
             for item in loader.program.modules[original].exports {
-                if keys.len() >= 512 { fail vite_error("Mock graph too large") }
+                if keys.len() >= key_limit { fail vite_error("Mock graph too large") }
                 if !keys.contains(item.name) { keys.push(item.name.clone()) }
             }
         }
     }
     let index = loader.program.modules.len()
     let nodes = loader.program.nodes.len()
-    if nodes + 7 + 3 * keys.len() > 500000 || loader.done.len() >= 512 { fail vite_error("Mock graph too large") }
-    let args: Vec<u64> = [nodes, nodes + 1, nodes + 2]
-    loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*invoke", line })
-    loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*fn", line })
-    loader.program.nodes.push(Node { op: "num", form: Form.Number, numeric: index.to_f64(), line })
-    if factory.original {
-        args.push(nodes + 3)
+    if loader.module_count() >= loader.module_limit || nodes + 7 + 3 * keys.len() > loader.node_budget(1) { fail vite_error("Mock graph too large") }
+    let args: Vec<u64> = if factory.spy {
+        loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*invoke", line })
+        loader.program.nodes.push(Node { op: "num", form: Form.Number, numeric: index.to_f64(), line })
         loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*original", line })
+        [nodes, nodes + 1, nodes + 2]
+    } else {
+        loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*invoke", line })
+        loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*fn", line })
+        loader.program.nodes.push(Node { op: "num", form: Form.Number, numeric: index.to_f64(), line })
+        if factory.original {
+            loader.program.nodes.push(Node { op: "id", form: Form.Name, text: "*original", line })
+            [nodes, nodes + 1, nodes + 2, nodes + 3]
+        } else {
+            [nodes, nodes + 1, nodes + 2]
+        }
     }
     let call = loader.program.nodes.len()
     let body: Vec<u64> = [call + 1]
@@ -185,6 +779,7 @@ fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 ne
     m.body = loader.program.nodes.len()
     loader.program.nodes.push(Node { op: "block", children: body, line })
     loader.link(mut m)?
+    if loader.in_dynamic > 0 { let _ = loader.lazy_modules.insert(index) }
     loader.program.modules.push(m)
     loader.done.insert(path.clone(), index)
     index
@@ -203,6 +798,7 @@ fn Machine.vitest_evaluate(mut vm: Machine, p: Program, start: u64, end: u64, ch
     }
     for n in 0..order.len() {
         let index = order[order.len() - 1 - n]
+        if p.nodes[p.modules[index].body].text == "*lazy*" { continue }
         let scope = vm.vitest_scopes[index]
         if scope == 0 { continue }
         if scope == std.u64.MAX { fail vite_error("Failed or cyclic Vitest original module") }
@@ -213,9 +809,78 @@ fn Machine.vitest_evaluate(mut vm: Machine, p: Program, start: u64, end: u64, ch
     }
 }
 
+priv fn Machine.collect_lazy_deps(vm: Machine, p: Program, index: u64, mut seen: Set<u64>, mut order: Vec<u64>) {
+    if !seen.insert(index) || index >= p.modules.len() { return }
+    if vm.vitest_scopes[index] == 0 { return }
+    let m = p.modules[index]
+    if p.nodes[m.body].text == "*dyn_import*" { return }
+    for imp in m.imports {
+        if imp.index == std.u64.MAX || imp.source == "*dyn_import*" { continue }
+        if m.vitest_start != std.u64.MAX && imp.local == "*original" { continue }
+        vm.collect_lazy_deps(p, imp.index, mut seen, mut order)
+    }
+    order.push(index)
+}
+
+priv fn Machine.evaluate_lazy(mut vm: Machine, p: Program, index: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.vitest_scopes[index] == 0 { return }
+    if vm.vitest_scopes[index] == std.u64.MAX { fail vite_error("Failed or cyclic lazy module") }
+    // Lazy module initialization persists in module scope across subsequent tests.
+    vm.escaped = true
+    let order: Vec<u64> = []
+    let seen = Set.new<u64>()
+    vm.collect_lazy_deps(p, index, mut seen, mut order)
+    for idx in order {
+        let scope = vm.vitest_scopes[idx]
+        if scope == 0 { continue }
+        if scope == std.u64.MAX { fail vite_error("Failed or cyclic lazy module") }
+        vm.vitest_scopes[idx] = std.u64.MAX
+        let _ = vm.block_body(p, p.modules[idx].body, scope)?
+        vm.vitest_scopes[idx] = 0
+    }
+    let _ = line
+}
+
+priv fn Machine.dynamic_load(mut vm: Machine, p: Program, lazy_idx: u64, ns_idx: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.bun.running { vm.start_promise_jobs(line)? }
+    // Return cached rejection if a prior dynamic import of this module failed.
+    if vm.vitest_scopes[lazy_idx] == std.u64.MAX && !vm.heap[ns_idx].keys.is_empty() {
+        return vm.bun_promise(vm.heap[ns_idx].keys[0].clone(), true, line)?
+    }
+    if vm.vitest_scopes[lazy_idx] != 0 {
+        vm.bun_checkpoint(p, line)?
+        let failed: Option<Value> = .None
+        let outcome = {
+            let outer = std.mem.replace(mut vm.bun, BunState {})
+            defer { vm.bun = move outer }
+            try { vm.evaluate_lazy(p, lazy_idx, line)?; true } catch {
+                Issue { thrown: true, value, message, .. } => {
+                    failed = .Some(value ?? string(message))
+                    false
+                },
+                _ => ?,
+            }
+        }
+        if !outcome {
+            vm.escaped = true
+            let reason = failed ?? string("Module evaluation failed")
+            vm.heap[ns_idx].keys = [reason.clone()]
+            return vm.bun_promise(reason, true, line)?
+        }
+    }
+    if vm.heap[ns_idx].property("then").is_some() {
+        fail Issue { line, message: "Unsupported dynamic namespace" }
+    }
+    vm.bun_promise(Value { kind: Kind.Namespace, index: ns_idx }, false, line)?
+}
+
 fn Machine.vitest_original(mut vm: Machine, p: Program, target: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let end = target.scope
+    if end < p.modules.len() && p.nodes[p.modules[end].body].text == "*dyn_import*" {
+        return vm.dynamic_load(p, p.modules[end].imports[1].index, target.index, line)?
+    }
     if vm.vitest_scopes[end - 1] != 0 {
+        vm.escaped = true
         vm.bun_checkpoint(p, line)?
         let outer = std.mem.replace(mut vm.bun, BunState {})
         defer { vm.bun = move outer }
@@ -224,9 +889,39 @@ fn Machine.vitest_original(mut vm: Machine, p: Program, target: Value, line: u64
     vm.bun_promise(Value { kind: Kind.Namespace, index: target.index }, false, line)?
 }
 
+fn Machine.vitest_spy_module(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let end = args[0].number.to_u64()
+    if vm.vitest_scopes[end - 1] != 0 {
+        vm.vitest_evaluate(p, p.modules[end].vitest_start, end)?
+    }
+    let ns = args[1]
+    let out = Record {}
+    let props = vm.heap[ns.index].properties.clone()
+    for prop in props {
+        if prop.name.is_empty() || symbol_key(prop.name) { continue }
+        let val = vm.read_member(p, ns, prop.name, line)?
+        let wrapped = if val.kind == Kind.Function {
+            let spy = vm.new_mock(Behavior { effect: Effect.Call, value: val }, line)?
+            vm.mocks[spy.index].name = prop.name.clone()
+            spy
+        } else { val }
+        out.append_field(prop.name, wrapped)
+    }
+    vm.record(Kind.Object, move out, line)?
+}
+
 // The generated module calls this exactly once, before its importers run.
 // Use the same promise queue and rejection checks as Vitest test callbacks.
 fn Machine.vitest_factory(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() == 2 && args[0].kind == Kind.Number {
+        let helper = args[0].number.to_u64()
+        if helper < p.modules.len() && p.nodes[p.modules[helper].body].text == "*dyn_import*" {
+            let out = Record {}
+            let loader = Value { kind: Kind.Builtin, text: "*vitest.original", index: args[1].index, scope: helper }
+            out.append_field("*load", loader)
+            return vm.record(Kind.Object, move out, line)?
+        }
+    }
     let params: Vec<Value> = []
     if args.len() == 3 { params.push(Value { kind: Kind.Builtin, text: "*vitest.original", index: args[2].index, scope: args[1].number.to_u64() }) }
     let running = std.mem.replace(mut vm.bun.running, true)

@@ -1,0 +1,79 @@
+namespace bloodjs
+
+// Reserve canonical namespaces in the module arena, before any callback
+// can create a temporary heap region. Namespace properties link to live
+// slots. Building this index never runs a module or resolves a new edge.
+fn Machine.index_imports(mut vm: Machine, p: Program, scopes: Vec<u64>, mut namespaces: Map<u64, u64>) fails { Issue } {
+    for i in 0..p.modules.len() {
+        let m = p.modules[i]
+        if p.commonjs.bodies.contains(m.path) || m.path.ends_with("?raw") || m.path.ends_with("?url") { continue }
+        vm.charge(96 + m.path.len(), 0)?
+        vm.spend_steps(1 + m.exports.len(), 0)?
+        let ns = vm.import_namespace(p, scopes, mut namespaces, i)?
+        // Last wins for a synthetic Vitest mock following its original,
+        // and for an entry following its hoisted prelude.
+        vm.computed_targets.insert(m.path.clone(), (i, ns.index))
+    }
+    // Preserve only source names actually resolved during linking, including
+    // emitted TS extensions. A canonical path always takes precedence.
+    for m in p.modules {
+        let previous = ""
+        for imp in m.imports {
+            if imp.index == std.u64.MAX || imp.source == previous { continue }
+            vm.index_alias(m.path, imp.source, p.modules[imp.index].path)?
+            previous = imp.source.clone()
+        }
+        for plan in m.awaits {
+            if plan.module == std.u64.MAX { continue }
+            vm.index_alias(m.path, plan.specifier, p.modules[plan.module].path)?
+        }
+    }
+}
+
+priv fn Machine.index_alias(mut vm: Machine, parent: str, spec: str, target: str) fails { Issue } {
+    if !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains("%") || asset_request(spec) { return }
+    let .Some(entry) = vm.computed_targets.lookup(target) else { return }
+    let dir = std.path.parent(parent) ?? return
+    vm.spend_steps(1 + spec.len(), 0)?
+    let alias = std.path.normalize(std.path.join(dir, spec))
+    if vm.computed_targets.contains(alias) { return }
+    vm.charge(96 + alias.len(), 0)?
+    vm.computed_targets.insert(alias, entry)
+}
+
+// Use URL resolution for dot segments and escapes. The only authority
+// accepted here is the local file URL authority. No realpath or stat calls.
+priv fn import_path(parent: str, spec: str) -> Option<str> {
+    if spec.contains("\0") || spec.contains("\\") || spec.contains("\n") || spec.contains("\r") ||
+        spec.contains("\t") || spec.starts_with("//") { return .None }
+    let url = if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") {
+        resolve_web_url(file_href(parent), spec) ?? return .None
+    } else if spec.starts_with("file:/") { parse_web_url(spec) ?? return .None }
+    else { return .None }
+    if url.scheme != "file" || !url.host.is_empty() || url.query.is_some() || url.fragment.is_some() ||
+        url.path.contains("%2F") || url.path.contains("%2f") || url.path.contains("%5C") || url.path.contains("%5c") { return .None }
+    let path = ""
+    std.url.decode_segment(url.path, mut path) ?? return .None
+    if path.contains("\0") { return .None }
+    .Some(path)
+}
+
+fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value, line: u64) -> Value fails { Issue } {
+    let unsupported = Issue { line, message: "Computed import requires a linked local module in Vitest" }
+    if !vm.vitest || vm.bun.explicit || vm.mocha.enabled || !(input.kind is .Url | .String) { fail unsupported }
+    let importer = vm.read(scope, "*importer*", line)?.number.to_u64()
+    let parent = p.modules[importer]
+    let size = if input.kind == Kind.Url { vm.heap[input.index].href().len() } else { input.text.len() }
+    if size > 16384 { fail Issue { line, message: "Computed import specifier too long" } }
+    vm.charge(4 * (size + parent.path.len()) + 64, line)?
+    let spec = vm.url_string(input, line)?
+    let path = import_path(parent.path, spec) ?? fail unsupported
+    let .Some((index, id)) = vm.computed_targets.lookup(path) else { fail unsupported }
+    if vm.vitest_scopes[index] != 0 { fail Issue { line, message: "Computed import target has not completed evaluation" } }
+    if vm.heap[id].property("then").is_some() { fail Issue { line, message: "Unsupported dynamic namespace" } }
+    if !vm.bun.running { vm.start_promise_jobs(line)? }
+    let promise = vm.bun_pending(line)?
+    let resolve = Value { kind: Kind.Builtin, text: "bun.fulfill", index: promise.index }
+    let _ = vm.bun_timer(p, "vitest.import", [resolve, Value { kind: Kind.Namespace, index: id }], line)?
+    promise
+}

@@ -1,0 +1,182 @@
+namespace bloodjs
+
+// The prototype itself has no matcher or cursor. Descriptors expose the
+// original getter function, while normal reads call it with the receiver.
+fn Machine.make_regexp_prototype(mut vm: Machine) -> Value fails { Issue } {
+    let data = Record {}
+    for key in ["constructor", "exec", "dotAll", "flags", "global", "hasIndices", "ignoreCase", "multiline",
+                "source", "sticky", "unicode", "unicodeSets", "toString", "test"] {
+        let getter = !(key is "constructor" | "exec" | "test" | "toString")
+        let name = if getter { "RegExp.get.$key" } else if key == "constructor" { "RegExp" } else { "RegExp.$key" }
+        data.append_field(key, builtin(name))
+        let i = data.properties.len() - 1
+        data.properties[i].accessor = getter
+        data.properties[i].writable = !getter
+        data.properties[i].enumerable = false
+    }
+    for key in ["match", "matchAll", "replace", "search", "split"] {
+        let symbol = protocol_symbol(key) ?? fail Issue { line: 0, message: "Missing RegExp symbol" }
+        let id = symbol.property_key(0)?
+        vm.symbol_values.insert(id.clone(), symbol)
+        data.append_field(id, builtin("RegExp.symbol.$key"))
+        data.properties[data.properties.len() - 1].enumerable = false
+    }
+    let proto = vm.record(Kind.Object, move data, 0)?
+    proto.text = "RegExp.prototype"
+    proto
+}
+
+// lastIndex lives in the existing mutable cursor slot, never on the
+// shared prototype. Reflect its current value without duplicating state.
+fn Machine.regexp_cursor_descriptor(mut vm: Machine, re: Value, line: u64) -> Value fails { Issue } {
+    let cursor = vm.heap[re.index].items[0].clone()
+    vm.property_descriptor(Property { name: "lastIndex", value: cursor, enumerable: false, configurable: false }, line)?
+}
+
+fn Machine.regexp_function_member(vm: Machine, method: Value, key: str) -> Value {
+    if key is "call" | "apply" | "bind" { return builtin("RegExp.$key") }
+    let name = method.text
+    if key == "name" {
+        if name == "RegExp.bound" { return string(vm.heap[method.index].keys[0].text) }
+        if name.starts_with("RegExp.symbol.") { return string("[Symbol.${name["RegExp.symbol.".len()..name.len()]}]") }
+        if name.starts_with("RegExp.get.") { return string("get ${name["RegExp.get.".len()..name.len()]}") }
+        return string(name["RegExp.".len()..name.len()].clone())
+    }
+    if key == "length" {
+        if name == "RegExp.bound" { return number(method.number) }
+        if name.starts_with("RegExp.get.") || name == "RegExp.toString" { return number(0.0) }
+        return number(if name is "RegExp.apply" | "RegExp.symbol.replace" | "RegExp.symbol.split" { 2.0 } else { 1.0 })
+    }
+    Value {}
+}
+
+// The generic operations read ordinary properties even on non-regex
+// receivers. Missing names on a boxed collection contribute undefined.
+priv fn Machine.regexp_read(mut vm: Machine, p: Program, receiver: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if receiver.kind == Kind.Array && vm.heap[receiver.index].property(key).is_none() { return Value {} }
+    if receiver.kind is .Date | .Set | .Map | .Error { return Value {} }
+    vm.read_member(p, receiver, key, line)?
+}
+
+priv fn Machine.regexp_get(mut vm: Machine, p: Program, receiver: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // flags is intentionally generic and observes ordinary getters in order.
+    if key == "flags" && receiver.object_like() {
+        let result = ""
+        let i = 0u64
+        for field in ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"] {
+            if vm.regexp_read(p, receiver, field, line)?.truth() { result.push("dgimsuvy"[i..i + 1]) }
+            i += 1
+        }
+        return string(result)
+    }
+    if receiver.same(vm.regexp_proto, true) {
+        return if key == "source" { string("(?:)") } else { Value {} }
+    }
+    if receiver.kind != Kind.Pattern { fail vm.node_error(line, "", "Invalid RegExp.prototype.$key receiver")? }
+    match key {
+        "global" => boolean(receiver.flags.global),
+        "ignoreCase" => boolean(receiver.flags.ignore_case),
+        "multiline" => boolean(receiver.flags.multiline),
+        "dotAll" => boolean(receiver.flags.dot_all),
+        "sticky" => boolean(receiver.flags.sticky),
+        "unicode" => boolean(receiver.flags.unicode),
+        "hasIndices" | "unicodeSets" => boolean(false),
+        "source" => {
+            vm.charge(receiver.text.len(), line)?
+            string(receiver.text)
+        },
+        _ => fail Issue { line, message: "Unsupported RegExp accessor '$key'" },
+    }
+}
+
+priv fn Machine.regexp_borrow(mut vm: Machine, p: Program, mode: str, method: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if method.kind != Kind.Builtin || !method.text.starts_with("RegExp.") {
+        fail vm.node_error(line, "", "Expected a RegExp method")?
+    }
+    let receiver = if args.is_empty() { Value {} } else { args[0].clone() }
+    if mode == "RegExp.apply" {
+        if args.len() < 2 || args[1].nullish() { return vm.call(p, method, [], line, false, receiver)? }
+        if !(args[1].kind is .Array | .Object) { fail vm.node_error(line, "", "Expected an argument list")? }
+        let length = vm.read_member(p, args[1], "length", line)?
+        let size = vm.array_number(length, line)?.trunc()
+        if size > (vm.bytes / 64).to_f64() { fail Issue { line, message: "BloodJS allocation limit exceeded" } }
+        let count = if size > 0.0 { size.to_u64() } else { 0u64 }
+        vm.charge(count * 64, line)?
+        let values: Vec<Value> = []
+        for i in 0..count {
+            vm.tick(line)?
+            values.push(vm.read_member(p, args[1], "$i", line)?)
+        }
+        return vm.call(p, method, values, line, false, receiver)?
+    }
+    let start = std.num.min(1u64, args.len())
+    if mode == "RegExp.call" {
+        vm.charge(64 * (args.len() - start), line)?
+        return vm.call(p, method, args.slice(start, args.len()), line, false, receiver)?
+    }
+    let length = vm.regexp_function_member(method, "length").number
+    let name = vm.regexp_function_member(method, "name").text
+    vm.charge(name.len() + 64, line)?
+    let saved = Record { items: [method.clone(), receiver], keys: [string("bound $name")] }
+    for i in start..args.len() { saved.items.push(args[i].clone()) }
+    let bound = vm.record(Kind.Builtin, move saved, line)?
+    bound.text = "RegExp.bound"
+    bound.number = std.num.max(0.0, length - (args.len() - start).to_f64())
+    bound
+}
+
+fn Machine.regexp_call(mut vm: Machine, p: Program, target: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    let name = target.text
+    if name is "RegExp.call" | "RegExp.apply" | "RegExp.bind" { return vm.regexp_borrow(p, name, receiver, args, line)? }
+    if name == "RegExp.bound" {
+        let saved = vm.heap[target.index].items
+        vm.charge(64 * (saved.len() + args.len()), line)?
+        let method = saved[0].clone()
+        let base = saved[1].clone()
+        let values = saved.slice(2, saved.len())
+        for arg in args { values.push(arg.clone()) }
+        return vm.call(p, method, values, line, false, base)?
+    }
+    if name.starts_with("RegExp.get.") { return vm.regexp_get(p, receiver, name["RegExp.get.".len()..name.len()].clone(), line)? }
+    if !receiver.object_like() { fail vm.node_error(line, "", "Expected an object receiver for $name")? }
+    let input = if args.is_empty() { Value {} } else { args[0].clone() }
+    if name == "RegExp.isPrototypeOf" { return boolean(vm.inherits(input, receiver, line)?) }
+    if name == "RegExp.hasOwnProperty" { return vm.object_api("Object.hasOwn", [receiver.clone(), input], line)? }
+    if name == "RegExp.toString" {
+        let source = vm.regexp_read(p, receiver, "source", line)?
+        let text = vm.implicit_text(p, source, line)?
+        let flags = vm.regexp_read(p, receiver, "flags", line)?
+        let suffix = vm.implicit_text(p, flags, line)?
+        vm.charge(text.len() + suffix.len() + 2, line)?
+        return string("/$text/$suffix")
+    }
+    if name == "RegExp.exec" && receiver.kind != Kind.Pattern {
+        fail vm.node_error(line, "", "Invalid RegExp.prototype.exec receiver")?
+    }
+    let subject = if input.kind == Kind.String { input } else { string(vm.implicit_text(p, input, line)?) }
+    // RegExpExec calls a custom exec after coercing the subject. Keep
+    // the native fast path when only a boolean is observable.
+    if name == "RegExp.test" {
+        let exec = vm.regexp_read(p, receiver, "exec", line)?
+        if exec.callable() || (exec.kind == Kind.Builtin && exec.text != "RegExp.exec") {
+            let result = vm.call(p, exec, [subject], line, false, receiver)?
+            if result.kind == Kind.Null { return boolean(false) }
+            if !result.object_like() { fail vm.node_error(line, "", "RegExp exec must return an object or null")? }
+            return boolean(true)
+        }
+    }
+    if receiver.kind != Kind.Pattern { fail vm.node_error(line, "", "Invalid RegExp method receiver")? }
+    if name.starts_with("RegExp.symbol.") {
+        let op = name["RegExp.symbol.".len()..name.len()].clone()
+        if op is "match" | "matchAll" | "search" { return vm.match_text(subject.text, receiver, op, line)? }
+        let second = if args.len() > 1 { args[1].clone() } else { Value {} }
+        if op == "replace" && !second.callable() && second.kind != Kind.String {
+            second = string(vm.implicit_text(p, second, line)?)
+        }
+        return vm.method(p, subject, op, [receiver.clone(), second], line)?
+    }
+    vm.method(p, receiver, name["RegExp.".len()..name.len()].clone(), [subject], line)?
+}

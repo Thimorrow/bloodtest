@@ -51,6 +51,106 @@ class StandaloneVitest(unittest.TestCase):
                               report["numPendingTests"] + report["numTodoTests"]), expected, report)
         return data["errors"]
 
+    def test_typed_assignment_and_labeled_async_loops(self):
+        path = "loop.test.ts"
+        self.write(path, HEADER + """
+            let resolve!: (n: number) => void;
+            async function collect() {
+                const seen = [];
+                outer: for (let i = 0; i < 4; i++) {
+                    for await (const x of [1, 2]) {
+                        if (i === 0) continue outer;
+                        if (i === 2) break outer;
+                        seen.push(x);
+                    }
+                }
+                return seen;
+            }
+            test("labels", async () => {
+                const ready = new Promise<number>(done => { resolve = done; });
+                resolve(3);
+                expect(await ready).toBe(3);
+                expect(await collect()).toEqual([1, 2]);
+            });
+        """)
+        self.check([path], (1, 0, 0), reference=True)
+
+    def test_hook_timeouts_and_recovery(self):
+        source = HEADER + """
+            import {beforeAll, afterAll} from "vitest";
+            let count = 0;
+            const step = () => { count++; };
+            beforeAll(async () => {
+                await new Promise(resolve => setTimeout(resolve, DELAY));
+                step();
+            }, LIMIT);
+            beforeEach(step, 1000);
+            afterEach(step, 0);
+            afterAll(() => { expect(count).toBe(3); }, 1000);
+            test("ran hooks", () => expect(count).toBe(2));
+        """
+        path = "timed.test.ts"
+        for limit, delay in [(1000, 1), (5, 100), (1000, 1)]:
+            body = source.replace("DELAY", str(delay)).replace("LIMIT", str(limit))
+            if limit < delay:
+                body = body.replace("toBe(3)", "toBe(0)")
+            self.write(path, body)
+            if limit < delay:
+                self.assertIn("timed out after 5ms", self.check([path], (0, 1, 1))[0])
+            else:
+                self.check([path], (1, 0, 0), reference=True)
+
+    def test_fetch_stub_is_reversible_and_preserves_lexical_bindings(self):
+        source = HEADER + """
+            const original = fetch;
+            const read = () => fetch;
+            const shadow = (fetch) => fetch;
+            afterEach(() => { vi.unstubAllGlobals(); });
+            test("replace", async () => {
+                expect(read()).toBe(original);
+                const mock = vi.fn(async () => new Response("local"));
+                vi.stubGlobal("fetch", mock);
+                expect(read()).toBe(mock);
+                expect(shadow(7)).toBe(7);
+                expect(globalThis.fetch).toBe(mock);
+                const response = await fetch("data:,unused");
+                expect(await response.text()).toBe("EXPECTED");
+                expect(mock).toHaveBeenCalledWith("data:,unused");
+                vi.stubGlobal("fetch", undefined);
+                expect(typeof fetch).toBe("undefined");
+                expect(globalThis.fetch).toBe(undefined);
+            });
+            test("restored", () => {
+                expect(read()).toBe(original);
+                expect(globalThis.fetch).toBe(original);
+            });
+        """
+        for value in ("local", "wrong", "local"):
+            self.write("stub.test.ts", source.replace("EXPECTED", value))
+            fail = int(value == "wrong")
+            self.check(["stub.test.ts"], (2-fail, fail, 0), reference=True)
+
+    def test_per_case_timeout_and_recovery(self):
+        source = HEADER + """
+            const wait = async () => {
+                await new Promise(resolve => setTimeout(resolve, DELAY));
+            };
+            test("timed", { timeout: LIMIT }, wait);
+            test("same callback", wait, 1000);
+            test("no deadline", { timeout: 0 }, () => expect(true).toBe(true));
+        """
+        for limit, delay in [(1000, 1), (5, 65), (1000, 1)]:
+            self.write("limit.test.ts", source.replace("LIMIT", str(limit)).replace("DELAY", str(delay)))
+            fail = int(delay > limit)
+            errors = self.check(["limit.test.ts"], (3-fail, fail, 0), reference=True)
+            if fail:
+                self.assertIn("timed out after 5ms", errors[0])
+
+    def test_reject_unsupported_test_options(self):
+        for options in ("{timeout: -1}", "{timeout: 1.5}", "{retry: 2}", "{timeout: 10, fails: true}"):
+            self.write("invalid.test.ts", HEADER + 'test("bad", ' + options + ', () => {});')
+            self.check(["invalid.test.ts"], (0, 1, 0))
+
     def test_project_graph_setup_hoisting_failure_and_repair(self):
         self.write("vitest.config.ts", """
             import { defineConfig } from 'vitest/config'
@@ -220,8 +320,8 @@ class StandaloneVitest(unittest.TestCase):
         """)
         self.assertIn("does not export", self.check(["a.test.ts"], (0, 1, 0))[0])
         self.write("a.test.ts", HEADER + """
-            test('no eager fallback', async () => {
-                try { await import('./dep') } catch {}
+            test('no missing fallback', async () => {
+                try { await import('./missing-dep') } catch {}
             })
         """)
         self.assertIn("static import", self.check(["a.test.ts"], (0, 1, 0))[0])

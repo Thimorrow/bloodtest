@@ -1,0 +1,411 @@
+namespace bloodjs
+
+// A listener keeps its identity until the outermost dispatch completes.
+// Nested dispatches can see removals and once registrations immediately.
+struct EventListener {
+    name: str,
+    callback: Value = Value {},
+    capture: bool = false,
+    once: bool = false,
+    passive: bool = false,
+    handler: bool = false,
+    follower: bool = false,
+    removed: bool = false,
+    signal: Option<u64> = .None,
+}
+
+struct EventTargetState {
+    listeners: Vec<EventListener> = [],
+    dispatches: u64 = 0,
+    dependents: Vec<Value> = [],
+    pipes: Vec<u64> = [],
+    aborted: bool = false,
+    reason: Value = Value {},
+    onabort: Value = Value { kind: Kind.Null },
+}
+
+fn Kind.event_object(kind: Kind) -> bool {
+    kind is .Event | .EventTarget | .AbortController | .AbortSignal
+}
+
+fn event_constructor(name: str) -> bool {
+    name is "Event" | "EventTarget" | "AbortController" | "AbortSignal"
+}
+
+fn Machine.make_target(mut vm: Machine, kind: Kind, line: u64) -> Value fails { Issue } {
+    vm.charge(192, line)?
+    let target = vm.record(kind, Record {}, line)?
+    target.scope = vm.targets.len()
+    vm.targets.push(EventTargetState {})
+    target
+}
+
+priv fn Machine.make_event(mut vm: Machine, p: Program, args: Vec<Value>, trusted: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"type\" argument must be specified")? }
+    let name = vm.web_string(p, args[0], line, false)?
+    let options = args.get_cloned(1) ?? Value {}
+    if !options.nullish() && !options.object_like() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected event options")? }
+    // Private slots hold the immediate-stop and passive-listener flags.
+    let rec = Record { items: [boolean(false), boolean(false)] }
+    rec.append_field("type", string(name))
+    for key in ["bubbles", "cancelable", "composed"] {
+        let enabled = options.kind == Kind.Object && vm.read_member(p, options, key, line)?.truth()
+        rec.append_field(key, boolean(enabled))
+    }
+    rec.append_field("isTrusted", boolean(trusted))
+    rec.append_field("defaultPrevented", boolean(false))
+    rec.append_field("cancelBubble", boolean(false))
+    rec.append_field("target", Value { kind: Kind.Null })
+    rec.append_field("currentTarget", Value { kind: Kind.Null })
+    rec.append_field("timeStamp", number((std.perf.now_ns() - vm.time_origin).to_f64() / 1000000.0))
+    vm.record(Kind.Event, move rec, line)?
+}
+
+fn Machine.event_construct(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "Event" { return vm.make_event(p, args, false, line)? }
+    if name == "EventTarget" { return vm.make_target(Kind.EventTarget, line)? }
+    if name == "AbortSignal" { fail vm.node_error(line, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor")? }
+    let signal = vm.make_target(Kind.AbortSignal, line)?
+    if name == "AbortSignal.abort" {
+        vm.abort_signal(p, signal, args, line)?
+        return signal
+    }
+    vm.record(Kind.AbortController, Record { items: [signal] }, line)?
+}
+
+priv fn Record.event_field(data: Record, key: str) -> Value {
+    if data.property(key) is .Some(i) { return data.properties[i].value.clone() }
+    Value {}
+}
+
+fn Machine.event_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if key == "constructor" { return builtin(base.kind.name()) }
+    if symbol_key(key) && key == tag_symbol().property_key(line)? { return string(base.kind.name()) }
+    if base.kind == Kind.Event {
+        let data = vm.heap[base.index]
+        if key == "srcElement" { return data.event_field("target") }
+        if key == "returnValue" { return boolean(!data.event_field("defaultPrevented").truth()) }
+        if key == "eventPhase" { return number(if data.event_field("currentTarget").nullish() { 0.0 } else { 2.0 }) }
+        if key is "preventDefault" | "stopPropagation" | "stopImmediatePropagation" | "composedPath" {
+            return builtin("Event.prototype.$key")
+        }
+        return data.event_field(key)
+    }
+    if base.kind == Kind.AbortController {
+        if key == "abort" { return builtin("AbortController.prototype.abort") }
+        if key == "signal" { return vm.heap[base.index].items[0].clone() }
+        return Value {}
+    }
+    if key is "addEventListener" | "removeEventListener" | "dispatchEvent" { return builtin("EventTarget.prototype.$key") }
+    if base.kind == Kind.AbortSignal {
+        if key == "aborted" { return boolean(vm.targets[base.scope].aborted) }
+        if key == "reason" { return vm.targets[base.scope].reason.clone() }
+        if key == "onabort" { return vm.targets[base.scope].onabort.clone() }
+        if key == "throwIfAborted" { return builtin("AbortSignal.prototype.throwIfAborted") }
+    }
+    Value {}
+}
+
+priv fn Machine.prevent_event(mut vm: Machine, index: u64) {
+    if !vm.heap[index].items[1].truth() && vm.heap[index].event_field("cancelable").truth() {
+        vm.heap[index].set_field("defaultPrevented", boolean(true))
+    }
+}
+
+fn Machine.event_write(mut vm: Machine, base: Value, key: str, value: Value, line: u64) fails { Issue } {
+    if base.kind == Kind.Event && key == "cancelBubble" {
+        if value.truth() { vm.heap[base.index].set_field(key, boolean(true)) }
+        return
+    }
+    if base.kind == Kind.Event && key == "returnValue" {
+        if !value.truth() { vm.prevent_event(base.index) }
+        return
+    }
+    if base.kind == Kind.AbortSignal && key == "onabort" {
+        let slot = base.scope
+        vm.spend_steps(vm.targets[slot].listeners.len(), line)?
+        let exists = for item in vm.targets[slot].listeners { if item.handler { break true } } else { false }
+        if !exists { vm.append_listener(slot, EventListener { name: "abort", handler: true }, line)? }
+        vm.charge(value.text.len(), line)?
+        if base.index < vm.prior_heap { vm.escaped = true }
+        vm.targets[slot].onabort = if value.kind == Kind.Undefined { Value { kind: Kind.Null } } else { value.clone() }
+        return
+    }
+    if vm.event_member(base, key, line)?.kind != Kind.Undefined || (base.kind == Kind.AbortSignal && key == "reason") {
+        fail vm.node_error(line, "", "Cannot write to a read-only event property")?
+    }
+    fail Issue { line, message: "Unsupported event property '$key'" }
+}
+
+priv fn Machine.active_listener(vm: Machine, slot: u64, i: u64) -> bool {
+    if vm.targets[slot].listeners[i].removed { return false }
+    if vm.targets[slot].listeners[i].signal is .Some(id) { return !vm.targets[id].aborted }
+    true
+}
+
+priv fn Machine.append_listener(mut vm: Machine, slot: u64, move item: EventListener, line: u64) fails { Issue } {
+    let count = vm.targets[slot].listeners.len()
+    if vm.targets[slot].dispatches == 0 {
+        vm.spend_steps(count, line)?
+        let next = 0u64
+        for i in 0..count {
+            if !vm.active_listener(slot, i) { continue }
+            if next != i { vm.targets[slot].listeners.swap(next, i) }
+            next += 1
+        }
+        vm.targets[slot].listeners.truncate(next)
+    }
+    if vm.targets[slot].listeners.len() >= 1024 { fail Issue { line, message: "BloodJS event listener limit exceeded" } }
+    vm.charge(192 + item.name.len() + item.callback.text.len(), line)?
+    vm.targets[slot].listeners.push(item)
+}
+
+priv fn Machine.edit_listener(mut vm: Machine, p: Program, base: Value, add: bool, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() < 2 { fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"type\" and \"listener\" arguments must be specified")? }
+    let name = vm.web_string(p, args[0], line, false)?
+    let item = EventListener { name, callback: args[1].clone() }
+    let options = args.get_cloned(2) ?? Value {}
+    if options.kind == Kind.Object {
+        item.capture = vm.read_member(p, options, "capture", line)?.truth()
+        if add {
+            item.once = vm.read_member(p, options, "once", line)?.truth()
+            item.passive = vm.read_member(p, options, "passive", line)?.truth()
+            let signal = vm.read_member(p, options, "signal", line)?
+            if signal.kind != Kind.Undefined {
+                if signal.kind != Kind.AbortSignal { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an AbortSignal")? }
+                if vm.targets[signal.scope].aborted { return }
+                item.signal = .Some(signal.scope)
+            }
+        }
+    } else if add && !options.nullish() {
+        // Node 24 reads only options.capture during removal.
+        if options.kind == Kind.Boolean { item.capture = options.truth() }
+        else if !options.object_like() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected listener options")? }
+    }
+    if args[1].nullish() { return }
+    if !args[1].object_like() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventListener")? }
+    let slot = base.scope
+    // Bound repeated comparisons even for long, equal-prefix type names.
+    vm.spend_steps(vm.targets[slot].listeners.len() * (item.name.len() + 1), line)?
+    for i in 0..vm.targets[slot].listeners.len() {
+        if !vm.active_listener(slot, i) { continue }
+        let current = vm.targets[slot].listeners[i]
+        if !current.handler && !current.follower && current.name == item.name && current.capture == item.capture && current.callback.same(args[1], true) {
+            if !add { vm.targets[slot].listeners[i].removed = true }
+            return
+        }
+    }
+    if add {
+        vm.append_listener(slot, move item, line)?
+        if base.index < vm.prior_heap { vm.escaped = true }
+    }
+}
+
+priv fn Machine.invoke_listener(mut vm: Machine, p: Program, base: Value, event: Value, index: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let slot = base.scope
+    let listener = vm.targets[slot].listeners[index]
+    let handler = listener.handler
+    let follower = listener.follower
+    let callback = if handler { vm.targets[slot].onabort.clone() } else { listener.callback.clone() }
+    if listener.once { vm.targets[slot].listeners[index].removed = true }
+    vm.heap[event.index].items[1] = boolean(vm.targets[slot].listeners[index].passive)
+    if follower {
+        // Dependent signals are distinct objects and abort in registration order.
+        if vm.depth >= 128 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 4
+        defer { vm.depth -= 4 }
+        let reason = vm.targets[slot].reason.clone()
+        return vm.abort_signal(p, callback, [reason], line)?
+    }
+    let receiver = base.clone()
+    if !handler && callback.kind == Kind.Object {
+        receiver = callback.clone()
+        callback = vm.read_member(p, receiver, "handleEvent", line)?
+    }
+    if callback.callable() || (callback.kind == Kind.Builtin && !host_object(callback.text)) {
+        let _ = vm.call(p, callback, [event.clone()], line, false, receiver)?
+    }
+}
+
+priv fn Machine.dispatch_event(mut vm: Machine, p: Program, base: Value, event: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if event.kind != Kind.Event { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an Event")? }
+    let id = event.index
+    if !vm.heap[id].event_field("currentTarget").nullish() {
+        fail vm.node_error(line, "ERR_EVENT_RECURSION", "The event is already being dispatched", "Error")?
+    }
+    let slot = base.scope
+    let name = vm.heap[id].event_field("type").text
+    vm.spend_steps(name.len(), line)?
+    if id < vm.prior_heap && base.index >= vm.prior_heap { vm.escaped = true }
+    vm.heap[id].set_field("target", base.clone())
+    vm.heap[id].set_field("currentTarget", base.clone())
+    vm.targets[slot].dispatches += 1
+    defer {
+        vm.targets[slot].dispatches -= 1
+        vm.heap[id].set_field("currentTarget", Value { kind: Kind.Null })
+        vm.heap[id].items[1] = boolean(false)
+    }
+    let failure: Option<Issue> = .None
+    let i = 0u64
+    while i < vm.targets[slot].listeners.len() && !vm.heap[id].items[0].truth() {
+        vm.spend_steps(name.len() + 1, line)?
+        let at = i
+        i += 1
+        if !vm.active_listener(slot, at) || vm.targets[slot].listeners[at].name != name { continue }
+        // Node advances its per-type list before entering the callback.
+        while i < vm.targets[slot].listeners.len() && vm.targets[slot].listeners[i].name != name {
+            vm.spend_steps(name.len() + 1, line)?
+            i += 1
+        }
+        let last = i == vm.targets[slot].listeners.len()
+        try { vm.invoke_listener(p, base, event, at, line)? } catch {
+            Issue { thrown: true, message, line: at_line, .. } => {
+                if failure.is_none() { failure = .Some(Issue { line: at_line, message: "Uncaught event listener error: $message" }) }
+            },
+            _ => ?,
+        }
+        // Node 24 clears the dispatch flag after each listener. Later
+        // callbacks still see target, but currentTarget is already null.
+        vm.heap[id].set_field("currentTarget", Value { kind: Kind.Null })
+        if last { break }
+    }
+    // Listener exceptions are uncaught errors, never catchable by the
+    // dispatchEvent caller. Still run subsequent listeners first.
+    if failure is .Some(error) { fail error }
+    boolean(!vm.heap[id].event_field("defaultPrevented").truth())
+}
+
+fn Machine.request_signal(mut vm: Machine, source: Value, line: u64) -> Value fails { Issue } {
+    if !source.nullish() && source.kind != Kind.AbortSignal { fail vm.node_error(line, "", "Expected an AbortSignal")? }
+    let signal = vm.make_target(Kind.AbortSignal, line)?
+    if source.nullish() { return signal }
+    if vm.targets[source.scope].aborted {
+        vm.charge(vm.targets[source.scope].reason.text.len(), line)?
+        vm.targets[signal.scope].aborted = true
+        vm.targets[signal.scope].reason = vm.targets[source.scope].reason.clone()
+    } else {
+        vm.append_listener(source.scope, EventListener { name: "abort", once: true, follower: true, callback: signal.clone() }, line)?
+        if source.index < vm.prior_heap { vm.escaped = true }
+    }
+    signal
+}
+
+fn Machine.abort_signal(mut vm: Machine, p: Program, signal: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let slot = signal.scope
+    if vm.targets[slot].aborted { return }
+    let reason = args.get_cloned(0) ?? Value {}
+    if reason.kind == Kind.Undefined {
+        vm.identity += 1
+        reason = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Abort, text: "This operation was aborted" }
+    }
+    vm.charge(reason.text.len(), line)?
+    if signal.index < vm.prior_heap { vm.escaped = true }
+    // Mark all dependent signals before invoking any JS. A source listener
+    // sees the final reason, even when it aborts another source reentrantly.
+    let pending: Vec<Value> = [signal.clone()]
+    vm.targets[slot].reason = reason.clone()
+    vm.targets[slot].aborted = true
+    let i = 0u64
+    while i < pending.len() {
+        let children = std.mem.take(mut vm.targets[pending[i].scope].dependents)
+        i += 1
+        for child in children {
+            vm.tick(line)?
+            if vm.targets[child.scope].aborted { continue }
+            vm.charge(96 + reason.text.len(), line)?
+            vm.targets[child.scope].reason = reason.clone()
+            vm.targets[child.scope].aborted = true
+            pending.push(child.clone())
+        }
+    }
+    for target in pending {
+        let pipes = std.mem.take(mut vm.targets[target.scope].pipes)
+        for id in pipes { vm.pipe_abort(p, id, reason, line)? }
+        let event = vm.make_event(p, [string("abort")], true, line)?
+        let _ = vm.dispatch_event(p, target, event, line)?
+    }
+}
+
+fn Machine.event_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Conversions and dispatch can re-enter JS with host frames live.
+    vm.depth += 3
+    defer { vm.depth -= 3 }
+    if name.starts_with("EventTarget.prototype.") && (base.kind is .EventTarget | .AbortSignal) {
+        if name == "EventTarget.prototype.dispatchEvent" {
+            if args.is_empty() { fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"event\" argument must be specified")? }
+            return vm.dispatch_event(p, base, args[0], line)?
+        }
+        vm.edit_listener(p, base, name == "EventTarget.prototype.addEventListener", args, line)?
+        return Value {}
+    }
+    if name.starts_with("Event.prototype.") && base.kind == Kind.Event {
+        if name == "Event.prototype.composedPath" {
+            let target = vm.heap[base.index].event_field("currentTarget")
+            if target.nullish() { return vm.data_array(0, line)? }
+            return vm.record(Kind.Array, Record { items: [target] }, line)?
+        }
+        if name == "Event.prototype.preventDefault" { vm.prevent_event(base.index) }
+        else {
+            vm.heap[base.index].set_field("cancelBubble", boolean(true))
+            if name == "Event.prototype.stopImmediatePropagation" { vm.heap[base.index].items[0] = boolean(true) }
+        }
+        return Value {}
+    }
+    if name == "AbortController.prototype.abort" && base.kind == Kind.AbortController {
+        let signal = vm.heap[base.index].items[0].clone()
+        vm.abort_signal(p, signal, args, line)?
+        return Value {}
+    }
+    if name == "AbortSignal.prototype.throwIfAborted" && base.kind == Kind.AbortSignal {
+        if vm.targets[base.scope].aborted {
+            let reason = vm.targets[base.scope].reason.clone()
+            fail Issue { line, message: vm.render(reason), thrown: true, value: .Some(reason) }
+        }
+        return Value {}
+    }
+    fail vm.node_error(line, "ERR_INVALID_THIS", "Illegal invocation")?
+}
+
+fn Machine.composite_signal(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let arg = args.get_cloned(0) ?? Value {}
+    let result = vm.make_target(Kind.AbortSignal, line)?
+    if name == "AbortSignal.timeout" {
+        if arg.kind != Kind.Number { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected numeric delay")? }
+        let ms = arg.number
+        if !ms.is_finite() || ms.trunc() != ms || ms < 0.0 || ms > 4294967295.0 {
+            fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid delay", "RangeError")?
+        }
+        let job = Value { kind: Kind.Builtin, text: "promise.timeout", index: result.index, scope: result.scope }
+        let _ = vm.bun_timer(p, "bun.setTimeout", [job, arg], line)?
+        return result
+    }
+    if arg.kind != Kind.Array { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an array of AbortSignals")? }
+    let inputs = vm.heap[arg.index].items.clone()
+    if inputs.len() > 4096 { fail Issue { line, message: "AbortSignal.any input limit exceeded" } }
+    vm.spend_steps(inputs.len(), line)?
+    for item in inputs {
+        if item.kind != Kind.AbortSignal { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an AbortSignal")? }
+    }
+    for item in inputs {
+        if vm.targets[item.scope].aborted {
+            let reason = vm.targets[item.scope].reason.clone()
+            vm.abort_signal(p, result, [reason], line)?
+            return result
+        }
+    }
+    let sources = move inputs
+    for item in sources {
+        if vm.targets[item.scope].dependents.len() >= 4096 { fail Issue { line, message: "AbortSignal dependent limit exceeded" } }
+        if item.index < vm.prior_heap { vm.escaped = true }
+        vm.charge(96, line)?
+        vm.targets[item.scope].dependents.push(result.clone())
+    }
+    result
+}
+
+fn Machine.signal_timeout(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let signal = Value { kind: Kind.AbortSignal, index: job.index, scope: job.scope }
+    vm.identity += 1
+    let reason = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Timeout, text: "The operation was aborted due to timeout" }
+    vm.abort_signal(p, signal, [reason], line)?
+}

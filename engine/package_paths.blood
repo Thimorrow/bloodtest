@@ -36,6 +36,23 @@ priv fn package_manifest(dir: str, spec: str) -> Option<std.json.Value> needs { 
     .Some(manifest)
 }
 
+// Vitest 4 formats string attributes with its quoted object inspector.
+// Read the nearest installed runner's metadata only, never its JS code.
+fn vitest_quoted_attributes(entry: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(entry) ?? return false
+    while true {
+        let path = std.path.join(dir, "node_modules/vitest")
+        let manifest = package_manifest(path, "vitest") ?? return false
+        if manifest is .Some(pkg) {
+            let version = pkg.get_view("version") ?? return false
+            let text = version.as_str() ?? return false
+            return text.starts_with("4.")
+        }
+        dir = std.path.parent(dir) ?? return false
+    }
+    false
+}
+
 // The first manifest defines the scope, even when it has no name or map.
 // A dependency without a manifest must never inherit its consumer's scope.
 struct PackageScope { dir: str, manifest: std.json.Value }
@@ -49,7 +66,7 @@ fn package_scope(start: str, spec: str) -> Option<PackageScope> needs { std.sys.
     .None
 }
 
-priv fn PackageRequest.entry(req: PackageRequest, dir: str, subpath: str, config: Option<std.json.Value>) -> str needs { std.sys.Fs } fails { Issue } {
+priv fn PackageRequest.entry(req: PackageRequest, dir: str, subpath: str, config: Option<std.json.Value>) -> str needs { std.sys.Fs } fails { Issue, InvalidExport } {
     let entry = if subpath == "." { "./index" } else { subpath.clone() }
     let exact = false
     if config is .Some(manifest) {
@@ -63,13 +80,18 @@ priv fn PackageRequest.entry(req: PackageRequest, dir: str, subpath: str, config
             entry = target.clone()
         }
     }
-    package_file(dir, req.spec, entry, exact)?
+    package_file(dir, req.spec, entry, exact, req.commonjs)?
 }
 
-priv fn package_file(dir: str, spec: str, entry: str, exact: bool) -> str needs { std.sys.Fs } fails { Issue } {
+fn PackageRequest.mapped_file(req: PackageRequest, dir: str, path: str) -> str needs { std.sys.Fs } fails { Issue } {
+    package_file(dir, req.spec, path, true, req.commonjs)?
+}
+
+priv fn package_file(dir: str, spec: str, entry: str, exact: bool, commonjs: bool = false) -> str needs { std.sys.Fs } fails { Issue } {
     let target = std.path.join(dir, entry)
     for ext in ["", ".js", ".mjs", ".ts", ".mts", "/index.js", "/index.mjs", "/index.ts", "/index.mts"] {
         if exact && !ext.is_empty() { break }
+        if commonjs && !(ext is "" | ".js" | "/index.js") { continue }
         let file = "$target$ext"
         let .Some(found) = source_file(file) ?? continue else { continue }
         // A workspace root may itself be linked. Check mapped files
@@ -85,25 +107,35 @@ priv fn package_file(dir: str, spec: str, entry: str, exact: bool) -> str needs 
     fail package_error(spec, "Cannot resolve '$entry'")
 }
 
-fn resolve_package(parent: str, spec: str, config: ViteConfig) -> str needs { std.sys.Fs } fails { Issue } {
+fn commonjs_directory(dir: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+    if package_manifest(dir, spec)? is .Some(manifest) && manifest.get_view("main") is .Some(main) &&
+        main.as_str() is .Some(target) && !target.is_empty() && target != "." && target != "./" {
+        let start = if target.starts_with("./") { 2u64 } else { 0u64 }
+        if !package_part(target[start..target.len()]) { fail package_error(spec, "Invalid main target") }
+        let path = package_file(dir, spec, target, false, true) ?? ""
+        if !path.is_empty() { return path }
+    }
+    package_file(dir, spec, "./index.js", true, true)?
+}
+
+fn resolve_package(parent: str, spec: str, config: ViteConfig, commonjs: bool = false) -> str needs { std.sys.Fs } fails { Issue } {
     let missing = Issue { line: 0, message: "$parent: unsupported import '$spec'" }
     let dir = std.path.parent(parent) ?? fail missing
-    let req = PackageRequest { spec: spec.clone(), config }
     if spec.starts_with("#") {
         let start = if spec.starts_with("#/") { 2u64 } else { 1u64 }
         if !package_part(spec[start..spec.len()]) { fail missing }
-        let .Some(scope) = package_scope(dir, spec)? else { fail package_error(spec, "Missing package import") }
-        let target = req.import_target(scope.manifest)?
-        if target.starts_with("./") { return package_file(scope.dir, spec, target, true)? }
-        // External targets use the declaring package's dependency tree.
-        let base = scope.dir.clone()
-        return PackageRequest { spec: target, config }.resolve_bare(base, .Some(scope))?
+        let imports = package_scope(dir, spec)?
+        return PackageRequest { spec: spec.clone(), config, commonjs, imports }.import_target()?
     }
     if spec.starts_with(".") || !package_part(spec) { fail missing }
-    req.resolve_bare(dir, package_scope(dir, spec)?)?
+    let req = PackageRequest { spec: spec.clone(), config, commonjs }
+    try { req.resolve_bare(dir, package_scope(dir, spec)?)? } catch {
+        InvalidExport { spec: invalid } => fail package_error(invalid, "Invalid export target"),
+        _ => ?,
+    }
 }
 
-priv fn PackageRequest.resolve_bare(req: PackageRequest, start: str, nearest: Option<PackageScope>) -> str needs { std.sys.Fs } fails { Issue } {
+fn PackageRequest.resolve_bare(req: PackageRequest, start: str, nearest: Option<PackageScope>) -> str needs { std.sys.Fs } fails { Issue, InvalidExport } {
     let spec = req.spec
     let missing = Issue { line: 0, message: "$start: unsupported import '$spec'" }
     let parts = spec.split("/")
@@ -117,12 +149,23 @@ priv fn PackageRequest.resolve_bare(req: PackageRequest, start: str, nearest: Op
     if nearest is .Some(scope) &&
         scope.manifest.get_view("name") is .Some(id) && id.as_str() == .Some(name.clone()) &&
         scope.manifest.get_view("exports") is .Some(exports) && !exports.is_null() {
-        return package_file(scope.dir, spec, req.export_target(exports, subpath)?, true)?
+        return req.mapped_file(scope.dir, req.export_target(exports, subpath)?)?
     }
     let dir = start.clone()
+    let absent = req.commonjs
     while true {
         if !dir.ends_with("/node_modules") {
             let candidate = std.path.join(dir, "node_modules/$name")
+            // Only a genuinely absent package may trigger an optional
+            // dependency fallback. An unreadable or unsupported file cannot.
+            if req.commonjs {
+                for ext in ["", ".js", ".json", ".node"] {
+                    if try { let _ = std.sys.Fs.stat("$candidate$ext")?; true } catch {
+                        std.sys.IoError { kind: .NotFound, .. } => false,
+                        std.sys.IoError { .. } => true,
+                    } { absent = false }
+                }
+            }
             let root = std.sys.Fs.resolve(candidate) ?? ""
             if !root.is_empty() && (try { std.sys.Fs.stat(root)?.kind == .Dir } catch { std.sys.IoError { .. } => false }) {
                 return req.entry(root, subpath, package_manifest(root, spec)?)?
@@ -130,5 +173,6 @@ priv fn PackageRequest.resolve_bare(req: PackageRequest, start: str, nearest: Op
         }
         dir = std.path.parent(dir) ?? break
     }
+    missing.missing_package = absent
     fail missing
 }

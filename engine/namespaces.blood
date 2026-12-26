@@ -11,13 +11,36 @@ fn Origin.ambiguous(o: Origin) -> bool { o.module == std.u64.MAX && o.source.is_
 
 fn host_module(source: str) -> bool { source == "ava" || framework(source) || node_module(source) }
 
-priv fn Loader.origin(loader: Loader, imp: Binding) -> Origin {
+fn host_namespace(source: str) -> bool {
+    query_source(source) || zlib_source(source) || source is "node:fs/promises" | "fs/promises" | "fs" | "node:fs" | "node:util/types" | "util/types"
+}
+
+// Create each namespace from the supported enumerable exports once,
+// keeping the default object and named function identities intact.
+fn Machine.host_exports(mut vm: Machine, api: Value, line: u64) -> Value fails { Issue } {
+    let exports = Record {}
+    let names: Vec<str> = ["default"]
+    for prop in vm.heap[api.index].properties {
+        if prop.enumerable { names.push(prop.name.clone()) }
+    }
+    names.sort()
+    for key in names {
+        exports.append_field(key, if key == "default" { api.clone() } else { vm.member(api, key, line)? })
+    }
+    let ns = vm.record(Kind.Namespace, move exports, line)?
+    if vm.prior_heap > 0 { vm.escaped = true }
+    ns
+}
+
+fn Loader.origin(loader: Loader, imp: Binding) -> Origin {
     if imp.index == std.u64.MAX {
-        let source = if imp.source == "assert/strict" { "node:assert/strict" } else { imp.source.clone() }
+        let source = if imp.source is "assert" | "assert/strict" { "node:${imp.source}" } else { imp.source.clone() }
         return Origin { source, name: imp.name.clone() }
     }
     if imp.name == "*" { return Origin { module: imp.index, name: "*" } }
-    loader.linked[imp.index].names.get_cloned(imp.name) ?? Origin {}
+    if loader.linked[imp.index].names.get_cloned(imp.name) is .Some(origin) { return origin }
+    if loader.program.modules[imp.index].mocked { return Origin { module: imp.index, name: imp.name.clone() } }
+    Origin {}
 }
 
 // Dependencies are already linked. Replace each star export with ordinary
@@ -25,6 +48,10 @@ priv fn Loader.origin(loader: Loader, imp: Binding) -> Origin {
 // An explicit export wins. A conflict hides the name and is an error only
 // when a module asks for it, including through another star export.
 fn Loader.link(mut loader: Loader, mut m: Module) fails { Issue } {
+    if loader.deferred != std.u64.MAX {
+        loader.linked.push(Linked {})
+        return
+    }
     let index = loader.program.modules.len()
     let linked = Linked {}
     let locals = Map.new<str, u64>()
@@ -56,23 +83,27 @@ fn Loader.link(mut loader: Loader, mut m: Module) fails { Issue } {
             found.insert(item.name.clone(), origin)
         }
     }
-    loader.starred += order.len()
-    if loader.starred > 65536 { fail Issue { line: 0, message: "Too many star exports at ${m.path}" } }
+    for entry in order { linked.names.insert(entry.0.clone(), found.get_cloned(entry.0) ?? Origin {}) }
+    m.expand_stars(mut linked, order, mut loader.starred)?
+    loader.linked.push(linked)
+}
+
+fn Module.expand_stars(mut m: Module, mut linked: Linked, order: Vec<(str, u64)>, mut starred: u64) fails { Issue } {
+    starred += order.len()
+    if starred > 65536 { fail Issue { line: 0, message: "Too many star exports at ${m.path}" } }
     for entry in order {
         let (name, at) = entry
-        let origin = found.get_cloned(name) ?? Origin {}
+        let origin = linked.names.get_cloned(name) ?? Origin {}
         if origin.ambiguous() { linked.conflicts.push(name.clone()) }
         else {
             let local = "*$name"
             m.imports.push(Binding { source: m.imports[at].source.clone(), index: m.imports[at].index, name: name.clone(), local: local.clone() })
             m.exports.push(Export { name: name.clone(), local })
         }
-        linked.names.insert(name.clone(), origin)
     }
     if m.exports.len() > 12 {
         for i in 0..m.exports.len() { m.names.insert(m.exports[i].name.clone(), i) }
     }
-    loader.linked.push(linked)
 }
 
 // Identifiers are ASCII, so byte order is the UTF-16 order the spec asks for.
@@ -89,43 +120,77 @@ fn Machine.namespace(mut vm: Machine, m: Module, scope: u64) -> Value fails { Is
     let data = Record {}
     for name in m.sorted_exports() {
         let .Some(local) = m.exported(name) else { continue }
-        data.append_field(name, vm.link(scope, local))
+        data.append_field(name, vm.module_link(scope, local)?)
     }
     vm.record(Kind.Namespace, move data, 0)?
 }
 
-// Follow a namespace link to the current value. Dependencies finish before
-// their importers run, so the slot is always initialized.
+// A back edge can point at an import whose own target was unknown during
+// instantiation. Collapse these chains once, without reading lexical values.
+fn Machine.finish_imports(mut vm: Machine) fails { Issue } {
+    let path: Vec<u64> = []
+    for i in 0..vm.locals.len() {
+        if vm.locals[i].slot.value.kind != Kind.Import || vm.locals[i].slot.value.index == std.u64.MAX { continue }
+        let at = i
+        while true {
+            let next = vm.locals[at].slot.value.index
+            if next >= vm.locals.len() || path.len() >= vm.locals.len() {
+                fail Issue { line: 0, message: "Cyclic import without a binding" }
+            }
+            if vm.locals[next].slot.value.kind != Kind.Import || vm.locals[next].slot.value.index == std.u64.MAX { break }
+            path.push(at)
+            at = next
+        }
+        for alias in path { vm.locals[alias].slot.value = vm.locals[at].slot.value.clone() }
+        path.clear()
+    }
+}
+
+// A namespace created during instantiation may still point to an alias.
+// Its slot now links directly to the live binding.
 fn settled(locals: Vec<Local>, value: Value) -> Value {
     if value.kind != Kind.Import { return value.clone() }
+    if value.index == std.u64.MAX { return value.clone() }
     if value.index >= locals.len() { return Value {} }
-    locals[value.index].slot.value.clone()
+    let slot = locals[value.index].slot.value
+    if slot.kind == Kind.Import && slot.index != std.u64.MAX { return locals[slot.index].slot.value.clone() }
+    slot.clone()
+}
+
+fn binding_value(locals: Vec<Local>, value: Value, line: u64) -> Value fails { Issue } {
+    let result = settled(locals, value)
+    if result.kind == Kind.Import && result.index == std.u64.MAX {
+        fail Issue { line, message: result.text.clone() }
+    }
+    if result.kind == Kind.Pending { fail Issue { line, message: "Cannot access '${value.text}' before initialization" } }
+    result
 }
 
 fn Machine.namespace_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
     let .Some(at) = vm.heap[base.index].property(key) else { return Value {} }
-    let link = vm.heap[base.index].properties[at].value
-    // Virtual module exports are values, ordinary ESM exports are links.
-    if link.kind != Kind.Import { return link.clone() }
-    vm.read(link.scope, link.text, line)?
+    binding_value(vm.locals, vm.heap[base.index].properties[at].value, line)?
 }
 
 // Vitest and Node export far more than this runtime supplies, so their
 // namespaces cannot be objects here. Lower 'ns.member' to a named import,
 // which rejects a missing member before execution like any other import.
 // Any use that could observe the rest of the namespace is an error.
-priv struct HostNames {
+// Use the same lexical scopes to identify value references to an import
+// that was mentioned in a type. A wholly unused binding still links.
+priv struct ImportUses {
     names: Map<str, u64> = Map.new(),
+    namespaces: Set<u64> = Set.new(),
+    type_only: Set<u64> = Set.new(),
     hidden: Vec<(str, u64)> = [],
     members: Map<u64, Vec<str>> = Map.new(),
 }
 
-priv fn HostNames.hide(mut h: HostNames, names: Vec<str>) {
+priv fn ImportUses.hide(mut h: ImportUses, names: Vec<str>) {
     for name in names {
         if h.names.remove(name.clone()) is .Some(at) { h.hidden.push((name.clone(), at)) }
     }
 }
-priv fn HostNames.restore(mut h: HostNames, size: u64) {
+priv fn ImportUses.restore(mut h: ImportUses, size: u64) {
     while h.hidden.len() > size {
         let (name, at) = h.hidden.pop() ?? return
         h.names.insert(name, at)
@@ -136,23 +201,28 @@ priv fn host_misuse(line: u64, name: str) -> Issue {
     Issue { line, message: "Host namespace '$name' only supports direct member reads" }
 }
 
-priv fn HostNames.member(h: HostNames, nodes: Vec<Node>, id: u64) -> Option<(str, u64)> {
+priv fn ImportUses.member(h: ImportUses, nodes: Vec<Node>, id: u64) -> Option<(str, u64)> {
     if nodes[id].op != "get" { return .None }
     let base = nodes[nodes[id].children[0]]
     if base.op != "id" { return .None }
     let .Some(at) = h.names.lookup(base.text) else { return .None }
+    if !h.namespaces.contains(at) { return .None }
     .Some((base.text.clone(), at))
 }
 
-priv fn HostNames.lower(mut h: HostNames, mut nodes: Vec<Node>, id: u64) fails { Issue } {
+priv fn ImportUses.visit(mut h: ImportUses, mut nodes: Vec<Node>, id: u64) fails { Issue } {
     let op = nodes[id].op.clone()
     let line = nodes[id].line
     if op == "id" {
-        if h.names.contains(nodes[id].text) { fail host_misuse(line, nodes[id].text) }
+        if h.names.lookup(nodes[id].text) is .Some(at) {
+            if h.namespaces.contains(at) { fail host_misuse(line, nodes[id].text) }
+            let _ = h.type_only.remove(at)
+        }
         return
     }
     if h.member(nodes, id) is .Some(found) {
         let (name, at) = found
+        let _ = h.type_only.remove(at)
         let member = nodes[id].text.clone()
         let grouped = nodes[id].grouped
         nodes[id] = Node { op: "id", form: Form.Name, text: "*$name.$member", grouped, line }
@@ -168,14 +238,18 @@ priv fn HostNames.lower(mut h: HostNames, mut nodes: Vec<Node>, id: u64) fails {
     if nodes[id].function_node() {
         if op != "fn" && !nodes[id].text.is_empty() { h.hide([nodes[id].text.clone()]) }
         for i in 0..children.len() - 1 { h.hide(binding_names(nodes, children[i])) }
+    } else if op == "class" && !nodes[id].text.is_empty() {
+        h.hide([nodes[id].text.clone()])
     } else if op == "block" {
         for child in children { h.hide(declared_names(nodes, child)) }
     } else if op == "for" { h.hide(declared_names(nodes, children[0])) }
-    else if op is "for_of" | "for_in" { h.hide(binding_names(nodes, children[0])) }
+    else if (op is "for_of" | "for_in" | "for_await") && !nodes[id].text.is_empty() {
+        h.hide(binding_names(nodes, children[0]))
+    }
     for i in 0..children.len() {
         let outer = h.hidden.len()
         if op == "try" && i == 1 { h.hide([nodes[id].text.clone()]) }
-        h.lower(mut nodes, children[i])?
+        h.visit(mut nodes, children[i])?
         if op == "try" { h.restore(outer) }
     }
     h.restore(before)
@@ -183,24 +257,33 @@ priv fn HostNames.lower(mut h: HostNames, mut nodes: Vec<Node>, id: u64) fails {
     if nodes[id].form == Form.Method && nodes[children[0]].op == "id" { nodes[id].form = Form.Other }
 }
 
-fn Parser.host_namespaces(mut p: Parser, body: Vec<u64>) fails { Issue } {
-    let h = HostNames {}
+fn Parser.resolve_import_uses(mut p: Parser, body: Vec<u64>) fails { Issue } {
+    let h = ImportUses {}
     for i in 0..p.imports.len() {
         let imp = p.imports[i]
-        if imp.name != "*" || imp.local.is_empty() || !host_module(imp.source) { continue }
+        if imp.local.is_empty() { continue }
+        // These adapters materialize an actual namespace in the VM.
+        let host = imp.name == "*" && !host_namespace(imp.source) && offline_module(imp.source).is_empty() && host_module(imp.source)
+        let typed = p.typed && p.type_references.contains(imp.local)
+        if !host && !typed { continue }
         h.names.insert(imp.local.clone(), i)
+        if host { let _ = h.namespaces.insert(i) }
+        if typed { let _ = h.type_only.insert(i) }
     }
     if h.names.is_empty() { return }
     for item in p.exports {
-        if h.names.contains(item.local) {
+        let .Some(at) = h.names.lookup(item.local) else { continue }
+        let _ = h.type_only.remove(at)
+        if h.namespaces.contains(at) {
             fail Issue { line: item.line, message: "Exporting a host namespace as '${item.name}' is unsupported" }
         }
     }
-    for id in body { h.lower(mut p.nodes, id)? }
+    for id in body { h.visit(mut p.nodes, id)? }
     let imports: Vec<Binding> = []
     for i in 0..p.imports.len() {
+        if h.type_only.contains(i) { continue }
         let imp = p.imports[i].clone()
-        if h.names.lookup(imp.local) != .Some(i) { imports.push(imp); continue }
+        if !h.namespaces.contains(i) { imports.push(imp); continue }
         if h.members.get_cloned(i) is .Some(used) {
             for name in used {
                 imports.push(Binding { source: imp.source.clone(), index: std.u64.MAX, name: name.clone(), local: "*${imp.local}.$name" })

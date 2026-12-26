@@ -1,0 +1,119 @@
+namespace bloodjs
+
+// Values retain canonical decimal text for identity, display and collection
+// keys. Bound the temporary integers independently of the VM's step budget.
+// In particular, never pass an unchecked JS shift or exponent to std.bigint.
+priv const MAX_BIGINT_BITS: u64 = 65536
+
+priv fn bigint_limit(line: u64) -> Issue {
+    Issue { line, message: "BloodJS BigInt size limit exceeded" }
+}
+
+priv fn Machine.bigint_operand(mut vm: Machine, value: Value, line: u64) -> std.bigint.BigInt fails { Issue } {
+    let digits = value.text.len()
+    if digits > MAX_BIGINT_BITS / 3 + 1 { fail bigint_limit(line) }
+    // Parsing and formatting can visit the whole magnitude for each digit.
+    let limbs = (digits * 4 + 63) / 64
+    vm.spend_steps(digits * limbs, line)?
+    vm.charge(32 + 16 * limbs, line)?
+    let x = std.bigint.BigInt.parse(value.text) ?? fail Issue { line, message: "Invalid internal BigInt" }
+    if x.bit_len() > MAX_BIGINT_BITS { fail bigint_limit(line) }
+    x
+}
+
+priv fn Machine.bigint_result(mut vm: Machine, x: std.bigint.BigInt, line: u64) -> Value fails { Issue } {
+    let bits = x.bit_len()
+    if bits > MAX_BIGINT_BITS { fail bigint_limit(line) }
+    let limbs = (bits + 63) / 64
+    let digits = (bits + 2) / 3 + 1
+    vm.spend_steps(digits * limbs, line)?
+    vm.charge(32 + 16 * limbs + 2 * digits, line)?
+    Value { kind: Kind.BigInt, text: x.to_str() }
+}
+
+// Reserve temporary storage and work before calling the library. Keep a
+// spare word for a carry or sign extension in a bitwise operation.
+priv fn Machine.bigint_work(mut vm: Machine, bits: u64, line: u64, quadratic: bool = false, passes: u64 = 1) fails { Issue } {
+    if bits > MAX_BIGINT_BITS { fail bigint_limit(line) }
+    let limbs = (bits + 63) / 64 + 1
+    vm.spend_steps(passes * limbs * (if quadratic { limbs } else { 1 }), line)?
+    vm.charge(passes * limbs * 64, line)?
+}
+
+priv fn Machine.bigint_shift(mut vm: Machine, op: str, x: std.bigint.BigInt, y: std.bigint.BigInt, line: u64) -> Value fails { Issue } {
+    if x.is_zero() { return vm.bigint_result(x, line)? }
+    let count = y.abs().to_u64_checked() ?? std.u64.MAX
+    let left = (op == "<<") != y.is_neg()
+    if !left {
+        // Arithmetic right shifts stabilize at zero or minus one.
+        vm.bigint_work(x.bit_len(), line)?
+        return vm.bigint_result(x.shr(std.num.min(count, x.bit_len())), line)?
+    }
+    if count > MAX_BIGINT_BITS - x.bit_len() { fail bigint_limit(line) }
+    vm.bigint_work(x.bit_len() + count, line)?
+    vm.bigint_result(x.shl(count), line)?
+}
+
+priv fn Machine.bigint_power(mut vm: Machine, x: std.bigint.BigInt, y: std.bigint.BigInt, line: u64) -> Value fails { Issue } {
+    if y.is_neg() { fail vm.node_error(line, "", "Exponent must be positive", "RangeError")? }
+    if x.bit_len() <= 1 {
+        // For 0, 1 and -1 only zero and the parity of a positive power matter.
+        let exp = if y.is_zero() { 0u32 } else if (y.to_u64_wrapping() & 1) == 1 { 1u32 } else { 2u32 }
+        vm.bigint_work(1, line)?
+        return vm.bigint_result(x.pow(exp), line)?
+    }
+    let exp = y.to_u64_checked() ?? fail bigint_limit(line)
+    if exp > MAX_BIGINT_BITS / x.bit_len() { fail bigint_limit(line) }
+    vm.bigint_work(x.bit_len() * exp, line, true, 2 * y.bit_len() + 1)?
+    vm.bigint_result(x.pow(exp.to_u32()), line)?
+}
+
+fn Machine.bigint_unary(mut vm: Machine, op: str, value: Value, line: u64) -> Value fails { Issue } {
+    if op == "+" { fail vm.node_error(line, "", "Cannot convert a BigInt value to a number")? }
+    let x = vm.bigint_operand(value, line)?
+    vm.bigint_work(x.bit_len(), line)?
+    let result = match op {
+        "-" => x.neg(),
+        "~" => x.bit_not(),
+        "++" => x.add(std.bigint.BigInt.one()),
+        "--" => x.sub(std.bigint.BigInt.one()),
+        _ => fail Issue { line, message: "Unsupported BigInt unary operator '$op'" },
+    }
+    vm.bigint_result(result, line)?
+}
+
+fn Machine.bigint_binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Value fails { Issue } {
+    if a.kind != b.kind {
+        if op is "<" | ">" | "<=" | ">=" { fail Issue { line, message: "Unsupported mixed BigInt comparison" } }
+        fail vm.node_error(line, "", "Cannot mix BigInt and other types, use explicit conversions")?
+    }
+    if op == ">>>" { fail vm.node_error(line, "", "BigInts have no unsigned right shift")? }
+    let x = vm.bigint_operand(a, line)?
+    let y = vm.bigint_operand(b, line)?
+    if op is "<<" | ">>" { return vm.bigint_shift(op, x, y, line)? }
+    if op == "**" { return vm.bigint_power(x, y, line)? }
+    let bits = std.num.max(x.bit_len(), y.bit_len())
+    if op is "<" | ">" | "<=" | ">=" {
+        vm.spend_steps((bits + 63) / 64, line)?
+        return boolean(match op { "<" => x < y, ">" => x > y, "<=" => x <= y, _ => x >= y })
+    }
+    if op is "/" | "%" {
+        vm.bigint_work(bits, line, true)?
+        let pair = x.div_rem(y) ?? fail vm.node_error(line, "", "Division by zero", "RangeError")?
+        return vm.bigint_result(if op == "/" { pair.0 } else { pair.1 }, line)?
+    }
+    if op == "*" {
+        vm.bigint_work(x.bit_len() + y.bit_len(), line, true)?
+        return vm.bigint_result(x.mul(y), line)?
+    }
+    vm.bigint_work(bits, line)?
+    let result = match op {
+        "+" => x.add(y),
+        "-" => x.sub(y),
+        "&" => x.bit_and(y),
+        "|" => x.bit_or(y),
+        "^" => x.bit_xor(y),
+        _ => fail Issue { line, message: "Unsupported BigInt operator '$op'" },
+    }
+    vm.bigint_result(result, line)?
+}

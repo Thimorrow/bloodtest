@@ -68,13 +68,18 @@ class Packages(unittest.TestCase):
             self.cli("bloodjs", "--check", self.entry, status=1)
 
     def test_bad_exports_and_manifest_fail_before_initialization(self):
-        self.write(self.dep / "ok.mjs", 'console.log("wrong");')
+        self.write(self.dep / "ok.mjs", 'console.log("dependency");')
         self.write(self.entry, 'console.log("start"); import "@scope/data";')
-        for exports in ("../outside.mjs", "./../outside.mjs", "./bad", ["./ok.mjs"],
+        for exports in ("../outside.mjs", "./../outside.mjs", "./bad", ["./bad", "./ok.mjs"],
                         {"import": "./ok.mjs", ".": "./bad"}, {"require": "./ok.mjs"}):
             self.write(self.dep / "package.json", json.dumps({"exports": exports, "main": "./ok.mjs"}))
             self.cli("bloodjs", "--check", self.entry, status=1)
             self.cli("bloodpack", self.entry, status=1)
+        # The first valid target wins even if it is missing. Repair the
+        # manifest by making the existing file the first target.
+        self.write(self.dep / "package.json", json.dumps({"exports": ["./ok.mjs"]}))
+        self.cli("bloodjs", "--check", self.entry)
+        self.parity("dependency\nstart\n")
         self.write(self.dep / "package.json", "{bad")
         self.assertIn("Invalid package.json", self.cli("bloodrun", self.entry, status=1).stderr)
 
@@ -139,7 +144,7 @@ class Packages(unittest.TestCase):
         self.write(self.entry, 'import {writeFileSync} from "node:fs"; writeFileSync("./files/ümlaut test.txt", "bad");')
         self.assertIn("EACCES", self.cli("bloodjs", self.entry, status=1).stderr)
         self.assertEqual(file.read_text(), "hello")
-        self.write(self.entry, 'import {symlinkSync} from "node:fs";')
+        self.write(self.entry, 'import {watchFile} from "node:fs";')
         self.cli("bloodjs", "--check", self.entry, status=1)
         self.write(self.entry, 'import check from "node:assert/strict"; check.throws(() => missing());')
         self.assertIn("Undefined name", self.cli("bloodrun", self.entry, status=1).stderr)

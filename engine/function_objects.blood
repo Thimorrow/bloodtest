@@ -1,21 +1,40 @@
 namespace bloodjs
 
+fn Node.constructible(n: Node) -> bool {
+    (n.op is "fn" | "function") && !n.asynchronous() && !n.concise_method
+}
+
+// Computed method keys are known at evaluation time. Keep their display
+// names on the function value without creating a lexical self binding.
+fn Machine.named_function(mut vm: Machine, id: u64, scope: u64, key: str, line: u64) -> Value fails { Issue } {
+    let value = vm.function_value(id, scope)
+    if key.is_empty() { return value }
+    let name = if symbol_key(key) {
+        let .Some(symbol) = vm.symbol_values.lookup(key) else { fail Issue { line, message: "Missing symbol identity" } }
+        if symbol.scope == 0 { "" } else { "[${symbol.text}]" }
+    } else { key_string(key) }
+    vm.charge(name.len() + 5, line)?
+    value.text = "name:$name"
+    value
+}
+
 // Function identity is independent of its AST and closure scope. Only
 // functions used as objects need storage for properties and a prototype.
 fn Machine.function_object(mut vm: Machine, p: Program, fn_value: Value, line: u64) -> u64 fails { Issue } {
     let id = fn_value.number.to_u64()
     if vm.functions.lookup(id) is .Some(index) { return index }
     let n = p.nodes[fn_value.index]
-    let data = Record {}
+    let data = Record { ordinary: true }
     let length = 0u64
     for i in 0..n.children.len() - 1 {
         if p.nodes[n.children[i]].op is "default" | "rest_param" | "rest_pattern" | "pattern_default" { break }
         length += 1
     }
     data.properties.push(Property { name: "length", value: number(length.to_f64()), enumerable: false, writable: false })
-    data.properties.push(Property { name: "name", value: string(n.text), enumerable: false, writable: false })
-    if (n.op is "fn" | "function") && !n.asynchronous() && fn_value.text != "bound" {
-        let proto = Record {}
+    let name = if fn_value.text.starts_with("name:") { fn_value.text[5..fn_value.text.len()].clone() } else { n.text.clone() }
+    data.properties.push(Property { name: "name", value: string(name), enumerable: false, writable: false })
+    if n.constructible() && fn_value.text != "bound" {
+        let proto = Record { ordinary: true }
         proto.properties.push(Property { name: "constructor", value: fn_value.clone(), enumerable: false })
         let value = vm.record(Kind.Object, move proto, line)?
         data.properties.push(Property { name: "prototype", value, enumerable: false, configurable: false })
@@ -28,49 +47,261 @@ fn Machine.function_object(mut vm: Machine, p: Program, fn_value: Value, line: u
 }
 
 fn Machine.construct_function(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let n = p.nodes[target.index]
-    if !(n.op is "fn" | "function") || n.asynchronous() || target.text == "bound" {
-        fail vm.node_error(line, "", "Function is not a constructor")?
+    let original = target.clone()
+    while vm.deprecation_state(original) is .Some(state) {
+        vm.tick(line)?
+        original = vm.deprecated_target(state, line)?
     }
+    let n = p.nodes[original.index]
+    if !n.constructible() { fail vm.node_error(line, "", "Function is not a constructor")? }
+    if original.text == "bound" { return vm.call(p, original, args, line, false, Value {}, .None, .Construct)? }
     let _ = vm.function_object(p, target, line)?
     let proto = vm.member(target, "prototype", line)?
     let receiver = if proto.kind is .Object | .Function { vm.with_prototype(p, proto, line)? }
-        else { vm.record(Kind.Object, Record {}, line)? }
-    let result = vm.call(p, target, args, line, false, receiver)?
+        else { vm.record(Kind.Object, Record { ordinary: true }, line)? }
+    let result = vm.call(p, original, args, line, false, receiver, .None, .Construct)?
     if result.object_like() { result } else { receiver }
 }
 
 fn Machine.function_instance(mut vm: Machine, p: Program, left: Value, right: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let _ = vm.function_object(p, right, line)?
+    if right.kind == Kind.Function { let _ = vm.function_object(p, right, line)? }
     // A function record may carry a custom Symbol.hasInstance.
     let method = vm.read_member(p, right, has_instance_symbol().property_key(line)?, line)?
     if !method.nullish() {
         return boolean(vm.call(p, method, [left.clone()], line, false, right)?.truth())
     }
-    if left.kind != Kind.Object { return boolean(false) }
-    let proto = vm.member(right, "prototype", line)?
+    if right.text == "bound" {
+        let target = vm.heap[right.scope].items[0].clone()
+        return vm.function_instance(p, left, target, line)?
+    }
+    if !left.object_like() { return boolean(false) }
+    let proto = vm.read_member(p, right, "prototype", line)?
     if !(proto.kind is .Object | .Function) { fail vm.node_error(line, "", "Invalid function prototype")? }
     boolean(vm.inherits(left, proto, line)?)
 }
 
 fn Machine.builtin_instance(mut vm: Machine, value: Value, class: Value, line: u64) -> Value fails { Issue } {
+    if multibyte_array_kind(class.text) is .Some(kind) { return boolean(value.kind == kind) }
+    if class.text.starts_with("offline.") { return boolean(value.kind == Kind.Object && value.text == class.text) }
     match class.text {
+        "TextEncoder" | "TransformStream" => boolean(value.kind == Kind.Object && value.text == class.text),
+        "node.http.Server" | "node.https.Server" => boolean(value.kind == Kind.Object && value.text == class.text),
+        "node.net.Server" => boolean(value.kind == Kind.Object && (value.text is "node.net.Server" | "node.http.Server" | "node.https.Server")),
+        "node.BlockList" => boolean(value.is_block_list()),
+        "node.Readable" => {
+            if vm.private_slot(value, "node.duplex").is_some() {
+                let state = vm.duplex_state(value, line)?
+                return boolean(!vm.heap[state].duplex_field("sink").truth())
+            }
+            boolean(value.kind is .Readable | .Stream)
+        },
+        "node.Stream" => boolean((value.kind is .Readable | .Stream) || vm.private_slot(value, "node.duplex").is_some()),
+        "node.Dirent" => boolean(value.kind == Kind.Object && value.text == "dirent"),
+        "AssertionError" => boolean(value.kind == Kind.Error && value.error_type == ErrorKind.Assertion),
+        "Blob" => boolean(value.is_blob()),
+        "File" => boolean(value.is_blob() && value.text == "File"),
         "Buffer" => boolean(value.is_buffer()),
         "Uint8Array" => boolean(value.kind == Kind.Bytes),
         "DataView" => boolean(value.kind == Kind.DataView),
         "ArrayBuffer" => boolean(value.kind == Kind.Buffer),
         "Promise" => boolean(value.kind == Kind.BunPromise),
+        "Event" => boolean(value.kind == Kind.Event),
+        "EventTarget" => boolean(value.kind is .EventTarget | .AbortSignal),
+        "AbortSignal" => boolean(value.kind == Kind.AbortSignal),
+        "AbortController" => boolean(value.kind == Kind.AbortController),
+        "DOMException" => boolean(value.kind == Kind.Error && (value.error_type is .Abort | .Timeout)),
+        "Headers" => boolean(value.kind == Kind.Headers),
+        "Request" => boolean(value.kind == Kind.Request),
+        "ReadableStream" => boolean(vm.web_stream_handle(value).is_some()),
+        "WritableStream" | "WritableStreamDefaultWriter" | "WritableStreamDefaultController" | "TransformStreamDefaultController" | "StringDecoder" | "FormData" => boolean(value.kind == Kind.Object && value.text == class.text),
+        "Response" => boolean(value.kind == Kind.Response),
         "Set" => boolean(value.kind == Kind.Set && value.text.is_empty()),
         "Map" => boolean(value.kind == Kind.Map && value.text.is_empty()),
         "WeakMap" | "WeakSet" => boolean((value.kind is .Map | .Set) && value.text == class.text),
-        "Array" => boolean(value.kind == Kind.Array),
+        "Array" => boolean(value.kind == Kind.Array || (value.kind == Kind.Object && vm.inherits(value, builtin("Array.prototype"), line)?)),
+        "Function" if value.kind is .Function | .Object | .Class => boolean(vm.inherits(value, builtin("Function.prototype"), line)?),
+        "Function" => boolean(value.callable() || (value.kind == Kind.Builtin && !host_object(value.text) && !value.text.ends_with(".prototype"))),
         "Date" => boolean(value.kind == Kind.Date),
-        "RegExp" => boolean(value.kind == Kind.Pattern),
-        "Object" if value.kind == Kind.Object => {
+        "Intl.DateTimeFormat" => boolean(value.kind == Kind.Object && value.text == class.text),
+        "RegExp" => {
+            let proto = vm.regexp_proto.clone()
+            boolean(vm.inherits(value, proto, line)?)
+        },
+        "TextDecoder" => boolean(value.text_decoder()),
+        "Intl.NumberFormat" | "Intl.Collator" => boolean(value.kind == Kind.Object && value.text == class.text),
+        "node.url.Url" => boolean(value.kind == Kind.Object && value.text == "node.url.Url"),
+        "Object" if value.kind is .Object | .Proxy | .Function | .Class => {
             let proto = vm.object_proto.clone()
             boolean(vm.inherits(value, proto, line)?)
         },
         "Object" => boolean(value.object_like() && !value.null_prototype),
-        _ => fail Issue { line, message: "Unsupported instanceof constructor" },
+        "String" | "Number" | "Boolean" | "Symbol" | "BigInt" => {
+            boolean(value.object_like() && vm.inherits(value, builtin("${class.text}.prototype"), line)?)
+        },
+        "URL" => boolean(value.kind == Kind.Url || (value.object_like() && vm.inherits(value, builtin("URL.prototype"), line)?)),
+        "URLSearchParams" => boolean(value.kind == Kind.Params || (value.object_like() && vm.inherits(value, builtin("URLSearchParams.prototype"), line)?)),
+        "Error" => {
+            if value.kind == Kind.Error { return boolean(true) }
+            if value.instance() {
+                let current = Value { kind: Kind.Class, index: value.scope }
+                while current.kind == Kind.Class {
+                    vm.tick(line)?
+                    current = vm.heap[current.index].items[0].clone()
+                }
+                if current.error_base() { return boolean(true) }
+            }
+            boolean(value.object_like() && vm.inherits(value, vm.error_proto, line)?)
+        },
+        "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "URIError" | "EvalError" | "AggregateError" => {
+            if value.kind == Kind.Error { return boolean(value.error_type.name() == class.text) }
+            if value.instance() {
+                let current = Value { kind: Kind.Class, index: value.scope }
+                while current.kind == Kind.Class {
+                    vm.tick(line)?
+                    current = vm.heap[current.index].items[0].clone()
+                }
+                if current.error_base() && current.text == class.text { return boolean(true) }
+            }
+            boolean(value.object_like() && vm.inherits(value, builtin("${class.text}.prototype"), line)?)
+        },
+        "WeakRef" | "FinalizationRegistry" => boolean(value.kind == Kind.Object && value.text == "offline.${class.text}"),
+        "node.Console" => boolean(value.kind == Kind.Object && value.text == "offline.Console"),
+        "node.EventEmitter" => boolean(
+            (value.kind == Kind.Object && value.text == "node.EventEmitter") ||
+            (value.kind is .Readable | .Stream) ||
+            vm.private_slot(value, "node.emitter").is_some() ||
+            vm.private_slot(value, "node.duplex").is_some()
+        ),
+        "node.Writable" => {
+            if vm.private_slot(value, "node.duplex").is_some() {
+                let state = vm.duplex_state(value, line)?
+                return boolean(!vm.heap[state].duplex_field("source").truth())
+            }
+            boolean(value.kind == Kind.Object && (value.text is "ZlibTransform" | "node.Writable" | "node.http.ServerResponse" | "node.http.ClientRequest" | "node.net.Socket" | "node.tls.TLSSocket"))
+        },
+        "node.Duplex" => boolean(
+            vm.private_slot(value, "node.duplex").is_some() ||
+            (value.kind == Kind.Object && (value.text is "ZlibTransform" | "node.Duplex" | "node.Transform" | "node.PassThrough" | "node.net.Socket" | "node.tls.TLSSocket"))
+        ),
+        "node.Transform" => boolean(value.kind == Kind.Object && (value.text is "ZlibTransform" | "node.Transform" | "node.PassThrough")),
+        "node.PassThrough" => boolean(value.kind == Kind.Object && value.text == "node.PassThrough"),
+        "node.net.Socket" => boolean(value.kind == Kind.Object && (value.text is "node.net.Socket" | "node.tls.TLSSocket")),
+        "node.tls.TLSSocket" | "node.http.IncomingMessage" | "node.http.ServerResponse" | "node.http.ClientRequest" => boolean(value.kind == Kind.Object && value.text == class.text),
+        "node.AsyncLocalStorage" => boolean(value.kind == Kind.Object && value.text == "node.storage"),
+        "node.PNG" => boolean(value.kind == Kind.Png),
+        "ReadableStreamDefaultReader" | "ReadableStreamDefaultController" => boolean(value.kind == Kind.Object && value.text == class.text),
+        _ => {
+            if class.text.starts_with("node.zlib.") {
+                if class.text is "node.zlib.Gzip" | "node.zlib.Gunzip" | "node.zlib.Deflate" | "node.zlib.Inflate" |
+                    "node.zlib.DeflateRaw" | "node.zlib.InflateRaw" | "node.zlib.Unzip" |
+                    "node.zlib.BrotliCompress" | "node.zlib.BrotliDecompress" |
+                    "node.zlib.ZstdCompress" | "node.zlib.ZstdDecompress" {
+                    return boolean(value.kind == Kind.Object && value.text == "ZlibTransform")
+                }
+                return boolean(false)
+            }
+            if class.text.starts_with("node.crypto.") {
+                if class.text is "node.crypto.Hash" | "node.crypto.Hmac" {
+                    return boolean(value.kind == Kind.Object && value.text == "node.hash")
+                }
+                if class.text is "node.crypto.Cipher" | "node.crypto.Decipher" | "node.crypto.Cipheriv" | "node.crypto.Decipheriv" {
+                    return boolean(value.kind == Kind.Object && value.text == "node.cipher")
+                }
+                return boolean(false)
+            }
+            if class.text.starts_with("node.tls.") || class.text.starts_with("node.http.") || class.text.starts_with("node.net.") {
+                return boolean(false)
+            }
+            if host_object(class.text) || class.text.ends_with(".prototype") {
+                fail vm.node_error(line, "", "Right-hand side of 'instanceof' is not callable")?
+            }
+            fail vm.node_error(line, "", "Function has non-object prototype 'undefined' in instanceof check")?
+        },
     }
+}
+
+// CreateListFromArrayLike snapshots length, then observes every indexed get
+// in order. Never borrow the source array while running the callee.
+priv fn Machine.apply_list(mut vm: Machine, p: Program, list: Value, line: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !list.object_like() { fail vm.node_error(line, "", "Expected an array-like argument list")? }
+    if !(list.kind is .Array | .Object | .Proxy | .Function | .Bytes) {
+        fail Issue { line, message: "Unsupported apply argument list" }
+    }
+    let length = vm.read_member(p, list, "length", line)?
+    let size = vm.array_number(length, line)?.trunc()
+    if size > 65536.0 { fail Issue { line, message: "Apply argument limit exceeded" } }
+    let count = if size > 0.0 { size.to_u64() } else { 0u64 }
+    vm.spend_steps(count, line)?
+    vm.charge(count * 64, line)?
+    let args = Vec.with_capacity<Value>(count)
+    for i in 0..count {
+        let item = vm.read_member(p, list, "$i", line)?
+        vm.charge(item.text.len(), line)?
+        args.push(item)
+    }
+    args
+}
+
+priv fn Machine.check_apply(mut vm: Machine, target: Value, line: u64) fails { Issue } {
+    if target.kind == Kind.Builtin && !host_object(target.text) { fail Issue { line, message: "Unsupported apply to host function" } }
+    if !target.callable() { fail vm.node_error(line, "", "Value is not callable")? }
+}
+
+fn Machine.reflect_apply(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "Reflect.apply recursion limit exceeded" } }
+    let step = if vm.large { 2u64 } else { 8u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    if args.len() < 3 { fail vm.node_error(line, "", "Reflect.apply requires a target, receiver and arguments")? }
+    vm.check_apply(args[0], line)?
+    let params = vm.apply_list(p, args[2], line)?
+    vm.call(p, args[0], params, line, false, args[1])?
+}
+
+fn Machine.function_method(mut vm: Machine, p: Program, name: str, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "Function call recursion limit exceeded" } }
+    let step = if vm.large { 2u64 } else { 8u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    if !target.callable() && !(target.kind == Kind.Builtin && !host_object(target.text)) {
+        fail vm.node_error(line, "", "Expected a callable receiver")?
+    }
+    if name == "Function.prototype.bind" {
+        if target.kind is .Builtin | .Mock {
+            let data = Record {}
+            if target.text == "Function.bound" { data.items = vm.heap[target.index].items.clone() }
+            else { data.items = [target.clone(), args.get_cloned(0) ?? Value {}] }
+            if args.len() > 1 { for i in 1..args.len() { data.items.push(args[i].clone()) } }
+            let bound = vm.record(Kind.Builtin, move data, line)?
+            bound.text = "Function.bound"
+            return bound
+        }
+        // bind reads length only when the target still owns it. A proxy
+        // observes no get for an inherited length after deletion.
+        let owns_length = if target.callable_proxy() { vm.proxy_descriptor(p, target, "length", line)?.is_some() }
+            else { vm.heap[vm.function_object(p, target, line)?].property("length").is_some() }
+        let length = if owns_length {
+            vm.read_member(p, target, "length", line)?
+        } else { Value {} }
+        let supplied = if args.is_empty() { 0.0 } else { (args.len() - 1).to_f64() }
+        let remaining = if length.kind == Kind.Number && length.number.trunc() > supplied {
+            length.number.trunc() - supplied
+        } else { 0.0 }
+        let label = vm.read_member(p, target, "name", line)?
+        let bound = vm.bound_function(target, args, line)?
+        let index = vm.function_object(p, bound, line)?
+        vm.charge(label.text.len() + 6, line)?
+        vm.heap[index].set_field("length", number(remaining))
+        vm.heap[index].set_field("name", string(if label.kind == Kind.String { "bound ${label.text}" } else { "bound " }))
+        return bound
+    }
+    let receiver = if args.is_empty() { Value {} } else { args[0].clone() }
+    let params: Vec<Value> = []
+    if name == "Function.prototype.apply" {
+        if args.len() > 1 && !args[1].nullish() { params = vm.apply_list(p, args[1], line)? }
+    } else if args.len() > 1 {
+        vm.charge(64 * (args.len() - 1), line)?
+        params = args.slice(1, args.len())
+    }
+    vm.call(p, target, params, line, false, receiver)?
 }

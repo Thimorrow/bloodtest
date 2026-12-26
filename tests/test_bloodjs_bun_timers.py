@@ -124,9 +124,13 @@ class BloodBunTimers(unittest.TestCase):
     def test_no_injection_in_other_modules_or_frameworks(self):
         self.check("""
             test("globals", () => {
-                expect(typeof process).toBe("undefined");
+                expect(typeof process).toBe("object");
+                expect(process.env.NODE_ENV).toBe("test");
+                expect(typeof process.nextTick).toBe("undefined");
+                expect(typeof setImmediate).toBe("undefined");
                 expect(typeof setTimeout).toBe("undefined");
-                expect(typeof queueMicrotask).toBe("undefined");
+                expect(typeof queueMicrotask).toBe("function");
+                expect(queueMicrotask).toBe(globalThis.queueMicrotask);
             });
         """, 1, header='import {test, expect} from "vitest";\n')
         self.check("""

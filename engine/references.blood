@@ -20,20 +20,53 @@ fn Machine.deref(mut vm: Machine, p: Program, target: Reference, scope: u64, lin
         if target.private_field { return vm.private_read(p, base, target.name, scope, line)? }
         return vm.read_member(p, base, target.name, line)?
     }
-    vm.read(scope, target.name, line)?
+    vm.read_lexical(vm.find_slot(scope, target.name), target.name, line)?
+}
+
+// Both statement and expression updates must read and write the same
+// reference once. Postfix returns the original numeric value.
+fn Machine.update_ref(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let target = vm.reference(p, n.children[0], scope)?
+    let old = vm.deref(p, target, scope, n.line)?
+    let next = if old.kind == Kind.BigInt { vm.bigint_unary(n.text, old, n.line)? } else {
+        old = number(old.numeric(n.line)?)
+        number(if n.text == "++" { old.number + 1.0 } else { old.number - 1.0 })
+    }
+    vm.assign_ref(p, target, next, scope, n.line)?
+    if n.op == "postfix_update" { old } else { next }
 }
 
 fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u64, line: u64) fails { Issue } {
     let .Some(base) = target.receiver else { return vm.store(scope, target.name, value, line)? }
-    if base.kind == Kind.Bytes && property_index(target.name) is .Some(i) {
-        let v = vm.views[base.index]
-        let n = vm.array_number(value, line)?
-        if i < v.size { vm.buffers[v.buffer][v.start + i] = (js_bits(n) & 255).to_u8() }
+    if base.kind is .Error | .BunPromise { return vm.write_application(base, target.name, value, line)? }
+    if base.typed_array() && typed_index(target.name) is .Some(i) {
+        let n = vm.typed_number(value, line)?
+        if i < vm.typed_length(base) { vm.typed_write(base, i, n) }
         return
+    }
+    if base.kind.event_object() { return vm.event_write(base, target.name, value, line)? }
+    if base.kind == Kind.Object && ((target.name == "locked" && (vm.web_stream_handle(base).is_some() || base.text == "WritableStream")) ||
+        (base.text == "WritableStreamDefaultWriter" && (target.name is "ready" | "closed" | "desiredSize")) ||
+        (base.text == "WritableStreamDefaultController" && target.name == "signal") ||
+        (base.text == "TransformStream" && (target.name is "readable" | "writable")) ||
+        (base.text == "ReadableStreamDefaultReader" && target.name == "closed") ||
+        (base.text == "ReadableStreamDefaultController" && target.name == "desiredSize")) {
+        fail vm.node_error(line, "", "Cannot write to a read-only stream property")?
+    }
+    if base.kind == Kind.Request && (vm.heap[base.index].property(target.name).is_some() || (target.name is "bodyUsed" | "body")) {
+        fail vm.node_error(line, "", "Cannot write to a read-only Request property")?
+    }
+    if base.kind == Kind.Response && (target.name is "status" | "statusText" | "ok" | "headers" | "body" | "bodyUsed" | "type" | "url" | "redirected") {
+        fail vm.node_error(line, "", "Cannot write to a read-only Response property")?
+    }
+    if base.blob_readonly(target.name) && vm.heap[base.index].property(target.name).is_none() {
+        fail vm.node_error(line, "", "Cannot write to a getter without a setter")?
     }
     if base.kind == Kind.Ava { return vm.ava_write(base, target.name, value, line)? }
     if base.kind == Kind.Url || base.kind == Kind.Params { return vm.write_url(base, target.name, value, line)? }
-    if base.kind == Kind.Pattern && target.name == "lastIndex" && value.kind == Kind.Number {
+    if base.kind == Kind.Pattern && target.name == "lastIndex" {
+        if value.kind != Kind.Number { fail Issue { line, message: "Expected numeric RegExp lastIndex" } }
+        if base.index < vm.prior_heap { vm.escaped = true }
         vm.heap[base.index].items[0] = value.clone()
         return
     }
@@ -50,7 +83,21 @@ fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u6
         return vm.define_data(base, target.name, value, line)?
     }
     if base.index < vm.prior_heap { vm.escaped = true }
-    if base.kind == Kind.Object && target.name != "__proto__" {
+    if base.kind is .Map | .Set {
+        if target.name == "size" && base.text.is_empty() && vm.heap[base.index].own_property(true, "size").is_none() {
+            fail vm.node_error(line, "", "Cannot set property size of #<${base.kind.name()}> which has only a getter")?
+        }
+        if target.name == "__proto__" && vm.heap[base.index].own_property(true, "__proto__").is_none() {
+            fail Issue { line, message: "Unsupported write to ${base.kind.name()}.__proto__" }
+        }
+        if vm.heap[base.index].own_property(true, target.name).is_none() {
+            vm.charge(96 + target.name.len(), line)?
+        }
+        vm.heap[base.index].set_own_field(true, target.name, value.clone())
+        return
+    }
+    if (base.kind is .Object | .Pattern) && (target.name != "__proto__" || base.null_prototype ||
+        vm.heap[base.index].property(target.name).is_some()) {
         if !base.text.is_empty() && vm.member(base, target.name, line)?.is_getter() {
             fail vm.node_error(line, "", "Cannot write to a getter without a setter")?
         }
@@ -65,20 +112,109 @@ fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u6
         let size = vm.heap[base.index].items.len()
         if property_index(target.name) is .Some(i) {
             if i >= size {
+                if !vm.heap[base.index].extensible {
+                    fail vm.node_error(line, "", "Cannot add property ${target.name}, object is not extensible")?
+                }
                 vm.charge((i + 1 - size) * 64, line)?
                 vm.spend_steps(i - size, line)?
                 for j in size..i { vm.heap[base.index].items.push(array_hole()) }
                 vm.heap[base.index].items.push(value.clone())
-            } else { vm.heap[base.index].items[i] = value.clone() }
+            } else {
+                if vm.heap[base.index].frozen {
+                    fail vm.node_error(line, "", "Cannot assign to read only property '${target.name}' of object '[object Array]'")?
+                }
+                if !vm.heap[base.index].extensible && vm.heap[base.index].items[i].hole() {
+                    fail vm.node_error(line, "", "Cannot add property ${target.name}, object is not extensible")?
+                }
+                vm.heap[base.index].items[i] = value.clone()
+            }
             return
         }
-        if target.name.starts_with("-") && property_index(target.name[1..target.name.len()]).is_some() {
-            if vm.heap[base.index].property(target.name).is_none() { vm.charge(96 + target.name.len(), line)? }
+        if target.name == "length" {
+            let len_prop = vm.heap[base.index].property("length")
+            if vm.heap[base.index].frozen || (len_prop is .Some(i) && !vm.heap[base.index].properties[i].writable) {
+                fail vm.node_error(line, "", "Cannot assign to read only property 'length' of object '[object Array]'")?
+            }
+            let n = vm.array_number(value, line)?
+            if n.is_nan() || n.is_infinite() || n < 0.0 || n > 4294967295.0 || n.trunc() != n {
+                fail vm.node_error(line, "", "Invalid array length", "RangeError")?
+            }
+            let new_len = if n == 0.0 { 0u64 } else { n.to_u64() }
+            if new_len < size {
+                if vm.heap[base.index].sealed {
+                    let i = size
+                    while i > new_len {
+                        i -= 1
+                        if !vm.heap[base.index].items[i].hole() {
+                            vm.heap[base.index].items.truncate(i + 1)
+                            fail vm.node_error(line, "", "Cannot delete property '$i' of [object Array]")?
+                        }
+                    }
+                }
+                vm.heap[base.index].items.truncate(new_len)
+            } else if new_len > size {
+                let diff = new_len - size
+                if diff > vm.bytes / 64 {
+                    vm.bytes = 0
+                    fail Issue { line, message: "BloodJS allocation limit exceeded" }
+                }
+                vm.charge(diff * 64, line)?
+                vm.spend_steps(diff, line)?
+                for j in size..new_len { vm.heap[base.index].items.push(array_hole()) }
+            }
+            return
+        }
+        if target.name != "__proto__" {
+            let at = vm.heap[base.index].property(target.name)
+            if at is .Some(i) {
+                if !vm.heap[base.index].properties[i].writable {
+                    fail vm.node_error(line, "", "Cannot assign to read only property '${target.name}' of object '[object Array]'")?
+                }
+            } else if !vm.heap[base.index].extensible {
+                fail vm.node_error(line, "", "Cannot add property ${target.name}, object is not extensible")?
+            }
+            if at.is_none() { vm.charge(96 + target.name.len(), line)? }
             vm.heap[base.index].set_field(target.name, value.clone())
             return
         }
     }
     fail Issue { line, message: "Unsupported write to ${base.kind.name()}.${target.name}" }
+}
+
+// Both evaluators arrive here with the completed RHS. Resolve a member
+// destination before reading its value, then write before the next key.
+fn Machine.assign_object_pattern(mut vm: Machine, p: Program, id: u64, source: Value, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let pattern = p.nodes[id]
+    if source.nullish() { fail vm.node_error(pattern.line, "", "Cannot destructure ${source.kind.name()} as object")? }
+    let rest = !pattern.children.is_empty() && p.nodes[pattern.children[pattern.children.len() - 1]].op == "assign_rest"
+    let excluded: Vec<str> = []
+    for child in pattern.children {
+        let field = p.nodes[child]
+        let line = field.line
+        vm.tick(line)?
+        if field.op == "assign_rest" {
+            let target = vm.reference(p, field.children[0], scope)?
+            let data = Record {}
+            vm.copy_fields(p, mut data, source, excluded, line)?
+            let tail = vm.record(Kind.Object, move data, line)?
+            vm.assign_ref(p, target, tail, scope, line)?
+            return
+        }
+        let computed = field.op == "assign_computed"
+        let key = if computed { vm.eval_node(p, field.children[0], scope)?.property_key(line)? } else { string_key(field.text) }
+        let at = if computed { 1u64 } else { 0u64 }
+        let dest = field.children[at]
+        let nested = p.nodes[dest].op == "object_targets"
+        let target: Option<Reference> = if nested { .None } else { .Some(vm.reference(p, dest, scope)?) }
+        let value = vm.read_member(p, source, key, line)?
+        if value.kind == Kind.Undefined && field.children.len() > at + 1 {
+            let hint = if p.nodes[dest].form == Form.Name { p.nodes[dest].text.clone() } else { "" }
+            value = vm.eval_node(p, field.children[at + 1], scope, .Ordinary, hint)?
+        }
+        if target is .Some(ref) { vm.assign_ref(p, ref, value, scope, line)? }
+        else { vm.assign_object_pattern(p, dest, value, scope)? }
+        if rest { excluded.push(key) }
+    }
 }
 
 fn Machine.reserve_bindings(mut vm: Machine, p: Program, id: u64, scope: u64, fresh: bool = true) fails { Issue } {
@@ -88,7 +224,7 @@ fn Machine.reserve_bindings(mut vm: Machine, p: Program, id: u64, scope: u64, fr
         for field in n.children {
             if p.nodes[field].op == "elision" { continue }
             let target = p.nodes[field].children[0]
-            if p.nodes[target].op == "binding" {
+            if p.nodes[target].op is "binding" | "pattern_default" {
                 vm.reserve_bindings(p, target, scope, fresh)?
                 continue
             }
@@ -99,67 +235,93 @@ fn Machine.reserve_bindings(mut vm: Machine, p: Program, id: u64, scope: u64, fr
     } else { vm.append_local(scope, n.text, Slot { value: Value { kind: Kind.Pending } })? }
 }
 
+@derive(Copy, std.Eq)
+enum BindMode { Declare, Assign }
+
 // Parameters and for-of patterns reserve a contiguous range before any
 // default can call back into JS. Keep offsets, never borrows across a call.
-fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, writable: bool, first: u64 = std.u64.MAX) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.bind(mut vm: Machine, p: Program, id: u64, input: Value, scope: u64, writable: bool, first: u64 = std.u64.MAX, mode: BindMode = .Declare) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let n = p.nodes[id]
-    if n.op == "rest_pattern" { return vm.bind(p, n.children[0], input, scope, writable, first)? }
+    if n.op == "rest_pattern" { return vm.bind(p, n.children[0], input, scope, writable, first, mode)? }
     if n.op == "pattern_default" {
         let value = if input.kind == Kind.Undefined { vm.eval_node(p, n.children[1], scope)? } else { input.clone() }
-        return vm.bind(p, n.children[0], value, scope, writable, first)?
+        return vm.bind(p, n.children[0], value, scope, writable, first, mode)?
     }
     if n.op == "binding" {
         if input.nullish() {
-            fail Issue { line: n.line, message: "Cannot destructure ${input.kind.name()} as ${n.text}" }
+            fail vm.node_error(n.line, "", "Cannot destructure ${input.kind.name()} as ${n.text}")?
         }
-        let cursor = 0u64
-        defer { if n.text == "array" && input.generator_iterator() { vm.heap[input.index].items.clear() } }
-        if n.text == "array" && n.children.is_empty() && input.kind != Kind.Array && input.kind != Kind.Bytes && input.kind != Kind.Map &&
-            input.kind != Kind.String && input.kind != Kind.Set && input.kind != Kind.Iterator && input.kind != Kind.Params {
-            fail Issue { line: n.line, message: "Unsupported iterable ${input.kind.name()}" }
+        if n.text == "array" && vm.class_iterator(p, input, n.line)? is .Some(iterator) {
+            return vm.bind(p, id, iterator, scope, writable, first, mode)?
         }
-        let next = first
-        for i in 0..n.children.len() {
-            let item = p.nodes[n.children[i]]
-            if item.op == "elision" {
-                let _ = vm.iterator_item(p, input, mut cursor, item.line)?
-                continue
-            }
-            // A matching field position is only a hint. Aliases, missing
-            // keys and reordered objects still use the actual property name.
-            let value = if item.op == "rest" && n.text == "object" {
-                let excluded: Vec<str> = []
-                for j in 0..i { excluded.push(string_key(p.nodes[n.children[j]].text)) }
-                let data = Record {}
-                vm.copy_fields(p, mut data, input, excluded, item.line)?
-                vm.record(Kind.Object, move data, item.line)?
-            } else if item.op == "rest" {
-                let tail = Record {}
-                while true {
-                    let .Some(v) = vm.iterator_item(p, input, mut cursor, item.line)? else { break }
-                    if tail.items.len() >= vm.bytes / 64 { fail Issue { line: item.line, message: "Rest binding limit exceeded" } }
-                    tail.items.push(v)
-                }
-                vm.record(Kind.Array, move tail, item.line)?
-            } else if n.text == "array" {
-                vm.iterator_item(p, input, mut cursor, item.line)? ?? Value {}
-            } else if input.kind == Kind.Object && i < vm.heap[input.index].properties.len() &&
-                vm.heap[input.index].properties[i].name == string_key(item.text) && !vm.heap[input.index].properties[i].accessor {
-                vm.heap[input.index].properties[i].value.clone()
-            } else { vm.read_member(p, input, string_key(item.text), item.line)? }
-            if next != std.u64.MAX && p.nodes[item.children[0]].form == Form.Name {
-                vm.locals[next].slot = Slot { value, writable }
-            } else { vm.bind(p, item.children[0], value, scope, writable, next)? }
-            if next != std.u64.MAX {
-                next += if p.nodes[item.children[0]].op == "binding" { binding_names(p.nodes, item.children[0]).len() } else { 1u64 }
-            }
+        let close = n.text == "array" && input.generator_iterator()
+        try { vm.bind_pattern(p, n, input, scope, writable, first, mode)? } catch {
+            e => {
+                if close && e.thrown { vm.close_after_throw(p, input, n.line)? }
+                fail e
+            },
         }
+        if close { vm.close_generator(p, input, n.line)? }
     } else {
         let value = if n.op == "default" && input.kind == Kind.Undefined {
             vm.eval_node(p, n.children[0], scope, .Ordinary, n.text)?
         } else { input.clone() }
-        if first == std.u64.MAX { vm.define(scope, n.text, Slot { value, writable })? }
+        if mode == BindMode.Assign { vm.store(scope, n.text, value, n.line)? }
+        else if first == std.u64.MAX { vm.define(scope, n.text, Slot { value, writable })? }
         else { vm.locals[first].slot = Slot { value, writable } }
+    }
+}
+
+priv fn Machine.bind_pattern(mut vm: Machine, p: Program, n: Node, input: Value, scope: u64, writable: bool, first: u64, mode: BindMode) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let cursor = 0u64
+    if n.text == "array" && n.children.is_empty() && input.kind != Kind.Array && !input.typed_array() && input.kind != Kind.Map &&
+        input.kind != Kind.String && input.kind != Kind.Set && input.kind != Kind.Iterator && input.kind != Kind.Params && input.kind != Kind.Headers {
+        fail Issue { line: n.line, message: "Unsupported iterable ${input.kind.name()}" }
+    }
+    let next = first
+    let rest = n.text == "object" && !n.children.is_empty() && p.nodes[n.children[n.children.len() - 1]].op == "rest"
+    let excluded: Vec<str> = []
+    for i in 0..n.children.len() {
+        let item = p.nodes[n.children[i]]
+        if item.op == "elision" {
+            let _ = vm.iterator_item(p, input, mut cursor, item.line)?
+            continue
+        }
+        let value = if item.op == "rest" && n.text == "object" {
+            let data = Record { ordinary: true }
+            vm.copy_fields(p, mut data, input, excluded, item.line)?
+            vm.record(Kind.Object, move data, item.line)?
+        } else if item.op == "rest" {
+            let tail = Record {}
+            while true {
+                let .Some(v) = vm.iterator_item(p, input, mut cursor, item.line)? else { break }
+                if tail.items.len() >= vm.bytes / 64 { fail Issue { line: item.line, message: "Rest binding limit exceeded" } }
+                tail.items.push(v)
+            }
+            vm.record(Kind.Array, move tail, item.line)?
+        } else if n.text == "array" {
+            vm.iterator_item(p, input, mut cursor, item.line)? ?? Value {}
+        } else {
+            // Resolve a computed key exactly once, after earlier defaults
+            // and before its getter. Rest reuses the resulting identity.
+            let key = if item.op == "computed_field" {
+                let raw = vm.eval_node(p, item.children[1], scope)?
+                let primitive = if raw.kind == Kind.Array { vm.join_js(p, raw, [], item.line)? }
+                    else { vm.object_primitive(p, raw, true, item.line)? }
+                primitive.property_key(item.line)?
+            } else { string_key(item.text) }
+            if rest { excluded.push(key.clone()) }
+            if input.kind == Kind.Object && i < vm.heap[input.index].properties.len() &&
+                vm.heap[input.index].properties[i].name == key && !vm.heap[input.index].properties[i].accessor {
+                vm.heap[input.index].properties[i].value.clone()
+            } else { vm.read_member(p, input, key, item.line)? }
+        }
+        if next != std.u64.MAX && p.nodes[item.children[0]].form == Form.Name {
+            vm.locals[next].slot = Slot { value, writable }
+        } else { vm.bind(p, item.children[0], value, scope, writable, next, mode)? }
+        if next != std.u64.MAX {
+            next += if p.nodes[item.children[0]].op is "binding" | "pattern_default" { binding_names(p.nodes, item.children[0]).len() } else { 1u64 }
+        }
     }
 }
 

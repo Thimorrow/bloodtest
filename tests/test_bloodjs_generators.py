@@ -126,11 +126,117 @@ class Generators(unittest.TestCase):
             });
         """, 2)
 
+    def test_for_of_nesting_bindings_and_resume(self):
+        source = """
+            let opens = 0;
+            const closures = [];
+            function* pairs() { opens++; yield [1, 2]; yield [3, 4]; }
+            function* sequence() {
+                for (const [a, b] of pairs()) {
+                    closures.push(() => a);
+                    for (let x of [a, b]) {
+                        if (x === 3) continue;
+                        yield x;
+                        yield* [10 + x];
+                    }
+                }
+            }
+            test("lazy", () => {
+                const it = sequence();
+                expect(opens).toBe(0);
+                expect(it.next().value).toBe(1);
+                expect([...it]).toEqual([11,2,12,4,EXPECTED]);
+                expect(closures.map(f => f())).toEqual([1,3]);
+                expect(opens).toBe(1);
+            });
+        """
+        self.check(source.replace("EXPECTED", "15"), 0, "toEqual [11, 2, 12, 4, 15]")
+        self.check(source.replace("EXPECTED", "14"), 1)
+
+    def test_for_of_iterator_close_on_abrupt_exit(self):
+        self.check("""
+            function* src() { yield 1; yield 2; }
+            function* loop(it, mode) {
+                for (const x of it) {
+                    yield x;
+                    if (mode === "break") break;
+                    if (mode === "error") throw new Error("body");
+                    if (mode === "return") return 7;
+                }
+            }
+            test("close", () => {
+                for (const mode of ["break","error","return","external","throw"]) {
+                    const source = src();
+                    const it = loop(source, mode);
+                    expect(it.next().value).toBe(1);
+                    if (mode === "error") expect(() => it.next()).toThrow("body");
+                    else if (mode === "external") it.return(5);
+                    else if (mode === "throw") expect(() => it.throw(new Error("stop"))).toThrow("stop");
+                    else expect(it.next().done).toBe(true);
+                    expect(source.next().done).toBe(true);
+                }
+            });
+        """, 1)
+
+    def test_switch_yields_resume_without_repeating_selection(self):
+        self.check("""
+            let calls = 0;
+            function* values() {
+                for (let i = 0; i < 3; i++) {
+                    switch (i) {
+                        case (calls++, 0): let x = 5; yield x; yield* [x + 1]; break;
+                        case 1: yield 9; continue;
+                        default: yield i;
+                    }
+                    yield 10;
+                }
+            }
+            test("switch", () => {
+                expect([...values()]).toEqual([5,6,10,9,2,10]);
+                expect(calls).toBe(3);
+            });
+        """, 1)
+
+    def test_delegation_is_lazy_and_closes_the_inner_iterator(self):
+        self.check("""
+            let calls = 0;
+            function* inner() { calls++; yield 1; yield 2; return 42; }
+            function* relay(it) { yield* it; yield* "a😀"; yield* new Set([3,4]); }
+            test("delegate", () => {
+                const g = relay(inner());
+                expect(calls).toBe(0);
+                expect([...g]).toEqual([1, 2, "a", "😀", 3, 4]);
+                expect(calls).toBe(1);
+                const source = inner();
+                const it = relay(source);
+                expect(it.next().value).toBe(1);
+                expect(it.return(8)).toEqual({done:true, value:8});
+                expect(source.next().done).toBe(true);
+                const early = inner();
+                for (const n of relay(early)) break;
+                expect(early.next().done).toBe(true);
+                const numbers = relay([1, 2]);
+                numbers.next();
+                expect(() => numbers.throw(42)).toThrow();
+                expect(numbers.next().done).toBe(true);
+            });
+        """, 1)
+
+    def test_suspended_bindings_cleanup_and_delegation(self):
+        self.check("""
+            function* g() { try { const x = yield 1; return x; } finally { yield 2; } }
+            function* relay() { return yield* g(); }
+            test("next", () => {
+                const it = relay();
+                expect(it.next().value).toBe(1);
+                expect(it.next(42).value).toBe(2);
+                expect(it.next()).toEqual({done:true, value:42});
+            });
+        """, 1)
+
     def test_unsupported_forms_and_callback_cannot_pass_silently(self):
         for source, error in [
-            ("function* g() { yield* [1]; }", "Delegated yield"),
-            ("function* g() { try { yield 1; } finally {} }", "Unsupported yield"),
-            ("function* g() { const x = yield 1; }", "Expected identifier"),
+            ("function* g() { yield* ; }", "Expected identifier"),
             ('test("lazy", function* () { throw new Error("never"); });', "Generator test callbacks"),
         ]:
             with self.subTest(source=source):

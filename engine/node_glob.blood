@@ -1,0 +1,363 @@
+namespace bloodjs
+
+// Each bit in a directory's mask is a possible next component. A ** can
+// consume a directory or let the next component match the same name. Merge
+// these choices to avoid revisiting subtrees for overlapping patterns.
+priv struct GlobPattern {
+    parts: Vec<str> = [],
+    directories: bool = false,
+}
+priv struct GlobPlan {
+    patterns: Vec<GlobPattern> = [],
+    included: u64 = 0,
+    absolute: bool = false,
+    root_match: bool = false,
+    typed: bool = false,
+    size: u64 = 0,
+}
+
+priv fn glob_join(parent: str, name: str) -> str {
+    if name == "." { return parent.clone() }
+    if parent == "." { name.clone() } else { "$parent/$name" }
+}
+
+priv fn glob_path(path: str, line: u64) fails { Issue } {
+    if path.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+    let tmp = fs_tmpdir()
+    if path.contains("\0") || path.contains("\\") || path.contains("//") ||
+        (path.starts_with("/") && path != tmp && !path.starts_with("$tmp/")) {
+        fail Issue { line, message: "Unsupported globSync path outside the project or virtual temporary filesystem" }
+    }
+    for part in path.split("/") {
+        if part == ".." { fail Issue { line, message: "Unsupported globSync parent traversal" } }
+    }
+}
+
+priv fn GlobPlan.expand(mut plan: GlobPlan, pattern: str, exclude: bool, line: u64, depth: u64 = 0) fails { Issue } {
+    if pattern.len() > 4096 || depth > 4 || plan.patterns.len() >= 64 || plan.size + pattern.len() > 16384 {
+        fail Issue { line, message: "globSync pattern limit exceeded" }
+    }
+    plan.size += pattern.len() + 1
+    let start = pattern.find("{") ?? std.u64.MAX
+    if start != std.u64.MAX {
+        let end = pattern.find("}") ?? fail Issue { line, message: "Invalid globSync brace list" }
+        if end <= start + 1 { fail Issue { line, message: "Invalid globSync brace list" } }
+        let list = pattern[start+1..end].clone()
+        let choices = list.split(",")
+        if list.contains("{") || choices.len() < 2 || choices.len() > 64 {
+            fail Issue { line, message: "Unsupported globSync brace list" }
+        }
+        let head = pattern[0..start]
+        let tail = pattern[end+1..pattern.len()]
+        for item in choices {
+            if item.is_empty() { fail Issue { line, message: "Invalid globSync brace list" } }
+            plan.expand("$head$item$tail", exclude, line, depth + 1)?
+        }
+        return
+    }
+    glob_path(pattern, line)?
+    let absolute = pattern.starts_with("/")
+    if !exclude && !plan.root_match && plan.patterns.is_empty() { plan.absolute = absolute }
+    if absolute != plan.absolute { fail Issue { line, message: "Unsupported mixed absolute and relative globSync patterns" } }
+    let raw = if absolute && pattern == fs_tmpdir() { "." }
+        else if absolute { pattern[fs_tmpdir().len()+1..pattern.len()].clone() } else { pattern.clone() }
+    let rule = GlobPattern { directories: raw.ends_with("/") }
+    for part in raw.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part.starts_with("!") || part.contains("[") || part.contains("]") || part.contains("}") ||
+            part.contains("(") || part.contains(")") {
+            fail Issue { line, message: "Unsupported globSync pattern '$pattern'" }
+        }
+        if part == "**" && !rule.parts.is_empty() && rule.parts[rule.parts.len()-1] == "**" { continue }
+        if rule.parts.len() == 48 { fail Issue { line, message: "globSync component limit exceeded" } }
+        rule.parts.push(part.clone())
+    }
+    if !rule.parts.is_empty() { plan.patterns.push(rule) }
+    else if absolute && !exclude { plan.root_match = true }
+}
+
+priv fn Machine.glob_patterns(mut vm: Machine, mut plan: GlobPlan, value: Value, exclude: bool, line: u64) fails { Issue } {
+    if value.kind == Kind.String && !exclude {
+        plan.expand(value.text, false, line)?
+    } else if value.kind == Kind.Array {
+        if vm.heap[value.index].items.len() > 64 { fail Issue { line, message: "globSync pattern limit exceeded" } }
+        for item in vm.heap[value.index].items {
+            if item.kind != Kind.String { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected globSync string patterns")? }
+            plan.expand(item.text, exclude, line)?
+        }
+    } else if exclude { fail Issue { line, message: "Unsupported globSync exclude option (expected string array)" } }
+    else { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a globSync pattern or string array")? }
+}
+
+// Keep the last star as a retry point, moving over whole UTF-8 characters.
+// Charge for every retry, including repeated matches of a long suffix.
+priv fn Machine.glob_segment(mut vm: Machine, part: str, name: str, line: u64) -> bool fails { Issue } {
+    if name.starts_with(".") && !part.starts_with(".") { return false }
+    let at = 0u64
+    let i = 0u64
+    let retry = 0u64
+    let start = 0u64
+    while i < name.len() {
+        vm.tick(line)?
+        if at < part.len() && part.byte(at) == '*' {
+            at += 1
+            if at == part.len() { return true }
+            retry = at
+            start = i
+            continue
+        }
+        if at < part.len() {
+            let ch = std.text.decode_char(name, i)
+            let token = std.text.decode_char(part, at)
+            if part.byte(at) == '?' || token.c == ch.c {
+                i += ch.len
+                at += token.len
+                continue
+            }
+        }
+        if retry == 0 { return false }
+        start += std.text.decode_char(name, start).len
+        i = start
+        at = retry
+    }
+    while at < part.len() && part.byte(at) == '*' { vm.tick(line)?; at += 1 }
+    at == part.len()
+}
+
+priv fn Machine.glob_advance(mut vm: Machine, rule: GlobPattern, mask: u64, name: str, line: u64) -> u64 fails { Issue } {
+    if mask == 0 { return 0 }
+    vm.spend_steps(rule.parts.len(), line)?
+    let active = mask
+    let next = 0u64
+    for i in 0..rule.parts.len() {
+        let bit = 1u64 << i
+        if (active & bit) == 0 { continue }
+        if rule.parts[i] == "**" {
+            active |= bit << 1
+            if !name.starts_with(".") { next |= bit }
+        } else if vm.glob_segment(rule.parts[i], name, line)? { next |= bit << 1 }
+    }
+    next
+}
+
+// Validate each project component with lstat before listing. Symlinks may
+// appear in results but never supply a directory to traverse. A missing
+// virtual directory must not fall through to a host lookup.
+priv fn Machine.glob_directory(mut vm: Machine, path: str, line: u64) -> bool needs { std.sys.Fs } fails { Issue } {
+    if path.starts_with("/") {
+        if path == fs_tmpdir() { return true }
+        let .Some(entry) = vm.temp_fs.files.get_view(path) else { return false }
+        return entry.kind == .Dir
+    }
+    let components = path.split("/")
+    if components.len() > 48 { fail Issue { line, message: "globSync directory limit exceeded" } }
+    let parent = "."
+    for component in components {
+        parent = glob_join(parent, component)
+        vm.spend_steps(parent.len() + 1, line)?
+        let stat = try { std.sys.Fs.lstat(parent)? } catch {
+            std.sys.IoError { kind: .NotFound | .NotDir, .. } => return false,
+            std.sys.IoError { .. } => fail Issue { line, message: "Cannot inspect globSync directory '$parent'" },
+        }
+        if stat.kind == .Symlink { fail Issue { line, message: "Unsupported globSync symlink traversal" } }
+        if stat.kind != .Dir { return false }
+    }
+    true
+}
+
+priv struct GlobDir {
+    path: str,
+    masks: Vec<u64>,
+    depth: u64 = 0,
+    emit: bool = false,
+    scan: bool = true,
+}
+
+// Only list a directory if a wildcard needs its children. A literal
+// prefix can be checked directly without inspecting unrelated siblings.
+priv fn Machine.glob_entries(mut vm: Machine, plan: GlobPlan, dir: GlobDir, path: str, line: u64) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Issue } {
+    if path.starts_with("/") { return vm.temp_entries(path, line)? }
+    let names: Vec<str> = []
+    for i in 0..plan.included {
+        let rule = plan.patterns[i]
+        for j in 0..rule.parts.len() {
+            if (dir.masks[i] & (1u64 << j)) == 0 { continue }
+            let name = rule.parts[j]
+            if name.contains("*") || name.contains("?") {
+                return std.sys.Fs.list(path) ?? fail Issue { line, message: "Cannot list globSync directory '$path'" }
+            }
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    let entries: Vec<std.sys.DirEntry> = []
+    for name in names {
+        let child = glob_join(path, name)
+        if child.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+        vm.spend_steps(child.len(), line)?
+        let stat = try { std.sys.Fs.lstat(child)? } catch {
+            std.sys.IoError { kind: .NotFound | .NotDir, .. } => continue,
+            std.sys.IoError { .. } => fail Issue { line, message: "Cannot inspect globSync entry '$child'" },
+        }
+        entries.push(std.sys.DirEntry { name: name.clone(), kind: stat.kind })
+    }
+    entries
+}
+
+priv fn Machine.glob_result(mut vm: Machine, result: Value, plan: GlobPlan, root: str, display_root: str, path: str, kind: std.sys.FileKind, line: u64) fails { Issue } {
+    let full = glob_join(display_root, path)
+    vm.charge(64 + full.len(), line)?
+    let value = if plan.typed {
+        let parent = node_dirname(full)
+        let leaf = if parent == "." { full.clone() } else { full[parent.len()+1..full.len()].clone() }
+        vm.fs_dirent(parent, leaf, kind, line)?
+    } else { string(if plan.absolute { glob_join(root, path) } else { path.clone() }) }
+    vm.heap[result.index].items.push(value)
+}
+
+priv fn Machine.glob_walk(mut vm: Machine, plan: GlobPlan, root: str, display_root: str, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let result = vm.data_array(0, line)?
+    if plan.included == 0 {
+        if plan.root_match { vm.glob_result(result, plan, root, display_root, ".", .Dir, line)? }
+        return result
+    }
+    let emit = plan.root_match
+    for i in 0..plan.included {
+        let rule = plan.patterns[i]
+        if rule.parts.len() == 1 && rule.parts[0] == "**" { emit = true }
+    }
+    let stack: Vec<GlobDir> = [GlobDir { path: ".", masks: Vec.filled<u64>(plan.patterns.len(), 1), emit }]
+    let visited = 0u64
+    let directories = 0u64
+    while !stack.is_empty() {
+        let dir = stack.pop() ?? break
+        let path = glob_join(root, dir.path)
+        directories += 1
+        if dir.depth > 48 || directories > 1024 { fail Issue { line, message: "globSync directory limit exceeded" } }
+        if !vm.glob_directory(path, line)? { continue }
+        if dir.emit { vm.glob_result(result, plan, root, display_root, dir.path, .Dir, line)? }
+        if !dir.scan { continue }
+        let entries = vm.glob_entries(plan, dir, path, line)?
+        visited += entries.len()
+        if visited > 16384 { fail Issue { line, message: "globSync entry limit exceeded" } }
+        vm.fs_sort(mut entries, line)?
+        vm.spend_steps(entries.len() * (65 - entries.len().leading_zeros()), line)?
+        vm.charge(entries.len() * (80 + 8 * plan.patterns.len()), line)?
+        let children: Vec<(u64, u64, GlobDir)> = []
+        let matches: Vec<(u64, u64)> = []
+        for j in 0..entries.len() {
+            let entry = entries[j]
+            if path.len() + entry.name.len() + 1 > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+            vm.charge(entry.name.len(), line)?
+            let directory = entry.kind == .Dir
+            let masks = Vec.with_capacity<u64>(plan.patterns.len())
+            let hit = std.u64.MAX
+            let descend = std.u64.MAX
+            let deferred = false
+            let scan = false
+            let excluded = for i in 0..plan.patterns.len() {
+                vm.tick(line)?
+                let rule = plan.patterns[i]
+                let next = vm.glob_advance(rule, dir.masks[i], entry.name, line)?
+                let end = 1u64 << rule.parts.len()
+                let active = next & (end - 1)
+                masks.push(active)
+                let terminal = rule.parts[rule.parts.len()-1] == "**" && (active & (end >> 1)) != 0
+                let direct = (next & end) != 0 && (!rule.directories || directory)
+                if i >= plan.included {
+                    if direct || (terminal && (dir.masks[i] & (end >> 1)) != 0) { break true }
+                    // Excluding "dir/**" preserves a direct match on dir
+                    // itself, while pruning the entire subtree.
+                    if terminal { scan = false; deferred = false }
+                    continue
+                }
+                if directory && (active != 0 || (direct && rule.directories)) {
+                    if active != 0 { scan = true }
+                    descend = std.num.min(descend, i)
+                    if terminal || (direct && rule.directories) { deferred = true }
+                }
+                // A trailing ** also matches a literal prefix itself,
+                // even if the last literal names a file.
+                let file = false
+                if !directory && terminal {
+                    file = (dir.masks[i] & (end >> 1)) != 0
+                    if !file && (dir.masks[i] & (end >> 2)) != 0 {
+                        let prefix = rule.parts[rule.parts.len()-2]
+                        file = !prefix.contains("*") && !prefix.contains("?")
+                    }
+                }
+                if !rule.directories && (direct || file) { hit = std.num.min(hit, i) }
+            } else { false }
+            if excluded { continue }
+            if hit != std.u64.MAX { matches.push((hit, j)) }
+            if descend != std.u64.MAX && (scan || deferred) {
+                vm.charge(96 + dir.path.len() + entry.name.len(), line)?
+                let child = GlobDir { path: glob_join(dir.path, entry.name), masks, scan, depth: dir.depth + 1, emit: deferred && hit == std.u64.MAX }
+                children.push((descend, j, child))
+            }
+        }
+        // Emit direct matches first and then visit queued directories
+        // in reverse order. A path matched by several rules is emitted once.
+        matches.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        for pair in matches {
+            let entry = entries[pair.1]
+            vm.glob_result(result, plan, root, display_root, glob_join(dir.path, entry.name), entry.kind, line)?
+        }
+        children.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        for child in children { stack.push(child.2.clone()) }
+    }
+    result
+}
+
+fn Machine.glob_sync(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if args.is_empty() || args.len() > 2 { fail Issue { line, message: "Unsupported globSync arguments" } }
+    let plan = GlobPlan {}
+    vm.glob_patterns(mut plan, args[0], false, line)?
+    plan.included = plan.patterns.len()
+    let cwd = "."
+    if args.len() == 2 && args[1].kind != Kind.Undefined {
+        let input = args[1]
+        if input.kind != Kind.Object || !input.text.is_empty() || vm.heap[input.index].prototype != std.u64.MAX {
+            fail Issue { line, message: "Unsupported globSync options" }
+        }
+        if vm.heap[input.index].properties.len() > 3 { fail Issue { line, message: "Unsupported globSync options" } }
+        let props = vm.heap[input.index].properties.clone()
+        for prop in props {
+            let v = prop.value
+            if !prop.accessor {
+                if prop.name == "cwd" && v.kind == Kind.Url { cwd = vm.file_path(v, line)?; continue }
+                if prop.name == "cwd" && v.kind == Kind.String { cwd = v.text.clone(); continue }
+                if prop.name == "withFileTypes" && v.kind == Kind.Boolean { plan.typed = v.truth(); continue }
+                if prop.name == "exclude" { vm.glob_patterns(mut plan, v, true, line)?; continue }
+            }
+            let key = prop.name
+            fail Issue { line, message: "Unsupported globSync option '$key'" }
+        }
+    }
+    let display_root = ""
+    let project_root = posix_absolute(".", line)?
+    if cwd.starts_with("/") && project_root != "/" && cwd != fs_tmpdir() && !cwd.starts_with("${fs_tmpdir()}/") {
+        if cwd.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+        if cwd.contains("\0") || cwd.contains("\\") || cwd.contains("//") {
+            fail Issue { line, message: "Unsupported globSync path outside the project or virtual temporary filesystem" }
+        }
+        for part in cwd.split("/") {
+            if part == ".." { fail Issue { line, message: "Unsupported globSync parent traversal" } }
+        }
+        let trimmed = if cwd.len() > 1 && cwd.ends_with("/") { cwd[0..cwd.len() - 1].clone() } else { cwd.clone() }
+        if trimmed == project_root {
+            display_root = trimmed
+            cwd = "."
+        } else if trimmed.starts_with("$project_root/") {
+            display_root = trimmed.clone()
+            cwd = trimmed[project_root.len() + 1..trimmed.len()].clone()
+        }
+    }
+    glob_path(cwd, line)?
+    vm.spend_steps(plan.size + cwd.len(), line)?
+    vm.charge(plan.size * 16 + cwd.len(), line)?
+    let root = if plan.absolute { fs_tmpdir() } else { node_normalize(cwd) }
+    if root.ends_with("/") { root = root[0..root.len()-1].clone() }
+    if !root.starts_with("/") && project_root == "/" { fail Issue { line, message: "Unsupported globSync project root" } }
+    if display_root.is_empty() { display_root = root.clone() }
+    vm.glob_walk(plan, root, display_root, line)?
+}

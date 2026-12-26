@@ -3,11 +3,20 @@ namespace bloodjs
 // Only an ESM import creates an ordinary module. A require edge points at
 // a parsed block, never an eager module initializer. Cache results per VM.
 struct CommonJSGraph {
+    json_sources: Map<str, u64> = Map.new(),
     bodies: Map<str, u64> = Map.new(),
     calls: Map<u64, CommonJSCall> = Map.new(),
+    invalid: Map<str, u64> = Map.new(),
+    diagnostics: Vec<str> = [],
+    uses_promise: bool = false,
+    created: Map<str, CreatedTarget> = Map.new(),
+    uses_create_require: bool = false,
 }
+struct CreatedTarget { path: str, body: u64 = std.u64.MAX }
 @derive(Copy)
-struct CommonJSCall { owner: u64, body: u64 }
+enum CommonJSTarget { Body(u64), Json(u64), Invalid(u64), Missing }
+@derive(Copy)
+struct CommonJSCall { owner: u64, target: CommonJSTarget }
 
 fn commonjs_module(path: str) -> Program {
     let file = asset_program(path)
@@ -30,7 +39,7 @@ fn Parser.empty_export(p: Parser) -> bool {
 
 priv fn commonjs_script(file: Program) -> bool {
     let m = file.modules[0]
-    if !m.imports.is_empty() || !m.exports.is_empty() || m.uses_url { return false }
+    if !m.imports.is_empty() || !m.exports.is_empty() || m.meta.used() { return false }
     for n in file.nodes {
         if n.op == "vite_glob" || (n.op == "id" && n.text == "*import.meta.env*") { return false }
     }
@@ -44,6 +53,18 @@ priv fn js_package_type(path: str) -> str needs { std.sys.Fs } fails { Issue } {
     ""
 }
 
+// Only an exact extensionless dependency is eligible. Directory and
+// extension inference still belong to the existing resolver.
+fn extensionless_dependency(path: str) -> bool {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '.' { return false }
+        if path.byte(i) == '/' { break }
+    }
+    true
+}
+
 // Preserve the existing ESM loader for JS with static imports/exports,
 // including packages that ship ESM without an explicit type.
 fn commonjs_dependency(path: str, file: Program, empty_export: bool) -> bool needs { std.sys.Fs } fails { Issue } {
@@ -51,7 +72,7 @@ fn commonjs_dependency(path: str, file: Program, empty_export: bool) -> bool nee
         if empty_export || !commonjs_script(file) { fail Issue { line: 0, message: "ES module syntax in CommonJS file $path" } }
         return true
     }
-    if !path.ends_with(".js") || empty_export || !commonjs_script(file) { return false }
+    if (!path.ends_with(".js") && !extensionless_dependency(path)) || empty_export || !commonjs_script(file) { return false }
     let kind = js_package_type(path)?
     if kind == "module" { return false }
     if kind == "commonjs" { return true }
@@ -61,73 +82,217 @@ fn commonjs_dependency(path: str, file: Program, empty_export: bool) -> bool nee
     false
 }
 
-// Only relative JS files and Node's .js shorthand. Directory resolution
-// needs its own package rules. Never apply aliases or TS substitutions.
-priv fn require_path(parent: str, spec: str) -> Option<str> needs { std.sys.Fs } {
-    if !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains("\0") ||
-        spec.contains("?") || spec.contains("#") || spec.contains("\\") { return .None }
-    let dir = std.path.parent(parent) ?? return .None
-    let base = std.path.join(dir, spec)
-    for ext in ["", ".js"] {
-        let .Some(path) = source_file("$base$ext") ?? continue else { continue }
-        if path.ends_with(".cjs") || path.ends_with(".js") { return .Some(path) }
+// Core modules take precedence over disk packages, including when the VM
+// has no adapter for the requested capability.
+priv fn core_require(spec: str) -> bool {
+    if spec.starts_with("node:") || host_module(spec) { return true }
+    let name = spec[0..(spec.find("/") ?? spec.len())]
+    name is "assert" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" |
+        "constants" | "crypto" | "dgram" | "diagnostics_channel" | "dns" | "domain" | "events" |
+        "fs" | "http" | "http2" | "https" | "inspector" | "module" | "net" | "os" | "path" |
+        "perf_hooks" | "process" | "punycode" | "querystring" | "readline" | "repl" | "stream" |
+        "string_decoder" | "sys" | "timers" | "tls" | "trace_events" | "tty" | "url" | "util" |
+        "v8" | "vm" | "wasi" | "worker_threads" | "zlib"
+}
+
+// Use require conditions and canonical package paths for literal bare
+// requests. Preserve the lazy failure of an unavailable optional dependency.
+priv fn require_path(parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec) {
+        let target = resolve_package(parent, spec, ViteConfig {}, true)?
+        if target.ends_with(".js") || target.ends_with(".cjs") { return .Some(target) }
         return .None
     }
+    let dir = std.path.parent(parent) ?? return .None
+    require_relative(dir, spec)
+}
+
+// A created require stays in its package (or the local source tree).
+// The same boundary applies to its transitive, newly linked dependencies.
+fn require_inside(root: str, path: str) -> bool {
+    if root.is_empty() || path == root { return true }
+    if !path.starts_with("$root/") { return false }
+    let suffix = path[root.len()..path.len()]
+    !suffix.contains("/node_modules/") && !suffix.ends_with("/node_modules")
+}
+
+// Relative JS and JSON files. A created require keeps its narrower
+// JavaScript-only boundary. Never apply aliases or TS substitutions.
+fn require_relative(dir: str, spec: str, root: str = "") -> Option<str> needs { std.sys.Fs } {
+    if !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains("\0") ||
+        spec.contains("?") || spec.contains("#") || spec.contains("\\") { return .None }
+    let base = std.path.join(dir, spec)
+    if !root.is_empty() {
+        if spec.ends_with("/") || spec.ends_with("/.") || spec.ends_with("/..") { return .None }
+        base = std.path.normalize(base)
+        if !require_inside(root, base) { return .None }
+    }
+    for ext in ["", ".js"] {
+        let .Some(path) = source_file("$base$ext") ?? continue else { continue }
+        if !require_inside(root, path) { return .None }
+        if path.ends_with(".cjs") || path.ends_with(".js") { return .Some(path) }
+        if root.is_empty() && path.ends_with(".json") { return .Some(path) }
+        return .None
+    }
+    if !root.is_empty() { return .None }
+    // A directory request is a path, not a package-map lookup. Node reads
+    // its main field and otherwise tries index.js. Never shadow an existing
+    // unsupported file with a different module.
+    if (source_file("$base.json") ?? .None) is .Some(path) {
+        return if path.ends_with(".json") { .Some(path) } else { .None }
+    }
+    let dir_path = std.sys.Fs.resolve(base) ?? return .None
+    let info = std.sys.Fs.stat(dir_path) ?? return .None
+    if info.kind != .Dir { return .None }
+    let path = commonjs_directory(dir_path, spec) ?? return .None
+    if path.ends_with(".js") || path.ends_with(".cjs") { return .Some(path) }
     .None
 }
 
-priv fn Loader.require_body(mut loader: Loader, path: str, depth: u64) -> Option<u64> needs { std.sys.Fs } fails { Issue } {
-    if loader.program.commonjs.bodies.lookup(path) is .Some(id) { return .Some(id) }
+fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = "") -> Option<CommonJSTarget> needs { std.sys.Fs } fails { Issue } {
+    if path.ends_with(".json") && root.is_empty() {
+        if loader.program.commonjs.json_sources.lookup(path) is .Some(id) { return .Some(.Json(id)) }
+        if depth > 64 { fail graph_limit(path, "depth", 64) }
+        if loader.module_count() >= loader.module_limit { fail graph_limit(path, "modules", loader.module_limit) }
+        let id = loader.program.nodes.len()
+        let budget = loader.node_budget(1)
+        if id >= budget { fail graph_limit(path, "graph-nodes", budget) }
+        let source = loader.read_source(path)?
+        loader.bytes += source.len()
+        loader.require_only += 1
+        loader.program.nodes.push(Node { op: "json", line: 1, text: source })
+        loader.program.commonjs.json_sources.insert(path.clone(), id)
+        return .Some(.Json(id))
+    }
+    if loader.program.commonjs.bodies.lookup(path) is .Some(id) { return .Some(.Body(id)) }
+    if loader.program.commonjs.invalid.lookup(path) is .Some(id) { return .Some(.Invalid(id)) }
     if loader.done.contains(path) || loader.active.contains(path) { return .None }
     if path.ends_with(".js") && (js_package_type(path) ?? "module") == "module" { return .None }
-    let source = try { std.sys.Fs.read_regular_bounded(path, 2097152)?.to_str()? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
-    }
+    let source = loader.read_source(path)?
     loader.bytes += source.len()
-    if loader.bytes > 8388608 { fail Issue { line: 0, message: "Module graph too large at $path" } }
-    let tokens = tokenize(source, LexMode.JavaScript) ?? return .None
-    let parser = Parser { tokens, typed: false }
-    if parser.empty_export() { return .None }
-    let file = parser.program() ?? return .None
+    // Cache a bad source once, but only report it if its require is reached.
+    // Resource limits and failures while linking children still stop the load.
+    let file = try {
+        let parser = Parser { tokens: tokenize(source, LexMode.JavaScript)?, typed: false, large: loader.large }
+        if parser.empty_export() { return .None }
+        parser.program()?
+    } catch {
+        Issue { line, message, .. } => {
+            let id = loader.program.commonjs.diagnostics.len()
+            loader.program.commonjs.invalid.insert(path.clone(), id)
+            loader.program.commonjs.diagnostics.push("$path:$line: $message")
+            return .Some(.Invalid(id))
+        },
+    }
     if !commonjs_script(file) { return .None }
     loader.require_only += 1
-    .Some(loader.link_commonjs(path, move file, depth)?)
+    .Some(.Body(loader.link_commonjs(path, move file, depth, root)?))
 }
 
-fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth: u64, root: str = "") -> u64 needs { std.sys.Fs } fails { Issue } {
     let offset = loader.program.nodes.len()
     let end = offset + file.nodes.len()
-    if depth > 64 || loader.done.len() + loader.active.len() + loader.require_only > 512 || end > 500000 {
-        fail Issue { line: 0, message: "Module graph too large at $path" }
-    }
+    if depth > 64 { fail graph_limit(path, "depth", 64) }
+    if loader.module_count() > loader.module_limit { fail graph_limit(path, "modules", loader.module_limit) }
+    let budget = loader.node_budget()
+    if end > budget { fail graph_limit(path, "graph-nodes", budget) }
+    let sites = RequireSites {}
+    sites.visit(file.nodes, file.modules[0].body)
     let body = offset + file.modules[0].body
     for node in move file.nodes {
+        if node.form == Form.Name && node.text == "Promise" { loader.program.commonjs.uses_promise = true }
         for child in mut node.children { child += offset }
         loader.program.nodes.push(node)
     }
     loader.program.nodes[body].text = path.clone()
     loader.program.commonjs.bodies.insert(path.clone(), body)
-    for id in offset..end {
-        let call = loader.program.nodes[id]
-        if call.op != "call" || call.children.len() != 2 { continue }
-        let callee = loader.program.nodes[call.children[0]]
-        let arg = loader.program.nodes[call.children[1]]
-        if callee.form != Form.Name || callee.text != "require" || arg.form != Form.String { continue }
-        let .Some(target) = require_path(path, arg.text) else { continue }
-        let .Some(child) = loader.require_body(target, depth + 1)? else { continue }
-        loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, body: child })
+    let dir = std.path.parent(path) ?? return body
+    for local in sites.calls {
+        let id = local + offset
+        let arg = loader.program.nodes[loader.program.nodes[id].children[1]]
+        if arg.text is "stream" | "node:stream" | "stream/promises" | "node:stream/promises" | "crypto" | "node:crypto" | "dns" | "node:dns" | "dns/promises" | "node:dns/promises" | "fs/promises" | "node:fs/promises" {
+            loader.program.commonjs.uses_promise = true
+        }
+        let resolved = try {
+            if root.is_empty() { require_path(path, arg.text)? } else { require_relative(dir, arg.text, root) }
+        } catch {
+            Issue { missing_package: true, .. } => {
+                loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: .Missing })
+                continue
+            },
+            Issue { .. } => continue,
+        }
+        let .Some(target) = resolved else { continue }
+        let .Some(child) = loader.require_body(target, depth + 1, root)? else { continue }
+        loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: child })
     }
     body
+}
+
+fn Machine.require_builtin(mut vm: Machine, name: str, line: u64) -> Value fails { Issue } {
+    if name == "node.fs.namespace" {
+        if vm.fs_namespace.kind != Kind.Namespace {
+            let api = vm.require_builtin("node.fs", line)?
+            vm.fs_namespace = vm.host_exports(api, line)?
+        }
+        return vm.fs_namespace.clone()
+    }
+    if name == "node.fsp.namespace" { return vm.fs_promise_exports(line)? }
+    if name == "node.util.types.namespace" { return vm.util_types_namespace(line)? }
+    if name.starts_with("node.ns.") { return vm.node_namespace(name["node.ns.".len()..].clone(), line)? }
+    if name == "node.zlib.namespace" { return vm.zlib_namespace(line)? }
+    if name is "node.zlib" | "node.zlib.constants" | "node.zlibConstants" { return vm.zlib_export(name, line)? }
+    if name is "node.buffer" | "node.bufferConstants" { vm.ensure_buffer_constants(line)? }
+    if name.starts_with("node.http2.") { return vm.http2_export(name["node.http2.".len()..name.len()].clone(), line)? }
+    if name == "node.querystring" { return vm.query_module(false, line)? }
+    if name is "node.Stream" | "node.streamPromises" { vm.readables = true }
+    if name == "node.Stream" || duplex_api(name) { return vm.stream_constructor(name, line)? }
+    if name == "node.httpMessages" || http_message_class(name) { return vm.http_message_export(name, line)? }
+    if name == "node.http.STATUS_CODES" { return vm.http_status_codes(line)? }
+    if name is "node.async_hooks" | "node.AsyncResource" { return vm.async_export(name, line)? }
+    if name == "node.ReadStream" { return vm.read_stream_class(line)? }
+    if name == "node.EventEmitter" { return vm.events_module(line)? }
+    if name == "node.process.default" { return vm.process.clone() }
+    if name is "node.fs" | "node.fsp" | "node.fsConstants" { vm.ensure_fs_constants(line)? }
+    if name == "node.fs" { return vm.fs_exports(line)? }
+    vm.node_value(name)
+}
+
+fn Machine.require_node_data(mut vm: Machine, spec: str, line: u64) -> Option<Value> fails { Issue } {
+    if spec is "node:zlib" | "zlib" { return .Some(vm.zlib_export("node.zlib", line)?) }
+    if spec is "node:stream/web" | "stream/web" { return .Some(builtin("node.streamWeb")) }
+    if spec is "node:string_decoder" | "string_decoder" { return .Some(builtin("node.string_decoder")) }
+    if spec is "node:buffer" | "buffer" {
+        vm.ensure_buffer_constants(line)?
+        return .Some(builtin("node.buffer"))
+    }
+    vm.require_fs_metadata(spec, line)?
 }
 
 fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let call = p.nodes[id]
     let line = call.line
     if p.commonjs.calls.lookup(id) is .Some(edge) && edge.owner == owner {
-        return vm.run_commonjs(p, edge.body, line)?
+        match edge.target {
+            .Json(source_id) => return vm.json_export(p, source_id, line)?,
+            .Body(body) => return vm.run_commonjs(p, body, line)?,
+            .Missing => {
+                let spec = p.nodes[call.children[1]].text
+                fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec' in require('$spec')", "Error")?
+            },
+            .Invalid(index) => fail Issue { line: 0, message: "${p.commonjs.diagnostics[index]} (required from ${p.nodes[owner].text}:$line)" },
+        }
     }
     if call.children.len() == 2 && p.nodes[call.children[1]].form == Form.String {
         let spec = p.nodes[call.children[1]].text
+        if !offline_module(spec).is_empty() { return vm.offline_import(spec, "default", line)? }
+        if assert_module(spec) { return builtin(if spec.ends_with("/strict") { "node.assert" } else { "node.assert.ok" }) }
+        if spec == "node:test" && vm.testing { return builtin("nodeTest") }
+        // Use the same allowlisted adapters and VM-local state as ESM.
+        // A CommonJS require must never invoke the host package loader.
+        if node_module(spec) && !(spec is "node:test" | "node:child_process" | "child_process") && node_binding(spec, "default") is .Some(name) {
+            return vm.require_builtin(name, line)?
+        }
         fail Issue { line, message: "Missing or unsupported CommonJS require('$spec') from ${p.nodes[owner].text}" }
     }
     fail Issue { line, message: "CommonJS require needs one local string literal" }
@@ -136,14 +301,13 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Va
 fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let path = p.nodes[body].text
     if vm.commonjs.get_cloned(body) is .Some(cached) {
-        if cached.kind == Kind.Pending { fail Issue { line, message: "Cyclic CommonJS require of $path" } }
         return vm.read_member(p, cached, "exports", line)?
     }
     // Each wrapper has its own bindings under the VM global scope. Keep
     // the original module object even if the script reassigns either name.
     let scope = vm.enter(0, line)?
-    let exports = vm.record(Kind.Object, Record {}, line)?
-    let data = Record {}
+    let exports = vm.record(Kind.Object, Record { ordinary: true }, line)?
+    let data = Record { ordinary: true }
     data.append_field("exports", exports.clone())
     let module = vm.record(Kind.Object, move data, line)?
     let dir = std.path.parent(path) ?? "."
@@ -153,15 +317,59 @@ fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64) -> Va
     vm.define(scope, "require", Slot { value: Value { kind: Kind.Builtin, text: "commonjs.require", index: body } })?
     vm.define(scope, "__filename", Slot { value: string(path) })?
     vm.define(scope, "__dirname", Slot { value: string(dir) })?
-    vm.commonjs.insert(body, Value { kind: Kind.Pending })
+    // Install the real module before executing the wrapper. A require
+    // back edge reads its current exports, even after reassignment.
+    vm.commonjs.insert(body, module.clone())
     let complete = false
     defer { if !complete { let _ = vm.commonjs.remove(body) } }
     let _ = vm.block(p, body, scope)?
     // A later require observes replacement of module.exports. The ESM
     // default binding captures the value returned on its first evaluation.
-    vm.commonjs.insert(body, module.clone())
     // A first require in a test callback can retain heap values and closures.
     if vm.prior_scopes != 0 { vm.escaped = true }
     complete = true
     vm.read_member(p, module, "exports", line)?
+}
+
+// A plain script may use a literal require without declaring module.exports.
+// Keep require local to the wrapper, including in an otherwise empty package.
+fn Parser.script_require(p: Parser) -> bool {
+    for n in p.nodes {
+        if n.form == Form.Name && n.text == "require" {
+            // module_body appends the root block last.
+            let sites = RequireSites {}
+            sites.visit(p.nodes, p.nodes.len() - 1)
+            return sites.script && !p.empty_export()
+        }
+    }
+    false
+}
+
+fn script_entry(move file: Program, large: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
+    if file.modules.len() != 1 || !file.modules[0].script_require || !commonjs_script(file) { return file }
+    let path = file.modules[0].path.clone()
+    if path != "<eval>" && (!path.ends_with(".js") || js_package_type(path)? == "module") { return file }
+    // The dependency graph budget includes the already parsed entry.
+    let bytes = if path == "<eval>" { 0u64 } else {
+        try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot stat $path" } }
+    }
+    let loader = Loader { bytes }
+    loader.configure_limits(large)
+    let _ = loader.link_commonjs(path, move file, 1)?
+    let _ = loader.add(path, "", false)?
+    loader.program
+}
+
+// An explicit .cjs entry uses exactly the dependency wrapper and resolver.
+// The Mocha adapter retains its separate require and registration policy.
+fn load_entry(path: str, options: LoadOptions = LoadOptions {}) -> Program needs { std.sys.Fs } fails { Issue } {
+    if options.mocha_entry || !options.config.root.is_empty() { return load_file(path, options)? }
+    if !path.ends_with(".cjs") { return script_entry(load_file(path, options)?, options.large)? }
+    let resolved = std.sys.Fs.resolve(path) ?? fail Issue { line: 0, message: "Cannot read $path" }
+    let loader = Loader {}
+    loader.configure_limits(options.large)
+    let .Some(target) = loader.require_body(resolved, 1)? else { fail Issue { line: 0, message: "Unsupported CommonJS entry $path" } }
+    if target is .Invalid(index) { fail Issue { line: 0, message: loader.program.commonjs.diagnostics[index].clone() } }
+    let _ = loader.load(resolved)?
+    loader.program
 }

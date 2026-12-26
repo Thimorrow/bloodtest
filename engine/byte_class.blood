@@ -1,0 +1,156 @@
+namespace bloodjs
+
+// Keep the normal byte-view index. Only a subclass carries a one-based
+// reference in scope to the object allocated for the most-derived class.
+// That record holds named and private fields, never a copy of the bytes.
+fn Value.byte_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Uint8Array" }
+fn Value.byte_instance(v: Value) -> bool { v.kind == Kind.Bytes && v.scope != 0 }
+fn Value.byte_object(v: Value) -> Value { Value { kind: Kind.Object, index: v.scope - 1 } }
+fn Value.direct_byte_method(v: Value) -> bool { v.byte_view() && (v.kind != Kind.Bytes || v.is_buffer()) }
+
+// Array-like objects can have getters. Evaluate length once and each
+// element once, keeping the same byte conversion as indexed assignment.
+priv fn Machine.byte_array_like(mut vm: Machine, p: Program, source: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let length = vm.read_member(p, source, "length", line)?
+    let size = std.num.max(0.0, vm.array_offset(length, line)?)
+    let bytes = vm.new_bytes("Uint8Array", [number(size)], line)?
+    let view = vm.views[bytes.index]
+    vm.spend_steps(view.size, line)?
+    for i in 0..view.size {
+        let value = vm.read_member(p, source, "$i", line)?
+        let n = vm.array_number(value, line)?
+        vm.buffers[view.buffer][i] = (js_bits(n) & 255).to_u8()
+    }
+    bytes
+}
+
+fn Machine.init_byte_class(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Only the ArrayBuffer overload consumes offset and length.
+    let first = if args.is_empty() { Value {} } else { args[0].clone() }
+    let count = if first.kind == Kind.Buffer { 3u64 } else { 1u64 }
+    let bytes = if first.kind is .Object | .Set | .Iterator {
+        if vm.depth >= 148 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 12
+        defer { vm.depth -= 12 }
+        if first.kind == Kind.Object { vm.byte_array_like(p, first, line)? }
+        else {
+            let array = vm.array_from(p, [first], line)?
+            vm.copy_bytes(array, line)?
+        }
+    } else if args.len() > count { vm.new_bytes("Uint8Array", args.slice(0, count), line)? }
+        else { vm.new_bytes("Uint8Array", args, line)? }
+    let proto = vm.heap[receiver.scope].items[3].clone()
+    vm.charge(64, line)?
+    vm.heap[receiver.index].keys.push(proto)
+    bytes.scope = receiver.index + 1
+    bytes
+}
+
+fn byte_accessor(key: str) -> bool { key is "length" | "buffer" | "byteLength" | "byteOffset" }
+
+// A canonical numeric key that cannot be a byte index must never become
+// an ordinary field. Noncanonical spellings such as "01" are regular keys.
+fn invalid_byte_index(key: str) -> bool {
+    if key is "-0" | "NaN" | "Infinity" | "-Infinity" { return true }
+    if key.is_empty() || key.len() > 32 || (key.byte(0) != '-' && !std.text.is_ascii_digit(key.byte(0))) { return false }
+    let value = std.num.parse_f64(key) ?? return false
+    number_text(value) == key && property_index(key).is_none()
+}
+
+fn Machine.define_byte_field(mut vm: Machine, bytes: Value, key: str, value: Value, line: u64, enumerable: bool) fails { Issue } {
+    if property_index(key) is .Some(i) {
+        if i >= vm.views[bytes.index].size { fail vm.node_error(line, "", "Invalid typed array index")? }
+        return vm.write_ref(Reference { name: key.clone(), receiver: .Some(bytes.clone()) }, value, 0, line)?
+    }
+    if invalid_byte_index(key) { fail vm.node_error(line, "", "Invalid typed array index")? }
+    vm.define_data(bytes.byte_object(), key, value, line, enumerable)?
+}
+
+fn byte_method_key(key: str) -> bool { typed_view_method(key) }
+
+fn byte_species_key(line: u64) -> str fails { Issue } {
+    let species = protocol_symbol("species") ?? fail Issue { line, message: "Missing Symbol.species" }
+    species.property_key(line)?
+}
+
+fn byte_intrinsic(key: str, shared: bool) -> Value {
+    if key == "BYTES_PER_ELEMENT" { return number(1.0) }
+    if shared && (key is "from" | "of") { return builtin("TypedArray.$key") }
+    if shared && (key is "fromHex" | "fromBase64") { return builtin("Uint8Array.$key") }
+    if !shared {
+        if key == "constructor" { return builtin("Uint8Array") }
+        if byte_method_key(key) || byte_codec_method(key) || (key is "keys" | "entries" | "values") { return builtin("Uint8Array.$key") }
+    }
+    Value {}
+}
+
+fn Machine.uint8_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if property_index(key).is_some() { return vm.byte_member(base, key, line)? }
+    if invalid_byte_index(key) { return Value {} }
+    if base.byte_instance() {
+        if vm.lookup_property(base.byte_object().index, key, line)? is .Some(at) {
+            return vm.heap[at.0].properties[at.1].read_value()
+        }
+    }
+    if symbol_key(key) && key == iterator_symbol().property_key(line)? { return builtin("collection.iterator") }
+    if byte_accessor(key) { return vm.byte_member(base, key, line)? }
+    byte_intrinsic(key, false)
+}
+
+priv fn Machine.byte_fill(mut vm: Machine, receiver: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let view = vm.views[receiver.index]
+    let n = if args.is_empty() { 0.0 } else { vm.array_number(args[0], line)? }
+    let lo = if args.len() < 2 { 0u64 } else { clamped_offset(vm.array_offset(args[1], line)?, view.size) }
+    let hi = if args.len() < 3 || args[2].kind == Kind.Undefined { view.size } else { clamped_offset(vm.array_offset(args[2], line)?, view.size) }
+    if lo < hi {
+        vm.spend_steps(hi - lo, line)?
+        let byte = (js_bits(n) & 255).to_u8()
+        for i in lo..hi { vm.buffers[view.buffer][view.start + i] = byte }
+    }
+    receiver.clone()
+}
+
+// The default species is the receiver's constructor. Calling it matters:
+// an override can perform its own argument handling, field setup or throw.
+fn Machine.uint8_call(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if receiver.kind != Kind.Bytes { fail vm.node_error(line, "", "Incompatible Uint8Array receiver")? }
+    if name == "Uint8Array.fill" { return vm.byte_fill(receiver, args, line)? }
+    if name == "Uint8Array.at" {
+        let view = vm.views[receiver.index]
+        let index = if args.is_empty() { 0.0 } else { vm.array_offset(args[0], line)? }
+        if index < 0.0 { index += view.size.to_f64() }
+        if index < 0.0 || index >= view.size.to_f64() { return Value {} }
+        return number(vm.buffers[view.buffer][view.start + index.to_u64()].to_f64())
+    }
+    if name == "Uint8Array.set" { return vm.typed_set(p, receiver, args, line)? }
+    if name is "Uint8Array.keys" | "Uint8Array.entries" | "Uint8Array.values" {
+        return vm.method(p, receiver, name[11..name.len()].clone(), [], line)?
+    }
+    let short = name[11..name.len()].clone()
+    if typed_extra_method(short) { return vm.byte_method(p, receiver, short, args, line)? }
+    if !(name is "Uint8Array.subarray" | "Uint8Array.slice") { fail vm.node_error(line, "", "Not a Uint8Array method")? }
+    let part = vm.byte_method(p, receiver, "subarray", args, line)?
+    let copy = name == "Uint8Array.slice"
+    if !receiver.byte_instance() { return if copy { vm.copy_bytes(part, line)? } else { part } }
+    if vm.depth >= 148 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 12
+    defer { vm.depth -= 12 }
+    let owner = vm.read_member(p, receiver, "constructor", line)?
+    let ctor = if owner.kind == Kind.Undefined { owner }
+        else if owner.byte_base() || owner.kind == Kind.Class || owner.kind == Kind.Object {
+            vm.read_member(p, owner, byte_species_key(line)?, line)?
+        } else { fail vm.node_error(line, "", "Invalid typed array constructor")? }
+    if ctor.nullish() || ctor.byte_base() { return if copy { vm.copy_bytes(part, line)? } else { part } }
+    if ctor.kind != Kind.Class { fail vm.node_error(line, "", "Invalid typed array species")? }
+    let view = vm.views[part.index]
+    let length = number(view.size.to_f64())
+    let params: Vec<Value> = if copy { [length] } else {
+        [Value { kind: Kind.Buffer, index: view.buffer }, number(view.start.to_f64()), length]
+    }
+    let result = vm.construct_class(p, ctor, params, line)?
+    if result.kind != Kind.Bytes || (copy && vm.views[result.index].size < view.size) {
+        fail vm.node_error(line, "", "Invalid typed array constructor result")?
+    }
+    if copy { let _ = vm.typed_set(p, result, [part], line)? }
+    result
+}

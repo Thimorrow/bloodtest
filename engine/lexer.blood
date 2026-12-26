@@ -76,6 +76,13 @@ priv fn LexCursor.digits(mut pos: LexCursor, s: str) fails { Issue } {
     }
 }
 
+// BigInt digits cannot pass through the parser's floating-point number
+// field. Keep their source spelling in an otherwise impossible name token
+// (identifiers never begin with a digit), including for the JS emitter.
+fn bigint_literal(name: str) -> bool {
+    name.len() > 1 && std.text.is_ascii_digit(name.byte(0)) && name.ends_with("n")
+}
+
 // Convert a radix literal to decimal once, before the interpreter and
 // emitters parse it. Never silently wrap literals too wide for this path.
 priv fn LexCursor.radix_number(mut pos: LexCursor, s: str, radix: u64) -> str fails { Issue } {
@@ -96,7 +103,9 @@ priv fn LexCursor.radix_number(mut pos: LexCursor, s: str, radix: u64) -> str fa
         digit = true
         pos.at += 1
     }
-    if !digit || lex_id_start(lex_byte(s, pos.at)) { fail Issue { line: pos.line, message: "Invalid radix literal" } }
+    if !digit || (lex_id_start(lex_byte(s, pos.at)) && lex_byte(s, pos.at) != 'n') {
+        fail Issue { line: pos.line, message: "Invalid radix literal" }
+    }
     "$value"
 }
 
@@ -112,6 +121,10 @@ priv fn LexCursor.number(mut pos: LexCursor, s: str) -> str fails { Issue } {
         }
     }
     pos.digits(s)?
+    if lex_byte(s, pos.at) == 'n' {
+        // Keep all decimal digits intact without a round trip through f64.
+        return s[start..pos.at].clone().replace("_", "")
+    }
     if lex_byte(s, pos.at) == '.' {
         pos.at += 1
         pos.digits(s)?
@@ -160,36 +173,226 @@ priv fn LexCursor.unicode_escape(mut pos: LexCursor, s: str) -> u32 fails { Issu
         pos.at += 1
     } else {
         value = pos.hex_escape(s, 4)?
-        // Blood strings are UTF-8. Combine two escaped UTF-16 code units first.
-        if value >= 0xd800 && value <= 0xdbff && s.matches_at(pos.at, "\\u") {
-            pos.at += 2
-            let low = pos.hex_escape(s, 4)?
-            if low >= 0xdc00 && low <= 0xdfff {
-                return 0x10000 + (value - 0xd800) * 1024 + (low - 0xdc00)
-            }
-        }
-    }
-    if value >= 0xd800 && value <= 0xdfff {
-        fail Issue { line: pos.line, message: "Unsupported unpaired surrogate" }
     }
     value
 }
 
+// Blood strings must stay valid UTF-8. Escape a lone UTF-16 code unit
+// internally as a noncharacter followed by its offset in the private-use
+// area. Double a literal prefix, so no source character aliases a surrogate.
+const UNIT_PREFIX: str = "\u{fdd0}"
+
+fn js_character(s: str, at: u64) -> (u32, u64) {
+    let ch = std.text.decode_char(s, at)
+    if ch.c == 0xfdd0 && at + ch.len < s.len() {
+        let next = std.text.decode_char(s, at + ch.len)
+        if next.c == 0xfdd0 { return (0xfdd0, ch.len + next.len) }
+        if next.c >= 0xe000 && next.c < 0xe800 { return (next.c - 0x800, ch.len + next.len) }
+    }
+    let value: u32 = ch.c
+    (value, ch.len)
+}
+
+priv fn append_unit(mut out: str, c: u32) {
+    if c >= 0xd800 && c <= 0xdfff {
+        out.push(UNIT_PREFIX)
+        out.push_scalar(c + 0x800)
+    } else {
+        if c == 0xfdd0 { out.push(UNIT_PREFIX) }
+        out.push_scalar(c)
+    }
+}
+
+priv fn literal_segment(mut out: str, part: str) {
+    if part.contains(UNIT_PREFIX) { out.push(part.replace(UNIT_PREFIX, "\u{fdd0}\u{fdd0}")) }
+    else { out.push(part) }
+}
+
+// Normalize adjoining escapes (including braced escapes), and pairs
+// assembled across concatenations or template substitutions.
+fn join_units(s: str) -> str {
+    let out = ""
+    let start = 0u64
+    let at = 0u64
+    while at < s.len() {
+        let (c, width) = js_character(s, at)
+        if c >= 0xd800 && c <= 0xdbff && at + width < s.len() {
+            let (low, n) = js_character(s, at + width)
+            if low >= 0xdc00 && low <= 0xdfff {
+                out.push(s[start..at])
+                out.push_scalar(0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00))
+                at += width + n
+                start = at
+                continue
+            }
+        }
+        at += width
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+fn js_length(s: str) -> u64 {
+    if !s.contains(UNIT_PREFIX) { return utf16_len(s) }
+    let at = 0u64
+    let count = 0u64
+    while at < s.len() {
+        let (c, width) = js_character(s, at)
+        at += width
+        count += if c > 65535 { 2u64 } else { 1u64 }
+    }
+    count
+}
+
+fn js_unit_at(s: str, index: u64, point: bool) -> Option<u32> {
+    let at = 0u64
+    let i = 0u64
+    while at < s.len() {
+        let (c, width) = js_character(s, at)
+        if i == index {
+            if c > 65535 && !point { return .Some(0xd800 + ((c - 65536) >> 10)) }
+            return .Some(c)
+        }
+        if c > 65535 {
+            i += 1
+            if i == index { return .Some(0xdc00 + ((c - 65536) & 1023)) }
+        }
+        at += width
+        i += 1
+    }
+    .None
+}
+
+fn unit_string(c: u32) -> Value {
+    let out = ""
+    append_unit(mut out, c)
+    string(out)
+}
+
+// Convert to scalar text only at the output boundary. A lone unit encodes
+// as the replacement character in UTF-8, while JSON has its own escapes.
+fn console_text(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let (c, width) = js_character(text, i)
+        out.push_scalar(if c >= 0xd800 && c <= 0xdfff { 0xfffd } else { c })
+        i += width
+    }
+    out
+}
+
+fn Value.encoded_units(v: Value) -> bool { v.kind == Kind.String && v.text.contains(UNIT_PREFIX) }
+
+fn Machine.unit_items(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
+    vm.spend_steps(text.len(), line)?
+    let items = vm.data_array(0, line)?
+    let at = 0u64
+    while at < text.len() {
+        let (c, width) = js_character(text, at)
+        vm.charge(64 + width, line)?
+        vm.heap[items.index].items.push(unit_string(c))
+        at += width
+    }
+    items
+}
+
+priv fn unit_bound(args: Vec<Value>, i: u64, len: u64, relative: bool, line: u64) -> u64 fails { Issue } {
+    if i >= args.len() || args[i].kind == Kind.Undefined { return if i == 0 { 0u64 } else { len } }
+    let n = args[i].numeric(line)?.trunc()
+    if n.is_nan() || (!relative && n < 0.0) { return 0 }
+    clamped_offset(n, len)
+}
+
+priv fn Machine.unit_slice(mut vm: Machine, s: str, args: Vec<Value>, relative: bool, line: u64) -> Value fails { Issue } {
+    let size = js_length(s)
+    let start = unit_bound(args, 0, size, relative, line)?
+    let end = unit_bound(args, 1, size, relative, line)?
+    let lo = if relative { start } else { std.num.min(start, end) }
+    let hi = if relative { end } else { std.num.max(start, end) }
+    if lo >= hi { return string("") }
+    let out = ""
+    let i = 0u64
+    let at = 0u64
+    while i < hi {
+        let (c, width) = js_character(s, at)
+        if c > 65535 && i + 1 == lo { append_unit(mut out, 0xdc00 + ((c - 65536) & 1023)) }
+        else if c > 65535 && i + 1 == hi { append_unit(mut out, 0xd800 + ((c - 65536) >> 10)) }
+        else if i >= lo { out.push(s[at..at + width]) }
+        i += if c > 65535 { 2u64 } else { 1u64 }
+        at += width
+    }
+    vm.charge(out.len(), line)?
+    string(out)
+}
+
+fn Machine.unit_method(mut vm: Machine, s: str, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    vm.spend_steps(s.len(), line)?
+    if name is "slice" | "substring" { return vm.unit_slice(s, args, name == "slice", line)? }
+    let n = if args.is_empty() { 0.0 } else { args[0].numeric(line)?.trunc() }
+    if n.is_nan() { n = 0.0 }
+    if name == "at" && n < 0.0 { n += js_length(s).to_f64() }
+    if n >= 0.0 && n < s.len().to_f64() && js_unit_at(s, n.to_u64(), name == "codePointAt") is .Some(c) {
+        if name is "charAt" | "at" { return unit_string(c) }
+        return number(c.to_f64())
+    }
+    if name == "charCodeAt" { return number(std.f64.NAN) }
+    if name == "charAt" { return string("") }
+    Value {}
+}
+
+fn Machine.escape_json_units(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
+    vm.spend_steps(text.len(), line)?
+    vm.charge(text.len(), line)?
+    let out = ""
+    let i = 0u64
+    let start = 0u64
+    while i < text.len() {
+        let (c, width) = js_character(text, i)
+        if c >= 0xd800 && c <= 0xdfff {
+            out.push(text[start..i])
+            out.push("\\u")
+            for j in 0..4 {
+                let k = ((c >> (12 - 4 * j).to_u32()) & 15).to_u64()
+                out.push("0123456789abcdef"[k..k + 1])
+            }
+            start = i + width
+        }
+        i += width
+    }
+    out.push(text[start..text.len()])
+    string(out)
+}
+
 // Leave the closing quote or interpolation marker for the caller. Quoted
 // strings and untagged templates share the same cooked escape sequences.
-priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64) -> str fails { Issue } {
+priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, tagged: bool = false) -> (str, bool) fails { Issue } {
     let text = ""
+    let invalid = false
     let start = pos.at
     while pos.at < s.len() {
         let b = s.byte(pos.at)
         if b == quote || (quote == '`' && b == '$' && lex_byte(s, pos.at + 1) == '{') {
-            text.push(s[start..pos.at])
-            return text
+            literal_segment(mut text, s[start..pos.at])
+            if !text.contains(UNIT_PREFIX) { return (text, invalid) }
+            let cooked = join_units(text)
+            // The static config reader passes paths directly to UTF-8 APIs.
+            // Its grammar cannot carry JS-only code units across that boundary.
+            if pos.mode is .Static {
+                let i = 0u64
+                while i < cooked.len() {
+                    let (c, width) = js_character(cooked, i)
+                    if c >= 0xd800 && c <= 0xdfff { fail Issue { line, message: "Unsupported unpaired surrogate in config" } }
+                    i += width
+                }
+                return (console_text(cooked), invalid)
+            }
+            return (cooked, invalid)
         }
         if b == '\r' || b == '\n' {
             if quote != '`' { break }
             // Both CR and CRLF cook to a single LF.
-            text.push(s[start..pos.at])
+            literal_segment(mut text, s[start..pos.at])
             text.push("\n")
             let _ = pos.newline(s)
             start = pos.at
@@ -200,21 +403,28 @@ priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64) 
             if !pos.newline(s) { pos.at += 1 }
             continue
         }
-        text.push(s[start..pos.at])
+        literal_segment(mut text, s[start..pos.at])
         pos.at += 1
         if pos.at == s.len() { break }
         if !pos.newline(s) {
             let esc = std.text.decode_char(s, pos.at)
             pos.at += esc.len
-            let value: u32 = match esc.c {
-                'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11,
-                '0' if !std.text.is_ascii_digit(lex_byte(s, pos.at)) => 0,
-                'x' => pos.hex_escape(s, 2)?,
-                'u' => pos.unicode_escape(s)?,
-                c if c >= '0' && c <= '9' => fail Issue { line: pos.line, message: "Unsupported numeric escape" },
-                c => c,
+            // Only tagged templates can retain a fragment with a malformed
+            // escape. Keep scanning its delimiters and substitutions normally.
+            let value: u32 = try {
+                match esc.c {
+                    'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11,
+                    '0' if !std.text.is_ascii_digit(lex_byte(s, pos.at)) => 0,
+                    'x' => pos.hex_escape(s, 2)?,
+                    'u' => pos.unicode_escape(s)?,
+                    c if c >= '0' && c <= '9' => fail Issue { line: pos.line, message: "Unsupported numeric escape" },
+                    c => c,
+                }
+            } catch {
+                Issue { .. } if tagged => { invalid = true; 0u32 },
+                _ => ?,
             }
-            text.push_scalar(value)
+            if !invalid { append_unit(mut text, value) }
         }
         start = pos.at
     }
@@ -258,9 +468,24 @@ priv fn export_default(tokens: Vec<Token>) -> bool {
 priv fn pattern_position(tokens: Vec<Token>) -> bool {
     if tokens.is_empty() { return true }
     let prev = tokens[tokens.len() - 1]
-    if prev.kind == "id" { return prev.text == "return" || prev.text == "throw" || export_default(tokens) }
+    if prev.kind == "id" {
+        if export_default(tokens) { return true }
+        if tokens.len() >= 2 {
+            let before = tokens[tokens.len() - 2]
+            if before.kind == "op" && (before.text is "." | "?.") { return false }
+        }
+        return prev.text is "return" | "throw" | "typeof" | "void" | "await" | "else" |
+            "do" | "case" | "yield" | "delete" | "in" | "instanceof" | "of" | "debugger"
+    }
     if prev.kind != "op" { return false }
-    for op in ["=", "(", "[", ",", "!", ":", "?", "=>", "&&", "||"] {
+    // A regex can start the next statement after a control header or block without ';'.
+    if prev.text is ")" | "}" { return after_statement(tokens, prev.text) }
+    // Both prefix operators and binary operators expect an operand, even
+    // after a line comment. Postfix ++ and -- still end an expression.
+    for op in ["=", "(", "[", "{", ",", ";", "!", "~", ":", "?", "=>", "&&", "||", "??", "...",
+        "+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>", "<", ">", "<=", ">=",
+        "==", "!=", "===", "!==", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=",
+        "&=", "|=", "^=", "<<=", ">>=", ">>>="] {
         if prev.text == op { return true }
     }
     false
@@ -279,22 +504,27 @@ priv fn LexCursor.pattern(mut pos: LexCursor, s: str) -> str fails { Issue } {
         if b == '[' { in_class = true }
         if b == ']' { in_class = false }
         if b == '/' && !in_class {
-            return s[start..pos.at - 1].clone()
+            let raw = s[start..pos.at - 1].clone()
+            if raw.contains(UNIT_PREFIX) { return raw.replace(UNIT_PREFIX, "\u{fdd0}\u{fdd0}") }
+            return raw
         }
     }
     fail Issue { line: pos.line, message: "Unterminated regular expression" }
 }
 
 // A closing parenthesis or brace can also end a control header or a
-// statement block. Inspect its opener only when followed by a backtick.
-priv fn template_after_statement(tokens: Vec<Token>, close: str) -> bool {
+// statement block. Inspect its opener for ambiguous slashes and backticks.
+priv fn after_statement(tokens: Vec<Token>, close: str) -> bool {
     let open = if close == ")" { "(" } else { "{" }
     let depth = 1u64
     let i = tokens.len() - 1
     while i > 0 {
         i -= 1
         if tokens[i].kind != "op" { continue }
-        if tokens[i].text == close { depth += 1 }
+        if tokens[i].text == close {
+            depth += 1
+            if depth > 128 { return false }
+        }
         if tokens[i].text != open { continue }
         depth -= 1
         if depth != 0 { continue }
@@ -307,7 +537,7 @@ priv fn template_after_statement(tokens: Vec<Token>, close: str) -> bool {
             if before.kind == "id" { return before.text == "else" }
             return before.kind == "op" && (before.text == ")" || before.text == ";" || before.text == "{" || before.text == "}")
         }
-        if before.kind != "id" || (i >= 2 && tokens[i - 2].text == ".") { return false }
+        if before.kind != "id" || (i >= 2 && tokens[i - 2].kind == "op" && (tokens[i - 2].text is "." | "?.")) { return false }
         return before.text == "if" || before.text == "for" || before.text == "while"
     }
     false
@@ -321,13 +551,13 @@ priv fn template_tag(tokens: Vec<Token>) -> bool {
     let prev = tokens[i]
     if prev.kind == "id" {
         if i > 0 && tokens[i - 1].kind == "op" && (tokens[i - 1].text == "." || tokens[i - 1].text == "?.") { return true }
-        for word in ["return", "throw", "typeof", "void", "await", "else"] {
+        for word in ["return", "throw", "typeof", "void", "await", "else", "do", "case", "yield", "delete", "in", "instanceof", "debugger"] {
             if prev.text == word { return false }
         }
         return true
     }
     if prev.kind != "op" { return true }
-    if prev.text == ")" || prev.text == "}" { return !template_after_statement(tokens, prev.text) }
+    if prev.text == ")" || prev.text == "}" { return !after_statement(tokens, prev.text) }
     prev.text == "]" || prev.text == "?."
 }
 
@@ -346,7 +576,19 @@ priv fn typed_tag(tokens: Vec<Token>) -> bool {
         if t.text is ">" | ">>" | ">>>" { level += t.text.len() }
         else if t.text == "<" {
             level -= 1
-            if level == 0 { return at > 0 && tokens[at - 1].kind == "id" }
+            if level == 0 {
+                if at == 0 { return false }
+                let prev = tokens[at - 1]
+                if prev.kind != "id" { return false }
+                if at >= 2 && tokens[at - 2].kind == "op" && (tokens[at - 2].text is "." | "?.") { return true }
+                if prev.text == "default" && at >= 2 && tokens[at - 2].kind == "id" && tokens[at - 2].text == "export" {
+                    return at >= 3 && tokens[at - 3].kind == "op" && (tokens[at - 3].text is "." | "?.")
+                }
+                for word in ["return", "throw", "typeof", "void", "await", "else", "do", "case", "yield", "delete", "in", "instanceof", "debugger"] {
+                    if prev.text == word { return false }
+                }
+                return true
+            }
         } else if t.text is ";" | "==" | "===" | "=" | "&&" | "||" | "+" | "/" | "*" { return false }
     }
     false
@@ -372,12 +614,12 @@ priv fn LexCursor.template(mut pos: LexCursor, source: str, mut tokens: Vec<Toke
     while true {
         let start = pos.line
         let begin = pos.at
-        let text = pos.string_part(source, '`', line)?
+        let (text, invalid) = pos.string_part(source, '`', line, tagged)?
         if tagged {
             let last = source.byte(pos.at) == '`'
             let raw = source[begin..pos.at].clone().replace("\r\n", "\n").replace("\r", "\n")
             tokens.push(Token { kind: if last { "tag_end" } else { "tag_part" }, text, line: start })
-            tokens.push(Token { kind: "raw", text: raw, line: start })
+            tokens.push(Token { kind: if invalid { "raw_invalid" } else { "raw" }, text: raw, line: start })
             if last { pos.at += 1; return }
             tokens.push(Token { kind: "op", text: "(", line: pos.line })
             pos.at += 2
@@ -444,7 +686,7 @@ priv fn LexCursor.scan(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, 
         }
         if b == '\'' || b == '"' {
             pos.at += 1
-            let text = pos.string_part(source, b, line)?
+            let text = pos.string_part(source, b, line)?.0
             pos.at += 1
             tokens.push(Token { kind: "str", text, line })
             continue
@@ -464,7 +706,15 @@ priv fn LexCursor.scan(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, 
         } else if private_name { fail Issue { line, message: "Expected a private identifier after '#'" } }
         else if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(lex_byte(source, start + 1))) {
             let text = pos.number(source)?
-            tokens.push(Token { kind: "num", text, line })
+            if lex_byte(source, pos.at) == 'n' {
+                pos.at += 1
+                let next = lex_byte(source, pos.at)
+                if pos.mode is .Static || lex_id_start(next) || std.text.is_ascii_digit(next) ||
+                    (next >= 128 && latin_letter(source, pos.at)) {
+                    fail Issue { line, message: "Invalid BigInt suffix" }
+                }
+                tokens.push(Token { kind: "bigint", text, line })
+            } else { tokens.push(Token { kind: "num", text, line }) }
             continue
         } else {
             let width = lex_operator(source, start)
@@ -523,9 +773,10 @@ test "lexer preserves decimal spelling and separates signs from numbers" {
 }
 
 test "lexer takes the longest JS operator" {
+    // A slash after ']' is division. After ';' it begins a regexp.
     let ops: Vec<str> = [
         "===", "!==", "&&", "||", "<=", ">=", "=>", "++", "--", "==", "!=", "+=", "-=", "**",
-        "...", "?.", "??", ">>>=", "&&=", "?", ":", ",", "{", "}", "(", ")", "[", "]", ".", ";", "/", "%",
+        "...", "?.", "??", ">>>=", "&&=", "?", ":", ",", "{", "}", "(", ")", "[", "]", "/", ".", ";", "%",
     ]
     let tokens = tokenize(std.text.join(ops, " "))?
     assert tokens.len() == ops.len() + 1
@@ -548,6 +799,17 @@ test "lexer decodes escapes and preserves comment markers in strings" {
     assert tokens[0].kind == "str" && tokens[0].text == "It's // /* */"
     assert tokens[1].text == "a\"\\/\u{8}\u{c}\n\r\t\u{b}\u{0}"
     assert tokens[2].text == "Grüße! 😄😄"
+}
+
+test "JavaScript and TypeScript retain unpaired UTF-16 units" {
+    for mode in [LexMode.JavaScript, LexMode.TypeScript] {
+        let tokens = tokenize(r#"'\ud800\u1234\udfff' '\ud800\udc00'"#, mode)?
+        assert js_length(tokens[0].text) == 3
+        assert js_unit_at(tokens[0].text, 0, false) == .Some(0xd800)
+        assert js_unit_at(tokens[0].text, 1, false) == .Some(0x1234)
+        assert js_unit_at(tokens[0].text, 2, false) == .Some(0xdfff)
+        assert tokens[1].text == "\u{10000}"
+    }
 }
 
 test "lexer keeps string opening line across escaped newlines" {

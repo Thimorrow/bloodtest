@@ -220,17 +220,27 @@ class JSONAPI(unittest.TestCase):
         self.assertGreater(output.count(" error "), 200)
         self.assertLess(output.count(" error "), 1000)
 
+    def test_replacers_and_named_reads(self):
+        self.parity("""
+            console.log(JSON.stringify(1, (k, v) => v));
+            console.log(JSON.stringify(1, new Set(["a"])));
+            console.log(JSON.stringify([{toJSON: () => 1}]));
+            console.log(JSON.stringify(new Error("x"), ["message"]));
+            console.log(JSON.stringify(new Map(), ["size"]));
+            console.log(JSON.stringify({}, ["__proto__"]));
+        """, ["1", "1", "[1]", '{"message":"x"}', '{"size":0}', '{"__proto__":{"__proto__":null}}'])
+
     def test_unsupported_forms_cannot_be_silenced(self):
         for expression, message in [
             ('JSON.parse("1", (k, v) => v)', "Unsupported JSON.parse reviver"),
             ('JSON.parse("1", Number)', "Unsupported JSON.parse reviver"),
             ('JSON.parse(["1"])', "Unsupported array input to JSON.parse"),
-            ('JSON.stringify(1, (k, v) => v)', "Unsupported JSON.stringify replacer"),
-            ('JSON.stringify(1, new Set(["a"]))', "Unsupported JSON.stringify replacer"),
-            ('JSON.stringify([{toJSON: () => 1}])', "Unsupported toJSON method"),
-            ('JSON.stringify(new Error("x"), ["message"])', "Unsupported error value"),
-            ('JSON.stringify(new Map(), ["size"])', "Unsupported map value"),
-            ('JSON.stringify({}, ["__proto__"])', "Unsupported __proto__"),
+            ('JSON.stringify(1, async (k, v) => v)', "Only test callbacks may be async"),
+            ('JSON.stringify([{toJSON: async () => 1}])', "Only test callbacks may be async"),
+            ('JSON.stringify({x:1}, (k,v) => k === "x" ? new Uint8Array([3]) : v)', "Unsupported Uint8Array"),
+            ('JSON.stringify({get x(){return new Uint8Array([3])}}, ["x"])', "Unsupported Uint8Array"),
+            ('JSON.stringify({toJSON(){return new Uint8Array([1])}})', "Unsupported Uint8Array"),
+            ('JSON.stringify(new Uint8Array([3]), ["0"])', "Unsupported Uint8Array"),
             ('JSON.rawJSON("1")', "Unsupported builtin property 'rawJSON'"),
             (r'JSON.parse("\"\\ud83d\"")', "isolated UTF-16 surrogate"),
             (r'JSON.parse("\"\\ude00\\ud83d\"")', "isolated UTF-16 surrogate"),

@@ -302,7 +302,7 @@ class Namespaces(unittest.TestCase):
         self.reject('import {Row} from "./index";', "does not export 'Row'", "entry.ts")
 
     def test_early_errors(self):
-        self.write(dep_mjs="export const a = 1;", bad_mjs="export const = 1;", self_mjs='export * from "./entry.mjs";')
+        self.write(dep_mjs="export const a = 1;", bad_mjs="export const = 1;")
         for source, message in (
             ('export * from "./dep.mjs"; import {b} from "./dep.mjs";', "does not export 'b'"),
             ('import {default as d} from "./star.mjs";', "does not export 'default'"),
@@ -318,8 +318,6 @@ class Namespaces(unittest.TestCase):
             ('import * as ns from "./absent.mjs";', "cannot resolve"),
             ('import * as ns from "./bad.mjs";', "Expected identifier"),
             ('export * as "a" from "./dep.mjs";', "String import"),
-            ('export * from "./self.mjs";', "Cyclic import"),
-            ('import * as ns from "./entry.mjs";', "Cyclic import"),
         ):
             self.write(star_mjs='export * from "./dep.mjs"; export {a as b2} from "./dep.mjs";')
             with self.subTest(source=source):

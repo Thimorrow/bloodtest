@@ -1,0 +1,152 @@
+namespace bloodjs
+
+// The private record holds a property index for exact addresses and pairs
+// of inclusive endpoints for ranges and subnets. User properties live on
+// the public object, so they cannot alter the index or expose its contents.
+fn Machine.new_block_list(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let store = vm.record(Kind.Object, Record {}, line)?
+    let list = vm.record(Kind.Object, Record {}, line)?
+    list.text = "node.blockList"
+    list.scope = store.index
+    list
+}
+
+fn Value.is_block_list(value: Value) -> bool {
+    value.kind == Kind.Object && value.text == "node.blockList"
+}
+
+priv fn Record.block_count(data: Record) -> u64 {
+    data.properties.len() + data.items.len() / 2
+}
+
+fn Machine.block_member(vm: Machine, list: Value, key: str, line: u64) -> Value fails { Issue } {
+    if key == "constructor" { return builtin("node.BlockList") }
+    if key == "size" { return number(vm.heap[list.scope].block_count().to_f64()) }
+    if key is "addAddress" | "addRange" | "addSubnet" | "check" { return builtin("node.blockList.$key") }
+    fail Issue { line, message: "Unsupported BlockList property '$key'" }
+}
+
+// IPv4 and its IPv4-mapped IPv6 representation compare equal. Numeric
+// parsing is local, including for scoped IPv6 literals. No interface lookup.
+priv fn block_ip(text: str, v4: bool) -> Option<std.sys.Ipv6Addr> {
+    if v4 {
+        let ip = std.sys.Ipv4Addr.parse(text) ?? return .None
+        return .Some(std.sys.Ipv6Addr { hi: 0, lo: 0xffff00000000u64 | ip.addr.to_u64() })
+    }
+    let end = text.find("%") ?? text.len()
+    if end < text.len() && ip_family(text) != 6 { return .None }
+    .Some(std.sys.Ipv6Addr.parse(text[0..end]) ?? return .None)
+}
+
+priv fn mapped_ip(ip: std.sys.Ipv6Addr) -> bool {
+    ip.hi == 0 && (ip.lo >> 32) == 0xffff
+}
+
+// Each endpoint uses the two integer slots of a private heap item. Keeping
+// all 128 bits as integers avoids rounding low-order IPv6 bits through JS.
+priv fn block_endpoint(ip: std.sys.Ipv6Addr) -> Value {
+    Value { index: ip.hi, scope: ip.lo }
+}
+
+priv fn endpoint_ip(item: Value) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr { hi: item.index, lo: item.scope }
+}
+
+priv fn host_bits(prefix: u64) -> u64 {
+    if prefix >= 64 { 0 } else { std.u64.MAX >> prefix }
+}
+
+priv fn block_subnet(ip: std.sys.Ipv6Addr, prefix: u64) -> (std.sys.Ipv6Addr, std.sys.Ipv6Addr) {
+    let high = host_bits(prefix)
+    let low = host_bits(if prefix > 64 { prefix - 64 } else { 0 })
+    let last = std.sys.Ipv6Addr { hi: ip.hi | high, lo: ip.lo | low }
+    let first = std.sys.Ipv6Addr { hi: last.hi ^ high, lo: last.lo ^ low }
+    (first, last)
+}
+
+priv fn Machine.block_contains(mut vm: Machine, store: u64, ip: std.sys.Ipv6Addr, v4: bool, line: u64) -> bool fails { Issue } {
+    if vm.heap[store].property("${ip.hi}:${ip.lo}").is_some() { return true }
+    let i = 0u64
+    while i < vm.heap[store].items.len() {
+        vm.tick(line)?
+        let start = vm.heap[store].items[i]
+        // A native IPv6 range can compare to IPv4 only when both of
+        // its endpoints are mapped. Subnets compare by prefix alone.
+        if (!v4 || start.number != 6.0) && endpoint_ip(start) <= ip && ip <= endpoint_ip(vm.heap[store].items[i + 1]) {
+            return true
+        }
+        i += 2
+    }
+    false
+}
+
+priv fn Machine.block_string(mut vm: Machine, args: Vec<Value>, index: u64, key: str, line: u64) -> str fails { Issue } {
+    if index >= args.len() || args[index].kind != Kind.String {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"$key\" argument must be of type string")?
+    }
+    vm.spend_steps(args[index].text.len(), line)?
+    args[index].text.clone()
+}
+
+priv fn Machine.block_prefix(mut vm: Machine, args: Vec<Value>, v4: bool, line: u64) -> u64 fails { Issue } {
+    if args.len() < 2 || args[1].kind != Kind.Number {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"prefix\" argument must be of type number")?
+    }
+    let prefix = args[1].number
+    let width = if v4 { 32u64 } else { 128u64 }
+    if prefix != prefix.trunc() || prefix < 0.0 || prefix > width.to_f64() {
+        fail vm.node_error(line, "ERR_OUT_OF_RANGE", "The value of \"prefix\" is out of range. Expected an integer from 0 to $width", "RangeError")?
+    }
+    128 - width + prefix.to_u64()
+}
+
+fn Machine.block_method(mut vm: Machine, list: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if !list.is_block_list() { fail vm.node_error(line, "", "Invalid BlockList receiver")? }
+    let range = name == "node.blockList.addRange"
+    let subnet = name == "node.blockList.addSubnet"
+    let check = name == "node.blockList.check"
+    let key = if range { "start" } else if subnet { "network" } else { "address" }
+    let text = vm.block_string(args, 0, key, line)?
+    let at = if range || subnet { 2u64 } else { 1u64 }
+    let family = if at >= args.len() || args[at].kind == Kind.Undefined { "ipv4" }
+        else { std.text.ascii_lower_str(vm.block_string(args, at, "family", line)?) }
+    // Node's check fast path selects IPv6 for any non-IPv4 string.
+    let v4 = family == "ipv4"
+    if !check && !v4 && family != "ipv6" {
+        fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The property 'options.family' is invalid")?
+    }
+    let .Some(ip) = block_ip(text, v4) else {
+        if check { return boolean(false) }
+        fail vm.node_error(line, "ERR_INVALID_ADDRESS", "Invalid socket address", "Error")?
+    }
+    let store = list.scope
+    if check { return boolean(vm.block_contains(store, ip, v4, line)?) }
+
+    let first = ip
+    let last = ip
+    if range {
+        let end = vm.block_string(args, 1, "end", line)?
+        last = block_ip(end, v4) ?? fail vm.node_error(line, "ERR_INVALID_ADDRESS", "Invalid socket address", "Error")?
+        if last < first { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The argument 'start' must come before end")? }
+    } else if subnet {
+        let bounds = block_subnet(ip, vm.block_prefix(args, v4, line)?)
+        first = bounds.0
+        last = bounds.1
+    } else if vm.heap[store].property("${ip.hi}:${ip.lo}").is_some() { return Value {} }
+
+    if vm.heap[store].block_count() >= 16384 { fail Issue { line, message: "BlockList rule limit exceeded" } }
+    // Charge before mutation. The private values hold no callback-local
+    // references, so only the bytes survive when a shared list grows.
+    let cost = if range || subnet { 128u64 } else { 192u64 }
+    vm.charge(cost, line)?
+    if store < vm.prior_heap { vm.retained += cost }
+    if range || subnet {
+        let start = block_endpoint(first)
+        if range && (!mapped_ip(first) || !mapped_ip(last)) { start.number = 6.0 }
+        vm.heap[store].items.push(start)
+        vm.heap[store].items.push(block_endpoint(last))
+    } else {
+        vm.heap[store].append_field("${ip.hi}:${ip.lo}", Value {})
+    }
+    Value {}
+}

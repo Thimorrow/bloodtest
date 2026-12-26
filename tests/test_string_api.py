@@ -129,7 +129,7 @@ class StringAPI(unittest.TestCase):
         self.assertIn("xxx éand🧪\n", actual)
         self.assertIn("_a_😄_b_ a/😄/b\n", actual)
         self.assert_rejected('"😄".split(/x*/)', "surrogate")
-        for invalid in ["/a/gig", "/a/q", "/a/1", r"/\-/u", r"/[\w-z]/", r"/[a-\d]/"]:
+        for invalid in ["/a/gig", "/a/q", "/a/1", r"/\-/u", r"/[\w-z]/u", r"/[a-\d]/u"]:
             self.assert_rejected(invalid)
 
     def test_regexp_literals_survive_bundling(self):
@@ -437,10 +437,10 @@ class StringAPI(unittest.TestCase):
             '"abc".split(/(a/)',
             '"abc".split(/\\p+/)',
             '"abc".split(/[\\k]+/)',
-            '"abc".split(/[\\s-a]/)',
-            '"abc".split(/[a-\\s]/)',
+            '"abc".split(/[\\s-a]/u)',
+            '"abc".split(/[a-\\s]/u)',
             '"abc".split(/a+/, 0); "é".split(/\\s+/gg, 0)',
-            '"a b".split(/é/i)',
+            '"a b".split(/[é-à]/i)',
             '"abc".split(1)',
             '"abc".split(null)',
             '"abc".split({}, 1)',

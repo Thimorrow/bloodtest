@@ -1,0 +1,149 @@
+namespace bloodjs
+
+// Requests and responses share immutable bytes, but own separate headers,
+// signals and consumption flags. Request(input) transfers a non-null body.
+// A replacement body bypasses the transfer, even if input was already used.
+priv fn Machine.request_url(mut vm: Machine, p: Program, input: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let raw = vm.web_string(p, input, line, false)?
+    let url = parse_web_url(raw) ?? fail vm.node_error(line, "", "Failed to parse URL from $raw")?
+    if !url.userinfo.is_empty() { fail vm.node_error(line, "", "Request cannot be constructed from a URL that includes credentials: $raw")? }
+    vm.charge(url.text.len(), line)?
+    url.text
+}
+
+priv fn request_defaults(url: str) -> Record {
+    let record = Record { items: [Value { kind: Kind.Null }, boolean(false)] }
+    record.append_field("url", string(url))
+    record.append_field("method", string("GET"))
+    record.append_field("mode", string("cors"))
+    record.append_field("credentials", string("same-origin"))
+    record.append_field("cache", string("default"))
+    record.append_field("redirect", string("follow"))
+    record.append_field("destination", string(""))
+    record.append_field("integrity", string(""))
+    record.append_field("keepalive", boolean(false))
+    record.append_field("duplex", string("half"))
+    record.append_field("isHistoryNavigation", boolean(false))
+    record.append_field("isReloadNavigation", boolean(false))
+    record
+}
+
+priv fn valid_request_option(key: str, text: str) -> bool {
+    match key {
+        "mode" => text is "cors" | "same-origin" | "no-cors",
+        "credentials" => text is "omit" | "same-origin" | "include",
+        "cache" => text is "default" | "no-store" | "reload" | "no-cache" | "force-cache" | "only-if-cached",
+        "redirect" => text is "follow" | "error" | "manual",
+        "duplex" => text == "half",
+        "priority" => text is "high" | "low" | "auto",
+        "referrerPolicy" => text is "" | "no-referrer" | "no-referrer-when-downgrade" | "same-origin" |
+            "origin" | "strict-origin" | "origin-when-cross-origin" | "strict-origin-when-cross-origin" | "unsafe-url",
+        _ => true,
+    }
+}
+
+priv fn Record.request_field(data: Record, key: str) -> Value {
+    if data.property(key) is .Some(i) { return data.properties[i].value.clone() }
+    Value {}
+}
+
+priv struct RequestInit {
+    body: Value = Value {},
+    headers: Value = Value {},
+    signal: Value = Value {},
+}
+
+// Read each Web IDL dictionary member once, in lexical order. Getters can
+// mutate a later option or read the original request body.
+priv fn Machine.request_options(mut vm: Machine, p: Program, mut data: Record, init: Value, line: u64) -> RequestInit needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let opts = RequestInit { signal: data.request_field("signal") }
+    if !init.nullish() {
+        if !(init.kind is .Object | .Request | .Response) { fail vm.node_error(line, "", "Expected a RequestInit object")? }
+        for key in ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method",
+            "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal", "window"] {
+            let value = vm.read_member(p, init, key, line)?
+            if value.kind == Kind.Undefined { continue }
+            if key == "body" {
+                opts.body = if !value.is_blob() && !value.is_form_data() && vm.web_stream_handle(value).is_none() && (value.kind is .Object | .Array) { string(vm.web_string(p, value, line, false)?) } else { value }
+            } else if key == "headers" { opts.headers = vm.new_headers(p, value, line)? }
+            else if key == "signal" { opts.signal = value }
+            else if key == "keepalive" { data.set_field(key, boolean(value.truth())) }
+            else if key == "window" {
+                if !value.nullish() { fail vm.node_error(line, "", "Request window must be null")? }
+            } else {
+                let text = vm.web_string(p, value, line, key == "method")?
+                if !valid_request_option(key, text) { fail vm.node_error(line, "", "Invalid Request option '$key'")? }
+                if key == "referrer" && !text.is_empty() {
+                    let url = parse_web_url(text) ?? fail vm.node_error(line, "", "Invalid referrer")?
+                    text = url.text
+                }
+                if key != "priority" { data.set_field(key, string(text)) }
+            }
+        }
+    }
+    if opts.headers.kind == Kind.Undefined {
+        let original = data.request_field("headers")
+        opts.headers = vm.new_headers(p, original, line)?
+    }
+    opts
+}
+
+fn Machine.new_request(mut vm: Machine, p: Program, args: Vec<Value>, line: u64, fetching: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { fail vm.node_error(line, "", "Request constructor: 1 argument required, but 0 found.")? }
+    let source = args[0]
+    let copied = source.kind == Kind.Request
+    let record = if copied { vm.copy_body_record(source, line)? }
+        else { request_defaults(vm.request_url(p, source, line)?) }
+    if fetching {
+        let url = record.request_field("url").text
+        if !url.starts_with("data:") { fail Issue { line, message: "BloodJS fetch supports only in-memory data: URLs" } }
+        if url.len() > 1048576 { fail Issue { line, message: "BloodJS data URL limit exceeded" } }
+    }
+    record.set_field("referrer", string("about:client"))
+    record.set_field("referrerPolicy", string(""))
+    let init = args.get_cloned(1) ?? Value {}
+    let opts = vm.request_options(p, mut record, init, line)?
+    let method = record.request_field("method").text
+    if !header_token(method) { fail vm.node_error(line, "", "'$method' is not a valid HTTP method.")? }
+    let upper = std.text.upper(method)
+    if upper is "CONNECT" | "TRACE" | "TRACK" { fail vm.node_error(line, "", "'$method' HTTP method is unsupported.")? }
+    if upper is "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" {
+        method = upper
+        record.set_field("method", string(method))
+    }
+    let mode = record.request_field("mode").text
+    if mode == "no-cors" && !(method is "GET" | "HEAD" | "POST") { fail vm.node_error(line, "", "Unsupported method in no-cors mode")? }
+    if record.request_field("cache").text == "only-if-cached" && mode != "same-origin" {
+        fail vm.node_error(line, "", "'only-if-cached' can be set only with 'same-origin' mode")?
+    }
+    let fields = opts.headers
+    let transfer = copied && opts.body.nullish() && record.items[0].kind != Kind.Null
+    if (method is "GET" | "HEAD") && (transfer || !opts.body.nullish()) {
+        fail vm.node_error(line, "", "Request with GET/HEAD method cannot have body.")?
+    }
+    if transfer {
+        // Option getters can consume the source while the constructor runs.
+        if vm.heap[source.index].items[1].truth() || vm.body_stream_locked(source) {
+            fail vm.node_error(line, "", "Cannot construct a Request with a Request object that has already been used.")?
+        }
+    } else {
+        let payload = vm.response_body(p, opts.body, false, line)?
+        let body = payload.0
+        record.items[0] = body.clone()
+        if body.kind == Kind.Buffer {
+            let stream = vm.attach_body_stream(body, line)?
+            if record.items.len() > 2 { record.items[2] = stream } else { record.items.push(stream) }
+        } else if record.items.len() > 2 {
+            record.items.truncate(2)
+        }
+        if !payload.1.is_empty() && !vm.header_field(fields.index, "has", "content-type", "", line)?.truth() {
+            let _ = vm.header_field(fields.index, "set", "content-type", payload.1, line)?
+        }
+    }
+    record.items[1] = boolean(false)
+    record.set_field("headers", fields)
+    record.set_field("signal", vm.request_signal(opts.signal, line)?)
+    let result = vm.record(Kind.Request, move record, line)?
+    if transfer { vm.heap[source.index].items[1] = boolean(true) }
+    result
+}

@@ -1,0 +1,211 @@
+namespace bloodjs
+
+fn Machine.new_performance(mut vm: Machine) -> Value needs { std.sys.Clock } fails { Issue } {
+    vm.offline.start = std.perf.now_ns()
+    let data = Record {}
+    data.append_field("timeOrigin", number(std.sys.Clock.wall().ns.to_f64() / 1000000.0))
+    data.offline_methods("performance", ["now", "mark", "measure", "getEntries", "getEntriesByName", "getEntriesByType", "clearMarks", "clearMeasures", "markResourceTiming"])
+    vm.offline_object("performance", move data, 0)?
+}
+
+fn Machine.new_observer(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let callback = offline_arg(args, 0)
+    if !callback.host_callable() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an observer callback")? }
+    // callback, marks, measures, pending notification. Keys hold a batch
+    // independent of clearMarks/clearMeasures on the public timeline.
+    let data = Record { items: [callback, boolean(false), boolean(false), boolean(false)] }
+    data.offline_methods("PerformanceObserver", ["observe", "disconnect", "takeRecords"])
+    vm.offline_object("PerformanceObserver", move data, line)?
+}
+
+priv fn Machine.perf_queue(mut vm: Machine, p: Program, observer: Value, entry: Value, line: u64) fails { Issue } {
+    let id = observer.index
+    let at = if entry.text == "offline.PerformanceMark" { 1u64 } else { 2u64 }
+    if !vm.heap[id].items[at].truth() { return }
+    vm.charge(72, line)?
+    vm.heap[id].keys.push(entry.clone())
+    if !vm.heap[id].items[3].truth() {
+        let job = Value { kind: Kind.Builtin, text: "promise.offline.observe", index: id }
+        let _ = vm.bun_timer(p, "bun.setImmediate", [job], line)?
+        vm.heap[id].items[3] = boolean(true)
+    }
+}
+
+priv fn Machine.perf_time(mut vm: Machine, value: Value, fallback: f64, line: u64) -> f64 fails { Issue } {
+    if value.kind == Kind.Undefined { return fallback }
+    if value.kind == Kind.Number && value.number.is_finite() && value.number >= 0.0 { return value.number }
+    if value.kind == Kind.String {
+        let i = vm.offline.entries.len()
+        while i > 0 {
+            vm.tick(line)?
+            i -= 1
+            let e = vm.offline.entries[i]
+            if e.text == "offline.PerformanceMark" && vm.heap[e.index].items[0].text == value.text {
+                return vm.heap[e.index].items[2].number
+            }
+        }
+        fail vm.node_error(line, "", "The \"${value.text}\" performance mark has not been set", "SyntaxError")?
+    }
+    fail vm.node_error(line, "ERR_PERFORMANCE_INVALID_TIMESTAMP", "Invalid performance timestamp")?
+}
+
+priv fn Machine.perf_entry(mut vm: Machine, p: Program, mark: bool, args: Vec<Value>, now: f64, line: u64) -> Value fails { Issue } {
+    let label = string(offline_arg(args, 0).display())
+    let options = offline_arg(args, 1)
+    let detail = Value { kind: Kind.Null }
+    let start = 0.0
+    let end = now
+    if options.kind == Kind.Object {
+        detail = vm.member(options, "detail", line)?
+        if detail.kind == Kind.Undefined { detail = Value { kind: Kind.Null } }
+        else {
+            let seen = Map.new<u64, Value>()
+            detail = vm.message_copy(detail, mut seen, 0, line)?
+        }
+        if mark {
+            let time = vm.member(options, "startTime", line)?
+            if !(time.kind is .Number | .Undefined) { fail vm.node_error(line, "", "Invalid startTime")? }
+            start = vm.perf_time(time, now, line)?
+        } else {
+            let a = vm.member(options, "start", line)?
+            let b = vm.member(options, "end", line)?
+            let duration = vm.member(options, "duration", line)?
+            if (!a.nullish() && !b.nullish() && !duration.nullish()) || args.len() > 2 {
+                fail vm.node_error(line, "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS", "Invalid performance measure options")?
+            }
+            start = vm.perf_time(a, 0.0, line)?
+            end = vm.perf_time(b, now, line)?
+            if duration.kind != Kind.Undefined && (a.kind != Kind.Undefined || b.kind != Kind.Undefined) {
+                let elapsed = vm.perf_time(duration, 0.0, line)?
+                if b.kind == Kind.Undefined { end = start + elapsed } else { start = end - elapsed }
+            }
+        }
+    } else if mark { start = now }
+    else {
+        if options.kind == Kind.String { start = vm.perf_time(options, 0.0, line)? }
+        end = vm.perf_time(offline_arg(args, 2), now, line)?
+    }
+    let kind = string(if mark { "mark" } else { "measure" })
+    let data = Record { items: [label.clone(), kind.clone(), number(start)] }
+    data.append_field("name", label)
+    data.append_field("entryType", kind)
+    data.append_field("startTime", number(start))
+    data.append_field("duration", number(if mark { 0.0 } else { end - start }))
+    data.append_field("detail", detail)
+    let entry = vm.offline_object(if mark { "PerformanceMark" } else { "PerformanceMeasure" }, move data, line)?
+    vm.charge(72, line)?
+    vm.offline.entries.push(entry.clone())
+    if vm.prior_heap != 0 { vm.escaped = true }
+    for i in 0..vm.offline.observers.len() {
+        vm.tick(line)?
+        let observer = vm.offline.observers[i].clone()
+        vm.perf_queue(p, observer, entry, line)?
+    }
+    entry
+}
+
+priv fn Machine.perf_read(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let list = base.text == "offline.PerformanceObserverEntryList"
+    let count = if list { vm.heap[base.index].items.len() } else { vm.offline.entries.len() }
+    let by_name = name.ends_with("ByName")
+    let by_type = name.ends_with("ByType")
+    let filter = offline_arg(args, 0)
+    let extra = offline_arg(args, 1)
+    let data = Record {}
+    for i in 0..count {
+        vm.tick(line)?
+        let e = if list { vm.heap[base.index].items[i].clone() } else { vm.offline.entries[i].clone() }
+        let meta = vm.heap[e.index].items
+        if by_name && (!meta[0].same(filter, false) || (extra.kind != Kind.Undefined && !meta[1].same(extra, false))) { continue }
+        if by_type && !meta[1].same(filter, false) { continue }
+        let at = data.items.len()
+        data.items.push(e)
+        while at > 0 && vm.heap[data.items[at - 1].index].items[2].number > meta[2].number {
+            vm.tick(line)?
+            data.items.swap(at - 1, at)
+            at -= 1
+        }
+    }
+    vm.record(Kind.Array, move data, line)?
+}
+
+fn Machine.performance_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text
+    if name == "promise.offline.observe" {
+        let id = target.index
+        vm.heap[id].items[3] = boolean(false)
+        if vm.heap[id].keys.is_empty() { return Value {} }
+        let data = Record { items: std.mem.take(mut vm.heap[id].keys) }
+        data.offline_methods("performance", ["getEntries", "getEntriesByName", "getEntriesByType"])
+        let list = vm.offline_object("PerformanceObserverEntryList", move data, line)?
+        let observer = Value { kind: Kind.Object, text: "offline.PerformanceObserver", index: id }
+        let callback = vm.heap[id].items[0].clone()
+        let _ = vm.call(p, callback, [list, observer.clone()], line, false, observer)?
+        return Value {}
+    }
+    if base.kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_THIS", "Invalid performance receiver")? }
+    if name.starts_with("offline.PerformanceObserver.") {
+        if base.text != "offline.PerformanceObserver" { fail vm.node_error(line, "", "Invalid observer receiver")? }
+        let id = base.index
+        if name.ends_with(".takeRecords") {
+            let data = Record { items: std.mem.take(mut vm.heap[id].keys) }
+            return vm.record(Kind.Array, move data, line)?
+        }
+        let options = offline_arg(args, 0)
+        let disconnect = name.ends_with(".disconnect")
+        if !disconnect && options.kind != Kind.Object { fail vm.node_error(line, "", "Expected observe options")? }
+        let types = if disconnect { Value {} } else { vm.member(options, "entryTypes", line)? }
+        let kind = if disconnect { Value {} } else { vm.member(options, "type", line)? }
+        if !disconnect && (types.kind == Kind.Array) == (kind.kind == Kind.String) { fail vm.node_error(line, "", "Specify type or entryTypes")? }
+        if disconnect || types.kind == Kind.Array {
+            vm.heap[id].items[1] = boolean(false)
+            vm.heap[id].items[2] = boolean(false)
+            vm.heap[id].keys.clear()
+        }
+        let entries: Vec<Value> = if types.kind == Kind.Array { vm.heap[types.index].items.clone() } else { [kind] }
+        for item in entries {
+            vm.tick(line)?
+            if item.text == "mark" { vm.heap[id].items[1] = boolean(true) }
+            if item.text == "measure" { vm.heap[id].items[2] = boolean(true) }
+        }
+        let found = for i in 0..vm.offline.observers.len() {
+            vm.tick(line)?
+            if vm.offline.observers[i].index == id { break i }
+        } else { std.u64.MAX }
+        if disconnect {
+            if found != std.u64.MAX { let _ = vm.offline.observers.remove(found) ?? return Value {} }
+        } else {
+            if found == std.u64.MAX {
+                vm.charge(72, line)?
+                vm.offline.observers.push(base.clone())
+                if vm.prior_heap != 0 { vm.escaped = true }
+            }
+            if types.kind != Kind.Array && vm.member(options, "buffered", line)?.truth() {
+                for i in 0..vm.offline.entries.len() {
+                    let entry = vm.offline.entries[i].clone()
+                    vm.perf_queue(p, base, entry, line)?
+                }
+            }
+        }
+        return Value {}
+    }
+    if !(base.text is "offline.performance" | "offline.PerformanceObserverEntryList") { fail vm.node_error(line, "", "Invalid performance receiver")? }
+    if name.starts_with("offline.performance.getEntries") { return vm.perf_read(base, name, args, line)? }
+    if name.ends_with(".markResourceTiming") {
+        if base.text != "offline.performance" { fail vm.node_error(line, "", "Invalid performance receiver")? }
+        return Value {}
+    }
+    let now = (std.perf.now_ns() - vm.offline.start).to_f64() / 1000000.0
+    if name.ends_with(".now") { return number(now) }
+    if name.ends_with(".mark") || name.ends_with(".measure") { return vm.perf_entry(p, name.ends_with(".mark"), args, now, line)? }
+    let kind = if name.ends_with(".clearMarks") { "mark" } else { "measure" }
+    let filter = offline_arg(args, 0)
+    let kept: Vec<Value> = []
+    vm.spend_steps(vm.offline.entries.len(), line)?
+    for entry in move std.mem.take(mut vm.offline.entries) {
+        let meta = vm.heap[entry.index].items
+        if meta[1].text != kind || (filter.kind != Kind.Undefined && !filter.same(meta[0], false)) { kept.push(entry) }
+    }
+    vm.offline.entries = move kept
+    Value {}
+}

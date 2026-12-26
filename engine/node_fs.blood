@@ -2,21 +2,54 @@ namespace bloodjs
 
 fn fs_tmpdir() -> str { "/tmp/bloodjs" }
 
+fn fs_metadata(name: str) -> bool {
+    name is "chmod" | "chown" | "utimes" | "lutimes" | "symlink" | "readlink"
+}
+
+// Keep the namespace distinct from its default object. Both refer to the
+// same named operations and VM-local constants as static imports.
+fn Machine.fs_promise_exports(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    if vm.fs_promise_namespace.kind == Kind.Namespace { return vm.fs_promise_namespace.clone() }
+    let data = Record {}
+    for key in ["access", "appendFile", "chmod", "chown", "constants", "copyFile", "default", "lstat", "lutimes", "mkdir", "mkdtemp", "open",
+        "opendir", "readFile", "readdir", "readlink", "realpath", "rename", "rm", "rmdir", "stat", "symlink", "unlink", "utimes", "writeFile"] {
+        let api = node_binding("node:fs/promises", key) ?? fail Issue { line, message: "Invalid fs/promises export" }
+        data.append_field(key, vm.require_builtin(api, line)?)
+    }
+    vm.fs_promise_namespace = vm.record(Kind.Namespace, move data, line)?
+    if vm.prior_heap > 0 { vm.escaped = true }
+    vm.fs_promise_namespace.clone()
+}
+
 fn fs_method(name: str) -> bool {
-    (name is "readFile" | "readdir" | "stat" | "lstat" | "access" | "realpath") || fs_mutation(name)
+    (name is "opendir" | "readFile" | "readdir" | "stat" | "lstat" | "access" | "realpath") || fs_mutation(name) || fs_metadata(name)
 }
 
 priv fn fs_mutation(name: str) -> bool {
-    name is "mkdtemp" | "mkdir" | "writeFile" | "appendFile" | "rename" | "rm" | "unlink" | "rmdir"
+    name is "copyFile" | "mkdtemp" | "mkdir" | "writeFile" | "appendFile" | "rename" | "rm" | "unlink" | "rmdir"
 }
 
-// The same job queue handles returned promises and detached rejections,
+// The same job queue handles streams, promises and detached rejections,
 // including in node:test callbacks without a Promise constructor.
-fn uses_fs_promises(p: Program) -> bool {
+fn uses_host_jobs(p: Program) -> bool {
+    // A CommonJS dependency can load Stream lazily inside a test. Give
+    // its write callbacks the same job queue as a static stream import.
+    if !p.commonjs.bodies.is_empty() {
+        for node in p.nodes {
+            if node.op != "call" || node.children.len() != 2 { continue }
+            let callee = p.nodes[node.children[0]]
+            let arg = p.nodes[node.children[1]]
+            if callee.form == Form.Name && callee.text == "require" && arg.form == Form.String &&
+                (arg.text is "node:stream" | "stream") { return true }
+        }
+    }
     for m in p.modules {
         for imp in m.imports {
-            if (imp.source is "fs/promises" | "node:fs/promises") ||
-                ((imp.source is "fs" | "node:fs") && (imp.name is "promises" | "default")) { return true }
+            if (imp.source is "node:zlib" | "zlib" | "node:net" | "net" | "node:http" | "http" | "node:https" | "https") ||
+                ((imp.source is "node:util" | "util") && (imp.name is "default" | "promisify")) ||
+                (imp.source is "fs/promises" | "node:fs/promises") ||
+                ((imp.source is "fs" | "node:fs") && (fs_method(imp.name) || fs_metadata(imp.name) ||
+                    (imp.name is "*" | "promises" | "default" | "createWriteStream" | "createReadStream" | "ReadStream"))) { return true }
         }
     }
     false
@@ -24,7 +57,10 @@ fn uses_fs_promises(p: Program) -> bool {
 
 fn Machine.fs_promise(mut vm: Machine, op: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if !vm.bun.running { fail Issue { line, message: "fs.promises requires a running test or hook" } }
-    let result = try { vm.fs_call(op, args, line, false)? } catch {
+    let result = try {
+        if op == "open" { vm.open_readonly(args, line)? }
+        else { vm.fs_call(op, args, line, .Promise)? }
+    } catch {
         Issue { thrown: true, value: .Some(error), .. } => return vm.bun_promise(error, true, line)?,
         _ => ?,
     }
@@ -34,6 +70,7 @@ fn Machine.fs_promise(mut vm: Machine, op: str, args: Vec<Value>, line: u64) -> 
 priv fn fs_syscall(op: str) -> str {
     match op {
         "readFile" | "writeFile" | "appendFile" => "open",
+        "copyFile" => "copyfile",
         "readdir" => "scandir",
         _ => op.clone(),
     }
@@ -49,7 +86,8 @@ fn Machine.fs_error(mut vm: Machine, op: str, path: str, line: u64, code: str, d
         "ERR_FS_EISDIR" => "path is a directory",
         "EEXIST" => "file already exists",
         "ENOTEMPTY" => "directory not empty",
-        "EACCES" => "permission denied",
+        "EACCES" => "permission denied", "ELOOP" => "too many symbolic links encountered",
+        "ENOSYS" => "function not implemented",
         "EINVAL" => "invalid argument",
         _ => "I/O error",
     }
@@ -75,6 +113,7 @@ priv fn fs_code(kind: std.sys.IoKind) -> str {
 @derive(Copy)
 struct FsOptions {
     utf8: bool = false,
+    as_buffer: bool = false,
     typed: bool = false,
     recursive: bool = false,
     force: bool = false,
@@ -83,7 +122,7 @@ struct FsOptions {
     missing_ok: bool = false,
 }
 
-priv fn fs_options(vm: Machine, op: str, input: Value, line: u64, sync: bool) -> FsOptions fails { Issue } {
+fn fs_options(vm: Machine, op: str, input: Value, line: u64, sync: bool) -> FsOptions fails { Issue } {
     let opts = FsOptions { append: op == "appendFile" }
     if input.nullish() { return opts }
     let write = op is "writeFile" | "appendFile"
@@ -96,6 +135,10 @@ priv fn fs_options(vm: Machine, op: str, input: Value, line: u64, sync: bool) ->
         opts.utf8 = true
         return opts
     }
+    if input.kind == Kind.String && op == "readdir" && std.text.ascii_lower_str(input.text) == "buffer" {
+        opts.as_buffer = true
+        return opts
+    }
     if input.kind == Kind.Object {
         for prop in vm.heap[input.index].properties {
             let v = prop.value
@@ -104,7 +147,14 @@ priv fn fs_options(vm: Machine, op: str, input: Value, line: u64, sync: bool) ->
                     opts.utf8 = !v.nullish()
                     continue
                 }
-                if op == "readdir" && prop.name == "recursive" && v.kind == Kind.Boolean && !v.truth() { continue }
+                if prop.name == "encoding" && op == "readdir" && v.kind == Kind.String && std.text.ascii_lower_str(v.text) == "buffer" {
+                    opts.as_buffer = true
+                    continue
+                }
+                if op == "readdir" && prop.name == "recursive" && v.kind == Kind.Boolean {
+                    opts.recursive = v.truth()
+                    continue
+                }
                 if (op is "stat" | "lstat") && prop.name == "bigint" && v.kind == Kind.Boolean && !v.truth() { continue }
                 if op == "readFile" && prop.name == "flag" && v.kind == Kind.String && v.text == "r" { continue }
                 if write && prop.name == "flag" && v.kind == Kind.String && (v.text is "w" | "wx" | "a" | "ax") {
@@ -136,7 +186,7 @@ priv fn fs_options(vm: Machine, op: str, input: Value, line: u64, sync: bool) ->
     fail Issue { line, message: "Unsupported $op options" }
 }
 
-priv fn Machine.fs_path(mut vm: Machine, input: Value, line: u64) -> str fails { Issue } {
+fn Machine.fs_path(mut vm: Machine, input: Value, line: u64) -> str fails { Issue } {
     let path = if input.kind == Kind.Url { vm.file_path(input, line)? }
         else if input.kind == Kind.String { input.text.clone() }
         else { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string or file URL")? }
@@ -145,12 +195,35 @@ priv fn Machine.fs_path(mut vm: Machine, input: Value, line: u64) -> str fails {
     path
 }
 
-fn Machine.fs_call(mut vm: Machine, op: str, args: Vec<Value>, line: u64, sync: bool = true) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+@derive(Copy, std.Eq)
+enum FsMode { Sync, Promise, Callback }
+
+priv fn fs_temp_parent_error(fs: TempFs, key: str) -> str {
+    let root = if key == fs_tmpdir() || key.starts_with("${fs_tmpdir()}/") { fs_tmpdir() }
+        else if key == "/tmp/bloodjs-home" || key.starts_with("/tmp/bloodjs-home/") { "/tmp/bloodjs-home" }
+        else { return "ENOENT" }
+    if key == root { return "ENOENT" }
+    let parent = node_dirname(key)
+    if fs.files.get_view(parent) is .Some(entry) {
+        return if entry.kind != .Dir { "ENOTDIR" } else { "ENOENT" }
+    }
+    for i in root.len()..parent.len() {
+        if parent.byte(i) != '/' { continue }
+        let .Some(entry) = fs.files.get_view(parent[0..i]) else { return "ENOENT" }
+        if entry.kind != .Dir { return "ENOTDIR" }
+    }
+    "ENOENT"
+}
+
+fn Machine.fs_call(mut vm: Machine, op: str, args: Vec<Value>, line: u64, mode: FsMode = .Sync) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if fs_metadata(op) { return vm.virtual_metadata(op, args, line)? }
+    if op == "opendir" { return vm.fs_opendir(args, line, mode)? }
+    if op == "copyFile" { return vm.fs_copy_file(args, line)? }
     let count = if op is "writeFile" | "appendFile" | "rename" { 2u64 } else { 1u64 }
     if args.len() < count || args.len() > count + 1 || (args.len() > count && (op is "exists" | "rename" | "unlink")) {
         fail Issue { line, message: "Unsupported $op arguments" }
     }
-    let opts = fs_options(vm, op, if args.len() > count { args[count].clone() } else { Value {} }, line, sync)?
+    let opts = fs_options(vm, op, if args.len() > count { args[count].clone() } else { Value {} }, line, mode == .Sync)?
     let (path, key) = try {
         let path = vm.fs_path(args[0], line)?
         let key = vm.temp_path(op, path, line)?
@@ -160,6 +233,19 @@ fn Machine.fs_call(mut vm: Machine, op: str, args: Vec<Value>, line: u64, sync: 
             if op == "exists" && error.thrown { return boolean(false) }
             fail error
         },
+    }
+    if mode == .Callback && key.is_empty() { fail vm.fs_error(op, path, line, "EACCES")? }
+    if op == "readdir" && opts.recursive {
+        return vm.fs_readdir_recursive(path, key, opts, line)?
+    }
+    if op == "readdir" && opts.as_buffer && !key.is_empty() {
+        if vm.temp_fs.files.is_empty() { let _ = vm.home_directory(line)? }
+        let .Some(entry) = vm.temp_fs.files.get_view(key) else {
+            fail vm.fs_error(op, path, line, fs_temp_parent_error(vm.temp_fs, key))?
+        }
+        if entry.kind != .Dir { fail vm.fs_error(op, path, line, "ENOTDIR")? }
+        let entries = vm.temp_entries(key, line)?
+        return vm.fs_listing_ext(path, move entries, opts.typed, line, true)?
     }
     let dest = if op == "rename" { vm.fs_path(args[1], line)? } else { "" }
     if fs_mutation(op) || !key.is_empty() {
@@ -171,7 +257,7 @@ fn Machine.fs_call(mut vm: Machine, op: str, args: Vec<Value>, line: u64, sync: 
         return vm.temp_call(request, args)?
     }
     try {
-        if op == "readdir" { return vm.fs_listing(path, std.sys.Fs.list(path)?, opts.typed, line)? }
+        if op == "readdir" { return vm.fs_listing_ext(path, std.sys.Fs.list(path)?, opts.typed, line, opts.as_buffer)? }
         if op == "readFile" {
             let data = try { std.sys.Fs.read_regular_bounded(path, 2097152)? } catch {
                 std.sys.IoError { kind: .Invalid, .. } => fail Issue { line, message: "Expected regular file (2 MiB maximum)" },
@@ -212,9 +298,9 @@ fn Machine.fs_data(mut vm: Machine, move bytes: Vec<u8>, utf8: bool, line: u64) 
     result
 }
 
-priv fn Machine.fs_entry(mut vm: Machine, move data: Record, kind: std.sys.FileKind, line: u64) -> Value fails { Issue } {
+priv fn Machine.fs_entry(mut vm: Machine, move data: Record, kind: std.sys.FileKind, tag: str, line: u64) -> Value fails { Issue } {
     let value = vm.record(Kind.Object, move data, line)?
-    value.text = "dirent"
+    value.text = tag.clone()
     value.scope = match kind { .File => 1, .Dir => 2, .Symlink => 3, _ => 0 }
     value
 }
@@ -226,26 +312,448 @@ fn Machine.fs_stat(mut vm: Machine, kind: std.sys.FileKind, size: u64, mode: u64
     data.append_field("mtimeMs", number(ns.to_f64() / 1000000.0))
     vm.identity += 1
     data.append_field("mtime", Value { kind: Kind.Date, index: vm.identity, number: (ns / 1000000).to_f64() })
-    vm.fs_entry(move data, kind, line)?
+    vm.fs_entry(move data, kind, "stats", line)?
+}
+
+fn Machine.fs_dirent(mut vm: Machine, parent: str, name: str, kind: std.sys.FileKind, line: u64) -> Value fails { Issue } {
+    vm.charge(parent.len() + name.len(), line)?
+    let data = Record {}
+    data.append_field("name", string(name))
+    data.append_field("parentPath", string(parent))
+    vm.fs_entry(move data, kind, "dirent", line)?
+}
+
+priv fn Machine.fs_buffer_name(mut vm: Machine, name: str, line: u64) -> Value fails { Issue } {
+    let bytes = Vec.with_capacity<u8>(name.len())
+    for i in 0..name.len() { bytes.push(name.byte(i)) }
+    vm.fs_data(move bytes, false, line)?
 }
 
 // Preserve symlink identity and return entries in name order.
 fn Machine.fs_listing(mut vm: Machine, path: str, move entries: Vec<std.sys.DirEntry>, typed: bool, line: u64) -> Value fails { Issue } {
-    if entries.len() > 16384 { fail Issue { line, message: "Directory entry limit exceeded" } }
-    vm.spend_steps(entries.len() * (65 - entries.len().leading_zeros()), line)?
-    entries.sort_by { a, b => a.name.cmp(b.name) }
+    vm.fs_listing_ext(path, move entries, typed, line, false)?
+}
+
+priv fn Machine.fs_listing_ext(mut vm: Machine, path: str, move entries: Vec<std.sys.DirEntry>, typed: bool, line: u64, as_buffer: bool) -> Value fails { Issue } {
+    vm.fs_sort(mut entries, line)?
     let result = vm.data_array(entries.len(), line)?
     for entry in entries {
-        vm.charge(entry.name.len(), line)?
-        let value = string(entry.name)
-        if typed {
-            vm.charge(path.len(), line)?
-            let data = Record {}
-            data.append_field("name", value)
-            data.append_field("parentPath", string(path))
-            value = vm.fs_entry(move data, entry.kind, line)?
+        let value = if typed {
+            let dirent = vm.fs_dirent(path, entry.name, entry.kind, line)?
+            if as_buffer {
+                let buf = vm.fs_buffer_name(entry.name, line)?
+                vm.heap[dirent.index].set_field("name", buf)
+            }
+            dirent
+        } else if as_buffer {
+            vm.fs_buffer_name(entry.name, line)?
+        } else {
+            vm.charge(entry.name.len(), line)?
+            string(entry.name)
         }
         vm.heap[result.index].items.push(value)
     }
     result
+}
+
+fn Machine.fs_sort(mut vm: Machine, mut entries: Vec<std.sys.DirEntry>, line: u64) fails { Issue } {
+    if entries.len() > 16384 { fail Issue { line, message: "Directory entry limit exceeded" } }
+    vm.spend_steps(entries.len() * (65 - entries.len().leading_zeros()), line)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+}
+
+priv fn fs_join_rel(rel: str, name: str) -> str {
+    if rel.is_empty() { name.clone() } else { "$rel/$name" }
+}
+
+priv fn fs_parent_display(root: str, rel: str) -> str {
+    if rel.is_empty() { return root.clone() }
+    if root == "." { return rel.clone() }
+    if root.ends_with("/") { "$root$rel" } else { "$root/$rel" }
+}
+
+priv fn fs_join_host(root: str, rel: str) -> str {
+    if rel.is_empty() { return root.clone() }
+    if root == "." { return rel.clone() }
+    if root.ends_with("/") { "$root$rel" } else { "$root/$rel" }
+}
+
+// Validate a host path stays within the project root without crossing symlinks.
+priv fn Machine.fs_host_sandbox(mut vm: Machine, op: str, path: str, line: u64) -> str needs { std.sys.Fs } fails { Issue } {
+    if path.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+    if path.contains("\0") || path.contains("\\") { fail vm.fs_error(op, path, line, "EACCES")? }
+    let project_root = posix_absolute(".", line)?
+    let abs = posix_absolute(path, line)?
+    let rel_from_root = ""
+    if project_root == "/" {
+        if path.starts_with("/") { fail vm.fs_error(op, path, line, "EACCES")? }
+        for part in path.split("/") {
+            if part == ".." { fail vm.fs_error(op, path, line, "EACCES")? }
+        }
+        rel_from_root = path.clone()
+    } else if abs == project_root {
+        rel_from_root = ""
+    } else if abs.starts_with("$project_root/") {
+        rel_from_root = abs[project_root.len() + 1..abs.len()].clone()
+    } else {
+        fail vm.fs_error(op, path, line, "EACCES")?
+    }
+    let check = "."
+    for part in rel_from_root.split("/") {
+        if part.is_empty() || part == "." { continue }
+        check = if check == "." { part.clone() } else { "$check/$part" }
+        vm.spend_steps(check.len() + 1, line)?
+        let stat = try { std.sys.Fs.lstat(check)? } catch {
+            std.sys.IoError { kind, .. } => fail vm.fs_error(op, path, line, fs_code(kind))?,
+        }
+        if stat.kind == .Symlink { fail vm.fs_error(op, path, line, "EACCES")? }
+        if stat.kind != .Dir { fail vm.fs_error(op, path, line, "ENOTDIR")? }
+    }
+    if rel_from_root.is_empty() { "." } else { rel_from_root }
+}
+
+priv struct WalkDir {
+    rel: str,
+    depth: u64 = 0,
+}
+
+priv fn Machine.fs_readdir_recursive(mut vm: Machine, path: str, key: str, opts: FsOptions, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if opts.as_buffer && !opts.typed {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string. Received an instance of Buffer")?
+    }
+    let virtual = !key.is_empty()
+    let host_root = ""
+    if virtual {
+        if vm.temp_fs.files.is_empty() { let _ = vm.home_directory(line)? }
+        let .Some(entry) = vm.temp_fs.files.get_view(key) else {
+            fail vm.fs_error("readdir", path, line, fs_temp_parent_error(vm.temp_fs, key))?
+        }
+        if entry.kind != .Dir { fail vm.fs_error("readdir", path, line, "ENOTDIR")? }
+    } else {
+        host_root = vm.fs_host_sandbox("readdir", path, line)?
+    }
+    let result = vm.data_array(0, line)?
+    let stack: Vec<WalkDir> = [WalkDir { rel: "", depth: 0 }]
+    let dirs = 0u64
+    let total = 0u64
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? break
+        dirs += 1
+        if cur.depth > 48 || dirs > 1024 {
+            fail Issue { line, message: "Directory traversal limit exceeded" }
+        }
+        let entries = if virtual {
+            if cur.rel.is_empty() {
+                if key.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+                vm.temp_entries(key, line)?
+            } else {
+                let vpath = "$key/${cur.rel}"
+                if vpath.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+                vm.temp_entries(vpath, line)?
+            }
+        } else {
+            let hpath = fs_join_host(host_root, cur.rel)
+            if hpath.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+            let stat = try { std.sys.Fs.lstat(hpath)? } catch {
+                std.sys.IoError { kind, .. } => fail vm.fs_error("readdir", path, line, fs_code(kind))?,
+            }
+            if stat.kind == .Symlink { continue }
+            if stat.kind != .Dir { continue }
+            try { std.sys.Fs.list(hpath)? } catch {
+                std.sys.IoError { kind, .. } => fail vm.fs_error("readdir", path, line, fs_code(kind))?,
+            }
+        }
+        total += entries.len()
+        if total > 16384 { fail Issue { line, message: "Directory entry limit exceeded" } }
+        vm.fs_sort(mut entries, line)?
+        let parent_disp = fs_parent_display(path, cur.rel)
+        let children: Vec<WalkDir> = []
+        for entry in entries {
+            let child_rel = fs_join_rel(cur.rel, entry.name)
+            if path.len() + child_rel.len() + 1 > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+            vm.charge(64 + child_rel.len(), line)?
+            let value = if opts.typed {
+                let dirent = vm.fs_dirent(parent_disp, entry.name, entry.kind, line)?
+                if opts.as_buffer {
+                    let buf = vm.fs_buffer_name(entry.name, line)?
+                    vm.heap[dirent.index].set_field("name", buf)
+                }
+                dirent
+            } else {
+                string(child_rel)
+            }
+            vm.heap[result.index].items.push(value)
+            // Never recurse into symlinks (emit them as leaves only).
+            if entry.kind == .Dir {
+                if cur.depth + 1 > 48 { fail Issue { line, message: "Directory traversal limit exceeded" } }
+                children.push(WalkDir { rel: child_rel, depth: cur.depth + 1 })
+            }
+        }
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i].clone())
+        }
+    }
+    result
+}
+
+priv fn fs_opendir_options(vm: Machine, input: Value, line: u64) -> FsOptions fails { Issue } {
+    let opts = FsOptions {}
+    if input.nullish() { return opts }
+    if input.kind == Kind.String && (input.text is "utf8" | "utf-8" | "UTF8" | "UTF-8") {
+        opts.utf8 = true
+        return opts
+    }
+    if input.kind == Kind.Object {
+        for prop in vm.heap[input.index].properties {
+            let v = prop.value
+            if !prop.accessor {
+                if prop.name == "encoding" && (v.nullish() || (v.kind == Kind.String && (v.text is "utf8" | "utf-8" | "UTF8" | "UTF-8"))) {
+                    opts.utf8 = !v.nullish()
+                    continue
+                }
+                if prop.name == "bufferSize" && v.kind == Kind.Number && v.number.is_finite() && v.number >= 1.0 && v.number.trunc() == v.number {
+                    continue
+                }
+                if prop.name == "recursive" && v.kind == Kind.Boolean && !v.truth() { continue }
+            }
+            fail Issue { line, message: "Unsupported opendir option '${prop.name}'" }
+        }
+        return opts
+    }
+    fail Issue { line, message: "Unsupported opendir options" }
+}
+
+priv fn Machine.fs_opendir(mut vm: Machine, args: Vec<Value>, line: u64, mode: FsMode) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || args.len() > 2 {
+        fail Issue { line, message: "Unsupported opendir arguments" }
+    }
+    let _ = fs_opendir_options(vm, if args.len() > 1 { args[1].clone() } else { Value {} }, line)?
+    let path = vm.fs_path(args[0], line)?
+    let key = vm.temp_path("opendir", path, line)?
+    if mode == .Callback && key.is_empty() { fail vm.fs_error("opendir", path, line, "EACCES")? }
+    let entries = if !key.is_empty() {
+        if vm.temp_fs.files.is_empty() { let _ = vm.home_directory(line)? }
+        let .Some(entry) = vm.temp_fs.files.get_view(key) else {
+            fail vm.fs_error("opendir", path, line, fs_temp_parent_error(vm.temp_fs, key))?
+        }
+        if entry.kind != .Dir { fail vm.fs_error("opendir", path, line, "ENOTDIR")? }
+        vm.temp_entries(key, line)?
+    } else {
+        let host_path = vm.fs_host_sandbox("opendir", path, line)?
+        try { std.sys.Fs.list(host_path)? } catch {
+            std.sys.IoError { kind, .. } => fail vm.fs_error("opendir", path, line, fs_code(kind))?,
+        }
+    }
+    vm.fs_sort(mut entries, line)?
+    let dirents = vm.data_array(entries.len(), line)?
+    for entry in entries {
+        let dirent = vm.fs_dirent(path, entry.name, entry.kind, line)?
+        vm.heap[dirents.index].items.push(dirent)
+    }
+    let dir = vm.record(Kind.Object, Record { items: [boolean(false), number(0.0), string(path), dirents] }, line)?
+    let idx = dir.index
+    dir.text = "node.fs.Dir"
+    vm.heap[idx].append_field("path", string(path))
+    vm.heap[idx].append_field("readSync", builtin("node.fs.dir.readSync:$idx"))
+    vm.heap[idx].append_field("read", builtin("node.fs.dir.read:$idx"))
+    vm.heap[idx].append_field("closeSync", builtin("node.fs.dir.closeSync:$idx"))
+    vm.heap[idx].append_field("close", builtin("node.fs.dir.close:$idx"))
+    vm.heap[idx].append_field(async_iterator_key(line)?, builtin("node.fs.dir.asyncIterator:$idx"))
+    if vm.prior_heap > 0 { vm.escaped = true }
+    dir
+}
+
+priv fn Machine.fs_dir_closed_error(mut vm: Machine, line: u64) -> Issue fails { Issue } {
+    vm.node_error(line, "ERR_DIR_CLOSED", "Directory handle was closed", "Error")?
+}
+
+priv fn Machine.fs_dir_read_entry(mut vm: Machine, dir_idx: u64, line: u64) -> Value fails { Issue } {
+    if vm.heap[dir_idx].items[0].truth() { fail vm.fs_dir_closed_error(line)? }
+    let cursor = vm.heap[dir_idx].items[1].number.to_u64()
+    let arr_idx = vm.heap[dir_idx].items[3].index
+    if cursor >= vm.heap[arr_idx].items.len() { return Value { kind: Kind.Null } }
+    let entry = vm.heap[arr_idx].items[cursor].clone()
+    vm.heap[dir_idx].items[1] = number((cursor + 1).to_f64())
+    if dir_idx < vm.prior_heap { vm.escaped = true }
+    entry
+}
+
+priv fn Machine.fs_dir_close_handle(mut vm: Machine, dir_idx: u64, line: u64) fails { Issue } {
+    if vm.heap[dir_idx].items[0].truth() { fail vm.fs_dir_closed_error(line)? }
+    vm.heap[dir_idx].items[0] = boolean(true)
+    let arr_idx = vm.heap[dir_idx].items[3].index
+    vm.heap[arr_idx].items.clear()
+    if dir_idx < vm.prior_heap { vm.escaped = true }
+}
+
+priv fn Machine.fs_dir_iter_result(mut vm: Machine, value: Value, done: bool, line: u64) -> Value fails { Issue } {
+    let data = Record {}
+    data.append_field("value", value.clone())
+    data.append_field("done", boolean(done))
+    vm.record(Kind.Object, move data, line)?
+}
+
+fn Machine.fs_dir_async_iterator(mut vm: Machine, source: Value, line: u64) -> Value fails { Issue } {
+    let dir_idx = source.index
+    let it = vm.record(Kind.Object, Record { items: [number(dir_idx.to_f64())] }, line)?
+    let it_idx = it.index
+    it.text = "node.fs.DirIterator"
+    it.scope = dir_idx
+    vm.heap[it_idx].append_field("next", builtin("node.fs.dir.iterNext:$dir_idx"))
+    vm.heap[it_idx].append_field("return", builtin("node.fs.dir.iterReturn:$dir_idx"))
+    vm.heap[it_idx].append_field(async_iterator_key(line)?, builtin("node.fs.dir.iterSelf:$it_idx"))
+    if vm.prior_heap > 0 { vm.escaped = true }
+    it
+}
+
+fn Machine.fs_dir_iter_request(mut vm: Machine, source: Value, name: str, value: Value, line: u64) -> Value fails { Issue } {
+    let dir_idx = source.scope
+    if name == "return" {
+        if !vm.heap[dir_idx].items[0].truth() {
+            vm.fs_dir_close_handle(dir_idx, line)?
+        }
+        return vm.bun_promise(vm.fs_dir_iter_result(value, true, line)?, false, line)?
+    }
+    if name == "throw" {
+        return vm.bun_promise(value, true, line)?
+    }
+    if vm.heap[dir_idx].items[0].truth() {
+        let err = vm.fs_dir_closed_error(line)?
+        return vm.bun_promise(err.value ?? string(err.message), true, line)?
+    }
+    let entry = vm.fs_dir_read_entry(dir_idx, line)?
+    if entry.kind == Kind.Null {
+        vm.fs_dir_close_handle(dir_idx, line)?
+        return vm.bun_promise(vm.fs_dir_iter_result(Value {}, true, line)?, false, line)?
+    }
+    vm.bun_promise(vm.fs_dir_iter_result(entry, false, line)?, false, line)?
+}
+
+fn Machine.fs_dir_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let rest = name["node.fs.dir.".len()..name.len()]
+    let colon = rest.find(":") ?? fail Issue { line, message: "Invalid Dir method '$name'" }
+    let op = rest[0..colon].clone()
+    let handle_idx = std.num.parse_u64(rest[colon + 1..rest.len()]) ?? fail Issue { line, message: "Invalid Dir handle index" }
+    if op == "iterSelf" {
+        if handle_idx >= vm.heap.len() || vm.heap[handle_idx].items.len() != 1 || vm.heap[handle_idx].items[0].kind != Kind.Number {
+            fail Issue { line, message: "Invalid Dir iterator handle" }
+        }
+        let dir_idx = vm.heap[handle_idx].items[0].number.to_u64()
+        return Value { kind: Kind.Object, index: handle_idx, scope: dir_idx, text: "node.fs.DirIterator" }
+    }
+    let dir_idx = handle_idx
+    if dir_idx >= vm.heap.len() || vm.heap[dir_idx].items.len() != 4 ||
+        vm.heap[dir_idx].items[2].kind != Kind.String || vm.heap[dir_idx].items[3].kind != Kind.Array {
+        fail Issue { line, message: "Invalid Dir handle" }
+    }
+    if op == "readSync" { return vm.fs_dir_read_entry(dir_idx, line)? }
+    if op == "closeSync" {
+        vm.fs_dir_close_handle(dir_idx, line)?
+        return Value {}
+    }
+    if op == "read" {
+        let entry = try { vm.fs_dir_read_entry(dir_idx, line)? } catch {
+            Issue { thrown: true, value: .Some(error), .. } => return vm.bun_promise(error, true, line)?,
+            _ => ?,
+        }
+        return vm.bun_promise(entry, false, line)?
+    }
+    if op == "close" {
+        try { vm.fs_dir_close_handle(dir_idx, line)? } catch {
+            Issue { thrown: true, value: .Some(error), .. } => return vm.bun_promise(error, true, line)?,
+            _ => ?,
+        }
+        return vm.bun_promise(Value {}, false, line)?
+    }
+    if op == "asyncIterator" {
+        return vm.fs_dir_async_iterator(Value { kind: Kind.Object, index: dir_idx, text: "node.fs.Dir" }, line)?
+    }
+    if op == "iterNext" {
+        return vm.fs_dir_iter_request(Value { kind: Kind.Iterator, scope: dir_idx, text: "node.fs.DirIterator" }, "next", Value {}, line)?
+    }
+    if op == "iterReturn" {
+        let val = if args.is_empty() { Value {} } else { args[0].clone() }
+        return vm.fs_dir_iter_request(Value { kind: Kind.Iterator, scope: dir_idx, text: "node.fs.DirIterator" }, "return", val, line)?
+    }
+    fail Issue { line, message: "Unsupported Dir method '$op'" }
+}
+
+priv fn Machine.fs_copy_file(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() < 2 { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected source and destination paths")? }
+    if args.len() > 3 { fail Issue { line, message: "Unsupported copyFile arguments" } }
+    let src = vm.fs_path(args[0], line)?
+    let dest = vm.fs_path(args[1], line)?
+    let flags = 0u64
+    if args.len() == 3 && !args[2].nullish() {
+        if args[2].kind != Kind.Number {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "mode must be int32 or null/undefined")?
+        }
+        let n = args[2].number
+        if !n.is_finite() || n.trunc() != n || n < 0.0 || n > 7.0 {
+            fail vm.node_error(line, "ERR_OUT_OF_RANGE", "mode is out of range: >= 0 && <= 7", "RangeError")?
+        }
+        flags = n.to_u64()
+    }
+    if dest.ends_with("/.") || dest.ends_with("/..") {
+        fail vm.fs_error("copyFile", src, line, "EINVAL", dest)?
+    }
+    let src_key = vm.temp_path("copyFile", src, line)?
+    let dest_key = vm.temp_path("copyFile", dest, line)?
+    if dest_key.is_empty() {
+        fail vm.fs_error("copyFile", src, line, "EACCES", dest)?
+    }
+    if vm.temp_fs.files.is_empty() { let _ = vm.home_directory(line)? }
+    let bytes: Vec<u8> = if !src_key.is_empty() {
+        let .Some(entry) = vm.temp_fs.files.get_view(src_key) else {
+            fail vm.fs_error("copyFile", src, line, fs_temp_parent_error(vm.temp_fs, src_key), dest)?
+        }
+        let is_dir = entry.kind == .Dir
+        if !is_dir && (src.ends_with("/") || src.ends_with("/.")) {
+            fail vm.fs_error("copyFile", src, line, "ENOTDIR", dest)?
+        }
+        if is_dir { fail vm.fs_error("copyFile", src, line, "EISDIR", dest)? }
+        let size = entry.data.len()
+        vm.spend_steps(size, line)?
+        entry.data.clone()
+    } else {
+        try {
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(src))?
+            if st.kind == .Dir { fail vm.fs_error("copyFile", src, line, "EISDIR", dest)? }
+            if st.kind != .File { fail vm.fs_error("copyFile", src, line, "EINVAL", dest)? }
+            let data = std.sys.Fs.read_regular_bounded(src, 2097152)?
+            std.bytes.Bytes.into_vec(move data)
+        } catch {
+            std.sys.IoError { kind, .. } => fail vm.fs_error("copyFile", src, line, fs_code(kind), dest)?,
+            _ => ?,
+        }
+    }
+    if (flags & 4) != 0 {
+        fail vm.fs_error("copyFile", src, line, "ENOSYS", dest)?
+    }
+    if dest.ends_with("/") {
+        fail vm.fs_error("copyFile", src, line, "EISDIR", dest)?
+    }
+    let parent = node_dirname(dest_key)
+    let is_root = dest_key == fs_tmpdir() || dest_key == "/tmp/bloodjs-home"
+    if !is_root {
+        if vm.temp_fs.files.get_view(parent) is .Some(pentry) {
+            if pentry.kind != .Dir { fail vm.fs_error("copyFile", src, line, "ENOTDIR", dest)? }
+        } else {
+            fail vm.fs_error("copyFile", src, line, fs_temp_parent_error(vm.temp_fs, dest_key), dest)?
+        }
+    }
+    if vm.temp_fs.files.get_view(dest_key) is .Some(dentry) {
+        if dentry.kind == .Dir { fail vm.fs_error("copyFile", src, line, "EISDIR", dest)? }
+        if (flags & 1) != 0 { fail vm.fs_error("copyFile", src, line, "EEXIST", dest)? }
+    }
+    if !src_key.is_empty() && src_key == dest_key { return Value {} }
+    if bytes.len() > 2097152 { fail Issue { line, message: "Temporary file exceeds 2 MiB maximum" } }
+    let payload = vm.fs_data(move bytes, false, line)?
+    let request = TempRequest {
+        op: "writeFile", path: dest, key: dest_key, dest: "", target: "",
+        opts: FsOptions { exclusive: (flags & 1) != 0 }, line,
+    }
+    vm.temp_call(request, [args[1].clone(), payload])?
 }

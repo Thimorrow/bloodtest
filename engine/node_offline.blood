@@ -1,0 +1,500 @@
+namespace bloodjs
+
+// Per-realm, never process-wide. The corresponding records can outlive
+// a test callback, just like module.exports.
+struct OfflineState {
+    modules: Map<str, Value> = Map.new(),
+    channels: Map<str, Value> = Map.new(),
+    start: u64 = 0,
+    entries: Vec<Value> = [],
+    observers: Vec<Value> = [],
+    jobs: bool = false,
+    jobs_only: bool = false,
+}
+
+// Standalone scripts with offline jobs use the same suspended frames as
+// Vitest. Other test adapters keep their own callback restrictions.
+fn Machine.resumable_jobs(vm: Machine) -> bool { vm.vitest || !vm.testing }
+
+fn offline_module(source: str) -> str {
+    let name = if source.starts_with("node:") { source[5..source.len()] } else { source }
+    if name is "tty" | "punycode" | "constants" | "perf_hooks" | "diagnostics_channel" | "worker_threads" | "console" | "timers" | "timers/promises" {
+        return name.clone()
+    }
+    ""
+}
+
+priv fn offline_exports(name: str) -> Vec<str> {
+    match name {
+        "module" => ["createRequire"],
+        "tty" => ["isatty", "ReadStream", "WriteStream"],
+        "punycode" => ["version", "ucs2", "encode", "decode", "toASCII", "toUnicode"],
+        "perf_hooks" => ["performance", "PerformanceObserver"],
+        "diagnostics_channel" => ["channel", "hasSubscribers", "subscribe", "unsubscribe", "Channel", "tracingChannel"],
+        "worker_threads" => ["isMainThread", "threadId", "parentPort", "workerData", "SHARE_ENV", "MessageChannel", "MessagePort", "Worker", "markAsUncloneable"],
+        "console" => ["Console", "log", "info", "debug", "warn", "error", "dir", "table", "trace", "assert", "count", "countReset", "time", "timeEnd", "timeLog", "group", "groupCollapsed", "groupEnd", "clear"],
+        "timers" => ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "active", "unenroll", "enroll", "promises"],
+        "timers/promises" => ["setTimeout", "setImmediate", "scheduler"],
+        _ => [],
+    }
+}
+
+fn offline_export(module: str, name: str) -> bool {
+    if name is "*" | "default" { return true }
+    if module == "constants" { return node_constant(name) }
+    offline_exports(module).contains(name)
+}
+
+fn offline_arg(args: Vec<Value>, i: u64) -> Value {
+    if i < args.len() { args[i].clone() } else { Value {} }
+}
+
+fn Value.host_callable(v: Value) -> bool {
+    v.callable() || (v.kind == Kind.Builtin && !host_object(v.text))
+}
+
+fn Record.offline_methods(mut data: Record, owner: str, methods: Vec<str>) {
+    for name in methods {
+        data.properties.push(Property { name: name.clone(), value: builtin("offline.$owner.$name"), enumerable: false })
+    }
+}
+
+fn Machine.offline_object(mut vm: Machine, name: str, move data: Record, line: u64) -> Value fails { Issue } {
+    let object = vm.record(Kind.Object, move data, line)?
+    object.text = "offline.$name"
+    object
+}
+
+fn Machine.offline_import(mut vm: Machine, source: str, key: str, line: u64) -> Value fails { Issue } {
+    let module = offline_module(source)
+    let cache = if key == "*" { "$module.*" } else { module.clone() }
+    if vm.offline.modules.get_cloned(cache) is .Some(value) {
+        if key is "default" | "*" { return value }
+        return vm.member(value, key, line)?
+    }
+    let data = Record {}
+    if key == "*" {
+        let api = vm.offline_import(source, "default", line)?
+        for prop in vm.heap[api.index].properties { data.append_field(prop.name, prop.value.clone()) }
+        data.append_field("default", api)
+        data.frozen = true
+    } else if module == "constants" { data = node_constants() }
+    else {
+        for name in offline_exports(module) {
+            let item = if module == "console" {
+                if name == "Console" { builtin("offline.Console") } else { builtin("offline.console.$name") }
+            } else if module == "timers" {
+                if name == "promises" { vm.offline_import("node:timers/promises", "default", line)? }
+                else { builtin("offline.timers.$name") }
+            } else if module == "timers/promises" {
+                if name == "scheduler" {
+                    let sched = Record {}
+                    sched.append_field("wait", builtin("offline.timers.scheduler.wait"))
+                    sched.append_field("yield", builtin("offline.timers.scheduler.yield"))
+                    vm.record(Kind.Object, move sched, line)?
+                } else { builtin("offline.timers.promises.$name") }
+            } else { match name {
+                "performance" => vm.read(0, "performance", line)?,
+                "version" => string("2.1.0"),
+                "ucs2" => {
+                    let ucs = Record {}
+                    ucs.append_field("encode", builtin("offline.ucs2encode"))
+                    ucs.append_field("decode", builtin("offline.ucs2decode"))
+                    vm.record(Kind.Object, move ucs, line)?
+                },
+                "isMainThread" => boolean(true),
+                "threadId" => number(0.0),
+                "parentPort" | "workerData" => Value { kind: Kind.Null },
+                "SHARE_ENV" => {
+                    vm.identity += 1
+                    vm.remember_symbol(Value { kind: Kind.Symbol, scope: 1, index: vm.identity, text: "nodejs.worker_threads.SHARE_ENV" }, line)?
+                },
+                _ => builtin("offline.$name"),
+            } }
+            data.append_field(name, item)
+        }
+    }
+    let value = vm.record(if key == "*" { Kind.Namespace } else { Kind.Object }, move data, line)?
+    if vm.prior_heap != 0 { vm.escaped = true }
+    vm.offline.modules.insert(cache, value.clone())
+    if key is "default" | "*" { return value }
+    vm.member(value, key, line)?
+}
+
+fn Machine.offline_globals(mut vm: Machine, p: Program, global: u64) needs { std.sys.Clock } fails { Issue } {
+    vm.define(global, "WeakRef", Slot { value: builtin("offline.WeakRef") })?
+    vm.define(global, "FinalizationRegistry", Slot { value: builtin("offline.FinalizationRegistry") })?
+    vm.define(global, "queueMicrotask", Slot { value: builtin("offline.queueMicrotask") })?
+    let perf = vm.new_performance()?
+    vm.define(global, "performance", Slot { value: perf })?
+    for m in p.modules {
+        for imp in m.imports {
+            if offline_module(imp.source) is "worker_threads" | "perf_hooks" | "diagnostics_channel" | "timers" | "timers/promises" { vm.offline.jobs = true }
+        }
+    }
+    for n in p.nodes {
+        if (!vm.testing && n.op == "linked_import") ||
+            ((n.form is .Name | .Member | .String) && n.text == "queueMicrotask") ||
+            (n.op == "call" && n.children.len() == 2 && p.nodes[n.children[1]].form == Form.String &&
+                (offline_module(p.nodes[n.children[1]].text) is "worker_threads" | "perf_hooks" | "diagnostics_channel" | "timers" | "timers/promises")) {
+            vm.offline.jobs = true
+            break
+        }
+    }
+}
+
+fn Machine.offline_construct(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    match name {
+        "offline.WeakRef" | "offline.FinalizationRegistry" => vm.weak_construct(name, args, line)?,
+        "offline.ReadStream" | "offline.WriteStream" => vm.tty_stream(name, args, line)?,
+        "offline.Channel" => vm.new_channel(offline_arg(args, 0), line)?,
+        "offline.PerformanceObserver" => vm.new_observer(args, line)?,
+        "offline.MessageChannel" => vm.message_channel(line)?,
+        "offline.Console" => vm.new_console(args, line)?,
+        "offline.net.Socket" => vm.new_net_socket(args, line)?,
+        "offline.Worker" => fail Issue { line, message: "Worker threads are unsupported in the offline BloodJS runtime" },
+        _ => fail vm.node_error(line, "", "Illegal constructor $name")?,
+    }
+}
+
+fn Machine.offline_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text
+    if name == "offline.createRequire" {
+        if args.len() == 1 && args[0].kind == Kind.String {
+            for m in p.modules {
+                if !m.path.is_empty() && args[0].text == module_href(m.path)? { return builtin("offline.require") }
+            }
+        }
+        fail Issue { line, message: "createRequire requires import.meta.url" }
+    }
+    if name == "offline.queueMicrotask" {
+        if args.is_empty() || !args[0].host_callable() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a callback")? }
+        let job = vm.record(Kind.Object, Record { items: [args[0].clone()] }, line)?
+        return vm.bun_timer(p, "bun.queueMicrotask", [Value { kind: Kind.Builtin, text: "promise.callback", index: job.index, scope: vm.async_context }], line)?
+    }
+    if name is "offline.encode" | "offline.decode" | "offline.toASCII" | "offline.toUnicode" | "offline.ucs2encode" | "offline.ucs2decode" {
+        return vm.punycode_call(p, name, args, line)?
+    }
+    if name.starts_with("offline.WeakRef.") || name.starts_with("offline.FinalizationRegistry.") { return vm.weak_call(base, name, args, line)? }
+    if name == "offline.isatty" || name.starts_with("offline.tty.") { return vm.tty_call(base, name, args, line)? }
+    if name.starts_with("offline.MessagePort.") || name == "promise.offline.message" { return vm.port_call(p, target, base, args, line)? }
+    if name.starts_with("offline.console.") { return vm.console_call(p, target, base, args, line)? }
+    if name == "offline.markAsUncloneable" {
+        if !args.is_empty() && args[0].kind == Kind.Object && vm.private_slot(args[0], "node.uncloneable").is_none() {
+            vm.add_private(args[0], "node.uncloneable", boolean(true), line)?
+        }
+        return Value {}
+    }
+    if name == "offline.net.Socket" || name.starts_with("offline.net.Socket.") {
+        return vm.net_socket_call(p, target, base, args, line)?
+    }
+    if name.starts_with("offline.timers.") || name.starts_with("promise.offline.timers.") {
+        return vm.timers_call(p, target, base, args, line)?
+    }
+    if name.starts_with("offline.performance.") || name.starts_with("offline.PerformanceObserver.") || name == "promise.offline.observe" {
+        return vm.performance_call(p, target, base, args, line)?
+    }
+    vm.diagnostics_call(p, target, base, args, line)?
+}
+
+// Offline node:timers and node:timers/promises adapters.
+// Respects vm.clock.active (fake timers) when enabled, and uses BloodJS's
+// bounded bun_timer queue otherwise.
+priv fn Machine.timers_abort_error(mut vm: Machine, reason: Value, line: u64) -> Value fails { Issue } {
+    let issue = vm.node_error(line, "ABORT_ERR", "The operation was aborted", "AbortError")?
+    let err = (issue.value ?? fail issue).clone()
+    if err.scope != 0 {
+        vm.heap[err.scope - 1].set_field("cause", reason.clone())
+    }
+    err
+}
+
+priv fn Machine.timers_validate_options(mut vm: Machine, options: Value, line: u64) -> Option<Value> fails { Issue } {
+    if options.nullish() { return .None }
+    if options.kind != Kind.Object {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be of type object")?
+    }
+    let signal = vm.member(options, "signal", line)?
+    if signal.kind == Kind.Undefined { return .None }
+    if signal.kind != Kind.AbortSignal {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options.signal\" property must be an instance of AbortSignal")?
+    }
+    .Some(signal)
+}
+
+priv fn Machine.timers_clear_id(mut vm: Machine, p: Program, id_num: Value, is_fake: bool, is_interval: bool, line: u64) fails { Issue } {
+    if id_num.kind != Kind.Number { return }
+    if is_fake {
+        if vm.clock.active {
+            let op = if is_interval { "timer.clearInterval" } else { "timer.clearTimeout" }
+            let _ = vm.virtual_timer(op, [id_num.clone()], line)?
+        }
+    } else if vm.bun.running {
+        let op = if is_interval { "bun.clearInterval" } else { "bun.clearTimeout" }
+        let _ = vm.bun_timer(p, op, [id_num.clone()], line)?
+    }
+}
+
+priv fn Machine.timers_new_handle(mut vm: Machine, id_num: Value, state: Value, is_fake: bool, is_interval: bool, is_immediate: bool, wait: f64, line: u64) -> Value fails { Issue } {
+    // items: [id_num, state, has_ref, is_fake, is_interval, is_immediate, wait]
+    let data = Record {
+        items: [id_num.clone(), state.clone(), boolean(true), boolean(is_fake), boolean(is_interval), boolean(is_immediate), number(wait)],
+    }
+    data.append_field("_destroyed", boolean(false))
+    data.append_field("_idleTimeout", number(if is_immediate { 0.0 } else { wait }))
+    let kind_name = if is_immediate { "Immediate" } else { "Timeout" }
+    let methods: Vec<str> = if is_immediate {
+        ["ref", "unref", "hasRef", "valueOf", "toString"]
+    } else {
+        ["ref", "unref", "hasRef", "refresh", "close", "valueOf", "toString"]
+    }
+    data.offline_methods("timers.handle", methods)
+    vm.offline_object("timers.$kind_name", move data, line)?
+}
+
+priv fn Machine.timers_remove_abort_listener(mut vm: Machine, signal: Value, abort_cb: Value) {
+    if signal.kind != Kind.AbortSignal { return }
+    let slot = signal.scope
+    for i in 0..vm.targets[slot].listeners.len() {
+        let l = vm.targets[slot].listeners[i]
+        if l.callback.kind == Kind.Builtin && l.callback.text == abort_cb.text && l.callback.index == abort_cb.index {
+            vm.targets[slot].listeners[i].removed = true
+        }
+    }
+}
+
+priv fn Machine.timers_schedule_cb(mut vm: Machine, p: Program, method: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() || !args[0].host_callable() {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function")?
+    }
+    let is_interval = method == "setInterval"
+    let is_immediate = method == "setImmediate"
+    let first = if is_immediate { 1u64 } else if args.len() > 1 { 2u64 } else { 1u64 }
+    let delay = if !is_immediate && args.len() > 1 && args[1].kind != Kind.Undefined { args[1].numeric(line)? } else { 0.0 }
+    let wait = if !delay.is_finite() || delay < 1.0 { 1.0 } else if delay > 2147483647.0 { 2147483647.0 } else { delay.trunc() }
+    let call_args = if first < args.len() { args.slice(first, args.len()) } else { [] }
+    // state.items: [cb, handle, active, is_interval, fired, wait, ...call_args]
+    let state_items: Vec<Value> = [args[0].clone(), Value {}, boolean(true), boolean(is_interval), number(0.0), number(wait)]
+    for a in call_args { state_items.push(a.clone()) }
+    let state = vm.record(Kind.Object, Record { items: state_items }, line)?
+    let is_fake = vm.clock.active && !is_immediate
+    let id_num = if is_fake {
+        let op = if is_interval { "timer.setInterval" } else { "timer.setTimeout" }
+        let params: Vec<Value> = [args[0].clone(), number(delay)]
+        for a in call_args { params.push(a.clone()) }
+        vm.virtual_timer(op, params, line)?
+    } else {
+        vm.start_host_jobs(line)?
+        if !vm.vitest {
+            let job = Value { kind: Kind.Builtin, text: "promise.offline.timers.fire", index: state.index, scope: vm.async_context }
+            let params: Vec<Value> = [job]
+            if !is_immediate { params.push(number(wait)) }
+            let op = if is_immediate { "bun.setImmediate" } else { "bun.setTimeout" }
+            vm.bun_timer(p, op, params, line)?
+        } else {
+            let op = if is_immediate { "bun.setImmediate" } else if is_interval { "bun.setInterval" } else { "bun.setTimeout" }
+            let params: Vec<Value> = [args[0].clone()]
+            if !is_immediate { params.push(number(wait)) }
+            for a in call_args { params.push(a.clone()) }
+            vm.bun_timer(p, op, params, line)?
+        }
+    }
+    let handle = vm.timers_new_handle(id_num, state, is_fake, is_interval, is_immediate, wait, line)?
+    vm.heap[state.index].items[1] = handle.clone()
+    handle
+}
+
+priv fn Machine.timers_clear(mut vm: Machine, p: Program, method: str, args: Vec<Value>, line: u64) fails { Issue } {
+    if args.is_empty() || args[0].nullish() { return }
+    let target = args[0]
+    let is_interval = method == "clearInterval"
+    if target.kind == Kind.Object && (target.text is "offline.timers.Timeout" | "offline.timers.Immediate") {
+        let id_num = vm.heap[target.index].items[0].clone()
+        let state = vm.heap[target.index].items[1].clone()
+        let is_fake = vm.heap[target.index].items[3].truth()
+        let state_interval = vm.heap[target.index].items[4].truth()
+        vm.heap[target.index].set_field("_destroyed", boolean(true))
+        vm.heap[state.index].items[2] = boolean(false)
+        vm.timers_clear_id(p, id_num, is_fake, is_interval || state_interval, line)?
+        return
+    }
+    if target.kind == Kind.Number {
+        vm.timers_clear_id(p, target, vm.clock.active, is_interval, line)?
+    }
+}
+
+priv fn Machine.timers_handle_call(mut vm: Machine, p: Program, method: str, base: Value, line: u64) -> Value fails { Issue } {
+    if base.kind != Kind.Object || !(base.text is "offline.timers.Timeout" | "offline.timers.Immediate") {
+        fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a timer handle")?
+    }
+    match method {
+        "ref" => { vm.heap[base.index].items[2] = boolean(true); base.clone() },
+        "unref" => { vm.heap[base.index].items[2] = boolean(false); base.clone() },
+        "hasRef" => vm.heap[base.index].items[2].clone(),
+        "valueOf" => vm.heap[base.index].items[0].clone(),
+        "toString" => string(vm.heap[base.index].items[0].display()),
+        "close" => {
+            vm.timers_clear(p, "clearTimeout", [base.clone()], line)?
+            base.clone()
+        },
+        "refresh" => {
+            if base.text != "offline.timers.Timeout" { return base.clone() }
+            let old_id = vm.heap[base.index].items[0].clone()
+            let state = vm.heap[base.index].items[1].clone()
+            let is_fake = vm.heap[base.index].items[3].truth()
+            let is_interval = vm.heap[base.index].items[4].truth()
+            let wait = vm.heap[base.index].items[6].number
+            vm.timers_clear_id(p, old_id, is_fake, is_interval, line)?
+            let cb = vm.heap[state.index].items[0].clone()
+            let call_args = if vm.heap[state.index].items.len() > 6 {
+                vm.heap[state.index].items.slice(6, vm.heap[state.index].items.len())
+            } else { [] }
+            let new_id = if is_fake {
+                let op = if is_interval { "timer.setInterval" } else { "timer.setTimeout" }
+                let params: Vec<Value> = [cb, number(wait)]
+                for a in call_args { params.push(a.clone()) }
+                vm.virtual_timer(op, params, line)?
+            } else {
+                vm.start_host_jobs(line)?
+                if !vm.vitest {
+                    let job = Value { kind: Kind.Builtin, text: "promise.offline.timers.fire", index: state.index, scope: vm.async_context }
+                    vm.bun_timer(p, "bun.setTimeout", [job, number(wait)], line)?
+                } else {
+                    let op = if is_interval { "bun.setInterval" } else { "bun.setTimeout" }
+                    let params: Vec<Value> = [cb, number(wait)]
+                    for a in call_args { params.push(a.clone()) }
+                    vm.bun_timer(p, op, params, line)?
+                }
+            }
+            vm.heap[state.index].items[2] = boolean(true)
+            vm.heap[base.index].items[0] = new_id
+            vm.heap[base.index].set_field("_destroyed", boolean(false))
+            base.clone()
+        },
+        _ => fail Issue { line, message: "Unsupported timer handle method '$method'" },
+    }
+}
+
+priv fn Machine.timers_promise(mut vm: Machine, p: Program, is_immediate: bool, delay_val: Value, value: Value, options: Value, line: u64) -> Value fails { Issue } {
+    let signal = vm.timers_validate_options(options, line)?
+    vm.start_host_jobs(line)?
+    if signal is .Some(sig) && vm.targets[sig.scope].aborted {
+        let reason = vm.targets[sig.scope].reason.clone()
+        let err = vm.timers_abort_error(reason, line)?
+        return vm.bun_promise(err, true, line)?
+    }
+    let delay = if !is_immediate && delay_val.kind != Kind.Undefined { delay_val.numeric(line)? } else { 0.0 }
+    let wait = if !delay.is_finite() || delay < 1.0 { 1.0 } else if delay > 2147483647.0 { 2147483647.0 } else { delay.trunc() }
+    let promise = vm.host_pending(line)?
+    let is_fake = vm.clock.active && !is_immediate
+    let sig_val = signal ?? Value {}
+    // state.items: [promise, id_num, active, value, is_fake, signal]
+    let state = vm.record(Kind.Object, Record { items: [promise.clone(), Value {}, boolean(true), value.clone(), boolean(is_fake), sig_val.clone()] }, line)?
+    let fire_cb = Value { kind: Kind.Builtin, text: "promise.offline.timers.pfire", index: state.index, scope: vm.async_context }
+    let id_num = if is_fake {
+        vm.virtual_timer("timer.setTimeout", [fire_cb, number(delay)], line)?
+    } else if is_immediate {
+        vm.bun_timer(p, "bun.setImmediate", [fire_cb], line)?
+    } else {
+        vm.bun_timer(p, "bun.setTimeout", [fire_cb, number(wait)], line)?
+    }
+    vm.heap[state.index].items[1] = id_num
+    if sig_val.kind == Kind.AbortSignal {
+        if vm.targets[sig_val.scope].listeners.len() >= 4096 {
+            fail Issue { line, message: "AbortSignal listener limit exceeded" }
+        }
+        let abort_cb = Value { kind: Kind.Builtin, text: "offline.timers.abort", index: state.index }
+        vm.targets[sig_val.scope].listeners.push(EventListener { name: "abort", callback: abort_cb, once: true })
+        if sig_val.index < vm.prior_heap { vm.escaped = true }
+    }
+    promise
+}
+
+fn Machine.timers_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text
+    if name == "promise.offline.timers.fire" {
+        let state = target.index
+        if !vm.heap[state].items[2].truth() { return Value {} }
+        let cb = vm.heap[state].items[0].clone()
+        let handle = vm.heap[state].items[1].clone()
+        let is_interval = vm.heap[state].items[3].truth()
+        let wait = vm.heap[state].items[5].number
+        let call_args = if vm.heap[state].items.len() > 6 {
+            vm.heap[state].items.slice(6, vm.heap[state].items.len())
+        } else { [] }
+        if is_interval {
+            let fired = vm.heap[state].items[4].number.to_u64() + 1
+            if fired > 4096 || vm.bun.events.timers.len() >= 4096 {
+                fail Issue { line, message: "Too many pending Bun timers" }
+            }
+            vm.heap[state].items[4] = number(fired.to_f64())
+            let next_id = vm.bun_timer(p, "bun.setTimeout", [target.clone(), number(wait)], line)?
+            vm.heap[handle.index].items[0] = next_id
+        } else {
+            vm.heap[state].items[2] = boolean(false)
+            vm.heap[handle.index].set_field("_destroyed", boolean(true))
+        }
+        let _ = try { vm.in_context(p, target.scope, cb, call_args, line)? } catch {
+            Issue { thrown: true, message, .. } => fail Issue { line, message: "Uncaught async callback exception: $message" },
+            _ => ?,
+        }
+        return Value {}
+    }
+    if name == "promise.offline.timers.pfire" {
+        let state = target.index
+        if !vm.heap[state].items[2].truth() { return Value {} }
+        vm.heap[state].items[2] = boolean(false)
+        let promise = vm.heap[state].items[0].clone()
+        let value = vm.heap[state].items[3].clone()
+        let sig_val = vm.heap[state].items[5].clone()
+        if sig_val.kind == Kind.AbortSignal {
+            vm.timers_remove_abort_listener(sig_val, Value { kind: Kind.Builtin, text: "offline.timers.abort", index: state })
+        }
+        vm.bun_settle(p, promise.index, value, false, line)?
+        return Value {}
+    }
+    if name == "offline.timers.abort" {
+        let state = target.index
+        if !vm.heap[state].items[2].truth() { return Value {} }
+        vm.heap[state].items[2] = boolean(false)
+        let promise = vm.heap[state].items[0].clone()
+        let id_num = vm.heap[state].items[1].clone()
+        let is_fake = vm.heap[state].items[4].truth()
+        let sig_val = vm.heap[state].items[5].clone()
+        vm.timers_clear_id(p, id_num, is_fake, false, line)?
+        let reason = if sig_val.kind == Kind.AbortSignal { vm.targets[sig_val.scope].reason.clone() } else { Value {} }
+        let err = vm.timers_abort_error(reason, line)?
+        vm.bun_settle(p, promise.index, err, true, line)?
+        return Value {}
+    }
+    if name.starts_with("offline.timers.handle.") {
+        return vm.timers_handle_call(p, name["offline.timers.handle.".len()..], base, line)?
+    }
+    match name {
+        "offline.timers.setTimeout" => vm.timers_schedule_cb(p, "setTimeout", args, line)?,
+        "offline.timers.setInterval" => vm.timers_schedule_cb(p, "setInterval", args, line)?,
+        "offline.timers.setImmediate" => vm.timers_schedule_cb(p, "setImmediate", args, line)?,
+        "offline.timers.clearTimeout" => { vm.timers_clear(p, "clearTimeout", args, line)?; Value {} },
+        "offline.timers.clearInterval" => { vm.timers_clear(p, "clearInterval", args, line)?; Value {} },
+        "offline.timers.clearImmediate" => { vm.timers_clear(p, "clearImmediate", args, line)?; Value {} },
+        "offline.timers.enroll" => {
+            if args.len() >= 2 && args[0].kind == Kind.Object {
+                let ms = args[1].numeric(line)?
+                vm.heap[args[0].index].set_field("_idleTimeout", number(ms))
+            }
+            Value {}
+        },
+        "offline.timers.unenroll" => {
+            if !args.is_empty() && args[0].kind == Kind.Object {
+                vm.heap[args[0].index].set_field("_idleTimeout", number(-1.0))
+            }
+            Value {}
+        },
+        "offline.timers.active" => Value {},
+        "offline.timers.promises.setTimeout" => vm.timers_promise(p, false, offline_arg(args, 0), offline_arg(args, 1), offline_arg(args, 2), line)?,
+        "offline.timers.promises.setImmediate" => vm.timers_promise(p, true, Value {}, offline_arg(args, 0), offline_arg(args, 1), line)?,
+        "offline.timers.scheduler.wait" => vm.timers_promise(p, false, offline_arg(args, 0), Value {}, offline_arg(args, 1), line)?,
+        "offline.timers.scheduler.yield" => vm.timers_promise(p, true, Value {}, Value {}, Value {}, line)?,
+        _ => fail Issue { line, message: "Unsupported timers call '$name'" },
+    }
+}

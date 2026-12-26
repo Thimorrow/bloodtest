@@ -1,0 +1,168 @@
+namespace bloodjs
+
+// Track the origin of immutable bindings without rewriting user code.
+// A file or require carries the node that specifies its base. The VM checks
+// the actual directory again, so mutable import.meta.url cannot redirect it.
+@derive(Copy)
+priv enum RequireRef { Other, Module, Factory, ToPath, Url, File(u64), Require(u64), Resolve(u64) }
+
+priv struct RequireScan {
+    names: Map<str, RequireRef> = Map.new(),
+    saved: Vec<(str, RequireRef)> = [],
+    requests: Vec<(u64, u64, bool)> = [],
+}
+
+priv fn RequireScan.bind(mut scan: RequireScan, name: str, ref: RequireRef) {
+    scan.saved.push((name.clone(), scan.names.lookup(name) ?? .Other))
+    scan.names.insert(name.clone(), ref)
+}
+
+priv fn RequireScan.restore(mut scan: RequireScan, before: u64) {
+    while scan.saved.len() > before {
+        let (name, ref) = scan.saved.pop() ?? return
+        scan.names.insert(name, ref)
+    }
+}
+
+priv fn meta_file(nodes: Vec<Node>, n: Node) -> bool {
+    n.op == "get" && (n.text is "url" | "filename") && nodes[n.children[0]].op == "id" &&
+        nodes[n.children[0]].text == module_meta_name()
+}
+
+priv fn RequireScan.reference(scan: RequireScan, nodes: Vec<Node>, id: u64) -> RequireRef {
+    let n = nodes[id]
+    if n.op == "str" && (n.text.starts_with("/") || n.text.starts_with("file:/")) { return .File(id) }
+    if meta_file(nodes, n) { return .File(id) }
+    if n.op == "id" { return scan.names.lookup(n.text) ?? .Other }
+    if n.op == "get" {
+        let base = scan.reference(nodes, n.children[0])
+        if n.text == "createRequire" && base is .Module { return .Factory }
+        if n.text == "resolve" && base is .Require(at) { return .Resolve(at) }
+    }
+    if n.op == "construct" && n.children.len() >= 2 && scan.reference(nodes, n.children[0]) is .Url {
+        let arg = nodes[n.children[1]]
+        if n.children.len() == 2 && ((meta_file(nodes, arg)) ||
+            (arg.op == "str" && arg.text.starts_with("file:/"))) { return .File(n.children[1]) }
+        if n.children.len() == 3 && arg.op == "str" && meta_file(nodes, nodes[n.children[2]]) { return .File(id) }
+    }
+    if n.op == "call" && n.children.len() == 2 {
+        let factory = scan.reference(nodes, n.children[0])
+        if factory is .Factory | .ToPath {
+            if scan.reference(nodes, n.children[1]) is .File(at) {
+                return if factory is .Factory { .Require(at) } else { .File(at) }
+            }
+        }
+    }
+    .Other
+}
+
+priv fn RequireScan.visit(mut scan: RequireScan, nodes: Vec<Node>, id: u64) fails { Issue } {
+    let n = nodes[id]
+    let before = scan.saved.len()
+    defer { scan.restore(before) }
+    if (n.op is "if" | "ternary") && nodes[n.children[0]].op == "bool" {
+        let branch = if nodes[n.children[0]].text == "true" { 1u64 } else { 2u64 }
+        if branch < n.children.len() { scan.visit(nodes, n.children[branch])? }
+        return
+    }
+    if n.op == "block" {
+        // Hide every lexical declaration before considering initializers.
+        for child in n.children {
+            for name in move declared_names(nodes, child) { scan.bind(name, .Other) }
+        }
+        for child in n.children {
+            let decl = nodes[child]
+            if decl.op == "const" && decl.children.len() == 1 {
+                let ref = scan.reference(nodes, decl.children[0])
+                if !(ref is .Other) { scan.bind(decl.text, ref) }
+            }
+        }
+    } else if n.function_node() {
+        if !n.text.is_empty() { scan.bind(n.text, .Other) }
+        for i in 0..n.children.len() - 1 {
+            for name in move binding_names(nodes, n.children[i]) { scan.bind(name, .Other) }
+        }
+    } else if n.op == "class" && !n.text.is_empty() { scan.bind(n.text, .Other) }
+    else if n.op == "for" {
+        for name in move declared_names(nodes, n.children[0]) { scan.bind(name, .Other) }
+    } else if n.op is "for_of" | "for_in" | "for_await" {
+        for name in move binding_names(nodes, n.children[0]) { scan.bind(name, .Other) }
+    } else if n.op == "call" && n.children.len() == 2 {
+        let arg = nodes[n.children[1]]
+        if arg.form == Form.String && (arg.text.starts_with("./") || arg.text.starts_with("../")) {
+            let callee = scan.reference(nodes, n.children[0])
+            if callee is .Require(base) { scan.requests.push((base, n.children[1], false)) }
+            if callee is .Resolve(base) { scan.requests.push((base, n.children[1], true)) }
+            if scan.requests.len() > 4096 { fail Issue { line: n.line, message: "Too many createRequire requests" } }
+        }
+    }
+    for i in 0..n.children.len() {
+        let outer = scan.saved.len()
+        if n.op == "try" && i == 1 { scan.bind(n.text, .Other) }
+        scan.visit(nodes, n.children[i])?
+        scan.restore(outer)
+    }
+}
+
+priv fn static_directory(nodes: Vec<Node>, base: u64, path: str) -> Option<str> {
+    let n = nodes[base]
+    if meta_file(nodes, n) { return .Some(std.path.parent(path) ?? return .None) }
+    if n.op == "str" { return require_directory(n.text) }
+    let url = resolve_web_url(file_href(path), nodes[n.children[1]].text) ?? return .None
+    require_directory(url.text)
+}
+
+// Plan local edges only after the ESM graph is complete. A require cannot
+// change a previously linked module's format or rerun an ESM initializer.
+fn Loader.link_created_requires(mut loader: Loader) needs { std.sys.Fs } fails { Issue } {
+    let remaining = 4096u64
+    let entry_dir = std.path.parent(loader.program.modules[loader.program.modules.len() - 1].path) ?? ""
+    for i in 0..loader.program.modules.len() {
+        let m = loader.program.modules[i]
+        let enabled = for imp in m.imports {
+            if (imp.source is "node:module" | "module") && (imp.name is "createRequire" | "default") { break true }
+        } else { false }
+        if !enabled { continue }
+        loader.program.commonjs.uses_create_require = true
+        let scan = RequireScan {}
+        scan.names.insert("URL", .Url)
+        for imp in m.imports {
+            let role = RequireRef.Other
+            if imp.source is "node:module" | "module" {
+                if imp.name == "createRequire" { role = .Factory }
+                if imp.name == "default" { role = .Module }
+            }
+            if (imp.source is "url" | "node:url") && imp.name == "fileURLToPath" { role = .ToPath }
+            if (imp.source is "url" | "node:url") && imp.name == "URL" { role = .Url }
+            if imp.local == "URL" || !(role is .Other) { scan.names.insert(imp.local.clone(), role) }
+        }
+        scan.visit(loader.program.nodes, m.body)?
+        if scan.requests.is_empty() { continue }
+        if scan.requests.len() > remaining { fail Issue { line: 0, message: "Too many createRequire requests" } }
+        remaining -= scan.requests.len()
+        let path = if m.path == "<eval>" { posix_absolute("[eval1]", 0)? } else { m.path.clone() }
+        let owner = std.path.parent(path) ?? continue
+        let scope = package_scope(owner, path) ?? continue
+        let root = if scope is .Some(pkg) { pkg.dir.clone() }
+            else if !entry_dir.is_empty() && require_inside(entry_dir, owner) { entry_dir } else { owner }
+        for (base, arg, resolve) in scan.requests {
+            let .Some(dir) = static_directory(loader.program.nodes, base, path) else { continue }
+            let spec = loader.program.nodes[arg].text.clone()
+            if spec.len() > 4096 || !require_inside(root, dir) { continue }
+            let key = "$dir\0$spec"
+            if loader.program.commonjs.created.get_view(key) is .Some(prior) &&
+                (resolve || prior.body != std.u64.MAX) { continue }
+            let .Some(target) = require_relative(dir, spec, root) else { continue }
+            let entry = CreatedTarget { path: target.clone() }
+            if !resolve {
+                let .Some(.Body(body)) = loader.require_body(target, 1, root)? else { continue }
+                entry.body = body
+            }
+            loader.bytes += key.len() + target.len()
+            if loader.bytes > loader.graph_budget() {
+                fail graph_limit(path, "graph-bytes", loader.graph_budget())
+            }
+            loader.program.commonjs.created.insert(key, move entry)
+        }
+    }
+}

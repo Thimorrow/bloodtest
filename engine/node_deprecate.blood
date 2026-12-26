@@ -1,0 +1,163 @@
+namespace bloodjs
+
+// The warning state belongs to this wrapper. Only an explicit code shares
+// suppression with other wrappers, and only in the same VM.
+fn Machine.deprecated_target(mut vm: Machine, state: u64, line: u64) -> Value fails { Issue } {
+    let original = vm.heap[state].items[0].clone()
+    if vm.heap[state].items[3].truth() { return original }
+    // A throwing target (or an invalid warning) still counts as a call.
+    vm.heap[state].items[3] = boolean(true)
+    let msg = vm.heap[state].items[1]
+    let code = vm.heap[state].items[2]
+    if code.kind == Kind.String && vm.deprecation_codes.contains(code.text) { return original }
+    if !(msg.kind is .String | .Error) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"warning\" argument must be of type string or an instance of Error")?
+    }
+    let size = 96 + msg.text.len() + 2 * code.text.len()
+    vm.charge(size, line)?
+    vm.retained += size
+    if code.kind == Kind.String { vm.deprecation_codes.insert(code.text.clone(), 0) }
+    let prefix = if msg.kind == Kind.Error || code.text.is_empty() { "" } else { "[${code.text}] " }
+    let label = if msg.kind == Kind.Error { msg.error_type.name() } else { "DeprecationWarning" }
+    let warning = if msg.text.is_empty() { "$prefix$label" } else { "$prefix$label: ${msg.text}" }
+    vm.deprecations.push(warning)
+    original
+}
+
+fn Machine.deprecation_state(vm: Machine, target: Value) -> Option<u64> {
+    if target.kind == Kind.Class {
+        let ctor = vm.heap[target.index].items[1]
+        if ctor.kind == Kind.Builtin && ctor.text == "node.deprecated" { return .Some(ctor.scope) }
+    } else if (target.kind is .Function | .Builtin) && (target.text is "node.deprecated" | "deprecated_getter") {
+        return .Some(target.scope)
+    }
+    .None
+}
+
+priv fn Machine.deprecation_length(mut vm: Machine, p: Program, original: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if original.kind == Kind.Class && vm.heap[original.index].property("length").is_none() {
+        let ctor = vm.heap[original.index].items[1].clone()
+        if ctor.kind != Kind.Function { return number(0.0) }
+        return vm.read_member(p, ctor, "length", line)?
+    }
+    if original.kind == Kind.Function || original.kind == Kind.Class || vm.deprecation_state(original).is_some() {
+        let length = vm.read_member(p, original, "length", line)?
+        if original.text == "bound" && length.kind == Kind.Number {
+            let count = (vm.heap[original.scope].items.len() - 2).to_f64()
+            return number(if length.number > count { length.number - count } else { 0.0 })
+        }
+        return length
+    }
+    if original.kind == Kind.Builtin {
+        if original.error_base() { return number(1.0) }
+        if original.byte_base() || (original.text is "node.deprecate" | "node.promisify") { return vm.member(original, "length", line)? }
+        if original.text is "String" | "Boolean" | "Number" | "JSON.parse" | "JSON.stringify" {
+            return number(if original.text == "JSON.stringify" { 3.0 } else if original.text == "JSON.parse" { 2.0 } else { 1.0 })
+        }
+    }
+    number(0.0)
+}
+
+fn Machine.deprecate(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= 152 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 8
+    defer { vm.depth -= 8 }
+    let inherit = true
+    if args.len() > 3 && args[3].kind != Kind.Undefined {
+        if args[3].kind == Kind.Null { fail vm.node_error(line, "", "Cannot read modifyPrototype of null")? }
+        if args[3].kind == Kind.Object {
+            let option = vm.read_member(p, args[3], "modifyPrototype", line)?
+            inherit = option.kind == Kind.Undefined || option.truth()
+        }
+    }
+    let code = if args.len() > 2 { args[2].clone() } else { Value {} }
+    if !(code.kind is .Undefined | .String) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"code\" argument must be of type string")?
+    }
+    if args.is_empty() || !(args[0].callable() || args[0].kind == Kind.Class ||
+        (args[0].kind == Kind.Builtin && !host_object(args[0].text))) {
+        fail vm.node_error(line, "", "Expected a function to deprecate")?
+    }
+    let original = args[0]
+    let msg = if args.len() > 1 { args[1].clone() } else { Value {} }
+    vm.charge(msg.text.len() + code.text.len() + 320, line)?
+    let state = vm.record(Kind.Object, Record { items: [original.clone(), msg, code, boolean(false), boolean(inherit)] }, line)?
+    let wrapper = Value { kind: Kind.Builtin, text: "node.deprecated", scope: state.index }
+    let arity = if inherit { vm.deprecation_length(p, original, line)? } else { number(0.0) }
+    let proto = Value {}
+    let index = state.index
+    if original.kind == Kind.Class {
+        // Keep class construction on the ordinary super()/new.target path.
+        let base = if inherit { original.clone() } else { Value {} }
+        wrapper = vm.record(Kind.Class, Record { items: [base, wrapper, string("deprecated"), Value {}] }, line)?
+        index = wrapper.index
+        if inherit {
+            vm.heap[index].prototype = original.index
+            proto = vm.heap[original.index].items[3].clone()
+        }
+    } else if original.kind == Kind.Function {
+        // Retain the callable's AST for callback arity checks, with a unique
+        // function object and a separate receiver for every invocation.
+        vm.identity += 1
+        wrapper.kind = Kind.Function
+        wrapper.index = original.index
+        wrapper.number = vm.identity.to_f64()
+        vm.functions.insert(vm.identity, index)
+        if vm.prior_heap > 0 { vm.escaped = true }
+        if inherit {
+            let parent = vm.function_object(p, original, line)?
+            vm.heap[index].prototype = parent
+            proto = vm.read_member(p, original, "prototype", line)?
+        }
+    } else if inherit && (original.error_base() || original.byte_base() || vm.deprecation_state(original).is_some()) {
+        proto = vm.member(original, "prototype", line)?
+    }
+    if proto.kind == Kind.Undefined {
+        proto = vm.record(Kind.Object, Record {}, line)?
+        vm.define_data(proto, "constructor", wrapper, line, false)?
+    }
+    if original.kind == Kind.Class { vm.heap[index].items[3] = proto.clone() }
+    vm.heap[index].properties.push(Property { name: "length", value: arity, enumerable: false, writable: false })
+    vm.heap[index].properties.push(Property { name: "name", value: string("deprecated"), enumerable: false, writable: false })
+    vm.heap[index].properties.push(Property { name: "prototype", value: proto, enumerable: false, configurable: false })
+    wrapper
+}
+
+fn Machine.deprecated_apply(mut vm: Machine, p: Program, wrapper: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.deprecation_state(wrapper).is_none() { fail vm.node_error(line, "", "Invalid deprecation wrapper")? }
+    let owner = if args.is_empty() { Value {} } else { args[0].clone() }
+    let values: Vec<Value> = []
+    if args.len() > 1 {
+        if name == "node.deprecate.call" {
+            vm.charge(64 * args.len(), line)?
+            values = args.slice(1, args.len())
+        } else if !args[1].nullish() {
+            if args[1].kind != Kind.Array { fail Issue { line, message: "Expected an array of apply arguments" } }
+            vm.charge(64 * vm.heap[args[1].index].items.len(), line)?
+            values = vm.heap[args[1].index].items.clone()
+        }
+    }
+    vm.call(p, wrapper, values, line, false, owner)?
+}
+
+fn Results.report_deprecations(mut r: Results, vm: Machine, prefix: str) {
+    for warning in vm.deprecations { r.logs.push("$prefix$warning") }
+}
+
+fn Machine.print_deprecations(vm: Machine) needs { std.sys.Stdio } {
+    for warning in vm.deprecations { std.sys.Stdio.eprintln(warning) }
+}
+
+// The VM allocates native instances through its built-in constructor paths.
+// An instanceof probe must follow the same target without issuing a warning.
+fn Machine.deprecated_native(mut vm: Machine, wrapper: Value, construct: bool, line: u64) -> Value fails { Issue } {
+    let original = wrapper.clone()
+    while vm.deprecation_state(original) is .Some(state) {
+        vm.tick(line)?
+        original = if construct { vm.deprecated_target(state, line)? } else { vm.heap[state].items[0].clone() }
+        if !vm.heap[state].items[4].truth() {
+            fail Issue { line, message: "Native deprecation wrappers require prototype inheritance for construction and instanceof" }
+        }
+    }
+    original
+}

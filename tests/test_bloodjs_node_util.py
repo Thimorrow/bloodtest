@@ -212,6 +212,56 @@ class NodeUtilities(unittest.TestCase):
     def test_structures(self):
         self.run_js(STRUCTURES, 3)
 
+    def test_util_type_checks_and_shared_bindings(self):
+        self.run_js(HEADER + """
+            import types, {isDate} from "node:util/types";
+            import {types as bareTypes} from "util";
+            test("brands", () => {
+                assert.equal(types, util.types);
+                assert.equal(bareTypes, types);
+                assert.equal(isDate(new Date(0)), true);
+                assert.equal(isDate({constructor: Date}), false);
+                assert.equal(types.isRegExp(/abc/), true);
+                assert.equal(types.isUint8Array(new Uint8Array(2)), true);
+                assert.equal(types.isArrayBufferView(new DataView(new ArrayBuffer(4))), true);
+                assert.equal(types.isTypedArray(new DataView(new ArrayBuffer(4))), false);
+                assert.equal(types.isWeakSet(new WeakSet()), true);
+                assert.equal(types.isMap(new WeakMap()), false);
+                assert.equal(types.isSet(new Set()), true);
+                function check(){ return types.isArgumentsObject(arguments); }
+                assert.equal(check(1), true);
+                assert.equal(types.isArgumentsObject([]), false);
+            });
+        """, 1)
+
+    def test_webcrypto_buffer_views(self):
+        self.run_js(HEADER + """
+            import {webcrypto, subtle} from "node:crypto";
+            test("view boundaries", () => {
+                assert.equal(webcrypto, globalThis.crypto);
+                assert.equal(webcrypto.subtle, subtle);
+                const bytes = new Uint8Array([7, 0, 0, 9]);
+                const part = bytes.subarray(1, 3);
+                assert.equal(webcrypto.getRandomValues(part), part);
+                assert.equal(bytes[0], 7);
+                assert.equal(bytes[3], 9);
+                assert.equal(webcrypto.randomUUID().length, 36);
+                assert.throws(() => webcrypto.getRandomValues(new Uint8Array(65537)));
+            });
+        """, 1)
+        self.run_js("""
+            import {test, expect} from "vitest";
+            test("digest reads the view before the caller can change it", async () => {
+                const input = new Uint8Array([0,97,98,99,0]);
+                const promise = crypto.subtle.digest({name:"SHA-256"}, input.subarray(1, 4));
+                input[1] = 0;
+                const result = await promise;
+                expect(result.byteLength).toBe(32);
+                expect(new Uint8Array(result)[0]).toBe(186);
+                expect(new Uint8Array(result)[31]).toBe(173);
+            });
+        """, 1, compare=False)
+
     def test_prototypes(self):
         self.run_js(PROTOTYPES, 1)
 

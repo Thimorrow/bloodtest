@@ -6,6 +6,26 @@ fn Value.generator_iterator(value: Value) -> bool {
     value.kind == Kind.Iterator && value.text == "generator"
 }
 
+priv fn iterator_key(line: u64) -> str fails { Issue } {
+    let symbol = protocol_symbol("iterator") ?? fail Issue { line, message: "Missing Symbol.iterator" }
+    symbol.property_key(line)?
+}
+
+// Acquire a class generator once per consumer, before choosing the
+// ordinary array-like or byte-view path. Each traversal has its own cursor.
+fn Machine.class_iterator(mut vm: Machine, p: Program, source: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !source.instance() && !source.byte_instance() && source.kind != Kind.Class { return .None }
+    let method = vm.member(source, iterator_key(line)?, line)?
+    if method.kind == Kind.Undefined || (method.kind == Kind.Builtin && method.text == "collection.iterator") { return .None }
+    if method.kind != Kind.Function || !p.nodes[method.index].generator() || p.nodes[method.index].asynchronous() {
+        fail Issue { line, message: "Expected a synchronous class generator at Symbol.iterator" }
+    }
+    if vm.depth >= 152 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 8
+    defer { vm.depth -= 8 }
+    .Some(vm.call(p, method, [], line, false, source)?)
+}
+
 fn Machine.iterator_item(mut vm: Machine, p: Program, source: Value, mut cursor: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if !source.generator_iterator() { return vm.next_item(source, mut cursor, line)? }
     let item = vm.resume_generator(p, source, line)?
@@ -13,118 +33,108 @@ fn Machine.iterator_item(mut vm: Machine, p: Program, source: Value, mut cursor:
     .Some(item.value)
 }
 
-// Each iterator owns its continuation. A frame holds the statement id,
-// lexical scope and next child index. Parameters are bound at call time,
-// but none of the statements execute until the first next().
+// The iterator stores the same expression and statement frames as an
+// async function. Synchronous yield returns directly to the consumer.
+// No promise is allocated and an input promise is passed through intact.
 fn Machine.start_generator(mut vm: Machine, p: Program, body: u64, scope: u64, line: u64) -> Value fails { Issue } {
     vm.declare_block(p, body, scope)?
-    if scope >= vm.captured { vm.captured = scope + 1 }
-    let frame = Value { index: body, scope }
-    let iterator = vm.record(Kind.Iterator, Record { items: [frame] }, line)?
+    vm.captured = vm.scopes.len()
+    let task = AsyncTask {}
+    task.push("block", body, scope)
+    vm.charge(72, line)?
+    let iterator = vm.record(Kind.Iterator, Record { items: [Value {}], keys: move task.stack }, line)?
     iterator.text = "generator"
     iterator
 }
 
-priv fn Machine.generator_child(mut vm: Machine, p: Program, id: u64, parent: u64) -> Value fails { Issue } {
-    let n = p.nodes[id]
-    vm.charge(64, n.line)?
-    let scope = parent
-    if n.op == "block" && n.form != Form.PlainBlock {
-        scope = vm.enter(parent, n.line)?
-        vm.declare_block(p, id, scope)?
-    }
-    Value { index: id, scope }
-}
-
-priv fn Machine.check_generator(mut vm: Machine, index: u64, line: u64) fails { Issue } {
-    if !vm.heap[index].items.is_empty() && vm.heap[index].items[0].kind == Kind.Pending {
-        fail vm.node_error(line, "", "Generator is already running")?
-    }
-}
-
 fn Machine.resume_generator(mut vm: Machine, p: Program, iterator: Value, line: u64) -> GeneratorResult needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
-    vm.depth += 1
-    defer { vm.depth -= 1 }
+    vm.sync_generator_request(p, iterator, "next", Value {}, line)?
+}
+
+fn Machine.close_generator(mut vm: Machine, p: Program, iterator: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let _ = vm.sync_generator_request(p, iterator, "return", Value {}, line)?
+}
+
+// IteratorClose preserves an in-flight JavaScript throw, but a resource
+// failure must still stop the interpreter.
+fn Machine.close_after_throw(mut vm: Machine, p: Program, iterator: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try { vm.close_generator(p, iterator, line)? } catch {
+        Issue { thrown: true, .. } => return,
+        _ => ?,
+    }
+}
+
+fn Machine.sync_generator_request(mut vm: Machine, p: Program, iterator: Value, name: str, value: Value, line: u64) -> GeneratorResult needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !(name is "next" | "throw" | "return") { fail Issue { line, message: "Unsupported generator method '$name'" } }
     let index = iterator.index
-    vm.check_generator(index, line)?
-    if vm.heap[index].items.is_empty() { return GeneratorResult {} }
+    if vm.heap[index].items[0].kind == Kind.Pending { fail vm.node_error(line, "", "Generator is already running")? }
+    if vm.depth >= 156 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 4
+    defer { vm.depth -= 4 }
     if index < vm.prior_heap { vm.escaped = true }
-    let stack = std.mem.take(mut vm.heap[index].items)
-    vm.heap[index].items.push(Value { kind: Kind.Pending })
-    // A throw, return or exhausted body closes the iterator. Only yield
-    // replaces the running marker with a suspended continuation.
-    defer {
-        if !vm.heap[index].items.is_empty() && vm.heap[index].items[0].kind == Kind.Pending {
-            vm.heap[index].items.clear()
-        }
+    let fresh = vm.heap[index].items[0].kind == Kind.Undefined
+    vm.heap[index].items[0] = Value { kind: Kind.Pending }
+    defer { vm.heap[index].items[0] = boolean(true) }
+    let task = AsyncTask { stack: std.mem.take(mut vm.heap[index].keys) }
+    if name != "next" { task.signal = name.clone() }
+    if !fresh || name != "next" { task.value = value.clone() }
+    vm.async_drive(p, mut task, line)?
+    if task.waiting.is_some() { fail Issue { line, message: "Unexpected await in synchronous generator" } }
+    if task.signal == "throw" {
+        fail Issue { line, message: vm.render(task.value), thrown: true, value: .Some(task.value) }
     }
-    while !stack.is_empty() {
-        let frame = stack.pop() ?? fail Issue { line, message: "Missing generator frame" }
-        let n = p.nodes[frame.index]
-        let scope = frame.scope
-        vm.tick(n.line)?
-        if n.op == "block" {
-            let at = frame.number.to_u64()
-            if at == n.children.len() { continue }
-            frame.number += 1.0
-            stack.push(frame)
-            stack.push(vm.generator_child(p, n.children[at], scope)?)
-        } else if n.op == "yield" {
-            let value = if n.children.is_empty() { Value {} } else { vm.eval_node(p, n.children[0], scope)? }
-            vm.captured = vm.scopes.len()
-            vm.heap[index].items = move stack
-            return GeneratorResult { done: false, value }
-        } else if n.suspends && n.op == "if" {
-            let branch = if vm.eval_node(p, n.children[0], scope)?.truth() { 1u64 } else { 2u64 }
-            if branch < n.children.len() { stack.push(vm.generator_child(p, n.children[branch], scope)?) }
-        } else if n.suspends && n.op == "while" {
-            if vm.eval_node(p, n.children[0], scope)?.truth() {
-                stack.push(frame)
-                stack.push(vm.generator_child(p, n.children[1], scope)?)
-            }
-        } else if n.suspends && n.op == "for" {
-            let init = p.nodes[n.children[0]]
-            if frame.number == 0.0 {
-                scope = vm.enter(scope, n.line)?
-                if init.op is "let" | "const" { vm.append_local(scope, init.text, Slot { value: Value { kind: Kind.Pending } })? }
-                let _ = vm.execute(p, n.children[0], scope)?
-            }
-            if init.op == "let" && vm.captured > scope {
-                scope = vm.iteration_scope(vm.scopes[scope].parent, scope, init.text, n.line)?
-            }
-            if frame.number != 0.0 { let _ = vm.execute(p, n.children[2], scope)? }
-            if vm.eval_node(p, n.children[1], scope)?.truth() {
-                frame.number = 1.0
-                frame.scope = scope
-                stack.push(frame)
-                stack.push(vm.generator_child(p, n.children[3], scope)?)
-            }
-        } else if vm.execute(p, frame.index, scope)? is .Some(result) {
-            if !(result.kind is .Break | .Continue) { return GeneratorResult { value: result } }
-            while !stack.is_empty() {
-                let at = stack.len() - 1
-                if p.nodes[stack[at].index].op is "for" | "while" {
-                    if result.kind == Kind.Break { stack.truncate(at) }
-                    break
-                }
-                stack.truncate(at)
-            }
-        }
+    if task.signal == "yield" {
+        vm.captured = vm.scopes.len()
+        vm.heap[index].keys = move task.stack
+        return GeneratorResult { done: false, value: task.value }
     }
+    if task.signal == "return" { return GeneratorResult { value: task.value } }
     GeneratorResult {}
 }
 
+// Keep the delegate and cursor across requests. A completed delegate
+// supplies the result of yield*, including a generator's return value.
+fn Machine.sync_delegate(mut vm: Machine, p: Program, mut task: AsyncTask, step: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = p.nodes[step.index].line
+    let cursor = step.number.to_u64()
+    let source = if step.text == "sync_start" {
+        let input = task.value.clone()
+        task.value = Value {}
+        if input.kind is .Null | .Undefined | .Number | .Boolean | .Symbol | .BigInt {
+            fail vm.node_error(line, "", "Value is not iterable")?
+        }
+        if input.kind is .Map | .Set {
+            if !input.text.is_empty() { fail Issue { line, message: "Weak collections are not iterable" } }
+            vm.collection_method(input, if input.kind == Kind.Map { "entries" } else { "values" }, [], line)?
+        } else { vm.class_iterator(p, input, line)? ?? input.clone() }
+    } else { task.pop(line)? }
+    if source.generator_iterator() {
+        let request = if task.signal.is_empty() { "next" } else { task.signal.clone() }
+        let result = vm.sync_generator_request(p, source, request, task.value, line)?
+        task.value = result.value
+        if result.done {
+            if request != "return" { task.signal = "" }
+            return
+        }
+    } else {
+        if task.signal == "return" { return }
+        if task.signal == "throw" { fail vm.node_error(line, "", "The iterator does not provide a 'throw' method.")? }
+        let .Some(item) = vm.iterator_item(p, source, mut cursor, line)? else { task.value = Value {}; return }
+        task.value = item
+    }
+    task.stack.push(source)
+    task.push("sync_resume", step.index, step.scope, cursor)
+    task.signal = "yield"
+}
+
 fn Machine.generator_method(mut vm: Machine, p: Program, iterator: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let result = if name == "next" {
-        vm.resume_generator(p, iterator, line)?
-    } else if name is "return" | "throw" {
-        vm.check_generator(iterator.index, line)?
-        vm.heap[iterator.index].items.clear()
-        let value = if args.is_empty() { Value {} } else { args[0].clone() }
-        if name == "throw" { fail Issue { line, message: vm.render(value), thrown: true, value: .Some(value) } }
-        GeneratorResult { value }
-    } else { fail Issue { line, message: "Unsupported generator method '$name'" } }
+    if symbol_key(name) && name == iterator_key(line)? { return iterator.clone() }
+    let value = if args.is_empty() { Value {} } else { args[0].clone() }
+    let result = vm.sync_generator_request(p, iterator, name, value, line)?
+    vm.generator_result(move result, line)?
+}
+
+fn Machine.generator_result(mut vm: Machine, move result: GeneratorResult, line: u64) -> Value fails { Issue } {
     let data = Record {}
     data.append_field("value", result.value)
     data.append_field("done", boolean(result.done))

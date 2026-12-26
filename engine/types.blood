@@ -15,6 +15,7 @@ fn Parser.close_angle(mut p: Parser) fails { Issue } {
 // themselves be names: {type as t} imports a value, {type as as t} a type.
 fn Parser.inline_type(p: Parser) -> bool {
     let next = p.tokens[p.pos + 1]
+    if next.kind == "str" { return true }
     if next.kind != "id" { return false }
     if next.text != "as" { return true }
     let alias = p.tokens[p.pos + 2]
@@ -39,7 +40,9 @@ fn Parser.parameter_property(mut p: Parser) -> bool fails { Issue } {
 // Type syntax is consumed by the parser, never by the interpreter. Parse
 // complete terms instead of skipping to a delimiter that could be executable.
 fn Parser.type_arguments(mut p: Parser) fails { Issue } {
-    p.need("<")?
+    // Leave the second '<' in Array<<T>(v: T) => ...> for the signature.
+    if p.at("<<") { p.tokens[p.pos].text = "<" }
+    else { p.need("<")? }
     p.annotation(true)?
     while p.eat(",") {
         if p.at(">") { break }
@@ -48,11 +51,42 @@ fn Parser.type_arguments(mut p: Parser) fails { Issue } {
     p.close_angle()?
 }
 
+// A reference to a generic, mapped or inferred parameter is local to
+// its declaration. Nested scopes may reuse an already hidden name.
+fn Parser.restore_types(mut p: Parser, size: u64) {
+    while p.type_stack.len() > size {
+        let name = p.type_stack.pop() ?? return
+        let _ = p.type_locals.remove(name)
+    }
+}
+
+fn Parser.bind_type(mut p: Parser, name: str) {
+    if p.type_locals.insert(name.clone()) { p.type_stack.push(name.clone()) }
+}
+
+// A type query or computed key refers to a value. Keep this namespace
+// separate from generic parameters, using a key no identifier can spell.
+fn Parser.bind_query(mut p: Parser, name: str) {
+    if p.typed { p.bind_type("*$name") }
+}
+
+priv fn Parser.type_reference(mut p: Parser, name: str, query: bool) {
+    if query {
+        if p.type_locals.contains("*$name") { return }
+    } else {
+        if p.type_locals.contains(name) { return }
+        if name is "any" | "unknown" | "never" | "string" | "number" | "boolean" |
+                   "bigint" | "symbol" | "object" | "undefined" { return }
+    }
+    let _ = p.type_references.insert(name.clone())
+}
+
 fn Parser.type_parameters(mut p: Parser) fails { Issue } {
     if !p.eat("<") { return }
     while true {
         let _ = p.eat("const")
-        let _ = p.name()?
+        let name = p.name()?
+        p.bind_type(name)
         if p.eat("extends") { p.annotation(true)? }
         if p.eat("=") { p.annotation(true)? }
         if !p.eat(",") || p.at(">") { break }
@@ -60,44 +94,94 @@ fn Parser.type_parameters(mut p: Parser) fails { Issue } {
     p.close_angle()?
 }
 
-// A '<' in expression position can still mean less-than. Require a
-// balanced type-argument list followed by a call before consuming tokens.
-fn Parser.call_types_ahead(p: Parser) -> bool {
+// A '<' in expression position can still mean less-than. For '<<' after a
+// type name, require the inner generic signature's arrow too, so a shift
+// after an 'as' assertion stays executable.
+fn Parser.call_types_end(p: Parser, start: u64, signature: bool = false) -> u64 {
     let level = 1u64
     let records = 0u64
-    for i in p.pos + 1..p.tokens.len() {
+    for i in start + 1..p.tokens.len() {
         let token = p.tokens[i]
         if token.kind != "op" || token.template_op { continue }
         if token.text == "{" { records += 1 }
         else if token.text == "}" {
-            if records == 0 { return false }
+            if records == 0 { return 0 }
             records -= 1
-        } else if token.text == ";" && records > 0 { continue }
-        else if token.text == "<" { level += 1 }
+        } else if (token.text == ";" && records > 0) || (signature && token.text == "=") { continue }
+        else if token.text is "<" | "<<" { level += token.text.len() }
         else if token.text == ">" || token.text == ">>" || token.text == ">>>" {
-            if token.text.len() > level { return false }
+            if token.text.len() > level { return 0 }
             level -= token.text.len()
             if level == 0 {
                 let next = p.tokens[i + 1]
-                return (next.kind == "op" && next.text == "(") || (next.kind is "tag_part" | "tag_end")
+                if signature {
+                    if next.kind == "op" && next.text == "(" && p.arrow_return_ahead(i + 1) { return i + 1 }
+                    return 0
+                }
+                // A generic function can also be selected as a value,
+                // e.g. flag ? first<A, B> : second<A, B>.
+                if next.kind is "tag_part" | "tag_end" | "eof" { return i + 1 }
+                if next.kind != "op" { return 0 }
+                if next.text is "(" | ":" | "," | ";" | ")" | "]" | "}" { return i + 1 }
+                if next.text == "?." && p.tokens[i + 2].kind == "op" && p.tokens[i + 2].text == "(" { return i + 1 }
+                return 0
             }
-        } else if token.text is ";" | "==" | "===" | "=" | "&&" | "||" | "+" | "/" | "*" { return false }
+        } else if token.text is ";" | "==" | "===" | "=" | "&&" | "||" | "+" | "/" | "*" { return 0 }
+    }
+    0
+}
+
+// A colon after a group may introduce the other branch instead of a
+// return type: flag ? (value) : x => x. A typed arrow in the first
+// branch must leave a colon for each enclosing conditional expression.
+priv fn Parser.branch_colons(p: Parser, start: u64, pending: u64) -> bool {
+    let level = 0u64
+    let needed = pending
+    let i = start
+    while i < p.tokens.len() {
+        let token = p.tokens[i]
+        i += 1
+        if token.kind != "op" { continue }
+        if token.text is "(" | "[" | "{" { level += 1 }
+        else if token.text is ")" | "]" | "}" {
+            if level == 0 { return false }
+            level -= 1
+        } else if level == 0 {
+            if token.text is ";" | "," { return false }
+            if token.text == "<" {
+                let end = p.call_types_end(i - 1)
+                if end != 0 { i = end }
+            } else if token.text == "?" { needed += 1 }
+            else if token.text == ":" {
+                needed -= 1
+                if needed == 0 { return true }
+            }
+        }
     }
     false
 }
 
-fn Parser.arrow_return_ahead(p: Parser, start: u64) -> bool {
+fn Parser.arrow_return_ahead(p: Parser, start: u64, pending: u64 = 0) -> bool {
     let level = 0u64
+    let pattern = false
+    let branches = 0u64
     for i in start..p.tokens.len() {
         let token = p.tokens[i]
-        if token.kind != "op" { continue }
-        if token.text is "(" | "[" | "{" | "<" { level += 1 }
+        if token.kind != "op" {
+            if level == 0 && token.kind == "id" && token.text == "extends" { pattern = true }
+            continue
+        }
+        if token.text is "(" | "[" | "{" | "<" | "<<" { level += token.text.len() }
         else if token.text is ")" | "]" | "}" | ">" | ">>" | ">>>" {
             if level < token.text.len() { return false }
             level -= token.text.len()
         } else if level == 0 {
-            if token.text == "=>" { return true }
-            if token.text is ";" | "," | "=" | "?" | ":" { return false }
+            if token.text == "=>" { return pending == 0 || p.branch_colons(i + 1, pending) }
+            if token.text == "?" && pattern {
+                branches += 1
+                pattern = false
+            } else if token.text == ":" && branches > 0 { branches -= 1 }
+            else if token.text is ";" | "," | "=" | "?" | ":" { return false }
         }
     }
     false
@@ -105,8 +189,24 @@ fn Parser.arrow_return_ahead(p: Parser, start: u64) -> bool {
 
 fn Parser.return_type(mut p: Parser) fails { Issue } {
     if !p.typed || !p.eat(":") { return }
-    if p.tokens[p.pos].kind == "id" && p.tokens[p.pos + 1].kind == "id" && p.tokens[p.pos + 1].text == "is" {
-        p.pos += 2
+    p.signature_result()?
+}
+
+// An erased parameter named arguments never creates a JS binding.
+priv fn Parser.signature_name(mut p: Parser) fails { Issue } {
+    if !p.eat("arguments") { let _ = p.name()? }
+}
+
+// Restrict predicates to results. A new line can start a member or
+// statement named 'is'. 'asserts' alone can also be an ordinary type.
+priv fn Parser.signature_result(mut p: Parser) fails { Issue } {
+    if p.tokens[p.pos].kind == "id" {
+        let next = p.tokens[p.pos + 1]
+        if next.kind == "id" && next.line == p.line() && (next.text == "is" || p.at("asserts")) {
+            if next.text != "is" { p.pos += 1 }
+            if !p.eat("this") { p.signature_name()? }
+            if !p.eat("is") { return }
+        }
     }
     p.annotation(true)?
 }
@@ -124,6 +224,8 @@ fn Parser.interface_body(mut p: Parser) fails { Issue } {
 // No recovery by skipping balanced braces: an unexpected statement,
 // initializer or function body must stop parsing the whole module.
 fn Parser.ambient_declaration(mut p: Parser) fails { Issue } {
+    let outer_types = p.type_stack.len()
+    defer p.restore_types(outer_types)
     if p.eat("interface") {
         let _ = p.name()?
         return p.interface_body()?
@@ -140,10 +242,10 @@ fn Parser.ambient_declaration(mut p: Parser) fails { Issue } {
         let _ = p.signature_args()?
         p.return_type()?
     } else if p.eat("const") || p.eat("let") || p.eat("var") {
+        let immutable = p.tokens[p.pos - 1].text == "const"
         while true {
             let _ = p.name()?
-            p.need(":")?
-            p.annotation(true)?
+            p.declared_type(immutable)?
             if !p.eat(",") { break }
         }
     } else if p.eat("class") {
@@ -155,12 +257,13 @@ fn Parser.ambient_declaration(mut p: Parser) fails { Issue } {
             if p.eat(";") { continue }
             let _ = p.eat("public") || p.eat("protected") || p.eat("private")
             if p.eat("constructor") {
+                let member_types = p.type_stack.len()
+                defer p.restore_types(member_types)
                 p.need("(")?
-                let _ = p.signature_args()?
+                let _ = p.signature_args(false)?
                 p.end()?
             } else {
-                if p.at("static") && p.member_follows() { p.pos += 1 }
-                p.erased_member(true)?
+                p.erased_member(.Ambient)?
             }
         }
         return
@@ -168,38 +271,125 @@ fn Parser.ambient_declaration(mut p: Parser) fails { Issue } {
     p.end()?
 }
 
-fn Parser.type_fields(mut p: Parser) fails { Issue } {
+// Erased computed keys may refer to a symbol or a literal. Never parse an
+// arbitrary expression here: it would silently discard calls and assignments.
+priv fn Parser.computed_type_key(mut p: Parser) fails { Issue } {
+    if p.tokens[p.pos].kind is "str" | "num" { p.pos += 1 }
+    else {
+        let root = p.name()?
+        p.type_reference(root, true)
+        while p.eat(".") { let _ = p.name(true)? }
+    }
+    p.need("]")?
+}
+
+fn Parser.type_fields(mut p: Parser, literal: bool = false) fails { Issue } {
+    let first = p.pos
     while !p.eat("}") {
-        if p.at("readonly") && p.tokens[p.pos + 1].text != ":" && p.tokens[p.pos + 1].text != "?" { p.pos += 1 }
-        if p.eat("[") {
-            let _ = p.name()?
-            let mapped = p.eat("in")
-            if !mapped { p.need(":")? }
+        let outer_types = p.type_stack.len()
+        defer p.restore_types(outer_types)
+        let start = p.pos
+        let construct = p.at("new") && (p.tokens[p.pos + 1].text is "<" | "(")
+        let signed = p.eat("+") || p.eat("-")
+        let readonly = p.at("readonly") && p.member_follows()
+        if readonly { p.pos += 1 }
+        let bracket = p.eat("[")
+        let indexed = bracket && p.tokens[p.pos].kind == "id" && (p.tokens[p.pos + 1].text is ":" | "in")
+        let mapped = indexed && p.tokens[p.pos + 1].text == "in"
+        if signed && (!readonly || !mapped) { fail p.error("Expected a mapped readonly modifier") }
+        if indexed {
+            if mapped && (!literal || first != start) { fail p.error("Expected a standalone mapped type") }
+            let key = p.tokens[p.pos].text.clone()
+            p.signature_name()?
+            p.need(if mapped { "in" } else { ":" })?
             p.annotation(true)?
+            if mapped { p.bind_type(key) }
             if mapped && p.eat("as") { p.annotation(true)? }
             p.need("]")?
-        } else if p.tokens[p.pos].kind == "str" || p.tokens[p.pos].kind == "num" { p.pos += 1 }
-        else { let _ = p.name(true)? }
-        let _ = p.eat("?")
-        if p.at("<") { p.type_parameters()? }
-        if p.at("(") {
-            p.pos += 1
-            let _ = p.signature_args()?
+            if mapped {
+                if p.eat("+") || p.eat("-") { p.need("?")? }
+                else { let _ = p.eat("?") }
+            }
+        } else if bracket {
+            p.computed_type_key()?
+            let _ = p.eat("?")
+        } else if !p.at("<") && !p.at("(") {
+            // A call signature has no member name. Named members can use
+            // keywords (including import and interface) as property keys.
+            if p.tokens[p.pos].kind is "str" | "num" { p.pos += 1 }
+            else { let _ = p.name(true)? }
+            let _ = p.eat("?")
         }
-        p.need(":")?
-        p.annotation(true)?
+        let method = p.at("<") || p.at("(")
+        if method {
+            if readonly || indexed { fail p.error("Invalid method signature") }
+            p.type_parameters()?
+            p.need("(")?
+            let _ = p.signature_args(!construct)?
+        }
+        if method && !construct {
+            p.need(":")?
+            p.signature_result()?
+        } else if method || bracket || p.at(":") {
+            p.declared_type(readonly && !indexed)?
+        }
+        // A plain property may omit its annotation. Still require the
+        // delimiter below, and never treat a call as a bare property.
+        if mapped {
+            let _ = p.eat(";")
+            p.need("}")?
+            return
+        }
         if !p.eat(",") { p.end()? }
     }
 }
 
-priv fn Parser.signature_args(mut p: Parser, untyped: bool = false) -> u64 fails { Issue } {
+// Consume the receiver once, before any parameters that bind values. It
+// must have a type and contributes neither a binding nor an argument slot.
+fn Parser.this_parameter(mut p: Parser) fails { Issue } {
+    if !p.typed || !p.eat("this") { return }
+    p.need(":")?
+    p.annotation(true)?
+    if !p.at(")") { p.need(",")? }
+}
+
+// A parenthesized object or tuple type is not necessarily a parameter.
+// Inspect the delimiter after the complete first binding pattern.
+priv fn Parser.signature_ahead(p: Parser) -> bool {
+    if p.at(")") || p.at("...") { return true }
+    let i = p.pos
+    if p.tokens[i].kind == "id" { i += 1 }
+    else if p.at("{") || p.at("[") {
+        let depth = 1u64
+        i += 1
+        while i < p.tokens.len() && depth > 0 {
+            let token = p.tokens[i]
+            i += 1
+            if token.kind != "op" { continue }
+            if token.text is "{" | "[" { depth += 1 }
+            if token.text is "}" | "]" { depth -= 1 }
+        }
+    } else { return false }
+    if i >= p.tokens.len() || p.tokens[i].kind != "op" { return false }
+    if p.tokens[i].text is ":" | "?" | "," { return true }
+    p.tokens[i].text == ")" && p.tokens[i + 1].kind == "op" && p.tokens[i + 1].text == "=>"
+}
+
+priv fn Parser.signature_args(mut p: Parser, allow_this: bool = true) -> u64 fails { Issue } {
+    if allow_this { p.this_parameter()? }
     let count = 0u64
     while !p.eat(")") {
         let rest = p.eat("...")
-        if count != 0 || rest || !p.eat("this") { let _ = p.name()? }
+        if p.at("{") || p.at("[") { p.signature_binding()? }
+        else {
+            let name = p.tokens[p.pos].text.clone()
+            p.signature_name()?
+            p.bind_query(name)
+        }
         if !rest { let _ = p.eat("?") }
-        if untyped { p.annotation()? }
-        else { p.need(":")?; p.annotation(true)? }
+        // An absent annotation implies any. A written colon must still
+        // introduce a complete type, and no defaults are allowed here.
+        p.annotation()?
         count += 1
         if p.eat(")") { break }
         if rest { fail p.error("Rest parameter must be last") }
@@ -213,10 +403,17 @@ fn Parser.member_follows(p: Parser) -> bool {
     p.line() == next.line && ((next.kind is "id" | "str" | "num") || (next.kind == "op" && next.text == "["))
 }
 
+@derive(Copy)
+enum ErasedMember { Abstract, Declare, Ambient }
+
 // Erased members never create runtime fields or prototype methods. Parse
 // signatures directly so bodies, initializers and computed calls cannot
 // disappear as a side effect of skipping a type.
-fn Parser.erased_member(mut p: Parser, signature: bool) fails { Issue } {
+fn Parser.erased_member(mut p: Parser, kind: ErasedMember) fails { Issue } {
+    let outer_types = p.type_stack.len()
+    defer p.restore_types(outer_types)
+    let shared = kind is .Ambient && p.at("static") && p.member_follows()
+    if shared { p.pos += 1 }
     if p.at("override") && p.member_follows() { p.pos += 1 }
     let readonly = p.at("readonly") && p.member_follows()
     if readonly { p.pos += 1 }
@@ -225,12 +422,7 @@ fn Parser.erased_member(mut p: Parser, signature: bool) fails { Issue } {
     if getter || setter { p.pos += 1 }
     if p.at("static") && p.member_follows() { fail p.error("Invalid static abstract member") }
     if p.eat("[") {
-        if p.tokens[p.pos].kind is "str" | "num" { p.pos += 1 }
-        else {
-            let _ = p.name()?
-            while p.eat(".") { let _ = p.name(true)? }
-        }
-        p.need("]")?
+        p.computed_type_key()?
     } else {
         if p.tokens[p.pos].text == "constructor" { fail p.error("Invalid abstract constructor") }
         if p.tokens[p.pos].kind is "str" | "num" { p.pos += 1 }
@@ -238,13 +430,13 @@ fn Parser.erased_member(mut p: Parser, signature: bool) fails { Issue } {
     }
     let _ = p.eat("?")
     if p.at("<") || p.at("(") || getter || setter {
-        if !signature || readonly { fail p.error("Invalid method signature") }
+        if kind is .Declare || readonly { fail p.error("Invalid method signature") }
         p.type_parameters()?
         p.need("(")?
-        let count = p.signature_args(true)?
+        let count = p.signature_args(!getter && !setter)?
         if (getter && count != 0) || (setter && count != 1) { fail p.error("Invalid abstract accessor parameters") }
         if !setter { p.return_type()? }
-    } else { p.annotation()? }
+    } else if p.at(":") { p.declared_type(shared && readonly)? }
     if p.at("=") || p.at("{") { fail p.error("An erased member cannot have an initializer or body") }
     p.end()?
 }
@@ -284,20 +476,53 @@ priv fn Parser.template_type(mut p: Parser) fails { Issue } {
         } else {
             let last = p.tokens[p.pos].kind == "tag_end"
             if !last && p.tokens[p.pos].kind != "tag_part" { fail p.error("Expected template fragment") }
+            if p.tokens[p.pos + 1].kind == "raw_invalid" { fail p.error("Invalid template type escape") }
             p.pos += 2 // cooked and raw fragment
             if last { return }
         }
         p.need("(")?
-        if p.can_infer && p.eat("infer") {
-            let _ = p.name()?
-            if p.eat("extends") { p.annotation(true)? }
-        } else { p.annotation(true)? }
+        p.annotation(true)?
         p.need(")")?
     }
 }
 
+// A unique symbol must be the entire declared type of a const, a readonly
+// property or a static readonly class field. Only grouping may wrap it.
+fn Parser.declared_type(mut p: Parser, immutable: bool) fails { Issue } {
+    p.need(":")?
+    if !immutable { return p.annotation(true)? }
+    let at = p.pos
+    while p.tokens[at].kind == "op" && p.tokens[at].text == "(" { at += 1 }
+    if p.tokens[at].kind != "id" || p.tokens[at].text != "unique" ||
+       p.tokens[at + 1].kind != "id" || p.tokens[at + 1].text != "symbol" { return p.annotation(true)? }
+    let groups = at - p.pos
+    if p.depth + groups >= 96 { fail p.error("Type nesting limit reached") }
+    p.pos = at + 2
+    for _ in 0..groups { p.need(")")? }
+}
+
 fn Parser.annotation(mut p: Parser, required: bool = false) fails { Issue } {
     if !required && (!p.typed || !p.eat(":")) { return }
+    p.type_expression(true)?
+}
+
+priv fn Parser.conditional_branches(mut p: Parser, first: u64) fails { Issue } {
+    p.need("?")?
+    // Inferred names are visible only in the true branch.
+    let outer_types = p.type_stack.len()
+    while p.inferred.len() > first {
+        let name = p.inferred.pop() ?? break
+        p.bind_type(name)
+    }
+    p.annotation(true)?
+    p.restore_types(outer_types)
+    p.need(":")?
+    p.annotation(true)?
+}
+
+// In 'T extends Pattern ? Yes : No', leave the '?' for the enclosing
+// conditional. Nested types inside the pattern can have their own branches.
+priv fn Parser.type_expression(mut p: Parser, conditional: bool) fails { Issue } {
     if p.depth >= 96 { fail p.error("Type nesting limit reached") }
     p.depth += 1
     defer { p.depth -= 1 }
@@ -306,20 +531,40 @@ fn Parser.annotation(mut p: Parser, required: bool = false) fails { Issue } {
         while p.eat("keyof") || p.eat("readonly") {}
         if p.tokens[p.pos].template_op || (p.tokens[p.pos].kind is "tag_part" | "tag_end") {
             p.template_type()?
-        } else if p.at("<") {
-            // A generic function type starts with its own type parameters.
+        } else if p.at("infer") {
+            // This permission is inherited by nested patterns, including
+            // tuples, signatures and template substitutions.
+            if !p.can_infer { fail p.error("'infer' requires a conditional type pattern") }
+            p.pos += 1
+            let first = p.inferred.len()
+            let name = p.name()?
+            p.inferred.push(name)
+            if p.eat("extends") {
+                p.type_expression(false)?
+                // A nested 'infer A extends B ? X : Y' is a conditional,
+                // except when '?' marks the end of an optional tuple item.
+                if conditional && p.at("?") && !(p.tokens[p.pos + 1].text is "," | "]") {
+                    return p.conditional_branches(first)?
+                }
+            } else if p.at("[") { fail p.error("Parenthesize 'infer' before an array or index") }
+        } else if p.at("<") || p.at("new") || (p.at("abstract") && p.tokens[p.pos + 1].text == "new") {
+            let outer_types = p.type_stack.len()
+            defer p.restore_types(outer_types)
+            let _ = p.eat("abstract")
+            let construct = p.eat("new")
             p.type_parameters()?
             p.need("(")?
-            let _ = p.signature_args()?
+            let _ = p.signature_args(!construct)?
             p.need("=>")?
-            p.annotation(true)?
+            if construct { p.annotation(true)? }
+            else { p.signature_result()? }
         } else if p.eat("(") {
-            let is_fn = p.at(")") || p.at("...") || (p.tokens[p.pos].kind == "id" &&
-                (p.tokens[p.pos + 1].text == ":" || p.tokens[p.pos + 1].text == "?"))
-            if is_fn {
+            if p.signature_ahead() {
+                let outer_types = p.type_stack.len()
+                defer p.restore_types(outer_types)
                 let _ = p.signature_args()?
                 p.need("=>")?
-                p.annotation(true)?
+                p.signature_result()?
             } else {
                 p.annotation(true)?
                 p.need(")")?
@@ -327,7 +572,7 @@ fn Parser.annotation(mut p: Parser, required: bool = false) fails { Issue } {
         } else if p.eat("[") {
             p.tuple_type()?
         } else if p.eat("{") {
-            p.type_fields()?
+            p.type_fields(true)?
         } else if p.eat("-") {
             if p.tokens[p.pos].kind != "num" { fail p.error("Expected a numeric literal type") }
             p.pos += 1
@@ -335,16 +580,22 @@ fn Parser.annotation(mut p: Parser, required: bool = false) fails { Issue } {
                   p.at("true") || p.at("false") || p.at("null") || p.at("void") || p.at("this") {
             p.pos += 1
         } else {
-            if p.at("unique") || p.at("infer") { fail p.error("Unsupported type operator") }
-            let _ = p.eat("typeof")
+            if p.at("unique") { fail p.error("Invalid unique symbol type") }
+            let query = p.eat("typeof")
             if p.eat("import") {
                 p.need("(")?
                 if p.tokens[p.pos].kind != "str" { fail p.error("Expected a literal import type") }
                 p.pos += 1
                 p.need(")")?
-            } else { let _ = p.name()? }
+            } else {
+                // Only the root of a qualified type can name a local import.
+                let root = p.name()?
+                p.type_reference(root, query)
+            }
             while p.eat(".") { let _ = p.name(true)? }
-            if p.line() == p.tokens[p.pos - 1].line && p.at("<") { p.type_arguments()? }
+            if p.line() == p.tokens[p.pos - 1].line && (p.at("<") || (p.at("<<") && p.call_types_end(p.pos, true) != 0)) {
+                p.type_arguments()?
+            }
         }
         while p.line() == p.tokens[p.pos - 1].line && p.eat("[") {
             if !p.at("]") { p.annotation(true)? }
@@ -352,13 +603,11 @@ fn Parser.annotation(mut p: Parser, required: bool = false) fails { Issue } {
         }
         if !p.eat("|") && !p.eat("&") { break }
     }
-    if p.eat("extends") {
+    if conditional && p.eat("extends") {
+        let first = p.inferred.len()
         let enclosing = std.mem.replace(mut p.can_infer, true)
-        p.annotation(true)?
+        p.type_expression(false)?
         p.can_infer = enclosing
-        p.need("?")?
-        p.annotation(true)?
-        p.need(":")?
-        p.annotation(true)?
+        p.conditional_branches(first)?
     }
 }

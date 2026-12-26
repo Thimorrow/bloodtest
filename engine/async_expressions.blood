@@ -8,8 +8,34 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
     let n = p.nodes[id]
     let line = n.line
     let op = step.text
-    if op == "eval" {
+    if op == "sequence" || (op == "eval" && n.op == "sequence") {
+        // Keep only the next index across awaits. A throw unwinds this
+        // continuation, and the last operand supplies the result directly.
+        let i = step.number.to_u64()
+        if i + 1 < n.children.len() { task.push("sequence", id, scope, i + 1) }
+        task.push("eval", n.children[i], scope)
+    } else if op == "eval" {
         if !vm.has_await(p, id)? { task.value = vm.eval_node(p, id, scope)?; return }
+        if n.op == "yield" {
+            task.push(if n.text == "*" { "sync_start" } else { "yield" }, id, scope)
+            if n.children.is_empty() { task.value = Value {} }
+            else { task.push("eval", n.children[0], scope) }
+            return
+        }
+        if n.op == "async_yield" && n.text == "*" {
+            task.push("delegate", id, scope)
+            task.push("eval", n.children[0], scope)
+            return
+        }
+        if n.op == "async_yield" {
+            // A rejected yield operand throws at the yield site. Only a
+            // successful await reaches the suspension visible to next().
+            task.push("yield", id, scope)
+            task.push("await", id, scope)
+            if n.children.is_empty() { task.value = Value {} }
+            else { task.push("eval", n.children[0], scope) }
+            return
+        }
         let first = n.children[0]
         if n.op == "unary" && n.text == "await" {
             if p.nodes[first].op == "linked_import" {
@@ -19,46 +45,152 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
                 return
             }
             task.push("await", id, scope)
+        } else if n.op == "computed_import" {
+            task.push("computed_import", id, scope)
+        } else if n.op == "unary" && n.text == "delete" && (p.nodes[first].op is "get" | "index") {
+            // Preserve a reference across suspension without invoking a get trap.
+            task.push("delete_base", first, scope)
+            first = p.nodes[first].children[0]
         } else if n.form == Form.Binary || n.op == "ternary" || n.op == "index" {
             task.push("left", id, scope)
         } else if n.form == Form.Member || (n.op is "unary" | "chain" | "private_get" | "private_in") {
             task.push("unary", id, scope)
-        } else if n.op == "assign" && p.nodes[first].op != "array" && !vm.has_await(p, first)? {
-            let ref = vm.reference(p, first, scope)?
-            let old = if n.text == "=" { Value {} } else { vm.deref(p, ref, scope, line)? }
-            if (n.text == "??=" && !old.nullish()) || (n.text == "&&=" && !old.truth()) || (n.text == "||=" && old.truth()) {
-                task.value = old
+        } else if n.op == "object_assign" && !vm.has_await(p, first)? {
+            task.push("object_assign", first, scope)
+            task.push("eval", n.children[1], scope)
+            return
+        } else if n.op == "assign" && p.nodes[first].op == "array" && !vm.has_await(p, first)? {
+            task.push("array_assign", id, scope)
+            task.push("eval", n.children[1], scope)
+            return
+        } else if n.op == "assign" && p.nodes[first].op != "array" {
+            if !vm.has_await(p, first)? {
+                let ref = vm.reference(p, first, scope)?
+                let old = if n.text == "=" { Value {} } else { vm.deref(p, ref, scope, line)? }
+                if (n.text == "??=" && !old.nullish()) || (n.text == "&&=" && !old.truth()) || (n.text == "||=" && old.truth()) {
+                    task.value = old
+                    return
+                }
+                task.stack.push(ref.receiver ?? Value {})
+                task.stack.push(string(ref.name))
+                task.stack.push(old)
+                task.push("assign", id, scope)
+                task.push("eval", n.children[1], scope)
                 return
             }
-            task.stack.push(ref.receiver ?? Value {})
-            task.stack.push(string(ref.name))
-            task.stack.push(old)
-            task.push("assign", id, scope)
-            task.push("eval", n.children[1], scope)
+            if p.nodes[first].op is "get" | "private_get" | "index" {
+                task.push("assign_base", id, scope)
+                task.push("eval", p.nodes[first].children[0], scope)
+                return
+            }
+            fail Issue { line, message: "Unsupported async assignment target '${p.nodes[first].op}'" }
+        } else if (n.op is "prefix_update" | "postfix_update") && (p.nodes[first].op is "get" | "private_get" | "index") {
+            task.push("update_base", id, scope)
+            task.push("eval", p.nodes[first].children[0], scope)
             return
         } else if n.op == "call" || n.op == "construct" {
             task.push("callee", id, scope)
             if n.form == Form.Method { first = p.nodes[first].children[0] }
-        } else if n.op == "array" || n.form == Form.Fields {
+        } else if n.op is "array" | "object" {
             let result = vm.record(if n.op == "array" { Kind.Array } else { Kind.Object }, Record {}, line)?
+            result.null_prototype = n.op == "object" && n.text == "null"
+            if n.op == "object" { vm.heap[result.index].ordinary = true }
             task.stack.push(result)
             task.push("collect", id, scope)
             return
         } else { fail Issue { line, message: "Unsupported async expression '${n.op}'" } }
         task.push("eval", first, scope)
+    } else if op == "computed_import" {
+        task.value = vm.computed_import(p, scope, task.value, line)?
     } else if op == "await" {
         task.waiting = .Some(vm.bun_promise(task.value, false, line)?)
+    } else if op == "delete_base" && n.op == "index" {
+        task.stack.push(task.value.clone())
+        task.push("delete_key", id, scope)
+        task.push("eval", n.children[1], scope)
+    } else if op is "delete_base" | "delete_key" {
+        let base = if op == "delete_key" { task.pop(line)? } else { task.value.clone() }
+        let name = if op == "delete_key" { task.value.property_key(line)? } else { n.text.clone() }
+        task.value = vm.delete_ref(p, Reference { name, receiver: .Some(base) }, line)?
+    } else if op == "object_assign" {
+        vm.assign_object_pattern(p, id, task.value, scope)?
+    } else if op == "array_assign" {
+        let input = task.value.clone()
+        let source = vm.class_iterator(p, input, line)? ?? input.clone()
+        if !source.generator_iterator() && !(source.kind is .Array | .Bytes | .Float32 | .Uint32 | .String | .Map | .Set | .Params | .Headers) {
+            fail Issue { line, message: "Unsupported destructuring source" }
+        }
+        let cursor = 0u64
+        try {
+            for child in p.nodes[n.children[0]].children {
+                if p.nodes[child].op == "elision" {
+                    let _ = vm.iterator_item(p, source, mut cursor, line)?
+                    continue
+                }
+                let target = vm.reference(p, child, scope)?
+                let item = vm.iterator_item(p, source, mut cursor, line)? ?? Value {}
+                vm.assign_ref(p, target, item, scope, line)?
+            }
+        } catch {
+            e => {
+                if source.generator_iterator() && e.thrown { vm.close_after_throw(p, source, line)? }
+                fail e
+            },
+        }
+        if source.generator_iterator() { vm.close_generator(p, source, line)? }
+        task.value = input
+    } else if op is "assign_base" | "assign_key" {
+        let lhs = p.nodes[n.children[0]]
+        if op == "assign_base" && lhs.op == "index" {
+            task.stack.push(task.value.clone())
+            task.push("assign_key", id, scope)
+            task.push("eval", lhs.children[1], scope)
+            return
+        }
+        let base = if op == "assign_key" { task.pop(line)? } else { task.value.clone() }
+        let name = if op == "assign_key" { task.value.property_key(line)? } else { lhs.text.clone() }
+        let ref = Reference { name: name.clone(), private_field: lhs.op == "private_get", receiver: .Some(base.clone()) }
+        let old = if n.text == "=" { Value {} } else { vm.deref(p, ref, scope, line)? }
+        if (n.text == "??=" && !old.nullish()) || (n.text == "&&=" && !old.truth()) || (n.text == "||=" && old.truth()) {
+            task.value = old
+            return
+        }
+        task.stack.push(base)
+        task.stack.push(string(name))
+        task.stack.push(old)
+        task.push("assign", id, scope)
+        task.push("eval", n.children[1], scope)
+    } else if op is "update_base" | "update_key" {
+        let lhs = p.nodes[n.children[0]]
+        if op == "update_base" && lhs.op == "index" {
+            task.stack.push(task.value.clone())
+            task.push("update_key", id, scope)
+            task.push("eval", lhs.children[1], scope)
+            return
+        }
+        let base = if op == "update_key" { task.pop(line)? } else { task.value.clone() }
+        let name = if op == "update_key" { task.value.property_key(line)? } else { lhs.text.clone() }
+        let ref = Reference { name, private_field: lhs.op == "private_get", receiver: .Some(base) }
+        let old = vm.deref(p, ref, scope, line)?
+        let next = if old.kind == Kind.BigInt { vm.bigint_unary(n.text, old, line)? } else {
+            old = number(old.numeric(line)?)
+            number(if n.text == "++" { old.number + 1.0 } else { old.number - 1.0 })
+        }
+        vm.assign_ref(p, ref, next, scope, line)?
+        task.value = if n.op == "postfix_update" { old } else { next }
     } else if op == "assign" {
         let old = task.pop(line)?
         let key = task.pop(line)?
         let base = task.pop(line)?
         let target = p.nodes[n.children[0]].op
         let ref = Reference { name: key.text.clone(), private_field: target == "private_get",
-            receiver: if target == "id" { .None } else { .Some(base) } }
+            receiver: if target == "id" { .None } else { .Some(base.clone()) } }
         if !(n.text is "=" | "??=" | "||=" | "&&=") {
             task.value = vm.operation(p, n.text[0..n.text.len() - 1], old, task.value, line)?
         }
-        vm.assign_ref(p, ref, task.value, scope, line)?
+        if target != "id" && base.kind.big_elements() && typed_index(key.text) is .Some(i) {
+            vm.write_element(p, base, i, task.value, line)?
+        } else { vm.assign_ref(p, ref, task.value, scope, line)? }
     } else if op == "left" {
         if task.value.kind == Kind.Short || (n.optional && task.value.nullish()) { task.value = Value { kind: Kind.Short }; return }
         if n.op == "ternary" {
@@ -75,8 +207,13 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         task.push("eval", n.children[1], scope)
     } else if op == "right" {
         let left = task.pop(line)?
-        if n.op == "index" { task.value = vm.read_member(p, left, task.value.property_key(line)?, line)? }
-        else { task.value = vm.operation(p, n.text, left, task.value, line)? }
+        if n.op == "index" {
+            let name = task.value.property_key(line)?
+            if p.nodes[n.children[0]].op == "id" && p.nodes[n.children[0]].text == "*super*" {
+                let receiver = vm.read(scope, "this", line)?
+                task.value = vm.super_member(p, left, receiver, name, line, scope)?
+            } else { task.value = vm.read_member(p, left, name, line)? }
+        } else { task.value = vm.operation(p, n.text, left, task.value, line)? }
     } else if op == "unary" {
         if n.op == "chain" { if task.value.kind == Kind.Short { task.value = Value {} }; return }
         if task.value.kind == Kind.Short || (n.optional && task.value.nullish()) { task.value = Value { kind: Kind.Short }; return }
@@ -88,6 +225,24 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         } else if n.form == Form.Member { task.value = vm.read_member(p, task.value, n.text, line)? }
         else if n.text == "!" { task.value = boolean(!task.value.truth()) }
         else if n.text == "void" { task.value = Value {} }
+        else if n.text == "typeof" {
+            let left = task.value
+            if left.kind == Kind.Class { task.value = string("function") }
+            else if left.kind == Kind.BigInt { task.value = string("bigint") }
+            else if left.kind == Kind.Symbol { task.value = string("symbol") }
+            else if left.kind == Kind.Builtin { task.value = string(if host_object(left.text) { "object" } else { "function" }) }
+            else if left.callable() { task.value = string("function") }
+            else if !left.primitive() && left.kind != Kind.Function { task.value = string("object") }
+            else if left.kind == Kind.Null { task.value = string("object") }
+            else { task.value = string(left.kind.name()) }
+        }
+        else if n.text == "delete" && p.nodes[n.children[0]].op == "sequence" { task.value = boolean(true) }
+        else if task.value.kind == Kind.BigInt && (n.text is "-" | "+" | "~") {
+            task.value = vm.bigint_unary(n.text, task.value, line)?
+        }
+        else if n.text == "~" {
+            task.value = signed_bits(js_bits(vm.array_number(task.value, line)?) ^ 0xffffffff)
+        }
         else if n.text == "-" || n.text == "+" {
             let x = task.value.numeric(line)?
             task.value = number(if n.text == "-" { -x } else { x })
@@ -97,15 +252,31 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         let target = task.value.clone()
         if n.form == Form.Method {
             let prop = p.nodes[n.children[0]]
-            if !(prop.op is "get" | "private_get") { fail Issue { line, message: "Unsupported async computed method" } }
             base = task.value.clone()
             if base.kind == Kind.Short || (prop.optional && base.nullish()) { task.value = Value { kind: Kind.Short }; return }
+            if prop.op == "index" && vm.has_await(p, prop.children[1])? {
+                task.stack.push(base)
+                task.push("callee_key", id, scope)
+                task.push("eval", prop.children[1], scope)
+                return
+            }
             if prop.op == "private_get" { target = vm.private_read(p, base, prop.text, scope, line)? }
-            else if base.byte_view() || (base.kind == Kind.Object && (base.text is "node.storage" | "node.hash")) ||
-                (base.kind is .Array | .BunPromise | .String | .Map | .Set | .Iterator | .Pattern | .Date | .Url | .Params) {
-                target = Value { kind: Kind.Pending }
-            } else { target = vm.read_member(p, base, prop.text, line)? }
+            else { target = vm.method_target(p, base, prop, scope, line)? }
         }
+        if target.kind == Kind.Short || (n.optional && target.nullish()) { task.value = Value { kind: Kind.Short }; return }
+        let args = vm.record(Kind.Array, Record {}, line)?
+        task.stack.push(base)
+        task.stack.push(target)
+        task.stack.push(args)
+        task.push("collect", id, scope, 1)
+    } else if op == "callee_key" {
+        let base = task.pop(line)?
+        let prop = p.nodes[n.children[0]]
+        let key = task.value.property_key(line)?
+        let target = if p.nodes[prop.children[0]].op == "id" && p.nodes[prop.children[0]].text == "*super*" {
+            let receiver = vm.read(scope, "this", line)?
+            vm.super_member(p, base, receiver, key, line, scope)?
+        } else { vm.read_member(p, base, key, line)? }
         if target.kind == Kind.Short || (n.optional && target.nullish()) { task.value = Value { kind: Kind.Short }; return }
         let args = vm.record(Kind.Array, Record {}, line)?
         task.stack.push(base)
@@ -116,8 +287,49 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         let i = step.number.to_u64()
         if i < n.children.len() {
             let child = p.nodes[n.children[i]]
+            if n.op == "object" {
+                if child.op == "spread" {
+                    task.push("append_obj_spread", id, scope, i)
+                    task.push("eval", child.children[0], scope)
+                    return
+                }
+                if child.op == "computed" {
+                    task.push("obj_computed_key", id, scope, i)
+                    task.push("eval", child.children[0], scope)
+                    return
+                }
+                if child.op == "prototype_value" {
+                    task.push("obj_proto", id, scope, i)
+                    task.push("eval", child.children[0], scope)
+                    return
+                }
+                if child.op == "pair" {
+                    if !vm.has_await(p, child.children[0])? {
+                        let result = task.pop(line)?
+                        let key = string_key(child.text)
+                        let val = vm.eval_node(p, child.children[0], scope, .Ordinary, key)?
+                        vm.charge(96, line)?
+                        vm.heap[result.index].set_field(key, move val)
+                        task.stack.push(result)
+                        task.push("collect", id, scope, i + 1)
+                        return
+                    }
+                    task.push("append", id, scope, i)
+                    task.push("eval", child.children[0], scope)
+                    return
+                }
+                // object_get / object_set accessor definition
+                let result = task.pop(line)?
+                let method = vm.eval_node(p, child.children[0], scope)?
+                vm.charge(96, line)?
+                result.text = "accessor"
+                vm.heap[result.index].accessor(string_key(child.text), child.op == "object_get", move method)
+                task.stack.push(result)
+                task.push("collect", id, scope, i + 1)
+                return
+            }
             task.push("append", id, scope, i)
-            let inner = child.op == "spread" || n.form == Form.Fields
+            let inner = child.op == "spread"
             task.push("eval", if inner { child.children[0] } else { n.children[i] }, scope)
             return
         }
@@ -127,23 +339,86 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         let base = task.pop(line)?
         let args = std.mem.take(mut vm.heap[result.index].items)
         if n.op == "construct" {
-            if !target.error_base() { fail Issue { line, message: "Unsupported async constructor" } }
-            task.value = vm.construct(target, args, line)?
-        } else if target.kind == Kind.Pending { task.value = vm.method(p, base, p.nodes[n.children[0]].text, args, line)? }
+            task.value = vm.construct_value(p, target, args, line)?
+        } else if target.kind == Kind.Pending { task.value = vm.method(p, base, target.text, args, line)? }
         else { task.value = vm.call(p, target, args, line, false, base)? }
+    } else if op == "obj_computed_key" {
+        let i = step.number.to_u64()
+        let key = task.value.property_key(line)?
+        let val_id = p.nodes[n.children[i]].children[1]
+        if !vm.has_await(p, val_id)? {
+            let result = task.pop(line)?
+            let val = vm.eval_node(p, val_id, scope, .Ordinary, key)?
+            vm.charge(96 + key.len(), line)?
+            vm.heap[result.index].set_field(key, move val)
+            task.stack.push(result)
+            task.push("collect", id, scope, i + 1)
+            return
+        }
+        task.stack.push(string(key))
+        task.push("obj_computed_val", id, scope, i)
+        task.push("eval", val_id, scope)
+    } else if op == "obj_computed_val" {
+        let i = step.number.to_u64()
+        let key = task.pop(line)?
+        let result = task.pop(line)?
+        vm.charge(96 + key.text.len(), line)?
+        vm.heap[result.index].set_field(key.text, task.value.clone())
+        task.stack.push(result)
+        task.push("collect", id, scope, i + 1)
+    } else if op == "append_obj_spread" {
+        let i = step.number.to_u64()
+        let result = task.pop(line)?
+        let source = task.value.clone()
+        let data = std.mem.replace(mut vm.heap[result.index], Record {})
+        if source.kind is .Object | .Proxy { vm.copy_fields(p, mut data, source, [], line)? }
+        else { vm.spread(mut data, "object", source, line)? }
+        vm.heap[result.index] = move data
+        task.stack.push(result)
+        task.push("collect", id, scope, i + 1)
+    } else if op == "obj_proto" {
+        let i = step.number.to_u64()
+        let result = task.pop(line)?
+        let proto = task.value.clone()
+        if proto.kind == Kind.Null { result.null_prototype = true }
+        else if proto.object_like() {
+            let data = std.mem.replace(mut vm.heap[result.index], Record {})
+            vm.set_literal_prototype(p, mut data, proto, line)?
+            vm.heap[result.index] = move data
+        }
+        task.stack.push(result)
+        task.push("collect", id, scope, i + 1)
     } else if op == "append" {
         let i = step.number.to_u64()
         let result = task.pop(line)?
         if p.nodes[n.children[i]].op == "spread" {
-            let cursor = 0u64
-            while true {
-                let .Some(item) = vm.next_item(task.value, mut cursor, line)? else { break }
-                vm.charge(72 + item.text.len(), line)?
-                vm.heap[result.index].items.push(item)
+            let input = task.value.clone()
+            let source = vm.class_iterator(p, input, line)? ?? input
+            let items: Vec<Value> = []
+            if source.generator_iterator() {
+                while true {
+                    let next = vm.resume_generator(p, source, line)?
+                    if next.done { break }
+                    if vm.heap[result.index].items.len() + items.len() >= vm.bytes / 64 {
+                        fail Issue { line, message: "Array spread limit exceeded" }
+                    }
+                    vm.charge(72 + next.value.text.len(), line)?
+                    items.push(next.value)
+                }
+            } else {
+                if source.encoded_units() { source = vm.unit_items(source.text, line)? }
+                else if source.kind.big_elements() { source = vm.collection_iterator(source, line)? }
+                let cursor = 0u64
+                while true {
+                    let .Some(item) = vm.next_item(source, mut cursor, line)? else { break }
+                    vm.charge(72 + item.text.len(), line)?
+                    items.push(item)
+                }
             }
-        } else if n.form == Form.Fields {
+            for item in move items { vm.heap[result.index].items.push(item) }
+        } else if n.op == "object" {
             vm.charge(96, line)?
-            vm.heap[result.index].append_field(string_key(p.nodes[n.children[i]].text), task.value.clone())
+            vm.heap[result.index].set_field(string_key(p.nodes[n.children[i]].text), task.value.clone())
         } else {
             vm.charge(72, line)?
             vm.heap[result.index].items.push(task.value.clone())

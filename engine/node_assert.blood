@@ -1,0 +1,212 @@
+namespace bloodjs
+
+fn assert_module(source: str) -> bool {
+    source is "node:assert" | "assert" | "node:assert/strict" | "assert/strict"
+}
+
+// The legacy default is ok itself. The strict entry has its own callable
+// identity, but shares ok and aliases the four legacy comparisons.
+fn assert_binding(strict: bool, key: str) -> Option<str> {
+    if key == "strict" || (strict && key == "default") { return .Some("node.assert") }
+    if key is "default" | "ok" { return .Some("node.assert.ok") }
+    if key == "AssertionError" { return .Some("AssertionError") }
+    if strict {
+        if key == "equal" { return .Some("node.assert.strictEqual") }
+        if key == "notEqual" { return .Some("node.assert.notStrictEqual") }
+        if key == "deepEqual" { return .Some("node.assert.deepStrictEqual") }
+        if key == "notDeepEqual" { return .Some("node.assert.notDeepStrictEqual") }
+    }
+    if key is "fail" | "ifError" | "strictEqual" | "notStrictEqual" | "equal" | "notEqual" |
+        "deepEqual" | "deepStrictEqual" | "notDeepEqual" | "notDeepStrictEqual" |
+        "throws" | "doesNotThrow" | "match" | "doesNotMatch" { return .Some("node.assert.$key") }
+    .None
+}
+
+// Compare decimal BigInts without rounding through a double.
+priv fn assert_bigint(digits: str, other: Value, line: u64) -> bool fails { Issue } {
+    if other.kind != Kind.String {
+        let n = other.numeric(line)?
+        if !n.is_finite() || n.trunc() != n { return false }
+        if n.abs() > 9007199254740991.0 { fail Issue { line, message: "Unsupported unsafe integer comparison" } }
+        return digits == number_text(n)
+    }
+    let text = other.text.trim()
+    if text.is_empty() { return digits == "0" }
+    if text.len() > 1 && text.byte(0) == '0' && (text.byte(1) is 'x' | 'X' | 'o' | 'O' | 'b' | 'B') {
+        fail Issue { line, message: "Unsupported nondecimal BigInt comparison" }
+    }
+    let start = if text.starts_with("-") || text.starts_with("+") { 1u64 } else { 0u64 }
+    if start == text.len() { return false }
+    while start < text.len() && text.byte(start) == '0' { start += 1 }
+    if start == text.len() { return digits == "0" }
+    if text.starts_with("-") { return digits.starts_with("-") && digits[1..digits.len()] == text[start..text.len()] }
+    digits == text[start..text.len()]
+}
+
+// Legacy assert.equal uses abstract equality plus the NaN exception. Deep
+// comparisons use this only at primitive leaves, never to coerce an object.
+fn assert_primitives(a: Value, b: Value, mut budget: u64, line: u64) -> bool fails { Issue } {
+    if a.kind == b.kind { return same_zero(a, b) }
+    if a.nullish() || b.nullish() { return a.nullish() && b.nullish() }
+    if a.kind == Kind.Symbol || b.kind == Kind.Symbol { return false }
+    let cost = a.text.len() + b.text.len()
+    if cost > budget { fail Issue { line, message: "Comparison limit exceeded" } }
+    budget -= cost
+    if a.kind == Kind.BigInt { return assert_bigint(a.text, b, line)? }
+    if b.kind == Kind.BigInt { return assert_bigint(b.text, a, line)? }
+    let x = if a.kind == Kind.String { numeric_string(a.text, line)? } else { a.numeric(line)? }
+    let y = if b.kind == Kind.String { numeric_string(b.text, line)? } else { b.numeric(line)? }
+    x == y
+}
+
+// Two-element Sets have observable order in Node's loose comparison.
+// Select the first expected member with no exact match, then pair it
+// against the actual members in insertion order. Loose equality is not
+// transitive, so choosing the other direction can change the answer.
+fn assert_set_pair(x: Vec<Value>, y: Vec<Value>, mut budget: u64) -> bool fails { Issue } {
+    for i in 0..2 {
+        if same_zero(y[i], x[0]) || same_zero(y[i], x[1]) { continue }
+        for j in 0..2 {
+            if !assert_primitives(x[j], y[i], mut budget, 0)? { continue }
+            let rest = x[1-j]
+            if same_zero(rest, y[0]) || same_zero(rest, y[1]) { return true }
+            let next = if i == 0 { y[1].clone() } else { Value {} }
+            return assert_primitives(rest, next, mut budget, 0)?
+        }
+        return false
+    }
+    true
+}
+
+priv fn Machine.assert_equal(mut vm: Machine, p: Program, a: Value, b: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if a.object_like() && b.object_like() { return a.same(b, false) }
+    if a.nullish() || b.nullish() { return a.nullish() && b.nullish() }
+    if !a.object_like() && !b.object_like() { return assert_primitives(a, b, mut vm.steps, line)? }
+    let obj = if a.object_like() { a } else { b }
+    let other = if a.object_like() { b } else { a }
+    let primitive = if obj.kind == Kind.Array { vm.join_js(p, obj, [], line)? }
+        else if obj.kind == Kind.Object { vm.object_primitive(p, obj, false, line)? }
+        else { fail Issue { line, message: "Unsupported assertion coercion of ${obj.kind.name()}" } }
+    assert_primitives(primitive, other, mut vm.steps, line)?
+}
+
+priv fn Machine.assertion_error(mut vm: Machine, op: str, actual: Value, expected: Value, message: Value, line: u64) -> Issue fails { Issue } {
+    if message.kind == Kind.Error { return Issue { line, message: vm.render(message), thrown: true, value: .Some(message.clone()) } }
+    let generated = message.kind != Kind.String
+    let text = if !generated { message.text.clone() }
+        else if op == "throws" { "Missing expected exception" }
+        else if op == "doesNotThrow" { "Got unwanted exception: ${vm.render(actual)}" }
+        else if op == "fail" { "Failed" }
+        else { "node.assert.$op failed: ${vm.render(actual)}, ${vm.render(expected)}" }
+    let operator = if op is "equal" | "ok" { "==" } else if op == "notEqual" { "!=" } else { op.clone() }
+    let data = Record {}
+    data.append_field("code", string("ERR_ASSERTION"))
+    data.append_field("operator", string(operator))
+    data.append_field("actual", actual.clone())
+    data.append_field("expected", expected.clone())
+    data.append_field("generatedMessage", boolean(generated))
+    let details = vm.record(Kind.Object, move data, line)?
+    vm.identity += 1
+    let error = Value { kind: Kind.Error, error_type: ErrorKind.Assertion, index: vm.identity, scope: details.index + 1, text }
+    Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
+}
+
+priv fn Machine.assert_pattern(mut vm: Machine, pattern: Value, text: str, line: u64) -> bool fails { Issue } {
+    vm.search_pattern(pattern, text, line)?.is_some()
+}
+
+priv fn Machine.assert_exception(mut vm: Machine, p: Program, actual: Value, expected: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if expected.nullish() { return true }
+    if expected.kind == Kind.Pattern {
+        if !actual.primitive() && actual.kind != Kind.Error { fail Issue { line, message: "Unsupported exception string conversion" } }
+        if actual.kind == Kind.Error {
+            let name = vm.member(actual, "name", line)?.text
+            let text = if actual.text.is_empty() { name.clone() } else { "$name: ${actual.text}" }
+            return vm.assert_pattern(expected, text, line)?
+        }
+        return vm.assert_pattern(expected, actual.display(), line)?
+    }
+    if expected.error_base() || expected.kind == Kind.Class || (expected.kind == Kind.Builtin && expected.text == "AssertionError") {
+        return vm.instance_of(actual, expected, line)?.truth()
+    }
+    if expected.callable() {
+        let result = vm.call(p, expected, [actual.clone()], line)?
+        return result.kind == Kind.Boolean && result.truth()
+    }
+    if expected.kind != Kind.Object { fail Issue { line, message: "Unsupported exception matcher" } }
+    if !actual.object_like() { return false }
+    let fields = vm.heap[expected.index].properties.clone()
+    let checked = false
+    for field in fields {
+        if !field.enumerable || symbol_key(field.name) { continue }
+        if field.accessor { fail Issue { line, message: "Unsupported getter in exception matcher" } }
+        checked = true
+        if actual.kind == Kind.Error {
+            if !(field.name is "message" | "name" | "constructor") &&
+                !vm.application_has(actual, field.name) { return false }
+        } else if actual.kind == Kind.Object {
+            if vm.lookup_property(actual.index, field.name, line)?.is_none() { return false }
+        } else { fail Issue { line, message: "Unsupported exception object" } }
+        let value = vm.read_member(p, actual, field.name, line)?
+        if field.value.kind == Kind.Pattern && value.kind == Kind.String {
+            if !vm.assert_pattern(field.value, value.text, line)? { return false }
+        } else if !vm.node_compare(value, field.value, .Strict, line)? { return false }
+    }
+    if !checked { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Empty error matcher")? }
+    true
+}
+
+fn Machine.node_assert(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Exception filters and coercion hooks can recursively call assertions.
+    // Charge the host frames as well as the interpreted call expression.
+    if vm.depth >= 144 { fail Issue { line, message: "Assertion recursion limit exceeded" } }
+    vm.depth += 8
+    defer { vm.depth -= 8 }
+    let op = if name == "node.assert" { "ok" } else { name[12..name.len()].clone() }
+    let exception = op is "throws" | "doesNotThrow"
+    let count = if op == "fail" { 0u64 } else if op is "ok" | "ifError" { 1u64 } else { 2u64 }
+    if exception && (args.len() < 2 || args[1].kind == Kind.String) { count = 1 }
+    if args.len() < count && op != "ok" { fail vm.node_error(line, "ERR_MISSING_ARGS", "Missing argument for $name")? }
+    let message = if args.len() > count { args[count].clone() } else { Value {} }
+    if args.len() > count + 1 || !(message.kind is .Undefined | .String | .Error) {
+        fail Issue { line, message: "Unsupported arguments for $name" }
+    }
+    let actual = if count > 0 && !args.is_empty() { args[0].clone() } else { Value {} }
+    let expected = if count == 2 { args[1].clone() } else { Value {} }
+    if exception {
+        if !actual.callable() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "$name requires a function")? }
+        let caught = try { vm.call(p, actual, [], line)? }
+        if caught is .Err(reason) && !reason.thrown { fail reason.clone() }
+        if (op == "throws" || caught is .Err(_)) && !expected.nullish() && !expected.callable() &&
+            !(expected.kind is .Builtin | .Class | .Pattern) && !(op == "throws" && expected.kind == Kind.Object) {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an exception filter")?
+        }
+        if caught is .Err(error) {
+            actual = (error.value ?? string(error.message)).clone()
+            if op == "throws" && count == 1 && message.kind == Kind.String &&
+                (actual.kind is .Error | .String) && message.text == actual.text {
+                fail vm.node_error(line, "ERR_AMBIGUOUS_ARGUMENT", "Ambiguous exception message")?
+            }
+            let matched = vm.assert_exception(p, actual, expected, line)?
+            if op == "doesNotThrow" && !matched { fail error.clone() }
+            if op == "throws" && matched { return }
+        } else if op == "doesNotThrow" { return }
+        else { actual = Value {} }
+    } else if op == "ok" {
+        if actual.truth() { return }
+        expected = boolean(true)
+    } else if op == "ifError" {
+        if actual.nullish() { return }
+        expected = Value { kind: Kind.Null }
+    } else if op is "match" | "doesNotMatch" {
+        if expected.kind != Kind.Pattern { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a regular expression")? }
+        if actual.kind == Kind.String && vm.assert_pattern(expected, actual.text, line)? == (op == "match") { return }
+    } else if op != "fail" {
+        let equal = if op is "deepEqual" | "notDeepEqual" { vm.node_compare(actual, expected, .Loose, line)? }
+            else if op is "deepStrictEqual" | "notDeepStrictEqual" { vm.node_compare(actual, expected, .Strict, line)? }
+            else if op is "equal" | "notEqual" { vm.assert_equal(p, actual, expected, line)? }
+            else { actual.same(expected, true) }
+        if equal != op.starts_with("not") { return }
+    }
+    fail vm.assertion_error(op, actual, expected, message, line)?
+}

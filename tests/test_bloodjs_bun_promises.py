@@ -97,7 +97,7 @@ class BunPromises(unittest.TestCase):
             test("clean", async () => { const f = mock(async () => 3); expect(await f()).toBe(3); });
         """, 1, 6)
         for error, part in zip(report["errors"], ["ignored", "returned rejection", "lost", "missingBuiltIn",
-                                                  "Thenable", "suspend"]):
+                                                  "did not settle", "suspend"]):
             self.assertIn(part, error)
 
     def test_vitest_suspension_is_scoped_to_its_mock_owner(self):

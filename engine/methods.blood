@@ -5,6 +5,17 @@ fn same_zero(a: Value, b: Value) -> bool {
 }
 
 fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
+    if constructor.kind == Kind.Builtin && constructor.text.starts_with("node.http2.") { fail http2_unavailable(constructor.text, line) }
+    if constructor.kind == Kind.Builtin && constructor.text.starts_with("RegExp.") {
+        fail vm.node_error(line, "", "RegExp method is not a constructor")?
+    }
+    if constructor.kind == Kind.Builtin && constructor.text == "String.raw" {
+        fail vm.node_error(line, "", "String.raw is not a constructor")?
+    }
+    if constructor.kind == Kind.Builtin && constructor.text == "node.BlockList" { return vm.new_block_list(line)? }
+    if constructor.kind == Kind.Builtin && constructor.text == "BigInt" { fail vm.node_error(line, "", "BigInt is not a constructor")? }
+    if constructor.typed_array_factory() { fail vm.node_error(line, "", "Typed array factory is not a constructor")? }
+    if constructor.kind == Kind.Builtin && constructor.text == "StringDecoder" { return vm.new_decoder(args, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "node.AsyncLocalStorage" && args.is_empty() {
         let storage = vm.record(Kind.Object, Record {}, line)?
         storage.text = "node.storage"
@@ -17,14 +28,25 @@ fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line
         return vm.new_bytes(constructor.text, args, line)?
     }
     if constructor.kind == Kind.Builtin && constructor.text == "RegExp" { return vm.new_pattern(args, true, line)? }
+    if constructor.kind == Kind.Builtin && constructor.text == "Intl.NumberFormat" { return vm.new_number_format(args, line)? }
+    if constructor.kind == Kind.Builtin && constructor.text == "Intl.Collator" { return vm.new_collator(args, line)? }
+    if constructor.kind == Kind.Builtin && constructor.text == "node.url.Url" { return vm.legacy_url_new(line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "URL" { return vm.url_parse("URL", args, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "URLSearchParams" { return vm.new_params(args, line)? }
-    if constructor.error_base() && args.len() <= 1 {
-        if args.len() == 1 && !args[0].primitive() { fail Issue { line, message: "Expected primitive error message" } }
+    if constructor.error_base() && args.len() <= 2 {
+        if args.len() >= 1 && !args[0].primitive() { fail Issue { line, message: "Expected primitive error message" } }
         vm.identity += 1
         let text = if args.is_empty() || args[0].kind == Kind.Undefined { "" } else { args[0].display() }
         let error_type = if constructor.text == "TypeError" { ErrorKind.Type } else if constructor.text == "RangeError" { ErrorKind.Range } else if constructor.text == "SyntaxError" { ErrorKind.Syntax } else if constructor.text == "ReferenceError" { ErrorKind.Reference } else { ErrorKind.Generic }
-        return Value { kind: Kind.Error, text, index: vm.identity, error_type }
+        let error = Value { kind: Kind.Error, text, index: vm.identity, error_type,
+            message_omitted: args.is_empty() || args[0].kind == Kind.Undefined }
+        if args.len() == 2 && args[1].kind == Kind.Object {
+            if vm.lookup_property(args[1].index, "cause", line)? is .Some(at) {
+                let cause = vm.heap[at.0].properties[at.1].read_value()
+                vm.define_error_cause(error, cause, line)?
+            }
+        }
+        return error
     }
     if constructor.kind == Kind.Builtin && (constructor.text is "WeakMap" | "WeakSet") {
         let result = vm.new_collection(if constructor.text == "WeakMap" { "Map" } else { "Set" }, args, line)?
@@ -77,7 +99,7 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
         return vm.replace_pattern(text, args[0], args[1].text, line)?
     }
     match name {
-        "split" | "replaceAll" | "slice" | "substring" | "indexOf" | "lastIndexOf" | "at" | "charAt" | "repeat" | "padStart" | "padEnd" => {
+        "split" | "replaceAll" | "slice" | "substring" | "substr" | "indexOf" | "lastIndexOf" | "at" | "charAt" | "repeat" | "padStart" | "padEnd" | "isWellFormed" | "toWellFormed" => {
             return vm.string_extra(text, name, args, line)?
         },
         _ => {},
@@ -89,11 +111,6 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
         if name == "trimStart" { return string(text.trim_start()) }
         if name == "toLowerCase" { return string(std.text.lower(text)) }
         if name == "toUpperCase" { return string(std.text.upper(text)) }
-    }
-    if args.len() == 1 && args[0].kind == Kind.String {
-        if name == "includes" { return boolean(text.contains(args[0].text)) }
-        if name == "startsWith" { return boolean(text.starts_with(args[0].text)) }
-        if name == "endsWith" { return boolean(text.ends_with(args[0].text)) }
     }
     if name == "replace" && args.len() == 2 && args[1].kind == Kind.String {
         let first = args[0]
@@ -119,36 +136,72 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
     fail Issue { line, message: "Unsupported string method or arguments for '$name'" }
 }
 
+// Resolve application methods before evaluating arguments. Promise and
+// Error fields use ordinary lookup, including across a suspended argument.
+// Only host methods dispatched by name need the pending marker.
+fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let computed = prop.op == "index"
+    let name = if computed { vm.eval_node(p, prop.children[1], scope)?.property_key(line)? } else { prop.text.clone() }
+    if (base.kind is .Map | .Set) && vm.heap[base.index].own_property(true, name) is .Some(i) {
+        let raw = vm.heap[base.index].properties[i].read_value()
+        if raw.is_getter() { return vm.call_accessor(p, raw, [], line, base)? }
+        return raw
+    }
+    if (base.kind == Kind.Array && vm.heap[base.index].property(name).is_some()) ||
+        (symbol_key(name) && base.collection_iterable() && name == iterator_symbol().property_key(line)?) {
+        return vm.read_member(p, base, name, line)?
+    }
+    if base.direct_byte_method() || base.generator_iterator() || (base.kind is .Url | .Params) ||
+        (!computed && ((base.kind == Kind.Object && (base.text is "node.hash" | "node.storage")) ||
+            (base.kind is .Array | .String | .Map | .Set | .Iterator | .Date))) {
+        return Value { kind: Kind.Pending, text: name }
+    }
+    vm.read_member(p, base, name, line)?
+}
+
 fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if base.kind == Kind.Object && base.text == "node.storage" { return vm.storage_method(p, base, name, args, line)? }
     if base.kind == Kind.Object && base.text == "node.hash" { return vm.hash_method(base, name, args, line)? }
     if base.kind == Kind.Array && base.text == "template" && (name is "sort" | "push" | "pop" | "shift" | "unshift" | "splice" | "fill" | "reverse") {
         fail vm.node_error(line, "", "Cannot modify a frozen template")?
     }
+    if base.async_generator() { return vm.generator_request(p, base, name, args, line)? }
     if base.generator_iterator() { return vm.generator_method(p, base, name, args, line)? }
-    if base.byte_view() { return vm.byte_method(base, name, args, line)? }
-    if base.kind == Kind.BunPromise { return vm.bun_then(p, base, name, args, line)? }
+    if base.kind == Kind.Bytes && byte_codec_method(name) { return vm.byte_codec(p, base, name, args, line)? }
+    if base.typed_array() && name == "set" { return vm.typed_set(p, base, args, line)? }
+    if base.typed_array() && (name is "keys" | "values" | "entries") && args.is_empty() {
+        return vm.collection_method(base, name, args, line)?
+    }
+    if base.byte_view() { return vm.byte_method(p, base, name, args, line)? }
     if base.kind == Kind.Url { return vm.url_method(base, name, line)? }
     if base.kind == Kind.Params { return vm.params_method(p, base, name, args, line)? }
     if base.kind == Kind.Array && name == "sort" { return vm.sort_array(p, base, args, line)? }
-    if base.kind == Kind.Array && name == "flat" && (args.is_empty() || (args.len() == 1 && args[0].kind == Kind.Number && args[0].number == 1.0)) {
-        let rec = Record {}
-        for i in 0..vm.heap[base.index].items.len() {
-            let item = vm.heap[base.index].items[i].clone()
-            vm.tick(line)?
-            if item.hole() { continue }
-            if item.kind == Kind.Array { vm.flatten_into(mut rec, item, line)? }
-            else { rec.items.push(item) }
-        }
-        return vm.record(Kind.Array, move rec, line)?
+    if base.kind == Kind.Array && (name is "flat" | "toReversed" | "toSorted" | "toSpliced" | "with" | "copyWithin") {
+        return vm.array_proto_call(p, base, name, args, line)?
     }
     if base.kind == Kind.Array && name == "shift" {
-        vm.spend_steps(vm.heap[base.index].items.len(), line)?
+        let count = vm.heap[base.index].items.len()
+        if vm.heap[base.index].frozen {
+            let field = if count > 0 { "0" } else { "length" }
+            fail vm.node_error(line, "", "Cannot assign to read only property '$field' of object '[object Array]'")?
+        }
+        if count > 0 && vm.heap[base.index].sealed {
+            fail vm.node_error(line, "", "Cannot delete property '${count - 1}' of [object Array]")?
+        }
+        vm.spend_steps(count, line)?
         let item = vm.heap[base.index].items.remove(0) ?? Value {}
         return item.element()
     }
     if base.kind == Kind.Array && name == "toString" { return vm.join_js(p, base, [], line)? }
     if base.kind == Kind.Array && name == "pop" {
+        let count = vm.heap[base.index].items.len()
+        if vm.heap[base.index].frozen {
+            let field = if count > 0 { "${count - 1}" } else { "length" }
+            fail vm.node_error(line, "", "Cannot assign to read only property '$field' of object '[object Array]'")?
+        }
+        if count > 0 && vm.heap[base.index].sealed {
+            fail vm.node_error(line, "", "Cannot delete property '${count - 1}' of [object Array]")?
+        }
         return try { vm.heap[base.index].items.pop()?.element() } catch { std.NotFound { .. } => Value {} }
     }
     if base.kind == Kind.Array && (name is "push" | "unshift" | "reverse") { return vm.array_change(base, name, args, line)? }
@@ -178,8 +231,11 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
         }
         return vm.string_method(base.text, name, bounds, line)?
     }
+    if base.kind == Kind.String && (name is "includes" | "startsWith" | "endsWith") {
+        return vm.string_search(p, base.text, name, args, line)?
+    }
+    if base.kind == Kind.String && name == "normalize" { return vm.normalize_text(p, base.text, args, line)? }
     if base.kind == Kind.String { return vm.string_method(base.text, name, args, line)? }
-    if base.kind == Kind.Pattern && name == "toString" { return string(base.display()) }
     if base.kind == Kind.Pattern && name == "exec" && args.len() == 1 && args[0].kind == Kind.String {
         return vm.match_text(args[0].text, base, name, line)?
     }
@@ -193,10 +249,25 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
         }
         return boolean(vm.search_pattern(base, args[0].text, line)?.is_some())
     }
+    if base.kind is .Map | .Set {
+        if vm.heap[base.index].own_property(true, name) is .Some(i) {
+            let raw = vm.heap[base.index].properties[i].read_value()
+            let target = if raw.is_getter() { vm.call_accessor(p, raw, [], line, base)? } else { raw }
+            return vm.call(p, target, args, line, false, base)?
+        }
+    }
+    if (base.kind == Kind.Set || base.kind == Kind.Map) && name == "forEach" {
+        if base.text is "WeakSet" | "WeakMap" { fail Issue { line, message: "Unsupported weak collection method" } }
+        return vm.collection_foreach(p, base, base, args, line)?
+    }
     if base.kind == Kind.Set || base.kind == Kind.Map || base.kind == Kind.Iterator {
         return vm.collection_method(base, name, args, line)?
     }
+    if base.kind == Kind.Date && locale_date_method(name) { return vm.locale_date(p, base, name, args, line)? }
     if base.kind == Kind.Date { return vm.date_method(base, name, line)? }
+    if base.kind == Kind.Array && name == "includes" && args.len() != 1 {
+        return vm.index_array_like(p, base, name, args, line)?
+    }
     if base.kind == Kind.Array && name == "includes" && args.len() == 1 {
         vm.charge(1, line)?
         for item in vm.heap[base.index].items {
@@ -206,65 +277,8 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
         }
         return boolean(false)
     }
-    if base.kind == Kind.Array && !args.is_empty() && args[0].callable() {
-        let count = vm.heap[base.index].items.len()
-        let reverse = name is "findLast" | "findLastIndex"
-        let find = reverse || (name is "find" | "findIndex")
-        let search = find || (name is "some" | "every")
-        if (search || name == "map" || name == "filter" || name == "forEach" || name == "flatMap") && args.len() <= 2 {
-            let receiver = if args.len() == 2 { args[1].clone() } else { Value {} }
-            let rec = Record {}
-            if name == "map" { rec.items = Vec.with_capacity<Value>(count) }
-            let params: Vec<Value> = [Value {}, Value {}, base.clone()]
-            for step in 0..count {
-                let i = if reverse { count - 1 - step } else { step }
-                // The find family visits missing positions even after a pop.
-                let present = i < vm.heap[base.index].items.len()
-                if !present && name == "map" { fail Issue { line, message: "Sparse map results are unsupported" } }
-                if !present && !find { break }
-                if present && vm.heap[base.index].items[i].hole() && !find {
-                    if name == "map" { rec.items.push(array_hole()) }
-                    continue
-                }
-                let item = if present { vm.heap[base.index].items[i].element() } else { Value {} }
-                params[0] = item.clone()
-                params[1] = number(i.to_f64())
-                let result = vm.call(p, args[0], params, line, false, receiver)?
-                if name == "map" { rec.items.push(result) }
-                else if name == "filter" && result.truth() { rec.items.push(item) }
-                else if name == "flatMap" {
-                    if result.kind == Kind.Array { vm.flatten_into(mut rec, result, line)? }
-                    else { rec.items.push(result) }
-                } else if search && result.truth() == (name != "every") {
-                    if name is "find" | "findLast" { return item }
-                    if find { return number(i.to_f64()) }
-                    return boolean(name == "some")
-                }
-            }
-            if name is "forEach" | "find" | "findLast" { return Value {} }
-            if find { return number(-1.0) }
-            if search { return boolean(name == "every") }
-            return vm.record(Kind.Array, move rec, line)?
-        }
-        if name == "reduce" && args.len() <= 2 {
-            let start = 0u64
-            let accumulator = if args.len() == 2 { args[1].clone() } else {
-                while start < count && vm.heap[base.index].items[start].hole() { start += 1 }
-                if start == count { fail Issue { line, message: "Cannot reduce an empty array without an initial value" } }
-                start += 1
-                vm.heap[base.index].items[start - 1].clone()
-            }
-            let params: Vec<Value> = [Value {}, Value {}, Value {}, base.clone()]
-            for i in start..count {
-                if i >= vm.heap[base.index].items.len() { break }
-                if vm.heap[base.index].items[i].hole() { continue }
-                params[0] = accumulator
-                params[1] = vm.heap[base.index].items[i].clone()
-                params[2] = number(i.to_f64())
-                accumulator = vm.call(p, args[0], params, line)?
-            }
-            return accumulator
-        }
+    if base.kind == Kind.Array && array_callback_method(name) {
+        return vm.array_iteration(p, base, name, args, line)?
     }
     fail Issue { line, message: "Unsupported ${base.kind.name()} method or arguments for '$name'" }
 }

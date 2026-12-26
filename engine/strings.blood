@@ -200,6 +200,26 @@ priv fn Machine.string_substring(mut vm: Machine, text: str, args: Vec<Value>, l
     Value { kind: Kind.String, text: text[b_start..b_end].clone() }
 }
 
+priv fn Machine.string_substr(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if !text.is_ascii() { vm.spend_steps(text.len() / 64 + 1, line)? }
+    let len = utf16_len(text)
+    let start_arg: Option<f64> = if args.is_empty() || args[0].kind == Kind.Undefined { .None }
+        else { .Some(vm.array_number(args[0], line)?) }
+    let len_arg: Option<f64> = if args.len() < 2 || args[1].kind == Kind.Undefined { .None }
+        else { .Some(vm.array_number(args[1], line)?) }
+    let from = slice_bound(start_arg, 0, len)
+    let count = clamped_bound(len_arg, len, len)
+    let span = std.num.min(len - from, count)
+    if span == 0 {
+        vm.charge(1, line)?
+        return string("")
+    }
+    let b_start = utf16_to_byte(text, from, line)?
+    let b_end = utf16_to_byte(text, from + span, line)?
+    vm.charge(b_end - b_start + 1, line)?
+    Value { kind: Kind.String, text: text[b_start..b_end].clone() }
+}
+
 priv fn Machine.string_index_of(mut vm: Machine, text: str, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if args.is_empty() || args.len() > 2 || args[0].kind != Kind.String {
         fail Issue { line, message: "Unsupported string method or arguments for '$name'" }
@@ -342,7 +362,8 @@ priv fn Machine.string_replace_all(mut vm: Machine, text: str, args: Vec<Value>,
 
 priv fn Machine.string_split_pattern(mut vm: Machine, text: str, pattern: Value, limit: u64, line: u64) -> Value fails { Issue } {
     if limit == 0 {
-        pattern_validate(pattern.text, line, pattern.flags)?
+        spend_pattern_parse(pattern.text, line, mut vm.steps)?
+        pattern_validate(pattern.text, line, pattern.flags, vm.large)?
         return vm.record(Kind.Array, Record {}, line)?
     }
     if extended_pattern(pattern.text) { return vm.split_groups(text, pattern, limit, line)? }
@@ -437,17 +458,125 @@ priv fn Machine.string_split(mut vm: Machine, text: str, args: Vec<Value>, line:
     vm.record(Kind.Array, Record { items }, line)?
 }
 
+fn Machine.string_search(mut vm: Machine, p: Program, text: str, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let search = if args.is_empty() { Value {} } else { args[0].clone() }
+    if search.kind == Kind.Pattern {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "First argument to String.prototype.$name must not be a regular expression")?
+    }
+    if search.kind == Kind.Symbol {
+        fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")?
+    }
+    let needle = if search.kind == Kind.String { search.text.clone() } else { vm.string_value(p, search, line)?.text }
+    let ends = name == "endsWith"
+    let len = utf16_len(text)
+    let default_pos = if ends { len } else { 0u64 }
+    let pos = default_pos
+    if args.len() >= 2 && args[1].kind != Kind.Undefined {
+        let num = vm.typed_number(vm.numeric_primitive(p, args[1], line)?, line)?
+        pos = clamped_bound(.Some(num), default_pos, len)
+    }
+    if needle.is_empty() { return boolean(true) }
+    if text.is_ascii() {
+        if !needle.is_ascii() { return boolean(false) }
+        vm.spend_steps(text.len() / 64 + 1, line)?
+        if name == "startsWith" {
+            if pos > text.len() || needle.len() > text.len() - pos { return boolean(false) }
+            return boolean(text[pos..pos + needle.len()] == needle)
+        }
+        if ends {
+            if needle.len() > pos { return boolean(false) }
+            return boolean(text[pos - needle.len()..pos] == needle)
+        }
+        if pos >= text.len() { return boolean(false) }
+        return boolean(text[pos..text.len()].contains(needle))
+    }
+    vm.spend_steps(text.len() / 64 + 1, line)?
+    if name == "startsWith" {
+        let needle_len = utf16_len(needle)
+        if pos > len || needle_len > len - pos { return boolean(false) }
+        let at = utf16_ceil_byte(text, pos)
+        if at.1 != pos { return boolean(false) }
+        return boolean(text[at.0..text.len()].starts_with(needle))
+    }
+    if ends {
+        if utf16_len(needle) > pos { return boolean(false) }
+        let at = utf16_ceil_byte(text, pos)
+        if at.1 != pos { return boolean(false) }
+        return boolean(text[0..at.0].ends_with(needle))
+    }
+    let at = utf16_ceil_byte(text, pos)
+    if at.0 >= text.len() { return boolean(false) }
+    boolean(text[at.0..text.len()].contains(needle))
+}
+
+priv fn Machine.string_is_well_formed(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
+    if text.is_ascii() || !text.contains(UNIT_PREFIX) { return boolean(true) }
+    vm.spend_steps(text.len() / 64 + 1, line)?
+    let at = 0u64
+    while at < text.len() {
+        let (c, width) = js_character(text, at)
+        if c >= 0xd800 && c <= 0xdbff {
+            if at + width < text.len() {
+                let (next_c, next_w) = js_character(text, at + width)
+                if next_c >= 0xdc00 && next_c <= 0xdfff {
+                    at += width + next_w
+                    continue
+                }
+            }
+            return boolean(false)
+        }
+        if c >= 0xdc00 && c <= 0xdfff { return boolean(false) }
+        at += width
+    }
+    boolean(true)
+}
+
+priv fn Machine.string_to_well_formed(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
+    if text.is_ascii() || !text.contains(UNIT_PREFIX) {
+        vm.charge(text.len() + 1, line)?
+        return string(text)
+    }
+    vm.spend_steps(text.len() / 64 + 1, line)?
+    vm.charge(text.len() + 1, line)?
+    let out = ""
+    let at = 0u64
+    while at < text.len() {
+        let (c, width) = js_character(text, at)
+        if c >= 0xd800 && c <= 0xdbff {
+            if at + width < text.len() {
+                let (next_c, next_w) = js_character(text, at + width)
+                if next_c >= 0xdc00 && next_c <= 0xdfff {
+                    out.push_scalar(0x10000 + ((c - 0xd800) << 10) + (next_c - 0xdc00))
+                    at += width + next_w
+                    continue
+                }
+            }
+            out.push_scalar(0xfffd)
+        } else if c >= 0xdc00 && c <= 0xdfff {
+            out.push_scalar(0xfffd)
+        } else {
+            if c == 0xfdd0 { out.push(UNIT_PREFIX) }
+            out.push_scalar(c)
+        }
+        at += width
+    }
+    string(out)
+}
+
 fn Machine.string_extra(mut vm: Machine, text: str, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     match name {
         "split" => vm.string_split(text, args, line)?,
         "replaceAll" => vm.string_replace_all(text, args, line)?,
         "slice" => vm.string_slice(text, args, line)?,
         "substring" => vm.string_substring(text, args, line)?,
+        "substr" => vm.string_substr(text, args, line)?,
         "indexOf" | "lastIndexOf" => vm.string_index_of(text, name, args, line)?,
         "at" => vm.string_at(text, args, line)?,
         "charAt" => vm.string_char_at(text, args, line)?,
         "padStart" | "padEnd" => vm.string_pad(text, args, name == "padStart", line)?,
         "repeat" => vm.string_repeat(text, args, line)?,
+        "isWellFormed" => vm.string_is_well_formed(text, line)?,
+        "toWellFormed" => vm.string_to_well_formed(text, line)?,
         _ => fail Issue { line, message: "Unsupported string method or arguments for '$name'" },
     }
 }

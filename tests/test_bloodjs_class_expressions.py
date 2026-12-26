@@ -50,6 +50,36 @@ class ClassExpressions(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc)
             self.assertEqual(proc.stdout, expected)
 
+    def test_function_base_inheritance_and_replacement(self):
+        self.compare("""
+            function Base(n) { this.n = n; this.target = new.target; return 3; }
+            Base.prototype.read = function() { return this.n; };
+            Base.create = function(n) { return new this(n); };
+            class Mid extends Base {
+                double = this.n * 2;
+                read() { return super.read() + 1; }
+            }
+            class Child extends Mid { constructor(n) { super(n + 1); } }
+            const c = Child.create(4);
+            console.log(c.target === Child, c.read(), c.double, c instanceof Base, c instanceof Mid);
+            console.log(Object.getPrototypeOf(Mid) === Base,
+                        Object.getPrototypeOf(Mid.prototype) === Base.prototype);
+            Base.prototype = {read() { return -1; }};
+            console.log(c.read(), c instanceof Base, c instanceof Child);
+            function Other() { return {key:3}; }
+            class Replacement extends Other { field = this.key + 1; }
+            console.log(new Replacement().field);
+        """, "true 6 10 true true\ntrue true\n6 false true\n4\n")
+
+    def test_function_super_failure_and_repair(self):
+        code = """
+            function Base(n) { if (n < 0) throw Error("invalid size"); this.n = n; }
+            class Child extends Base {}
+            test("size", () => expect(new Child(VALUE).n).toBe(5));
+        """
+        self.check(code.replace("VALUE", "-1"), 0, "invalid size")
+        self.check(code.replace("VALUE", "5"))
+
     def test_factory_and_fault_repair(self):
         source = """
             class Pool {

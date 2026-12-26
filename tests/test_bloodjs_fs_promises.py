@@ -196,6 +196,22 @@ class Filesystem(unittest.TestCase):
     def test_reads(self):
         self.compare(READS)
 
+    def test_namespace_as_value_and_default_parameter(self):
+        self.compare(IMPORTS + """
+            import * as bare from "fs/promises";
+            const read = (io = other) => io.readFile("fixture/input", "utf8");
+            test("module identity", async () => {
+                assert.equal(other, bare);
+                assert.notEqual(other, api);
+                assert.equal(other.default, fs.promises);
+                assert.equal(other.constants, fs.constants);
+                assert.equal(other.readFile, readFile);
+                assert.equal(await read(), "hé!");
+                assert.equal(Object.keys(other).filter(k => ["constants", "default", "readFile"].includes(k)).join(),
+                             "constants,default,readFile");
+            });
+        """)
+
     def test_errors(self):
         self.compare(ERRORS)
 
@@ -296,7 +312,7 @@ class Filesystem(unittest.TestCase):
         (self.root / "bloodjs/large").write_bytes(bytes(2097153))
         for call, message in (
             ('readFile("fixture/input", "base64")', "Unsupported readFile"),
-            ('readdir("fixture", {recursive:true})', "Unsupported readdir"),
+            ('readdir("fixture", {unknownOption:true})', "Unsupported readdir"),
             ('api.writeFile(join(tmpdir(), "x"), "text", {flag:"r+"})', "Unsupported writeFile"),
             ('fs.createReadStream(join(tmpdir(), "x"))', "Streams from temporary files"),
             ('readFile("large")', "2 MiB"),

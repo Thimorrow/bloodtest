@@ -1,0 +1,105 @@
+namespace bloodjs
+
+// The output promise keeps the iterator and writer alive. Pull only after
+// the previous write callback so even a one-byte highWaterMark is respected.
+fn Machine.pipeline(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() != 2 || args[1].kind != Kind.Object || args[1].text != "node.WriteStream" {
+        fail Issue { line, message: "Expected pipeline(source, WriteStream)" }
+    }
+    let writer = args[1].clone()
+    if !vm.member(writer, "writable", line)?.truth() {
+        fail Issue { line, message: "Pipeline needs an open WriteStream" }
+    }
+    let source = if args[0].kind is .Readable | .ReadableIterator { args[0].clone() }
+        else { vm.readable_from(p, [args[0].clone()], line)? }
+    let it = vm.readable_iterator(source, true, line)?
+    vm.start_host_jobs(line)?
+    let output = vm.host_pending(line)?
+    vm.charge(216, line)?
+    vm.heap[output.index].keys = [it, writer.clone()]
+    for event in ["error", "close"] {
+        let listener = Value { kind: Kind.Builtin, text: "node.pipeline.$event", index: output.index }
+        let _ = vm.emitter_call(p, writer, builtin("node.events.once"), [string(event), listener], line)?
+    }
+    vm.pipeline_next(p, output.index, line)?
+    output
+}
+
+priv fn Machine.pipeline_next(mut vm: Machine, p: Program, output: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let it = vm.heap[output].keys[0].clone()
+    let input = vm.readable_method(p, it, "readable.next", [], line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.pipeline", scope: input.index, index: output }
+    vm.bun_subscribe(p, input.index, move job, line)?
+}
+
+fn Machine.pipeline_step(mut vm: Machine, p: Program, job: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let output = job.index
+    if vm.heap[output].keys.is_empty() { return }
+    let writer = vm.heap[output].keys[1].clone()
+    if job.text == "node.pipeline.close" {
+        let listener = Value { kind: Kind.Builtin, text: "node.pipeline.error", index: output }
+        let _ = vm.emitter_call(p, writer, builtin("node.events.off"), [string("error"), listener], line)?
+        let rejected = vm.heap[output].keys.len() == 3
+        let reason = if rejected { vm.heap[output].keys[2].clone() } else { Value {} }
+        if !rejected && !vm.member(writer, "writableFinished", line)?.truth() {
+            let error = vm.node_error(line, "ERR_STREAM_PREMATURE_CLOSE", "Premature close", "Error")?
+            reason = (error.value ?? fail error).clone()
+            rejected = true
+        }
+        let it = vm.heap[output].keys[0].clone()
+        vm.heap[output].keys.clear()
+        if rejected { let _ = vm.readable_method(p, it, "readable.return", [], line)? }
+        return vm.bun_settle(p, output, reason, rejected, line)?
+    }
+    if vm.heap[output].keys.len() == 3 { return }
+    if job.text == "node.pipeline.error" || job.text == "node.pipeline.write" {
+        if !args.is_empty() && !args[0].nullish() {
+            vm.heap[output].keys.push(args[0].clone())
+            return
+        }
+        return vm.pipeline_next(p, output, line)?
+    }
+    let item = vm.heap[job.scope].items[0].clone()
+    if vm.heap[job.scope].items[2].truth() {
+        vm.heap[output].keys.push(item)
+        let _ = vm.writer_call(p, writer, "node.writer.destroy", [], line)?
+        return
+    }
+    if vm.member(item, "done", line)?.truth() {
+        let _ = vm.writer_call(p, writer, "node.writer.end", [], line)?
+        return
+    }
+    let chunk = vm.member(item, "value", line)?
+    let callback = Value { kind: Kind.Builtin, text: "node.pipeline.write", index: output }
+    try {
+        let _ = vm.writer_call(p, writer, "node.writer.write", [chunk, callback], line)?
+    } catch {
+        Issue { thrown: true, value: .Some(error), .. } => {
+            vm.heap[output].keys.push(error.clone())
+            let _ = vm.writer_call(p, writer, "node.writer.destroy", [error.clone()], line)?
+        },
+        _ => ?,
+    }
+}
+
+// Callback and promise forms share the same pump and wait for writer close.
+// Subscribe before returning the destination to avoid losing an early error.
+fn Machine.callback_pipeline(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || !node_callable(args[args.len() - 1]) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a pipeline callback")?
+    }
+    let streams = if args.len() == 2 && args[0].kind == Kind.Array { vm.heap[args[0].index].items.clone() }
+        else { args.slice(0, args.len() - 1) }
+    if streams.len() != 2 { fail Issue { line, message: "Expected a source and a destination" } }
+    let output = vm.pipeline(p, streams, line)?
+    let callback = vm.record(Kind.Object, Record { items: [args[args.len() - 1].clone()] }, line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.pipelineCallback", scope: output.index, index: callback.index, number: vm.async_context.to_f64() }
+    vm.bun_subscribe(p, output.index, move job, line)?
+    streams[1].clone()
+}
+
+fn Machine.pipeline_callback_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let callback = vm.heap[job.index].items[0].clone()
+    let err = if vm.heap[job.scope].items[2].truth() { vm.heap[job.scope].items[0].clone() } else { Value {} }
+    let _ = vm.in_context(p, job.number.to_u64(), callback, [err, Value {}], line)?
+}

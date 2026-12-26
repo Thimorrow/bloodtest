@@ -188,9 +188,15 @@ class CommonJS(unittest.TestCase):
 
     def test_no_invented_names_or_cross_format_globals(self):
         self.write("dep.cjs", 'module.exports = {value: 42};')
-        for source, error in (('import {value} from "./dep.cjs";', "does not export 'value'"),
-                              ('import * as ns from "./dep.cjs";', "namespace imports are unsupported")):
-            self.check(source, passed=0, error=error)
+        self.compare("""
+            import api, * as ns from "./dep.cjs";
+            import * as again from "././dep.cjs";
+            console.log(Object.keys(ns).join(), ns === again, ns === api);
+            console.log(ns.default === api, ns["module.exports"] === api, api.value);
+            console.log(typeof ns.value, Object.hasOwn(ns, "value"));
+        """, "default,module.exports true false\ntrue true 42\nundefined false\n")
+        self.check('import {value} from "./dep.cjs";', passed=0, error="does not export 'value'")
+        self.check('export {value as v} from "./dep.cjs";', passed=0, error="does not export 'value'")
         self.write("esm/package.json", '{"type":"module"}')
         self.write("esm/index.js", "module.exports = 1;")
         self.check('import api from "./esm/index.js";', passed=0, error="does not export 'default'")
@@ -202,16 +208,177 @@ class CommonJS(unittest.TestCase):
         self.assertIn("cannot emit CommonJS", result.stderr)
         self.assertEqual(dest.read_text(), "unchanged")
 
+    def test_bare_require_respects_package_conditions_and_cache(self):
+        self.write("node_modules/@scope/lib/package.json", json.dumps({
+            "exports": {".": {"import": "./import.mjs", "require": "./require.cjs"},
+                        "./also": "./require.cjs", "./private": None},
+        }))
+        self.write("node_modules/@scope/lib/require.cjs", """
+            console.log("loaded");
+            exports.value = require("legacy").value;
+        """)
+        self.write("node_modules/@scope/lib/import.mjs", 'export default "esm";')
+        self.write("node_modules/@scope/lib/private.js", 'throw Error("blocked path ran");')
+        self.write("node_modules/legacy/package.json", '{"main":"./src/entry"}')
+        self.write("node_modules/legacy/src/entry.js", 'module.exports = {value: 42};')
+        self.write("dep.cjs", """
+            if (false) require("not-installed");
+            exports.first = require("@scope/lib");
+            exports.second = require("@scope/lib/also");
+        """)
+        self.compare("""
+            import lib from "@scope/lib";
+            import dep from "./dep.cjs";
+            console.log(lib, dep.first === dep.second, dep.first.value);
+        """, "loaded\nesm true 42\n")
+        self.write("dep.cjs", 'require("@scope/lib/private");')
+        self.check('import "./dep.cjs";', passed=0, error="require('@scope/lib/private')")
+
+    def test_core_require_never_selects_a_disk_package(self):
+        self.write("node_modules/child_process/index.js", 'throw Error("shadowed");')
+        self.write("dep.cjs", 'require("child_process");')
+        self.check('import "./dep.cjs";', passed=0, error="require('child_process')")
+
+    def test_only_absent_packages_are_catchable(self):
+        self.write("dep.cjs", """
+            try { module.exports = require("optional-example"); }
+            catch (e) { module.exports = e.code; }
+        """)
+        self.compare('import value from "./dep.cjs"; console.log(value);', "MODULE_NOT_FOUND\n")
+        entry = 'import value from "./dep.cjs"; test("fallback", () => expect(value).toBe("MODULE_NOT_FOUND"));'
+        self.write("node_modules/optional-example/package.json", '{"exports":{".":null}}')
+        self.check(entry, passed=0, error="require('optional-example')")
+        self.write("node_modules/optional-example/package.json", '{"main":"index.js"}')
+        self.write("node_modules/optional-example/index.js", "const broken = ;")
+        self.check(entry, passed=0, error="index.js:")
+        self.write("node_modules/optional-example/index.js", "module.exports = 7;")
+        self.compare('import value from "./dep.cjs"; console.log(value);', "7\n")
+
+    def test_relative_directory_main_index_and_cache(self):
+        self.write("folder/package.json", '{"main":"./src/main","exports":"./wrong.js"}')
+        self.write("folder/src/main.js", 'module.exports = require("../../plain");')
+        self.write("folder/wrong.js", 'throw Error("wrong entry");')
+        self.write("plain/index.js", 'console.log("once"); exports.n = 7;')
+        self.write("dep.cjs", """
+            exports.a = require("./folder");
+            exports.b = require("./plain");
+            exports.c = require("./plain/index.js");
+        """)
+        self.compare('import dep from "./dep.cjs"; console.log(dep.a.n, dep.a === dep.b, dep.b === dep.c);',
+                     "once\n7 true true\n")
+
+    def test_event_emitter_commonjs_and_esm_share_constructor(self):
+        self.write("dep.cjs", """
+            const Emitter = require("events");
+            exports.ctor = Emitter;
+            exports.make = function () {
+                const receiver = {};
+                Emitter.apply(receiver, arguments);
+                return receiver;
+            };
+        """)
+        self.compare("""
+            import Emitter from "node:events";
+            import api from "./dep.cjs";
+            const obj = new api.ctor();
+            obj.once("ready", x => console.log(x));
+            const receiver = api.make();
+            console.log(Emitter === api.ctor, Emitter.EventEmitter === api.ctor,
+                        obj.emit("ready", 42), obj.emit("ready"), typeof receiver);
+        """, "42\ntrue true true false object\n")
+
+    def test_builtin_require_shares_supported_esm_bindings(self):
+        self.write("fixture.txt", "payload")
+        self.write("dep.cjs", """
+            const fs = require("node:fs");
+            const path = require("path");
+            exports.fs = fs;
+            exports.read = () => fs.readFileSync(path.join(__dirname, "fixture.txt"), "utf8");
+            exports.proc = require("node:process");
+        """)
+        self.compare("""
+            import fs from "fs";
+            import api from "./dep.cjs";
+            console.log(api.fs === fs, api.proc === process, api.read());
+        """, "true true payload\n")
+        self.write("dep.cjs", 'require("node:fs").writeFileSync("not-allowed", "bad");')
+        self.check('import "./dep.cjs"; test("not reached", () => {});', passed=0, error="EACCES")
+        self.assertFalse((self.root / "not-allowed").exists())
+
+    def test_optional_eval_path_never_executes_strings(self):
+        self.write("dep.cjs", """
+            module.exports = function(value) {
+                try { return eval(value); } catch { return "hidden"; }
+            };
+        """)
+        source = """
+            import invoke from "./dep.cjs";
+            test("pass through", () => {
+                const obj = {key:42};
+                expect(invoke(obj)).toBe(obj);
+                expect(invoke()).toBeUndefined();
+                ACTION
+            });
+        """
+        self.check(source.replace("ACTION", ""), passed=1)
+        self.check(source.replace("ACTION", "invoke('1 + 1');"), passed=0,
+                   error="Dynamic evaluation of strings is unsupported")
+        self.check(source.replace("ACTION", "expect(invoke(12)).toBe(12);"), passed=1)
+
+    def test_json_identity_with_esm_in_both_orders(self):
+        self.write("data.json", '\ufeff{"items":[2,3],"ok":true}')
+        self.write("bridge.cjs", """
+            const data = require("./data.json");
+            data.items.push(4);
+            module.exports = {data, alias: require("./data")};
+        """)
+        esm = 'import data from "./data.json" with {type:"json"};'
+        cjs = 'import bridge from "./bridge.cjs";'
+        for imports in (esm + cjs, cjs + esm):
+            self.compare(imports + """
+                console.log(data === bridge.data, data === bridge.alias, data.items.join(","), data.ok);
+            """, "true true 2,3,4 true\n")
+
+    def test_json_lazy_parse_failure_and_repair(self):
+        self.write("bridge.cjs", 'module.exports = () => require("./data.json");')
+        self.write("data.json", 'throw Error("must never execute")')
+        self.compare("""
+            import read from "./bridge.cjs";
+            for (let i=0; i<2; ++i) {
+                try { read(); } catch(e) { console.log(e.name); }
+            }
+        """, "SyntaxError\nSyntaxError\n")
+        self.check('import read from "./bridge.cjs"; test("lazy", () => expect(typeof read).toBe("function"));')
+        self.write("data.json", '{"value":42}')
+        self.check('import read from "./bridge.cjs"; test("repaired", () => expect(read().value).toBe(42));')
+
+    def test_cycle_exposes_partial_exports_and_replacement(self):
+        self.write("a.cjs", """
+            exports.phase = "early";
+            const b = require("./b.cjs");
+            exports.phase = "late";
+            module.exports = {b, phase:"final"};
+        """)
+        self.write("b.cjs", """
+            const a = require("./a.cjs");
+            module.exports = {first:a.phase, saved:a, current:()=>require("./a.cjs")};
+        """)
+        self.compare("""
+            import a from "./a.cjs";
+            import b from "./b.cjs";
+            console.log(a.b === b, b.first, b.saved.phase, b.current() === a, a.phase);
+        """, "true early late true final\n")
+
     def test_unsupported_requires_and_thrown_errors_propagate(self):
         self.write("other.cjs", "module.exports = 1;")
         self.write("loop.cjs", 'require("./dep.cjs");')
         self.write("esm.mjs", "export default 1;")
         for body, error in (
             ('const path = "./other.cjs"; require(path);', "local string literal"),
-            ('require("node:fs");', "require('node:fs')"),
+            ('require("node:child_process");', "require('node:child_process')"),
             ('require("another-pkg");', "require('another-pkg')"),
             ('require("./esm.mjs");', "require('./esm.mjs')"),
-            ('require("./loop.cjs");', "Cyclic CommonJS require"),
+            ('require("./loop.cjs"); throw Error("cycle failure");', "cycle failure"),
             ('throw new Error("real failure");', "real failure"),
         ):
             with self.subTest(body=body):

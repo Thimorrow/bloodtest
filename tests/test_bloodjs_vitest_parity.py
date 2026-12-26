@@ -475,7 +475,6 @@ class VitestParity(unittest.TestCase):
 
     def test_unsupported_checks_cannot_pass(self):
         for source in [
-            "import {expectTypeOf} from 'vitest'; test('types', () => expectTypeOf(1).toBeString())",
             "test('bad', () => expect(1).not.toBeInstanceOf(123))",
             "it.each([])('empty', () => {}); it('extra', () => {})",
             "describe('empty', () => {})",

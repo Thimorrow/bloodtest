@@ -1,0 +1,185 @@
+namespace bloodjs
+
+fn byte_codec_method(name: str) -> bool {
+    name is "toBase64" | "toHex" | "setFromBase64" | "setFromHex"
+}
+
+fn byte_codec_builtin(name: str) -> bool {
+    if !name.starts_with("Uint8Array.") { return false }
+    let key = name[11..name.len()]
+    byte_codec_method(key) || (key is "fromHex" | "fromBase64")
+}
+
+@derive(Copy, std.Eq)
+priv enum LastChunk { Loose, Strict, Stop }
+
+@derive(Copy)
+priv struct Base64Options {
+    url: bool = false,
+    omit: bool = false,
+    last: LastChunk = .Loose,
+}
+
+priv fn Machine.codec_option(mut vm: Machine, p: Program, opts: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if opts.kind == Kind.Array && vm.heap[opts.index].property(key).is_none() { return Value {} }
+    if opts.kind is .Object | .Function | .Class | .Array | .Namespace { return vm.read_member(p, opts, key, line)? }
+    Value {}
+}
+
+priv fn Machine.base64_options(mut vm: Machine, p: Program, args: Vec<Value>, encode: bool, line: u64) -> Base64Options needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let i = if encode { 0u64 } else { 1u64 }
+    let options = Base64Options {}
+    if args.len() <= i || args[i].kind == Kind.Undefined { return options }
+    if !args[i].object_like() { fail vm.node_error(line, "", "Expected a base64 options object")? }
+    let alphabet = vm.codec_option(p, args[i], "alphabet", line)?
+    if alphabet.kind != Kind.Undefined {
+        if alphabet.kind != Kind.String || !(alphabet.text is "base64" | "base64url") {
+            fail vm.node_error(line, "", "Invalid base64 alphabet")?
+        }
+        options.url = alphabet.text == "base64url"
+    }
+    if encode {
+        options.omit = vm.codec_option(p, args[i], "omitPadding", line)?.truth()
+    } else {
+        let last = vm.codec_option(p, args[i], "lastChunkHandling", line)?
+        if last.kind != Kind.Undefined {
+            if last.kind != Kind.String { fail vm.node_error(line, "", "Invalid lastChunkHandling")? }
+            options.last = match last.text {
+                "loose" => .Loose, "strict" => .Strict, "stop-before-partial" => .Stop,
+                _ => fail vm.node_error(line, "", "Invalid lastChunkHandling")?,
+            }
+        }
+    }
+    options
+}
+
+priv fn skip_base64_space(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && (text.byte(at) is ' ' | '\t' | '\n' | '\r' | 12u8) { at += 1 }
+    at
+}
+
+// Keep complete groups when a setter runs out of space or hits invalid
+// input. All consumed characters are ASCII, so byte and UTF-16 offsets agree.
+@derive(Copy)
+priv struct Base64Prefix { read: u64 = 0, digits: u64 = 0, invalid: bool = false }
+
+priv fn base64_prefix(text: str, opts: Base64Options, limit: u64, mut digits: Vec<u8>) -> Base64Prefix {
+    let complete = Base64Prefix {}
+    let remaining = limit
+    let at = 0u64
+    while remaining > 0 {
+        at = skip_base64_space(text, at)
+        let part = digits.len() - complete.digits
+        if at == text.len() {
+            if part != 0 && opts.last == .Stop { return complete }
+            if part == 1 || (part != 0 && opts.last == .Strict) { complete.invalid = true; return complete }
+            return Base64Prefix { read: at, digits: digits.len() }
+        }
+        let b = text.byte(at)
+        at += 1
+        if b == '=' {
+            if part < 2 { complete.invalid = true; return complete }
+            at = skip_base64_space(text, at)
+            if part == 2 {
+                if at == text.len() && opts.last == .Stop { return complete }
+                if at == text.len() || text.byte(at) != '=' { complete.invalid = true; return complete }
+                at = skip_base64_space(text, at + 1)
+            }
+            if at != text.len() { complete.invalid = true; return complete }
+            return Base64Prefix { read: at, digits: digits.len() }
+        }
+        let extra = if opts.url { b == '-' || b == '_' } else { b == '+' || b == '/' }
+        if !extra && !std.text.is_ascii_alnum(b) { complete.invalid = true; return complete }
+        if (remaining == 1 && part == 2) || (remaining == 2 && part == 3) { return complete }
+        digits.push(b)
+        if part == 3 {
+            remaining -= 3
+            complete = Base64Prefix { read: at, digits: digits.len() }
+        }
+    }
+    complete
+}
+
+priv struct DecodedBytes { read: u64 = 0, bytes: Vec<u8> = [], invalid: bool = false }
+
+priv fn Machine.decode_base64(mut vm: Machine, text: str, opts: Base64Options, limit: u64, line: u64) -> DecodedBytes fails { Issue } {
+    if limit == 0 { return DecodedBytes {} }
+    let capacity = std.num.min(text.len(), (limit / 3 + 1) * 4)
+    vm.charge(capacity, line)?
+    let digits = Vec.with_capacity<u8>(capacity)
+    let prefix = base64_prefix(text, opts, limit, mut digits)
+    digits.truncate(prefix.digits)
+    let alphabet = if opts.url { std.enc.Base64.UrlNoPad } else { std.enc.Base64.StandardNoPad }
+    let mode = if opts.last == .Strict { std.enc.Base64Mode.Strict } else { std.enc.Base64Mode.Lenient }
+    vm.charge(digits.len() * 3 / 4, line)?
+    let bytes = try {
+        std.enc.base64_decode_vec_with(digits.view_of(), alphabet, mode)?
+    } catch {
+        // Strict mode also checks unused bits. Only the final partial
+        // group can fail after alphabet and padding validation above.
+        std.Malformed { .. } => {
+            prefix.invalid = true
+            digits.truncate(digits.len() / 4 * 4)
+            std.enc.base64_decode_vec_with(digits.view_of(), alphabet, mode) ?? fail Issue { line, message: "Invalid base64 prefix" }
+        },
+    }
+    DecodedBytes { read: prefix.read, bytes, invalid: prefix.invalid }
+}
+
+priv fn Machine.decode_hex(mut vm: Machine, text: str, limit: u64, line: u64) -> DecodedBytes fails { Issue } {
+    // Odd length rejects the whole string, even for an empty destination.
+    let length = utf16_len(text)
+    if length % 2 != 0 { return DecodedBytes { invalid: true } }
+    let size = std.num.min(length / 2, limit)
+    vm.charge(size, line)?
+    let bytes = Vec.with_capacity<u8>(size)
+    for i in 0..size {
+        let .Some(hi) = std.enc.hex_nibble(text.byte(2 * i)) else { break }
+        let .Some(lo) = std.enc.hex_nibble(text.byte(2 * i + 1)) else { break }
+        bytes.push((hi << 4) | lo)
+    }
+    let written = bytes.len()
+    DecodedBytes { read: written * 2, bytes, invalid: written != size }
+}
+
+fn Machine.byte_codec(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let create = name is "fromBase64" | "fromHex"
+    if !create && (!byte_codec_method(name) || base.kind != Kind.Bytes) {
+        fail vm.node_error(line, "", "Expected a Uint8Array receiver")?
+    }
+    let encode = name is "toBase64" | "toHex"
+    if !encode && (args.is_empty() || args[0].kind != Kind.String) {
+        fail vm.node_error(line, "", "Expected a string")?
+    }
+    let hex = name is "fromHex" | "toHex" | "setFromHex"
+    let opts = if hex { Base64Options {} } else { vm.base64_options(p, args, encode, line)? }
+    if encode {
+        let v = vm.views[base.index]
+        vm.spend_steps(v.size, line)?
+        let alphabet: std.enc.Base64 = if opts.url { if opts.omit { .UrlNoPad } else { .Url } }
+            else if opts.omit { .StandardNoPad } else { .Standard }
+        vm.charge(if hex { v.size * 2 } else { std.enc.base64_encoded_len(v.size, alphabet) }, line)?
+        let bytes = vm.buffers[v.buffer].view_of()[v.start..v.start + v.size]
+        return Value { kind: Kind.String, text: if hex { std.enc.hex_str(bytes) } else { std.enc.base64_str(bytes, alphabet) } }
+    }
+    let text = args[0].text
+    vm.spend_steps(text.len(), line)?
+    let limit = if create { text.len() } else { vm.views[base.index].size }
+    let decoded = if hex { vm.decode_hex(text, limit, line)? } else { vm.decode_base64(text, opts, limit, line)? }
+    let written = decoded.bytes.len()
+    if !create {
+        let v = vm.views[base.index]
+        for i in 0..written { vm.buffers[v.buffer][v.start + i] = decoded.bytes[i] }
+    }
+    if decoded.invalid {
+        let message = if hex { "Invalid hex string" } else { "Invalid base64 string" }
+        let error = vm.construct(builtin("SyntaxError"), [string(message)], line)?
+        fail Issue { line, message: "SyntaxError: $message", thrown: true, value: .Some(error) }
+    }
+    if create { return vm.owned_bytes(move decoded.bytes, line)? }
+    let result = Record {}
+    result.set_field("read", number(decoded.read.to_f64()))
+    result.set_field("written", number(written.to_f64()))
+    vm.record(Kind.Object, move result, line)?
+}

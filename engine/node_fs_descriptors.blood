@@ -1,0 +1,152 @@
+namespace bloodjs
+
+// Keep numeric descriptors independent of the JS callback arena. A number
+// may survive in a primitive slot even when all local objects are reclaimed.
+// Never pass it to the OS or recycle it for a subsequent open.
+struct FileDescriptors {
+    next: u64 = 0x40000000,
+    files: Map<u64, SyncFile> = Map.new(),
+}
+struct SyncFile { bytes: Vec<u8>, stat: Record, cursor: u64 = 0 }
+
+fn descriptor_arity(name: str) -> Option<u64> {
+    match name {
+        "openSync" => .Some(3),
+        "readSync" => .Some(5),
+        "fstatSync" | "closeSync" => .Some(1),
+        _ => .None,
+    }
+}
+
+fn descriptor_function_property(base: Value, key: str) -> Option<Property> {
+    if base.kind != Kind.Builtin || !base.text.starts_with("node.fs.") || !(key is "name" | "length") { return .None }
+    let method = base.text[8..base.text.len()]
+    let .Some(arity) = descriptor_arity(method) else { return .None }
+    let value = if key == "name" { Value { kind: Kind.String, text: method.clone() } } else { number(arity.to_f64()) }
+    .Some(Property { name: key.clone(), value, writable: false, enumerable: false })
+}
+
+// Expose the implemented exports as ordinary own properties, with the
+// same function identities as named imports.
+fn Machine.fs_exports(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    if vm.fs_module.kind == Kind.Object { return vm.fs_module.clone() }
+    let data = Record {}
+    for key in ["appendFileSync", "accessSync", "closeSync", "copyFile", "copyFileSync", "createReadStream", "existsSync",
+        "fstatSync", "lstatSync", "mkdirSync", "mkdtempSync", "openSync", "readdirSync", "readSync",
+        "readFileSync", "realpathSync", "renameSync", "rmSync", "rmdirSync", "statSync", "unlinkSync",
+        "writeFileSync", "constants", "promises", "createWriteStream", "ReadStream", "globSync", "Dirent",
+        "readFile", "readdir", "stat", "lstat", "access", "realpath", "mkdtemp", "mkdir", "writeFile",
+        "appendFile", "rename", "rm", "unlink", "rmdir",
+        "chmod", "chmodSync", "chown", "chownSync", "symlink", "symlinkSync",
+        "readlink", "readlinkSync", "utimes", "utimesSync", "lutimes", "lutimesSync",
+        "opendir", "opendirSync"] {
+        let .Some(api) = node_binding("node:fs", key) else { fail Issue { line, message: "Missing fs export '$key'" } }
+        data.append_field(key, vm.require_builtin(api, line)?)
+        if key == "constants" {
+            let at = data.properties.len() - 1
+            data.properties[at].writable = false
+            data.properties[at].configurable = false
+        }
+    }
+    vm.fs_module = vm.record(Kind.Object, move data, line)?
+    if vm.prior_heap > 0 { vm.escaped = true }
+    vm.fs_module.clone()
+}
+
+priv fn Machine.bad_descriptor(mut vm: Machine, op: str, line: u64) -> Issue fails { Issue } {
+    let call = op[0..op.len() - 4].clone()
+    let issue = vm.node_error(line, "EBADF", "EBADF: bad file descriptor, $call", "Error")?
+    if issue.value is .Some(error) {
+        vm.heap[error.scope - 1].append_field("syscall", string(call))
+        vm.heap[error.scope - 1].append_field("errno", number(-9.0))
+    }
+    issue
+}
+
+// A mode argument is validated, but cannot create or change a file.
+fn Machine.file_mode(mut vm: Machine, mode: Value, line: u64) -> u64 fails { Issue } {
+    let value = 0u64
+    if mode.kind == Kind.String {
+        vm.spend_steps(mode.text.len(), line)?
+        if mode.text.is_empty() { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid mode")? }
+        for i in 0..mode.text.len() {
+            let c = mode.text.byte(i)
+            if c < '0' || c > '7' { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid mode")? }
+            if value <= 4294967295 { value = value * 8 + (c - '0').to_u64() }
+        }
+    } else { value = vm.read_index(mode, "mode", line)? }
+    if value > 4294967295 { fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid mode", "RangeError")? }
+    value
+}
+
+priv fn Machine.open_descriptor(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let flags = args.get_cloned(1) ?? Value {}
+    if args.len() > 3 || (!flags.nullish() && !(flags.kind == Kind.String && flags.text == "r") &&
+        !(flags.kind == Kind.Number && flags.number == 0.0)) {
+        fail Issue { line, message: "Unsupported openSync flags: only read-only access is supported" }
+    }
+    if args.len() == 3 && !args[2].nullish() { let _ = vm.file_mode(args[2], line)? }
+    if vm.descriptors.next > 2147483647 || vm.descriptors.files.len() >= 1024 {
+        fail Issue { line, message: "BloodJS open descriptor limit exceeded" }
+    }
+    let (view, stat) = vm.read_snapshot(args.get_cloned(0) ?? Value {}, line)?
+    let bytes = std.mem.take(mut vm.buffers[vm.views[view.index].buffer])
+    let data = std.mem.replace(mut vm.heap[stat.index], Record {})
+    let fd = vm.descriptors.next
+    vm.descriptors.next += 1
+    vm.charge(128, line)?
+    vm.retained += 128 + bytes.len() + 96 * data.properties.len()
+    vm.descriptors.files.insert(fd, SyncFile { bytes, stat: data })
+    number(fd.to_f64())
+}
+
+priv fn Machine.sync_read_range(mut vm: Machine, args: Vec<Value>, line: u64) -> ReadRange fails { Issue } {
+    if args.len() < 2 || !args[1].byte_view() {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a Buffer, Uint8Array or DataView")?
+    }
+    let dest = vm.views[args[1].index]
+    let options = args.get_cloned(2) ?? Value {}
+    if args.len() <= 3 || options.kind == Kind.Object || options.kind == Kind.Null {
+        if !options.nullish() && options.kind != Kind.Object {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected readSync options")?
+        }
+        let offset = vm.read_option(options, "offset", line)?
+        if offset.kind == Kind.Null { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected numeric offset")? }
+        let length = vm.read_option(options, "length", line)?
+        if length.kind == Kind.Null { length = number(0.0) }
+        let position = vm.read_option(options, "position", line)?
+        return vm.read_range(dest, offset, length, position, line)?
+    }
+    // A missing positional length converts to zero, unlike the options form.
+    let length = if args[3].nullish() { number(0.0) } else { args[3].clone() }
+    vm.read_range(dest, options, length, args.get_cloned(4) ?? Value {}, line)?
+}
+
+fn Machine.descriptor_call(mut vm: Machine, op: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if op == "openSync" { return vm.open_descriptor(args, line)? }
+    let input = args.get_cloned(0) ?? Value {}
+    if op == "readSync" {
+        let range = vm.sync_read_range(args, line)?
+        // Even a zero-length read must use a live VM descriptor.
+        let fd = vm.descriptor_number(input, line)?
+        let .Some(file) = vm.descriptors.files.remove(fd) else { fail vm.bad_descriptor(op, line)? }
+        let size = vm.snapshot_read(range, file.bytes, mut file.cursor, line)?
+        vm.descriptors.files.insert(fd, move file)
+        return number(size.to_f64())
+    }
+    let fd = vm.descriptor_number(input, line)?
+    if op == "closeSync" {
+        if vm.descriptors.files.remove(fd).is_none() { fail vm.bad_descriptor(op, line)? }
+        return Value {}
+    }
+    let _ = fs_options(vm, "stat", args.get_cloned(1) ?? Value {}, line, false)?
+    let .Some(file) = vm.descriptors.files.get_view(fd) else { fail vm.bad_descriptor(op, line)? }
+    let data = file.stat.clone()
+    vm.snapshot_stat(move data, line)?
+}
+
+priv fn Machine.descriptor_number(mut vm: Machine, input: Value, line: u64) -> u64 fails { Issue } {
+    let fd = vm.read_index(input, "fd", line)?
+    if fd > 2147483647 { fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid fd", "RangeError")? }
+    fd
+}
