@@ -174,7 +174,7 @@ function sameCycle(a, b, stack) {
 function equal(a, b, mode, stack) {
   // Avoid prototype walks until a matcher has actually been constructed.
   // Keep the flag for the lifetime of the VM, including hot reruns.
-  if (hasAsymmetric) {
+  if (hasAsymmetric && mode !== "node" && mode !== "nodeSkipPrototype") {
     const asymmetric = matchAsymmetric(a, b);
     if (asymmetric !== undefined) return asymmetric;
   }
@@ -187,7 +187,7 @@ function equal(a, b, mode, stack) {
   stack.push(a, b);
   if (Array.isArray(a) && Array.isArray(b)) {
     if (
-      mode === "strict" &&
+      (mode === "strict" || mode === "node") &&
       Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)
     )
       return false;
@@ -195,7 +195,7 @@ function equal(a, b, mode, stack) {
   } else {
     const pa = Object.getPrototypeOf(a),
       pb = Object.getPrototypeOf(b);
-    if (mode === "strict" && pa !== pb) return false;
+    if ((mode === "strict" || mode === "node") && pa !== pb) return false;
     if (
       pa === Object.prototype &&
       pb === Object.prototype &&
@@ -251,8 +251,10 @@ function equalObjects(a, b, mode, stack) {
   }
   return true;
 }
+class UnsupportedComparison extends Error {}
 function equalAny(a, b, mode, stack) {
-  const strict = mode === "strict";
+  const node = mode === "node" || mode === "nodeSkipPrototype";
+  const strict = mode === "strict" || node;
   const pa = Object.getPrototypeOf(a),
     pb = Object.getPrototypeOf(b);
   if (
@@ -272,7 +274,10 @@ function equalAny(a, b, mode, stack) {
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;
   } else if (Array.isArray(b)) return false;
-  else if (
+  else if (node || (a instanceof Error && b instanceof Error)) {
+    if (!node && pa !== pb) return false;
+    if (!sameNodeValue(a, b, mode, stack, equal, sameEntries)) return false;
+  } else if (
     (pa !== Object.prototype && pa !== null) ||
     (pb !== Object.prototype && pb !== null)
   ) {
@@ -295,7 +300,7 @@ function equalAny(a, b, mode, stack) {
         !sameEntries(a, b, strict ? "strict" : undefined, stack)
       )
         return false;
-    } else throw Error("Unsupported object in toEqual");
+    } else throw new UnsupportedComparison("Unsupported object in toEqual");
   }
   // Object.keys already excludes non-enumerable string keys. Matching
   // positions are common for arrays and objects built from the same schema.
@@ -339,6 +344,11 @@ function equalAny(a, b, mode, stack) {
   }
   return true;
 }
+function isDeepStrictEqual(a, b, skipPrototype = false) {
+  if (typeof skipPrototype !== "boolean")
+    throw TypeError("isDeepStrictEqual requires a boolean skipPrototype");
+  return equal(a, b, skipPrototype ? "nodeSkipPrototype" : "node");
+}
 function numeric(x) {
   if (typeof x !== "number" && typeof x !== "bigint")
     throw TypeError("Comparison requires numbers or bigints");
@@ -353,6 +363,37 @@ function matches(text, pattern) {
   if (pattern.global || pattern.sticky) pattern = new RegExp(pattern);
   return pattern.test(text);
 }
+function satisfies(value, predicate) {
+  if (
+    typeof predicate !== "function" ||
+    Object.prototype.toString.call(predicate).endsWith("GeneratorFunction]")
+  )
+    throw TypeError("toSatisfy requires a predicate");
+  const result = predicate(value);
+  if (typeof result?.then === "function")
+    throw TypeError("toSatisfy requires a synchronous predicate");
+  return Boolean(result);
+}
+function oneOf(value, choices) {
+  // Vitest treats an empty list or set as unconstrained.
+  if (Array.isArray(choices))
+    return !choices.length || choices.some((item) => equal(value, item));
+  if (choices instanceof Set)
+    return (
+      !choices.size ||
+      choices.has(value) ||
+      [...choices].some((item) => equal(value, item))
+    );
+  throw TypeError("toBeOneOf requires an array or Set");
+}
+function closeTo(value, expected, precision = 2) {
+  if (typeof expected !== "number" || !Number.isInteger(precision))
+    throw TypeError("toBeCloseTo requires numbers and an integer precision");
+  return (
+    typeof value === "number" &&
+    (value === expected || Math.abs(value - expected) < 0.5 * 10 ** -precision)
+  );
+}
 class Match {
   constructor(x, neg, track) {
     this.track = track;
@@ -366,7 +407,13 @@ class Match {
     return new PromiseMatch(this, false);
   }
   get rejects() {
-    return new PromiseMatch(this, true);
+    const input = this.x;
+    // Invoke once, even when multiple assertions share this rejects chain.
+    const match =
+      typeof input === "function"
+        ? new Match(input(), this.neg, this.track)
+        : this;
+    return new PromiseMatch(match, true);
   }
   check(ok, method, expected) {
     if (Boolean(ok) === this.neg)
@@ -432,6 +479,35 @@ class Match {
   toBeNull() {
     this.toBe(null);
   }
+  toBeNullable() {
+    this.check(this.x == null, "to be nullable", true);
+  }
+  toBeTypeOf(type) {
+    if (
+      ![
+        "bigint",
+        "boolean",
+        "function",
+        "number",
+        "object",
+        "string",
+        "symbol",
+        "undefined",
+      ].includes(type)
+    )
+      throw TypeError("toBeTypeOf requires a typeof result");
+    this.check(typeof this.x === type, "to be type of", type);
+  }
+  toSatisfy(predicate, message) {
+    this.check(
+      satisfies(this.x, predicate),
+      "to satisfy",
+      message ?? predicate,
+    );
+  }
+  toBeOneOf(choices) {
+    this.check(oneOf(this.x, choices), "to be one of", choices);
+  }
   toBeNaN() {
     this.check(Number.isNaN(this.x), "to be", NaN);
   }
@@ -448,17 +524,9 @@ class Match {
     this.check(numeric(this.x) <= numeric(x), "<=", x);
   }
   toBeCloseTo(x, p = 2) {
-    if (
-      typeof this.x !== "number" ||
-      typeof x !== "number" ||
-      !Number.isInteger(p)
-    )
+    if (typeof this.x !== "number")
       throw TypeError("toBeCloseTo requires numbers and an integer precision");
-    this.check(
-      this.x === x || Math.abs(this.x - x) < 0.5 * 10 ** -p,
-      "to be close to",
-      x,
-    );
+    this.check(closeTo(this.x, x, p), "to be close to", x);
   }
   toHaveLength(x) {
     const length = this.x?.length;
@@ -475,10 +543,38 @@ class Match {
       x,
     );
   }
+  toContainEqual(x) {
+    for (const item of this.x)
+      if (equal(item, x)) return this.check(true, "to contain equal", x);
+    this.check(false, "to contain equal", x);
+  }
   toMatch(x) {
     if (typeof this.x !== "string" || !isPattern(x))
       throw TypeError("toMatch requires text and a string or RegExp pattern");
     this.check(matches(this.x, x), "to match", x);
+  }
+  toMatchInlineSnapshot(snapshot) {
+    if (this.neg || arguments.length !== 1 || typeof snapshot !== "string")
+      throw TypeError(
+        "Expected a single inline snapshot string without negation",
+      );
+    checkInlineSnapshot(this.x, snapshot);
+  }
+  toThrowErrorMatchingInlineSnapshot(...args) {
+    const fn = this.x;
+    if (typeof fn !== "function")
+      throw TypeError("Expected a throwing function");
+    try {
+      fn();
+    } catch (error) {
+      return new Match(error, this.neg, this.track).toMatchInlineSnapshot(
+        ...args,
+      );
+    }
+    throw Error("Expected function to throw for inline snapshot");
+  }
+  toThrowError(x) {
+    this.toThrow(x);
   }
   toThrow(x) {
     const fn = this.x;
@@ -488,17 +584,19 @@ class Match {
       x !== undefined &&
       typeof x !== "function" &&
       !(x instanceof Error) &&
+      !(x instanceof Asymmetric) &&
       !isPattern(x)
     )
       throw TypeError("toThrow needs an error, constructor, string or RegExp");
+    if (typeof x === "function") Reflect.construct(Object, [], x);
     let match = false;
     try {
       fn();
     } catch (e) {
       if (x === undefined) match = true;
       else if (typeof x === "function") match = e instanceof x;
-      else if (x instanceof Error)
-        match = e instanceof x.constructor && e.message === x.message;
+      else if (x instanceof Asymmetric) match = x.asymmetricMatch(e);
+      else if (x instanceof Error) match = isDeepStrictEqual(e, x);
       else match = matches(String(e?.message ?? e), x);
     }
     this.check(match, "to throw", x);
@@ -525,7 +623,7 @@ class AssertionPromise extends Promise {
     return super.then(ok, fail);
   }
 }
-const mocks = createMockApi(Match, equal);
+const mocks = createMockApi(Match, equal, UnsupportedComparison);
 // Snapshot the built-in matcher names before tests can change the prototype.
 // Install their promise wrappers once per VM, on the first resolves or rejects.
 const defineMatcher = Object.defineProperty;
@@ -557,11 +655,17 @@ function promiseMatcher(name) {
       then.call(match.x, resolve, reject);
     });
     function check(value) {
-      if (rejectsExpected && name === "toThrow") {
-        const reason = value;
-        value = () => {
-          throw reason;
-        };
+      if (
+        name === "toThrow" ||
+        name === "toThrowError" ||
+        name === "toThrowErrorMatchingInlineSnapshot"
+      ) {
+        if (rejectsExpected) {
+          const reason = value;
+          value = () => {
+            throw reason;
+          };
+        } else if (typeof value !== "function") value = () => {};
       }
       return new Match(value, match.neg, match.track)[name](...args);
     }
@@ -674,7 +778,9 @@ return function execute(filter, factories, links, selector, trackContext) {
   function checkCallback(fn, args = 0, skip = false) {
     if (!collecting)
       throw Error("Cannot register tests, suites or hooks after collection");
-    if (skip) return;
+    if (!skip) validateCallback(fn, args);
+  }
+  function validateCallback(fn, args) {
     if (typeof fn !== "function" || fn.length > args)
       throw TypeError(
         args
@@ -718,7 +824,7 @@ return function execute(filter, factories, links, selector, trackContext) {
     group(name, fn, false);
   }
   describe.skip = (name, fn) => group(name, fn, true);
-  function each(register) {
+  function each(register, withContext = false) {
     return (rows) => (template, fn) => {
       if (!Array.isArray(rows) || !rows.length || Object.hasOwn(rows, "raw"))
         throw TypeError("each requires a non-empty array of rows");
@@ -726,7 +832,11 @@ return function execute(filter, factories, links, selector, trackContext) {
       for (const [i, row] of rows.entries()) {
         const args = Array.isArray(row) ? row : [row];
         // Validate the callback before the wrapper hides its arity.
-        checkCallback(fn, args.length, register === test.skip);
+        checkCallback(
+          fn,
+          withContext ? 2 : args.length,
+          register === test.skip,
+        );
         let pos = 0;
         const name = template.replace(
           /%[%#sifdjoO]|\$([a-zA-Z_]\w*(?:\.\w+)*)/g,
@@ -739,7 +849,7 @@ return function execute(filter, factories, links, selector, trackContext) {
             return token === "%s" ? String(v) : show(v);
           },
         );
-        register(name, () => fn(...args));
+        register(name, withContext ? (ctx) => fn(row, ctx) : () => fn(...args));
       }
     };
   }
@@ -768,9 +878,27 @@ return function execute(filter, factories, links, selector, trackContext) {
     afterAll,
   };
   installAsymmetric(expect, equal);
-  let node, extra, mocha, paths, fs;
+  for (const [name, test] of Object.entries({
+    toSatisfy: satisfies,
+    toBeOneOf: oneOf,
+    closeTo,
+  })) {
+    const create =
+      (neg) =>
+      (...args) =>
+        new Asymmetric(name, (value) => test(value, ...args), neg);
+    expect[name] = create(false);
+    expect.not[name] = create(true);
+  }
+  let node, extra, mocha, paths, fs, vitest, activeName;
   const modules = Object.create(null);
   function framework(name) {
+    if (name === "vitest") {
+      vitest = createVitest(api, each, validateCallback, mocks.modules.vitest);
+      // A CommonJS helper may first require Vitest inside a test.
+      if (activeName !== undefined) vitest.begin(activeName);
+      return vitest.api;
+    }
     if (Object.hasOwn(mocks.modules, name) || name === "@rstest/core") {
       const tools =
         name === "@rstest/core" ? { rstest: mocks.vi } : mocks.modules[name];
@@ -802,7 +930,8 @@ return function execute(filter, factories, links, selector, trackContext) {
     if (name === "node:process") return globalThis.process;
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
-    if (name === "node:util") return { TextEncoder, TextDecoder };
+    if (name === "node:util")
+      return { TextEncoder, TextDecoder, isDeepStrictEqual };
     if (name === "node:crypto")
       return createCrypto(
         (a, b) => cryptoCall(false, a, b),
@@ -906,6 +1035,7 @@ return function execute(filter, factories, links, selector, trackContext) {
     return module.exports;
   }
   function diagnostic(name, error) {
+    vitest?.failed(error);
     let text = "Unprintable thrown value";
     try {
       text = String(error);
@@ -945,6 +1075,8 @@ return function execute(filter, factories, links, selector, trackContext) {
           continue;
         }
         const previous = report.errors.length;
+        activeName = item.name.slice(s.name.length);
+        vitest?.begin(activeName);
         let setup = true;
         let cleanups;
         try {
@@ -956,6 +1088,7 @@ return function execute(filter, factories, links, selector, trackContext) {
           setup = false;
           const work = invoke(item.fn);
           if (work) await work;
+          vitest?.complete();
         } catch (e) {
           diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
         }
@@ -967,6 +1100,13 @@ return function execute(filter, factories, links, selector, trackContext) {
               diagnostic(item.name + " (afterEach)", e);
             }
           }
+        if (vitest) {
+          const ending = vitest.end(invoke, (key, error) =>
+            diagnostic(item.name + " (" + key + ")", error),
+          );
+          if (ending) await ending;
+        }
+        activeName = undefined;
         if (previous === report.errors.length) report.passed++;
         else report.failed++;
       }

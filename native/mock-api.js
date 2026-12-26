@@ -1,6 +1,6 @@
 // Module factories always bind vi and jest. Keep their public handles and
 // matcher methods stable across hot runs, but load the implementation on use.
-function createMockApi(Match, equal) {
+function createMockApi(Match, equal, UnsupportedComparison) {
   const root = globalThis;
   const intrinsics = {
     WeakMap,
@@ -103,8 +103,8 @@ function createMockApi(Match, equal) {
     "mock",
   );
 
-  function stateOf(match, method) {
-    const state = mocks?.states.get(match.x);
+  function stateOf(mock, method) {
+    const state = mocks?.states.get(mock);
     if (!state) throw TypeError(method + " requires a mock function or spy");
     return state;
   }
@@ -126,62 +126,150 @@ function createMockApi(Match, equal) {
   }
   // Equality rejects objects that it cannot compare. That only matters if no
   // other call matches, and then it must not decide a negated assertion.
-  function anyCall(calls, expected) {
+  function anyEqual(values, expected) {
     let failure;
-    for (const call of calls) {
+    for (const value of values) {
       try {
-        if (equal(call, expected)) return true;
+        if (equal(value, expected)) return true;
       } catch (error) {
-        failure ??= { error };
+        // A later match must never hide a throwing predicate or getter.
+        if (!(error instanceof UnsupportedComparison)) throw error;
+        failure ??= error;
       }
     }
-    if (failure) throw failure.error;
+    if (failure) throw failure;
     return false;
   }
+  function order(match, other, required, before) {
+    const method = before ? "toHaveBeenCalledBefore" : "toHaveBeenCalledAfter";
+    const state = stateOf(match.x, method),
+      target = stateOf(other, method);
+    if (typeof required !== "boolean")
+      throw TypeError(method + " requires a boolean invocation flag");
+    const first = (before ? state : target).log.invocationCallOrder[0];
+    const second = (before ? target : state).log.invocationCallOrder[0];
+    const ok = first === undefined ? !required : first < second;
+    check(
+      match,
+      state,
+      ok,
+      before ? "to have been called before" : "to have been called after",
+      target.name,
+    );
+  }
+  function returned(result) {
+    return result.type === "return";
+  }
   const matchers = {
+    toHaveBeenCalledBefore(other, required = true) {
+      order(this, other, required, true);
+    },
+    toHaveBeenCalledAfter(other, required = true) {
+      order(this, other, required, false);
+    },
+    toHaveReturned(...args) {
+      const state = stateOf(this.x, "toHaveReturned");
+      noArguments(args, "toHaveReturned");
+      check(
+        this,
+        state,
+        state.log.results.some(returned),
+        "to have returned",
+        "",
+      );
+    },
+    toHaveReturnedTimes(times) {
+      const state = stateOf(this.x, "toHaveReturnedTimes");
+      count(times, 0, "toHaveReturnedTimes");
+      check(
+        this,
+        state,
+        state.log.results.filter(returned).length === times,
+        "to have returned times",
+        times,
+      );
+    },
+    toHaveReturnedWith(value) {
+      const state = stateOf(this.x, "toHaveReturnedWith");
+      const values = state.log.results
+        .filter(returned)
+        .map((result) => result.value);
+      check(this, state, anyEqual(values, value), "to have returned", value);
+    },
+    toHaveLastReturnedWith(value) {
+      const state = stateOf(this.x, "toHaveLastReturnedWith");
+      const result = state.log.results.at(-1);
+      check(
+        this,
+        state,
+        result?.type === "return" && equal(result.value, value),
+        "to have last returned",
+        value,
+      );
+    },
+    toHaveNthReturnedWith(n, value) {
+      const state = stateOf(this.x, "toHaveNthReturnedWith");
+      count(n, 1, "toHaveNthReturnedWith");
+      const result = state.log.results[n - 1];
+      check(
+        this,
+        state,
+        result?.type === "return" && equal(result.value, value),
+        "to have returned on call " + n,
+        value,
+      );
+    },
     toHaveBeenCalled(...args) {
-      const state = stateOf(this, "toHaveBeenCalled");
+      const state = stateOf(this.x, "toHaveBeenCalled");
       noArguments(args, "toHaveBeenCalled");
       const { calls } = state.log;
       check(this, state, calls.length > 0, "to have been called", "");
     },
     toHaveBeenCalledOnce(...args) {
-      const state = stateOf(this, "toHaveBeenCalledOnce");
+      const state = stateOf(this.x, "toHaveBeenCalledOnce");
       noArguments(args, "toHaveBeenCalledOnce");
       const { calls } = state.log;
       check(this, state, calls.length === 1, "to have been called times", 1);
     },
     toHaveBeenCalledTimes(times) {
-      const state = stateOf(this, "toHaveBeenCalledTimes");
+      const state = stateOf(this.x, "toHaveBeenCalledTimes");
       count(times, 0, "toHaveBeenCalledTimes");
       const ok = state.log.calls.length === times;
       check(this, state, ok, "to have been called times", times);
     },
     toHaveBeenCalledWith(...expected) {
-      const state = stateOf(this, "toHaveBeenCalledWith");
-      const ok = anyCall(state.log.calls, expected);
+      const state = stateOf(this.x, "toHaveBeenCalledWith");
+      const ok = anyEqual(state.log.calls, expected);
       check(this, state, ok, "to have been called with", expected);
     },
     toHaveBeenCalledExactlyOnceWith(...expected) {
-      const state = stateOf(this, "toHaveBeenCalledExactlyOnceWith");
+      const state = stateOf(this.x, "toHaveBeenCalledExactlyOnceWith");
       const { calls } = state.log;
       const ok = calls.length === 1 && equal(calls[0], expected);
       check(this, state, ok, "to have been called exactly once with", expected);
     },
     toHaveBeenLastCalledWith(...expected) {
-      const state = stateOf(this, "toHaveBeenLastCalledWith");
+      const state = stateOf(this.x, "toHaveBeenLastCalledWith");
       const { calls } = state.log;
       const ok = calls.length > 0 && equal(calls[calls.length - 1], expected);
       check(this, state, ok, "to have been last called with", expected);
     },
     toHaveBeenNthCalledWith(n, ...expected) {
-      const state = stateOf(this, "toHaveBeenNthCalledWith");
+      const state = stateOf(this.x, "toHaveBeenNthCalledWith");
       count(n, 1, "toHaveBeenNthCalledWith");
       const { calls } = state.log;
       const ok = calls.length >= n && equal(calls[n - 1], expected);
       check(this, state, ok, `to have call ${n} with`, expected);
     },
   };
+  Object.assign(matchers, {
+    toBeCalled: matchers.toHaveBeenCalled,
+    toBeCalledTimes: matchers.toHaveBeenCalledTimes,
+    toBeCalledWith: matchers.toHaveBeenCalledWith,
+    toReturn: matchers.toHaveReturned,
+    toReturnTimes: matchers.toHaveReturnedTimes,
+    toReturnWith: matchers.toHaveReturnedWith,
+  });
   for (const name of Object.keys(matchers))
     Object.defineProperty(Match.prototype, name, {
       value: matchers[name],
