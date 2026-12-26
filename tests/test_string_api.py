@@ -199,6 +199,8 @@ class StringAPI(unittest.TestCase):
             show("aaa".split(/a*/));
             show("aba".split(/a*/));
             show("ab".split(/a?/));
+            show("abc".split(/a|b/));
+            show("abc".split(/(a)/));
             show("ab".split(/b?/));
             show("aab".split(/a?/));
             show("ab".split(/x*/));
@@ -411,8 +413,8 @@ class StringAPI(unittest.TestCase):
 
     def test_unsupported_arguments_and_regexes_fail_closed(self):
         for code in (
-            '"abc".split(/a|b/)',
-            '"abc".split(/(a)/)',
+            '"abc".split(/a|b)/)',
+            '"abc".split(/(a/)',
             '"abc".split(/\\p+/)',
             '"abc".split(/[\\k]+/)',
             '"abc".split(/[\\s-a]/)',

@@ -1,0 +1,266 @@
+namespace bloodjs
+
+// Small character-only patterns retain the row-at-a-time matcher in pattern.blood.
+// Groups, alternatives and lazy/counting quantifiers require ordered choices and
+// capture registers. Both parsers share the same classes, flags and input units.
+fn extended_pattern(pattern: str) -> bool {
+    pattern.contains("(") || pattern.contains("|") || pattern.contains("{") ||
+        pattern.contains("*?") || pattern.contains("+?") || pattern.contains("??")
+}
+
+@derive(Copy, std.Eq)
+priv enum RegexPart { Unit, Sequence, Choice, Capture, Look }
+
+priv struct Term {
+    kind: RegexPart,
+    atom: PatternAtom = PatternAtom {},
+    children: Vec<u64> = [],
+    // The interval of captures owned by the unquantified term.
+    low: u64 = 0,
+    high: u64 = 0,
+    min: u64 = 1,
+    max: u64 = 1,
+    lazy: bool = false,
+    nullable: bool = false,
+    behind: bool = false,
+    negative: bool = false,
+}
+
+priv struct RegexTree {
+    cursor: PatternCursor,
+    terms: Vec<Term> = [],
+    // Capture zero is the entire match.
+    names: Vec<str> = [""],
+}
+
+priv fn RegexTree.error(tree: RegexTree, message: str) -> Issue {
+    Issue { line: tree.cursor.line, message: "Regular expression: $message" }
+}
+
+priv fn RegexTree.add(mut tree: RegexTree, move term: Term) -> u64 {
+    let index = tree.terms.len()
+    tree.terms.push(term)
+    index
+}
+
+priv fn RegexTree.count(mut tree: RegexTree, text: str) -> u64 fails { Issue } {
+    let start = tree.cursor.at
+    let n = 0u64
+    while tree.cursor.at < text.len() && std.text.is_ascii_digit(text.byte(tree.cursor.at)) {
+        n = n * 10 + (text.byte(tree.cursor.at) - '0').to_u64()
+        if n > 4096 { fail tree.error("repetition limit exceeded") }
+        tree.cursor.at += 1
+    }
+    if start == tree.cursor.at { fail tree.error("expected a repetition count") }
+    n
+}
+
+priv fn RegexTree.quantify(mut tree: RegexTree, text: str, mut term: Term) fails { Issue } {
+    if tree.cursor.at == text.len() { return }
+    let b = text.byte(tree.cursor.at)
+    if !(b is '?' | '*' | '+' | '{') { return }
+    if term.kind == RegexPart.Look || term.atom.op != 0 { fail tree.error("cannot quantify an assertion") }
+    tree.cursor.at += 1
+    if b == '{' {
+        term.min = tree.count(text)?
+        term.max = term.min
+        if text.matches_at(tree.cursor.at, ",") {
+            tree.cursor.at += 1
+            term.max = if text.matches_at(tree.cursor.at, "}") { std.u64.MAX } else { tree.count(text)? }
+        }
+        if !text.matches_at(tree.cursor.at, "}") || term.min > term.max { fail tree.error("invalid repetition range") }
+        tree.cursor.at += 1
+    } else {
+        term.min = if b == '+' { 1 } else { 0 }
+        term.max = if b == '?' { 1 } else { std.u64.MAX }
+    }
+    if text.matches_at(tree.cursor.at, "?") { tree.cursor.at += 1; term.lazy = true }
+}
+
+priv fn RegexTree.group_name(mut tree: RegexTree, text: str) -> str fails { Issue } {
+    let start = tree.cursor.at
+    while tree.cursor.at < text.len() && text.byte(tree.cursor.at) != '>' {
+        let c = text.byte(tree.cursor.at)
+        if c != '_' && c != '$' && !std.text.is_ascii_alpha(c) && !(tree.cursor.at > start && std.text.is_ascii_digit(c)) {
+            fail tree.error("unsupported capture name")
+        }
+        tree.cursor.at += 1
+    }
+    if start == tree.cursor.at || tree.cursor.at == text.len() { fail tree.error("invalid capture name") }
+    let name = text[start..tree.cursor.at].clone()
+    for prev in tree.names { if prev == name { fail tree.error("duplicate capture name") } }
+    tree.cursor.at += 1
+    name
+}
+
+priv fn RegexTree.group(mut tree: RegexTree, text: str, depth: u64) -> Term fails { Issue } {
+    let term = Term { kind: RegexPart.Capture, low: tree.names.len() }
+    tree.cursor.at += 1
+    let name = ""
+    if text.matches_at(tree.cursor.at, "?") {
+        tree.cursor.at += 1
+        if text.matches_at(tree.cursor.at, ":") {
+            term.kind = .Sequence
+            tree.cursor.at += 1
+        } else {
+            let angle = text.matches_at(tree.cursor.at, "<")
+            if angle { tree.cursor.at += 1 }
+            if text.matches_at(tree.cursor.at, "=") || text.matches_at(tree.cursor.at, "!") {
+                term.kind = .Look
+                term.behind = angle
+                term.negative = text.byte(tree.cursor.at) == '!'
+                tree.cursor.at += 1
+            } else if angle { name = tree.group_name(text)? }
+            else { fail tree.error("unsupported group prefix") }
+        }
+    }
+    if term.kind == RegexPart.Capture {
+        if tree.names.len() > 128 { fail tree.error("capture limit exceeded") }
+        tree.names.push(name)
+    }
+    let inner = tree.expression(text, depth + 1)?
+    if !text.matches_at(tree.cursor.at, ")") { fail tree.error("missing closing parenthesis") }
+    tree.cursor.at += 1
+    term.children.push(inner)
+    term.high = tree.names.len()
+    term.nullable = term.kind == RegexPart.Look || tree.terms[inner].nullable
+    term
+}
+
+priv fn RegexTree.expression(mut tree: RegexTree, text: str, depth: u64) -> u64 fails { Issue } {
+    if depth > 48 { fail tree.error("nesting limit exceeded") }
+    let choices = Term { kind: RegexPart.Choice }
+    while true {
+        let seq = Term { kind: RegexPart.Sequence, nullable: true }
+        while tree.cursor.at < text.len() {
+            let b = text.byte(tree.cursor.at)
+            if b == '|' || b == ')' { break }
+            let term = if b == '(' { tree.group(text, depth)? }
+            else {
+                let atom = tree.cursor.unit(text)?
+                Term { kind: RegexPart.Unit, atom, nullable: atom.op != 0 }
+            }
+            tree.quantify(text, mut term)?
+            if term.min > 0 && !term.nullable { seq.nullable = false }
+            seq.children.push(tree.add(move term))
+        }
+        if seq.nullable { choices.nullable = true }
+        choices.children.push(tree.add(move seq))
+        if !text.matches_at(tree.cursor.at, "|") { break }
+        tree.cursor.at += 1
+    }
+    if choices.children.len() == 1 { return choices.children[0] }
+    tree.add(move choices)
+}
+
+@derive(Copy, std.Eq)
+enum RegexOp { Accept, Unit, Fork, Mark, Clear, Progress, Look }
+
+@derive(Copy)
+struct RegexStep {
+    op: RegexOp,
+    next: u64 = 0,
+    a: u64 = 0,
+    b: u64 = 0,
+    atom: PatternAtom = PatternAtom {},
+    behind: bool = false,
+    negative: bool = false,
+}
+
+struct RegexCode {
+    steps: Vec<RegexStep> = [RegexStep { op: RegexOp.Accept }],
+    start: u64 = 0,
+    cells: u64,
+    names: Vec<str> = [],
+    branches: u64 = 0,
+    multiline: bool,
+    line: u64,
+    work: u64 = 0,
+}
+
+priv fn RegexCode.emit(mut code: RegexCode, step: RegexStep) -> u64 fails { Issue } {
+    let index = code.steps.len()
+    if index >= 8192 { fail Issue { line: code.line, message: "Regular expression instruction limit exceeded" } }
+    code.steps.push(step)
+    index
+}
+
+priv fn RegexCode.fork(mut code: RegexCode, first: u64, second: u64) -> u64 fails { Issue } {
+    let branch = code.branches
+    code.branches += 1
+    code.emit(RegexStep { op: .Fork, next: first, a: second, b: branch })?
+}
+
+// Build continuations from right to left. Lookbehind matches the terms in
+// reverse order, with capture boundaries reversed but group numbers unchanged.
+priv fn RegexCode.once(mut code: RegexCode, tree: RegexTree, node: Term, next: u64, reverse: bool) -> u64 fails { Issue } {
+    code.work += 1
+    if code.work > 32768 { fail Issue { line: code.line, message: "Regular expression expansion limit exceeded" } }
+    let at = next
+    match node.kind {
+        .Unit => at = code.emit(RegexStep { op: .Unit, atom: node.atom, next })?,
+        .Sequence => {
+            for i in 0..node.children.len() {
+                let index = if reverse { i } else { node.children.len() - 1 - i }
+                at = code.lower(tree, node.children[index], at, reverse)?
+            }
+        },
+        .Choice => {
+            let i = node.children.len()
+            while i > 0 {
+                i -= 1
+                let child = code.lower(tree, node.children[i], next, reverse)?
+                at = if i + 1 == node.children.len() { child } else { code.fork(child, at)? }
+            }
+        },
+        .Capture => {
+            let first = 2 * node.low
+            at = code.emit(RegexStep { op: .Mark, a: if reverse { first } else { first + 1 }, next })?
+            at = code.lower(tree, node.children[0], at, reverse)?
+            at = code.emit(RegexStep { op: .Mark, a: if reverse { first + 1 } else { first }, next: at })?
+        },
+        .Look => {
+            let inner = code.lower(tree, node.children[0], 0, node.behind)?
+            at = code.emit(RegexStep { op: .Look, a: inner, next, behind: node.behind, negative: node.negative })?
+        },
+    }
+    if node.max > 1 && node.low < node.high {
+        at = code.emit(RegexStep { op: .Clear, a: 2 * node.low, b: 2 * node.high, next: at })?
+    }
+    at
+}
+
+priv fn RegexCode.lower(mut code: RegexCode, tree: RegexTree, id: u64, next: u64, reverse: bool) -> u64 fails { Issue } {
+    let node = tree.terms[id]
+    let at = next
+    let looped = node.max == std.u64.MAX
+    let optional = if looped { 1u64 } else { node.max - node.min }
+    // Optional iterations must consume input. Required empty captures are
+    // legal and therefore do not pass through this guard.
+    let cell = code.cells
+    if node.nullable && optional != 0 { code.cells += 1 }
+    for i in 0..optional {
+        let fork = code.fork(0, 0)?
+        let tail = if looped { fork } else { at }
+        if node.nullable { tail = code.emit(RegexStep { op: .Progress, a: cell, next: tail })? }
+        let body = code.once(tree, node, tail, reverse)?
+        if node.nullable { body = code.emit(RegexStep { op: .Mark, a: cell, next: body })? }
+        code.steps[fork].next = if node.lazy { next } else { body }
+        code.steps[fork].a = if node.lazy { body } else { next }
+        at = fork
+    }
+    for i in 0..node.min { at = code.once(tree, node, at, reverse)? }
+    at
+}
+
+fn compile_pattern(text: str, line: u64, flags: RegexFlags) -> RegexCode fails { Issue } {
+    if text.len() > 4096 { fail Issue { line, message: "Regular expression too long" } }
+    if !text.is_ascii() { fail Issue { line, message: "Regular expression patterns require ASCII" } }
+    let tree = RegexTree { cursor: PatternCursor { line, flags } }
+    let root = tree.expression(text, 0)?
+    if tree.cursor.at != text.len() { fail tree.error("unexpected closing parenthesis") }
+    let code = RegexCode { cells: 2 * tree.names.len(), line, multiline: flags.multiline }
+    code.start = code.lower(tree, root, 0, false)?
+    code.names = std.mem.take(mut tree.names)
+    code
+}

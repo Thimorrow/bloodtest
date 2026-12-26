@@ -269,6 +269,13 @@ class Modules(unittest.TestCase):
             with self.subTest(source=source):
                 self.reject(source, message)
 
+    def test_default_async_function_export(self):
+        self.write(
+            dep_mjs="export default async function () { await Promise.resolve(1); }",
+            entry_mjs='import fn from "./dep.mjs"; console.log(typeof fn);',
+        )
+        self.output("function\n")
+
     def test_unsupported_forms_fail_before_execution(self):
         self.write(dep_mjs="export const a = 1; export default 1;", dep_ts="export const a = 1;")
         for source, message in (
@@ -277,7 +284,6 @@ class Modules(unittest.TestCase):
             ('import {"a" as b} from "./dep.mjs";', "String import"),
             ('const a = 1; export {a as "b"};', "String import"),
             ("export default class {}", "class exports"),
-            ("export default async function () {}", "async arrow"),
             ("export default function* () {}", "Expected identifier"),
             ('import "package";', "unsupported import 'package'"),
             ('import {a} from "./dep.mjs" with {type: "json"};', "Expected end"),

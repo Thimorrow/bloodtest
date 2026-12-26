@@ -1,0 +1,163 @@
+namespace bloodjs
+
+// Only a lookaround needs a nested invocation. Alternatives and repetitions
+// use an explicit stack with an undo trail for capture registers. Both stacks
+// and every instruction are bounded by the current callback's VM limits.
+priv struct RegexStack {
+    choices: Vec<(u64, u64, u64)> = [],
+    changes: Vec<(u64, u64)> = [],
+    frames: u64 = 0,
+    entries: u64 = 0,
+}
+
+priv fn RegexStack.choice(mut stack: RegexStack, pc: u64, pos: u64, mut vm: Machine, line: u64) fails { Issue } {
+    if stack.choices.len() == stack.frames {
+        vm.charge(48, line)?
+        stack.frames += 1
+    }
+    stack.choices.push((pc, pos, stack.changes.len()))
+}
+
+priv fn RegexStack.save(mut stack: RegexStack, mut cells: Vec<u64>, slot: u64, value: u64, mut vm: Machine, line: u64) fails { Issue } {
+    if cells[slot] == value { return }
+    if stack.changes.len() == stack.entries {
+        vm.charge(32, line)?
+        stack.entries += 1
+    }
+    stack.changes.push((slot, cells[slot]))
+    cells[slot] = value
+}
+
+priv fn RegexStack.restore(mut stack: RegexStack, mut cells: Vec<u64>, size: u64) {
+    while stack.changes.len() > size {
+        let (slot, old) = stack.changes.pop() ?? break
+        cells[slot] = old
+    }
+}
+
+priv fn pattern_boundary(op: u8, doc: RegexText, pos: u64, multiline: bool) -> bool {
+    if op == '^' { return pos == 0 || (multiline && (doc.byte(pos - 1) is '\n' | '\r' | 130u8)) }
+    if op == '$' { return pos == doc.len() || (multiline && (doc.byte(pos) is '\n' | '\r' | 130u8)) }
+    let before = pos > 0 && word_byte(doc.byte(pos - 1))
+    let after = pos < doc.len() && word_byte(doc.byte(pos))
+    (before != after) == (op == 'b')
+}
+
+priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, seek: bool, reverse: bool,
+    multiline: bool, mut cells: Vec<u64>, mut vm: Machine, depth: u64) -> Option<(u64, u64)> fails { Issue } {
+    if depth > 16 { fail Issue { line: code.line, message: "Regular expression lookaround limit exceeded" } }
+    // Scratch storage belongs to this invocation and is reclaimed on return.
+    let available = vm.bytes
+    defer { if vm.bytes != 0 { vm.bytes = available } }
+    let stack = RegexStack {}
+    let pc = start
+    let pos = from
+    let origin = from
+    let retries = 0u64
+    let seen: Vec<u64> = []
+    let rows = doc.len() + 1
+    while true {
+        vm.tick(code.line)?
+        let step = code.steps[pc]
+        let accepted = true
+        match step.op {
+            .Accept => return .Some((origin, pos)),
+            .Unit => {
+                if step.atom.op != 0 { accepted = pattern_boundary(step.atom.op, doc, pos, multiline) }
+                else if reverse {
+                    accepted = pos > 0 && step.atom.accepts(doc.byte(pos - 1))
+                    if accepted { pos -= 1 }
+                } else {
+                    accepted = pos < doc.len() && step.atom.accepts(doc.byte(pos))
+                    if accepted { pos += 1 }
+                }
+            },
+            .Fork => {
+                if !seen.is_empty() {
+                    let bit = step.b * rows + pos
+                    let mask = 1u64 << (bit % 64)
+                    if (seen[bit / 64] & mask) != 0 { accepted = false }
+                    else { seen[bit / 64] |= mask }
+                }
+                if accepted { stack.choice(step.a, pos, mut vm, code.line)? }
+            },
+            .Mark => stack.save(mut cells, step.a, pos, mut vm, code.line)?,
+            .Clear => {
+                vm.spend_steps((step.b - step.a) / 2, code.line)?
+                for i in step.a..step.b { stack.save(mut cells, i, std.u64.MAX, mut vm, code.line)? }
+            },
+            .Progress => accepted = cells[step.a] != pos,
+            .Look => {
+                vm.spend_steps(cells.len(), code.line)?
+                vm.charge(cells.len() * 8, code.line)?
+                let inner = cells.clone()
+                let result = code.walk(doc, step.a, pos, false, step.behind, multiline, mut inner, mut vm, depth + 1)?
+                vm.bytes += inner.len() * 8
+                accepted = result.is_some() != step.negative
+                if accepted && !step.negative {
+                    for i in 2..2 * code.names.len() {
+                        stack.save(mut cells, i, inner[i], mut vm, code.line)?
+                    }
+                }
+            },
+        }
+        if accepted { pc = step.next; continue }
+        if !stack.choices.is_empty() {
+            let saved = stack.choices.pop() ?? break
+            retries += 1
+            // Without a progress register the result at a fork depends only
+            // on its instruction and input offset. The first path has priority.
+            // Memoize only after repeated retries, avoiding a table for ordinary
+            // short matches and a new input-sized allocation for every hit.
+            if retries == 128 && code.cells == 2 * code.names.len() {
+                let words = (rows * code.branches + 63) / 64
+                if words <= 262144 && words * 8 < vm.bytes / 2 {
+                    vm.charge(words * 8, code.line)?
+                    vm.spend_steps(words, code.line)?
+                    seen = Vec.filled<u64>(words, 0)
+                }
+            }
+            stack.restore(mut cells, saved.2)
+            pc = saved.0
+            pos = saved.1
+        } else {
+            if !seek || origin == doc.len() { return .None }
+            stack.restore(mut cells, 0)
+            origin += 1
+            pos = origin
+            pc = start
+        }
+    }
+    .None
+}
+
+fn RegexCode.search(code: RegexCode, doc: RegexText, from: u64, sticky: bool, mut vm: Machine) -> Option<Vec<u64>> fails { Issue } {
+    if from > doc.len() { return .None }
+    vm.spend_steps(code.cells, code.line)?
+    vm.charge(code.cells * 8, code.line)?
+    defer { if vm.bytes != 0 { vm.bytes += code.cells * 8 } }
+    let cells = Vec.filled<u64>(code.cells, std.u64.MAX)
+    let result = code.walk(doc, code.start, from, !sticky, false, code.multiline, mut cells, mut vm, 0)?
+    let .Some(hit) = result else { return .None }
+    cells[0] = hit.0
+    cells[1] = hit.1
+    cells.truncate(2 * code.names.len())
+    .Some(cells)
+}
+
+test "ordered captures survive alternatives, repetition and lookbehind" {
+    let vm = Machine {}
+    let code = compile_pattern(r#"(?<=:)((a)|(b))+"#, 9, RegexFlags {})?
+    let .Some(hit) = code.search(RegexText { text: "xx:ab!" }, 0, false, mut vm)? else { assert false; return }
+    assert hit[0] == 3 && hit[1] == 5 && hit[2] == 4 && hit[3] == 5
+    assert hit[4] == std.u64.MAX && hit[5] == std.u64.MAX
+    assert hit[6] == 4 && hit[7] == 5
+}
+
+test "ambiguous regex alternatives are bounded on a long miss" {
+    let vm = Machine {}
+    let code = compile_pattern("(a|aa)+b", 1, RegexFlags {})?
+    let subject = std.text.repeat("a", 4096)
+    assert code.search(RegexText { text: subject }, 0, false, mut vm)?.is_none()
+    assert vm.steps > 0
+}
