@@ -45,6 +45,8 @@ for (const [file, name] of [
   ["buffer", "createBuffer"],
   ["fs", "createFS"],
   ["crypto", "createCrypto"],
+  ["async-hooks", "createAsyncHooks"],
+  ["perf-hooks", "createPerfHooks"],
 ]) {
   library(
     name,

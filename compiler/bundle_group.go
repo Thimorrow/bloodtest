@@ -133,9 +133,9 @@ func isolatedEntries(paths []string) map[string]*bundle {
 	if fresh {
 		group = linkGroup(key)
 	}
-	// The host installs Deno globals based on the source of a script. Do
-	// not let their presence in one entry affect any of the other files.
-	if group == nil || bytes.Contains(group.code, []byte("Deno.test")) {
+	// Neither Deno globals nor async lowering in one isolated entry may
+	// change the behavior of another entry in the group.
+	if group == nil || group.asyncHooks || bytes.Contains(group.code, []byte("Deno.test")) {
 		return nil
 	}
 	if fresh {

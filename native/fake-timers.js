@@ -91,7 +91,7 @@ function createFakeTimers(vi, host, mocks) {
       current.queue.set(id, {
         id,
         at,
-        callback,
+        callback: host.capture(callback),
         args,
         interval: repeat ? ms : null,
       });

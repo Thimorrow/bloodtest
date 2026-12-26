@@ -67,8 +67,9 @@ static void on_vm_thread(void (*fn)(void *), void *arg) {
 #include "fs.h"
 
 typedef struct {
-  JSStringRef source, url;
+  JSStringRef source, url, lowered;
   JSObjectRef factory;
+  int async_hooks;
 } Module;
 
 // A Blood job exclusively owns one VM for the duration of a batch.
@@ -79,6 +80,7 @@ typedef struct {
   JSValueRef links;
   Module *modules;
   size_t count;
+  int async_hooks;
   int bundled;
   int selector;
   int pooled;
@@ -124,8 +126,24 @@ static void reset(File *f) {
     on_vm_thread(release, f);
 }
 
+// All realms use the same epoch. Wall clock adjustments after startup
+// must not affect elapsed time.
+static struct timespec perf_start, perf_origin;
+static JSValueRef host_time(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                            size_t argc, const JSValueRef args[], JSValueRef *err) {
+  struct timespec t = perf_origin;
+  if (!argc || !JSValueToBoolean(ctx, args[0])) {
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_sec -= perf_start.tv_sec;
+    t.tv_nsec -= perf_start.tv_nsec;
+  }
+  return JSValueMakeNumber(ctx, t.tv_sec * 1000.0 + t.tv_nsec / 1000000.0);
+}
+
 static pthread_once_t options_once = PTHREAD_ONCE_INIT;
 static void set_options(void) {
+  clock_gettime(CLOCK_MONOTONIC, &perf_start);
+  clock_gettime(CLOCK_REALTIME, &perf_origin);
   // Go owns the signals that JSC uses to stop JIT code. Poll in loops instead,
   // so the time limit still ends them. JSC reads this before its first VM.
   setenv("JSC_usePollingTraps", "1", 1);
@@ -192,6 +210,8 @@ uintptr_t bt_create(void) {
 static void discard(Module *m) {
   if (m->source)
     JSStringRelease(m->source);
+  if (m->lowered)
+    JSStringRelease(m->lowered);
   if (m->url)
     JSStringRelease(m->url);
   *m = (Module){0};
@@ -253,7 +273,8 @@ static void install(File *f, size_t slot, const char *path, JSStringRef source) 
       abort();
   } else
     discard(&f->modules[slot]);
-  f->modules[slot] = (Module){source, JSStringCreateWithUTF8CString(path), NULL};
+  f->modules[slot] =
+      (Module){.source = source, .url = JSStringCreateWithUTF8CString(path)};
 }
 
 void bt_begin(File *f) {
@@ -284,8 +305,9 @@ int64_t bt_bundle(File *f, const char *path, size_t n) {
   char *s = strndup(path, n);
   int compiled = 0;
   uintptr_t shared = 0;
-  f->bundled = f->selector = f->pooled = 0;
-  char *code = bt_bundle_script(s, &compiled, &shared, &f->selector, &f->pooled);
+  f->bundled = f->selector = f->pooled = f->async_hooks = 0;
+  char *code = bt_bundle_script(s, &compiled, &shared, &f->selector, &f->pooled,
+                                &f->async_hooks);
   if (!f->pooled)
     bt_begin(f);
   if (code || shared) {
@@ -308,12 +330,15 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
   free(f->text);
   f->text = NULL;
   char *s = strndup(path, n);
-  char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count, &f->text);
+  int async_hooks = 0;
+  char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count,
+                          &f->text, &async_hooks);
   if (!code) {
     free(s);
     return -(int64_t)strlen(f->text);
   }
   install(f, slot, s, (JSStringRef)bt_prepare_source(code));
+  f->modules[slot].async_hooks = async_hooks;
   free(code);
   free(s);
   return (int64_t)strlen(f->text);
@@ -432,15 +457,16 @@ static void bootstrap(File *f, JSContextGroupRef group) {
   JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
     JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
-    const char *args[] = {"librarySource", "fsCall", "cryptoCall"};
-    JSObjectRef initialize = function(ctx, code, NULL, 3, args, &err);
+    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime"};
+    JSObjectRef initialize = function(ctx, code, NULL, 4, args, &err);
     if (initialize) {
       JSValueRef host[] = {
           JSObjectMakeFunctionWithCallback(ctx, NULL, library_source),
           JSObjectMakeFunctionWithCallback(ctx, NULL, fs_call),
-          JSObjectMakeFunctionWithCallback(ctx, NULL, crypto_call)};
+          JSObjectMakeFunctionWithCallback(ctx, NULL, crypto_call),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, host_time)};
       JSValueRef fn =
-          JSObjectCallAsFunction(ctx, initialize, NULL, 3, host, &err);
+          JSObjectCallAsFunction(ctx, initialize, NULL, 4, host, &err);
       if (fn && JSValueIsObject(ctx, fn))
         f->run = (JSObjectRef)fn;
     }
@@ -510,7 +536,8 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
     Module *m = &f->modules[i];
     if (m->factory)
       continue;
-    m->factory = function(ctx, m->source, m->url, 2,
+    JSStringRef source = f->async_hooks && m->lowered ? m->lowered : m->source;
+    m->factory = function(ctx, source, m->url, 2,
                           (const char *[]){"api", "console"}, &err);
     if (!m->factory)
       return result(f, err, 1);
@@ -532,10 +559,11 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
     return error(f, "Invalid dependency table");
   JSStringRef name = string(filter, n);
   JSValueRef args[] = {JSValueMakeString(ctx, name), f->factories, f->links,
-                       JSValueMakeNumber(ctx, f->selector)};
+                       JSValueMakeNumber(ctx, f->selector),
+                       JSValueMakeBoolean(ctx, f->async_hooks)};
   JSStringRelease(name);
   rejected = 0;
-  JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL, 4, args, &err);
+  JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL, 5, args, &err);
   if (rejected)
     return error(f, "Unhandled promise rejection");
   if (!state || !JSValueIsObject(ctx, state))
@@ -629,15 +657,49 @@ static void renew(void *opaque) {
   boot(opaque);
 }
 
+// Only the module loader discovers async_hooks after compiling individual
+// files. Keep both versions across edits. Switching modes in a hot VM also
+// invalidates cached factories and any saved references to Promise.then.
+static bool prepare_context(File *f) {
+  int track = 0;
+  for (size_t i = 0; i < f->count; i++)
+    track |= f->modules[i].async_hooks;
+  if (track != f->async_hooks && f->links)
+    reset(f);
+  f->async_hooks = track;
+  if (!track)
+    return true;
+  for (size_t i = 0; i < f->count; i++) {
+    Module *m = &f->modules[i];
+    if (m->lowered)
+      continue;
+    size_t cap = JSStringGetMaximumUTF8CStringSize(m->source);
+    char *source = malloc(cap);
+    if (!source || !JSStringGetUTF8CString(m->source, source, cap))
+      abort();
+    char *code = bt_lower_async(source, &f->text);
+    free(source);
+    if (f->text)
+      return false;
+    m->lowered = code ? JSStringCreateWithUTF8CString(code)
+                      : JSStringRetain(m->source);
+    free(code);
+  }
+  return true;
+}
+
 int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
                const char *links, size_t len, File *standby) {
   free(f->text);
   f->text = NULL;
+  if (!f->bundled && !prepare_context(f))
+    return -(int64_t)strlen(f->text);
   File *vm = standby ? standby : f;
   join_boot(vm);
   if (standby) {
     // Lend only the compiled source. The file retains ownership and can
     // disappear or change as soon as the report has been returned.
+    vm->async_hooks = f->async_hooks;
     vm->modules = f->modules;
     vm->count = f->count;
   }

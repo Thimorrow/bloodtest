@@ -62,8 +62,9 @@ func loadSvelte(path, src string) (string, error) {
 
 func compileSvelte(path, src string) (string, error) {
 	if strings.HasSuffix(path, "/render-context.js") {
-		// Only async rendering needs this module, and Svelte handles its absence.
-		return strings.ReplaceAll(src, "import('node:async_hooks')", "Promise.reject()"), nil
+		// Keep Svelte's lazy lookup on the native module loader.
+		return strings.ReplaceAll(src, "import('node:async_hooks')",
+			"Promise.resolve().then(() => require('node:async_hooks'))"), nil
 	}
 	compiler := svelteCompiler(path)
 	if compiler == "" {

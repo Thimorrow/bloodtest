@@ -29,7 +29,7 @@ function installTimers(state) {
     timers ??= new Map();
     timers.set(id, {
       id,
-      callback,
+      callback: asyncHooks ? asyncHooks.capture(callback) : callback,
       args,
       at: clock() + wait,
       interval: repeat ? wait : 0,
@@ -48,6 +48,7 @@ function installTimers(state) {
   return {
     RealDate,
     now: clock,
+    capture: (fn) => asyncHooks ? asyncHooks.capture(fn) : fn,
     nextId: () => ++timerId,
     setTimeout,
     setInterval,

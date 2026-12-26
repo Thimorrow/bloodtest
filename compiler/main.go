@@ -25,6 +25,7 @@ func bt_flush() {
 
 type result struct {
 	code, info string
+	asyncHooks bool
 	ok         bool // A type-only module can succeed with empty code.
 }
 
@@ -35,13 +36,16 @@ type Import struct {
 type Output struct{ Imports []Import }
 
 //export bt_compile
-func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char) *C.char {
+func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char, asyncHooks *C.int) *C.char {
 	path := C.GoString(filename)
 	src := C.GoStringN(source, length)
 	out := compiled.get(path, src)
 	*message = C.CString(out.info)
 	if !out.ok {
 		return nil
+	}
+	if out.asyncHooks {
+		*asyncHooks = 1
 	}
 	if added != 0 {
 		ahead.imports(path, out.info)
@@ -145,6 +149,10 @@ func transform(path, src string) result {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{moduleEdges}
 	}
+	return buildModule(options)
+}
+
+func buildModule(options api.BuildOptions) result {
 	built := api.Build(options)
 	if messages := append(built.Errors, built.Warnings...); len(messages) != 0 {
 		return diagnostics(messages)
@@ -154,21 +162,34 @@ func transform(path, src string) result {
 		return result{info: "Invalid compiler output"}
 	}
 	imports := []string{}
+	var asyncHooks, lazyHost bool
 	seen := make(map[string]bool)
 	for _, output := range meta.Outputs {
 		for _, imp := range output.Imports {
 			if strings.IndexByte(imp.Path, 0) >= 0 {
 				return result{info: "Invalid import: NUL in module specifier"}
 			}
+			if imp.Kind == "dynamic-import" && options.Supported == nil &&
+				(asyncHooksModule(imp.Path) || imp.Path == "perf_hooks" || imp.Path == "node:perf_hooks") {
+				lazyHost = true
+				continue
+			}
 			if imp.Kind != "require-call" {
 				return result{info: "Unsupported import: " + imp.Path}
 			}
+			asyncHooks = asyncHooks || asyncHooksModule(imp.Path)
 			// Host modules have no source file to resolve or watch.
 			if !seen[imp.Path] && !isFramework(imp.Path) {
 				seen[imp.Path] = true
 				imports = append(imports, imp.Path)
 			}
 		}
+	}
+	// Only lower literal dynamic imports of these host modules. Validate
+	// every other import before changing esbuild's handling of import().
+	if lazyHost {
+		options.Supported = map[string]bool{"dynamic-import": false}
+		return buildModule(options)
 	}
 	code := built.OutputFiles[0].Contents
 	if mayHoist(code) {
@@ -179,7 +200,9 @@ func transform(path, src string) result {
 		}
 	}
 	data, _ := json.Marshal(imports)
-	return module(code, string(data))
+	result := module(code, string(data))
+	result.asyncHooks = asyncHooks
+	return result
 }
 
 func main() {}

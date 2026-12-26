@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,8 +30,9 @@ import (
 // modules, because an edit then recompiles only one of them. Anything unusual
 // returns nil here and takes that path too, with its complete diagnostics.
 type bundle struct {
-	selector int // One-based lazy entry for an isolated file, or zero.
-	source   func() uintptr
+	asyncHooks bool
+	selector   int // One-based lazy entry for an isolated file, or zero.
+	source     func() uintptr
 	// Every file, directory and missing path that the result depends on.
 	Probes  map[string]string
 	sources []string // Without a cache, only source names are needed for diagnostics.
@@ -43,6 +45,7 @@ type bundle struct {
 var frameworks = []string{
 	"vitest", "bun:test", "bloodtest", "@jest/globals", "@rstest/core",
 	"node:test", "node:assert", "node:assert/strict", "assert/strict", "ava", "mocha",
+	"node:async_hooks", "async_hooks", "node:perf_hooks", "perf_hooks",
 	"node:fs", "node:fs/promises", "node:url", "node:buffer", "node:crypto",
 	"node:path", "node:path/posix", "node:process", "node:util",
 	"fs", "fs/promises", "buffer", "crypto", "path", "path/posix", "url", "util", "assert",
@@ -116,6 +119,9 @@ var cacheFolder = sync.OnceValue(func() *os.File {
 	return prepareCache(base, fmt.Sprintf("%x", id[:8]))
 })
 
+// Module counts fit well below the high bit of the cache field.
+const asyncHooksFlag = 1 << 31
+
 // The checksum covers the entry ID, module and probe counts, each NUL-terminated
 // path and fixed-width stamp, and all remaining bytes of JavaScript.
 func loadBundle(entry string) *bundle {
@@ -134,7 +140,8 @@ func loadBundle(entry string) *bundle {
 		return nil
 	}
 	body = body[len(id):]
-	modules := int(cacheOrder.Uint32(body))
+	flags := cacheOrder.Uint32(body)
+	modules := int(flags &^ asyncHooksFlag)
 	count := int(cacheOrder.Uint32(body[4:]))
 	body = body[8:]
 	if modules == 0 || count == 0 || count > len(body)/(stampSize+2) {
@@ -156,7 +163,7 @@ func loadBundle(entry string) *bundle {
 	if len(probes) != count || len(body) == 0 {
 		return nil
 	}
-	return &bundle{Probes: probes, Modules: modules, Size: len(body), code: body}
+	return &bundle{asyncHooks: flags&asyncHooksFlag != 0, Probes: probes, Modules: modules, Size: len(body), code: body}
 }
 
 func (b *bundle) store(entry string) {
@@ -174,7 +181,11 @@ func (b *bundle) store(entry string) {
 	}
 	data := make([]byte, 0, size)
 	data = append(data, id[:]...)
-	data = cacheOrder.AppendUint32(data, uint32(b.Modules))
+	modules := uint32(b.Modules)
+	if b.asyncHooks {
+		modules |= asyncHooksFlag
+	}
+	data = cacheOrder.AppendUint32(data, modules)
 	data = cacheOrder.AppendUint32(data, uint32(len(b.Probes)))
 	for probe := range b.Probes {
 		// Read again after compilation. A cache miss may have observed older
@@ -214,6 +225,10 @@ func buildBundles(entries []string) map[string]*bundle {
 // A build error invalidates the batch. Once esbuild succeeds, a file that
 // needs the module loader need not force a rebuild of its healthy peers.
 func buildBundleOutputs(entries []string) map[string]*bundle {
+	return buildWithFeatures(entries, nil)
+}
+
+func buildWithFeatures(entries []string, supported map[string]bool) map[string]*bundle {
 	start := time.Now()
 	points := make([]api.EntryPoint, len(entries))
 	plugins := []api.Plugin{sveltePlugin}
@@ -228,6 +243,7 @@ func buildBundleOutputs(entries []string) map[string]*bundle {
 	}
 	out := api.Build(api.BuildOptions{
 		Plugins:             plugins,
+		Supported:           supported,
 		JSX:                 api.JSXAutomatic,
 		EntryPointsAdvanced: points, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", TsconfigRaw: "{}",
@@ -243,13 +259,7 @@ func buildBundleOutputs(entries []string) map[string]*bundle {
 	if len(out.Errors)+len(out.Warnings) > 0 || len(out.OutputFiles) != len(entries) || json.Unmarshal([]byte(out.Metafile), &meta) != nil {
 		return nil
 	}
-	for _, output := range meta.Outputs {
-		for _, imp := range output.Imports {
-			if imp.Kind != "require-call" || !isFramework(imp.Path) {
-				return nil
-			}
-		}
-	}
+	var lower []string
 	graph := newInputGraph(meta.Inputs)
 	built := make(map[string]*bundle, len(entries))
 	for _, file := range out.OutputFiles {
@@ -263,10 +273,34 @@ func buildBundleOutputs(entries []string) map[string]*bundle {
 		if mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
 			continue
 		}
-		b := &bundle{code: file.Contents, Size: len(file.Contents), start: start}
+		output, ok := meta.Outputs[strings.TrimPrefix(file.Path, "/")]
+		if !ok {
+			return nil
+		}
+		var track bool
+		for _, imp := range output.Imports {
+			if imp.Kind != "require-call" || !isFramework(imp.Path) {
+				return nil
+			}
+			track = track || asyncHooksModule(imp.Path)
+		}
+		if track && supported == nil {
+			lower = append(lower, entry)
+			continue
+		}
+		b := &bundle{asyncHooks: track, code: file.Contents, Size: len(file.Contents), start: start}
 		if prepareModule(b.code) && b.addInputs(graph, bundledFiles(entry)) {
 			built[entry] = b
 		}
+	}
+	// Re-link only affected entries with lowered await, retaining esbuild's
+	// module boundaries for diagnostics and its normal fast path elsewhere.
+	if len(lower) > 0 {
+		tracked := buildWithFeatures(lower, asyncFeatures)
+		if tracked == nil {
+			return nil
+		}
+		maps.Copy(built, tracked)
 	}
 	return built
 }
@@ -569,7 +603,7 @@ func bt_finish_cache() {
 // If neither is present, load modules individually. A cache hit compiles none.
 //
 //export bt_bundle_script
-func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selector, pooled *C.int) *C.char {
+func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selector, pooled, asyncHooks *C.int) *C.char {
 	path := C.GoString(entry)
 	b := loadBundle(path)
 	*compiled = 0
@@ -584,6 +618,9 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	}
 	first, _, _ := strings.Cut(path, "\n") // Names the script in errors.
 	bundles.Store(first, b)
+	if b.asyncHooks {
+		*asyncHooks = 1
+	}
 	// Large batches keep independent scripts but can still reuse the VM
 	// behind each fresh context. Shared-mode groups have their own VMs.
 	if b.selector != 0 || (len(batch.entries) > maxGroupEntries && first == path) {

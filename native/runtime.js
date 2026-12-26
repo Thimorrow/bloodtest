@@ -19,7 +19,7 @@ if (typeof WebAssembly !== "undefined") {
   };
 }
 const compileLibrary = Function; // Capture before tests can replace it.
-let types, streams, urls, buffer;
+let types, streams, urls, buffer, asyncHooks, perfHooks;
 function lazyGlobal(name, load) {
   function set(value) {
     Object.defineProperty(globalThis, name, {
@@ -42,6 +42,10 @@ function lazyGlobal(name, load) {
 for (const name of ["URL", "URLSearchParams"])
   lazyGlobal(name, () => (urls ??= createURL())[name]);
 lazyGlobal("Buffer", () => (buffer ??= createBuffer()));
+lazyGlobal(
+  "performance",
+  () => (perfHooks ??= createPerfHooks(hostTime)).performance,
+);
 // A test VM has its own environment. Never inherit secrets from the host.
 function cwd() {
   const dir = fsCall();
@@ -572,7 +576,8 @@ function promiseMatcher(name) {
     );
   };
 }
-return function execute(filter, factories, links, selector) {
+return function execute(filter, factories, links, selector, trackContext) {
+  if (trackContext) asyncHooks ??= createAsyncHooks();
   const state = Object.create(null);
   mocks.beginTimers(state);
   const emptyReport = () => ({
@@ -629,7 +634,7 @@ return function execute(filter, factories, links, selector) {
     let value;
     acceptingAssertions = true;
     try {
-      value = fn();
+      value = asyncHooks ? asyncHooks.invoke(fn) : fn();
     } catch (error) {
       if (!pending) {
         acceptingAssertions = false;
@@ -776,6 +781,13 @@ return function execute(filter, factories, links, selector) {
     }
     if (name === "ava") return (extra ??= createExtraTests(api, equal)).ava;
     if (name === "mocha") return (mocha ??= createMocha(api));
+    if (name === "node:async_hooks") {
+      if (!trackContext)
+        throw Error("async_hooks requires a literal import or require");
+      return asyncHooks.module;
+    }
+    if (name === "node:perf_hooks")
+      return (perfHooks ??= createPerfHooks(hostTime));
     if (name === "node:url") return (urls ??= createURL());
     if (name === "node:buffer") return { Buffer: (buffer ??= createBuffer()) };
     if (name === "node:fs" || name === "node:fs/promises") {
@@ -866,6 +878,8 @@ return function execute(filter, factories, links, selector) {
           "fs/promises",
           "buffer",
           "crypto",
+          "async_hooks",
+          "perf_hooks",
           "util",
           "assert",
         ].includes(name)
@@ -970,7 +984,8 @@ return function execute(filter, factories, links, selector) {
   }
   async function runFile(load) {
     try {
-      load();
+      if (asyncHooks) asyncHooks.invoke(load);
+      else load();
       collecting = false;
       if (!current.items.length && !current.skipped)
         throw Error("No tests registered");
