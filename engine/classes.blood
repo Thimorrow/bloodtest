@@ -1,0 +1,119 @@
+namespace bloodjs
+
+// Each class is a heap record with [base, constructor, name]. The record
+// stores methods once, separately from enumerable instance properties.
+fn Value.instance(v: Value) -> bool { v.kind == Kind.Object && v.text == "instance" }
+fn Value.is_getter(v: Value) -> bool { v.kind == Kind.Function && v.text == "getter" }
+
+fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value fails { Issue } {
+    let parent = p.nodes[n.children[0]]
+    let base = if parent.op == "noop" { Value {} } else { vm.read(scope, parent.text, n.line)? }
+    if parent.op != "noop" && base.kind != Kind.Class { fail Issue { line: n.line, message: "Expected a supported base class" } }
+    let inner = vm.enter(scope, n.line)?
+    let data = Record { items: [base.clone(), Value {}, string(n.text)] }
+    for i in 1..n.children.len() {
+        let member = p.nodes[n.children[i]]
+        let method = vm.function_value(member.children[0], inner)
+        if member.op is "getter" | "static_get" { method.text = "getter" }
+        if member.op == "method" && member.text == "constructor" { data.items[1] = method }
+        else {
+            let prefix = if member.op is "static_method" | "static_get" { "s" } else { "i" }
+            data.append_field("$prefix${member.text}", method)
+        }
+    }
+    let result = vm.record(Kind.Class, move data, n.line)?
+    vm.append_local(inner, n.text, Slot { value: result.clone() })?
+    vm.append_local(inner, "*super*", Slot { value: base })?
+    result
+}
+
+fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, line: u64) -> Value fails { Issue } {
+    if class.kind != Kind.Class { fail Issue { line, message: "Missing base class" } }
+    if !shared && key == "constructor" { return class.clone() }
+    let name = if shared { "s$key" } else { "i$key" }
+    let current = class.clone()
+    for depth in 0..128 {
+        let data = vm.heap[current.index]
+        if data.property(name) is .Some(i) { return data.properties[i].value.clone() }
+        if shared && key == "name" { return data.items[2].clone() }
+        if shared && key == "prototype" { fail Issue { line, message: "Class prototypes cannot be inspected" } }
+        if data.items[0].kind != Kind.Class { return Value {} }
+        current = data.items[0].clone()
+    }
+    fail Issue { line, message: "Class inheritance limit exceeded" }
+}
+
+fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = vm.member(base, key, line)?
+    if value.is_getter() { return vm.call(p, value, [], line, false, base)? }
+    value
+}
+
+fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let current = class.clone()
+    while current.kind == Kind.Class {
+        vm.tick(line)?
+        let ctor = vm.heap[current.index].items[1].clone()
+        if ctor.kind == Kind.Function { return vm.call(p, ctor, args, line, false, receiver, .Some(receiver.scope))? }
+        current = vm.heap[current.index].items[0].clone()
+    }
+    receiver.clone()
+}
+
+fn Machine.instance_of(mut vm: Machine, value: Value, class: Value, line: u64) -> Value fails { Issue } {
+    if class.kind == Kind.Builtin && (class.text is "Error" | "RangeError" | "TypeError") {
+        return boolean(value.kind == Kind.Error && (class.text == "Error" || class.text == value.error_type.name()))
+    }
+    if class.kind != Kind.Class { fail Issue { line, message: "Expected a class after instanceof" } }
+    if !value.instance() { return boolean(false) }
+    let current = Value { kind: Kind.Class, index: value.scope }
+    while current.kind == Kind.Class {
+        vm.tick(line)?
+        if current.index == class.index { return boolean(true) }
+        current = vm.heap[current.index].items[0].clone()
+    }
+    boolean(false)
+}
+
+fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Value fails { Issue } {
+    let .Some(base) = target.receiver else { fail Issue { line, message: "Expected an object property" } }
+    if base.kind != Kind.Object { fail Issue { line, message: "Only object property deletion is supported" } }
+    let .Some(index) = vm.heap[base.index].property(target.name) else { return boolean(true) }
+    let size = vm.heap[base.index].properties.len()
+    vm.spend_steps(size, line)?
+    let _ = vm.heap[base.index].properties.remove(index) ?? fail Issue { line, message: "Invalid property index" }
+    if !vm.heap[base.index].fields.is_empty() {
+        let fields = NameIndex {}
+        for i in 0..(size - 1) { fields.insert(vm.heap[base.index].properties[i].name.clone(), i) }
+        vm.heap[base.index].fields = fields
+    }
+    boolean(true)
+}
+
+// A super lookup starts at the declaring class's base. Both a getter and a
+// method still receive the actual instance, even on an indirect subclass.
+fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let member = vm.class_property(parent, key, false, line)?
+    if member.is_getter() { return vm.call(p, member, [], line, false, receiver)? }
+    member
+}
+
+// Relational operators prefer valueOf, while String and join prefer toString.
+// Do not hold a borrowed property across a call into user code.
+fn Machine.object_primitive(mut vm: Machine, p: Program, value: Value, as_string: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind != Kind.Object { return value.clone() }
+    for i in 0..2 {
+        let key = if (i == 0) == as_string { "toString" } else { "valueOf" }
+        let method = vm.member(value, key, line)?
+        if method.kind == Kind.Undefined && !value.null_prototype && vm.heap[value.index].property(key).is_none() {
+            if key == "toString" { return string("[object Object]") }
+            continue
+        }
+        let fn_value = if method.is_getter() { vm.call(p, method, [], line, false, value)? } else { method }
+        if fn_value.callable() {
+            let item = vm.call(p, fn_value, [], line, false, value)?
+            if item.primitive() { return item }
+        } else if fn_value.kind == Kind.Builtin { fail Issue { line, message: "Unsupported host conversion method" } }
+    }
+    fail vm.node_error(line, "", "Cannot convert object to primitive value")?
+}

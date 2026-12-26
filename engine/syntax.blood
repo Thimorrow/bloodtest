@@ -47,6 +47,7 @@ struct Parser {
     depth: u64 = 0,
     functions: u64 = 0,
     can_await: bool = false,
+    method: str = "",
     uses_url: bool = false,
     loops: u64 = 0,
     imports: Vec<Binding> = [],
@@ -140,7 +141,7 @@ priv fn precedence(op: str) -> u64 {
     if op == "^" { return 6 }
     if op == "&" { return 7 }
     if op is "===" | "!==" { return 8 }
-    if op is "<" | "<=" | ">" | ">=" | "in" { return 9 }
+    if op is "<" | "<=" | ">" | ">=" | "in" | "instanceof" { return 9 }
     if op is "<<" | ">>" | ">>>" { return 10 }
     if op is "+" | "-" { return 11 }
     if op is "*" | "/" | "%" { return 12 }
@@ -299,9 +300,20 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
         p.uses_url = true
         return p.put("id", line, module_url_name())?
     }
+    if p.eat("super") {
+        if p.method == "derived" && p.at("(") { return p.put("id", line, "*super*")? }
+        if (p.method is "derived" | "method") && p.at(".") { return p.put("id", line, "*super*")? }
+        fail p.error("Unsupported super reference")
+    }
     if p.eat("new") {
+        if p.eat(".") {
+            if p.method != "constructor" && p.method != "derived" { fail p.error("new.target requires a constructor") }
+            p.need("target")?
+            return p.put("id", line, "*new.target*")?
+        }
         let name = p.name()?
         let callee = p.put("id", line, name)?
+        let custom = false
         let url = name is "URL" | "URLSearchParams"
         if !url && !(name is "Promise" | "Array" | "Error" | "Set" | "Map" | "Date" | "RegExp") {
             // Accept direct aliases and namespace reads from node:url without
@@ -316,13 +328,17 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
                 }
                 break
             }
-            if !url { fail p.error("Unsupported constructor '$name'") }
+            custom = !url
+            if custom && p.eat(".") {
+                let key = p.name(true)?
+                callee = p.put("get", line, key, [callee])?
+            }
         }
         if p.typed && p.at("<") { p.type_arguments()? }
         if (url || name == "RegExp") && !p.at("(") { return p.put("construct", line, "", [callee])? }
         p.need("(")?
         let args = p.list(")", [callee])?
-        return p.put("construct", line, "", move args)?
+        return p.put("construct", line, if custom { "custom" } else { "" }, move args)?
     }
     if token.kind == "str" || token.kind == "num" {
         p.pos += 1
@@ -376,6 +392,11 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
             p.need(",")?
         }
         return p.put("object", line, "", move pairs)?
+    }
+    if p.eat("delete") {
+        let target = p.expr(14)?
+        if !(p.nodes[target].op is "get" | "index") { fail p.error("Expected a property after delete") }
+        return p.put("unary", line, "delete", [target])?
     }
     if p.eat("++") || p.eat("--") {
         let target = p.expr(14)?
@@ -444,7 +465,7 @@ priv fn Parser.expr(mut p: Parser, min: u64) -> u64 fails { Issue } {
             if t.text != "as" || !p.eat("const") { p.annotation(true)? }
             continue
         }
-        if t.kind != "op" && !(t.kind == "id" && t.text == "in") { break }
+        if t.kind != "op" && !(t.kind == "id" && (t.text is "in" | "instanceof")) { break }
         let power = precedence(t.text)
         if power < min { break }
         p.pos += 1
@@ -482,7 +503,9 @@ priv fn Parser.block(mut p: Parser, function_body: bool = false) -> u64 fails { 
     while !p.eat("}") { p.body_item(mut body, false, function_body)? }
     p.put("block", line, "", move body)?
 }
-priv fn Parser.function_block(mut p: Parser, asynchronous: bool = false) -> u64 fails { Issue } {
+priv fn Parser.function_block(mut p: Parser, asynchronous: bool = false, method: str = "") -> u64 fails { Issue } {
+    let outer_method = std.mem.replace(mut p.method, method.clone())
+    defer { p.method = outer_method }
     let enclosing = p.can_await
     let loops = p.loops
     p.can_await = asynchronous
@@ -491,6 +514,47 @@ priv fn Parser.function_block(mut p: Parser, asynchronous: bool = false) -> u64 
     defer { p.functions -= 1; p.can_await = enclosing; p.loops = loops }
     p.block(true)?
 }
+// Class declarations have the same outer temporal dead zone as let.
+priv fn Parser.class_declaration(mut p: Parser) -> u64 fails { Issue } {
+    let line = p.line()
+    p.need("class")?
+    if p.at("{") || p.at("extends") { fail p.error("Anonymous class exports are unsupported") }
+    let name = p.name()?
+    let derived = p.eat("extends")
+    let parent = if derived {
+        let base = p.name()?
+        p.put("id", line, base)?
+    } else { p.put("noop", line)? }
+    let children: Vec<u64> = [parent]
+    let seen = Set.new<str>()
+    p.need("{")?
+    while !p.eat("}") {
+        if p.eat(";") { continue }
+        let at = p.line()
+        let shared = p.at("static") && p.tokens[p.pos + 1].text != "("
+        if shared { p.pos += 1 }
+        let getter = p.at("get") && p.tokens[p.pos + 1].text != "("
+        if getter { p.pos += 1 }
+        let key = p.name(true)?
+        let ctor = !shared && key == "constructor"
+        if (ctor && getter) || (shared && key == "prototype") || !seen.insert("$shared:$key") {
+            fail p.error("Invalid or duplicate class member '$key'")
+        }
+        let args = p.params()?
+        if getter && !args.is_empty() { fail p.error("Getter cannot have parameters") }
+        let kind = if ctor { if derived { "derived" } else { "constructor" } }
+            else if shared { "static" } else { "method" }
+        let body = p.function_block(false, kind)?
+        args.push(body)
+        let fn_id = p.put("function", at, "", move args)?
+        let op = if shared { if getter { "static_get" } else { "static_method" } }
+            else if getter { "getter" } else { "method" }
+        children.push(p.put(op, at, key, [fn_id])?)
+    }
+    let value = p.put("class", line, name, move children)?
+    p.put("let", line, name, [value])?
+}
+
 priv fn Parser.declaration(mut p: Parser) -> u64 fails { Issue } {
     let t = p.tokens[p.pos].clone()
     p.pos += 1
@@ -761,7 +825,13 @@ priv fn Parser.export_list(mut p: Parser) fails { Issue } {
 // Any other default is a constant evaluated in place, hence a snapshot.
 priv fn Parser.export_default(mut p: Parser, mut body: Vec<u64>) fails { Issue } {
     let line = p.line()
-    if p.at("class") { fail p.error("Default class exports are unsupported") }
+    if p.at("class") {
+        let decl = p.class_declaration()?
+        let local = p.nodes[decl].text.clone()
+        p.publish("default", local, line)?
+        body.push(decl)
+        return
+    }
     if p.at("function") {
         let next = p.tokens[p.pos + 1]
         let decl = if next.kind == "op" && next.text == "(" {
@@ -821,6 +891,13 @@ priv fn Parser.body_item(mut p: Parser, mut body: Vec<u64>, exported: bool, var_
             if !p.eat(",") { break }
         }
         p.end()?
+        return
+    }
+    if p.at("class") {
+        let decl = p.class_declaration()?
+        let name = p.nodes[decl].text.clone()
+        if exported { p.publish(name, name, p.nodes[decl].line)? }
+        body.push(decl)
         return
     }
     if exported && !p.at("function") { fail p.error("Expected a named export declaration") }
