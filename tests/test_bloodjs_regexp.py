@@ -109,6 +109,32 @@ class RegExp(unittest.TestCase):
                 "x=4".match("x=(\\d+)")[1], "aaa".match(new RegExp("a", "g"))];
         """)
 
+    def test_long_simple_search_keeps_offsets_flags_and_greedy_order(self):
+        self.compare(r"""
+            const prefix = "x".repeat(90000) + "🙂";
+            const text = prefix + "\n  publicSetting = false,\n" + "z".repeat(12000);
+            const re = /\n\s*publicsetting = false,\n/ig;
+            const found = re.test(text);
+            const end = re.lastIndex;
+            const second = re.test(text);
+            const sticky = /publicSetting\s*=\s*false/y;
+            sticky.lastIndex = prefix.length;
+            const missed = sticky.test(text);
+            sticky.lastIndex = prefix.length + 3;
+            const hit = sticky.test(text);
+            const greedy = /ax+z/g;
+            const suffix = "a".repeat(25000) + "xxxz";
+            return [found, end, second, re.lastIndex, missed, hit, sticky.lastIndex,
+                greedy.test(suffix), greedy.lastIndex, /neverHereAtAll/.test(text)];
+        """)
+
+    def test_long_greedy_runs_do_not_need_a_choice_per_character(self):
+        for expression, expected in [
+            (r'/ab*/.test("a" + "b".repeat(360000))', "true"),
+            (r'/aa*b/.test("a".repeat(410000))', "false"),
+        ]:
+            self.assertEqual(self.run_cli("bloodjs", "-p", expression).strip(), expected)
+
     def test_error_budgets_are_not_program_exceptions(self):
         for expression in (
             r'new RegExp("(".repeat(80) + "a" + ")".repeat(80))',
