@@ -146,6 +146,9 @@ func transform(path, src string) (transformed result) {
 		return module([]byte("module.exports = "+quoteJS(src)+";"), "[]")
 	}
 	if file, ok := strings.CutPrefix(path, setupEntry); ok {
+		if c := activeRstest.Load(); c != nil {
+			return c.setupModule(file)
+		}
 		if c := nativeJest.Load(); c != nil {
 			return c.setupModule(file)
 		}
@@ -219,7 +222,9 @@ func transform(path, src string) (transformed result) {
 		define["import.meta.url"] = quoteJS(u.String())
 		define["import.meta.dirname"] = quoteJS(filepath.Dir(path))
 		define["import.meta.filename"] = quoteJS(path)
-		if vitest.Load() != nil {
+		if c := activeRstest.Load(); c != nil {
+			c.meta(path, define)
+		} else if vitest.Load() != nil {
 			define["import.meta.vitest"] = "globalThis." + sourceGlobal(path)
 		} else {
 			// Resolve Bun's aliases in the requesting VM, not in the shared
@@ -239,7 +244,8 @@ func transform(path, src string) (transformed result) {
 		define["__filename"] = quoteJS(path)
 		define["__dirname"] = quoteJS(filepath.Dir(path))
 	}
-	define = config.scope(define)
+	rstest := activeRstest.Load()
+	define = rstest.scope(config.scope(define))
 	tsconfig := denoTSConfig(path)
 	// Re-exports and JSX can introduce require calls without an import
 	// statement. Send them directly through the dependency pass.
@@ -247,6 +253,7 @@ func transform(path, src string) (transformed result) {
 		!strings.Contains(src, "import") && !strings.Contains(src, "require") && !strings.Contains(src, "from") &&
 		// With globals, vi.mock needs no import to name a dependency.
 		(config == nil || !strings.Contains(src, "vi")) &&
+		(!rstestGlobals.Load() || !strings.Contains(src, "rs")) &&
 		(nativeJest.Load() == nil || !strings.Contains(src, "jest"))
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
@@ -274,7 +281,8 @@ func transform(path, src string) (transformed result) {
 	// The output metafile calls both ESM imports and CommonJS requires
 	// "require-call". Preserve the distinction before lowering to CommonJS.
 	// Escapes can spell both the identifier and reserved suffixes.
-	if strings.Contains(src, "@rstest/core") && strings.Contains(src, "with") && strings.Contains(src, "importActual") {
+	if rstest != nil && len(rstest.Aliases) > 0 ||
+		(strings.Contains(src, "@rstest/core") || rstestGlobals.Load()) && strings.Contains(src, "with") && strings.Contains(src, "importActual") {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{rstestAttributes(), moduleEdges(path)}
 	} else if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() || (config != nil && (config.hooks != nil || config.Lingui)) || nativeJest.Load().modules() {

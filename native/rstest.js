@@ -45,6 +45,7 @@ function createRstest(host) {
     unstubGlobals: false,
     unstubEnvs: false,
     allowOnly: true,
+    maxConcurrency: 5,
     expect: { poll: { timeout: 1000, interval: 50 } },
   };
   let root, current, active, config, deadline;
@@ -55,6 +56,7 @@ function createRstest(host) {
   }
   function resetConfig() {
     config = { ...defaults };
+    if (host.settings) setConfig(host.settings.rules);
   }
   function setConfig(changes) {
     for (const [key, value] of Object.entries(changes)) {
@@ -106,7 +108,14 @@ function createRstest(host) {
     root = current = { ...suite(), names: [], id: "0", options: {}, flags: {} };
   }
   reset();
+  if (host.settings) Object.assign(process.env, host.settings.env);
+  if (host.settings?.definitions)
+    Object.defineProperty(globalThis, "__rstest_defines__", {
+      value: Object.fromEntries(host.settings.definitions.map(({ Value }, i) => ["v" + i, Value])),
+    });
   process.env.RSTEST = "true";
+  const pattern = host.settings?.pattern;
+  const nameFilter = pattern && new RegExp(pattern.Source, pattern.Flags);
   function collecting() {
     if (!current) throw Error("Cannot register Rstest tests or hooks after collection");
   }
@@ -173,6 +182,10 @@ function createRstest(host) {
       if (item.isSuite) count += select(item, only ? item.focused : focused, filter);
       else {
         item.skip ||= filter && !item.name.includes(filter);
+        if (nameFilter) {
+          nameFilter.lastIndex = 0;
+          item.skip ||= !nameFilter.test(pattern.Source.includes(">") ? item.name : item.names.join(" "));
+        }
         if (!item.skip) count++;
       }
     }
@@ -233,7 +246,7 @@ function createRstest(host) {
       id: item.id,
       name: item.title,
       filepath: path(),
-      projectRoot: process.cwd(),
+      projectRoot: host.settings?.root ?? process.cwd(),
       retryCount,
       get meta() {
         return item.options.meta;

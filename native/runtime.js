@@ -764,11 +764,12 @@ return function execute(filter, factories, links, selector, trackContext, entryP
   if (trackContext) asyncHooks ??= createAsyncHooks();
   const selectedFramework = links.framework;
   const jestSettings = links.jest;
+  const rstestSettings = links.rstest;
   const settings = links.vitest;
   if (settings || selectedFramework) links = links.links;
   // Only the module loader prefixes the entry with a virtual setup module.
   const setupPrefix = "bloodtest:setup:";
-  let testPath = (settings || jestSettings) && entryPath.startsWith(setupPrefix)
+  let testPath = (settings || jestSettings || rstestSettings) && entryPath.startsWith(setupPrefix)
     ? entryPath.slice(setupPrefix.length)
     : entryPath;
   const state = Object.create(null);
@@ -1077,7 +1078,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     if (name === "@rstest/core")
       return (rstest ??= createRstest({
         api, vi: mocks.vi, equal, Asymmetric, UnsupportedComparison,
-        invoke, track, hostTime, path: () => testPath,
+        invoke, track, hostTime, path: () => testPath, settings: rstestSettings,
       })).api;
     if (Object.hasOwn(mocks.modules, name)) {
       const tools = mocks.modules[name];
@@ -1518,12 +1519,15 @@ return function execute(filter, factories, links, selector, trackContext, entryP
       if (original) module.pending = start();
       else trackModule(index, start());
     };
-    if ((settings || jestSettings) && index === 0) require.sequence = (names) => {
+    if ((settings || jestSettings || rstestSettings) && index === 0) require.sequence = (names) => {
       let i = 0;
       function next() {
         while (i < names.length) {
           const slot = links[index][names[i++]];
-          const wait = vitestModules?.prepare(slot);
+          // A file declaring its own mocks prepares the graph immediately
+          // after hoisting. An earlier pass could run a superseded factory.
+          const wait = vitestModules && !Object.hasOwn(links[slot], "\0\0M")
+            ? vitestModules.prepare(slot) : undefined;
           if (wait) return wait.then(() => {
             load(slot, true);
             return evaluations?.get(slot);
@@ -1546,7 +1550,7 @@ return function execute(filter, factories, links, selector, trackContext, entryP
     };
     require.prepareMocks = () => vitestModules.prepare(index);
     const factory = typeof factories === "function" ? factories(index) : factories[index];
-    factory(globals, console)(module, module.exports, require);
+    factory(rstestSettings ? globalThis : globals, console)(module, module.exports, require);
     if (bunModules) bunModules.loaded(index, module.exports);
     return module.exports;
   }
@@ -1728,8 +1732,10 @@ return function execute(filter, factories, links, selector, trackContext, entryP
         if (settings) configure();
         if (selectedFramework === "rstest") {
           const selected = framework("@rstest/core");
-          Object.assign(globals, selected);
-          Object.assign(globalThis, selected);
+          if (!rstestSettings || rstestSettings.globals) {
+            Object.assign(globals, selected);
+            Object.assign(globalThis, selected);
+          }
         }
         if (selectedFramework === "bun") {
           framework("bun:test");

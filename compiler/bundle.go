@@ -138,6 +138,9 @@ const asyncHooksFlag = 1 << 31
 
 // A configuration changes how the same test file is compiled.
 func cacheID(entry string) [sha256.Size]byte {
+	if rstestGlobals.Load() {
+		entry = "rstest-globals\x00" + entry
+	}
 	if config := vitest.Load(); config != nil {
 		entry = "vitest\x00" + config.key() + "\x00" + entry
 	}

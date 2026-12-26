@@ -18,6 +18,7 @@ import (
 const (
 	mockReplacement = "\x00\x00+"
 	mockOriginal    = "\x00\x00-"
+	mockBarrier     = "\x00\x00M"
 )
 
 // A zero-argument arrow never sees the factory's importOriginal argument.
@@ -184,6 +185,12 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 	list := append([]js.IStmt{}, rest[:i]...)
 	list = append(list, setup...)
 	list = append(list, hoisted...)
+	if config != nil && len(config.Setup) > 0 && len(originals)+len(replacements) > 0 {
+		// An async setup replacement may be shadowed in this file. Register
+		// even synchronous overrides before walking its static dependencies.
+		imports = append(imports, mockBarrier)
+		async = true
+	}
 	if async {
 		// Static importers are synchronous CommonJS after lowering. Wait
 		// before the first one can read an asynchronous replacement.
@@ -192,9 +199,10 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 		}})
 	}
 	tree.List = append(list, rest[i:]...)
-	if len(replacements) > 0 && !earlyImport {
-		imports = slices.Concat(originals, replacements, imports)
+	if earlyImport {
+		replacements = nil
 	}
+	imports = slices.Concat(originals, replacements, imports)
 	if async && !alreadyAsync {
 		return []byte("require.asyncModule(async () => {\n" + tree.JSString() + "\n});"), imports, nil
 	}

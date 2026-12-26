@@ -1000,6 +1000,12 @@ int64_t bt_vitest(File *f, const char *options, size_t n) {
   return (int64_t)strlen(f->text);
 }
 
+int64_t bt_rstest(File *f, const char *options, size_t n) {
+  free(f->text);
+  f->text = bt_rstest_plan((char *)options, n);
+  return (int64_t)strlen(f->text);
+}
+
 int64_t bt_jest(File *f, const char *options, size_t n) {
   free(f->text);
   f->text = bt_jest_plan((char *)options, n);

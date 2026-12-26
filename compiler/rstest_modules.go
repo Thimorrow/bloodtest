@@ -17,7 +17,7 @@ import (
 // Rstest registers replacements by resolved module. Keep these graphs in the
 // native module loader, including when a mock appears in an imported helper.
 func usesRstestModules(code []byte) bool {
-	if !bytes.Contains(code, []byte("require(\"@rstest/core\")")) {
+	if !rstestGlobals.Load() && !bytes.Contains(code, []byte("require(\"@rstest/core\")")) {
 		return false
 	}
 	for _, name := range []string{
@@ -40,13 +40,17 @@ const rstestActual = "bloodtest:rstest:actual:"
 func rstestAttributes() api.Plugin {
 	return api.Plugin{Name: "rstest-attributes", Setup: func(build api.PluginBuild) {
 		build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
+			path := activeRstest.Load().alias(a.Path)
 			if _, ok := a.With["rstest"]; !ok {
+				if path != a.Path {
+					return api.OnResolveResult{Path: path, External: true}, nil
+				}
 				return api.OnResolveResult{}, nil
 			}
 			if len(a.With) != 1 || a.With["rstest"] != "importActual" || a.Kind != api.ResolveJSImportStatement {
 				return api.OnResolveResult{}, fmt.Errorf("unsupported Rstest import attributes for %q", a.Path)
 			}
-			return api.OnResolveResult{Path: rstestActual + a.Path, External: true}, nil
+			return api.OnResolveResult{Path: rstestActual + path, External: true}, nil
 		})
 	}}
 }
@@ -77,6 +81,9 @@ func rstestManual(name string) string {
 	dir, err := os.Getwd()
 	if err != nil || slices.Contains(strings.Split(name, "/"), "..") {
 		return ""
+	}
+	if c := activeRstest.Load(); c != nil {
+		dir = c.Root
 	}
 	return filepath.Join(dir, "__mocks__", name)
 }
@@ -133,6 +140,9 @@ func (v *rstestCalls) binding(stmt js.IStmt) bool {
 }
 
 func (v *rstestCalls) isUtility(x js.IExpr) bool {
+	if id := jsBinding(x); id != nil && id.Decl == js.NoDecl && rstestGlobals.Load() {
+		return id.String() == "rs" || id.String() == "rstest"
+	}
 	if v.utilities[jsBinding(x)] {
 		return true
 	}
@@ -204,6 +214,7 @@ func (v *rstestCalls) Enter(n js.INode) js.IVisitor {
 			v.err = fmt.Errorf("rs.%s requires a literal, non-host module name", op)
 			return nil
 		}
+		name = activeRstest.Load().alias(name)
 		if len(args) == 1 && (mock || op == "importMock" || op == "requireMock") {
 			if manual := rstestManual(name); manual != "" {
 				args = append(args, js.Arg{Value: &js.Var{Data: []byte("void 0")}}, js.Arg{Value: rstestLiteral(manual)})

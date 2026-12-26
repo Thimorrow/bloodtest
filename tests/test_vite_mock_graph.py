@@ -86,6 +86,90 @@ class CompleteMocks(ViteProject, unittest.TestCase):
         self.cli()
         self.cli(stdin=True)
 
+    def test_setup_factories_replace_dependencies_for_later_files(self):
+        self.write("vite.config.ts", """
+           export default {test:{globals:true, setupFiles:["./early.ts","./setup.ts"]}}
+        """)
+        self.write("early.ts", "globalThis.order = ['first']")
+        self.write("setup.ts", """
+          vi.mock('./original', async () => {
+            const {value} = await import('./data')
+            globalThis.order.push('factory')
+            return {n:value}
+          })
+          globalThis.order.push('second')
+        """)
+        self.write("data.ts", "export const value = 5")
+        self.write("app.test.ts", """
+          import {n} from './facade'
+          test("setup", () => {
+            expect(globalThis.order).toEqual(['first','second','factory'])
+            expect(n).toBe(5)
+          })
+        """)
+        # No attempt to load the real module or its unsupported dependency.
+        self.assertEqual(self.cli()["compiled"], 6)
+        run = self.session()
+        run()
+        self.write("data.ts", "export const value = 6")
+        self.assertIn("setup:", run(0, 1)["errors"][0])
+        self.write("data.ts", "export const value = 5")
+        run()
+        self.write("early.ts", "import './facade'")
+        self.assertIn("$app/navigation", run(0, 1)["errors"][0])
+        self.write("early.ts", "globalThis.order = ['first']")
+        run()
+
+    def test_override_registers_before_an_async_setup_factory_runs(self):
+        self.write("vite.config.ts", """
+          export default {resolve:{alias:{target:import.meta.dirname+'/original.ts'}},
+            test:{globals:true,setupFiles:['./before.ts']}}
+        """)
+        self.write("before.ts", "vi.mock('target', async () => { throw Error('too early') })")
+        self.write("original.ts", """
+          export const n = await Promise.resolve(40)
+          export function add(x) { return x + n }
+        """)
+        test = """
+          import {n} from './facade'
+          vi.mock('./original', FACTORY)
+          test('override', () => expect(n).toBe(42))
+        """
+        run = self.session()
+        for factory in ["() => ({n:42})", "async () => ({n:42})",
+                        "async original => ({n:(await original()).n + 2})"]:
+            self.write("app.test.ts", test.replace("FACTORY", factory))
+            run()
+            self.cli()
+        self.write("original.ts", "throw Error('real module failed'); export const n = 0")
+        self.assertIn("real module failed", run(0, 1)["errors"][0])
+        self.write("original.ts", "export const n = 40")
+        run()
+        self.write("app.test.ts", """
+          import {add} from './original'
+          vi.mock('./original', {spy:true})
+          test('spy', () => { expect(add(2)).toBe(42); expect(add).toHaveBeenCalledOnce() })
+        """)
+        self.write("original.ts", "export function add(x) {return 40 + x}")
+        run()
+
+    def test_an_unused_setup_factory_is_lazy_even_with_a_later_replacement(self):
+        self.write("vite.config.ts", """
+          export default {test:{globals:true,setupFiles:['./a.ts', './b.ts']}}
+        """)
+        self.write("a.ts", "vi.mock('./original', async () => {throw Error('unused')})")
+        self.write("b.ts", """
+          vi.mock('./original', () => ({n: 9}))
+          import {n} from './facade'
+          globalThis.observed = n
+        """)
+        self.write("app.test.ts", """
+          import {n} from './original'
+          test("both", () => expect([globalThis.observed,n]).toEqual([9,9]))
+        """)
+        self.cli()
+        self.cli(stdin=True)
+
     def test_partial_spy_or_ambiguous_mocks_keep_original(self):
         for factory in [
             "async (original)=>({...await original(),n:4})",

@@ -91,6 +91,7 @@ The configured loader supports multiple test projects, setup files, aliases, env
 | `--framework vitest` | Use native Vitest discovery with an optional configuration. |
 | `--mode NAME` | Select the Vite environment mode with `--framework vitest` or `--config`. Defaults to `test`. |
 | `--framework NAME` | Select `mocha`, `jest`, `rstest`, `bun` or `deno` globals for an isolated JavaScriptCore run. Direct framework imports also work with `--native`. |
+| `--rstest-config PATH` | Read a static Rstest config file or discover one in a directory. Runs isolated files with their configured setup, aliases, environment and filters. |
 | `--watch` | Run once, then react to edits. Native mode reruns affected files and outstanding failures. |
 | `--hot` | Reuse each file's JavaScript environment. Changes to globals and prototypes can survive a rerun. |
 | `--stdin` | Run the selection for each input line. Useful with `--json`. |

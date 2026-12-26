@@ -42,6 +42,23 @@ class RstestNative(unittest.TestCase):
         self.assertEqual(bool(data["errors"]), bool(failed), data)
         return data
 
+    def test_chai_equality_and_custom_failure_output(self):
+        source = """
+          test("chain", () => {
+            const value = { flag: true };
+            expect(value).to.equal(value);
+            expect(value).not.to.eq({flag: true});
+            expect(value).to.deep.equal({flag: true});
+            expect(value).to.eql({flag: true});
+          });
+          test("diagnostic", () => {
+            const tagged = { [Symbol.for("chai/inspect")]() { return "tagged value" } };
+            expect(tagged).to.equal(null);
+          });
+        """
+        report = self.check(source, 1, 1)
+        self.assertIn("tagged value", report["errors"][0])
+
     def test_collection_tables_and_selection(self):
         code = """
             describe('outside', async () => {

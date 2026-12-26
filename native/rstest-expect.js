@@ -89,19 +89,35 @@ function rstestExpect(host, rs, active, config) {
     }
   }
 
-  function matcher(match, owner, soft, message) {
+  function inspect(value) {
+    if (value && typeof value === "object") {
+      for (const key of ["chai/inspect", "nodejs.util.inspect.custom"]) {
+        const stringify = value[Symbol.for(key)];
+        if (typeof stringify === "function") return String(stringify.call(value));
+      }
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype && prototype !== Object.prototype && !Array.isArray(value) &&
+          Object.prototype.toString.call(value) === "[object Object]")
+        return (prototype.constructor?.name ?? "") + rstestRender(value);
+    }
+    return rstestRender(value);
+  }
+  function matcher(match, owner, soft, message, deep = false) {
     return new Proxy(match, {
       get(target, key) {
         if (typeof key !== "string" || ["then", "toJSON"].includes(key))
           return Reflect.get(target, key);
         if (["not", "resolves", "rejects"].includes(key))
-          return matcher(target[key], owner, soft, message);
+          return matcher(target[key], owner, soft, message, deep);
+        if (["to","be","been","is","that","which","and","has","have","with","at","of","same","deep"].includes(key))
+          return matcher(target, owner, soft, message, deep || key === "deep");
         const method = aliases[key] ?? key;
         const custom = extensions.has(key);
         const resolved = /^toHave(?:Nth|Last)?Resolved(?:With|Times)?$/.test(key);
         if (
           !custom &&
           !resolved &&
+          !["equal","equals","eq","eql"].includes(key) &&
           key !== "returned" &&
           typeof target[method] !== "function"
         )
@@ -130,6 +146,15 @@ function rstestExpect(host, rs, active, config) {
           try {
             if (owner && owner !== active())
               throw Error("Rstest assertion outlived its test");
+            if (!custom && ["equal","equals","eq","eql"].includes(key)) {
+              if (!("x" in target)) throw new RstestUnsupported("Promise modifiers for " + key);
+              const isDeep = deep || key === "eql";
+              const pass = isDeep ? equals(target.x, args[0], "strict") : target.x === args[0];
+              if (pass === target.neg)
+                throw Error("expected " + inspect(target.x) + (target.neg ? " not" : "") +
+                  (isDeep ? " to deeply equal " : " to equal ") + inspect(args[0]));
+              return;
+            }
             if (custom || resolved) {
               if (!("x" in target))
                 throw new RstestUnsupported("Promise modifiers for " + key);
