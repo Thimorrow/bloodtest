@@ -1,0 +1,235 @@
+namespace bloodjs
+
+// Unicode 16.0.0. The decomposed length bounds the working vector, the
+// longest possible sort run and the UTF-8 output (at most four bytes each).
+priv const NORM_LIMIT: u64 = 1048576
+
+priv fn combining_class(cp: u32) -> u32 {
+    if cp < 0x300 { return 0 }
+    let lo = 0u64
+    let hi = NORM_CLASSES.len
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if NORM_CLASSES[mid] >> 8 <= cp { lo = mid } else { hi = mid }
+    }
+    let cls = NORM_CLASSES[lo] & 255
+    // UAX #15: unassigned code points have Canonical Combining Class 0.
+    if cls == 255 { 0 } else { cls }
+}
+
+// The last matching row is the compatibility override, when one exists.
+// Otherwise the canonical mapping is shared between both decompositions.
+priv fn decomposition(cp: u32, compatibility: bool) -> Option<u64> {
+    if cp < 0xa0 || cp > NORM_MAPPING[NORM_MAPPING.len - 1] >> 14 { return .None }
+    let key = (cp << 1) | (if compatibility { 1u32 } else { 0u32 })
+    let lo = 0u64
+    let hi = NORM_MAPPING.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if NORM_MAPPING[mid] >> 13 <= key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || NORM_MAPPING[lo - 1] >> 14 != cp { return .None }
+    .Some((NORM_MAPPING[lo - 1] & 8191).to_u64())
+}
+
+priv fn Machine.norm_push(mut vm: Machine, mut data: Vec<u32>, cp: u32, line: u64) fails { Issue } {
+    if data.len() >= NORM_LIMIT { fail Issue { line, message: "Unicode normalization length limit exceeded" } }
+    vm.tick(line)?
+    vm.charge(16, line)?
+    let cls = combining_class(cp)
+    data.push(cp | (cls << 24))
+}
+
+priv fn Machine.decompose_cp(mut vm: Machine, mut data: Vec<u32>, cp: u32, compatibility: bool, line: u64) fails { Issue } {
+    if cp >= 0xac00 && cp <= 0xd7a3 {
+        // 19 Hangul initials, 21 vowels and 28 possible finals (including none).
+        let s = cp - 0xac00
+        vm.norm_push(mut data, 0x1100 + s / 588, line)?
+        vm.norm_push(mut data, 0x1161 + s / 28 % 21, line)?
+        if s % 28 != 0 { vm.norm_push(mut data, 0x11a7 + s % 28, line)? }
+    } else if decomposition(cp, compatibility) is .Some(at) {
+        let count = (NORM_POOL[at] >> 21).to_u64()
+        for i in at..at + count { vm.norm_push(mut data, NORM_POOL[i] & 0x1fffff, line)? }
+    } else { vm.norm_push(mut data, cp, line)? }
+}
+
+priv fn Machine.decompose_text(mut vm: Machine, text: str, compatibility: bool, has_units: bool, line: u64) -> Vec<u32> fails { Issue } {
+    let data: Vec<u32> = []
+    if has_units {
+        let at = 0u64
+        while at < text.len() {
+            let (cp, width) = js_character(text, at)
+            at += width
+            vm.decompose_cp(mut data, cp, compatibility, line)?
+        }
+    } else {
+        for cp in text.chars() {
+            vm.decompose_cp(mut data, cp, compatibility, line)?
+        }
+    }
+    data
+}
+
+// Stable ordering preserves the input order of equal classes. Use bounded
+// insertion sort for short runs and linear counting sort for longer ones.
+priv fn Machine.order_marks(mut vm: Machine, mut marks: [u32], line: u64) fails { Issue } {
+    let n = marks.len()
+    if n <= 16 {
+        for i in 1..n {
+            let mark = marks[i]
+            let j = i
+            while j > 0 && marks[j - 1] >> 24 > mark >> 24 {
+                vm.tick(line)?
+                marks[j] = marks[j - 1]
+                j -= 1
+            }
+            marks[j] = mark
+        }
+        return
+    }
+    vm.spend_steps(n + 256, line)?
+    vm.charge(n * 4, line)?
+    let offsets: [u64; 256] = [0; 256]
+    for mark in marks { offsets[(mark >> 24).to_u64()] += 1 }
+    let start = 0u64
+    for offset in mut offsets {
+        let count = offset
+        offset = start
+        start += count
+    }
+    let sorted = Vec.filled<u32>(n, 0)
+    for mark in marks {
+        let cls = (mark >> 24).to_u64()
+        sorted[offsets[cls]] = mark
+        offsets[cls] += 1
+    }
+    for i in 0..n { marks[i] = sorted[i] }
+}
+
+priv fn Machine.order_text(mut vm: Machine, mut data: Vec<u32>, line: u64) fails { Issue } {
+    let start = 0u64
+    let disorder = false
+    for i in 0..data.len() {
+        let cls = data[i] >> 24
+        if cls == 0 {
+            if disorder { vm.order_marks(mut data.slice_mut(start, i), line)? }
+            start = i + 1
+            disorder = false
+        } else if i > start && cls < data[i - 1] >> 24 { disorder = true }
+    }
+    let end = data.len()
+    if disorder { vm.order_marks(mut data.slice_mut(start, end), line)? }
+}
+
+priv fn compose_pair(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return 0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28
+    }
+    if a >= 0xac00 && a <= 0xd7a3 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return a + (b - 0x11a7)
+    }
+    let pair = (a.to_u64() << 21) | b.to_u64()
+    let lo = 0u64
+    let hi = NORM_PAIRS.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = NORM_PAIRS[mid] >> 21
+        if key == pair { return (NORM_PAIRS[mid] & 0x1fffff).to_u32() }
+        if key < pair { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+priv fn compose_text(mut data: Vec<u32>) -> u64 {
+    let starter = std.u64.MAX
+    let previous = 0u32
+    let written = 0u64
+    for i in 0..data.len() {
+        let cp = data[i] & 0x1fffff
+        let cls = data[i] >> 24
+        if starter != std.u64.MAX && (previous == 0 || previous < cls) {
+            let composite = compose_pair(data[starter], cp)
+            if composite != 0 {
+                data[starter] = composite
+                // A consumed mark cannot block a subsequent composition.
+                continue
+            }
+        }
+        if cls == 0 { starter = written }
+        data[written] = cp
+        written += 1
+        previous = cls
+    }
+    written
+}
+
+fn Machine.normalize_call(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, via_call: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if via_call && (receiver.kind != Kind.Builtin || receiver.text != "String.prototype.normalize") {
+        fail Issue { line, message: "Expected String.prototype.normalize receiver" }
+    }
+    let base = if !via_call { receiver.clone() } else if args.is_empty() { Value {} } else { args[0].clone() }
+    if base.nullish() { fail vm.node_error(line, "", "String.prototype.normalize called on null or undefined")? }
+    let text = if base.kind == Kind.Builtin && base.text == "String.prototype" { "" }
+        else { vm.web_string(p, base, line, false)? }
+    vm.normalize_text(p, text, args, line, if via_call { 1u64 } else { 0u64 })?
+}
+
+fn Machine.normalize_text(mut vm: Machine, p: Program, text: str, args: Vec<Value>, line: u64, at: u64 = 0) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let form = if args.len() <= at || args[at].kind == Kind.Undefined { "NFC" }
+        else { vm.web_string(p, args[at], line, false)? }
+    if !(form is "NFC" | "NFD" | "NFKC" | "NFKD") {
+        fail vm.node_error(line, "", "The normalization form should be one of NFC, NFD, NFKC, NFKD.", "RangeError")?
+    }
+    vm.spend_steps(text.len() / 16 + 1, line)?
+    if text.is_ascii() {
+        if text.len() > NORM_LIMIT { fail Issue { line, message: "Unicode normalization length limit exceeded" } }
+        vm.charge(text.len() + 1, line)?
+        return string(text)
+    }
+    let has_units = text.contains(UNIT_PREFIX)
+    let data = vm.decompose_text(text, form is "NFKC" | "NFKD", has_units, line)?
+    vm.order_text(mut data, line)?
+    let count = if form is "NFC" | "NFKC" { compose_text(mut data) } else { data.len() }
+    let result = ""
+    if has_units {
+        for i in 0..count {
+            let cp = data[i] & 0x1fffff
+            if cp >= 0xd800 && cp <= 0xdfff {
+                result.push(UNIT_PREFIX)
+                result.push_scalar(cp + 0x800)
+            } else if cp == 0xfdd0 {
+                result.push(UNIT_PREFIX)
+                result.push_scalar(0xfdd0)
+            } else { result.push_scalar(cp) }
+        }
+    } else {
+        for i in 0..count { result.push_scalar(data[i] & 0x1fffff) }
+    }
+    Value { kind: Kind.String, text: result }
+}
+
+test "unassigned code points normalize as CCC 0 starters and preserve encoded surrogates" {
+    provide { std.sys.Host } {
+        let vm = Machine {}
+        let p = Program {}
+        assert combining_class(0x0378) == 0
+        assert combining_class(0x1e6e3) == 0
+        assert combining_class(0xe0000) == 0
+        assert combining_class(0x10fffe) == 0
+        assert combining_class(0x10ffff) == 0
+        for form in ["NFC", "NFD", "NFKC", "NFKD"] {
+            assert vm.normalize_text(p, "\u{0378}", [string(form)], 1)?.text == "\u{0378}"
+            assert vm.normalize_text(p, "\u{e0000}", [string(form)], 1)?.text == "\u{e0000}"
+            assert vm.normalize_text(p, "\u{10fffe}", [string(form)], 1)?.text == "\u{10fffe}"
+            // Unassigned code point acts as CCC 0 starter: blocks composition and mark reordering.
+            assert vm.normalize_text(p, "e\u{0378}\u{0301}", [string(form)], 1)?.text == "e\u{0378}\u{0301}"
+            assert vm.normalize_text(p, "a\u{0301}\u{0378}\u{0323}", [string(form)], 1)?.text ==
+                (if form is "NFC" | "NFKC" { "\u{00e1}\u{0378}\u{0323}" } else { "a\u{0301}\u{0378}\u{0323}" })
+        }
+        // Lone surrogate encoded with UNIT_PREFIX round-trips without corrupting neighbors.
+        let lone = "\u{fdd0}\u{e000}e\u{0301}"
+        assert vm.normalize_text(p, lone, [string("NFC")], 1)?.text == "\u{fdd0}\u{e000}\u{00e9}"
+        let lit = "\u{fdd0}\u{fdd0}e\u{0301}"
+        assert vm.normalize_text(p, lit, [string("NFC")], 1)?.text == "\u{fdd0}\u{fdd0}\u{00e9}"
+    }
+}

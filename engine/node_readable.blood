@@ -1,0 +1,276 @@
+namespace bloodjs
+
+// A Readable owns a single cursor. Iterators share it but retain separate
+// completion and destroyOnReturn flags. All are arena records, so aliases
+// observe consumption even across await boundaries.
+priv const SOURCE: u64 = 0
+priv const CURSOR: u64 = 1
+priv const STATUS: u64 = 2
+priv const ERROR: u64 = 3
+priv const BUSY: u64 = 4
+
+fn Machine.readable_from(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let source = if args.is_empty() { Value {} } else { args[0].clone() }
+    if args.len() > 2 { fail Issue { line, message: "Unsupported Readable.from arguments" } }
+    if args.len() == 2 && !args[1].nullish() {
+        if args[1].kind != Kind.Object { fail Issue { line, message: "Unsupported Readable.from options" } }
+        for prop in vm.heap[args[1].index].properties {
+            if prop.name != "objectMode" || prop.accessor || prop.value.kind != Kind.Boolean || !prop.value.truth() {
+                fail Issue { line, message: "Unsupported Readable.from option '${prop.name}'" }
+            }
+        }
+    }
+    if source.kind is .Readable | .ReadableIterator {
+        source = vm.readable_iterator(source, true, line)?
+    } else if source.kind == Kind.Object {
+        let method = vm.read_member(p, source, async_iterator_key(line)?, line)?
+        if method.callable() {
+            source = vm.call(p, method, [], line, false, source)?
+            if !(source.kind is .Object | .ReadableIterator) && !source.async_generator() { fail vm.node_error(line, "", "Invalid async iterator")? }
+        } else { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"iterable\" argument must be an instance of Iterable")? }
+    } else if !(source.kind is .Array | .Set | .Map | .Params | .Iterator | .Bytes | .String) ||
+        ((source.kind is .Set | .Map) && !source.text.is_empty()) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"iterable\" argument must be an instance of Iterable")?
+    }
+    vm.record(Kind.Readable, Record { items: [source, number(0.0), string("open"), Value { kind: Kind.Null }, boolean(false)] }, line)?
+}
+
+fn Machine.readable_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if key == async_iterator_key(line)? { return builtin("readable.asyncIterator") }
+    if base.kind == Kind.ReadableIterator {
+        if key is "next" | "return" { return builtin("readable.$key") }
+        fail Issue { line, message: "Unsupported Readable iterator property '$key'" }
+    }
+    let state = vm.heap[base.index].items
+    match key {
+        "iterator" | "toArray" => builtin("readable.$key"),
+        "constructor" => vm.duplex_classes.get_cloned("node.Readable") ?? builtin("node.Readable"),
+        "readable" => boolean(state[STATUS].text == "open"),
+        "readableObjectMode" => boolean(true),
+        "readableEnded" => boolean(state[STATUS].text == "ended"),
+        "readableAborted" => boolean(state[STATUS].text == "failed"),
+        "destroyed" => boolean(state[STATUS].text != "open"),
+        "errored" => state[ERROR].clone(),
+        _ => fail Issue { line, message: "Unsupported Readable property '$key'" },
+    }
+}
+
+fn Machine.readable_iterator(mut vm: Machine, stream: Value, destroy: bool, line: u64) -> Value fails { Issue } {
+    if stream.kind == Kind.ReadableIterator { return stream.clone() }
+    if stream.kind != Kind.Readable { fail Issue { line, message: "Expected a Readable for async iteration" } }
+    // The done flag is undefined until the first pull. Returning an
+    // unstarted iterator leaves the underlying stream untouched.
+    let it = vm.record(Kind.ReadableIterator, Record { items: [Value {}, boolean(destroy)] }, line)?
+    it.scope = stream.index
+    it
+}
+
+priv fn Machine.readable_result(mut vm: Machine, value: Value, done: bool, line: u64) -> Value fails { Issue } {
+    let result = Record {}
+    result.append_field("value", value.clone())
+    result.append_field("done", boolean(done))
+    vm.record(Kind.Object, move result, line)?
+}
+
+priv fn Machine.readable_fail(mut vm: Machine, p: Program, it: Value, error: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if it.scope < vm.prior_heap { vm.escaped = true }
+    vm.heap[it.index].items[0] = boolean(true)
+    vm.heap[it.scope].items[STATUS] = string("failed")
+    vm.heap[it.scope].items[ERROR] = error.clone()
+    let source = vm.heap[it.scope].items[SOURCE].clone()
+    if source.kind == Kind.ReadableIterator {
+        if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 1
+        defer { vm.depth -= 1 }
+        vm.readable_close(p, source, line)?
+    } else if source.async_generator() {
+        return vm.generator_request(p, source, "return", [], line)?
+    } else if source.kind == Kind.Object {
+        let close = vm.read_member(p, source, "return", line)?
+        if !close.nullish() { return vm.call(p, close, [], line, false, source)? }
+    }
+    Value {}
+}
+
+priv fn Machine.readable_close(mut vm: Machine, p: Program, it: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[it.index].items[0].truth() { return }
+    if vm.heap[it.index].items[0].kind == Kind.Undefined {
+        vm.heap[it.index].items[0] = boolean(true)
+        return
+    }
+    if vm.heap[it.scope].items[BUSY].truth() { fail Issue { line, message: "Concurrent Readable pulls are unsupported" } }
+    vm.heap[it.index].items[0] = boolean(true)
+    if !vm.heap[it.index].items[1].truth() || vm.heap[it.scope].items[STATUS].text != "open" { return }
+    let abort = vm.node_error(line, "ABORT_ERR", "The operation was aborted", "AbortError")?
+    let cleanup = vm.readable_fail(p, it, abort.value ?? string(abort.message), line)?
+    if cleanup.kind == Kind.BunPromise { vm.heap[cleanup.index].items[1] = boolean(true) }
+}
+
+// Pull exactly one value. A string or Buffer is a single chunk even though
+// ordinary iteration would split it. Nothing is copied into a host stream.
+priv fn Machine.readable_pull(mut vm: Machine, p: Program, it: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let source = vm.heap[it.scope].items[SOURCE].clone()
+    if source.kind == Kind.ReadableIterator {
+        if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 1
+        defer { vm.depth -= 1 }
+        return .Some(vm.readable_next(p, source, line)?)
+    }
+    if source.async_generator() { return .Some(vm.generator_request(p, source, "next", [], line)?) }
+    if source.kind == Kind.Object {
+        let next = vm.read_member(p, source, "next", line)?
+        if !next.callable() { fail vm.node_error(line, "", "Expected async iterator.next")? }
+        return .Some(vm.call(p, next, [], line, false, source)?)
+    }
+    let cursor = vm.heap[it.scope].items[CURSOR].number.to_u64()
+    let item = if source.kind == Kind.String || source.is_buffer() {
+        if cursor != 0 { return .None }
+        cursor += 1
+        .Some(source.clone())
+    } else { vm.iterator_item(p, source, mut cursor, line)? }
+    vm.heap[it.scope].items[CURSOR] = number(cursor.to_f64())
+    item
+}
+
+// Pending reads and toArray each keep their iterator in the output promise.
+// Subscribe before returning so a rejected chunk is observed even if callers
+// wait on another job first.
+priv fn Machine.readable_next(mut vm: Machine, p: Program, it: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.tick(line)?
+    let state = vm.heap[it.scope].items
+    if vm.heap[it.index].items[0].truth() || state[STATUS].text == "ended" {
+        return vm.bun_promise(vm.readable_result(Value {}, true, line)?, false, line)?
+    }
+    if state[STATUS].text == "failed" {
+        let reason = state[ERROR].clone()
+        vm.heap[it.index].items[0] = boolean(true)
+        return vm.bun_promise(reason, true, line)?
+    }
+    if state[BUSY].truth() { fail Issue { line, message: "Concurrent Readable pulls are unsupported" } }
+    let custom = (state[SOURCE].kind is .Object | .ReadableIterator) || state[SOURCE].async_generator()
+    vm.heap[it.index].items[0] = boolean(false)
+    vm.heap[it.scope].items[BUSY] = boolean(true)
+    let output = vm.bun_pending(line)?
+    vm.charge(72, line)?
+    vm.heap[output.index].keys = [it.clone()]
+    try {
+        let item = vm.readable_pull(p, it, line)?
+        if item is .Some(value) {
+            let input = vm.bun_promise(value, false, line)?
+            let job = Value { kind: Kind.Builtin, text: if custom { "promise.readable.result" } else { "promise.readable.chunk" },
+                scope: input.index, index: output.index }
+            vm.bun_subscribe(p, input.index, move job, line)?
+        } else { vm.readable_settle(p, output.index, Value {}, true, false, line)? }
+    } catch {
+        Issue { thrown: true, value, message, .. } => vm.readable_settle(p, output.index, value ?? string(message), false, true, line)?,
+        _ => ?,
+    }
+    output
+}
+
+priv fn Machine.readable_settle(mut vm: Machine, p: Program, output: u64, value: Value, done: bool, rejected: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let it = vm.heap[output].keys[0].clone()
+    vm.heap[output].keys.clear()
+    vm.heap[it.scope].items[BUSY] = boolean(false)
+    if rejected || (!done && value.kind == Kind.Null) {
+        let reason = if rejected { value.clone() } else {
+            let error = vm.node_error(line, "ERR_STREAM_NULL_VALUES", "May not write null values to stream")?
+            error.value ?? string(error.message)
+        }
+        let cleanup = try { vm.readable_fail(p, it, reason, line)? } catch {
+            Issue { thrown: true, value: cause, message, .. } => return vm.bun_settle(p, output, cause ?? string(message), true, line)?,
+            _ => ?,
+        }
+        if cleanup.kind == Kind.BunPromise {
+            vm.heap[output].keys = [reason]
+            let job = Value { kind: Kind.Builtin, text: "promise.readable.close", scope: cleanup.index, index: output }
+            return vm.bun_subscribe(p, cleanup.index, move job, line)?
+        }
+        return vm.bun_settle(p, output, reason, true, line)?
+    }
+    if done {
+        vm.heap[it.index].items[0] = boolean(true)
+        vm.heap[it.scope].items[STATUS] = string("ended")
+    }
+    vm.bun_settle(p, output, vm.readable_result(value, done, line)?, false, line)?
+}
+
+priv fn Machine.readable_collect(mut vm: Machine, p: Program, output: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let it = vm.heap[output].keys[0].clone()
+    let input = vm.readable_next(p, it, line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.readable.collect", scope: input.index, index: output }
+    vm.bun_subscribe(p, input.index, move job, line)?
+}
+
+fn Machine.readable_reaction(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = vm.heap[job.scope].items[0].clone()
+    let rejected = vm.heap[job.scope].items[2].truth()
+    if job.text == "promise.readable.close" {
+        let reason = if rejected { value.clone() } else { vm.heap[job.index].keys[0].clone() }
+        vm.heap[job.index].keys.clear()
+        return vm.bun_settle(p, job.index, reason, true, line)?
+    }
+    if job.text == "promise.readable.collect" {
+        let array = vm.heap[job.index].keys[1].clone()
+        if rejected || vm.member(value, "done", line)?.truth() {
+            vm.heap[job.index].keys.clear()
+            return vm.bun_settle(p, job.index, if rejected { value } else { array }, rejected, line)?
+        }
+        let item = vm.member(value, "value", line)?
+        vm.charge(72 + item.text.len(), line)?
+        vm.heap[array.index].items.push(item)
+        return vm.readable_collect(p, job.index, line)?
+    }
+    if !rejected && job.text == "promise.readable.result" {
+        try {
+            if !value.object_like() { fail vm.node_error(line, "", "Iterator result is not an object")? }
+            if vm.read_member(p, value, "done", line)?.truth() {
+                return vm.readable_settle(p, job.index, Value {}, true, false, line)?
+            }
+            value = vm.read_member(p, value, "value", line)?
+            if value.kind == Kind.BunPromise {
+                let next = Value { kind: Kind.Builtin, text: "promise.readable.chunk", scope: value.index, index: job.index }
+                return vm.bun_subscribe(p, value.index, move next, line)?
+            }
+        } catch {
+            Issue { thrown: true, value: reason, message, .. } => return vm.readable_settle(p, job.index, reason ?? string(message), false, true, line)?,
+            _ => ?,
+        }
+    }
+    vm.readable_settle(p, job.index, value, false, rejected, line)?
+}
+
+fn Machine.readable_method(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if method == "readable.asyncIterator" && args.is_empty() { return vm.readable_iterator(base, true, line)? }
+    if base.kind == Kind.ReadableIterator {
+        if method == "readable.next" && args.is_empty() { return vm.readable_next(p, base, line)? }
+        if method == "readable.return" && args.len() <= 1 {
+            vm.readable_close(p, base, line)?
+            let value = if args.is_empty() { Value {} } else { args[0].clone() }
+            return vm.bun_promise(vm.readable_result(value, true, line)?, false, line)?
+        }
+    }
+    if base.kind == Kind.Readable && method == "readable.iterator" && args.len() <= 1 {
+        let destroy = true
+        if !args.is_empty() && args[0].kind != Kind.Undefined {
+            if args[0].kind != Kind.Object { fail Issue { line, message: "Unsupported Readable.iterator options" } }
+            for prop in vm.heap[args[0].index].properties {
+                if prop.name != "destroyOnReturn" || prop.accessor || prop.value.kind != Kind.Boolean {
+                    fail Issue { line, message: "Unsupported Readable.iterator option '${prop.name}'" }
+                }
+                destroy = prop.value.truth()
+            }
+        }
+        return vm.readable_iterator(base, destroy, line)?
+    }
+    if base.kind == Kind.Readable && method == "readable.toArray" && args.is_empty() {
+        let it = vm.readable_iterator(base, true, line)?
+        let output = vm.bun_pending(line)?
+        let array = vm.record(Kind.Array, Record {}, line)?
+        vm.charge(144, line)?
+        vm.heap[output.index].keys = [it, array]
+        vm.readable_collect(p, output.index, line)?
+        return output
+    }
+    fail Issue { line, message: "Unsupported receiver or arguments for $method" }
+}

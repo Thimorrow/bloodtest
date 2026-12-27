@@ -1,0 +1,526 @@
+namespace bloodjs
+
+// ByteView.start and .size are always bytes. Only indexed operations,
+// typed-array lengths and iterator cursors are expressed in elements.
+fn multibyte_array_kind(name: str) -> Option<Kind> {
+    match name {
+        "Int8Array" => .Some(Kind.Int8),
+        "Uint8Array" => .Some(Kind.Bytes),
+        "Uint8ClampedArray" => .Some(Kind.Clamped),
+        "Int32Array" => .Some(Kind.Int32),
+        "Float64Array" => .Some(Kind.Float64),
+        "BigInt64Array" => .Some(Kind.BigInt64),
+        "BigUint64Array" => .Some(Kind.BigUint64),
+        "Int16Array" => .Some(Kind.Int16),
+        "Uint16Array" => .Some(Kind.Uint16),
+        "Float32Array" => .Some(Kind.Float32),
+        "Uint32Array" => .Some(Kind.Uint32),
+        _ => .None,
+    }
+}
+
+fn Kind.element_width(kind: Kind) -> u64 {
+    match kind {
+        .Int16 | .Uint16 => 2,
+        .Float32 | .Int32 | .Uint32 => 4,
+        .Float64 | .BigInt64 | .BigUint64 => 8,
+        _ => 1,
+    }
+}
+
+fn Value.typed_array(v: Value) -> bool { (v.kind is .Bytes | .Int8 | .Clamped) || v.kind.element_width() > 1 }
+
+fn Machine.typed_length(vm: Machine, value: Value) -> u64 {
+    vm.views[value.index].size / value.kind.element_width()
+}
+
+// Canonical numeric keys outside the view act like missing elements.
+// Ordinary non-index properties still go through explicit capability checks.
+fn typed_index(key: str) -> Option<u64> {
+    if property_index(key) is .Some(i) { return .Some(i) }
+    if key is "-0" | "NaN" | "Infinity" | "-Infinity" { return .Some(std.u64.MAX) }
+    if key.is_empty() || key.len() > 32 || !(key.byte(0) == '-' || std.text.is_ascii_digit(key.byte(0))) { return .None }
+    let n = std.num.parse_f64(key) ?? return .None
+    if number_text(n) == key { .Some(std.u64.MAX) } else { .None }
+}
+
+fn Machine.typed_number(mut vm: Machine, value: Value, line: u64) -> f64 fails { Issue } {
+    // Numeric conversion of an ordinary typed array uses its comma-joined
+    // elements. A singleton negative zero is rendered as "0".
+    if value.typed_array() && !value.is_buffer() {
+        let count = vm.typed_length(value)
+        if count == 0 { return 0.0 }
+        if count > 1 { return std.f64.NAN }
+        let n = vm.typed_read(value, 0)
+        return if n == 0.0 { 0.0 } else { n }
+    }
+    vm.array_number(value, line)?
+}
+
+fn Kind.big_elements(kind: Kind) -> bool { kind is .BigInt64 | .BigUint64 }
+
+// Read and write integer bit patterns without an intermediate JS Number.
+// Two 32-bit limbs allow decimal reduction modulo 2^64 without overflow.
+priv fn Machine.big_bits(mut vm: Machine, value: Value, line: u64) -> u64 needs { std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.Number { fail vm.node_error(line, "", "Cannot convert a Number to a BigInt")? }
+    let integer = vm.decimal_integer(value, line)?
+    let negative = integer.text.starts_with("-")
+    vm.spend_steps(integer.text.len(), line)?
+    let lo = 0u64
+    let hi = 0u64
+    let start = if negative { 1u64 } else { 0u64 }
+    for i in start..integer.text.len() {
+        let sum = lo * 10 + (integer.text.byte(i) - '0').to_u64()
+        hi = (hi * 10 + (sum >> 32)) & 0xffffffff
+        lo = sum & 0xffffffff
+    }
+    let bits = (hi << 32) | lo
+    if negative && bits != 0 { std.u64.MAX - bits + 1 } else { bits }
+}
+
+priv fn clamp_byte(n: f64) -> u64 {
+    if n.is_nan() || n <= 0.0 { return 0 }
+    if n >= 255.0 { return 255 }
+    let k = n.trunc().to_u64()
+    let half = k.to_f64() + 0.5
+    if n > half || (n == half && k % 2 == 1) { k + 1 } else { k }
+}
+
+priv fn number_bits(kind: Kind, n: f64) -> u64 {
+    match kind {
+        .Float64 => n.to_bits(),
+        .Float32 => n.to_f32().to_bits().to_u64(),
+        .Clamped => clamp_byte(n),
+        _ => js_bits(n),
+    }
+}
+
+fn Machine.element_bits(mut vm: Machine, p: Program, kind: Kind, item: Value, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = vm.numeric_primitive(p, item, line)?
+    if kind.big_elements() { return vm.big_bits(value, line)? }
+    number_bits(kind, vm.typed_number(value, line)?)
+}
+
+fn element_value(kind: Kind, bits: u64) -> Value {
+    if kind.big_elements() {
+        let text = if kind == Kind.BigInt64 && bits >> 63 != 0 { "-${std.u64.MAX - bits + 1}" } else { "$bits" }
+        return Value { kind: Kind.BigInt, text }
+    }
+    number(match kind {
+        .Float64 => std.f64.from_bits(bits),
+        .Float32 => std.f32.from_bits(bits.to_u32()).to_f64(),
+        .Int32 if bits >= 0x80000000 => bits.to_f64() - 4294967296.0,
+        .Int16 if bits >= 0x8000 => bits.to_f64() - 65536.0,
+        .Int8 if bits >= 128 => bits.to_f64() - 256.0,
+        _ => bits.to_f64(),
+    })
+}
+
+// Both supported targets are little-endian. DataView selects its own order.
+priv fn read_bits(data: [u8], kind: Kind, at: u64) -> u64 {
+    match kind.element_width() {
+        8 => std.bytes.load_u64_le(data, at),
+        4 => std.bytes.load_u32_le(data, at).to_u64(),
+        2 => std.bytes.load_u16_le(data, at).to_u64(),
+        _ => data[at].to_u64(),
+    }
+}
+
+fn Machine.typed_value(vm: Machine, value: Value, index: u64) -> Value {
+    let v = vm.views[value.index]
+    let bits = read_bits(vm.buffers[v.buffer].view_of(), value.kind, v.start + index * value.kind.element_width())
+    element_value(value.kind, bits)
+}
+
+fn Machine.typed_read(vm: Machine, value: Value, index: u64) -> f64 {
+    let item = vm.typed_value(value, index)
+    if item.kind == Kind.BigInt { return std.num.parse_f64(item.text) ?? std.f64.NAN }
+    item.number
+}
+
+fn Machine.put_bits(mut vm: Machine, value: Value, index: u64, bits: u64) {
+    let v = vm.views[value.index]
+    let width = value.kind.element_width()
+    let start = v.start + width * index
+    for i in 0..width { vm.buffers[v.buffer][start + i] = ((bits >> (8 * i)) & 255).to_u8() }
+}
+
+fn Machine.typed_write(mut vm: Machine, value: Value, index: u64, n: f64) {
+    vm.put_bits(value, index, number_bits(value.kind, n))
+}
+
+fn Machine.write_element(mut vm: Machine, p: Program, target: Value, i: u64, item: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let bits = vm.element_bits(p, target.kind, item, line)?
+    if i < vm.typed_length(target) { vm.put_bits(target, i, bits) }
+}
+
+// Computed updates must resolve the receiver and index just once. The
+// ordinary reference writer converts an indexed value to a Number.
+fn Machine.update_index_or_ref(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if p.nodes[n.children[0]].op != "index" { return vm.update_ref(p, n, scope)? }
+    let target = vm.reference(p, n.children[0], scope)?
+    let old = vm.deref(p, target, scope, n.line)?
+    let next = if old.kind == Kind.BigInt { vm.bigint_unary(n.text, old, n.line)? } else {
+        old = number(old.numeric(n.line)?)
+        number(if n.text == "++" { old.number + 1.0 } else { old.number - 1.0 })
+    }
+    if target.receiver is .Some(base) && base.kind.big_elements() && typed_index(target.name) is .Some(i) {
+        vm.write_element(p, base, i, next, n.line)?
+    } else { vm.assign_ref(p, target, next, scope, n.line)? }
+    if n.op == "postfix_update" { old } else { next }
+}
+
+priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset: u64, source: Value, count: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let capacity = vm.typed_length(target)
+    if offset > capacity || count > capacity - offset { fail vm.node_error(line, "", "Invalid target range", "RangeError")? }
+    if source.typed_array() && target.kind.big_elements() != source.kind.big_elements() {
+        fail vm.node_error(line, "", "Cannot mix BigInt and Number typed arrays")?
+    }
+    if count == 0 { return }
+    let dst = vm.views[target.index]
+    let start = dst.start + offset * target.kind.element_width()
+    if target.kind == source.kind || (source.typed_array() && target.kind.big_elements()) {
+        // Preserve the exact float bits (including NaN payloads) and handle
+        // overlapping subarrays as a memmove in the backing store.
+        let src = vm.views[source.index]
+        vm.spend_steps(src.size, line)?
+        let reverse = src.buffer == dst.buffer && start > src.start
+        for i in 0..src.size {
+            let j = if reverse { src.size - 1 - i } else { i }
+            let b = vm.buffers[src.buffer][src.start + j]
+            vm.buffers[dst.buffer][start + j] = b
+        }
+        return
+    }
+    vm.spend_steps(count, line)?
+    if source.typed_array() {
+        let src = vm.views[source.index]
+        let end = start + count * target.kind.element_width()
+        // Changing element widths can overwrite unread input in either
+        // direction. Snapshot just the source range when it overlaps.
+        if src.buffer == dst.buffer && start < src.start + src.size && src.start < end {
+            vm.charge(src.size, line)?
+            let bytes = vm.buffers[src.buffer].slice(src.start, src.start + src.size)
+            for i in 0..count {
+                let n = element_value(source.kind, read_bits(bytes.view_of(), source.kind, i * source.kind.element_width())).number
+                vm.typed_write(target, offset + i, n)
+            }
+        } else {
+            for i in 0..count {
+                let n = vm.typed_read(source, i)
+                vm.typed_write(target, offset + i, n)
+            }
+        }
+        return
+    }
+    if source.kind == Kind.String && !target.kind.big_elements() {
+        // Indexed strings expose UTF-16 units. Both halves of an astral
+        // character convert to NaN, with no isolated surrogate string.
+        let i = offset
+        for ch in source.text.chars() {
+            if ch > 65535 {
+                vm.typed_write(target, i, std.f64.NAN)
+                vm.typed_write(target, i + 1, std.f64.NAN)
+                i += 2
+            } else {
+                let n = vm.array_number(string(std.text.from_scalar(ch)), line)?
+                vm.typed_write(target, i, n)
+                i += 1
+            }
+        }
+        return
+    }
+    for i in 0..count {
+        // An earlier valueOf can delete or replace later elements.
+        let value = if source.kind == Kind.Array {
+            if i < vm.heap[source.index].items.len() { vm.heap[source.index].items[i].element() } else { Value {} }
+        } else { vm.read_member(p, source, "$i", line)? }
+        vm.write_element(p, target, offset + i, value, line)?
+    }
+}
+
+fn Machine.typed_set(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !target.typed_array() { fail vm.node_error(line, "", "Invalid typed array receiver")? }
+    let offset = 0u64
+    if args.len() > 1 {
+        let n = vm.typed_number(vm.numeric_primitive(p, args[1], line)?, line)?.trunc()
+        if n < 0.0 { fail vm.node_error(line, "", "Invalid target offset", "RangeError")? }
+        // A positive overflow fails after evaluating the source length.
+        if n > 0.0 { offset = if n > 9007199254740991.0 { std.u64.MAX } else { n.to_u64() } }
+    }
+    if args.is_empty() { fail vm.node_error(line, "", "Missing typed array source")? }
+    let count = vm.array_like_length(p, args[0], line)?
+    vm.copy_elements(p, target, offset, args[0], count, line)?
+    Value {}
+}
+
+fn Machine.new_multibyte_array(mut vm: Machine, p: Program, kind: Kind, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = kind.name()
+    if args.is_empty() { return vm.new_bytes(name, args, line)? }
+    let input = args[0]
+    if input.kind == Kind.Buffer {
+        if args.len() == 1 { return vm.new_bytes(name, args, line)? }
+        // ToIndex and alignment precede the length getter. A positive,
+        // aligned offset beyond the buffer is checked after coercing length.
+        let view: Vec<Value> = [input.clone(), vm.numeric_primitive(p, args[1], line)?]
+        let start = vm.byte_offset(view, 1, 0, line)?
+        view[1] = number(start.to_f64())
+        if start % kind.element_width() == 0 && args.len() > 2 && args[2].kind != Kind.Undefined {
+            view.push(number(vm.typed_number(vm.numeric_primitive(p, args[2], line)?, line)?))
+        }
+        return vm.new_bytes(name, view, line)?
+    }
+    if !input.object_like() {
+        let count = vm.byte_offset(args, 0, 0, line)?
+        return vm.new_bytes(name, [number(count.to_f64())], line)?
+    }
+    // Constructors consume an iterator before coercing its values. An
+    // ordinary array needs a snapshot only if conversion can reenter JS.
+    let snapshot = if input.kind == Kind.Array {
+        vm.spend_steps(vm.heap[input.index].items.len(), line)?
+        for item in vm.heap[input.index].items {
+            if item.kind is .Array | .Object { break true }
+        } else { false }
+    } else { false }
+    let source = if input.typed_array() || (input.kind == Kind.Array && !snapshot) {
+        input.clone()
+    } else { vm.typed_source(p, input, line)? }
+    let count = vm.array_like_length(p, source, line)?
+    let result = vm.new_bytes(name, [number(count.to_f64())], line)?
+    vm.copy_elements(p, result, 0, source, count, line)?
+    result
+}
+
+// Test matchers compare numeric elements. Node's strict byte comparison
+// separately preserves the distinction between different NaN payloads.
+fn Machine.equal_typed_elements(mut vm: Machine, a: Value, b: Value, line: u64) -> bool fails { Issue } {
+    if a.kind.big_elements() { return vm.equal_bytes(a, b, line)? }
+    let count = vm.typed_length(a)
+    if count != vm.typed_length(b) { return false }
+    vm.spend_steps(count, line)?
+    for i in 0..count {
+        if !vm.typed_value(a, i).same(vm.typed_value(b, i), true) { return false }
+    }
+    true
+}
+
+priv fn typed_sort_less(kind: Kind, a: u64, b: u64) -> bool {
+    if kind == Kind.BigInt64 {
+        let sign = 0x8000000000000000u64
+        return (a ^ sign) < (b ^ sign)
+    }
+    if kind == Kind.BigUint64 { return a < b }
+    if kind is .Float64 | .Float32 {
+        let af = if kind == Kind.Float64 { std.f64.from_bits(a) } else { std.f32.from_bits(a.to_u32()).to_f64() }
+        let bf = if kind == Kind.Float64 { std.f64.from_bits(b) } else { std.f32.from_bits(b.to_u32()).to_f64() }
+        if af.is_nan() { return false }
+        if bf.is_nan() { return true }
+        if af == 0.0 && bf == 0.0 {
+            return (af.to_bits() >> 63) > (bf.to_bits() >> 63)
+        }
+        return af < bf
+    }
+    element_value(kind, a).number < element_value(kind, b).number
+}
+
+priv fn Machine.typed_search(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let includes = name == "includes"
+    let backwards = name == "lastIndexOf"
+    let count = vm.typed_length(base)
+    if count == 0 { return if includes { boolean(false) } else { number(-1.0) } }
+    let needle = if args.is_empty() { Value {} } else { args[0].clone() }
+    let start = 0u64
+    if args.len() >= 2 {
+        let n = vm.typed_number(vm.numeric_primitive(p, args[1], line)?, line)?
+        let offset = if n.is_nan() { 0.0 } else { n.trunc() }
+        if backwards {
+            let at = relative_offset(offset, count)
+            if at < 0.0 { return number(-1.0) }
+            if at < count.to_f64() { start = count - 1 - at.to_u64() }
+        } else {
+            start = clamped_offset(offset, count)
+        }
+    }
+    for pos in start..count {
+        vm.tick(line)?
+        let i = if backwards { count - 1 - pos } else { pos }
+        let item = vm.typed_value(base, i)
+        if includes {
+            if same_zero(item, needle) { return boolean(true) }
+        } else {
+            if item.same(needle, false) { return number(i.to_f64()) }
+        }
+    }
+    if includes { boolean(false) } else { number(-1.0) }
+}
+
+priv fn Machine.typed_sort(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let default_sort = args.is_empty() || args[0].kind == Kind.Undefined
+    let callback = if default_sort { Value {} } else { args[0].clone() }
+    if !default_sort && (!callback.array_callback() || (callback.kind == Kind.Function && p.nodes[callback.index].asynchronous())) {
+        fail vm.node_error(line, "", "Expected a synchronous sort comparator")?
+    }
+    let count = vm.typed_length(base)
+    if count < 2 { return base.clone() }
+    let levels = 64 - count.leading_zeros()
+    vm.spend_steps(count * levels, line)?
+    vm.charge(count * 24, line)?
+    let v = vm.views[base.index]
+    let width = base.kind.element_width()
+    let snapshot = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        snapshot.push(read_bits(vm.buffers[v.buffer].view_of(), base.kind, v.start + i * width))
+    }
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0..count { order.push(i) }
+    let scratch = Vec.filled<u64>(count, 0)
+    let width_run = 1u64
+    while width_run < count {
+        vm.spend_steps(count, line)?
+        let start = 0u64
+        while start < count {
+            let mid = std.num.min(start + width_run, count)
+            let end = std.num.min(mid + width_run, count)
+            let left = start
+            let right = mid
+            for dest in start..end {
+                let pick_right = if right < end {
+                    if left == mid { true }
+                    else if default_sort {
+                        typed_sort_less(base.kind, snapshot[order[right]], snapshot[order[left]])
+                    } else {
+                        let a = element_value(base.kind, snapshot[order[right]])
+                        let b = element_value(base.kind, snapshot[order[left]])
+                        let res = vm.call(p, callback, [a, b], line)?
+                        vm.array_number(res, line)? < 0.0
+                    }
+                } else { false }
+                if pick_right {
+                    scratch[dest] = order[right]
+                    right += 1
+                } else {
+                    scratch[dest] = order[left]
+                    left += 1
+                }
+            }
+            start = end
+        }
+        std.mem.swap(mut order, mut scratch)
+        width_run *= 2
+    }
+    for i in 0..count { vm.put_bits(base, i, snapshot[order[i]]) }
+    base.clone()
+}
+
+priv fn Machine.typed_iteration(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 2
+    defer { vm.depth -= 2 }
+    let count = vm.typed_length(base)
+    if args.is_empty() || !args[0].array_callback() {
+        fail vm.node_error(line, "", "Expected a callable typed array callback")?
+    }
+    let reduce = name is "reduce" | "reduceRight"
+    let reverse = name is "findLast" | "findLastIndex" | "reduceRight"
+    let find = name is "find" | "findIndex" | "findLast" | "findLastIndex"
+    let search = find || (name is "some" | "every")
+    let receiver = if !reduce && args.len() >= 2 { args[1].clone() } else { Value {} }
+    let initialized = reduce && args.len() >= 2
+    let accumulator = if initialized { args[1].clone() } else { Value {} }
+    let mapped = if name == "map" {
+        vm.new_bytes(base.kind.name(), [number(count.to_f64())], line)?
+    } else { Value {} }
+    let kept: Vec<u64> = []
+    let params: Vec<Value> = if reduce { [Value {}, Value {}, Value {}, base.clone()] } else { [Value {}, Value {}, base.clone()] }
+    for step in 0..count {
+        vm.tick(line)?
+        let i = if reverse { count - 1 - step } else { step }
+        let key = number(i.to_f64())
+        let item = vm.typed_value(base, i)
+        if reduce {
+            if !initialized { accumulator = item; initialized = true; continue }
+            params[0] = accumulator
+            params[1] = item
+            params[2] = key
+            accumulator = vm.call(p, args[0], params, line)?
+            continue
+        }
+        params[0] = item.clone()
+        params[1] = key
+        let result = vm.call(p, args[0], params, line, false, receiver)?
+        if name == "map" { vm.write_element(p, mapped, i, result, line)? }
+        else if name == "filter" && result.truth() {
+            let v = vm.views[base.index]
+            vm.charge(base.kind.element_width(), line)?
+            kept.push(read_bits(vm.buffers[v.buffer].view_of(), base.kind, v.start + i * base.kind.element_width()))
+        } else if search && result.truth() == (name != "every") {
+            if name is "find" | "findLast" { return item }
+            if find { return number(i.to_f64()) }
+            return boolean(name == "some")
+        }
+    }
+    if reduce {
+        if !initialized { fail vm.node_error(line, "", "Reduce of empty array with no initial value")? }
+        return accumulator
+    }
+    if name == "map" { return mapped }
+    if name == "filter" {
+        let out = vm.new_bytes(base.kind.name(), [number(kept.len().to_f64())], line)?
+        for i in 0..kept.len() { vm.put_bits(out, i, kept[i]) }
+        return out
+    }
+    if name is "forEach" | "find" | "findLast" { return Value {} }
+    if find { return number(-1.0) }
+    if search { return boolean(name == "every") }
+    Value {}
+}
+
+fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name is "includes" | "indexOf" | "lastIndexOf" {
+        return vm.typed_search(p, base, name, args, line)?
+    }
+    if name == "at" {
+        let count = vm.typed_length(base)
+        let n = if args.is_empty() { 0.0 } else { vm.typed_number(vm.numeric_primitive(p, args[0], line)?, line)? }
+        let offset = if n.is_nan() { 0.0 } else { n.trunc() }
+        let at = relative_offset(offset, count)
+        if at < 0.0 || at >= count.to_f64() { return Value {} }
+        return vm.typed_value(base, at.to_u64())
+    }
+    if name == "join" {
+        let count = vm.typed_length(base)
+        let sep = if args.is_empty() || args[0].kind == Kind.Undefined { "," }
+            else { vm.string_value(p, args[0], line)?.text }
+        let out = ""
+        for i in 0..count {
+            vm.tick(line)?
+            if i != 0 {
+                vm.charge(sep.len(), line)?
+                out.push(sep)
+            }
+            let part = vm.typed_value(base, i).display()
+            vm.charge(part.len(), line)?
+            out.push(part)
+        }
+        return string(out)
+    }
+    if name == "reverse" {
+        let count = vm.typed_length(base)
+        let v = vm.views[base.index]
+        let width = base.kind.element_width()
+        vm.spend_steps(count / 2 + 1, line)?
+        for i in 0..(count / 2) {
+            let j = count - 1 - i
+            let left = v.start + i * width
+            let right = v.start + j * width
+            for k in 0..width {
+                let tmp = vm.buffers[v.buffer][left + k]
+                vm.buffers[v.buffer][left + k] = vm.buffers[v.buffer][right + k]
+                vm.buffers[v.buffer][right + k] = tmp
+            }
+        }
+        return base.clone()
+    }
+    if name == "sort" { return vm.typed_sort(p, base, args, line)? }
+    vm.typed_iteration(p, base, name, args, line)?
+}

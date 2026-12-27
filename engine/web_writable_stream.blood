@@ -1,0 +1,454 @@
+namespace bloodjs
+
+// A pending write owns its promise even if the initiating writer releases
+// its lock. Only one sink invocation can be in flight at a time.
+struct WriteRequest { result: Value, chunk: Value, size: f64, closing: bool }
+
+struct WritableState {
+    sink: Value, write: Value, close: Value, abort: Value, size: Value, high: f64,
+    signal: Value, controller: Value, readable: Value = Value {},
+    writer: Value = Value {}, reason: Value = Value {}, aborting: Value = Value {},
+    phase: ReadablePhase = .Open, total: f64 = 0.0, busy: bool = true,
+    queue: std.VecDeque<WriteRequest> = std.VecDeque.new(),
+    active: Option<WriteRequest> = .None,
+}
+
+fn writable_constructor(name: str) -> bool {
+    name is "WritableStream" | "WritableStreamDefaultWriter" | "WritableStreamDefaultController" |
+        "TransformStream" | "TransformStreamDefaultController"
+}
+
+priv fn Machine.sink_call(mut vm: Machine, p: Program, id: u64, op: str, f: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let source = vm.writables[id].sink.clone()
+    let asynchronous = f.kind == Kind.Function && p.nodes[f.index].asynchronous()
+    let result = try {
+        if f.kind == Kind.Undefined {
+            if op == "write" && vm.writables[id].readable.kind == Kind.Object {
+                let controller = vm.writables[id].readable.clone()
+                let _ = vm.web_readable_method(p, controller, "ReadableStreamDefaultController.prototype.enqueue", args, line)?
+            }
+            Value {}
+        } else if asynchronous { vm.call(p, f, args, line, true, source, .None, .AsyncHelper)? }
+        else { vm.call(p, f, args, line, false, source)? }
+    } catch {
+        error => {
+            if !error.thrown || (op == "start" && !asynchronous) { fail error }
+            vm.bun_promise(error.value ?? string(error.message), true, line)?
+        },
+    }
+    let input = vm.bun_promise(result, false, line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.sink.$op", index: id, scope: input.index }
+    vm.bun_subscribe(p, input.index, move job, line)?
+}
+
+fn Machine.new_writable(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64, receiver: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let sink = args.get_cloned(0) ?? Value {}
+    if name == "WritableStreamDefaultWriter" {
+        return vm.writable_method(p, sink, "WritableStream.prototype.getWriter", [], line)?
+    }
+    if name.ends_with("Controller") { fail vm.node_error(line, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor")? }
+    let transform = name == "TransformStream"
+    let strategy = args.get_cloned(1) ?? Value {}
+    if sink.kind != Kind.Undefined && sink.kind != Kind.Object {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a sink object")?
+    }
+    if sink.kind == Kind.Object {
+        let key = if transform { "writableType" } else { "type" }
+        if vm.read_member(p, sink, key, line)?.kind != Kind.Undefined ||
+            (transform && vm.read_member(p, sink, "readableType", line)?.kind != Kind.Undefined) {
+            fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Unsupported stream type", "RangeError")?
+        }
+    }
+    let high = 1.0
+    let size = Value {}
+    if !strategy.nullish() {
+        if strategy.kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a queuing strategy")? }
+        size = vm.source_callback(p, strategy, "size", line)?
+        let mark = vm.read_member(p, strategy, "highWaterMark", line)?
+        if mark.kind != Kind.Undefined {
+            high = vm.array_number(mark, line)?
+            if high.is_nan() || high < 0.0 { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid highWaterMark", "RangeError")? }
+            if high > 4096.0 { fail Issue { line, message: "WritableStream highWaterMark limit exceeded" } }
+        }
+    }
+    let start = vm.source_callback(p, sink, "start", line)?
+    let write = vm.source_callback(p, sink, if transform { "transform" } else { "write" }, line)?
+    let close = vm.source_callback(p, sink, if transform { "flush" } else { "close" }, line)?
+    let abort = vm.source_callback(p, sink, if transform { "cancel" } else { "abort" }, line)?
+    let signal = vm.make_target(Kind.AbortSignal, line)?
+    let id = vm.writables.len()
+    vm.charge(896, line)?
+    let stream = vm.readable_handle("WritableStream", id, line)?
+    let controller = vm.readable_handle("${name}DefaultController", id, line)?
+    let result = stream.clone()
+    let readable = Value {}
+    if transform {
+        let output = vm.new_readable(p, [Value {}, args.get_cloned(2) ?? Value {}], line, 0.0)?
+        vm.web_readables[output.scope].source = sink.clone()
+        vm.web_readables[output.scope].cancel = abort.clone()
+        vm.web_readables[output.scope].transform = .Some(id)
+        readable = vm.web_readables[output.scope].controller.clone()
+        if receiver.kind == Kind.Undefined {
+            result = vm.readable_handle("TransformStream", id, line)?
+            vm.heap[result.index].items = [output, stream]
+        } else {
+            result = receiver.clone()
+            vm.heap[result.index].properties.push(Property { name: "readable", value: output, enumerable: false, writable: false, configurable: false })
+            vm.heap[result.index].properties.push(Property { name: "writable", value: stream, enumerable: false, writable: false, configurable: false })
+        }
+    }
+    vm.writables.push(WritableState { sink, write, close, abort, size, high, signal, controller: controller.clone(), readable })
+    vm.sink_call(p, id, "start", start, [controller], line)?
+    result
+}
+
+fn Machine.writable_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    let state = vm.writables[base.scope]
+    let name = base.text
+    if key == "constructor" { return builtin(name) }
+    if name == "TransformStream" {
+        if key == "readable" { return vm.heap[base.index].items[0].clone() }
+        if key == "writable" { return vm.heap[base.index].items[1].clone() }
+    } else if name == "WritableStream" {
+        if key == "locked" { return boolean(state.writer.kind != Kind.Undefined) }
+        if key is "abort" | "close" | "getWriter" { return builtin("$name.prototype.$key") }
+    } else if name == "WritableStreamDefaultWriter" {
+        if key == "ready" { return vm.heap[base.index].items[0].clone() }
+        if key == "closed" { return vm.heap[base.index].items[1].clone() }
+        if key == "desiredSize" {
+            if !state.writer.same(base, false) {
+                let error = vm.heap[vm.heap[base.index].items[1].index].items[0].clone()
+                fail Issue { line, message: "Writer has been released", thrown: true, value: .Some(error) }
+            }
+            if state.phase == .Errored { return Value { kind: Kind.Null } }
+            if state.phase == .Closed { return number(0.0) }
+            return number(state.high - state.total)
+        }
+        if key is "abort" | "write" | "close" | "releaseLock" { return builtin("$name.prototype.$key") }
+    } else if name == "WritableStreamDefaultController" {
+        if key == "signal" { return state.signal.clone() }
+        if key == "error" { return builtin("$name.prototype.$key") }
+    } else {
+        if key == "desiredSize" { return vm.web_readable_member(state.readable, key, line)? }
+        if key is "enqueue" | "error" | "terminate" { return builtin("$name.prototype.$key") }
+    }
+    Value {}
+}
+
+// Like reader.closed these promises do not keep an idle job queue alive.
+priv fn Machine.writer_pending(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let pending = Value { kind: Kind.Pending, text: "reader.closed" }
+    vm.record(Kind.BunPromise, Record { items: [pending, boolean(true), boolean(false)] }, line)?
+}
+
+priv fn Machine.writer_notify(mut vm: Machine, p: Program, id: u64, release: Value, line: u64) fails { Issue } {
+    let writer = vm.writables[id].writer.clone()
+    if writer.kind == Kind.Undefined { return }
+    let phase = vm.writables[id].phase
+    let rejected = phase == .Errored || release.kind != Kind.Undefined
+    let reason = if release.kind == Kind.Undefined { vm.writables[id].reason.clone() } else { release.clone() }
+    for i in 0..2 {
+        let index = vm.heap[writer.index].items[i].index
+        let pending = vm.heap[index].items[0].kind == Kind.Pending
+        if !rejected && (phase is .Open | .Closing) && (i == 1 || (phase == .Open && vm.writables[id].total >= vm.writables[id].high)) {
+            if !pending { vm.heap[writer.index].items[i] = vm.writer_pending(line)? }
+        } else if pending { vm.bun_settle(p, index, reason, rejected, line)? }
+        else if rejected {
+            let replacement = vm.bun_promise(reason, true, line)?
+            vm.heap[replacement.index].items[1] = boolean(true)
+            vm.heap[writer.index].items[i] = replacement
+        }
+    }
+}
+
+fn Machine.sink_error(mut vm: Machine, p: Program, id: u64, reason: Value, line: u64, notify: bool = true) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.writables[id].phase is .Closed | .Errored { return }
+    vm.writables[id].phase = .Errored
+    vm.writables[id].reason = reason.clone()
+    while vm.writables[id].queue.pop_front() is .Some(req) {
+        vm.bun_settle(p, req.result.index, reason, true, line)?
+    }
+    let readable = vm.writables[id].readable.clone()
+    if readable.kind == Kind.Object {
+        let _ = vm.web_readable_method(p, readable, "ReadableStreamDefaultController.prototype.error", [reason.clone()], line)?
+    }
+    if notify { vm.writer_notify(p, id, Value {}, line)? }
+}
+
+fn Machine.sink_advance(mut vm: Machine, p: Program, id: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.writables[id].busy { return }
+    if vm.depth >= vm.depth_limit(128) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    let step = if vm.large { 1u64 } else { 3u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    if vm.writables[id].aborting.kind != Kind.Undefined {
+        vm.writables[id].busy = true
+        let abort = vm.writables[id].abort.clone()
+        let reason = vm.writables[id].reason.clone()
+        return vm.sink_call(p, id, "abort", abort, [reason], line)?
+    }
+    // TransformStream has a zero default readable high-water mark. Wait
+    // for a read request or space in that queue before starting transform.
+    if vm.writables[id].readable.kind == Kind.Object && vm.writables[id].queue.front() is .Some(next) && !next.closing {
+        let output = vm.web_readables[vm.writables[id].readable.scope]
+        if output.reads.is_empty() && output.chunks.len().to_f64() >= output.high { return }
+    }
+    let .Some(req) = vm.writables[id].queue.pop_front() else { return }
+    vm.writables[id].busy = true
+    let closing = req.closing
+    let args: Vec<Value> = if !closing { [req.chunk.clone(), vm.writables[id].controller.clone()] }
+        else if vm.writables[id].readable.kind == Kind.Object { [vm.writables[id].controller.clone()] }
+        else { [] }
+    let f = if closing { vm.writables[id].close.clone() } else { vm.writables[id].write.clone() }
+    vm.writables[id].active = .Some(move req)
+    vm.sink_call(p, id, if closing { "close" } else { "write" }, f, args, line)?
+}
+
+fn Machine.writable_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = job.index
+    let rejected = vm.heap[job.scope].items[2].truth()
+    let reason = if rejected { vm.heap[job.scope].items[0].clone() } else { Value {} }
+    vm.writables[id].busy = false
+    if job.text == "promise.sink.abort" {
+        let pending = vm.writables[id].aborting.index
+        vm.writables[id].aborting = Value {}
+        vm.bun_settle(p, pending, reason, rejected, line)?
+        vm.writer_notify(p, id, Value {}, line)?
+        return
+    }
+    if !rejected && job.text == "promise.sink.close" && vm.writables[id].phase != .Errored {
+        vm.writables[id].phase = .Closed
+        let output = vm.writables[id].readable.clone()
+        if output.kind == Kind.Object && vm.web_readables[output.scope].phase == .Open {
+            let _ = vm.web_readable_method(p, output, "ReadableStreamDefaultController.prototype.close", [], line)?
+        }
+    }
+    if vm.writables[id].active is .Some(req) {
+        let result = req.result.index
+        let size = req.size
+        vm.writables[id].active = .None
+        vm.writables[id].total -= size
+        vm.bun_settle(p, result, reason, rejected, line)?
+    }
+    if rejected { vm.sink_error(p, id, reason, line)? }
+    else if vm.writables[id].phase != .Errored {
+        vm.writer_notify(p, id, Value {}, line)?
+    }
+    vm.sink_advance(p, id, line)?
+}
+
+fn Machine.writable_method(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let split = method.find(".prototype.") ?? fail Issue { line, message: "Invalid stream method" }
+    let owner = method[0..split].clone()
+    let key = method[split + 11..method.len()].clone()
+    if base.kind != Kind.Object || base.text != owner { fail vm.node_error(line, "ERR_INVALID_THIS", "Expected $owner")? }
+    let step = if vm.large { 1u64 } else { 3u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    if base.index < vm.prior_heap { vm.escaped = true }
+    let id = base.scope
+    let arg = args.get_cloned(0) ?? Value {}
+    if owner.ends_with("Controller") {
+        if key == "error" { vm.sink_error(p, id, arg, line)? }
+        else {
+            let output = vm.writables[id].readable.clone()
+            if key == "terminate" {
+                let _ = vm.web_readable_method(p, output, "ReadableStreamDefaultController.prototype.close", [], line)?
+                let error = vm.node_error(line, "ERR_INVALID_STATE", "TransformStream terminated")?
+                vm.sink_error(p, id, error.value ?? string(error.message), line)?
+            } else { return vm.web_readable_method(p, output, "ReadableStreamDefaultController.prototype.enqueue", args, line)? }
+        }
+        return Value {}
+    }
+    let invalid = if owner == "WritableStream" { vm.writables[id].writer.kind != Kind.Undefined }
+        else { !vm.writables[id].writer.same(base, false) }
+    if invalid {
+        if key == "releaseLock" { return Value {} }
+        let error = vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: stream is locked or writer released")?
+        if key == "getWriter" { fail error }
+        return vm.bun_promise(error.value ?? string(error.message), true, line)?
+    }
+    if key == "getWriter" {
+        let writer = vm.readable_handle("WritableStreamDefaultWriter", id, line)?
+        let ready = vm.writer_pending(line)?
+        let closed = vm.writer_pending(line)?
+        vm.heap[writer.index].items = [ready, closed]
+        vm.writables[id].writer = writer.clone()
+        vm.writer_notify(p, id, Value {}, line)?
+        return writer
+    }
+    if key == "releaseLock" {
+        let error = vm.node_error(line, "ERR_INVALID_STATE", "Writer has been released")?
+        vm.writer_notify(p, id, error.value ?? string(error.message), line)?
+        vm.writables[id].writer = Value {}
+        return Value {}
+    }
+    if key == "abort" {
+        if vm.writables[id].aborting.kind != Kind.Undefined { return vm.writables[id].aborting.clone() }
+        if vm.writables[id].phase is .Closed | .Errored { return vm.bun_promise(Value {}, false, line)? }
+        let result = vm.bun_pending(line)?
+        vm.writables[id].aborting = result.clone()
+        let signal = vm.writables[id].signal.clone()
+        vm.abort_signal(p, signal, [arg.clone()], line)?
+        vm.sink_error(p, id, arg, line, false)?
+        vm.sink_advance(p, id, line)?
+        return result
+    }
+    let closing = key == "close"
+    let size = 0.0
+    if !closing {
+        let f = vm.writables[id].size.clone()
+        size = if f.kind == Kind.Undefined { 1.0 } else {
+            try {
+                let value = vm.call(p, f, [arg.clone()], line)?
+                let n = vm.array_number(value, line)?
+                if !n.is_finite() || n < 0.0 { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid chunk size", "RangeError")? }
+                n
+            } catch {
+                Issue { thrown: true, value: .Some(error), .. } => {
+                    vm.sink_error(p, id, error, line)?
+                    return vm.bun_promise(error, true, line)?
+                },
+                _ => ?,
+            }
+        }
+    }
+    if vm.writables[id].phase == .Errored {
+        let reason = vm.writables[id].reason.clone()
+        return vm.bun_promise(reason, true, line)?
+    }
+    if vm.writables[id].phase != .Open {
+        let error = vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: WritableStream is closed")?
+        return vm.bun_promise(error.value ?? string(error.message), true, line)?
+    }
+    if vm.writables[id].queue.len() >= 4096 { fail Issue { line, message: "WritableStream queue limit exceeded" } }
+    vm.charge(192 + arg.text.len(), line)?
+    let result = vm.bun_pending(line)?
+    if closing { vm.writables[id].phase = .Closing }
+    vm.writables[id].total += size
+    vm.writables[id].queue.push_back(WriteRequest { result: result.clone(), chunk: arg, size, closing })
+    vm.writer_notify(p, id, Value {}, line)?
+    vm.sink_advance(p, id, line)?
+    result
+}
+
+// Pump a single chunk at a time. Both locks remain held until propagation
+// of close, cancellation or abort has settled. No nested event loop.
+priv fn Machine.pipe_wait(mut vm: Machine, p: Program, index: u64, op: str, promise: Value, line: u64) fails { Issue } {
+    let job = Value { kind: Kind.Builtin, text: "promise.pipe.$op", index, scope: promise.index }
+    vm.bun_subscribe(p, promise.index, move job, line)?
+}
+
+fn Machine.pipe_stream(mut vm: Machine, p: Program, input: Value, key: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let target = args.get_cloned(0) ?? Value {}
+    let opts = args.get_cloned(1) ?? Value {}
+    let through = key == "pipeThrough"
+    let output = Value {}
+    if through && target.kind == Kind.Object {
+        output = vm.read_member(p, target, "readable", line)?
+        target = vm.read_member(p, target, "writable", line)?
+    }
+    if target.kind != Kind.Object || target.text != "WritableStream" ||
+        (through && (output.kind != Kind.Object || output.text != "ReadableStream")) ||
+        vm.web_readables[input.scope].reader.kind != Kind.Undefined || vm.writables[target.scope].writer.kind != Kind.Undefined {
+        let error = vm.node_error(line, "ERR_INVALID_STATE", "Expected unlocked readable and writable streams")?
+        if through { fail error }
+        return vm.bun_promise(error.value ?? string(error.message), true, line)?
+    }
+    let flags: Vec<Value> = []
+    for option in ["preventClose", "preventAbort", "preventCancel", "signal"] {
+        let v = if opts.nullish() { Value {} } else { vm.read_member(p, opts, option, line)? }
+        flags.push(v)
+    }
+    if flags[3].kind != Kind.Undefined && flags[3].kind != Kind.AbortSignal {
+        let error = vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected AbortSignal")?
+        if through { fail error }
+        return vm.bun_promise(error.value ?? string(error.message), true, line)?
+    }
+    let reader = vm.web_readable_method(p, input, "ReadableStream.prototype.getReader", [], line)?
+    let writer = vm.writable_method(p, target, "WritableStream.prototype.getWriter", [], line)?
+    let result = vm.bun_pending(line)?
+    if through { vm.heap[result.index].items[1] = boolean(true) }
+    // reader, writer, completion, original error, flags, shutdown
+    let signal = flags[3].clone()
+    let data = Record { items: [reader, writer.clone(), result.clone(), Value {}, flags[0].clone(), flags[1].clone(), flags[2].clone(), boolean(false)] }
+    let pipe = vm.record(Kind.Object, move data, line)?
+    let closed = vm.heap[writer.index].items[1].clone()
+    vm.pipe_wait(p, pipe.index, "closed", closed, line)?
+    if signal.kind == Kind.AbortSignal {
+        if vm.targets[signal.scope].aborted {
+            let reason = vm.targets[signal.scope].reason.clone()
+            vm.pipe_abort(p, pipe.index, reason, line)?
+        } else {
+            vm.charge(16, line)?
+            vm.targets[signal.scope].pipes.push(pipe.index)
+            if signal.index < vm.prior_heap { vm.escaped = true }
+        }
+    }
+    let ready = vm.heap[writer.index].items[0].clone()
+    vm.pipe_wait(p, pipe.index, "ready", ready, line)?
+    if through { output } else { result }
+}
+
+priv fn Machine.pipe_finish(mut vm: Machine, p: Program, id: u64, reason: Value, rejected: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let reader = vm.heap[id].items[0].clone()
+    let writer = vm.heap[id].items[1].clone()
+    vm.heap[id].items[7] = boolean(true)
+    let _ = vm.web_readable_method(p, reader, "ReadableStreamDefaultReader.prototype.releaseLock", [], line)?
+    let _ = vm.writable_method(p, writer, "WritableStreamDefaultWriter.prototype.releaseLock", [], line)?
+    vm.bun_settle(p, vm.heap[id].items[2].index, reason, rejected, line)?
+}
+
+fn Machine.pipe_abort(mut vm: Machine, p: Program, id: u64, reason: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[id].items[7].truth() { return }
+    vm.heap[id].items[7] = boolean(true)
+    vm.heap[id].items[3] = reason.clone()
+    if !vm.heap[id].items[5].truth() {
+        let writer = vm.heap[id].items[1].clone()
+        let abort = vm.writable_method(p, writer, "WritableStreamDefaultWriter.prototype.abort", [reason.clone()], line)?
+        vm.pipe_wait(p, id, "aborted", abort, line)?
+    } else { vm.pipe_cancel(p, id, reason, line)? }
+}
+
+priv fn Machine.pipe_cancel(mut vm: Machine, p: Program, id: u64, reason: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[id].items[6].truth() { return vm.pipe_finish(p, id, reason, true, line)? }
+    let reader = vm.heap[id].items[0].clone()
+    let cancel = vm.web_readable_method(p, reader, "ReadableStreamDefaultReader.prototype.cancel", [reason.clone()], line)?
+    vm.pipe_wait(p, id, "failed", cancel, line)?
+}
+
+fn Machine.pipe_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = job.index
+    let rejected = vm.heap[job.scope].items[2].truth()
+    let value = vm.heap[job.scope].items[0].clone()
+    let reader = vm.heap[id].items[0].clone()
+    let writer = vm.heap[id].items[1].clone()
+    if job.text == "promise.pipe.close" { return vm.pipe_finish(p, id, value, rejected, line)? }
+    if job.text is "promise.pipe.failed" | "promise.pipe.aborted" {
+        let reason = if rejected { value.clone() } else { vm.heap[id].items[3].clone() }
+        if job.text == "promise.pipe.aborted" { return vm.pipe_cancel(p, id, reason, line)? }
+        return vm.pipe_finish(p, id, reason, true, line)?
+    }
+    if vm.heap[id].items[7].truth() { return }
+    if rejected || job.text == "promise.pipe.closed" {
+        vm.heap[id].items[7] = boolean(true)
+        vm.heap[id].items[3] = value.clone()
+        if job.text != "promise.pipe.read" { return vm.pipe_cancel(p, id, value, line)? }
+        if vm.heap[id].items[5].truth() { return vm.pipe_finish(p, id, value, true, line)? }
+        let abort = vm.writable_method(p, writer, "WritableStreamDefaultWriter.prototype.abort", [value], line)?
+        return vm.pipe_wait(p, id, "failed", abort, line)?
+    }
+    if job.text == "promise.pipe.read" {
+        if vm.member(value, "done", line)?.truth() {
+            vm.heap[id].items[7] = boolean(true)
+            if vm.heap[id].items[4].truth() { return vm.pipe_finish(p, id, Value {}, false, line)? }
+            let close = vm.writable_method(p, writer, "WritableStreamDefaultWriter.prototype.close", [], line)?
+            return vm.pipe_wait(p, id, "close", close, line)?
+        }
+        let chunk = vm.member(value, "value", line)?
+        let write = vm.writable_method(p, writer, "WritableStreamDefaultWriter.prototype.write", [chunk], line)?
+        return vm.pipe_wait(p, id, "write", write, line)?
+    }
+    let read = vm.web_readable_method(p, reader, "ReadableStreamDefaultReader.prototype.read", [], line)?
+    vm.pipe_wait(p, id, "read", read, line)?
+}

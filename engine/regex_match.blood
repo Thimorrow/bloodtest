@@ -43,6 +43,21 @@ priv fn pattern_boundary(op: u8, doc: RegexText, pos: u64, multiline: bool) -> b
     (before != after) == (op == 'b')
 }
 
+// The class matcher collapses most non-ASCII input into a single symbol.
+// References need the actual code point (/u) or UTF-16 code unit instead.
+priv fn RegexText.reference_unit(doc: RegexText, i: u64, ignore_case: bool) -> u32 {
+    let b = doc.byte(i)
+    if b < 128 { return if ignore_case { std.text.ascii_lower(b) } else { b }.to_u32() }
+    let low = doc.offsets[i] == std.u32.MAX
+    let offset = if low { doc.offsets[i - 1] } else { doc.offsets[i] }
+    let c = js_character(doc.text, offset.to_u64()).0
+    if doc.units.is_empty() && c > 65535 {
+        return if low { 0xdc00 + ((c - 65536) & 1023) } else { 0xd800 + ((c - 65536) >> 10) }
+    }
+    if !ignore_case { return c }
+    regex_case_set(c, !doc.units.is_empty())[0]
+}
+
 priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, seek: bool, reverse: bool,
     multiline: bool, mut cells: Vec<u64>, mut vm: Machine, depth: u64) -> Option<(u64, u64)> fails { Issue } {
     if depth > 16 { fail Issue { line: code.line, message: "Regular expression lookaround limit exceeded" } }
@@ -67,11 +82,32 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
             .Unit => {
                 if step.atom.op != 0 { accepted = pattern_boundary(step.atom.op, doc, pos, multiline) }
                 else if reverse {
-                    accepted = pos > 0 && step.atom.accepts(doc, pos - 1)
+                    accepted = pos > 0 && step.atom.accepts(code.ranges, doc, pos - 1)
                     if accepted { pos -= 1 }
                 } else {
-                    accepted = pos < doc.len() && step.atom.accepts(doc, pos)
+                    accepted = pos < doc.len() && step.atom.accepts(code.ranges, doc, pos)
                     if accepted { pos += 1 }
+                }
+            },
+            .Reference => {
+                let a = cells[step.a]
+                let b = cells[step.a + 1]
+                // Unmatched and still-open groups consume nothing. In a
+                // lookbehind the end register is the one written first.
+                if a != std.u64.MAX && b != std.u64.MAX {
+                    let size = b - a
+                    accepted = if reverse { size <= pos } else { size <= doc.len() - pos }
+                    if accepted {
+                        let at = if reverse { pos - size } else { pos }
+                        for i in 0..size {
+                            vm.tick(code.line)?
+                            if doc.reference_unit(a + i, code.ignore_case) != doc.reference_unit(at + i, code.ignore_case) {
+                                accepted = false
+                                break
+                            }
+                        }
+                        if accepted { pos = if reverse { at } else { pos + size } }
+                    }
                 }
             },
             .Fork => {
@@ -107,11 +143,11 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
         if !stack.choices.is_empty() {
             let saved = stack.choices.pop() ?? break
             retries += 1
-            // Without a progress register the result at a fork depends only
-            // on its instruction and input offset. The first path has priority.
+            // A position alone cannot identify a fork's state when a later
+            // instruction reads a capture or a progress register.
             // Memoize only after repeated retries, avoiding a table for ordinary
             // short matches and a new input-sized allocation for every hit.
-            if retries == 128 && code.cells == 2 * code.names.len() {
+            if retries == 128 && !code.references && code.cells == 2 * code.names.len() {
                 let words = (rows * code.branches + 63) / 64
                 if words <= 262144 && words * 8 < vm.bytes / 2 {
                     vm.charge(words * 8, code.line)?
@@ -129,7 +165,7 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
             // A failed leading character cannot create captures or choices.
             // Charge exactly the same instruction per rejected position.
             if scan {
-                while origin < doc.len() && !first.atom.accepts(doc, origin) {
+                while origin < doc.len() && !first.atom.accepts(code.ranges, doc, origin) {
                     vm.tick(code.line)?
                     origin += 1
                 }
@@ -144,8 +180,9 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
 fn RegexCode.search(code: RegexCode, doc: RegexText, from: u64, sticky: bool, mut vm: Machine) -> Option<Vec<u64>> fails { Issue } {
     if from > doc.len() { return .None }
     vm.spend_steps(code.cells, code.line)?
-    vm.charge(code.cells * 8, code.line)?
-    defer { if vm.bytes != 0 { vm.bytes += code.cells * 8 } }
+    let scratch = code.cells * 8 + code.steps.len() * 136
+    vm.charge(scratch, code.line)?
+    defer { if vm.bytes != 0 { vm.bytes += scratch } }
     let cells = Vec.filled<u64>(code.cells, std.u64.MAX)
     let result = code.walk(doc, code.start, from, !sticky, false, code.multiline, mut cells, mut vm, 0)?
     let .Some(hit) = result else { return .None }

@@ -1,0 +1,170 @@
+namespace bloodjs
+
+// Web IDL converts to a string before checking the ByteString range.
+fn Machine.web_string(mut vm: Machine, p: Program, value: Value, line: u64, bytes: bool = true) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+    let text = if value.kind == Kind.Object { vm.object_primitive(p, value, true, line)?.display() }
+        else if value.kind == Kind.Array { vm.join_js(p, value, [], line)?.text }
+        else if value.kind == Kind.BigInt { value.text.clone() }
+        else { vm.url_string(value, line)? }
+    vm.charge(text.len(), line)?
+    if bytes {
+        vm.spend_steps(text.len(), line)?
+        for ch in text.chars() {
+            if ch > 255 { fail vm.node_error(line, "", "Cannot convert argument to a ByteString because a character is greater than 255")? }
+        }
+    }
+    text
+}
+
+fn header_token(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~') { return false }
+    }
+    true
+}
+
+fn headers_member(key: str, line: u64) -> Value fails { Issue } {
+    if key == "constructor" { return builtin("Headers") }
+    if key is "append" | "delete" | "entries" | "forEach" | "get" | "getSetCookie" | "has" |
+        "keys" | "set" | "values" { return builtin("Headers.prototype.$key") }
+    if symbol_key(key) {
+        if key == tag_symbol().property_key(line)? { return string("Headers") }
+        if protocol_symbol("iterator") is .Some(it) && key == it.property_key(line)? { return builtin("Headers.prototype.entries") }
+    }
+    Value {}
+}
+
+// Keep keys/items in iteration order. Regular duplicates are combined,
+// while Set-Cookie stays as individual entries even when it contains commas.
+fn Machine.header_field(mut vm: Machine, index: u64, op: str, name: str, raw: str, line: u64) -> Value fails { Issue } {
+    if !header_token(name) { fail vm.node_error(line, "", "Headers.$op: \"$name\" is an invalid header name.")? }
+    let key = std.text.ascii_lower_str(name)
+    let count = vm.heap[index].keys.len()
+    vm.spend_steps(count + 1, line)?
+    let at = 0u64
+    while at < count && vm.heap[index].keys[at].text < key { at += 1 }
+    let end = at
+    while end < count && vm.heap[index].keys[end].text == key { end += 1 }
+    if op == "has" { return boolean(at < end) }
+    if op == "getSetCookie" {
+        let result = vm.data_array(end - at, line)?
+        for i in at..end {
+            vm.charge(vm.heap[index].items[i].text.len(), line)?
+            let item = vm.heap[index].items[i].clone()
+            vm.heap[result.index].items.push(item)
+        }
+        return result
+    }
+    if op == "get" {
+        if end == at { return Value { kind: Kind.Null } }
+        let text = ""
+        for i in at..end {
+            vm.charge(vm.heap[index].items[i].text.len() + 2, line)?
+            if i != at { text.push(", ") }
+            text.push(vm.heap[index].items[i].text)
+        }
+        return Value { kind: Kind.String, text }
+    }
+    let value = raw.trim_matches(" \r\n\t")
+    if value.contains("\r") || value.contains("\n") || value.contains("\0") {
+        fail vm.node_error(line, "", "Headers.$op: \"$value\" is an invalid header value.")?
+    }
+    if vm.heap[index].frozen { fail vm.node_error(line, "", "immutable")? }
+    if op != "append" && at < end {
+        let removed = end - at
+        for i in end..count {
+            vm.heap[index].keys.swap(i - removed, i)
+            vm.heap[index].items.swap(i - removed, i)
+        }
+        vm.heap[index].keys.truncate(count - removed)
+        vm.heap[index].items.truncate(count - removed)
+    }
+    if op == "delete" { return Value {} }
+    let cost = 128 + key.len() + value.len()
+    vm.charge(cost, line)?
+    if index < vm.prior_heap { vm.retained += cost }
+    if op == "append" && at < end {
+        if key != "set-cookie" {
+            vm.heap[index].items[at].text.push(if key == "cookie" { "; " } else { ", " })
+            vm.heap[index].items[at].text.push(value)
+            return Value {}
+        }
+        at = end
+    }
+    try {
+        vm.heap[index].keys.insert(at, Value { kind: Kind.String, text: key })?
+        vm.heap[index].items.insert(at, Value { kind: Kind.String, text: value })?
+    } catch { std.NotFound => fail Issue { line, message: "Invalid header position" } }
+    Value {}
+}
+
+fn Machine.headers_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Reserve stack depth for host frames retained across JS getters,
+    // conversions and callbacks, which can re-enter this operation.
+    vm.depth += 2
+    defer { vm.depth -= 2 }
+    if name is "entries" | "values" | "keys" { return vm.collection_method(base, name, [], line)? }
+    if name == "getSetCookie" { return vm.header_field(base.index, name, "set-cookie", "", line)? }
+    let write = name is "append" | "set"
+    if args.is_empty() || (write && args.len() < 2) {
+        let expected = if write { "2 arguments" } else { "1 argument" }
+        let found = if args.is_empty() { "0" } else { "only 1" }
+        fail vm.node_error(line, "", "Headers.$name: $expected required, but $found found.")?
+    }
+    if name == "forEach" {
+        if !args[0].callable() && !(args[0].kind == Kind.Builtin && !host_object(args[0].text)) {
+            fail vm.node_error(line, "", "Headers.forEach: parameter 1 is not of type 'Function'.")?
+        }
+        vm.visit_pairs(p, base, args, line)?
+        return Value {}
+    }
+    let key = vm.web_string(p, args[0], line)?
+    let value = if write { vm.web_string(p, args[1], line)? } else { "" }
+    vm.header_field(base.index, name, key, value, line)?
+}
+
+priv fn header_sequence(v: Value) -> bool {
+    v.kind is .Headers | .Array | .Iterator | .Map | .Set | .Params | .Bytes
+}
+
+fn Machine.new_headers(mut vm: Machine, p: Program, input: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if input.kind == Kind.Headers {
+        let count = vm.heap[input.index].items.len()
+        vm.spend_steps(count, line)?
+        for i in 0..count {
+            vm.charge(64 + vm.heap[input.index].keys[i].text.len() + vm.heap[input.index].items[i].text.len(), line)?
+        }
+        let copy = vm.heap[input.index].clone()
+        copy.frozen = false
+        return vm.record(Kind.Headers, move copy, line)?
+    }
+    let result = vm.record(Kind.Headers, Record {}, line)?
+    if input.kind == Kind.Undefined { return result }
+    if input.kind is .Object | .Namespace {
+        let keys = vm.object_api("Object.keys", [input.clone()], line)?
+        for i in 0..vm.heap[keys.index].items.len() {
+            let key = vm.heap[keys.index].items[i].clone()
+            let value = vm.read_member(p, input, string_key(key.text), line)?
+            let _ = vm.headers_method(p, result, "append", [key, value], line)?
+        }
+        return result
+    }
+    if !header_sequence(input) {
+        fail vm.node_error(line, "", "Headers constructor: expected a sequence of pairs or a record.")?
+    }
+    let cursor = 0u64
+    while true {
+        let .Some(pair) = vm.iterator_item(p, input, mut cursor, line)? else { break }
+        if !header_sequence(pair) { fail vm.node_error(line, "", "Headers constructor: expected an iterable pair.")? }
+        let at = 0u64
+        let key = vm.iterator_item(p, pair, mut at, line)?
+        let value = vm.iterator_item(p, pair, mut at, line)?
+        if key is .Some(k) && value is .Some(v) && vm.iterator_item(p, pair, mut at, line)?.is_none() {
+            let _ = vm.headers_method(p, result, "append", [k.clone(), v.clone()], line)?
+        } else { fail vm.node_error(line, "", "Headers constructor: expected name/value pair to be length 2.")? }
+    }
+    result
+}

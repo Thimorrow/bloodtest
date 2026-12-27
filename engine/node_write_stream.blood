@@ -1,0 +1,360 @@
+namespace bloodjs
+
+// One private arena record per writer holds the immutable destination and
+// queued (chunk, callback) pairs. No JS references live in the file table.
+priv fn Record.writer_field(r: Record, key: str) -> Value {
+    let at = r.property(key) ?? return Value {}
+    r.properties[at].value.clone()
+}
+
+priv fn writer_encoding(v: Value) -> bool {
+    v.nullish() || (v.kind == Kind.String && (v.text is "utf8" | "utf-8" | "UTF8" | "UTF-8"))
+}
+
+priv fn writer_callback(v: Value) -> bool {
+    v.callable() || (v.kind == Kind.Builtin && !host_object(v.text))
+}
+
+// Module-level streams may also be created while expanding describe()
+// callbacks. Finish collection before delivering their I/O events.
+fn Machine.drain_writers(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let pending = for job in vm.bun.events.timers { if job.callback.text is "node.writer.flush" | "node.reader.job" | "node.duplex.job" { break true } } else { false }
+    if !pending && vm.bun.writable_hooks.is_empty() { return }
+    vm.bun.events.dispatching = true
+    defer { vm.bun.events.dispatching = false }
+    vm.bun_drain(p, 0)?
+}
+
+priv fn Machine.writer_schedule(mut vm: Machine, stream: Value, line: u64, callback: Value = Value {}, error: Value = Value {}) fails { Issue } {
+    if vm.testing && !vm.collecting && !vm.bun.running && !vm.bun.events.dispatching {
+        if vm.vitest { vm.start_promise_jobs(line)? }
+        else { fail Issue { line, message: "WriteStream requires a running job queue" } }
+    }
+    let args: Vec<Value> = [stream.clone()]
+    if callback.nullish() {
+        if vm.heap[stream.scope].writer_field("queued").truth() { return }
+        vm.heap[stream.scope].set_field("queued", boolean(true))
+    } else {
+        args.push(callback.clone())
+        args.push(error.clone())
+    }
+    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending WriteStream jobs" } }
+    vm.charge(192 + 72 * args.len(), line)?
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = std.perf.now_ns() + 5000000000 }
+    vm.bun.events.next += 1
+    let job = Value { kind: Kind.Builtin, text: "node.writer.flush", index: line, scope: vm.async_context }
+    // Deliver I/O after promise reactions. Rejected writes notify their
+    // callbacks on the next tick, ahead of the outstanding open.
+    let at = if callback.nullish() { 2u64 } else { 0u64 }
+    vm.bun.events.timers.push(MochaTimer { id: vm.bun.events.next, at, callback: job, args })
+}
+
+fn Machine.write_stream_class(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    if vm.duplex_classes.get_cloned("node.WriteStream") is .Some(class) { return class }
+    let base = vm.stream_constructor("node.Stream", line)?
+    let class = vm.record(Kind.Class, Record { items: [base.clone(), Value {}, string("WriteStream"), Value {}], prototype: base.index }, line)?
+    class.text = "node.WriteStream"
+    let proto = vm.record(Kind.Object, Record { prototype: vm.heap[base.index].items[3].index }, line)?
+    proto.text = "prototype"
+    proto.scope = class.index
+    vm.heap[class.index].items[3] = proto.clone()
+    vm.define_data(proto, "constructor", class, line, false)?
+    vm.define_data(class, "length", number(2.0), line, false)?
+    if vm.prior_heap > 0 { vm.escaped = true }
+    vm.duplex_classes.insert("node.WriteStream", class.clone())
+    class
+}
+
+fn Machine.create_write_stream(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() || args.len() > 2 { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a path and optional WriteStream options")? }
+    let path = vm.fs_path(args[0], line)?
+    if path.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+    let flags = "w"
+    let mark = 65536.0
+    if args.len() == 2 && !writer_encoding(args[1]) {
+        if args[1].kind != Kind.Object { fail Issue { line, message: "Unsupported WriteStream options" } }
+        for prop in vm.heap[args[1].index].properties {
+            let v = prop.value
+            if !prop.accessor {
+                if prop.name == "encoding" && writer_encoding(v) { continue }
+                if prop.name == "flags" && v.kind == Kind.String && (v.text is "w" | "wx" | "a" | "ax") {
+                    flags = v.text.clone()
+                    continue
+                }
+                if prop.name == "highWaterMark" && v.kind == Kind.Number && v.number >= 0.0 && v.number <= 9007199254740991.0 && v.number == v.number.trunc() {
+                    mark = v.number
+                    continue
+                }
+            }
+            fail Issue { line, message: "Unsupported WriteStream option '${prop.name}'" }
+        }
+    }
+    vm.charge(2048 + 3 * path.len(), line)?
+    let ctor = vm.write_stream_class(line)?
+    let proto = vm.heap[ctor.index].items[3].clone()
+    let stream = vm.with_prototype(p, proto, line)?
+    vm.init_emitter(stream, [], line)?
+    let private = vm.record(Kind.Object, Record {}, line)?
+    stream.text = "node.WriteStream"
+    stream.scope = private.index
+    vm.heap[private.index].set_field("path", string(path))
+    vm.heap[private.index].set_field("flags", string(flags))
+    for name in ["write", "end", "close", "destroy"] {
+        vm.define_data(stream, name, builtin("node.writer.$name"), line, false)?
+    }
+    let id = stream.index
+    vm.heap[id].set_field("path", string(path))
+    vm.heap[id].set_field("fd", Value { kind: Kind.Null })
+    vm.heap[id].set_field("errored", Value { kind: Kind.Null })
+    vm.heap[id].set_field("writableHighWaterMark", number(mark))
+    vm.heap[id].set_field("writableLength", number(0.0))
+    vm.heap[id].set_field("bytesWritten", number(0.0))
+    for name in ["pending", "writable", "writableEnded", "writableFinished", "writableNeedDrain", "closed", "destroyed"] {
+        vm.heap[id].set_field(name, boolean(name is "pending" | "writable"))
+    }
+    for i in 0..vm.heap[id].properties.len() {
+        if vm.heap[id].properties[i].name is "path" | "write" | "end" | "close" | "destroy" { continue }
+        vm.heap[id].properties[i].writable = false
+        vm.heap[id].properties[i].configurable = false
+    }
+    vm.writer_schedule(stream, line)?
+    stream
+}
+
+fn Machine.writer_call(mut vm: Machine, p: Program, stream: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if stream.kind != Kind.Object || stream.text != "node.WriteStream" { fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a WriteStream")? }
+    let id = stream.index
+    let state = stream.scope
+    if id < vm.prior_heap { vm.escaped = true }
+    if name == "node.writer.destroy" {
+        if args.len() > 1 || (!args.is_empty() && !args[0].nullish() && args[0].kind != Kind.Error) {
+            fail Issue { line, message: "Expected destroy() or destroy(error)" }
+        }
+        if !vm.heap[id].writer_field("destroyed").truth() {
+            if !args.is_empty() && !args[0].nullish() { vm.heap[id].set_field("errored", args[0].clone()) }
+            vm.heap[id].set_field("destroyed", boolean(true))
+            vm.heap[id].set_field("writable", boolean(false))
+            vm.writer_schedule(stream, line)?
+        }
+        return stream.clone()
+    }
+    let close = name == "node.writer.close"
+    let end = name != "node.writer.write"
+    let count = args.len()
+    let callback = Value {}
+    if count > 0 && (writer_callback(args[count - 1]) || args[count - 1].kind == Kind.Undefined) {
+        count -= 1
+        callback = args[count].clone()
+    }
+    if count > 2 || (count == 2 && !writer_encoding(args[1])) || (close && count != 0) {
+        fail Issue { line, message: "Unsupported WriteStream arguments or encoding" }
+    }
+    let data = if count == 0 { Value {} } else { args[0].clone() }
+    let size = if data.kind == Kind.String { data.text.len() }
+        else if data.byte_view() { vm.views[data.index].size }
+        else if end && data.nullish() { 0u64 }
+        else if data.kind == Kind.Null { fail vm.node_error(line, "ERR_STREAM_NULL_VALUES", "May not write null values to stream")? }
+        else { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string or byte view")? }
+    if close && !callback.nullish() {
+        if vm.heap[id].writer_field("closed").truth() { vm.writer_schedule(stream, line, callback)? }
+        else { let _ = vm.emitter_call(p, stream, builtin("node.events.once"), [string("close"), callback.clone()], line)? }
+        callback = Value {}
+    }
+    let result = if close { Value {} } else if end { stream.clone() } else { boolean(false) }
+    if !vm.heap[id].writer_field("writable").truth() {
+        if close || (end && data.nullish() && callback.nullish()) { return result }
+        let ended = vm.heap[id].writer_field("writableEnded").truth()
+        if end && data.nullish() && ended && !vm.heap[id].writer_field("destroyed").truth() && !vm.heap[id].writer_field("writableFinished").truth() {
+            vm.charge(72, line)?
+            vm.heap[state].keys.push(callback)
+            return result
+        }
+        let issue = if end && data.nullish() && vm.heap[id].writer_field("writableFinished").truth() {
+            vm.node_error(line, "ERR_STREAM_ALREADY_FINISHED", "Cannot call end after a stream was finished", "Error")?
+        } else if ended { vm.node_error(line, "ERR_STREAM_WRITE_AFTER_END", "write after end", "Error")? }
+            else { vm.node_error(line, "ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed", "Error")? }
+        let error = issue.value ?? fail issue
+        if !callback.nullish() { vm.writer_schedule(stream, line, callback, error)? }
+        if !vm.heap[id].writer_field("destroyed").truth() && (!end || !data.nullish()) {
+            vm.heap[id].set_field("destroyed", boolean(true))
+            vm.heap[id].set_field("errored", error.clone())
+            vm.writer_schedule(stream, line)?
+        }
+        return result
+    }
+    let length = vm.heap[id].writer_field("writableLength").number + size.to_f64()
+    if length > 2097152.0 { fail Issue { line, message: "Temporary file exceeds 2 MiB maximum" } }
+    vm.charge(144 + size, line)?
+    if !data.nullish() {
+        vm.heap[state].items.push(data)
+        vm.heap[state].items.push(if end { Value {} } else { callback.clone() })
+    }
+    if end && !callback.nullish() {
+        vm.charge(72, line)?
+        vm.heap[state].keys.push(callback)
+    }
+    vm.heap[id].set_field("writableLength", number(length))
+    let ready = length < vm.heap[id].writer_field("writableHighWaterMark").number
+    vm.heap[id].set_field("writableNeedDrain", boolean(!ready && !end))
+    if end {
+        vm.heap[id].set_field("writable", boolean(false))
+        vm.heap[id].set_field("writableEnded", boolean(true))
+    }
+    vm.writer_schedule(stream, line)?
+    if end { result } else { boolean(ready) }
+}
+
+// Resolve and create only through TempFs. The descriptor identifies this
+// open in the VM and never names a host descriptor.
+priv fn Machine.writer_open(mut vm: Machine, stream: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let path = vm.heap[stream.scope].writer_field("path").text
+    if !path.starts_with("/") { fail vm.fs_error("writeFile", path, line, "EACCES")? }
+    let key = vm.temp_path("writeFile", path, line)?
+    if key.is_empty() { fail vm.fs_error("writeFile", path, line, "EACCES")? }
+    let flags = vm.heap[stream.scope].writer_field("flags").text
+    let opts = FsOptions { append: flags.starts_with("a"), exclusive: flags.ends_with("x") }
+    let request = TempRequest { op: "writeFile", path, key: key.clone(), dest: "", target: "", opts, line }
+    let _ = vm.temp_call(request, [Value {}, string("")])?
+    let .Some(entry) = vm.temp_fs.files.get_view(key) else { fail Issue { line, message: "Missing temporary file after open" } }
+    let file = entry.file_id
+    vm.heap[stream.scope].set_field("key", string(key))
+    vm.heap[stream.scope].set_field("file", number(file.to_f64()))
+    vm.heap[stream.index].set_field("fd", number(vm.temp_fs.next_fd.to_f64()))
+    vm.temp_fs.next_fd += 1
+    vm.heap[stream.index].set_field("pending", boolean(false))
+}
+
+priv fn Machine.writer_store(mut vm: Machine, stream: Value, batch: Vec<Value>, line: u64) needs { std.sys.Clock } fails { Issue } {
+    let key = vm.heap[stream.scope].writer_field("key").text
+    let path = vm.heap[stream.scope].writer_field("path").text
+    let file = vm.heap[stream.scope].writer_field("file").number.to_u64()
+    let append = vm.heap[stream.scope].writer_field("flags").text.starts_with("a")
+    let written = vm.heap[stream.index].writer_field("bytesWritten").number.to_u64()
+    // Never recreate an unlinked file or follow a replacement at this path.
+    // Positional overwrites after another writer moved EOF are unsupported.
+    let valid = if vm.temp_fs.files.get_view(key) is .Some(entry) {
+        entry.file_id == file && (append || entry.data.len() == written)
+    } else { false }
+    if !valid { fail vm.fs_error("write", path, line, "EIO")? }
+    let request = TempRequest { op: "writeFile", path, key, dest: "", target: "", opts: FsOptions { append: true }, line }
+    for i in 0..batch.len() / 2 {
+        let data = batch[2 * i]
+        if data.nullish() { continue }
+        vm.spend_steps(request.key.len() + 1, line)?
+        let _ = vm.temp_call(request, [Value {}, data.clone()])?
+        written += if data.kind == Kind.String { data.text.len() } else { vm.views[data.index].size }
+    }
+    vm.heap[stream.index].set_field("bytesWritten", number(written.to_f64()))
+}
+
+priv fn Machine.writer_close(mut vm: Machine, p: Program, stream: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = stream.index
+    vm.heap[id].set_field("fd", Value { kind: Kind.Null })
+    vm.heap[id].set_field("pending", boolean(true))
+    vm.heap[id].set_field("closed", boolean(true))
+    vm.heap[id].set_field("destroyed", boolean(true))
+    let error = vm.heap[id].writer_field("errored")
+    if !error.nullish() { let _ = vm.emit_event(p, stream, "error", [error], line)? }
+    let _ = vm.emit_event(p, stream, "close", [], line)?
+}
+
+priv fn Machine.writer_end_callbacks(mut vm: Machine, p: Program, state: u64, error: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let callbacks = std.mem.take(mut vm.heap[state].keys)
+    for callback in callbacks { let _ = vm.call(p, callback, [error.clone()], line)? }
+}
+
+priv fn Machine.writer_abort(mut vm: Machine, p: Program, stream: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = stream.index
+    let error = vm.heap[id].writer_field("errored")
+    if error.nullish() {
+        let issue = vm.node_error(line, "ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed", "Error")?
+        error = (issue.value ?? fail issue).clone()
+    }
+    vm.heap[id].set_field("writable", boolean(false))
+    vm.heap[id].set_field("destroyed", boolean(true))
+    vm.heap[id].set_field("writableNeedDrain", boolean(false))
+    let batch = std.mem.take(mut vm.heap[stream.scope].items)
+    let length = vm.heap[id].writer_field("writableLength").number
+    for i in 0..batch.len() / 2 {
+        let data = batch[2 * i]
+        length -= if data.kind == Kind.String { data.text.len().to_f64() } else { vm.views[data.index].size.to_f64() }
+        vm.heap[id].set_field("writableLength", number(length))
+        let callback = batch[2 * i + 1]
+        if !callback.nullish() { let _ = vm.call(p, callback, [error.clone()], line)? }
+    }
+    vm.writer_end_callbacks(p, stream.scope, error, line)?
+}
+
+priv fn Machine.writer_flush(mut vm: Machine, p: Program, stream: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = stream.index
+    let state = stream.scope
+    if id < vm.prior_heap { vm.escaped = true }
+    if vm.heap[id].writer_field("writableFinished").truth() { return vm.writer_close(p, stream, line)? }
+    let aborted = vm.heap[id].writer_field("destroyed").truth()
+    if aborted { vm.writer_abort(p, stream, line)? }
+    if vm.heap[id].writer_field("pending").truth() {
+        try { vm.writer_open(stream, line)? } catch {
+            Issue { thrown: true, value: .Some(err), .. } => vm.heap[id].set_field("errored", err.clone()),
+            _ => ?,
+        }
+        if !vm.heap[id].writer_field("pending").truth() {
+            let fd = vm.heap[id].writer_field("fd")
+            let _ = vm.emit_event(p, stream, "open", [fd], line)?
+            let _ = vm.emit_event(p, stream, "ready", [], line)?
+        }
+    }
+    if aborted { return vm.writer_close(p, stream, line)? }
+    if vm.heap[id].writer_field("pending").truth() {
+        // A failed open has no descriptor left to close.
+        vm.heap[id].set_field("closed", boolean(true))
+    }
+    if !vm.heap[id].writer_field("destroyed").truth() && vm.heap[id].writer_field("errored").nullish() && !vm.heap[state].items.is_empty() {
+        let batch = std.mem.take(mut vm.heap[state].items)
+        try { vm.writer_store(stream, batch, line)? } catch {
+            Issue { thrown: true, value: .Some(err), .. } => vm.heap[id].set_field("errored", err.clone()),
+            _ => ?,
+        }
+        vm.heap[state].items = move batch
+    }
+    if vm.heap[id].writer_field("destroyed").truth() || !vm.heap[id].writer_field("errored").nullish() {
+        vm.writer_abort(p, stream, line)?
+        return vm.writer_close(p, stream, line)?
+    }
+    // Snapshot the batch before user code. Writes from drain or write
+    // callbacks belong to another turn, even if they end this stream.
+    let batch = std.mem.take(mut vm.heap[state].items)
+    vm.heap[state].set_field("queued", boolean(false))
+    let ending = vm.heap[id].writer_field("writableEnded").truth()
+    let drain = vm.heap[id].writer_field("writableNeedDrain").truth()
+    vm.heap[id].set_field("writableLength", number(0.0))
+    vm.heap[id].set_field("writableNeedDrain", boolean(false))
+    if drain { let _ = vm.emit_event(p, stream, "drain", [], line)? }
+    let success = Value { kind: Kind.Null }
+    for i in 0..batch.len() / 2 {
+        let callback = batch[2 * i + 1]
+        if !callback.nullish() { let _ = vm.call(p, callback, [success.clone()], line)? }
+    }
+    if ending && !vm.heap[id].writer_field("destroyed").truth() {
+        let _ = vm.emit_event(p, stream, "prefinish", [], line)?
+        if vm.heap[id].writer_field("destroyed").truth() { return }
+        vm.heap[id].set_field("writableFinished", boolean(true))
+        vm.writer_end_callbacks(p, state, success, line)?
+        let _ = vm.emit_event(p, stream, "finish", [], line)?
+        vm.heap[id].set_field("destroyed", boolean(true))
+        vm.writer_schedule(stream, line)?
+    }
+}
+
+fn Machine.writer_job(mut vm: Machine, p: Program, job: Value, args: Vec<Value>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let context = vm.async_context
+    vm.async_context = job.scope
+    defer { vm.async_context = context }
+    let line = job.index
+    try {
+        if args.len() == 1 { vm.writer_flush(p, args[0], line)? }
+        else { let _ = vm.call(p, args[1], [args[2].clone()], line)? }
+    } catch {
+        Issue { thrown: true, message, .. } => fail Issue { line, message: "Uncaught WriteStream exception: $message" },
+        _ => ?,
+    }
+}

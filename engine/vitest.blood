@@ -4,6 +4,9 @@ namespace bloodjs
 // clock observed by JS without moving any outstanding deadline.
 struct VirtualClock {
     active: bool = false,
+    fake_date: bool = false,
+    fake_timers: bool = false,
+    should_advance: bool = false,
     elapsed: u64 = 0,
     epoch: f64 = 0.0,
     events: MochaEvents = MochaEvents {},
@@ -11,51 +14,160 @@ struct VirtualClock {
 
 fn virtual_api(key: str) -> bool {
     key is "useFakeTimers" | "useRealTimers" | "isFakeTimers" | "advanceTimersByTime" |
-        "setSystemTime" | "getTimerCount" | "clearAllTimers" | "runAllTimers"
+        "advanceTimersByTimeAsync" | "runAllTimersAsync" | "runOnlyPendingTimersAsync" |
+        "setSystemTime" | "getTimerCount" | "clearAllTimers" | "runAllTimers" | "waitFor"
+}
+
+fn Machine.virtual_timer_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if vm.clock.active && !vm.clock.fake_timers {
+        let bun_name = "bun.${name[6..name.len()]}"
+        return vm.bun_timer(p, bun_name, args, line)?
+    }
+    vm.virtual_timer(name, args, line)?
 }
 
 fn Machine.virtual_timer(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if !vm.clock.active { fail Issue { line, message: "Use vi.useFakeTimers() before scheduling timers" } }
-    if name == "timer.clearTimeout" {
+    if !vm.clock.fake_timers { fail Issue { line, message: "Real timer forwarding requires virtual_timer_call" } }
+    if name is "timer.clearTimeout" | "timer.clearInterval" {
         if args.is_empty() || args[0].kind != Kind.Number { return Value {} }
         vm.spend_steps(vm.clock.events.timers.len(), line)?
         for i in 0..vm.clock.events.timers.len() {
             if vm.clock.events.timers[i].id.to_f64() == args[0].number {
+                if vm.clock.events.timers[i].callback.kind == Kind.Builtin && vm.clock.events.timers[i].callback.text == "timer.interval" {
+                    vm.heap[vm.clock.events.timers[i].callback.index].items[2] = boolean(false)
+                }
                 let _ = vm.clock.events.timers.swap_remove(i) ?? return Value {}
                 break
             }
         }
         return Value {}
     }
-    if args.is_empty() || !args[0].callable() { fail Issue { line, message: "Expected a synchronous timer callback" } }
-    if vm.clock.events.timers.len() >= 4096 { fail Issue { line, message: "Virtual timer queue limit exceeded" } }
+    let ok_cb = !args.is_empty() && (args[0].callable() ||
+        (args[0].kind == Kind.Builtin && (args[0].text.starts_with("promise.") ||
+            args[0].text.starts_with("vi.waitFor.attempt:") ||
+            (args[0].text is "bun.fulfill" | "bun.reject" | "bun.done"))))
+    if !ok_cb { fail Issue { line, message: "Expected a synchronous timer callback" } }
+    let interval = name == "timer.setInterval"
+    if vm.clock.events.timers.len() >= 4096 {
+        fail Issue { line, message: if interval { "Too many pending Bun timers" } else { "Virtual timer queue limit exceeded" } }
+    }
     let delay = if args.len() < 2 { 0.0 } else { args[1].numeric(line)? }
     if !delay.is_finite() || delay < 0.0 || delay > 2147483647.0 { fail Issue { line, message: "Unsupported timer delay" } }
-    let wait = if delay < 1.0 && vm.clock.events.dispatching { 1u64 } else { delay.trunc().to_u64() }
+    let wait = if interval && delay < 1.0 { 1u64 } else if delay < 1.0 && vm.clock.events.dispatching { 1u64 } else { delay.trunc().to_u64() }
     let at = vm.clock.elapsed + wait
     let first = std.num.min(2u64, args.len())
     vm.charge(192 + 72 * (args.len() - first), line)?
     vm.clock.events.next += 1
     let id = vm.clock.events.next
-    vm.clock.events.timers.push(MochaTimer { id, at, callback: args[0].clone(), args: args.slice(first, args.len()) })
+    let callback = if interval {
+        let state = vm.record(Kind.Object, Record { items: [args[0].clone(), number(wait.to_f64()), boolean(true)] }, line)?
+        Value { kind: Kind.Builtin, text: "timer.interval", index: state.index, scope: vm.async_context }
+    } else { args[0].clone() }
+    vm.clock.events.timers.push(MochaTimer { id, at, callback, args: args.slice(first, args.len()) })
     vm.escaped = true
     number(id.to_f64())
 }
 
+priv fn Machine.virtual_flush_microtasks(mut vm: Machine, p: Program, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.bun.running { return }
+    let steps = 0u64
+    while !vm.bun.events.timers.is_empty() {
+        vm.spend_steps(vm.bun.events.timers.len(), line)?
+        let index = vm.bun.events.earliest()
+        if vm.bun.events.timers[index].at > 2 { break }
+        if steps == 100000 { fail Issue { line, message: "Microtask execution limit exceeded during fake timer advancement" } }
+        steps += 1
+        vm.bun_dispatch(p, index, line)?
+    }
+    vm.bun_check_rejections(line)?
+}
+
+priv fn Machine.parse_fake_timer_options(mut vm: Machine, arg: Value, line: u64) -> (bool, bool, bool, f64) needs { std.sys.Clock } fails { Issue } {
+    let fake_date = true
+    let fake_timers = true
+    let should_advance = false
+    let epoch = (std.sys.Clock.wall().ns / 1000000).to_f64()
+    if arg.kind == Kind.Undefined { return (fake_date, fake_timers, should_advance, epoch) }
+    if arg.kind != Kind.Object { fail Issue { line, message: "Unsupported arguments to vi.useFakeTimers" } }
+    let props = vm.heap[arg.index].properties
+    for prop in props {
+        if prop.accessor { fail Issue { line, message: "Unsupported accessor option '${prop.name}' in vi.useFakeTimers" } }
+        match prop.name {
+            "now" => {
+                let time = if prop.value.kind == Kind.Date || prop.value.kind == Kind.Number {
+                    prop.value.number
+                } else { fail Issue { line, message: "Invalid now option in vi.useFakeTimers" } }
+                if !time.is_finite() { fail Issue { line, message: "Invalid now option in vi.useFakeTimers" } }
+                epoch = time_clip(time)
+                if !epoch.is_finite() { fail Issue { line, message: "Invalid now option in vi.useFakeTimers" } }
+            },
+            "toFake" => {
+                if prop.value.kind != Kind.Array { fail Issue { line, message: "Expected toFake array in vi.useFakeTimers" } }
+                fake_date = false
+                fake_timers = false
+                let items = vm.heap[prop.value.index].items
+                vm.spend_steps(items.len(), line)?
+                for item in items {
+                    if item.kind != Kind.String { fail Issue { line, message: "Expected string entries in toFake for vi.useFakeTimers" } }
+                    match item.text {
+                        "Date" => fake_date = true,
+                        "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval" => fake_timers = true,
+                        _ => fail Issue { line, message: "Unsupported toFake target '${item.text}' in vi.useFakeTimers" },
+                    }
+                }
+            },
+            "shouldAdvanceTime" => {
+                if prop.value.kind != Kind.Boolean { fail Issue { line, message: "Expected boolean shouldAdvanceTime in vi.useFakeTimers" } }
+                should_advance = prop.value.truth()
+            },
+            "advanceTimeDelta" => {
+                if prop.value.kind != Kind.Number || !prop.value.number.is_finite() || prop.value.number < 0.0 {
+                    fail Issue { line, message: "Expected nonnegative numeric advanceTimeDelta in vi.useFakeTimers" }
+                }
+            },
+            _ => fail Issue { line, message: "Unsupported option '${prop.name}' in vi.useFakeTimers" },
+        }
+    }
+    (fake_date, fake_timers, should_advance, epoch)
+}
+
 fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let one = name is "vi.setSystemTime" | "vi.advanceTimersByTime"
-    if args.len() != (if one { 1u64 } else { 0u64 }) { fail Issue { line, message: "Unsupported arguments to $name" } }
-    if name == "vi.isFakeTimers" { return boolean(vm.clock.active) }
-    if name == "vi.useFakeTimers" || name == "vi.useRealTimers" {
+    if name == "vi.waitFor" { return vm.vi_wait_for(p, args, line)? }
+    if name == "vi.useFakeTimers" {
+        if args.len() > 1 { fail Issue { line, message: "Unsupported arguments to $name" } }
         if vm.clock.events.dispatching { fail Issue { line, message: "Cannot replace a running clock" } }
-        if name == "vi.useFakeTimers" && !vm.clock.active {
-            vm.clock.epoch = (std.sys.Clock.wall().ns / 1000000).to_f64()
+        if args.is_empty() {
+            if !vm.clock.active {
+                vm.clock.epoch = (std.sys.Clock.wall().ns / 1000000).to_f64()
+                vm.clock.elapsed = 0
+                vm.clock.active = true
+                vm.clock.fake_date = true
+                vm.clock.fake_timers = true
+                vm.clock.should_advance = false
+            }
+        } else {
+            let (fake_date, fake_timers, should_advance, epoch) = vm.parse_fake_timer_options(args[0], line)?
+            vm.clock.epoch = epoch
             vm.clock.elapsed = 0
             vm.clock.active = true
-        } else if name == "vi.useRealTimers" {
-            vm.clock.events.timers.clear()
-            vm.clock.active = false
+            vm.clock.fake_date = fake_date
+            vm.clock.fake_timers = fake_timers
+            vm.clock.should_advance = should_advance
+            if !fake_timers { vm.clock.events.timers.clear() }
         }
+        return builtin("vi")
+    }
+    let one = name is "vi.setSystemTime" | "vi.advanceTimersByTime" | "vi.advanceTimersByTimeAsync"
+    if args.len() != (if one { 1u64 } else { 0u64 }) { fail Issue { line, message: "Unsupported arguments to $name" } }
+    if name == "vi.isFakeTimers" { return boolean(vm.clock.active) }
+    if name == "vi.useRealTimers" {
+        if vm.clock.events.dispatching { fail Issue { line, message: "Cannot replace a running clock" } }
+        vm.clock.events.timers.clear()
+        vm.clock.active = false
+        vm.clock.fake_date = false
+        vm.clock.fake_timers = false
+        vm.clock.should_advance = false
         return builtin("vi")
     }
     if !vm.clock.active { fail Issue { line, message: "$name requires vi.useFakeTimers()" } }
@@ -68,26 +180,65 @@ fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Val
         return builtin("vi")
     }
     if vm.clock.events.dispatching { fail Issue { line, message: "Nested timer advancement is unsupported" } }
-    let all = name == "vi.runAllTimers"
+    let is_async = name is "vi.advanceTimersByTimeAsync" | "vi.runAllTimersAsync" | "vi.runOnlyPendingTimersAsync"
+    let all = name is "vi.runAllTimers" | "vi.runAllTimersAsync" | "vi.runOnlyPendingTimersAsync"
+    let pending_only = name == "vi.runOnlyPendingTimersAsync"
     let delta = if all { 0.0 } else { args[0].numeric(line)? }
     if !delta.is_finite() || delta < 0.0 || delta > 2147483647.0 || delta != delta.trunc() {
         fail Issue { line, message: "Expected a nonnegative integer timer advance" }
     }
+    if is_async && !vm.bun.running { vm.start_promise_jobs(line)? }
     let end = vm.clock.elapsed + delta.to_u64()
+    let pending_limit = vm.clock.events.next
     vm.clock.events.dispatching = true
     defer { vm.clock.events.dispatching = false }
+    if is_async { vm.virtual_flush_microtasks(p, line)? }
     let count = 0u64
+    let seen_intervals: Vec<u64> = []
     while !vm.clock.events.timers.is_empty() {
         vm.spend_steps(vm.clock.events.timers.len(), line)?
         let i = vm.clock.events.earliest()
+        if pending_only {
+            let best = std.u64.MAX
+            let best_at = std.u64.MAX
+            for idx in 0..vm.clock.events.timers.len() {
+                let t = vm.clock.events.timers[idx]
+                if t.id <= pending_limit && t.at < best_at && !seen_intervals.contains(t.id) {
+                    best_at = t.at
+                    best = idx
+                }
+            }
+            if best == std.u64.MAX { break }
+            i = best
+        }
         if !all && vm.clock.events.timers[i].at > end { break }
-        if count == 10000 { fail Issue { line, message: "Virtual timer execution limit exceeded" } }
+        if count == 10000 {
+            let msg = if vm.clock.events.timers[i].callback.kind == Kind.Builtin && vm.clock.events.timers[i].callback.text == "timer.interval" {
+                "Too many pending Bun timers"
+            } else { "Virtual timer execution limit exceeded" }
+            fail Issue { line, message: msg }
+        }
         count += 1
         let job = vm.clock.events.timers.swap_remove(i) ?? fail Issue { line, message: "Invalid timer queue" }
         vm.clock.elapsed = job.at
-        let _ = vm.call(p, job.callback, job.args, line)?
+        if job.callback.kind == Kind.Builtin && job.callback.text == "timer.interval" {
+            if !vm.heap[job.callback.index].items[2].truth() { continue }
+            if vm.clock.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending Bun timers" } }
+            let period = vm.heap[job.callback.index].items[1].number.to_u64()
+            let cb = vm.heap[job.callback.index].items[0].clone()
+            if pending_only { seen_intervals.push(job.id) }
+            vm.clock.events.timers.push(MochaTimer { id: job.id, at: vm.clock.elapsed + period, callback: job.callback.clone(), args: job.args.clone() })
+            let _ = vm.call(p, cb, job.args, line)?
+        } else {
+            let _ = vm.call(p, job.callback, job.args, line)?
+        }
+        if is_async { vm.virtual_flush_microtasks(p, line)? }
     }
     if !all { vm.clock.elapsed = end }
+    if is_async {
+        vm.virtual_flush_microtasks(p, line)?
+        return vm.bun_promise(builtin("vi"), false, line)?
+    }
     builtin("vi")
 }
 
@@ -134,8 +285,23 @@ fn Machine.vitest_collect(mut vm: Machine, p: Program, depth: u64) needs { std.s
     let entries = std.mem.take(mut vm.suite.pending)
     for entry in move entries {
         let item = move entry.item
+        // Preserve the actual title boundaries, even when a title contains
+        // the human-readable suite separator. Duplicate names stay in order.
+        if vm.report_cases {
+            let start = vm.suite.name.len()
+            let title = item.name[start..item.name.len()].clone()
+            if entry.group { vm.report_titles.push(title) }
+            else {
+                vm.charge(item.name.len() + 32 * (vm.report_titles.len() + 1), entry.line)?
+                let titles = vm.report_titles.clone()
+                titles.push(title)
+                item.report_index = vm.case_results.len()
+                vm.case_results.push(CaseResult { titles: move titles, status: "skipped" })
+            }
+        }
         if entry.group {
             vm.describe(p, item.name, item.callback, entry.skip, entry.line, item.args, depth)?
+            if vm.report_cases { vm.report_titles.truncate(vm.report_titles.len() - 1) }
         } else if !entry.skip && vm.selected(item.name) {
             vm.cases.push(item)
         } else { vm.skipped += 1 }
@@ -197,13 +363,31 @@ fn Machine.vitest_register(mut vm: Machine, p: Program, target: Value, args: Vec
     if args.is_empty() || args[0].kind != Kind.String { fail Issue { line, message: "$name needs a name" } }
     let skip = name.contains(".skip")
     let table = name.ends_with(".rows")
-    if !group && skip && !table && args.len() == 1 { vm.skipped += 1; return Value {} }
-    if args.len() != 2 || args[1].kind != Kind.Function || (!table && (group || (!skip && !vm.suite.skip)) &&
-        p.nodes[args[1].index].children.len() != 1) {
+    if !group && skip && !table && args.len() == 1 {
+        if vm.report_cases { vm.vitest_queue(args[0].text, Value {}, [], false, true, line)? }
+        else { vm.skipped += 1 }
+        return Value {}
+    }
+    let timed = args.len() == 3 && !group
+    let options = timed && args[1].kind == Kind.Object
+    let at = if options { 2u64 } else { 1u64 }
+    if (!timed && args.len() != 2) || args[at].kind != Kind.Function || (!table && (group || (!skip && !vm.suite.skip)) &&
+        p.nodes[args[at].index].children.len() != 1) {
         fail Issue { line, message: "$name needs a name and a callback" }
     }
+    let callback = args[at].clone()
+    if timed {
+        let timeout = if options {
+            let props = vm.heap[args[1].index].properties
+            if props.len() != 1 || props[0].name != "timeout" || props[0].accessor {
+                fail Issue { line, message: "Expected Vitest options with only a timeout" }
+            }
+            props[0].value.clone()
+        } else { args[2].clone() }
+        callback = vm.timed_callback(args[at], timeout, "test", line)?
+    }
     if !table {
-        vm.vitest_queue(args[0].text, args[1], [], group, skip, line)?
+        vm.vitest_queue(args[0].text, callback, [], group, skip, line)?
         return Value {}
     }
     let count = vm.heap[target.index].items.len()
@@ -226,7 +410,7 @@ fn Machine.vitest_register(mut vm: Machine, p: Program, target: Value, args: Vec
         let title = vm.vitest_title(p, args[0].text, row, i, line)?
         // Mixed tables pass the original element as a single argument.
         if !spread { row = [value] }
-        vm.vitest_queue(title, args[1], move row, group, skip, line)?
+        vm.vitest_queue(title, callback, move row, group, skip, line)?
     }
     Value {}
 }
@@ -266,7 +450,14 @@ priv fn Machine.vitest_title(mut vm: Machine, p: Program, template: str, row: Ve
                 }
             }
             if value.kind == Kind.Undefined && property_index(key) is .Some(n) && n < row.len() { value = row[n].clone() }
-            let part = if value.kind == Kind.String { vitest_string(value.text) } else { vm.vitest_inspect(value, 0, line)? }
+            let part = if value.kind == Kind.String {
+                if vm.quote_attributes.is_none() { vm.quote_attributes = .Some(vitest_quoted_attributes(p.entry_path)) }
+                if vm.quote_attributes is .Some(true) {
+                    vm.charge(6 * value.text.len() + 2, line)?
+                    let escaped = value.text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+                    "'${vitest_string(escaped, 38)}'"
+                } else { vitest_string(value.text) }
+            } else { vm.vitest_inspect(value, 0, line)? }
             vm.charge(part.len(), line)?
             out.push(part)
             continue
@@ -299,14 +490,14 @@ priv fn Machine.vitest_title(mut vm: Machine, p: Program, template: str, row: Ve
     out
 }
 
-priv fn vitest_string(text: str) -> str {
-    if text.len() <= 40 { return text.clone() }
+priv fn vitest_string(text: str, limit: u64 = 40) -> str {
+    if text.len() <= limit { return text.clone() }
     let units = 0u64
     let at = 0u64
     while at < text.len() {
         let ch = std.text.decode_char(text, at)
         units += if ch.c > 65535 { 2u64 } else { 1u64 }
-        if units > 39 && (units > 40 || at + ch.len < text.len()) { return "${text[0..at]}…" }
+        if units >= limit && (units > limit || at + ch.len < text.len()) { return "${text[0..at]}…" }
         at += ch.len
     }
     text.clone()
@@ -341,6 +532,88 @@ priv fn Machine.vitest_inspect(mut vm: Machine, value: Value, depth: u64, line: 
     if array { "[ $body ]" } else { "{ $body }" }
 }
 
+fn vitest_typeof(x: Value) -> str {
+    if x.kind == Kind.Class { return "function" }
+    if x.kind == Kind.BigInt { return "bigint" }
+    if x.kind == Kind.Symbol { return "symbol" }
+    if x.kind == Kind.Builtin { return if host_object(x.text) { "object" } else { "function" } }
+    if x.callable() || x.kind is .Each | .Matcher { return "function" }
+    if x.kind is .Undefined | .String | .Number | .Boolean { return x.kind.name() }
+    "object"
+}
+
+// Vitest-specific matchers dispatched from Machine.assertion in builtins.blood.
+// Own global properties precede the host stub table on member reads.
+// Save their original values alongside the stubs until unstubAllGlobals.
+fn Machine.vitest_global_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.text == "vi.unstubAllGlobals" && args.is_empty() && !vm.stubbed.keys.is_empty() {
+        let root = vm.find_slot(0, "globalThis")
+        let index = vm.locals[root].slot.value.index
+        for i in 0..vm.stubbed.keys.len() {
+            vm.heap[index].set_field(vm.stubbed.keys[i].text, vm.stubbed.items[i].clone())
+        }
+    }
+    let result = vm.host_call(p, target, args, line, receiver)?
+    if target.text == "vi.stubGlobal" && vm.global_owner(args[0].text) is .Some(index) {
+        let key = args[0].text
+        let saved = false
+        for item in vm.stubbed.keys { if item.text == key { saved = true } }
+        if !saved {
+            vm.charge(144 + key.len(), line)?
+            vm.stubbed.keys.push(args[0].clone())
+            vm.stubbed.items.push(vm.global_value(key) ?? Value {})
+        }
+        vm.heap[index].set_field(key, args[1].clone())
+    }
+    result
+}
+
+fn Machine.vitest_check(mut vm: Machine, p: Program, actual: Value, name: str, args: Vec<Value>, line: u64) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "resolves.toThrow" {
+        if !actual.callable() { return .Some(false) }
+        return .Some(vm.vitest_sync_throw(p, actual, args, line)?)
+    }
+    if name == "toBeTypeOf" {
+        if args.len() != 1 || args[0].kind != Kind.String ||
+            !(args[0].text is "number" | "string" | "symbol" | "bigint" | "object" | "boolean" | "undefined" | "function") {
+            fail Issue { line, message: "toBeTypeOf expects a typeof result" }
+        }
+        return .Some(vitest_typeof(actual) == args[0].text)
+    }
+    if name == "toBeNullable" {
+        if args.len() > 1 || (args.len() == 1 && !(args[0].kind is .String | .Undefined)) {
+            fail Issue { line, message: "toBeNullable expects no arguments" }
+        }
+        return .Some(actual.nullish())
+    }
+    if name == "toSatisfy" {
+        if args.is_empty() || args.len() > 2 || (args.len() == 2 && !(args[1].kind is .String | .Undefined)) ||
+            !args[0].callable() ||
+            (args[0].kind == Kind.Function && (p.nodes[args[0].index].asynchronous() || p.nodes[args[0].index].generator())) {
+            fail Issue { line, message: "toSatisfy expects a synchronous predicate function" }
+        }
+        let result = vm.call(p, args[0], [actual.clone()], line)?
+        return .Some(result.truth())
+    }
+    if name == "toBeOneOf" {
+        if args.is_empty() || args.len() > 2 || (args.len() == 2 && !(args[1].kind is .String | .Undefined)) ||
+            !(args[0].kind is .Array | .Set) {
+            fail Issue { line, message: "toBeOneOf expects an array or Set of candidates" }
+        }
+        let items = vm.heap[args[0].index].items
+        if items.is_empty() { return .Some(true) }
+        vm.spend_steps(items.len(), line)?
+        for candidate in items {
+            let stack: Vec<(u64, u64)> = []
+            if deep_equal(vm.heap, vm.locals, actual, candidate, Equality.Loose, mut vm.steps, mut stack)? {
+                return .Some(true)
+            }
+        }
+        return .Some(false)
+    }
+    .None
+}
+
 fn Machine.vitest_instance(mut vm: Machine, p: Program, actual: Value, expected: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if expected.kind == Kind.Builtin {
         match expected.text {
@@ -348,6 +621,8 @@ fn Machine.vitest_instance(mut vm: Machine, p: Program, actual: Value, expected:
                 (actual.kind == Kind.Builtin && !host_object(actual.text)),
             "ArrayBuffer" => return actual.kind == Kind.Buffer,
             "Uint8Array" => return actual.kind == Kind.Bytes,
+            "Float32Array" => return actual.kind == Kind.Float32,
+            "Uint32Array" => return actual.kind == Kind.Uint32,
             "DataView" => return actual.kind == Kind.DataView,
             "URL" => return actual.kind == Kind.Url,
             "URLSearchParams" => return actual.kind == Kind.Params,
@@ -409,4 +684,348 @@ fn Machine.vitest_assert(mut vm: Machine, p: Program, name: str, args: Vec<Value
         fail Issue { line, message, thrown: true }
     }
     Value {}
+}
+
+priv fn Machine.vitest_error_message(mut vm: Machine, p: Program, actual: Value, line: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if actual.kind == Kind.Error || actual.kind == Kind.String { return .Some(actual.text.clone()) }
+    if actual.kind == Kind.Object {
+        if vm.lookup_property(actual.index, "message", line)? is .Some(_) {
+            let msg = vm.read_member(p, actual, "message", line)?
+            if msg.kind == Kind.String { return .Some(msg.text.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn Machine.vitest_error_name(mut vm: Machine, p: Program, actual: Value, line: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if actual.kind == Kind.Error { return .Some(actual.error_type.name()) }
+    if actual.kind == Kind.Object {
+        if vm.lookup_property(actual.index, "name", line)? is .Some(_) {
+            let nm = vm.read_member(p, actual, "name", line)?
+            if nm.kind == Kind.String { return .Some(nm.text.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn Machine.vitest_error_matches(mut vm: Machine, p: Program, actual: Value, expected: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if expected.kind == Kind.Undefined { return true }
+    if expected.kind == Kind.String {
+        let .Some(msg) = vm.vitest_error_message(p, actual, line)? else { return false }
+        return msg.contains(expected.text)
+    }
+    if expected.kind == Kind.Pattern {
+        let .Some(msg) = vm.vitest_error_message(p, actual, line)? else { return false }
+        return vm.text_matches(string(msg), expected, line)?
+    }
+    if expected.error_base() || (expected.kind is .Function | .Class) {
+        return vm.vitest_instance(p, actual, expected, line)?
+    }
+    if expected.kind == Kind.Error {
+        let .Some(msg) = vm.vitest_error_message(p, actual, line)? else { return false }
+        if msg != expected.text { return false }
+        if expected.error_type == ErrorKind.Generic { return true }
+        if actual.kind == Kind.Error { return actual.error_type == expected.error_type }
+        return vm.vitest_error_name(p, actual, line)? is .Some(nm) && nm == expected.error_type.name()
+    }
+    if expected.kind == Kind.Object {
+        if expected.text == "jest.objectContaining" { return vm.jest_subset(actual, expected, line)? }
+        if vm.lookup_property(expected.index, "message", line)? is .Some(_) {
+            let .Some(exp_msg) = vm.vitest_error_message(p, expected, line)? else { return false }
+            let .Some(act_msg) = vm.vitest_error_message(p, actual, line)? else { return false }
+            if act_msg != exp_msg { return false }
+            if vm.vitest_error_name(p, expected, line)? is .Some(exp_name) {
+                let .Some(act_name) = vm.vitest_error_name(p, actual, line)? else { return false }
+                return exp_name == "Error" || act_name == exp_name
+            }
+            return true
+        }
+    }
+    false
+}
+
+// Match Vitest .rejects.toThrow(...) / .rejects.toThrowError(...):
+// 0 args matches any rejected value; string/RegExp matches message or string;
+// class/builtin error constructor matches instanceof; Error instance matches
+// message and compatible name/type.
+fn Machine.vitest_rejects_throw(mut vm: Machine, p: Program, target: Value, actual: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() > 1 { fail Issue { line, message: "rejects.${target.text} expects at most one argument" } }
+    if !args.is_empty() && !(args[0].kind is .String | .Pattern | .Error | .Function | .Class | .Undefined | .Object) && !args[0].error_base() {
+        fail Issue { line, message: "rejects.${target.text} expects a string, RegExp, Error, or constructor" }
+    }
+    let ok = if args.is_empty() || args[0].kind == Kind.Undefined { true }
+        else { vm.vitest_error_matches(p, actual, args[0], line)? }
+    if ok == (target.number == 1.0) {
+        fail Issue { line, message: "Unexpected rejection: ${vm.render(actual)}", thrown: true }
+    }
+}
+
+fn Machine.vitest_sync_throw(mut vm: Machine, p: Program, actual: Value, args: Vec<Value>, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let valid_arg = args.is_empty() || args[0].kind is .String | .Pattern | .Error | .Function | .Class | .Undefined | .Object || args[0].error_base()
+    if !actual.callable() || args.len() > 1 || !valid_arg {
+        fail Issue { line, message: "toThrow expects a function and an optional message substring" }
+    }
+    try {
+        let _ = vm.call(p, actual, [], line)?
+        false
+    } catch {
+        Issue { thrown: true, message, value, .. } => {
+            if args.is_empty() || args[0].kind == Kind.Undefined { true }
+            else { vm.vitest_error_matches(p, value ?? string(message), args[0], line)? }
+        },
+        _ => ?,
+    }
+}
+
+priv fn parse_u64_suffix(text: str) -> Option<u64> {
+    let at = text.len()
+    while at > 0 && text.byte(at - 1) != ':' { at -= 1 }
+    if at == 0 || at == text.len() { return .None }
+    let digits = text[at..text.len()]
+    let value = 0u64
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn Machine.wait_for_now(vm: Machine, use_fake: bool) -> f64 {
+    if use_fake && vm.clock.active && vm.clock.fake_timers { return vm.clock.elapsed.to_f64() }
+    (std.perf.now_ns() / 1000000).to_f64()
+}
+
+priv fn Machine.wait_for_retry(mut vm: Machine, p: Program, state_idx: u64, line: u64) fails { Issue } {
+    let out = vm.heap[state_idx].items[1].clone()
+    if vm.heap[out.index].items[0].kind != Kind.Pending { return }
+    let timeout = vm.heap[state_idx].items[4].number
+    let interval = vm.heap[state_idx].items[5].number
+    let start_ms = vm.heap[state_idx].items[6].number
+    let attempts = vm.heap[state_idx].items[7].number
+    let use_fake = vm.heap[state_idx].items[8].truth()
+    let elapsed = vm.wait_for_now(use_fake) - start_ms
+    if elapsed >= timeout || attempts >= 1000.0 {
+        let has_err = vm.heap[state_idx].items[3].truth()
+        let reason = if has_err {
+            vm.heap[state_idx].items[2].clone()
+        } else {
+            let err = vm.node_error(line, "", "Timed out in waitFor!", "Error")?
+            err.value ?? string(err.message)
+        }
+        vm.bun_settle(p, out.index, reason, true, line)?
+        return
+    }
+    let remaining = timeout - elapsed
+    let delay = if interval < remaining { interval } else { remaining }
+    if delay < 1.0 { delay = 1.0 }
+    let attempt_fn = Value { kind: Kind.Builtin, text: "vi.waitFor.attempt:$state_idx" }
+    if use_fake && vm.clock.active && vm.clock.fake_timers {
+        let _ = vm.virtual_timer("timer.setTimeout", [attempt_fn, number(delay)], line)?
+    } else {
+        let delay_promise = vm.bun_pending(line)?
+        let fulfill = Value { kind: Kind.Builtin, text: "bun.fulfill", index: delay_promise.index }
+        let _ = vm.bun_timer(p, "bun.setTimeout", [fulfill, number(delay)], line)?
+        let _ = vm.bun_then(p, delay_promise, "Promise.prototype.then", [attempt_fn], line)?
+    }
+}
+
+priv fn Machine.wait_for_attempt(mut vm: Machine, p: Program, state_idx: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let out = vm.heap[state_idx].items[1].clone()
+    if vm.heap[out.index].items[0].kind != Kind.Pending { return }
+    vm.heap[state_idx].items[7] = number(vm.heap[state_idx].items[7].number + 1.0)
+    let cb = vm.heap[state_idx].items[0].clone()
+    let outcome = try { vm.call(p, cb, [], line)? }
+    if outcome is .Err(e) {
+        if !e.thrown { fail e.clone() }
+        vm.heap[state_idx].items[2] = e.value.clone() ?? string(e.message)
+        vm.heap[state_idx].items[3] = boolean(true)
+        vm.wait_for_retry(p, state_idx, line)?
+        return
+    }
+    let result = outcome?
+    if result.kind == Kind.BunPromise || vm.may_be_thenable(result) {
+        let adopted = vm.bun_promise(result, false, line)?
+        let on_resolve = Value { kind: Kind.Builtin, text: "vi.waitFor.resolve:$state_idx" }
+        let on_reject = Value { kind: Kind.Builtin, text: "vi.waitFor.reject:$state_idx" }
+        let _ = vm.bun_then(p, adopted, "Promise.prototype.then", [on_resolve, on_reject], line)?
+        return
+    }
+    vm.bun_settle(p, out.index, result, false, line)?
+}
+
+priv fn Machine.wait_for_fail(mut vm: Machine, p: Program, out: Value, message: str, line: u64) -> Value fails { Issue } {
+    let err = vm.node_error(line, "", message)?
+    vm.bun_settle(p, out.index, err.value ?? string(err.message), true, line)?
+    out.clone()
+}
+
+fn Machine.wait_for_step(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let .Some(state_idx) = parse_u64_suffix(name) else { fail Issue { line, message: "Invalid vi.waitFor callback '$name'" } }
+    if state_idx >= vm.heap.len() || vm.heap[state_idx].items.len() != 11 || vm.heap[state_idx].items[10].text != "vi.waitFor.state" {
+        fail Issue { line, message: "Inactive vi.waitFor state" }
+    }
+    let call_line = vm.heap[state_idx].items[9].number.to_u64()
+    if name.starts_with("vi.waitFor.attempt:") {
+        vm.wait_for_attempt(p, state_idx, call_line)?
+        return Value {}
+    }
+    let out = vm.heap[state_idx].items[1].clone()
+    if vm.heap[out.index].items[0].kind != Kind.Pending { return Value {} }
+    let payload = if args.is_empty() { Value {} } else { args[0].clone() }
+    if name.starts_with("vi.waitFor.resolve:") {
+        vm.bun_settle(p, out.index, payload, false, call_line)?
+        return Value {}
+    }
+    if name.starts_with("vi.waitFor.reject:") {
+        vm.heap[state_idx].items[2] = payload
+        vm.heap[state_idx].items[3] = boolean(true)
+        vm.wait_for_retry(p, state_idx, call_line)?
+        return Value {}
+    }
+    fail Issue { line, message: "Unknown vi.waitFor callback '$name'" }
+}
+
+priv fn Machine.vi_wait_for(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.bun.running { vm.start_promise_jobs(line)? }
+    let out = vm.bun_pending(line)?
+    if args.is_empty() || !args[0].callable() {
+        return vm.wait_for_fail(p, out, "vi.waitFor expects a callback function", line)?
+    }
+    let timeout = 1000.0
+    let interval = 50.0
+    if args.len() > 2 {
+        return vm.wait_for_fail(p, out, "vi.waitFor expects at most two arguments", line)?
+    }
+    if args.len() == 2 && args[1].kind != Kind.Undefined {
+        if args[1].kind == Kind.Number {
+            timeout = args[1].number
+        } else if args[1].kind == Kind.Object {
+            if vm.lookup_property(args[1].index, "timeout", line)? is .Some(_) {
+                let val = vm.read_member(p, args[1], "timeout", line)?
+                if val.kind != Kind.Undefined {
+                    if val.kind != Kind.Number {
+                        return vm.wait_for_fail(p, out, "vi.waitFor timeout must be a number", line)?
+                    }
+                    timeout = val.number
+                }
+            }
+            if vm.lookup_property(args[1].index, "interval", line)? is .Some(_) {
+                let val = vm.read_member(p, args[1], "interval", line)?
+                if val.kind != Kind.Undefined {
+                    if val.kind != Kind.Number {
+                        return vm.wait_for_fail(p, out, "vi.waitFor interval must be a number", line)?
+                    }
+                    interval = val.number
+                }
+            }
+        } else {
+            return vm.wait_for_fail(p, out, "vi.waitFor options must be a number or object", line)?
+        }
+    }
+    if !timeout.is_finite() || timeout < 0.0 || timeout > 60000.0 ||
+        !interval.is_finite() || interval < 0.0 || interval > 10000.0 {
+        return vm.wait_for_fail(p, out, "Invalid timeout or interval in vi.waitFor", line)?
+    }
+    let use_fake = vm.clock.active && vm.clock.fake_timers
+    let start_ms = vm.wait_for_now(use_fake)
+    vm.charge(768, line)?
+    vm.escaped = true
+    let state = vm.record(Kind.Object, Record {
+        items: [
+            args[0].clone(),
+            out.clone(),
+            Value {},
+            boolean(false),
+            number(timeout),
+            number(interval),
+            number(start_ms),
+            number(0.0),
+            boolean(use_fake),
+            number(line.to_f64()),
+            string("vi.waitFor.state"),
+        ],
+    }, line)?
+    vm.wait_for_attempt(p, state.index, line)?
+    out
+}
+
+test "vitest_rejects_throw handles strings, regexes, constructors, errors, plain objects, and negation" {
+    provide { std.sys.Host } {
+        let p = parse_file("class MyErr extends Error { constructor(m) { super(m); this.name = 'MyErr'; } }", true)?
+        let vm = Machine {}
+        vm.run(p)?
+        let my_err_cls = vm.read(1, "MyErr", 1)?
+        let my_err = vm.construct_value(p, my_err_cls, [string("boom detail")], 1)?
+        let type_err = vm.construct(builtin("TypeError"), [string("bad arg")], 1)?
+        let plain = vm.record(Kind.Object, Record {}, 1)?
+        vm.heap[plain.index].set_field("reason", string("unavailable"))
+        let msg_obj = vm.record(Kind.Object, Record {}, 1)?
+        vm.heap[msg_obj.index].set_field("message", string("service down"))
+        let re_boom = vm.new_pattern([string("boom")], false, 1)?
+
+        let pos = Value { kind: Kind.Matcher, text: "toThrow", number: 0.0 }
+        let neg = Value { kind: Kind.Matcher, text: "toThrow", number: 1.0 }
+
+        vm.vitest_rejects_throw(p, pos, plain, [], 1)?
+        vm.vitest_rejects_throw(p, pos, my_err, [string("boom")], 1)?
+        vm.vitest_rejects_throw(p, pos, my_err, [re_boom], 1)?
+        vm.vitest_rejects_throw(p, pos, my_err, [my_err_cls], 1)?
+        vm.vitest_rejects_throw(p, pos, my_err, [builtin("Error")], 1)?
+        vm.vitest_rejects_throw(p, pos, msg_obj, [string("down")], 1)?
+        vm.vitest_rejects_throw(p, pos, string("raw failure"), [string("failure")], 1)?
+        vm.vitest_rejects_throw(p, pos, type_err, [builtin("TypeError")], 1)?
+        vm.vitest_rejects_throw(p, pos, type_err, [builtin("Error")], 1)?
+        vm.vitest_rejects_throw(p, neg, type_err, [builtin("RangeError")], 1)?
+        vm.vitest_rejects_throw(p, neg, plain, [string("unavailable")], 1)?
+        let generic_err = vm.construct(builtin("Error"), [string("bad arg")], 1)?
+        vm.vitest_rejects_throw(p, pos, type_err, [generic_err], 1)?
+        let wrong_type = vm.construct(builtin("TypeError"), [string("other")], 1)?
+        vm.vitest_rejects_throw(p, neg, type_err, [wrong_type], 1)?
+    }
+}
+
+test "vitest_sync_throw matches custom Error subclass by message, regex, constructor, and Error instance" {
+    provide { std.sys.Host } {
+        let p = parse_file("class MyErr extends Error { constructor(m) { super(m); this.name = 'MyErr'; } } function boom() { throw new MyErr('custom failure'); }", true)?
+        let vm = Machine {}
+        vm.run(p)?
+        let boom = vm.read(1, "boom", 1)?
+        let my_err_cls = vm.read(1, "MyErr", 1)?
+        let my_err_same = vm.construct_value(p, my_err_cls, [string("custom failure")], 1)?
+        let my_err_diff = vm.construct_value(p, my_err_cls, [string("other")], 1)?
+        let re = vm.new_pattern([string("custom\\s+failure")], false, 1)?
+        assert vm.vitest_sync_throw(p, boom, [], 1)?
+        assert vm.vitest_sync_throw(p, boom, [string("failure")], 1)?
+        assert !vm.vitest_sync_throw(p, boom, [string("nope")], 1)?
+        assert vm.vitest_sync_throw(p, boom, [re], 1)?
+        assert vm.vitest_sync_throw(p, boom, [my_err_cls], 1)?
+        assert vm.vitest_sync_throw(p, boom, [builtin("Error")], 1)?
+        assert !vm.vitest_sync_throw(p, boom, [builtin("TypeError")], 1)?
+        assert vm.vitest_sync_throw(p, boom, [my_err_same], 1)?
+        assert !vm.vitest_sync_throw(p, boom, [my_err_diff], 1)?
+    }
+}
+
+test "virtual_timer_call forwards real timers when only Date is faked" {
+    provide { std.sys.Host } {
+        let p = parse_file("const cb = () => {};", true)?
+        let vm = Machine {}
+        vm.run(p)?
+        vm.vitest = true
+        vm.bun.started = std.perf.now_ns()
+        vm.bun.running = true
+        let cb = vm.read(1, "cb", 1)?
+        let opts = vm.record(Kind.Object, Record {}, 1)?
+        let to_fake = vm.record(Kind.Array, Record { items: [string("Date")] }, 1)?
+        vm.heap[opts.index].set_field("toFake", to_fake)
+        vm.heap[opts.index].set_field("now", number(1700000000000.0))
+        let _ = vm.virtual_control(p, "vi.useFakeTimers", [opts], 1)?
+        assert vm.clock.active && vm.clock.fake_date && !vm.clock.fake_timers
+        assert vm.clock.epoch == 1700000000000.0
+        let id = vm.virtual_timer_call(p, "timer.setTimeout", [cb, number(10.0)], 1)?
+        assert id.kind == Kind.Number && vm.clock.events.timers.is_empty() && !vm.bun.events.timers.is_empty()
+        let _ = vm.virtual_timer_call(p, "timer.clearTimeout", [id], 1)?
+        assert vm.bun.events.timers.is_empty()
+    }
 }

@@ -1,0 +1,221 @@
+namespace bloodjs
+
+// Each hook receives its own completion token. A synchronous completion
+// may supply output, or an error to deliver through the stream. Never infer
+// success from the hook's return value.
+fn Machine.duplex_done(mut vm: Machine, p: Program, token: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[token].items.len() != 2 { fail Issue { line, message: "Multiple Duplex hook callbacks" } }
+    let stream = vm.heap[token].items[0].clone()
+    let output = vm.heap[token].items[1].truth()
+    let error = if args.is_empty() { Value {} } else { args[0].clone() }
+    vm.heap[token].items.push(error.clone())
+    if error.nullish() && output && args.len() > 1 && !args[1].nullish() {
+        let s = vm.duplex_state(stream, line)?
+        let _ = vm.duplex_push(p, stream, s, args[1], Value {}, line)?
+    }
+    Value {}
+}
+
+priv fn Machine.duplex_hook(mut vm: Machine, p: Program, stream: Value, name: str, move args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let hook = vm.read_member(p, stream, name, line)?
+    if hook.kind == Kind.Undefined {
+        if name is "_flush" | "_final" { return Value {} }
+        fail vm.node_error(line, "ERR_METHOD_NOT_IMPLEMENTED", "The $name() method is not implemented", "Error")?
+    }
+    if vm.depth >= vm.depth_limit(128) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    let output = name is "_transform" | "_flush"
+    let token = vm.record(Kind.Object, Record { items: [stream.clone(), boolean(output)] }, line)?
+    vm.charge(192, line)?
+    args.push(Value { kind: Kind.Builtin, text: "node.duplex.done", index: token.index })
+    let result = vm.call(p, hook, args, line, false, stream)?
+    if result.kind == Kind.BunPromise || vm.heap[token.index].items.len() != 3 {
+        fail Issue { line, message: "Duplex $name requires a synchronous callback" }
+    }
+    vm.heap[token.index].items[2].clone()
+}
+
+priv fn Machine.duplex_finish(mut vm: Machine, p: Program, stream: Value, s: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[s].duplex_field("finishing").truth() { return }
+    vm.heap[s].set_field("finishing", boolean(true))
+    let callback = vm.heap[s].duplex_field("endCallback")
+    let error = vm.duplex_hook(p, stream, "_final", [], line)?
+    if error.nullish() && vm.heap[s].duplex_field("transform").truth() {
+        error = vm.duplex_hook(p, stream, "_flush", [], line)?
+        if error.nullish() { let _ = vm.duplex_push(p, stream, s, Value { kind: Kind.Null }, Value {}, line)? }
+    }
+    if !error.nullish() {
+        if !callback.nullish() { vm.duplex_defer(stream, "callback", line, callback, error)? }
+        return vm.duplex_destroy(stream, error, line)?
+    }
+    let _ = vm.emit_event(p, stream, "prefinish", [], line)?
+    vm.duplex_defer(stream, "finish", line, callback)?
+}
+
+// A transform can retain the current write until a reader makes room.
+// Subsequent writes queue in order. Duplex _write controls its own output.
+priv fn Machine.duplex_send(mut vm: Machine, p: Program, stream: Value, s: u64, item: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = stream.index
+    let transform = vm.heap[s].duplex_field("transform").truth()
+    let hook = if transform { "_transform" } else { "_write" }
+    let values = vm.heap[item.index].items.slice(0, 2)
+    let callback = vm.heap[item.index].items[2].clone()
+    let size = vm.heap[item.index].items[3].number
+    let before = vm.heap[id].duplex_field("readableLength").number
+    if vm.heap[s].duplex_field("writing").truth() { fail Issue { line, message: "Reentrant Duplex writes are unsupported" } }
+    vm.heap[s].set_field("writing", boolean(true))
+    defer { vm.heap[s].set_field("writing", boolean(false)) }
+    let error = vm.duplex_hook(p, stream, hook, move values, line)?
+    let after = vm.heap[id].duplex_field("readableLength").number
+    if transform && error.nullish() && after > before && after >= vm.heap[id].duplex_field("readableHighWaterMark").number && !vm.heap[id].duplex_field("writableEnded").truth() {
+        vm.heap[s].set_field("blocked", boolean(true))
+        vm.heap[s].set_field("waiting", item.clone())
+        return
+    }
+    let length = vm.heap[id].duplex_field("writableLength").number - size
+    vm.heap[id].set_field("writableLength", number(length))
+    if !error.nullish() {
+        vm.heap[id].set_field("writable", boolean(false))
+        vm.heap[id].set_field("errored", error.clone())
+        vm.duplex_defer(stream, "writeError", line, callback, error)?
+    } else if !callback.nullish() { vm.duplex_defer(stream, "callback", line, callback)? }
+}
+
+fn Machine.duplex_unblock(mut vm: Machine, p: Program, stream: Value, s: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = stream.index
+    let waiting = vm.heap[s].duplex_field("waiting")
+    let callback = vm.heap[waiting.index].items[2].clone()
+    let length = vm.heap[id].duplex_field("writableLength").number - vm.heap[waiting.index].items[3].number
+    vm.heap[id].set_field("writableLength", number(length))
+    vm.heap[s].set_field("blocked", boolean(false))
+    vm.heap[s].set_field("waiting", Value {})
+    let head = vm.heap[s].duplex_field("pending").number.to_u64()
+    while head < vm.heap[s].keys.len() && !vm.heap[s].duplex_field("blocked").truth() {
+        vm.tick(line)?
+        let item = vm.heap[s].keys[head].clone()
+        vm.heap[s].keys[head] = Value {}
+        head += 1
+        vm.duplex_send(p, stream, s, item, line)?
+        if vm.heap[id].duplex_field("destroyed").truth() { return }
+    }
+    if head == vm.heap[s].keys.len() { vm.heap[s].keys.clear(); head = 0 }
+    vm.heap[s].set_field("pending", number(head.to_f64()))
+    if vm.heap[id].duplex_field("writableLength").number == 0.0 && vm.heap[id].duplex_field("writableNeedDrain").truth() {
+        vm.heap[id].set_field("writableNeedDrain", boolean(false))
+        let _ = vm.emit_event(p, stream, "drain", [], line)?
+    }
+    if !callback.nullish() { let _ = vm.call(p, callback, [], line)? }
+    if vm.heap[id].duplex_field("writableEnded").truth() && !vm.heap[s].duplex_field("blocked").truth() {
+        vm.duplex_finish(p, stream, s, line)?
+    }
+}
+
+fn Machine.duplex_write(mut vm: Machine, p: Program, stream: Value, s: u64, end: bool, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = stream.index
+    let sink = vm.heap[s].duplex_field("sink").truth()
+    let count = args.len()
+    let callback = Value {}
+    if count > 0 && (count > 1 || end) && (args[count - 1].callable() || args[count - 1].kind == Kind.Builtin) {
+        count -= 1
+        callback = args[count].clone()
+    }
+    if count > 2 || (count == 2 && !args[1].nullish() && args[1].kind != Kind.String) {
+        fail Issue { line, message: "Unsupported Duplex write arguments" }
+    }
+    let input = if count == 0 { Value {} } else { args[0].clone() }
+    let data = !end || !input.nullish()
+    // A synchronous hook failure is delivered on the next tick. Writes
+    // already submitted in this turn receive that same error in order.
+    let failing = sink && !end && vm.heap[s].duplex_field("pendingError").truth()
+    if !failing && !vm.heap[id].duplex_field("writable").truth() {
+        let ended = vm.heap[id].duplex_field("writableEnded").truth()
+        if sink && end && !data && !ended && vm.heap[id].duplex_field("destroyed").truth() {
+            if vm.heap[id].duplex_field("errored").nullish() {
+                // Node marks this as ended, but a cleanly destroyed sink
+                // cannot subsequently finish or run an end callback.
+                vm.heap[id].set_field("writableEnded", boolean(true))
+            } else if !callback.nullish() {
+                let issue = vm.node_error(line, "ERR_STREAM_DESTROYED", "Cannot call end after a stream was destroyed", "Error")?
+                vm.duplex_defer(stream, "callback", line, callback, issue.value ?? fail issue)?
+            }
+            return stream.clone()
+        }
+        if end && !data && callback.nullish() { return stream.clone() }
+        if sink && end && !data && !vm.heap[id].duplex_field("errored").nullish() {
+            vm.duplex_defer(stream, "callback", line, callback, vm.heap[id].duplex_field("errored"))?
+            return stream.clone()
+        }
+        if sink && end && !data && ended && !vm.heap[id].duplex_field("writableFinished").truth() && !vm.heap[id].duplex_field("destroyed").truth() {
+            vm.charge(72, line)?
+            vm.heap[s].items.push(callback)
+            return stream.clone()
+        }
+        let issue = if ended && data { vm.node_error(line, "ERR_STREAM_WRITE_AFTER_END", "write after end", "Error")? }
+            else if ended { vm.node_error(line, "ERR_STREAM_ALREADY_FINISHED", "Cannot call end after a stream was finished", "Error")? }
+            else { vm.node_error(line, "ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed", "Error")? }
+        let error = issue.value ?? fail issue
+        if !callback.nullish() { vm.duplex_defer(stream, "callback", line, callback, error)? }
+        if ended && data {
+            if sink && !vm.heap[s].duplex_field("autoDestroy").truth() {
+                vm.heap[id].set_field("errored", error.clone())
+                vm.heap[id].set_field("writableAborted", boolean(true))
+                vm.duplex_defer(stream, "writable.error", line, Value {}, error)?
+            } else { vm.duplex_destroy(stream, error, line)? }
+        }
+        return if end { stream.clone() } else { boolean(false) }
+    }
+    if data {
+        let object = vm.heap[id].duplex_field("writableObjectMode").truth()
+        let encoding = if count == 2 && !args[1].nullish() { args[1].clone() } else { string("utf8") }
+        if sink && count != 2 && vm.heap[s].property("defaultEncoding").is_some() {
+            encoding = vm.heap[s].duplex_field("defaultEncoding")
+        }
+        let mode = if object { DuplexMode.Object } else if vm.heap[s].duplex_field("decodeStrings").truth() { DuplexMode.Bytes } else { DuplexMode.Text }
+        let chunk = vm.duplex_chunk(input, encoding, mode, line)?
+        if !object && chunk.is_buffer() { encoding = string("buffer") }
+        if object && count != 2 { encoding = Value {} }
+        let size = vm.duplex_size(chunk, object).to_f64()
+        let length = vm.heap[id].duplex_field("writableLength").number + size
+        vm.heap[id].set_field("writableLength", number(length))
+        let cb = if end { Value {} } else { callback.clone() }
+        vm.charge(chunk.text.len() + encoding.text.len(), line)?
+        let item = vm.record(Kind.Object, Record { items: [chunk, encoding, cb, number(size)] }, line)?
+        if sink || vm.heap[s].duplex_field("blocked").truth() {
+            vm.charge(72, line)?
+            vm.heap[s].keys.push(item)
+            if sink { vm.writable_pump(p, stream, s, line)? }
+        } else { vm.duplex_send(p, stream, s, item, line)? }
+    }
+    if sink && end && vm.heap[id].duplex_field("writableCorked").number > 0.0 {
+        // end(chunk) writes its last chunk before releasing the cork.
+        // Hooks still see the resulting backpressure until ending begins.
+        let buffered = vm.heap[id].duplex_field("writableLength").number
+        if data && buffered > 0.0 && buffered >= vm.heap[id].duplex_field("writableHighWaterMark").number {
+            vm.heap[id].set_field("writableNeedDrain", boolean(true))
+        }
+        vm.heap[id].set_field("writableCorked", number(0.0))
+        vm.writable_pump(p, stream, s, line)?
+    }
+    if !vm.heap[id].duplex_field("writable").truth() {
+        if end && !callback.nullish() { vm.duplex_defer(stream, "callback", line, callback, vm.heap[id].duplex_field("errored"))? }
+        return if end { stream.clone() } else { boolean(false) }
+    }
+    if end {
+        vm.heap[id].set_field("writable", boolean(false))
+        vm.heap[id].set_field("writableEnded", boolean(true))
+        vm.heap[id].set_field("writableNeedDrain", boolean(false))
+        if sink {
+            if !callback.nullish() { vm.charge(72, line)?; vm.heap[s].items.push(callback) }
+            vm.writable_finish(p, stream, s, line)?
+            return stream.clone()
+        }
+        vm.heap[s].set_field("endCallback", callback)
+        if !vm.heap[s].duplex_field("blocked").truth() { vm.duplex_finish(p, stream, s, line)? }
+        return stream.clone()
+    }
+    let length = vm.heap[id].duplex_field("writableLength").number
+    let ready = length == 0.0 || length < vm.heap[id].duplex_field("writableHighWaterMark").number
+    if !ready { vm.heap[id].set_field("writableNeedDrain", boolean(true)) }
+    boolean(ready)
+}

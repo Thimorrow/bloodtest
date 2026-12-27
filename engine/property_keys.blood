@@ -12,12 +12,113 @@ fn symbol_key(name: str) -> bool { name.starts_with("\0@") }
 
 fn Value.property_key(v: Value, line: u64) -> str fails { Issue } {
     if v.kind == Kind.Symbol { return "\0@${v.index}" }
-    if v.kind == Kind.String { return string_key(v.text) }
-    if !v.primitive() { fail Issue { line, message: "Unsupported property key" } }
-    v.display()
+    if v.kind is .String | .BigInt { return string_key(v.text) }
+    if v.primitive() || v.kind == Kind.Pattern { return v.display() }
+    if v.kind == Kind.Date { return date_property_key(v.number) }
+    if v.kind == Kind.Error { return if v.text.is_empty() { v.error_type.name() } else { v.display() } }
+    if v.kind == Kind.Builtin && !host_object(v.text) { return "function ${v.text}() { [native code] }" }
+    // A bare Value has no access to the arena or the evaluator. Do not
+    // conflate unrelated keys when a caller cannot run their conversion.
+    if (v.kind is .Object | .Array | .Url | .Params | .Function | .Class | .Proxy) || v.typed_array() {
+        fail Issue { line, message: "Unsupported property key without object context" }
+    }
+    "[object ${builtin_to_string_tag(v, false)}]"
+}
+
+// BloodJS dates use UTC throughout, including the default string hint.
+priv fn date_property_key(time: f64) -> str {
+    if time.is_nan() { return "Invalid Date" }
+    let (days, rest) = split_time(time)
+    let date = std.time.civil_from_days(days)
+    let weekday = 3 * std.i64.rem_floor(days + 4, 7).to_u64()
+    let month = 3 * (date.month.to_u64() - 1)
+    let text = "SunMonTueWedThuFriSat"[weekday..weekday + 3].clone()
+    text.push(" ${"JanFebMarAprMayJunJulAugSepOctNovDec"[month..month + 3]} ")
+    push_padded(mut text, date.day.to_u64(), 2)
+    text.push(if date.year < 0 { " -" } else { " " })
+    push_padded(mut text, date.year.to_i64().abs().to_u64(), 4)
+    text.push(" ")
+    push_padded(mut text, rest / 3600000, 2)
+    text.push(":")
+    push_padded(mut text, rest / 60000 % 60, 2)
+    text.push(":")
+    push_padded(mut text, rest / 1000 % 60, 2)
+    text.push(" GMT+0000 (Coordinated Universal Time)")
+    text
+}
+
+fn Machine.object_key(mut vm: Machine, value: Value, line: u64) -> str fails { Issue } {
+    vm.spend_steps(value.text.len(), line)?
+    vm.charge(value.text.len(), line)?
+    if value.kind is .Url | .Params { return string_key(vm.url_string(value, line)?) }
+    if value.is_buffer() { return string_key(vm.buffer_string(vm.views[value.index], [], line)?.text) }
+    if value.kind == Kind.Array || value.typed_array() {
+        if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 1
+        defer { vm.depth -= 1 }
+        let count = if value.kind == Kind.Array { vm.heap[value.index].items.len() } else { vm.typed_length(value) }
+        vm.spend_steps(count, line)?
+        vm.charge(count, line)?
+        let text = ""
+        for i in 0..count {
+            if i != 0 { text.push(",") }
+            let item = if value.kind == Kind.Array { vm.heap[value.index].items[i].clone() } else { vm.typed_value(value, i) }
+            if item.nullish() || item.hole() { continue }
+            if item.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+            let part = key_string(vm.object_key(item, line)?)
+            vm.charge(part.len(), line)?
+            text.push(part)
+        }
+        return string_key(text)
+    }
+    if value.kind == Kind.Object && !value.null_prototype && vm.lookup_property(value.index, "toString", line)?.is_none() {
+        return "[object ${builtin_to_string_tag(value, false)}]"
+    }
+    value.property_key(line)?
+}
+
+fn Machine.to_property_key(mut vm: Machine, p: Program, value: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind is .Object | .Function | .Class {
+        if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 2
+        defer { vm.depth -= 2 }
+        let index = if value.kind == Kind.Function { vm.function_object(p, value, line)? } else { value.index }
+        if protocol_symbol("toPrimitive") is .Some(symbol) {
+            let key = symbol.property_key(line)?
+            if vm.lookup_property(index, key, line)?.is_some() {
+                let method = vm.read_member(p, value, key, line)?
+                if !method.nullish() {
+                    if !method.callable() && method.kind != Kind.Builtin { fail vm.node_error(line, "", "Symbol.toPrimitive is not callable")? }
+                    let result = vm.call(p, method, [string("string")], line, false, value)?
+                    if result.object_like() { fail vm.node_error(line, "", "Cannot convert object to primitive value")? }
+                    return vm.object_key(result, line)?
+                }
+            }
+        }
+        for key in ["toString", "valueOf"] {
+            if vm.lookup_property(index, key, line)?.is_none() {
+                if key == "toString" && value.kind == Kind.Object && vm.has_object_parent(value, line)? {
+                    return string_key(vm.object_to_string(p, value, line)?.text)
+                }
+                if key == "toString" && (value.kind is .Function | .Class) {
+                    return string_key(vm.function_text(p, value, line)?.text)
+                }
+                continue
+            }
+            let method = vm.read_member(p, value, key, line)?
+            if method.callable() || (method.kind == Kind.Builtin && !host_object(method.text)) {
+                let result = vm.call(p, method, [], line, false, value)?
+                if !result.object_like() { return vm.object_key(result, line)? }
+            }
+        }
+        fail vm.node_error(line, "", "Cannot convert object to primitive value")?
+    }
+    vm.object_key(value, line)?
 }
 
 fn tag_symbol() -> Value { Value { kind: Kind.Symbol, text: "Symbol.toStringTag", scope: 1 } }
+
+fn iterator_symbol() -> Value { Value { kind: Kind.Symbol, index: std.u64.MAX - 4, scope: 1, text: "Symbol.iterator" } }
 
 // Keep well-known identities separate from both Symbol() and Symbol.for().
 fn protocol_symbol(key: str) -> Option<Value> {
@@ -25,6 +126,16 @@ fn protocol_symbol(key: str) -> Option<Value> {
         "dispose" => 1u64,
         "asyncDispose" => 2u64,
         "asyncIterator" => 3u64,
+        "iterator" => return .Some(iterator_symbol()),
+        "species" => 5u64,
+        "match" => 6u64,
+        "matchAll" => 7u64,
+        "replace" => 8u64,
+        "search" => 9u64,
+        "split" => 10u64,
+        "toPrimitive" => 11u64,
+        "isConcatSpreadable" => 12u64,
+        "unscopables" => 13u64,
         _ => return .None,
     }
     .Some(Value { kind: Kind.Symbol, text: "Symbol.$key", index: std.u64.MAX - offset, scope: 1 })
@@ -41,6 +152,13 @@ fn Machine.remember_symbol(mut vm: Machine, move symbol: Value, line: u64) -> Va
 }
 
 fn Machine.register_symbol(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    // Computed method names need the reverse mapping before the first
+    // use of these identities, even if they never pass through Symbol.for.
+    if vm.symbol_values.is_empty() {
+        for name in ["toPrimitive", "isConcatSpreadable", "unscopables"] {
+            if protocol_symbol(name) is .Some(symbol) { let _ = vm.remember_symbol(symbol, line)? }
+        }
+    }
     let value = if args.is_empty() { Value {} } else { args[0].clone() }
     if !value.primitive() { fail Issue { line, message: "Expected primitive symbol registry key" } }
     let text = value.display()
@@ -61,6 +179,7 @@ fn Machine.template_site(mut vm: Machine, p: Program, id: u64, n: Node) -> Value
     let cooked = Record {}
     let raw = Record {}
     for i in 0..n.children.len() {
+        if p.nodes[n.children[i]].op == "uncooked" { cooked.items.push(Value {}); continue }
         let part = p.nodes[n.children[i]].text
         vm.charge(part.len(), n.line)?
         if i % 2 == 0 { cooked.items.push(string(part)) } else { raw.items.push(string(part)) }

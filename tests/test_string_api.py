@@ -129,7 +129,7 @@ class StringAPI(unittest.TestCase):
         self.assertIn("xxx éand🧪\n", actual)
         self.assertIn("_a_😄_b_ a/😄/b\n", actual)
         self.assert_rejected('"😄".split(/x*/)', "surrogate")
-        for invalid in ["/a/gig", "/a/q", "/a/1", r"/\-/u", r"/[\w-z]/", r"/[a-\d]/"]:
+        for invalid in ["/a/gig", "/a/q", "/a/1", r"/\-/u", r"/[\w-z]/u", r"/[a-\d]/u"]:
             self.assert_rejected(invalid)
 
     def test_regexp_literals_survive_bundling(self):
@@ -410,23 +410,12 @@ class StringAPI(unittest.TestCase):
         """)
 
     def test_isolated_surrogates_are_rejected(self):
+        # slice/substring/charAt/at now preserve lone UTF-16 surrogates via UNIT_PREFIX;
+        # split("") and replaceAll("") still reject isolated surrogate splits.
         for code in (
-            '"a😄b".charAt(1)',
-            '"a😄b".charAt(2)',
-            '"a😄b".at(1)',
-            '"a😄b".at(2)',
-            '"a😄b".at(-2)',
-            '"a😄b".at(-3)',
-            '"a😄b".slice(0, 2)',
-            '"a😄b".slice(1, 2)',
-            '"a😄b".slice(2, 4)',
-            '"a😄b".substring(2, 0)',
-            '"a😄b".substring(2, 1)',
             '"a😄b".split("")',
             '"a😄b".split("", 2)',
             '"😄".replaceAll("", "-")',
-            '"👨‍👩‍👧".at(0)',
-            '"👨‍👩‍👧".slice(0, 1)',
         ):
             with self.subTest(code=code):
                 self.assert_rejected(code, "surrogate")
@@ -437,10 +426,10 @@ class StringAPI(unittest.TestCase):
             '"abc".split(/(a/)',
             '"abc".split(/\\p+/)',
             '"abc".split(/[\\k]+/)',
-            '"abc".split(/[\\s-a]/)',
-            '"abc".split(/[a-\\s]/)',
+            '"abc".split(/[\\s-a]/u)',
+            '"abc".split(/[a-\\s]/u)',
             '"abc".split(/a+/, 0); "é".split(/\\s+/gg, 0)',
-            '"a b".split(/é/i)',
+            '"a b".split(/[é-à]/i)',
             '"abc".split(1)',
             '"abc".split(null)',
             '"abc".split({}, 1)',
@@ -513,7 +502,7 @@ class StringAPI(unittest.TestCase):
                     expect("a,b,c".split(",", 2)).toEqual(["a", "b", "c"]);
                 });
                 test("surrogate rejection cannot be swallowed by catch", () => {
-                    try { "a😄b".at(1); } catch { }
+                    try { "a😄b".split(""); } catch { }
                 });
             """, encoding="utf-8")
             proc = self.cli("bloodtest", "--blood", "--json", case, status=1)

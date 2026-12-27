@@ -1,0 +1,692 @@
+namespace bloodjs
+
+// A FormData stores ordered (name, value) pairs in Record.keys (Kind.String)
+// and Record.items (Kind.String or File Kind.Object), matching Headers and
+// URLSearchParams so collection iterators and visit_pairs work directly.
+fn Value.is_form_data(value: Value) -> bool {
+    value.kind == Kind.Object && value.text == "FormData"
+}
+
+fn Machine.new_form_data(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if !args.is_empty() && args[0].kind != Kind.Undefined {
+        fail vm.node_error(line, "", "FormData constructor: Argument 1 could not be converted to: undefined.")?
+    }
+    vm.charge(64, line)?
+    let result = vm.record(Kind.Object, Record {}, line)?
+    result.text = "FormData"
+    result
+}
+
+fn form_data_member(key: str, line: u64) -> Value fails { Issue } {
+    if key == "constructor" { return builtin("FormData") }
+    if key is "append" | "delete" | "entries" | "forEach" | "get" | "getAll" | "has" |
+        "keys" | "set" | "values" { return builtin("FormData.prototype.$key") }
+    if symbol_key(key) {
+        if key == tag_symbol().property_key(line)? { return string("FormData") }
+        if protocol_symbol("iterator") is .Some(it) && key == it.property_key(line)? {
+            return builtin("FormData.prototype.entries")
+        }
+    }
+    Value {}
+}
+
+priv fn Machine.form_data_now_ms(vm: Machine) -> f64 needs { std.sys.Clock } {
+    if vm.clock.active && vm.clock.fake_date { vm.clock.epoch + vm.clock.elapsed.to_f64() }
+    else { (std.sys.Clock.wall().ns / 1000000).to_f64() }
+}
+
+priv fn Machine.form_data_file_record(mut vm: Machine, v: ByteView, move ends: Vec<Value>, move mime: Value, move name: str, modified: f64, line: u64) -> Value fails { Issue } {
+    let data = vm.byte_view(Kind.Bytes, v, line)?
+    let record = Record {
+        items: [data, mime, Value { kind: Kind.String, text: name }, number(modified)],
+        keys: ends,
+    }
+    let result = vm.record(Kind.Object, move record, line)?
+    result.text = "File"
+    result
+}
+
+priv fn Machine.form_data_make_file(mut vm: Machine, blob: Value, move filename: str, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
+    let v = vm.blob_view(blob)
+    let ends = vm.heap[blob.index].keys.clone()
+    let mime = vm.heap[blob.index].items[1].clone()
+    let modified = if blob.text == "File" { vm.heap[blob.index].items[3].number } else { vm.form_data_now_ms() }
+    vm.charge(128 + filename.len() + ends.len() * 64, line)?
+    vm.form_data_file_record(v, move ends, move mime, move filename, modified, line)?
+}
+
+priv fn Machine.form_data_entry_value(mut vm: Machine, p: Program, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() >= 3 {
+        if !args[1].is_blob() {
+            fail vm.node_error(line, "", "FormData.$method: Expected value to be an instance of Blob.")?
+        }
+        let filename = vm.web_string(p, args[2], line, false)?
+        return vm.form_data_make_file(args[1], move filename, line)?
+    }
+    if args[1].is_blob() {
+        if args[1].text == "File" { return args[1].clone() }
+        return vm.form_data_make_file(args[1], "blob", line)?
+    }
+    Value { kind: Kind.String, text: vm.web_string(p, args[1], line, false)? }
+}
+
+priv fn Machine.form_data_append_raw(mut vm: Machine, index: u64, move key: str, value: Value, line: u64) fails { Issue } {
+    if vm.heap[index].items.len() >= 10000 {
+        fail Issue { line, message: "FormData entry limit exceeded" }
+    }
+    let cost = 128 + key.len() + value.text.len()
+    vm.charge(cost, line)?
+    if index < vm.prior_heap { vm.retained += cost }
+    vm.heap[index].keys.push(Value { kind: Kind.String, text: key })
+    vm.heap[index].items.push(value.clone())
+}
+
+fn Machine.form_data_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 2
+    defer { vm.depth -= 2 }
+    if !base.is_form_data() {
+        fail vm.node_error(line, "ERR_INVALID_THIS", "Illegal invocation")?
+    }
+    if name is "entries" | "values" | "keys" {
+        return vm.collection_method(base, name, [], line)?
+    }
+    if name == "forEach" {
+        if args.is_empty() || (!args[0].callable() && !(args[0].kind == Kind.Builtin && !host_object(args[0].text))) {
+            fail vm.node_error(line, "", "FormData.forEach: parameter 1 is not of type 'Function'.")?
+        }
+        vm.visit_pairs(p, base, args, line)?
+        return Value {}
+    }
+    let write = name is "append" | "set"
+    if args.is_empty() || (write && args.len() < 2) {
+        let expected = if write { "2 arguments" } else { "1 argument" }
+        let found = if args.is_empty() { "0" } else { "only 1" }
+        fail vm.node_error(line, "", "FormData.$name: $expected required, but $found found.")?
+    }
+    let index = base.index
+    let key = vm.web_string(p, args[0], line, false)?
+    if write {
+        let value = vm.form_data_entry_value(p, name, args, line)?
+        if name == "append" {
+            vm.form_data_append_raw(index, move key, value, line)?
+            return Value {}
+        }
+        let count = vm.heap[index].items.len()
+        vm.spend_steps(count + 1, line)?
+        let found = false
+        let out = 0u64
+        for i in 0..count {
+            if vm.heap[index].keys[i].text == key {
+                if found { continue }
+                found = true
+                let cost = 64 + value.text.len()
+                vm.charge(cost, line)?
+                if index < vm.prior_heap { vm.retained += cost }
+                vm.heap[index].items[i] = value.clone()
+            }
+            if out != i {
+                vm.heap[index].keys.swap(out, i)
+                vm.heap[index].items.swap(out, i)
+            }
+            out += 1
+        }
+        vm.heap[index].keys.truncate(out)
+        vm.heap[index].items.truncate(out)
+        if !found { vm.form_data_append_raw(index, move key, value, line)? }
+        return Value {}
+    }
+    let count = vm.heap[index].items.len()
+    vm.spend_steps(count + 1, line)?
+    if name == "delete" {
+        let out = 0u64
+        for i in 0..count {
+            if vm.heap[index].keys[i].text == key { continue }
+            if out != i {
+                vm.heap[index].keys.swap(out, i)
+                vm.heap[index].items.swap(out, i)
+            }
+            out += 1
+        }
+        vm.heap[index].keys.truncate(out)
+        vm.heap[index].items.truncate(out)
+        return Value {}
+    }
+    if name == "has" {
+        for i in 0..count {
+            if vm.heap[index].keys[i].text == key { return boolean(true) }
+        }
+        return boolean(false)
+    }
+    if name == "get" {
+        for i in 0..count {
+            if vm.heap[index].keys[i].text == key { return vm.heap[index].items[i].clone() }
+        }
+        return Value { kind: Kind.Null }
+    }
+    if name == "getAll" {
+        let items: Vec<Value> = []
+        for i in 0..count {
+            if vm.heap[index].keys[i].text == key {
+                vm.charge(64, line)?
+                items.push(vm.heap[index].items[i].clone())
+            }
+        }
+        return vm.record(Kind.Array, Record { items }, line)?
+    }
+    fail Issue { line, message: "Unsupported FormData method '$name'" }
+}
+
+priv fn normalize_crlf(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 13 {
+            out.push("\r\n")
+            if i + 1 < n && text.byte(i + 1) == 10 { i += 2 } else { i += 1 }
+        } else if b == 10 {
+            out.push("\r\n")
+            i += 1
+        } else {
+            let start = i
+            while i < n && text.byte(i) != 13 && text.byte(i) != 10 { i += 1 }
+            out.push(text[start..i])
+        }
+    }
+    out
+}
+
+priv fn escape_field_param(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 13 { out.push("%0D"); i += 1 }
+        else if b == 10 { out.push("%0A"); i += 1 }
+        else if b == '"' { out.push("%22"); i += 1 }
+        else {
+            let start = i
+            while i < n && text.byte(i) != 13 && text.byte(i) != 10 && text.byte(i) != '"' { i += 1 }
+            out.push(text[start..i])
+        }
+    }
+    out
+}
+
+priv fn unescape_field_param(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == '%' && i + 2 < n {
+            let b1 = text.byte(i + 1)
+            let b2 = text.byte(i + 2)
+            if b1 == '0' && (b2 is 'D' | 'd') { out.push("\r"); i += 3; continue }
+            if b1 == '0' && (b2 is 'A' | 'a') { out.push("\n"); i += 3; continue }
+            if b1 == '2' && b2 == '2' { out.push("\""); i += 3; continue }
+        }
+        let start = i
+        i += 1
+        while i < n && text.byte(i) != '%' { i += 1 }
+        out.push(text[start..i])
+    }
+    out
+}
+
+priv fn push_bytes_str(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn find_bytes(hay: Vec<u8>, from: u64, needle: Vec<u8>) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 { return .Some(from) }
+    if from + nlen > hlen { return .None }
+    let limit = hlen - nlen
+    let first = needle[0]
+    let i = from
+    while i <= limit {
+        if hay[i] == first {
+            let matched = for j in 1..nlen {
+                if hay[i + j] != needle[j] { break false }
+            } else { true }
+            if matched { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn form_data_boundary_collides(vm: Machine, data_index: u64, needle: Vec<u8>) -> bool {
+    let count = vm.heap[data_index].items.len()
+    for i in 0..count {
+        let item = vm.heap[data_index].items[i]
+        if item.is_blob() {
+            let v = vm.blob_view(item)
+            if find_bytes(vm.buffers[v.buffer].slice(v.start, v.start + v.size), 0, needle).is_some() {
+                return true
+            }
+        } else {
+            let raw: Vec<u8> = []
+            push_bytes_str(mut raw, normalize_crlf(item.text))
+            if find_bytes(raw, 0, needle).is_some() { return true }
+        }
+    }
+    false
+}
+
+fn Machine.form_data_serialize(mut vm: Machine, data: Value, line: u64) -> (Vec<u8>, str) fails { Issue } {
+    let index = data.index
+    let boundary = ""
+    while true {
+        vm.identity += 1
+        let candidate = "----bloodjsFormBoundary${vm.identity}"
+        let needle: Vec<u8> = []
+        push_bytes_str(mut needle, candidate)
+        if !form_data_boundary_collides(vm, index, needle) {
+            boundary = candidate
+            break
+        }
+    }
+    let out: Vec<u8> = []
+    let count = vm.heap[index].items.len()
+    vm.spend_steps(count + 1, line)?
+    for i in 0..count {
+        vm.tick(line)?
+        let raw_key = vm.heap[index].keys[i].text
+        let item = vm.heap[index].items[i]
+        let escaped_name = escape_field_param(normalize_crlf(raw_key))
+        push_bytes_str(mut out, "--$boundary\r\nContent-Disposition: form-data; name=\"$escaped_name\"")
+        if item.is_blob() {
+            let raw_fn = if item.text == "File" { vm.heap[item.index].items[2].text } else { "blob" }
+            let escaped_fn = escape_field_param(raw_fn)
+            let raw_type = vm.heap[item.index].items[1].text
+            let mime = if raw_type.is_empty() { "application/octet-stream" } else { raw_type }
+            push_bytes_str(mut out, "; filename=\"$escaped_fn\"\r\nContent-Type: $mime\r\n\r\n")
+            let v = vm.blob_view(item)
+            vm.charge(v.size + 128, line)?
+            vm.spend_steps(v.size, line)?
+            for j in 0..v.size { out.push(vm.buffers[v.buffer][v.start + j]) }
+        } else {
+            let body = normalize_crlf(item.text)
+            push_bytes_str(mut out, "\r\n\r\n")
+            vm.charge(body.len() + 128, line)?
+            vm.spend_steps(body.len(), line)?
+            push_bytes_str(mut out, body)
+        }
+        push_bytes_str(mut out, "\r\n")
+    }
+    push_bytes_str(mut out, "--$boundary--\r\n")
+    vm.charge(boundary.len() + 64, line)?
+    (out, "multipart/form-data; boundary=$boundary")
+}
+
+priv fn parse_param_value(raw: str, mut pos: u64) -> Option<str> {
+    let n = raw.len()
+    while pos < n && (raw.byte(pos) is ' ' | '\t') { pos += 1 }
+    if pos >= n { return .Some("") }
+    if raw.byte(pos) == '"' {
+        pos += 1
+        let out = ""
+        while pos < n {
+            let b = raw.byte(pos)
+            if b == '"' {
+                pos += 1
+                return .Some(out)
+            }
+            if b == '\\' && pos + 1 < n {
+                pos += 1
+                out.push(raw[pos..pos + 1])
+                pos += 1
+                continue
+            }
+            let start = pos
+            pos += 1
+            while pos < n && raw.byte(pos) != '"' && raw.byte(pos) != '\\' { pos += 1 }
+            out.push(raw[start..pos])
+        }
+        return .None
+    }
+    let start = pos
+    while pos < n && raw.byte(pos) != ';' { pos += 1 }
+    let end = pos
+    while end > start && (raw.byte(end - 1) is ' ' | '\t') { end -= 1 }
+    let out = ""
+    out.push(raw[start..end])
+    .Some(out)
+}
+
+priv fn find_byte_char(raw: str, ch: u8) -> Option<u64> {
+    for i in 0..raw.len() {
+        if raw.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn trim_lower_slice(raw: str, from: u64, to: u64) -> str {
+    let start = from
+    let end = to
+    while start < end && (raw.byte(start) is ' ' | '\t' | '\r' | '\n') { start += 1 }
+    while end > start && (raw.byte(end - 1) is ' ' | '\t' | '\r' | '\n') { end -= 1 }
+    let tmp = ""
+    tmp.push(raw[start..end])
+    std.text.ascii_lower_str(tmp)
+}
+
+priv fn parse_content_type_mime(raw: str) -> (str, str) {
+    let semi = find_byte_char(raw, ';')
+    let essence_end = match semi {
+        .Some(at) => at,
+        .None => raw.len(),
+    }
+    let essence = trim_lower_slice(raw, 0, essence_end)
+    if essence != "multipart/form-data" { return (essence, "") }
+    let .Some(start_pos) = semi else { return (essence, "") }
+    let pos = start_pos
+    let n = raw.len()
+    while pos < n {
+        if raw.byte(pos) == ';' { pos += 1; continue }
+        while pos < n && (raw.byte(pos) is ' ' | '\t') { pos += 1 }
+        let kstart = pos
+        while pos < n && raw.byte(pos) != '=' && raw.byte(pos) != ';' { pos += 1 }
+        let key = trim_lower_slice(raw, kstart, pos)
+        if pos >= n || raw.byte(pos) == ';' { continue }
+        pos += 1
+        let .Some(val) = parse_param_value(raw, mut pos) else { return (essence, "") }
+        while pos < n && raw.byte(pos) != ';' { pos += 1 }
+        if key == "boundary" {
+            if val.is_empty() || val.len() > 70 || val.contains("\r") || val.contains("\n") || val.contains("\0") {
+                return (essence, "")
+            }
+            return (essence, val)
+        }
+    }
+    (essence, "")
+}
+
+priv fn parse_disposition(raw: str) -> Option<(str, Option<str>)> {
+    let semi = find_byte_char(raw, ';')
+    let kind_end = match semi {
+        .Some(at) => at,
+        .None => raw.len(),
+    }
+    let kind = trim_lower_slice(raw, 0, kind_end)
+    if kind != "form-data" { return .None }
+    let .Some(start_pos) = semi else { return .None }
+    let pos = start_pos
+    let n = raw.len()
+    let name: Option<str> = .None
+    let filename: Option<str> = .None
+    while pos < n {
+        if raw.byte(pos) == ';' { pos += 1; continue }
+        while pos < n && (raw.byte(pos) is ' ' | '\t') { pos += 1 }
+        let kstart = pos
+        while pos < n && raw.byte(pos) != '=' && raw.byte(pos) != ';' { pos += 1 }
+        let key = trim_lower_slice(raw, kstart, pos)
+        if pos >= n || raw.byte(pos) == ';' { continue }
+        pos += 1
+        let val = parse_param_value(raw, mut pos)?
+        while pos < n && raw.byte(pos) != ';' { pos += 1 }
+        if key == "name" && name.is_none() { name = .Some(unescape_field_param(val)) }
+        else if key == "filename" && filename.is_none() { filename = .Some(unescape_field_param(val)) }
+    }
+    let field = name?
+    .Some((field, filename))
+}
+
+priv fn Machine.parse_multipart(mut vm: Machine, fd_index: u64, bytes: Vec<u8>, boundary: str, line: u64) needs { std.sys.Clock } fails { Issue } {
+    let dash: Vec<u8> = []
+    push_bytes_str(mut dash, "--$boundary")
+    let crlf_dash: Vec<u8> = []
+    push_bytes_str(mut crlf_dash, "\r\n--$boundary")
+    let crlf: Vec<u8> = [13, 10]
+    let total = bytes.len()
+    vm.spend_steps(total + 1, line)?
+    let pos = 0u64
+    let found_start = false
+    while pos < total {
+        let .Some(at) = find_bytes(bytes, pos, dash) else { break }
+        if at == 0 || (at >= 2 && bytes[at - 2] == 13 && bytes[at - 1] == 10) {
+            pos = at + dash.len()
+            found_start = true
+            break
+        }
+        pos = at + 1
+    }
+    if !found_start {
+        fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+    }
+    let saw_end = false
+    while pos <= total {
+        vm.tick(line)?
+        if pos + 2 <= total && bytes[pos] == '-' && bytes[pos + 1] == '-' {
+            saw_end = true
+            break
+        }
+        while pos < total && (bytes[pos] is ' ' | '\t') { pos += 1 }
+        if pos + 2 > total || bytes[pos] != 13 || bytes[pos + 1] != 10 {
+            fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+        }
+        pos += 2
+        let disp: Option<str> = .None
+        let part_type = ""
+        let header_done = false
+        while pos < total {
+            let .Some(eol) = find_bytes(bytes, pos, crlf) else {
+                fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+            }
+            if eol == pos {
+                pos += 2
+                header_done = true
+                break
+            }
+            let hline = std.text.from_utf8_lossy(bytes.slice(pos, eol).view_of())
+            pos = eol + 2
+            let .Some(colon) = find_byte_char(hline, ':') else {
+                fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+            }
+            let hname = trim_lower_slice(hline, 0, colon)
+            let vstart = colon + 1
+            let vend = hline.len()
+            while vstart < vend && (hline.byte(vstart) is ' ' | '\t') { vstart += 1 }
+            while vend > vstart && (hline.byte(vend - 1) is ' ' | '\t') { vend -= 1 }
+            let hval = ""
+            hval.push(hline[vstart..vend])
+            if hname == "content-disposition" { disp = .Some(hval) }
+            else if hname == "content-type" { part_type = hval }
+        }
+        if !header_done {
+            fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+        }
+        let .Some(raw_disp) = disp else {
+            fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+        }
+        let .Some(parsed_disp) = parse_disposition(raw_disp) else {
+            fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+        }
+        let .Some(next) = find_bytes(bytes, pos, crlf_dash) else {
+            fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+        }
+        let body_start = pos
+        let body_end = next
+        pos = next + crlf_dash.len()
+        if parsed_disp.1 is .Some(fname) {
+            let part_bytes = bytes.slice(body_start, body_end)
+            let size = part_bytes.len()
+            vm.charge(size + 128 + fname.len(), line)?
+            let buf_id = vm.buffers.len()
+            vm.buffers.push(move part_bytes)
+            let mime = if part_type.is_empty() { "text/plain" } else { std.text.ascii_lower_str(part_type) }
+            let ends: Vec<Value> = if size == 0 { [] } else { [Value { index: size, scope: 1 }] }
+            let file = vm.form_data_file_record(
+                ByteView { buffer: buf_id, start: 0, size },
+                move ends,
+                string(mime),
+                move fname,
+                vm.form_data_now_ms(),
+                line,
+            )?
+            vm.form_data_append_raw(fd_index, parsed_disp.0, file, line)?
+        } else {
+            let text = if body_end == body_start { "" } else {
+                std.text.from_utf8_lossy(bytes.slice(body_start, body_end).view_of())
+            }
+            vm.form_data_append_raw(fd_index, parsed_disp.0, Value { kind: Kind.String, text }, line)?
+        }
+    }
+    if !saw_end {
+        fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+    }
+}
+
+fn Machine.form_data_parse(mut vm: Machine, bytes: Vec<u8>, content_type: str, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
+    let parsed = parse_content_type_mime(content_type)
+    if parsed.0 == "application/x-www-form-urlencoded" {
+        let fd = vm.new_form_data([], line)?
+        if !bytes.is_empty() {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            vm.parse_query(fd.index, text, line)?
+        }
+        return fd
+    }
+    if parsed.0 == "multipart/form-data" {
+        if parsed.1.is_empty() {
+            fail vm.node_error(line, "", "Failed to parse body as FormData.")?
+        }
+        let fd = vm.new_form_data([], line)?
+        vm.parse_multipart(fd.index, bytes, parsed.1, line)?
+        return fd
+    }
+    fail vm.node_error(line, "", "Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\".")?
+}
+
+test "FormData operations, multipart round trip, and urlencoded parsing" {
+    provide { std.sys.Host } {
+    let vm = Machine {}
+    let p = Program {}
+    let fd = vm.new_form_data([], 1)?
+    assert fd.is_form_data()
+    let _ = vm.form_data_method(p, fd, "append", [string("q"), string("é\nx")], 2)?
+    let _ = vm.form_data_method(p, fd, "append", [string("q"), string("2")], 3)?
+    let _ = vm.form_data_method(p, fd, "append", [string("a\"b\nc"), string("v")], 4)?
+    assert vm.form_data_method(p, fd, "has", [string("q")], 5)?.truth()
+    assert !vm.form_data_method(p, fd, "has", [string("missing")], 6)?.truth()
+    assert vm.form_data_method(p, fd, "get", [string("missing")], 7)?.kind == Kind.Null
+    let all_q = vm.form_data_method(p, fd, "getAll", [string("q")], 8)?
+    assert vm.heap[all_q.index].items.len() == 2
+    assert vm.heap[all_q.index].items[0].text == "é\nx"
+    assert vm.heap[all_q.index].items[1].text == "2"
+
+    // Binary Blob appended with custom filename becomes File with exact bytes.
+    let bin: Vec<u8> = [0, 255, 13, 10, 128]
+    let buf_id = vm.buffers.len()
+    vm.buffers.push(move bin)
+    let blob = vm.form_data_file_record(
+        ByteView { buffer: buf_id, start: 0, size: 5 },
+        [Value { index: 5, scope: 1 }],
+        string("image/png"),
+        "a.png",
+        10.0,
+        9,
+    )?
+    blob.text = "Blob"
+    let _ = vm.form_data_method(p, fd, "append", [string("upload"), blob, string("renamed.png")], 10)?
+    let stored = vm.form_data_method(p, fd, "get", [string("upload")], 11)?
+    assert stored.text == "File"
+    assert vm.heap[stored.index].items[2].text == "renamed.png"
+    assert vm.heap[stored.index].items[1].text == "image/png"
+
+    // Multipart serialize + parse round trip preserves duplicates, CRLF, escaping, and binary bytes.
+    let wire = vm.form_data_serialize(fd, 12)?
+    assert wire.1.starts_with("multipart/form-data; boundary=")
+    let parsed = vm.form_data_parse(wire.0, wire.1, 13)?
+    let parsed_q = vm.form_data_method(p, parsed, "getAll", [string("q")], 14)?
+    assert vm.heap[parsed_q.index].items.len() == 2
+    assert vm.heap[parsed_q.index].items[0].text == "é\r\nx"
+    assert vm.heap[parsed_q.index].items[1].text == "2"
+    let parsed_esc = vm.form_data_method(p, parsed, "get", [string("a\"b\r\nc")], 15)?
+    assert parsed_esc.text == "v"
+    let parsed_file = vm.form_data_method(p, parsed, "get", [string("upload")], 16)?
+    assert parsed_file.text == "File"
+    assert vm.heap[parsed_file.index].items[2].text == "renamed.png"
+    assert vm.heap[parsed_file.index].items[1].text == "image/png"
+    let pv = vm.blob_view(parsed_file)
+    assert pv.size == 5
+    assert vm.buffers[pv.buffer][pv.start] == 0
+    assert vm.buffers[pv.buffer][pv.start + 1] == 255
+    assert vm.buffers[pv.buffer][pv.start + 2] == 13
+    assert vm.buffers[pv.buffer][pv.start + 3] == 10
+    assert vm.buffers[pv.buffer][pv.start + 4] == 128
+
+    // set replaces first match and removes duplicates; delete removes all matches.
+    let _ = vm.form_data_method(p, fd, "set", [string("q"), string("only")], 17)?
+    let only_q = vm.form_data_method(p, fd, "getAll", [string("q")], 18)?
+    assert vm.heap[only_q.index].items.len() == 1
+    assert vm.heap[only_q.index].items[0].text == "only"
+    let _ = vm.form_data_method(p, fd, "delete", [string("q")], 19)?
+    assert !vm.form_data_method(p, fd, "has", [string("q")], 20)?.truth()
+
+    // urlencoded parsing decodes '+' and replaces invalid UTF-8 / keeps invalid escapes.
+    let enc_bytes: Vec<u8> = []
+    push_bytes_str(mut enc_bytes, "name=one+two&name=%ff&escape=%zz")
+    let enc = vm.form_data_parse(enc_bytes, "application/x-www-form-urlencoded;charset=UTF-8", 21)?
+    let enc_names = vm.form_data_method(p, enc, "getAll", [string("name")], 22)?
+    assert vm.heap[enc_names.index].items.len() == 2
+    assert vm.heap[enc_names.index].items[0].text == "one two"
+    assert vm.heap[enc_names.index].items[1].text == "\u{FFFD}"
+    assert vm.form_data_method(p, enc, "get", [string("escape")], 23)?.text == "%zz"
+
+    // Invalid argument checks and invalid Content-Type / multipart throw TypeError.
+    let bad_append = try { let _ = vm.form_data_method(p, fd, "append", [string("x")], 24)?; false } catch {
+        Issue { thrown: true, .. } => true,
+        _ => ?,
+    }
+    assert bad_append
+    let bad_fn = try { let _ = vm.form_data_method(p, fd, "set", [string("x"), string("v"), string("f.txt")], 25)?; false } catch {
+        Issue { thrown: true, .. } => true,
+        _ => ?,
+    }
+    assert bad_fn
+    let bad_ct = try { let _ = vm.form_data_parse([], "text/plain", 26)?; false } catch {
+        Issue { thrown: true, .. } => true,
+        _ => ?,
+    }
+    assert bad_ct
+    let bad_mp = try { let _ = vm.form_data_parse([], "multipart/form-data", 27)?; false } catch {
+        Issue { thrown: true, .. } => true,
+        _ => ?,
+    }
+    assert bad_mp
+
+    // Empty FormData multipart round trip, Blob default filename/type, and quoted boundary.
+    let empty_fd = vm.new_form_data([], 28)?
+    let empty_wire = vm.form_data_serialize(empty_fd, 29)?
+    let empty_parsed = vm.form_data_parse(empty_wire.0, empty_wire.1, 30)?
+    assert vm.heap[empty_parsed.index].items.is_empty()
+    let raw_buf = vm.buffers.len()
+    vm.buffers.push([104, 105])
+    let plain_blob = vm.form_data_file_record(
+        ByteView { buffer: raw_buf, start: 0, size: 2 },
+        [Value { index: 2, scope: 1 }],
+        string(""),
+        "ignored",
+        0.0,
+        31,
+    )?
+    plain_blob.text = "Blob"
+    let _ = vm.form_data_method(p, empty_fd, "append", [string("b"), plain_blob], 32)?
+    let stored_blob = vm.form_data_method(p, empty_fd, "get", [string("b")], 33)?
+    assert stored_blob.text == "File"
+    assert vm.heap[stored_blob.index].items[2].text == "blob"
+    let blob_wire = vm.form_data_serialize(empty_fd, 34)?
+    let blob_parsed = vm.form_data_parse(blob_wire.0, blob_wire.1, 35)?
+    let parsed_blob = vm.form_data_method(p, blob_parsed, "get", [string("b")], 36)?
+    assert vm.heap[parsed_blob.index].items[1].text == "application/octet-stream"
+    assert vm.heap[parsed_blob.index].items[2].text == "blob"
+    assert form_data_member("append", 37)?.text == "FormData.prototype.append"
+    assert form_data_member("constructor", 38)?.text == "FormData"
+    }
+}

@@ -1,0 +1,168 @@
+namespace bloodjs
+
+// Ports are paired heap records. Their private slots hold the peer,
+// started/closed/ref flags, a dispatch flag and listener pairs. Keys
+// contain cloned, undelivered messages.
+priv fn Machine.new_port(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let data = Record { items: [Value {}, boolean(false), boolean(false), boolean(false), boolean(false)] }
+    data.offline_methods("MessagePort", ["postMessage", "on", "once", "off", "addEventListener", "removeEventListener",
+        "start", "close", "ref", "unref", "hasRef"])
+    vm.offline_object("MessagePort", move data, line)?
+}
+
+fn Machine.message_channel(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let a = vm.new_port(line)?
+    let b = vm.new_port(line)?
+    vm.heap[a.index].items[0] = b.clone()
+    vm.heap[b.index].items[0] = a.clone()
+    let data = Record {}
+    data.append_field("port1", a)
+    data.append_field("port2", b)
+    vm.offline_object("MessageChannel", move data, line)?
+}
+
+// Preserve graph identity and cycles without sharing mutable data between
+// the sender and listener. Never copy a host record's private slots.
+fn Machine.message_copy(mut vm: Machine, input: Value, mut seen: Map<u64, Value>, depth: u64, line: u64) -> Value fails { Issue } {
+    vm.tick(line)?
+    vm.charge(input.text.len(), line)?
+    if input.primitive() || input.kind == Kind.BigInt { return input.clone() }
+    if input.kind == Kind.Bytes { return vm.copy_bytes(input, line)? }
+    if !(input.kind is .Array | .Object) || input.text.starts_with("offline.") || vm.private_slot(input, "node.uncloneable").is_some() {
+        fail vm.node_error(line, "", "Value could not be cloned", "DataCloneError")?
+    }
+    if seen.get_cloned(input.index) is .Some(copy) { return copy }
+    if depth >= 96 { fail Issue { line, message: "Message nesting limit exceeded" } }
+    let copy = vm.record(input.kind, Record {}, line)?
+    seen.insert(input.index, copy.clone())
+    if input.kind == Kind.Array {
+        vm.charge(vm.heap[input.index].items.len() * 64, line)?
+        for i in 0..vm.heap[input.index].items.len() {
+            let item = vm.heap[input.index].items[i].clone()
+            let child = vm.message_copy(item, mut seen, depth + 1, line)?
+            vm.heap[copy.index].items.push(child)
+        }
+    }
+    for i in 0..vm.heap[input.index].properties.len() {
+        let field = vm.heap[input.index].properties[i].clone()
+        if !field.enumerable || symbol_key(field.name) { continue }
+        if field.accessor { fail Issue { line, message: "Message accessors are unsupported" } }
+        vm.charge(96 + field.name.len(), line)?
+        let child = vm.message_copy(field.value, mut seen, depth + 1, line)?
+        vm.heap[copy.index].append_field(field.name, child)
+    }
+    copy
+}
+
+priv fn Machine.port_schedule(mut vm: Machine, p: Program, id: u64, line: u64) fails { Issue } {
+    let slots = vm.heap[id].items
+    if !slots[1].truth() || slots[2].truth() || slots[4].truth() || vm.heap[id].keys.is_empty() { return }
+    if !vm.bun.running { vm.start_host_jobs(line)? }
+    let job = Value { kind: Kind.Builtin, text: "promise.offline.message", index: id }
+    let _ = vm.bun_timer(p, "bun.setImmediate", [job], line)?
+    vm.heap[id].items[4] = boolean(true)
+}
+
+priv fn Machine.port_remove(mut vm: Machine, id: u64, callback: Value, event: bool, line: u64) fails { Issue } {
+    let i = 5u64
+    vm.spend_steps(vm.heap[id].items.len(), line)?
+    while i < vm.heap[id].items.len() {
+        if vm.heap[id].items[i].same(callback, false) && (vm.heap[id].items[i + 1].text == "event") == event {
+            let _ = vm.heap[id].items.remove(i) ?? return
+            let _ = vm.heap[id].items.remove(i) ?? return
+            if vm.heap[id].items.len() == 5 { vm.heap[id].items[3] = boolean(false) }
+            return
+        }
+        i += 2
+    }
+}
+
+priv fn Machine.port_dispatch(mut vm: Machine, p: Program, id: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.heap[id].items[4] = boolean(false)
+    if vm.heap[id].items[2].truth() { return }
+    vm.spend_steps(vm.heap[id].keys.len(), line)?
+    let message = vm.heap[id].keys.remove(0) ?? return
+    let port = Value { kind: Kind.Object, text: "offline.MessagePort", index: id }
+    let count = vm.heap[id].items.len()
+    vm.charge(count * 72, line)?
+    let listeners = vm.heap[id].items.slice(5, count)
+    let i = 0u64
+    while i < listeners.len() {
+        let fn_value = listeners[i]
+        let mode = listeners[i + 1].text
+        if mode == "once" { vm.port_remove(id, fn_value, false, line)? }
+        let arg = if mode == "event" {
+            let data = Record {}
+            data.append_field("data", message.clone())
+            data.append_field("type", string("message"))
+            data.append_field("target", port.clone())
+            vm.record(Kind.Object, move data, line)?
+        } else { message.clone() }
+        let _ = vm.call(p, fn_value, [arg], line, false, port)?
+        i += 2
+    }
+    vm.port_schedule(p, id, line)?
+}
+
+fn Machine.port_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.text == "promise.offline.message" { vm.port_dispatch(p, target.index, line)?; return Value {} }
+    if base.kind != Kind.Object || base.text != "offline.MessagePort" { fail vm.node_error(line, "", "Invalid MessagePort receiver")? }
+    let id = base.index
+    let method = target.text
+    if method.ends_with(".hasRef") { return vm.heap[id].items[3].clone() }
+    if method.ends_with(".close") {
+        vm.heap[id].items[2] = boolean(true)
+        vm.heap[id].items[3] = boolean(false)
+        vm.heap[id].keys.clear()
+        return Value {}
+    }
+    if method.ends_with(".postMessage") {
+        if args.is_empty() { fail vm.node_error(line, "", "Message argument required")? }
+        if args.len() > 1 && !args[1].nullish() && !(args[1].kind == Kind.Array && vm.heap[args[1].index].items.is_empty()) {
+            fail Issue { line, message: "Message transfers are unsupported offline" }
+        }
+        let seen = Map.new<u64, Value>()
+        let value = vm.message_copy(args[0], mut seen, 0, line)?
+        let other = vm.heap[id].items[0].index
+        if !vm.heap[id].items[2].truth() && !vm.heap[other].items[2].truth() {
+            vm.charge(72, line)?
+            if other < vm.prior_heap { vm.escaped = true }
+            vm.heap[other].keys.push(value)
+            vm.port_schedule(p, other, line)?
+        }
+        return Value {}
+    }
+    if method.ends_with(".ref") || method.ends_with(".unref") {
+        vm.heap[id].items[3] = boolean(method.ends_with(".ref") && !vm.heap[id].items[2].truth())
+        return Value {}
+    }
+    if method.ends_with(".start") {
+        vm.heap[id].items[1] = boolean(true)
+        vm.port_schedule(p, id, line)?
+        return Value {}
+    }
+    if args.len() < 2 || args[0].text != "message" || !args[1].host_callable() {
+        fail vm.node_error(line, "", "Expected a message listener")?
+    }
+    let event = method.ends_with("EventListener")
+    if method.ends_with(".off") || method.ends_with(".removeEventListener") {
+        vm.port_remove(id, args[1], event, line)?
+    } else {
+        if event {
+            let at = 5u64
+            while at < vm.heap[id].items.len() {
+                vm.tick(line)?
+                if vm.heap[id].items[at].same(args[1], false) && vm.heap[id].items[at + 1].text == "event" { return Value {} }
+                at += 2
+            }
+        }
+        vm.charge(144, line)?
+        if id < vm.prior_heap { vm.escaped = true }
+        vm.heap[id].items.push(args[1].clone())
+        vm.heap[id].items.push(string(if event { "event" } else if method.ends_with(".once") { "once" } else { "on" }))
+        vm.heap[id].items[1] = boolean(true)
+        vm.heap[id].items[3] = boolean(true)
+        vm.port_schedule(p, id, line)?
+    }
+    if event { Value {} } else { base.clone() }
+}

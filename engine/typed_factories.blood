@@ -1,0 +1,118 @@
+namespace bloodjs
+
+// %TypedArray%.from and .of are shared functions. The receiver at the call
+// site, including in a borrowed call, determines the result's element type.
+fn Value.typed_array_factory(v: Value) -> bool {
+    v.kind == Kind.Builtin && (v.text is "TypedArray.from" | "TypedArray.of")
+}
+
+priv fn factory_constructor(p: Program, ctor: Value) -> bool {
+    if ctor.kind == Kind.Class { return true }
+    if ctor.kind == Kind.Function {
+        let n = p.nodes[ctor.index]
+        return (n.op is "fn" | "function") && !n.asynchronous() && !n.generator() && ctor.text != "bound"
+    }
+    ctor.kind == Kind.Builtin && (multibyte_array_kind(ctor.text).is_some() || (ctor.text is "Array" | "Object"))
+}
+
+priv fn Machine.factory_result(mut vm: Machine, p: Program, ctor: Value, count: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let size = number(count.to_f64())
+    if ctor.kind == Kind.Builtin {
+        if multibyte_array_kind(ctor.text).is_some() {
+            return vm.new_bytes(ctor.text, [size], line)?
+        }
+    } else {
+        let result = vm.construct_value(p, ctor, [size], line)?
+        if result.typed_array() && vm.typed_length(result) >= count { return result }
+    }
+    fail vm.node_error(line, "", "Expected a typed array of sufficient length")?
+}
+
+// GetIterator caches next. Each result's done getter runs before value, and
+// no mapper or element conversion runs until the iterator has completed.
+priv fn Machine.factory_iterator(mut vm: Machine, p: Program, iterator: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if iterator.kind == Kind.Iterator { return vm.array_from(p, [iterator.clone()], line)? }
+    if !(iterator.kind is .Object | .Function) { fail vm.node_error(line, "", "Invalid iterator")? }
+    let next = vm.read_member(p, iterator, "next", line)?
+    if !next.array_callback() { fail vm.node_error(line, "", "Expected a callable iterator next")? }
+    let list = vm.data_array(0, line)?
+    while true {
+        vm.tick(line)?
+        let step = vm.call(p, next, [], line, false, iterator)?
+        if !(step.kind is .Object | .Function) { fail vm.node_error(line, "", "Invalid iterator result")? }
+        if vm.read_member(p, step, "done", line)?.truth() { break }
+        let item = vm.read_member(p, step, "value", line)?
+        vm.charge(64, line)?
+        vm.heap[list.index].items.push(item)
+    }
+    list
+}
+
+fn Machine.typed_source(mut vm: Machine, p: Program, input: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if input.kind is .Object | .Function {
+        // A constructor can reenter through Symbol.iterator or next().
+        if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 2
+        defer { vm.depth -= 2 }
+        let method = vm.read_member(p, input, iterator_symbol().property_key(line)?, line)?
+        if method.nullish() { return input.clone() }
+        if !method.array_callback() { fail vm.node_error(line, "", "Expected a callable Symbol.iterator")? }
+        let iterator = vm.call(p, method, [], line, false, input)?
+        return vm.factory_iterator(p, iterator, line)?
+    }
+    // Keep typed snapshots in their original element width. A mapper can
+    // overwrite the original buffer before its later elements are visited.
+    if input.byte_instance() && vm.class_iterator(p, input, line)? is .Some(iter) { return vm.array_from(p, [iter], line)? }
+    if input.kind == Kind.Bytes { return vm.copy_bytes(input, line)? }
+    if input.typed_array() { return vm.new_multibyte_array(p, input.kind, [input.clone()], line)? }
+    if input.kind == Kind.String || input.collection_iterable() {
+        return vm.array_from(p, [input.clone()], line)?
+    }
+    input.clone()
+}
+
+fn Machine.typed_factory(mut vm: Machine, p: Program, method: Value, ctor: Value, args: Vec<Value>, first: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 2
+    defer { vm.depth -= 2 }
+    if !factory_constructor(p, ctor) { fail vm.node_error(line, "", "Expected a typed array constructor")? }
+    if method.text == "TypedArray.of" {
+        let result = vm.factory_result(p, ctor, args.len() - first, line)?
+        for i in first..args.len() {
+            vm.tick(line)?
+            vm.write_element(p, result, i - first, args[i], line)?
+        }
+        return result
+    }
+    let mapped = args.len() > first + 1 && args[first + 1].kind != Kind.Undefined
+    if mapped && !args[first + 1].array_callback() { fail vm.node_error(line, "", "Expected a callable typed array mapper")? }
+    if args.len() <= first || args[first].nullish() { fail vm.node_error(line, "", "Expected a typed array source")? }
+    let input = args[first]
+    // Without a mapper or user constructor the regular constructor already
+    // snapshots arrays when coercion can reenter JS. Primitive lengths and
+    // ArrayBuffers, however, have different semantics in .from().
+    if !mapped && ctor.kind == Kind.Builtin && !input.byte_instance() && multibyte_array_kind(ctor.text) is .Some(kind) &&
+        (input.kind == Kind.Array || (input.typed_array() && input.kind.big_elements() == kind.big_elements())) {
+        return vm.new_multibyte_array(p, kind, [input.clone()], line)?
+    }
+    let source = vm.typed_source(p, input, line)?
+    let count = vm.array_like_length(p, source, line)?
+    let result = vm.factory_result(p, ctor, count, line)?
+    let receiver = if args.len() > first + 2 { args[first + 2].clone() } else { Value {} }
+    let params: Vec<Value> = [Value {}, Value {}]
+    for i in 0..count {
+        vm.tick(line)?
+        // For array-like objects only length is captured. Read each property
+        // after the previous mapper and numeric conversion have completed.
+        let item = if source.kind == Kind.Array { vm.heap[source.index].items[i].element() }
+            else if source.typed_array() { vm.typed_value(source, i) }
+            else { vm.read_member(p, source, "$i", line)? }
+        let value = if mapped {
+            params[0] = item
+            params[1] = number(i.to_f64())
+            vm.call(p, args[first + 1], params, line, false, receiver)?
+        } else { item }
+        vm.write_element(p, result, i, value, line)?
+    }
+    result
+}

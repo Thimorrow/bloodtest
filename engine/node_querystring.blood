@@ -1,0 +1,298 @@
+namespace bloodjs
+
+fn query_source(source: str) -> bool { source is "querystring" | "node:querystring" }
+
+fn query_binding(name: str) -> Option<str> {
+    match name {
+        "*" | "default" => .Some("node.querystring"),
+        "decode" | "parse" => .Some("node.querystring.parse"),
+        "encode" | "stringify" => .Some("node.querystring.stringify"),
+        "escape" | "unescape" | "unescapeBuffer" => .Some("node.querystring.$name"),
+        _ => .None,
+    }
+}
+
+// One module per VM. Both spellings of require return the default export,
+// while the ESM namespace also contains the named bindings in sorted order.
+fn Machine.query_module(mut vm: Machine, star: bool, line: u64) -> Value fails { Issue } {
+    if vm.query_namespace == std.u64.MAX {
+        let data = Record {}
+        for key in ["unescapeBuffer", "unescape", "escape", "stringify", "encode", "parse", "decode"] {
+            if query_binding(key) is .Some(name) { data.append_field(key, builtin(name)) }
+        }
+        let api = vm.record(Kind.Object, move data, line)?
+        let exports = Record {}
+        for key in ["decode", "default", "encode", "escape", "parse", "stringify", "unescape", "unescapeBuffer"] {
+            exports.append_field(key, if key == "default" { api.clone() } else { vm.member(api, key, line)? })
+        }
+        vm.query_namespace = vm.record(Kind.Namespace, move exports, line)?.index
+        if vm.prior_scopes != 0 { vm.escaped = true }
+    }
+    let ns = Value { kind: Kind.Namespace, index: vm.query_namespace }
+    if star { ns } else { vm.namespace_member(ns, "default", line)? }
+}
+
+fn query_function_member(name: str, key: str) -> Value {
+    if key == "length" {
+        return number(match name {
+            "node.querystring.escape" => 1.0,
+            "node.querystring.unescape" | "node.querystring.unescapeBuffer" => 2.0,
+            _ => 4.0,
+        })
+    }
+    if key != "name" { return Value {} }
+    if name == "node.querystring.escape" { return string("qsEscape") }
+    if name == "node.querystring.unescape" { return string("qsUnescape") }
+    string(name["node.querystring.".len()..name.len()].clone())
+}
+
+// The tolerant byte decoder operates on UTF-16 code units. Unescaped units
+// contribute their low byte, even when a percent escape elsewhere is bad.
+priv fn Machine.query_bytes(mut vm: Machine, text: str, spaces: bool, line: u64) -> Vec<u8> fails { Issue } {
+    vm.spend_steps(text.len(), line)?
+    vm.charge(3 * text.len(), line)?
+    let units = std.utf16.utf8_to_utf16(text)
+    let out = Vec.with_capacity<u8>(units.len())
+    let i = 0u64
+    while i < units.len() {
+        let unit = units[i]
+        i += 1
+        if unit == 37 && i + 1 < units.len() && units[i] < 128 && units[i + 1] < 128 &&
+            std.enc.hex_nibble(units[i].to_u8()) is .Some(high) &&
+            std.enc.hex_nibble(units[i + 1].to_u8()) is .Some(low) {
+            out.push((high << 4) | low)
+            i += 2
+        } else if spaces && unit == 43 { out.push(' ') }
+        else { out.push((unit & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn Machine.query_unescape(mut vm: Machine, text: str, spaces: bool, line: u64) -> Value fails { Issue } {
+    vm.spend_steps(text.len(), line)?
+    vm.charge(text.len() * 2, line)?
+    let decoded = try { decode_uri(text, false)? } catch {
+        std.Malformed { .. } => {
+            let bytes = vm.query_bytes(text, spaces, line)?
+            vm.charge(3 * bytes.len(), line)?
+            std.text.from_utf8_lossy(bytes.view_of())
+        },
+    }
+    Value { kind: Kind.String, text: decoded }
+}
+
+priv fn Machine.query_escape(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
+    vm.spend_steps(text.len(), line)?
+    vm.charge(3 * text.len(), line)?
+    Value { kind: Kind.String, text: encode_uri(text, false) }
+}
+
+priv fn Machine.query_option(mut vm: Machine, p: Program, options: Value, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if options.kind == Kind.Array && vm.heap[options.index].property(name).is_none() { return Value {} }
+    if !(options.kind is .Object | .Namespace | .Array | .Function) { return Value {} }
+    vm.read_member(p, options, name, line)?
+}
+
+priv fn Machine.query_codec(mut vm: Machine, p: Program, options: Value, decode: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = if decode { "decodeURIComponent" } else { "encodeURIComponent" }
+    let candidate = vm.query_option(p, options, name, line)?
+    if !candidate.callable() && !(candidate.kind == Kind.Builtin && !host_object(candidate.text)) { return Value {} }
+    let codec = vm.query_option(p, options, name, line)?
+    if codec.kind == Kind.Builtin && codec.text == (if decode { "node.querystring.unescape" } else { "node.querystring.escape" }) { return Value {} }
+    codec
+}
+
+priv struct QueryPart { units: Vec<u16> = [], encoded: bool = false }
+
+priv fn Machine.query_decode(mut vm: Machine, p: Program, part: QueryPart, codec: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if part.units.is_empty() { return string("") }
+    vm.charge(3 * part.units.len(), line)?
+    let raw = std.utf16.utf16_to_utf8_strict(part.units.view_of()) ?? fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" }
+    if codec.kind != Kind.Undefined {
+        try { return vm.call(p, codec, [string(raw)], line)? } catch {
+            // Node retries thrown decoder errors with the tolerant decoder.
+            // Capability and resource failures are always final.
+            Issue { thrown: true, .. } => return vm.query_unescape(raw, true, line)?,
+            _ => ?,
+        }
+    } else if !part.encoded { return Value { kind: Kind.String, text: raw } }
+    vm.query_unescape(raw, false, line)?
+}
+
+priv fn Machine.query_pair(mut vm: Machine, p: Program, mut result: Record, key: QueryPart, value: QueryPart, codec: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let decoded = vm.query_decode(p, key, codec, line)?
+    let item = vm.query_decode(p, value, codec, line)?
+    let name = if decoded.kind is .String | .Symbol { decoded.property_key(line)? }
+        else { string_key(vm.implicit_text(p, decoded, line)?) }
+    vm.charge(name.len() + item.text.len() + 64, line)?
+    if result.property(name) is .Some(at) {
+        let old = result.properties[at].value
+        if old.kind == Kind.Null { fail vm.node_error(line, "", "Cannot read properties of null (reading 'pop')")? }
+        if old.kind == Kind.Array {
+            // A custom decoder may have returned an existing JS array.
+            let index = vm.heap[old.index].items.len()
+            vm.write_ref(Reference { name: "$index", receiver: .Some(old.clone()) }, item, 0, line)?
+        } else if old.kind == Kind.Undefined { result.properties[at].value = item }
+        else {
+            let pair = vm.record(Kind.Array, Record { items: [old.clone(), item] }, line)?
+            result.properties[at].value = pair
+        }
+    } else { result.append_field(name, item) }
+}
+
+priv fn Machine.query_parse(mut vm: Machine, p: Program, text: str, sep: str, eq: str, options: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let count = 1000.0
+    if vm.query_option(p, options, "maxKeys", line)?.kind == Kind.Number {
+        let limit = vm.query_option(p, options, "maxKeys", line)?
+        count = if limit.numeric(line)? > 0.0 { vm.query_option(p, options, "maxKeys", line)?.numeric(line)? } else { -1.0 }
+    }
+    let decoder = vm.query_codec(p, options, true, line)?
+    let result = Record {}
+    // Compare JS code units, not UTF-8 prefixes shared by different delimiters.
+    let size = text.len() + sep.len() + eq.len()
+    vm.spend_steps(size, line)?
+    vm.charge(2 * size, line)?
+    let units = std.utf16.utf8_to_utf16(text)
+    let delimiter = std.utf16.utf8_to_utf16(sep)
+    let assign = std.utf16.utf8_to_utf16(eq)
+    let key = QueryPart {}
+    let part = QueryPart {}
+    let split = false
+    let separator = 0u64
+    let equals = 0u64
+    let hex = 0u64
+    let value_encoded = false
+    for i in 0..units.len() + 1 {
+        if i < units.len() {
+            let c = units[i]
+            vm.charge(2, line)?
+            if !delimiter.is_empty() && c == delimiter[separator] {
+                part.units.push(c)
+                separator += 1
+                if separator < delimiter.len() { continue }
+                part.units.truncate(part.units.len() - delimiter.len())
+            } else {
+                separator = 0
+                if !split && !assign.is_empty() && c == assign[equals] {
+                    part.units.push(c)
+                    equals += 1
+                    if equals == assign.len() {
+                        part.units.truncate(part.units.len() - assign.len())
+                        key = move part
+                        part = QueryPart { encoded: value_encoded }
+                        split = true
+                        hex = 0
+                    }
+                    continue
+                }
+                equals = 0
+                if c == 43 {
+                    if decoder.kind == Kind.Undefined { part.units.push(32) }
+                    else {
+                        vm.charge(4, line)?
+                        part.units.push(37)
+                        part.units.push(50)
+                        part.units.push(48)
+                    }
+                    if !split && !part.encoded { hex = 0 }
+                    continue
+                }
+                part.units.push(c)
+                // Once a complete escape marks a key, Node scans subsequent
+                // escapes for the value, even before the equals delimiter.
+                if c == 37 { hex = 1 }
+                else if hex > 0 && c < 128 && std.enc.hex_nibble(c.to_u8()).is_some() {
+                    hex += 1
+                    if hex == 3 {
+                        if part.encoded { value_encoded = true }
+                        else { part.encoded = true }
+                    }
+                } else { hex = 0 }
+                continue
+            }
+        }
+        if split { vm.query_pair(p, mut result, key, part, decoder, line)? }
+        else if !part.units.is_empty() { vm.query_pair(p, mut result, part, QueryPart {}, decoder, line)? }
+        // Empty fields also consume a maxKeys slot.
+        count -= 1.0
+        if count == 0.0 { break }
+        key = QueryPart {}
+        part = QueryPart {}
+        split = false
+        separator = 0
+        equals = 0
+        hex = 0
+        value_encoded = false
+    }
+    vm.dictionary(move result, line)?
+}
+
+priv fn Machine.query_encode(mut vm: Machine, p: Program, input: Value, encoder: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let text = if (input.kind is .String | .Boolean | .BigInt) || (input.kind == Kind.Number && input.number.is_finite()) {
+        input.display()
+    } else { "" }
+    if encoder.kind == Kind.Undefined { return vm.query_escape(text, line)?.text }
+    let encoded = vm.call(p, encoder, [string(text)], line)?
+    vm.implicit_text(p, encoded, line)?
+}
+
+priv fn Machine.query_stringify(mut vm: Machine, p: Program, input: Value, sep: str, eq: str, options: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let encoder = vm.query_codec(p, options, false, line)?
+    if !(input.kind is .Object | .Namespace | .Array | .Bytes) { return string("") }
+    let keys = vm.object_api("Object.keys", [input.clone()], line)?
+    let output = ""
+    for i in 0..vm.heap[keys.index].items.len() {
+        let key = vm.heap[keys.index].items[i].clone()
+        let value = vm.read_member(p, input, string_key(key.text), line)?
+        let label = vm.query_encode(p, key, encoder, line)?
+        let count = if value.kind == Kind.Array { vm.heap[value.index].items.len() } else { 1u64 }
+        for j in 0..count {
+            vm.tick(line)?
+            let part = if value.kind == Kind.Array {
+                let item = vm.read_member(p, value, "$j", line)?
+                vm.query_encode(p, item, encoder, line)?
+            } else { vm.query_encode(p, value, encoder, line)? }
+            let separate = j != 0 || !output.is_empty()
+            vm.charge(label.len() + eq.len() + part.len() + (if separate { sep.len() } else { 0 }), line)?
+            if separate { output.push(sep) }
+            output.push(label)
+            output.push(eq)
+            output.push(part)
+        }
+    }
+    Value { kind: Kind.String, text: output }
+}
+
+fn Machine.query_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // User codecs, option getters and conversions can call querystring again.
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    let input = if args.is_empty() { Value {} } else { args[0].clone() }
+    let spaces = args.len() > 1 && args[1].truth()
+    if name == "node.querystring.unescapeBuffer" {
+        if input.kind != Kind.String {
+            fail vm.node_error(line, if input.nullish() { "" } else { "ERR_INVALID_ARG_TYPE" }, "Expected a string")?
+        }
+        let bytes = vm.query_bytes(input.text, spaces, line)?
+        let result = vm.owned_bytes(move bytes, line)?
+        result.text = "Buffer"
+        return result
+    }
+    if name is "node.querystring.escape" | "node.querystring.unescape" {
+        if input.kind == Kind.Symbol && name == "node.querystring.unescape" {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string")?
+        }
+        let text = if input.is_buffer() { vm.buffer_string(vm.views[input.index], [], line)?.text }
+            else { vm.implicit_text(p, input, line)? }
+        if name == "node.querystring.escape" { return vm.query_escape(text, line)? }
+        return vm.query_unescape(text, spaces, line)?
+    }
+    let parse = name == "node.querystring.parse"
+    if parse && (input.kind != Kind.String || input.text.is_empty()) { return vm.dictionary(Record {}, line)? }
+    let sep = if spaces { vm.implicit_text(p, args[1], line)? } else { "&" }
+    let eq = if args.len() > 2 && args[2].truth() { vm.implicit_text(p, args[2], line)? } else { "=" }
+    let options = if args.len() > 3 { args[3].clone() } else { Value {} }
+    if parse { return vm.query_parse(p, input.text, sep, eq, options, line)? }
+    vm.query_stringify(p, input, sep, eq, options, line)?
+}

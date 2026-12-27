@@ -1,0 +1,224 @@
+namespace bloodjs
+
+fn node_callable(value: Value) -> bool {
+    value.callable() || value.kind == Kind.Class || (value.kind == Kind.Builtin && !host_object(value.text))
+}
+
+priv fn Machine.promisify_tag(mut vm: Machine, index: u64, function: Value, line: u64) fails { Issue } {
+    let descriptor = Record {}
+    descriptor.append_field("value", function.clone())
+    descriptor.append_field("configurable", boolean(true))
+    descriptor.append_field("enumerable", boolean(false))
+    descriptor.append_field("writable", boolean(false))
+    let desc = vm.record(Kind.Object, move descriptor, line)?
+    let key = vm.promisify_custom.property_key(line)?
+    vm.define_property(index, key, desc, line)?
+}
+
+// Copy descriptors, never evaluate ordinary getters while wrapping. The
+// underlying callable and any bound arguments stay outside the JS keys.
+priv fn Machine.promisify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || !node_callable(args[0]) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"original\" argument must be of type function")?
+    }
+    // A custom getter may call promisify again before returning.
+    if vm.depth >= vm.depth_limit(148) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    let step = if vm.large { 2u64 } else { 12u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    let original = args[0]
+    let key = vm.promisify_custom.property_key(line)?
+    let data = Record { items: [original.clone()] }
+    if original.kind == Kind.Function || original.kind == Kind.Class || original.promisified() {
+        let custom = vm.read_member(p, original, key, line)?
+        if custom.truth() {
+            if !node_callable(custom) {
+                fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"util.promisify.custom\" property must be of type function")?
+            }
+            if !vm.testing || vm.collecting { vm.start_host_jobs(line)? }
+            if custom.kind == Kind.Function {
+                let index = vm.function_object(p, custom, line)?
+                vm.promisify_tag(index, custom, line)?
+            } else if custom.kind == Kind.Class { vm.promisify_tag(custom.index, custom, line)? }
+            return custom
+        }
+        let source = if original.kind == Kind.Function { vm.function_object(p, original, line)? } else { original.index }
+        vm.spend_steps(vm.heap[source].properties.len(), line)?
+        for prop in vm.heap[source].properties {
+            vm.charge(prop.name.len() + prop.value.text.len(), line)?
+            data.append_field(prop.name, Value {})
+            data.properties[data.properties.len()-1] = prop.clone()
+        }
+    } else if original.kind == Kind.Builtin {
+        if original.text is "bun.setTimeout" | "bun.setImmediate" | "node.promisify.timeout" | "node.promisify.immediate" {
+            return vm.member(original, key, line)?
+        }
+        if original.text.starts_with("node.fscb.") || (original.text is "bun.queueMicrotask" | "bun.nextTick") {
+            let prefix = if original.text.starts_with("bun.") { 4u64 } else { 10u64 }
+            let name = original.text[prefix..original.text.len()].clone()
+            let length = match name {
+                "stat" | "lstat" | "queueMicrotask" | "nextTick" => 1.0,
+                "unlink" => 2.0,
+                "writeFile" | "appendFile" => 4.0,
+                _ => 3.0,
+            }
+            data.properties.push(Property { name: "length", value: number(length), writable: false, enumerable: false })
+            data.properties.push(Property { name: "name", value: string(name), writable: false, enumerable: false })
+        }
+    }
+    let wrapper = vm.record(Kind.Builtin, move data, line)?
+    wrapper.text = "node.promisified"
+    if vm.heap[wrapper.index].property(key).is_none() { vm.promisify_tag(wrapper.index, wrapper, line)? }
+    wrapper
+}
+
+fn Value.promisified(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "node.promisified" }
+
+// A custom implementation retains its function identity. Only functions
+// carrying the self-reference are opted into host promise handling.
+fn Machine.custom_promisifier(vm: Machine, value: Value, line: u64) -> bool fails { Issue } {
+    if value.kind != Kind.Function { return false }
+    let index = vm.functions.lookup(value.number.to_u64()) ?? return false
+    let at = vm.heap[index].property(vm.promisify_custom.property_key(line)?) ?? return false
+    vm.heap[index].properties[at].value.same(value, true)
+}
+
+fn Machine.promisified_member(vm: Machine, base: Value, key: str) -> Value {
+    if vm.heap[base.index].property(key) is .Some(i) { return vm.heap[base.index].properties[i].read_value() }
+    if key is "call" | "apply" | "bind" { return builtin("node.promisify.$key") }
+    Value {}
+}
+
+priv fn callback_cost(args: Vec<Value>) -> u64 {
+    let cost = 72 * args.len()
+    for arg in args { cost += arg.text.len() }
+    cost
+}
+
+priv fn Machine.promisified_call(mut vm: Machine, p: Program, target: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.start_host_jobs(line)?
+    if vm.depth >= vm.depth_limit(152) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    let step = if vm.large { 2u64 } else { 8u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    let pending = vm.host_pending(line)?
+    let count = vm.heap[target.index].items.len()
+    let owner = if count > 1 { vm.heap[target.index].items[1].clone() } else { receiver.clone() }
+    let original = vm.heap[target.index].items[0].clone()
+    let cost = callback_cost(vm.heap[target.index].items) + callback_cost(args)
+    vm.charge(cost, line)?
+    vm.spend_steps(count + args.len(), line)?
+    let params: Vec<Value> = []
+    if count > 2 { params = vm.heap[target.index].items.slice(2, count) }
+    for arg in args { params.push(arg.clone()) }
+    params.push(Value { kind: Kind.Builtin, text: "promise.promisify", index: pending.index })
+    // Only the appended callback can fulfill this promise. A synchronous
+    // throw competes with it for the same once-only resolver.
+    try { let _ = vm.call(p, original, params, line, false, owner)? } catch {
+        Issue { thrown: true, value, message, .. } => vm.bun_settle(p, pending.index, value ?? string(message), true, line)?,
+        _ => ?,
+    }
+    pending
+}
+
+fn Machine.promisify_call(mut vm: Machine, p: Program, target: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text
+    if name == "node.promisify" { return vm.promisify(p, args, line)? }
+    if name == "node.promisified" { return vm.promisified_call(p, target, receiver, args, line)? }
+    if name == "promise.promisify" {
+        let rejected = !args.is_empty() && args[0].truth()
+        let value = if rejected { args[0].clone() } else if args.len() > 1 { args[1].clone() } else { Value {} }
+        vm.bun_settle(p, target.index, value, rejected, line)?
+        return Value {}
+    }
+    if name is "node.promisify.timeout" | "node.promisify.immediate" {
+        vm.start_host_jobs(line)?
+        let timer = name == "node.promisify.timeout"
+        let at = if timer { 1u64 } else { 0u64 }
+        if args.len() > at + 1 { fail Issue { line, message: "Unsupported promisified timer options" } }
+        let promise = vm.host_pending(line)?
+        let params: Vec<Value> = [Value { kind: Kind.Builtin, text: "bun.fulfill", index: promise.index }]
+        if timer { params.push(if args.is_empty() { number(1.0) } else { args[0].clone() }) }
+        if args.len() > at { params.push(args[at].clone()) }
+        let _ = vm.bun_timer(p, if timer { "bun.setTimeout" } else { "bun.setImmediate" }, params, line)?
+        return promise
+    }
+    let wrapper = receiver.promisified()
+    if !wrapper && !((receiver.kind == Kind.Builtin && receiver.text == "promise.promisify") || vm.custom_promisifier(receiver, line)?) {
+        fail vm.node_error(line, "", "Invalid promisified function receiver")?
+    }
+    let owner = if args.is_empty() { Value {} } else { args[0].clone() }
+    if name == "node.promisify.bind" && wrapper {
+        let cost = callback_cost(vm.heap[receiver.index].items) + callback_cost(args)
+        vm.charge(cost, line)?
+        vm.spend_steps(vm.heap[receiver.index].items.len() + args.len(), line)?
+        let items = vm.heap[receiver.index].items.clone()
+        if items.len() == 1 { items.push(owner) }
+        if args.len() > 1 { for i in 1..args.len() { items.push(args[i].clone()) } }
+        let bound = vm.record(Kind.Builtin, Record { items }, line)?
+        bound.text = "node.promisified"
+        let label = vm.promisified_member(receiver, "name")
+        let arity = vm.promisified_member(receiver, "length")
+        let count = if args.is_empty() { 0.0 } else { (args.len()-1).to_f64() }
+        vm.charge(208 + label.text.len(), line)?
+        vm.heap[bound.index].properties.push(Property { name: "name", value: string("bound ${label.text}"), enumerable: false, writable: false })
+        let length = if arity.number > count { arity.number - count } else { 0.0 }
+        vm.heap[bound.index].properties.push(Property { name: "length", value: number(length), enumerable: false, writable: false })
+        return bound
+    }
+    let params: Vec<Value> = []
+    if args.len() > 1 {
+        if name == "node.promisify.call" { params = args.slice(1, args.len()) }
+        else if args[1].kind == Kind.Array {
+            let cost = callback_cost(vm.heap[args[1].index].items)
+            vm.charge(cost, line)?
+            params = vm.heap[args[1].index].items.clone()
+        }
+        else if !args[1].nullish() { fail vm.node_error(line, "", "Expected array arguments for apply")? }
+    }
+    vm.call(p, receiver, params, line, false, owner)?
+}
+
+// Callback-style filesystem APIs share the same bounded temporary store.
+// A job, rather than a direct promise shortcut, preserves callback order
+// for both wrapped and unwrapped calls. No host paths are accepted.
+fn Machine.fs_callback(mut vm: Machine, op: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() || !node_callable(args[args.len() - 1]) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a filesystem callback")?
+    }
+    if args.len() < 2 { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a filesystem path")? }
+    if (op is "writeFile" | "appendFile") && (args.len() < 3 || (args[1].kind != Kind.String && !args[1].byte_view())) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string or byte view")?
+    }
+    vm.start_host_jobs(line)?
+    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending filesystem jobs" } }
+    vm.charge(264 + callback_cost(args), line)?
+    vm.spend_steps(args.len(), line)?
+    let saved = args.clone()
+    saved.push(string(op))
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = std.perf.now_ns() + 5000000000 }
+    vm.bun.events.next += 1
+    let job = Value { kind: Kind.Builtin, text: "node.fscb.dispatch", index: line, scope: vm.async_context }
+    vm.bun.events.timers.push(MochaTimer { id: vm.bun.events.next, at: 2, callback: job, args: saved })
+    Value {}
+}
+
+fn Machine.fs_callback_job(mut vm: Machine, p: Program, job: Value, args: Vec<Value>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = job.index
+    let at = args.len() - 2
+    let op = args[at + 1].text
+    let params = args.slice(0, at)
+    let values: Vec<Value> = try {
+        let result = vm.fs_call(op, params, line, .Callback)?
+        let success: Vec<Value> = [Value { kind: Kind.Null }]
+        if result.kind != Kind.Undefined { success.push(result) }
+        success
+    } catch {
+        Issue { thrown: true, value: .Some(error), .. } => [error.clone()],
+        _ => ?,
+    }
+    try { let _ = vm.in_context(p, job.scope, args[at], values, line)? } catch {
+        Issue { thrown: true, message, .. } => fail Issue { line, message: "Uncaught filesystem callback exception: $message" },
+        _ => ?,
+    }
+}

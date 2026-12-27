@@ -1,0 +1,227 @@
+namespace bloodjs
+
+fn Value.async_generator(value: Value) -> bool {
+    value.kind == Kind.Iterator && value.text == "asyncGenerator"
+}
+
+fn async_iterator_key(line: u64) -> str fails { Issue } {
+    let symbol = protocol_symbol("asyncIterator") ?? fail Issue { line, message: "Missing Symbol.asyncIterator" }
+    symbol.property_key(line)?
+}
+
+// The iterator owns the continuation in keys. Items holds a read cursor
+// followed by pairs of request descriptors and arguments. Only the head
+// request can drive the body, even if JS calls next() again from inside it.
+fn Machine.start_async_generator(mut vm: Machine, body: u64, scope: u64, line: u64) -> Value fails { Issue } {
+    vm.captured = vm.scopes.len()
+    let task = AsyncTask {}
+    task.push("body", body, scope)
+    vm.charge(72, line)?
+    let iterator = vm.record(Kind.Iterator, Record { items: [number(1.0)], keys: move task.stack }, line)?
+    iterator.text = "asyncGenerator"
+    iterator
+}
+
+fn Machine.generator_request(mut vm: Machine, p: Program, iterator: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !(name is "next" | "return" | "throw") { fail Issue { line, message: "Unsupported async generator method '$name'" } }
+    let index = iterator.index
+    if index < vm.prior_heap { vm.escaped = true }
+    let output = vm.bun_pending(line)?
+    let request = Value { text: name.clone(), index: output.index, scope: vm.async_context }
+    vm.charge(144, line)?
+    vm.heap[index].items.push(request)
+    vm.heap[index].items.push(if args.is_empty() { Value {} } else { args[0].clone() })
+    if vm.heap[index].items.len() == 3 {
+        let task = AsyncTask { stack: std.mem.take(mut vm.heap[index].keys) }
+        vm.drive_generator(p, index, move task, line, true)?
+    }
+    output
+}
+
+fn Machine.drive_generator(mut vm: Machine, p: Program, index: u64, move task: AsyncTask, line: u64, start: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let saved = vm.async_context
+    let fresh = start
+    defer { vm.async_context = saved }
+    while true {
+        vm.tick(line)?
+        let at = vm.heap[index].items[0].number.to_u64()
+        let request = vm.heap[index].items[at].clone()
+        vm.async_context = request.scope
+        if fresh {
+            task.value = vm.heap[index].items[at + 1].clone()
+            task.signal = ""
+            if request.text == "throw" { task.signal = "throw" }
+            if request.text == "return" {
+                // Await before injecting the completion. Rejection can be
+                // caught by a try enclosing the suspended yield.
+                task.push("return", 0, 0)
+                task.waiting = .Some(vm.bun_promise(task.value, false, line)?)
+            }
+        }
+        if task.waiting.is_none() { vm.async_drive(p, mut task, line)? }
+        if task.waiting is .Some(input) {
+            return vm.async_suspend(p, index, move task.stack, input, "promise.generator", line)?
+        }
+        if task.signal == "throw" {
+            vm.bun_settle(p, request.index, task.value, true, line)?
+        } else {
+            if task.signal.is_empty() { task.value = Value {} }
+            let result = vm.generator_result(GeneratorResult { done: task.signal != "yield", value: task.value.clone() }, line)?
+            vm.bun_settle(p, request.index, result, false, line)?
+        }
+        if at + 2 == vm.heap[index].items.len() {
+            vm.heap[index].items.truncate(1)
+            vm.heap[index].items[0].number = 1.0
+            vm.captured = vm.scopes.len()
+            vm.heap[index].keys = move task.stack
+            return
+        }
+        vm.heap[index].items[0].number += 2.0
+        fresh = true
+    }
+}
+
+// Both for await and yield* acquire the iterator once. Built-in synchronous
+// iterables use the cursor saved in the continuation after each request.
+fn Machine.async_iterator(mut vm: Machine, p: Program, source: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if source.kind == Kind.Object && source.text == "node.fs.Dir" {
+        return vm.fs_dir_async_iterator(source, line)?
+    }
+    if source.kind is .Readable | .ReadableIterator { return vm.readable_iterator(source, true, line)? }
+    if source.kind is .Object | .Class | .Proxy | .Function {
+        let method = vm.read_member(p, source, async_iterator_key(line)?, line)?
+        if !method.callable() && !(method.kind == Kind.Builtin && !host_object(method.text)) {
+            fail vm.node_error(line, "", "Expected an async iterable")?
+        }
+        let iterator = vm.call(p, method, [], line, false, source)?
+        if iterator.async_generator() || iterator.kind == Kind.ReadableIterator || iterator.text == "node.fs.DirIterator" {
+            return iterator
+        }
+        if iterator.primitive() || (iterator.kind is .Symbol | .BigInt) {
+            fail vm.node_error(line, "", "Result of the Symbol.asyncIterator method is not an object")?
+        }
+        let next_method = vm.read_member(p, iterator, "next", line)?
+        if !next_method.callable() && !(next_method.kind == Kind.Builtin && !host_object(next_method.text)) {
+            fail Issue { line, message: "Unsupported custom async iterator" }
+        }
+        vm.charge(160, line)?
+        let wrapper = vm.record(Kind.Iterator, Record { items: [iterator, next_method] }, line)?
+        wrapper.text = "customAsyncIterator"
+        return wrapper
+    }
+    if (source.kind is .Map | .Set) && source.text.is_empty() {
+        return vm.collection_method(source, if source.kind == Kind.Map { "entries" } else { "values" }, [], line)?
+    }
+    if source.kind is .Iterator | .Array | .String | .Bytes | .Params { return source.clone() }
+    fail vm.node_error(line, "", "Expected an async iterable")?
+}
+
+// Async-from-sync iterators await the value even on the final step. Keep
+// that reaction separate from the consumer's await of the iterator result.
+fn Machine.async_iterator_request(mut vm: Machine, p: Program, source: Value, mut cursor: u64, name: str, value: Value, line: u64, has_arg: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if source.text == "node.fs.DirIterator" {
+        return vm.fs_dir_iter_request(source, name, value, line)?
+    }
+    if source.kind == Kind.Iterator && source.text == "customAsyncIterator" {
+        let iter = vm.heap[source.index].items[0].clone()
+        let method = if name == "next" {
+            vm.heap[source.index].items[1].clone()
+        } else {
+            try { vm.read_member(p, iter, name, line)? } catch {
+                Issue { thrown: true, value: reason, message, .. } =>
+                    return vm.bun_promise(reason ?? string(message), true, line)?,
+                _ => ?,
+            }
+        }
+        if name == "return" && method.nullish() {
+            let closed = vm.generator_result(GeneratorResult { value: value.clone() }, line)?
+            return vm.bun_promise(closed, false, line)?
+        }
+        if name == "throw" && method.nullish() {
+            let error = vm.node_error(line, "", "The iterator does not provide a 'throw' method.")?
+            return vm.bun_promise(error.value ?? string(error.message), true, line)?
+        }
+        if !method.callable() && !(method.kind == Kind.Builtin && !host_object(method.text)) {
+            let error = vm.node_error(line, "", "Iterator '$name' method is not callable")?
+            return vm.bun_promise(error.value ?? string(error.message), true, line)?
+        }
+        let call_args: Vec<Value> = if has_arg { [value.clone()] } else { [] }
+        let result = try { vm.call(p, method, call_args, line, false, iter)? } catch {
+            Issue { thrown: true, value: reason, message, .. } =>
+                return vm.bun_promise(reason ?? string(message), true, line)?,
+            _ => ?,
+        }
+        return vm.bun_promise(result, false, line)?
+    }
+    if source.async_generator() { return vm.generator_request(p, source, name, [value.clone()], line)? }
+    if source.kind == Kind.ReadableIterator {
+        if name == "next" { return vm.readable_method(p, source, "readable.next", [], line)? }
+        if name == "return" { return vm.readable_method(p, source, "readable.return", [value.clone()], line)? }
+    }
+    let result = if source.generator_iterator() {
+        try { vm.sync_generator_request(p, source, name, value, line)? } catch {
+            Issue { thrown: true, value: reason, message, .. } => return vm.bun_promise(reason ?? string(message), true, line)?,
+            _ => ?,
+        }
+    } else if name == "throw" {
+        let error = vm.node_error(line, "", "The iterator does not provide a 'throw' method.")?
+        return vm.bun_promise(error.value ?? string(error.message), true, line)?
+    } else if name == "return" {
+        let closed = vm.generator_result(GeneratorResult { value: value.clone() }, line)?
+        return vm.bun_promise(closed, false, line)?
+    } else if vm.next_item(source, mut cursor, line)? is .Some(item) {
+        GeneratorResult { value: item.clone(), done: false }
+    } else { GeneratorResult {} }
+    let input = vm.bun_promise(result.value, false, line)?
+    let output = vm.bun_pending(line)?
+    if source.generator_iterator() && !result.done {
+        vm.charge(72, line)?
+        vm.heap[output.index].keys.push(source.clone())
+    }
+    let job = Value { kind: Kind.Builtin, text: "promise.iterator", index: output.index, scope: input.index, number: if result.done { 1.0 } else { 0.0 } }
+    vm.bun_subscribe(p, input.index, move job, line)?
+    output
+}
+
+fn Machine.iterator_reaction(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let source = vm.heap[job.index].keys.pop() ?? Value {}
+    let value = vm.heap[job.scope].items[0].clone()
+    if vm.heap[job.scope].items[2].truth() {
+        if source.generator_iterator() {
+            let _ = vm.sync_generator_request(p, source, "return", Value {}, line)?
+        }
+        return vm.bun_settle(p, job.index, value, true, line)?
+    }
+    let result = vm.generator_result(GeneratorResult { value, done: job.number != 0.0 }, line)?
+    vm.bun_settle(p, job.index, result, false, line)?
+}
+
+fn Machine.delegate_step(mut vm: Machine, p: Program, mut task: AsyncTask, step: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = p.nodes[step.index].line
+    let cursor = step.number.to_u64()
+    let source = if step.text == "delegate" {
+        let iterator = vm.async_iterator(p, task.value, line)?
+        task.value = Value {}
+        iterator
+    } else { task.pop(line)? }
+    if step.text is "delegate_result" | "delegate_return" {
+        let done = vm.read_member(p, task.value, "done", line)?.truth()
+        task.value = vm.read_member(p, task.value, "value", line)?
+        if done {
+            if step.text == "delegate_return" { task.signal = "return" }
+            return
+        }
+        // A return or throw can itself yield (for example from finally).
+        // Continue forwarding requests until the delegate actually finishes.
+        task.stack.push(source)
+        task.push("delegate_resume", step.index, step.scope, cursor)
+        task.signal = "yield"
+        return
+    }
+    let name = if task.signal.is_empty() { "next" } else { task.signal.clone() }
+    task.signal = ""
+    let has_arg = step.text != "delegate"
+    task.waiting = .Some(vm.async_iterator_request(p, source, mut cursor, name, task.value, line, has_arg)?)
+    task.stack.push(source)
+    task.push(if name == "return" { "delegate_return" } else { "delegate_result" }, step.index, step.scope, cursor)
+}

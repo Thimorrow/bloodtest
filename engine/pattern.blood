@@ -1,5 +1,17 @@
 namespace bloodjs
 
+// Admission is per test graph. Both literal parsing and construction check
+// the UTF-8 source before it becomes a RegExp value. A subsequent search
+// can run in a separate comparison VM, so recompilation of an admitted
+// value observes the hard ceiling without depending on that VM's options.
+priv const DEFAULT_PATTERN_BYTES: u64 = 4096
+const MAX_PATTERN_BYTES: u64 = 131072
+
+fn check_pattern_size(text: str, line: u64, large: bool) fails { Issue } {
+    let limit = if large { MAX_PATTERN_BYTES } else { DEFAULT_PATTERN_BYTES }
+    if text.len() > limit { fail Issue { line, message: "Regular expression too long" } }
+}
+
 @derive(Copy, std.Eq)
 struct RegexFlags {
     global: bool = false,
@@ -37,39 +49,70 @@ fn regex_flags(text: str, line: u64) -> RegexFlags fails { Issue } {
     flags
 }
 
-// Keep the ASCII bitset fast path. Explicit BMP ranges use the source
-// offsets already recorded for non-ASCII subjects, without expanding sets.
+// The general categories occupy bits 0..29. Keep case-folding flags in the
+// top two bits so a repeated atom stays 32 bytes.
+priv const FOLD_CATEGORIES: u32 = 0x80000000
+priv const FOLD_RANGES: u32 = 0x40000000
+
+// Keep ASCII membership inline. Each non-ASCII interval packs its inclusive
+// code point endpoints into one u64 in the pattern's shared range table.
 @derive(Copy)
 struct PatternAtom {
-    low: u64 = 0, high: u64 = 0, extra: u8 = 0, op: u8 = 0, negated: bool = false, marks: u8 = 0,
-    ranges: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0], count: u64 = 0,
+    low: u64 = 0, high: u64 = 0,
+    range_start: u32 = 0, range_end: u32 = 0,
+    categories: u32 = 0,
+    binary: u8 = 0, extra: u8 = 0, op: u8 = 0, negated: bool = false,
 }
 
-priv fn PatternAtom.include(mut atom: PatternAtom, first: u32, last: u32, pos: PatternCursor) fails { Issue } {
+struct PatternCursor {
+    at: u64 = 0, line: u64, flags: RegexFlags,
+    ranges: Vec<u64> = [], range_work: u64 = 0,
+}
+
+priv fn PatternCursor.include(mut pos: PatternCursor, mut atom: PatternAtom, first: u32, last: u32) fails { Issue } {
     if first < 128 {
         for b in first.to_u64()..std.num.min(128u64, last.to_u64() + 1) { atom.add(b.to_u8()) }
     }
     if last < 128 { return }
-    if last > 65535 || (pos.flags.unicode && first <= 0xdfff && last >= 0xd800) || pos.flags.ignore_case {
-        fail Issue { line: pos.line, message: "Unsupported non-BMP, surrogate or case-insensitive pattern range" }
+    if !pos.flags.unicode && last > 65535 {
+        fail Issue { line: pos.line, message: "Unsupported non-BMP pattern literal without Unicode mode" }
     }
-    // Merge overlapping and adjacent intervals, including a new range
-    // bridging two existing ones. Keep the compact limit on disjoint ranges.
-    let lo = std.num.max(first, 128u32)
-    let hi = last
-    let i = 0u64
-    while i < atom.count {
-        let start = atom.ranges[i] >> 16
-        let end = atom.ranges[i] & 65535
-        if start > hi + 1 || end + 1 < lo { i += 1; continue }
-        lo = std.num.min(lo, start)
-        hi = std.num.max(hi, end)
-        atom.count -= 1
-        atom.ranges[i] = atom.ranges[atom.count]
+    if pos.flags.ignore_case {
+        atom.categories |= FOLD_RANGES
+        // The subject fast path maps these two non-ASCII word characters
+        // to ASCII under /iu. Include them in the class bitset as well.
+        if pos.flags.unicode {
+            if first <= 0x17f && last >= 0x17f { atom.add('s') }
+            if first <= 0x212a && last >= 0x212a { atom.add('k') }
+        }
     }
-    if atom.count == 8 { fail Issue { line: pos.line, message: "Too many Unicode ranges in character class" } }
-    atom.ranges[atom.count] = (lo << 16) | hi
-    atom.count += 1
+    pos.ranges.push((std.num.max(first, 128u32).to_u64() << 32) | last.to_u64())
+}
+
+// Sort only this atom's suffix, then compact it in place. Earlier atoms
+// retain their offsets and counted repetitions can reuse the same slice.
+priv fn PatternCursor.finish_ranges(mut pos: PatternCursor, mut atom: PatternAtom, start: u64) {
+    let count = pos.ranges.len() - start
+    if count == 0 { return }
+    if count > 1 {
+        pos.range_work += count * (64 - count.leading_zeros())
+        let ranges = pos.ranges.items.slice_mut(start, start + count)
+        ranges.sort_unstable()
+        let last = 0u64
+        for i in 1..count {
+            let item = ranges[i]
+            let hi = ranges[last] & 0xffffffff
+            if (item >> 32) <= hi + 1 {
+                ranges[last] = (ranges[last] & 0xffffffff00000000) | std.num.max(hi, item & 0xffffffff)
+            } else {
+                last += 1
+                ranges[last] = item
+            }
+        }
+        pos.ranges.truncate(start + last + 1)
+    }
+    atom.range_start = start.to_u32()
+    atom.range_end = pos.ranges.len().to_u32()
 }
 
 priv fn PatternAtom.add(mut atom: PatternAtom, b: u8) {
@@ -112,25 +155,124 @@ priv fn is_group(pattern: str, i: u64) -> bool {
     i + 1 < pattern.len() && pattern.byte(i) == '\\' && (pattern.byte(i + 1) is 's' | 'S' | 'd' | 'D' | 'w' | 'W')
 }
 
+// All categories of the scalar (or, for /iu, its simple folding class).
+priv fn unicode_categories(ch: u32, fold: bool) -> u32 {
+    let lo = 0u64
+    let hi = CATEGORY_RANGES.len
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if (CATEGORY_RANGES[mid] >> 35) <= ch.to_u64() { lo = mid } else { hi = mid }
+    }
+    let entry = CATEGORY_RANGES[lo]
+    if fold { ((entry >> 5) & CATEGORY_ALL.to_u64()).to_u32() } else { 1u32 << (entry & 31).to_u32() }
+}
+
+// Equivalent characters are queried at match time. Enumerating the
+// members of a source interval would make compilation proportional to its
+// width. ECMAScript legacy /i uses one-unit uppercase, /iu uses simple
+// folding. These exceptions to the ordinary upper/lower pair include
+// titlecase triplets, compatibility letters and non-bijective mappings.
+fn regex_case_set(c: u32, unicode: bool) -> [u32; 4] {
+    let single: [u32; 4] = [c, c, c, c]
+    if (c >= 0xd800 && c <= 0xdfff) || (c is 0x130 | 0x131) { return single }
+    if !unicode && ((c >= 0x1f80 && c <= 0x1faf) ||
+        (c is 0x17f | 0x3f4 | 0x1e9e | 0x1fb3 | 0x1fbc | 0x1fc3 | 0x1fcc | 0x1ff3 | 0x1ffc | 0x2126 | 0x212a | 0x212b)) {
+        return single
+    }
+    // Exclude post-Unicode-17 pairs in newer standard library tables.
+    if (c is 0x277 | 0x27c | 0xa7dd | 0xa7e2 | 0xab4b | 0xab4c | 0xab6c | 0xab6d) ||
+        (c >= 0x1df40 && c <= 0x1df7f) { return single }
+    match c {
+        0xb5 | 0x39c | 0x3bc => [0xb5, 0x39c, 0x3bc, c],
+        0xc5 | 0xe5 | 0x212b if unicode => [0xc5, 0xe5, 0x212b, c],
+        0xdf | 0x1e9e if unicode => [0xdf, 0x1e9e, c, c],
+        0x1c4 | 0x1c5 | 0x1c6 => [0x1c4, 0x1c5, 0x1c6, c],
+        0x1c7 | 0x1c8 | 0x1c9 => [0x1c7, 0x1c8, 0x1c9, c],
+        0x1ca | 0x1cb | 0x1cc => [0x1ca, 0x1cb, 0x1cc, c],
+        0x1f1 | 0x1f2 | 0x1f3 => [0x1f1, 0x1f2, 0x1f3, c],
+        0x345 | 0x399 | 0x3b9 | 0x1fbe => [0x345, 0x399, 0x3b9, 0x1fbe],
+        0x390 | 0x1fd3 if unicode => [0x390, 0x1fd3, c, c],
+        0x392 | 0x3b2 | 0x3d0 => [0x392, 0x3b2, 0x3d0, c],
+        0x395 | 0x3b5 | 0x3f5 => [0x395, 0x3b5, 0x3f5, c],
+        0x398 | 0x3b8 | 0x3d1 | 0x3f4 => [0x398, 0x3b8, 0x3d1, if unicode { 0x3f4 } else { c }],
+        0x39a | 0x3ba | 0x3f0 => [0x39a, 0x3ba, 0x3f0, c],
+        0x3a0 | 0x3c0 | 0x3d6 => [0x3a0, 0x3c0, 0x3d6, c],
+        0x3a1 | 0x3c1 | 0x3f1 => [0x3a1, 0x3c1, 0x3f1, c],
+        0x3a3 | 0x3c2 | 0x3c3 => [0x3a3, 0x3c2, 0x3c3, c],
+        0x3a6 | 0x3c6 | 0x3d5 => [0x3a6, 0x3c6, 0x3d5, c],
+        0x3a9 | 0x3c9 | 0x2126 if unicode => [0x3a9, 0x3c9, 0x2126, c],
+        0x3b0 | 0x1fe3 if unicode => [0x3b0, 0x1fe3, c, c],
+        0x412 | 0x432 | 0x1c80 => [0x412, 0x432, 0x1c80, c],
+        0x414 | 0x434 | 0x1c81 => [0x414, 0x434, 0x1c81, c],
+        0x41e | 0x43e | 0x1c82 => [0x41e, 0x43e, 0x1c82, c],
+        0x421 | 0x441 | 0x1c83 => [0x421, 0x441, 0x1c83, c],
+        0x422 | 0x442 | 0x1c84 | 0x1c85 => [0x422, 0x442, 0x1c84, 0x1c85],
+        0x42a | 0x44a | 0x1c86 => [0x42a, 0x44a, 0x1c86, c],
+        0x462 | 0x463 | 0x1c87 => [0x462, 0x463, 0x1c87, c],
+        0x1c88 | 0xa64a | 0xa64b => [0x1c88, 0xa64a, 0xa64b, c],
+        0x1e60 | 0x1e61 | 0x1e9b => [0x1e60, 0x1e61, 0x1e9b, c],
+        0xfb05 | 0xfb06 if unicode => [0xfb05, 0xfb06, c, c],
+        _ => {
+            let ch = std.text.Char(c)
+            [std.text.upper_char(ch), std.text.lower_char(ch), c, c]
+        },
+    }
+}
+
+priv fn PatternAtom.in_ranges(atom: PatternAtom, ranges: Vec<u64>, c: u32) -> bool {
+    let left = atom.range_start.to_u64()
+    let right = atom.range_end.to_u64()
+    let n = c.to_u64()
+    while left < right {
+        let mid = (left + right) / 2
+        let range = ranges[mid]
+        if n < (range >> 32) { right = mid }
+        else if n > (range & 0xffffffff) { left = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
 @inline(always)
-fn PatternAtom.accepts(atom: PatternAtom, input: RegexText, i: u64) -> bool {
+fn PatternAtom.accepts(atom: PatternAtom, ranges: Vec<u64>, input: RegexText, i: u64) -> bool {
     let b = input.byte(i)
     if b >= 128 {
-        if atom.count > 0 || atom.marks != 0 {
+        if atom.range_end != 0 || atom.categories != 0 || atom.binary != 0 {
             // Without /u the second UTF-16 unit has no UTF-8 byte offset.
             let low = input.offsets[i] == std.u32.MAX
             let offset = if low { input.offsets[i - 1] } else { input.offsets[i] }
-            let c: u32 = std.text.decode_char(input.text, offset.to_u64()).c
+            let c = js_character(input.text, offset.to_u64()).0
             if c > 65535 && input.units.is_empty() {
                 c = if low { 0xdc00 + ((c - 65536) & 1023) } else { 0xd800 + ((c - 65536) >> 10) }
             }
-            if atom.marks != 0 {
-                let bit = if unicode_mark(c) { 1u8 } else { 2u8 }
-                if (atom.marks & bit) != 0 { return !atom.negated }
+            let fold = (atom.categories & FOLD_CATEGORIES) != 0
+            if atom.categories != 0 && (atom.categories & unicode_categories(c, fold)) != 0 {
+                return !atom.negated
             }
-            for j in 0..atom.count {
-                let range = atom.ranges[j]
-                if c >= (range >> 16) && c <= (range & 65535) { return !atom.negated }
+            if (atom.binary & 3) != 0 {
+                let bit = if fold && (c is 0x24c2 | 0x24dc) { 3u8 } else if unicode_extended_pictographic(c) { 1u8 } else { 2u8 }
+                if (atom.binary & bit) != 0 { return !atom.negated }
+            }
+            if (atom.binary & 12) != 0 {
+                let bit = if unicode_default_ignorable_code_point(c) { 4u8 } else { 8u8 }
+                if (atom.binary & bit) != 0 { return !atom.negated }
+            }
+            // A simple fold can contain both members and non-members.
+            // In Unicode 17 this happens for circled M and Greek iota.
+            if (atom.binary & 48) != 0 {
+                let bit = if fold && (c is 0x345 | 0x399 | 0x3b9 | 0x1fbe) { 48u8 }
+                    else if unicode_id_start(c) { 16u8 } else { 32u8 }
+                if (atom.binary & bit) != 0 { return !atom.negated }
+            }
+            if (atom.binary & 192) != 0 {
+                let bit = if unicode_id_continue(c) { 64u8 } else { 128u8 }
+                if (atom.binary & bit) != 0 { return !atom.negated }
+            }
+            if atom.in_ranges(ranges, c) { return !atom.negated }
+            if (atom.categories & FOLD_RANGES) != 0 {
+                for other in regex_case_set(c, !input.units.is_empty()) {
+                    if other != c && atom.in_ranges(ranges, other) { return !atom.negated }
+                }
             }
         }
         return ((atom.extra & (1u8 << (b - 128))) != 0) != atom.negated
@@ -140,52 +282,144 @@ fn PatternAtom.accepts(atom: PatternAtom, input: RegexText, i: u64) -> bool {
     ((bits & bit) != 0) != atom.negated
 }
 
-@derive(Copy)
-struct PatternCursor { at: u64 = 0, line: u64, flags: RegexFlags }
-
-priv fn PatternCursor.mark_class(mut pos: PatternCursor, s: str, mut atom: PatternAtom) -> bool {
+priv fn PatternCursor.property_class(mut pos: PatternCursor, s: str, mut atom: PatternAtom) -> bool fails { Issue } {
     if !pos.flags.unicode || s.byte(pos.at) != '\\' || pos.at + 1 >= s.len() { return false }
     let kind = s.byte(pos.at + 1)
     if kind != 'p' && kind != 'P' { return false }
-    if s.matches_at(pos.at + 2, "{M}") { pos.at += 5 }
-    else if s.matches_at(pos.at + 2, "{Mark}") { pos.at += 8 }
-    else { return false }
-    if kind == 'p' { atom.marks |= 1 }
-    else { atom.marks |= 2; atom.low = std.u64.MAX; atom.high = std.u64.MAX }
+    pos.at += 2
+    if !s.matches_at(pos.at, "{") { fail Issue { line: pos.line, message: "Invalid Unicode property escape" } }
+    pos.at += 1
+    let property = pos.at
+    if s.matches_at(pos.at, "General_Category=") { pos.at += 17 }
+    else if s.matches_at(pos.at, "gc=") { pos.at += 3 }
+    let start = pos.at
+    while pos.at < s.len() && s.byte(pos.at) != '}' { pos.at += 1 }
+    if pos.at == s.len() || pos.at == start { fail Issue { line: pos.line, message: "Invalid Unicode property escape" } }
+    let name = s[start..pos.at]
+    let mask = category_mask(name)
+    pos.at += 1
+    if mask == 0 {
+        // Each binary property escape contributes
+        // a separate positive or negative bit to the enclosing union.
+        let bit: u8 = match name {
+            "Extended_Pictographic" | "ExtPict" if start == property => 1,
+            "Default_Ignorable_Code_Point" | "DI" if start == property => 4,
+            "ID_Start" | "IDS" if start == property => 16,
+            "ID_Continue" | "IDC" if start == property => 64,
+            _ => fail Issue { line: pos.line, message: "Invalid or unsupported Unicode property escape" },
+        }
+        atom.binary |= if kind == 'P' { bit << 1 } else { bit }
+        if pos.flags.ignore_case { atom.categories |= FOLD_CATEGORIES }
+        for i in 0..128 {
+            let b = i.to_u8()
+            let member = (bit == 16 && std.text.is_ascii_alpha(b)) ||
+                (bit == 64 && (std.text.is_ascii_alnum(b) || b == '_'))
+            if member != (kind == 'P') { atom.add(b) }
+        }
+        return true
+    }
+    // Complement before folding under /iu, then union the alternatives.
+    if kind == 'P' { mask ^= CATEGORY_ALL }
+    for i in 0..128 {
+        if (unicode_categories(i.to_u32(), pos.flags.ignore_case) & mask) != 0 { atom.add(i.to_u8()) }
+    }
+    atom.categories |= mask
+    if pos.flags.ignore_case { atom.categories |= FOLD_CATEGORIES }
     true
+}
+
+priv fn PatternCursor.hex_digits(mut pos: PatternCursor, s: str, width: u64) -> u32 fails { Issue } {
+    let value = 0u32
+    for _ in 0..width {
+        let digit: Option<u8> = if pos.at < s.len() { std.enc.hex_nibble(s.byte(pos.at)) } else { .None }
+        let .Some(n) = digit else { fail Issue { line: pos.line, message: "Invalid hexadecimal pattern escape" } }
+        value = value * 16 + n.to_u32()
+        pos.at += 1
+    }
+    value
+}
+
+priv fn PatternCursor.unicode_escape(mut pos: PatternCursor, s: str) -> u32 fails { Issue } {
+    if !pos.flags.unicode { return pos.hex_digits(s, 4)? }
+    if s.matches_at(pos.at, "{") {
+        pos.at += 1
+        let start = pos.at
+        let value = 0u32
+        while pos.at < s.len() && s.byte(pos.at) != '}' {
+            // Leading zeros are legal. Bound each step before the next shift.
+            value = value * 16 + pos.hex_digits(s, 1)?
+            if value > 0x10ffff { fail Issue { line: pos.line, message: "Unicode pattern escape out of range" } }
+        }
+        if pos.at == start || pos.at == s.len() {
+            fail Issue { line: pos.line, message: "Invalid Unicode pattern escape" }
+        }
+        pos.at += 1
+        return value
+    }
+    // Only two adjacent fixed-width escapes can form a surrogate pair.
+    // Unpaired units are valid pattern endpoints, even across the BMP.
+    let first = pos.hex_digits(s, 4)?
+    if first >= 0xd800 && first <= 0xdbff && s.matches_at(pos.at, "\\u") && !s.matches_at(pos.at + 2, "{") {
+        let next = pos.at
+        pos.at += 2
+        let low = pos.hex_digits(s, 4)?
+        if low >= 0xdc00 && low <= 0xdfff { return 0x10000 + (first - 0xd800) * 1024 + (low - 0xdc00) }
+        pos.at = next
+    }
+    first
 }
 
 priv fn PatternCursor.literal(mut pos: PatternCursor, s: str) -> u32 fails { Issue } {
     let b = s.byte(pos.at)
     if b >= 128 {
-        let ch = std.text.decode_char(s, pos.at)
-        pos.at += ch.len
-        return ch.c
+        let ch = js_character(s, pos.at)
+        pos.at += ch.1
+        return ch.0
     }
     pos.at += 1
     if b != '\\' { return b.to_u32() }
     if pos.at == s.len() { fail Issue { line: pos.line, message: "Trailing backslash in regular expression" } }
     let esc = s.byte(pos.at)
     pos.at += 1
-    if esc == 'u' || esc == 'x' {
-        let count = if esc == 'u' { 4u64 } else { 2u64 }
-        let value = 0u32
-        for i in 0..count {
-            let digit: Option<u8> = if pos.at < s.len() { std.enc.hex_nibble(s.byte(pos.at)) } else { .None }
-            let .Some(n) = digit else { fail Issue { line: pos.line, message: "Invalid hexadecimal pattern escape" } }
-            value = value * 16 + n.to_u32()
-            pos.at += 1
-        }
-        return value
-    }
+    if esc == 'u' { return pos.unicode_escape(s)? }
+    if esc == 'x' { return pos.hex_digits(s, 2)? }
     if esc >= 128 { fail Issue { line: pos.line, message: "Unsupported non-ASCII pattern escape" } }
+    // Non-Unicode identity escapes include punctuation such as quotes.
+    // Leave decimal escapes and unsupported letter escapes to validation.
+    if !pos.flags.unicode && !std.text.is_ascii_digit(esc) &&
+        !(esc >= 'a' && esc <= 'z') && !(esc >= 'A' && esc <= 'Z') { return esc.to_u32() }
     let byte: u8 = match esc {
         '0' if pos.at == s.len() || !std.text.is_ascii_digit(s.byte(pos.at)) => 0u8,
+        '0' if !pos.flags.unicode => {
+            // Annex B permits up to two more octal digits after the zero.
+            // Leave 8, 9 and any fourth digit for the next atom.
+            let value = 0u8
+            for i in 0..2 {
+                if pos.at == s.len() { break }
+                let digit = s.byte(pos.at)
+                if digit < '0' || digit > '7' { break }
+                value = value * 8 + (digit - '0')
+                pos.at += 1
+            }
+            value
+        },
         'n' => '\n', 'r' => '\r', 't' => '\t', 'f' => 12u8, 'v' => 11u8, 'b' => 8u8,
         '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' | '-' => esc,
         _ => fail Issue { line: pos.line, message: "Unsupported regular expression escape '\\${s[pos.at - 1..pos.at]}'" },
     }
     byte.to_u32()
+}
+
+// Set escapes contribute directly to the class. Defer single characters
+// until both endpoints are known so ordinary ranges still use one interval.
+priv fn PatternCursor.class_atom(mut pos: PatternCursor, s: str, mut atom: PatternAtom) -> Option<u32> fails { Issue } {
+    if is_group(s, pos.at) {
+        atom.add_class(s.byte(pos.at + 1))
+        pos.at += 2
+        return .None
+    }
+    if pos.property_class(s, mut atom)? { return .None }
+    .Some(pos.literal(s)?)
 }
 
 priv fn PatternCursor.charset(mut pos: PatternCursor, s: str) -> PatternAtom fails { Issue } {
@@ -197,24 +431,22 @@ priv fn PatternCursor.charset(mut pos: PatternCursor, s: str) -> PatternAtom fai
             pos.at += 1
             return atom
         }
-        let group = is_group(s, pos.at)
-        if group || pos.mark_class(s, mut atom) {
-            if group { atom.add_class(s.byte(pos.at + 1)); pos.at += 2 }
-            if pos.at + 1 < s.len() && s.byte(pos.at) == '-' && s.byte(pos.at + 1) != ']' {
-                fail Issue { line: pos.line, message: "Unsupported regular expression range" }
-            }
-            continue
-        }
-        let first = pos.literal(s)?
+        let first = pos.class_atom(s, mut atom)?
         if pos.at + 1 < s.len() && s.byte(pos.at) == '-' && s.byte(pos.at + 1) != ']' {
             pos.at += 1
-            if is_group(s, pos.at) {
-                fail Issue { line: pos.line, message: "Unsupported regular expression range" }
+            let last = pos.class_atom(s, mut atom)?
+            if first is .Some(lo) && last is .Some(hi) {
+                if hi < lo { fail Issue { line: pos.line, message: "Reversed regular expression range" } }
+                pos.include(mut atom, lo, hi)?
+                continue
             }
-            let last = pos.literal(s)?
-            if last < first { fail Issue { line: pos.line, message: "Reversed regular expression range" } }
-            atom.include(first, last, pos)?
-        } else { atom.include(first, first, pos)? }
+            if pos.flags.unicode { fail Issue { line: pos.line, message: "Invalid Unicode regular expression range" } }
+            // Annex B keeps both endpoints and a literal hyphen. The right
+            // endpoint has been consumed and cannot start another range.
+            atom.add('-')
+            if last is .Some(hi) { pos.include(mut atom, hi, hi)? }
+        }
+        if first is .Some(lo) { pos.include(mut atom, lo, lo)? }
     }
     fail Issue { line: pos.line, message: "Unterminated regular expression character class" }
 }
@@ -233,7 +465,8 @@ fn PatternCursor.unit(mut pos: PatternCursor, s: str) -> PatternAtom fails { Iss
         fail Issue { line: pos.line, message: "Invalid escape in Unicode pattern" }
     }
     let atom = PatternAtom {}
-    if pos.mark_class(s, mut atom) { return atom }
+    if pos.property_class(s, mut atom)? { return atom }
+    let start = pos.ranges.len()
     if b == '[' { atom = pos.charset(s)? }
     else if b == '.' {
         pos.at += 1
@@ -242,12 +475,14 @@ fn PatternCursor.unit(mut pos: PatternCursor, s: str) -> PatternAtom fails { Iss
     } else if is_group(s, pos.at) {
         atom.add_class(s.byte(pos.at + 1))
         pos.at += 2
-    } else if b is '*' | '+' | '?' | '(' | ')' | '{' | '}' | '|' || (b == ']' && pos.flags.unicode) {
+    } else if (b is '*' | '+' | '?' | '(' | ')' | '|') || (pos.flags.unicode && (b is ']' | '{' | '}')) ||
+        (b == '{' && repetition_start(s, pos.at)) {
         fail Issue { line: pos.line, message: "Invalid or unsupported regular expression operator '${s[pos.at..pos.at + 1]}'" }
     } else {
         let value = pos.literal(s)?
-        atom.include(value, value, pos)?
+        pos.include(mut atom, value, value)?
     }
+    pos.finish_ranges(mut atom, start)
     if pos.flags.ignore_case {
         // Fold the positive set before applying a leading ^ in a class.
         let letters = 0x7fffffeu64
@@ -266,12 +501,16 @@ priv fn PatternCursor.atom(mut pos: PatternCursor, s: str) -> PatternAtom fails 
     atom
 }
 
-priv fn pattern_atoms(pattern: str, line: u64, flags: RegexFlags) -> Vec<PatternAtom> fails { Issue } {
-    if pattern.len() > 4096 { fail Issue { line, message: "Regular expression too long" } }
+priv struct PatternSequence {
+    atoms: Vec<PatternAtom>, ranges: Vec<u64>, range_work: u64,
+}
+
+priv fn pattern_atoms(pattern: str, line: u64, flags: RegexFlags) -> PatternSequence fails { Issue } {
+    if pattern.len() > MAX_PATTERN_BYTES { fail Issue { line, message: "Regular expression too long" } }
     let pos = PatternCursor { line, flags }
     let atoms: Vec<PatternAtom> = []
     while pos.at < pattern.len() { atoms.push(pos.atom(pattern)?) }
-    atoms
+    PatternSequence { atoms, ranges: move pos.ranges, range_work: pos.range_work }
 }
 
 fn word_byte(b: u8) -> bool {
@@ -291,7 +530,7 @@ struct RegexText {
 fn RegexText.prepare(mut input: RegexText, flags: RegexFlags, mut vm: Machine, line: u64) fails { Issue } {
     if input.text.is_ascii() { return }
     let size = input.text.len()
-    vm.charge(9 * (size + 1), line)?
+    if vm.bytes < 9 * (size + 1) { vm.bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
     vm.spend_steps(size, line)?
     input.symbols = Vec.with_capacity<u8>(size)
     input.offsets = Vec.with_capacity<u32>(size + 1)
@@ -308,10 +547,9 @@ fn RegexText.prepare(mut input: RegexText, flags: RegexFlags, mut vm: Machine, l
             pos += 1
             continue
         }
-        let ch = std.text.decode_char(input.text, at)
-        let c = ch.c
+        let (c, width) = js_character(input.text, at)
         let symbol = if c == 0x2028 || c == 0x2029 { 130u8 }
-            else if c == 0xfeff || (c != 0x85 && std.text.is_whitespace(c)) { 129u8 }
+            else if c == 0xfeff || (c != 0x85 && (c < 0xd800 || c > 0xdfff) && std.text.is_whitespace(std.text.Char(c))) { 129u8 }
             else if flags.unicode && flags.ignore_case && c == 0x017f { 115u8 }
             else if flags.unicode && flags.ignore_case && c == 0x212a { 107u8 }
             else { 128u8 }
@@ -322,7 +560,7 @@ fn RegexText.prepare(mut input: RegexText, flags: RegexFlags, mut vm: Machine, l
             input.symbols.push(symbol)
             input.offsets.push(std.u32.MAX)
         }
-        at += ch.len
+        at += width
         pos += if c > 65535 { 2u64 } else { 1u64 }
     }
     input.offsets.push(size.to_u32())
@@ -361,13 +599,13 @@ fn RegexText.start(input: RegexText, last: f64) -> u64 {
     i
 }
 
-priv fn pattern_step(atoms: Vec<PatternAtom>, input: RegexText, start: u64, miss: u64, mut ends: Vec<u64>, multiline: bool) {
-    let j = atoms.len()
+priv fn pattern_step(sequence: PatternSequence, input: RegexText, start: u64, miss: u64, mut ends: Vec<u64>, multiline: bool) {
+    let j = sequence.atoms.len()
     let after = ends[j]
     ends[j] = start
     while j > 0 {
         j -= 1
-        let atom = atoms[j]
+        let atom = sequence.atoms[j]
         let again = ends[j]
         let skip = ends[j + 1]
         let end = miss
@@ -380,7 +618,7 @@ priv fn pattern_step(atoms: Vec<PatternAtom>, input: RegexText, start: u64, miss
             let after_word = start < input.len() && word_byte(input.byte(start))
             if (before != after_word) == (atom.op == 'b') { end = skip }
         } else {
-            if start < input.len() && atom.accepts(input, start) {
+            if start < input.len() && atom.accepts(sequence.ranges, input, start) {
                 // Greedy order: repeat, consume once, then try zero.
                 end = if (atom.op is '*' | '+') && again != miss { again } else { after }
             }
@@ -391,24 +629,37 @@ priv fn pattern_step(atoms: Vec<PatternAtom>, input: RegexText, start: u64, miss
     }
 }
 
-fn pattern_validate(pattern: str, line: u64, flags: RegexFlags) fails { Issue } {
-    if extended_pattern(pattern) { let _ = compile_pattern(pattern, line, flags)? }
+fn pattern_validate(pattern: str, line: u64, flags: RegexFlags, large: bool = false) fails { Issue } {
+    check_pattern_size(pattern, line, large)?
+    if extended_pattern(pattern) { let _ = compile_pattern(pattern, line, flags, large)? }
     else { let _ = pattern_atoms(pattern, line, flags)? }
 }
 
+// A long character class can consume thousands of source bytes while
+// producing just one atom. Bound reparsing even on tiny inputs. The ordered
+// compiler already charges for the entire source in Machine.pattern_code.
+fn spend_pattern_parse(pattern: str, line: u64, mut steps: u64) fails { Issue } {
+    if pattern.len() <= DEFAULT_PATTERN_BYTES { return }
+    if pattern.len() > steps { steps = 0; fail Issue { line, message: "BloodJS execution limit exceeded" } }
+    steps -= pattern.len()
+}
+
 fn pattern_match_ends(pattern: str, input: RegexText, line: u64, mut steps: u64, flags: RegexFlags = RegexFlags {}) -> Vec<u32> fails { Issue } {
-    let atoms = pattern_atoms(pattern, line, flags)?
+    spend_pattern_parse(pattern, line, mut steps)?
+    let sequence = pattern_atoms(pattern, line, flags)?
+    let atoms = sequence.atoms
     let count = input.len() + 1
+    let limit = if steps > 100000000 { 64000000u64 } else { 16000000u64 }
     if atoms.is_empty() {
-        if count > 16000000 { fail Issue { line, message: "Regular expression work limit exceeded" } }
+        if count > limit { fail Issue { line, message: "Regular expression work limit exceeded" } }
         if count > steps { steps = 0; fail Issue { line, message: "BloodJS execution limit exceeded" } }
         steps -= count
         let result = Vec.with_capacity<u32>(count)
         for i in 0..count { result.push(i.to_u32()) }
         return result
     }
-    if count > 16000000 / atoms.len() { fail Issue { line, message: "Regular expression work limit exceeded" } }
-    let work = count * atoms.len()
+    if count > limit / atoms.len() { fail Issue { line, message: "Regular expression work limit exceeded" } }
+    let work = count * atoms.len() + sequence.range_work
     if work > steps { steps = 0; fail Issue { line, message: "BloodJS execution limit exceeded" } }
     steps -= work
     let miss = count
@@ -417,13 +668,14 @@ fn pattern_match_ends(pattern: str, input: RegexText, line: u64, mut steps: u64,
     let start = miss
     while start > 0 {
         start -= 1
-        pattern_step(atoms, input, start, miss, mut ends, flags.multiline)
+        pattern_step(sequence, input, start, miss, mut ends, flags.multiline)
         result[start] = ends[0].to_u32()
     }
     result
 }
 
 priv fn pattern_find(pattern: str, input: str, line: u64) -> Option<(u64, u64)> fails { Issue } {
+    check_pattern_size(pattern, line, false)?
     let budget = 16000000u64
     let vm = Machine {}
     let doc = RegexText { text: input }
@@ -436,11 +688,15 @@ priv fn pattern_find(pattern: str, input: str, line: u64) -> Option<(u64, u64)> 
     pattern_search(pattern_atoms(pattern, line, RegexFlags {})?, doc, line, RegexFlags {}, 0, mut budget)?
 }
 
-priv fn pattern_search(atoms: Vec<PatternAtom>, input: RegexText, line: u64, flags: RegexFlags, from: u64, mut steps: u64) -> Option<(u64, u64)> fails { Issue } {
+priv fn pattern_search(sequence: PatternSequence, input: RegexText, line: u64, flags: RegexFlags, from: u64, mut steps: u64) -> Option<(u64, u64)> fails { Issue } {
+    if steps < sequence.range_work { steps = 0; fail Issue { line, message: "BloodJS execution limit exceeded" } }
+    steps -= sequence.range_work
+    let atoms = sequence.atoms
     if from > input.len() { return .None }
     if atoms.is_empty() { return .Some((from, from)) }
     let rows = input.len() + 1 - from
-    if rows > 16000000 / atoms.len() { fail Issue { line, message: "Regular expression work limit exceeded" } }
+    let limit = if steps > 100000000 { 64000000u64 } else { 16000000u64 }
+    if rows > limit / atoms.len() { fail Issue { line, message: "Regular expression work limit exceeded" } }
     // A fixed-width sequence has only one possible end at each start.
     // Test left to right, charging just the units examined before a miss.
     let fixed = for atom in atoms { if atom.op != 0 { break false } } else { true }
@@ -451,7 +707,7 @@ priv fn pattern_search(atoms: Vec<PatternAtom>, input: RegexText, line: u64, fla
             let matched = for i in 0..atoms.len() {
                 if steps == 0 { fail Issue { line, message: "BloodJS execution limit exceeded" } }
                 steps -= 1
-                if !atoms[i].accepts(input, start + i) { break false }
+                if !atoms[i].accepts(sequence.ranges, input, start + i) { break false }
             } else { true }
             if matched { return .Some((start, start + atoms.len())) }
         }
@@ -469,7 +725,7 @@ priv fn pattern_search(atoms: Vec<PatternAtom>, input: RegexText, line: u64, fla
     let start = miss
     while start > from {
         start -= 1
-        pattern_step(atoms, input, start, miss, mut ends, flags.multiline)
+        pattern_step(sequence, input, start, miss, mut ends, flags.multiline)
         if ends[0] != miss { found = .Some((start, ends[0])) }
     }
     if flags.sticky && ends[0] == miss { return .None }
@@ -493,7 +749,10 @@ fn Machine.search_pattern(mut vm: Machine, re: Value, text: str, line: u64) -> O
 priv fn Machine.search_document(mut vm: Machine, re: Value, input: RegexText, line: u64) -> Option<(u64, u64)> fails { Issue } {
     let update = re.flags.global || re.flags.sticky
     let from = if update { input.start(vm.heap[re.index].items[0].number) } else { 0u64 }
-    let atoms = pattern_atoms(re.text, line, re.flags)?
+    spend_pattern_parse(re.text, line, mut vm.steps)?
+    let sequence = pattern_atoms(re.text, line, re.flags)?
+    let atoms = sequence.atoms
+    if atoms.len() * 32 + sequence.ranges.len() * 8 > vm.bytes { fail Issue { line, message: "Regular expression allocation limit exceeded" } }
     // A row scan can spend most of a callback on a single short match.
     // Use ordered search for expensive variable-width scans when there is
     // room for its choice stack. Keep long greedy runs on bounded rows.
@@ -505,7 +764,7 @@ priv fn Machine.search_document(mut vm: Machine, re: Value, input: RegexText, li
         let .Some(hit) = vm.regex_find(input, code, re)? else { return .None }
         return .Some((hit[0], hit[1]))
     }
-    let range = pattern_search(atoms, input, line, re.flags, from, mut vm.steps)?
+    let range = pattern_search(sequence, input, line, re.flags, from, mut vm.steps)?
     if update {
         let next = if range is .Some(hit) { input.position(hit.1).to_f64() } else { 0.0 }
         vm.heap[re.index].items[0] = number(next)
@@ -595,8 +854,21 @@ test "regular expression classes and escapes" {
     assert ends.len() == 5 && ends[0] == 5 && ends[1] == 3 && ends[2] == 3 && ends[3] == 5 && ends[4] == 5
 }
 
+test "legacy class escape endpoints require non-Unicode mode" {
+    for pattern in [r#"[\s-a]"#, r#"[a-\s]"#, r#"[\s-\d]"#] {
+        assert pattern_find(pattern, "x- ", 1)? == .Some((1, 2))
+        assert pattern_find(pattern, "x ", 1)? == .Some((1, 2))
+        let rejected = try { pattern_validate(pattern, 42, RegexFlags { unicode: true })?; false } catch {
+            Issue { line, message } => line == 42 && message.contains("range"),
+        }
+        assert rejected
+    }
+    assert pattern_find(r#"[\d-a-z]+"#, "bayz-7", 1)? == .Some((1, 2))
+    assert pattern_find(r#"[a-\d-z]+"#, "byz-7", 1)? == .Some((2, 5))
+}
+
 test "regular expressions reject unsupported or malformed patterns at the source line" {
-    for bad in ["[", "(", "a|b)", "a{2,1}", "*", "^?", "a+??", "a**", "[a", "[z-a]", "[\\s-a]", "[a-\\s]", "\\", "\\k", "[\\p]", "😀"] {
+    for bad in ["[", "(", "a|b)", "a{2,1}", "*", "^?", "a+??", "a**", "[a", "[z-a]", "[a--\\s]", "[\\s-az-a]", "\\", "\\k", "[\\p]", "😀"] {
         let line = try { let _ = pattern_find(bad, "", 42)?; 0u64 } catch {
             Issue { line, message } => {
                 assert !message.is_empty()
@@ -621,9 +893,120 @@ test "regular expressions accept Unicode subjects and reject excessive work" {
     }
 }
 
+test "large regexes still consume parsing steps and respect VM allocation limits" {
+    let vm = Machine { large: true }
+    let body = std.text.repeat("x", MAX_PATTERN_BYTES - 2)
+    let long = "[$body]"
+    let re = vm.new_pattern([string(long)], true, 1)?
+    vm.steps = MAX_PATTERN_BYTES - 1
+    let exhausted = try { let _ = vm.search_pattern(re, "x", 2)?; false } catch {
+        Issue { line, message, .. } => line == 2 && message.contains("execution limit"),
+    }
+    assert exhausted && vm.steps == 0
+    vm.steps = MAX_PATTERN_BYTES - 1
+    let rows = try { let _ = pattern_match_ends(long, RegexText { text: "x" }, 3, mut vm.steps)?; false } catch {
+        Issue { line, message, .. } => line == 3 && message.contains("execution limit"),
+    }
+    assert rows && vm.steps == 0
+    vm = Machine { large: true }
+    let units = std.text.repeat("x", 5000)
+    let ordered = vm.new_pattern([string("($units)")], true, 4)?
+    vm.bytes = 256
+    let rejected = try { let _ = vm.search_pattern(ordered, "", 5)?; false } catch {
+        Issue { line, message, .. } => line == 5 && message.contains("allocation limit"),
+    }
+    assert rejected
+}
+
 fn literal_pattern(source: str) -> bool {
     for i in 0..source.len() {
         if source.byte(i) is '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' { return false }
     }
     true
+}
+
+test "Unicode ranges compact per atom and share storage across repetitions" {
+    let source = r#"[\u0108-\u0110\u0100-\u0103\u0106\u0104-\u0108\u0106\uffff\ufffe]x[\u0101\u0103]"#
+    let sequence = pattern_atoms(source, 1, RegexFlags {})?
+    assert sequence.atoms.len() == 3 && sequence.ranges.len() == 4
+    assert sequence.ranges[0] == 0x010000000110 && sequence.ranges[1] == 0xfffe0000ffff
+    assert sequence.ranges[2] == 0x010100000101 && sequence.ranges[3] == 0x010300000103
+    assert sequence.atoms[0].range_end == 2 && sequence.atoms[1].range_end == 0
+    assert sequence.atoms[2].range_start == 2 && sequence.atoms[2].range_end == 4
+    assert std.mem.size_of<PatternAtom>() <= 32
+    let code = compile_pattern("[ĀĂĄĆĈĊČĎĐ]{4096}", 1, RegexFlags {})?
+    assert code.steps.len() == 4097 && code.ranges.len() == 9
+    for i in 1..code.steps.len() {
+        assert code.steps[i].atom.range_start == 0 && code.steps[i].atom.range_end == 9
+    }
+}
+
+test "Unicode range tables and sorting respect regex budgets" {
+    let pattern = "[ĀĂĄĆĈĊČĎĐ]"
+    let budget = 8u64
+    let stopped = try {
+        let _ = pattern_match_ends(pattern, RegexText { text: "x" }, 7, mut budget)?
+        false
+    } catch {
+        Issue { line, message, .. } => line == 7 && message == "BloodJS execution limit exceeded",
+    }
+    assert stopped && budget == 0
+    // Enough for Unit and Accept, but no room for their range table.
+    let vm = Machine { bytes: 192 }
+    let limited = try {
+        let _ = vm.pattern_code(Value { kind: Kind.Pattern, text: pattern }, 8)?
+        false
+    } catch {
+        Issue { line, message, .. } => line == 8 && message == "Regular expression allocation limit exceeded",
+    }
+    assert limited
+}
+
+test "Unicode code point ranges retain full endpoints and leave ASCII storage empty" {
+    let flags = RegexFlags { unicode: true }
+    let ascii = compile_pattern(r#"[\u{0}-\u{7f}]{4096}"#, 1, flags)?
+    assert ascii.steps.len() == 4097 && ascii.ranges.cap() == 0
+    assert std.mem.size_of<PatternAtom>() <= 32
+
+    let source = r#"[\u{10ffff}\u{10001}-\u{10fffe}\uffff\u{10000}]{4096}"#
+    let code = compile_pattern(source, 1, flags)?
+    assert code.steps.len() == 4097 && code.ranges.len() == 1
+    assert code.ranges[0] == (0xffffu64 << 32) | 0x10ffff
+    for i in 1..code.steps.len() {
+        assert code.steps[i].atom.range_start == 0 && code.steps[i].atom.range_end == 1
+    }
+    let bytes = code.steps.len() * 96 + code.ranges.cap() * 8
+    let re = Value { kind: Kind.Pattern, text: source, flags }
+    let vm = Machine { bytes: bytes - 1 }
+    let limited = try {
+        let _ = vm.pattern_code(re, 8)?
+        false
+    } catch {
+        Issue { line, message, .. } => line == 8 && message == "Regular expression allocation limit exceeded",
+    }
+    assert limited
+    vm.bytes = bytes
+    let _ = vm.pattern_code(re, 8)?
+}
+
+test "Unicode surrogate and unassigned categories meet at the UTF-16 boundaries" {
+    // Strings are UTF-8. Exercise the surrogate range directly, including
+    // both endpoints of each half, without constructing invalid strings.
+    let flags = RegexFlags { unicode: true }
+    let seq = pattern_atoms(r#"\p{Cs}\P{gc=Surrogate}[\p{Cn}\p{Cs}]\P{General_Category=Unassigned}"#, 1, flags)?
+    assert seq.atoms.len() == 4
+    for fold in [false, true] {
+        assert unicode_categories(0xd7ff, fold) == CATEGORY_UNASSIGNED
+        for cp in [0xd800u32, 0xdbffu32, 0xdc00u32, 0xdfffu32] {
+            let category = unicode_categories(cp, fold)
+            assert category == CATEGORY_SURROGATE
+            assert (seq.atoms[0].categories & category) != 0
+            assert (seq.atoms[1].categories & category) == 0
+            assert (seq.atoms[2].categories & category) != 0
+            assert (seq.atoms[3].categories & category) != 0
+        }
+        let private_use = unicode_categories(0xe000, fold)
+        assert (private_use & (CATEGORY_UNASSIGNED | CATEGORY_SURROGATE)) == 0
+        assert unicode_categories(0x10ffff, fold) == CATEGORY_UNASSIGNED
+    }
 }

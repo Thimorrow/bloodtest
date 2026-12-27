@@ -97,5 +97,5 @@ class BunJobs(unittest.TestCase):
             test("after", () => expect(touched).toBe(false));
         """, 1, 6)
         for error, part in zip(data["errors"], ["timed out", "did not settle", "missingHost",
-                                                "missingHost", "thenable", "Unsettled"]):
+                                                "missingHost", "did not settle", "Unsettled"]):
             self.assertIn(part, error)

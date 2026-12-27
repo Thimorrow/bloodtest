@@ -1,0 +1,261 @@
+namespace bloodjs
+
+// A named import can be aliased, leaving no Blob or File expression in
+// the callback's syntax tree.
+fn uses_blob_import(p: Program) -> bool {
+    for m in p.modules {
+        for imp in m.imports {
+            if (imp.source is "node:buffer" | "buffer") && (imp.name is "Blob" | "File") { return true }
+        }
+    }
+    false
+}
+
+// A Blob owns a private byte view and a normalized type. File adds its
+// name and timestamp. No view of this backing store escapes to JavaScript.
+fn Value.is_blob(value: Value) -> bool {
+    value.kind == Kind.Object && (value.text is "Blob" | "File")
+}
+
+fn Machine.blob_view(vm: Machine, value: Value) -> ByteView {
+    vm.views[vm.heap[value.index].items[0].index]
+}
+
+priv fn Machine.blob_type(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.Undefined { return string("") }
+    let text = vm.implicit_text(p, value, line)?
+    vm.spend_steps(text.len(), line)?
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) > 126 { return string("") }
+    }
+    Value { kind: Kind.String, text: std.text.ascii_lower_str(text) }
+}
+
+priv fn Machine.blob_number(mut vm: Machine, p: Program, input: Value, line: u64, offset: bool) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = if input.kind == Kind.Array { vm.join_js(p, input, [], line)? }
+        else { vm.object_primitive(p, input, false, line)? }
+    if value.kind is .Symbol | .BigInt {
+        let kind = if value.kind == Kind.Symbol { "Symbol" } else { "BigInt" }
+        fail vm.node_error(line, if offset { "ERR_INVALID_ARG_TYPE" } else { "" }, "Cannot convert a $kind value to a number")?
+    }
+    let n = vm.array_number(value, line)?
+    if n.is_nan() { 0.0 } else { n }
+}
+
+priv fn Machine.blob_option(mut vm: Machine, p: Program, options: Value, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if options.nullish() { return Value {} }
+    if !options.object_like() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be a dictionary")? }
+    if options.kind == Kind.Array && vm.heap[options.index].property(name).is_none() { return Value {} }
+    vm.read_member(p, options, name, line)?
+}
+
+// Web IDL converts each non-binary element as it iterates. Wait until
+// after the option getters to snapshot mutable buffers and typed views.
+priv fn Machine.blob_parts(mut vm: Machine, p: Program, input: Value, line: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let parts: Vec<Value> = []
+    if input.kind == Kind.Undefined { return parts }
+    if !(input.kind is .Array | .Bytes | .Set | .Map | .Iterator | .Params) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Value cannot be converted to sequence.")?
+    }
+    let cursor = 0u64
+    while true {
+        let .Some(item) = vm.iterator_item(p, input, mut cursor, line)? else { break }
+        vm.charge(64, line)?
+        if item.is_blob() || item.byte_view() || item.kind == Kind.Buffer { parts.push(item) }
+        else {
+            if item.kind == Kind.Symbol { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "A Symbol cannot be converted to a string.")? }
+            let text = vm.implicit_text(p, item, line)?
+            parts.push(Value { kind: Kind.String, text })
+        }
+    }
+    parts
+}
+
+priv fn Machine.blob_bytes(mut vm: Machine, parts: Vec<Value>, native: bool, mut ends: Vec<Value>, line: u64) -> ByteView fails { Issue } {
+    let bytes: Vec<u8> = []
+    for part in parts {
+        if part.kind == Kind.String {
+            vm.charge(part.text.len(), line)?
+            vm.spend_steps(part.text.len(), line)?
+            for i in 0..part.text.len() {
+                let b = part.text.byte(i)
+                // The supported platforms use LF. Normalize each string
+                // separately, leaving binary data and nested blobs alone.
+                if native && b == 13 { bytes.push(10) }
+                else if !native || b != 10 || i == 0 || part.text.byte(i - 1) != 13 { bytes.push(b) }
+            }
+        } else {
+            let v = if part.is_blob() { vm.blob_view(part) }
+                else if part.kind == Kind.Buffer { ByteView { buffer: part.index, start: 0, size: vm.buffers[part.index].len() } }
+                else { vm.views[part.index] }
+            vm.charge(v.size, line)?
+            vm.spend_steps(v.size, line)?
+            if part.is_blob() {
+                // Preserve the boundaries for asynchronous reads, even
+                // when the containing blob has a contiguous backing store.
+                let count = vm.heap[part.index].keys.len()
+                vm.charge(count * 64, line)?
+                vm.spend_steps(count, line)?
+                for end in vm.heap[part.index].keys {
+                    ends.push(Value { index: bytes.len() + end.index, scope: end.scope })
+                }
+            }
+            for i in 0..v.size { bytes.push(vm.buffers[v.buffer][v.start + i]) }
+        }
+        if !part.is_blob() || vm.heap[part.index].keys.is_empty() {
+            vm.charge(64, line)?
+            // Reading an empty nested Blob has no data pull of its own.
+            ends.push(Value { index: bytes.len(), scope: if part.is_blob() { 0 } else { 1 } })
+        }
+    }
+    vm.charge(32, line)?
+    let view = ByteView { buffer: vm.buffers.len(), start: 0, size: bytes.len() }
+    vm.buffers.push(move bytes)
+    view
+}
+
+priv fn Machine.blob_record(mut vm: Machine, v: ByteView, move ends: Vec<Value>, move mime: Value, line: u64, file: bool = false, move name: str = "", modified: f64 = 0.0) -> Value fails { Issue } {
+    let data = vm.byte_view(Kind.Bytes, v, line)?
+    let record = Record { items: [data, mime], keys: ends }
+    if file {
+        record.items.push(Value { kind: Kind.String, text: name })
+        record.items.push(number(modified))
+    }
+    let result = vm.record(Kind.Object, move record, line)?
+    result.text = if file { "File" } else { "Blob" }
+    result
+}
+
+fn Machine.new_blob(mut vm: Machine, p: Program, file: bool, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Option getters and user conversions can reenter the interpreter.
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    if file && args.len() < 2 { fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"fileBits\" and \"fileName\" arguments must be specified")? }
+    let parts = if args.is_empty() { [] } else { vm.blob_parts(p, args[0], line)? }
+    let at = if file { 2u64 } else { 1u64 }
+    let options = if args.len() > at { args[at].clone() } else { Value {} }
+    let endings = vm.blob_option(p, options, "endings", line)?
+    let raw = vm.blob_option(p, options, "type", line)?
+    let mode = if endings.kind == Kind.Undefined { "transparent" } else { vm.implicit_text(p, endings, line)? }
+    if !(mode is "native" | "transparent") { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The property 'options.endings' is invalid")? }
+    let ends: Vec<Value> = []
+    let view = vm.blob_bytes(parts, mode == "native", mut ends, line)?
+    let mime = vm.blob_type(p, raw, line)?
+    if !file { return vm.blob_record(view, move ends, move mime, line)? }
+    let last = vm.blob_option(p, options, "lastModified", line)?
+    let modified = if last.kind != Kind.Undefined { vm.blob_number(p, last, line, false)? }
+        else if vm.clock.active && vm.clock.fake_date { vm.clock.epoch + vm.clock.elapsed.to_f64() }
+        else { (std.sys.Clock.wall().ns / 1000000).to_f64() }
+    let name = vm.implicit_text(p, args[1], line)?
+    vm.blob_record(view, move ends, move mime, line, true, move name, modified)?
+}
+
+// Clamp to the view bounds after Web IDL's round-to-nearest, ties-to-even.
+priv fn Machine.blob_offset(mut vm: Machine, p: Program, args: Vec<Value>, at: u64, size: u64, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() <= at || args[at].kind == Kind.Undefined { return if at == 0 { 0 } else { size } }
+    let n = vm.blob_number(p, args[at], line, true)?
+    let lower = n.floor()
+    let fraction = n - lower
+    if fraction > 0.5 || (fraction == 0.5 && lower % 2.0 != 0.0) { lower += 1.0 }
+    clamped_offset(lower, size)
+}
+
+fn Value.blob_readonly(value: Value, key: str) -> bool {
+    value.is_blob() && ((key is "size" | "type") || (value.text == "File" && (key is "name" | "lastModified")))
+}
+
+fn Machine.blob_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if key == "constructor" { return builtin(base.text) }
+    if key == "size" { return number(vm.blob_view(base).size.to_f64()) }
+    if key == "type" { return vm.heap[base.index].items[1].clone() }
+    if key == "name" && base.text == "File" { return vm.heap[base.index].items[2].clone() }
+    if key == "lastModified" && base.text == "File" { return vm.heap[base.index].items[3].clone() }
+    if key == tag_symbol().property_key(line)? { return string(base.text) }
+    if key is "text" | "arrayBuffer" | "bytes" | "slice" | "toString" { return builtin("blob.$key") }
+    if key is "stream" | "textStream" { fail Issue { line, message: "Unsupported Blob method '$key'" } }
+    Value {}
+}
+
+priv fn Machine.blob_read(mut vm: Machine, v: ByteView, method: str, line: u64) -> Value fails { Issue } {
+    vm.spend_steps(v.size, line)?
+    if method == "blob.text" {
+        vm.charge(3 * v.size, line)?
+        let bytes = vm.buffers[v.buffer].view_of()[v.start..v.start + v.size]
+        let bom = bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191
+        let start = if bom { 3u64 } else { 0u64 }
+        return Value { kind: Kind.String, text: std.text.from_utf8_lossy(bytes[start..bytes.len()]) }
+    }
+    vm.charge(v.size + 32, line)?
+    let buffer = vm.buffers.len()
+    let bytes = vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+    vm.buffers.push(move bytes)
+    if method == "blob.arrayBuffer" { return Value { kind: Kind.Buffer, index: buffer } }
+    vm.byte_view(Kind.Bytes, ByteView { buffer, start: 0, size: v.size }, line)?
+}
+
+fn Machine.blob_method(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let read = method is "blob.bytes" | "blob.arrayBuffer" | "blob.text"
+    if read && !vm.bun.running {
+        if vm.testing && !vm.collecting { fail Issue { line, message: "Blob reads require a running promise queue" } }
+        vm.bun.running = true
+        vm.bun.started = std.perf.now_ns()
+    }
+    if !base.is_blob() {
+        let error = vm.node_error(line, "ERR_INVALID_THIS", "Value of this must be of type Blob")?
+        if !read { fail error }
+        return vm.bun_promise(error.value ?? string(error.message), true, line)?
+    }
+    if method == "blob.toString" { return string("[object ${base.text}]") }
+    let view = vm.blob_view(base)
+    if method == "blob.slice" {
+        // Offset and type conversions may call back into slice.
+        if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 1
+        defer { vm.depth -= 1 }
+        let start = vm.blob_offset(p, args, 0, view.size, line)?
+        let end = vm.blob_offset(p, args, 1, view.size, line)?
+        let mime = if args.len() < 3 { string("") } else { vm.blob_type(p, args[2], line)? }
+        let span = ByteView { buffer: view.buffer, start: view.start + start, size: std.num.max(start, end) - start }
+        let ends: Vec<Value> = []
+        if span.size > 0 {
+            for edge in vm.heap[base.index].keys {
+                vm.tick(line)?
+                if edge.index < start { continue }
+                vm.charge(64, line)?
+                ends.push(Value { index: std.num.min(edge.index, end) - start, scope: edge.scope })
+                if edge.index >= end { break }
+            }
+        }
+        return vm.blob_record(span, move ends, move mime, line)?
+    }
+    // Node pulls each part in a microtask and crosses a boundary between
+    // successive parts. Text decoding and Uint8Array wrapping add one turn.
+    let count = vm.heap[base.index].keys.len()
+    vm.spend_steps(count, line)?
+    let turns = if count == 0 { 0u64 } else { count - 1 }
+    for edge in vm.heap[base.index].keys { turns += edge.scope }
+    if method != "blob.arrayBuffer" { turns += 1 }
+    if turns == 0 {
+        let result = vm.blob_read(view, method, line)?
+        return vm.bun_promise(result, false, line)?
+    }
+    let result = vm.host_pending(line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.$method", index: result.index, scope: base.index, number: turns.to_f64() }
+    let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)?
+    result
+}
+
+// Only one pending job per read. A large part list cannot expand into
+// an unbounded promise chain or duplicate a decoded string on every turn.
+fn Machine.blob_job(mut vm: Machine, p: Program, job: Value, line: u64) fails { Issue } {
+    if job.number > 1.0 {
+        let next = job.clone()
+        next.number -= 1.0
+        let _ = vm.bun_timer(p, "bun.queueMicrotask", [next], line)?
+        return
+    }
+    let view = vm.views[vm.heap[job.scope].items[0].index]
+    let payload = vm.blob_read(view, job.text["promise.".len()..job.text.len()], line)?
+    vm.bun_settle(p, job.index, payload, false, line)?
+}

@@ -1,11 +1,14 @@
 namespace bloodjs
 
 // Resolve first, then evaluate in dependency order. A diamond shares one
-// module instance. Back edges to local named exports can be linked when
-// the ancestor finishes. Namespace and re-export cycles need a fixed point.
+// module instance. Resolve back edges after their ancestors have indices,
+// retaining the original dependency order for evaluation and BloodPack.
 struct BackEdge { path: str, module: u64, binding: u64 }
 struct Loader {
+    module_limit: u64 = 512,
+    node_limit: u64 = 500000,
     test_entry: str = "",
+    large: bool = false,
     factories: Map<str, Factory> = Map.new(),
     pngjs: bool = false,
     config: ViteConfig = ViteConfig {},
@@ -14,9 +17,95 @@ struct Loader {
     starred: u64 = 0,
     done: Map<str, u64> = Map.new(),
     back_edges: Vec<BackEdge> = [],
+    deferred: u64 = std.u64.MAX,
     active: Set<str> = Set.new(),
     bytes: u64 = 0,
     require_only: u64 = 0,
+    commonjs_exports: Map<u64, CommonJSExports> = Map.new(),
+    lazy_modules: Set<u64> = Set.new(),
+    in_dynamic: u64 = 0,
+    dyn_helpers: Map<u64, u64> = Map.new(),
+    dyn_back_edges: Vec<(str, u64)> = [],
+}
+
+// Include in-progress ancestors so the cap does not depend on graph shape.
+fn Loader.module_count(loader: Loader) -> u64 {
+    loader.done.len() + loader.active.len() + loader.require_only
+}
+
+// Wide dependency trees can trade unused syntax capacity for module
+// metadata. Preserve the existing budget for graphs up to 2,048 modules.
+fn Loader.node_budget(loader: Loader, additional: u64 = 0) -> u64 {
+    let count = loader.module_count() + additional
+    if !loader.large || count <= 2048 { return loader.node_limit }
+    loader.node_limit - (count - 2048) * 64
+}
+
+priv const SOURCE_BYTES: u64 = 2097152
+priv const GRAPH_BYTES: u64 = 8388608
+priv const LARGE_GRAPH_BYTES: u64 = 67108864
+priv const LARGE_SOURCE_BYTES: u64 = 12582912
+
+fn Loader.graph_budget(loader: Loader) -> u64 {
+    if loader.large { LARGE_GRAPH_BYTES } else { GRAPH_BYTES }
+}
+
+priv const SOURCE_UNITS: u64 = 524288
+priv const LARGE_SOURCE_UNITS: u64 = 4194304
+
+fn graph_limit(path: str, reason: str, limit: u64) -> Issue {
+    Issue { line: 0, message: "Module graph too large at $path [reason=$reason limit=$limit]" }
+}
+
+// The lexer builds its entire token vector before the parser can reject
+// excessive nodes. For oversized generated tables, bound lexical work first
+// without allocating or guessing which slashes/quotes are inside literals.
+// Charge one unit per ASCII word run and per other non-space byte, even in
+// comments and strings. The ordinary lexer and all parser limits still apply.
+priv fn sparse_source(source: str, limit: u64 = SOURCE_UNITS) -> bool {
+    let units = 0u64
+    let word = false
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        let next = lex_id_start(b) || std.text.is_ascii_digit(b)
+        if !(word && next) && !std.text.is_ascii_space(b) {
+            units += 1
+            if units > limit { return false }
+        }
+        word = next
+    }
+    true
+}
+
+fn Loader.read_source(loader: Loader, path: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let raw = path.ends_with("?raw")
+    let file = if raw { path[0..path.len() - 4].clone() } else { path.clone() }
+    let limit = if loader.large && !raw { LARGE_SOURCE_BYTES } else { SOURCE_BYTES }
+    let budget = loader.graph_budget()
+    if loader.bytes > budget { fail graph_limit(path, "graph-bytes", budget) }
+    let remaining = budget - loader.bytes
+    let bound = if remaining < limit { remaining } else { limit }
+    let source = try { std.sys.Fs.read_regular_bounded(file, bound)?.to_str()? } catch {
+        std.sys.IoError { kind, .. } => {
+            // Invalid also covers special files. Metadata only refines the
+            // diagnostic after a failed bounded read, never authorizes a read.
+            if kind == .Invalid {
+                let info = std.sys.Fs.stat(file) ?? fail Issue { line: 0, message: "Cannot read $path [reason=read]" }
+                if info.kind == .File && info.len > limit {
+                    let mib = limit / 1048576
+                    fail Issue { line: 0, message: "Cannot read $path ($mib MiB maximum per source) [reason=source-bytes limit=$limit]" }
+                }
+                if info.kind == .File && info.len > remaining { fail graph_limit(path, "graph-bytes", loader.graph_budget()) }
+            }
+            fail Issue { line: 0, message: "Cannot read $path [reason=read]" }
+        },
+        std.Malformed { .. } => fail Issue { line: 0, message: "Invalid UTF-8 in $path [reason=utf8]" },
+    }
+    let unit_limit = if loader.large { LARGE_SOURCE_UNITS } else { SOURCE_UNITS }
+    if source.len() > SOURCE_BYTES && !sparse_source(source, unit_limit) {
+        fail Issue { line: 0, message: "Cannot read $path [reason=source-density limit=$unit_limit]" }
+    }
+    source
 }
 
 fn framework(name: str) -> bool {
@@ -60,24 +149,24 @@ priv fn Loader.find_module(loader: Loader, parent: str, spec: str) -> str needs 
 }
 
 fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 needs { std.sys.Fs } fails { Issue } {
-    if loader.active.len() >= 64 || loader.done.len() + loader.require_only >= 512 || loader.bytes + source.len() > 8388608 {
-        fail Issue { line: 0, message: "Module graph too large at $path" }
-    }
+    if loader.active.len() >= 64 { fail graph_limit(path, "depth", 64) }
+    if loader.module_count() >= loader.module_limit { fail graph_limit(path, "modules", loader.module_limit) }
+    if loader.bytes + source.len() > loader.graph_budget() { fail graph_limit(path, "graph-bytes", loader.graph_budget()) }
     loader.bytes += source.len()
     if !loader.active.insert(path.clone()) { fail Issue { line: 0, message: "Cyclic import of $path" } }
     let empty_export = false
-    let file = if loader.program.commonjs.bodies.contains(path) { commonjs_module(path) }
+    let file = if loader.program.commonjs.bodies.lookup(path) is .Some(body) { loader.commonjs_import(path, body)? }
     else if path.ends_with("?raw") || path.ends_with("?url") {
         asset_program(source)
     } else if path.ends_with(".json") { json_module(path, source)? }
     else {
         try {
-            let candidate = loader.active.len() > 1 && (path.ends_with(".js") || path.ends_with(".cjs"))
+            let candidate = loader.active.len() > 1 && (path.ends_with(".js") || path.ends_with(".cjs") || extensionless_dependency(path))
             let vite = !loader.config.root.is_empty()
-            if !candidate && !vite && path != loader.test_entry { parse_file(source, typed)? }
+            if !candidate && !vite && !loader.large && path != loader.test_entry { parse_file(source, typed)? }
             else {
                 let tokens = tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })?
-                let parser = Parser { tokens, typed, vite, can_await: path == loader.test_entry }
+                let parser = Parser { tokens, typed, vite, large: loader.large, can_await: path == loader.test_entry }
                 empty_export = candidate && parser.empty_export()
                 parser.program()?
             }
@@ -86,16 +175,22 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         }
     }
     if loader.active.len() > 1 && !loader.program.commonjs.bodies.contains(path) && commonjs_dependency(path, file, empty_export)? {
-        let _ = loader.link_commonjs(path, move file, loader.active.len())?
-        file = commonjs_module(path)
+        let body = loader.link_commonjs(path, move file, loader.active.len())?
+        file = loader.commonjs_import(path, body)?
     }
     let m = try { file.modules.pop()? } catch { std.NotFound { .. } => fail Issue { line: 0, message: "Missing module" } }
     m.path = path.clone()
     if !loader.config.root.is_empty() { loader.config.expand_globs(mut file.nodes, mut m)? }
     if path == loader.test_entry { m.link_awaits(mut file.nodes, !loader.config.root.is_empty()) }
     let offset = loader.program.nodes.len()
-    if offset + file.nodes.len() > 500000 { fail Issue { line: 0, message: "Program too large" } }
+    let budget = loader.node_budget()
+    if offset + file.nodes.len() > budget { fail Issue { line: 0, message: "Program too large [reason=graph-nodes limit=$budget]" } }
+    if path.ends_with(".json") && file.nodes[0].op == "json" {
+        if loader.program.commonjs.json_sources.lookup(path) is .Some(id) { file.nodes[0].label = id + 1 }
+        else { loader.program.commonjs.json_sources.insert(path.clone(), offset) }
+    }
     for node in move file.nodes {
+        if node.op == "computed_import" { loader.program.computed_imports = true }
         if node.form == Form.Name && node.text == "Deno" { loader.program.uses_deno = true }
         if node.form == Form.Name && (node.text is "__dirname" | "__filename") { m.path_globals = true }
         for child in mut node.children { child += offset }
@@ -107,6 +202,8 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     let previous = ""
     let ancestor = ""
     let pending: Vec<(str, u64)> = []
+    let reexport = false
+    let exported = Set.new<str>()
     let next = 0u64
     let index = std.u64.MAX
     for imp in mut m.imports {
@@ -119,7 +216,8 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             if imp.name != "PNG" { fail Issue { line: 0, message: "The PNG adapter only supports the named PNG import" } }
             imp.source = "bloodjs:png"
         }
-        if host_module(imp.source) && imp.name == "*" {
+        if host_module(imp.source) && imp.name == "*" &&
+            (imp.local.is_empty() || (!host_namespace(imp.source) && offline_module(imp.source).is_empty())) {
             fail Issue { line: 0, message: "$path: star exports from '${imp.source}' are unsupported" }
         }
         if node_module(imp.source) {
@@ -141,7 +239,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             continue
         }
         if framework(imp.source) {
-            let extra = (imp.source == "vitest" && imp.name == "assert") || (imp.source == "@jest/globals" && imp.name == "jest") ||
+            let extra = (imp.source == "vitest" && (imp.name is "assert" | "expectTypeOf" | "assertType")) || (imp.source == "@jest/globals" && imp.name == "jest") ||
                 (imp.name == "vi" && vi_source(imp.source)) || (imp.source == "bun:test" && bun_api(imp.name))
             if !imp.name.is_empty() && !test_api(imp.name) && !extra {
                 fail Issue { line: 0, message: "$path: unsupported test API '${imp.name}'" }
@@ -158,50 +256,264 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             previous = imp.source.clone()
         }
         if !ancestor.is_empty() {
-            if path == ancestor || imp.name.is_empty() || imp.name == "*" { fail Issue { line: 0, message: "Cyclic import of $ancestor" } }
-            for item in m.exports {
-                if item.local == imp.local { fail Issue { line: 0, message: "Cyclic import of $ancestor" } }
+            if imp.name == "*" && imp.local.is_empty() { reexport = true }
+            if !reexport && !imp.local.is_empty() {
+                if exported.is_empty() { for item in m.exports { let _ = exported.insert(item.local.clone()) } }
+                reexport = exported.contains(imp.local)
             }
             pending.push((ancestor.clone(), at))
             continue
         }
-        if imp.name == "*" && loader.program.commonjs.bodies.contains(loader.program.modules[index].path) {
-            fail Issue { line: 0, message: "$path: CommonJS namespace imports are unsupported" }
-        }
-        if !imp.name.is_empty() && imp.name != "*" {
-            let .Some(origin) = loader.linked[index].names.get_view(imp.name) else {
-                fail Issue { line: 0, message: "$path: ${loader.program.modules[index].path} does not export '${imp.name}'" }
-            }
-            if origin.ambiguous() {
-                fail Issue { line: 0, message: "$path: ${loader.program.modules[index].path} has conflicting star exports for '${imp.name}'" }
-            }
-        }
+        if index < loader.deferred { loader.check_binding(path, index, imp.name)? }
         imp.index = index
     }
     if path == loader.test_entry { loader.plan_entry(mut m, offset, end)? }
-    loader.link(mut m)?
     let index = loader.program.modules.len()
+    // Ordinary cycles only need index fixups. A re-export back edge can
+    // change the names and origins visible to subsequent importers.
+    if reexport && loader.deferred == std.u64.MAX { loader.deferred = index }
+    loader.link(mut m)?
     for edge in pending {
         loader.back_edges.push(BackEdge { path: edge.0.clone(), module: index, binding: edge.1 })
     }
+    if loader.in_dynamic > 0 { let _ = loader.lazy_modules.insert(index) }
     loader.program.modules.push(m)
     let _ = loader.active.remove(path.clone())
     loader.done.insert(path.clone(), index)
+    loader.link_dynamic_imports(index, path, offset, end)?
     if loader.active.is_empty() && !loader.back_edges.is_empty() {
         for edge in loader.back_edges {
             let target = loader.done.lookup(edge.path) ?? fail Issue { line: 0, message: "Unresolved cyclic import" }
-            let name = loader.program.modules[edge.module].imports[edge.binding].name.clone()
-            let origin = loader.linked[target].names.get_cloned(name) ?? fail Issue { line: 0, message: "${edge.path} does not export '$name'" }
-            if origin.module != target { fail Issue { line: 0, message: "Cyclic import of ${edge.path}" } }
             loader.program.modules[edge.module].imports[edge.binding].index = target
         }
+        if loader.deferred != std.u64.MAX { loader.link_cycles()? }
+        for edge in loader.back_edges {
+            if edge.module >= loader.deferred { continue }
+            let m = loader.program.modules[edge.module]
+            let imp = m.imports[edge.binding]
+            loader.check_binding(m.path, imp.index, imp.name)?
+        }
+        loader.deferred = std.u64.MAX
         loader.back_edges.clear()
     }
     index
 }
 
+// Mark a module and all of its static dependencies as eager so a module
+// first discovered through a dynamic import still evaluates at boot if
+// another file also imports it statically.
+priv fn Loader.mark_eager(mut loader: Loader, root: u64) {
+    if !loader.lazy_modules.remove(root) { return }
+    let stack: Vec<u64> = [root]
+    while !stack.is_empty() {
+        let idx = stack.pop() ?? break
+        if idx >= loader.program.modules.len() { continue }
+        let m = loader.program.modules[idx]
+        for imp in m.imports {
+            if imp.index == std.u64.MAX || imp.source == "*dyn_import*" || imp.local == "*original" { continue }
+            if loader.lazy_modules.remove(imp.index) { stack.push(imp.index) }
+        }
+    }
+}
+
+priv fn is_absent_bare_package(parent: str, spec: str) -> bool needs { std.sys.Fs } {
+    if spec.is_empty() || spec.starts_with(".") || spec.starts_with("/") || spec.starts_with("#") ||
+        !package_part(spec) || host_module(spec) { return false }
+    let parts = spec.split("/")
+    let pkg = parts[0].clone()
+    if pkg.starts_with("@") {
+        if parts.len() < 2 || pkg.len() == 1 { return false }
+        pkg.push("/")
+        pkg.push(parts[1])
+    }
+    let start = std.path.parent(parent) ?? return false
+    // Do not treat self-referencing package export errors as absent packages.
+    if try { package_scope(start, spec)? } catch { Issue { .. } => return false } is .Some(scope) {
+        if scope.manifest.get_view("name") is .Some(id) && id.as_str() == .Some(pkg.clone()) {
+            return false
+        }
+    }
+    let dir = start.clone()
+    while true {
+        if !dir.ends_with("/node_modules") {
+            let candidate = std.path.join(dir, "node_modules/$pkg")
+            for ext in ["", ".js", ".json", ".node"] {
+                if try { let _ = std.sys.Fs.stat("$candidate$ext")?; true } catch {
+                    std.sys.IoError { kind: .NotFound, .. } => false,
+                    std.sys.IoError { .. } => true,
+                } { return false }
+            }
+        }
+        dir = std.path.parent(dir) ?? break
+    }
+    true
+}
+
+// Lower a missing bare package dynamic import to a helper returning a
+// rejected Promise with Error { code: "ERR_MODULE_NOT_FOUND" } matching Node.
+priv fn Loader.lower_missing_import(mut loader: Loader, mod_index: u64, parent: str, spec: str, line: u64) -> str fails { Issue } {
+    let base = loader.program.nodes.len()
+    let budget = loader.node_budget()
+    if base + 14 > budget { fail Issue { line: 0, message: "Program too large [reason=graph-nodes limit=$budget]" } }
+    let fn_name = "*dyn_missing_${base}"
+    let msg = "Cannot find package '$spec' imported from $parent"
+    let err_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: "Error", line })
+    let msg_id = push_node(mut loader.program.nodes, Node { op: "str", form: Form.String, text: msg, line })
+    let new_err = push_node(mut loader.program.nodes, Node { op: "construct", text: "custom", children: [err_id, msg_id], line })
+    let decl_err = push_node(mut loader.program.nodes, Node { op: "const", text: "*err", children: [new_err], line })
+    let ref_err = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: "*err", line })
+    let prop_code = push_node(mut loader.program.nodes, Node { op: "get", form: Form.Member, text: "code", children: [ref_err], line })
+    let code_val = push_node(mut loader.program.nodes, Node { op: "str", form: Form.String, text: "ERR_MODULE_NOT_FOUND", line })
+    let assign_code = push_node(mut loader.program.nodes, Node { op: "assign", text: "=", children: [prop_code, code_val], line })
+    let stmt_code = push_node(mut loader.program.nodes, Node { op: "stmt", children: [assign_code], line })
+    let promise_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: "Promise", line })
+    let reject_get = push_node(mut loader.program.nodes, Node { op: "get", form: Form.Member, text: "reject", children: [promise_id], line })
+    let arg_err = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: "*err", line })
+    let call_reject = push_node(mut loader.program.nodes, Node { op: "call", form: Form.Method, children: [reject_get, arg_err], line })
+    let ret_id = push_node(mut loader.program.nodes, Node { op: "return", children: [call_reject], line })
+    let block_id = push_node(mut loader.program.nodes, Node { op: "block", children: [decl_err, stmt_code, ret_id], line })
+    let fn_id = push_node(mut loader.program.nodes, Node { op: "fn", text: fn_name.clone(), children: [block_id], line })
+    let body_id = loader.program.modules[mod_index].body
+    loader.program.nodes[body_id].children.push(fn_id)
+    fn_name
+}
+
+priv fn push_node(mut nodes: Vec<Node>, move n: Node) -> u64 {
+    let id = nodes.len()
+    nodes.push(n)
+    id
+}
+
+// Create a tiny eager helper module that exposes a lazy target's
+// `*vitest.original` loader handle without evaluating the target at boot.
+priv fn Loader.dyn_helper(mut loader: Loader, target_idx: u64, ancestor_path: str, line: u64) -> u64 fails { Issue } {
+    if target_idx != std.u64.MAX && loader.dyn_helpers.lookup(target_idx) is .Some(found) {
+        return found
+    }
+    let helper_idx = loader.program.modules.len()
+    let base = loader.program.nodes.len()
+    let budget = loader.node_budget(1)
+    if loader.module_count() >= loader.module_limit || base + 9 > budget {
+        fail Issue { line: 0, message: "Program too large [reason=graph-nodes limit=$budget]" }
+    }
+    let invoke_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: "*invoke", line })
+    let idx_id = push_node(mut loader.program.nodes, Node { op: "num", form: Form.Number, numeric: helper_idx.to_f64(), line })
+    let target_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: "*target", line })
+    let call_id = push_node(mut loader.program.nodes, Node { op: "call", children: [invoke_id, idx_id, target_id], line })
+    let res_decl = push_node(mut loader.program.nodes, Node { op: "const", text: "*result", children: [call_id], line })
+    let res_ref = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: "*result", line })
+    let get_load = push_node(mut loader.program.nodes, Node { op: "get", form: Form.Member, text: "*load", children: [res_ref], line })
+    let exp_decl = push_node(mut loader.program.nodes, Node { op: "const", text: "*export", children: [get_load], line })
+    let body_id = push_node(mut loader.program.nodes, Node { op: "block", text: "*dyn_import*", children: [res_decl, exp_decl], line })
+    let helper = Module {
+        path: "*dyn_import*:$helper_idx",
+        body: body_id,
+        imports: [
+            Binding { source: "vitest", name: "*vitest.factory", local: "*invoke", index: std.u64.MAX },
+            Binding { source: "*dyn_target*", name: "*", local: "*target", index: target_idx },
+        ],
+        exports: [Export { name: "*load", local: "*export", line }],
+    }
+    loader.link(mut helper)?
+    loader.program.modules.push(helper)
+    if target_idx == std.u64.MAX && !ancestor_path.is_empty() {
+        loader.back_edges.push(BackEdge { path: ancestor_path.clone(), module: helper_idx, binding: 1 })
+    } else if target_idx != std.u64.MAX {
+        loader.dyn_helpers.insert(target_idx, helper_idx)
+    }
+    helper_idx
+}
+
+// Resolve literal `import("...")` expressions that were neither statically
+// imported nor hoisted as unconditional top-level awaits in a test entry.
+// - Absent bare npm packages become catchable `ERR_MODULE_NOT_FOUND` rejections.
+// - Resolved local/installed modules (in Vitest mode) load lazily on first call.
+// - Unsupported host builtins, missing relative paths, traversal, and invalid
+//   syntax/package configs remain fatal.
+priv fn Loader.link_dynamic_imports(mut loader: Loader, mod_index: u64, parent: str, offset: u64, end: u64) needs { std.sys.Fs } fails { Issue } {
+    for imp in loader.program.modules[mod_index].imports {
+        if imp.source == "bun:test" { return }
+    }
+    let missing_names = Map.new<str, str>()
+    let lazy_locals = Map.new<str, str>()
+    for i in offset..end {
+        if loader.program.nodes[i].op != "dynamic_import" { continue }
+        let spec = loader.program.nodes[i].text.clone()
+        let line = loader.program.nodes[i].line
+        if dynamic_node_module(spec) {
+            if lazy_locals.get_cloned(spec) is .Some(local) {
+                loader.program.nodes[i].op = "linked_import"
+                loader.program.nodes[i].text = local
+                continue
+            }
+            let local = "*dyn_node_${lazy_locals.len()}_$i"
+            loader.program.modules[mod_index].imports.push(Binding { source: spec.clone(), index: std.u64.MAX, name: "*", local: local.clone() })
+            lazy_locals.insert(spec, local.clone())
+            loader.program.nodes[i].op = "linked_import"
+            loader.program.nodes[i].text = local
+            continue
+        }
+        if host_module(spec) { continue }
+        if missing_names.get_cloned(spec) is .Some(fn_name) {
+            let fn_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: fn_name, line })
+            loader.program.nodes[i] = Node { op: "call", children: [fn_id], line }
+            continue
+        }
+        if lazy_locals.get_cloned(spec) is .Some(local) {
+            let fn_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: local, line })
+            loader.program.nodes[i] = Node { op: "call", children: [fn_id], line }
+            continue
+        }
+        let target = try { loader.resolve_import(parent, spec)? } catch {
+            Issue { .. } => {
+                if is_absent_bare_package(parent, spec) {
+                    let fn_name = loader.lower_missing_import(mod_index, parent, spec, line)?
+                    missing_names.insert(spec, fn_name.clone())
+                    let fn_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: fn_name, line })
+                    loader.program.nodes[i] = Node { op: "call", children: [fn_id], line }
+                }
+                continue
+            },
+        }
+        if loader.test_entry.is_empty() { continue }
+        let target_idx = std.u64.MAX
+        let ancestor = ""
+        if loader.done.lookup(target) is .Some(found) { target_idx = found }
+        else if loader.active.contains(target) { ancestor = target.clone() }
+        else {
+            loader.in_dynamic += 1
+            defer { loader.in_dynamic -= 1 }
+            target_idx = loader.load(target)?
+        }
+        let helper_idx = loader.dyn_helper(target_idx, ancestor, line)?
+        let local = "*dyn_load_$helper_idx"
+        loader.program.modules[mod_index].imports.push(Binding { source: "*dyn_import*", name: "*load", local: local.clone(), index: helper_idx })
+        lazy_locals.insert(spec, local.clone())
+        let fn_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: local, line })
+        loader.program.nodes[i] = Node { op: "call", children: [fn_id], line }
+    }
+}
+
+fn Loader.check_binding(loader: Loader, path: str, index: u64, name: str) fails { Issue } {
+    if name.is_empty() || name == "*" { return }
+    let target = loader.program.modules[index]
+    let .Some(origin) = loader.linked[index].names.get_view(name) else {
+        if index >= loader.deferred && target.exported(name).is_some() {
+            fail Issue { line: 0, message: "Cyclic import of '$name' from ${target.path}" }
+        }
+        if target.mocked { return }
+        fail Issue { line: 0, message: "$path: ${target.path} does not export '$name'" }
+    }
+    if origin.ambiguous() {
+        fail Issue { line: 0, message: "$path: ${target.path} has conflicting star exports for '$name'" }
+    }
+}
+
 fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 needs { std.sys.Fs } fails { Issue } {
-    if loader.done.lookup(path) is .Some(index) { return index }
+    if loader.done.lookup(path) is .Some(index) {
+        if loader.in_dynamic == 0 { loader.mark_eager(index) }
+        return index
+    }
     // Consume the factory before linking an explicitly requested original.
     if loader.factories.remove(path.clone()) is .Some(factory) { return loader.mock_module(path, factory)? }
     if loader.program.commonjs.bodies.contains(path) {
@@ -218,14 +530,20 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
         return loader.add(path, url, false)?
     }
     let json = path.ends_with(".json")
-    if !raw && !json && !typed && !path.ends_with(".js") && !path.ends_with(".mjs") && !((mocha_entry || !loader.active.is_empty()) && path.ends_with(".cjs")) {
+    if json && loader.program.commonjs.json_sources.lookup(path) is .Some(id) {
+        // A require edge already paid for this source. An ESM import still
+        // validates it during linking, before any initializer runs.
+        let text = loader.program.nodes[id].text.clone()
+        loader.require_only -= 1
+        loader.bytes -= text.len()
+        return loader.add(path, text, false)?
+    }
+    if !raw && !json && !typed && !path.ends_with(".js") && !path.ends_with(".mjs") &&
+        !((mocha_entry || !loader.active.is_empty()) && path.ends_with(".cjs")) &&
+        !(!loader.active.is_empty() && extensionless_dependency(path)) {
         fail Issue { line: 0, message: "Expected a JS, TS or JSON file, got $path" }
     }
-    let file = if raw { path[0..path.len() - 4].clone() } else { path.clone() }
-    let source = try { std.sys.Fs.read_regular_bounded(file, 2097152)?.to_str()? } catch {
-        std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot read $path (2 MiB maximum per source)" },
-        std.Malformed { .. } => fail Issue { line: 0, message: "Invalid UTF-8 in $path" },
-    }
+    let source = loader.read_source(path)?
     if !raw && !json && (source.contains("@vitest-environment happy-dom") || source.contains("@vitest-environment jsdom")) {
         fail Issue { line: 0, message: "DOM test environment is unsupported: $path" }
     }
@@ -233,6 +551,8 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
 }
 
 fn Loader.resolve_import(loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let virtual = "*virtual_mock*:$spec"
+    if loader.factories.contains(virtual) || loader.done.contains(virtual) { return virtual }
     for alias in loader.config.aliases {
         if spec == alias.0 || spec.starts_with("${alias.0}/") {
             let path = "${alias.1}${spec[alias.0.len()..spec.len()]}"
@@ -260,13 +580,23 @@ fn Loader.resolve_import(loader: Loader, parent: str, spec: str) -> str needs { 
     loader.find_module(parent, spec)?
 }
 
-struct LoadOptions { test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, pngjs: bool = false }
+struct LoadOptions { test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, pngjs: bool = false, large: bool = false }
+
+fn Loader.configure_limits(mut loader: Loader, large: bool) {
+    loader.large = large
+    if large {
+        loader.module_limit = 8192
+        loader.node_limit = 4000000
+    }
+}
 
 fn load_file(path: str, options: LoadOptions = LoadOptions {}) -> Program needs { std.sys.Fs } fails { Issue } {
     let resolved = try { std.sys.Fs.resolve(path)? } catch {
-        std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot read $path" },
+        std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot read $path [reason=read]" },
     }
     let loader = Loader { pngjs: options.pngjs, config: options.config.clone() }
+    loader.configure_limits(options.large)
+    loader.program.entry_path = resolved.clone()
     for file in options.config.setup {
         let setup = std.sys.Fs.resolve(file) ?? fail vite_error("Cannot resolve setup file $file")
         if setup == resolved { fail vite_error("Setup cannot be the test entry") }
@@ -274,7 +604,19 @@ fn load_file(path: str, options: LoadOptions = LoadOptions {}) -> Program needs 
     }
     if options.test_entry { loader.test_entry = resolved.clone() }
     let _ = loader.load(resolved, options.mocha_entry)?
+    for idx in loader.lazy_modules.items_view() {
+        let body = loader.program.modules[idx].body
+        loader.program.nodes[body].text = "*lazy*"
+    }
+    loader.link_created_requires()?
     loader.program
+}
+
+// A Vitest prelude and its test body share their defining file. Comparing
+// canonical paths also handles an entry already loaded by a setup import.
+fn Program.is_main(p: Program, m: Module) -> bool fails { Issue } {
+    if p.entry_path.is_empty() || m.path.is_empty() { fail Issue { line: 0, message: "Cannot determine import.meta.main without a module entry" } }
+    m.path == p.entry_path
 }
 
 // Both emitters require dependency order and cannot represent back edges.
@@ -286,5 +628,24 @@ fn Program.require_acyclic(p: Program) fails { Issue } {
                 fail Issue { line: 0, message: "Cyclic import of ${imp.source}" }
             }
         }
+    }
+}
+
+test "large loader accepts sparse generated data only within the graph budget" {
+    provide { std.sys.MemFs } {
+        let path = "/table.mjs"
+        let data = std.text.repeat("A", SOURCE_BYTES)
+        std.sys.write_text(path, "export default '$data';")?
+        let reason = try { let _ = load_file(path)?; "" } catch { Issue { message, .. } => message }
+        assert reason.contains("reason=source-bytes")
+        let p = load_file(path, LoadOptions { large: true })?
+        assert p.nodes[0].text == data
+
+        let loader = Loader { large: true, bytes: LARGE_GRAPH_BYTES - SOURCE_BYTES }
+        let full = try { let _ = loader.load(path)?; "" } catch { Issue { message, .. } => message }
+        assert full.contains("reason=graph-bytes")
+        std.sys.write_text(path, std.text.repeat("0;", LARGE_SOURCE_UNITS / 2 + 1))?
+        let dense = try { let _ = load_file(path, LoadOptions { large: true })?; "" } catch { Issue { message, .. } => message }
+        assert dense.contains("reason=source-density")
     }
 }

@@ -5,12 +5,18 @@ namespace bloodjs
 struct TempFs {
     files: Map<str, TempEntry> = Map.new(),
     serial: u64 = 0,
+    next_file: u64 = 0,
+    next_fd: u64 = 3,
 }
 
 struct TempEntry {
     kind: std.sys.FileKind = .Dir,
     data: Vec<u8> = [],
+    file_id: u64 = 0,
     modified: i64,
+    accessed: Option<i64> = .None,
+    uid: u64 = 0, gid: u64 = 0,
+    link: str = "",
     mode: u64 = 0o40755,
 }
 
@@ -22,8 +28,65 @@ priv fn Machine.temp_error(mut vm: Machine, r: TempRequest, code: str) -> Issue 
     vm.fs_error(r.op, r.path, r.line, code, r.dest)?
 }
 
-priv fn temp_name(key: str) -> bool {
-    key == fs_tmpdir() || key.starts_with("${fs_tmpdir()}/")
+// Both roots live in the per-file map. Keep home outside tmpdir so its
+// existence and contents never change a listing of the temporary directory.
+priv fn fs_home() -> str { "/tmp/bloodjs-home" }
+
+priv fn temp_root(key: str) -> str {
+    if key == fs_tmpdir() || key.starts_with("${fs_tmpdir()}/") { return fs_tmpdir() }
+    if key == fs_home() || key.starts_with("${fs_home()}/") { return fs_home() }
+    ""
+}
+
+priv fn is_temp_root(key: str) -> bool { key == fs_tmpdir() || key == fs_home() }
+
+priv fn Machine.temp_roots(mut vm: Machine, line: u64) needs { std.sys.Clock } fails { Issue } {
+    if !vm.temp_fs.files.is_empty() { return }
+    vm.temp_charge(320, line)?
+    let modified = std.sys.Clock.wall().ns
+    vm.temp_fs.files.insert(fs_tmpdir(), TempEntry { modified })
+    vm.temp_fs.files.insert(fs_home(), TempEntry { modified, mode: 0o40700 })
+}
+
+// Only explicit own data properties on VM objects participate. No inherited
+// values, getters, shell environment or user database lookups.
+priv fn Machine.home_setting(vm: Machine) -> Option<str> {
+    let root = vm.find_slot(0, "globalThis")
+    let global = if root == std.u64.MAX { Value {} } else { vm.locals[root].slot.value.clone() }
+    let slot = vm.find_slot(0, "process")
+    let process = if global.kind == Kind.Object && vm.heap[global.index].property("process") is .Some(i) {
+        if vm.heap[global.index].properties[i].accessor { return .None }
+        vm.heap[global.index].properties[i].value.clone()
+    } else if vm.stubbed.property("process") is .Some(i) {
+        vm.stubbed.properties[i].value.clone()
+    } else if slot != std.u64.MAX { vm.locals[slot].slot.value.clone() }
+    else { return .None }
+    if process.kind != Kind.Object { return .None }
+    let .Some(at) = vm.heap[process.index].property("env") else { return .None }
+    let env = vm.heap[process.index].properties[at]
+    if env.accessor || env.value.kind != Kind.Object { return .None }
+    let .Some(index) = vm.heap[env.value.index].property("HOME") else { return .None }
+    let home = vm.heap[env.value.index].properties[index]
+    if home.accessor || home.value.kind != Kind.String || home.value.text.len() > 4096 { return .None }
+    .Some(home.value.text.clone())
+}
+
+fn Machine.home_directory(mut vm: Machine, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.temp_roots(line)?
+    if vm.home_setting() is .Some(path) && !temp_root(path).is_empty() && !path.contains("\0") {
+        // Require an absolute virtual prefix before classification. This keeps
+        // even relative HOME values from consulting the working directory.
+        vm.spend_steps(path.len(), line)?
+        let key = try { vm.temp_path("homedir", path, line)? } catch {
+            Issue { thrown: true, .. } => return string(fs_home()),
+            _ => ?,
+        }
+        if !key.is_empty() && vm.temp_fs.files.get_view(key) is .Some(entry) && entry.kind == .Dir {
+            vm.charge(path.len(), line)?
+            return string(path)
+        }
+    }
+    string(fs_home())
 }
 
 // Return an empty key for a host path. Even a missing temporary file stays
@@ -37,8 +100,8 @@ fn Machine.temp_path(mut vm: Machine, op: str, path: str, line: u64) -> str need
             if part == ".." && start > 0 {
                 vm.spend_steps(start, line)?
                 let parent = posix_absolute(raw[0..start].clone(), line)?
-                if parent == fs_tmpdir() { fail vm.fs_error(op, path, line, "EACCES")? }
-                if temp_name(parent) {
+                if is_temp_root(parent) { fail vm.fs_error(op, path, line, "EACCES")? }
+                if !temp_root(parent).is_empty() {
                     let .Some(entry) = vm.temp_fs.files.get_view(parent) else { fail vm.fs_error(op, path, line, "ENOENT")? }
                     if entry.kind != .Dir { fail vm.fs_error(op, path, line, "ENOTDIR")? }
                 }
@@ -47,10 +110,10 @@ fn Machine.temp_path(mut vm: Machine, op: str, path: str, line: u64) -> str need
         }
     }
     let key = posix_absolute(raw, line)?
-    if !temp_name(key) { return "" }
+    if temp_root(key).is_empty() { return "" }
     if (op is "rm" | "rename" | "rmdir" | "unlink" | "writeFile" | "appendFile") &&
         (path.ends_with("/.") || path.ends_with("/..")) { fail vm.fs_error(op, path, line, "EINVAL")? }
-    if op != "mkdtemp" { return key }
+    if op != "mkdtemp" { return vm.resolve_temp_links(op, key, path, line)? }
     let prefix = key[0..key.len() - 6]
     loop {
         vm.spend_steps(key.len(), line)?
@@ -69,7 +132,7 @@ priv fn Machine.temp_charge(mut vm: Machine, cost: u64, line: u64) fails { Issue
 priv fn Machine.temp_mkdir(mut vm: Machine, r: TempRequest) -> Value needs { std.sys.Clock } fails { Issue } {
     let first = Value {}
     let recursive = r.opts.recursive
-    let at = fs_tmpdir().len()
+    let at = temp_root(r.key).len()
     while at <= r.key.len() {
         if at == r.key.len() || r.key.byte(at) == '/' {
             let path = r.key[0..at].clone()
@@ -107,7 +170,17 @@ priv fn Machine.temp_write(mut vm: Machine, r: TempRequest, data: Value, present
     vm.spend_steps(size, r.line)?
     vm.temp_charge(size + r.key.len() + 128, r.line)?
     let entry = TempEntry { kind: .File, modified: std.sys.Clock.wall().ns, mode: 0o100644 }
-    if append && vm.temp_fs.files.remove(r.key) is .Some(old) { entry.data = move old.data }
+    if vm.temp_fs.files.remove(r.key) is .Some(old) {
+        entry.file_id = old.file_id
+        entry.uid = old.uid
+        entry.gid = old.gid
+        entry.mode = old.mode
+        entry.accessed = old.accessed
+        if append { entry.data = move old.data }
+    } else {
+        vm.temp_fs.next_file += 1
+        entry.file_id = vm.temp_fs.next_file
+    }
     if data.kind == Kind.String {
         for i in 0..size { entry.data.push(data.text.byte(i)) }
     } else {
@@ -131,7 +204,7 @@ priv fn Machine.temp_children(mut vm: Machine, key: str, line: u64, direct: bool
 }
 
 priv fn Machine.temp_remove(mut vm: Machine, r: TempRequest, dir: bool) -> Value fails { Issue } {
-    if r.key == fs_tmpdir() { fail vm.temp_error(r, "EACCES")? }
+    if is_temp_root(r.key) { fail vm.temp_error(r, "EACCES")? }
     if dir {
         if r.op == "unlink" { fail vm.temp_error(r, "EISDIR")? }
         if r.op == "rm" && !r.opts.recursive { fail vm.temp_error(r, "ERR_FS_EISDIR")? }
@@ -145,7 +218,7 @@ priv fn Machine.temp_remove(mut vm: Machine, r: TempRequest, dir: bool) -> Value
 
 // Check both endpoints and reserve all new keys before moving any entry.
 priv fn Machine.temp_rename(mut vm: Machine, r: TempRequest, dir: bool) -> Value fails { Issue } {
-    if r.key == fs_tmpdir() || r.target == fs_tmpdir() { fail vm.temp_error(r, "EACCES")? }
+    if is_temp_root(r.key) || is_temp_root(r.target) { fail vm.temp_error(r, "EACCES")? }
     if r.target == r.key { return Value {} }
     if dir && r.target.starts_with("${r.key}/") { fail vm.temp_error(r, "EINVAL")? }
     if !dir && r.dest.ends_with("/") { fail vm.temp_error(r, "ENOTDIR")? }
@@ -170,13 +243,13 @@ priv fn Machine.temp_rename(mut vm: Machine, r: TempRequest, dir: bool) -> Value
 }
 
 priv fn TempFs.parent_error(fs: TempFs, key: str) -> Option<str> {
-    if key == fs_tmpdir() { return .None }
+    if is_temp_root(key) { return .None }
     let parent = node_dirname(key)
     if fs.files.get_view(parent) is .Some(entry) {
         if entry.kind != .Dir { return .Some("ENOTDIR") }
         return .None
     }
-    for i in fs_tmpdir().len()..parent.len() {
+    for i in temp_root(key).len()..parent.len() {
         if parent.byte(i) != '/' { continue }
         let .Some(entry) = fs.files.get_view(parent[0..i]) else { return .Some("ENOENT") }
         if entry.kind != .Dir { return .Some("ENOTDIR") }
@@ -185,10 +258,7 @@ priv fn TempFs.parent_error(fs: TempFs, key: str) -> Option<str> {
 }
 
 fn Machine.temp_call(mut vm: Machine, r: TempRequest, args: Vec<Value>) -> Value needs { std.sys.Clock } fails { Issue } {
-    if vm.temp_fs.files.is_empty() {
-        vm.temp_charge(160, r.line)?
-        vm.temp_fs.files.insert(fs_tmpdir(), TempEntry { modified: std.sys.Clock.wall().ns })
-    }
+    vm.temp_roots(r.line)?
     if r.op is "mkdir" | "mkdtemp" { return vm.temp_mkdir(r)? }
     let present = vm.temp_fs.files.contains(r.key)
     let write = r.op is "writeFile" | "appendFile"
@@ -212,23 +282,159 @@ fn Machine.temp_call(mut vm: Machine, r: TempRequest, args: Vec<Value>) -> Value
     if r.op == "exists" { return boolean(true) }
     if r.op == "access" { return Value {} }
     if r.op == "realpath" { return string(r.key) }
-    if r.op is "lstat" | "stat" { return vm.fs_stat(entry.kind, entry.data.len(), entry.mode, entry.modified, r.line)? }
+    if r.op is "lstat" | "stat" {
+        let size = if entry.kind == .Symlink { entry.link.len() } else { entry.data.len() }
+        let uid = entry.uid
+        let gid = entry.gid
+        let at = entry.accessed ?? entry.modified
+        let result = vm.fs_stat(entry.kind, size, entry.mode, entry.modified, r.line)?
+        vm.charge(384, r.line)?
+        vm.heap[result.index].append_field("uid", number(uid.to_f64()))
+        vm.heap[result.index].append_field("gid", number(gid.to_f64()))
+        vm.heap[result.index].append_field("atimeMs", number(at.to_f64() / 1000000.0))
+        vm.identity += 1
+        vm.heap[result.index].append_field("atime", Value { kind: Kind.Date, index: vm.identity, number: (at / 1000000).to_f64() })
+        return result
+    }
     if r.op == "readFile" {
         if dir { fail vm.temp_error(r, "EISDIR")? }
         return vm.fs_data(entry.data.clone(), r.opts.utf8, r.line)?
     }
     if r.op == "readdir" {
         if !dir { fail vm.temp_error(r, "ENOTDIR")? }
-        let names = vm.temp_children(r.key, r.line, true)?
-        let entries: Vec<std.sys.DirEntry> = []
-        for name in names {
-            if vm.temp_fs.files.get_view(name) is .Some(child) {
-                entries.push(std.sys.DirEntry { name: name[r.key.len()+1..name.len()].clone(), kind: child.kind })
-            }
-        }
+        let entries = vm.temp_entries(r.key, r.line)?
         return vm.fs_listing(r.path, move entries, r.opts.typed, r.line)?
     }
     if r.op == "rename" { return vm.temp_rename(r, dir)? }
     if r.op is "rm" | "unlink" | "rmdir" { return vm.temp_remove(r, dir)? }
     fail Issue { line: r.line, message: "Unsupported temporary file operation '${r.op}'" }
+}
+
+fn Machine.temp_entries(mut vm: Machine, key: str, line: u64) -> Vec<std.sys.DirEntry> fails { Issue } {
+    let names = vm.temp_children(key, line, true)?
+    let entries: Vec<std.sys.DirEntry> = []
+    for name in names {
+        if vm.temp_fs.files.get_view(name) is .Some(child) {
+            entries.push(std.sys.DirEntry { name: name[key.len()+1..name.len()].clone(), kind: child.kind })
+        }
+    }
+    entries
+}
+
+// Resolve only in the virtual map. A moved relative link must be checked
+// again against its new parent. No link target can fall through to host IO.
+priv fn Machine.virtual_target(mut vm: Machine, op: str, link: str, target: str, line: u64) -> str fails { Issue } {
+    let path = if target.starts_with("/") { target.clone() } else { "${node_dirname(link)}/$target" }
+    if path.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+    let root = temp_root(path)
+    if root.is_empty() { fail vm.fs_error(op, link, line, "EACCES")? }
+    let depth = 0u64
+    let suffix = path[root.len()..path.len()].clone()
+    for part in suffix.split("/") {
+        if part == ".." {
+            if depth == 0 { fail vm.fs_error(op, link, line, "EACCES")? }
+            depth -= 1
+        } else if part != "." && !part.is_empty() { depth += 1 }
+    }
+    std.path.normalize(path)
+}
+
+priv fn Machine.resolve_temp_links(mut vm: Machine, op: str, input: str, path: str, line: u64) -> str fails { Issue } {
+    let key = input.clone()
+    let last = !(op is "lstat" | "lutimes" | "readlink" | "rename" | "unlink" | "rm" | "rmdir" | "symlink" | "mkdir")
+    for hop in 0..41 {
+        let changed = false
+        vm.spend_steps(key.len(), line)?
+        for i in temp_root(key).len()..key.len()+1 {
+            if i == key.len() { if !last { break } }
+            else if key.byte(i) != '/' { continue }
+            vm.spend_steps(i, line)?
+            let .Some(entry) = vm.temp_fs.files.get_view(key[0..i]) else { continue }
+            if entry.kind != .Symlink { continue }
+            if hop == 40 { fail vm.fs_error(op, path, line, "ELOOP")? }
+            let target = entry.link.clone()
+            let next = vm.virtual_target(op, key[0..i], target, line)?
+            key = "$next${key[i..key.len()]}"
+            if key.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
+            changed = true
+            break
+        }
+        if !changed { return key }
+    }
+    fail vm.fs_error(op, path, line, "ELOOP")?
+}
+
+priv fn Machine.virtual_id(mut vm: Machine, v: Value, line: u64) -> u64 fails { Issue } {
+    if v.kind != Kind.Number { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected numeric id")? }
+    if v.number < -1.0 || v.number > 4294967295.0 || v.number.trunc() != v.number {
+        fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid id", "RangeError")?
+    }
+    if v.number == -1.0 { std.u64.MAX } else { v.number.to_u64() }
+}
+
+priv fn Machine.virtual_time(mut vm: Machine, v: Value, line: u64) -> i64 needs { std.sys.Clock } fails { Issue } {
+    let sec = if v.kind == Kind.Date { v.number / 1000.0 }
+        else if v.kind is .Number | .String { vm.array_number(v, line)? }
+        else { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a timestamp")? }
+    if !sec.is_finite() || sec.abs() > 9223372036.0 { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Invalid timestamp")? }
+    if sec < 0.0 && v.kind == Kind.Number { return std.sys.Clock.wall().ns }
+    (sec * 1000000000.0).to_i64()
+}
+
+fn Machine.virtual_metadata(mut vm: Machine, op: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let count = if op == "readlink" { 1u64 } else if op is "symlink" | "chmod" { 2u64 } else { 3u64 }
+    if args.len() < count { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Missing $op arguments")? }
+    let path = vm.fs_path(args[if op == "symlink" { 1u64 } else { 0u64 }], line)?
+    let mode = if op == "chmod" { vm.file_mode(args[1], line)? } else { 0u64 }
+    let uid = if op == "chown" { vm.virtual_id(args[1], line)? } else { 0u64 }
+    let gid = if op == "chown" { vm.virtual_id(args[2], line)? } else { 0u64 }
+    let times = op is "utimes" | "lutimes"
+    let at = if times { vm.virtual_time(args[1], line)? } else { 0i64 }
+    let mt = if times { vm.virtual_time(args[2], line)? } else { 0i64 }
+    let enc = Value {}
+    if op == "readlink" {
+        enc = args.get_cloned(1) ?? Value {}
+        if enc.kind == Kind.Object { enc = vm.member(enc, "encoding", line)? }
+        if !enc.nullish() && enc.text != "buffer" && encoding(enc) == .Unknown {
+            fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid readlink encoding")?
+        }
+    }
+    if op == "symlink" && args.len() > 2 && !args[2].nullish() && !(args[2].text is "file" | "dir" | "junction") {
+        fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid symlink type")?
+    }
+    let key = vm.temp_path(op, path, line)?
+    if key.is_empty() { fail vm.fs_error(op, path, line, "EACCES")? }
+    vm.temp_roots(line)?
+    if op == "symlink" {
+        let target = vm.fs_path(args[0], line)?
+        if target.is_empty() { fail vm.fs_error(op, path, line, "ENOENT")? }
+        let _ = vm.virtual_target(op, key, target, line)?
+        if vm.temp_fs.files.contains(key) { fail vm.fs_error(op, path, line, "EEXIST")? }
+        if vm.temp_fs.parent_error(key) is .Some(code) { fail vm.fs_error(op, path, line, code)? }
+        vm.temp_charge(192 + key.len() + target.len(), line)?
+        vm.temp_fs.files.insert(key, TempEntry { kind: .Symlink, link: target, mode: 0o120777, modified: std.sys.Clock.wall().ns })
+        return Value {}
+    }
+    if !vm.temp_fs.files.contains(key) { fail vm.fs_error(op, path, line, vm.temp_fs.parent_error(key) ?? "ENOENT")? }
+    if op == "readlink" {
+        let .Some(entry) = vm.temp_fs.files.get_view(key) else { fail vm.fs_error(op, path, line, "ENOENT")? }
+        if entry.kind != .Symlink { fail vm.fs_error(op, path, line, "EINVAL")? }
+        let text = entry.link.clone()
+        if enc.kind == Kind.String && enc.text == "buffer" {
+            let bytes = vm.buffer_decode(text, Value {}, line)?
+            return vm.fs_data(move bytes, false, line)?
+        }
+        vm.charge(3 * text.len(), line)?
+        if !enc.nullish() && !utf8_encoding(enc) { return string(encode_buffer(text, encoding(enc), line)?) }
+        return string(text)
+    }
+    let .Some(entry) = vm.temp_fs.files.remove(key) else { fail vm.fs_error(op, path, line, "ENOENT")? }
+    if times { entry.accessed = .Some(at); entry.modified = mt }
+    if op == "chmod" { entry.mode = (entry.mode & 0xf000) | (mode & 0o7777) }
+    if op == "chown" {
+        if uid != std.u64.MAX { entry.uid = uid }
+        if gid != std.u64.MAX { entry.gid = gid }
+    }
+    vm.temp_fs.files.insert(key, move entry)
+    Value {}
 }

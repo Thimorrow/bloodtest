@@ -1,0 +1,254 @@
+namespace bloodjs
+
+// A sealed or merely non-extensible target still has its own descriptors.
+// The latter can have configurable keys, which ownKeys must also report.
+fn Machine.proxy_extensibility(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let base = if args.is_empty() { Value {} } else { args[0].clone() }
+    let query = name.ends_with("isExtensible")
+    if !base.object_like() { return if query { boolean(false) } else { base } }
+    if base.kind == Kind.Namespace || (base.kind == Kind.Array && base.text == "template") {
+        if query { return boolean(false) }
+        return if name == "Reflect.preventExtensions" { boolean(true) } else { base }
+    }
+    let index = if base.kind == Kind.Proxy {
+        let handler = vm.heap[base.index].items[1].index
+        let key = if query { "isExtensible" } else { "preventExtensions" }
+        if vm.lookup_property(handler, key, line)?.is_some() { fail Issue { line, message: "Unsupported Proxy trap '$key'" } }
+        base.scope
+    } else if base.kind == Kind.Function { vm.function_object(p, base, line)? }
+    else if base.kind is .Array | .Class | .Map | .Set | .Pattern { base.index }
+    else if base.kind == Kind.Object && (base.text.is_empty() || base.text == "accessor" || base.instance()) { base.index }
+    else { fail Issue { line, message: "Unsupported target for $name" } }
+    if query { return boolean(vm.heap[index].extensible) }
+    vm.heap[index].extensible = false
+    if name == "Reflect.preventExtensions" { boolean(true) } else { base }
+}
+
+// CreateListFromArrayLike reads length once and checks each item type as
+// it is read. A duplicate is only an error after all indexed gets finish.
+fn Machine.proxy_keys(mut vm: Machine, p: Program, proxy: Value, line: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "Proxy recursion limit exceeded" } }
+    let step = if vm.large { 2u64 } else { 8u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    vm.tick(line)?
+    let handler = vm.heap[proxy.index].items[1].clone()
+    let target = vm.heap[proxy.index].items[0].clone()
+    let trap = vm.proxy_trap(p, handler, "ownKeys", line)?
+    if trap.nullish() {
+        let keys = vm.descriptor_api(p, "Reflect.ownKeys", [target], line)?
+        return std.mem.take(mut vm.heap[keys.index].items)
+    }
+    let list = vm.call(p, trap, [target], line, false, handler)?
+    if !list.object_like() { fail vm.node_error(line, "", "Proxy ownKeys must return an object")? }
+    if !(list.kind is .Array | .Object | .Function | .Proxy | .Bytes) {
+        fail Issue { line, message: "Unsupported Proxy ownKeys result object" }
+    }
+    let length = vm.read_member(p, list, "length", line)?
+    if length.kind is .Symbol | .BigInt { fail vm.node_error(line, "", "Invalid Proxy ownKeys length")? }
+    let size = vm.array_number(length, line)?.trunc()
+    if size > 65536.0 { fail Issue { line, message: "Proxy ownKeys key limit exceeded" } }
+    let count = if size > 0.0 { size.to_u64() } else { 0u64 }
+    vm.charge(count * 128, line)?
+    vm.spend_steps(count, line)?
+    let keys = Vec.with_capacity<Value>(count)
+    let seen: Set<str> = Set.new()
+    let duplicate = false
+    for i in 0..count {
+        let item = vm.read_member(p, list, "$i", line)?
+        if !(item.kind is .String | .Symbol) { fail vm.node_error(line, "", "Invalid Proxy ownKeys key")? }
+        vm.charge(item.text.len() * 2, line)?
+        vm.spend_steps(item.text.len(), line)?
+        if !seen.insert(item.property_key(line)?) { duplicate = true }
+        keys.push(item)
+    }
+    if duplicate { fail vm.node_error(line, "", "Duplicate Proxy ownKeys key")? }
+
+    // The trap and even the result's indexed getters may mutate the target.
+    // Check the final set, before any filtering by key type or enumerability.
+    let target_record = vm.heap[proxy.scope]
+    vm.spend_steps(target_record.properties.len(), line)?
+    for prop in target_record.properties {
+        if (!prop.configurable || !target_record.extensible) && !seen.contains(prop.name) {
+            fail vm.node_error(line, "", "Proxy ownKeys omitted a required key")?
+        }
+    }
+    if !target_record.extensible && count != target_record.properties.len() {
+        fail vm.node_error(line, "", "Proxy ownKeys added keys to a non-extensible target")?
+    }
+    keys
+}
+
+// Read descriptor fields in ToPropertyDescriptor order. Missing fields are
+// completed here, not inherited from the target's current descriptor.
+priv fn Machine.trap_descriptor(mut vm: Machine, p: Program, input: Value, key: str, line: u64) -> Property needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let index = if input.kind == Kind.Function { vm.function_object(p, input, line)? }
+        else if input.kind is .Object | .Proxy | .Array { input.index }
+        else { fail Issue { line, message: "Unsupported Proxy descriptor object" } }
+    let prop = Property { name: key.clone(), value: Value {}, writable: false, configurable: false, enumerable: false }
+    let data = false
+    for field in ["enumerable", "configurable", "value", "writable", "get", "set"] {
+        let present = if input.kind == Kind.Proxy {
+            vm.proxy_operation(p, "has", input, field, Value {}, input, line)?.truth()
+        } else { vm.lookup_property(index, field, line)?.is_some() }
+        if !present { continue }
+        let value = vm.read_member(p, input, field, line)?
+        match field {
+            "enumerable" => prop.enumerable = value.truth(),
+            "configurable" => prop.configurable = value.truth(),
+            "value" => { data = true; prop.value = value },
+            "writable" => { data = true; prop.writable = value.truth() },
+            _ => {
+                if value.kind != Kind.Undefined && !value.callable() && value.kind != Kind.Class &&
+                    !(value.kind == Kind.Builtin && !host_object(value.text)) {
+                    fail vm.node_error(line, "", "Expected a callable Proxy descriptor accessor")?
+                }
+                prop.accessor = true
+                if field == "get" { prop.value = value }
+                else { prop.setters = [value] }
+            },
+        }
+    }
+    if data && prop.accessor { fail vm.node_error(line, "", "Invalid mixed Proxy descriptor")? }
+    prop
+}
+
+priv fn compatible_proxy_descriptor(current: Option<Property>, prop: Property, extensible: bool) -> bool {
+    let .Some(old) = current else { return extensible && prop.configurable }
+    if old.configurable { return prop.configurable }
+    if prop.configurable || old.enumerable != prop.enumerable || old.accessor != prop.accessor { return false }
+    if old.accessor { return old.value.same(prop.value, true) && old.setter().same(prop.setter(), true) }
+    // A trap cannot report a non-configurable writable property as read-only
+    // unless the trap actually made the target read-only.
+    old.writable == prop.writable && (old.writable || old.value.same(prop.value, true))
+}
+
+fn Machine.proxy_descriptor(mut vm: Machine, p: Program, proxy: Value, key: str, line: u64) -> Option<Property> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "Proxy recursion limit exceeded" } }
+    let step = if vm.large { 2u64 } else { 8u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    vm.tick(line)?
+    let handler = vm.heap[proxy.index].items[1].clone()
+    let trap = vm.proxy_trap(p, handler, "getOwnPropertyDescriptor", line)?
+    let result = Value {}
+    if !trap.nullish() {
+        let target = vm.heap[proxy.index].items[0].clone()
+        result = vm.call(p, trap, [target, vm.trap_key(key, line)?], line, false, handler)?
+        if result.kind != Kind.Undefined && !result.object_like() {
+            fail vm.node_error(line, "", "Invalid Proxy getOwnPropertyDescriptor result")?
+        }
+    }
+    // Snapshot after the trap call but before descriptor field getters run.
+    let current: Option<Property> = if vm.heap[proxy.scope].property(key) is .Some(i) {
+        .Some(vm.heap[proxy.scope].properties[i].clone())
+    } else { .None }
+    if trap.nullish() { return current }
+    let extensible = vm.heap[proxy.scope].extensible
+    if result.kind == Kind.Undefined {
+        if current is .Some(old) && (!old.configurable || !extensible) {
+            fail vm.node_error(line, "", "Proxy getOwnPropertyDescriptor hid a protected key")?
+        }
+        return .None
+    }
+    let prop = vm.trap_descriptor(p, result, key, line)?
+    if !compatible_proxy_descriptor(current, prop, extensible) {
+        fail vm.node_error(line, "", "Incompatible Proxy getOwnPropertyDescriptor result")?
+    }
+    .Some(prop)
+}
+
+fn Machine.proxy_own_method(mut vm: Machine, p: Program, proxy: Value, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = if args.is_empty() { Value {} } else { args[0].clone() }
+    let name = if method == "Object.hasOwnProperty" { "Object.hasOwn" } else { "Object.enumerable" }
+    vm.proxy_property(p, name, [proxy.clone(), key], line)?
+}
+
+fn Machine.proxy_property(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = if args.len() > 1 { args[1].property_key(line)? } else { "undefined" }
+    let desc = vm.proxy_descriptor(p, args[0], key, line)?
+    if name == "Object.hasOwn" { return boolean(desc.is_some()) }
+    if name == "Object.enumerable" { return boolean(if desc is .Some(prop) { prop.enumerable } else { false }) }
+    let .Some(prop) = desc else { return Value {} }
+    vm.property_descriptor(prop, line)?
+}
+
+fn Machine.proxy_enumerate(mut vm: Machine, p: Program, name: str, proxy: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let keys = vm.proxy_keys(p, proxy, line)?
+    if name == "Reflect.ownKeys" { return vm.record(Kind.Array, Record { items: move keys }, line)? }
+    let descriptors = name == "Object.getOwnPropertyDescriptors"
+    let output = Record {}
+    let result = if descriptors { Value {} } else { vm.data_array(keys.len(), line)? }
+    for item in keys {
+        if name is "Object.getOwnPropertyNames" | "Object.getOwnPropertySymbols" {
+            if (item.kind == Kind.Symbol) == (name == "Object.getOwnPropertySymbols") {
+                vm.heap[result.index].items.push(item.clone())
+            }
+            continue
+        }
+        if !descriptors && item.kind == Kind.Symbol { continue }
+        let key = item.property_key(line)?
+        let .Some(prop) = vm.proxy_descriptor(p, proxy, key, line)? else { continue }
+        if descriptors {
+            output.append_field(key, vm.property_descriptor(prop, line)?)
+        } else if prop.enumerable {
+            let value = if name == "Object.keys" { Value {} } else { vm.read_member(p, proxy, key, line)? }
+            vm.charge(value.text.len(), line)?
+            vm.add_enumerated(result, name, item.text.clone(), move value, line)?
+        }
+    }
+    if descriptors { return vm.record(Kind.Object, move output, line)? }
+    result
+}
+
+// Spread/rest define fresh data properties. Object.assign writes through
+// the destination's setters before looking up the next source descriptor.
+fn Machine.copy_proxy_fields(mut vm: Machine, p: Program, source: Value, mut data: Record, destination: Option<Value>, excluded: Vec<str>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let keys = vm.proxy_keys(p, source, line)?
+    for item in keys {
+        let key = item.property_key(line)?
+        if excluded.contains(key) { continue }
+        let .Some(prop) = vm.proxy_descriptor(p, source, key, line)? else { continue }
+        if !prop.enumerable { continue }
+        let value = vm.read_member(p, source, key, line)?
+        vm.charge(key.len() + value.text.len(), line)?
+        if destination is .Some(base) {
+            vm.assign_ref(p, Reference { receiver: .Some(base.clone()), name: key.clone() }, value, 0, line)?
+        } else { data.set_field(key, move value) }
+    }
+}
+
+// for-in snapshots names, then visits descriptors lazily. Include inherited
+// enumerable names once, even when shadowed by a non-enumerable own key.
+fn Machine.proxy_for_names(mut vm: Machine, p: Program, proxy: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let names = vm.proxy_enumerate(p, "Object.getOwnPropertyNames", proxy, line)?
+    let handler = vm.heap[proxy.index].items[1].index
+    if vm.lookup_property(handler, "getPrototypeOf", line)?.is_some() { fail Issue { line, message: "Unsupported Proxy trap 'getPrototypeOf'" } }
+    let proto = vm.heap[proxy.scope].prototype
+    if proto == std.u64.MAX { return names }
+    let seen: Set<str> = Set.new()
+    for item in vm.heap[names.index].items { let _ = seen.insert(item.text.clone()) }
+    for depth in 0..128 {
+        let inherited = vm.object_api("Object.getOwnPropertyNames", [Value { kind: Kind.Object, index: proto }], line)?
+        for i in 0..vm.heap[inherited.index].items.len() {
+            let item = vm.heap[inherited.index].items[i].clone()
+            if !seen.insert(item.text.clone()) { continue }
+            let .Some(at) = vm.heap[proto].property(string_key(item.text)) else { continue }
+            if vm.heap[proto].properties[at].enumerable {
+                vm.charge(64 + item.text.len(), line)?
+                vm.heap[names.index].items.push(item)
+            }
+        }
+        proto = vm.heap[proto].prototype
+        if proto == std.u64.MAX { return names }
+    }
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
+fn Machine.proxy_for_enumerable(mut vm: Machine, p: Program, proxy: Value, key: str, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.proxy_descriptor(p, proxy, key, line)? is .Some(prop) { return prop.enumerable }
+    let proto = vm.heap[proxy.scope].prototype
+    if proto == std.u64.MAX { return false }
+    let .Some(found) = vm.lookup_property(proto, key, line)? else { return false }
+    vm.heap[found.0].properties[found.1].enumerable
+}

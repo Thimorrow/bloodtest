@@ -262,7 +262,6 @@ class Modules(unittest.TestCase):
             ('import {default} from "./dep.mjs";', "Expected 'as'"),
             ('import "./absent.mjs";', "cannot resolve"),
             ('export {a} from "./entry.mjs";', "Cyclic import"),
-            ('import "./entry.mjs";', "Cyclic import"),
             ("export {default as x};", "reserved word"),
             ("export default 1, 2;", "Expected end of statement"),
         ):

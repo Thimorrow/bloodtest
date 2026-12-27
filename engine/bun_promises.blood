@@ -17,14 +17,47 @@ fn bun_promise_method(name: str) -> bool {
     name is "mockResolvedValue" | "mockResolvedValueOnce" | "mockRejectedValue" | "mockRejectedValueOnce"
 }
 
+// A JSON object may have an ordinary data field named "then". Only
+// callable values or lookups requiring user code could trigger adoption.
+// Walk the prototype chain so class instances (e.g. Drizzle query builders)
+// with a prototype .then method are recognized as thenables.
+fn Machine.may_be_thenable(vm: Machine, value: Value) -> bool {
+    if value.kind == Kind.Proxy { return vm.may_have_protocol(value, "then") }
+    if !(value.kind is .Object | .Namespace) { return false }
+    let cur = value.index
+    let steps = 0u64
+    while cur != std.u64.MAX && steps < 64 {
+        if vm.heap[cur].property("then") is .Some(i) {
+            let field = vm.heap[cur].properties[i]
+            if field.accessor { return true }
+            let resolved = if value.kind == Kind.Namespace && field.value.kind == Kind.Import {
+                settled(vm.locals, field.value)
+            } else { field.value.clone() }
+            return !(resolved.primitive() || (resolved.kind is .Object | .Array))
+        }
+        cur = vm.heap[cur].prototype
+        steps += 1
+    }
+    false
+}
+
+priv fn Machine.bun_queue_thenable(mut vm: Machine, index: u64, value: Value, line: u64) fails { Issue } {
+    let state = vm.record(Kind.Object, Record { items: [value.clone()] }, line)?
+    vm.heap[index].items[0].index = state.index + 1
+    let job = Value { kind: Kind.Builtin, text: "promise.thenable", index, scope: state.index, number: vm.async_context.to_f64() }
+    vm.bun_enqueue_microtask(move job, line)?
+}
+
 // Identity and settlement are independent. The mock log holds the promise,
 // while await observes the payload or throws its original rejection reason.
 fn Machine.bun_promise(mut vm: Machine, value: Value, rejected: bool, line: u64) -> Value fails { Issue } {
     if !vm.bun.running { fail Issue { line, message: "Async Bun mocks need a running Bun callback" } }
     if !rejected {
         if value.kind == Kind.BunPromise { return value.clone() }
-        if (value.kind == Kind.Object || value.kind == Kind.Namespace) && vm.heap[value.index].property("then").is_some() {
-            fail Issue { line, message: "Thenable Bun mock results are unsupported" }
+        if vm.may_be_thenable(value) {
+            let promise = vm.bun_pending(line)?
+            vm.bun_queue_thenable(promise.index, value, line)?
+            return promise
         }
     }
     vm.charge(value.text.len() + 8, line)?
@@ -37,7 +70,7 @@ fn Machine.bun_promise(mut vm: Machine, value: Value, rejected: bool, line: u64)
 
 fn Machine.bun_async_mock(mut vm: Machine, p: Program, callback: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if !vm.bun.running { fail Issue { line, message: "Async Bun mocks need a running Bun callback" } }
-    if vm.vitest {
+    if vm.resumable_jobs() || vm.readables || vm.custom_promisifier(callback, line)? {
         // Parameter defaults can throw before the function body is entered.
         return try { vm.call(p, callback, args, line, true, receiver, .None, .AsyncHelper)? } catch {
             Issue { thrown: true, value, message, .. } => vm.bun_promise(value ?? string(message), true, line)?,
@@ -81,7 +114,7 @@ fn Machine.bun_check_rejections(mut vm: Machine, line: u64) fails { Issue } {
     for id in vm.bun.rejections {
         if !vm.heap[id].items[1].truth() {
             let reason = vm.render(vm.heap[id].items[0])
-            if vm.vitest { fail Issue { line, message: "Unhandled promise rejection: $reason" } }
+            if vm.vitest || !vm.testing { fail Issue { line, message: "Unhandled promise rejection: $reason" } }
             fail Issue { line, message: "Unhandled Bun mock rejection: $reason" }
         }
     }
@@ -96,36 +129,31 @@ fn Machine.bun_pending(mut vm: Machine, line: u64) -> Value fails { Issue } {
     vm.record(Kind.BunPromise, Record { items: [Value { kind: Kind.Pending }, boolean(false), boolean(false)] }, line)?
 }
 
+// Standalone host callbacks can resolve to another VM promise, including
+// a promise returned from the next .then handler.
+fn Machine.host_pending(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let promise = vm.bun_pending(line)?
+    promise.text = "host.promise"
+    vm.heap[promise.index].items[0].text = "host.reaction"
+    promise
+}
+
 fn Machine.bun_subscribe(mut vm: Machine, p: Program, index: u64, move job: Value, line: u64) fails { Issue } {
     vm.heap[index].items[1] = boolean(true)
     if vm.heap[index].items[0].kind == Kind.Pending {
-        if index < vm.prior_heap { fail Issue { line, message: "Inactive Bun promise" } }
+        if index < vm.prior_heap {
+            if !(vm.heap[index].items[0].text is "web.observer" | "reader.closed") { fail Issue { line, message: "Inactive Bun promise" } }
+            vm.escaped = true
+        }
         vm.charge(72, line)?
         vm.heap[index].items.push(job)
     } else { let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)? }
 }
 
-fn Machine.bun_settle(mut vm: Machine, p: Program, index: u64, value: Value, rejected: bool, line: u64) fails { Issue } {
-    if vm.heap[index].items[0].kind != Kind.Pending { return }
-    if index < vm.prior_heap { fail Issue { line, message: "Inactive Bun promise resolver" } }
-    // A resolver is spent as soon as it starts adoption. Register the
-    // forwarding reaction in its own job, as PromiseResolveThenableJob does.
-    if vm.heap[index].items[0].index != 0 { return }
-    if vm.vitest && !rejected && value.kind == Kind.BunPromise {
-        if index == value.index {
-            let error = vm.node_error(line, "", "Chaining cycle detected for promise")?
-            return vm.bun_settle(p, index, error.value ?? string(error.message), true, line)?
-        }
-        vm.heap[index].items[0].index = value.index + 1
-        let job = Value { kind: Kind.Builtin, text: "promise.adopt", index, scope: value.index }
-        let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)?
-        return
-    }
-    if !rejected && (value.kind == Kind.BunPromise || ((value.kind is .Object | .Namespace) && vm.heap[value.index].property("then").is_some())) {
-        fail Issue { line, message: "Nested promise and thenable adoption is unsupported" }
-    }
+priv fn Machine.bun_fulfill_direct(mut vm: Machine, p: Program, index: u64, value: Value, rejected: bool, line: u64) fails { Issue } {
+    let observer = vm.heap[index].items[0].text is "web.observer" | "reader.closed"
     vm.charge(value.text.len() + 8, line)?
-    vm.bun.outstanding -= 1
+    if !observer { vm.bun.outstanding -= 1 }
     vm.heap[index].items[0] = value.clone()
     vm.heap[index].items[2] = boolean(rejected)
     if rejected { vm.bun.rejections.push(index) }
@@ -134,6 +162,34 @@ fn Machine.bun_settle(mut vm: Machine, p: Program, index: u64, value: Value, rej
         let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)?
     }
     vm.heap[index].items.truncate(3)
+}
+
+fn Machine.bun_settle(mut vm: Machine, p: Program, index: u64, value: Value, rejected: bool, line: u64) fails { Issue } {
+    if vm.heap[index].items[0].kind != Kind.Pending { return }
+    // Stream ready/closed promises describe an idle resource. They may
+    // span callbacks and do not by themselves constitute outstanding work.
+    let observer = vm.heap[index].items[0].text is "web.observer" | "reader.closed"
+    if index < vm.prior_heap {
+        if !observer { fail Issue { line, message: "Inactive Bun promise resolver" } }
+        vm.escaped = true
+    }
+    // A resolver is spent as soon as it starts adoption. Register the
+    // forwarding reaction in its own job, as PromiseResolveThenableJob does.
+    if vm.heap[index].items[0].index != 0 { return }
+    if !rejected && value.kind == Kind.BunPromise {
+        if index == value.index {
+            let error = vm.node_error(line, "", "Chaining cycle detected for promise")?
+            return vm.bun_fulfill_direct(p, index, error.value ?? string(error.message), true, line)?
+        }
+        vm.heap[index].items[0].index = value.index + 1
+        let job = Value { kind: Kind.Builtin, text: "promise.adopt", index, scope: value.index }
+        let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)?
+        return
+    }
+    if !rejected && vm.may_be_thenable(value) {
+        return vm.bun_queue_thenable(index, value, line)?
+    }
+    vm.bun_fulfill_direct(p, index, value, rejected, line)?
 }
 
 // Enqueue the continuation at the exact position of the await. In particular,
@@ -146,32 +202,134 @@ fn Machine.bun_until(mut vm: Machine, p: Program, promise: Value, line: u64) nee
     }
 }
 
+fn Machine.promise_with_resolvers(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let promise = vm.bun_pending(line)?
+    let resolve = Value { kind: Kind.Builtin, text: "bun.fulfill", index: promise.index }
+    let reject = Value { kind: Kind.Builtin, text: "bun.reject", index: promise.index }
+    let result = Record { ordinary: true }
+    result.append_field("promise", promise)
+    result.append_field("resolve", resolve)
+    result.append_field("reject", reject)
+    vm.record(Kind.Object, move result, line)?
+}
+
+fn Machine.promise_try(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !receiver.object_like() { fail vm.node_error(line, "", "Promise.try called on non-object")? }
+    if !receiver.promise_base() && !(receiver.kind is .Function | .Class) {
+        fail vm.node_error(line, "", "Value is not a constructor")?
+    }
+    if !vm.bun.running { vm.start_host_jobs(line)? }
+    let promise = Value {}
+    let resolve = Value {}
+    let reject = Value {}
+    if receiver.promise_base() {
+        promise = vm.bun_pending(line)?
+    } else {
+        let executor = vm.record(Kind.Builtin, Record {}, line)?
+        executor.text = "promise.capability"
+        promise = vm.construct_value(p, receiver, [executor.clone()], line)?
+        let pair = vm.heap[executor.index].items
+        if pair.len() != 2 || !pair[0].host_callable() || !pair[1].host_callable() {
+            fail vm.node_error(line, "", "Promise resolve or reject function is not callable")?
+        }
+        resolve = pair[0].clone()
+        reject = pair[1].clone()
+    }
+    // Only the callback's abrupt completion becomes a rejection.
+    let rejected = false
+    let result = try {
+        if args.is_empty() || !args[0].host_callable() { fail vm.node_error(line, "", "Callback is not a function")? }
+        vm.charge(64 * (args.len() - 1), line)?
+        vm.call(p, args[0], args.slice(1, args.len()), line)?
+    } catch {
+        Issue { thrown: true, value, message, .. } => {
+            rejected = true
+            value ?? string(message)
+        },
+        _ => ?,
+    }
+    if receiver.promise_base() { vm.bun_settle(p, promise.index, result, rejected, line)? }
+    else { let _ = vm.call(p, if rejected { reject } else { resolve }, [result], line)? }
+    promise
+}
+
+fn Machine.promise_helper(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = args.get_cloned(0) ?? Value {}
+    if target.text == "promise.capability" {
+        if !vm.heap[target.index].items.is_empty() { fail vm.node_error(line, "", "Promise executor has already been invoked")? }
+        vm.charge(144, line)?
+        vm.heap[target.index].items = [value, args.get_cloned(1) ?? Value {}]
+        return Value {}
+    }
+    // A generic then can invoke either wrapper synchronously, repeatedly,
+    // or later. Each invocation needs its own original completion.
+    if !vm.bun.running { vm.start_host_jobs(line)? }
+    let callback = vm.heap[target.index].items[0].clone()
+    let result = vm.call(p, callback, [], line)?
+    let done = vm.bun_promise(result, false, line)?
+    let source = vm.record(Kind.Object, Record { items: [value, boolean(true), boolean(target.text == "promise.finallyRejected")] }, line)?
+    let child = vm.bun_pending(line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.cleanup", index: child.index, scope: source.index, number: done.index.to_f64() }
+    vm.bun_subscribe(p, done.index, move job, line)?
+    child
+}
+
+fn Machine.generic_promise_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "then" {
+        let label = if base.kind == Kind.Object { "#<Object>" }
+            else if base.kind == Kind.Array { "[object Array]" }
+            else if base.kind == Kind.Builtin && base.text == "Promise.prototype" { "#<Promise>" }
+            else { base.display() }
+        fail vm.node_error(line, "", "Method Promise.prototype.then called on incompatible receiver $label")?
+    }
+    if !base.object_like() { fail vm.node_error(line, "", "Invalid Promise receiver")? }
+    let callback = args.get_cloned(0) ?? Value {}
+    let ok = Value {}
+    let bad = callback.clone()
+    if name == "finally" {
+        if callback.host_callable() {
+            let state = vm.record(Kind.Object, Record { items: [callback] }, line)?
+            ok = Value { kind: Kind.Builtin, text: "promise.finallyFulfilled", index: state.index }
+            bad = Value { kind: Kind.Builtin, text: "promise.finallyRejected", index: state.index }
+        } else { ok = callback.clone() }
+    }
+    let then_fn = vm.read_member(p, base, "then", line)?
+    if !then_fn.host_callable() { fail vm.node_error(line, "", "Receiver then is not a function")? }
+    vm.call(p, then_fn, [ok, bad], line, false, base)?
+}
+
 fn Machine.bun_executor(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if args.len() != 1 || args[0].kind != Kind.Function || p.nodes[args[0].index].asynchronous() {
+    let executor = args.get_cloned(0) ?? Value {}
+    let capability = executor.kind == Kind.Builtin && executor.text == "promise.capability"
+    if !capability && (executor.kind != Kind.Function || p.nodes[executor.index].asynchronous()) {
         fail Issue { line, message: "Expected a synchronous Promise executor" }
     }
     let promise = vm.bun_pending(line)?
     let resolve = Value { kind: Kind.Builtin, text: "bun.fulfill", index: promise.index }
     let reject = Value { kind: Kind.Builtin, text: "bun.reject", index: promise.index }
-    try { let _ = vm.call(p, args[0], [resolve, reject], line)? } catch {
+    try { let _ = vm.call(p, executor, [resolve, reject], line)? } catch {
         Issue { thrown: true, value, message, .. } => vm.bun_settle(p, promise.index, value ?? string(message), true, line)?,
         _ => ?,
     }
     promise
 }
 
-fn Machine.bun_then(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    let cleanup = vm.vitest && name == "finally"
+fn Machine.bun_then(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if base.kind != Kind.BunPromise { fail vm.node_error(line, "", "Invalid Promise receiver")? }
+    let name = method["Promise.prototype.".len()..method.len()]
+    let cleanup = name == "finally"
     if !cleanup && !(name is "then" | "catch") { fail Issue { line, message: "Unsupported promise method '$name'" } }
-    let child = vm.bun_pending(line)?
+    let child = if base.text == "host.promise" { vm.host_pending(line)? } else { vm.bun_pending(line)? }
+    if base.scope != 0 {
+        let src = vm.heap[base.scope - 1]
+        let meta = vm.record(Kind.Object, Record { ordinary: true, prototype: src.prototype, keys: src.keys.clone() }, line)?
+        child.scope = meta.index + 1
+    }
     let offset = if name == "catch" { 1u64 } else { 0u64 }
     vm.charge(144, line)?
     for i in 0..2 {
         let handler = if i >= offset && i - offset < args.len() { args[i - offset].clone() } else { Value {} }
-        if vm.vitest && !handler.callable() && !(handler.kind == Kind.Builtin && !host_object(handler.text)) { handler = Value {} }
-        if !vm.vitest && handler.kind != Kind.Undefined && !handler.callable() && !(handler.kind == Kind.Builtin && handler.text == "bun.done") {
-            fail Issue { line, message: "Expected a promise callback" }
-        }
+        if !handler.host_callable() { handler = Value {} }
         vm.heap[child.index].keys.push(handler)
     }
     let job = Value { kind: Kind.Builtin, text: if cleanup { "promise.finally" } else { "bun.react" }, scope: base.index, index: child.index, number: vm.async_context.to_f64() }
@@ -219,8 +377,49 @@ fn Machine.bun_promise_call(mut vm: Machine, p: Program, target: Value, args: Ve
             }
             vm.bun_settle(p, target.index, result, false, line)?
         }
+    } else if target.text is "bun.resolveThenable" | "bun.rejectThenable" {
+        if vm.heap[target.scope].items[0].truth() { return Value {} }
+        vm.heap[target.scope].items[0] = boolean(true)
+        vm.heap[target.index].items[0].index = 0
+        vm.bun_settle(p, target.index, value, target.text == "bun.rejectThenable", line)?
     } else { vm.bun_settle(p, target.index, value, target.text == "bun.reject", line)? }
     Value {}
+}
+
+fn Machine.thenable_reaction(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.tick(line)?
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    let index = job.index
+    if vm.heap[index].items[0].kind != Kind.Pending { return }
+    let thenable = vm.heap[job.scope].items[0].clone()
+    let saved = vm.async_context
+    vm.async_context = job.number.to_u64()
+    defer { vm.async_context = saved }
+    let read = try { vm.read_member(p, thenable, "then", line)? }
+    if read is .Err(e) {
+        if !e.thrown { fail e.clone() }
+        vm.heap[index].items[0].index = 0
+        return vm.bun_settle(p, index, e.value ?? string(e.message), true, line)?
+    }
+    let then_fn = read?
+    if !then_fn.host_callable() && !then_fn.callable() {
+        vm.heap[index].items[0].index = 0
+        return vm.bun_fulfill_direct(p, index, thenable, false, line)?
+    }
+    let guard = vm.record(Kind.Object, Record { items: [boolean(false)] }, line)?
+    let res_fn = Value { kind: Kind.Builtin, text: "bun.resolveThenable", index, scope: guard.index }
+    let rej_fn = Value { kind: Kind.Builtin, text: "bun.rejectThenable", index, scope: guard.index }
+    let called = try { let _ = vm.call(p, then_fn, [res_fn, rej_fn], line, false, thenable)? }
+    if called is .Err(e) {
+        if !e.thrown { fail e.clone() }
+        if !vm.heap[guard.index].items[0].truth() {
+            vm.heap[guard.index].items[0] = boolean(true)
+            vm.heap[index].items[0].index = 0
+            vm.bun_settle(p, index, e.value ?? string(e.message), true, line)?
+        }
+    }
 }
 
 fn Machine.adopt_reaction(mut vm: Machine, p: Program, job: Value, line: u64) fails { Issue } {
@@ -232,6 +431,26 @@ fn Machine.adopt_reaction(mut vm: Machine, p: Program, job: Value, line: u64) fa
     let rejected = vm.heap[job.scope].items[2].truth()
     vm.heap[job.index].items[0].index = 0
     vm.bun_settle(p, job.index, value, rejected, line)?
+}
+
+// Module-level host operations use the same queue as tests. During a test,
+// the runner owns its lifetime and checks for outstanding jobs on exit.
+fn Machine.start_host_jobs(mut vm: Machine, line: u64) fails { Issue } {
+    if vm.bun.running { return }
+    if vm.testing && !vm.collecting {
+        if vm.vitest { return vm.start_promise_jobs(line)? }
+        fail Issue { line, message: "Host operation requires a running job queue" }
+    }
+    vm.bun.running = true
+    vm.bun.started = std.perf.now_ns()
+}
+
+fn Machine.finish_host_jobs(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.bun.running { return }
+    defer { vm.bun.running = false; vm.bun.resumed = false; vm.bun.rejections.clear() }
+    vm.bun_drain(p, 0)?
+    vm.bun_check_rejections(0)?
+    if vm.bun.outstanding != 0 { fail Issue { line: 0, message: "Unsettled promise at module exit" } }
 }
 
 // The runner pre-enables jobs for async syntax, executors and mock APIs.
@@ -251,6 +470,7 @@ fn Machine.sync_promise_body(mut vm: Machine, p: Program, body: u64, scope: u64,
             vm.bun.running = false
             vm.bun.resumed = false
             vm.bun.events.timers.clear()
+            vm.bun.writable_hooks.clear()
             vm.bun.rejections.clear()
         }
     }
@@ -264,7 +484,7 @@ fn Machine.sync_promise_body(mut vm: Machine, p: Program, body: u64, scope: u64,
         if result.kind == Kind.BunPromise { result = vm.bun_wait(p, result, line)? }
         vm.bun_drain(p, line)?
         vm.bun_check_rejections(line)?
-        if vm.bun.outstanding != 0 { fail Issue { line, message: "Unsettled promise at callback exit" } }
+        if !vm.vitest && vm.bun.outstanding != 0 { fail Issue { line, message: "Unsettled promise at callback exit" } }
     }
     result
 }

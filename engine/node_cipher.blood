@@ -1,0 +1,194 @@
+namespace bloodjs
+
+// Only the opaque handle is visible to JS. One-shot GCM cannot safely
+// return unauthenticated plaintext from update or re-seal each prefix.
+struct NodeCipher {
+    decrypt: bool,
+    explicit_tag: bool,
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    aad: std.bytes.Bytes = std.bytes.Bytes.new(),
+    data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tag: Vec<u8> = [],
+    output: Option<Encoding> = .None,
+    finalized: bool = false,
+}
+
+fn Machine.crypto_input(mut vm: Machine, args: Vec<Value>, at: u64, codec: Value, name: str, line: u64) -> Vec<u8> fails { Issue } {
+    if at >= args.len() || !(args[at].kind == Kind.String || args[at].byte_view() ||
+        (name != "data" && args[at].kind == Kind.Buffer)) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"$name\" argument must be a string or byte buffer")?
+    }
+    let value = args[at]
+    if value.kind == Kind.String {
+        if name == "data" && encoding(codec) == .Hex {
+            vm.spend_steps(value.text.len(), line)?
+            if utf16_len(value.text) % 2 != 0 {
+                fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The argument 'encoding' is invalid for data of odd length")?
+            }
+        }
+        return vm.buffer_decode(value.text, codec, line)?
+    }
+    let v = node_byte_view(value, vm.buffers, vm.views)
+    vm.charge(v.size, line)?
+    vm.spend_steps(v.size, line)?
+    vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+}
+
+priv fn Machine.check_tag_size(mut vm: Machine, size: u64, explicit: bool, line: u64) fails { Issue } {
+    if size == 16 { return }
+    if !explicit && (size == 4 || size == 8 || (size >= 12 && size <= 15)) {
+        fail Issue { line, message: "BloodJS AES-GCM requires a 16-byte authentication tag" }
+    }
+    fail vm.node_error(line, "ERR_CRYPTO_INVALID_AUTH_TAG", "Invalid authentication tag length: $size")?
+}
+
+// The GCM API accepts an optional plaintextLength hint for AAD. It has
+// no effect on GCM, but type and range checks still apply.
+priv fn Machine.cipher_options(mut vm: Machine, p: Program, options: Value, key: str, line: u64) -> (Value, bool) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if options.nullish() { return (Value {}, false) }
+    if options.kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an options object")? }
+    for prop in vm.heap[options.index].properties {
+        if prop.name != "encoding" && prop.name != key { fail Issue { line, message: "Unsupported cipher option '${prop.name}'" } }
+    }
+    let codec = vm.read_member(p, options, "encoding", line)?
+    if !codec.nullish() && codec.kind != Kind.String {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options.encoding\" property must be of type string")?
+    }
+    let size = vm.read_member(p, options, key, line)?
+    if size.nullish() { return (codec, false) }
+    let n = size.number
+    if size.kind != Kind.Number || !n.is_finite() || n != n.trunc() || n < 0.0 || n > 4294967295.0 {
+        fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The property 'options.$key' is invalid")?
+    }
+    if key == "authTagLength" { vm.check_tag_size(n.to_u64(), false, line)? }
+    (codec, true)
+}
+
+fn Machine.create_cipher(mut vm: Machine, p: Program, decrypt: bool, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || args[0].kind != Kind.String {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"cipher\" argument must be of type string")?
+    }
+    if args[0].text.len() > 13 || !(std.text.ascii_lower_str(args[0].text) is "aes-256-gcm" | "id-aes256-gcm") {
+        fail Issue { line, message: "BloodJS only supports aes-256-gcm" }
+    }
+    let options = vm.cipher_options(p, args.get_cloned(3) ?? Value {}, "authTagLength", line)?
+    let key = vm.crypto_input(args, 1, options.0, "key", line)?
+    let iv = if args.len() > 2 && args[2].kind == Kind.Null { [] } else { vm.crypto_input(args, 2, Value {}, "iv", line)? }
+    if iv.is_empty() || iv.len() > 128 {
+        fail vm.node_error(line, "ERR_CRYPTO_INVALID_IV", "Invalid initialization vector")?
+    }
+    if key.len() != 32 { fail vm.node_error(line, "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length", "RangeError")? }
+    if iv.len() != 12 { fail Issue { line, message: "BloodJS AES-GCM requires a 12-byte IV" } }
+    vm.charge(256, line)?
+    let handle = vm.record(Kind.Object, Record {}, line)?
+    handle.text = "node.cipher"
+    handle.scope = vm.ciphers.len()
+    vm.ciphers.push(NodeCipher { decrypt, explicit_tag: options.1, key, iv })
+    handle
+}
+
+priv fn NodeCipher.finish(mut cipher: NodeCipher) -> Vec<u8> fails { std.crypto.AeadError } {
+    cipher.finalized = true
+    defer {
+        std.mem.volatile_zero(mut cipher.key)
+        cipher.aad.zeroize()
+        cipher.data.zeroize()
+    }
+    let size = cipher.data.len()
+    let result = std.bytes.Bytes.with_capacity(size + 16)
+    if cipher.decrypt {
+        if cipher.tag.is_empty() { fail std.crypto.AeadError.BadTag }
+        cipher.data.push_bytes(cipher.tag)
+        std.crypto.aes_gcm_open(cipher.key, cipher.iv, cipher.aad.view_of(), cipher.data.view_of(), mut result)?
+    } else {
+        std.crypto.aes_gcm_seal(cipher.key, cipher.iv, cipher.aad.view_of(), cipher.data.view_of(), mut result)?
+        for b in result.view_range(size, size + 16) { cipher.tag.push(b) }
+        result.truncate(size)
+    }
+    std.bytes.Bytes.into_vec(move result)
+}
+
+priv fn Machine.cipher_buffer(mut vm: Machine, move bytes: Vec<u8>, line: u64) -> Value fails { Issue } {
+    let result = vm.owned_bytes(move bytes, line)?
+    result.text = "Buffer"
+    result
+}
+
+priv fn Machine.cipher_output(mut vm: Machine, index: u64, output: Value, line: u64) -> Option<Encoding> fails { Issue } {
+    let codec = if !output.truth() || (output.kind == Kind.String && output.text == "buffer") { .None } else {
+        let enc = encoding(output)
+        if enc == .Unknown { fail vm.unknown_encoding(output, line)? }
+        .Some(enc)
+    }
+    if !vm.ciphers[index].data.is_empty() && vm.ciphers[index].output != codec {
+        if vm.ciphers[index].output.is_none() || codec.is_none() {
+            fail Issue { line, message: "BloodJS AES-GCM cannot mix Buffer and encoded output" }
+        }
+        fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The argument 'outputEncoding' cannot be changed")?
+    }
+    codec
+}
+
+fn Machine.cipher_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let index = base.scope
+    if name == "getAuthTag" && !vm.ciphers[index].decrypt && !vm.ciphers[index].tag.is_empty() {
+        vm.charge(16, line)?
+        return vm.cipher_buffer(vm.ciphers[index].tag.clone(), line)?
+    }
+    if vm.ciphers[index].finalized || name == "getAuthTag" {
+        if name == "update" { fail vm.node_error(line, "", "Trying to add data in unsupported state", "Error")? }
+        let message = if name == "final" { "Invalid state" } else { "Invalid state for operation $name" }
+        fail vm.node_error(line, "ERR_CRYPTO_INVALID_STATE", message, "Error")?
+    }
+    // GCM has no block padding to enable or disable.
+    if name == "setAutoPadding" { return base.clone() }
+    if base.index < vm.prior_heap { vm.escaped = true }
+    if name == "setAuthTag" && vm.ciphers[index].decrypt {
+        let tag = vm.crypto_input(args, 0, args.get_cloned(1) ?? Value {}, "buffer", line)?
+        if !vm.ciphers[index].tag.is_empty() {
+            fail vm.node_error(line, "ERR_CRYPTO_INVALID_STATE", "Invalid state for operation setAuthTag", "Error")?
+        }
+        vm.check_tag_size(tag.len(), vm.ciphers[index].explicit_tag, line)?
+        vm.ciphers[index].tag = move tag
+        return base.clone()
+    }
+    if name == "setAAD" {
+        let options = vm.cipher_options(p, args.get_cloned(1) ?? Value {}, "plaintextLength", line)?
+        let aad = vm.crypto_input(args, 0, options.0, "aadbuf", line)?
+        if vm.ciphers[index].finalized || !vm.ciphers[index].data.is_empty() {
+            fail vm.node_error(line, "ERR_CRYPTO_INVALID_STATE", "Invalid state for operation setAAD", "Error")?
+        }
+        vm.charge(2 * aad.len(), line)?
+        vm.ciphers[index].aad.push_bytes(aad)
+        return base.clone()
+    }
+    if name == "update" {
+        let data = vm.crypto_input(args, 0, args.get_cloned(1) ?? Value {}, "data", line)?
+        defer std.mem.volatile_zero(mut data)
+        let output = vm.cipher_output(index, args.get_cloned(2) ?? Value {}, line)?
+        vm.charge(2 * data.len(), line)?
+        vm.ciphers[index].output = output
+        vm.ciphers[index].data.push_bytes(data)
+        if output.is_some() { return string("") }
+        return vm.cipher_buffer([], line)?
+    }
+    if name == "final" {
+        let output = vm.cipher_output(index, args.get_cloned(0) ?? Value {}, line)?
+        let size = vm.ciphers[index].data.len()
+        vm.charge(size + 64, line)?
+        vm.spend_steps(size + vm.ciphers[index].aad.len(), line)?
+        let bytes = try { vm.ciphers[index].finish()? } catch {
+            std.crypto.AeadError.BadTag => fail vm.node_error(line, "", "Unsupported state or unable to authenticate data", "Error")?,
+            _ => fail Issue { line, message: "BloodJS AES-GCM operation failed" },
+        }
+        if output is .Some(codec) {
+            defer std.mem.volatile_zero(mut bytes)
+            vm.charge(3 * size, line)?
+            vm.spend_steps(size, line)?
+            return Value { kind: Kind.String, text: encode_buffer(bytes, codec, line)? }
+        }
+        return vm.cipher_buffer(move bytes, line)?
+    }
+    fail Issue { line, message: "Unsupported cipher method '$name'" }
+}

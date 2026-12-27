@@ -19,6 +19,33 @@ fn module_href(path: str) -> str needs { std.sys.Fs } fails { Issue } {
     file_href(path)
 }
 
+// File modules already have canonical paths. Keep POSIX filenames raw and
+// escape only the URL. Node's synthetic eval URL keeps literal brackets.
+fn Machine.module_meta(mut vm: Machine, p: Program, index: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let m = p.modules[index]
+    let data = Record {}
+    if m.meta.paths {
+        let path = if m.path == "<eval>" { std.path.join(posix_absolute(".", 0)?, "[eval1]") } else { m.path.clone() }
+        let dir = std.path.parent(path) ?? fail Issue { line: 0, message: "Missing module directory" }
+        vm.charge(path.len() + dir.len(), 0)?
+        data.append_field("dirname", string(dir))
+        data.append_field("filename", string(path))
+    }
+    if m.meta.main { data.append_field("main", boolean(p.is_main(m)?)) }
+    // Keep the defining module on the callable, independent of both its
+    // receiver and the writable fields of import.meta.
+    if m.meta.resolve {
+        data.append_field("resolve", Value { kind: Kind.Builtin, text: "import.meta.resolve", index })
+    }
+    if m.meta.url {
+        let href = module_href(m.path)?
+        vm.charge(href.len(), 0)?
+        data.append_field("url", string(href))
+    }
+    if vm.vite_env.kind == Kind.Object { data.append_field("env", vm.vite_env.clone()) }
+    vm.dictionary(move data, 0)?
+}
+
 priv fn Machine.file_options(vm: Machine, args: Vec<Value>, line: u64) fails { Issue } {
     if args.len() < 2 || args[1].nullish() { return }
     if args[1].kind != Kind.Object {
@@ -70,4 +97,171 @@ fn Machine.file_url_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64
         std.Malformed { .. } => fail vm.node_error(line, "ERR_INVALID_URL", "Invalid URL")?,
     }
     vm.new_url(url, line)?
+}
+
+// Node 24 bare builtin names. Resolution is independent of which modules
+// the VM can execute. Prefix-only names (node:test, etc.) are URLs already.
+priv fn bare_builtin(spec: str) -> bool {
+    spec is "_http_agent" | "_http_client" | "_http_common" | "_http_incoming" | "_http_outgoing" | "_http_server" |
+        "_stream_duplex" | "_stream_passthrough" | "_stream_readable" | "_stream_transform" | "_stream_wrap" |
+        "_stream_writable" | "_tls_common" | "_tls_wrap" | "assert" | "assert/strict" | "async_hooks" | "buffer" |
+        "child_process" | "cluster" | "console" | "constants" | "crypto" | "dgram" | "diagnostics_channel" | "dns" |
+        "dns/promises" | "domain" | "events" | "fs" | "fs/promises" | "http" | "http2" | "https" | "inspector" |
+        "inspector/promises" | "module" | "net" | "os" | "path" | "path/posix" | "path/win32" | "perf_hooks" |
+        "process" | "punycode" | "querystring" | "readline" | "readline/promises" | "repl" | "stream" |
+        "stream/consumers" | "stream/promises" | "stream/web" | "string_decoder" | "sys" | "timers" |
+        "timers/promises" | "tls" | "trace_events" | "tty" | "url" | "util" | "util/types" | "v8" | "vm" |
+        "wasi" | "worker_threads" | "zlib"
+}
+
+// A missing file or directory keeps its lexical URL. Only regular files
+// receive Node's realpath and pathToFileURL normalization. Never open them.
+priv fn Machine.resolved_url(mut vm: Machine, url: std.url.Url, line: u64) -> str needs { std.sys.Fs } fails { Issue } {
+    if url.scheme != "file" { return url.text.clone() }
+    if url.path.contains("%2F") || url.path.contains("%2f") || url.path.contains("%5C") || url.path.contains("%5c") {
+        fail vm.node_error(line, "ERR_INVALID_MODULE_SPECIFIER", "Invalid module specifier with encoded separator")?
+    }
+    let path = vm.file_path(string(url.text), line)?
+    if path.contains("\0") { fail Issue { line, message: "Unsupported NUL in import.meta.resolve path" } }
+    let .Some(real) = source_file(path) ?? .None else { return url.text.clone() }
+    let href = file_href(real)
+    if url.query is .Some(q) && !q.is_empty() { href.push("?$q") }
+    if url.fragment is .Some(f) && !f.is_empty() { href.push("#$f") }
+    href
+}
+
+// Reuse the loader's package scopes, validated maps and Node conditions.
+// URL resolution differs from loading: exact targets need not exist and
+// subpaths never use TypeScript or extension probing.
+priv fn package_url_target(root: str, target: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let path = std.path.normalize(std.path.join(root, target))
+    // Fs.resolve expands symlinks even when the final file is missing.
+    let real = std.sys.Fs.resolve(path) ?? fail package_error(spec, "Cannot resolve target")
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    if !real.starts_with(prefix) || !package_part(real[prefix.len()..real.len()]) {
+        fail package_error(spec, "Target outside package")
+    }
+    let info = try { std.sys.Fs.stat(real)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return file_href(path),
+        std.sys.IoError { .. } => fail package_error(spec, "Cannot inspect target"),
+    }
+    file_href(if info.kind == .File { real } else { path })
+}
+
+priv fn installed_url(root: str, req: PackageRequest, sub: str) -> str needs { std.sys.Fs } fails { Issue, InvalidExport } {
+    let main = ""
+    if package_manifest(root, req.spec)? is .Some(manifest) {
+        if manifest.get_view("exports") is .Some(exports) && !exports.is_null() {
+            return package_url_target(root, req.export_target(exports, sub)?, req.spec)?
+        }
+        if manifest.get_view("main") is .Some(value) && value.as_str() is .Some(entry) { main = entry.clone() }
+    }
+    if sub != "." { return package_url_target(root, sub, req.spec)? }
+    // Legacy package roots alone use Node's main and index fallbacks.
+    if main.starts_with("./") { main = main[2..main.len()].clone() }
+    if !main.is_empty() && !package_part(main) { fail package_error(req.spec, "Invalid main target") }
+    if !main.is_empty() {
+        for ext in ["", ".js", ".json", ".node", "/index.js", "/index.json", "/index.node"] {
+            let path = "$main$ext"
+            if (source_file(std.path.join(root, path)) ?? .None).is_some() {
+                return package_url_target(root, path, req.spec)?
+            }
+        }
+    }
+    for path in ["index.js", "index.json", "index.node"] {
+        if (source_file(std.path.join(root, path)) ?? .None).is_some() {
+            return package_url_target(root, path, req.spec)?
+        }
+    }
+    fail package_error(req.spec, "Cannot find package")
+}
+
+priv fn meta_package(parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue, InvalidExport } {
+    let dir = std.path.parent(parent) ?? fail package_error(spec, "Missing package base")
+    let config = ViteConfig {}
+    let scope = package_scope(dir, spec)?
+    let name = spec.clone()
+    if spec.starts_with("#") {
+        let .Some(owner) = scope else { fail package_error(spec, "Missing package import") }
+        let alias = PackageRequest { spec: spec.clone(), config, imports: scope.clone(), resolve_only: true }
+        name = alias.import_target()?
+        if name.starts_with("./") { return package_url_target(owner.dir, name, spec)? }
+        dir = owner.dir.clone()
+    }
+    let parts = name.split("/")
+    let package = parts[0].clone()
+    if package.starts_with("@") {
+        if parts.len() < 2 || package.len() == 1 { fail package_error(spec, "Invalid package name") }
+        package.push("/")
+        package.push(parts[1])
+    }
+    let sub = "."
+    if name.len() != package.len() { sub.push(name[package.len()..name.len()]) }
+    let req = PackageRequest { spec: name, config }
+    if scope is .Some(owner) && owner.manifest.get_view("name") is .Some(id) && id.as_str() == .Some(package.clone()) &&
+        owner.manifest.get_view("exports") is .Some(exports) && !exports.is_null() {
+        return package_url_target(owner.dir, req.export_target(exports, sub)?, spec)?
+    }
+    while true {
+        if !dir.ends_with("/node_modules") {
+            let root = std.sys.Fs.resolve(std.path.join(dir, "node_modules/$package")) ?? ""
+            if !root.is_empty() && (try { std.sys.Fs.stat(root)?.kind == .Dir } catch { std.sys.IoError { .. } => false }) {
+                return installed_url(root, req, sub)?
+            }
+        }
+        dir = std.path.parent(dir) ?? break
+    }
+    fail package_error(spec, "Cannot find package")
+}
+
+priv fn Machine.meta_package_error(mut vm: Machine, message: str, line: u64) -> Issue fails { Issue } {
+    if message.starts_with("Cannot find package") { return vm.node_error(line, "ERR_MODULE_NOT_FOUND", message, "Error")? }
+    if message.starts_with("Missing package export") || message.starts_with("Blocked export") {
+        return vm.node_error(line, "ERR_PACKAGE_PATH_NOT_EXPORTED", message, "Error")?
+    }
+    if message.starts_with("Missing package import") || message.starts_with("Blocked import") {
+        return vm.node_error(line, "ERR_PACKAGE_IMPORT_NOT_DEFINED", message)?
+    }
+    if message.starts_with("Invalid package name") || message.starts_with("Invalid package pattern match") {
+        return vm.node_error(line, "ERR_INVALID_MODULE_SPECIFIER", message)?
+    }
+    if message.starts_with("Invalid export target") || message.starts_with("Invalid import target") {
+        return vm.node_error(line, "ERR_INVALID_PACKAGE_TARGET", message, "Error")?
+    }
+    if message.starts_with("Invalid package.json") || message.starts_with("Invalid package condition") ||
+        message.starts_with("Mixed subpaths") || message.starts_with("Expected package.json object") {
+        return vm.node_error(line, "ERR_INVALID_PACKAGE_CONFIG", message, "Error")?
+    }
+    Issue { line, message: "import.meta.resolve: $message" }
+}
+
+fn Machine.meta_resolve(mut vm: Machine, parent: str, input: Value, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if !input.primitive() && input.kind != Kind.Url { fail Issue { line, message: "Unsupported import.meta.resolve argument" } }
+    let spec = vm.url_string(input, line)?
+    if spec.len() > 4096 { fail Issue { line, message: "import.meta.resolve specifier limit exceeded" } }
+    vm.spend_steps(128 + parent.len(), line)?
+    let href = if bare_builtin(spec) { "node:$spec" }
+    else if (spec is "." | "..") || spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") {
+        let url = resolve_web_url(module_href(parent)?, spec) ?? fail vm.node_error(line, "ERR_INVALID_URL", "Invalid URL")?
+        vm.resolved_url(url, line)?
+    } else if spec.contains(":") {
+        let url = parse_web_url(spec) ?? fail vm.node_error(line, "ERR_INVALID_URL", "Invalid URL")?
+        vm.resolved_url(url, line)?
+    } else {
+        if spec.is_empty() { fail vm.node_error(line, "ERR_MODULE_NOT_FOUND", "Cannot find package ''", "Error")? }
+        let start = if spec.starts_with("#/") { 2u64 } else if spec.starts_with("#") { 1u64 } else { 0u64 }
+        if spec.starts_with(".") || !package_part(spec[start..spec.len()]) {
+            fail vm.node_error(line, "ERR_INVALID_MODULE_SPECIFIER", "Invalid module specifier")?
+        }
+        // Account for bounded manifest reads and the ancestor search even
+        // when a script catches repeated failed package lookups.
+        vm.spend_steps(16384, line)?
+        let base = if parent == "<eval>" { std.path.join(posix_absolute(".", line)?, "[eval1]") } else { parent.clone() }
+        try { meta_package(base, spec)? } catch {
+            Issue { message, .. } => fail vm.meta_package_error(message, line)?,
+            InvalidExport { spec: bad } => fail vm.meta_package_error("Invalid export target for $bad", line)?,
+        }
+    }
+    vm.charge(href.len() + 1, line)?
+    Value { kind: Kind.String, text: href }
 }

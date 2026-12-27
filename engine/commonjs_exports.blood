@@ -1,0 +1,198 @@
+namespace bloodjs
+
+// Discover names without running the wrapper. Follow only the syntax tree
+// rooted at this body, even when require linked several files into one arena.
+struct CommonJSExports {
+    names: Vec<str> = [],
+    forwards: Vec<u64> = [],
+}
+
+priv fn CommonJSExports.add(mut out: CommonJSExports, name: str) {
+    // The ESM linker reserves the empty name and '*' for import forms.
+    if name.is_empty() || (name is "*" | "default" | "module.exports") || name.contains("\0") { return }
+    out.names.push(name.clone())
+}
+
+priv fn module_exports(nodes: Vec<Node>, n: Node) -> bool {
+    if n.op != "get" || n.text != "exports" { return false }
+    let base = nodes[n.children[0]]
+    base.form == Form.Name && base.text == "module"
+}
+
+priv fn exports_target(nodes: Vec<Node>, n: Node) -> bool {
+    (n.form == Form.Name && n.text == "exports") || module_exports(nodes, n)
+}
+
+priv fn require_literal(nodes: Vec<Node>, n: Node) -> bool {
+    if n.op != "call" || n.children.len() != 2 { return false }
+    let callee = nodes[n.children[0]]
+    callee.form == Form.Name && callee.text == "require" && nodes[n.children[1]].form == Form.String
+}
+
+// Node's literal scan accepts a key as soon as its value starts with an
+// identifier. In {a: lib.a, b}, the dot ends the scan after accepting a.
+priv fn literal_head(nodes: Vec<Node>, id: u64) -> u64 {
+    let at = id
+    while !nodes[at].grouped && (nodes[at].op is "get" | "index" | "call" | "binary" | "ternary" | "assign") {
+        if require_literal(nodes, nodes[at]) { break }
+        at = nodes[at].children[0]
+    }
+    at
+}
+
+priv fn CommonJSExports.assignment(mut out: CommonJSExports, nodes: Vec<Node>, n: Node) {
+    let target = nodes[n.children[0]]
+    if module_exports(nodes, target) {
+        let value = nodes[n.children[1]]
+        // Only the last replacement forwards another module's names.
+        // Explicit assignments elsewhere remain statically visible.
+        out.forwards.clear()
+        if value.grouped { return }
+        if value.op != "object" {
+            let head = literal_head(nodes, n.children[1])
+            if require_literal(nodes, nodes[head]) { out.forwards.push(head) }
+            return
+        }
+        // Like Node, recognize the simple prefix of a literal, e.g.
+        // {foo, bar: baz}. A numeric or string initializer stops detection.
+        for child in value.children {
+            let field = nodes[child]
+            let rhs = nodes[field.children[0]]
+            if field.op == "spread" {
+                if rhs.form == Form.Name { continue }
+                if !require_literal(nodes, rhs) { break }
+                out.forwards.push(field.children[0])
+                continue
+            }
+            if field.op != "pair" || rhs.grouped { break }
+            if rhs.form == Form.Name || (rhs.op is "bool" | "null" | "this") { out.add(field.text); continue }
+            let head = literal_head(nodes, field.children[0])
+            let start = nodes[head]
+            if !start.grouped {
+                if require_literal(nodes, start) { out.forwards.push(head); out.add(field.text) }
+                else if start.form == Form.Name || (start.op is "function" | "async_function" | "construct" | "class") { out.add(field.text) }
+            }
+            break
+        }
+        return
+    }
+    if !(target.op is "get" | "index") || !exports_target(nodes, nodes[target.children[0]]) { return }
+    if target.op == "get" { out.add(target.text) }
+    else {
+        let key = nodes[target.children[1]]
+        if key.form == Form.String { out.add(key.text) }
+    }
+}
+
+// Common transpiler descriptors have an optional enumerable: true, then
+// a value or a getter returning a local or a single property of a local.
+priv fn static_descriptor(nodes: Vec<Node>, desc: Node) -> bool {
+    if desc.op != "object" || desc.children.is_empty() { return false }
+    let at = 0u64
+    let first = nodes[desc.children[0]]
+    if first.op == "pair" && first.text == "enumerable" {
+        let flag = nodes[first.children[0]]
+        if flag.op != "bool" || flag.text != "true" || desc.children.len() == 1 { return false }
+        at = 1
+    }
+    let field = nodes[desc.children[at]]
+    if field.op != "pair" { return false }
+    if field.text == "value" { return true }
+    if field.text != "get" || at + 1 != desc.children.len() { return false }
+    let getter = nodes[field.children[0]]
+    if getter.op != "function" || getter.children.len() != 1 { return false }
+    let block = nodes[getter.children[0]]
+    if block.children.len() != 1 { return false }
+    let stmt = nodes[block.children[0]]
+    if stmt.op != "return" || stmt.children.len() != 1 { return false }
+    let value = nodes[stmt.children[0]]
+    if value.form == Form.Name { return true }
+    if value.op == "index" && nodes[value.children[1]].form != Form.String { return false }
+    (value.op is "get" | "index") && nodes[value.children[0]].form == Form.Name
+}
+
+priv fn CommonJSExports.call(mut out: CommonJSExports, nodes: Vec<Node>, n: Node) {
+    let callee = nodes[n.children[0]]
+    if (callee.op is "id" | "get") && (callee.text is "__export" | "__exportStar") &&
+        n.children.len() >= 2 && require_literal(nodes, nodes[n.children[1]]) {
+        out.forwards.push(n.children[1])
+        return
+    }
+    if callee.op != "get" || callee.text != "defineProperty" || n.children.len() != 4 { return }
+    let base = nodes[callee.children[0]]
+    let key = nodes[n.children[2]]
+    if base.form == Form.Name && base.text == "Object" && exports_target(nodes, nodes[n.children[1]]) &&
+        key.form == Form.String && static_descriptor(nodes, nodes[n.children[3]]) { out.add(key.text) }
+}
+
+priv fn CommonJSExports.scan(mut out: CommonJSExports, nodes: Vec<Node>, id: u64) {
+    let n = nodes[id]
+    if n.op == "assign" && n.text == "=" { out.assignment(nodes, n) }
+    if n.op == "call" { out.call(nodes, n) }
+    for child in n.children { out.scan(nodes, child) }
+}
+
+// The default initializer executes once. Ordinary const slots then snapshot
+// its own properties. All ESM paths to a name share that slot and origin.
+fn Loader.commonjs_import(mut loader: Loader, path: str, body: u64) -> Program fails { Issue } {
+    // Resolve forwarding via already linked require edges. Never execute a
+    // dependency here, including when a helper occurs in a dead branch.
+    let pending: Vec<u64> = [body]
+    let visited = Set.new<u64>()
+    let seen = Set.new<str>()
+    let names: Vec<str> = []
+    let i = 0u64
+    while i < pending.len() {
+        let owner = pending[i]
+        i += 1
+        if !visited.insert(owner) { continue }
+        if !loader.commonjs_exports.contains(owner) {
+            let out = CommonJSExports {}
+            out.scan(loader.program.nodes, owner)
+            loader.commonjs_exports.insert(owner, move out)
+        }
+        let .Some(out) = loader.commonjs_exports.get_view(owner) else { continue }
+        for name in out.names {
+            if seen.insert(name.clone()) { names.push(name.clone()) }
+        }
+        for call in out.forwards {
+            if loader.program.commonjs.calls.lookup(call) is .Some(edge) && edge.owner == owner &&
+                edge.target is .Body(forwarded) { pending.push(forwarded) }
+        }
+    }
+    let file = commonjs_module(path)
+    let block = file.nodes.pop() ?? fail Issue { line: 0, message: "Missing CommonJS initializer" }
+    file.modules[0].exports.push(Export { name: "module.exports", local: default_local() })
+    for name in names {
+        let local = "*cjs.$name"
+        let value = file.nodes.len()
+        file.nodes.push(Node { op: "commonjs_named", text: name.clone(), line: 1 })
+        file.nodes.push(Node { op: "const", text: local.clone(), children: [value], line: 1 })
+        block.children.push(value + 1)
+        file.modules[0].exports.push(Export { name: name.clone(), local })
+    }
+    file.modules[0].body = file.nodes.len()
+    file.nodes.push(block)
+    file
+}
+
+fn Machine.commonjs_named(mut vm: Machine, p: Program, scope: u64, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let base = vm.read(scope, default_local(), line)?
+    // Node checks each detected name with HasOwnProperty. Nullish defaults
+    // are valid until that check. Only boxed strings have own properties
+    // among the remaining primitives (length and character indices).
+    if base.nullish() { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
+    if base.kind is .Number | .Boolean | .Symbol | .BigInt { return Value {} }
+    // A detected assignment can be unreachable, deleted or lost when
+    // module.exports is replaced. Never substitute an inherited property.
+    if base.kind == Kind.Function {
+        let index = vm.function_object(p, base, line)?
+        if vm.heap[index].property(name).is_none() { return Value {} }
+    } else if !vm.object_api("Object.hasOwn", [base.clone(), string(name)], line)?.truth() { return Value {} }
+    // Node leaves a throwing accessor's snapshot undefined. Interpreter
+    // errors (including budgets) and module initialization failures propagate.
+    try { vm.read_member(p, base, name, line)? } catch {
+        Issue { thrown: true, .. } => Value {},
+        _ => ?,
+    }
+}

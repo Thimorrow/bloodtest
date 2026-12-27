@@ -1,0 +1,355 @@
+namespace bloodjs
+
+fn web_constructor(name: str) -> bool {
+    (name is "Headers" | "Request" | "Response" | "ReadableStream" | "FormData") || writable_constructor(name) || event_constructor(name)
+}
+
+fn uses_web_jobs(node: Node) -> bool {
+    (node.text is "Response" | "Request" | "fetch") && (node.op is "id" | "get" | "str")
+}
+
+// Keep an immutable byte snapshot in the VM. Clones can share it, but each
+// response owns its consumption flag and its own copy of the headers.
+fn Machine.response_body(mut vm: Machine, p: Program, data: Value, json: bool, line: u64) -> (Value, str) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !json && vm.web_stream_handle(data) is .Some(stream) {
+        if vm.web_readables[stream.scope].reader.kind != Kind.Undefined {
+            fail vm.node_error(line, "", "ReadableStream is locked")?
+        }
+        return (data.clone(), "")
+    }
+    if !json && data.nullish() { return (Value { kind: Kind.Null }, "") }
+    let content = ""
+    let bytes = if !json && data.is_form_data() {
+        let serialized = vm.form_data_serialize(data, line)?
+        content = serialized.1
+        serialized.0
+    } else if !json && data.is_blob() {
+        let v = vm.blob_view(data)
+        content = vm.blob_member(data, "type", line)?.text.clone()
+        vm.charge(v.size + content.len(), line)?
+        vm.spend_steps(v.size, line)?
+        vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+    } else if !json && (data.byte_view() || data.kind == Kind.Buffer) {
+        let v = node_byte_view(data, vm.buffers, vm.views)
+        vm.charge(v.size, line)?
+        vm.spend_steps(v.size, line)?
+        vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+    } else {
+        let text = if json {
+            let encoded = vm.json_api("JSON.stringify", [data.clone()], line)?
+            if encoded.kind == Kind.Undefined { fail vm.node_error(line, "", "Value is not JSON serializable")? }
+            content = "application/json"
+            encoded.text
+        } else {
+            content = if data.kind == Kind.Params { "application/x-www-form-urlencoded;charset=UTF-8" } else { "text/plain;charset=UTF-8" }
+            vm.web_string(p, data, line, false)?
+        }
+        vm.buffer_decode(text, Value {}, line)?
+    }
+    vm.charge(32, line)?
+    let body = Value { kind: Kind.Buffer, index: vm.buffers.len() }
+    vm.buffers.push(move bytes)
+    (body, content)
+}
+
+fn Machine.web_construct(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Reserve stack depth for host frames retained across JS getters,
+    // conversions and callbacks, which can re-enter this operation.
+    vm.depth += 2
+    defer { vm.depth -= 2 }
+    if writable_constructor(name) { return vm.new_writable(p, name, args, line)? }
+    if name == "ReadableStream" { return vm.new_readable(p, args, line)? }
+    if name == "Request" { return vm.new_request(p, args, line)? }
+    if event_constructor(name) || name == "AbortSignal.abort" { return vm.event_construct(p, name, args, line)? }
+    let data = args.get_cloned(0) ?? Value {}
+    if name == "Headers" { return vm.new_headers(p, data, line)? }
+    if name == "FormData" { return vm.new_form_data(args, line)? }
+    let error = name == "Response.error"
+    let json = name == "Response.json"
+    if json && args.is_empty() { fail vm.node_error(line, "", "Response.json: 1 argument required, but 0 found.")? }
+    let status = if error { 0u64 } else { 200u64 }
+    let reason = ""
+    let init = Value {}
+    if !error && args.len() > 1 && !args[1].nullish() {
+        let options = args[1]
+        if !(options.kind is .Object | .Request | .Response) { fail vm.node_error(line, "", "Expected a ResponseInit object")? }
+        let code = vm.read_member(p, options, "status", line)?
+        if code.kind != Kind.Undefined {
+            if code.kind is .Symbol | .BigInt { fail vm.node_error(line, "", "Cannot convert status to a number")? }
+            let value = vm.object_primitive(p, code, false, line)?
+            status = js_bits(vm.array_number(value, line)?) & 65535
+        }
+        let text = vm.read_member(p, options, "statusText", line)?
+        if text.kind != Kind.Undefined { reason = vm.web_string(p, text, line)? }
+        init = vm.read_member(p, options, "headers", line)?
+    }
+    if !error && (status < 200 || status > 599) {
+        fail vm.node_error(line, "", "init[\"status\"] must be in the range of 200 to 599, inclusive.", "RangeError")?
+    }
+    for ch in reason.chars() {
+        if (ch < 32 && ch != 9) || ch == 127 { fail vm.node_error(line, "", "Invalid statusText")? }
+    }
+    let headers = vm.new_headers(p, init, line)?
+    vm.heap[headers.index].frozen = error
+    let body = vm.response_body(p, if error { Value {} } else { data }, json, line)?
+    if body.0.kind != Kind.Null && (status is 204 | 205 | 304) {
+        fail vm.node_error(line, "", "Response constructor: Invalid response status code $status")?
+    }
+    if !body.1.is_empty() && !vm.header_field(headers.index, "has", "content-type", "", line)?.truth() {
+        let _ = vm.header_field(headers.index, "set", "content-type", body.1, line)?
+    }
+    vm.make_response(body.0, headers, status, reason, if error { "error" } else { "default" }, "", line)?
+}
+
+fn Machine.attach_body_stream(mut vm: Machine, body: Value, line: u64) -> Value fails { Issue } {
+    if body.kind != Kind.Buffer { return Value {} }
+    let size = vm.buffers[body.index].len()
+    let chunks = std.VecDeque.new<Value>()
+    let phase = if size == 0 { ReadablePhase.Closed } else {
+        let copy = vm.buffers[body.index].clone()
+        vm.charge(size + 32, line)?
+        let buffer = vm.buffers.len()
+        vm.buffers.push(move copy)
+        let view = vm.byte_view(Kind.Bytes, ByteView { buffer, start: 0, size }, line)?
+        chunks.push_back(view)
+        ReadablePhase.Closing
+    }
+    let id = vm.web_readables.len()
+    vm.charge(640, line)?
+    let stream = vm.readable_handle("ReadableStream", id, line)?
+    let controller = vm.readable_handle("ReadableStreamDefaultController", id, line)?
+    vm.web_readables.push(ReadableState { source: Value {}, pull: Value {}, cancel: Value {}, controller, high: 1.0, phase, started: true, chunks })
+    stream
+}
+
+fn Machine.make_response(mut vm: Machine, body: Value, headers: Value, status: u64, reason: str, kind: str, url: str, line: u64) -> Value fails { Issue } {
+    let items: Vec<Value> = [body.clone(), boolean(false)]
+    if body.kind == Kind.Buffer { items.push(vm.attach_body_stream(body, line)?) }
+    let record = Record { items }
+    record.append_field("headers", headers.clone())
+    record.append_field("status", number(status.to_f64()))
+    record.append_field("statusText", string(reason))
+    record.append_field("ok", boolean(status >= 200 && status <= 299))
+    record.append_field("type", string(kind))
+    record.append_field("url", string(url))
+    record.append_field("redirected", boolean(false))
+    vm.record(Kind.Response, move record, line)?
+}
+
+fn Machine.copy_body_record(mut vm: Machine, base: Value, line: u64) -> Record fails { Issue } {
+    for i in 0..vm.heap[base.index].properties.len() {
+        vm.charge(vm.heap[base.index].properties[i].value.text.len(), line)?
+    }
+    let copy = vm.heap[base.index].clone()
+    if copy.items.len() > 2 && copy.items[0].kind == Kind.Buffer {
+        copy.items[2] = vm.attach_body_stream(copy.items[0], line)?
+    }
+    copy
+}
+
+fn Machine.response_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    let record = vm.heap[base.index]
+    if record.property(key) is .Some(i) { return record.properties[i].value.clone() }
+    if key == "bodyUsed" { return record.items[1].clone() }
+    if key == "body" {
+        if record.items[0].kind == Kind.Null { return Value { kind: Kind.Null } }
+        if vm.web_stream_handle(record.items[0]).is_some() { return record.items[0].clone() }
+        if record.items.len() > 2 && record.items[2].kind == Kind.Object { return record.items[2].clone() }
+        return Value { kind: Kind.Null }
+    }
+    if key == "constructor" { return builtin(base.kind.name()) }
+    if key is "text" | "json" | "bytes" | "arrayBuffer" | "formData" | "clone" { return builtin("${base.kind.name()}.prototype.$key") }
+    if key == tag_symbol().property_key(line)? { return string(base.kind.name()) }
+    Value {}
+}
+
+fn Machine.body_stream_locked(vm: Machine, base: Value) -> bool {
+    let items = vm.heap[base.index].items
+    if vm.web_stream_handle(items[0]) is .Some(s) {
+        return vm.web_readables[s.scope].reader.kind != Kind.Undefined
+    }
+    if items.len() > 2 && vm.web_stream_handle(items[2]) is .Some(s) {
+        return vm.web_readables[s.scope].reader.kind != Kind.Undefined
+    }
+    false
+}
+
+priv fn Machine.response_read_next(mut vm: Machine, p: Program, state_id: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let reader = vm.heap[state_id].items[0].clone()
+    let read_promise = vm.web_readable_method(p, reader, "ReadableStreamDefaultReader.prototype.read", [], line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.response.chunk", index: state_id, scope: read_promise.index }
+    vm.bun_subscribe(p, read_promise.index, move job, line)?
+}
+
+priv fn Machine.decode_body_buffer(mut vm: Machine, buffer_index: u64, mode: str, line: u64, content_type: str = "") -> Value needs { std.sys.Clock } fails { Issue } {
+    if mode == "formData" {
+        let size = vm.buffers[buffer_index].len()
+        vm.spend_steps(size, line)?
+        vm.charge(size, line)?
+        let bytes = if size == 0 { [] } else { vm.buffers[buffer_index].clone() }
+        return vm.form_data_parse(bytes, content_type, line)?
+    }
+    let size = vm.buffers[buffer_index].len()
+    vm.spend_steps(size, line)?
+    if mode is "bytes" | "arrayBuffer" {
+        vm.charge(size + 32, line)?
+        let bytes = if size == 0 { [] } else { vm.buffers[buffer_index].clone() }
+        let buffer = vm.buffers.len()
+        vm.buffers.push(move bytes)
+        if mode == "bytes" { return vm.byte_view(Kind.Bytes, ByteView { buffer, start: 0, size }, line)? }
+        return Value { kind: Kind.Buffer, index: buffer }
+    }
+    vm.charge(3 * size, line)?
+    let text = if size == 0 { "" } else {
+        let bytes = vm.buffers[buffer_index].view_of()
+        let bom = size >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191
+        std.text.from_utf8_lossy(bytes[if bom { 3u64 } else { 0u64 }..size])
+    }
+    let input = Value { kind: Kind.String, text }
+    if mode == "json" { vm.json_api("JSON.parse", [input], line)? } else { input }
+}
+
+fn Machine.response_method(mut vm: Machine, p: Program, base: Value, name: str, line: u64, kind: Kind = .Response) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if base.kind != kind {
+        let err = vm.node_error(line, "ERR_INVALID_THIS", "Illegal invocation")?
+        if name == "clone" { fail err }
+        return vm.bun_promise(err.value ?? string(err.message), true, line)?
+    }
+    let used = vm.heap[base.index].items[1].truth()
+    let locked = vm.body_stream_locked(base)
+    if name == "clone" {
+        if used || locked { fail vm.node_error(line, "", if kind == Kind.Request { "unusable" } else { "Response.clone: Body has already been consumed." })? }
+        if vm.web_stream_handle(vm.heap[base.index].items[0]).is_some() {
+            fail Issue { line, message: "Cloning a streaming ${kind.name()} body is unsupported" }
+        }
+        let original = vm.response_member(base, "headers", line)?
+        let headers = vm.new_headers(p, original, line)?
+        vm.heap[headers.index].frozen = vm.heap[original.index].frozen
+        let record = vm.copy_body_record(base, line)?
+        if kind == Kind.Request {
+            let source = vm.response_member(base, "signal", line)?
+            record.set_field("signal", vm.request_signal(source, line)?)
+        }
+        record.set_field("headers", headers)
+        return vm.record(kind, move record, line)?
+    }
+    if !vm.bun.running { fail Issue { line, message: "Body reads require an active promise queue" } }
+    if used || locked {
+        let err = vm.node_error(line, "", "Body is unusable: Body has already been read")?
+        return vm.bun_promise(err.value ?? string(err.message), true, line)?
+    }
+    let body = vm.heap[base.index].items[0].clone()
+    if vm.web_stream_handle(body) is .Some(stream) {
+        let reader = vm.web_readable_method(p, stream, "ReadableStream.prototype.getReader", [], line)?
+        vm.heap[base.index].items[1] = boolean(true)
+        let acc_id = vm.buffers.len()
+        vm.buffers.push([])
+        let result = vm.host_pending(line)?
+        let state = vm.record(Kind.Object, Record { items: [reader, result.clone(), number(acc_id.to_f64()), string(name), number(base.index.to_f64())] }, line)?
+        vm.response_read_next(p, state.index, line)?
+        return result
+    }
+    let result = vm.host_pending(line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.response.$name", index: result.index, scope: base.index }
+    if body.kind == Kind.Null {
+        // A null body never becomes disturbed, even if JSON parsing fails.
+        job.number = 1.0
+        vm.response_job(p, job, line)?
+    } else {
+        vm.heap[base.index].items[1] = boolean(true)
+        let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)?
+    }
+    result
+}
+
+fn Machine.response_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if job.text == "promise.response.chunk" {
+        let state_id = job.index
+        let read_id = job.scope
+        let reader = vm.heap[state_id].items[0].clone()
+        let result = vm.heap[state_id].items[1].clone()
+        let acc_id = vm.heap[state_id].items[2].number.to_u64()
+        let mode = vm.heap[state_id].items[3].text.clone()
+        if vm.heap[read_id].items[2].truth() {
+            let err = vm.heap[read_id].items[0].clone()
+            let _ = vm.web_readable_method(p, reader, "ReadableStreamDefaultReader.prototype.releaseLock", [], line)?
+            return vm.bun_settle(p, result.index, err, true, line)?
+        }
+        let chunk_obj = vm.heap[read_id].items[0].clone()
+        let done = vm.read_member(p, chunk_obj, "done", line)?.truth()
+        if !done {
+            let value = vm.read_member(p, chunk_obj, "value", line)?
+            if value.kind != Kind.Bytes {
+                let _ = vm.web_readable_method(p, reader, "ReadableStreamDefaultReader.prototype.releaseLock", [], line)?
+                let err = vm.node_error(line, "", "Received non-Uint8Array chunk")?
+                return vm.bun_settle(p, result.index, err.value ?? string(err.message), true, line)?
+            }
+            let view = node_byte_view(value, vm.buffers, vm.views)
+            if vm.buffers[acc_id].len() + view.size > 67108864 {
+                let _ = vm.web_readable_method(p, reader, "ReadableStreamDefaultReader.prototype.releaseLock", [], line)?
+                fail Issue { line, message: "Response body stream limit exceeded" }
+            }
+            vm.charge(view.size, line)?
+            vm.spend_steps(view.size, line)?
+            let chunk = vm.buffers[view.buffer].slice(view.start, view.start + view.size)
+            for b in chunk { vm.buffers[acc_id].push(b) }
+            vm.response_read_next(p, state_id, line)?
+            return
+        }
+        let _ = vm.web_readable_method(p, reader, "ReadableStreamDefaultReader.prototype.releaseLock", [], line)?
+        let content_type = if mode == "formData" {
+            let owner_idx = vm.heap[state_id].items[4].number.to_u64()
+            let headers = vm.heap[owner_idx].properties[vm.heap[owner_idx].property("headers") ?? 0].value
+            let ct = vm.header_field(headers.index, "get", "content-type", "", line)?
+            if ct.kind == Kind.String { ct.text } else { "" }
+        } else { "" }
+        let value = try { vm.decode_body_buffer(acc_id, mode, line, content_type)? } catch {
+            Issue { thrown: true, value: .Some(error), .. } => return vm.bun_settle(p, result.index, error, true, line)?,
+            _ => ?,
+        }
+        vm.bun_settle(p, result.index, value, false, line)?
+        return
+    }
+    // Defer conversion until the read completes. Reactions already queued
+    // by the caller run before handlers observing the converted value.
+    if job.number == 0.0 {
+        let finish = job.clone()
+        finish.number = 1.0
+        let _ = vm.bun_timer(p, "bun.queueMicrotask", [finish], line)?
+        return
+    }
+    let body = vm.heap[job.scope].items[0].clone()
+    let mode = job.text["promise.response.".len()..job.text.len()].clone()
+    let content_type = if mode == "formData" {
+        if vm.heap[job.scope].property("headers") is .Some(hi) {
+            let headers = vm.heap[job.scope].properties[hi].value
+            let ct = vm.header_field(headers.index, "get", "content-type", "", line)?
+            if ct.kind == Kind.String { ct.text } else { "" }
+        } else { "" }
+    } else { "" }
+    let value = if body.kind == Kind.Null {
+        if mode == "formData" {
+            try { vm.form_data_parse([], content_type, line)? } catch {
+                Issue { thrown: true, value: .Some(error), .. } => return vm.bun_settle(p, job.index, error, true, line)?,
+                _ => ?,
+            }
+        } else if mode is "bytes" | "arrayBuffer" {
+            vm.charge(32, line)?
+            let buffer = vm.buffers.len()
+            vm.buffers.push([])
+            if mode == "bytes" { vm.byte_view(Kind.Bytes, ByteView { buffer, start: 0, size: 0 }, line)? }
+            else { Value { kind: Kind.Buffer, index: buffer } }
+        } else if mode == "json" {
+            try { vm.json_api("JSON.parse", [string("")], line)? } catch {
+                Issue { thrown: true, value: .Some(error), .. } => return vm.bun_settle(p, job.index, error, true, line)?,
+                _ => ?,
+            }
+        } else { string("") }
+    } else {
+        try { vm.decode_body_buffer(body.index, mode, line, content_type)? } catch {
+            Issue { thrown: true, value: .Some(error), .. } => return vm.bun_settle(p, job.index, error, true, line)?,
+            _ => ?,
+        }
+    }
+    vm.bun_settle(p, job.index, value, false, line)?
+}

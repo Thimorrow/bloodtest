@@ -1,0 +1,192 @@
+namespace bloodjs
+
+@derive(Copy, std.Eq)
+enum DuplexMode { Bytes, Text, Object }
+
+// Byte streams accept views without copying their backing stores. Object
+// streams preserve the original JS identity, including strings and buffers.
+fn Machine.duplex_chunk(mut vm: Machine, input: Value, encoding: Value, mode: DuplexMode, line: u64) -> Value fails { Issue } {
+    if input.kind == Kind.Null { fail vm.node_error(line, "ERR_STREAM_NULL_VALUES", "May not write null values to stream")? }
+    if mode == DuplexMode.Object { return input.clone() }
+    if input.kind == Kind.String {
+        if mode == DuplexMode.Text {
+            if !encoding.nullish() && !(encoding.text is "utf8" | "utf-8") { fail Issue { line, message: "Unsupported Duplex string encoding" } }
+            return input.clone()
+        }
+        return vm.buffer_call("Buffer.from", [input.clone(), encoding.clone()], line)?
+    }
+    if !input.byte_view() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string or byte view")? }
+    if input.is_buffer() { return input.clone() }
+    let bytes = vm.byte_view(Kind.Bytes, vm.views[input.index], line)?
+    bytes.text = "Buffer"
+    bytes
+}
+
+fn Machine.duplex_size(vm: Machine, chunk: Value, object: bool) -> u64 {
+    if object { return 1 }
+    if chunk.kind == Kind.String { return utf16_len(chunk.text) }
+    vm.views[chunk.index].size
+}
+
+fn Machine.duplex_eof(mut vm: Machine, stream: Value, s: u64, line: u64) fails { Issue } {
+    if vm.heap[s].items.is_empty() && vm.heap[s].duplex_field("eof").truth() && !vm.heap[s].duplex_field("ending").truth() {
+        vm.heap[s].set_field("ending", boolean(true))
+        vm.duplex_defer(stream, "end", line)?
+    }
+}
+
+fn Machine.duplex_notify(mut vm: Machine, stream: Value, s: u64, line: u64) fails { Issue } {
+    let eof = vm.heap[s].duplex_field("eof").truth()
+    if vm.heap[s].items.is_empty() && !eof { return }
+    if vm.heap[s].duplex_field("listening").truth() && !vm.heap[s].duplex_field("notified").truth() {
+        vm.heap[s].set_field("notified", boolean(true))
+        vm.duplex_defer(stream, "readable", line)?
+    }
+    vm.duplex_eof(stream, s, line)?
+}
+
+fn Machine.duplex_push(mut vm: Machine, p: Program, stream: Value, s: u64, input: Value, encoding: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = stream.index
+    if vm.heap[id].duplex_field("destroyed").truth() { return boolean(false) }
+    vm.heap[s].set_field("reading", boolean(false))
+    if input.kind == Kind.Null {
+        if vm.heap[s].duplex_field("eof").truth() { return boolean(false) }
+        vm.heap[s].set_field("eof", boolean(true))
+        // EOF outside _read makes an already buffered tail readable now.
+        if vm.heap[s].duplex_field("listening").truth() && !vm.heap[s].duplex_field("requesting").truth() {
+            let _ = vm.emit_event(p, stream, "readable", [], line)?
+        } else if vm.heap[id].duplex_field("readableFlowing").truth() || vm.heap[s].duplex_field("listening").truth() {
+            vm.duplex_notify(stream, s, line)?
+        }
+        return boolean(false)
+    }
+    if vm.heap[s].duplex_field("eof").truth() {
+        let issue = vm.node_error(line, "ERR_STREAM_PUSH_AFTER_EOF", "stream.push() after EOF", "Error")?
+        vm.duplex_destroy(stream, issue.value ?? fail issue, line)?
+        return boolean(false)
+    }
+    let object = vm.heap[id].duplex_field("readableObjectMode").truth()
+    let mode = if object { DuplexMode.Object } else { DuplexMode.Bytes }
+    let chunk = vm.duplex_chunk(input, encoding, mode, line)?
+    let size = vm.duplex_size(chunk, object)
+    if size != 0 {
+        vm.charge(72 + chunk.text.len(), line)?
+        let length = vm.heap[id].duplex_field("readableLength").number + size.to_f64()
+        vm.heap[id].set_field("readableLength", number(length))
+        vm.heap[s].items.push(move chunk)
+        if vm.heap[id].duplex_field("readableFlowing").truth() && (vm.heap[s].duplex_field("transform").truth() || vm.heap[s].duplex_field("started").truth()) {
+            vm.duplex_flow(p, stream, s, line)?
+        } else { vm.duplex_notify(stream, s, line)? }
+    }
+    let length = vm.heap[id].duplex_field("readableLength").number
+    boolean(length == 0.0 || length < vm.heap[id].duplex_field("readableHighWaterMark").number)
+}
+
+// Consume one object or exactly the requested bytes. Partial reads retain
+// shared slices, a read spanning several chunks returns a single Buffer.
+priv fn Machine.duplex_take(mut vm: Machine, stream: Value, s: u64, size: u64, line: u64) -> Value fails { Issue } {
+    let id = stream.index
+    let object = vm.heap[id].duplex_field("readableObjectMode").truth()
+    let remaining = size
+    let parts: Vec<Value> = []
+    let head = vm.heap[s].duplex_field("head").number.to_u64()
+    while remaining > 0 {
+        vm.tick(line)?
+        if head >= vm.heap[s].items.len() { fail Issue { line, message: "Missing readable stream data" } }
+        let chunk = vm.heap[s].items[head].clone()
+        let count = vm.duplex_size(chunk, object)
+        if count > remaining {
+            let view = vm.views[chunk.index]
+            let rest = vm.byte_view(Kind.Bytes, ByteView { buffer: view.buffer, start: view.start + remaining, size: count - remaining }, line)?
+            rest.text = "Buffer"
+            vm.heap[s].items[head] = rest
+            chunk = vm.byte_view(Kind.Bytes, ByteView { buffer: view.buffer, start: view.start, size: remaining }, line)?
+            chunk.text = "Buffer"
+            remaining = 0
+        } else {
+            vm.heap[s].items[head] = Value {}
+            head += 1
+            remaining -= count
+        }
+        parts.push(move chunk)
+    }
+    if head == vm.heap[s].items.len() { vm.heap[s].items.clear(); head = 0 }
+    vm.heap[s].set_field("head", number(head.to_f64()))
+    let length = vm.heap[id].duplex_field("readableLength").number - size.to_f64()
+    vm.heap[id].set_field("readableLength", number(length))
+    if parts.len() == 1 { return parts[0].clone() }
+    let list = vm.record(Kind.Array, Record { items: parts }, line)?
+    vm.buffer_call("Buffer.concat", [list], line)?
+}
+
+fn Machine.duplex_request(mut vm: Machine, p: Program, stream: Value, s: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[s].duplex_field("eof").truth() || vm.heap[s].duplex_field("reading").truth() || vm.heap[stream.index].duplex_field("destroyed").truth() { return }
+    if vm.heap[s].duplex_field("transform").truth() {
+        if vm.heap[s].duplex_field("blocked").truth() { vm.duplex_unblock(p, stream, s, line)? }
+        return
+    }
+    let read = vm.read_member(p, stream, "_read", line)?
+    if read.kind == Kind.Undefined {
+        let issue = vm.node_error(line, "ERR_METHOD_NOT_IMPLEMENTED", "The _read() method is not implemented", "Error")?
+        return vm.duplex_destroy(stream, issue.value ?? fail issue, line)?
+    }
+    vm.heap[s].set_field("reading", boolean(true))
+    let mark = vm.heap[stream.index].duplex_field("readableHighWaterMark")
+    if vm.depth >= vm.depth_limit(128) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    vm.heap[s].set_field("requesting", boolean(true))
+    defer { vm.heap[s].set_field("requesting", boolean(false)) }
+    let _ = vm.call(p, read, [mark], line, false, stream)?
+}
+
+fn Machine.duplex_flow(mut vm: Machine, p: Program, stream: Value, s: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[s].duplex_field("pumping").truth() { return }
+    vm.heap[s].set_field("pumping", boolean(true))
+    defer { vm.heap[s].set_field("pumping", boolean(false)) }
+    while vm.heap[stream.index].duplex_field("readableFlowing").truth() && !vm.heap[stream.index].duplex_field("destroyed").truth() {
+        vm.tick(line)?
+        if vm.heap[s].items.is_empty() { vm.duplex_request(p, stream, s, line)? }
+        if vm.heap[s].items.is_empty() { break }
+        let head = vm.heap[s].duplex_field("head").number.to_u64()
+        let size = vm.duplex_size(vm.heap[s].items[head], vm.heap[stream.index].duplex_field("readableObjectMode").truth())
+        let value = vm.duplex_take(stream, s, size, line)?
+        let _ = vm.emit_event(p, stream, "data", [value], line)?
+    }
+    if vm.heap[s].items.is_empty() { vm.duplex_notify(stream, s, line)? }
+}
+
+fn Machine.duplex_read(mut vm: Machine, p: Program, stream: Value, s: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = stream.index
+    let count = std.u64.MAX
+    if !args.is_empty() && args[0].kind != Kind.Undefined {
+        let n = args[0]
+        if n.kind != Kind.Number || !(n.number >= 0.0 && n.number <= 9007199254740991.0 && n.number == n.number.trunc()) {
+            fail Issue { line, message: "Expected a non-negative integer read size" }
+        }
+        count = n.number.to_u64()
+        // Explicit reads may increase the readable high-water mark, even
+        // in object mode where only one value is consumed per call.
+        if n.number > vm.heap[id].duplex_field("readableHighWaterMark").number {
+            if count > 1073741824 { fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid read size", "RangeError")? }
+            let mark = 1u64
+            while mark < count { mark *= 2 }
+            vm.heap[id].set_field("readableHighWaterMark", number(mark.to_f64()))
+        }
+    }
+    let object = vm.heap[id].duplex_field("readableObjectMode").truth()
+    if object && count != 0 { count = 1 }
+    let before = vm.heap[id].duplex_field("readableLength").number
+    if before <= count.to_f64() || before - count.to_f64() < vm.heap[id].duplex_field("readableHighWaterMark").number {
+        vm.duplex_request(p, stream, s, line)?
+    }
+    let available = vm.heap[id].duplex_field("readableLength").number.to_u64()
+    if available == 0 || count == 0 || (count != std.u64.MAX && available < count && !vm.heap[s].duplex_field("eof").truth()) {
+        vm.duplex_eof(stream, s, line)?
+        return Value { kind: Kind.Null }
+    }
+    let value = vm.duplex_take(stream, s, std.num.min(count, available), line)?
+    let _ = vm.emit_event(p, stream, "data", [value.clone()], line)?
+    vm.duplex_eof(stream, s, line)?
+    value
+}

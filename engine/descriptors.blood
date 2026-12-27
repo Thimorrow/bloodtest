@@ -1,21 +1,69 @@
 namespace bloodjs
 
-fn Value.intrinsic_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Object" | "Error") }
+fn Value.intrinsic_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Object" | "Error" | "TransformStream" | "ReadableStream" | "WritableStream") }
 fn Value.object_like(v: Value) -> bool { !v.primitive() && !(v.kind is .Symbol | .BigInt) }
 fn has_instance_symbol() -> Value { Value { kind: Kind.Symbol, index: std.u64.MAX, scope: 1, text: "Symbol.hasInstance" } }
 
-// Retain the exact decimal digits. Arithmetic on BigInts is not implemented.
-fn Machine.decimal_integer(mut vm: Machine, arg: Value, line: u64) -> Value fails { Issue } {
-    if !(arg.kind is .String | .Number) { fail Issue { line, message: "Expected a decimal integer" } }
-    let s = arg.display().trim().clone()
-    vm.charge(s.len(), line)?
-    let start = if s.starts_with("-") || s.starts_with("+") { 1u64 } else { 0u64 }
-    if start == s.len() { fail Issue { line, message: "Invalid decimal integer" } }
-    for i in start..s.len() {
-        if !std.text.is_ascii_digit(s.byte(i)) { fail Issue { line, message: "Invalid decimal integer" } }
+priv fn Machine.invalid_integer(mut vm: Machine, line: u64) -> Issue needs { std.sys.Clock } fails { Issue } {
+    let message = "Cannot convert string to a BigInt"
+    let error = vm.construct(builtin("SyntaxError"), [string(message)], line)?
+    Issue { line, message: "SyntaxError: $message", thrown: true, value: .Some(error) }
+}
+
+// Keep the VM's canonical decimal representation. A prefixed integer must
+// never pass through a JS Number, even when it fits in a machine word.
+priv fn Machine.radix_decimal(mut vm: Machine, digits: str, radix: u32, line: u64) -> str needs { std.sys.Clock } fails { Issue } {
+    let width = if radix == 16 { 4u64 } else if radix == 8 { 3u64 } else { 1u64 }
+    let bits = digits.len() * width
+    let limbs = (bits + 63) / 64
+    let decimal = (bits + 2) / 3
+    // Bound both library passes before entering them. Each input or output
+    // digit can visit the entire magnitude. Reserve scratch and result space.
+    vm.spend_steps(limbs * (digits.len() + decimal), line)?
+    vm.charge(32 + 16 * limbs + 2 * decimal, line)?
+    let integer = std.bigint.BigInt.parse_radix(digits, radix) ?? fail vm.invalid_integer(line)?
+    integer.to_str()
+}
+
+fn Machine.decimal_integer(mut vm: Machine, arg: Value, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
+    if arg.kind == Kind.BigInt { vm.charge(arg.text.len(), line)?; return arg.clone() }
+    if arg.kind == Kind.Boolean { return Value { kind: Kind.BigInt, text: if arg.truth() { "1" } else { "0" } } }
+    if arg.kind == Kind.Number {
+        if !arg.number.is_finite() || arg.number.trunc() != arg.number {
+            fail vm.node_error(line, "", "Expected an integer for BigInt", "RangeError")?
+        }
+        let text = if arg.number == 0.0 { "0" } else { std.text.fmt_f64_fixed(arg.number, 0) }
+        vm.charge(text.len(), line)?
+        return Value { kind: Kind.BigInt, text }
     }
-    while start < s.len() && s.byte(start) == '0' { start += 1 }
-    let text = if start == s.len() { "0" } else if s.starts_with("-") { "-${s[start..s.len()]}" } else { s[start..s.len()].clone() }
+    if arg.kind != Kind.String { fail vm.node_error(line, "", "Cannot convert value to a BigInt")? }
+    vm.spend_steps(arg.text.len(), line)?
+    let s = trim_number_input(arg.text)
+    if s.is_empty() { return Value { kind: Kind.BigInt, text: "0" } }
+    let radix = if s.len() >= 2 && s.byte(0) == '0' {
+        match s.byte(1) {
+            'x' | 'X' => 16u32,
+            'o' | 'O' => 8u32,
+            'b' | 'B' => 2u32,
+            _ => 10u32,
+        }
+    } else { 10u32 }
+    // Signs belong only to decimal strings. Validate the entire input before
+    // doing any potentially quadratic conversion, even for a long zero run.
+    let start = if radix != 10 { 2u64 } else if s.byte(0) is '+' | '-' { 1u64 } else { 0u64 }
+    if start == s.len() { fail vm.invalid_integer(line)? }
+    vm.spend_steps(s.len() - start, line)?
+    for i in start..s.len() {
+        let .Some(digit) = std.enc.hex_nibble(s.byte(i)) else { fail vm.invalid_integer(line)? }
+        if digit.to_u32() >= radix { fail vm.invalid_integer(line)? }
+        if i == start && digit == 0 { start += 1 }
+    }
+    let text = if start == s.len() { "0" }
+        else if radix != 10 { vm.radix_decimal(s[start..s.len()], radix, line)? }
+        else {
+            vm.charge(s.len() - start + 1, line)?
+            if s.byte(0) == '-' { "-${s[start..s.len()]}" } else { s[start..s.len()].clone() }
+        }
     Value { kind: Kind.BigInt, text }
 }
 
@@ -26,8 +74,9 @@ fn Property.setter(prop: Property) -> Value {
 
 fn Property.read_value(prop: Property) -> Value {
     let value = prop.value.clone()
+    if prop.accessor && value.kind == Kind.Builtin && (value.text.starts_with("RegExp.get.") || value.text is "ArrayBuffer.get.byteLength" | "ArrayBuffer.get.detached") { value.scope = 1 }
     if prop.accessor && (value.kind == Kind.Function || value.is_mock()) {
-        value.text = if value.text == "bound" { "bound_getter" } else { "getter" }
+        value.text = if value.text == "bound" { "bound_getter" } else if value.text == "node.deprecated" { "deprecated_getter" } else { "getter" }
     }
     value
 }
@@ -40,6 +89,39 @@ fn Record.accessor(mut data: Record, key: str, getter: bool, move method: Value)
     else { data.properties[i].setters = [method] }
 }
 
+fn Record.own_property(r: Record, is_coll: bool, name: str) -> Option<u64> {
+    if !is_coll { return r.property(name) }
+    for i in 0..r.properties.len() {
+        if r.properties[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn Record.append_own_field(mut r: Record, is_coll: bool, name: str, move value: Value) {
+    if !is_coll { r.append_field(name, move value); return }
+    r.properties.push(Property { name: name.clone(), value })
+}
+
+fn Record.set_own_field(mut r: Record, is_coll: bool, name: str, move value: Value) {
+    if !is_coll { r.set_field(name, move value); return }
+    if r.own_property(true, name) is .Some(i) {
+        if r.properties[i].accessor { r.properties[i] = Property { name: name.clone(), value } }
+        else { r.properties[i].value = value }
+        return
+    }
+    r.properties.push(Property { name: name.clone(), value })
+}
+
+fn Machine.delete_own_kind(mut vm: Machine, kind: Kind, object: u64, key: str, line: u64) -> bool fails { Issue } {
+    if !(kind is .Map | .Set) { return vm.delete_own(object, key, line)? }
+    let .Some(index) = vm.heap[object].own_property(true, key) else { return true }
+    if !vm.heap[object].properties[index].configurable { return false }
+    let size = vm.heap[object].properties.len()
+    vm.spend_steps(size, line)?
+    let _ = vm.heap[object].properties.remove(index) ?? fail Issue { line, message: "Invalid property index" }
+    true
+}
+
 fn Machine.lookup_property(vm: Machine, index: u64, key: str, line: u64) -> Option<(u64, u64)> fails { Issue } {
     let current = index
     for depth in 0..128 {
@@ -48,6 +130,14 @@ fn Machine.lookup_property(vm: Machine, index: u64, key: str, line: u64) -> Opti
         if current == std.u64.MAX { return .None }
     }
     fail Issue { line, message: "Prototype chain too deep" }
+}
+
+fn Machine.lookup_property_for(vm: Machine, base: Value, key: str, line: u64) -> Option<(u64, u64)> fails { Issue } {
+    if !(base.kind is .Map | .Set) { return vm.lookup_property(base.index, key, line)? }
+    if vm.heap[base.index].own_property(true, key) is .Some(i) { return .Some((base.index, i)) }
+    let proto = vm.heap[base.index].prototype
+    if proto == std.u64.MAX { return .None }
+    vm.lookup_property(proto, key, line)?
 }
 
 fn Machine.property_descriptor(mut vm: Machine, prop: Property, line: u64) -> Value fails { Issue } {
@@ -61,14 +151,20 @@ fn Machine.property_descriptor(mut vm: Machine, prop: Property, line: u64) -> Va
     }
     data.append_field("enumerable", boolean(prop.enumerable))
     data.append_field("configurable", boolean(prop.configurable))
+    data.ordinary = true
     vm.record(Kind.Object, move data, line)?
 }
 
-fn Machine.define_property(mut vm: Machine, index: u64, key: str, desc: Value, line: u64) fails { Issue } {
+fn Machine.define_property(mut vm: Machine, index: u64, key: str, desc: Value, line: u64, is_coll: bool = false) fails { Issue } {
+    if !vm.try_define_property(index, key, desc, line, is_coll)? { fail vm.node_error(line, "", "Cannot redefine property '$key'")? }
+}
+
+// A false completion is a rejected definition. Invalid descriptors and
+// exceptions from reading their fields still propagate to the caller.
+priv fn Machine.try_define_property(mut vm: Machine, index: u64, key: str, desc: Value, line: u64, is_coll: bool = false) -> bool fails { Issue } {
     if desc.kind != Kind.Object { fail vm.node_error(line, "", "Expected a property descriptor")? }
-    let at = vm.heap[index].property(key) ?? vm.heap[index].properties.len()
+    let at = vm.heap[index].own_property(is_coll, key) ?? vm.heap[index].properties.len()
     let fresh = at == vm.heap[index].properties.len()
-    if fresh && vm.heap[index].frozen { fail vm.node_error(line, "", "Object is frozen")? }
     let prop = if fresh { Property { name: key.clone(), value: Value {}, writable: false, enumerable: false, configurable: false } }
         else { vm.heap[index].properties[at].clone() }
     let fields = vm.heap[desc.index]
@@ -90,7 +186,8 @@ fn Machine.define_property(mut vm: Machine, index: u64, key: str, desc: Value, l
             "writable" => prop.writable = field.value.truth(),
             "value" => prop.value = field.value.clone(),
             "get" | "set" => {
-                if field.value.kind != Kind.Function && field.value.kind != Kind.Undefined && !field.value.is_mock() {
+                if field.value.kind != Kind.Function && field.value.kind != Kind.Undefined && !field.value.is_mock() &&
+                   !(field.value.kind == Kind.Builtin && (field.value.text.starts_with("RegExp.get.") || field.value.text is "ArrayBuffer.get.byteLength" | "ArrayBuffer.get.detached")) {
                     fail vm.node_error(line, "", "Expected an accessor function")?
                 }
                 if field.name == "get" { prop.value = field.value.clone() }
@@ -104,24 +201,372 @@ fn Machine.define_property(mut vm: Machine, index: u64, key: str, desc: Value, l
         if !old.configurable && (prop.configurable || old.enumerable != prop.enumerable || old.accessor != prop.accessor ||
             (!old.writable && (prop.writable || !old.value.same(prop.value, true))) ||
             (old.accessor && !old.setter().same(prop.setter(), true))) {
-            fail vm.node_error(line, "", "Cannot redefine property '$key'")?
+            return false
         }
     } else {
+        if !vm.heap[index].extensible { return false }
         vm.charge(96 + key.len(), line)?
-        vm.heap[index].append_field(key, Value {})
+        vm.heap[index].append_own_field(is_coll, key, Value {})
     }
-    if index < vm.prior_heap { vm.escaped = true }
+    if index < vm.prior_heap {
+        if fresh { vm.retained += 96 + key.len() }
+        let escapes = !prop.value.primitive()
+        if prop.accessor {
+            for sv in prop.setters {
+                if !sv.primitive() { escapes = true }
+            }
+        }
+        if escapes { vm.escaped = true }
+    }
+    vm.heap[index].properties[at] = prop
+    true
+}
+
+priv fn Machine.ensure_error_record(mut vm: Machine, base: Value, line: u64) -> u64 fails { Issue } {
+    if vm.application_index(base) is .Some(i) { return i }
+    let obj = vm.record(Kind.Object, Record {}, line)?
+    vm.error_fields.insert(base.index, obj.index)
+    if vm.prior_heap > 0 { vm.escaped = true }
+    obj.index
+}
+
+priv fn Machine.error_has_stack_frames(vm: Machine) -> bool {
+    let limit = vm.error_stack_trace_limit
+    if limit.kind == Kind.Number {
+        return !limit.number.is_nan() && limit.number > 0.0
+    }
+    if limit.kind == Kind.Boolean { return limit.truth() }
+    if limit.kind == Kind.String {
+        let s = limit.text.trim()
+        if s.is_empty() { return false }
+        let n = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return false }
+        return !n.is_nan() && n > 0.0
+    }
+    false
+}
+
+priv fn Machine.error_stack_value(vm: Machine, base: Value, line: u64) -> Value {
+    if vm.error_stacks.lookup(base.index) is .Some(saved) { return string(saved) }
+    let header = if base.text.is_empty() { base.error_type.name() } else { "${base.error_type.name()}: ${base.text}" }
+    if !vm.error_has_stack_frames() { string(header) } else { string("$header\n    at line $line") }
+}
+
+priv fn Machine.seed_error_property(mut vm: Machine, base: Value, index: u64, key: str, line: u64) fails { Issue } {
+    if vm.heap[index].property(key).is_some() { return }
+    if key == "message" && !base.message_omitted {
+        vm.charge(96 + key.len(), line)?
+        let at = vm.heap[index].properties.len()
+        vm.heap[index].append_field("message", string(base.text))
+        vm.heap[index].properties[at].enumerable = false
+        vm.heap[index].properties[at].writable = true
+        vm.heap[index].properties[at].configurable = true
+    } else if key == "stack" {
+        let stack = vm.error_stack_value(base, line)
+        vm.charge(96 + key.len(), line)?
+        let at = vm.heap[index].properties.len()
+        vm.heap[index].append_field("stack", stack)
+        vm.heap[index].properties[at].accessor = true
+        vm.heap[index].properties[at].enumerable = false
+        vm.heap[index].properties[at].writable = false
+        vm.heap[index].properties[at].configurable = true
+    }
+}
+
+priv fn builtin_record_key(name: str) -> str { "\0builtin\0$name" }
+
+fn Machine.builtin_record(vm: Machine, name: str) -> Option<u64> {
+    if vm.builtin_spies.is_empty() { return .None }
+    let v = vm.builtin_spies.get_cloned(builtin_record_key(name)) ?? return .None
+    if v.kind == Kind.Object { .Some(v.index) } else { .None }
+}
+
+priv fn Machine.ensure_builtin_record(mut vm: Machine, name: str, line: u64) -> u64 fails { Issue } {
+    if vm.builtin_record(name) is .Some(i) { return i }
+    let obj = vm.record(Kind.Object, Record {}, line)?
+    vm.charge(name.len() + 48, line)?
+    vm.builtin_spies.insert(builtin_record_key(name), obj.clone())
+    if vm.prior_heap > 0 { vm.escaped = true }
+    obj.index
+}
+
+priv fn Machine.seed_builtin_property(mut vm: Machine, base: Value, index: u64, key: str, line: u64) fails { Issue } {
+    if vm.heap[index].property(key).is_some() { return }
+    let .Some(enumerable) = builtin_enumerability(base.text, key, line)? else { return }
+    let desc = vm.builtin_descriptor(base, key, enumerable, line)?
+    let fields = vm.heap[desc.index]
+    let accessor = fields.property("get").is_some() || fields.property("set").is_some()
+    let prop = Property { name: key.clone(), value: Value {}, accessor, writable: false, enumerable: false, configurable: false }
+    for f in fields.properties {
+        match f.name {
+            "configurable" => prop.configurable = f.value.truth(),
+            "enumerable" => prop.enumerable = f.value.truth(),
+            "writable" => prop.writable = f.value.truth(),
+            "value" => prop.value = f.value.clone(),
+            "get" => prop.value = f.value.clone(),
+            "set" => prop.setters = [f.value.clone()],
+            _ => {},
+        }
+    }
+    vm.charge(96 + key.len(), line)?
+    vm.heap[index].append_field(key, Value {})
+    let at = vm.heap[index].properties.len() - 1
     vm.heap[index].properties[at] = prop
 }
 
-fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.reflect_define(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || !args[0].object_like() { fail vm.node_error(line, "", "Reflect.defineProperty called on non-object")? }
+    let base = args[0]
+    let is_coll = base.kind is .Map | .Set
+    let is_error = base.kind == Kind.Error
+    let is_builtin = base.kind == Kind.Builtin && !base.promisified()
+    let key = if args.len() < 2 { "undefined" } else { vm.to_property_key(p, args[1], line)? }
+    if args.len() < 3 || args[2].kind != Kind.Object { fail vm.node_error(line, "", "Expected a property descriptor")? }
+    let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
+        else if base.kind == Kind.Object && (vm.heap[base.index].ordinary || base.instance() || base.text == "prototype") { base.index }
+        else if is_coll { base.index }
+        else if is_error { vm.ensure_error_record(base, line)? }
+        else if is_builtin { vm.ensure_builtin_record(base.text, line)? }
+        else if base.kind == Kind.Class && base.text.is_empty() { base.index }
+        else { fail Issue { line, message: "Unsupported Reflect.defineProperty target" } }
+    if is_error { vm.seed_error_property(base, index, key, line)? }
+    if is_builtin { vm.seed_builtin_property(base, index, key, line)? }
+    let input = args[2]
+    let fields = Record {}
+    for name in ["enumerable", "configurable", "value", "writable", "get", "set"] {
+        if vm.lookup_property(input.index, name, line)?.is_none() { continue }
+        let value = vm.read_member(p, input, name, line)?
+        if (name is "get" | "set") && !value.callable() && value.kind != Kind.Undefined {
+            fail vm.node_error(line, "", "Expected an accessor function")?
+        }
+        fields.append_field(name, value)
+    }
+    let desc = vm.record(Kind.Object, move fields, line)?
+    boolean(vm.try_define_property(index, key, desc, line, is_coll)?)
+}
+
+fn builtin_ctor_length(name: str) -> Option<f64> {
+    match name {
+        "Map" | "Set" | "WeakMap" | "WeakSet" | "Symbol" | "Headers" |
+        "Response" | "ReadableStream" | "WritableStream" | "TransformStream" |
+        "EventTarget" | "AbortSignal" | "AbortController" | "URLSearchParams" |
+        "TextEncoder" | "TextDecoder" | "Blob" | "FormData" | "MessagePort" | "MessageChannel" | "DOMException" => .Some(0.0),
+        "Object" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" |
+        "Function" | "Array" | "Promise" | "String" | "Number" | "Boolean" |
+        "BigInt" | "ArrayBuffer" | "DataView" | "Request" | "Event" | "CustomEvent" | "URL" |
+        "ByteLengthQueuingStrategy" | "CountQueuingStrategy" |
+        "StringDecoder" | "EvalError" | "URIError" | "SharedArrayBuffer" | "WeakRef" | "FinalizationRegistry" => .Some(1.0),
+        "RegExp" | "File" | "AggregateError" | "Proxy" => .Some(2.0),
+        "Buffer" | "Float16Array" | "Uint8Array" | "Int8Array" | "Uint8ClampedArray" |
+        "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" |
+        "Float32Array" | "Float64Array" | "BigInt64Array" | "BigUint64Array" => .Some(3.0),
+        "Date" => .Some(7.0),
+        _ => .None,
+    }
+}
+
+// Node 24.22.2 own string keys in insertion order. A leading + marks
+// enumerable entries. Keep descriptors and enumeration on the same table.
+fn builtin_keys(name: str) -> Vec<str> {
+    let raw = match name {
+        "Object" => "length name prototype assign getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertyNames getOwnPropertySymbols hasOwn is preventExtensions seal create defineProperties defineProperty freeze getPrototypeOf setPrototypeOf isExtensible isFrozen isSealed keys entries fromEntries values groupBy",
+        "Array" => "length name prototype isArray from fromAsync of",
+        "Number" => "length name prototype isFinite isInteger isNaN isSafeInteger parseFloat parseInt MAX_VALUE MIN_VALUE NaN NEGATIVE_INFINITY POSITIVE_INFINITY MAX_SAFE_INTEGER MIN_SAFE_INTEGER EPSILON",
+        "String" => "length name prototype fromCharCode fromCodePoint raw",
+        "Boolean" | "Function" | "Set" | "WeakMap" | "WeakSet" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" | "AggregateError" | "SharedArrayBuffer" | "DataView" | "URLSearchParams" | "AbortController" | "EventTarget" | "Headers" | "Request" | "Blob" | "File" | "FormData" | "WritableStream" | "TransformStream" | "TextEncoder" | "TextDecoder" | "WeakRef" | "FinalizationRegistry" | "StringDecoder" | "node.Transform" | "node.PassThrough" => "length name prototype",
+        "Symbol" => "length name prototype for keyFor asyncIterator hasInstance isConcatSpreadable iterator match matchAll replace search species split toPrimitive toStringTag unscopables dispose asyncDispose",
+        "BigInt" => "length name prototype asUintN asIntN",
+        "Promise" => "length name prototype all allSettled any race resolve reject withResolvers try",
+        "Date" => "length name prototype now parse UTC",
+        "RegExp" => "length name prototype input $$_ lastMatch $$& lastParen $$+ leftContext $$` rightContext $$' $$1 $$2 $$3 $$4 $$5 $$6 $$7 $$8 $$9 escape",
+        "Map" => "length name prototype groupBy",
+        "Error" => "length name prototype captureStackTrace prepareStackTrace isError +stackTraceLimit",
+        "DOMException" => "length name prototype +INDEX_SIZE_ERR +DOMSTRING_SIZE_ERR +HIERARCHY_REQUEST_ERR +WRONG_DOCUMENT_ERR +INVALID_CHARACTER_ERR +NO_DATA_ALLOWED_ERR +NO_MODIFICATION_ALLOWED_ERR +NOT_FOUND_ERR +NOT_SUPPORTED_ERR +INUSE_ATTRIBUTE_ERR +INVALID_STATE_ERR +SYNTAX_ERR +INVALID_MODIFICATION_ERR +NAMESPACE_ERR +INVALID_ACCESS_ERR +VALIDATION_ERR +TYPE_MISMATCH_ERR +SECURITY_ERR +NETWORK_ERR +ABORT_ERR +URL_MISMATCH_ERR +QUOTA_EXCEEDED_ERR +TIMEOUT_ERR +INVALID_NODE_TYPE_ERR +DATA_CLONE_ERR",
+        "ArrayBuffer" => "length name prototype isView",
+        "Uint8Array" | "Int8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" | "Float32Array" | "Float64Array" | "BigInt64Array" | "BigUint64Array" | "Float16Array" => "length name prototype BYTES_PER_ELEMENT",
+        "Buffer" => "length name prototype +poolSize +from +copyBytesFrom +of +alloc +allocUnsafe +allocUnsafeSlow +isBuffer +compare +isEncoding +concat +byteLength",
+        "URL" => "length name prototype +parse +canParse +createObjectURL +revokeObjectURL",
+        "Math" => "abs acos acosh asin asinh atan atanh atan2 ceil cbrt expm1 clz32 cos cosh exp floor fround hypot imul log log1p log2 log10 max min pow random round sign sin sinh sqrt tan tanh trunc E LN10 LN2 LOG10E LOG2E PI SQRT1_2 SQRT2 f16round",
+        "JSON" => "parse stringify rawJSON isRawJSON",
+        "Reflect" => "defineProperty deleteProperty apply construct get getOwnPropertyDescriptor getPrototypeOf has isExtensible ownKeys preventExtensions set setPrototypeOf",
+        "Intl" => "getCanonicalLocales supportedValuesOf DateTimeFormat NumberFormat Collator PluralRules RelativeTimeFormat ListFormat Locale DisplayNames Segmenter DurationFormat",
+        "AbortSignal" => "length name prototype abort timeout any",
+        "Event" => "length name prototype +NONE +CAPTURING_PHASE +AT_TARGET +BUBBLING_PHASE",
+        "Response" => "length name prototype +error +json +redirect",
+        "ReadableStream" => "length name prototype +from",
+        "MessagePort" | "MessageChannel" | "offline.MessagePort" | "offline.MessageChannel" => "length name arguments caller prototype",
+        "Proxy" => "length name revocable",
+        "node.buffer" => "+Buffer +SlowBuffer +transcode +isUtf8 +isAscii +kMaxLength +kStringMaxLength +btoa +atob +constants +INSPECT_MAX_BYTES +Blob +resolveObjectURL +File",
+        "node.path" => "+resolve +normalize +isAbsolute +join +relative +toNamespacedPath +dirname +basename +extname +format +parse +matchesGlob +sep +delimiter +win32 +posix +_makeLong",
+        "node.fs" | "commonjs.fs" => "+appendFile +appendFileSync +access +accessSync +chown +chownSync +chmod +chmodSync +close +closeSync +copyFile +copyFileSync +cp +cpSync +createReadStream +createWriteStream +exists +existsSync +fchown +fchownSync +fchmod +fchmodSync +fdatasync +fdatasyncSync +fstat +fstatSync +fsync +fsyncSync +ftruncate +ftruncateSync +futimes +futimesSync +glob +globSync +lchown +lchownSync +lchmod +lchmodSync +link +linkSync +lstat +lstatSync +lutimes +lutimesSync +mkdir +mkdirSync +mkdtemp +mkdtempSync +mkdtempDisposableSync +open +openSync +openAsBlob +readdir +readdirSync +read +readSync +readv +readvSync +readFile +readFileSync +readlink +readlinkSync +realpath +realpathSync +rename +renameSync +rm +rmSync +rmdir +rmdirSync +stat +statfs +statSync +statfsSync +symlink +symlinkSync +truncate +truncateSync +unwatchFile +unlink +unlinkSync +utimes +utimesSync +watch +watchFile +writeFile +writeFileSync +write +writeSync +writev +writevSync +Dirent +Stats +ReadStream +WriteStream +FileReadStream +FileWriteStream +Utf8Stream +_toUnixTimestamp +Dir +opendir +opendirSync F_OK R_OK W_OK X_OK +constants +promises",
+        "node.fsp" | "commonjs.fsp" => "+access +copyFile +cp +glob +open +opendir +rename +truncate +rm +rmdir +mkdir +readdir +readlink +symlink +lstat +stat +statfs +link +unlink +chmod +lchmod +lchown +chown +utimes +lutimes +realpath +mkdtemp +mkdtempDisposable +writeFile +appendFile +readFile +watch +constants",
+        "node.url" => "+Url +parse +resolve +resolveObject +format +URL +URLPattern +URLSearchParams +domainToASCII +domainToUnicode +pathToFileURL +fileURLToPath +fileURLToPathBuffer +urlToHttpOptions",
+        "node.os" => "+arch +availableParallelism +cpus +endianness +freemem +getPriority +homedir +hostname +loadavg +networkInterfaces +platform +release +setPriority +tmpdir +totalmem +type +userInfo +uptime +version +machine +constants +EOL +devNull",
+        "node.crypto" => "+argon2 +argon2Sync +checkPrime +checkPrimeSync +createCipheriv +createDecipheriv +createDiffieHellman +createDiffieHellmanGroup +createECDH +createHash +createHmac +createMac +createPrivateKey +createPublicKey +createSecretKey +createSign +createVerify +diffieHellman +generatePrime +generatePrimeSync +getCiphers +getCipherInfo +getCurves +getDiffieHellman +getHashes +getMacs +hkdf +hkdfSync +parsePKCS12 +pbkdf2 +pbkdf2Sync +generateKeyPair +generateKeyPairSync +generateKey +generateKeySync +privateDecrypt +privateEncrypt +publicDecrypt +publicEncrypt +randomBytes +randomFill +randomFillSync +randomInt +randomUUID +randomUUIDv7 +scrypt +scryptSync +sign +setEngine +timingSafeEqual +getFips +setFips +verify +hash +encapsulate +decapsulate +Certificate +Cipheriv +Decipheriv +DiffieHellman +DiffieHellmanGroup +ECDH +Hash +Hmac +KeyObject +Sign +Verify +X509Certificate +secureHeapUsed fips +constants +webcrypto +subtle +getRandomValues prng pseudoRandomBytes rng",
+        "node.http" => "+_connectionListener +METHODS +STATUS_CODES +Agent +ClientRequest +IncomingMessage +OutgoingMessage +Server +ServerResponse +createServer +validateHeaderName +validateHeaderValue +get +request +setMaxIdleHTTPParsers +setGlobalProxyFromEnv +maxHeaderSize +globalAgent +WebSocket +CloseEvent +MessageEvent",
+        "node.http2" => "+connect +constants +createServer +createSecureServer +getDefaultSettings +getPackedSettings +getUnpackedSettings +performServerHandshake +sensitiveHeaders +Http2ServerRequest +Http2ServerResponse",
+        "node.https" => "+Agent +globalAgent +Server +createServer +get +request",
+        "node.net" => "+_createServerHandle +_normalizeArgs +_TransferredBoundSocket +BlockList +SocketAddress +BoundSocket +connect +createConnection +createServer +isIP +isIPv4 +isIPv6 +Server +Socket +Stream +getDefaultAutoSelectFamily +setDefaultAutoSelectFamily +getDefaultAutoSelectFamilyAttemptTimeout +setDefaultAutoSelectFamilyAttemptTimeout",
+        "node.tls" => "+CLIENT_RENEG_LIMIT +CLIENT_RENEG_WINDOW +DEFAULT_CIPHERS +DEFAULT_ECDH_CURVE +DEFAULT_MIN_VERSION +DEFAULT_MAX_VERSION +getCiphers +getCertificateCompressionAlgorithms +rootCertificates +getCACertificates +setDefaultCACertificates +convertALPNProtocols +checkServerIdentity +createSecureContext +SecureContext +TLSSocket +Server +createServer +connect",
+        "node.dns" => "+lookup +lookupService +Resolver +getDefaultResultOrder +setDefaultResultOrder +setServers +ADDRCONFIG +ALL +V4MAPPED +NODATA +FORMERR +SERVFAIL +NOTFOUND +NOTIMP +REFUSED +BADQUERY +BADNAME +BADFAMILY +BADRESP +CONNREFUSED +TIMEOUT +EOF +FILE +NOMEM +DESTRUCTION +BADSTR +BADFLAGS +NONAME +BADHINTS +NOTINITIALIZED +LOADIPHLPAPI +ADDRGETNETWORKPARAMS +CANCELLED +getServers +resolve +resolve4 +resolve6 +resolveAny +resolveCaa +resolveCname +resolveMx +resolveNaptr +resolveNs +resolvePtr +resolveSoa +resolveSrv +resolveTlsa +resolveTxt +reverse +promises",
+        "node.dnsp" => "+lookup +lookupService +Resolver +getDefaultResultOrder +setDefaultResultOrder +setServers +NODATA +FORMERR +SERVFAIL +NOTFOUND +NOTIMP +REFUSED +BADQUERY +BADNAME +BADFAMILY +BADRESP +CONNREFUSED +TIMEOUT +EOF +FILE +NOMEM +DESTRUCTION +BADSTR +BADFLAGS +NONAME +BADHINTS +NOTINITIALIZED +LOADIPHLPAPI +ADDRGETNETWORKPARAMS +CANCELLED +getServers +resolve +resolve4 +resolve6 +resolveAny +resolveCaa +resolveCname +resolveMx +resolveNaptr +resolveNs +resolvePtr +resolveSoa +resolveSrv +resolveTlsa +resolveTxt +reverse",
+        "node.util" => "+_errnoException +_exceptionWithHostPort +_extend +callbackify +convertProcessSignalToExitCode +debug +debuglog +deprecate +format +styleText +formatWithOptions +getCallSites +getSystemErrorMap +getSystemErrorName +getSystemErrorMessage +inherits +inspect +isArray +isDeepStrictEqual +markPromiseAsHandled +promisify +stripVTControlCharacters +toUSVString +transferableAbortSignal +transferableAbortController +aborted +types +parseEnv +parseArgs +TextDecoder +TextEncoder +MIMEType +MIMEParams +diff +debounce +throttle +setTraceSigInt",
+        "node.util.types" => "+isArgumentsObject +isArrayBuffer +isAsyncFunction +isBigIntObject +isBooleanObject +isDate +isExternal +isGeneratorFunction +isGeneratorObject +isMap +isMapIterator +isModuleNamespaceObject +isNativeError +isNumberObject +isPromise +isProxy +isRegExp +isSet +isSetIterator +isSharedArrayBuffer +isStringObject +isSymbolObject +isWeakMap +isWeakSet +isAnyArrayBuffer +isBoxedPrimitive +isArrayBufferView +isDataView +isTypedArray +isUint8Array +isUint8ClampedArray +isUint16Array +isUint32Array +isInt8Array +isInt16Array +isInt32Array +isFloat16Array +isFloat32Array +isFloat64Array +isBigInt64Array +isBigUint64Array +isKeyObject +isCryptoKey",
+        "node.stream" | "node.Stream" => "length name prototype +isDestroyed +isDisturbed +isErrored +isReadable +isWritable +Readable +Writable +Duplex +Transform +PassThrough +duplexPair +pipeline +addAbortSignal +finished +destroy +compose +setDefaultHighWaterMark +getDefaultHighWaterMark +promises +Stream +_isArrayBufferView +_isUint8Array +_uint8ArrayToBuffer",
+        "node.streamPromises" => "+finished +pipeline",
+        "node.streamWeb" => "+ReadableStream +ReadableStreamTee +ReadableStreamDefaultReader +ReadableStreamBYOBReader +ReadableStreamBYOBRequest +ReadableByteStreamController +ReadableStreamDefaultController +TransformStream +TransformStreamDefaultController +WritableStream +WritableStreamDefaultWriter +WritableStreamDefaultController +ByteLengthQueuingStrategy +CountQueuingStrategy +TextEncoderStream +TextDecoderStream +CompressionStream +DecompressionStream",
+        "node.events" | "node.EventEmitter" => "length name prototype +addAbortListener +once +on +getEventListeners +getMaxListeners +listenerCount +EventEmitter +usingDomains +captureRejectionSymbol +captureRejections +EventEmitterAsyncResource +errorMonitor +defaultMaxListeners kMaxEventTargetListeners kMaxEventTargetListenersWarned +setMaxListeners +init",
+        "node.assert" => "length name prototype +AssertionError +CallTracker +ok +fail +equal +notEqual +deepEqual +notDeepEqual +deepStrictEqual +notDeepStrictEqual +strictEqual +notStrictEqual +partialDeepStrictEqual +match +doesNotMatch +throws +rejects +doesNotThrow +doesNotReject +ifError +strict +Assert",
+        "node.querystring" => "+unescapeBuffer +unescape +escape +stringify +encode +parse +decode",
+        "node.string_decoder" => "+StringDecoder",
+        "node.module" => "length name prototype _stat +_cache +_pathCache +_extensions +globalPaths wrap wrapper +_debug +isBuiltin _readPackage +_findPath +_nodeModulePaths +_resolveLookupPaths +_load +_resolveFilename +createRequire +_initPaths +_preloadModules +syncBuiltinESMExports +Module +registerHooks +builtinModules +runMain +register +constants +enableCompileCache +findPackageJSON +flushCompileCache +getCompileCacheDir +stripTypeScriptTypes +findSourceMap +SourceMap +getSourceMapsSupport +setSourceMapsSupport",
+        "node.zlib" => "+crc32 +Deflate +Inflate +Gzip +Gunzip +DeflateRaw +InflateRaw +Unzip +BrotliCompress +BrotliDecompress +ZstdCompress +ZstdDecompress +deflate +deflateSync +gzip +gzipSync +deflateRaw +deflateRawSync +unzip +unzipSync +inflate +inflateSync +gunzip +gunzipSync +inflateRaw +inflateRawSync +brotliCompress +brotliCompressSync +brotliDecompress +brotliDecompressSync +zstdCompress +zstdCompressSync +zstdDecompress +zstdDecompressSync +createDeflate +createInflate +createDeflateRaw +createInflateRaw +createGzip +createGunzip +createUnzip +createBrotliCompress +createBrotliDecompress +createZstdCompress +createZstdDecompress +constants +codes Z_NO_FLUSH Z_PARTIAL_FLUSH Z_SYNC_FLUSH Z_FULL_FLUSH Z_FINISH Z_BLOCK Z_OK Z_STREAM_END Z_NEED_DICT Z_ERRNO Z_STREAM_ERROR Z_DATA_ERROR Z_MEM_ERROR Z_BUF_ERROR Z_VERSION_ERROR Z_NO_COMPRESSION Z_BEST_SPEED Z_BEST_COMPRESSION Z_DEFAULT_COMPRESSION Z_FILTERED Z_HUFFMAN_ONLY Z_RLE Z_FIXED Z_DEFAULT_STRATEGY ZLIB_VERNUM DEFLATE INFLATE GZIP GUNZIP DEFLATERAW INFLATERAW UNZIP ZSTD_DECOMPRESS ZSTD_COMPRESS Z_MIN_WINDOWBITS Z_MAX_WINDOWBITS Z_DEFAULT_WINDOWBITS Z_MIN_CHUNK Z_MAX_CHUNK Z_DEFAULT_CHUNK Z_MIN_MEMLEVEL Z_MAX_MEMLEVEL Z_DEFAULT_MEMLEVEL Z_MIN_LEVEL Z_MAX_LEVEL Z_DEFAULT_LEVEL ZSTD_e_continue ZSTD_e_flush ZSTD_e_end ZSTD_fast ZSTD_dfast ZSTD_greedy ZSTD_lazy ZSTD_lazy2 ZSTD_btlazy2 ZSTD_btopt ZSTD_btultra ZSTD_btultra2 ZSTD_c_compressionLevel ZSTD_c_windowLog ZSTD_c_hashLog ZSTD_c_chainLog ZSTD_c_searchLog ZSTD_c_minMatch ZSTD_c_targetLength ZSTD_c_strategy ZSTD_c_enableLongDistanceMatching ZSTD_c_ldmHashLog ZSTD_c_ldmMinMatch ZSTD_c_ldmBucketSizeLog ZSTD_c_ldmHashRateLog ZSTD_c_contentSizeFlag ZSTD_c_checksumFlag ZSTD_c_dictIDFlag ZSTD_c_nbWorkers ZSTD_c_jobSize ZSTD_c_overlapLog ZSTD_d_windowLogMax ZSTD_CLEVEL_DEFAULT ZSTD_error_no_error ZSTD_error_GENERIC ZSTD_error_prefix_unknown ZSTD_error_version_unsupported ZSTD_error_frameParameter_unsupported ZSTD_error_frameParameter_windowTooLarge ZSTD_error_corruption_detected ZSTD_error_checksum_wrong ZSTD_error_literals_headerWrong ZSTD_error_dictionary_corrupted ZSTD_error_dictionary_wrong ZSTD_error_dictionaryCreation_failed ZSTD_error_parameter_unsupported ZSTD_error_parameter_combination_unsupported ZSTD_error_parameter_outOfBound ZSTD_error_tableLog_tooLarge ZSTD_error_maxSymbolValue_tooLarge ZSTD_error_maxSymbolValue_tooSmall ZSTD_error_stabilityCondition_notRespected ZSTD_error_stage_wrong ZSTD_error_init_missing ZSTD_error_memory_allocation ZSTD_error_workSpace_tooSmall ZSTD_error_dstSize_tooSmall ZSTD_error_srcSize_wrong ZSTD_error_dstBuffer_null ZSTD_error_noForwardProgress_destFull ZSTD_error_noForwardProgress_inputEmpty",
+        "node.child_process" => "+_forkChild +ChildProcess +exec +execFile +execFileSync +execSync +fork +spawn +spawnSync",
+        "node.Readable" => "length name prototype +ReadableState +_fromList +from +fromWeb +toWeb +wrap",
+        "node.Writable" => "length name prototype +WritableState +fromWeb +toWeb",
+        "node.Duplex" => "length name prototype +fromWeb +toWeb +from",
+        "TypeError.prototype" | "SyntaxError.prototype" | "RangeError.prototype" | "ReferenceError.prototype" => "constructor name message",
+        "Function.prototype" => "constructor call apply bind",
+        "Array.prototype" => "constructor indexOf lastIndexOf includes map filter forEach reduce reduceRight some every find findIndex findLast findLastIndex",
+        "String.prototype" => "constructor normalize",
+        "Uint8Array.prototype" => "constructor BYTES_PER_ELEMENT",
+        "Buffer.prototype" => "constructor",
+        _ => if name.ends_with(".prototype") || host_object(name) { "" }
+            else if !name.is_empty() && name.byte(0) >= 'A' && name.byte(0) <= 'Z' && !name.contains(".") { "length name prototype" }
+            else { "length name" },
+    }
+    if raw.is_empty() { return [] }
+    raw.split(" ")
+}
+
+fn builtin_key_name(spec: str) -> str {
+    if spec.starts_with("+") { spec[1..spec.len()].clone() } else { spec.clone() }
+}
+
+priv fn builtin_symbols(name: str) -> Vec<Value> {
+    let symbols: Vec<Value> = []
+    if name is "Array" | "Map" | "Set" | "RegExp" | "Promise" | "ArrayBuffer" | "SharedArrayBuffer" | "Buffer" {
+        if protocol_symbol("species") is .Some(species) { symbols.push(species) }
+    }
+    if name is "Math" | "JSON" | "Reflect" | "Intl" { symbols.push(tag_symbol()) }
+    if name == "Buffer" { symbols.push(Value { kind: Kind.Symbol, index: std.u64.MAX - 20, scope: 1, text: "kIsEncodingSymbol" }) }
+    if name == "EventTarget" { symbols.push(Value { kind: Kind.Symbol, index: std.u64.MAX - 21, scope: 1, text: "nodejs.event_target" }) }
+    if name == "AbortController" { symbols.push(Value { kind: Kind.Symbol, index: std.u64.MAX - 22, scope: 1, text: "kMakeTransferable" }) }
+    if name == "Function.prototype" { symbols.push(has_instance_symbol()) }
+    symbols
+}
+
+fn builtin_enumerability(name: str, key: str, line: u64) -> Option<bool> fails { Issue } {
+    if symbol_key(key) {
+        for symbol in builtin_symbols(name) {
+            if symbol.property_key(line)? == key { return .Some(symbol.text is "kIsEncodingSymbol" | "nodejs.event_target") }
+        }
+    } else {
+        for spec in builtin_keys(name) {
+            if builtin_key_name(spec) == key { return .Some(spec.starts_with("+")) }
+        }
+    }
+    .None
+}
+
+fn Machine.builtin_own_value(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    let target = base.text
+    if target == "Math" {
+        match key {
+            "E" => return number(2.718281828459045),
+            "LN10" => return number(2.302585092994046),
+            "LN2" => return number(0.6931471805599453),
+            "LOG10E" => return number(0.4342944819032518),
+            "LOG2E" => return number(1.4426950408889634),
+            "SQRT1_2" => return number(0.7071067811865476),
+            "SQRT2" => return number(1.4142135623730951),
+            _ => {},
+        }
+    }
+    if target == "node.buffer" {
+        if key == "kMaxLength" { return number(9007199254740991.0) }
+        if key == "kStringMaxLength" { return number(536870888.0) }
+        if key == "INSPECT_MAX_BYTES" { return number(50.0) }
+        if key is "atob" | "btoa" { return builtin(key) }
+    }
+    if target == "Error" && key == "stackTraceLimit" { return number(10.0) }
+    if target == "Buffer" && key == "poolSize" { return number(65536.0) }
+    if key == "length" && builtin_ctor_length(target) is .Some(arity) { return number(arity) }
+    if key == "name" && builtin_ctor_length(target).is_some() { return string(target) }
+    if key is "arguments" | "caller" { return Value { kind: Kind.Null } }
+    if symbol_key(key) {
+        if key == tag_symbol().property_key(line)? { return string(target) }
+        if target == "Buffer" { return builtin("Buffer.isEncoding") }
+        if target == "EventTarget" { return boolean(true) }
+    }
+    let value = try { vm.member(base, key, line)? } catch {
+        Issue { message, .. } if message.starts_with("Unsupported builtin property") || message.starts_with("Unsupported CommonJS require") => Value {},
+        e => fail e,
+    }
+    if value.kind != Kind.Undefined { return value }
+    // A reflected method may have an identity before call dispatch supports it.
+    builtin("$target.$key")
+}
+
+priv fn Machine.builtin_descriptor(mut vm: Machine, base: Value, key: str, enumerable: bool, line: u64) -> Value fails { Issue } {
+    let target = base.text
+    if symbol_key(key) && key == byte_species_key(line)? {
+        return vm.property_descriptor(Property { name: key.clone(), value: builtin("$target.get.species"), accessor: true, enumerable: false }, line)?
+    }
+    if target == "RegExp" && !(key is "length" | "name" | "prototype" | "escape") {
+        return vm.property_descriptor(Property { name: key.clone(), value: builtin("RegExp.get.$key"), setters: [builtin("RegExp.set.$key")], accessor: true, enumerable: false }, line)?
+    }
+    if target == "node.buffer" && key == "INSPECT_MAX_BYTES" {
+        return vm.property_descriptor(Property { name: key.clone(), value: builtin("node.buffer.get.$key"), setters: [builtin("node.buffer.set.$key")], accessor: true }, line)?
+    }
+    let value = vm.builtin_own_value(base, key, line)?
+    if key == "prototype" {
+        let writable = target is "Buffer" | "MessagePort" | "MessageChannel" | "offline.MessagePort" | "offline.MessageChannel" | "StringDecoder"
+        return vm.property_descriptor(Property { name: key.clone(), value, writable, enumerable: false, configurable: false }, line)?
+    }
+    let readonly_fixed = (target == "Number" && (key is "NaN" | "POSITIVE_INFINITY" | "NEGATIVE_INFINITY" | "MAX_SAFE_INTEGER" | "MIN_SAFE_INTEGER" | "EPSILON" | "MIN_VALUE" | "MAX_VALUE")) ||
+        (target == "Math" && (key is "E" | "LN10" | "LN2" | "LOG10E" | "LOG2E" | "PI" | "SQRT1_2" | "SQRT2")) ||
+        (key is "arguments" | "caller") || (target == "node.buffer" && key == "constants") ||
+        (target == "Event" && (key is "NONE" | "CAPTURING_PHASE" | "AT_TARGET" | "BUBBLING_PHASE")) ||
+        (target == "DOMException" && dom_exception_constant(key).is_some()) ||
+        (target == "Function.prototype" && symbol_key(key) && key == has_instance_symbol().property_key(line)?) ||
+        (target == "Symbol" && (key is "asyncIterator" | "hasInstance" | "isConcatSpreadable" | "iterator" | "match" | "matchAll" | "replace" | "search" | "species" | "split" | "toPrimitive" | "toStringTag" | "unscopables" | "dispose" | "asyncDispose")) ||
+        key == "BYTES_PER_ELEMENT"
+    let writable = !readonly_fixed && !(key is "name" | "length") && key != tag_symbol().property_key(line)? ||
+        (target.ends_with(".prototype") && (key is "name" | "message"))
+    let configurable = !readonly_fixed
+    let prop = Property { name: key.clone(), value, writable, enumerable, configurable }
+    vm.property_descriptor(prop, line)?
+}
+
+// Class metadata lives in the class record's item slots, outside the
+// ordinary static property list. A static method or field can override it.
+priv fn Machine.class_descriptor(mut vm: Machine, p: Program, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if vm.heap[base.index].property(key) is .Some(i) {
+        let prop = vm.heap[base.index].properties[i].clone()
+        return vm.property_descriptor(prop, line)?
+    }
+    let value = if key == "length" {
+        let ctor = vm.heap[base.index].items[1].clone()
+        if ctor.kind == Kind.Function {
+            let index = vm.function_object(p, ctor, line)?
+            vm.member(Value { kind: Kind.Object, index }, "length", line)?
+        } else { number(0.0) }
+    } else { vm.class_property(base, key, true, line)? }
+    vm.property_descriptor(Property { name: key.clone(), value, writable: false, enumerable: false, configurable: key != "prototype" }, line)?
+}
+
+fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() { fail Issue { line, message: "Missing target for $name" } }
     let base = args[0].clone()
     if name == "Object.getPrototypeOf" { return vm.prototype(base, line)? }
+    if base.kind == Kind.Pattern && (name is "Object.defineProperties" | "Object.freeze") {
+        fail Issue { line, message: "Unsupported RegExp cursor descriptor change" }
+    }
     if name == "Object.create" {
-        if base.kind == Kind.Null { base = vm.dictionary(Record {}, line)? }
-        else if base.kind is .Object | .Function { base = vm.with_prototype(p, base, line)? }
-        else { fail vm.node_error(line, "", "Expected an object or null prototype")? }
+        if base.kind == Kind.Null { base = vm.dictionary(Record { ordinary: true }, line)? }
+        else if (base.kind is .Object | .Function) || (base.kind == Kind.Builtin && base.text.ends_with(".prototype")) {
+            base = vm.with_prototype(p, base, line)?
+        } else { fail vm.node_error(line, "", "Expected an object or null prototype")? }
         if args.len() == 1 { return base }
     }
     if base.kind == Kind.Class && name == "Object.defineProperty" && args.len() == 3 && args[1].text == "name" {
@@ -130,21 +575,255 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
         vm.heap[base.index].items[2] = value
         return base
     }
+    if base.kind == Kind.Namespace {
+        if name == "Object.getOwnPropertyDescriptor" {
+            let key = if args.len() > 1 { vm.to_property_key(p, args[1], line)? } else { "undefined" }
+            if key == tag_symbol().property_key(line)? {
+                let prop = Property { name: key, value: string("Module"), writable: false, enumerable: false, configurable: false }
+                return vm.property_descriptor(prop, line)?
+            }
+            if vm.heap[base.index].property(key).is_none() { return Value {} }
+            let value = vm.namespace_member(base, key, line)?
+            let prop = Property { name: key, value, writable: true, enumerable: true, configurable: false }
+            return vm.property_descriptor(prop, line)?
+        }
+        if name == "Object.getOwnPropertyDescriptors" {
+            let data = Record {}
+            for i in 0..vm.heap[base.index].properties.len() {
+                let key = vm.heap[base.index].properties[i].name.clone()
+                vm.tick(line)?
+                let value = vm.namespace_member(base, key, line)?
+                let prop = Property { name: key.clone(), value, writable: true, enumerable: true, configurable: false }
+                data.append_field(key, vm.property_descriptor(prop, line)?)
+            }
+            let tag_key = tag_symbol().property_key(line)?
+            let tag_prop = Property { name: tag_key.clone(), value: string("Module"), writable: false, enumerable: false, configurable: false }
+            data.append_field(tag_key, vm.property_descriptor(tag_prop, line)?)
+            return vm.record(Kind.Object, move data, line)?
+        }
+        if name is "Reflect.ownKeys" | "Object.getOwnPropertySymbols" {
+            let keys = if name == "Reflect.ownKeys" { vm.object_api("Object.getOwnPropertyNames", args, line)? }
+                else { vm.data_array(0, line)? }
+            vm.spend_steps(vm.heap[base.index].properties.len(), line)?
+            for i in 0..vm.heap[base.index].properties.len() {
+                let prop = vm.heap[base.index].properties[i]
+                if !symbol_key(prop.name) { continue }
+                let .Some(symbol) = vm.symbol_values.lookup(prop.name) else { fail Issue { line, message: "Missing symbol identity" } }
+                let item = symbol.clone()
+                vm.charge(64 + item.text.len(), line)?
+                vm.heap[keys.index].items.push(item)
+            }
+            vm.charge(64 + 18, line)?
+            vm.heap[keys.index].items.push(tag_symbol())
+            return keys
+        }
+        fail Issue { line, message: "Unsupported namespace target for $name" }
+    }
+    if base.kind == Kind.Array {
+        let index = base.index
+        if name is "Object.freeze" | "Object.seal" {
+            vm.spend_steps(vm.heap[index].properties.len(), line)?
+            vm.heap[index].extensible = false
+            vm.heap[index].sealed = true
+            if name == "Object.freeze" { vm.heap[index].frozen = true }
+            for prop in mut vm.heap[index].properties {
+                prop.configurable = false
+                if name == "Object.freeze" { prop.writable = false }
+            }
+            return base
+        }
+        if name == "Object.getOwnPropertyDescriptor" {
+            let key = if args.len() > 1 { vm.to_property_key(p, args[1], line)? } else { "undefined" }
+            let is_frozen = vm.heap[index].frozen || base.text == "template"
+            let is_sealed = vm.heap[index].sealed || is_frozen
+            if key == "length" {
+                let prop = Property { name: "length", value: number(vm.heap[index].items.len().to_f64()), writable: !is_frozen, enumerable: false, configurable: false }
+                return vm.property_descriptor(prop, line)?
+            }
+            if property_index(key) is .Some(i) {
+                if i >= vm.heap[index].items.len() || vm.heap[index].items[i].hole() { return Value {} }
+                let prop = Property { name: key, value: vm.heap[index].items[i].clone(), writable: !is_frozen, enumerable: true, configurable: !is_sealed }
+                return vm.property_descriptor(prop, line)?
+            }
+            let .Some(at) = vm.heap[index].property(key) else { return Value {} }
+            let prop = vm.heap[index].properties[at].clone()
+            return vm.property_descriptor(prop, line)?
+        }
+        if name == "Object.getOwnPropertyDescriptors" {
+            let is_frozen = vm.heap[index].frozen || base.text == "template"
+            let is_sealed = vm.heap[index].sealed || is_frozen
+            let data = Record {}
+            for i in 0..vm.heap[index].items.len() {
+                if vm.heap[index].items[i].hole() { continue }
+                vm.tick(line)?
+                let key = "$i"
+                let prop = Property { name: key.clone(), value: vm.heap[index].items[i].clone(), writable: !is_frozen, enumerable: true, configurable: !is_sealed }
+                data.append_field(key, vm.property_descriptor(prop, line)?)
+            }
+            let len_prop = Property { name: "length", value: number(vm.heap[index].items.len().to_f64()), writable: !is_frozen, enumerable: false, configurable: false }
+            data.append_field("length", vm.property_descriptor(len_prop, line)?)
+            for i in 0..vm.heap[index].properties.len() {
+                let prop = vm.heap[index].properties[i].clone()
+                vm.tick(line)?
+                data.append_field(prop.name, vm.property_descriptor(prop, line)?)
+            }
+            return vm.record(Kind.Object, move data, line)?
+        }
+        if name is "Reflect.ownKeys" | "Object.getOwnPropertySymbols" {
+            let keys = if name == "Reflect.ownKeys" { vm.object_api("Object.getOwnPropertyNames", args, line)? }
+                else { vm.data_array(0, line)? }
+            vm.spend_steps(vm.heap[index].properties.len(), line)?
+            for i in 0..vm.heap[index].properties.len() {
+                let prop = vm.heap[index].properties[i]
+                if !symbol_key(prop.name) { continue }
+                let .Some(symbol) = vm.symbol_values.lookup(prop.name) else { fail Issue { line, message: "Missing symbol identity" } }
+                let item = symbol.clone()
+                vm.charge(64 + item.text.len(), line)?
+                vm.heap[keys.index].items.push(item)
+            }
+            return keys
+        }
+        fail Issue { line, message: "Unsupported array target for $name" }
+    }
+    if base.kind == Kind.Builtin && !base.promisified() {
+        let rec_opt = vm.builtin_record(base.text)
+        if name == "Object.getOwnPropertyDescriptor" {
+            let key = if args.len() > 1 { vm.to_property_key(p, args[1], line)? } else { "undefined" }
+            if rec_opt is .Some(rec_idx) && vm.heap[rec_idx].property(key) is .Some(at) {
+                let prop = vm.heap[rec_idx].properties[at].clone()
+                return vm.property_descriptor(prop, line)?
+            }
+            let .Some(enumerable) = builtin_enumerability(base.text, key, line)? else {
+                // Some prototype members are resolved lazily by the host.
+                if !base.text.ends_with(".prototype") { return Value {} }
+                let value = try { vm.member(base, key, line)? } catch {
+                    Issue { message, .. } if message.starts_with("Unsupported builtin property") => return Value {},
+                    e => fail e,
+                }
+                if value.kind == Kind.Undefined { return Value {} }
+                return vm.builtin_descriptor(base, key, false, line)?
+            }
+            return vm.builtin_descriptor(base, key, enumerable, line)?
+        }
+        if name is "Object.getOwnPropertySymbols" | "Reflect.ownKeys" {
+            let result = if name == "Reflect.ownKeys" { vm.object_api("Object.getOwnPropertyNames", args, line)? }
+                else { vm.data_array(0, line)? }
+            for symbol in builtin_symbols(base.text) {
+                let item = vm.remember_symbol(symbol.clone(), line)?
+                vm.charge(64 + item.text.len(), line)?
+                vm.heap[result.index].items.push(item)
+            }
+            if rec_opt is .Some(rec_idx) {
+                for i in 0..vm.heap[rec_idx].properties.len() {
+                    let prop = vm.heap[rec_idx].properties[i]
+                    if !symbol_key(prop.name) { continue }
+                    let .Some(symbol) = vm.symbol_values.lookup(prop.name) else { continue }
+                    let item = symbol.clone()
+                    let seen = for existing in vm.heap[result.index].items {
+                        if existing.kind == Kind.Symbol && existing.same(item, true) { break true }
+                    } else { false }
+                    if !seen {
+                        vm.charge(64 + item.text.len(), line)?
+                        vm.heap[result.index].items.push(item)
+                    }
+                }
+            }
+            return result
+        }
+        if name == "Object.getOwnPropertyDescriptors" {
+            let data = Record { ordinary: true }
+            for spec in builtin_keys(base.text) {
+                vm.tick(line)?
+                let key = builtin_key_name(spec)
+                if rec_opt is .Some(rec_idx) && vm.heap[rec_idx].property(key) is .Some(at) {
+                    let prop = vm.heap[rec_idx].properties[at].clone()
+                    data.append_field(key, vm.property_descriptor(prop, line)?)
+                } else {
+                    data.append_field(key, vm.builtin_descriptor(base, key, spec.starts_with("+"), line)?)
+                }
+            }
+            for symbol in builtin_symbols(base.text) {
+                let item = vm.remember_symbol(symbol.clone(), line)?
+                let key = item.property_key(line)?
+                if rec_opt is .Some(rec_idx) && vm.heap[rec_idx].property(key) is .Some(at) {
+                    let prop = vm.heap[rec_idx].properties[at].clone()
+                    data.append_field(key, vm.property_descriptor(prop, line)?)
+                } else {
+                    data.append_field(key, vm.builtin_descriptor(base, key, builtin_enumerability(base.text, key, line)? ?? false, line)?)
+                }
+            }
+            if rec_opt is .Some(rec_idx) {
+                for i in 0..vm.heap[rec_idx].properties.len() {
+                    let prop = vm.heap[rec_idx].properties[i].clone()
+                    if data.property(prop.name).is_none() {
+                        data.append_field(prop.name, vm.property_descriptor(prop, line)?)
+                    }
+                }
+            }
+            return vm.record(Kind.Object, move data, line)?
+        }
+    }
+    if base.kind == Kind.Error && vm.application_index(base).is_none() {
+        if name == "Object.getOwnPropertyDescriptor" {
+            let key = if args.len() > 1 { vm.to_property_key(p, args[1], line)? } else { "undefined" }
+            if key == "message" && !base.message_omitted {
+                return vm.property_descriptor(Property { name: "message", value: string(base.text), writable: true, enumerable: false, configurable: true }, line)?
+            }
+            if key == "stack" {
+                let stack = vm.error_stack_value(base, line)
+                return vm.property_descriptor(Property { name: "stack", value: stack, writable: true, enumerable: false, configurable: true }, line)?
+            }
+            return Value {}
+        }
+        if name == "Object.getOwnPropertySymbols" { return vm.data_array(0, line)? }
+        if name == "Reflect.ownKeys" { return vm.object_api("Object.getOwnPropertyNames", args, line)? }
+        if name == "Object.getOwnPropertyDescriptors" {
+            let data = Record {}
+            data.append_field("stack", vm.property_descriptor(Property { name: "stack", value: vm.error_stack_value(base, line), writable: true, enumerable: false, configurable: true }, line)?)
+            if !base.message_omitted {
+                data.append_field("message", vm.property_descriptor(Property { name: "message", value: string(base.text), writable: true, enumerable: false, configurable: true }, line)?)
+            }
+            return vm.record(Kind.Object, move data, line)?
+        }
+    }
+    let is_coll = base.kind is .Map | .Set
+    let is_error = base.kind == Kind.Error
+    let is_builtin = base.kind == Kind.Builtin && !base.promisified()
     let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
-        else if base.kind == Kind.Object || base.kind == Kind.Class { base.index }
+        else if base.kind == Kind.Object || base.kind == Kind.Class || base.kind == Kind.Pattern || base.kind == Kind.BunPromise || is_coll || base.promisified() { base.index }
+        else if is_error { vm.ensure_error_record(base, line)? }
+        else if is_builtin { vm.ensure_builtin_record(base.text, line)? }
         else { fail Issue { line, message: "Unsupported ${base.kind.name()} target for $name" } }
-    if name == "Object.freeze" {
+    if name is "Object.freeze" | "Object.seal" {
         vm.spend_steps(vm.heap[index].properties.len(), line)?
-        vm.heap[index].frozen = true
-        for prop in mut vm.heap[index].properties { prop.configurable = false; prop.writable = false }
+        vm.heap[index].extensible = false
+        vm.heap[index].sealed = true
+        if name == "Object.freeze" { vm.heap[index].frozen = true }
+        for prop in mut vm.heap[index].properties {
+            prop.configurable = false
+            if name == "Object.freeze" { prop.writable = false }
+        }
         return base
     }
     if name is "Reflect.ownKeys" | "Object.getOwnPropertySymbols" | "Object.getOwnPropertyDescriptors" {
         if name == "Object.getOwnPropertyDescriptors" {
             let data = Record {}
+            if base.kind == Kind.Class {
+                for key in ["length", "name", "prototype"] { data.append_field(key, vm.class_descriptor(p, base, key, line)?) }
+            }
+            if base.kind == Kind.Pattern { data.append_field("lastIndex", vm.regexp_cursor_descriptor(base, line)?) }
+            if is_error {
+                if vm.heap[index].property("stack").is_none() {
+                    data.append_field("stack", vm.property_descriptor(Property { name: "stack", value: vm.error_stack_value(base, line), writable: true, enumerable: false, configurable: true }, line)?)
+                }
+                if !base.message_omitted && vm.heap[index].property("message").is_none() {
+                    data.append_field("message", vm.property_descriptor(Property { name: "message", value: string(base.text), writable: true, enumerable: false, configurable: true }, line)?)
+                }
+            }
             for i in 0..vm.heap[index].properties.len() {
                 let prop = vm.heap[index].properties[i].clone()
                 vm.tick(line)?
+                if base.kind == Kind.Class && (prop.name is "length" | "name" | "prototype") { continue }
                 data.append_field(prop.name, vm.property_descriptor(prop, line)?)
             }
             return vm.record(Kind.Object, move data, line)?
@@ -162,44 +841,133 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
         }
         return keys
     }
-    if args.len() < 2 { fail Issue { line, message: "Missing argument for $name" } }
+    if args.len() < 2 && name != "Object.getOwnPropertyDescriptor" { fail Issue { line, message: "Missing argument for $name" } }
     if name == "Object.defineProperties" || name == "Object.create" {
         if args[1].kind != Kind.Object { fail Issue { line, message: "Expected descriptors" } }
         let fields = vm.heap[args[1].index].properties.clone()
         for field in fields {
-            if field.enumerable { vm.define_property(index, field.name, field.value, line)? }
+            if field.enumerable {
+                if is_error { vm.seed_error_property(base, index, field.name, line)? }
+                if is_builtin { vm.seed_builtin_property(base, index, field.name, line)? }
+                vm.define_property(index, field.name, field.value, line, is_coll)?
+            }
         }
         return base
     }
-    let key = args[1].property_key(line)?
+    let key = if args.len() > 1 { vm.to_property_key(p, args[1], line)? } else { "undefined" }
     if name == "Object.getOwnPropertyDescriptor" {
-        let .Some(at) = vm.heap[index].property(key) else { return Value {} }
+        if base.kind == Kind.Class && (key is "length" | "name" | "prototype") { return vm.class_descriptor(p, base, key, line)? }
+        if base.kind == Kind.Pattern && key == "lastIndex" { return vm.regexp_cursor_descriptor(base, line)? }
+        if is_error && vm.heap[index].property(key).is_none() {
+            if key == "message" && !base.message_omitted {
+                return vm.property_descriptor(Property { name: "message", value: string(base.text), writable: true, enumerable: false, configurable: true }, line)?
+            }
+            if key == "stack" {
+                return vm.property_descriptor(Property { name: "stack", value: vm.error_stack_value(base, line), writable: true, enumerable: false, configurable: true }, line)?
+            }
+        }
+        let .Some(at) = vm.heap[index].own_property(is_coll, key) else { return Value {} }
         let prop = vm.heap[index].properties[at].clone()
         return vm.property_descriptor(prop, line)?
     }
+    if base.kind == Kind.Pattern && key == "lastIndex" { fail Issue { line, message: "Unsupported RegExp cursor descriptor change" } }
     if args.len() < 3 { fail Issue { line, message: "Missing property descriptor" } }
-    vm.define_property(index, key, args[2], line)?
+    if is_error { vm.seed_error_property(base, index, key, line)? }
+    if is_builtin { vm.seed_builtin_property(base, index, key, line)? }
+    vm.define_property(index, key, args[2], line, is_coll)?
     base
 }
 
 fn Machine.assign_ref(mut vm: Machine, p: Program, target: Reference, value: Value, scope: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let .Some(base) = target.receiver else { return vm.store(scope, target.name, value, line)? }
+    if vm.collection_storage(base) is .Some(data) {
+        if data.kind == Kind.Array && (target.name == "length" || property_index(target.name).is_some()) {
+            return vm.write_class_index(data, target.name, value, line)?
+        }
+        if data.kind != Kind.Array && target.name == "size" && vm.lookup_property(base.index, target.name, line)?.is_none() {
+            fail vm.node_error(line, "", "Cannot set property size")?
+        }
+    }
     if target.private_field { return vm.private_write(p, base, target.name, value, scope, line)? }
-    if base.kind != Kind.Function && base.kind != Kind.Object && base.kind != Kind.Class { return vm.write_ref(target, value, scope, line)? }
-    let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? } else { base.index }
-    if vm.lookup_property(index, target.name, line)? is .Some(found) {
+    if base.text_decoder() && decoder_attribute(target.name) && vm.heap[base.index].property(target.name).is_none() {
+        fail vm.node_error(line, "", "Cannot write to a read-only TextDecoder property")?
+    }
+    if base.typed_array() && typed_index(target.name) is .Some(i) {
+        let n = vm.typed_number(vm.numeric_primitive(p, value, line)?, line)?
+        if i < vm.typed_length(base) { vm.typed_write(base, i, n) }
+        return
+    }
+    if base.kind == Kind.Proxy {
+        if !vm.proxy_operation(p, "set", base, target.name, value, base, line)?.truth() {
+            fail vm.node_error(line, "", "Proxy set returned false for '${target.name}'")?
+        }
+        return
+    }
+    if base.promise_instance() {
+        let proto = vm.heap[base.promise_object().index].prototype
+        if proto != std.u64.MAX && vm.lookup_property(proto, target.name, line)? is .Some(found) {
+            let prop = vm.heap[found.0].properties[found.1]
+            if prop.accessor {
+                let setter = prop.setter()
+                if setter.kind == Kind.Undefined { fail vm.node_error(line, "", "Cannot write to a getter without a setter")? }
+                let method = setter.clone()
+                vm.invoke_setter(p, method, base, value, line)?
+                return
+            }
+            if !prop.writable { fail vm.node_error(line, "", "Cannot write to read-only property '${target.name}'")? }
+        }
+    }
+    if base.kind == Kind.Error {
+        if vm.application_index(base) is .Some(err_index) {
+            if vm.heap[err_index].property(target.name) is .Some(at) {
+                let prop = vm.heap[err_index].properties[at]
+                if prop.accessor {
+                    let setter = prop.setter()
+                    if setter.kind == Kind.Undefined { fail vm.node_error(line, "", "Cannot write to a getter without a setter")? }
+                    let method = setter.clone()
+                    vm.invoke_setter(p, method, base, value, line)?
+                    return
+                }
+                if !prop.writable { fail vm.node_error(line, "", "Cannot write to read-only property '${target.name}'")? }
+            }
+            if !vm.heap[err_index].extensible && vm.heap[err_index].property(target.name).is_none() {
+                fail vm.node_error(line, "", "Object is not extensible")?
+            }
+            if vm.heap[err_index].frozen { fail vm.node_error(line, "", "Object is frozen")? }
+        }
+        return vm.write_ref(target, value, scope, line)?
+    }
+    if base.byte_instance() {
+        if property_index(target.name).is_some() { return vm.write_ref(target, value, scope, line)? }
+        if invalid_byte_index(target.name) { return }
+    } else if base.kind != Kind.Function && base.kind != Kind.Object && base.kind != Kind.Class && base.kind != Kind.Pattern && !(base.kind is .Map | .Set) && !base.promisified() {
+        return vm.write_ref(target, value, scope, line)?
+    }
+    let is_coll = base.kind is .Map | .Set
+    let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
+        else if base.byte_instance() { base.byte_object().index } else { base.index }
+    let found = if is_coll { vm.lookup_property_for(base, target.name, line)? }
+        else { vm.lookup_property(index, target.name, line)? }
+    if found is .Some(found) {
         let prop = vm.heap[found.0].properties[found.1]
         if prop.accessor {
             let setter = prop.setter()
             if setter.kind == Kind.Undefined { fail vm.node_error(line, "", "Cannot write to a getter without a setter")? }
             let method = setter.clone()
-            let _ = vm.call(p, method, [value.clone()], line, false, base)?
+            vm.invoke_setter(p, method, base, value, line)?
             return
         }
         if !prop.writable { fail vm.node_error(line, "", "Cannot write to read-only property '${target.name}'")? }
+    } else if base.byte_instance() && (byte_accessor(target.name) || target.name == "BYTES_PER_ELEMENT") {
+        fail vm.node_error(line, "", "Cannot write to read-only property '${target.name}'")?
+    } else if is_coll && target.name == "size" && base.text.is_empty() {
+        fail vm.node_error(line, "", "Cannot set property size of #<${base.kind.name()}> which has only a getter")?
+    }
+    if !vm.heap[index].extensible && vm.heap[index].own_property(is_coll, target.name).is_none() {
+        fail vm.node_error(line, "", "Object is not extensible")?
     }
     if vm.heap[index].frozen { fail vm.node_error(line, "", "Object is frozen")? }
-    if base.kind == Kind.Function {
+    if base.kind == Kind.Function || base.promisified() || base.byte_instance() {
         let obj = Value { kind: Kind.Object, index }
         return vm.write_ref(Reference { name: target.name.clone(), receiver: .Some(obj) }, value, scope, line)?
     }
@@ -212,7 +980,9 @@ fn Record.has_accessors(data: Record) -> bool {
 }
 
 fn Machine.copy_fields(mut vm: Machine, p: Program, mut data: Record, source: Value, excluded: Vec<str>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if source.kind != Kind.Object { fail Issue { line, message: "Expected an object for property spread" } }
+    if source.kind == Kind.Proxy { return vm.copy_proxy_fields(p, source, mut data, .None, excluded, line)? }
+    let is_coll = source.kind is .Map | .Set
+    if source.kind != Kind.Object && !is_coll { fail Issue { line, message: "Expected an object for property spread" } }
     vm.spend_steps(vm.heap[source.index].properties.len(), line)?
     // Snapshot keys before invoking getters. A getter may mutate the object.
     if vm.heap[source.index].has_accessors() {
@@ -220,9 +990,13 @@ fn Machine.copy_fields(mut vm: Machine, p: Program, mut data: Record, source: Va
         for prop in vm.heap[source.index].properties { names.push(prop.name.clone()) }
         for key in names {
             if excluded.contains(key) { continue }
-            let .Some(at) = vm.heap[source.index].property(key) else { continue }
+            let .Some(at) = vm.heap[source.index].own_property(is_coll, key) else { continue }
             if vm.heap[source.index].properties[at].enumerable {
-                data.set_field(key, vm.read_member(p, source, key, line)?)
+                let value = if is_coll {
+                    let raw = vm.heap[source.index].properties[at].read_value()
+                    if raw.is_getter() { vm.call_accessor(p, raw, [], line, source)? } else { raw }
+                } else { vm.read_member(p, source, key, line)? }
+                data.set_field(key, value)
             }
         }
         return
@@ -230,4 +1004,45 @@ fn Machine.copy_fields(mut vm: Machine, p: Program, mut data: Record, source: Va
     for prop in vm.heap[source.index].properties {
         if prop.enumerable && !excluded.contains(prop.name) { data.set_field(prop.name, prop.value.clone()) }
     }
+}
+
+// Annex B convenience methods use ordinary property descriptors. An explicit
+// null prototype removes the methods, including through Object.create().
+fn legacy_accessor(name: str) -> bool {
+    name is "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__"
+}
+
+fn Machine.has_object_prototype(vm: Machine, base: Value, line: u64) -> bool fails { Issue } {
+    let current = base.clone()
+    for _ in 0..128 {
+        if current.kind != Kind.Object || current.index == vm.object_proto.index { return true }
+        if current.null_prototype { return false }
+        if vm.heap[current.index].prototype == std.u64.MAX { return true }
+        current = vm.prototype(current, line)?
+    }
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
+fn Machine.legacy_accessor_call(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if receiver.nullish() { fail vm.node_error(line, "", "Expected an object receiver")? }
+    let input = if args.is_empty() { Value {} } else { args[0].clone() }
+    let getter = name.ends_with("Getter__")
+    if name.starts_with("Object.__define") {
+        if args.len() < 2 || !args[1].callable() { fail vm.node_error(line, "", "Expected an accessor function")? }
+        let fields = Record {}
+        fields.append_field(if getter { "get" } else { "set" }, args[1].clone())
+        fields.append_field("configurable", boolean(true))
+        fields.append_field("enumerable", boolean(true))
+        let desc = vm.record(Kind.Object, move fields, line)?
+        let _ = vm.descriptor_api(p, "Object.defineProperty", [receiver.clone(), input, desc], line)?
+        return Value {}
+    }
+    let key = vm.to_property_key(p, input, line)?
+    let index = if receiver.kind == Kind.Function { vm.function_object(p, receiver, line)? }
+        else if receiver.kind is .Object | .Class { receiver.index }
+        else { fail Issue { line, message: "Unsupported accessor receiver" } }
+    let .Some(at) = vm.lookup_property(index, key, line)? else { return Value {} }
+    let prop = vm.heap[at.0].properties[at.1]
+    if !prop.accessor { return Value {} }
+    if getter { prop.value.clone() } else { prop.setter() }
 }

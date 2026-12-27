@@ -1,0 +1,100 @@
+namespace bloodjs
+
+// Each call owns one set of event listeners. Multiple observers of the same
+// stream can be removed or completed independently. Never consume a chunk.
+fn Machine.watch_stream(mut vm: Machine, p: Program, args: Vec<Value>, promise: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let stream = args.get_cloned(0) ?? Value {}
+    let duplex = stream.kind == Kind.Object && vm.private_slot(stream, "node.duplex").is_some()
+    if !duplex && !(stream.kind == Kind.Object && stream.text == "node.WriteStream") {
+        if stream.kind is .Readable | .Stream { fail Issue { line, message: "Unsupported finished stream type" } }
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an evented stream")?
+    }
+    let count = if promise { 1u64 } else { 2u64 }
+    if args.len() < count || (!promise && !node_callable(args[args.len() - 1])) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a callback")?
+    }
+    if args.len() > count + 1 { fail Issue { line, message: "Unsupported finished arguments" } }
+    let readable = duplex && !vm.heap[vm.duplex_state(stream, line)?].duplex_field("sink").truth()
+    let read = readable
+    let write = true
+    let errors = true
+    let cleanup = false
+    if args.len() > count && args[1].kind != Kind.Undefined {
+        if args[1].kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected stream options")? }
+        for prop in vm.heap[args[1].index].properties {
+            if prop.accessor || prop.value.kind != Kind.Boolean { fail Issue { line, message: "Unsupported finished option value" } }
+            match prop.name {
+                "readable" => { read = prop.value.truth() },
+                "writable" => { write = prop.value.truth() },
+                "error" => { errors = prop.value.truth() },
+                "cleanup" if promise => { cleanup = prop.value.truth() },
+                _ => fail Issue { line, message: "Unsupported finished option '${prop.name}'" },
+            }
+        }
+    }
+    if read && !readable { fail Issue { line, message: "Expected a readable stream" } }
+    vm.start_host_jobs(line)?
+    let result = if promise { vm.host_pending(line)? } else { args[args.len() - 1].clone() }
+    let state = vm.record(Kind.Object, Record { items: [stream.clone(), result.clone(), boolean(read), boolean(write), boolean(errors), boolean(cleanup), boolean(false)] }, line)?
+    let index = state.index
+    for event in ["end", "finish", "close", "error"] {
+        if event == "error" && !errors { continue }
+        let listener = Value { kind: Kind.Builtin, text: "node.finished.$event", index }
+        let _ = vm.emitter_call(p, stream, builtin("node.events.on"), [string(event), listener], line)?
+    }
+    if vm.heap[stream.index].duplex_field("closed").truth() ||
+        ((!read || vm.heap[stream.index].duplex_field("readableEnded").truth()) &&
+        (!write || vm.heap[stream.index].duplex_field("writableFinished").truth())) {
+        let job = Value { kind: Kind.Builtin, text: "node.finished.check", index }
+        let _ = vm.bun_timer(p, "node.callback", [job], line)?
+    }
+    if promise { return result }
+    Value { kind: Kind.Builtin, text: "node.finished.cleanup", index }
+}
+
+fn Machine.stream_notice(mut vm: Machine, p: Program, job: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = job.index
+    if vm.heap[id].items.is_empty() { return }
+    if id < vm.prior_heap { vm.escaped = true }
+    let stream = vm.heap[id].items[0].clone()
+    let result = vm.heap[id].items[1].clone()
+    let read = vm.heap[id].items[2].truth()
+    let write = vm.heap[id].items[3].truth()
+    let errors = vm.heap[id].items[4].truth()
+    let remove = job.text == "node.finished.cleanup"
+    if !remove && vm.heap[id].items[6].truth() { return }
+    let error = Value {}
+    if job.text == "node.finished.error" {
+        error = args.get_cloned(0) ?? Value {}
+    } else if !remove {
+        let data = vm.heap[stream.index]
+        let ended = (!read || data.duplex_field("readableEnded").truth()) && (!write || data.duplex_field("writableFinished").truth())
+        let closed = data.duplex_field("closed").truth()
+        if !ended && !closed && job.text != "node.finished.close" { return }
+        if !closed && write && vm.private_slot(stream, "node.duplex").is_some() {
+            let state = vm.duplex_state(stream, line)?
+            let both = read || vm.heap[state].duplex_field("sink").truth()
+            if both && vm.heap[state].duplex_field("autoDestroy").truth() && vm.heap[state].duplex_field("emitClose").truth() { return }
+        }
+        if errors { error = data.duplex_field("errored").clone() }
+        if !ended && error.nullish() {
+            let issue = vm.node_error(line, "ERR_STREAM_PREMATURE_CLOSE", "Premature close", "Error")?
+            error = (issue.value ?? fail issue).clone()
+        }
+    }
+    vm.heap[id].items[6] = boolean(true)
+    if remove || vm.heap[id].items[5].truth() {
+        vm.heap[id].items.clear()
+        for event in ["end", "finish", "close", "error"] {
+            if event == "error" && !errors { continue }
+            let listener = Value { kind: Kind.Builtin, text: "node.finished.$event", index: id }
+            let _ = vm.emitter_call(p, stream, builtin("node.events.off"), [string(event), listener], line)?
+        }
+    }
+    if remove { return }
+    if result.kind == Kind.BunPromise {
+        return vm.bun_settle(p, result.index, if error.nullish() { Value {} } else { error.clone() }, !error.nullish(), line)?
+    }
+    let values: Vec<Value> = if error.nullish() { [] } else { [error.clone()] }
+    let _ = vm.call(p, result, values, line, false, stream)?
+}

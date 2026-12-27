@@ -1,0 +1,480 @@
+namespace bloodjs
+
+// A private record owns the read requests (items), buffered output (keys),
+// transformer, locks and phase. A second record pairs writes with their
+// promises. Only arena indices cross calls into JavaScript.
+priv fn Record.web(r: Record, key: str) -> Value {
+    let at = r.property(key) ?? return Value {}
+    r.properties[at].value.clone()
+}
+
+priv fn Machine.web_mark(mut vm: Machine, args: Vec<Value>, at: u64, line: u64) -> f64 fails { Issue } {
+    let mark = if at == 1 { 1.0 } else { 0.0 }
+    if at >= args.len() || args[at].kind == Kind.Undefined { return mark }
+    if args[at].kind != Kind.Object { fail vm.node_error(line, "", "Invalid queuing strategy")? }
+    for prop in vm.heap[args[at].index].properties {
+        if prop.accessor || prop.name != "highWaterMark" || prop.value.kind != Kind.Number {
+            fail Issue { line, message: "Unsupported TransformStream queuing strategy" }
+        }
+        mark = prop.value.number
+    }
+    if mark < 0.0 || mark.is_nan() { fail vm.node_error(line, "", "Invalid highWaterMark", "RangeError")? }
+    mark
+}
+
+priv fn Machine.web_object(mut vm: Machine, state: u64, tag: str, methods: Vec<str>, line: u64) -> Value fails { Issue } {
+    let result = vm.record(Kind.Object, Record {}, line)?
+    result.text = "web.$tag"
+    result.scope = state
+    for name in methods { vm.define_data(result, name, builtin("web.$tag.$name"), line, false)? }
+    result
+}
+
+// Standalone scripts can also supply async transformer methods. Resume
+// their operand stacks through the same microtask queue as Vitest helpers.
+priv fn Machine.web_invoke(mut vm: Machine, p: Program, callback: Value, args: Vec<Value>, owner: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.vitest && callback.kind == Kind.Function && p.nodes[callback.index].asynchronous() {
+        return try { vm.call(p, callback, args, line, true, owner, .None, .AsyncHelper)? } catch {
+            Issue { thrown: true, value, message, .. } => vm.bun_promise(value ?? string(message), true, line)?,
+            _ => ?,
+        }
+    }
+    vm.call(p, callback, args, line, false, owner)?
+}
+
+fn Machine.new_transform_stream(mut vm: Machine, p: Program, args: Vec<Value>, line: u64, receiver: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Option getters and start() can recursively construct another pair.
+    // Reserve depth for the constructor, getter and callback frames held
+    // across this synchronous re-entry into the evaluator.
+    let reserve = if vm.large { 2u64 } else { 12u64 }
+    if vm.depth + reserve >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += reserve
+    defer { vm.depth -= reserve }
+    let transformer = if args.is_empty() { Value {} } else { args[0].clone() }
+    if transformer.kind != Kind.Undefined && transformer.kind != Kind.Object { fail vm.node_error(line, "", "Expected a transformer object")? }
+    let data = Record {}
+    if !transformer.nullish() {
+        for key in ["readableType", "writableType", "start", "transform", "flush", "cancel"] {
+            let f = vm.read_member(p, transformer, key, line)?
+            if f.kind == Kind.Undefined || ((key is "transform" | "flush") && !f.truth()) { continue }
+            if key is "readableType" | "writableType" | "cancel" { fail Issue { line, message: "Unsupported transformer option '$key'" } }
+            if !f.callable() && !(f.kind == Kind.Builtin && !host_object(f.text)) {
+                fail vm.node_error(line, "", "Transformer '$key' must be a function")?
+            }
+            data.append_field(key, f)
+        }
+    }
+    vm.start_host_jobs(line)?
+    let write = vm.web_mark(args, 1, line)?
+    let read = vm.web_mark(args, 2, line)?
+    data.append_field("writeMark", number(write))
+    data.append_field("readMark", number(read))
+    data.append_field("transformer", transformer)
+    data.append_field("phase", string("open"))
+    data.append_field("writes", vm.record(Kind.Object, Record {}, line)?)
+    vm.charge(1536, line)?
+    let state = vm.record(Kind.Object, move data, line)?.index
+    // A derived instance already owns a prototype and a class scope.
+    // Its endpoints retain the stream state independently of the receiver.
+    let pair = receiver.clone()
+    if pair.kind == Kind.Undefined {
+        pair = vm.record(Kind.Object, Record {}, line)?
+        pair.text = "TransformStream"
+        pair.scope = state
+    }
+    let readable = vm.web_object(state, "readable", ["getReader", "cancel"], line)?
+    let writable = vm.web_object(state, "writable", ["getWriter", "close", "abort"], line)?
+    let controller = vm.web_object(state, "controller", ["enqueue", "error", "terminate"], line)?
+    vm.heap[state].set_field("controller", controller.clone())
+    vm.heap[pair.index].properties.push(Property { name: "readable", value: readable, enumerable: false, writable: false, configurable: false })
+    vm.heap[pair.index].properties.push(Property { name: "writable", value: writable, enumerable: false, writable: false, configurable: false })
+    let start = vm.heap[state].web("start")
+    if !start.nullish() {
+        vm.heap[state].set_field("phase", string("start"))
+        let owner = vm.heap[state].web("transformer")
+        let result = vm.web_invoke(p, start, [controller], owner, line)?
+        vm.web_follow(p, state, result, line)?
+    }
+    pair
+}
+
+priv fn Machine.web_writable_size(vm: Machine, state: u64) -> f64 {
+    let writes = vm.heap[state].web("writes").index
+    vm.heap[state].web("writeMark").number - vm.heap[writes].items.len().to_f64()
+}
+
+fn Machine.web_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    let state = base.scope
+    if key == "locked" && (base.text is "web.readable" | "web.writable") {
+        return boolean(!vm.heap[state].web(if base.text == "web.readable" { "reader" } else { "writer" }).nullish())
+    }
+    if key == "closed" && (base.text is "web.reader" | "web.writer") { return vm.heap[base.index].items[0].clone() }
+    if base.text == "web.writer" && key == "ready" { return vm.heap[base.index].items[1].clone() }
+    if key == "desiredSize" {
+        let phase = vm.heap[state].web("phase").text
+        if base.text == "web.controller" {
+            if phase == "error" && !vm.heap[state].web("readClosed").truth() { return Value { kind: Kind.Null } }
+            if vm.heap[state].web("readClosed").truth() { return number(0.0) }
+            return number(vm.heap[state].web("readMark").number - vm.heap[state].keys.len().to_f64())
+        }
+        if base.text == "web.writer" {
+            if !vm.heap[state].web("writer").same(base, true) { fail Issue { line, message: "Writer lock was released" } }
+            if phase == "error" { return Value { kind: Kind.Null } }
+            if phase == "closed" { return number(0.0) }
+            return number(vm.web_writable_size(state))
+        }
+    }
+    Value {}
+}
+
+priv fn Machine.web_observer(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    // The stream observes these promises itself, including on releaseLock.
+    let pending = Value { kind: Kind.Pending, text: "web.observer" }
+    let observer = vm.record(Kind.BunPromise, Record { items: [pending, boolean(true), boolean(false)] }, line)?
+    observer.text = "host.promise"
+    observer
+}
+
+priv fn Machine.web_ready(mut vm: Machine, p: Program, state: u64, line: u64) fails { Issue } {
+    let writer = vm.heap[state].web("writer")
+    if writer.nullish() { return }
+    let ready = vm.heap[writer.index].items[1].index
+    let phase = vm.heap[state].web("phase").text
+    if phase == "error" {
+        let reason = vm.heap[state].web("error")
+        vm.web_reject_observer(p, writer, 1, reason, line)?
+    } else if phase == "closed" || !vm.heap[state].web("close").nullish() || vm.web_writable_size(state) > 0.0 {
+        vm.bun_settle(p, ready, Value {}, false, line)?
+    } else if vm.heap[ready].items[0].kind != Kind.Pending {
+        let next = vm.web_observer(line)?
+        vm.heap[writer.index].items[1] = move next
+    }
+}
+
+priv fn Machine.web_reject_observer(mut vm: Machine, p: Program, owner: Value, at: u64, error: Value, line: u64) fails { Issue } {
+    let previous = vm.heap[owner.index].items[at].index
+    if vm.heap[previous].items[0].kind != Kind.Pending {
+        let next = vm.web_observer(line)?
+        vm.heap[owner.index].items[at] = move next
+    }
+    vm.bun_settle(p, vm.heap[owner.index].items[at].index, error, true, line)?
+}
+
+priv fn Machine.web_lock(mut vm: Machine, p: Program, state: u64, read: bool, line: u64) -> Value fails { Issue } {
+    let key = if read { "reader" } else { "writer" }
+    if !vm.heap[state].web(key).nullish() { fail vm.node_error(line, "", "Stream is locked")? }
+    let handle = if read { vm.web_object(state, key, ["read", "cancel", "releaseLock"], line)? }
+        else { vm.web_object(state, key, ["write", "close", "abort", "releaseLock"], line)? }
+    let closed = vm.web_observer(line)?
+    vm.heap[handle.index].items.push(closed.clone())
+    vm.heap[state].set_field(key, handle.clone())
+    if !read {
+        let ready = vm.web_observer(line)?
+        vm.heap[handle.index].items.push(ready)
+        vm.web_ready(p, state, line)?
+    }
+    let phase = vm.heap[state].web("phase").text
+    if (read && vm.heap[state].web("readClosed").truth()) || (!read && phase == "closed") {
+        vm.bun_settle(p, closed.index, Value {}, false, line)?
+    } else if phase == "error" && !(read && vm.heap[state].web("terminated").truth()) {
+        let reason = vm.heap[state].web("error")
+        vm.bun_settle(p, closed.index, reason, true, line)?
+    }
+    handle
+}
+
+priv fn Machine.web_result(mut vm: Machine, value: Value, done: bool, line: u64) -> Value fails { Issue } {
+    let result = Record {}
+    result.append_field("value", value.clone())
+    result.append_field("done", boolean(done))
+    vm.record(Kind.Object, move result, line)?
+}
+
+priv fn Machine.web_finish_reads(mut vm: Machine, p: Program, state: u64, reason: Value, rejected: bool, line: u64) fails { Issue } {
+    if vm.heap[state].web("readClosed").truth() { return }
+    if !rejected { vm.heap[state].set_field("readClosed", boolean(true)) }
+    let reader = vm.heap[state].web("reader")
+    if !reader.nullish() { vm.bun_settle(p, vm.heap[reader.index].items[0].index, reason, rejected, line)? }
+    let reads = std.mem.take(mut vm.heap[state].items)
+    for read in reads {
+        if rejected { vm.bun_settle(p, read.index, reason, true, line)? }
+        else {
+            let value = vm.web_result(Value {}, true, line)?
+            vm.bun_settle(p, read.index, value, false, line)?
+        }
+    }
+}
+
+// If cancellation or controller.error occurs inside a transform, the
+// in-flight write still adopts that callback's result. Queued writes use
+// the stored stream error, which may be different from a later throw.
+priv fn Machine.web_finish_error(mut vm: Machine, p: Program, state: u64, line: u64, rejected: bool = false, result: Value = Value {}) fails { Issue } {
+    let reason = vm.heap[state].web("error")
+    let mode = vm.heap[state].web("failure").text
+    let stop = vm.heap[state].web("stop")
+    let active = vm.heap[state].web("active").truth()
+    vm.heap[state].set_field("active", boolean(false))
+    if mode == "cancel" { vm.bun_settle(p, stop.index, Value {}, false, line)? }
+    let queue = vm.heap[state].web("writes").index
+    let requests = std.mem.take(mut vm.heap[queue].items)
+    vm.heap[queue].keys.clear()
+    for i in 0..requests.len() {
+        if i == 0 && active { vm.bun_settle(p, requests[i].index, result, rejected, line)? }
+        else { vm.bun_settle(p, requests[i].index, reason, true, line)? }
+    }
+    let close = vm.heap[state].web("close")
+    if !close.nullish() { vm.bun_settle(p, close.index, reason, true, line)? }
+    if mode == "abort" {
+        vm.web_finish_reads(p, state, reason, true, line)?
+        vm.bun_settle(p, stop.index, Value {}, false, line)?
+    }
+    let writer = vm.heap[state].web("writer")
+    if !writer.nullish() { vm.bun_settle(p, vm.heap[writer.index].items[0].index, reason, true, line)? }
+    if mode == "start" { vm.web_finish_reads(p, state, reason, true, line)? }
+}
+
+priv fn Machine.web_fail(mut vm: Machine, p: Program, state: u64, reason: Value, mode: str, line: u64) fails { Issue } {
+    let phase = vm.heap[state].web("phase").text
+    if phase == "error" && mode == "throw" && vm.heap[state].web("active").truth() {
+        return vm.web_finish_error(p, state, line, true, reason)?
+    }
+    if phase is "error" | "closed" { return }
+    vm.heap[state].set_field("phase", string("error"))
+    vm.heap[state].set_field("error", reason.clone())
+    vm.heap[state].set_field("failure", string(mode))
+    if mode != "terminate" { vm.heap[state].keys.clear() }
+    if mode is "terminate" | "cancel" {
+        vm.heap[state].set_field("terminated", boolean(true))
+        if vm.heap[state].keys.is_empty() { vm.web_finish_reads(p, state, Value {}, false, line)? }
+    } else if mode != "abort" && mode != "start" { vm.web_finish_reads(p, state, reason, true, line)? }
+    vm.web_ready(p, state, line)?
+    if phase == "transform" && mode != "throw" {
+        vm.heap[state].set_field("active", boolean(true))
+        return
+    }
+    if mode is "abort" | "cancel" {
+        let job = Value { kind: Kind.Builtin, text: "promise.web.stop", scope: state, number: vm.async_context.to_f64() }
+        let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)?
+        return
+    }
+    vm.web_finish_error(p, state, line)?
+}
+
+priv fn Machine.web_enqueue(mut vm: Machine, p: Program, state: u64, chunk: Value, line: u64) fails { Issue } {
+    if vm.heap[state].web("phase").text is "error" | "closed" { fail vm.node_error(line, "", "Cannot enqueue into a closed stream")? }
+    vm.charge(72 + chunk.text.len(), line)?
+    if !vm.heap[state].items.is_empty() {
+        vm.spend_steps(vm.heap[state].items.len(), line)?
+        let read = vm.heap[state].items.remove(0) ?? fail Issue { line, message: "Invalid stream read queue" }
+        let result = vm.web_result(chunk, false, line)?
+        return vm.bun_settle(p, read.index, result, false, line)?
+    }
+    if vm.heap[state].keys.len() >= 4096 { fail Issue { line, message: "TransformStream output queue limit exceeded" } }
+    vm.heap[state].keys.push(chunk.clone())
+}
+
+priv fn Machine.web_schedule(mut vm: Machine, p: Program, state: u64, line: u64) fails { Issue } {
+    if vm.heap[state].web("phase").text != "open" || vm.heap[state].web("queued").truth() { return }
+    let queue = vm.heap[state].web("writes").index
+    if vm.heap[queue].items.is_empty() {
+        if vm.heap[state].web("close").nullish() { return }
+    } else if vm.heap[state].items.is_empty() && vm.heap[state].keys.len().to_f64() >= vm.heap[state].web("readMark").number {
+        return
+    }
+    vm.heap[state].set_field("queued", boolean(true))
+    let job = Value { kind: Kind.Builtin, text: "promise.web.pump", scope: state, index: line, number: vm.async_context.to_f64() }
+    let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)?
+}
+
+priv fn Machine.web_follow(mut vm: Machine, p: Program, state: u64, result: Value, line: u64) fails { Issue } {
+    let promise = vm.bun_promise(result, false, line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.web.complete", scope: state, index: promise.index, number: vm.async_context.to_f64() }
+    vm.bun_subscribe(p, promise.index, move job, line)?
+}
+
+priv fn Machine.web_pump(mut vm: Machine, p: Program, state: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.heap[state].set_field("queued", boolean(false))
+    let queue = vm.heap[state].web("writes").index
+    let flushing = vm.heap[queue].items.is_empty()
+    if !flushing && vm.heap[state].items.is_empty() && vm.heap[state].keys.len().to_f64() >= vm.heap[state].web("readMark").number { return }
+    let action = if flushing { "flush" } else { "transform" }
+    vm.heap[state].set_field("phase", string(action))
+    let callback = vm.heap[state].web(action)
+    let controller = vm.heap[state].web("controller")
+    let owner = vm.heap[state].web("transformer")
+    let args: Vec<Value> = []
+    if !flushing { args.push(vm.heap[queue].keys[0].clone()) }
+    args.push(controller)
+    let result = try {
+        if callback.nullish() {
+            if !flushing { vm.web_enqueue(p, state, args[0], line)? }
+            Value {}
+        } else { vm.web_invoke(p, callback, args, owner, line)? }
+    } catch {
+        Issue { thrown: true, value, message, .. } => return vm.web_fail(p, state, value ?? string(message), "throw", line)?,
+        _ => ?,
+    }
+    vm.web_follow(p, state, result, line)?
+}
+
+fn Machine.web_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let saved = vm.async_context
+    vm.async_context = job.number.to_u64()
+    defer { vm.async_context = saved }
+    let state = job.scope
+    let phase = vm.heap[state].web("phase").text
+    if job.text == "promise.web.stop" { return vm.web_finish_error(p, state, line)? }
+    if phase == "error" && job.text == "promise.web.complete" && vm.heap[state].web("active").truth() {
+        let rejected = vm.heap[job.index].items[2].truth()
+        let value = if rejected { vm.heap[job.index].items[0].clone() } else { Value {} }
+        return vm.web_finish_error(p, state, line, rejected, value)?
+    }
+    if phase is "error" | "closed" { return }
+    if job.text == "promise.web.pump" { return vm.web_pump(p, state, job.index)? }
+    if vm.heap[job.index].items[2].truth() {
+        let reason = vm.heap[job.index].items[0].clone()
+        return vm.web_fail(p, state, reason, if phase == "start" { "start" } else { "throw" }, line)?
+    }
+    if phase == "flush" {
+        vm.heap[state].set_field("phase", string("closed"))
+        if vm.heap[state].keys.is_empty() { vm.web_finish_reads(p, state, Value {}, false, line)? }
+        let close = vm.heap[state].web("close")
+        vm.bun_settle(p, close.index, Value {}, false, line)?
+        let writer = vm.heap[state].web("writer")
+        if !writer.nullish() { vm.bun_settle(p, vm.heap[writer.index].items[0].index, Value {}, false, line)? }
+        return
+    }
+    vm.heap[state].set_field("phase", string("open"))
+    if phase == "transform" {
+        let queue = vm.heap[state].web("writes").index
+        vm.spend_steps(2 * vm.heap[queue].items.len(), line)?
+        let request = vm.heap[queue].items.remove(0) ?? fail Issue { line, message: "Invalid stream write queue" }
+        let _ = vm.heap[queue].keys.remove(0) ?? fail Issue { line, message: "Invalid stream chunk queue" }
+        vm.bun_settle(p, request.index, Value {}, false, line)?
+        vm.web_ready(p, state, line)?
+    }
+    vm.web_schedule(p, state, line)?
+}
+
+priv fn Machine.web_read(mut vm: Machine, p: Program, state: u64, line: u64) -> Value fails { Issue } {
+    let phase = vm.heap[state].web("phase").text
+    if vm.heap[state].web("readClosed").truth() {
+        let result = vm.web_result(Value {}, true, line)?
+        return vm.bun_promise(result, false, line)?
+    }
+    if !vm.heap[state].keys.is_empty() {
+        vm.spend_steps(vm.heap[state].keys.len(), line)?
+        let chunk = vm.heap[state].keys.remove(0) ?? fail Issue { line, message: "Invalid stream output queue" }
+        let result = vm.web_result(chunk, false, line)?
+        if vm.heap[state].keys.is_empty() && (phase == "closed" || vm.heap[state].web("terminated").truth()) {
+            vm.web_finish_reads(p, state, Value {}, false, line)?
+        }
+        vm.web_schedule(p, state, line)?
+        return vm.bun_promise(result, false, line)?
+    }
+    if phase == "error" {
+        let reason = vm.heap[state].web("error")
+        return vm.bun_promise(reason, true, line)?
+    }
+    if vm.heap[state].items.len() >= 4096 { fail Issue { line, message: "TransformStream read queue limit exceeded" } }
+    let result = vm.bun_pending(line)?
+    vm.charge(72, line)?
+    vm.heap[state].items.push(result.clone())
+    vm.web_schedule(p, state, line)?
+    result
+}
+
+priv fn Machine.web_type_error(mut vm: Machine, message: str, line: u64) -> Value fails { Issue } {
+    let issue = vm.node_error(line, "", message)?
+    (issue.value ?? fail issue).clone()
+}
+
+priv fn Machine.web_reject(mut vm: Machine, message: str, line: u64) -> Value fails { Issue } {
+    let error = vm.web_type_error(message, line)?
+    vm.bun_promise(error, true, line)?
+}
+
+priv fn Machine.web_release(mut vm: Machine, p: Program, handle: Value, read: bool, line: u64) fails { Issue } {
+    let state = handle.scope
+    let error = vm.web_type_error("Stream lock was released", line)?
+    vm.heap[state].set_field(if read { "reader" } else { "writer" }, Value {})
+    vm.web_reject_observer(p, handle, 0, error, line)?
+    if read {
+        let reads = std.mem.take(mut vm.heap[state].items)
+        for request in reads { vm.bun_settle(p, request.index, error, true, line)? }
+    } else { vm.web_reject_observer(p, handle, 1, error, line)? }
+}
+
+fn Machine.web_call(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let result = vm.web_dispatch(p, receiver, name, args, line)?
+    if result.kind == Kind.BunPromise { result.text = "host.promise" }
+    result
+}
+
+priv fn Machine.web_dispatch(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if receiver.kind != Kind.Object || !receiver.text.starts_with("web.") || !name.starts_with("${receiver.text}.") {
+        fail vm.node_error(line, "", "Invalid stream receiver")?
+    }
+    vm.start_host_jobs(line)?
+    let state = receiver.scope
+    if state < vm.prior_heap { vm.escaped = true }
+    let arg = if args.is_empty() { Value {} } else { args[0].clone() }
+    let phase = vm.heap[state].web("phase").text
+    if receiver.text == "web.controller" {
+        if name == "web.controller.enqueue" { vm.web_enqueue(p, state, arg, line)? }
+        else if name == "web.controller.error" { vm.web_fail(p, state, arg, "error", line)? }
+        else {
+            let error = vm.web_type_error("TransformStream has been terminated", line)?
+            vm.web_fail(p, state, error, "terminate", line)?
+        }
+        return Value {}
+    }
+    let read = receiver.text is "web.reader" | "web.readable"
+    if name is "web.readable.getReader" | "web.writable.getWriter" {
+        if read && !arg.nullish() { fail Issue { line, message: "Unsupported TransformStream reader options" } }
+        return vm.web_lock(p, state, read, line)?
+    }
+    let lock = vm.heap[state].web(if read { "reader" } else { "writer" })
+    if receiver.text is "web.reader" | "web.writer" {
+        if name.ends_with(".releaseLock") {
+            if receiver.same(lock, true) { vm.web_release(p, receiver, read, line)? }
+            return Value {}
+        }
+        if !receiver.same(lock, true) { return vm.web_reject("Stream lock was released", line)? }
+    } else if !lock.nullish() { return vm.web_reject("Stream is locked", line)? }
+    if name == "web.reader.read" { return vm.web_read(p, state, line)? }
+    if name.ends_with(".cancel") || name.ends_with(".abort") {
+        if read && !vm.heap[state].web("readClosed").truth() {
+            if phase == "error" {
+                let reason = vm.heap[state].web("error")
+                return vm.bun_promise(reason, true, line)?
+            }
+            if phase == "closed" {
+                vm.heap[state].keys.clear()
+                vm.web_finish_reads(p, state, Value {}, false, line)?
+            }
+        }
+        if phase is "closed" | "error" { return vm.bun_promise(Value {}, false, line)? }
+        let stop = vm.bun_pending(line)?
+        vm.heap[state].set_field("stop", stop.clone())
+        vm.web_fail(p, state, arg, if read { "cancel" } else { "abort" }, line)?
+        return stop
+    }
+    if phase == "error" {
+        let reason = vm.heap[state].web("error")
+        return vm.bun_promise(reason, true, line)?
+    }
+    if !vm.heap[state].web("close").nullish() { return vm.web_reject("Stream is closing or closed", line)? }
+    let result = vm.bun_pending(line)?
+    if name.ends_with(".close") { vm.heap[state].set_field("close", result.clone()) }
+    else {
+        let queue = vm.heap[state].web("writes").index
+        if vm.heap[queue].items.len() >= 4096 { fail Issue { line, message: "TransformStream write queue limit exceeded" } }
+        vm.charge(144 + arg.text.len(), line)?
+        vm.heap[queue].items.push(result.clone())
+        vm.heap[queue].keys.push(arg)
+    }
+    vm.web_ready(p, state, line)?
+    vm.web_schedule(p, state, line)?
+    result
+}

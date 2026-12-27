@@ -1,0 +1,197 @@
+namespace bloodjs
+
+// Reuse both guarded paths (including the VM's temporary tree). The private
+// record slots hold a bounded snapshot, its stat result and a byte cursor.
+// No path or host descriptor is retained or consulted by subsequent reads.
+fn Machine.open_readonly(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let flags = args.get_cloned(1) ?? Value {}
+    if args.len() > 2 || (flags.kind != Kind.Undefined && !(flags.kind == Kind.String && flags.text == "r")) {
+        fail Issue { line, message: "Unsupported open arguments: only the default or 'r' is supported" }
+    }
+    let (bytes, stat) = vm.read_snapshot(args.get_cloned(0) ?? Value {}, line)?
+    let handle = vm.record(Kind.Object, Record { items: [bytes, stat, number(0.0)] }, line)?
+    handle.text = "FileHandle"
+    handle
+}
+
+fn Machine.read_snapshot(mut vm: Machine, path: Value, line: u64) -> (Value, Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let bytes = vm.fs_call("readFile", [path.clone()], line, .Promise)?
+    let stat = vm.fs_call("stat", [path.clone()], line, .Promise)?
+    if stat.scope != 1 || vm.member(stat, "size", line)?.number != vm.views[bytes.index].size.to_f64() {
+        fail Issue { line, message: "Expected a stable regular file during open" }
+    }
+    (bytes, stat)
+}
+
+fn Machine.snapshot_stat(mut vm: Machine, move copy: Record, line: u64) -> Value fails { Issue } {
+    vm.identity += 1
+    if copy.property("mtime") is .Some(at) { copy.properties[at].value.index = vm.identity }
+    let stat = vm.record(Kind.Object, move copy, line)?
+    stat.text = "dirent"
+    stat.scope = 1
+    stat
+}
+
+fn file_handle_member(base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if key is "read" | "readFile" | "stat" { return builtin("FileHandle.$key") }
+    // Node's close is an own, bound function. Other methods check this.
+    if key == "close" { return Value { kind: Kind.Builtin, text: "FileHandle.close", index: base.index } }
+    if protocol_symbol("asyncDispose") is .Some(symbol) && key == symbol.property_key(line)? {
+        return builtin("FileHandle.asyncDispose")
+    }
+    Value {}
+}
+
+fn Machine.file_handle_promise(mut vm: Machine, target: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if !vm.bun.running { fail Issue { line, message: "FileHandle requires a running test or hook" } }
+    let result = try {
+        if target.text == "FileHandle.call" {
+            if receiver.kind != Kind.Builtin || !receiver.text.starts_with("FileHandle.") || receiver.text == "FileHandle.call" {
+                fail vm.node_error(line, "", "Invalid FileHandle method")?
+            }
+            if args.len() > 5 { fail Issue { line, message: "Unsupported FileHandle arguments" } }
+            let base = args.get_cloned(0) ?? Value {}
+            vm.file_handle_call(receiver, base, args.slice(std.num.min(1u64, args.len()), args.len()), line)?
+        } else { vm.file_handle_call(target, receiver, args, line)? }
+    } catch {
+        Issue { thrown: true, value: .Some(error), .. } => return vm.bun_promise(error, true, line)?,
+        _ => ?,
+    }
+    vm.bun_promise(result, false, line)?
+}
+
+priv fn Machine.file_handle_call(mut vm: Machine, target: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let op = target.text["FileHandle.".len()..target.text.len()].clone()
+    if op != "close" && (receiver.kind != Kind.Object || receiver.text != "FileHandle") {
+        if receiver.nullish() || op == "asyncDispose" { fail vm.node_error(line, "", "Invalid FileHandle receiver")? }
+        fail vm.node_error(line, "ERR_INTERNAL_ASSERTION", "handle must be an instance of FileHandle", "Error")?
+    }
+    let id = if op == "close" { target.index } else { receiver.index }
+    if op is "close" | "asyncDispose" {
+        if !vm.heap[id].items.is_empty() {
+            let buffer = vm.views[vm.heap[id].items[0].index].buffer
+            vm.buffers[buffer] = []
+            vm.heap[id].items.clear()
+        }
+        return Value {}
+    }
+    if vm.heap[id].items.is_empty() {
+        let issue = vm.node_error(line, "EBADF", "file closed", "Error")?
+        if issue.value is .Some(error) {
+            vm.heap[error.scope - 1].append_field("syscall", string(if op == "stat" { "fstat" } else { op }))
+        }
+        fail issue
+    }
+    if op == "read" { return vm.handle_read(id, args, line)? }
+    if args.len() > 1 { fail Issue { line, message: "Unsupported FileHandle.$op arguments" } }
+    let opts = fs_options(vm, op, args.get_cloned(0) ?? Value {}, line, false)?
+    if op == "stat" {
+        let copy = vm.heap[vm.heap[id].items[1].index].clone()
+        return vm.snapshot_stat(move copy, line)?
+    }
+    let source = vm.views[vm.heap[id].items[0].index]
+    let cursor = vm.heap[id].items[2].number.to_u64()
+    vm.spend_steps(1 + (source.size - cursor) / 8, line)?
+    let bytes = vm.buffers[source.buffer].slice(cursor, source.size)
+    let result = vm.fs_data(move bytes, opts.utf8, line)?
+    vm.heap[id].items[2] = number(source.size.to_f64())
+    result
+}
+
+fn Machine.read_option(vm: Machine, options: Value, key: str, line: u64) -> Value fails { Issue } {
+    if options.kind != Kind.Object { return Value {} }
+    let .Some(at) = vm.lookup_property(options.index, key, line)? else { return Value {} }
+    let prop = vm.heap[at.0].properties[at.1]
+    if prop.accessor { fail Issue { line, message: "Unsupported FileHandle.read accessor '$key'" } }
+    prop.value.clone()
+}
+
+fn Machine.read_index(mut vm: Machine, value: Value, key: str, line: u64) -> u64 fails { Issue } {
+    if value.kind != Kind.Number { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected numeric $key")? }
+    let n = value.number
+    if !n.is_finite() || n != n.trunc() || n < 0.0 || n > 9007199254740991.0 {
+        fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid $key", "RangeError")?
+    }
+    n.to_u64()
+}
+
+priv fn Machine.handle_read(mut vm: Machine, id: u64, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.len() > 4 { fail Issue { line, message: "Unsupported FileHandle.read arguments" } }
+    let buffer = args.get_cloned(0) ?? Value {}
+    let offset = args.get_cloned(1) ?? Value {}
+    let length = args.get_cloned(2) ?? Value {}
+    let position = args.get_cloned(3) ?? Value {}
+    if !buffer.byte_view() || offset.kind == Kind.Object {
+        let supplied = buffer.byte_view()
+        let options = if supplied { offset.clone() } else { buffer.clone() }
+        if !options.nullish() && options.kind != Kind.Object {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected read options or byte view")?
+        }
+        if !supplied {
+            buffer = vm.read_option(options, "buffer", line)?
+            if buffer.kind == Kind.Undefined {
+                vm.charge(16384, line)?
+                buffer = vm.owned_bytes(Vec.filled<u8>(16384, 0), line)?
+                buffer.text = "Buffer"
+            }
+        }
+        offset = vm.read_option(options, "offset", line)?
+        length = vm.read_option(options, "length", line)?
+        position = vm.read_option(options, "position", line)?
+    }
+    if !buffer.byte_view() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a Buffer, Uint8Array or DataView")? }
+    let range = vm.read_range(vm.views[buffer.index], offset, length, position, line)?
+    let source = vm.views[vm.heap[id].items[0].index]
+    let cursor = vm.heap[id].items[2].number.to_u64()
+    let bytes = std.mem.take(mut vm.buffers[source.buffer])
+    let size = vm.snapshot_read(range, bytes, mut cursor, line)?
+    vm.buffers[source.buffer] = move bytes
+    vm.heap[id].items[2] = number(cursor.to_f64())
+    let result = Record {}
+    result.append_field("bytesRead", number(size.to_f64()))
+    result.append_field("buffer", buffer)
+    vm.dictionary(move result, line)?
+}
+
+@derive(Copy)
+struct ReadRange { buffer: u64, start: u64, count: u64, position: u64 }
+
+fn Machine.read_range(mut vm: Machine, dest: ByteView, offset: Value, length: Value, position: Value, line: u64) -> ReadRange fails { Issue } {
+    let start = if offset.nullish() { 0u64 } else { vm.read_index(offset, "offset", line)? }
+    // Node converts length to a signed 32-bit integer before checking bounds.
+    let count = if length.nullish() {
+        if start > dest.size { fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid length", "RangeError")? }
+        dest.size - start
+    } else { js_bits(vm.array_number(length, line)?) }
+    let sequential = position.nullish() || (position.kind == Kind.Number && position.number == -1.0) ||
+        (position.kind == Kind.BigInt && position.text == "-1")
+    let at = if sequential { std.u64.MAX }
+        else if position.kind == Kind.BigInt {
+            vm.spend_steps(position.text.len(), line)?
+            let index = std.num.parse_u64(position.text) ?? fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid position", "RangeError")?
+            if index > 9223372036854775807u64 - count {
+                fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid position", "RangeError")?
+            }
+            index
+        } else { vm.read_index(position, "position", line)? }
+    if count > 0 {
+        if dest.size == 0 { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Empty buffer")? }
+        if start > dest.size || count > dest.size - start || count > 2147483647 {
+            fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid read range", "RangeError")?
+        }
+    }
+    ReadRange { buffer: dest.buffer, start: dest.start + start, count, position: at }
+}
+
+// Private snapshot bytes never alias a JS byte view. An explicit position
+// leaves the sequential cursor untouched, even on a short read.
+fn Machine.snapshot_read(mut vm: Machine, range: ReadRange, bytes: Vec<u8>, mut cursor: u64, line: u64) -> u64 fails { Issue } {
+    let sequential = range.position == std.u64.MAX
+    let at = if sequential { cursor } else { range.position }
+    if at >= bytes.len() || range.count == 0 { return 0 }
+    let size = std.num.min(range.count, bytes.len() - at)
+    vm.spend_steps(1 + size / 8, line)?
+    vm.buffers[range.buffer].copy_from_slice(range.start, bytes.view_of(), at, size)
+    if sequential { cursor += size }
+    size
+}

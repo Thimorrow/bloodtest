@@ -24,6 +24,8 @@ The two JavaScript dependencies are bundled and minified at build time. The upst
 
 ## Source tree and test data
 
-The Unicode 17.0 character marks in `engine/unicode_marks.blood` also use the [Unicode license](licenses/unicode.txt).
+The [Unicode 17.0 general categories, binary properties and case folding data](https://www.unicode.org/Public/17.0.0/ucd/) in `engine/unicode_marks.blood` and `engine/unicode_regex_binary.blood` use the [Unicode license](licenses/unicode.txt). Regenerate them with [generate_regex_categories.py](tools/generate_regex_categories.py) and [generate_regex_binary.py](tools/generate_regex_binary.py).
 
 The source checkout includes a [pinned Test262 sample](tests/test262/README.md) with two harness scripts under the [Test262 BSD terms](tests/test262/LICENSE). Preserve the original headers and license when redistributing it. The [synthetic catalog](benchmarks/catalog/README.md) has its own [MIT notice](benchmarks/catalog/LICENSE). Neither fixture set is part of the binary archive. Optional comparison runners are installed separately.
+
+The Unicode 16.0 normalization data in `engine/unicode_normalization_data.blood` uses the [Unicode license](licenses/unicode.txt). Regenerate it offline with [generate_normalization.py](tools/generate_normalization.py) and Python 3.14.

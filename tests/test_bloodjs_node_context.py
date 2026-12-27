@@ -52,10 +52,27 @@ class NodeContext(unittest.TestCase):
                 expected = hashlib.new(name, "ébc".encode(), usedforsecurity=False).hexdigest()
                 checks.append(f'expect(createHash("{name}").update("ébc").digest("hex")).toBe("{expected}");')
             (root / "bytes.test.js").write_text("""
-                import { randomUUID, randomFillSync, createHash } from "node:crypto";
+                import crypto, { randomBytes, randomUUID, randomFillSync, createHash } from "node:crypto";
+                import { Buffer } from "node:buffer";
                 import { test, expect } from "vitest";
 
                 test("randomness stays in the view", () => {
+                    const block = randomBytes(32);
+                    expect(Buffer.isBuffer(block)).toBe(true);
+                    expect(ArrayBuffer.isView(block)).toBe(true);
+                    expect(ArrayBuffer.isView(block.buffer)).toBe(false);
+                    expect(ArrayBuffer.isView(new DataView(block.buffer))).toBe(true);
+                    expect(ArrayBuffer.isView()).toBe(false);
+                    expect(block.toString("hex")).toHaveLength(64);
+                    expect(crypto.randomBytes(32).equals(block)).toBe(false);
+                    expect(randomBytes(0).length).toBe(0);
+                    expect(randomBytes(1.9).length).toBe(1);
+                    for (const [size, code] of [[-1, "ERR_OUT_OF_RANGE"], [2147483648, "ERR_OUT_OF_RANGE"],
+                                                ["4", "ERR_INVALID_ARG_TYPE"]]) {
+                        let error;
+                        try { randomBytes(size); } catch (e) { error = e; }
+                        expect(error.code).toBe(code);
+                    }
                     const bytes = new Uint8Array(24);
                     const view = bytes.subarray(2, 20);
                     expect(randomFillSync(view)).toBe(view);

@@ -1,0 +1,162 @@
+namespace bloodjs
+
+fn Machine.new_channel(mut vm: Machine, name: Value, line: u64) -> Value fails { Issue } {
+    if !(name.kind is .String | .Symbol) { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string or symbol channel name")? }
+    let data = Record { items: [name.clone()] }
+    data.append_field("name", name.clone())
+    data.offline_methods("Channel", ["subscribe", "unsubscribe", "publish"])
+    vm.offline_object("Channel", move data, line)?
+}
+
+priv fn Machine.channel(mut vm: Machine, name: Value, line: u64) -> Value fails { Issue } {
+    if !(name.kind is .String | .Symbol) { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string or symbol channel name")? }
+    let key = name.property_key(line)?
+    if vm.offline.channels.get_cloned(key) is .Some(cached) { return cached }
+    let result = vm.new_channel(name, line)?
+    vm.charge(96 + key.len(), line)?
+    if vm.prior_heap != 0 { vm.escaped = true }
+    vm.offline.channels.insert(key, result.clone())
+    result
+}
+
+fn Machine.has_subscribers(vm: Machine, base: Value) -> bool {
+    if base.text == "offline.Channel" { return !vm.heap[base.index].keys.is_empty() }
+    for channel in vm.heap[base.index].items {
+        if !vm.heap[channel.index].keys.is_empty() { return true }
+    }
+    false
+}
+
+priv fn Machine.listen_channel(mut vm: Machine, channel: Value, callback: Value, remove: bool, line: u64) -> bool fails { Issue } {
+    if !callback.host_callable() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected subscriber function")? }
+    let id = channel.index
+    if !remove {
+        vm.charge(72, line)?
+        if id < vm.prior_heap { vm.escaped = true }
+        vm.heap[id].keys.push(callback.clone())
+        return true
+    }
+    vm.spend_steps(vm.heap[id].keys.len(), line)?
+    for i in 0..vm.heap[id].keys.len() {
+        if vm.heap[id].keys[i].same(callback, false) {
+            let _ = vm.heap[id].keys.remove(i) ?? return false
+            return true
+        }
+    }
+    false
+}
+
+priv fn Machine.publish_channel(mut vm: Machine, p: Program, channel: Value, message: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let count = vm.heap[channel.index].keys.len()
+    if count == 0 { return }
+    vm.spend_steps(count, line)?
+    vm.charge(72 * count, line)?
+    let name = vm.heap[channel.index].items[0].clone()
+    let subscribers = vm.heap[channel.index].keys.clone()
+    for fn_value in subscribers {
+        let _ = vm.call(p, fn_value, [message.clone(), name.clone()], line)?
+    }
+}
+
+priv fn Machine.new_trace(mut vm: Machine, source: Value, line: u64) -> Value fails { Issue } {
+    let data = Record {}
+    for key in ["start", "end", "asyncStart", "asyncEnd", "error"] {
+        let channel = if source.kind == Kind.String { vm.channel(string("tracing:${source.text}:$key"), line)? }
+            else if source.kind == Kind.Object { vm.member(source, key, line)? } else { Value {} }
+        if channel.kind != Kind.Object || channel.text != "offline.Channel" { fail vm.node_error(line, "", "Invalid tracing channel '$key'")? }
+        data.items.push(channel.clone())
+        data.append_field(key, channel)
+    }
+    data.offline_methods("Trace", ["subscribe", "unsubscribe", "traceSync", "tracePromise"])
+    vm.offline_object("Trace", move data, line)?
+}
+
+priv fn Machine.trace_event(mut vm: Machine, p: Program, trace: Value, at: u64, context: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let channel = vm.heap[trace.index].items[at].clone()
+    vm.publish_channel(p, channel, context, line)?
+}
+
+priv fn Machine.trace_result(mut vm: Machine, p: Program, trace: Value, context: Value, result: Value, failed: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = if failed { "error" } else { "result" }
+    vm.assign_ref(p, Reference { name: key, receiver: .Some(context.clone()) }, result, 0, line)?
+    if failed { vm.trace_event(p, trace, 4, context, line)? }
+}
+
+priv fn Machine.trace_call(mut vm: Machine, p: Program, trace: Value, async_result: bool, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let callback = offline_arg(args, 0)
+    if !callback.host_callable() { fail vm.node_error(line, "", "Expected a trace callback")? }
+    let receiver = offline_arg(args, 2)
+    let params: Vec<Value> = if args.len() > 3 { args.slice(3, args.len()) } else { [] }
+    if !vm.has_subscribers(trace) { return vm.call(p, callback, params, line, false, receiver)? }
+    let context = offline_arg(args, 1)
+    if context.kind == Kind.Undefined { context = vm.record(Kind.Object, Record {}, line)? }
+    if context.kind != Kind.Object { fail vm.node_error(line, "", "Expected a tracing context")? }
+    vm.trace_event(p, trace, 0, context, line)?
+    let result = try { vm.call(p, callback, params, line, false, receiver)? } catch {
+        Issue { thrown: true, value, message, .. } => {
+            let reason = value ?? string(message)
+            vm.trace_result(p, trace, context, reason, true, line)?
+            vm.trace_event(p, trace, 1, context, line)?
+            fail Issue { line, message, value: .Some(reason), thrown: true }
+        },
+        _ => ?,
+    }
+    if !async_result { vm.trace_result(p, trace, context, result, false, line)? }
+    vm.trace_event(p, trace, 1, context, line)?
+    if !async_result { return result }
+    let promise = vm.bun_promise(result, false, line)?
+    let saved = vm.record(Kind.Object, Record { items: [trace.clone(), context] }, line)?
+    let ok = Value { kind: Kind.Builtin, text: "promise.offline.resolve", index: saved.index }
+    let bad = Value { kind: Kind.Builtin, text: "promise.offline.reject", index: saved.index }
+    vm.bun_then(p, promise, "Promise.prototype.then", [ok, bad], line)?
+}
+
+fn Machine.diagnostics_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Subscriber and tracing calls retain both the dispatch and publish
+    // frames during synchronous JavaScript re-entry.
+    if vm.depth >= vm.depth_limit(158) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 2
+    defer { vm.depth -= 2 }
+    let name = target.text
+    let first = offline_arg(args, 0)
+    if name is "promise.offline.resolve" | "promise.offline.reject" {
+        let trace = vm.heap[target.index].items[0].clone()
+        let context = vm.heap[target.index].items[1].clone()
+        let failed = name.ends_with("reject")
+        vm.trace_result(p, trace, context, first, failed, line)?
+        vm.trace_event(p, trace, 2, context, line)?
+        vm.trace_event(p, trace, 3, context, line)?
+        if failed { fail Issue { line, thrown: true, value: .Some(first), message: "Rejected trace" } }
+        return first
+    }
+    if name == "offline.tracingChannel" { return vm.new_trace(first, line)? }
+    let remove = name.ends_with(".unsubscribe")
+    if name.starts_with("offline.Trace.") {
+        if base.kind != Kind.Object || base.text != "offline.Trace" { fail vm.node_error(line, "", "Invalid tracing receiver")? }
+        if name.ends_with(".traceSync") || name.ends_with(".tracePromise") {
+            return vm.trace_call(p, base, name.ends_with(".tracePromise"), args, line)?
+        }
+        if first.kind != Kind.Object { fail vm.node_error(line, "", "Expected tracing handlers")? }
+        let success = true
+        let i = 0u64
+        for key in ["start", "end", "asyncStart", "asyncEnd", "error"] {
+            let callback = vm.member(first, key, line)?
+            let ch = vm.heap[base.index].items[i].clone()
+            if !callback.nullish() && !vm.listen_channel(ch, callback, remove, line)? { success = false }
+            i += 1
+        }
+        return if remove { boolean(success) } else { Value {} }
+    }
+    let method = name.starts_with("offline.Channel.")
+    if !method && !(name is "offline.channel" | "offline.subscribe" | "offline.unsubscribe" | "offline.hasSubscribers") {
+        fail vm.node_error(line, "", "Constructor $name requires new")?
+    }
+    let ch = if method { base.clone() } else { vm.channel(first, line)? }
+    if ch.kind != Kind.Object || ch.text != "offline.Channel" { fail vm.node_error(line, "", "Invalid channel receiver")? }
+    if name == "offline.channel" { return ch }
+    if name == "offline.hasSubscribers" { return boolean(vm.has_subscribers(ch)) }
+    if name == "offline.Channel.publish" { vm.publish_channel(p, ch, first, line)?; return Value {} }
+    let callback = if method { first } else { offline_arg(args, 1) }
+    let changed = vm.listen_channel(ch, callback, remove, line)?
+    if remove { boolean(changed) } else { Value {} }
+}

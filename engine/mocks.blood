@@ -3,8 +3,8 @@ namespace bloodjs
 // A mock value holds an offset into vm.mocks. Its
 // text selects the function itself (empty), its state ("mock") or a method.
 @derive(Copy, std.Eq)
-priv enum Effect { Default, Call, Return, Throw, Receiver, BunAsync, BunResolve, BunReject }
-priv struct Behavior { effect: Effect = Effect.Default, value: Value = Value {} }
+enum Effect { Default, Call, Return, Throw, Receiver, BunAsync, BunResolve, BunReject }
+struct Behavior { effect: Effect = Effect.Default, value: Value = Value {} }
 
 struct Mock {
     // Heap length at creation. A mock dies with the region that owns it.
@@ -32,7 +32,10 @@ struct Mock {
 }
 
 fn Value.is_mock(v: Value) -> bool { v.kind == Kind.Mock && v.text.is_empty() }
-fn Value.callable(v: Value) -> bool { v.kind == Kind.Function || (v.kind == Kind.Mock && v.text != "mock") }
+fn Value.callable(v: Value) -> bool {
+    v.kind == Kind.Function || v.callable_proxy() || (v.kind == Kind.Mock && v.text != "mock") ||
+        (v.kind == Kind.Builtin && (v.text == "Intl.NumberFormat.format" || v.text == "Intl.Collator.compare" || v.text == "node.resource.bound" || byte_codec_builtin(v.text)))
+}
 
 fn vi_source(source: str) -> bool { source == "vitest" || source == "bloodtest" }
 
@@ -110,7 +113,7 @@ priv fn Machine.implementation(mut vm: Machine, p: Program, value: Value, line: 
     Behavior { effect: Effect.Call, value: value.clone() }
 }
 
-priv fn Machine.new_mock(mut vm: Machine, initial: Behavior, line: u64) -> Value fails { Issue } {
+fn Machine.new_mock(mut vm: Machine, initial: Behavior, line: u64) -> Value fails { Issue } {
     vm.charge(512, line)?
     let born = vm.heap.len()
     let calls = vm.record(Kind.Array, Record {}, line)?
@@ -197,32 +200,300 @@ priv fn Machine.vitest_accessor(mut vm: Machine, p: Program, args: Vec<Value>, l
     spy
 }
 
+priv fn remove_stub_field(mut rec: Record, key: str) {
+    if rec.property(key).is_none() { return }
+    let kept: Vec<Property> = []
+    for prop in rec.properties {
+        if prop.name != key { kept.push(prop.clone()) }
+    }
+    rec.properties = kept
+    if !rec.fields.is_empty() {
+        rec.fields = NameIndex {}
+        if rec.properties.len() >= 12 {
+            for j in 0..rec.properties.len() {
+                rec.fields.insert(rec.properties[j].name.clone(), j)
+            }
+        }
+    }
+}
+
 priv fn Machine.restore_mock_spy(mut vm: Machine, at: u64, line: u64) fails { Issue } {
-    if !vm.mocks[at].accessor { return vm.restore_spy(at) }
     let .Some(spy) = vm.mocks[at].spy.clone() else { return }
+    if spy.object == std.u64.MAX {
+        let _ = vm.builtin_spies.remove(spy.key)
+        vm.mocks[at].spy = .None
+        return
+    }
+    if spy.global_spy {
+        if spy.has_stub { vm.stubbed.set_field(spy.key.clone(), spy.prev_stub) }
+        else { remove_stub_field(mut vm.stubbed, spy.key) }
+        if spy.slot != std.u64.MAX && spy.slot < vm.locals.len() {
+            vm.locals[spy.slot].slot.value = spy.prev_slot
+        }
+        let _ = vm.delete_own(spy.object, spy.key, line)?
+        vm.mocks[at].spy = .None
+        return
+    }
     if spy.original.kind == Kind.Undefined {
-        let base = Value { kind: Kind.Object, index: spy.object }
-        let _ = vm.delete_property(Reference { receiver: .Some(base), name: spy.key }, line)?
-    } else { vm.define_property(spy.object, spy.key, spy.original, line)? }
+        let _ = vm.delete_own(spy.object, spy.key, line)?
+        vm.mocks[at].spy = .None
+        return
+    }
+    if !vm.mocks[at].accessor { return vm.restore_spy(at) }
+    vm.define_property(spy.object, spy.key, spy.original, line)?
     vm.mocks[at].spy = .None
 }
 
+priv fn spy_callable(value: Value) -> bool {
+    value.callable() || (value.kind == Kind.Builtin && !host_object(value.text))
+}
+
+priv fn Machine.spy_shadow_install(mut vm: Machine, p: Program, obj: u64, key: str, original: Value, enumerable: bool, line: u64) -> Value fails { Issue } {
+    if !vm.heap[obj].extensible || vm.heap[obj].frozen || vm.heap[obj].sealed {
+        fail vm.node_error(line, "", "Cannot redefine property '$key'")?
+    }
+    let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+    vm.charge(key.len() + 96, line)?
+    vm.mocks[spy.index].spy = .Some(MockSpy { object: obj, key: key.clone(), original: Value {} })
+    if obj < vm.prior_heap { vm.escaped = true }
+    let desc_rec = Record {}
+    desc_rec.append_field("value", spy.clone())
+    desc_rec.append_field("writable", boolean(true))
+    desc_rec.append_field("enumerable", boolean(enumerable))
+    desc_rec.append_field("configurable", boolean(true))
+    let desc = vm.record(Kind.Object, move desc_rec, line)?
+    vm.define_property(obj, key, desc, line)?
+    spy
+}
+
+// Support spying on plain objects, class instances, Object.create(null),
+// prototype objects, non-plain host objects (e.g. console, globalThis, offline
+// module objects), class constructors (static methods), functions (attached
+// methods), and arrays (custom methods), including inherited methods.
+// Own properties store the original Value in MockSpy; inherited/virtual
+// methods are shadowed with a configurable own property whose MockSpy stores
+// original = Undefined so mockRestore/restoreAllMocks deletes the shadow.
+priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.len() != 2 || args[1].kind != Kind.String ||
+        !(args[0].kind is .Object | .Class | .Function | .Array | .Builtin) {
+        return vm.spy_on(p, MockOwner.Vitest, args, line)?
+    }
+    let target = args[0]
+    let key = string_key(args[1].text)
+    if target.kind == Kind.Builtin {
+        if target.text == "vi" {
+            return vm.spy_on(p, MockOwner.Vitest, args, line)?
+        }
+        let spy_key = "${target.text}.$key"
+        if vm.builtin_spies.get_cloned(spy_key) is .Some(existing) {
+            return existing
+        }
+        let original = vm.member(target, key, line)?
+        if original.is_mock() { return original }
+        if !spy_callable(original) {
+            fail Issue { line, message: "BloodJS spyOn requires an own function property" }
+        }
+        let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+        vm.charge(spy_key.len() + 96, line)?
+        vm.mocks[spy.index].spy = .Some(MockSpy { object: std.u64.MAX, key: spy_key.clone(), original: Value {} })
+        vm.escaped = true
+        vm.builtin_spies.insert(spy_key, spy.clone())
+        return spy
+    }
+    if target.kind == Kind.Object {
+        let obj = target.index
+        let .Some(found) = vm.lookup_property(obj, key, line)? else {
+            // Host globals like setTimeout/clearTimeout/setInterval/clearInterval
+            // and scope-0 functions (fetch, queueMicrotask, etc.) may not live as
+            // own properties on globalThis. Mirror the spy onto globalThis,
+            // vm.stubbed, and scope 0 so both globalThis.fn() and bare fn() hit it.
+            if target.text == "globalThis" {
+                if !vm.heap[obj].extensible || vm.heap[obj].frozen || vm.heap[obj].sealed {
+                    fail vm.node_error(line, "", "Cannot redefine property '$key'")?
+                }
+                let has_stub = vm.stubbed.property(key).is_some()
+                let prev_stub = if vm.stubbed.property(key) is .Some(i) {
+                    vm.stubbed.properties[i].value.clone()
+                } else {
+                    Value {}
+                }
+                let slot = vm.find_slot(0, key)
+                let prev_slot = if slot != std.u64.MAX { vm.locals[slot].slot.value.clone() } else { Value {} }
+                let original = if has_stub { prev_stub.clone() }
+                    else if slot != std.u64.MAX { prev_slot.clone() }
+                    else if vm.clock.active && (key is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval") { builtin("timer.$key") }
+                    else if vm.promise_timer(key) { builtin("bun.$key") }
+                    else if vm.vitest && (key is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval") { builtin("bun.$key") }
+                    else { vm.member(target, key, line)? }
+                if original.is_mock() { return original }
+                if spy_callable(original) {
+                    let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+                    vm.charge(key.len() + 96, line)?
+                    let set_stub = has_stub || slot == std.u64.MAX
+                    vm.mocks[spy.index].spy = .Some(MockSpy {
+                        object: obj,
+                        key: key.clone(),
+                        original: Value {},
+                        global_spy: true,
+                        has_stub,
+                        prev_stub,
+                        slot,
+                        prev_slot,
+                    })
+                    vm.escaped = true
+                    if set_stub { vm.stubbed.set_field(key.clone(), spy.clone()) }
+                    if slot != std.u64.MAX { vm.locals[slot].slot.value = spy.clone() }
+                    let desc_rec = Record {}
+                    desc_rec.append_field("value", spy.clone())
+                    desc_rec.append_field("writable", boolean(true))
+                    desc_rec.append_field("enumerable", boolean(true))
+                    desc_rec.append_field("configurable", boolean(true))
+                    let desc = vm.record(Kind.Object, move desc_rec, line)?
+                    vm.define_property(obj, key, desc, line)?
+                    return spy
+                }
+                return vm.spy_on(p, MockOwner.Vitest, args, line)?
+            }
+            // Host objects with non-empty text (e.g. console, offline objects)
+            // may expose callable properties synthesized in Machine.member.
+            if !target.text.is_empty() {
+                let original = vm.member(target, key, line)?
+                if original.is_mock() { return original }
+                if spy_callable(original) {
+                    return vm.spy_shadow_install(p, obj, key, original, true, line)?
+                }
+            }
+            return vm.spy_on(p, MockOwner.Vitest, args, line)?
+        }
+        let prop = vm.heap[found.0].properties[found.1].clone()
+        if prop.accessor { return vm.spy_on(p, MockOwner.Vitest, args, line)? }
+        let original = prop.read_value()
+        if original.is_mock() { return original }
+        if !spy_callable(original) {
+            fail Issue { line, message: "BloodJS spyOn requires an own function property" }
+        }
+        if found.0 == obj {
+            let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+            vm.charge(key.len() + 96, line)?
+            vm.mocks[spy.index].spy = .Some(MockSpy { object: obj, key: key.clone(), original })
+            if obj < vm.prior_heap { vm.escaped = true }
+            vm.heap[obj].set_field(key, spy.clone())
+            return spy
+        }
+        return vm.spy_shadow_install(p, obj, key, original, prop.enumerable, line)?
+    }
+    let obj = if target.kind == Kind.Function {
+        match vm.functions.lookup(target.number.to_u64()) {
+            .Some(id) => id,
+            .None => {
+                let original = vm.member(target, key, line)?
+                if original.is_mock() { return original }
+                if !spy_callable(original) {
+                    fail Issue { line, message: "BloodJS spyOn requires an own function property" }
+                }
+                let id = vm.function_object(p, target, line)?
+                return vm.spy_shadow_install(p, id, key, original, false, line)?
+            },
+        }
+    } else {
+        target.index
+    }
+    let .Some(found) = vm.lookup_property(obj, key, line)? else {
+        let original = vm.member(target, key, line)?
+        if original.is_mock() { return original }
+        if !spy_callable(original) {
+            fail Issue { line, message: "BloodJS spyOn requires an own function property" }
+        }
+        return vm.spy_shadow_install(p, obj, key, original, false, line)?
+    }
+    let prop = vm.heap[found.0].properties[found.1].clone()
+    if prop.accessor {
+        fail Issue { line, message: "BloodJS spyOn requires an own function property" }
+    }
+    let original = prop.read_value()
+    if original.is_mock() { return original }
+    if !spy_callable(original) {
+        fail Issue { line, message: "BloodJS spyOn requires an own function property" }
+    }
+    if found.0 == obj {
+        let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+        vm.charge(key.len() + 96, line)?
+        vm.mocks[spy.index].spy = .Some(MockSpy { object: obj, key: key.clone(), original })
+        if obj < vm.prior_heap { vm.escaped = true }
+        vm.heap[obj].set_field(key, spy.clone())
+        return spy
+    }
+    vm.spy_shadow_install(p, obj, key, original, prop.enumerable, line)?
+}
+
 fn Machine.vi_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "vi.unstubAllEnvs" && args.is_empty() {
+        let env = vm.member(vm.process, "env", line)?
+        if env.kind == Kind.Object {
+            for prop in vm.stubbed_env.properties {
+                if prop.value.kind == Kind.Undefined {
+                    let _ = vm.delete_property(Reference { receiver: .Some(env.clone()), name: prop.name.clone() }, line)?
+                } else {
+                    vm.heap[env.index].set_field(prop.name.clone(), prop.value.clone())
+                }
+            }
+        }
+        vm.stubbed_env = Record {}
+        return builtin("vi")
+    }
+    if name == "vi.stubEnv" {
+        if args.len() != 2 || args[0].kind != Kind.String || args[0].text.is_empty() || !args[1].primitive() {
+            fail Issue { line, message: "vi.stubEnv requires an env name and a primitive value" }
+        }
+        let env = vm.member(vm.process, "env", line)?
+        if env.kind != Kind.Object { fail Issue { line, message: "process.env is unavailable" } }
+        let key = args[0].text.clone()
+        vm.charge(96 + key.len() + args[1].text.len(), line)?
+        vm.escaped = true
+        if vm.stubbed_env.property(key).is_none() {
+            let prev = if vm.heap[env.index].property(key) is .Some(i) {
+                vm.heap[env.index].properties[i].value.clone()
+            } else {
+                Value {}
+            }
+            vm.stubbed_env.set_field(key, prev)
+        }
+        if args[1].kind == Kind.Undefined {
+            let _ = vm.delete_property(Reference { receiver: .Some(env), name: key }, line)?
+        } else {
+            vm.heap[env.index].set_field(key, string(args[1].display()))
+        }
+        return builtin("vi")
+    }
     if name == "vi.unstubAllGlobals" && args.is_empty() {
+        for key in ["fetch", "process"] {
+            if vm.stubbed.property(key).is_some() {
+                let slot = vm.find_slot(0, key)
+                if slot != std.u64.MAX {
+                    vm.locals[slot].slot.value = if key == "process" { vm.process.clone() } else { builtin("fetch") }
+                }
+            }
+        }
         vm.stubbed = Record {}
         return builtin("vi")
     }
     if name == "vi.stubGlobal" {
-        if args.len() != 2 || args[0].kind != Kind.String || args[0].text.is_empty() || vm.find_slot(0, args[0].text) != std.u64.MAX {
+        if args.len() != 2 || args[0].kind != Kind.String || args[0].text.is_empty() ||
+            (!(args[0].text is "fetch" | "process") && vm.find_slot(0, args[0].text) != std.u64.MAX) {
             fail Issue { line, message: "vi.stubGlobal requires a new global name and a value" }
         }
         vm.charge(96 + args[0].text.len() + args[1].text.len(), line)?
         vm.escaped = true
+        // Keep cached identifier reads and globalThis in sync without
+        // changing lexical shadows or a previously captured fetch value.
+        let slot = vm.find_slot(0, args[0].text)
+        if slot != std.u64.MAX { vm.locals[slot].slot.value = args[1].clone() }
         vm.stubbed.set_field(args[0].text, args[1].clone())
         return builtin("vi")
     }
+    if name.starts_with("vi.waitFor.") { return vm.wait_for_step(p, name, args, line)? }
     if name == "vi.spyOn" && args.len() == 3 { return vm.vitest_accessor(p, args, line)? }
-    if name == "vi.spyOn" { return vm.spy_on(p, MockOwner.Vitest, args, line)? }
+    if name == "vi.spyOn" { return vm.vitest_spy_on(p, args, line)? }
     if virtual_api(name[3..name.len()]) { return vm.virtual_control(p, name, args, line)? }
     if name is "vi.clearAllMocks" | "vi.resetAllMocks" | "vi.restoreAllMocks" {
         if !args.is_empty() { fail Issue { line, message: "$name expects no arguments" } }
@@ -370,7 +641,7 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if !target.text.is_empty() && !target.is_getter() { return vm.mock_method(p, target, args, line)? }
     vm.tick(line)?
     // Mocks can call each other without evaluating an expression.
-    if vm.depth >= 160 { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 1
     defer { vm.depth -= 1 }
 
@@ -464,9 +735,146 @@ fn mock_check(name: str) -> Option<MockCheck> {
 }
 
 // The single place where call matchers compare values.
-priv fn Machine.mock_equal(mut vm: Machine, a: Value, b: Value) -> bool fails { Issue } {
-    let stack: Vec<(u64, u64)> = []
+// Recursively evaluates asymmetric matchers including expect.objectContaining
+// against inherited prototype properties, Error fields, and Namespace exports.
+priv fn mock_object_field(heap: Vec<Record>, locals: Vec<Local>, actual: Value, name: str) -> Option<Value> {
+    if actual.kind == Kind.Error {
+        if name == "name" { return .Some(string(actual.error_type.name())) }
+        if name == "message" { return .Some(string(actual.text)) }
+        if actual.scope != 0 && heap[actual.scope - 1].property(name) is .Some(i) {
+            return .Some(heap[actual.scope - 1].properties[i].value.clone())
+        }
+        return .None
+    }
+    if actual.kind == Kind.Namespace {
+        let .Some(i) = heap[actual.index].property(name) else { return .None }
+        return .Some(settled(locals, heap[actual.index].properties[i].value))
+    }
+    if actual.kind != Kind.Object { return .None }
+    let cur = actual.index
+    let steps = 0u64
+    while cur != std.u64.MAX && steps < 64 {
+        if heap[cur].property(name) is .Some(i) {
+            let prop = heap[cur].properties[i]
+            if prop.accessor { return .None }
+            return .Some(prop.value.clone())
+        }
+        cur = heap[cur].prototype
+        steps += 1
+    }
+    .None
+}
+
+priv fn Machine.mock_match(mut vm: Machine, a: Value, b: Value, mut stack: Vec<(u64, u64)>, line: u64) -> bool fails { Issue } {
+    vm.tick(line)?
+    if a.kind == Kind.Import || b.kind == Kind.Import {
+        return vm.mock_match(settled(vm.locals, a), settled(vm.locals, b), mut stack, line)?
+    }
+    if b.kind == Kind.Object && b.text == "jest.objectContaining" && !(a.kind == Kind.Object && a.text.starts_with("jest.")) {
+        if a.kind == Kind.Null {
+            return deep_equal(vm.heap, vm.locals, a, b, Equality.Loose, mut vm.steps, mut stack)?
+        }
+        if !(a.kind is .Object | .Error | .Namespace) { return false }
+        if stack.len() > 96 { fail Issue { line, message: "Comparison limit exceeded" } }
+        let depth = stack.len()
+        stack.push((std.u64.MAX, b.index))
+        defer stack.truncate(depth)
+        let sample = vm.heap[b.index].items[0]
+        let ok = for field in vm.heap[sample.index].properties {
+            let .Some(val) = mock_object_field(vm.heap, vm.locals, a, field.name) else { break false }
+            if !vm.mock_match(val, field.value, mut stack, line)? { break false }
+        } else { true }
+        return ok != (b.number != 0.0)
+    }
+    if b.kind == Kind.Object && (b.text is "jest.arrayContaining" | "jest.arrayOf") && !(a.kind == Kind.Object && a.text.starts_with("jest.")) {
+        if stack.len() > 96 { fail Issue { line, message: "Comparison limit exceeded" } }
+        let depth = stack.len()
+        stack.push((std.u64.MAX, b.index))
+        defer stack.truncate(depth)
+        let sample = vm.heap[b.index].items[0]
+        let ok = if a.kind != Kind.Array { false }
+            else if b.text == "jest.arrayOf" {
+                for value in vm.heap[a.index].items {
+                    if !vm.mock_match(value, sample, mut stack, line)? { break false }
+                } else { true }
+            } else {
+                for item in vm.heap[sample.index].items {
+                    let found = for value in vm.heap[a.index].items {
+                        if vm.mock_match(value, item, mut stack, line)? { break true }
+                    } else { false }
+                    if !found { break false }
+                } else { true }
+            }
+        return ok != (b.number != 0.0)
+    }
+    if a.kind == Kind.Object && b.kind == Kind.Object && !a.text.starts_with("jest.") && !b.text.starts_with("jest.") && !b.text.starts_with("bun.any") {
+        if a.index == b.index { return true }
+        if stack.len() > 96 { fail Issue { line, message: "Comparison limit exceeded" } }
+        for pair in stack {
+            if pair.0 == a.index || pair.1 == b.index { return pair.0 == a.index && pair.1 == b.index }
+        }
+        let depth = stack.len()
+        stack.push((a.index, b.index))
+        defer stack.truncate(depth)
+        let x = vm.heap[a.index]
+        let y = vm.heap[b.index]
+        for prop in x.properties {
+            if !prop.enumerable { continue }
+            if prop.accessor { fail Issue { line, message: "Unsupported getter during deep comparison" } }
+            if y.property(prop.name) is .Some(i) && y.properties[i].enumerable {
+                if y.properties[i].accessor { fail Issue { line, message: "Unsupported getter during deep comparison" } }
+                if !vm.mock_match(prop.value, y.properties[i].value, mut stack, line)? { return false }
+            } else if prop.value.kind != Kind.Undefined { return false }
+        }
+        for prop in y.properties {
+            if !prop.enumerable || prop.value.kind == Kind.Undefined { continue }
+            let .Some(i) = x.property(prop.name) else { return false }
+            if !x.properties[i].enumerable { return false }
+        }
+        return true
+    }
+    if a.kind == Kind.Array && b.kind == Kind.Array {
+        if a.index == b.index { return true }
+        let x = vm.heap[a.index].items
+        let y = vm.heap[b.index].items
+        if x.len() != y.len() { return false }
+        if stack.len() > 96 { fail Issue { line, message: "Comparison limit exceeded" } }
+        for pair in stack {
+            if pair.0 == a.index || pair.1 == b.index { return pair.0 == a.index && pair.1 == b.index }
+        }
+        let depth = stack.len()
+        stack.push((a.index, b.index))
+        defer stack.truncate(depth)
+        for i in 0..x.len() {
+            if !vm.mock_match(x[i], y[i], mut stack, line)? { return false }
+        }
+        return true
+    }
+    if a.kind == Kind.Bytes && b.kind == Kind.Bytes {
+        if a.is_buffer() != b.is_buffer() { return false }
+        if a.same(b, true) { return true }
+        return vm.equal_bytes(a, b, line)?
+    }
+    if a.typed_array() && b.typed_array() {
+        if a.kind != b.kind { return false }
+        if a.same(b, true) { return true }
+        return vm.equal_typed_elements(a, b, line)?
+    }
+    if (a.kind == Kind.Buffer && b.kind == Kind.Buffer) || (a.kind == Kind.DataView && b.kind == Kind.DataView) {
+        if a.same(b, true) { return true }
+        let x = node_byte_view(a, vm.buffers, vm.views)
+        let y = node_byte_view(b, vm.buffers, vm.views)
+        if x.size != y.size { return false }
+        vm.spend_steps(x.size, line)?
+        return std.crypto.ct_eq(vm.buffers[x.buffer].view_of()[x.start..x.start + x.size],
+            vm.buffers[y.buffer].view_of()[y.start..y.start + y.size])
+    }
     deep_equal(vm.heap, vm.locals, a, b, Equality.Loose, mut vm.steps, mut stack)?
+}
+
+priv fn Machine.mock_equal(mut vm: Machine, a: Value, b: Value, line: u64) -> bool fails { Issue } {
+    let stack: Vec<(u64, u64)> = []
+    vm.mock_match(a, b, mut stack, line)?
 }
 
 priv fn Machine.call_matches(mut vm: Machine, calls: u64, at: u64, args: Vec<Value>, from: u64, line: u64) -> bool fails { Issue } {
@@ -475,7 +883,7 @@ priv fn Machine.call_matches(mut vm: Machine, calls: u64, at: u64, args: Vec<Val
     if call.kind != Kind.Array || vm.heap[call.index].items.len() != args.len() - from { return false }
     for i in from..args.len() {
         let actual = vm.heap[call.index].items[i - from].clone()
-        if !vm.mock_equal(actual, args[i])? { return false }
+        if !vm.mock_equal(actual, args[i], line)? { return false }
     }
     true
 }
@@ -491,7 +899,7 @@ priv fn Machine.result_matches(mut vm: Machine, results: u64, at: u64, expected:
     let result = vm.heap[results].items[at].clone()
     if vm.result_type(result) != "return" { return false }
     let value = vm.member(result, "value", line)?
-    vm.mock_equal(value, expected)?
+    vm.mock_equal(value, expected, line)?
 }
 
 priv fn Machine.first_call(vm: Machine, mock: Value) -> f64 {

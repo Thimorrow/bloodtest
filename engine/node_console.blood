@@ -1,0 +1,440 @@
+namespace bloodjs
+
+// Offline node:console adapter. Never writes to host stdout or stderr.
+// Bound instance methods carry scope=1 and index=<console heap id>.
+priv fn console_methods() -> Vec<str> {
+    [
+        "log", "info", "debug", "warn", "error", "dir", "table", "trace",
+        "assert", "count", "countReset", "time", "timeEnd", "timeLog",
+        "group", "groupCollapsed", "groupEnd", "clear",
+    ]
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(s) }
+    out
+}
+
+priv fn display_width(text: str) -> u64 {
+    let n = 0u64
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let w = display_width(text)
+    if w >= width { return text.clone() }
+    "$text${repeat_str(" ", width - w)}"
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    let w = display_width(text)
+    if w >= width { return text.clone() }
+    "${repeat_str(" ", width - w)}$text"
+}
+
+priv fn is_plain_writable(vm: Machine, value: Value, line: u64) -> bool fails { Issue } {
+    if !value.object_like() { return false }
+    let method = try { vm.member(value, "write", line)? } catch {
+        Issue { message, .. } if message.starts_with("Unsupported ") => return false,
+        e => fail e,
+    }
+    method.host_callable()
+}
+
+fn Machine.new_console(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() || args[0].nullish() {
+        fail vm.node_error(line, "ERR_CONSOLE_WRITABLE_STREAM", "Console expects a writable stream instance")?
+    }
+    let first = args[0].clone()
+    let stdout = Value {}
+    let stderr = Value {}
+    let ignore_errors = true
+    let group_indent = 2u64
+    if is_plain_writable(vm, first, line)? {
+        stdout = first
+        if args.len() > 1 && !args[1].nullish() { stderr = args[1].clone() } else { stderr = stdout.clone() }
+        if args.len() > 2 && args[2].kind != Kind.Undefined { ignore_errors = args[2].truth() }
+    } else if first.kind == Kind.Object {
+        stdout = vm.member(first, "stdout", line)?
+        let raw_err = vm.member(first, "stderr", line)?
+        stderr = if raw_err.nullish() { stdout.clone() } else { raw_err }
+        let ignore_v = vm.member(first, "ignoreErrors", line)?
+        if ignore_v.kind != Kind.Undefined { ignore_errors = ignore_v.truth() }
+        let indent_v = vm.member(first, "groupIndentation", line)?
+        if indent_v.kind == Kind.Number && indent_v.number.is_finite() && indent_v.number >= 0.0 && indent_v.number <= 1000.0 {
+            group_indent = indent_v.number.trunc().to_u64()
+        }
+    } else {
+        fail vm.node_error(line, "ERR_CONSOLE_WRITABLE_STREAM", "Console expects a writable stream instance")?
+    }
+    if !is_plain_writable(vm, stdout, line)? {
+        fail vm.node_error(line, "ERR_CONSOLE_WRITABLE_STREAM", "Console expects a writable stream instance")?
+    }
+    if !is_plain_writable(vm, stderr, line)? {
+        fail vm.node_error(line, "ERR_CONSOLE_WRITABLE_STREAM", "Console expects a writable stream instance")?
+    }
+    let counts = vm.record(Kind.Object, Record { ordinary: true }, line)?
+    let timers = vm.record(Kind.Object, Record { ordinary: true }, line)?
+    // items: [stdout, stderr, ignoreErrors, groupIndentation, groupDepth, counts, timers]
+    let data = Record {
+        items: [stdout, stderr, boolean(ignore_errors), number(group_indent.to_f64()), number(0.0), counts, timers],
+    }
+    let console_obj = vm.offline_object("Console", move data, line)?
+    for method in console_methods() {
+        let bound = Value { kind: Kind.Builtin, text: "offline.console.$method", index: console_obj.index, scope: 1 }
+        vm.heap[console_obj.index].properties.push(Property { name: method.clone(), value: bound, enumerable: false })
+    }
+    console_obj
+}
+
+priv fn Machine.console_emit(mut vm: Machine, p: Program, instance: Option<Value>, err_stream: bool, text: str, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let clean = if text.contains(UNIT_PREFIX) {
+        vm.spend_steps(text.len(), line)?
+        console_text(text)
+    } else { text.clone() }
+    if instance is .None {
+        vm.charge(clean.len() + 24, line)?
+        vm.retained += clean.len() + 24
+        vm.logs.push(clean)
+        return
+    }
+    let .Some(obj) = instance else { return }
+    let id = obj.index
+    let indent_size = vm.heap[id].items[3].number.to_u64()
+    let depth = vm.heap[id].items[4].number.to_u64()
+    let formatted = if depth > 0 && indent_size > 0 && !clean.is_empty() {
+        let pad = repeat_str(" ", depth * indent_size)
+        let lines = clean.split("\n")
+        vm.charge(pad.len() * lines.len() + clean.len() + 16, line)?
+        let prefixed: Vec<str> = []
+        for ln in lines { prefixed.push("$pad$ln") }
+        std.text.join(prefixed, "\n")
+    } else { clean }
+    let payload = "$formatted\n"
+    vm.charge(payload.len() + 16, line)?
+    let stream = vm.heap[id].items[if err_stream { 1u64 } else { 0u64 }].clone()
+    let ignore_errors = vm.heap[id].items[2].truth()
+    try {
+        let write_fn = vm.read_member(p, stream, "write", line)?
+        if !write_fn.host_callable() {
+            fail vm.node_error(line, "ERR_CONSOLE_WRITABLE_STREAM", "Console stream write is not callable")?
+        }
+        let _ = vm.call(p, write_fn, [string(payload)], line, false, stream)?
+    } catch {
+        issue => {
+            if ignore_errors && issue.thrown { return }
+            fail issue
+        },
+    }
+}
+
+priv fn Machine.console_inspect_safe(mut vm: Machine, p: Program, value: Value, max_depth: u64, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.String { return value.text.clone() }
+    let opts_data = Record {}
+    opts_data.append_field("depth", number(max_depth.to_f64()))
+    opts_data.append_field("colors", boolean(false))
+    let opts = vm.record(Kind.Object, move opts_data, line)?
+    try { vm.node_inspect(p, [value.clone(), opts], line)?.text } catch {
+        Issue { message: "Unsupported util.inspect value", .. } => vm.render(value),
+        Issue { message: "Unsupported long util.inspect array", .. } => vm.render(value),
+        e => fail e,
+    }
+}
+
+priv fn Machine.console_cell(mut vm: Machine, p: Program, value: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let raw = if value.kind == Kind.Undefined { "" }
+        else if value.kind == Kind.String { vm.console_inspect_safe(p, value, 2, line)? }
+        else { vm.console_inspect_safe(p, value, 2, line)? }
+    // Keep table cells single-line just like Node's console.table.
+    if raw.contains("\n") { return raw.replace("\n", " ") }
+    raw
+}
+
+priv fn Machine.console_cell_quoted(mut vm: Machine, p: Program, value: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let opts_data = Record {}
+    opts_data.append_field("depth", number(2.0))
+    opts_data.append_field("colors", boolean(false))
+    let opts = vm.record(Kind.Object, move opts_data, line)?
+    let raw = try { vm.node_inspect(p, [value.clone(), opts], line)?.text } catch {
+        Issue { message: "Unsupported util.inspect value", .. } => vm.render(value),
+        Issue { message: "Unsupported long util.inspect array", .. } => vm.render(value),
+        e => fail e,
+    }
+    if raw.contains("\n") { return raw.replace("\n", " ") }
+    raw
+}
+
+priv fn Machine.console_table(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { return "undefined" }
+    let data = args[0].clone()
+    if !(data.kind is .Array | .Object) {
+        return vm.util_format_string(p, [data], line)?
+    }
+    let row_labels: Vec<str> = []
+    let row_values: Vec<Value> = []
+    if data.kind == Kind.Array {
+        let count = vm.heap[data.index].items.len()
+        if count > 500 { fail Issue { line, message: "console.table row limit exceeded" } }
+        vm.spend_steps(count, line)?
+        for i in 0..count {
+            let item = vm.heap[data.index].items[i].clone()
+            if item.hole() { continue }
+            row_labels.push("$i")
+            row_values.push(item)
+        }
+    } else {
+        let keys = vm.object_api("Object.keys", [data.clone()], line)?
+        let count = vm.heap[keys.index].items.len()
+        if count > 500 { fail Issue { line, message: "console.table row limit exceeded" } }
+        vm.spend_steps(count, line)?
+        for i in 0..count {
+            let k = vm.heap[keys.index].items[i].text.clone()
+            let v = vm.read_member(p, data, k, line)?
+            row_labels.push(k)
+            row_values.push(v)
+        }
+    }
+    if row_labels.is_empty() {
+        return vm.console_cell_quoted(p, data, line)?
+    }
+    let has_filter = args.len() > 1 && args[1].kind == Kind.Array
+    let columns: Vec<str> = []
+    if has_filter {
+        let count = vm.heap[args[1].index].items.len()
+        if count > 100 { fail Issue { line, message: "console.table column limit exceeded" } }
+        vm.spend_steps(count, line)?
+        for i in 0..count {
+            let col = vm.heap[args[1].index].items[i].clone()
+            if col.hole() { continue }
+            let name = vm.web_string(p, col, line, false)?
+            if !columns.contains(name) { columns.push(name) }
+        }
+    } else {
+        let saw_primitive = false
+        for r in 0..row_values.len() {
+            let rv = row_values[r].clone()
+            if rv.kind == Kind.Array {
+                let len = vm.heap[rv.index].items.len()
+                if len > 100 { fail Issue { line, message: "console.table column limit exceeded" } }
+                for j in 0..len {
+                    if vm.heap[rv.index].items[j].hole() { continue }
+                    let key = "$j"
+                    if !columns.contains(key) { columns.push(key) }
+                }
+            } else if rv.kind == Kind.Object {
+                let keys = vm.object_api("Object.keys", [rv], line)?
+                let len = vm.heap[keys.index].items.len()
+                if len > 100 { fail Issue { line, message: "console.table column limit exceeded" } }
+                for j in 0..len {
+                    let key = vm.heap[keys.index].items[j].text.clone()
+                    if !columns.contains(key) { columns.push(key) }
+                }
+            } else {
+                saw_primitive = true
+            }
+        }
+        if saw_primitive && !columns.contains("Values") {
+            columns.push("Values")
+        }
+    }
+    if columns.is_empty() {
+        return vm.console_cell_quoted(p, data, line)?
+    }
+    // Build formatted cells matrix: row x col.
+    let col_widths: Vec<u64> = []
+    let idx_width = display_width("(index)")
+    for label in row_labels {
+        let w = display_width(label)
+        if w > idx_width { idx_width = w }
+    }
+    for col in columns { col_widths.push(display_width(col)) }
+    let matrix: Vec<Vec<str>> = []
+    for r in 0..row_values.len() {
+        let rv = row_values[r].clone()
+        let cells: Vec<str> = []
+        let is_container = rv.kind is .Array | .Object
+        for c in 0..columns.len() {
+            let col = columns[c].clone()
+            let text = if !is_container {
+                if col == "Values" && !has_filter { vm.console_cell_quoted(p, rv, line)? } else { "" }
+            } else if rv.kind == Kind.Array {
+                if property_index(col) is .Some(idx) && idx < vm.heap[rv.index].items.len() && !vm.heap[rv.index].items[idx].hole() {
+                    let cell_val = vm.heap[rv.index].items[idx].clone()
+                    vm.console_cell_quoted(p, cell_val, line)?
+                } else if vm.heap[rv.index].property(col).is_some() {
+                    let cell_val = vm.read_member(p, rv, col, line)?
+                    vm.console_cell_quoted(p, cell_val, line)?
+                } else { "" }
+            } else if vm.object_api("Object.hasOwn", [rv.clone(), string(col)], line)?.truth() {
+                let cell_val = vm.read_member(p, rv, col, line)?
+                vm.console_cell_quoted(p, cell_val, line)?
+            } else { "" }
+            let w = display_width(text)
+            if w > col_widths[c] { col_widths[c] = w }
+            cells.push(text)
+        }
+        matrix.push(move cells)
+    }
+    // Render Node-style box table.
+    let top_parts: Vec<str> = [repeat_str("─", idx_width + 2)]
+    let mid_parts: Vec<str> = [repeat_str("─", idx_width + 2)]
+    let bot_parts: Vec<str> = [repeat_str("─", idx_width + 2)]
+    let hdr_parts: Vec<str> = [" ${pad_right("(index)", idx_width)} "]
+    for c in 0..columns.len() {
+        let w = col_widths[c]
+        top_parts.push(repeat_str("─", w + 2))
+        mid_parts.push(repeat_str("─", w + 2))
+        bot_parts.push(repeat_str("─", w + 2))
+        hdr_parts.push(" ${pad_right(columns[c], w)} ")
+    }
+    let out_lines: Vec<str> = [
+        "┌${std.text.join(top_parts, "┬")}┐",
+        "│${std.text.join(hdr_parts, "│")}│",
+        "├${std.text.join(mid_parts, "┼")}┤",
+    ]
+    for r in 0..row_labels.len() {
+        let row_is_num = property_index(row_labels[r]).is_some()
+        let idx_cell = if row_is_num { pad_left(row_labels[r], idx_width) } else { pad_right(row_labels[r], idx_width) }
+        let parts: Vec<str> = [" $idx_cell "]
+        for c in 0..columns.len() {
+            let cell = matrix[r][c].clone()
+            let w = col_widths[c]
+            parts.push(" ${pad_right(cell, w)} ")
+        }
+        out_lines.push("│${std.text.join(parts, "│")}│")
+    }
+    out_lines.push("└${std.text.join(bot_parts, "┴")}┘")
+    let table = std.text.join(out_lines, "\n")
+    vm.charge(table.len() + 32, line)?
+    table
+}
+
+priv fn Machine.console_label(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || args[0].kind == Kind.Undefined { return "default" }
+    vm.web_string(p, args[0], line, false)?
+}
+
+fn Machine.console_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let prefix = "offline.console."
+    let method = target.text[prefix.len()..target.text.len()].clone()
+    let instance: Option<Value> = if target.scope == 1 {
+        .Some(Value { kind: Kind.Object, text: "offline.Console", index: target.index })
+    } else if base.kind == Kind.Object && base.text == "offline.Console" {
+        .Some(base.clone())
+    } else { .None }
+    match method {
+        "log" | "info" | "debug" => {
+            let text = vm.util_format_string(p, args, line)?
+            vm.console_emit(p, instance, false, text, line)?
+        },
+        "warn" | "error" => {
+            let text = vm.util_format_string(p, args, line)?
+            vm.console_emit(p, instance, true, text, line)?
+        },
+        "dir" => {
+            let text = if args.is_empty() { "undefined" } else {
+                let depth = 2u64
+                if args.len() > 1 && args[1].kind == Kind.Object {
+                    let d = vm.member(args[1], "depth", line)?
+                    if d.kind == Kind.Number && d.number >= 0.0 && d.number <= 8.0 && d.number.trunc() == d.number {
+                        depth = d.number.to_u64()
+                    } else if d.kind == Kind.Null {
+                        depth = 8u64
+                    }
+                }
+                vm.console_inspect_safe(p, args[0], depth, line)?
+            }
+            vm.console_emit(p, instance, false, text, line)?
+        },
+        "table" => {
+            let text = vm.console_table(p, args, line)?
+            vm.console_emit(p, instance, false, text, line)?
+        },
+        "trace" => {
+            let detail = if args.is_empty() { "" } else { ": ${vm.util_format_string(p, args, line)?}" }
+            vm.console_emit(p, instance, true, "Trace$detail\n    at line $line", line)?
+        },
+        "assert" => {
+            if args.is_empty() || !args[0].truth() {
+                let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+                let msg = if rest.is_empty() { "Assertion failed" } else { "Assertion failed: ${vm.util_format_string(p, rest, line)?}" }
+                vm.console_emit(p, instance, true, msg, line)?
+            }
+        },
+        "count" => {
+            let label = vm.console_label(p, args, line)?
+            let next = 1.0
+            if instance is .Some(obj) {
+                let counts_id = vm.heap[obj.index].items[5].index
+                if vm.heap[counts_id].property(label) is .Some(i) {
+                    next = vm.heap[counts_id].properties[i].value.number + 1.0
+                }
+                vm.heap[counts_id].set_field(label, number(next))
+            }
+            vm.console_emit(p, instance, false, "$label: ${number_text(next)}", line)?
+        },
+        "countReset" => {
+            let label = vm.console_label(p, args, line)?
+            if instance is .Some(obj) {
+                let counts_id = vm.heap[obj.index].items[5].index
+                if vm.heap[counts_id].property(label) is .Some(i) {
+                    vm.heap[counts_id].properties[i].value = number(0.0)
+                } else {
+                    vm.console_emit(p, instance, true, "Count for '$label' does not exist", line)?
+                }
+            }
+        },
+        "time" => {
+            let label = vm.console_label(p, args, line)?
+            if instance is .Some(obj) {
+                let timers_id = vm.heap[obj.index].items[6].index
+                if vm.heap[timers_id].property(label).is_some() {
+                    vm.console_emit(p, instance, true, "Label '$label' already exists for console.time()", line)?
+                } else {
+                    vm.heap[timers_id].set_field(label, number(std.perf.now_ns().to_f64()))
+                }
+            }
+        },
+        "timeEnd" | "timeLog" => {
+            let label = vm.console_label(p, args, line)?
+            if instance is .Some(obj) {
+                let timers_id = vm.heap[obj.index].items[6].index
+                if vm.heap[timers_id].property(label) is .Some(i) {
+                    let started = vm.heap[timers_id].properties[i].value.number
+                    let elapsed = (std.perf.now_ns().to_f64() - started) / 1000000.0
+                    if elapsed < 0.0 { elapsed = 0.0 }
+                    if method == "timeEnd" {
+                        let _ = vm.heap[timers_id].properties.remove(i) ?? Property { name: "", value: Value {} }
+                    }
+                    let extra = if method == "timeLog" && args.len() > 1 {
+                        " ${vm.util_format_string(p, args.slice(1, args.len()), line)?}"
+                    } else { "" }
+                    vm.console_emit(p, instance, false, "$label: ${std.text.fmt_f64_fixed(elapsed, 3)}ms$extra", line)?
+                } else {
+                    vm.console_emit(p, instance, true, "Timer '$label' does not exist", line)?
+                }
+            }
+        },
+        "group" | "groupCollapsed" => {
+            if !args.is_empty() {
+                let text = vm.util_format_string(p, args, line)?
+                vm.console_emit(p, instance, false, text, line)?
+            }
+            if instance is .Some(obj) {
+                let cur = vm.heap[obj.index].items[4].number
+                if cur < 64.0 { vm.heap[obj.index].items[4] = number(cur + 1.0) }
+            }
+        },
+        "groupEnd" => {
+            if instance is .Some(obj) {
+                let cur = vm.heap[obj.index].items[4].number
+                if cur > 0.0 { vm.heap[obj.index].items[4] = number(cur - 1.0) }
+            }
+        },
+        "clear" => {},
+        _ => fail vm.node_error(line, "", "Unsupported console method '$method'")?,
+    }
+    Value {}
+}

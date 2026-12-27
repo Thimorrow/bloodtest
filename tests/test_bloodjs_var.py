@@ -112,11 +112,60 @@ class HoistedVariables(unittest.TestCase):
             if failed:
                 self.assertIn("one binding", report["errors"][0])
 
+    def test_patterns_are_hoisted_but_initializers_run_in_order(self):
+        source = """
+            var [x] = [1];
+            function values() {
+                const read = () => x;
+                console.log(read(), typeof tail);
+                if (false) { var [never] = [10]; }
+                if (true) {
+                    var {n: [x, y = x + 1], ...tail} = {n: [3], a: 5};
+                }
+                for (var [a, b] of [[6, 7], [8, 9]]) { x += a; }
+                console.log(read(), y, tail.a, a, b, never);
+            }
+            values();
+            console.log(x);
+        """
+        expected = "undefined undefined\n17 4 5 8 9 undefined\n1\n"
+        (self.root / "entry.mjs").write_text(source)
+        self.assertEqual(self.cli(ROOT / "bloodjs", "entry.mjs"), expected)
+        self.cli(ROOT / "bloodpack", "entry.mjs", "-o", "packed.mjs")
+        node = shutil.which("node")
+        if node:
+            for entry in ("entry.mjs", "packed.mjs"):
+                self.assertEqual(self.cli(node, entry), expected)
+
+    def test_repeated_var_shares_one_live_binding(self):
+        source = """
+            var x = 1; var x = 2;
+            function f() {
+                const read = () => y;
+                var y = x, y = read() + 1, z = y;
+                if (true) { var y = y + 1; }
+                var y;
+                return [read(), z];
+            }
+            console.log(x, f().join(","));
+        """
+        entry = self.root / "entry.mjs"
+        entry.write_text(source)
+        expected = "2 4,3\n"
+        for tool in ("bloodjs", "bloodrun"):
+            self.assertEqual(self.cli(ROOT / tool, entry), expected)
+        bundle = self.root / "bundle.mjs"
+        self.cli(ROOT / "bloodpack", entry, "-o", bundle)
+        if node := shutil.which("node"):
+            for path in (entry, bundle):
+                self.assertEqual(self.cli(node, path), expected)
+
     def test_invalid_or_unsupported_vars_cannot_become_lexical(self):
         for source in ["if (true) { let x; { var x = 1; } }", "let x; if (false) var x;",
                        "for (let i = 0; i < 1; i++) { var i; }",
                        "const f = () => { const x = 1; try { var x; } finally {} };",
-                       "var [x] = [1];", "var x = 1; var x = 2;",
+                       "let x; var [x] = [1];", "var x = 1; var x = 2; let x;",
+                       "var x; const x = 2; var x;",
                        "function f(x) { var x; }"]:
             with self.subTest(source=source):
                 error = self.cli(ROOT / "bloodjs", "-e", source, status=1)

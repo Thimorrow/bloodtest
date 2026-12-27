@@ -1,0 +1,525 @@
+namespace bloodjs
+
+// The CommonJS export is the constructor itself. All ESM bindings in this
+// VM share its identity, prototype, and static properties.
+fn Machine.events_module(mut vm: Machine, line: u64 = 0) -> Value fails { Issue } {
+    if vm.event_emitter.kind == Kind.Class { return vm.event_emitter.clone() }
+    let ctor = vm.record(Kind.Class, Record { items: [Value {}, Value {}, string("EventEmitter"), Value {}] }, line)?
+    ctor.text = "node.EventEmitter"
+    let proto = vm.record(Kind.Object, Record {}, line)?
+    proto.text = "prototype"
+    proto.scope = ctor.index
+    vm.heap[ctor.index].items[3] = proto.clone()
+    vm.define_data(ctor, "EventEmitter", ctor, line)?
+    vm.define_data(ctor, "defaultMaxListeners", number(10.0), line)?
+    vm.define_data(ctor, "listenerCount", builtin("node.events.staticCount"), line)?
+    vm.define_data(ctor, "addAbortListener", builtin("node.events.addAbortListener"), line)?
+    vm.define_data(ctor, "getMaxListeners", builtin("node.events.getMaxListeners"), line)?
+    vm.define_data(ctor, "setMaxListeners", builtin("node.events.setMaxListeners"), line)?
+    vm.define_data(ctor, "call", builtin("node.events.call"), line, false)?
+    vm.define_data(ctor, "apply", builtin("node.events.apply"), line, false)?
+    vm.define_data(proto, "constructor", ctor, line, false)?
+    vm.define_data(proto, "getMaxListeners", builtin("node.events.protoGetMaxListeners"), line, false)?
+    vm.define_data(proto, "setMaxListeners", builtin("node.events.protoSetMaxListeners"), line, false)?
+    for name in ["on", "addListener", "once", "prependListener", "prependOnceListener", "off", "removeListener", "emit", "listenerCount", "listeners", "eventNames"] {
+        let method = match name {
+            "addListener" => "on",
+            "removeListener" => "off",
+            _ => name.clone(),
+        }
+        vm.define_data(proto, name, builtin("node.events.$method"), line, false)?
+    }
+    if vm.prior_heap > 0 { vm.escaped = true }
+    vm.event_emitter = ctor.clone()
+    ctor
+}
+
+// A private slot preserves the receiver's own prototype, subclass fields
+// and user-defined properties, even for an event named "__proto__".
+fn Machine.init_emitter(mut vm: Machine, receiver: Value, args: Vec<Value>, line: u64) fails { Issue } {
+    if receiver.kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")? }
+    if !args.is_empty() && !args[0].nullish() && !(args[0].kind == Kind.Object && vm.heap[args[0].index].properties.is_empty()) {
+        fail Issue { line, message: "Unsupported EventEmitter options" }
+    }
+    if vm.private_slot(receiver, "node.events").is_none() {
+        let table = vm.dictionary(Record {}, line)?
+        vm.add_private(receiver, "node.events", table, line)?
+    }
+}
+
+priv fn Machine.listener_table(vm: Machine, emitter: Value) -> Option<u64> {
+    let .Some(slot) = vm.private_slot(emitter, "node.events") else { return .None }
+    .Some(vm.heap[slot.0].properties[slot.1].value.index)
+}
+
+priv fn Machine.listener_list(vm: Machine, emitter: Value, key: str) -> Option<u64> {
+    let table = vm.listener_table(emitter) ?? return .None
+    let .Some(at) = vm.heap[table].property(key) else { return .None }
+    .Some(vm.heap[table].properties[at].value.index)
+}
+
+// Normal listeners are stored directly. A once registration has its own
+// identity even when the same callback is registered multiple times.
+priv fn Machine.listener(vm: Machine, entry: Value) -> Value {
+    if entry.kind == Kind.Builtin && entry.text == "node.events.wrapper" { return vm.heap[entry.index].items[0].clone() }
+    entry.clone()
+}
+
+priv fn Machine.unhandled_event(mut vm: Machine, args: Vec<Value>, line: u64) -> Issue fails { Issue } {
+    let error = if args.is_empty() { Value {} } else { args[0].clone() }
+    if vm.instance_of(error, builtin("Error"), line)?.truth() {
+        return Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
+    }
+    vm.charge(96 + error.text.len(), line)?
+    let detail = if error.kind == Kind.String { "'${error.text}'" } else { vm.render(error) }
+    let issue = vm.node_error(line, "ERR_UNHANDLED_ERROR", "Unhandled error. ($detail)", "Error")?
+    if issue.value is .Some(wrapped) { vm.heap[wrapped.scope - 1].append_field("context", error) }
+    issue
+}
+
+priv fn Machine.remove_listener(mut vm: Machine, p: Program, emitter: Value, event: Value, list: u64, target: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let size = vm.heap[list].items.len()
+    // Node removes the last matching registration. When once fires, remove
+    // only its own wrapper, never another registration of the same function.
+    for i in 0..size {
+        vm.tick(line)?
+        let at = size - 1 - i
+        let entry = vm.heap[list].items[at].clone()
+        let callback = vm.listener(entry)
+        if !entry.same(target, true) && !callback.same(target, true) { continue }
+        vm.spend_steps(i, line)?
+        let _ = vm.heap[list].items.remove(at) ?? fail Issue { line, message: "Invalid listener index" }
+        if size == 1 {
+            let table = vm.listener_table(emitter) ?? fail Issue { line, message: "Missing event table" }
+            let ref = Reference { receiver: .Some(Value { kind: Kind.Object, index: table }), name: event.property_key(line)? }
+            let _ = vm.delete_property(ref, line)?
+        }
+        if vm.listener_list(emitter, "removeListener").is_some() {
+            // Node 24 unwraps the sole entry but passes the removal target
+            // for a multi-listener array, including a firing once wrapper.
+            let removed = if size == 1 { callback } else { target.clone() }
+            let _ = vm.emit_event(p, emitter, "removeListener", [event.clone(), removed], line)?
+        }
+        break
+    }
+}
+
+fn Machine.emit_event(mut vm: Machine, p: Program, emitter: Value, key: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let list = vm.listener_list(emitter, key) ?? std.u64.MAX
+    if list == std.u64.MAX || vm.heap[list].items.is_empty() {
+        if key == "error" { fail vm.unhandled_event(args, line)? }
+        return boolean(false)
+    }
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    // Snapshot membership, but share the fired flag across nested emissions.
+    let count = vm.heap[list].items.len()
+    vm.charge(64 * count, line)?
+    vm.spend_steps(count, line)?
+    let snapshot = vm.heap[list].items.clone()
+    for callback in snapshot {
+        let _ = vm.call(p, callback, args, line, false, emitter)?
+    }
+    boolean(true)
+}
+
+// Legacy wrappers forward events using source.on("data", this.emit.bind(this, "data"))
+// or delegate to Stream.prototype.pipe.call(this, dest).
+fn event_method(value: Value) -> bool {
+    value.kind == Kind.Builtin && (value.text is "node.events.emit" | "node.events.on" | "node.events.once" |
+        "node.events.off" | "node.stream.pipe")
+}
+
+priv fn Machine.forward_event(mut vm: Machine, p: Program, method: Value, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(152) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    let step = if vm.large { 2u64 } else { 8u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    if target.text == "node.events.method.bound" {
+        let saved = vm.heap[target.index].items
+        vm.charge(64 * (saved.len() + args.len()), line)?
+        let callback = saved[0].clone()
+        let owner = saved[1].clone()
+        let values = saved.slice(2, saved.len())
+        for arg in args { values.push(arg.clone()) }
+        return vm.call(p, callback, values, line, false, owner)?
+    }
+    if !event_method(method) { fail vm.node_error(line, "", "Expected an event method")? }
+    let owner = if args.is_empty() { Value {} } else { args[0].clone() }
+    if target.text == "node.events.method.bind" {
+        let data = Record { items: [method.clone(), owner] }
+        if args.len() > 1 { for i in 1..args.len() { data.items.push(args[i].clone()) } }
+        let state = vm.record(Kind.Object, move data, line)?
+        return Value { kind: Kind.Builtin, text: "node.events.method.bound", index: state.index }
+    }
+    let values: Vec<Value> = []
+    if args.len() > 1 {
+        if target.text == "node.events.method.call" {
+            vm.charge(64 * args.len(), line)?
+            values = args.slice(1, args.len())
+        } else if !args[1].nullish() {
+            if args[1].kind != Kind.Array { fail Issue { line, message: "Expected an array of event arguments" } }
+            vm.charge(64 * vm.heap[args[1].index].items.len(), line)?
+            values = vm.heap[args[1].index].items.clone()
+        }
+    }
+    vm.call(p, method, values, line, false, owner)?
+}
+
+fn Machine.add_abort_listener(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let signal = args.get_cloned(0) ?? Value {}
+    let listener = args.get_cloned(1) ?? Value {}
+    if signal.kind != Kind.AbortSignal {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"signal\" argument must be an instance of AbortSignal")?
+    }
+    if !listener.host_callable() {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"listener\" argument must be of type function")?
+    }
+    let dispose_sym = protocol_symbol("dispose") ?? fail Issue { line, message: "Missing Symbol.dispose" }
+    let dispose_key = dispose_sym.property_key(line)?
+    let disposable = vm.record(Kind.Object, Record {}, line)?
+    if vm.targets[signal.scope].aborted {
+        vm.start_host_jobs(line)?
+        let job = vm.record(Kind.Object, Record { items: [listener.clone()] }, line)?
+        let _ = vm.bun_timer(p, "bun.queueMicrotask", [Value { kind: Kind.Builtin, text: "promise.callback", index: job.index, scope: vm.async_context }], line)?
+        vm.define_data(disposable, dispose_key, builtin("node.events.disposeNoop"), line, false)?
+        return disposable
+    }
+    let opts = vm.record(Kind.Object, Record {}, line)?
+    vm.define_data(opts, "once", boolean(true), line)?
+    let _ = vm.event_method(p, signal, "EventTarget.prototype.addEventListener", [string("abort"), listener.clone(), opts], line)?
+    let state = vm.record(Kind.Object, Record { items: [signal.clone(), listener.clone()] }, line)?
+    let dispose_fn = Value { kind: Kind.Builtin, text: "node.events.disposeAbort", index: state.index }
+    vm.define_data(disposable, dispose_key, dispose_fn, line, false)?
+    disposable
+}
+
+priv fn Machine.default_max_listeners(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let ctor = vm.events_module(line)?
+    let val = vm.member(ctor, "defaultMaxListeners", line)?
+    if val.kind == Kind.Number { val } else { number(10.0) }
+}
+
+priv fn Machine.validate_max_listeners(mut vm: Machine, n: Value, line: u64) -> f64 fails { Issue } {
+    if n.kind != Kind.Number {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"n\" argument must be of type number")?
+    }
+    if n.number.is_nan() || n.number < 0.0 {
+        fail vm.node_error(line, "ERR_OUT_OF_RANGE", "The value of \"n\" is out of range. It must be a non-negative number.", "RangeError")?
+    }
+    n.number
+}
+
+priv fn Machine.set_target_max_listeners(mut vm: Machine, target: Value, n: f64, line: u64) fails { Issue } {
+    if vm.listener_table(target).is_some() {
+        if target.index < vm.prior_heap { vm.escaped = true }
+        if vm.private_slot(target, "node.events.max") is .Some(slot) {
+            let holder = vm.heap[slot.0].properties[slot.1].value.index
+            vm.heap[holder].items[0] = number(n)
+        } else {
+            let holder = vm.record(Kind.Object, Record { items: [number(n)] }, line)?
+            vm.add_private(target, "node.events.max", holder, line)?
+        }
+        return
+    }
+    if target.kind is .EventTarget | .AbortSignal {
+        let ctor = vm.events_module(line)?
+        if ctor.index < vm.prior_heap { vm.escaped = true }
+        let key = "${target.kind.name()}:${target.scope}"
+        let table = if vm.private_slot(ctor, "node.events.targetMax") is .Some(slot) {
+            vm.heap[slot.0].properties[slot.1].value.clone()
+        } else {
+            let dict = vm.dictionary(Record {}, line)?
+            vm.add_private(ctor, "node.events.targetMax", dict, line)?
+            dict
+        }
+        vm.define_data(table, key, number(n), line)?
+        return
+    }
+    if target.nullish() {
+        fail vm.node_error(line, "", "Cannot read properties of ${target.display()}")?
+    }
+    fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"eventTarget\" argument must be an instance of EventTarget or EventEmitter")?
+}
+
+priv fn Machine.get_target_max_listeners(mut vm: Machine, target: Value, line: u64) -> Value fails { Issue } {
+    if vm.listener_table(target).is_some() {
+        if vm.private_slot(target, "node.events.max") is .Some(slot) {
+            let holder = vm.heap[slot.0].properties[slot.1].value.index
+            return vm.heap[holder].items[0].clone()
+        }
+        return vm.default_max_listeners(line)?
+    }
+    if target.kind is .EventTarget | .AbortSignal {
+        let ctor = vm.events_module(line)?
+        if vm.private_slot(ctor, "node.events.targetMax") is .Some(slot) {
+            let table = vm.heap[slot.0].properties[slot.1].value.index
+            let key = "${target.kind.name()}:${target.scope}"
+            if vm.heap[table].property(key) is .Some(at) {
+                return vm.heap[table].properties[at].value.clone()
+            }
+        }
+        return vm.default_max_listeners(line)?
+    }
+    fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"emitterOrTarget\" argument must be an instance of EventTarget or EventEmitter")?
+}
+
+fn Machine.emitter_call(mut vm: Machine, p: Program, receiver: Value, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text
+    if name == "node.events.addAbortListener" { return vm.add_abort_listener(p, args, line)? }
+    if name == "node.events.getMaxListeners" {
+        return vm.get_target_max_listeners(args.get_cloned(0) ?? Value {}, line)?
+    }
+    if name == "node.events.setMaxListeners" {
+        let n_val = if args.is_empty() || args[0].kind == Kind.Undefined { vm.default_max_listeners(line)? } else { args[0].clone() }
+        let n = vm.validate_max_listeners(n_val, line)?
+        if args.len() <= 1 {
+            let ctor = vm.events_module(line)?
+            vm.define_data(ctor, "defaultMaxListeners", number(n), line)?
+            return Value {}
+        }
+        for i in 1..args.len() {
+            vm.set_target_max_listeners(args[i].clone(), n, line)?
+        }
+        return Value {}
+    }
+    if name == "node.events.protoGetMaxListeners" {
+        if vm.listener_table(receiver).is_none() {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
+        }
+        return vm.get_target_max_listeners(receiver, line)?
+    }
+    if name == "node.events.protoSetMaxListeners" {
+        if vm.listener_table(receiver).is_none() {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
+        }
+        let n = vm.validate_max_listeners(args.get_cloned(0) ?? Value {}, line)?
+        vm.set_target_max_listeners(receiver, n, line)?
+        return receiver.clone()
+    }
+    if name == "node.events.disposeNoop" { return Value {} }
+    if name == "node.events.disposeAbort" {
+        let index = target.index
+        if vm.heap[index].items.is_empty() { return Value {} }
+        let signal = vm.heap[index].items[0].clone()
+        let listener = vm.heap[index].items[1].clone()
+        vm.heap[index].items.clear()
+        let _ = vm.event_method(p, signal, "EventTarget.prototype.removeEventListener", [string("abort"), listener], line)?
+        return Value {}
+    }
+    if name.starts_with("node.events.method.") { return vm.forward_event(p, receiver, target, args, line)? }
+    if name == "node.events.wrapper" {
+        let index = target.index
+        if vm.heap[index].items[1].truth() { return Value {} }
+        vm.heap[index].items[1] = boolean(true)
+        let callback = vm.heap[index].items[0].clone()
+        let owner = vm.heap[index].items[2].clone()
+        let event = vm.heap[index].items[3].clone()
+        vm.remove_listener(p, owner, event, target.scope, target, line)?
+        return vm.call(p, callback, args, line, false, owner)?
+    }
+    if name is "node.events.call" | "node.events.apply" {
+        if args.is_empty() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")? }
+        let options: Vec<Value> = []
+        if args.len() > 1 && !args[1].nullish() {
+            if name == "node.events.call" { options.push(args[1].clone()) }
+            else if args[1].kind == Kind.Object && args[1].text == "arguments" {
+                if vm.member(args[1], "length", line)?.numeric(line)? >= 1.0 {
+                    options.push(vm.read_member(p, args[1], "0", line)?)
+                }
+            }
+            else if args[1].kind != Kind.Array { fail Issue { line, message: "Expected EventEmitter.apply arguments" } }
+            else if !vm.heap[args[1].index].items.is_empty() { options.push(vm.heap[args[1].index].items[0].clone()) }
+        }
+        vm.init_emitter(args[0], options, line)?
+        return Value {}
+    }
+    let shared = name == "node.events.staticCount"
+    let emitter = if shared && !args.is_empty() { args[0].clone() } else { receiver.clone() }
+    let table = vm.listener_table(emitter) ?? fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
+    if name == "node.events.eventNames" {
+        return vm.descriptor_api(p, "Reflect.ownKeys", [Value { kind: Kind.Object, index: table }], line)?
+    }
+    let first = if shared { 1u64 } else { 0u64 }
+    let event = if args.len() > first { args[first].clone() } else { Value {} }
+    vm.spend_steps(event.text.len() + 1, line)?
+    let key = event.property_key(line)?
+    if name == "node.events.emit" {
+        vm.charge(64 * args.len(), line)?
+        let values = args.slice(std.num.min(1, args.len()), args.len())
+        return vm.emit_event(p, emitter, key, values, line)?
+    }
+    let listener = if args.len() > 1 { args[1].clone() } else { Value {} }
+    if name == "node.events.listeners" {
+        let list = vm.listener_list(emitter, key) ?? return vm.data_array(0, line)?
+        let count = vm.heap[list].items.len()
+        vm.spend_steps(count, line)?
+        let result = vm.data_array(count, line)?
+        for i in 0..count {
+            let item = vm.listener(vm.heap[list].items[i])
+            vm.heap[result.index].items.push(move item)
+        }
+        return result
+    }
+    if shared || name == "node.events.listenerCount" {
+        let list = vm.listener_list(emitter, key) ?? return number(0.0)
+        if shared || listener.nullish() { return number(vm.heap[list].items.len().to_f64()) }
+        vm.spend_steps(vm.heap[list].items.len(), line)?
+        let count = 0u64
+        for entry in vm.heap[list].items {
+            if entry.same(listener, true) || vm.listener(entry).same(listener, true) { count += 1 }
+        }
+        return number(count.to_f64())
+    }
+    if !listener.callable() && !(listener.kind == Kind.Builtin && !host_object(listener.text)) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"listener\" argument must be of type function")?
+    }
+    if name == "node.events.off" {
+        if vm.listener_list(emitter, key) is .Some(list) {
+            vm.remove_listener(p, emitter, event, list, listener, line)?
+        }
+        return emitter
+    }
+    if vm.listener_list(emitter, "newListener").is_some() {
+        let _ = vm.emit_event(p, emitter, "newListener", [event.clone(), vm.listener(listener)], line)?
+    }
+    // A listener installed from a test callback can outlive that callback.
+    if emitter.index < vm.prior_heap { vm.escaped = true }
+    let list = if vm.listener_list(emitter, key) is .Some(existing) { existing } else {
+        vm.charge(96 + key.len(), line)?
+        let array = vm.record(Kind.Array, Record {}, line)?
+        let index = array.index
+        vm.heap[table].append_field(key, move array)
+        index
+    }
+    let entry = if name is "node.events.once" | "node.events.prependOnceListener" {
+        let state = vm.record(Kind.Object, Record { items: [listener, boolean(false), emitter.clone(), event] }, line)?
+        Value { kind: Kind.Builtin, text: "node.events.wrapper", index: state.index, scope: list }
+    } else { listener }
+    let op = if name is "node.events.prependListener" | "node.events.prependOnceListener" { "unshift" } else { "push" }
+    let _ = vm.array_change(Value { kind: Kind.Array, index: list }, op, [entry], line)?
+    emitter
+}
+
+test "add_abort_listener validates args, disposes live listeners, and queues microtask when aborted" {
+    provide { std.sys.Host } {
+        let p = parse_file("var hits = 0; function onAbort() { hits += 1; }", true)?
+        let vm = Machine {}
+        vm.run(p)?
+        let on_abort = vm.read(1, "onAbort", 1)?
+        let ac = vm.event_construct(p, "AbortController", [], 1)?
+        let sig = vm.event_member(ac, "signal", 1)?
+        let et = vm.event_construct(p, "EventTarget", [], 1)?
+
+        let empty_args: Vec<Value> = []
+        let bad_cases: Vec<Vec<Value>> = [empty_args, [Value { kind: Kind.Null }, on_abort.clone()], [et, on_abort.clone()], [sig.clone(), number(123.0)], [sig.clone(), Value { kind: Kind.Null }]]
+        for bad in bad_cases {
+            let threw = false
+            try { let _ = vm.add_abort_listener(p, bad, 1)? } catch {
+                Issue { thrown: true, value: .Some(err), .. } => {
+                    assert(err.error_type == ErrorKind.Type)
+                    assert(vm.heap[err.scope - 1].properties[0].value.text == "ERR_INVALID_ARG_TYPE")
+                    threw = true
+                },
+                _ => assert(false),
+            }
+            assert(threw)
+        }
+
+        let dispose_sym = protocol_symbol("dispose") ?? Value {}
+        let dispose_key = dispose_sym.property_key(1)?
+
+        // Live signal: dispose removes listener before abort.
+        let d1 = vm.add_abort_listener(p, [sig.clone(), on_abort.clone()], 1)?
+        let f1 = vm.member(d1, dispose_key, 1)?
+        assert(f1.kind == Kind.Builtin)
+        let _ = vm.emitter_call(p, d1, f1.clone(), [], 1)?
+        let _ = vm.emitter_call(p, d1, f1, [], 1)?
+        vm.abort_signal(p, sig, [], 1)?
+        assert(vm.read(1, "hits", 1)?.number == 0.0)
+
+        // Live signal: fires once on abort.
+        let ac2 = vm.event_construct(p, "AbortController", [], 1)?
+        let sig2 = vm.event_member(ac2, "signal", 1)?
+        let _ = vm.add_abort_listener(p, [sig2.clone(), on_abort.clone()], 1)?
+        vm.abort_signal(p, sig2, [], 1)?
+        assert(vm.read(1, "hits", 1)?.number == 1.0)
+
+        // Already-aborted signal: queues microtask, dispose is a no-op.
+        let d3 = vm.add_abort_listener(p, [sig2, on_abort], 1)?
+        let f3 = vm.member(d3, dispose_key, 1)?
+        assert(f3.text == "node.events.disposeNoop")
+        assert(vm.read(1, "hits", 1)?.number == 1.0)
+        vm.bun_drain(p, 1)?
+        assert(vm.read(1, "hits", 1)?.number == 2.0)
+    }
+}
+
+test "maxListeners static and prototype APIs match Node 24 semantics" {
+    provide { std.sys.Host } {
+        let p = parse_file("var _x = 0;", true)?
+        let vm = Machine {}
+        vm.run(p)?
+        let ctor = vm.events_module(1)?
+        assert(vm.member(ctor, "defaultMaxListeners", 1)?.number == 10.0)
+        let proto = vm.heap[ctor.index].items[3].clone()
+        let ee = vm.record(Kind.Object, Record { prototype: proto.index }, 1)?
+        vm.init_emitter(ee, [], 1)?
+        let get_static = builtin("node.events.getMaxListeners")
+        let set_static = builtin("node.events.setMaxListeners")
+        let get_proto = builtin("node.events.protoGetMaxListeners")
+        let set_proto = builtin("node.events.protoSetMaxListeners")
+        assert(vm.emitter_call(p, ctor, get_static.clone(), [ee.clone()], 1)?.number == 10.0)
+        assert(vm.emitter_call(p, ee, get_proto.clone(), [], 1)?.number == 10.0)
+        assert(vm.emitter_call(p, ctor, set_static.clone(), [number(5.0), ee.clone()], 1)?.kind == Kind.Undefined)
+        assert(vm.emitter_call(p, ctor, get_static.clone(), [ee.clone()], 1)?.number == 5.0)
+        assert(vm.emitter_call(p, ee, set_proto.clone(), [number(std.f64.INFINITY)], 1)?.same(ee, true))
+        assert(vm.emitter_call(p, ee, get_proto.clone(), [], 1)?.number.is_infinite())
+        // EventTarget support
+        let et = vm.event_construct(p, "EventTarget", [], 1)?
+        assert(vm.emitter_call(p, ctor, get_static.clone(), [et.clone()], 1)?.number == 10.0)
+        assert(vm.emitter_call(p, ctor, set_static.clone(), [number(7.0), et.clone()], 1)?.kind == Kind.Undefined)
+        assert(vm.emitter_call(p, ctor, get_static.clone(), [et], 1)?.number == 7.0)
+        // Global default update
+        assert(vm.emitter_call(p, ctor, set_static.clone(), [number(0.0)], 1)?.kind == Kind.Undefined)
+        assert(vm.member(ctor, "defaultMaxListeners", 1)?.number == 0.0)
+        let ee2 = vm.record(Kind.Object, Record { prototype: proto.index }, 1)?
+        vm.init_emitter(ee2, [], 1)?
+        assert(vm.emitter_call(p, ctor, get_static.clone(), [ee2], 1)?.number == 0.0)
+        // Does not pollute eventNames()
+        assert(vm.heap[vm.emitter_call(p, ee, builtin("node.events.eventNames"), [], 1)?.index].items.is_empty())
+        // Invalid n throws RangeError / TypeError
+        let threw_neg = false
+        try { let _ = vm.emitter_call(p, ctor, set_static.clone(), [number(-1.0), ee.clone()], 1)? } catch {
+            Issue { thrown: true, value: .Some(err), .. } => {
+                assert(err.error_type == ErrorKind.Range)
+                assert(vm.heap[err.scope - 1].properties[0].value.text == "ERR_OUT_OF_RANGE")
+                threw_neg = true
+            },
+            _ => assert(false),
+        }
+        assert(threw_neg)
+        let threw_str = false
+        try { let _ = vm.emitter_call(p, ctor, set_static, [string("5"), ee.clone()], 1)? } catch {
+            Issue { thrown: true, value: .Some(err), .. } => {
+                assert(err.error_type == ErrorKind.Type)
+                assert(vm.heap[err.scope - 1].properties[0].value.text == "ERR_INVALID_ARG_TYPE")
+                threw_str = true
+            },
+            _ => assert(false),
+        }
+        assert(threw_str)
+        let plain = vm.record(Kind.Object, Record {}, 1)?
+        let threw_plain = false
+        try { let _ = vm.emitter_call(p, ctor, get_static, [plain], 1)? } catch {
+            Issue { thrown: true, value: .Some(err), .. } => {
+                assert(err.error_type == ErrorKind.Type)
+                assert(vm.heap[err.scope - 1].properties[0].value.text == "ERR_INVALID_ARG_TYPE")
+                threw_plain = true
+            },
+            _ => assert(false),
+        }
+        assert(threw_plain)
+    }
+}

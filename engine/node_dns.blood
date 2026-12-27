@@ -1,0 +1,114 @@
+namespace bloodjs
+
+// Even a synchronous node:test callback can enqueue a lookup on nextTick.
+fn uses_dns(p: Program) -> bool {
+    for m in p.modules {
+        for imp in m.imports {
+            if imp.source is "dns" | "node:dns" | "dns/promises" | "node:dns/promises" { return true }
+        }
+    }
+    false
+}
+
+// The exported AI_* masks follow the target's netdb.h. No resolver is used.
+fn dns_hint(name: str) -> u64 {
+    match name {
+        "node.dns.ADDRCONFIG" => if std.os.macos() { 0x400 } else { 32 },
+        "node.dns.ALL" => if std.os.macos() { 0x100 } else { 16 },
+        "node.dns.V4MAPPED" => if std.os.macos() { 0x800 } else { 8 },
+        _ => 0,
+    }
+}
+
+priv fn Machine.dns_family(mut vm: Machine, family: Value, key: str, line: u64) fails { Issue } {
+    if family.kind != Kind.Number || !(family.number == 0.0 || family.number == 4.0 || family.number == 6.0) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "'$key' must be one of: 0, 4, 6")?
+    }
+}
+
+// Node validates the options even for a literal. Only 'all' changes its
+// result. The callback overload alone accepts the string family aliases.
+priv fn Machine.dns_options(mut vm: Machine, p: Program, options: Value, promise: bool, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if options.nullish() { return false }
+    if options.kind == Kind.Number {
+        vm.dns_family(options, "family", line)?
+        return false
+    }
+    if !options.object_like() || lookup_callback(options) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be of type object or integer")?
+    }
+    let all = false
+    for key in ["hints", "family", "all", "verbatim", "order"] {
+        if options.kind == Kind.Array && vm.heap[options.index].property(key).is_none() { continue }
+        // Presence check, validation and use are separate observable reads.
+        if vm.read_member(p, options, key, line)?.nullish() { continue }
+        let value = vm.read_member(p, options, key, line)?
+        if key == "hints" {
+            if value.kind != Kind.Number { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "options.hints must be a number")? }
+            let hints = js_bits(vm.read_member(p, options, key, line)?.numeric(line)?)
+            let allowed = dns_hint("node.dns.ADDRCONFIG") | dns_hint("node.dns.ALL") | dns_hint("node.dns.V4MAPPED")
+            if (hints & allowed) != hints { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid hints")? }
+        } else if key == "family" {
+            if !promise && value.kind == Kind.String && (value.text is "IPv4" | "IPv6") { continue }
+            let family = if promise { value } else { vm.read_member(p, options, key, line)? }
+            vm.dns_family(family, "options.family", line)?
+            let _ = vm.read_member(p, options, key, line)?
+        } else if key == "order" {
+            if value.kind != Kind.String || !(value.text is "verbatim" | "ipv4first" | "ipv6first") {
+                fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid options.order")?
+            }
+            let _ = vm.read_member(p, options, key, line)?
+        } else {
+            if value.kind != Kind.Boolean { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "options.$key must be a boolean")? }
+            let selected = vm.read_member(p, options, key, line)?
+            if key == "all" { all = selected.truth() }
+        }
+    }
+    all
+}
+
+priv fn lookup_callback(value: Value) -> bool {
+    value.callable() || (value.kind == Kind.Builtin && !host_object(value.text))
+}
+
+fn Machine.dns_lookup(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let promise = name == "node.dnsp.lookup"
+    let host = if args.is_empty() { Value {} } else { args[0].clone() }
+    if host.truth() && host.kind != Kind.String {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"hostname\" argument must be of type string")?
+    }
+    vm.spend_steps(host.text.len(), line)?
+    if host.text.contains("\0") {
+        fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The argument 'hostname' must be a string without null bytes")?
+    }
+    let options = if args.len() > 1 { args[1].clone() } else { Value {} }
+    let callback = Value {}
+    if !promise {
+        if lookup_callback(options) { callback = options; options = Value {} }
+        else if args.len() > 2 { callback = args[2].clone() }
+        if !lookup_callback(callback) { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be a function")? }
+    }
+    let all = vm.dns_options(p, options, promise, line)?
+    // Do not turn a host capability failure into a catchable DNS error.
+    let family = ip_family(host.text)
+    if family == 0 { fail Issue { line, message: "Offline dns.lookup only supports IP literals" } }
+    let result = if promise || all {
+        let data = Record {}
+        data.append_field("address", host)
+        data.append_field("family", number(family.to_f64()))
+        let entry = vm.record(Kind.Object, move data, line)?
+        if all { vm.record(Kind.Array, Record { items: [entry] }, line)? } else { entry }
+    } else { host }
+    if promise {
+        if !vm.bun.running { fail Issue { line, message: "dns.promises.lookup requires a running test or hook" } }
+        return vm.bun_promise(result, false, line)?
+    }
+    let job: Vec<Value> = [callback, Value { kind: Kind.Null }, result]
+    if !all { job.push(number(family.to_f64())) }
+    if vm.mocha.enabled { let _ = vm.mocha_timer("mocha.nextTick", job, line)? }
+    else {
+        if !vm.bun.running { fail Issue { line, message: "dns.lookup requires a running test or hook" } }
+        let _ = vm.bun_timer(p, "bun.nextTick", job, line)?
+    }
+    vm.record(Kind.Object, Record {}, line)?
+}

@@ -324,7 +324,7 @@ class PromiseCombinators(unittest.TestCase):
             test("budget", async () => {
                 try { await Promise.all(Array.from({length: 4097}, (_, i) => i)); } catch {}
             });
-            test("unsettled", async () => { new Promise(() => {}); });
+            test("unsettled", async () => { await new Promise(() => {}); });
             test("depth", async () => {
                 async function recur() { return recur(false && await 0); }
                 try { await recur(); } catch {}
@@ -338,7 +338,7 @@ class PromiseCombinators(unittest.TestCase):
         """, 1, 11, compare=False)
         for error, part in zip(errors, ["lost mock", "lost helper", "lost aggregate", "toBe",
                                         "separate job", "did not settle", "missingHost",
-                                        "Too many pending", "Unsettled",
+                                        "Too many pending", "did not settle",
                                         "recursion limit", "late handler"]):
             self.assertIn(part, error)
 

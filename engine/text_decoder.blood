@@ -1,0 +1,178 @@
+namespace bloodjs
+
+// Only the unfinished scalar and its continuation constraints cross calls.
+// No view into the caller's buffer survives decode().
+@derive(Copy)
+struct Utf8Decoder {
+    fatal: bool = false, ignore_bom: bool = false, seen: bool = false,
+    scalar: u32 = 0, remaining: u8 = 0, low: u8 = 0x80, high: u8 = 0xbf,
+}
+
+priv fn label_space(b: u8) -> bool { b is ' ' | '\t' | '\n' | '\r' | 12u8 }
+
+priv fn decoder_label(label: str) -> bool {
+    let start = 0u64
+    let end = label.len()
+    while start < end && label_space(label.byte(start)) { start += 1 }
+    while end > start && label_space(label.byte(end - 1)) { end -= 1 }
+    if end - start > 17 { return false }
+    std.text.ascii_lower_str(label[start..end].clone()) is "utf-8" | "utf8" | "unicode-1-1-utf-8" |
+        "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8"
+}
+
+priv fn Machine.decoder_flag(mut vm: Machine, p: Program, opts: Value, key: str, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if opts.nullish() { return false }
+    if !opts.object_like() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a TextDecoder options object")? }
+    if opts.kind is .Object | .Function | .Class { return vm.read_member(p, opts, key, line)?.truth() }
+    false
+}
+
+fn Machine.new_text_decoder(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !args.is_empty() && args[0].kind != Kind.Undefined {
+        if args[0].kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+        let supported = if args[0].kind == Kind.String {
+            vm.spend_steps(args[0].text.len(), line)?
+            decoder_label(args[0].text)
+        } else {
+            let label = vm.string_value(p, args[0], line)?
+            vm.spend_steps(label.text.len(), line)?
+            decoder_label(label.text)
+        }
+        if !supported {
+            fail vm.node_error(line, "ERR_ENCODING_NOT_SUPPORTED", "TextDecoder supports only UTF-8", "RangeError")?
+        }
+    }
+    let decoder = Utf8Decoder {}
+    if args.len() > 1 {
+        decoder.fatal = vm.decoder_flag(p, args[1], "fatal", line)?
+        decoder.ignore_bom = vm.decoder_flag(p, args[1], "ignoreBOM", line)?
+    }
+    vm.charge(32, line)?
+    let obj = vm.record(Kind.Object, Record {}, line)?
+    obj.text = "TextDecoder"
+    obj.scope = vm.decoders.len()
+    vm.decoders.push(decoder)
+    obj
+}
+
+fn Value.text_decoder(v: Value) -> bool { v.kind == Kind.Object && v.text == "TextDecoder" }
+fn decoder_attribute(key: str) -> bool { key is "encoding" | "fatal" | "ignoreBOM" }
+
+fn Machine.decoder_member(vm: Machine, base: Value, key: str) -> Value {
+    match key {
+        "encoding" => string("utf-8"),
+        "fatal" => boolean(vm.decoders[base.scope].fatal),
+        "ignoreBOM" => boolean(vm.decoders[base.scope].ignore_bom),
+        "decode" => builtin("TextDecoder.decode"),
+        "constructor" => builtin("TextDecoder"),
+        _ => Value {},
+    }
+}
+
+priv fn Utf8Decoder.emit(mut d: Utf8Decoder, mut out: str, scalar: u32) {
+    if d.seen || d.ignore_bom || scalar != 0xfeff { out.push_scalar(scalar) }
+    d.seen = true
+}
+
+priv fn Utf8Decoder.consume(mut d: Utf8Decoder, input: [u8], mut out: str) -> bool {
+    let i = 0u64
+    while i < input.len() {
+        let b = input[i]
+        if d.remaining != 0 {
+            let valid = b >= d.low && b <= d.high
+            d.low = 0x80
+            d.high = 0xbf
+            if !valid {
+                if d.fatal { return false }
+                // Replace the valid prefix once, then reconsider this byte
+                // as the start of the next character.
+                d.remaining = 0
+                d.emit(mut out, 0xfffd)
+                continue
+            }
+            i += 1
+            d.scalar = (d.scalar << 6) | (b & 63).to_u32()
+            d.remaining -= 1
+            if d.remaining == 0 { d.emit(mut out, d.scalar) }
+            continue
+        }
+        i += 1
+        if b < 0x80 { d.emit(mut out, b.to_u32()) }
+        else if b >= 0xc2 && b <= 0xdf {
+            d.scalar = (b & 31).to_u32()
+            d.remaining = 1
+        } else if b >= 0xe0 && b <= 0xef {
+            d.scalar = (b & 15).to_u32()
+            d.remaining = 2
+            // Exclude overlong forms and UTF-16 surrogate code points.
+            if b == 0xe0 { d.low = 0xa0 }
+            if b == 0xed { d.high = 0x9f }
+        } else if b >= 0xf0 && b <= 0xf4 {
+            d.scalar = (b & 7).to_u32()
+            d.remaining = 3
+            if b == 0xf0 { d.low = 0x90 }
+            if b == 0xf4 { d.high = 0x8f }
+        } else {
+            if d.fatal { return false }
+            d.emit(mut out, 0xfffd)
+        }
+    }
+    true
+}
+
+priv fn Utf8Decoder.decode(mut d: Utf8Decoder, input: [u8], stream: bool) -> Option<str> {
+    let out = std.text.with_capacity(input.len() + 3)
+    let at = 0u64
+    // Node 24 checks the BOM separately on the remainder of a call that
+    // finishes an initial split character. Consume only enough bytes to
+    // finish (or reject) that prefix, including the byte that interrupted it.
+    if !d.seen && !d.ignore_bom && d.remaining != 0 {
+        while at < input.len() && !d.seen {
+            if !d.consume(input[at..at + 1], mut out) { return .None }
+            at += 1
+        }
+    }
+    let had_prefix = at != 0 && d.seen
+    if had_prefix { d.seen = false }
+    if !d.consume(input[at..input.len()], mut out) { return .None }
+    if had_prefix { d.seen = true }
+    if !stream && d.remaining != 0 {
+        if d.fatal { return .None }
+        d.emit(mut out, 0xfffd)
+    }
+    .Some(out)
+}
+
+fn Machine.text_decode(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, first: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !base.text_decoder() { fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a TextDecoder receiver")? }
+    // An option getter can reenter decode or allocate new backing stores.
+    // Resolve it before reading either the stream state or the input view.
+    let stream = args.len() > first + 1 && vm.decoder_flag(p, args[first + 1], "stream", line)?
+    let supplied = args.len() > first && args[first].kind != Kind.Undefined
+    let view = if supplied {
+        let input = args[first]
+        if input.kind != Kind.Buffer && !input.byte_view() {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an ArrayBuffer or ArrayBufferView")?
+        }
+        node_byte_view(input, vm.buffers, vm.views)
+    } else { ByteView { buffer: 0, start: 0, size: 0 } }
+    vm.spend_steps(view.size + 1, line)?
+    // A malformed byte can expand to U+FFFD, plus one prior unfinished prefix.
+    vm.charge(3 * view.size + 3, line)?
+    let d = vm.decoders[base.scope]
+    let result = if supplied {
+        d.decode(vm.buffers[view.buffer].view_of()[view.start..view.start + view.size], stream)
+    } else {
+        let empty: Vec<u8> = []
+        d.decode(empty.view_of(), stream)
+    }
+    if stream && result.is_some() { vm.decoders[base.scope] = d }
+    else {
+        let seen = stream && vm.decoders[base.scope].seen
+        vm.decoders[base.scope] = Utf8Decoder { fatal: d.fatal, ignore_bom: d.ignore_bom, seen }
+    }
+    let .Some(text) = result else {
+        fail vm.node_error(line, "ERR_ENCODING_INVALID_ENCODED_DATA", "The encoded data was not valid for encoding utf-8")?
+    }
+    Value { kind: Kind.String, text }
+}

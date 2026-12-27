@@ -148,15 +148,36 @@ class Dates(unittest.TestCase):
                      "Thu, 01 Jan 1970 00:00:00 GMT"):
             with self.subTest(text=text):
                 self.rejects(f"new Date({json.dumps(text)})", "Unsupported date string")
-        for name in ("getHours", "getFullYear", "getTimezoneOffset", "toString", "toLocaleDateString", "setTime"):
+        self.compare('console.log(new Date(0).toLocaleDateString("en-US", {timeZone:"UTC"}))', ["1/1/1970"])
+        self.rejects('new Date(0).toLocaleDateString("en-US", {timeZone:"Europe/London"})', "Unsupported Intl timeZone")
+        for name in ("getHours", "getFullYear", "getTimezoneOffset", "toString", "toDateString", "setTime"):
             with self.subTest(name=name):
                 self.rejects(f"new Date(0).{name}()", f"Unsupported date method '{name}'")
 
     def test_no_silent_conversion_or_catch(self):
-        # Adding to a date produces its local string, not a number.
-        for code in ("new Date(0) + 1", "1 + new Date(0)", "new Date(0) + new Date(0)", "new Date(0) + ''",
-                     "`${new Date(0)}`", "String(new Date(0))", "({})[new Date(0)]", "Date.parse(new Date(0))",
-                     "new Date([])", "new Date({})", "new Date(0).getTime", "const d = new Date(0); d.x = 1",
+        # Adding/coercing a date via ToPrimitive uses its deterministic UTC string in BloodJS.
+        p = execute(JS, "-e", """
+            const d = new Date(0);
+            console.log(d + 1);
+            console.log(1 + d);
+            console.log(d + d);
+            console.log(d + "");
+            console.log(`${d}`);
+            console.log(String(d));
+            console.log(({ [d]: "ok" })[d]);
+        """)
+        self.assertEqual((p.returncode, p.stderr), (0, ""), p)
+        self.assertEqual(p.stdout.splitlines(), [
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)1",
+            "1Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)",
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)",
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)",
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)",
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)",
+            "ok",
+        ])
+        for code in ("Date.parse(new Date(0))",
+                     "new Date([])", "new Date({})", "const d = new Date(0); d.x = 1",
                      "try { new Date(0).getHours() } catch { console.log('hidden') }"):
             with self.subTest(code=code):
                 self.rejects(code, "Unsupported")

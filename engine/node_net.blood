@@ -1,0 +1,341 @@
+namespace bloodjs
+
+// Bare literals only. The strict parser rejects URL syntax, short IPv4,
+// leading zeroes and malformed compression. Node also accepts a zone on IPv6.
+fn ip_family(text: str) -> u64 {
+    let end = text.find("%") ?? text.len()
+    let ip = std.sys.IpAddr.parse(text[0..end]) ?? return 0
+    if ip.family() == .V4 { return if end == text.len() { 4 } else { 0 } }
+    if end < text.len() {
+        if end + 1 == text.len() { return 0 }
+        for i in end + 1..text.len() {
+            let b = text.byte(i)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && !(b is '-' | '.' | ':') { return 0 }
+        }
+    }
+    6
+}
+
+// Node's regular expression tests coerce their input separately. isIP may
+// therefore invoke a user-defined conversion twice when IPv4 does not match.
+priv fn Machine.net_matches(mut vm: Machine, p: Program, input: Value, family: u64, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if input.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+    let value = if input.is_buffer() { vm.buffer_string(vm.views[input.index], [], line)? }
+        else if input.kind == Kind.Array { vm.join_js(p, input, [], line)? }
+        else { vm.object_primitive(p, input, true, line)? }
+    if value.kind != Kind.String { return false }
+    vm.spend_steps(value.text.len(), line)?
+    ip_family(value.text) == family
+}
+
+fn Machine.net_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { return if name == "node.net.isIP" { number(0.0) } else { boolean(false) } }
+    let input = args[0]
+    let family = 0u64
+    if input.kind == Kind.String {
+        vm.spend_steps(input.text.len(), line)?
+        family = ip_family(input.text)
+    } else if name != "node.net.isIPv6" && vm.net_matches(p, input, 4, line)? { family = 4 }
+    else if name != "node.net.isIPv4" && vm.net_matches(p, input, 6, line)? { family = 6 }
+    if name == "node.net.isIP" { return number(family.to_f64()) }
+    boolean(if name == "node.net.isIPv4" { family == 4 } else { family == 6 })
+}
+
+// Per-realm autoSelectFamily defaults matching Node 24. Stored inside
+// vm.offline.modules so no global mutable state or Machine field is needed.
+priv fn Machine.net_auto_state(mut vm: Machine, line: u64) -> u64 fails { Issue } {
+    let key = "*net.autoSelect*"
+    if vm.offline.modules.get_view(key) is .Some(existing) { return existing.index }
+    let state = vm.record(Kind.Object, Record { items: [boolean(true), number(250.0)] }, line)?
+    if vm.prior_heap != 0 { vm.escaped = true }
+    vm.offline.modules.insert(key, state.clone())
+    state.index
+}
+
+fn Machine.net_auto_select(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let id = vm.net_auto_state(line)?
+    match name {
+        "node.net.getDefaultAutoSelectFamily" => vm.heap[id].items[0].clone(),
+        "node.net.getDefaultAutoSelectFamilyAttemptTimeout" => vm.heap[id].items[1].clone(),
+        "node.net.setDefaultAutoSelectFamily" => {
+            if args.is_empty() || args[0].kind != Kind.Boolean {
+                fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"value\" argument must be of type boolean")?
+            }
+            vm.heap[id].items[0] = boolean(args[0].truth())
+            Value {}
+        },
+        "node.net.setDefaultAutoSelectFamilyAttemptTimeout" => {
+            if args.is_empty() || args[0].kind != Kind.Number || !args[0].number.is_finite() {
+                fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"value\" argument must be of type number")?
+            }
+            let ms = args[0].number.trunc()
+            let clamped = if ms < 10.0 { 10.0 } else if ms > 2147483647.0 { 2147483647.0 } else { ms }
+            vm.heap[id].items[1] = number(clamped)
+            Value {}
+        },
+        _ => fail Issue { line, message: "Unsupported net method '$name'" },
+    }
+}
+
+priv fn net_socket_methods() -> Vec<str> {
+    [
+        "connect", "address", "setTimeout", "setNoDelay", "setKeepAlive", "setEncoding",
+        "ref", "unref", "pause", "resume", "destroy", "end", "write",
+        "on", "once", "off", "addListener", "removeListener", "prependListener",
+        "prependOnceListener", "emit", "listenerCount", "listeners", "eventNames",
+        "removeAllListeners",
+    ]
+}
+
+// Offline net.Socket object matching Node 24 unconnected defaults.
+// Socket connection attempts strictly fail offline; no real network I/O occurs.
+fn Machine.new_net_socket(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let allow_half_open = false
+    if !args.is_empty() && !args[0].nullish() {
+        if args[0].kind != Kind.Object {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be of type object")?
+        }
+        allow_half_open = vm.member(args[0], "allowHalfOpen", line)?.truth()
+    }
+    let attempted = vm.data_array(0, line)?
+    let data = Record {}
+    data.append_field("connecting", boolean(false))
+    data.append_field("destroyed", boolean(false))
+    data.append_field("writable", boolean(true))
+    data.append_field("readable", boolean(true))
+    data.append_field("readableEnded", boolean(false))
+    data.append_field("writableEnded", boolean(false))
+    data.append_field("pending", boolean(true))
+    data.append_field("readyState", string("open"))
+    data.append_field("remoteAddress", Value {})
+    data.append_field("remotePort", Value {})
+    data.append_field("remoteFamily", Value {})
+    data.append_field("localAddress", Value {})
+    data.append_field("localPort", Value {})
+    data.append_field("bytesRead", number(0.0))
+    data.append_field("bytesWritten", number(0.0))
+    data.append_field("bufferSize", Value {})
+    data.append_field("allowHalfOpen", boolean(allow_half_open))
+    data.append_field("autoSelectFamilyAttemptedAddresses", attempted)
+    data.append_field("timeout", number(0.0))
+    for name in net_socket_methods() {
+        data.append_field(name, builtin("offline.net.Socket.$name"))
+        let last = data.properties.len() - 1
+        data.properties[last].enumerable = false
+    }
+    let socket = vm.offline_object("net.Socket", move data, line)?
+    vm.init_emitter(socket, [], line)?
+    socket
+}
+
+priv fn Machine.socket_has_listener(vm: Machine, socket: Value, event: str) -> bool {
+    let .Some(slot) = vm.private_slot(socket, "node.events") else { return false }
+    let table = vm.heap[slot.0].properties[slot.1].value.index
+    let .Some(at) = vm.heap[table].property(event) else { return false }
+    let list = vm.heap[table].properties[at].value.index
+    !vm.heap[list].items.is_empty()
+}
+
+priv fn Machine.socket_clear_listeners(mut vm: Machine, socket: Value, args: Vec<Value>, line: u64) fails { Issue } {
+    let .Some(slot) = vm.private_slot(socket, "node.events") else { return }
+    let table = vm.heap[slot.0].properties[slot.1].value.index
+    if args.is_empty() || args[0].kind == Kind.Undefined {
+        vm.heap[table].properties.clear()
+        vm.heap[table].fields = NameIndex {}
+        return
+    }
+    let key = args[0].property_key(line)?
+    let .Some(at) = vm.heap[table].property(key) else { return }
+    let list = vm.heap[table].properties[at].value.index
+    vm.heap[list].items.clear()
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host is "127.0.0.1" | "localhost" | "::1" | "0.0.0.0"
+}
+
+priv fn parse_net_port(value: Value) -> Option<u64> {
+    if value.kind == Kind.Number {
+        let n = value.number
+        if !n.is_finite() || n < 0.0 || n > 65535.0 || n.trunc() != n { return .None }
+        return .Some(n.to_u64())
+    }
+    if value.kind == Kind.String {
+        let s = value.text.trim()
+        if s.is_empty() || s.len() > 5 { return .None }
+        let out = 0u64
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if !std.text.is_ascii_digit(b) { return .None }
+            out = out * 10 + (b - '0').to_u64()
+        }
+        if out > 65535 { return .None }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn Machine.net_refused_error(mut vm: Machine, addr: str, port: u64, line: u64) -> Value fails { Issue } {
+    let issue = vm.node_error(line, "ECONNREFUSED", "connect ECONNREFUSED $addr:$port", "Error")?
+    let error = issue.value ?? fail Issue { line, message: "Failed to build ECONNREFUSED error" }
+    let id = error.scope - 1
+    let errno = if std.os.target() == .Linux { -111.0 } else { -61.0 }
+    vm.heap[id].append_field("errno", number(errno))
+    vm.heap[id].append_field("syscall", string("connect"))
+    vm.heap[id].append_field("address", string(addr))
+    vm.heap[id].append_field("port", number(port.to_f64()))
+    error
+}
+
+priv fn Machine.net_socket_close_state(mut vm: Machine, socket: Value) {
+    vm.heap[socket.index].set_field("connecting", boolean(false))
+    vm.heap[socket.index].set_field("destroyed", boolean(true))
+    vm.heap[socket.index].set_field("readable", boolean(false))
+    vm.heap[socket.index].set_field("writable", boolean(false))
+    vm.heap[socket.index].set_field("readyState", string("closed"))
+}
+
+priv fn Machine.net_socket_connect(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { fail Issue { line, message: "Network sockets are offline in BloodJS" } }
+    let port = 0u64
+    let host = "127.0.0.1"
+    let listener = Value {}
+    if args[0].kind == Kind.Object {
+        let path = vm.member(args[0], "path", line)?
+        if !path.nullish() { fail Issue { line, message: "Network sockets are offline in BloodJS" } }
+        let port_val = vm.member(args[0], "port", line)?
+        let .Some(parsed) = parse_net_port(port_val) else {
+            fail Issue { line, message: "Network sockets are offline in BloodJS" }
+        }
+        port = parsed
+        let host_val = vm.member(args[0], "host", line)?
+        if !host_val.nullish() {
+            if host_val.kind != Kind.String { fail Issue { line, message: "Network sockets are offline in BloodJS" } }
+            host = host_val.text.clone()
+        }
+        if args.len() > 1 && args[1].callable() { listener = args[1].clone() }
+    } else if args[0].kind is Kind.Number | Kind.String {
+        let .Some(parsed) = parse_net_port(args[0]) else {
+            fail Issue { line, message: "Network sockets are offline in BloodJS" }
+        }
+        port = parsed
+        if args.len() > 1 && !args[1].nullish() {
+            if args[1].callable() { listener = args[1].clone() }
+            else if args[1].kind == Kind.String {
+                host = args[1].text.clone()
+                if args.len() > 2 && args[2].callable() { listener = args[2].clone() }
+            } else {
+                fail Issue { line, message: "Network sockets are offline in BloodJS" }
+            }
+        } else if args.len() > 2 && args[2].callable() {
+            listener = args[2].clone()
+        }
+    } else {
+        fail Issue { line, message: "Network sockets are offline in BloodJS" }
+    }
+    if !is_loopback_host(host) || !vm.bun.running {
+        fail Issue { line, message: "Network sockets are offline in BloodJS" }
+    }
+    let addr = if host == "localhost" { "127.0.0.1" } else { host }
+    vm.heap[base.index].set_field("connecting", boolean(true))
+    vm.heap[base.index].set_field("readyState", string("opening"))
+    if listener.callable() {
+        let _ = vm.emitter_call(p, base, builtin("node.events.once"), [string("connect"), listener], line)?
+    }
+    let error = vm.net_refused_error(addr, port, line)?
+    let cb_err = Value { kind: Kind.Builtin, text: "offline.net.Socket.deferredError", index: base.index }
+    let _ = vm.bun_timer(p, "node.callback", [cb_err, base.clone(), error], line)?
+    let cb_close = Value { kind: Kind.Builtin, text: "offline.net.Socket.deferredClose", index: base.index }
+    let _ = vm.bun_timer(p, "node.callback", [cb_close, base.clone(), boolean(true)], line)?
+    base.clone()
+}
+
+fn Machine.net_socket_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text
+    if name == "offline.net.Socket" { return vm.new_net_socket(args, line)? }
+    if name == "offline.net.Socket.deferredError" {
+        if args.len() >= 2 {
+            vm.net_socket_close_state(args[0])
+            if vm.socket_has_listener(args[0], "error") {
+                let _ = vm.emit_event(p, args[0], "error", [args[1].clone()], line)?
+            }
+        }
+        return Value {}
+    }
+    if name == "offline.net.Socket.deferredClose" {
+        if !args.is_empty() {
+            vm.net_socket_close_state(args[0])
+            if vm.socket_has_listener(args[0], "close") {
+                let had_error = if args.len() > 1 { args[1].clone() } else { boolean(false) }
+                let _ = vm.emit_event(p, args[0], "close", [had_error], line)?
+            }
+        }
+        return Value {}
+    }
+    if base.kind != Kind.Object || base.text != "offline.net.Socket" {
+        fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a net.Socket receiver")?
+    }
+    let method = name["offline.net.Socket.".len()..name.len()].clone()
+    match method {
+        "connect" => vm.net_socket_connect(p, base, args, line)?,
+        "address" => vm.record(Kind.Object, Record { ordinary: true }, line)?,
+        "setTimeout" => {
+            let ms = if args.is_empty() { 0.0 } else { args[0].numeric(line)? }
+            if ms < 0.0 || !ms.is_finite() { fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid timeout", "RangeError")? }
+            vm.heap[base.index].set_field("timeout", number(ms))
+            if args.len() > 1 && args[1].callable() {
+                let _ = vm.emitter_call(p, base, builtin("node.events.once"), [string("timeout"), args[1].clone()], line)?
+            }
+            base.clone()
+        },
+        "setNoDelay" | "setKeepAlive" | "setEncoding" | "ref" | "unref" | "pause" | "resume" => base.clone(),
+        "destroy" => {
+            vm.heap[base.index].set_field("destroyed", boolean(true))
+            vm.heap[base.index].set_field("readable", boolean(false))
+            vm.heap[base.index].set_field("writable", boolean(false))
+            vm.heap[base.index].set_field("pending", boolean(false))
+            vm.heap[base.index].set_field("connecting", boolean(false))
+            let has_err = !args.is_empty() && !args[0].nullish()
+            if vm.bun.running {
+                if has_err && vm.socket_has_listener(base, "error") {
+                    let cb = Value { kind: Kind.Builtin, text: "offline.net.Socket.deferredError", index: base.index }
+                    let _ = vm.bun_timer(p, "node.callback", [cb, base.clone(), args[0].clone()], line)?
+                }
+                if vm.socket_has_listener(base, "close") {
+                    let cb = Value { kind: Kind.Builtin, text: "offline.net.Socket.deferredClose", index: base.index }
+                    let _ = vm.bun_timer(p, "node.callback", [cb, base.clone(), boolean(has_err)], line)?
+                }
+            }
+            base.clone()
+        },
+        "end" => {
+            vm.heap[base.index].set_field("writable", boolean(false))
+            vm.heap[base.index].set_field("writableEnded", boolean(true))
+            let cb = Value {}
+            for a in args { if a.callable() { cb = a.clone() } }
+            if cb.callable() && vm.bun.running {
+                let _ = vm.bun_timer(p, "node.callback", [cb], line)?
+            }
+            base.clone()
+        },
+        "write" => {
+            let destroyed = vm.member(base, "destroyed", line)?.truth()
+            let pending = vm.member(base, "pending", line)?.truth()
+            if destroyed || pending { return boolean(false) }
+            let cb = Value {}
+            for a in args { if a.callable() { cb = a.clone() } }
+            if cb.callable() { let _ = vm.call(p, cb, [], line, false, base)? }
+            boolean(true)
+        },
+        "removeAllListeners" => {
+            vm.socket_clear_listeners(base, args, line)?
+            base.clone()
+        },
+        "on" | "once" | "off" | "prependListener" | "prependOnceListener" | "emit" | "listenerCount" | "listeners" | "eventNames" => {
+            vm.emitter_call(p, base, builtin("node.events.$method"), args, line)?
+        },
+        "addListener" => vm.emitter_call(p, base, builtin("node.events.on"), args, line)?,
+        "removeListener" => vm.emitter_call(p, base, builtin("node.events.off"), args, line)?,
+        _ => fail Issue { line, message: "Unsupported net.Socket method '$method'" },
+    }
+}

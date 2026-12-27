@@ -1,0 +1,221 @@
+namespace bloodjs
+
+// Named imports, fs.ReadStream and the factory all share a single class.
+// Use Stream's existing EventEmitter and pipe machinery, with no writable side.
+fn Machine.read_stream_class(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    if vm.duplex_classes.get_cloned("node.ReadStream") is .Some(class) { return class }
+    let base = vm.stream_constructor("node.Stream", line)?
+    let class = vm.record(Kind.Class, Record { items: [base.clone(), Value {}, string("ReadStream"), Value {}], prototype: base.index }, line)?
+    class.text = "node.ReadStream"
+    let proto = vm.record(Kind.Object, Record { prototype: vm.heap[base.index].items[3].index }, line)?
+    proto.text = "prototype"
+    proto.scope = class.index
+    vm.heap[class.index].items[3] = proto.clone()
+    vm.define_data(proto, "constructor", class, line, false)?
+    vm.define_data(class, "length", number(2.0), line, false)?
+    for name in ["call", "apply"] { vm.define_data(class, name, builtin("node.reader.$name"), line, false)? }
+    for name in ["on", "addListener", "once", "prependListener", "prependOnceListener", "read", "pause", "resume",
+                 "isPaused", "setEncoding", "pipe", "close", "destroy"] {
+        let op = if name == "addListener" { "on" } else { name.clone() }
+        vm.define_data(proto, name, builtin("node.reader.$op"), line, false)?
+    }
+    if vm.prior_heap > 0 { vm.escaped = true }
+    vm.duplex_classes.insert("node.ReadStream", class.clone())
+    class
+}
+
+priv fn reader_utf8(input: Value) -> bool {
+    input.kind == Kind.String && (input.text is "utf8" | "utf-8" | "UTF8" | "UTF-8")
+}
+
+struct ReadOptions {
+    start: Value = Value {},
+    end: f64 = std.f64.INFINITY,
+    mark: f64 = 65536.0,
+    utf8: bool = false,
+    emit_close: bool = true,
+}
+
+priv fn Machine.reader_options(mut vm: Machine, options: Value, line: u64) -> ReadOptions fails { Issue } {
+    let opts = ReadOptions {}
+    if options.nullish() { return opts }
+    if reader_utf8(options) { opts.utf8 = true; return opts }
+    if options.kind != Kind.Object { fail Issue { line, message: "Unsupported ReadStream options" } }
+    for prop in vm.heap[options.index].properties {
+        let key = prop.name
+        let v = prop.value
+        if prop.accessor { fail Issue { line, message: "Unsupported ReadStream option accessor '$key'" } }
+        if v.kind == Kind.Undefined { continue }
+        if key == "encoding" && (v.nullish() || reader_utf8(v)) { opts.utf8 = !v.nullish(); continue }
+        if key == "flags" && v.kind == Kind.String && v.text == "r" { continue }
+        if key == "autoClose" && v.kind == Kind.Boolean && v.truth() { continue }
+        if key == "emitClose" && v.kind == Kind.Boolean { opts.emit_close = v.truth(); continue }
+        if key is "start" | "end" | "highWaterMark" {
+            if key == "end" && v.kind == Kind.Number && v.number == std.f64.INFINITY { continue }
+            if v.kind != Kind.Number || v.number < 0.0 || v.number > 9007199254740991.0 || v.number.trunc() != v.number {
+                if key == "highWaterMark" { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Invalid highWaterMark")? }
+                if v.kind != Kind.Number { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected numeric $key")? }
+                fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Invalid ReadStream $key", "RangeError")?
+            }
+            if key == "start" { opts.start = v.clone() }
+            else if key == "end" { opts.end = v.number }
+            else { opts.mark = v.number }
+            continue
+        }
+        fail Issue { line, message: "Unsupported ReadStream option '$key'" }
+    }
+    if opts.start.number > opts.end { fail vm.node_error(line, "ERR_OUT_OF_RANGE", "ReadStream start exceeds end", "RangeError")? }
+    opts
+}
+
+// Never consult public path, flags, fd or position fields for I/O. The
+// private record also serves as the existing PNG adapter's path token.
+fn Machine.init_read_stream(mut vm: Machine, stream: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if args.is_empty() || args.len() > 2 { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a path and optional ReadStream options")? }
+    let opts = vm.reader_options(if args.len() == 2 { args[1].clone() } else { Value {} }, line)?
+    let path = vm.fs_path(args[0], line)?
+    if !vm.temp_path("open", path, line)?.is_empty() { fail Issue { line, message: "Streams from temporary files are unsupported" } }
+    for hook in ["_construct", "_read", "_destroy", "open"] {
+        if vm.member(stream, hook, line)?.kind != Kind.Undefined { fail Issue { line, message: "Unsupported ReadStream hook '$hook'" } }
+    }
+    vm.init_emitter(stream, [], line)?
+    vm.charge(4608 + 2 * path.len(), line)?
+    let state = vm.record(Kind.Stream, Record { items: [string(path), Value {}] }, line)?
+    vm.add_private(stream, "node.reader", state, line)?
+    let s = state.index
+    vm.heap[s].set_field("mark", number(opts.mark))
+    vm.heap[s].set_field("start", opts.start.clone())
+    vm.heap[s].set_field("end", number(opts.end))
+    vm.heap[s].set_field("utf8", boolean(opts.utf8))
+    vm.heap[s].set_field("emitClose", boolean(opts.emit_close))
+    let id = stream.index
+    vm.heap[id].set_field("path", string(path))
+    vm.heap[id].set_field("flags", string("r"))
+    vm.heap[id].set_field("mode", number(438.0))
+    vm.heap[id].set_field("start", opts.start.clone())
+    vm.heap[id].set_field("pos", opts.start.clone())
+    vm.heap[id].set_field("end", number(opts.end))
+    let first = vm.heap[id].properties.len()
+    for name in ["pending", "readable", "readableEnded", "readableObjectMode", "closed", "destroyed", "autoClose"] {
+        vm.heap[id].set_field(name, boolean(name is "pending" | "readable" | "autoClose"))
+    }
+    for name in ["fd", "errored", "readableFlowing", "readableEncoding"] { vm.heap[id].set_field(name, Value { kind: Kind.Null }) }
+    if opts.utf8 { vm.heap[id].set_field("readableEncoding", string("utf8")) }
+    vm.heap[id].set_field("readableHighWaterMark", number(opts.mark))
+    vm.heap[id].set_field("readableLength", number(0.0))
+    vm.heap[id].set_field("bytesRead", number(0.0))
+    for i in first..vm.heap[id].properties.len() {
+        vm.heap[id].properties[i].enumerable = false
+        vm.heap[id].properties[i].writable = false
+        vm.heap[id].properties[i].configurable = false
+    }
+    vm.reader_schedule(stream, s, line)?
+}
+
+fn Machine.reader_schedule(mut vm: Machine, stream: Value, s: u64, line: u64) fails { Issue } {
+    if vm.heap[s].duplex_field("queued").truth() || (vm.heap[stream.index].duplex_field("closed").truth() && vm.heap[s].keys.is_empty()) { return }
+    if vm.testing && !vm.collecting && !vm.bun.running && !vm.bun.events.dispatching {
+        if vm.vitest { vm.start_promise_jobs(line)? }
+        else { fail Issue { line, message: "ReadStream requires a running job queue" } }
+    }
+    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending ReadStream jobs" } }
+    vm.charge(264, line)?
+    vm.heap[s].set_field("queued", boolean(true))
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = std.perf.now_ns() + 5000000000 }
+    vm.bun.events.next += 1
+    let job = Value { kind: Kind.Builtin, text: "node.reader.job", index: line, scope: vm.async_context }
+    vm.bun.events.timers.push(MochaTimer { id: vm.bun.events.next, at: 2, callback: job, args: [stream.clone()] })
+}
+
+fn Machine.reader_state(vm: Machine, stream: Value, line: u64) -> u64 fails { Issue } {
+    let .Some(slot) = vm.private_slot(stream, "node.reader") else { fail Issue { line, message: "Expected a ReadStream receiver" } }
+    vm.heap[slot.0].properties[slot.1].value.index
+}
+
+priv fn Machine.reader_listen(mut vm: Machine, p: Program, stream: Value, s: u64, name: str, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let method = name["node.reader.".len()..name.len()].clone()
+    let _ = vm.emitter_call(p, stream, builtin("node.events.$method"), args, line)?
+    if args[0].kind != Kind.String { return }
+    if args[0].text == "readable" {
+        vm.heap[s].set_field("pull", boolean(true))
+        vm.heap[stream.index].set_field("readableFlowing", boolean(false))
+        vm.reader_schedule(stream, s, line)?
+    } else if args[0].text == "data" && vm.heap[stream.index].duplex_field("readableFlowing").kind == Kind.Null {
+        vm.heap[stream.index].set_field("readableFlowing", boolean(true))
+        vm.heap[s].set_field("resume", boolean(true))
+        vm.reader_schedule(stream, s, line)?
+    }
+}
+
+fn Machine.reader_call(mut vm: Machine, p: Program, stream: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name is "node.reader.call" | "node.reader.apply" {
+        if args.is_empty() { fail Issue { line, message: "Expected a ReadStream receiver" } }
+        let params = if name == "node.reader.call" { args.slice(1, args.len()) }
+            else if args.len() == 2 && args[1].kind == Kind.Array { vm.heap[args[1].index].items.clone() }
+            else { fail Issue { line, message: "Expected ReadStream.apply arguments" } }
+        let class = vm.read_stream_class(line)?
+        if !vm.instance_of(args[0], class, line)?.truth() { return vm.construct_class(p, class, params, line)? }
+        vm.init_read_stream(args[0], params, line)?
+        return Value {}
+    }
+    let s = vm.reader_state(stream, line)?
+    let id = stream.index
+    if id < vm.prior_heap { vm.escaped = true }
+    if name is "node.reader.on" | "node.reader.once" | "node.reader.prependListener" | "node.reader.prependOnceListener" {
+        vm.reader_listen(p, stream, s, name, args, line)?
+        return stream.clone()
+    }
+    if name == "node.reader.pipe" {
+        if args.len() == 1 && args[0].kind == Kind.Png {
+            if vm.heap[s].duplex_field("opened").truth() || vm.heap[s].duplex_field("pngSize").kind != Kind.Undefined ||
+                vm.heap[s].duplex_field("start").kind != Kind.Undefined || vm.heap[s].duplex_field("end").number != std.f64.INFINITY ||
+                vm.heap[s].duplex_field("utf8").truth() { fail Issue { line, message: "Expected an unopened, complete binary PNG stream" } }
+            return vm.stream_method(p, Value { kind: Kind.Stream, index: s }, "node.pipe", args, line)?
+        }
+        return vm.stream_call(p, stream, builtin("node.stream.pipe"), args, line)?
+    }
+    let flow = vm.heap[id].duplex_field("readableFlowing")
+    if name == "node.reader.isPaused" { return boolean(flow.kind == Kind.Boolean && !flow.truth()) }
+    if name == "node.reader.pause" {
+        vm.heap[id].set_field("readableFlowing", boolean(false))
+        if flow.kind == Kind.Null || flow.truth() { let _ = vm.emit_event(p, stream, "pause", [], line)? }
+        return stream.clone()
+    }
+    if name == "node.reader.resume" {
+        if !flow.truth() {
+            vm.heap[id].set_field("readableFlowing", boolean(true))
+            vm.heap[s].set_field("resume", boolean(true))
+            vm.reader_schedule(stream, s, line)?
+        }
+        return stream.clone()
+    }
+    if name == "node.reader.setEncoding" {
+        if args.len() != 1 || !reader_utf8(args[0]) || vm.heap[id].duplex_field("bytesRead").number != 0.0 {
+            fail Issue { line, message: "ReadStream.setEncoding requires UTF-8 before reading" }
+        }
+        vm.heap[s].set_field("utf8", boolean(true))
+        vm.heap[id].set_field("readableEncoding", string("utf8"))
+        return stream.clone()
+    }
+    if name == "node.reader.read" { return vm.reader_take(p, stream, s, args, line)? }
+    if name is "node.reader.destroy" | "node.reader.close" {
+        let close = name == "node.reader.close"
+        if args.len() > 1 { fail Issue { line, message: "Expected close([callback]) or destroy([error])" } }
+        if !args.is_empty() && !args[0].nullish() {
+            if close {
+                if !args[0].callable() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a close callback")? }
+                vm.charge(72, line)?
+                vm.heap[s].keys.push(args[0].clone())
+                vm.reader_schedule(stream, s, line)?
+            } else if args[0].kind != Kind.Error { fail Issue { line, message: "Expected destroy([error])" } }
+        }
+        if !vm.heap[id].duplex_field("destroyed").truth() {
+            vm.heap[id].set_field("destroyed", boolean(true))
+            vm.heap[id].set_field("readable", boolean(false))
+            if !close && !args.is_empty() && !args[0].nullish() { vm.heap[id].set_field("errored", args[0].clone()) }
+            vm.reader_schedule(stream, s, line)?
+        }
+        return if name == "node.reader.close" { Value {} } else { stream.clone() }
+    }
+    fail Issue { line, message: "Unsupported ReadStream operation '$name'" }
+}

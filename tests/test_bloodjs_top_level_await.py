@@ -194,7 +194,7 @@ class TopLevelAwait(unittest.TestCase):
             ('const file = "./boom.js"; await import(file);', "literal"),
             ('if (false) { await import("./boom.js"); }', "unconditional"),
             ('const n = false && await import("./boom.js");', "unconditional"),
-            ('const n = await import("package");', "relative"),
+            ('const n = await import("package");', "unsupported import"),
         ]:
             with self.subTest(source=source):
                 self.write("bad.test.ts", vitest.HEADER + """
