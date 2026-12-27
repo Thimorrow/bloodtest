@@ -2,7 +2,7 @@
 // first, then register its leaves on the native runner for filtering/reporting.
 function createBunTest(api, mocks, host) {
   const { hostTime, invoke, AssertionPromise } = host;
-  const nextTurn = (fn) => globalThis.process.nextTick(fn);
+  const nextTurn = host.nextTick;
   const schedule = globalThis.setTimeout,
     cancel = globalThis.clearTimeout;
   let root, current, active, only, defaultTimeout, parallel;
@@ -727,14 +727,13 @@ function createBunTest(api, mocks, host) {
   function restore() {
     clockDate = NativeDate;
     clockInstalled = false;
-    try {
-      tools?.finish();
-    } finally {
-      while (hostRestores.length) {
-        const [object, key, had, prev] = hostRestores.pop();
-        if (had) Object.defineProperty(object, key, prev);
-        else delete object[key];
-      }
+    tools?.finish();
+  }
+  function restoreHost() {
+    while (hostRestores.length) {
+      const [object, key, had, prev] = hostRestores.pop();
+      if (had) Object.defineProperty(object, key, prev);
+      else delete object[key];
     }
   }
   return {
@@ -751,5 +750,6 @@ function createBunTest(api, mocks, host) {
     collect,
     reset,
     restore,
+    restoreHost,
   };
 }
