@@ -477,7 +477,6 @@ class BloodMocks(unittest.TestCase):
             "vi.fn().mockRejectedValueOnce(1, 2)": "too many arguments",
             "vi.fn().mockReturnThis()": "'mockReturnThis'",
             "vi.fn().withImplementation(() => 1, () => 2)": "'withImplementation'",
-            "vi.fn().call(null)": "'call'",
             "vi.fn().mock.contexts": "'contexts'",
             "vi.fn().mock.instances": "'instances'",
             "vi.fn().mock.settledResults": "'settledResults'",

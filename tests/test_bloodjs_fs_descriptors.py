@@ -241,9 +241,12 @@ class Descriptors(unittest.TestCase):
 
     def test_limit_and_unsupported_modes_are_fatal(self):
         (self.root / "large").write_bytes(bytes(2097153))
+        for call in ('openSync("input", "r+")', 'openSync("input", "w")'):
+            with self.subTest(call=call):
+                self.suite('test("host write denied", () => {' + call + ';});', "EACCES", node=False)
+                self.assertEqual(self.input.read_bytes(), b"abcdef")
         for call, error in [
-            ('openSync("input", "r+")', "Unsupported openSync"),
-            ('openSync("input", "w")', "Unsupported openSync"),
+            ('openSync("input", "rs+")', "Unsupported openSync"),
             ('openSync("input", constants.O_WRONLY | constants.O_TRUNC)', "Unsupported openSync"),
             ('openSync("large")', "2 MiB"),
             ('fstatSync(openSync("input"), {bigint:true})', "Unsupported stat"),

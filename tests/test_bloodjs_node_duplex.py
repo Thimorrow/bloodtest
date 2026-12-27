@@ -297,13 +297,16 @@ class NodeDuplex(unittest.TestCase):
             ('new Duplex({write(x,e,cb){cb();cb()}}).end("x")', "Multiple Duplex hook callbacks"),
             ('new PassThrough({signal:{}})', "Unsupported Duplex option"),
             ('class Custom extends Duplex { _destroy(e,cb){cb();cb()} } new Custom().destroy()', "Duplicate _destroy callback"),
-            ('new PassThrough().pipe({})', "not callable"),
         ):
             with self.subTest(source=source):
                 self.write("case.mjs", IMPORTS + f'try {{ {source}; }} catch(e) {{}} console.log("ran");')
                 result = self.cli(CLI, "case.mjs", status=1)
                 self.assertIn(expected, result.stderr)
                 self.assertEqual(result.stdout, "")
+        self.write("case.mjs", IMPORTS + 'new PassThrough().pipe({}); console.log("ran");')
+        result = self.cli(CLI, "case.mjs", status=1)
+        self.assertIn("not callable", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_job_and_recursion_limits(self):
         for source, expected in (

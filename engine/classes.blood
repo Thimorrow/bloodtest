@@ -13,6 +13,9 @@ fn Value.error_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Er
 fn Value.event_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Event" | "EventTarget" | "CustomEvent" | "AbortSignal") }
 fn Value.dom_exception_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "DOMException" }
 fn Value.web_stream_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "ReadableStream" | "WritableStream") }
+fn Value.wrapper_base(v: Value) -> bool {
+    v.kind == Kind.Builtin && (v.text is "String" | "Number" | "Boolean" | "RegExp" | "Date" | "Blob" | "URLSearchParams")
+}
 fn Value.promise_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Promise" }
 fn Value.promise_instance(v: Value) -> bool { v.kind == Kind.BunPromise && v.scope != 0 }
 fn Value.promise_object(v: Value) -> Value { Value { kind: Kind.Object, index: v.scope - 1 } }
@@ -34,7 +37,7 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
     if !n.text.is_empty() { vm.append_local(names, n.text, Slot { value: Value { kind: Kind.Pending } })? }
     let parent = p.nodes[n.children[0]]
     let base = if parent.op == "noop" { Value {} } else { vm.eval_node(p, n.children[0], names)? }
-    if parent.op != "noop" && !(base.kind is .Class | .Function) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() {
+    if parent.op != "noop" && !(base.kind is .Class | .Function) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
         let kind = if base.kind == Kind.Builtin { base.text.clone() } else { base.kind.name() }
         fail Issue { line: n.line, message: "Expected a supported base class, got $kind" }
     }
@@ -72,6 +75,11 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
     else if ancestor.event_base() || ancestor.dom_exception_base() || ancestor.web_stream_base() {
         vm.heap[proto.index].ordinary = true
         vm.heap[proto.index].keys = [builtin("${ancestor.text}.prototype")]
+    } else if ancestor.wrapper_base() {
+        vm.heap[proto.index].ordinary = true
+        let parent_proto = if ancestor.text == "RegExp" { vm.regexp_proto.clone() } else { builtin("${ancestor.text}.prototype") }
+        vm.heap[proto.index].keys = [parent_proto]
+        if ancestor.text == "RegExp" { vm.heap[proto.index].prototype = vm.regexp_proto.index }
     }
     proto.text = "prototype"
     proto.scope = result.index
@@ -247,6 +255,16 @@ fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, lin
             if key is "resolve" | "reject" | "all" | "allSettled" | "race" { return vm.member(data.items[0], key, line)? }
             if symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
         }
+        if data.items[0].wrapper_base() {
+            let target = if shared { data.items[0].clone() } else { vm.heap[index].keys[0].clone() }
+            return try { vm.member(target, key, line)? } catch {
+                Issue { thrown: false, message, .. } => {
+                    if message.starts_with("Unsupported builtin property ") { Value {} }
+                    else { fail Issue { line, message } }
+                },
+                _ => ?,
+            }
+        }
         if shared && (data.items[0].event_base() || data.items[0].dom_exception_base() || data.items[0].web_stream_base()) {
             return vm.member(data.items[0], key, line)?
         }
@@ -387,6 +405,8 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
         value = vm.init_byte_class(p, receiver, args, line)?
     } else if current.collection_base() {
         vm.init_collection_class(p, current, receiver, args, line)?
+    } else if current.wrapper_base() {
+        vm.init_wrapper_class(p, current, receiver, args, line)?
     } else if current.promise_base() {
         let promise = vm.bun_executor(p, args, line)?
         let proto = vm.heap[receiver.scope].items[3].clone()
@@ -467,6 +487,35 @@ fn Machine.instance_of(mut vm: Machine, value: Value, class: Value, line: u64) -
 
 fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Value fails { Issue } {
     let .Some(base) = target.receiver else { fail Issue { line, message: "Expected an object property" } }
+    if base.kind == Kind.Array {
+        if target.name == "length" { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        if property_index(target.name) is .Some(i) {
+            if vm.heap[base.index].sealed || vm.heap[base.index].frozen || base.text == "template" {
+                fail vm.node_error(line, "", "Cannot delete non-configurable property")?
+            }
+            if i < vm.heap[base.index].items.len() { vm.heap[base.index].items[i] = array_hole() }
+            return boolean(true)
+        }
+        if !vm.delete_own(base.index, target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        return boolean(true)
+    }
+    if base.kind == Kind.Function {
+        if vm.functions.lookup(base.number.to_u64()) is .Some(id) {
+            if !vm.delete_own(id, target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        }
+        return boolean(true)
+    }
+    if base.kind is .Class | .Map | .Set {
+        if !vm.delete_own(base.index, target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        return boolean(true)
+    }
+    if base.kind == Kind.Error {
+        let idx: Option<u64> = if base.scope > 0 { .Some(base.scope - 1) } else { vm.error_fields.lookup(base.index) }
+        if idx is .Some(id) {
+            if !vm.delete_own(id, target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        }
+        return boolean(true)
+    }
     if base.kind != Kind.Object { fail Issue { line, message: "Only object property deletion is supported" } }
     if vm.collection_storage(base) is .Some(data) && data.kind == Kind.Array {
         if target.name == "length" { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
@@ -521,6 +570,24 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
     }
     if parent.dom_exception_base() { return dom_exception_member(key) }
     if parent.collection_base() { return vm.collection_class_member(receiver, key, line)? }
+    if parent.wrapper_base() {
+        if receiver.kind == Kind.Class {
+            return try { vm.member(parent, key, line)? } catch {
+                Issue { thrown: false, message, .. } => {
+                    if message.starts_with("Unsupported builtin property ") { Value {} }
+                    else { fail Issue { line, message } }
+                },
+                _ => ?,
+            }
+        }
+        if vm.wrapper_storage(receiver) is .Some(data) {
+            if vm.wrapper_member(receiver, data, key, line)? is .Some(found) {
+                if found.is_getter() { return vm.call(p, found, [], line, false, receiver)? }
+                return found
+            }
+        }
+        return Value {}
+    }
     if parent.promise_base() {
         if key == "constructor" { return builtin("Promise") }
         if key is "then" | "catch" | "finally" { return builtin("Promise.prototype.$key") }
@@ -573,7 +640,7 @@ fn Machine.object_primitive(mut vm: Machine, p: Program, value: Value, as_string
             continue
         }
         let fn_value = if method.is_getter() { vm.call(p, method, [], line, false, value)? } else { method }
-        if fn_value.callable() || (fn_value.kind == Kind.Builtin && (fn_value.text is "blob.toString" | "RegExp.toString" | "Object.prototype.toString" | "Object.prototype.valueOf" || fn_value.text.starts_with("offline.timers.handle."))) {
+        if fn_value.callable() || (fn_value.kind == Kind.Builtin && (fn_value.text is "blob.toString" | "RegExp.toString" | "Object.prototype.toString" | "Object.prototype.valueOf" | "String.prototype.toString" | "String.prototype.valueOf" | "Number.prototype.toString" | "Number.prototype.valueOf" | "Boolean.prototype.toString" | "Boolean.prototype.valueOf" | "Date.prototype.toString" | "Date.prototype.valueOf" | "URLSearchParams.prototype.toString" || fn_value.text.starts_with("offline.timers.handle."))) {
             let item = vm.call(p, fn_value, [], line, false, value)?
             if item.primitive() { return item }
         } else if fn_value.kind == Kind.Builtin { fail Issue { line, message: "Unsupported host conversion method" } }
@@ -834,4 +901,190 @@ fn Machine.write_class_index(mut vm: Machine, data: Value, key: str, value: Valu
         vm.spend_steps(n - old, line)?
         for i in old..n { vm.heap[data.index].items.push(array_hole()) }
     } else { vm.heap[data.index].items.truncate(n) }
+}
+
+fn Machine.wrapper_storage(vm: Machine, receiver: Value) -> Option<Value> {
+    if !receiver.instance() { return .None }
+    let slot = vm.private_slot(receiver, "wrapper") ?? return .None
+    .Some(vm.heap[slot.0].properties[slot.1].value.clone())
+}
+
+priv fn Machine.define_string_wrapper_props(mut vm: Machine, receiver: Value, data: Value, len: u64, line: u64) fails { Issue } {
+    if receiver.index < vm.prior_heap { vm.escaped = true }
+    let text = data.text
+    if len <= 4096 {
+        vm.charge(96 * len, line)?
+        vm.spend_steps(len, line)?
+        if text.contains(UNIT_PREFIX) {
+            for i in 0..len {
+                if js_unit_at(text, i, false) is .Some(c) {
+                    let key = "$i"
+                    vm.heap[receiver.index].set_field(key, unit_string(c))
+                    if vm.heap[receiver.index].property(key) is .Some(at) {
+                        vm.heap[receiver.index].properties[at].enumerable = true
+                        vm.heap[receiver.index].properties[at].writable = false
+                        vm.heap[receiver.index].properties[at].configurable = false
+                    }
+                }
+            }
+        } else {
+            let at_idx = 0u64
+            for ch in text.chars() {
+                if ch > 65535 {
+                    at_idx += 2
+                    continue
+                }
+                let s = ""
+                s.push_char(ch)
+                let key = "$at_idx"
+                vm.heap[receiver.index].set_field(key, string(s))
+                if vm.heap[receiver.index].property(key) is .Some(at) {
+                    vm.heap[receiver.index].properties[at].enumerable = true
+                    vm.heap[receiver.index].properties[at].writable = false
+                    vm.heap[receiver.index].properties[at].configurable = false
+                }
+                at_idx += 1
+            }
+        }
+    }
+    if vm.heap[receiver.index].property("length").is_none() { vm.charge(96 + 6, line)? }
+    vm.heap[receiver.index].set_field("length", number(len.to_f64()))
+    if vm.heap[receiver.index].property("length") is .Some(at) {
+        vm.heap[receiver.index].properties[at].enumerable = false
+        vm.heap[receiver.index].properties[at].writable = false
+        vm.heap[receiver.index].properties[at].configurable = false
+    }
+}
+
+priv fn Machine.init_wrapper_class(mut vm: Machine, p: Program, parent: Value, receiver: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let data = match parent.text {
+        "String" => {
+            if args.is_empty() { string("") }
+            else {
+                let raw = args[0].clone()
+                if raw.kind == Kind.Symbol {
+                    fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")?
+                }
+                if raw.kind is .Object | .Proxy | .Function | .Class | .Builtin | .Mock | .Error | .BunPromise | .Readable | .Stream | .Date {
+                    let prim = vm.to_primitive_default(p, raw, line, "string")?
+                    if prim.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+                    string(prim.display())
+                } else if raw.kind == Kind.Pattern {
+                    let m = vm.read_member(p, raw, "toString", line)?
+                    vm.call(p, m, [], line, false, raw)?
+                } else { vm.string_value(p, raw, line)? }
+            }
+        },
+        "Number" => {
+            if args.is_empty() { number(0.0) }
+            else {
+                let v = vm.numeric_primitive(p, args[0], line)?
+                if v.kind == Kind.BigInt { number(vm.array_number(string(v.text), line)?) }
+                else { number(vm.typed_number(v, line)?) }
+            }
+        },
+        "Boolean" => boolean(!args.is_empty() && args[0].truth()),
+        "RegExp" => vm.new_pattern(args, true, line)?,
+        "Date" => vm.new_date(args, line)?,
+        "Blob" => vm.new_blob(p, false, args, line)?,
+        _ => vm.new_params(args, line)?,
+    }
+    vm.add_private(receiver, "wrapper", data, line)?
+    if data.kind == Kind.String {
+        let len = js_length(data.text)
+        vm.define_string_wrapper_props(receiver, data, len, line)?
+    }
+}
+
+fn Machine.wrapper_member(vm: Machine, _receiver: Value, data: Value, key: str, line: u64) -> Option<Value> fails { Issue } {
+    if data.kind == Kind.String {
+        if key == "length" { return .Some(number(js_length(data.text).to_f64())) }
+        if property_index(key).is_some() { return .Some(vm.member(data, key, line)?) }
+        if symbol_key(key) && key == iterator_symbol().property_key(line)? {
+            return .Some(builtin("String.prototype.iterator"))
+        }
+        if string_proto_arity(key).is_some() { return .Some(builtin("String.prototype.$key")) }
+        return .None
+    }
+    if data.kind == Kind.Number {
+        if number_proto_arity(key).is_some() { return .Some(builtin("Number.prototype.$key")) }
+        return .None
+    }
+    if data.kind == Kind.Boolean {
+        if boolean_proto_arity(key).is_some() { return .Some(builtin("Boolean.prototype.$key")) }
+        return .None
+    }
+    if data.kind == Kind.Date {
+        if locale_date_method(key) {
+            let name = "Date.prototype.$key"
+            if !vm.builtin_spies.is_empty() && vm.builtin_spies.get_cloned(name) is .Some(spy) { return .Some(spy) }
+            return .Some(builtin("Intl.$key"))
+        }
+        if date_proto_arity(key).is_some() {
+            let name = "Date.prototype.$key"
+            if !vm.builtin_spies.is_empty() && vm.builtin_spies.get_cloned(name) is .Some(spy) { return .Some(spy) }
+            return .Some(builtin(name))
+        }
+        return .None
+    }
+    if data.kind == Kind.Pattern {
+        if key == "lastIndex" { return .Some(vm.heap[data.index].items[0].clone()) }
+        if vm.lookup_property(vm.regexp_proto.index, key, line)? is .Some(at) {
+            return .Some(vm.heap[at.0].properties[at.1].read_value())
+        }
+        return .None
+    }
+    if data.is_blob() {
+        if key == "size" { return .Some(number(vm.blob_view(data).size.to_f64())) }
+        if key == "type" { return .Some(vm.heap[data.index].items[1].clone()) }
+        if key == tag_symbol().property_key(line)? { return .Some(string("Blob")) }
+        if key is "text" | "arrayBuffer" | "bytes" | "slice" | "toString" {
+            return .Some(builtin("blob.$key"))
+        }
+        return .None
+    }
+    if data.kind == Kind.Params {
+        if key == "size" { return .Some(number(vm.heap[data.index].items.len().to_f64())) }
+        if symbol_key(key) && key == iterator_symbol().property_key(line)? {
+            return .Some(builtin("URLSearchParams.prototype.entries"))
+        }
+        if key is "append" | "delete" | "entries" | "forEach" | "get" | "getAll" | "has" |
+            "keys" | "set" | "sort" | "toString" | "values" {
+            return .Some(builtin("URLSearchParams.prototype.$key"))
+        }
+        return .None
+    }
+    .None
+}
+
+fn Machine.wrapper_regexp_call(mut vm: Machine, p: Program, target: Value, receiver: Value, data: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    let name = target.text
+    if name is "RegExp.call" | "RegExp.apply" | "RegExp.bind" | "RegExp.bound" |
+        "RegExp.hasOwnProperty" | "RegExp.isPrototypeOf" | "RegExp.get.flags" {
+        return vm.regexp_call(p, target, receiver, args, line)?
+    }
+    if name == "RegExp.toString" {
+        let source = vm.read_member(p, receiver, "source", line)?
+        let text = vm.implicit_text(p, source, line)?
+        let flags = vm.read_member(p, receiver, "flags", line)?
+        let suffix = vm.implicit_text(p, flags, line)?
+        vm.charge(text.len() + suffix.len() + 2, line)?
+        return string("/$text/$suffix")
+    }
+    if name == "RegExp.test" {
+        let input = if args.is_empty() { Value {} } else { args[0].clone() }
+        let subject = if input.kind == Kind.String { input } else { string(vm.implicit_text(p, input, line)?) }
+        let exec = vm.read_member(p, receiver, "exec", line)?
+        if exec.callable() || (exec.kind == Kind.Builtin && exec.text != "RegExp.exec") {
+            let result = vm.call(p, exec, [subject], line, false, receiver)?
+            if result.kind == Kind.Null { return boolean(false) }
+            if !result.object_like() { fail vm.node_error(line, "", "RegExp exec must return an object or null")? }
+            return boolean(true)
+        }
+        return vm.regexp_call(p, target, data, [subject], line)?
+    }
+    vm.regexp_call(p, target, data, args, line)?
 }

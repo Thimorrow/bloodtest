@@ -248,7 +248,7 @@ class NodeIP(unittest.TestCase):
             ('dns.promises.lookup("127.00.0.1")', "only supports IP literals"),
             ('dns.lookup("[::1]", () => {})', "only supports IP literals"),
             ('dns.lookup("", () => {})', "only supports IP literals"),
-            ('dns.resolve', "Unsupported"),
+            ('dns.resolve("example.invalid", () => {})', "Unsupported"),
             ('net.connect()', "offline"),
         ]:
             with self.subTest(expr=expr):

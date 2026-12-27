@@ -352,8 +352,9 @@ class ObjectProtoCallTests(unittest.TestCase):
             )
             blood = self.cli(BLOODJS, str(path), cwd=tmp).stdout
             self.assertEqual(blood, "object function [object Module]\n")
-        # Genuinely unsupported host module properties remain explicitly rejected.
-        self.assert_rejected('import dns from "node:dns"; dns.resolve;', "Unsupported builtin property 'resolve' on node.dns")
+        # Genuinely unsupported host module calls and unknown properties remain explicitly rejected.
+        self.assert_rejected('import dns from "node:dns"; dns.resolve("example.invalid", () => {});', "Unsupported")
+        self.assert_rejected('import dns from "node:dns"; dns.nonexistent;', "Unsupported builtin property 'nonexistent' on node.dns")
 
     def test_blob_prototype_methods_and_brand_checks(self):
         self.assert_matches_node("""

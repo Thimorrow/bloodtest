@@ -146,7 +146,7 @@ class LargeRegExp(unittest.TestCase):
                 self.suite("try { new RegExp(" + json.dumps(pattern) + "); } catch(e) {}", error=message)
         self.suite('const re=/' + pad + '(?=' * 17 + 'x' + ')' * 17 +
                    '/; re.test("Āx");', error="lookaround limit exceeded")
-        self.suite('const re=/' + pad + 'a' * 3999 + '/; re.test("a".repeat(4000));',
+        self.suite('const re=/' + pad + 'a' * 3999 + '/; re.test("a".repeat(16500));',
                    error="Regular expression work limit exceeded")
 
     def test_exact_instruction_and_repetition_boundaries(self):

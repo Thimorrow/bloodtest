@@ -410,23 +410,12 @@ class StringAPI(unittest.TestCase):
         """)
 
     def test_isolated_surrogates_are_rejected(self):
+        # slice/substring/charAt/at now preserve lone UTF-16 surrogates via UNIT_PREFIX;
+        # split("") and replaceAll("") still reject isolated surrogate splits.
         for code in (
-            '"a😄b".charAt(1)',
-            '"a😄b".charAt(2)',
-            '"a😄b".at(1)',
-            '"a😄b".at(2)',
-            '"a😄b".at(-2)',
-            '"a😄b".at(-3)',
-            '"a😄b".slice(0, 2)',
-            '"a😄b".slice(1, 2)',
-            '"a😄b".slice(2, 4)',
-            '"a😄b".substring(2, 0)',
-            '"a😄b".substring(2, 1)',
             '"a😄b".split("")',
             '"a😄b".split("", 2)',
             '"😄".replaceAll("", "-")',
-            '"👨‍👩‍👧".at(0)',
-            '"👨‍👩‍👧".slice(0, 1)',
         ):
             with self.subTest(code=code):
                 self.assert_rejected(code, "surrogate")
@@ -513,7 +502,7 @@ class StringAPI(unittest.TestCase):
                     expect("a,b,c".split(",", 2)).toEqual(["a", "b", "c"]);
                 });
                 test("surrogate rejection cannot be swallowed by catch", () => {
-                    try { "a😄b".at(1); } catch { }
+                    try { "a😄b".split(""); } catch { }
                 });
             """, encoding="utf-8")
             proc = self.cli("bloodtest", "--blood", "--json", case, status=1)

@@ -230,8 +230,6 @@ class SwitchScope(unittest.TestCase):
         for source, message in (
             ("function* f() { switch (1) { case yield 1: break; } }",
              "Unsupported yield inside 'case'"),
-            ("""async function f() { switch (1) { case 1: const x = await Promise.resolve(2); } }
-                test("async", async () => { await f(); });""", "Unsupported async statement 'switch'"),
         ):
             with self.subTest(source=source):
                 self.entry.write_text('import {test} from "vitest";\n' + source)

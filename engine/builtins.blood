@@ -125,6 +125,10 @@ priv fn proto_method_meta(text: str, key: str) -> Option<Value> {
     } else if text is "Intl.toLocaleString" | "Intl.toLocaleDateString" | "Intl.toLocaleTimeString" {
         prefix = "Intl."
         arity = .Some(0.0)
+    } else if text == "String.prototype.iterator" {
+        if key == "name" { return .Some(string("[Symbol.iterator]")) }
+        if key == "length" { return .Some(number(0.0)) }
+        return .None
     } else if text == "Error.prototype.toString" {
         if key == "name" { return .Some(string("toString")) }
         if key == "length" { return .Some(number(0.0)) }
@@ -185,11 +189,51 @@ fn Machine.capture_error_stack(mut vm: Machine, error: Value, line: u64) fails {
 }
 
 priv fn Machine.string_proto_call(mut vm: Machine, p: Program, receiver: Value, op: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let unwrapped = if receiver.kind == Kind.String { receiver.clone() }
+        else if vm.wrapper_storage(receiver) is .Some(w) && w.kind == Kind.String { w }
+        else { Value {} }
+    if op == "iterator" {
+        if receiver.nullish() {
+            fail vm.node_error(line, "", "String.prototype[Symbol.iterator] called on null or undefined")?
+        }
+        if receiver.kind == Kind.Symbol {
+            fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")?
+        }
+        let text = if unwrapped.kind == Kind.String { unwrapped.text.clone() }
+            else { vm.string_value(p, receiver, line)?.text }
+        let data = Record {}
+        if text.contains(UNIT_PREFIX) {
+            let len = js_length(text)
+            let i = 0u64
+            while i < len {
+                vm.tick(line)?
+                let .Some(unit) = js_unit_at(text, i, false) else { break }
+                if unit >= 0xd800 && unit <= 0xdbff && i + 1 < len {
+                    if js_unit_at(text, i + 1, false) is .Some(lo) && lo >= 0xdc00 && lo <= 0xdfff {
+                        let cp = 0x10000 + ((unit - 0xd800) << 10) + (lo - 0xdc00)
+                        data.items.push(string(std.text.from_scalar(std.text.Char(cp))))
+                        i += 2
+                        continue
+                    }
+                }
+                data.items.push(unit_string(unit))
+                i += 1
+            }
+        } else {
+            for ch in text.chars() {
+                vm.tick(line)?
+                vm.charge(64, line)?
+                data.items.push(string(std.text.from_scalar(ch)))
+            }
+        }
+        let arr = vm.record(Kind.Array, move data, line)?
+        return vm.collection_method(arr, "values", [], line)?
+    }
     if op is "toString" | "valueOf" {
-        if receiver.kind != Kind.String {
+        if unwrapped.kind != Kind.String {
             fail vm.node_error(line, "", "String.prototype.$op requires that 'this' be a String")?
         }
-        return receiver.clone()
+        return unwrapped
     }
     if receiver.nullish() {
         fail vm.node_error(line, "", "String.prototype.$op called on null or undefined")?
@@ -197,7 +241,7 @@ priv fn Machine.string_proto_call(mut vm: Machine, p: Program, receiver: Value, 
     if receiver.kind == Kind.Symbol {
         fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")?
     }
-    let text = if receiver.kind == Kind.String { receiver.text.clone() }
+    let text = if unwrapped.kind == Kind.String { unwrapped.text.clone() }
         else { vm.string_value(p, receiver, line)?.text }
     let method = if op == "trimLeft" { "trimStart" } else if op == "trimRight" { "trimEnd" } else { op.clone() }
     if (method is "charCodeAt" | "codePointAt" | "charAt" | "at" | "slice" | "substring") && text.contains(UNIT_PREFIX) {
@@ -523,6 +567,9 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if base.text == "nodeTest" && key != "default" && node_binding("node:test", key) is .Some(name) {
             return if name == "test" { base.clone() } else { builtin(name) }
         }
+        if (key is "name" | "length") && builtin_ctor_length(base.text) is .Some(len) {
+            return if key == "name" { string(base.text) } else { number(len) }
+        }
         if base.text == "node.path" && key != "default" && node_binding("node:path", key) is .Some(name) { return vm.node_value(name) }
         if base.text == "node.path.win32" && key != "default" && node_binding("node:path/win32", key) is .Some(name) { return vm.node_value(name) }
         if base.text == "node.tls" && key != "default" && node_binding("node:tls", key) is .Some(name) { return vm.node_value(name) }
@@ -626,8 +673,16 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if base.text == "Date.prototype" && date_proto_arity(key).is_some() {
             return builtin("Date.prototype.$key")
         }
-        if base.text == "String.prototype" && string_proto_arity(key).is_some() {
-            return builtin("String.prototype.$key")
+        if base.text == "String.prototype" {
+            if symbol_key(key) && key == iterator_symbol().property_key(line)? { return builtin("String.prototype.iterator") }
+            if string_proto_arity(key).is_some() { return builtin("String.prototype.$key") }
+        }
+        if base.text == "URLSearchParams.prototype" {
+            if symbol_key(key) && key == iterator_symbol().property_key(line)? { return builtin("URLSearchParams.prototype.entries") }
+            if key is "append" | "delete" | "entries" | "forEach" | "get" | "getAll" | "has" |
+                "keys" | "set" | "sort" | "toString" | "values" {
+                return builtin("URLSearchParams.prototype.$key")
+            }
         }
         if base.text == "Number.prototype" && number_proto_arity(key).is_some() {
             return builtin("Number.prototype.$key")
@@ -924,6 +979,9 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         }
         if base.instance() {
             if vm.collection_storage(base) is .Some(_) { return vm.collection_class_member(base, key, line)? }
+            if vm.wrapper_storage(base) is .Some(data) {
+                if vm.wrapper_member(base, data, key, line)? is .Some(found) { return found }
+            }
             if key is "name" | "message" | "toString" {
                 let current = Value { kind: Kind.Class, index: base.scope }
                 for depth in 0..128 {
@@ -1057,6 +1115,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if base.kind == Kind.String {
             if key == "constructor" { return builtin("String") }
             if key == "__proto__" { return builtin("String.prototype") }
+            if symbol_key(key) && key == iterator_symbol().property_key(line)? { return builtin("String.prototype.iterator") }
             if string_proto_arity(key).is_some() { return builtin("String.prototype.$key") }
             if object_proto_method_value(key) is .Some(method) { return method }
         }
@@ -1238,6 +1297,22 @@ fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value
             if name == "toBeGreaterThan" { check = actual.number > expected.number }
             if name == "toBeLessThanOrEqual" { check = actual.number <= expected.number }
             if name == "toBeGreaterThanOrEqual" { check = actual.number >= expected.number }
+        } else if name == "toMatchFileSnapshot" {
+            if args.is_empty() || args[0].kind != Kind.String {
+                fail Issue { line, message: "toMatchFileSnapshot requires a file path string" }
+            }
+            if actual.kind != Kind.String {
+                fail Issue { line, message: "toMatchFileSnapshot requires a string value" }
+            }
+            let rel = args[0].text
+            let resolved = if rel.starts_with("/") { rel.clone() } else {
+                let dir = if p.entry_path.is_empty() { "." } else {
+                    vm.path_call("node.path.dirname", [string(p.entry_path)], line)?.text
+                }
+                vm.path_call("node.path.resolve", [string(dir), string(rel)], line)?.text
+            }
+            let snap = vm.fs_call("readFile", [string(resolved), string("utf8")], line)?
+            check = actual.text == snap.text
         } else { fail Issue { line, message: "Unsupported matcher '$name'" } }
     }
     if check == neg {
@@ -1302,11 +1377,14 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     }
     if name.starts_with("Date.prototype.") {
         let op = name["Date.prototype.".len()..name.len()].clone()
+        let date_val = if receiver.kind == Kind.Date { receiver.clone() }
+            else if vm.wrapper_storage(receiver) is .Some(w) && w.kind == Kind.Date { w }
+            else { Value {} }
         if op == "toJSON" {
             if receiver.nullish() {
                 fail vm.node_error(line, "", "Date.prototype.toJSON called on null or undefined")?
             }
-            if receiver.kind == Kind.Date { return vm.date_method(receiver, op, line)? }
+            if date_val.kind == Kind.Date { return vm.date_method(date_val, op, line)? }
             let tv = if receiver.kind == Kind.Object { vm.object_primitive(p, receiver, false, line)? } else { receiver.clone() }
             if tv.kind == Kind.Number && !tv.number.is_finite() { return Value { kind: Kind.Null } }
             let to_iso = vm.read_member(p, receiver, "toISOString", line)?
@@ -1315,33 +1393,33 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
             }
             return vm.call(p, to_iso, [], line, false, receiver)?
         }
-        if receiver.kind != Kind.Date {
+        if date_val.kind != Kind.Date {
             fail vm.node_error(line, "", "this is not a Date object.")?
         }
         if op == "toString" {
             // BloodJS has no local time zone. Reuse its UTC calendar and clock.
-            let utc = vm.date_method(receiver, "toUTCString", line)?.text
-            if receiver.number.is_nan() { return string(utc) }
+            let utc = vm.date_method(date_val, "toUTCString", line)?.text
+            if date_val.number.is_nan() { return string(utc) }
             let end = utc.len() - 4
             return string("${utc[0..3]} ${utc[8..11]} ${utc[5..7]} ${utc[12..end]} GMT+0000 (Coordinated Universal Time)")
         }
-        return vm.date_method(receiver, op, line)?
+        return vm.date_method(date_val, op, line)?
     }
     if name.starts_with("Number.prototype.") {
         let op = name["Number.prototype.".len()..name.len()].clone()
-        if receiver.kind != Kind.Number {
-            fail vm.node_error(line, "", "Number.prototype.$op requires that 'this' be a Number")?
-        }
-        if op == "valueOf" { return receiver.clone() }
-        return vm.number_method(receiver.number, op, args, line)?
+        let num_val = if receiver.kind == Kind.Number { receiver.clone() }
+            else if vm.wrapper_storage(receiver) is .Some(w) && w.kind == Kind.Number { w }
+            else { fail vm.node_error(line, "", "Number.prototype.$op requires that 'this' be a Number")? }
+        if op == "valueOf" { return num_val }
+        return vm.number_method(num_val.number, op, args, line)?
     }
     if name.starts_with("Boolean.prototype.") {
         let op = name["Boolean.prototype.".len()..name.len()].clone()
-        if receiver.kind != Kind.Boolean {
-            fail vm.node_error(line, "", "Boolean.prototype.$op requires that 'this' be a Boolean")?
-        }
-        if op == "valueOf" { return receiver.clone() }
-        return string(if receiver.truth() { "true" } else { "false" })
+        let bool_val = if receiver.kind == Kind.Boolean { receiver.clone() }
+            else if vm.wrapper_storage(receiver) is .Some(w) && w.kind == Kind.Boolean { w }
+            else { fail vm.node_error(line, "", "Boolean.prototype.$op requires that 'this' be a Boolean")? }
+        if op == "valueOf" { return bool_val }
+        return string(if bool_val.truth() { "true" } else { "false" })
     }
     if name.starts_with("Map.prototype.") || name.starts_with("Set.prototype.") {
         let is_map = name.starts_with("Map.prototype.")
@@ -1374,7 +1452,12 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         return vm.collection_method(receiver, op, args, line)?
     }
     if name.starts_with("collection.") { return vm.collection_class_call(p, receiver, name[11..name.len()].clone(), args, line)? }
-    if name.starts_with("RegExp.") { return vm.regexp_call(p, target, receiver, args, line)? }
+    if name.starts_with("RegExp.") {
+        if vm.wrapper_storage(receiver) is .Some(data) && data.kind == Kind.Pattern {
+            return vm.wrapper_regexp_call(p, target, receiver, data, args, line)?
+        }
+        return vm.regexp_call(p, target, receiver, args, line)?
+    }
     if name == "import.meta.resolve" || name == "import.meta.resolve.call" {
         let direct = name == "import.meta.resolve"
         let fn_value = if direct { target.clone() } else { receiver.clone() }
@@ -1494,10 +1577,21 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name is "decoder.write" | "decoder.end" { return vm.decode_chunk(receiver, args, name == "decoder.end", line)? }
     if name.starts_with("FileHandle.") { return vm.file_handle_promise(target, receiver, args, line)? }
     if name == "blob.stream" {
-        if !receiver.is_blob() { fail vm.node_error(line, "ERR_INVALID_THIS", "Value of this must be of type Blob")? }
+        let target_blob = if vm.wrapper_storage(receiver) is .Some(w) && w.is_blob() { w } else { receiver }
+        if !target_blob.is_blob() { fail vm.node_error(line, "ERR_INVALID_THIS", "Value of this must be of type Blob")? }
         fail Issue { line, message: "Unsupported Blob method 'stream'" }
     }
-    if name.starts_with("blob.") { return vm.blob_method(p, receiver, name, args, line)? }
+    if name.starts_with("blob.") {
+        let target_blob = if vm.wrapper_storage(receiver) is .Some(w) && w.is_blob() { w } else { receiver }
+        return vm.blob_method(p, target_blob, name, args, line)?
+    }
+    if name.starts_with("URLSearchParams.prototype.") {
+        let op = name["URLSearchParams.prototype.".len()..name.len()].clone()
+        let params_val = if receiver.kind == Kind.Params { receiver.clone() }
+            else if vm.wrapper_storage(receiver) is .Some(w) && w.kind == Kind.Params { w }
+            else { fail vm.node_error(line, "ERR_INVALID_THIS", "Illegal invocation")? }
+        return vm.params_method(p, params_val, op, args, line)?
+    }
     if name.starts_with("FormData.prototype.") {
         return vm.form_data_method(p, receiver, name["FormData.prototype.".len()..name.len()].clone(), args, line)?
     }
@@ -1647,7 +1741,14 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name == "String.raw" { return vm.string_raw(p, args, line)? }
     if name is "String.fromCharCode" | "String.fromCodePoint" { return vm.from_codes(p, args, name == "String.fromCodePoint", line)? }
     if name is "String.prototype.normalize" | "String.prototype.normalize.call" {
-        return vm.normalize_call(p, receiver, args, name.ends_with(".call"), line)?
+        let via_call = name.ends_with(".call")
+        if via_call && !args.is_empty() && vm.wrapper_storage(args[0]) is .Some(w) && w.kind == Kind.String {
+            let forwarded: Vec<Value> = [w]
+            for i in 1..args.len() { forwarded.push(args[i].clone()) }
+            return vm.normalize_call(p, receiver, forwarded, true, line)?
+        }
+        let target_recv = if !via_call && vm.wrapper_storage(receiver) is .Some(w) && w.kind == Kind.String { w } else { receiver }
+        return vm.normalize_call(p, target_recv, args, via_call, line)?
     }
     if name.starts_with("String.prototype.") {
         return vm.string_proto_call(p, receiver, name["String.prototype.".len()..name.len()].clone(), args, line)?

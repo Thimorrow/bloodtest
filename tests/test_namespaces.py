@@ -336,7 +336,7 @@ class Namespaces(unittest.TestCase):
         """)
         self.output("b true 1 own function\n2\n3\na/b\n")
         for source, message in (
-            ('import * as path from "node:path"; path.win32;', "unsupported import 'win32'"),
+            ('import * as path from "node:path"; path.nonexistent;', "unsupported import 'nonexistent'"),
             ('import * as v from "vitest"; v.bench();', "unsupported test API 'bench'"),
             ('import * as v from "bun:test"; v.vi.fn();', "unsupported test API 'vi'"),
             ('import * as v from "vitest"; console.log(v);', "only supports direct member reads"),
@@ -350,7 +350,7 @@ class Namespaces(unittest.TestCase):
             ('export * as v from "vitest";', "Exporting a host namespace"),
             ('export * from "vitest";', "star exports from 'vitest'"),
             ('export * from "node:path";', "star exports from 'node:path'"),
-            ('import * as os from "node:os"; os.networkInterfaces();', "unsupported import 'networkInterfaces'"),
+            ('import * as os from "node:os"; os.cpus();', "unsupported import 'cpus'"),
         ):
             with self.subTest(source=source):
                 self.reject(source, message)

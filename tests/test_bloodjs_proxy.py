@@ -595,7 +595,7 @@ class Proxies(unittest.TestCase):
             ("const q=new Proxy({},{ownKeys(){return Reflect.ownKeys(q);}});Reflect.ownKeys(q)", "Proxy recursion limit"),
             ("Object.keys(new Proxy({},{ownKeys(){return {length:999999};}}))", "key limit"),
             ("Object.defineProperty(p,'x',{})", "Object.defineProperty"),
-            ("const q=new Proxy({},{deleteProperty(){return delete [].x;}});delete q.x", "deletion"),
+            ("const q=new Proxy({},{deleteProperty(){return delete (1).x;}});delete q.x", "deletion"),
             ("Reflect.deleteProperty(p,{})", "Unsupported property key"),
             ("const q=new Proxy({},{deleteProperty(){return delete q.x;}});delete q.x", "Proxy recursion limit"),
             ("const q=new Proxy({},{deleteProperty(){return unknown();}});delete q.x", "Undefined name"),

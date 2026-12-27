@@ -281,11 +281,11 @@ class NodeGlobals(unittest.TestCase):
             import assert from "node:assert/strict";
             test("control", () => assert.equal(process.env.NODE_ENV, "test"));
             test("wrong", () => assert.equal(process.env.NODE_ENV, "host", "wrong mode"));
-            test("exit unavailable", () => assert.throws(() => process.exit(0)));
-            test("binding unavailable", () => assert.throws(() => process.binding("fs")));
+            test("exit unavailable", () => assert.throws(() => process.exit(0), TypeError));
+            test("binding unavailable", () => assert.throws(() => process.binding("fs"), TypeError));
             test("network unavailable", () => assert.throws(() => fetch("invalid:")));
         """)
-        self.check(entry, passed=1, errors=("wrong mode", "not callable", "not callable", "fetch"))
+        self.check(entry, passed=3, errors=("wrong mode", "fetch"))
 
     def test_utf8_bytes_and_partial_writes(self):
         entry = self.write("encoder.test.ts", """
