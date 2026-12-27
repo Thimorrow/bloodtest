@@ -4,7 +4,7 @@
 
 A JavaScript and TypeScript test runner built with [Blood](https://github.com/anomalyco/blood). The default native engine uses JavaScriptCore. The experimental BloodJS interpreter and BloodPack compiler run a smaller language subset entirely in Blood.
 
-**Experimental · macOS on Apple Silicon · Linux x86-64 · [MIT](LICENSE)**
+**[Website](https://bloodtest.thimofej.de) · Experimental · macOS on Apple Silicon · Linux x86-64 · [MIT](LICENSE)**
 
 ## Run the examples
 
