@@ -641,9 +641,15 @@ function createWeb(getBlobs, getForms, abortTimer) {
     if (!isObject(init)) throw TypeError("Expected an options object");
     return init;
   }
-  // Without a URL parser, accept only http(s) URLs that it would not change,
-  // except for adding the root path.
   function checkUrl(input) {
+    if (typeof URL !== "undefined") {
+      const parsed = new URL(input);
+      if (parsed.username || parsed.password)
+        throw TypeError("Request URL cannot contain credentials");
+      return parsed.href;
+    }
+    // Bare hosts without a URL parser accept only normalized http(s) URLs,
+    // except for adding the root path.
     const url = `${input}`;
     const [, origin, host, port, path, rest] =
       /^(https?:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*)(?::(\d+))?)(\/[\w.~!$&'()*+,;=:@%/[\]-]*)?((?:\?[\w.~!$&()*+,;=:@%/?[\]-]*)?(?:#[\w.~!$&'()*+,;=:@%/?[\]-]*)?)$/.exec(
@@ -679,6 +685,7 @@ function createWeb(getBlobs, getForms, abortTimer) {
       "only-if-cached",
     ],
     redirect: ["follow", "error", "manual"],
+    duplex: ["half"],
     referrer: ["about:client"],
     referrerPolicy: [""],
   };

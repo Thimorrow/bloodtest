@@ -114,6 +114,35 @@ The test can then use `import { label } from "virtual:label"`. Hooks may use loc
 
 These hooks use the same restricted expression reader as the configuration. Stateful plugin APIs, arbitrary JavaScript effects, network requests and general Rollup plugin execution are outside this subset. An unsupported operation in an active hook fails the run.
 
+## Native assertions and parameterized tests
+
+`test.each` accepts arrays and tagged tables with a header and interpolated cells.
+Vitest 5 renders string fields such as `$method` without quotes. Older
+configured projects retain quoted fields. Use `--json --test-ids` to inspect
+each title and result, including repeated titles and runtime skips.
+
+The Vitest adapter compares enumerable properties of ordinary class instances
+with plain objects for `toEqual`. Use `toStrictEqual` when prototypes matter.
+Inline snapshots support ordinary functions, simple errors and maps. Mocks,
+aggregate errors and errors with a cause are outside this subset.
+
+Set `vi.setConfig({ testTimeout: 10000 })` before registering tests to override
+the file's default timeout. Explicit test and suite timeouts take precedence.
+`vi.resetConfig()` restores the default for later registrations. Other
+`vi.setConfig` keys are unsupported. Vite configuration can define direct
+`global.NAME` and `globalThis.NAME` properties as source replacements.
+They do not assign fields on the global object.
+
+## Conditional skips
+
+A native test or beforeEach hook can call `skip()`, `skip("reason")` or
+`skip(condition, "reason")` on its Vitest context. Passing false continues
+the test. A skip unwinds the callback and still runs cleanup. A cleanup error
+or an outstanding failed promise assertion fails the test. For nested suites,
+`task.suite` exposes the immediate parent with `name`, `type` and `suite`.
+Top-level tests have no parent suite. The Vitest expectation adapter also
+accepts `expect(value).instanceOf(Constructor)`.
+
 ## Boundaries
 
 Check stderr for configuration options that affect presentation or retries. Use the project's own runner for real browsers, networked integration setups, arbitrary Vite plugins, global setup, custom preprocessors, coverage and snapshot updates. The native runner rejects unsupported behavior that could change test results. `--project` is an explicit choice and may run package-manager scripts.

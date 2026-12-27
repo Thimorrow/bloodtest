@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -49,9 +50,10 @@ type vitestConfig struct {
 
 // Whatever influences the compiled scripts. It belongs to their cache key.
 type vitestCompile struct {
-	KitRuntime string
-	Lingui     bool
-	External   []string
+	GlobalDefines map[string]string
+	KitRuntime    string
+	Lingui        bool
+	External      []string
 	viteResolve
 	HookKey     string
 	PublicDir   string
@@ -64,10 +66,13 @@ type vitestCompile struct {
 	Inline    []string
 	// Follow compilerOptions.paths, which Vite ignores by default.
 	Tsconfig bool
+	// Await is lowered when the DOM needs async_hooks. See async_hooks.go.
+	DOMAsyncHooks bool `json:",omitempty"`
 }
 
 // Read by native/runtime.js before the first setup file.
 type vitestSettings struct {
+	QuoteEachStrings  bool              `json:"quoteEachStrings,omitempty"`
 	Provide           map[string]any    `json:"provide"`
 	RequireAssertions bool              `json:"requireAssertions"`
 	AllowOnly         bool              `json:"allowOnly"`
@@ -183,6 +188,11 @@ func readVitestMode(path, root, mode string, projects ...string) (*vitestConfig,
 	r := &settingsReader{config: c, excludes: excludes, older: older, filter: filter}
 	err = r.readProjects(value, path, major, &inputs)
 	if err == nil {
+		// Vitest 5 stopped quoting string-valued $field substitutions.
+		c.settings.QuoteEachStrings = major < 5
+		for _, project := range c.projects {
+			project.settings.QuoteEachStrings = major < 5
+		}
 		c.hookInputs(inputs)
 	}
 	if err != nil {
@@ -552,7 +562,21 @@ func (r *settingsReader) defines(v any) error {
 		case identifier.MatchString(key):
 			r.config.settings.Defines[key] = converted
 		default:
-			return fmt.Errorf("%s is unsupported. Only plain identifiers and environment variables can be defined", name)
+			root, field, _ := strings.Cut(key, ".")
+			if (root != "global" && root != "globalThis") || !identifier.MatchString(field) ||
+				slices.Contains([]string{"__proto__", "prototype", "constructor"}, field) {
+				return fmt.Errorf("%s is unsupported. Expected an identifier, environment variable or direct global property", name)
+			}
+			// Dotted defines are source replacements. Leave local bindings and
+			// the VM's global object alone.
+			data, err := json.Marshal(converted)
+			if err != nil {
+				return fmt.Errorf("%s is unsupported: %w", name, err)
+			}
+			if r.config.GlobalDefines == nil {
+				r.config.GlobalDefines = map[string]string{}
+			}
+			r.config.GlobalDefines[key] = string(data)
 		}
 	}
 	return nil
@@ -1183,20 +1207,19 @@ func (c *vitestConfig) scope(define map[string]string) map[string]string {
 	if c == nil {
 		return define
 	}
-	if c.KitRuntime != "" {
-		if define == nil {
-			define = map[string]string{}
+	if define == nil {
+		if c.KitRuntime == "" && len(c.GlobalDefines) == 0 {
+			return vitestScope
 		}
+		define = map[string]string{}
+	}
+	maps.Copy(define, c.GlobalDefines)
+	if c.KitRuntime != "" {
 		define["__SVELTEKIT_PAYLOAD__"] = "globalThis.__sveltekit_dev"
 		define["__SVELTEKIT_PATHS_ORIGIN__"] = "undefined"
 		define["import.meta.hot"] = "undefined"
 	}
-	if define == nil {
-		return vitestScope
-	}
-	for name, value := range vitestScope {
-		define[name] = value
-	}
+	maps.Copy(define, vitestScope)
 	return define
 }
 
@@ -1237,7 +1260,7 @@ func (c *vitestConfig) setupModule(file string) result {
 	}
 	imports, _ := json.Marshal(c.sources([]string{file}))
 	code := "Object.defineProperty(globalThis," + quoteJS(sourceGlobal(file)) + ",{get:()=>require(\"vitest\")});" + "require.sequence(" + string(imports) + ");"
-	return result{code: c.bootstrap(code), info: string(imports), ok: true}
+	return result{code: c.bootstrap(code), info: string(imports), asyncHooks: c.DOMAsyncHooks, ok: true}
 }
 
 func (c *vitestConfig) key() string {

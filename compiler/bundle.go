@@ -49,10 +49,11 @@ var frameworks = []string{
 	"node:async_hooks", "async_hooks", "node:perf_hooks", "perf_hooks",
 	"node:zlib", "zlib",
 	"node:querystring", "querystring",
+	"node:punycode", "punycode",
 	"node:diagnostics_channel", "diagnostics_channel",
 	"node:util/types", "util/types",
 	"node:console", "console",
-	"node:worker_threads", "worker_threads",
+	"node:worker_threads", "worker_threads", "node:vm", "vm",
 	"node:module", "module", "node:http", "http", "node:https", "https", "node:http2", "http2",
 	"node:stream/web", "stream/web",
 	"node:string_decoder", "string_decoder",
@@ -295,6 +296,11 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 	points := make([]api.EntryPoint, len(entries))
 	plugins := []api.Plugin{assetPlugin, sveltePlugin}
 	config := vitest.Load()
+	// The DOM shares its realm with every entry, so all of them need lowering.
+	domHooks := config.domAsyncHooks()
+	if domHooks {
+		supported = asyncFeatures
+	}
 	sources := &viteBundleSources{config: config}
 	if config != nil {
 		plugins = append([]api.Plugin{config.resolvePlugin(sources)}, plugins...)
@@ -357,7 +363,7 @@ outputs:
 		if !ok {
 			return nil
 		}
-		var track bool
+		track := domHooks
 		for _, imp := range output.Imports {
 			if imp.Kind == "dynamic-import" {
 				// A dynamic edge survived tree shaking. Keep the module loader's

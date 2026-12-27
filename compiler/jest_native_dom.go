@@ -135,7 +135,9 @@ func (c *jestConfig) domModule(path string) (result, bool) {
 	}
 	adapter := vitestConfig{dom: c.environment.program, domOptions: "options"}
 	body := adapter.bootstrap("module.exports = globalThis.__bloodtest_jsdom__;")
-	return module([]byte("module.exports = globalThis.__bloodtest_jsdom__ ?? function(options) {"+body+"\n};"), "[]"), true
+	out := module([]byte("module.exports = globalThis.__bloodtest_jsdom__ ?? function(options) {"+body+"\n};"), "[]")
+	out.asyncHooks = c.environment.program.asyncHooks
+	return out, true
 }
 
 func (e *jestEnvironment) clientJS(path string) bool {

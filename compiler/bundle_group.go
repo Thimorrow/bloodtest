@@ -137,8 +137,9 @@ func isolatedEntries(paths []string) map[string]*bundle {
 		group = linkGroup(key)
 	}
 	// Neither Deno globals nor async lowering in one isolated entry may
-	// change the behavior of another entry in the group.
-	if group == nil || group.asyncHooks || bytes.Contains(group.code, []byte("Deno.test")) {
+	// change the behavior of another entry in the group. A DOM that uses
+	// async_hooks already requires the same lowering in every entry.
+	if group == nil || (group.asyncHooks && !vitest.Load().domAsyncHooks()) || bytes.Contains(group.code, []byte("Deno.test")) {
 		return nil
 	}
 	if fresh {

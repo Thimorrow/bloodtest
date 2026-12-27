@@ -1,0 +1,81 @@
+// A small node:vm subset. The host creates a separate JavaScriptCore global
+// for every context. Anything it cannot reproduce fails with an explicit error.
+function createVM(createRealm) {
+  const realms = new WeakMap();
+  function unsupported(what) {
+    return Object.assign(Error("Native node:vm does not support " + what), {
+      code: "ERR_NOT_IMPLEMENTED",
+    });
+  }
+  function invalid(name, expected) {
+    return Object.assign(TypeError(`The "${name}" argument must be ${expected}`), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  const isObject = (value) => typeof value === "object" && value !== null;
+  function checkOptions(options, allowed) {
+    if (options === undefined) return {};
+    if (!isObject(options)) throw invalid("options", "an object");
+    for (const key in options)
+      if (options[key] !== undefined && !allowed.includes(key))
+        throw unsupported("the " + key + " option");
+    return options;
+  }
+  function filenameOf(options) {
+    if (typeof options === "string") return options;
+    const { filename = "evalmachine.<anonymous>" } = checkOptions(options, ["filename"]);
+    if (typeof filename !== "string") throw invalid("options.filename", "a string");
+    return filename;
+  }
+  function isContext(object) {
+    if (!isObject(object)) throw invalid("object", "an object");
+    return realms.has(object);
+  }
+  function createContext(contextObject = {}, options) {
+    if (!isObject(contextObject)) throw invalid("contextObject", "an object");
+    checkOptions(options, []);
+    if (realms.has(contextObject)) return contextObject;
+    const evaluate = createRealm(contextObject);
+    if (!evaluate) throw Error("Could not create a JavaScriptCore context");
+    realms.set(contextObject, evaluate);
+    return contextObject;
+  }
+  function evaluate(code, contextObject, filename) {
+    try {
+      // JSC runs a script made only of literal assignments statement by
+      // statement, before it checks later declarations. A trailing comment
+      // selects the ordinary path without moving any source position.
+      return realms.get(contextObject)(code + "\n//", filename);
+    } catch (error) {
+      const binding = isObject(error) && typeof error.message === "string" &&
+        /^Can't declare global (?:variable|function) '([^']+)'/.exec(error.message);
+      if (!binding) throw error;
+      throw Object.assign(
+        unsupported(`top-level var or function declarations (${binding[1]}). ` +
+          "Use let, const or an assignment"),
+        { cause: error },
+      );
+    }
+  }
+  function runInContext(code, contextObject, options) {
+    if (!isContext(contextObject)) throw invalid("contextifiedObject", "a vm.Context");
+    const filename = filenameOf(options);
+    return evaluate(`${code}`, contextObject, filename);
+  }
+  function runInNewContext(code, contextObject, options) {
+    const filename = filenameOf(options);
+    code = `${code}`;
+    return evaluate(code, createContext(contextObject), filename);
+  }
+  const unavailable = (name) => function () { throw unsupported(name); };
+  return {
+    createContext, isContext, runInContext, runInNewContext,
+    Script: unavailable("Script"),
+    createScript: unavailable("createScript"),
+    runInThisContext: unavailable("runInThisContext"),
+    compileFunction: unavailable("compileFunction"),
+    measureMemory: unavailable("measureMemory"),
+    SourceTextModule: unavailable("SourceTextModule"),
+    SyntheticModule: unavailable("SyntheticModule"),
+  };
+}

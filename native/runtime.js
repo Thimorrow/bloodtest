@@ -331,10 +331,39 @@ function equalObjects(a, b, mode, stack) {
   return true;
 }
 class UnsupportedComparison extends Error {}
+// These untagged host classes keep state in private fields, where Node has
+// enumerable symbols. Comparing only their visible keys could pass falsely.
+const opaqueHosts = new Set([
+  "AsyncResource", "AsyncLocalStorage", "BlockList", "Channel", "Console",
+  "FileType", "MockTimers", "MockTracker", "StringDecoder", "Timeout",
+]);
+// Vitest compares ordinary instances by their enumerable own keys alone.
+function ordinary(value) {
+  if (
+    Object.prototype.toString.call(value) !== "[object Object]" ||
+    "asymmetricMatch" in value
+  )
+    return false;
+  for (
+    let proto = Object.getPrototypeOf(value);
+    proto && proto !== Object.prototype;
+    proto = Object.getPrototypeOf(proto)
+  ) {
+    const type = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+    if (
+      typeof type === "function" &&
+      opaqueHosts.has(type.name) &&
+      Function.prototype.toString.call(type).includes("#")
+    )
+      return false;
+  }
+  return true;
+}
 function equalAny(a, b, mode, stack) {
   const node = mode === "node" || mode === "nodeSkipPrototype";
   const bun = mode === "bun" || mode === "bunStrict";
   const strict = mode === "strict" || mode === "bunStrict" || node;
+  const vitest = mode === "vitest";
   const pa = Object.getPrototypeOf(a),
     pb = Object.getPrototypeOf(b);
   if (
@@ -387,7 +416,7 @@ function equalAny(a, b, mode, stack) {
       if (
         pa !== pb ||
         a.size !== b.size ||
-        !sameEntries(a, b, bun ? mode : strict ? "strict" : undefined, stack)
+        !sameEntries(a, b, bun || vitest ? mode : strict ? "strict" : undefined, stack)
       )
         return false;
     } else {
@@ -397,7 +426,12 @@ function equalAny(a, b, mode, stack) {
         (typeof domURL === "function" && value instanceof domURL);
       const left = isURL(a), right = isURL(b);
       if (left || right) return left && right && a.href === b.href;
-      throw new UnsupportedComparison("Unsupported object in toEqual");
+      // Vitest compares two iterables by their items, not by their keys.
+      if (
+        !vitest || !ordinary(a) || !ordinary(b) ||
+        (Symbol.iterator in a && Symbol.iterator in b)
+      )
+        throw new UnsupportedComparison("Unsupported object in toEqual");
     }
   }
   // Object.keys already excludes non-enumerable string keys. Matching
@@ -428,15 +462,18 @@ function equalAny(a, b, mode, stack) {
   }
   for (const key of Object.getOwnPropertySymbols(a)) {
     if (!enumerable(a, key)) continue;
+    const left = a[key];
+    // Vitest counts a symbol key, but never matches an undefined value.
+    if (vitest && left === undefined) return false;
     if (!enumerable(b, key)) {
-      if (strict || a[key] !== undefined) return false;
-    } else if (!equal(a[key], b[key], mode, stack)) return false;
+      if (strict || left !== undefined) return false;
+    } else if (!equal(left, b[key], mode, stack)) return false;
   }
   for (const key of Object.getOwnPropertySymbols(b)) {
     if (
       enumerable(b, key) &&
       !enumerable(a, key) &&
-      (strict || b[key] !== undefined)
+      (strict || vitest || b[key] !== undefined)
     )
       return false;
   }
@@ -802,7 +839,8 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   const jestSettings = links.jest;
   const rstestSettings = links.rstest;
   const settings = links.vitest;
-  if (settings || selectedFramework) links = links.links;
+  const testIds = links.testIds;
+  if (settings || selectedFramework || testIds) links = links.links;
   // Only the module loader prefixes the entry with a virtual setup module.
   const setupPrefix = "bloodtest:setup:";
   let testPath = (settings || jestSettings || rstestSettings) && entryPath.startsWith(setupPrefix)
@@ -846,6 +884,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     let failure, result;
     try {
       result = await value;
+    } catch (error) {
+      // A skip must not hide an unobserved, failing promise assertion.
+      if (!vitest?.isSkip(error)) throw error;
+      result = error;
     } finally {
       // Assertions can enqueue further assertions while settling. Drain them
       // even if the callback threw, without masking its original error.
@@ -859,6 +901,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       acceptingAssertions = false;
     }
     if (failure) throw failure.error;
+    if (vitest?.isSkip(result)) throw result;
     if (typeof result === "function") return result;
   }
   function invoke(fn) {
@@ -990,9 +1033,150 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     group(name, fn, false);
   }
   describe.skip = (name, fn) => group(name, fn, true);
+  // Only --test-ids replaces the registration functions. Record every leaf in
+  // source order, including repeated titles and tests that never run.
+  let cases, outcomes;
+  if (testIds) {
+    cases = [];
+    outcomes = new Map();
+    const titles = [];
+    const title = (name) => typeof name === "function" ? name.name || "<anonymous>" : String(name);
+    const addTest = add, addGroup = group;
+    add = (name, fn, skip) => {
+      const target = current, count = target.items.length;
+      addTest(name, fn, skip);
+      cases.push({
+        titles: [...titles, title(name)],
+        item: target.items.length > count ? target.items[count] : undefined,
+      });
+    };
+    group = (name, fn, skip) => {
+      // The wrapper would hide an invalid callback.
+      checkCallback(fn);
+      addGroup(name, () => {
+        titles.push(title(name));
+        try { return fn(); } finally { titles.pop(); }
+      }, skip);
+    };
+  }
+  // Other adapters keep their own trees. Never return a partial list for them.
+  function requireTestIds() {
+    if ((selectedFramework && selectedFramework !== "jest") || bun || mocha?.registered ||
+        ava?.hasTests || deno?.size || node?.runner?.registered || rstest?.registered) {
+      cases = [];
+      throw Error("--test-ids supports only Jest and Vitest tests");
+    }
+  }
+  function reportWithIds() {
+    // A file that failed to load never selected its tests.
+    if (collecting) cases = [];
+    const selected = new Set();
+    const visit = (s) => {
+      for (const item of s.items) if (item.items) visit(item); else selected.add(item);
+    };
+    visit(current);
+    // Focus filters remove items after registration. A selected test blocked
+    // by a beforeAll failure counts as failed, just like in the totals.
+    const statuses = cases.map(({ item }) =>
+      !selected.has(item) ? "skipped" : (outcomes.get(item) ?? "failed"));
+    // The host maps path:line: in diagnostics to the source. Escape the colons
+    // so that a title with the same text stays exact.
+    const names = JSON.stringify(cases.map((c) => c.titles)).replaceAll(":", "\\u003a");
+    return JSON.stringify({ ...report, statuses }).slice(0, -1) + ',"titles":' + names + "}";
+  }
+  // Vitest displays object fields with quoted strings and signed zero.
+  // Only $ substitutions use the default 40-character display limit.
+  function eachDisplay(value, limit = Infinity, parents = []) {
+    if (typeof value === "string") {
+      const text = value.replace(/['\x00-\x1f]/g, c =>
+        c === "'" ? "\\'" : JSON.stringify(c).slice(1, -1));
+      return "'" + (text.length > limit - 2 ? text.slice(0, limit - 3) + "…" : text) + "'";
+    }
+    if (Object.is(value, 0)) return "+0";
+    if (typeof value === "function") return value.name ? `[Function ${value.name}]` : "[Function]";
+    if (value instanceof Date) return isNaN(+value) ? "Invalid Date" : value.toISOString();
+    if (value === null || typeof value !== "object" || value instanceof RegExp || value instanceof Error)
+      return show(value);
+    const array = Array.isArray(value);
+    if (!array && Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+      return nodeEvents().inspect(value);
+    if (parents.includes(value)) return "[Circular]";
+    const keys = Object.keys(value);
+    if (!keys.length) return array ? "[]" : "{}";
+    parents.push(value);
+    const items = keys.map(key => {
+      const item = eachDisplay(value[key], Infinity, parents);
+      if (array) return item;
+      return (/^[\w$]+$/.test(key) ? key : eachDisplay(key)) + ": " + item;
+    });
+    parents.pop();
+    let text = items.join(", ");
+    if (text.length + 4 > limit) {
+      // Keep whole fields when there is room for the omitted item count.
+      let prefix = "";
+      for (let i = 0; i < items.length; i++) {
+        prefix += (i ? ", " : "") + items[i];
+        const shorter = prefix + ", …(" + (items.length - i - 1) + ")";
+        if (shorter.length + 4 > limit) break;
+        text = shorter;
+      }
+    }
+    if (text.length + 4 >= limit)
+      return array ? `[ Array(${value.length}) ]`
+        : `{ Object (${keys.slice(0, 2).join(", ")}${keys.length > 2 ? ", ..." : ""}) }`;
+    return array ? `[ ${text} ]` : `{ ${text} }`;
+  }
+  function vitestEachTitle(template, args, index) {
+    const first = args[0];
+    const object = first != null && typeof first === "object" && !Array.isArray(first);
+    let pos = 0;
+    return template.replace(/%[%#$sifdjoO]|\$([$\w.]+)/g, (token, path) => {
+      if (path) {
+        const numeric = /^\d+$/.test(path);
+        if (!object && !numeric) return token;
+        let value = object ? path.split(".").reduce((v, k) => v?.[k], first) : undefined;
+        if (numeric && value === undefined) value = args[path];
+        if (typeof value === "string" && !settings?.quoteEachStrings) {
+          if (value.length <= 40) return value;
+          const end = /[\uD800-\uDBFF]/.test(value[38]) ? 38 : 39;
+          return value.slice(0, end) + "…";
+        }
+        return eachDisplay(value, 40);
+      }
+      if (token === "%#") return String(index);
+      if (token === "%$") return String(index + 1);
+      const value = args[pos++];
+      // Vitest formats each percent token with one argument, including %%.
+      if (token === "%%") return "% " + (typeof value === "object" ? eachDisplay(value) : String(value));
+      if (token === "%f") return Object.is(value, -0) ? "-0" : String(parseFloat(String(value)));
+      if (typeof value === "bigint" && token !== "%j") return show(value);
+      if (token === "%i") return String(parseInt(String(value)));
+      if (token === "%d") return typeof value === "symbol" ? "NaN" : String(Number(value));
+      if (token === "%s") {
+        if (Object.is(value, -0)) return "-0";
+        if (value === null || typeof value !== "object") return String(value);
+        if (typeof value.toString === "function" && value.toString !== Object.prototype.toString)
+          return String(value);
+        return eachDisplay(value);
+      }
+      if (token === "%o" || token === "%O") return eachDisplay(value);
+      return show(value);
+    });
+  }
   function each(register, withContext = false, vitestRows = false) {
-    return (rows) => (template, fn) => {
-      if (!Array.isArray(rows) || !rows.length || Object.hasOwn(rows, "raw"))
+    return (rows, ...values) => (template, fn) => {
+      if (vitestRows && Array.isArray(rows) && Object.hasOwn(rows, "raw")) {
+        const keys = rows[0].trim().split("|").map(key => key.trim());
+        if (!values.length || values.length % keys.length || keys.some(k => !k || /[\r\n]/.test(k)) ||
+            new Set(keys).size !== keys.length || rows.length !== values.length + 1 ||
+            rows.slice(1).some((separator, i) => (i + 1) % keys.length
+              ? separator.trim() !== "|"
+              : separator.trim() || (i + 1 < values.length && !separator.includes("\n"))))
+          throw TypeError("Invalid Vitest each table");
+        rows = Array.from({ length: values.length / keys.length }, (_, i) =>
+          Object.fromEntries(keys.map((key, j) => [key, values[i * keys.length + j]])));
+      }
+      if (!Array.isArray(rows) || (!vitestRows && !rows.length) || Object.hasOwn(rows, "raw"))
         throw TypeError("each requires a non-empty array of rows");
       if (typeof fn !== "function") throw TypeError("each requires a callback");
       const spread = !vitestRows || rows.every(Array.isArray);
@@ -1005,7 +1189,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           register === test.skip,
         );
         let pos = 0;
-        const name = template.replace(
+        const name = vitestRows ? vitestEachTitle(template, args, i) : template.replace(
           /%[%#sifdjoO]|\$([a-zA-Z_]\w*(?:\.\w+)*)/g,
           (token, path) => {
             if (path)
@@ -1112,12 +1296,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     }
     if (name === "vitest") {
       if (vitest) return vitest.api;
-      vitest = createVitest(api, (register, ctx) => each(register, ctx, true), validateCallback, mocks.modules.vitest, settings, promiseMatcher,
+      vitest = createVitest(api, (register, ctx) => each(register, ctx, true), validateCallback, mocks, settings, promiseMatcher,
         (file) => {
           const path = framework("node:path");
           const name = path.resolve(path.dirname(testPath), file);
           return framework("node:fs").readFileSync(name, "utf8");
-        });
+        }, equal);
       // A CommonJS helper may first require Vitest inside a test.
       if (activeName !== undefined) vitest.begin(activeName);
       return vitest.api;
@@ -1205,6 +1389,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:dns") return systemModules().dns;
     if (name === "node:dns/promises") return systemModules().dns.promises;
     if (name === "node:url") return urlModule();
+    if (name === "node:punycode") return createIDNA().punycode;
     if (name === "node:diagnostics_channel")
       return createDiagnostics(realNextTick, nodeEvents);
     if (name === "node:querystring")
@@ -1271,6 +1456,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
     if (name === "node:worker_threads") return threadModule();
+    if (name === "node:vm") return createVM(realmCall);
     if (name === "node:console")
       return createConsole(console, (modules["node:util"] ??= framework("node:util")));
     if (name === "node:util/types")
@@ -1502,6 +1688,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           "path/posix",
           "url",
           "querystring",
+          "punycode",
           "diagnostics_channel",
           "fs",
           "fs/promises",
@@ -1534,6 +1721,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           "util/types",
           "console",
           "worker_threads",
+          "vm",
           "assert",
         ].includes(name)
       )
@@ -1716,8 +1904,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         const previous = report.errors.length;
         activeName = item.name.slice(s.name.length);
         jestAdapter?.begin(item.name, item.fn);
-        vitest?.begin(activeName);
+        vitest?.begin(activeName, chain);
         let setup = true;
+        let skipped = false;
         let cleanups;
         try {
           if (settings) resetMocks();
@@ -1732,7 +1921,8 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           if (work) await work;
           vitest?.complete();
         } catch (e) {
-          diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
+          if (vitest?.isSkip(e)) skipped = true;
+          else diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
         }
         if (after.length || cleanups)
           for (const f of cleanups ? after.concat(unwindCleanups(cleanups)) : after) {
@@ -1753,8 +1943,14 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           catch (e) { diagnostic(item.name, e); }
         }
         activeName = undefined;
-        if (previous === report.errors.length) report.passed++;
-        else report.failed++;
+        if (previous !== report.errors.length) report.failed++;
+        else if (skipped) {
+          report.skipped++;
+          outcomes?.set(item, "skipped");
+        } else {
+          report.passed++;
+          outcomes?.set(item, "passed");
+        }
       }
     } finally {
       for (const f of unwind(s.afterAll).concat(
@@ -1783,6 +1979,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       deno?.load();
       if (bun) await bun.collect();
       collecting = false;
+      if (testIds) requireTestIds();
       if (rstest?.registered) {
         if (current.items.length || current.skipped || deno?.size || ava?.hasTests || node?.runner?.registered)
           throw Error("Cannot mix Rstest and other test registrations in one file");
@@ -1799,6 +1996,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (ava?.hasTests) await ava.run(report, filter, diagnostic);
       if (deno?.size) await deno.run(report);
       if (node?.runner) await node.runner.run(report);
+      if (testIds) requireTestIds();
     } catch (e) {
       report.failed++;
       diagnostic("suite", e);
@@ -1893,7 +2091,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       }
       if (mocha)
         Object.defineProperty(state, "report", { get: () => JSON.stringify(report) });
-      else state.report = JSON.stringify(report);
+      else state.report = testIds ? reportWithIds() : JSON.stringify(report);
       return;
     }
     // Without isolation, several files share one global and their modules.

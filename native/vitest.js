@@ -1,6 +1,6 @@
 // Each native file executes tests serially. Only the Vitest adapter supplies
 // a context; the other adapters keep their own callback arity rules.
-function createVitest(api, each, checkCallback, tools, settings, promiseMatcher, readSnapshot) {
+function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher, readSnapshot, equal) {
   let active;
 
   // The promise wrapper tracks its own result, including unawaited
@@ -14,14 +14,25 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
     if (match.x !== expected) throw Error("File snapshot mismatch: " + file);
   }
 
+  const promiseEqual = promiseMatcher("toEqual", checkEqual);
+  function checkEqual(match, expected) {
+    match.check(equal(match.x, expected, "vitest"), "toEqual", expected);
+  }
+
   function guard(target, label) {
     return new Proxy(target, {
       get(object, key, receiver) {
+        if (label === "expect()" && key === "instanceOf")
+          return object.toBeInstanceOf.bind(object);
         if (label === "expect()" && key === "toHaveProperty" && "x" in object)
           return (path, ...args) => object.toHaveProperty(
             typeof path === "string" && object.x != null && Object.hasOwn(object.x, path)
               ? [path] : path, ...args,
           );
+        if (label === "expect()" && key === "toEqual")
+          return "x" in object
+            ? (expected) => checkEqual(object, expected)
+            : promiseEqual.bind(object);
         if (label === "expect()" && key === "toMatchFileSnapshot") {
           if (!("x" in object)) return promiseSnapshot.bind(object);
           return (...args) => object.track(Promise.resolve().then(() => checkSnapshot(object, ...args)));
@@ -88,6 +99,15 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
     };
     return guard(expect, "expect");
   }
+  // Use collection boundaries so titles containing " > " stay intact.
+  function ancestry(chain) {
+    let suite;
+    for (let i = 1; i < chain.length; i++) {
+      const name = chain[i].name.slice(chain[i - 1].name.length, -3);
+      suite = guard({ name, type: "suite", suite }, "task.suite");
+    }
+    return suite;
+  }
   function context() {
     const test = running();
     return (test.context ??= guard(
@@ -95,8 +115,19 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
         get expect() {
           return (test.expect ??= makeExpect(test));
         },
+        skip(condition, note) {
+          running(test);
+          if (test.finishing) throw Error("Cannot skip a finishing test");
+          if (condition === false) return;
+          test.result.pending = true;
+          test.result.note = typeof condition === "string" ? condition : note;
+          throw (test.skipSignal ??= Error("test is skipped; abort execution"));
+        },
         task: guard(
-          { name: test.name, type: "test", result: test.result },
+          {
+            name: test.name, type: "test", result: test.result,
+            get suite() { return (test.suite ??= ancestry(test.chain)); },
+          },
           "task",
         ),
         onTestFinished: (fn, options) =>
@@ -132,7 +163,8 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
       [fn, options] = [options, fn];
     callback(fn);
     const invoke = () => fn(context());
-    timeouts.set(invoke, timeoutOption(options) ?? branch.timeout);
+    // Capture the file override before a later resetConfig.
+    timeouts.set(invoke, timeoutOption(options) ?? branch.timeout ?? mocks.testTimeout);
     membership.set(invoke, mark(only));
     api.test(name, invoke);
   }
@@ -215,7 +247,7 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
   describe.only.each = each(describe.only);
   describe.skip.each = each(describe.skip);
   const exports = Object.defineProperties(
-    { ...tools },
+    { ...mocks.modules.vitest },
     Object.getOwnPropertyDescriptors(api),
   );
   function assert(value, message) {
@@ -275,8 +307,9 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
         return false;
       }
     },
-    begin(name) {
+    begin(name, chain) {
       active = {
+        chain,
         name,
         result: { state: "run" },
         local: { count: 0 },
@@ -288,7 +321,11 @@ function createVitest(api, each, checkCallback, tools, settings, promiseMatcher,
       active.result.state = "fail";
       (active.result.errors ??= []).push(error);
     },
+    isSkip(error) {
+      return !!active?.skipSignal && active.skipSignal === error;
+    },
     complete() {
+      if (active.skipSignal) throw active.skipSignal;
       active.done = true;
       if (active.result.state === "fail") return;
       for (const { count, required, some } of [active.global, active.local]) {

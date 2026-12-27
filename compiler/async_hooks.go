@@ -11,6 +11,12 @@ func asyncHooksModule(name string) bool {
 	return name == "node:async_hooks" || name == "async_hooks"
 }
 
+// The DOM is compiled apart from the application, so its host edges are absent
+// from the graph's import list. Its realm still needs the context hooks.
+func (c *vitestConfig) domAsyncHooks() bool {
+	return c != nil && c.DOMAsyncHooks
+}
+
 // The JavaScriptCore versions we target don't all parse using declarations.
 // Apply this to leaf transforms, linked modules and both bundle passes.
 var jscFeatures = map[string]bool{"using": false}

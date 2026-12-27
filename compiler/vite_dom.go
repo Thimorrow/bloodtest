@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,8 @@ type domProgram struct {
 	lines  int
 	inputs []string
 	stamps map[string]string
+	// jsdom 28 and later load undici, which extends AsyncResource.
+	asyncHooks bool
 }
 
 var domCache struct {
@@ -101,10 +104,19 @@ func loadDOM(entry string) (*domProgram, error) {
 		return nil, fmt.Errorf("cannot bundle jsdom: %s", diagnostics(out.Errors).info)
 	}
 	inputs, err := metafileInputs(out.Metafile)
+	var meta struct{ Outputs map[string]Output }
+	if err == nil {
+		err = json.Unmarshal([]byte(out.Metafile), &meta)
+	}
 	if err != nil || len(out.OutputFiles) != 1 || !prepareModule(out.OutputFiles[0].Contents) {
 		return nil, fmt.Errorf("invalid jsdom compiler output")
 	}
 	d := &domProgram{entry: entry, code: string(out.OutputFiles[0].Contents), stamps: map[string]string{}}
+	for _, output := range meta.Outputs {
+		for _, imp := range output.Imports {
+			d.asyncHooks = d.asyncHooks || asyncHooksModule(imp.Path)
+		}
+	}
 	d.key = fmt.Sprintf("%x", sha256.Sum256(out.OutputFiles[0].Contents))
 	d.lines = strings.Count(domAdapter, "\n") + strings.Count(d.code, "\n") + 3
 	// jsdom 27 reads this CSS file at runtime, outside esbuild's metafile.
@@ -190,6 +202,7 @@ func (c *vitestConfig) prepareDOM(test *object) error {
 		return err
 	}
 	c.dom = d
+	c.DOMAsyncHooks = d.asyncHooks
 	c.domOptions = quoteJS(options)
 	return nil
 }

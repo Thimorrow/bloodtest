@@ -207,7 +207,7 @@ static JSStringRef s_handle_rejection;
 static JSStringRef s_tick;
 static JSStringRef s_report;
 static JSStringRef s_factory_args[2];
-static JSStringRef s_host_args[9];
+static JSStringRef s_host_args[10];
 static pthread_mutex_t lib_strings_mu = PTHREAD_MUTEX_INITIALIZER;
 static JSStringRef s_libraries[sizeof bt_libraries / sizeof *bt_libraries];
 
@@ -218,10 +218,10 @@ static void init_strings(void) {
   s_report = JSStringCreateWithUTF8CString("report");
   s_factory_args[0] = JSStringCreateWithUTF8CString("api");
   s_factory_args[1] = JSStringCreateWithUTF8CString("console");
-  const char *args[9] = {"librarySource", "fsCall", "cryptoCall", "hostTime",
+  const char *args[10] = {"librarySource", "fsCall", "cryptoCall", "hostTime",
                          "systemCall", "binaryCall", "heapCall", "beginCallback",
-                         "sharpBinding"};
-  for (size_t i = 0; i < 9; i++)
+                         "sharpBinding", "realmCall"};
+  for (size_t i = 0; i < 10; i++)
     s_host_args[i] = JSStringCreateWithUTF8CString(args[i]);
 }
 
@@ -821,6 +821,8 @@ static JSValueRef sharp_binding(JSContextRef ctx, JSObjectRef fn,
   return JSValueMakeUndefined(ctx);
 }
 
+#include "vm.h"
+
 static void bootstrap(File *f, JSContextGroupRef group) {
   pthread_once(&strings_once, init_strings);
   JSValueRef err = NULL;
@@ -841,7 +843,8 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           JSObjectMakeFunctionWithCallback(ctx, NULL, begin_callback),
           getenv("BLOODTEST_SHARP_BRIDGE")
               ? JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding)
-              : JSValueMakeUndefined(ctx)};
+              : JSValueMakeUndefined(ctx),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, realm_call)};
       _Static_assert(sizeof host / sizeof *host == sizeof s_host_args / sizeof *s_host_args,
                      "Host argument count must match the runtime bootstrap");
       JSValueRef fn =

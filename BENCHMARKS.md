@@ -1,5 +1,12 @@
 # Reproducing the benchmarks
 
+## Existing projects
+
+Start with the [compatibility matrix](benchmarks/matrix/README.md) for
+project-specific results. The [upstream benchmark guide](benchmarks/public/real/README.md)
+covers the pinned JavaScript Algorithms and Zod selections, failure controls,
+engine limits and reproducible process and watch measurements.
+
 ## Compare a suite with Bun
 
 Build with `make -j4` and put Bun on `PATH`. The [suite harness](benchmarks/suite.py) can generate test files or run an existing trusted project. These examples use 21 measured processes per mode by default.
