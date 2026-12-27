@@ -257,15 +257,15 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
   }
   // Keep the focus tree separate from the shared runner. Each level can
   // narrow selection again, even inside a focused describe block.
-  const focus = { parent: null };
+  let focus = { parent: null };
   let branch = focus;
-  const membership = new WeakMap();
+  let membership = new WeakMap();
   function mark(only) {
     if (only)
       for (let group = branch; group; group = group.parent) group.focused = true;
     return { only, parent: branch };
   }
-  const timeouts = new WeakMap();
+  let timeouts = new WeakMap();
   function timeoutOption(options) {
     if (options === undefined) return;
     if (options && typeof options === "object" && !Array.isArray(options) &&
@@ -294,11 +294,22 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
     const child = mark(only);
     child.name = name;
     child.timeout = timeout;
-    return register(name, async () => {
+    if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
+      return register(name, async () => {
+        const parent = branch;
+        branch = child;
+        try {
+          await fn();
+        } finally {
+          branch = parent;
+        }
+      });
+    }
+    return register(name, () => {
       const parent = branch;
       branch = child;
       try {
-        await fn();
+        return fn();
       } finally {
         branch = parent;
       }
@@ -463,6 +474,16 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
       } finally {
         snapshotFile = undefined;
       }
+    },
+    // Shared-realm files keep custom matchers and serializers, while resetting
+    // file-scoped focus, timeouts and assertion state on the same API object.
+    reset() {
+      active = undefined;
+      snapshotFile = undefined;
+      focus = { parent: null };
+      branch = focus;
+      membership = new WeakMap();
+      timeouts = new WeakMap();
     },
     end(invoke, fail) {
       active.finishing = true;

@@ -125,6 +125,39 @@ class HonoBlockers(unittest.TestCase):
                 errors = self.check('test("eval", () => eval("1"));' + invalid, failed=1)
                 self.assertIn(message, errors[0])
 
+    def test_sync_describe_executes_immediately_before_following_module_code(self):
+        self.check("""
+          import {describe, test, expect} from "vitest";
+          const order = [];
+          describe("sync", () => {
+            order.push("sync");
+            describe("nested-async", async () => {
+              await Promise.resolve();
+              order.push("nested-async");
+              test("from nested async", () => {
+                expect(order).toEqual(["sync", "each-1", "module", "nested-async", "async-each-2"]);
+              });
+            });
+          });
+          describe.each([1])("each-%i", (n) => {
+            order.push("each-" + n);
+            test("sync each", () => {
+              expect(n).toBe(1);
+            });
+          });
+          describe.each([2])("async-each-%i", async (n) => {
+            await Promise.resolve();
+            order.push("async-each-" + n);
+            test("async each", () => {
+              expect(n).toBe(2);
+            });
+          });
+          order.push("module");
+          test("module order", () => {
+            expect(order.slice(0, 3)).toEqual(["sync", "each-1", "module"]);
+          });
+        """, passed=4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1300,7 +1300,15 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
             return token === "%s" ? String(v) : show(v);
           },
         );
-        register(name, withContext ? (ctx) => fn(row, ctx) : spread ? () => fn(...args) : () => fn(row));
+        const isAsync = Object.prototype.toString.call(fn) === "[object AsyncFunction]";
+        register(
+          name,
+          withContext
+            ? (isAsync ? async (ctx) => fn(row, ctx) : (ctx) => fn(row, ctx))
+            : spread
+              ? (isAsync ? async () => fn(...args) : () => fn(...args))
+              : (isAsync ? async () => fn(row) : () => fn(row)),
+        );
       }
     };
   }
@@ -1395,7 +1403,6 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return jestAdapter.api;
     }
     if (name === "vitest") {
-      if (sharedVitest) return sharedVitest;
       if (vitest) return vitest.api;
       vitest = createVitest(api, (register, ctx) => each(register, ctx, true), validateCallback, mocks, settings, promiseMatcher,
         (file) => {
@@ -1629,22 +1636,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       for (const mode of ["skip", "only"])
         globals[key][mode] = (...args) => framework("mocha")[key][mode](...args);
   }
-  // Files without isolation keep their helper modules, but focus, timeouts and
-  // assertion counts belong to one file. Forward each access to its adapter.
-  let sharedVitest;
-  const currentVitest = new Proxy({}, {
-    get: (_, key) => vitest.api[key],
-    has: (_, key) => key in vitest.api,
-    ownKeys: () => Reflect.ownKeys(vitest.api),
-    getOwnPropertyDescriptor(_, key) {
-      const property = Reflect.getOwnPropertyDescriptor(vitest.api, key);
-      return property && { ...property, configurable: true };
-    },
-  });
+  // Files without isolation keep their helper modules, custom matchers and
+  // serializers, while resetting file-scoped focus, timeouts and assertions.
   function renewVitest() {
-    sharedVitest = vitest = undefined;
     framework("vitest");
-    modules.vitest = sharedVitest = currentVitest;
+    vitest.reset();
     exposeGlobals();
   }
   function configure() {
@@ -2226,6 +2222,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       testPath = paths[reports.length];
       report = emptyReport();
       current = suite("", false);
+      pendingGroups = undefined;
       collecting = true;
       if (testIds) {
         cases = [];

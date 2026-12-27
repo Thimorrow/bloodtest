@@ -240,6 +240,61 @@ class SharedFiles(Project):
         error, = self.cli(passed=1, failed=1, skipped=2, args=["-t", "keep"])["errors"]
         self.assertRegex(error, r"here[\s\S]*b\.test\.ts:\d+:")
 
+    def test_captured_expect_and_custom_matchers_persist_across_shared_files(self):
+        self.config(", expect: { requireAssertions: true }")
+        self.write("setup.ts", "")
+        self.write("helper.ts", """
+            import { expect } from "vitest";
+            const check = expect;
+            const plan = expect.assertions;
+            export const assertValue = (actual, expected) => check(actual).toBe(expected);
+            export const requireCount = (n) => plan(n);
+            let registrations = 0;
+            registrations++;
+            expect.extend({
+                toBeEven(received) {
+                    return {
+                        pass: typeof received === "number" && received % 2 === 0,
+                        message: () => "expected " + received + " to be even",
+                    };
+                },
+            });
+            expect.addSnapshotSerializer({
+                test: (value) => value && value.tag === "box",
+                print: (value) => "BOX<" + value.label + ">",
+            });
+            export const getRegistrations = () => registrations;
+        """)
+        self.write("a.test.ts", """
+            import { test, expect } from "vitest";
+            import { assertValue, requireCount, getRegistrations } from "./helper";
+            test("first file", () => {
+                requireCount(3);
+                assertValue(getRegistrations(), 1);
+                expect(4).toBeEven();
+                expect({ tag: "box", label: "a" }).toMatchInlineSnapshot("BOX<a>");
+            });
+        """)
+        self.write("b.test.ts", """
+            import { test, expect } from "vitest";
+            import { assertValue, requireCount, getRegistrations } from "./helper";
+            test("second file reuses cached helper", () => {
+                requireCount(4);
+                assertValue(getRegistrations(), 1);
+                expect(6).toBeEven();
+                expect({ n: 8 }).toEqual({ n: expect.toBeEven() });
+                expect({ tag: "box", label: "b" }).toMatchInlineSnapshot("BOX<b>");
+            });
+            test("failing custom matcher propagates", () => {
+                expect(3).toBeEven();
+            });
+            test("missing assertion still fails", () => {});
+        """)
+        report = self.cli(passed=2, failed=2, args=["--test-ids"])
+        self.assertEqual([t["status"] for t in report["tests"]], ["passed", "passed", "failed", "failed"])
+        self.assertIn("expected 3 to be even", report["errors"][0])
+        self.assertIn("requireAssertions", report["errors"][1])
+
 
 @NATIVE
 class Watch(Project):
