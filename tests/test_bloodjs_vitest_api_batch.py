@@ -2,6 +2,8 @@
 Web Storage, sv-SE Intl formatting, hoisted mock helpers, spy mocks, and stubEnv."""
 
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -295,12 +297,17 @@ class BloodjsVitestApiBatchTest(unittest.TestCase):
         ];
         console.log(JSON.stringify(out));
         """
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not found on PATH")
+        env = dict(os.environ)
+        env["TZ"] = "UTC"
         node = subprocess.run(
-            ["node", "-e", script],
+            [node_bin, "-e", script],
             capture_output=True,
             text=True,
             check=True,
-            env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "TZ": "UTC"},
+            env=env,
         )
         bjs = subprocess.run(
             [str(BLOODJS), "-e", script],

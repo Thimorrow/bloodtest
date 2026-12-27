@@ -103,7 +103,7 @@ class NetLoopbackRefused(unittest.TestCase):
                                 name: "Error",
                                 message: `connect ECONNREFUSED ${expectedAddr}:${expectedPort}`,
                                 code: "ECONNREFUSED",
-                                errno: -61,
+                                errno: process.platform === "linux" ? -111 : -61,
                                 syscall: "connect",
                                 address: expectedAddr,
                                 port: expectedPort,
