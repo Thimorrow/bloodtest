@@ -156,7 +156,7 @@ class NetLoopbackRefused(unittest.TestCase):
                     s.on("error", (err) => {
                         order.push("error");
                         assert.equal(err.code, "ECONNREFUSED");
-                        assert.equal(err.errno, -61);
+                        assert.equal(err.errno, process.platform === "linux" ? -111 : -61);
                         assert.equal(err.syscall, "connect");
                         assert.equal(err.address, "127.0.0.1");
                         assert.equal(err.port, 1);
