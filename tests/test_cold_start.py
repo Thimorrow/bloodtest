@@ -99,17 +99,17 @@ class ColdStart(unittest.TestCase):
                 state.value++;
                 test("load {i}", () => expect(state.value).toBe(1));
             """)
-        for flags, n in [(("--serial",), 64), ((), 0)]:
+        for flags, n in [(("--serial",), 34), ((), 0)]:
             self.assertEqual(self.cli(*flags, passed=32)["compiled"], n)
         path = self.paths[10]
         original = path.read_text()
         path.write_text(original.replace("toBe(1)", "toBe(2)"))
-        for flags, n in [((), 2), (("--serial",), 0)]:
+        for flags, n in [((), 17), (("--serial",), 0)]:
             r = self.cli(*flags, passed=31, failed=1)
             self.assertEqual(r["compiled"], n, r)
             self.assertIn(f"{path} > load 10:", r["errors"][0])
         path.write_text(original)
-        self.assertEqual(self.cli(passed=32)["compiled"], 2)
+        self.assertEqual(self.cli(passed=32)["compiled"], 17)
 
     def test_isolation_is_independent_of_cached_script(self):
         # These two modes may load the same bytes. Only --no-isolate can

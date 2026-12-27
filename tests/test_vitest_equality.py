@@ -97,7 +97,7 @@ const [entry] = readdirSync(".", { withFileTypes: true })
 const pairs = {
   promise: [Promise.resolve(1), Promise.resolve(2)],
   weak: [new WeakMap(), new WeakMap()],
-  boxed: [new Number(1), new Number(2)],
+  boxed: [Object(1n), Object(2n)],
   iterable: [new List(), new List()],
   matcher: [new Matcher(), {}],
   tagged: [new Tagged(), {}],

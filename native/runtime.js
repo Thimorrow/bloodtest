@@ -1,8 +1,16 @@
 "use strict";
+// Capture these before tests can spy on them. An assertion must never add
+// calls to the spy that it checks.
+const {
+  is, hasOwn, keys: keysOf, getPrototypeOf: prototypeOf,
+  getOwnPropertyNames: namesOf, getOwnPropertySymbols: symbolsOf,
+} = Object;
+const { ownKeys } = Reflect;
+const { isArray } = Array;
 globalThis.global = globalThis;
 installEncoding();
 let abortTimer;
-const { threadModule, getBlobs } = installWeb((fn, delay) => abortTimer(fn, delay));
+const { threadModule, getBlobs, eventTargetListeners } = installWeb((fn, delay) => abortTimer(fn, delay));
 globalThis.queueMicrotask ??= function queueMicrotask(fn) {
   if (typeof fn !== "function") throw TypeError("Expected a callback");
   Promise.resolve().then(() => {
@@ -88,7 +96,7 @@ lazyGlobal(
 let outputStream, writeOutput, outputs, events, stream;
 // A retained stream must enqueue callbacks on the current run's timer queue.
 const nodeEvents = () => (events ??= createEvents(
-  (...args) => writeOutput(...args), (...args) => realNextTick(...args),
+  (...args) => writeOutput(...args), (...args) => realNextTick(...args), eventTargetListeners,
 ));
 let decoders;
 const nodeDecoders = () => (decoders ??= createStringDecoder(
@@ -154,6 +162,31 @@ function show(x) {
     return String(x);
   }
 }
+// Custom matchers build their messages with these in Jest and Vitest. Reports
+// carry no terminal colors.
+const matcherUtils = {
+  printReceived: show,
+  printExpected: show,
+  stringify: show,
+  matcherHint(name, received = "received", expected = "expected", options) {
+    // Older matchers include the modifiers and the leading dot in the name.
+    const dot = name.includes(".") ? "" : ".";
+    return "expect(" + received + ")" + (options?.isNot ? ".not" : "") +
+      dot + name + "(" + expected + ")";
+  },
+  printWithType: (label, value, print) =>
+    (value == null ? "" : label + " has type:  " + (Array.isArray(value) ? "array" : typeof value) + "\n") +
+    label + " has value: " + print(value),
+  diff: (expected, received) =>
+    "- Expected: " + show(expected) + "\n+ Received: " + show(received),
+};
+for (const key of ["EXPECTED_COLOR", "RECEIVED_COLOR", "INVERTED_COLOR", "BOLD_WEIGHT", "DIM_COLOR"])
+  matcherUtils[key] = String;
+function checkSerializer(plugin) {
+  if (typeof plugin?.test !== "function" || typeof (plugin.serialize ?? plugin.print) !== "function")
+    throw TypeError("A snapshot serializer requires test and print or serialize functions");
+  return plugin;
+}
 function enumerable(obj, key) {
   return Object.prototype.propertyIsEnumerable.call(obj, key);
 }
@@ -187,7 +220,7 @@ function sameEntries(a, b, mode, stack) {
       remaining = new Set(b.keys());
       // Every earlier key was a primitive already matched with itself.
       for (const used of a.keys()) {
-        if (Object.is(used, x)) break;
+        if (is(used, x)) break;
         remaining.delete(used);
       }
     }
@@ -209,15 +242,15 @@ function sameEntries(a, b, mode, stack) {
 }
 function dense(list, n) {
   // An empty array with only its mandatory length is trivially dense.
-  if (!n) return Reflect.ownKeys(list).length === 1;
+  if (!n) return ownKeys(list).length === 1;
   if (n < 10) {
     // Enumerate only visible strings. Check every position since proxies
     // can reorder keys or supply a named property in place of a hole.
-    const keys = Object.keys(list);
+    const keys = keysOf(list);
     if (keys.length !== n) return false;
     for (let i = 0; i < n; i++)
       if (keys[i] !== String(i)) return false;
-    return !Object.getOwnPropertySymbols(list).length;
+    return !symbolsOf(list).length;
   }
   // Avoid allocating a large key array. Inherited indices come after all
   // own keys, so a last index supplied by the prototype must disqualify it.
@@ -226,8 +259,8 @@ function dense(list, n) {
   for (last in list) if (last !== String(count++)) return false;
   return (
     count === n &&
-    Object.hasOwn(list, last) &&
-    !Object.getOwnPropertySymbols(list).length
+    hasOwn(list, last) &&
+    !symbolsOf(list).length
   );
 }
 function sameKeys(keys, other) {
@@ -255,29 +288,29 @@ function equal(a, b, mode, stack) {
     if (asymmetric !== undefined) return asymmetric;
   }
   if (!a || !b || typeof a !== "object" || typeof b !== "object")
-    return Object.is(a, b);
+    return is(a, b);
   stack ??= [];
   const cycle = sameCycle(a, b, stack);
   if (cycle !== undefined) return cycle;
   if (a === b) return true;
   stack.push(a, b);
   const checkPrototype = mode === "strict" || mode === "bunStrict" || mode === "node";
-  if (Array.isArray(a) && Array.isArray(b)) {
+  if (isArray(a) && isArray(b)) {
     if (
       checkPrototype &&
-      Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)
+      prototypeOf(a) !== prototypeOf(b)
     )
       return false;
     if (!equalArrays(a, b, mode, stack)) return false;
   } else {
-    const pa = Object.getPrototypeOf(a),
-      pb = Object.getPrototypeOf(b);
+    const pa = prototypeOf(a),
+      pb = prototypeOf(b);
     if (checkPrototype && pa !== pb) return false;
     if (
       pa === Object.prototype &&
       pb === Object.prototype &&
-      !Array.isArray(a) &&
-      !Array.isArray(b)
+      !isArray(a) &&
+      !isArray(b)
     ) {
       if (!equalObjects(a, b, mode, stack)) return false;
     } else if (!equalAny(a, b, mode, stack)) return false;
@@ -298,17 +331,17 @@ function equalArrays(a, b, mode, stack) {
     const left = a[i],
       right = b[i];
     if (typeof left !== "object" && typeof right !== "object") {
-      if (!Object.is(left, right)) return false;
+      if (!is(left, right)) return false;
     } else if (!equal(left, right, mode, stack)) return false;
   }
   return true;
 }
 function equalObjects(a, b, mode, stack) {
-  const keys = Object.keys(a);
+  const keys = keysOf(a);
   if (
-    !sameKeys(keys, Object.keys(b)) ||
-    Object.getOwnPropertySymbols(a).length ||
-    Object.getOwnPropertySymbols(b).length
+    !sameKeys(keys, keysOf(b)) ||
+    symbolsOf(a).length ||
+    symbolsOf(b).length
   )
     return equalAny(a, b, mode, stack);
   // JSC can use the enumerator to read the current property directly.
@@ -320,7 +353,7 @@ function equalObjects(a, b, mode, stack) {
     const left = a[key],
       right = b[key];
     if (typeof left !== "object" && typeof right !== "object") {
-      if (!Object.is(left, right)) return false;
+      if (!is(left, right)) return false;
     } else if (!equal(left, right, mode, stack)) return false;
   }
   // Finish from the original key list without repeating earlier getters.
@@ -331,6 +364,24 @@ function equalObjects(a, b, mode, stack) {
   return true;
 }
 class UnsupportedComparison extends Error {}
+const boxedTags = new Set(["[object Number]", "[object String]", "[object Boolean]"]);
+const blobTags = new Set(["[object Blob]", "[object File]"]);
+// Node keeps the bytes of a Blob out of reach of toEqual, so Vitest matches
+// any two of the same size and type. Report different contents instead.
+function sameBlob(a, b, bun) {
+  const { bytesOf } = getBlobs();
+  const left = bytesOf(a),
+    right = bytesOf(b);
+  // A DOM has its own Blob class, whose contents are only readable later.
+  if (!left || !right)
+    throw new UnsupportedComparison("Unsupported object in toEqual");
+  if (left.length !== right.length || a.type !== b.type || a.name !== b.name)
+    return false;
+  if (!bun && a.lastModified !== b.lastModified) return false;
+  for (let i = 0; i < left.length; i++)
+    if (left[i] !== right[i]) return false;
+  return true;
+}
 // These untagged host classes keep state in private fields, where Node has
 // enumerable symbols. Comparing only their visible keys could pass falsely.
 const opaqueHosts = new Set([
@@ -345,9 +396,9 @@ function ordinary(value) {
   )
     return false;
   for (
-    let proto = Object.getPrototypeOf(value);
+    let proto = prototypeOf(value);
     proto && proto !== Object.prototype;
-    proto = Object.getPrototypeOf(proto)
+    proto = prototypeOf(proto)
   ) {
     const type = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
     if (
@@ -364,15 +415,20 @@ function equalAny(a, b, mode, stack) {
   const bun = mode === "bun" || mode === "bunStrict";
   const strict = mode === "strict" || mode === "bunStrict" || node;
   const vitest = mode === "vitest";
-  const pa = Object.getPrototypeOf(a),
-    pb = Object.getPrototypeOf(b);
+  const pa = prototypeOf(a),
+    pb = prototypeOf(b);
+  const isSpecialSubset = (v) =>
+    v instanceof Date || v instanceof RegExp || v instanceof Set || v instanceof Map ||
+    v instanceof Error || ArrayBuffer.isView(v) || v instanceof ArrayBuffer ||
+    boxedTags.has(Object.prototype.toString.call(v)) ||
+    blobTags.has(Object.prototype.toString.call(v));
   if (
     mode === "subset" &&
-    (pb === Object.prototype || pb === null || Array.isArray(b))
+    (pb === Object.prototype || pb === null || isArray(b) || (pb === pa && !isSpecialSubset(b)))
   ) {
-    if (Array.isArray(b) && (!Array.isArray(a) || a.length !== b.length))
+    if (isArray(b) && (!isArray(a) || a.length !== b.length))
       return false;
-    for (const key of Reflect.ownKeys(b))
+    for (const key of ownKeys(b))
       if (
         enumerable(b, key) &&
         (!(key in a) || !equal(a[key], b[key], mode, stack))
@@ -380,9 +436,9 @@ function equalAny(a, b, mode, stack) {
         return false;
     return true;
   }
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || (mode !== "bun" && a.length !== b.length)) return false;
-  } else if (Array.isArray(b)) return false;
+  if (isArray(a)) {
+    if (!isArray(b) || (mode !== "bun" && a.length !== b.length)) return false;
+  } else if (isArray(b)) return false;
   else if (node || (a instanceof Error && b instanceof Error)) {
     if (!node && pa !== pb) return false;
     if (!sameNodeValue(a, b, mode, stack, equal, sameEntries)) return false;
@@ -400,8 +456,10 @@ function equalAny(a, b, mode, stack) {
     (pa !== Object.prototype && pa !== null) ||
     (pb !== Object.prototype && pb !== null)
   ) {
+    const tag = Object.prototype.toString.call(a),
+      otherTag = Object.prototype.toString.call(b);
     if (a instanceof Date || b instanceof Date)
-      return a instanceof Date && b instanceof Date && (bun ? +a === +b : Object.is(+a, +b));
+      return a instanceof Date && b instanceof Date && (bun ? +a === +b : is(+a, +b));
     if (a instanceof RegExp || b instanceof RegExp)
       return (
         a instanceof RegExp && b instanceof RegExp && String(a) === String(b)
@@ -419,6 +477,14 @@ function equalAny(a, b, mode, stack) {
         !sameEntries(a, b, bun || vitest ? mode : strict ? "strict" : undefined, stack)
       )
         return false;
+    } else if (boxedTags.has(tag) || boxedTags.has(otherTag)) {
+      if (tag !== otherTag || !is(a.valueOf(), b.valueOf())) return false;
+      // Only Bun continues with any properties added to the wrapper.
+      if (!bun) return true;
+    } else if (blobTags.has(tag) && tag === otherTag) {
+      if (!sameBlob(a, b, bun)) return false;
+    } else if (!bun && (blobTags.has(tag) || blobTags.has(otherTag))) {
+      return false;
     } else {
       // Both the host URL and jsdom's URL keep their state off enumerable keys.
       const domURL = globalThis.__bloodtest_jsdom__ && globalThis.jsdom?.window?.URL;
@@ -436,8 +502,8 @@ function equalAny(a, b, mode, stack) {
   }
   // Object.keys already excludes non-enumerable string keys. Matching
   // positions are common for arrays and objects built from the same schema.
-  const keys = Object.keys(a),
-    other = Object.keys(b);
+  const keys = keysOf(a),
+    other = keysOf(b);
   if (strict && keys.length !== other.length) return false;
   let consumed = 0;
   for (let i = 0; i < keys.length; i++) {
@@ -449,7 +515,7 @@ function equalAny(a, b, mode, stack) {
     }
     const right = b[key];
     if (typeof left !== "object" && typeof right !== "object") {
-      if (!Object.is(left, right)) return false;
+      if (!is(left, right)) return false;
     } else if (!equal(left, right, mode, stack)) return false;
     consumed++;
   }
@@ -460,7 +526,7 @@ function equalAny(a, b, mode, stack) {
     for (const key of other)
       if (!enumerable(a, key) && b[key] !== undefined) return false;
   }
-  for (const key of Object.getOwnPropertySymbols(a)) {
+  for (const key of symbolsOf(a)) {
     if (!enumerable(a, key)) continue;
     const left = a[key];
     // Vitest counts a symbol key, but never matches an undefined value.
@@ -469,7 +535,7 @@ function equalAny(a, b, mode, stack) {
       if (strict || left !== undefined) return false;
     } else if (!equal(left, b[key], mode, stack)) return false;
   }
-  for (const key of Object.getOwnPropertySymbols(b)) {
+  for (const key of symbolsOf(b)) {
     if (
       enumerable(b, key) &&
       !enumerable(a, key) &&
@@ -511,7 +577,7 @@ function satisfies(value, predicate) {
 }
 function oneOf(value, choices) {
   // Vitest treats an empty list or set as unconstrained.
-  if (Array.isArray(choices))
+  if (isArray(choices))
     return !choices.length || choices.some((item) => equal(value, item));
   if (choices instanceof Set)
     return (
@@ -570,7 +636,7 @@ class Match {
     this.check(this.x instanceof x, "to be instance of", x.name);
   }
   toHaveProperty(path, expected) {
-    const keys = Array.isArray(path)
+    const keys = isArray(path)
       ? path
       : path
           .replace(/\[(\d+)\]/g, (_, i, pos) => (pos ? "." : "") + i)
@@ -779,7 +845,7 @@ const mocks = createMockApi(Match, equal, UnsupportedComparison);
 // Snapshot the built-in matcher names before tests can change the prototype.
 // Install their promise wrappers once per VM, on the first resolves or rejects.
 const defineMatcher = Object.defineProperty;
-let matcherNames = Object.getOwnPropertyNames(Match.prototype).filter((name) =>
+let matcherNames = namesOf(Match.prototype).filter((name) =>
   name.startsWith("to"),
 );
 function installPromiseMatchers() {
@@ -833,7 +899,7 @@ function promiseMatcher(name, custom) {
     );
   };
 }
-function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths) {
+function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths, resolveModule) {
   if (trackContext) asyncHooks ??= createAsyncHooks();
   const selectedFramework = links.framework;
   const jestSettings = links.jest;
@@ -1014,19 +1080,49 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   test.skip = test.todo = (name) => add(name, null, true);
   const it = test;
+  // Start async callbacks one at a time after the module has registered its
+  // siblings. A single current suite can then span every await in a callback.
+  let pendingGroups;
   function group(name, fn, skip) {
     checkCallback(fn);
     const parent = current;
-    current = suite(parent.name + name + " > ", parent.skip || skip);
-    parent.items.push(current);
+    const child = suite(parent.name + name + " > ", parent.skip || skip);
+    child.parent = parent;
+    parent.items.push(child);
+    if (testIds) {
+      child.titles = [...(parent.titles ?? []), title(name)];
+      child.cases = [];
+      (parent.cases ?? cases).push(child.cases);
+    }
+    if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
+      (pendingGroups ??= []).push({ child, fn });
+      return;
+    }
+    current = child;
     try {
       if (fn()?.then) throw Error("async describe is unsupported");
     } finally {
-      // beforeAll failures need the number of selected leaves, including
-      // nested suites. Count them during collection instead of a second walk.
-      parent.runnable += current.runnable;
-      parent.skipped += current.skipped;
+      parent.runnable += child.runnable;
+      parent.skipped += child.skipped;
       current = parent;
+    }
+  }
+  async function collectGroups() {
+    const root = current;
+    try {
+      // The iterator also visits nested suites appended during collection.
+      for (const { child, fn } of pendingGroups) {
+        current = child;
+        await fn();
+        // Ancestors already finished collecting their synchronous children.
+        for (let parent = child.parent; parent; parent = parent.parent) {
+          parent.runnable += child.runnable;
+          parent.skipped += child.skipped;
+        }
+      }
+    } finally {
+      current = root;
+      pendingGroups = undefined;
     }
   }
   function describe(name, fn) {
@@ -1039,25 +1135,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   if (testIds) {
     cases = [];
     outcomes = new Map();
-    const titles = [];
-    const title = (name) => typeof name === "function" ? name.name || "<anonymous>" : String(name);
-    const addTest = add, addGroup = group;
+    const addTest = add;
     add = (name, fn, skip) => {
       const target = current, count = target.items.length;
       addTest(name, fn, skip);
-      cases.push({
-        titles: [...titles, title(name)],
+      (target.cases ?? cases).push({
+        titles: [...(target.titles ?? []), title(name)],
         item: target.items.length > count ? target.items[count] : undefined,
       });
     };
-    group = (name, fn, skip) => {
-      // The wrapper would hide an invalid callback.
-      checkCallback(fn);
-      addGroup(name, () => {
-        titles.push(title(name));
-        try { return fn(); } finally { titles.pop(); }
-      }, skip);
-    };
+  }
+  function title(name) {
+    return typeof name === "function" ? name.name || "<anonymous>" : String(name);
   }
   // Other adapters keep their own trees. Never return a partial list for them.
   function requireTestIds() {
@@ -1069,7 +1158,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   function reportWithIds() {
     // A file that failed to load never selected its tests.
-    if (collecting) cases = [];
+    cases = collecting ? [] : cases.flat(Infinity);
     const selected = new Set();
     const visit = (s) => {
       for (const item of s.items) if (item.items) visit(item); else selected.add(item);
@@ -1097,11 +1186,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (value instanceof Date) return isNaN(+value) ? "Invalid Date" : value.toISOString();
     if (value === null || typeof value !== "object" || value instanceof RegExp || value instanceof Error)
       return show(value);
-    const array = Array.isArray(value);
-    if (!array && Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+    const array = isArray(value);
+    if (!array && prototypeOf(value) !== Object.prototype && prototypeOf(value) !== null)
       return nodeEvents().inspect(value);
     if (parents.includes(value)) return "[Circular]";
-    const keys = Object.keys(value);
+    const keys = keysOf(value);
     if (!keys.length) return array ? "[]" : "{}";
     parents.push(value);
     const items = keys.map(key => {
@@ -1128,9 +1217,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   function vitestEachTitle(template, args, index) {
     const first = args[0];
-    const object = first != null && typeof first === "object" && !Array.isArray(first);
-    let pos = 0;
-    return template.replace(/%[%#$sifdjoO]|\$([$\w.]+)/g, (token, path) => {
+    const object = first != null && typeof first === "object" && !isArray(first);
+    // Vitest 3 counts percent signs after index substitution. Unknown tokens
+    // such as %p reserve a row value but leave it for format's trailing args.
+    const trailing = template.includes("%p");
+    let pos = 0, count = 0;
+    const formatted = template.replace(/%[%#$sifdjoOc]?|\$([$\w.]+)/g, (token, path) => {
       if (path) {
         const numeric = /^\d+$/.test(path);
         if (!object && !numeric) return token;
@@ -1145,8 +1237,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       }
       if (token === "%#") return String(index);
       if (token === "%$") return String(index + 1);
+      count += token === "%%" ? 2 : 1;
+      if (token === "%") return token;
+      if (trailing && token === "%%") return "%";
+      if (trailing && pos >= args.length) return token;
       const value = args[pos++];
-      // Vitest formats each percent token with one argument, including %%.
+      if (token === "%c") return "";
+      // Vitest 4 formats each percent token with one argument, including %%.
       if (token === "%%") return "% " + (typeof value === "object" ? eachDisplay(value) : String(value));
       if (token === "%f") return Object.is(value, -0) ? "-0" : String(parseFloat(String(value)));
       if (typeof value === "bigint" && token !== "%j") return show(value);
@@ -1162,10 +1259,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (token === "%o" || token === "%O") return eachDisplay(value);
       return show(value);
     });
+    if (!trailing || pos >= count) return formatted;
+    return formatted + args.slice(pos, count).map(value =>
+      " " + (typeof value === "object" ? eachDisplay(value) : String(value))).join("");
   }
   function each(register, withContext = false, vitestRows = false) {
     return (rows, ...values) => (template, fn) => {
-      if (vitestRows && Array.isArray(rows) && Object.hasOwn(rows, "raw")) {
+      if (vitestRows && isArray(rows) && hasOwn(rows, "raw")) {
         const keys = rows[0].trim().split("|").map(key => key.trim());
         if (!values.length || values.length % keys.length || keys.some(k => !k || /[\r\n]/.test(k)) ||
             new Set(keys).size !== keys.length || rows.length !== values.length + 1 ||
@@ -1176,12 +1276,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         rows = Array.from({ length: values.length / keys.length }, (_, i) =>
           Object.fromEntries(keys.map((key, j) => [key, values[i * keys.length + j]])));
       }
-      if (!Array.isArray(rows) || (!vitestRows && !rows.length) || Object.hasOwn(rows, "raw"))
+      if (!isArray(rows) || (!vitestRows && !rows.length) || hasOwn(rows, "raw"))
         throw TypeError("each requires a non-empty array of rows");
       if (typeof fn !== "function") throw TypeError("each requires a callback");
-      const spread = !vitestRows || rows.every(Array.isArray);
+      const spread = !vitestRows || rows.every(isArray);
       for (const [i, row] of rows.entries()) {
-        const args = Array.isArray(row) ? row : [row];
+        const args = isArray(row) ? row : [row];
         // Validate the callback before the wrapper hides its arity.
         checkCallback(
           fn,
@@ -1241,7 +1341,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     expect[name] = create(false);
     expect.not[name] = create(true);
   }
-  let node, ava, mocha, paths, fs, vitest, activeName;
+  let node, ava, mocha, paths, fs, vitest, activeName, activeChain;
   const modules = Object.create(null);
   let jestAdapter, bun;
   let rstest;
@@ -1284,26 +1384,30 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "@jest/globals") {
       if (!jestAdapter) {
         jestAdapter = createJest(api, {
-          createJestExpect, createJestMocks, validateCallback, hostTime, warn: console.warn,
+          createJestExpect, createJestMocks, validateCallback, hostTime, begin: beginCallback, warn: console.warn,
           createJestSnapshots, getFS: () => framework("node:fs"),
           settings: jestSettings, snapshotFormat: jestSettings?.snapshotFormat,
           registry: jestRegistry,
-          mocks, equal, Asymmetric, show, track, getPath: () => testPath,
+          mocks, equal, Asymmetric, show, track, getPath: () => testPath, matcherUtils, checkSerializer,
         });
         if (activeName !== undefined) jestAdapter.begin(activeName);
       }
       return jestAdapter.api;
     }
     if (name === "vitest") {
+      if (sharedVitest) return sharedVitest;
       if (vitest) return vitest.api;
       vitest = createVitest(api, (register, ctx) => each(register, ctx, true), validateCallback, mocks, settings, promiseMatcher,
         (file) => {
           const path = framework("node:path");
           const name = path.resolve(path.dirname(testPath), file);
           return framework("node:fs").readFileSync(name, "utf8");
-        }, equal);
+        }, equal, {
+          Asymmetric, matcherUtils, checkSerializer, createJestSnapshots,
+          getFS: () => framework("node:fs"), getPath: () => testPath,
+        });
       // A CommonJS helper may first require Vitest inside a test.
-      if (activeName !== undefined) vitest.begin(activeName);
+      if (activeName !== undefined) vitest.begin(activeName, activeChain);
       return vitest.api;
     }
     if (name === "@rstest/core")
@@ -1311,7 +1415,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         api, vi: mocks.vi, equal, Asymmetric, UnsupportedComparison,
         invoke, track, hostTime, path: () => testPath, settings: rstestSettings,
       })).api;
-    if (Object.hasOwn(mocks.modules, name)) {
+    if (hasOwn(mocks.modules, name)) {
       const tools = mocks.modules[name];
       return Object.defineProperties(
         { ...tools },
@@ -1323,8 +1427,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         collecting: () => collecting,
         invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
         now: hostTime,
+        begin: beginCallback,
         show,
         path: () => testPath,
+        readFile: (path) => framework("node:fs").readFileSync(path, "utf8"),
         fileURL: (path) => urlModule().pathToFileURL(path).href,
         snapshots: (path, chunks) =>
           createAvaSnapshots(framework("node:fs").readFileSync(path), binaryCall, chunks),
@@ -1336,7 +1442,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           return current;
         },
         describe, file: () => testPath, invoke, diagnostic, filter,
-        now: hostTime, state, schedule: setTimeout, cancel: clearTimeout,
+        now: hostTime, begin: beginCallback, state, schedule: setTimeout, cancel: clearTimeout,
       });
       return mocha.api;
     }
@@ -1483,6 +1589,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic,
         invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
         path: () => testPath,
+        begin: beginCallback,
         collecting: () => collecting,
       }))[name];
   }
@@ -1522,10 +1629,28 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       for (const mode of ["skip", "only"])
         globals[key][mode] = (...args) => framework("mocha")[key][mode](...args);
   }
+  // Files without isolation keep their helper modules, but focus, timeouts and
+  // assertion counts belong to one file. Forward each access to its adapter.
+  let sharedVitest;
+  const currentVitest = new Proxy({}, {
+    get: (_, key) => vitest.api[key],
+    has: (_, key) => key in vitest.api,
+    ownKeys: () => Reflect.ownKeys(vitest.api),
+    getOwnPropertyDescriptor(_, key) {
+      const property = Reflect.getOwnPropertyDescriptor(vitest.api, key);
+      return property && { ...property, configurable: true };
+    },
+  });
+  function renewVitest() {
+    sharedVitest = vitest = undefined;
+    framework("vitest");
+    modules.vitest = sharedVitest = currentVitest;
+    exposeGlobals();
+  }
   function configure() {
     // JSC omits the stack entirely when libraries temporarily disable
     // frame capture. A Node error still has a name and message in that case.
-    if (!Object.hasOwn(Error.prototype, "stack")) {
+    if (!hasOwn(Error.prototype, "stack")) {
       Object.defineProperty(Error.prototype, "stack", {
         configurable: true,
         get() { return Error.prototype.toString.call(this); },
@@ -1539,7 +1664,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     globalThis.console = modules["node:console"] ??= framework("node:console");
     // jsdom FileReader and Node-oriented helpers schedule immediate jobs.
     framework("node:timers");
-    for (const key of Object.keys(settings.defines))
+    for (const key of keysOf(settings.defines))
       globalThis[key] = settings.defines[key];
     const { env } = globalThis.process;
     Object.assign(env, settings.env);
@@ -1554,6 +1679,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         },
       }),
     });
+    exposeGlobals();
+  }
+  function exposeGlobals() {
     if (!settings.globals) return;
     const available = framework("vitest");
     for (const key of [
@@ -1672,7 +1800,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (replacement) return bunModules.read(replacement, false);
       const stub = rstestModules?.find(index, name);
       if (stub) return stub.read();
-      if (Object.hasOwn(links[index], name)) {
+      if (hasOwn(links[index], name)) {
         const target = links[index][name];
         if (jestModules && (!jestSettings || index !== 0) && jestModules.wants(target))
           return jestModules.get(target);
@@ -1741,6 +1869,14 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       require.resolve = (name) => bunModules.resolve(index, name);
       require.bunExports = (getters, descriptors) => bunModules.exportsFor(index, getters, descriptors);
       require.bunAlias = (namespace, name) => bunModules.alias(index, name, namespace);
+    } else {
+      require.resolve = (name) => {
+        if (typeof name !== "string") throw TypeError("Expected a module name");
+        if (framework("node:module").isBuiltin(name)) return name;
+        const path = resolveModule(index, name);
+        if (path) return path;
+        throw Object.assign(Error("Cannot resolve " + name), { code: "MODULE_NOT_FOUND" });
+      };
     }
     let bunMeta;
     Object.defineProperty(require, "bunMeta", {
@@ -1819,7 +1955,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           const slot = links[index][names[i++]];
           // A file declaring its own mocks prepares the graph immediately
           // after hoisting. An earlier pass could run a superseded factory.
-          const wait = vitestModules && !Object.hasOwn(links[slot], "\0\0M")
+          const wait = vitestModules && !hasOwn(links[slot], "\0\0M")
             ? vitestModules.prepare(slot) : undefined;
           if (wait) return wait.then(() => {
             load(slot, true);
@@ -1903,6 +2039,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         }
         const previous = report.errors.length;
         activeName = item.name.slice(s.name.length);
+        activeChain = chain;
         jestAdapter?.begin(item.name, item.fn);
         vitest?.begin(activeName, chain);
         let setup = true;
@@ -1978,6 +2115,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (startup) await startup;
       deno?.load();
       if (bun) await bun.collect();
+      if (pendingGroups) await collectGroups();
       collecting = false;
       if (testIds) requireTestIds();
       if (rstest?.registered) {
@@ -2014,6 +2152,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         diagnostic("Jest cleanup", e);
       }
       try {
+        vitest?.cleanup(report);
+      } catch (e) {
+        report.failed++;
+        diagnostic("Vitest cleanup", e);
+      }
+      try {
         rstest?.reset();
       } catch (e) {
         report.failed++;
@@ -2045,6 +2189,59 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         report.failed++;
         diagnostic("restoreFileState", e);
       }
+      // Leftover timers and the next file in a shared realm must not inherit
+      // the limit of the last callback.
+      if (jestAdapter || mocha || ava || node?.runner) beginCallback(0);
+    }
+  }
+  // The host maps error locations unless it finds "failed":0, which any other
+  // file of a group can contribute. An unescaped quote is never inside a string.
+  function groupReport(text) {
+    return /"failed":[1-9]/.test(text) ? text.replaceAll('"failed":0', '"failed": 0') : text;
+  }
+  // Configured files also need their own results, failures and adapter state.
+  async function runShared(reports) {
+    const paths = links[0]["*"];
+    let entries;
+    Object.defineProperty(state, "report", { get: () => groupReport("[" + reports.join() + "]") });
+    try {
+      configure();
+      entries = load(0);
+    } catch (error) {
+      entries = paths.map(() => () => { throw error; });
+    }
+    // A late error fails the file that is running, not the whole group.
+    const late = (kind) => (error) => {
+      report.failed++;
+      diagnostic(kind, error);
+    };
+    execute.fileRejection = late("Unhandled promise rejection");
+    state.onTimerError = late("Uncaught timer error");
+    // The host reports a rejection once the microtask queue is empty. Return
+    // to it after each file. Like finishTimers, include the first timer turn.
+    const sleep = setTimeout;
+    const turn = () => new Promise((done) =>
+      [...state.timerIds()].length ? sleep(done, 1) : realNextTick(done));
+    for (const file of entries) {
+      testPath = paths[reports.length];
+      report = emptyReport();
+      current = suite("", false);
+      collecting = true;
+      if (testIds) {
+        cases = [];
+        outcomes = new Map();
+      }
+      beginCallback(0);
+      renewVitest();
+      await runFile(file);
+      await turn();
+      if (reports.length === paths.length - 1) {
+        // A leaked interval must not keep the finished group alive.
+        beginCallback(0);
+        state.finishTimers();
+        execute.fileRejection = state.onTimerError = undefined;
+      }
+      reports.push(testIds ? reportWithIds() : JSON.stringify(report));
     }
   }
   async function start() {
@@ -2096,16 +2293,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     }
     // Without isolation, several files share one global and their modules.
     const reports = [];
+    if (settings) return runShared(reports);
     // The host reads once, after draining promises and timers. Keep completed
     // results available even if a later file never settles. Encoding each
     // prefix here would serialize the first file once per file in the group.
     Object.defineProperty(state, "report", {
-      get: () => JSON.stringify(reports),
+      get: () => groupReport(JSON.stringify(reports)),
     });
     for (const file of load(0)) {
       testPath = links[0]["*"][reports.length];
       report = emptyReport();
       current = suite("", false);
+      pendingGroups = undefined;
       collecting = true;
       await runFile(file);
       reports.push(report);
@@ -2115,10 +2314,14 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   return state;
 }
 // JSC reports unhandled rejections at the end of a microtask checkpoint.
-// The native host still fails the file if no listener handles the event.
+// The native host still fails the file if no listener handles the event and
+// the promise has no handler by the time the file is done.
 execute.handleRejection = (promise, reason) => {
   const emitter = globalThis.process;
-  if (!events || !emitter?._events?.unhandledRejection) return false;
+  if (!events || !emitter?._events?.unhandledRejection) {
+    execute.fileRejection?.(reason);
+    return !!execute.fileRejection;
+  }
   return events.EventEmitter.prototype.emit.call(emitter, "unhandledRejection", reason, promise);
 };
 return execute;

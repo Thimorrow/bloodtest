@@ -55,6 +55,9 @@ func (s *viteBundleSources) load(a api.OnLoadArgs) (api.OnLoadResult, error) {
 			loader = api.LoaderJS
 		}
 	}
+	if plainScript(a.Path, code) {
+		code += "\nvoid exports;"
+	}
 	s.files.Store(m.name, viteBundleSource{m, dirs})
 	return api.OnLoadResult{Contents: &code, Loader: loader, ResolveDir: filepath.Dir(a.Path)}, nil
 }

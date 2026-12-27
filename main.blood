@@ -4,14 +4,17 @@ shareable extern service Engine {
     fn project(options: [u8]) -> i32 = "bt_project"
     fn selected(path: [u8]) -> i32 = "bt_selected"
     fn flush() = "bt_flush"
+    fn flush_sources() = "bt_flush_sources"
+    fn keep_packages() = "bt_keep_packages"
     fn glob_changed(query: [u8]) -> i32 = "bt_glob_changed"
     fn await_imports(id: u64, slot: u64, imports: [u8]) -> i64 = "bt_await_imports"
     fn select_vitest(id: u64) = "bt_select_vitest"
     fn watch() -> u64 = "bt_watch"
     fn watch_begin(w: u64) = "bt_watch_begin"
     fn watch_sweep(w: u64) = "bt_watch_sweep"
-    fn add(w: u64, path: [u8]) = "bt_add"
-    fn wait(w: u64) = "bt_wait"
+    fn add(w: u64, path: [u8]) -> i32 = "bt_add"
+    fn wait(w: u64, ms: u32) -> i64 = "bt_wait"
+    fn dirty(w: u64, mut out: [u8]) = "bt_watch_dirty"
     fn settle_write(path: [u8]) = "bt_settle_write"
     fn done(w: u64) = "bt_done"
     fn package_path(id: u64, parent: [u8], name: [u8]) -> i64 = "bt_resolve"
@@ -278,6 +281,9 @@ struct ConfigProject {
     files: Vec<str>,
     settings: str,
     serial: bool,
+    // The effective test.isolate is false. Some files stay separate anyway.
+    shared: bool = false,
+    separate: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -287,9 +293,18 @@ struct Plan {
     files: Vec<str> = [],
     settings: str = "",
     serial: bool = false,
+    shared: bool = false,
+    separate: Vec<str> = [],
+    // Plugin hooks can read anything, so every edit needs a new plan.
+    volatile: bool = false,
     key: str = "",
     inputs: Vec<str> = [],
     notes: str = "",
+}
+
+priv fn Plan.shares_files(plan: Plan) -> bool {
+    for project in plan.projects { if project.shared { return true } }
+    plan.shared
 }
 
 priv fn read_config(o: Options, id: u64) -> Plan needs { Engine } {
@@ -664,6 +679,12 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
             for edge in imports {
                 if edge == "\0\0A" { async_modules.push(i); continue }
                 if edge == "\0\0M" { links.insert(edge.clone(), .None); continue }
+                if edge.starts_with("\0\0R") {
+                    let name = "${edge[3..edge.len()]} (require)"
+                    let target = package_target(id, parent, name)
+                    inputs.push(Input { path: parent.clone(), stat: .None, package_name: name, resolved: target })
+                    continue
+                }
                 if edge.starts_with("\0\0+") || edge.starts_with("\0\0-") {
                     // A hoisted replacement in a setup or test precedes its
                     // entire subtree. Never hide a prior import or a partial
@@ -810,7 +831,11 @@ priv fn execute_chunk(_: u64, mut chunk: [Work]) needs { Engine, std.sys.Fs, std
 struct Group {
     id: u64,
     paths: Vec<str>,
+    // The position of each path in the list of jobs.
+    jobs: Vec<u64>,
     filter: str,
+    settings: str = "",
+    test_ids: bool = false,
     reports: Vec<Report> = [],
     compiled: u64 = 0,
     bundled: bool = false,
@@ -825,6 +850,10 @@ priv fn execute_group(mut group: Group) needs { Engine } {
     group.bundled = true
     group.compiled = compiled.to_u64()
     let links = "[{\"*\":${std.json.encode(group.paths)}}]"
+    if !group.settings.is_empty() {
+        let ids = if group.test_ids { "\"testIds\":true," } else { "" }
+        links = "{$ids\"vitest\":${group.settings},\"links\":$links}"
+    }
     let n = Engine.run(group.id, RunMode.Batch.code(), group.filter, links, 0)
     let text = message(group.id, n)
     if n > 0 {
@@ -840,32 +869,56 @@ priv fn execute_groups(_: u64, mut chunk: [Group]) needs { Engine } {
     for group in mut chunk { execute_group(mut group) }
 }
 
-// Run the files in a few VMs. Files that cannot be bundled stay for execute().
-priv fn share(mut jobs: Vec<Work>, serial: bool) needs { Engine, std.tasks.Tasks } {
-    let count = if serial { 1u64 } else { 4u64 }
-    let size = (jobs.len() + count - 1) / count
-    let groups: Vec<Group> = []
-    for job in jobs {
-        if job.path.contains("\n") { return }
-        if groups.is_empty() || groups[groups.len() - 1].paths.len() == size {
-            // A successful group consumes every member. A rejected bundle
-            // leaves the first file's clean VM ready for its individual run.
-            groups.push(Group { id: job.file.id, paths: [], filter: job.filter.clone() })
+// A successful group consumes every member. A rejected bundle leaves the
+// first file's clean VM ready for a smaller group or its individual run.
+priv fn group_jobs(jobs: Vec<Work>, members: Vec<u64>, count: u64, mut groups: Vec<Group>) {
+    let size = (members.len() + count - 1) / count
+    let left = 0u64
+    for i in members {
+        if left == 0 {
+            groups.push(Group { id: jobs[i].file.id, paths: [], jobs: [], filter: jobs[i].filter.clone(), settings: jobs[i].settings.clone(), test_ids: jobs[i].test_ids })
+            left = size
         }
-        groups[groups.len() - 1].paths.push(job.path.clone())
+        let at = groups.len() - 1
+        groups[at].paths.push(jobs[i].path.clone())
+        groups[at].jobs.push(i)
+        left -= 1
     }
+}
+
+// Run the files in a few VMs. Files that cannot be bundled stay for execute().
+priv fn share(mut jobs: Vec<Work>, serial: bool, separate: Vec<str>) needs { Engine, std.tasks.Tasks } {
+    let alone = Set.new<str>()
+    for path in separate { let _ = alone.insert(path.clone()) }
+    let members: Vec<u64> = []
+    for i in 0..jobs.len() {
+        if !jobs[i].path.contains("\n") && !alone.contains(jobs[i].path) { members.push(i) }
+    }
+    if members.is_empty() { return }
+    let groups: Vec<Group> = []
+    group_jobs(jobs, members, if serial { 1u64 } else { 4u64 }, mut groups)
     for group in groups { Engine.expect("${std.text.join(group.paths, "\n")}\n") }
-    std.tasks.par_for_chunks_mut(mut groups, 1, execute_groups)
-    let i: u64 = 0
-    for group in groups {
-        for at in 0..group.paths.len() {
-            if group.bundled {
+    // One file can keep its whole group from being bundled. Halve such a
+    // group a few times before giving up on sharing. Nothing has run yet.
+    let round = 0u64
+    while !groups.is_empty() {
+        if groups.len() > 1 { std.tasks.par_for_chunks_mut(mut groups, 1, execute_groups) }
+        else { execute_groups(0, mut groups) }
+        let smaller: Vec<Group> = []
+        for group in groups {
+            if !group.bundled {
+                if round < 3 && group.jobs.len() > 1 { group_jobs(jobs, group.jobs, 2, mut smaller) }
+                continue
+            }
+            for at in 0..group.jobs.len() {
+                let i = group.jobs[at]
                 jobs[i].report = group.reports[at].clone()
                 jobs[i].compiled = if at == 0 { group.compiled } else { 0 }
                 jobs[i].done = true
             }
-            i += 1
         }
+        groups = smaller
+        round += 1
     }
 }
 
@@ -925,16 +978,85 @@ priv fn clear_files(mut files: Map<str, File>) needs { Engine } {
 struct Session {
     files: Map<str, File> = Map.new(),
     missing: Option<str> = .None,
-    standby: u64 = 0,
+    // Clean VMs prepared between edits.
+    standby: Vec<Standby> = [],
     // The configuration of the previous batch in watch mode.
     config: Plan = Plan {},
+    projects: Vec<ConfigProject> = [],
+    // The IDs of the files that depend on each watched path. An outdated
+    // entry only causes another check of that file.
+    users: Map<str, Set<u64>> = Map.new(),
+    // The files whose inputs may differ from the entries above, or all.
+    updated: Set<u64> = Set.new(),
+    reindex: bool = true,
+    // The end of the last full scan.
+    scanned: u64 = 0,
 }
 
-priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+// What a batch has to look at.
+@derive(Copy)
+enum Scope {
+    // Read the configuration, find tests and check every input again.
+    All,
+    // Read the configuration and find tests, then continue like Users.
+    Edited,
+    // Check the users of the changed paths and rerun outstanding failures.
+    Users,
+}
+
+struct Wake {
+    scope: Scope = .All,
+    paths: Vec<str> = [],
+    users: Set<u64> = Set.new(),
+}
+
+@derive(Copy)
+struct Standby {
+    id: u64,
+    // When its last run was assigned, or when it was created.
+    since: u64,
+}
+
+// A VM takes about this long to run a small file and boot again.
+const REBOOT_NS: u64 = 60000000
+
+// The most recently prepared VM is still in the processor's caches, so prefer
+// it once it had time to boot. Otherwise take the one that is closest to it.
+priv fn take_standby(mut standby: Vec<Standby>, now: u64, taken: Set<u64>) -> u64 {
+    let best = standby.len()
+    for i in 0..standby.len() {
+        if taken.contains(standby[i].id) { continue }
+        if best == standby.len() { best = i; continue }
+        let ready = now - standby[i].since >= REBOOT_NS
+        let best_ready = now - standby[best].since >= REBOOT_NS
+        let newer = standby[i].since > standby[best].since
+        if (ready && !best_ready) || (ready == best_ready && newer == ready && standby[i].since != standby[best].since) { best = i }
+    }
+    standby[best].since = now
+    standby[best].id
+}
+
+// More VMs than this would compete with the tests of a small batch.
+const MAX_STANDBY: u64 = 4
+
+// Multi-file edits need more than one clean VM. Prepare them while idle.
+priv fn prepare_standby(mut session: Session, count: u64) needs { Engine } {
+    let wanted = if count < MAX_STANDBY { count } else { MAX_STANDBY }
+    while session.standby.len() < wanted {
+        let id = Engine.create()
+        Engine.begin(id)
+        session.standby.push(Standby { id, since: std.perf.now_ns() })
+    }
+}
+
+priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let once = !o.watch && !o.stdin
-    // Never carry cached resolutions across filesystem observations.
-    defer { if !once { Engine.flush() } }
     let start = std.perf.now_ns()
+    let scan = !(wake.scope is .Users)
+    // A full scan never sees an earlier resolution. In between, the compiler
+    // checks the directories and manifests that its targets depend on.
+    if !once { if wake.scope is .All { Engine.flush() } else { Engine.keep_packages() } }
+    defer { if !once { Engine.flush_sources() } }
     let total = Summary {}
     if o.hybrid { total.engine = "hybrid" }
     if o.test_ids { total.tests = .Some([]) }
@@ -944,7 +1066,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     let settings = ""
     let serial = o.serial
     let configured = !o.config.is_empty() || o.framework == "jest"
-    if configured {
+    if configured && scan {
         let host = if first != 0 { first } else { Engine.create() }
         let plan = read_config(o, host)
         if first == 0 { Engine.destroy(host) }
@@ -952,6 +1074,9 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
         // Compiled files, their links and their failures depend on it.
         if plan.key != session.config.key || !plan.error.is_empty() { clear_files(mut session.files) }
         if !plan.notes.is_empty() && plan.notes != session.config.notes { std.sys.Stdio.eprintln(plan.notes) }
+        if !once && plan.shares_files() && !session.config.shares_files() {
+            std.sys.Stdio.eprintln("test.isolate: false applies to single runs. This session runs each file in a fresh environment")
+        }
         session.config = plan
         if !session.config.error.is_empty() {
             if first != 0 { Engine.destroy(first) }
@@ -963,7 +1088,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
         settings = session.config.settings.clone()
         serial = serial || session.config.serial
     }
-    let discovered = if configured { session.config.files.clone() } else { try { discover(o.roots, o.framework == "bun")? } catch {
+    let discovered = if !scan { [] } else if configured { session.config.files.clone() } else { try { discover(o.roots, o.framework == "bun")? } catch {
         std.sys.IoError { path, .. } => {
             if first != 0 { Engine.destroy(first) }
             if !force && session.missing == .Some(path.clone()) { return 2 }
@@ -974,14 +1099,18 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
             return finish(mut total, o.json, start)?
         },
     } }
-    let projects = session.config.projects.clone()
-    if projects.is_empty() {
+    if !scan {
+        // The files are the same. Only their inputs have changed.
+    } else if !session.config.projects.is_empty() {
+        session.projects = session.config.projects.clone()
+    } else {
         let paths: Vec<str> = []
         for path in discovered {
             if o.native_only || o.hybrid || Engine.selected(path) == 1 { paths.push(path.clone()) }
         }
-        projects.push(ConfigProject { files: paths, settings, serial })
+        session.projects = [ConfigProject { files: paths, settings, serial, shared: session.config.shared, separate: session.config.separate.clone() }]
     }
+    let projects = session.projects.clone()
     let count = 0u64
     for project in projects { count += project.files.len() }
     if first != 0 && count == 0 { Engine.destroy(first) }
@@ -998,7 +1127,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
     // outstanding failures, including those from an unchanged sibling.
     for project in move projects {
         let id = project.id
-        if id != 0 && !session.files.is_empty() { Engine.select_vitest(id) }
+        let chosen = id == 0 || session.files.is_empty()
         let jobs: Vec<Work> = []
         let ready = if selections.is_empty() { first } else { 0u64 }
         for path in project.files {
@@ -1007,7 +1136,11 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
                 .Some(f) => f,
                 .None => File { id: if ready != 0 && jobs.is_empty() { ready } else { Engine.create() } },
             }
-            let modified = changed(file, true, mut stats)
+            // Nothing woke the watcher for the inputs of the other files. A
+            // new plan with another key has already discarded all of them.
+            let check = wake.scope is .All || file.failed || file.inputs.is_empty() || wake.users.contains(file.id)
+            if check && !chosen { Engine.select_vitest(id); chosen = true }
+            let modified = check && changed(file, true, mut stats)
             if modified { dirty = true }
             if !all_files && !modified && !file.failed && file.valid {
                 next.insert(key, file)
@@ -1018,7 +1151,7 @@ priv fn batch(o: Options, mut session: Session, force: bool) -> u8 needs { Engin
             if rebuild { total.rebuilt += 1 }
             jobs.push(Work { path: path.clone(), watch: o.watch, hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids })
         }
-        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, first: ready, jobs })
+        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, jobs })
     }
     clear_files(mut session.files)
     session.files = next
@@ -1046,6 +1179,8 @@ struct Selection {
     id: u64,
     name: str,
     serial: bool,
+    shared: bool,
+    separate: Vec<str>,
     first: u64,
     jobs: Vec<Work>,
 }
@@ -1068,7 +1203,7 @@ priv fn add_test_ids(mut total: Summary, mut r: Report, path: str, project: str)
     }
 }
 
-priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move selection: Selection) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move selection: Selection) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let once = !o.watch && !o.stdin
     let id = selection.id
     if id != 0 { Engine.select_vitest(id) }
@@ -1076,10 +1211,23 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
     let serial = selection.serial
     let first = selection.first
     let jobs = move selection.jobs
-    if o.shared && once && jobs.len() > 1 { share(mut jobs, o.serial) }
+    if selection.shared && once && jobs.len() > 1 {
+        share(mut jobs, serial, selection.separate)
+        if !o.shared {
+            let alone = 0u64
+            for job in jobs { if !job.done { alone += 1 } }
+            if alone > 0 { std.sys.Stdio.eprintln("${prefix}test.isolate: false does not apply to $alone of ${jobs.len()} files, which need their own module graph") }
+        }
+    }
     if !jobs.is_empty() {
-        // Only one worker can borrow the clean VM, even in a parallel batch.
-        jobs[0].standby = session.standby
+        // Only one worker can borrow each clean VM, even in a parallel batch.
+        let ready = if jobs.len() < session.standby.len() { jobs.len() } else { session.standby.len() }
+        let now = std.perf.now_ns()
+        let taken = Set.new<u64>()
+        for i in 0..ready {
+            jobs[i].standby = take_standby(mut session.standby, now, taken)
+            let _ = taken.insert(jobs[i].standby)
+        }
         if first == 0 && once && !o.hybrid && !jobs[0].done { Engine.begin(jobs[0].file.id) }
     }
     // Let the compiler see all remaining entry points together. The
@@ -1125,32 +1273,101 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
         total.compiled += job.compiled
         let file = move job.file
         file.failed = r.failed > 0
+        if !once { let _ = session.updated.insert(file.id) }
         session.files.insert(project_key(id, path), file)
     }
     if once && (!o.hybrid || !total.jsc_files.is_empty()) { Engine.finish_cache() }
     pending_only
 }
 
-priv fn watch_next(w: u64, files: Map<str, File>, config: Vec<str>) needs { Engine, std.sys.Fs } {
-    Engine.watch_begin(w)
-    let seen = Set.new<str>()
-    // Every batch reads the configuration again, so these only wake it up.
-    for path in config { if seen.insert(path.clone()) { Engine.add(w, path) } }
-    files.for_each { _, file =>
-        for input in file.resources {
-            if input.stat.is_some() && seen.insert(input.path.clone()) { Engine.add(w, input.path) }
-        }
-        for input in file.inputs {
-            if input.stat.is_some() && seen.insert(input.path.clone()) { Engine.add(w, input.path) }
+// Scan everything after a pause to find new tests and missed subscriptions.
+const SCAN_MS: u32 = 500
+// Do not let a stream of edits postpone that. The first time, an edit that is
+// already waiting still goes first.
+const SCAN_LIMIT_MS: u64 = 2000
+
+// A changed manifest can affect files without listing it as their input.
+priv fn is_manifest(path: str) -> bool {
+    let leaf = try { std.path.file_name(path)? } catch { std.NotFound { .. } => return true }
+    leaf == "package.json" || leaf == "deno.json" || leaf == "deno.jsonc" || leaf == "jsconfig.json" || (leaf.starts_with("tsconfig") && leaf.ends_with(".json"))
+}
+
+priv fn subscribe(w: u64, input: Input, id: u64, mut users: Map<str, Set<u64>>, mut fresh: bool) needs { Engine } {
+    if input.stat.is_none() { return }
+    let known = users.len()
+    let at = users.ensure_default(input.path.clone())
+    users.with_value_mut(at, { ids => let _ = ids.insert(id) })
+    if users.len() > known && Engine.add(w, input.path) != 0 { fresh = true }
+}
+
+// Subscribe to the inputs of new or rebuilt files and wait for an edit.
+priv fn watch_next(w: u64, mut session: Session, last: Wake, configured: bool) -> Wake needs { Engine, std.sys.Fs } {
+    let all = session.reindex
+    let updated = std.mem.take(mut session.updated)
+    let users = if all { Map.new() } else { std.mem.take(mut session.users) }
+    session.reindex = false
+    if all { Engine.watch_begin(w) }
+    // Every full scan reads the configuration again, so these only wake it up.
+    if all || !(last.scope is .Users) {
+        for path in session.config.inputs { let _ = Engine.add(w, path) }
+    }
+    let fresh = false
+    // A replaced file needs a new subscription, even if its users are the same.
+    for path in last.paths {
+        if Engine.add(w, path) != 0 {
+            fresh = true
+            if users.lookup(path) is .Some(ids) { for id in ids.items_view() { let _ = updated.insert(id) } }
         }
     }
-    Engine.watch_sweep(w)
+    session.files.for_each { _, file =>
+        if all || updated.contains(file.id) {
+            for input in file.resources { subscribe(w, input, file.id, mut users, mut fresh) }
+            for input in file.inputs { subscribe(w, input, file.id, mut users, mut fresh) }
+        }
+    }
+    if all { Engine.watch_sweep(w) }
+    session.users = users
     // Close the race between reading source and subscribing to its writes.
-    // Package targets are checked in every batch, including periodic rescans.
-    let dirty = false
-    let stats = Map.new<str, Option<std.sys.Stat>>()
-    files.for_each { _, file => if !dirty && changed(file, false, mut stats) { dirty = true } }
-    if !dirty { Engine.wait(w) }
+    // Package targets are checked in every full scan.
+    if fresh {
+        let dirty = false
+        let stats = Map.new<str, Option<std.sys.Stat>>()
+        session.files.for_each { _, file =>
+            if !dirty && (all || updated.contains(file.id)) && changed(file, false, mut stats) { dirty = true }
+        }
+        if dirty { return Wake {} }
+    }
+    let age = (std.perf.now_ns() - session.scanned) / 1000000
+    let n = Engine.wait(w, if age < SCAN_LIMIT_MS { SCAN_MS } else { 0u32 })
+    // Lost events can include the end of a subscription.
+    if n < 0 { session.reindex = true }
+    if n <= 0 { return Wake {} }
+    let bytes = Vec.filled<u8>(n.to_u64(), 0)
+    Engine.dirty(w, mut bytes)
+    let names = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => { session.reindex = true; return Wake {} } }
+    let wake = Wake { scope: .Users }
+    for path in std.text.split(names, "\0") { if !path.is_empty() { wake.paths.push(path.clone()) } }
+    if age >= 2 * SCAN_LIMIT_MS || session.config.volatile || !session.config.error.is_empty() || session.missing.is_some() {
+        wake.scope = .All
+        return wake
+    }
+    for path in wake.paths {
+        // Removals, directories and configuration can affect any file.
+        if is_manifest(path) || !eligible(metadata(path)) || session.config.inputs.contains(path) {
+            wake.scope = .All
+            return wake
+        }
+        let .Some(ids) = session.users.lookup(path) else {
+            wake.scope = .All
+            return wake
+        }
+        for id in ids.items_view() { let _ = wake.users.insert(id) }
+        // A comment in a test can select another environment or project.
+        if configured {
+            for project in session.projects { if project.files.contains(path) { wake.scope = .Edited } }
+        }
+    }
+    wake
 }
 
 priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -1178,31 +1395,41 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
     }
     let session = Session {}
     defer clear_files(mut session.files)
-    // Only one VM is prepared between edits, regardless of the suite size.
-    if (o.watch || o.stdin) && !o.hot {
-        session.standby = Engine.create()
-        Engine.begin(session.standby)
+    let warm = (o.watch || o.stdin) && !o.hot
+    if warm { prepare_standby(mut session, 1) }
+    defer {
+        for i in 0..session.standby.len() { Engine.destroy(session.standby[i].id) }
     }
-    defer { if session.standby != 0 { Engine.destroy(session.standby) } }
     let status: u8 = 0
     if o.stdin {
         let buf = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut buf)? > 0 {
             for b in buf.view_of() {
-                if b == '\n' { status = batch(o, mut session, true)? }
+                if b == '\n' {
+                    status = batch(o, mut session, true, Wake {})?
+                    if warm { prepare_standby(mut session, session.files.len()) }
+                }
             }
             buf.clear()
         }
         return status
     }
-    status = batch(o, mut session, true)?
+    let wake = Wake {}
+    status = batch(o, mut session, true, wake)?
     if !o.watch { Engine.quit(status.to_i32()) }
+    let configured = !o.config.is_empty() || o.framework == "jest"
     let watcher = Engine.watch()
     defer Engine.done(watcher)
     while o.watch {
-        watch_next(watcher, session.files, session.config.inputs)
-        let code = batch(o, mut session, false)?
-        if code != 2 { status = code }
+        // The suite size is known now, and the first run is over.
+        if warm { prepare_standby(mut session, session.files.len()) }
+        if wake.scope is .All { session.scanned = std.perf.now_ns() }
+        wake = watch_next(watcher, mut session, wake, configured)
+        let code = batch(o, mut session, false, wake)?
+        if code != 2 {
+            status = code
+            if !(wake.scope is .Users) { session.reindex = true }
+        }
     }
     status
 }
@@ -1260,6 +1487,22 @@ test "individual results require fresh native JSON runs" {
     assert !test_ids_error(options(["--test-ids", "--json"])).is_empty()
     assert !test_ids_error(options(["--test-ids", "--native"])).is_empty()
     assert !test_ids_error(options(["--test-ids", "--json", "--framework=bun"])).is_empty()
+}
+
+test "the pool prefers the latest VM that had time to boot" {
+    let second = 1000000000u64
+    let pool: Vec<Standby> = [
+        Standby { id: 1, since: 5 * second },
+        Standby { id: 2, since: 9 * second },
+        Standby { id: 3, since: 10 * second - 2 },
+        Standby { id: 4, since: 10 * second - 1 },
+    ]
+    let taken = Set.new<u64>()
+    for expected in [2u64, 1u64, 3u64, 4u64] {
+        let id = take_standby(mut pool, 10 * second, taken)
+        assert id == expected
+        let _ = taken.insert(id)
+    }
 }
 
 test "directory traversal skips generated and hidden directories" {

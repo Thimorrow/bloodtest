@@ -197,7 +197,10 @@ typedef struct {
   int bundled;
   int selector;
   int pooled;
-  double vitest_deadline;
+  double callback_deadline;
+  JSObjectRef *rejections;
+  size_t rejection_count, rejection_capacity;
+  bool judging;
   char *text;
 } File;
 
@@ -227,11 +230,72 @@ static void init_strings(void) {
 
 static _Thread_local File *running_file;
 static _Thread_local int rejected;
+
+// JSC reports a rejection once, at the end of the microtask checkpoint, and
+// never reports a handler attached later. This function, exported for WebCore,
+// queues a promise for that same check again, so JSC itself decides whether it
+// has been handled since. Without the symbol, the first report stays fatal.
+typedef void (*TrackRejection)(JSGlobalContextRef, JSObjectRef, unsigned);
+static pthread_once_t track_once = PTHREAD_ONCE_INIT;
+static TrackRejection track_rejection;
+static void find_track_rejection(void) {
+  track_rejection = (TrackRejection)dlsym(
+      RTLD_DEFAULT, "_ZN3JSC14JSGlobalObject23promiseRejectionTrackerEPS0_PNS_"
+                    "9JSPromiseENS_27JSPromiseRejectionOperationE");
+}
+
+static bool defer_rejection(File *f, JSValueRef promise) {
+  pthread_once(&track_once, find_track_rejection);
+  if (!track_rejection || !JSValueIsObject(f->ctx, promise))
+    return false;
+  if (f->rejection_count == f->rejection_capacity) {
+    size_t capacity = f->rejection_capacity ? f->rejection_capacity * 2 : 8;
+    f->rejections = realloc(f->rejections, capacity * sizeof *f->rejections);
+    if (!f->rejections)
+      abort();
+    f->rejection_capacity = capacity;
+  }
+  JSValueProtect(f->ctx, promise);
+  f->rejections[f->rejection_count++] = (JSObjectRef)promise;
+  return true;
+}
+
+static JSValueRef recheck_rejections(JSContextRef ctx, JSObjectRef fn,
+                                     JSObjectRef self, size_t argc,
+                                     const JSValueRef args[], JSValueRef *error) {
+  File *f = running_file;
+  for (size_t i = 0; i < f->rejection_count; i++)
+    track_rejection(f->ctx, f->rejections[i], 0); // 0 means rejected.
+  return JSValueMakeUndefined(ctx);
+}
+
+// Decide once no more test code can run. JSC checks the queued promises as it
+// leaves the call, and reports those that still have no handler.
+static bool has_unhandled_rejection(File *f) {
+  if (rejected || !f->rejection_count)
+    return rejected;
+  JSValueRef err = NULL;
+  f->judging = true;
+  JSObjectCallAsFunction(
+      f->ctx, JSObjectMakeFunctionWithCallback(f->ctx, NULL, recheck_rejections),
+      NULL, 0, NULL, &err);
+  f->judging = false;
+  return rejected || err;
+}
+
+static void forget_rejections(File *f) {
+  for (size_t i = 0; i < f->rejection_count; i++)
+    JSValueUnprotect(f->ctx, f->rejections[i]);
+  free(f->rejections);
+  f->rejections = NULL;
+  f->rejection_count = f->rejection_capacity = 0;
+}
+
 static JSValueRef unhandled(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                             size_t argc, const JSValueRef args[],
                             JSValueRef *error) {
   File *f = running_file;
-  if (f && f->ctx == ctx && argc == 2) {
+  if (f && f->ctx == ctx && argc == 2 && !f->judging) {
     JSValueRef exception = NULL;
     JSValueRef handler = JSObjectGetProperty(ctx, f->run, s_handle_rejection, &exception);
     if (!exception && handler && JSValueIsObject(ctx, handler) &&
@@ -241,6 +305,9 @@ static JSValueRef unhandled(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
       if (!exception && handled && JSValueToBoolean(ctx, handled))
         return JSValueMakeUndefined(ctx);
     }
+    // The test may still await this promise. A listener that threw is final.
+    if (!exception && defer_rejection(f, args[0]))
+      return JSValueMakeUndefined(ctx);
   }
   rejected = 1;
   return JSValueMakeUndefined(ctx);
@@ -295,21 +362,26 @@ static JSValueRef host_time(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
   return JSValueMakeNumber(ctx, elapsed_ms());
 }
 
-// A Vitest file can execute many callbacks in one JSC microtask checkpoint.
+// A file can execute many callbacks in one JSC microtask checkpoint. Give each
+// test and hook its own limit instead of bounding the whole file.
 // Keep a host guard even for disabled timeouts. Shorter limits are enforced
 // by the runner so a slow test can fail without losing the rest of the file.
+// A callback that overlaps others must not shorten the time they have left.
 static JSValueRef begin_callback(JSContextRef ctx, JSObjectRef fn,
                                  JSObjectRef self, size_t argc,
                                  const JSValueRef args[], JSValueRef *err) {
   double now = elapsed_ms();
   double ms = argc ? JSValueToNumber(ctx, args[0], err) : 0;
-  running_file->vitest_deadline = now + (ms > 5000 ? ms : 5000);
+  bool overlaps = argc > 1 && JSValueToBoolean(ctx, args[1]);
+  double deadline = now + (ms > 5000 ? ms : 5000);
+  if (!overlaps || deadline > running_file->callback_deadline)
+    running_file->callback_deadline = deadline;
   return JSValueMakeNumber(ctx, now);
 }
 
 static bool should_terminate(JSContextRef ctx, void *data) {
   File *f = data;
-  double remaining = f->vitest_deadline - elapsed_ms();
+  double remaining = f->callback_deadline - elapsed_ms();
   if (remaining <= 0)
     return true;
   // A new test or hook started since the last watchdog check.
@@ -329,6 +401,9 @@ static void set_options(void) {
   // Go owns the signals that JSC uses to stop JIT code. Poll in loops instead,
   // so the time limit still ends them. JSC reads this before its first VM.
   setenv("JSC_usePollingTraps", "1", 1);
+  // Strict code would otherwise drop the caller of every returned call from
+  // stack traces, and endless recursion would never overflow. Node keeps both.
+  setenv("JSC_useTailCalls", "0", 1);
   // The default for embedders collects garbage from the first megabyte on.
   setenv("JSC_smallHeapSize", "67108864", 0);
   long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -894,10 +969,11 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
       return result(f, err, 1);
     if (delay < 0)
       return 0;
-    double deadline = f->vitest_deadline ? f->vitest_deadline : queue_deadline;
+    double deadline =
+        f->callback_deadline ? f->callback_deadline : queue_deadline;
     if (!(elapsed_ms() + delay <= deadline))
-      return error(f, f->vitest_deadline
-                          ? "Timer queue exceeded the Vitest callback limit"
+      return error(f, f->callback_deadline
+                          ? "Timer queue exceeded the test callback limit"
                           : "Timer queue exceeded the five-second limit");
     if (delay > 0) {
       long ms = (long)delay;
@@ -977,6 +1053,37 @@ static JSValueRef requested_factory(JSContextRef ctx, JSObjectRef fn,
   return result ? result : JSValueMakeUndefined(ctx);
 }
 
+typedef struct {
+  char *importer, *name, *path;
+} ResolveCall;
+
+static void resolve_worker(void *arg) {
+  ResolveCall *call = arg;
+  call->path = bt_require_resolve(call->importer, call->name);
+}
+
+static JSValueRef resolve_module(JSContextRef ctx, JSObjectRef fn,
+                                 JSObjectRef self, size_t argc,
+                                 const JSValueRef args[], JSValueRef *err) {
+  File *f = running_file;
+  if (!f || argc != 2 || !JSValueIsNumber(ctx, args[0]))
+    return JSValueMakeUndefined(ctx);
+  double index = JSValueToNumber(ctx, args[0], err);
+  if (!(index >= 0 && index < f->count && index <= UINT32_MAX) ||
+      index != (unsigned)index)
+    return JSValueMakeUndefined(ctx);
+  JSStringRef url = f->modules[(size_t)index].url;
+  ResolveCall call = {.importer = argument(ctx, JSValueMakeString(ctx, url)),
+                      .name = argument(ctx, args[1])};
+  if (call.importer && call.name)
+    on_vm_thread(resolve_worker, &call);
+  JSValueRef result = call.path ? text_value(ctx, call.path) : JSValueMakeUndefined(ctx);
+  free(call.importer);
+  free(call.name);
+  free(call.path);
+  return result;
+}
+
 static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
                       size_t len) {
   JSValueRef err = NULL;
@@ -1019,7 +1126,8 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   JSValueRef args[] = {JSValueMakeString(ctx, name), factories, f->links,
                        JSValueMakeNumber(ctx, f->selector),
                        JSValueMakeBoolean(ctx, f->async_hooks),
-                       JSValueMakeString(ctx, f->modules[0].url), paths};
+                       JSValueMakeString(ctx, f->modules[0].url), paths,
+                       JSObjectMakeFunctionWithCallback(ctx, NULL, resolve_module)};
   JSStringRelease(name);
   rejected = 0;
   JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL,
@@ -1029,6 +1137,9 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   if (!state || !JSValueIsObject(ctx, state))
     return result(f, err, 1);
   int64_t failed = drain_timers(f, (JSObjectRef)state);
+  // A lost rejection often explains why the timers or the report never settled.
+  if (has_unhandled_rejection(f))
+    return error(f, "Unhandled promise rejection");
   if (failed)
     return failed;
   // Promise jobs drain at the outermost JSC API boundary.
@@ -1091,11 +1202,12 @@ static void run_js(void *opaque) {
   if (!f->ctx)
     bootstrap(f, worker ? worker->group : NULL);
   JSContextGroupRef vm = JSContextGetGroup(f->ctx);
-  f->vitest_deadline = 0;
+  f->callback_deadline = 0;
   JSContextGroupSetExecutionTimeLimit(vm, 5.0, should_terminate, f);
   running_file = f;
   run->result = invoke(f, run->filter, run->filter_len, run->links,
                        run->links_len);
+  forget_rejections(f);
   running_file = NULL;
   JSContextGroupClearExecutionTimeLimit(vm);
   if (worker) {

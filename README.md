@@ -96,7 +96,7 @@ use `--framework vitest` or `--framework jest` with `--json --test-ids`.
 
 ### Vitest configuration in the native runner
 
-Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment. The report shows `"engine":"blood"`. No Node or Vitest process is started.
+Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment unless the configuration sets [`test.isolate: false`](docs/vitest.md#configuration-and-discovery). The report shows `"engine":"blood"`. No Node or Vitest process is started.
 
 The configured loader supports multiple test projects, setup files, aliases, environment files, assets, CSS module class names and `import.meta.glob`. It can render Svelte 5 components with the project's installed compiler and jsdom. See [Native Vitest](docs/vitest.md) for a runnable example, file-level environments, module mocks, watch behavior and limits.
 
@@ -120,7 +120,7 @@ The configured loader supports multiple test projects, setup files, aliases, env
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
 | `--config PATH` | Apply a static Vitest configuration in the isolated native runner. |
 
-In native `--watch` and `--stdin` sessions, Bloodtest prepares one clean JavaScriptCore environment while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for that environment to be ready. Only `--hot` keeps a file's globals between runs.
+In native `--watch` and `--stdin` sessions, Bloodtest prepares up to four clean JavaScriptCore environments while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for them to be ready. Only `--hot` keeps a file's globals between runs.
 
 Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates, coverage and global setup.
 
@@ -141,7 +141,7 @@ With `bun:test` imports or the Bun globals preset, both engines treat two distin
 | Mocha | BDD and TDD imports and globals, `done`, suite and test hooks, context, timeouts, retries and pending tests. |
 | AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration, steps, hooks, timeouts and pending timer checks. Deno permission changes, AVA workers and remote imports are unsupported. |
 
-Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with a five-second queue limit, text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers, `EventTarget`, custom and message events, and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter includes SHA digests, HMAC-SHA256, byte comparisons, random bytes and UUIDs. The Web Crypto subset includes `getRandomValues`, `randomUUID` and `subtle.digest`.
+Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with per-test queue deadlines for framework adapters (and a five-second default guard), text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers, `EventTarget`, custom and message events, and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter includes MD5 and SHA digests, HMAC-SHA256, byte comparisons, random bytes and UUIDs. The Web Crypto subset includes `getRandomValues`, `randomUUID` and `subtle.digest`.
 
 The native Node adapter supports the legacy punycode codec and a subset of
 `node:vm`. Use `createContext`, `isContext`, `runInContext` and

@@ -61,7 +61,7 @@ func TestTransformLoaders(t *testing.T) {
 func TestTransformDiagnostics(t *testing.T) {
 	for _, tc := range []struct{ src, want string }{
 		{`import("./bad\u0000path")`, "NUL"},
-		{`require("pkg"); require.resolve("pkg")`, "Unsupported import: pkg"},
+		{`require.resolve("pkg\u0000other")`, "NUL"},
 		{`require("pkg\u0000other")`, "NUL"},
 		{"const re = /\x00/; throw Error('missed')", "NUL"},
 		{`const obj = {x: 1, x: 2}`, "Duplicate key"},

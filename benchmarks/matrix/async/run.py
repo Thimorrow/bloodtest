@@ -64,7 +64,14 @@ PROJECTS = [
      ]),
     ("p-throttle", "09f6e9503dd590b9a3c9e33711ff65a23cf1032b",
      "3f2a6d5620d2bc0582d34f49d39baf53c00a52920a1dbda2f220fdab7c6c572f",
-     "8ae4f83a9413f2e1c262767bfe82ed76b1c0ef7fcbae16208def4d894e2662ac", ["tests/main.js", "tests/weight-option.js"], []),
+     "8ae4f83a9413f2e1c262767bfe82ed76b1c0ef7fcbae16208def4d894e2662ac", ["tests/main.js", "tests/weight-option.js"], [
+         ("bypass throttling and validation",
+          "if (!Number.isFinite(limit)) {",
+          "return () => () => Promise.resolve('__broken__');\n\tif (!Number.isFinite(limit)) {"),
+         ("throw on creation",
+          "const state = {",
+          "throw new Error('broken');\n\tconst state = {"),
+     ]),
 ]
 
 

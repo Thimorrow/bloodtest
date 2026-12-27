@@ -82,6 +82,7 @@ function createNodeRunner(host, assert, errors) {
   async function checkPlan({ plan: p }) {
     if (p.wait && p.actual < p.expected) {
       let timer;
+      host.begin(p.wait === true ? 0 : p.wait + 1000, true);
       waitingForPlan++;
       try {
         await new Promise((resolve) => {
@@ -543,6 +544,9 @@ function createNodeRunner(host, assert, errors) {
       // A synchronous throw or a second completion channel wins here.
       completion.catch(() => {});
     }
+    // Node has no default timeout, so the host limit applies. Otherwise leave
+    // it a second behind the runner's own timer. Parents and siblings overlap.
+    host.begin(Number.isFinite(timeout) ? timeout + 1000 : 0, active.length > 0);
     active.push(frame);
     try {
       invoking = frame;

@@ -152,7 +152,7 @@ function createWeb(getBlobs, getForms, abortTimer) {
     get reason() { return this.#reason; }
   }
 
-  let abortCleanups, dispatch;
+  let abortCleanups, dispatch, eventTargetListeners;
   function captureFlag(options) {
     return Boolean(typeof options === "object" ? options?.capture : options);
   }
@@ -202,6 +202,12 @@ function createWeb(getBlobs, getForms, abortTimer) {
       return dispatch(this, event, false);
     }
     static {
+      eventTargetListeners = (target, type) => {
+        if (!target || typeof target !== "object" || !(#listeners in target))
+          return [];
+        const entries = target.#listeners.get(String(type));
+        return entries ? [...entries].map((e) => e.callback) : [];
+      };
       dispatch = (target, event, trusted) => {
         const state = eventStateOf(event);
         if (state.current)
@@ -686,9 +692,24 @@ function createWeb(getBlobs, getForms, abortTimer) {
     ],
     redirect: ["follow", "error", "manual"],
     duplex: ["half"],
-    referrer: ["about:client"],
-    referrerPolicy: [""],
+    referrerPolicy: [
+      "",
+      "no-referrer",
+      "no-referrer-when-downgrade",
+      "same-origin",
+      "origin",
+      "strict-origin",
+      "origin-when-cross-origin",
+      "strict-origin-when-cross-origin",
+      "unsafe-url",
+    ],
   };
+  function parseReferrer(value) {
+    const text = `${value}`;
+    if (text === "" || text === "no-referrer") return "";
+    if (text === "about:client") return "about:client";
+    return checkUrl(text);
+  }
   class Request extends Body {
     #url;
     #method;
@@ -715,6 +736,10 @@ function createWeb(getBlobs, getForms, abortTimer) {
         keepalive: Boolean(
           init.keepalive === undefined ? from?.keepalive : init.keepalive,
         ),
+        referrer:
+          init.referrer === undefined
+            ? (from?.referrer ?? "about:client")
+            : parseReferrer(init.referrer),
       };
       for (const [key, values] of Object.entries(choices)) {
         options[key] =
@@ -750,7 +775,7 @@ function createWeb(getBlobs, getForms, abortTimer) {
       this.#signal = following;
     }
     static {
-      for (const key of [...Object.keys(choices), "integrity", "keepalive"])
+      for (const key of [...Object.keys(choices), "integrity", "keepalive", "referrer"])
         Object.defineProperty(Request.prototype, key, {
           configurable: true,
           enumerable: true,
@@ -844,5 +869,5 @@ function createWeb(getBlobs, getForms, abortTimer) {
       value: name,
       configurable: true,
     });
-  return classes;
+  return { ...classes, eventTargetListeners };
 }

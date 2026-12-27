@@ -176,6 +176,8 @@ class Project:
                 (" > ".join([*test["ancestorTitles"], test["title"]]), test["status"])
                 for test in file["assertionResults"]
             )
+            if file.get("status") == "failed" and not file["assertionResults"]:
+                report[path][("<suite>", "failed")] += 1
         if files and set(files) != set(report):
             raise SystemExit(f"{self.name}: Vitest selected {sorted(report)}")
         return done.returncode, report
@@ -247,6 +249,11 @@ class Project:
         for error in report["errors"]:
             hit = next((test for text, test in known
                         if error.startswith((text + ": ", text + " ("))), None)
+            if hit is None:
+                suite_file = next((file for file in expected
+                                   if error.startswith(f"{self.root / file} > suite: ")), None)
+                if suite_file is not None:
+                    hit = (suite_file, "<suite>")
             if hit is None:
                 raise SystemExit(f"{self.name}: unknown native failure {error[:300]}")
             failed.add(hit)

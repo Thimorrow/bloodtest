@@ -49,6 +49,7 @@ type jestSettings struct {
 	DOM          bool           `json:"dom,omitempty"`
 	Globals      map[string]any `json:"globals,omitempty"`
 	Setup        []string       `json:"setupFiles,omitempty"`
+	Serializers  []string       `json:"snapshotSerializers,omitempty"`
 	After        []string       `json:"setupFilesAfterEnv,omitempty"`
 	Clear        bool           `json:"clearMocks,omitempty"`
 	Reset        bool           `json:"resetMocks,omitempty"`
@@ -65,13 +66,13 @@ type jestSettings struct {
 var nativeJest atomic.Pointer[jestConfig]
 
 func (c *jestConfig) modules() bool {
-	return c != nil && (c.settings.DOM || c.hasESM || len(c.virtual) != 0 || len(c.mapping) > 0 || len(c.manual) > 0 || c.settings.Automock || c.settings.ResetModules || len(c.settings.Setup) > 0 || len(c.settings.After) > 0)
+	return c != nil && (c.settings.DOM || c.hasESM || len(c.virtual) != 0 || len(c.mapping) > 0 || len(c.manual) > 0 || c.settings.Automock || c.settings.ResetModules || len(c.settings.Setup) > 0 || len(c.settings.Serializers) > 0 || len(c.settings.After) > 0)
 }
 
 func (c *jestConfig) setupModule(file string) result {
 	// The host runs both setup phases before the entry, including async
 	// exported setup functions. All files still have normal graph slots.
-	imports := slices.Concat(c.settings.Setup, c.settings.After, []string{file})
+	imports := slices.Concat(c.settings.Setup, c.settings.Serializers, c.settings.After, []string{file})
 	code := "require.sequence([" + quoteJS(file) + "]);"
 	if c.settings.DOM {
 		// Slot zero installs the environment before setupFiles. The host
@@ -388,7 +389,7 @@ func (c *jestConfig) read(o *object) error {
 				return fmt.Errorf("invalid Jest testTimeout")
 			}
 			c.settings.Timeout = n
-		case "roots", "testMatch", "testRegex", "testPathIgnorePatterns", "setupFiles", "setupFilesAfterEnv", "extensionsToTreatAsEsm":
+		case "roots", "testMatch", "testRegex", "testPathIgnorePatterns", "setupFiles", "snapshotSerializers", "setupFilesAfterEnv", "extensionsToTreatAsEsm":
 			if key == "testRegex" {
 				if s, ok := v.(string); ok {
 					v = []any{s}
@@ -401,7 +402,7 @@ func (c *jestConfig) read(o *object) error {
 			if key == "testPathIgnorePatterns" {
 				c.ignore = nil
 			}
-			if !slices.Contains([]string{"testPathIgnorePatterns", "setupFiles", "setupFilesAfterEnv", "extensionsToTreatAsEsm"}, key) && len(items) == 0 {
+			if !slices.Contains([]string{"testPathIgnorePatterns", "setupFiles", "snapshotSerializers", "setupFilesAfterEnv", "extensionsToTreatAsEsm"}, key) && len(items) == 0 {
 				return fmt.Errorf("empty Jest %s", key)
 			}
 			for _, item := range items {
@@ -444,9 +445,12 @@ func (c *jestConfig) read(o *object) error {
 					if file == "" {
 						return fmt.Errorf("cannot resolve Jest %s entry %s", key, item)
 					}
-					if key == "setupFiles" {
+					switch key {
+					case "setupFiles":
 						c.settings.Setup = append(c.settings.Setup, realPath(file))
-					} else {
+					case "snapshotSerializers":
+						c.settings.Serializers = append(c.settings.Serializers, realPath(file))
+					case "setupFilesAfterEnv":
 						c.settings.After = append(c.settings.After, realPath(file))
 					}
 				}
@@ -467,7 +471,7 @@ func (c *jestConfig) read(o *object) error {
 				}
 				c.mapping = append(c.mapping, jestMapping{Pattern: expr, pattern: pattern, Target: c.expand(target)})
 			}
-		case "collectCoverage", "transform", "globalSetup", "globalTeardown", "snapshotSerializers", "projects", "randomize", "passWithNoTests":
+		case "collectCoverage", "transform", "globalSetup", "globalTeardown", "projects", "randomize", "passWithNoTests":
 			if !off(v) {
 				return fmt.Errorf("Jest %s is unsupported by the native engine", key)
 			}
@@ -586,7 +590,7 @@ func planJest(cwd string, roots []string) (*jestConfig, vitestPlan, error) {
 		var pkg struct{ Type string }
 		c.modulePackage = json.Unmarshal(data, &pkg) == nil && pkg.Type == "module"
 	}
-	for index, file := range slices.Concat(files, c.settings.Setup, c.settings.After) {
+	for index, file := range slices.Concat(files, c.settings.Setup, c.settings.Serializers, c.settings.After) {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, plan, err

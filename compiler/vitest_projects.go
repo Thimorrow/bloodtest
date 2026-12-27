@@ -231,6 +231,8 @@ type vitestProjectPlan struct {
 	Files    []string `json:"files"`
 	Settings string   `json:"settings"`
 	Serial   bool     `json:"serial"`
+	Shared   bool     `json:"shared"`
+	Separate []string `json:"separate,omitempty"`
 }
 
 func (c *vitestConfig) planProjects(roots []string, plan *vitestPlan) error {
@@ -306,11 +308,13 @@ func (c *vitestConfig) planEnvironments(groups []environmentGroup, plan *vitestP
 		c.projects = append(c.projects, child)
 		settings, _ := json.Marshal(child.settings)
 		project := vitestProjectPlan{ID: index + 1, Name: child.projectName, Files: group.files, Settings: string(settings), Serial: c.serial || child.serial}
+		project.Shared, project.Separate = child.sharedPlan(group.files)
+		plan.Volatile = plan.Volatile || child.volatile()
 		plan.Projects = append(plan.Projects, project)
 		// The watch state is keyed by project and path. Invalidate the
 		// entire selection on edits, removals or reordered projects.
 		_ = json.NewEncoder(key).Encode([]any{project, child.key(), child.domKey(), child.environmentError})
-		for _, note := range child.notes {
+		for _, note := range child.unapplied() {
 			if !slices.Contains(notes, note) {
 				notes = append(notes, note)
 			}

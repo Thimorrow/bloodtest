@@ -17,7 +17,7 @@ class CryptoMetadata(unittest.TestCase):
           import {getHashes, createHash} from "node:crypto";
           test("report only available algorithms and return a fresh array", () => {
             const names = getHashes();
-            expect(names).toEqual(["sha1","sha224","sha256","sha384","sha512"]);
+            expect(names).toEqual(["md5","sha1","sha224","sha256","sha384","sha512"]);
             for (const name of names) expect(createHash(name).update("test").digest().length).toBeGreaterThan(0);
             names.push("unsupported");
             expect(require("crypto").getHashes().includes("unsupported")).toBe(false);

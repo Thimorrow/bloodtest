@@ -54,6 +54,7 @@ function installDOM(host, load, options) {
   }
 
   const module = { exports: {} };
+  offline.resolve = host.resolve;
   load(module, module.exports, offline, sharedBuffers());
   const { JSDOM, VirtualConsole } = module.exports;
   const virtualConsole = new VirtualConsole();

@@ -64,6 +64,8 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
       throw TypeError("Only read-only flag 'r' is supported");
     if (encoding != null && typeof encoding !== "string")
       throw TypeError("Expected an encoding string");
+    if (encoding != null && !getBuffer().isEncoding(encoding))
+      throw TypeError("Unsupported Buffer encoding: " + encoding);
     const bytes = call("readFile", filename(path));
     const data = getBuffer().from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (encoding == null) return data;
@@ -276,6 +278,28 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
     return results;
   }
 
+  // Only host failures go through the callback. Keep validation synchronous
+  // and invoke user code outside the catch so callback exceptions propagate.
+  function callbackRead(sync) {
+    return (path, opts, callback) => {
+      if (typeof opts === "function" && callback === undefined) {
+        callback = opts;
+        opts = undefined;
+      }
+      if (typeof callback !== "function")
+        throw Object.assign(TypeError("Expected a callback"), { code: "ERR_INVALID_ARG_TYPE" });
+      let result;
+      try {
+        result = sync(path, opts);
+      } catch (error) {
+        if (!error?.syscall) throw error;
+        return process.nextTick(callback, error);
+      }
+      process.nextTick(callback, null, result);
+    };
+  }
+  const realpath = callbackRead(realpathSync);
+  realpath.native = realpath;
   const promises = {
     constants,
     async readFile(...args) { return readFileSync(...args); },
@@ -291,6 +315,8 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
   }
   return {
     ...temp?.methods, ...(temp && { createWriteStream: temp.createWriteStream }),
+    readFile: callbackRead(readFileSync), readdir: callbackRead(readdirSync),
+    stat: callbackRead(statSync), realpath,
     promises, constants, Stats, Dirent, readFileSync, readdirSync, statSync,
     accessSync, existsSync, realpathSync, globSync, createReadStream,
   };

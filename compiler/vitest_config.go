@@ -41,6 +41,9 @@ type vitestConfig struct {
 	includeSource      []string
 	settings           vitestSettings
 	serial             bool
+	shared             bool // The effective test.isolate is false.
+	pool               string
+	isolate            map[string]bool // By pool, or under "" for test.isolate.
 	notes              []string
 	projectName        string
 	declaringProject   bool
@@ -343,6 +346,7 @@ func (r *settingsReader) read(value any) error {
 			return err
 		}
 	}
+	c.shared = r.sharesFiles()
 	if c.dir == "" {
 		c.dir = c.root
 	}
@@ -730,10 +734,7 @@ func (r *settingsReader) test(key string, v any) error {
 		}
 		return nil
 	case "isolate":
-		if v == true {
-			return nil
-		}
-		return fmt.Errorf("%s: false is unsupported with --config, because files would share setup state. Remove it to run each file in a fresh environment", name)
+		return r.isolation(name, "", v)
 	case "fileParallelism":
 		parallel, err := boolean(name, v, true)
 		c.serial = c.serial || !parallel
@@ -743,6 +744,7 @@ func (r *settingsReader) test(key string, v any) error {
 		return nil
 	case "pool":
 		if slices.Contains([]any{"threads", "forks", "vmThreads", "vmForks"}, v) {
+			c.pool = v.(string)
 			return nil
 		}
 	case "poolOptions":
@@ -784,6 +786,33 @@ func (r *settingsReader) test(key string, v any) error {
 	return unsupported(name, v)
 }
 
+func (r *settingsReader) isolation(name, pool string, v any) error {
+	value, err := boolean(name, v, true)
+	if r.config.isolate == nil {
+		r.config.isolate = map[string]bool{}
+	}
+	r.config.isolate[pool] = value
+	return err
+}
+
+// Until version 4 removed poolOptions, the entry of the selected pool took
+// precedence over test.isolate. The vm pools give every file its own context.
+func (r *settingsReader) sharesFiles() bool {
+	c := r.config
+	pool := c.pool
+	if pool == "" {
+		pool = "forks"
+	}
+	if pool == "vmThreads" || pool == "vmForks" {
+		return false
+	}
+	isolate, set := c.isolate[pool]
+	if !set || !r.older {
+		isolate, set = c.isolate[""]
+	}
+	return set && !isolate
+}
+
 func (r *settingsReader) poolOptions(name string, v any) error {
 	pools, err := section(name, v)
 	if err != nil {
@@ -809,7 +838,7 @@ func (r *settingsReader) poolOptions(name string, v any) error {
 				}
 				r.config.serial = r.config.serial || single
 			case "isolate":
-				if err := r.test("isolate", option); err != nil {
+				if err := r.isolation(full, pool, option); err != nil {
 					return err
 				}
 			default:
@@ -1223,12 +1252,13 @@ func (c *vitestConfig) scope(define map[string]string) map[string]string {
 	return define
 }
 
-// entrySource loads one test file after its setup files.
-func (c *vitestConfig) entrySource(file string) string {
+// entrySource loads one test file after its setup files. An instance names
+// the file's own copy of each setup module in a shared bundle.
+func (c *vitestConfig) entrySource(file, instance string) string {
 	var code strings.Builder
 	if c != nil {
 		for _, path := range c.Setup {
-			code.WriteString("require(" + quoteJS(path) + ");")
+			code.WriteString("require(" + quoteJS(instance+path) + ");")
 		}
 	}
 	code.WriteString("require(" + quoteJS(file) + ")")
@@ -1511,8 +1541,11 @@ type vitestPlan struct {
 	Files    []string            `json:"files"`
 	Settings string              `json:"settings"`
 	Serial   bool                `json:"serial"`
-	Key      string              `json:"key"`    // Changes when compiled files are stale.
-	Inputs   []string            `json:"inputs"` // Watched along with the tests.
+	Shared   bool                `json:"shared"`             // Files may share a VM. See share in main.blood.
+	Separate []string            `json:"separate,omitempty"` // Those that need their own module graph anyway.
+	Volatile bool                `json:"volatile"`           // Plan again on every edit.
+	Key      string              `json:"key"`                // Changes when compiled files are stale.
+	Inputs   []string            `json:"inputs"`             // Watched along with the tests.
 	Notes    string              `json:"notes"`
 }
 
@@ -1534,9 +1567,11 @@ func planVitest(path, root string, roots []string, mode string, projects ...stri
 	}
 	settings, _ := json.Marshal(config.settings)
 	plan.Settings, plan.Serial = string(settings), config.serial
+	plan.Shared, plan.Separate = config.sharedPlan(plan.Files)
+	plan.Volatile = config.volatile()
 	plan.Key = fmt.Sprintf("%x", sha256.Sum256(append(settings, (config.key()+config.domKey())...)))
-	if len(config.notes) > 0 {
-		plan.Notes = "Not applied by the native engine: " + strings.Join(config.notes, ", ")
+	if notes := config.unapplied(); len(notes) > 0 {
+		plan.Notes = "Not applied by the native engine: " + strings.Join(notes, ", ")
 	}
 	return config, plan
 }

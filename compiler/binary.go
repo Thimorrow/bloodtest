@@ -3,6 +3,7 @@ package main
 import "C"
 
 import (
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -35,6 +36,9 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 		result := make([]byte, option)
 		_, err := rand.Read(result)
 		return result, err
+	case "md5":
+		sum := md5.Sum(input)
+		return sum[:], nil
 	case "sha1":
 		sum := sha1.Sum(input)
 		return sum[:], nil

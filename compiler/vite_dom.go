@@ -77,6 +77,14 @@ func loadDOM(entry string) (*domProgram, error) {
 			}
 			return result, nil
 		})
+		// The DOM bundle shares one require function. Preserve the directory
+		// of each relative require.resolve call before combining its modules.
+		build.OnResolve(api.OnResolveOptions{Filter: `^\.{1,2}/`}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
+			if a.Kind == api.ResolveJSRequireResolve {
+				return api.OnResolveResult{External: true, Path: filepath.Join(a.ResolveDir, a.Path)}, nil
+			}
+			return api.OnResolveResult{}, nil
+		})
 		build.OnResolve(api.OnResolveOptions{Filter: `/helpers/http-request(\.js)?$`}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
 			if strings.Contains(a.Importer, "/jsdom/lib/jsdom/") {
 				return api.OnResolveResult{External: true, Path: "bloodtest:http-request"}, nil
@@ -91,7 +99,7 @@ func loadDOM(entry string) (*domProgram, error) {
 		Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", Charset: api.CharsetASCII, Platform: api.PlatformNode,
 		Format: api.FormatCommonJS, Target: api.ESNext, TsconfigRaw: "{}", LogLevel: api.LogLevelSilent,
-		External: []string{"canvas", "ws", "form-data", "http-proxy-agent", "https-proxy-agent", "./xhr-sync-worker.js"},
+		External: []string{"canvas", "ws", "form-data", "http-proxy-agent", "https-proxy-agent"},
 		Plugins:  []api.Plugin{offline}, LegalComments: api.LegalCommentsNone, MinifyWhitespace: true,
 		// Prefer browser-safe exports when the DOM's dependencies offer them
 		// (e.g. lru-cache without Node's diagnostics channels). Preserve esbuild's
@@ -212,6 +220,11 @@ func (c *vitestConfig) prepareDOM(test *object) error {
 func (c *vitestConfig) bootstrap(script string) string {
 	if c == nil || c.dom == nil {
 		return script
+	}
+	if hasStrictPrologue([]byte(script)) {
+		// A directive after the adapter would have no effect, and the DOM
+		// contains sloppy code. Keep the script on its own lines.
+		script = "(() => { " + script + "\n})();"
 	}
 	return "(()=>{" + domAdapter + "\ninstallDOM(require,function(module,exports,require,SharedArrayBuffer){" + c.dom.code + "\n}," + c.domOptions + ");})();\n" + script
 }

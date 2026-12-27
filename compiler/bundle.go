@@ -78,12 +78,12 @@ var frameworkSet = func() map[string]bool {
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
-const cacheChecksumSize = 8
+const cacheChecksumSize = 4
 
+// This detects damage, not tampering. The cache directory is private.
 func cacheChecksum(body []byte) [cacheChecksumSize]byte {
 	var sum [cacheChecksumSize]byte
-	cacheOrder.PutUint32(sum[:4], crc32.Checksum(body, crc32cTable))
-	cacheOrder.PutUint32(sum[4:], crc32.ChecksumIEEE(body))
+	cacheOrder.PutUint32(sum[:], crc32.Checksum(body, crc32cTable))
 	return sum
 }
 
@@ -234,20 +234,50 @@ func (b *bundle) store(entry string) {
 	}
 	data = cacheOrder.AppendUint32(data, modules)
 	data = cacheOrder.AppendUint32(data, uint32(len(b.Probes)))
+	if data = builtStamps.add(data, b); data == nil {
+		return
+	}
+	data = append(data, b.code...)
+	sum := cacheChecksum(data)
+	writeCache(dir, hex.EncodeToString(id[:]), append(data, sum[:]...))
+}
+
+// The scripts of a batch share most of their probes. Remember the stamps read
+// after compilation, apart from the ones that cache lookups saw before it.
+var builtStamps = storeStamps{paths: make(map[string]builtStamp)}
+
+type builtStamp struct {
+	stamp
+	read time.Time
+}
+
+type storeStamps struct {
+	sync.Mutex
+	paths map[string]builtStamp
+}
+
+// add appends every probe of b, or returns nil if one may have changed during
+// the build. A stamp read since that build began can be reused: an edit after
+// the read changes ctime, so a script from older or newer source never hits.
+func (c *storeStamps) add(data []byte, b *bundle) []byte {
+	c.Lock()
+	defer c.Unlock()
 	for probe := range b.Probes {
-		// Read again after compilation. A cache miss may have observed older
-		// files. Linux timestamps can lag by a clock tick.
-		s := readStamp(probe)
+		s, known := c.paths[probe]
+		if !known || s.read.Before(b.start) {
+			s.read = time.Now()
+			s.stamp = readStamp(probe)
+			c.paths[probe] = s
+		}
+		// Linux timestamps can lag by a clock tick.
 		if s.text == "" || !s.changed.Before(b.start.Add(-20*time.Millisecond)) {
-			return
+			return nil
 		}
 		data = append(data, probe...)
 		data = append(data, 0)
 		data = append(data, s.text...)
 	}
-	data = append(data, b.code...)
-	sum := cacheChecksum(data)
-	writeCache(dir, hex.EncodeToString(id[:]), append(data, sum[:]...))
+	return data
 }
 
 type bundledFile struct {
@@ -256,6 +286,7 @@ type bundledFile struct {
 		Path, Kind, Original string
 		External             bool
 	}
+	Inputs map[string]struct{} // Of an output.
 }
 
 // buildBundles returns nothing if any entry has a problem.
@@ -334,12 +365,14 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 		TreeShaking: api.TreeShakingTrue, IgnoreAnnotations: true,
 		// JavaScriptCore stores ASCII sources in half the space.
 		Target: api.ESNext, Charset: api.CharsetASCII, LegalComments: api.LegalCommentsNone,
-		LogLevel: api.LogLevelSilent,
+		LogLevel:    api.LogLevelSilent,
+		LogOverride: map[string]api.LogLevel{"direct-eval": api.LogLevelSilent},
 	})
 	var meta struct{ Inputs, Outputs map[string]bundledFile }
 	if len(out.Errors)+len(out.Warnings) > 0 || len(out.OutputFiles) != len(entries) || json.Unmarshal([]byte(out.Metafile), &meta) != nil {
 		return nil
 	}
+	independentSetups := foldSetups(meta.Inputs)
 	var lower []string
 	graph := newInputGraph(meta.Inputs, sources)
 	built := make(map[string]*bundle, len(entries))
@@ -351,12 +384,15 @@ outputs:
 		}
 		entry := entries[i]
 		built[entry] = nil // Remember a rejected output so it isn't compiled again.
+		if !independentSetups && strings.Contains(entry, "\n") {
+			continue
+		}
 		// Computed import() calls are absent from esbuild's import list.
 		if config != nil && bytes.Contains(file.Contents, []byte("import(")) {
 			continue
 		}
 		// CommonJS file paths need an individual source location.
-		if mayUseBunModules(file.Contents) || mayUseJestModules(file.Contents) || usesRstestModules(file.Contents) || mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
+		if bytes.Contains(file.Contents, []byte("require.resolve")) || mayUseBunModules(file.Contents) || mayUseJestModules(file.Contents) || usesRstestModules(file.Contents) || mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
 			continue
 		}
 		output, ok := meta.Outputs[strings.TrimPrefix(file.Path, "/")]
@@ -380,6 +416,13 @@ outputs:
 			continue
 		}
 		b := &bundle{asyncHooks: track, code: file.Contents, Size: len(file.Contents), start: start}
+		if tsconfig == "{}" { // Otherwise every module is already strict.
+			strict, ok := graph.strictBundle(b.code, output)
+			if !ok {
+				continue
+			}
+			b.code, b.Size = strict, len(strict)
+		}
 		if prepareModule(b.code) && b.addInputs(graph, config.sources(bundledFiles(entry))) {
 			built[entry] = b
 		}
@@ -409,14 +452,17 @@ func sharedEntry(i int, entry string, config *vitestConfig) api.Plugin {
 		build.OnResolve(api.OnResolveOptions{Filter: filter}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
 			return api.OnResolveResult{Path: a.Path, Namespace: "shared"}, nil
 		})
+		if i == 0 && config != nil {
+			resolveSetups(build)
+		}
 		build.OnLoad(api.OnLoadOptions{Filter: filter, Namespace: "shared"}, func(api.OnLoadArgs) (api.OnLoadResult, error) {
 			// A single file runs at once, after its setup files.
-			source := config.entrySource(entry)
+			source := config.entrySource(entry, "")
 			if strings.Contains(entry, "\n") {
 				var code strings.Builder
 				code.WriteString("module.exports = [")
-				for _, file := range bundledFiles(entry) {
-					code.WriteString("() => {" + config.entrySource(file) + "},\n")
+				for n, file := range bundledFiles(entry) {
+					code.WriteString("() => {" + config.entrySource(file, setupPrefix(n)) + "},\n")
 				}
 				code.WriteString("];")
 				source = code.String()
@@ -434,6 +480,8 @@ type inputGraph struct {
 	modules map[string]*inputModule
 	probes  []string // Every probed path once. Modules refer to the index.
 	index   map[string]int
+	// Whether the plain JavaScript in a directory belongs to an ES module package.
+	packages map[string]bool
 }
 
 type inputModule struct {
@@ -448,7 +496,7 @@ type inputModule struct {
 }
 
 func newInputGraph(inputs map[string]bundledFile, sources *viteBundleSources) *inputGraph {
-	g := &inputGraph{inputs: inputs, modules: make(map[string]*inputModule, len(inputs))}
+	g := &inputGraph{inputs: inputs, modules: make(map[string]*inputModule, len(inputs)), packages: make(map[string]bool)}
 	if cacheFolder() != nil {
 		g.index = make(map[string]int)
 	}
@@ -741,6 +789,7 @@ func (b *bundle) queueStore(entry string) {
 //
 //export bt_finish_cache
 func bt_finish_cache() {
+	pendingBuilds.Wait() // These can still queue a write.
 	pendingStores.Wait()
 }
 
@@ -754,7 +803,7 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	if nativeJest.Load().modules() {
 		return nil // Per-file setup phases and Jest moduleNameMapper use graph slots.
 	}
-	if config := vitest.Load(); config != nil && (config.Tsconfig || config.environmentError != "" || config.hooks != nil || config.Lingui || config.KitRuntime != "" || config.moduleEntries[path]) {
+	if config := vitest.Load(); config != nil && (config.needsModuleLoader() || config.moduleEntries[path]) {
 		return nil // The module loader handles mapped, mocked and invalid entries.
 	}
 	var b *bundle
@@ -824,6 +873,7 @@ func (b *bundle) locate(entry, report string) string {
 			if !ok {
 				continue
 			}
+			name = setupSource(name)
 			if _, input := b.Probes["/"+name]; input || slices.Contains(b.sources, name) {
 				return quote("/"+name) + ":" + strconv.Itoa(line-bundleLineOffset-i-1) + ":"
 			}

@@ -213,7 +213,7 @@ class NativeRuntime(unittest.TestCase):
             ('test("lazy", function* () { throw Error() })', "Generator"),
             ('test.each([1])("row", async function* (x) {})', "Generator"),
             ("beforeEach(function* () { throw Error() })", "Generator"),
-            ('describe("async", async () => {})', "async describe"),
+            ('describe("async", async () => { throw Error("collection failed") })', "collection failed"),
         ]:
             with self.subTest(registration=registration):
                 errors = self.check('test("ok", () => {});' + registration, failed=1)

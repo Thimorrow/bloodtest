@@ -106,3 +106,28 @@ func TestJestNativeNoSilentFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestJestSnapshotSerializers(t *testing.T) {
+	root := realPath(t.TempDir())
+	writeProjectFile(t, root, "app/a.test.js", "")
+	local := writeProjectFile(t, root, "app/local.js", "")
+	pkg := writeProjectFile(t, root, "app/node_modules/raw/always.js", "")
+	writeProjectFile(t, root, "jest.config.js", `module.exports={
+		rootDir:"app", snapshotSerializers:["<rootDir>/local.js","raw/always"]
+	};`)
+	c, plan, err := planJest(root, nil)
+	if err != nil || !c.modules() || !slices.Equal(c.settings.Serializers, []string{local, pkg}) {
+		t.Fatal(err, plan, c)
+	}
+	writeProjectFile(t, root, "jest.config.js", `module.exports={rootDir:"app", snapshotSerializers:[]};`)
+	c, empty, err := planJest(root, nil)
+	if err != nil || c.modules() || empty.Key == plan.Key {
+		t.Fatal(err, empty, c)
+	}
+	for _, value := range []string{`"local.js"`, `[""]`, `[false]`, `["missing.js"]`} {
+		writeProjectFile(t, root, "jest.config.js", "module.exports={snapshotSerializers:"+value+"};")
+		if _, _, err := planJest(root, nil); err == nil || !strings.Contains(err.Error(), "snapshotSerializers") {
+			t.Fatalf("snapshotSerializers %s: %v", value, err)
+		}
+	}
+}
