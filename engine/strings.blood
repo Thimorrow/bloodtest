@@ -1,16 +1,275 @@
 namespace bloodjs
 
+// Single-pass scan returning (is_ascii, has_unit_prefix, utf16_len, first_non_ascii).
+// Skips ASCII runs via SIMD find_non_ascii and counts UTF-16 code units without
+// decoding non-prefix UTF-8 scalars.
+fn utf16_meta_scan(text: str) -> (bool, bool, u64, u64) {
+    let b: [u8] = text
+    let n = b.len
+    let first = std.bytes.find_non_ascii(b, 0, n)
+    if first == n { return (true, false, n, n) }
+    let i = first
+    let count = first
+    while i < n {
+        let byte = b[i]
+        if byte < 128 {
+            let start = i
+            i += 1
+            if i + 8 <= n && b[i] < 128 {
+                i = std.bytes.find_non_ascii(b, i, n)
+            } else {
+                while i < n && b[i] < 128 { i += 1 }
+            }
+            count += i - start
+            continue
+        }
+        if byte == 0xef && i + 2 < n && b[i + 1] == 0xb7 && b[i + 2] == 0x90 {
+            let at = i
+            while at < n {
+                let (c, width) = js_character(text, at)
+                at += width
+                count += if c > 65535 { 2u64 } else { 1u64 }
+            }
+            return (false, true, count, first)
+        }
+        if byte >= 192 { count += 1 }
+        if byte >= 240 { count += 1 }
+        i += 1
+    }
+    (false, false, count, first)
+}
+
 fn utf16_len(text: str) -> u64 {
-    if text.is_ascii() { return text.len() }
-    let count = 0u64
-    // UTF-8 is already validated. Count leading bytes and the extra
-    // surrogate of each four-byte scalar without decoding every ASCII byte.
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b < 128 || b >= 192 { count += 1 }
-        if b >= 240 { count += 1 }
+    let b: [u8] = text
+    let n = b.len
+    let first = std.bytes.find_non_ascii(b, 0, n)
+    if first == n { return n }
+    let i = first
+    let count = first
+    while i < n {
+        let byte = b[i]
+        if byte < 128 {
+            let start = i
+            i += 1
+            if i + 8 <= n && b[i] < 128 {
+                i = std.bytes.find_non_ascii(b, i, n)
+            } else {
+                while i < n && b[i] < 128 { i += 1 }
+            }
+            count += i - start
+            continue
+        }
+        if byte >= 192 { count += 1 }
+        if byte >= 240 { count += 1 }
+        i += 1
     }
     count
+}
+
+// Seek forward from a valid JS code-unit boundary (start_byte, start_u16) to target.
+// If target lands on the low surrogate of an astral scalar, returns the start of that scalar.
+fn utf16_seek_forward(text: str, start_byte: u64, start_u16: u64, target: u64) -> (u64, u64) {
+    let b: [u8] = text
+    let n = b.len
+    let byte_pos = start_byte
+    let u16_pos = start_u16
+    while byte_pos < n && u16_pos < target {
+        let byte = b[byte_pos]
+        if byte < 128 {
+            let run_end = std.num.min(n, byte_pos + (target - u16_pos))
+            let run_start = byte_pos
+            byte_pos += 1
+            if byte_pos + 8 <= run_end && b[byte_pos] < 128 {
+                byte_pos = std.bytes.find_non_ascii(b, byte_pos, run_end)
+            } else {
+                while byte_pos < run_end && b[byte_pos] < 128 { byte_pos += 1 }
+            }
+            u16_pos += byte_pos - run_start
+            continue
+        }
+        if byte == 0xef && byte_pos + 2 < n && b[byte_pos + 1] == 0xb7 && b[byte_pos + 2] == 0x90 {
+            let (_, unit_width) = js_character(text, byte_pos)
+            byte_pos += unit_width
+            u16_pos += 1
+            continue
+        }
+        let width = if byte < 224 { 2u64 } else if byte < 240 { 3u64 } else { 4u64 }
+        let units = if byte >= 240 { 2u64 } else { 1u64 }
+        if u16_pos + units > target {
+            return (byte_pos, u16_pos)
+        }
+        byte_pos += width
+        u16_pos += units
+    }
+    (byte_pos, u16_pos)
+}
+
+const UTF16_CACHE_MAX_BYTES: u64 = 16777216
+
+// Exact collision-free cache lookup using full length + SIMD byte equality.
+// Never evict a large cached string (or allocate a clone) for tiny <256B strings.
+fn Machine.utf16_cache_ensure(mut vm: Machine, text: str) -> bool {
+    let n = text.len()
+    if n < 256 || n > UTF16_CACHE_MAX_BYTES { return false }
+    if vm.utf16_cache.valid && vm.utf16_cache.text.len() == n && std.bytes.eq(vm.utf16_cache.text, text) {
+        return true
+    }
+    let b: [u8] = text
+    let first = std.bytes.find_non_ascii(b, 0, n)
+    let is_ascii = first == n
+    vm.utf16_cache = Utf16Cache {
+        valid: true,
+        text: text.clone(),
+        ascii: is_ascii,
+        has_unit_prefix: false,
+        prefix_known: is_ascii,
+        len_known: is_ascii,
+        utf16_len: if is_ascii { n } else { 0u64 },
+        first_non_ascii: first,
+        cursor_byte: first,
+        cursor_u16: first,
+    }
+    true
+}
+
+fn Machine.utf16_has_unit_prefix_peek(vm: Machine, text: str) -> bool {
+    let n = text.len()
+    if vm.utf16_cache.valid && vm.utf16_cache.prefix_known && vm.utf16_cache.text.len() == n &&
+        vm.utf16_cache.text == text {
+        return vm.utf16_cache.has_unit_prefix
+    }
+    text.contains(UNIT_PREFIX)
+}
+
+fn Machine.js_length_peek(vm: Machine, text: str) -> u64 {
+    let n = text.len()
+    if vm.utf16_cache.valid && vm.utf16_cache.len_known && vm.utf16_cache.text.len() == n &&
+        vm.utf16_cache.text == text {
+        return vm.utf16_cache.utf16_len
+    }
+    js_length(text)
+}
+
+fn Machine.utf16_has_unit_prefix(mut vm: Machine, text: str) -> bool {
+    if !vm.utf16_cache_ensure(text) { return text.contains(UNIT_PREFIX) }
+    if vm.utf16_cache.prefix_known { return vm.utf16_cache.has_unit_prefix }
+    let has = text.contains(UNIT_PREFIX)
+    vm.utf16_cache.has_unit_prefix = has
+    vm.utf16_cache.prefix_known = true
+    has
+}
+
+fn Machine.js_length_cached(mut vm: Machine, text: str, line: u64) -> u64 fails { Issue } {
+    if !vm.utf16_cache_ensure(text) {
+        if text.is_ascii() { return text.len() }
+        vm.spend_steps(text.len() / 64 + 1, line)?
+        return utf16_meta_scan(text).2
+    }
+    if vm.utf16_cache.len_known { return vm.utf16_cache.utf16_len }
+    vm.spend_steps(text.len() / 64 + 1, line)?
+    let (ascii, has_prefix, len, first) = utf16_meta_scan(text)
+    vm.utf16_cache.ascii = ascii
+    vm.utf16_cache.has_unit_prefix = has_prefix
+    vm.utf16_cache.prefix_known = true
+    vm.utf16_cache.len_known = true
+    vm.utf16_cache.utf16_len = len
+    vm.utf16_cache.first_non_ascii = first
+    len
+}
+
+// Seek using the single-entry Machine cursor; returns (byte_pos, u16_pos, bytes_traversed).
+// Requires vm.utf16_cache_ensure(text) == true.
+fn Machine.utf16_seek(mut vm: Machine, text: str, target: u64) -> (u64, u64, u64) {
+    let first = vm.utf16_cache.first_non_ascii
+    if vm.utf16_cache.ascii || target < first {
+        return (target, target, 0u64)
+    }
+    let start_byte = vm.utf16_cache.cursor_byte
+    let start_u16 = vm.utf16_cache.cursor_u16
+    if target == start_u16 {
+        return (start_byte, start_u16, 0u64)
+    }
+    let byte_pos = 0u64
+    let u16_pos = 0u64
+    let delta = 0u64
+    if target > start_u16 {
+        let (nb, nu) = utf16_seek_forward(text, start_byte, start_u16, target)
+        byte_pos = nb
+        u16_pos = nu
+        delta = byte_pos - start_byte
+    } else if target < start_u16 / 2 {
+        let (nb, nu) = utf16_seek_forward(text, first, first, target)
+        byte_pos = nb
+        u16_pos = nu
+        delta = byte_pos - first
+    } else {
+        // Rewind backward when closer to cursor than to first_non_ascii.
+        // Bail to exact forward scan if any U+FDD0 is encountered.
+        let b: [u8] = text
+        let n = b.len
+        let bp = start_byte
+        let up = start_u16
+        let unsafe_prefix = false
+        while up > target && bp > first {
+            let prev = bp - 1
+            while prev > 0 && b[prev] >= 128 && b[prev] < 192 { prev -= 1 }
+            let lead = b[prev]
+            if (lead == 0xef && prev + 2 < n && b[prev + 1] == 0xb7 && b[prev + 2] == 0x90) ||
+               (prev >= 3 && b[prev - 3] == 0xef && b[prev - 2] == 0xb7 && b[prev - 1] == 0x90) {
+                unsafe_prefix = true
+                break
+            }
+            let units = if lead >= 240 { 2u64 } else { 1u64 }
+            bp = prev
+            up -= units
+        }
+        if unsafe_prefix {
+            let (nb, nu) = utf16_seek_forward(text, first, first, target)
+            byte_pos = nb
+            u16_pos = nu
+            delta = (start_byte - bp) + (byte_pos - first)
+        } else {
+            byte_pos = bp
+            u16_pos = up
+            delta = start_byte - byte_pos
+        }
+    }
+    vm.utf16_cache.cursor_byte = byte_pos
+    vm.utf16_cache.cursor_u16 = u16_pos
+    (byte_pos, u16_pos, delta)
+}
+
+fn Machine.utf16_seek_charged(mut vm: Machine, text: str, target: u64, line: u64) -> (u64, u64, u64) fails { Issue } {
+    if !vm.utf16_cache_ensure(text) {
+        if text.is_ascii() {
+            vm.tick(line)?
+            return (target, target, 0u64)
+        }
+        let (bp, up) = utf16_seek_forward(text, 0, 0, target)
+        vm.spend_steps(bp / 64 + 1, line)?
+        return (bp, up, bp)
+    }
+    let (bp, up, delta) = vm.utf16_seek(text, target)
+    vm.spend_steps(delta / 64 + 1, line)?
+    (bp, up, delta)
+}
+
+priv fn Machine.utf16_ceil_byte_cached(mut vm: Machine, text: str, target: u64, line: u64) -> (u64, u64) fails { Issue } {
+    if !vm.utf16_cache_ensure(text) {
+        let res = utf16_ceil_byte(text, target)
+        if !text.is_ascii() { vm.spend_steps(res.0 / 64 + 1, line)? }
+        return res
+    }
+    if vm.utf16_cache.ascii || target < vm.utf16_cache.first_non_ascii {
+        return (target, target)
+    }
+    let (bp, up, delta) = vm.utf16_seek(text, target)
+    vm.spend_steps(delta / 64 + 1, line)?
+    if up < target && bp < text.len() {
+        let width = if text.byte(bp) >= 240 { 4u64 } else { 1u64 }
+        return (bp + width, up + 2)
+    }
+    (bp, up)
 }
 
 priv fn has_non_bmp(text: str) -> bool {
@@ -222,9 +481,139 @@ priv fn slice_utf16_range(text: str, from: u64, to: u64) -> str {
     out
 }
 
+priv fn Machine.utf16_unit_at_cached(mut vm: Machine, text: str, target: u64, line: u64) -> Option<str> fails { Issue } {
+    let (byte_pos, u16_pos, _) = vm.utf16_seek_charged(text, target, line)?
+    let n = text.len()
+    if byte_pos >= n { return .None }
+    let b = text.byte(byte_pos)
+    if b < 128 { return .Some(text[byte_pos..byte_pos + 1].clone()) }
+    let ch = std.text.decode_char(text, byte_pos)
+    if ch.c == 0xfdd0 {
+        let (_, unit_width) = js_character(text, byte_pos)
+        return .Some(text[byte_pos..byte_pos + unit_width].clone())
+    }
+    if ch.c > 65535 {
+        let code = ch.c - 65536
+        let out = ""
+        if target == u16_pos {
+            append_unit(mut out, 0xd800 + (code >> 10))
+            return .Some(out)
+        }
+        if target == u16_pos + 1 {
+            append_unit(mut out, 0xdc00 + (code & 1023))
+            return .Some(out)
+        }
+        return .None
+    }
+    .Some(text[byte_pos..byte_pos + ch.len].clone())
+}
+
+fn Machine.slice_utf16_range_cached(mut vm: Machine, text: str, from: u64, to: u64, line: u64) -> str fails { Issue } {
+    let cached = vm.utf16_cache_ensure(text)
+    if (cached && vm.utf16_cache.ascii) || (!cached && text.is_ascii()) {
+        return text[from..to].clone()
+    }
+    let out = ""
+    let b: [u8] = text
+    let n = b.len
+    let byte_pos = 0u64
+    let u16_pos = 0u64
+    let seek_delta = 0u64
+    if cached {
+        let (bp, up, d) = vm.utf16_seek(text, from)
+        byte_pos = bp
+        u16_pos = up
+        seek_delta = d
+    } else {
+        let (bp, up) = utf16_seek_forward(text, 0, 0, from)
+        byte_pos = bp
+        u16_pos = up
+        seek_delta = bp
+    }
+    let scan_start = byte_pos
+    let copy_start = std.u64.MAX
+    let copy_end = 0u64
+    if u16_pos < from && byte_pos < n {
+        let ch = std.text.decode_char(text, byte_pos)
+        if ch.c > 65535 {
+            let code = ch.c - 65536
+            append_unit(mut out, 0xdc00 + (code & 1023))
+            byte_pos += ch.len
+            u16_pos += 2
+        }
+    }
+    let end_cursor_byte = byte_pos
+    let end_cursor_u16 = u16_pos
+    while byte_pos < n && u16_pos < to {
+        let byte = b[byte_pos]
+        if byte < 128 {
+            let run_end = std.num.min(n, byte_pos + (to - u16_pos))
+            let run_start = byte_pos
+            byte_pos += 1
+            if byte_pos + 8 <= run_end && b[byte_pos] < 128 {
+                byte_pos = std.bytes.find_non_ascii(b, byte_pos, run_end)
+            } else {
+                while byte_pos < run_end && b[byte_pos] < 128 { byte_pos += 1 }
+            }
+            if copy_start == std.u64.MAX { copy_start = run_start }
+            copy_end = byte_pos
+            u16_pos += byte_pos - run_start
+            end_cursor_byte = byte_pos
+            end_cursor_u16 = u16_pos
+            continue
+        }
+        if byte == 0xef && byte_pos + 2 < n && b[byte_pos + 1] == 0xb7 && b[byte_pos + 2] == 0x90 {
+            let (_, unit_width) = js_character(text, byte_pos)
+            if copy_start == std.u64.MAX { copy_start = byte_pos }
+            copy_end = byte_pos + unit_width
+            byte_pos += unit_width
+            u16_pos += 1
+            end_cursor_byte = byte_pos
+            end_cursor_u16 = u16_pos
+            continue
+        }
+        let width = if byte < 224 { 2u64 } else if byte < 240 { 3u64 } else { 4u64 }
+        if byte >= 240 {
+            if u16_pos + 1 == to {
+                if copy_start != std.u64.MAX && copy_end > copy_start {
+                    out.push(text[copy_start..copy_end])
+                }
+                let ch = std.text.decode_char(text, byte_pos)
+                let code = ch.c - 65536
+                append_unit(mut out, 0xd800 + (code >> 10))
+                if cached {
+                    vm.utf16_cache.cursor_byte = byte_pos
+                    vm.utf16_cache.cursor_u16 = u16_pos
+                }
+                vm.spend_steps((seek_delta + (byte_pos - scan_start)) / 64 + 1, line)?
+                return out
+            }
+            if copy_start == std.u64.MAX { copy_start = byte_pos }
+            copy_end = byte_pos + width
+            byte_pos += width
+            u16_pos += 2
+        } else {
+            if copy_start == std.u64.MAX { copy_start = byte_pos }
+            copy_end = byte_pos + width
+            byte_pos += width
+            u16_pos += 1
+        }
+        end_cursor_byte = byte_pos
+        end_cursor_u16 = u16_pos
+    }
+    if cached {
+        vm.utf16_cache.cursor_byte = end_cursor_byte
+        vm.utf16_cache.cursor_u16 = end_cursor_u16
+    }
+    vm.spend_steps((seek_delta + (end_cursor_byte - scan_start)) / 64 + 1, line)?
+    if copy_start != std.u64.MAX && copy_end > copy_start {
+        out.push(text[copy_start..copy_end])
+    }
+    out
+}
+
 priv fn Machine.string_char_at(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if args.len() > 1 { fail Issue { line, message: "Unsupported string method or arguments for 'charAt'" } }
-    if !text.is_ascii() { vm.spend_steps(text.len() / 64 + 1, line)? }
     let index = 0u64
     if !args.is_empty() {
         if expect_opt_number(args[0], "charAt", line)? is .Some(n) {
@@ -232,20 +621,19 @@ priv fn Machine.string_char_at(mut vm: Machine, text: str, args: Vec<Value>, lin
             if !n.is_nan() && n != 0.0 {
                 let t = n.trunc()
                 if t < 0.0 { return string("") }
-                let len = if text.is_ascii() { text.len() } else { js_length(text) }
+                let len = vm.js_length_cached(text, line)?
                 if t >= len.to_f64() { return string("") }
                 index = if t == 0.0 { 0u64 } else { t.to_u64() }
             }
         }
     }
-    let .Some(ch) = utf16_unit_at(text, index) else { return string("") }
+    let .Some(ch) = vm.utf16_unit_at_cached(text, index, line)? else { return string("") }
     vm.charge(ch.len() + 1, line)?
     string(ch)
 }
 
 priv fn Machine.string_at(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if args.len() > 1 { fail Issue { line, message: "Unsupported string method or arguments for 'at'" } }
-    if !text.is_ascii() { vm.spend_steps(text.len() / 64 + 1, line)? }
     let rel = 0.0
     if !args.is_empty() {
         if expect_opt_number(args[0], "at", line)? is .Some(n) {
@@ -253,19 +641,18 @@ priv fn Machine.string_at(mut vm: Machine, text: str, args: Vec<Value>, line: u6
             if !n.is_nan() && n != 0.0 { rel = n.trunc() }
         }
     }
-    let len = if text.is_ascii() { text.len() } else { js_length(text) }
+    let len = vm.js_length_cached(text, line)?
     let k = if rel < 0.0 { len.to_f64() + rel } else { rel }
     if k < 0.0 || k >= len.to_f64() { return Value {} }
     let index = if k == 0.0 { 0u64 } else { k.to_u64() }
-    let .Some(ch) = utf16_unit_at(text, index) else { return Value {} }
+    let .Some(ch) = vm.utf16_unit_at_cached(text, index, line)? else { return Value {} }
     vm.charge(ch.len() + 1, line)?
     string(ch)
 }
 
 priv fn Machine.string_slice(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if args.len() > 2 { fail Issue { line, message: "Unsupported string method or arguments for 'slice'" } }
-    if !text.is_ascii() { vm.spend_steps(text.len() / 64 + 1, line)? }
-    let len = if text.is_ascii() { text.len() } else { js_length(text) }
+    let len = vm.js_length_cached(text, line)?
     let start_arg: Option<f64> = if args.is_empty() { .None } else { expect_opt_number(args[0], "slice", line)? }
     let end_arg: Option<f64> = if args.len() < 2 { .None } else { expect_opt_number(args[1], "slice", line)? }
     let from = slice_bound(start_arg, 0, len)
@@ -274,15 +661,14 @@ priv fn Machine.string_slice(mut vm: Machine, text: str, args: Vec<Value>, line:
         vm.charge(1, line)?
         return string("")
     }
-    let result = slice_utf16_range(text, from, to)
+    let result = vm.slice_utf16_range_cached(text, from, to, line)?
     vm.charge(result.len() + 1, line)?
     Value { kind: Kind.String, text: result }
 }
 
 priv fn Machine.string_substring(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if args.len() > 2 { fail Issue { line, message: "Unsupported string method or arguments for 'substring'" } }
-    if !text.is_ascii() { vm.spend_steps(text.len() / 64 + 1, line)? }
-    let len = if text.is_ascii() { text.len() } else { js_length(text) }
+    let len = vm.js_length_cached(text, line)?
     let start_arg: Option<f64> = if args.is_empty() { .None } else { expect_opt_number(args[0], "substring", line)? }
     let end_arg: Option<f64> = if args.len() < 2 { .None } else { expect_opt_number(args[1], "substring", line)? }
     let a = clamped_bound(start_arg, 0, len)
@@ -293,14 +679,13 @@ priv fn Machine.string_substring(mut vm: Machine, text: str, args: Vec<Value>, l
         vm.charge(1, line)?
         return string("")
     }
-    let result = slice_utf16_range(text, from, to)
+    let result = vm.slice_utf16_range_cached(text, from, to, line)?
     vm.charge(result.len() + 1, line)?
     Value { kind: Kind.String, text: result }
 }
 
 priv fn Machine.string_substr(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    if !text.is_ascii() { vm.spend_steps(text.len() / 64 + 1, line)? }
-    let len = if text.is_ascii() { text.len() } else { js_length(text) }
+    let len = vm.js_length_cached(text, line)?
     let start_arg: Option<f64> = if args.is_empty() || args[0].kind == Kind.Undefined { .None }
         else { .Some(vm.array_number(args[0], line)?) }
     let len_arg: Option<f64> = if args.len() < 2 || args[1].kind == Kind.Undefined { .None }
@@ -312,7 +697,7 @@ priv fn Machine.string_substr(mut vm: Machine, text: str, args: Vec<Value>, line
         vm.charge(1, line)?
         return string("")
     }
-    let result = slice_utf16_range(text, from, from + span)
+    let result = vm.slice_utf16_range_cached(text, from, from + span, line)?
     vm.charge(result.len() + 1, line)?
     Value { kind: Kind.String, text: result }
 }
@@ -321,38 +706,40 @@ priv fn Machine.string_index_of(mut vm: Machine, text: str, name: str, args: Vec
     if args.is_empty() || args.len() > 2 || args[0].kind != Kind.String {
         fail Issue { line, message: "Unsupported string method or arguments for '$name'" }
     }
-    vm.spend_steps(text.len() / 64 + 1, line)?
     let needle = args[0].text
-    let len = utf16_len(text)
+    let len = vm.js_length_cached(text, line)?
     let pos_arg: Option<f64> = if args.len() < 2 { .None } else { expect_opt_number(args[1], name, line)? }
     if name == "lastIndexOf" {
         // This position limits the start of the match. The end may lie
         // past it. Round down inside a surrogate pair for nonempty needles.
         let bound = if (pos_arg ?? std.f64.NAN).is_nan() { len } else { clamped_bound(pos_arg, len, len) }
         if needle.is_empty() { return number(bound.to_f64()) }
-        let next = utf16_ceil_byte(text, bound)
+        let next = vm.utf16_ceil_byte_cached(text, bound, line)?
         let at = if next.1 == bound { next.0 } else { next.0 - 4 }
         let end = text.floor_char_boundary(at + needle.len())
         let found = text[0..end].rfind(needle) ?? return number(-1.0)
-        return number(utf16_len(text[0..found]).to_f64())
+        return number(js_length(text[0..found]).to_f64())
     }
     let pos = clamped_bound(pos_arg, 0, len)
     if needle.is_empty() { return number(pos.to_f64()) }
-    if text.is_ascii() {
+    let cached = vm.utf16_cache_ensure(text)
+    if (cached && vm.utf16_cache.ascii) || (!cached && text.is_ascii()) {
         if !needle.is_ascii() || pos >= text.len() { return number(-1.0) }
+        vm.spend_steps((text.len() - pos) / 64 + 1, line)?
         let found = try { text[pos..text.len()].find(needle)? } catch { std.NotFound { .. } => return number(-1.0) }
         return number((pos + found).to_f64())
     }
-    let start = utf16_ceil_byte(text, pos)
+    let start = vm.utf16_ceil_byte_cached(text, pos, line)?
     if start.0 >= text.len() { return number(-1.0) }
+    vm.spend_steps((text.len() - start.0) / 64 + 1, line)?
     let found = try { text[start.0..text.len()].find(needle)? } catch { std.NotFound { .. } => return number(-1.0) }
-    let prefix_units = utf16_len(text[start.0..start.0 + found])
+    let prefix_units = js_length(text[start.0..start.0 + found])
     number((start.1 + prefix_units).to_f64())
 }
 
 priv fn Machine.string_pad(mut vm: Machine, text: str, args: Vec<Value>, start: bool, line: u64) -> Value fails { Issue } {
     let length = if args.is_empty() { 0.0 } else { vm.array_number(args[0], line)?.trunc() }
-    let size = utf16_len(text)
+    let size = vm.js_length_cached(text, line)?
     if length.is_nan() || length <= size.to_f64() { return string(text) }
     if args.len() > 1 && !args[1].primitive() { fail Issue { line, message: "Expected primitive padding" } }
     let fill = if args.len() < 2 || args[1].kind == Kind.Undefined { " " } else { args[1].display() }
@@ -565,7 +952,7 @@ fn Machine.string_search(mut vm: Machine, p: Program, text: str, name: str, args
     }
     let needle = if search.kind == Kind.String { search.text.clone() } else { vm.string_value(p, search, line)?.text }
     let ends = name == "endsWith"
-    let len = utf16_len(text)
+    let len = vm.js_length_cached(text, line)?
     let default_pos = if ends { len } else { 0u64 }
     let pos = default_pos
     if args.len() >= 2 && args[1].kind != Kind.Undefined {
@@ -573,7 +960,8 @@ fn Machine.string_search(mut vm: Machine, p: Program, text: str, name: str, args
         pos = clamped_bound(.Some(num), default_pos, len)
     }
     if needle.is_empty() { return boolean(true) }
-    if text.is_ascii() {
+    let cached = vm.utf16_cache_ensure(text)
+    if (cached && vm.utf16_cache.ascii) || (!cached && text.is_ascii()) {
         if !needle.is_ascii() { return boolean(false) }
         vm.spend_steps(text.len() / 64 + 1, line)?
         if name == "startsWith" {
@@ -589,25 +977,25 @@ fn Machine.string_search(mut vm: Machine, p: Program, text: str, name: str, args
     }
     vm.spend_steps(text.len() / 64 + 1, line)?
     if name == "startsWith" {
-        let needle_len = utf16_len(needle)
+        let needle_len = js_length(needle)
         if pos > len || needle_len > len - pos { return boolean(false) }
-        let at = utf16_ceil_byte(text, pos)
+        let at = vm.utf16_ceil_byte_cached(text, pos, line)?
         if at.1 != pos { return boolean(false) }
         return boolean(text[at.0..text.len()].starts_with(needle))
     }
     if ends {
-        if utf16_len(needle) > pos { return boolean(false) }
-        let at = utf16_ceil_byte(text, pos)
+        if js_length(needle) > pos { return boolean(false) }
+        let at = vm.utf16_ceil_byte_cached(text, pos, line)?
         if at.1 != pos { return boolean(false) }
         return boolean(text[0..at.0].ends_with(needle))
     }
-    let at = utf16_ceil_byte(text, pos)
+    let at = vm.utf16_ceil_byte_cached(text, pos, line)?
     if at.0 >= text.len() { return boolean(false) }
     boolean(text[at.0..text.len()].contains(needle))
 }
 
 priv fn Machine.string_is_well_formed(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
-    if text.is_ascii() || !text.contains(UNIT_PREFIX) { return boolean(true) }
+    if !vm.utf16_has_unit_prefix(text) { return boolean(true) }
     vm.spend_steps(text.len() / 64 + 1, line)?
     let at = 0u64
     while at < text.len() {
@@ -629,7 +1017,7 @@ priv fn Machine.string_is_well_formed(mut vm: Machine, text: str, line: u64) -> 
 }
 
 priv fn Machine.string_to_well_formed(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
-    if text.is_ascii() || !text.contains(UNIT_PREFIX) {
+    if !vm.utf16_has_unit_prefix(text) {
         vm.charge(text.len() + 1, line)?
         return string(text)
     }

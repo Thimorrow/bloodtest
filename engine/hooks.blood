@@ -208,6 +208,387 @@ fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
     vm.retained += saved.retained
 }
 
+priv fn heap_index_kind(kind: Kind) -> bool {
+    kind is .Object | .Array | .Map | .Set | .Proxy | .Class | .Namespace |
+        .Pattern | .Iterator | .Expect | .Matcher | .Each | .Url | .Params |
+        .Headers | .Request | .Response | .Event | .EventTarget | .AbortSignal |
+        .AbortController | .BunPromise | .Stream | .Png | .Readable | .ReadableIterator
+}
+
+priv fn weak_key_token(key: Value) -> str {
+    if key.kind == Kind.Function { return "function:${key.number.to_u64()}" }
+    if key.kind == Kind.Expect || key.kind == Kind.Matcher || key.kind == Kind.Mock {
+        return "${key.kind.name()}:${key.index}:${key.number.to_u64()}:${key.text}"
+    }
+    "${key.kind.name()}:${key.index}"
+}
+
+priv fn is_dead_weak_key(k: Value, ph: u64, ps: u64, _pl: u64, sb: u64, sv: u64, sc_len: u64, _sd: u64, _snf: u64) -> bool {
+    if k.kind == Kind.Function {
+        if k.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter" {
+            return k.scope >= ph
+        }
+        return k.scope >= ps && k.scope < sc_len
+    }
+    if k.kind == Kind.Error { return k.scope > 0 && (k.scope - 1) >= ph }
+    if k.kind == Kind.Buffer { return k.index >= sb }
+    if k.byte_view() { return k.index >= sv }
+    if heap_index_kind(k.kind) { return k.index >= ph }
+    false
+}
+
+priv fn value_escapes_arena(v: Value, ph: u64, ps: u64, pl: u64, sb: u64, sv: u64, sc_len: u64, sd: u64, snf: u64) -> bool {
+    if v.primitive() || v.kind == Kind.BigInt || v.kind == Kind.Symbol || v.kind == Kind.Date { return false }
+    if v.kind == Kind.Function {
+        if v.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter" {
+            return v.scope >= ph
+        }
+        return v.scope >= ps && v.scope < sc_len
+    }
+    if v.kind == Kind.Error { return v.scope > 0 && (v.scope - 1) >= ph }
+    if v.kind == Kind.Buffer { return v.index >= sb }
+    if v.byte_view() { return v.index >= sv || (v.scope > 0 && v.scope >= ph) }
+    if v.kind == Kind.Builtin {
+        if v.text is "node.deprecated" | "deprecated_getter" { return v.scope >= ph }
+        return v.text is "bun.fulfill" | "bun.reject" | "promise.callback" | "node.callback" |
+            "promise.interval" | "timer.interval" | "vitest.timedCallback" | "promise.thenable"
+    }
+    if v.kind == Kind.Mock { return false }
+    if heap_index_kind(v.kind) {
+        if v.index >= ph { return true }
+        if v.kind == Kind.Object && v.scope != 0 {
+            if v.text is "node.hash" | "node.keyObject" | "node.sign" | "node.verify" | "node.x509" {
+                return v.scope >= sb
+            }
+            if v.text is "instance" | "prototype" | "node.fs.DirIterator" | "Intl.DateTimeFormat" | "Intl.Collator" | "node.BlockList" {
+                return v.scope >= ph
+            }
+            if v.text is "dirent" | "stats" {
+                return v.scope > 3
+            }
+            if v.text == "TextDecoder" { return v.scope > sd }
+            if v.text == "Intl.NumberFormat" { return v.scope > snf }
+            return true
+        }
+        if v.kind == Kind.Proxy && v.scope >= ph { return true }
+        if v.kind == Kind.BunPromise && v.scope > 0 && (v.scope - 1) >= ph { return true }
+        return false
+    }
+    if v.kind == Kind.Pending { return v.index != 0 || v.scope != 0 || !v.text.is_empty() }
+    if v.kind == Kind.Import { return v.index != std.u64.MAX && (v.scope >= ps || v.index >= pl) }
+    true
+}
+
+priv fn record_escapes_arena(rec: Record, ph: u64, ps: u64, pl: u64, sb: u64, sv: u64, sc_len: u64, sd: u64, snf: u64) -> bool {
+    if rec.prototype != std.u64.MAX && rec.prototype >= ph { return true }
+    if rec.private_store != std.u64.MAX && rec.private_store >= ph { return true }
+    for prop in rec.properties {
+        if value_escapes_arena(prop.value, ph, ps, pl, sb, sv, sc_len, sd, snf) { return true }
+        for sv_item in prop.setters {
+            if value_escapes_arena(sv_item, ph, ps, pl, sb, sv, sc_len, sd, snf) { return true }
+        }
+    }
+    for item in rec.items {
+        if value_escapes_arena(item, ph, ps, pl, sb, sv, sc_len, sd, snf) { return true }
+    }
+    for key in rec.keys {
+        if value_escapes_arena(key, ph, ps, pl, sb, sv, sc_len, sd, snf) { return true }
+    }
+    false
+}
+
+priv fn track_weak_value(v: Value, ph: u64, mut weak_ids: Set<u64>, mut non_weak_ids: Set<u64>, mut live_fn_ids: Set<u64>) {
+    if v.kind == Kind.Function {
+        let _ = live_fn_ids.insert(v.number.to_u64())
+        return
+    }
+    if v.index >= ph { return }
+    if (v.kind == Kind.Map && v.text == "WeakMap") || (v.kind == Kind.Set && v.text == "WeakSet") {
+        let _ = weak_ids.insert(v.index)
+    } else if v.kind is .Map | .Set {
+        let _ = non_weak_ids.insert(v.index)
+    }
+}
+
+priv fn value_map_has_dirty_fn(m: Map<str, Value>, functions: Map<u64, u64>, ph: u64) -> bool {
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        if m.get_view(keys[i]) is .Some(v) && v.kind == Kind.Function && functions.lookup(v.number.to_u64()) is .Some(idx) && idx >= ph {
+            return true
+        }
+    }
+    false
+}
+
+priv fn value_map_escapes(m: Map<str, Value>, ph: u64, ps: u64, pl: u64, sb: u64, sv: u64, sc_len: u64, sd: u64, snf: u64) -> bool {
+    let bad = false
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        if m.get_view(keys[i]) is .Some(v) && value_escapes_arena(v, ph, ps, pl, sb, sv, sc_len, sd, snf) {
+            bad = true
+            break
+        }
+    }
+    bad
+}
+
+// Reclaim dead ephemeral callback arenas when the only references into
+// [prior_heap..] from older state are keys stored in WeakMap/WeakSet tables.
+// ECMA-262 weak collections cannot be enumerated, so an entry whose key is
+// unreachable from all strong roots is unobservable and safe to drop before
+// truncating the callback arena.
+fn Machine.try_reclaim_weak_entries(mut vm: Machine, saved: Mark) -> bool {
+    let ph = vm.prior_heap
+    let ps = vm.prior_scopes
+    let pl = vm.prior_locals
+    let sb = saved.buffers
+    let sv = saved.views
+    let sd = saved.decoders
+    let snf = saved.number_formats
+    let sc_len = vm.scopes.len()
+    if !vm.escaped || vm.heap.len() <= ph || vm.heap.len() - ph < 4096 { return false }
+    if !vm.dyn_programs.is_empty() || !vm.cases.is_empty() { return false }
+    if !vm.bun.actions.is_empty() || !vm.bun.events.timers.is_empty() || !vm.bun.rejections.is_empty() || !vm.clock.events.timers.is_empty() { return false }
+    if saved.targets > 0 || saved.web_readables > 0 || saved.writables > 0 || saved.ciphers > 0 || saved.codecs > 0 { return false }
+    if !vm.suite.before_all.is_empty() || !vm.suite.after_all.is_empty() || !vm.suite.before_each.is_empty() || !vm.suite.after_each.is_empty() || !vm.suite.pending.is_empty() { return false }
+    if vm.mocha.enabled || !vm.ava.tests.is_empty() || !vm.ava.hooks.is_empty() || !vm.ava.complete.is_empty() || !vm.suite.children.is_empty() { return false }
+    // Check non-heap side tables conservatively before scanning the heap.
+    if value_escapes_arena(vm.crypto_constants_cache, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.zlib_constants, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.buffer_constants, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.fs_constants, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.fs_module, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.fs_namespace, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.fs_promise_namespace, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.zlib_module, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.zlib_star, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.process, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.event_emitter, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.http_messages, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.object_proto, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.error_proto, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.regexp_proto, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.array_buffer_proto, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.error_prepare_stack_trace, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.error_stack_trace_limit, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.inspect_custom, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.promisify_custom, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.async_hooks, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_escapes_arena(vm.vite_env, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+    if record_escapes_arena(vm.stubbed, ph, ps, pl, sb, sv, sc_len, sd, snf) || record_escapes_arena(vm.stubbed_env, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+    if value_map_escapes(vm.builtin_spies, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_map_escapes(vm.object_urls, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_map_escapes(vm.dyn_errors, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_map_escapes(vm.symbol_values, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+       value_map_escapes(vm.duplex_classes, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+    let cj_keys = vm.commonjs.keys_view()
+    for i in 0..cj_keys.len() {
+        if vm.commonjs.get_view(cj_keys[i]) is .Some(v) && value_escapes_arena(v, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+    }
+    let ef_keys = vm.error_fields.keys_view()
+    for i in 0..ef_keys.len() {
+        if vm.error_fields.lookup(ef_keys[i]) is .Some(idx) && idx >= ph { return false }
+    }
+    let dirty_fns: Vec<u64> = []
+    let fn_keys = vm.functions.keys_view()
+    for i in 0..fn_keys.len() {
+        let fk = fn_keys[i]
+        if vm.functions.lookup(fk) is .Some(idx) && idx >= ph { dirty_fns.push(fk) }
+    }
+    for m in vm.mocks {
+        if m.born >= ph || m.instances >= ph || m.history >= ph || m.contexts >= ph { return false }
+        if value_escapes_arena(m.calls, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+           value_escapes_arena(m.results, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+           value_escapes_arena(m.order, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+           value_escapes_arena(m.initial.value, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+           value_escapes_arena(m.current.value, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+        for b in m.once {
+            if value_escapes_arena(b.value, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+        }
+        if m.spy is .Some(spy) {
+            if spy.object >= ph || (spy.slot != std.u64.MAX && spy.slot >= pl) ||
+               value_escapes_arena(spy.original, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+               value_escapes_arena(spy.prev_stub, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+               value_escapes_arena(spy.prev_slot, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+        }
+    }
+    // Check surviving locals first; none may hold a reference into the dead suffix.
+    let weak_ids = Set.new<u64>()
+    let non_weak_ids = Set.new<u64>()
+    let live_fn_ids = Set.new<u64>()
+    track_weak_value(vm.crypto_constants_cache, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.zlib_constants, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.buffer_constants, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.fs_constants, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.fs_module, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.fs_namespace, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.fs_promise_namespace, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.zlib_module, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.zlib_star, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.process, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.event_emitter, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.http_messages, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.object_proto, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.error_proto, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.regexp_proto, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.array_buffer_proto, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.error_prepare_stack_trace, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.error_stack_trace_limit, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.inspect_custom, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.promisify_custom, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.async_hooks, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    track_weak_value(vm.vite_env, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    for i in 0..pl {
+        let v = vm.locals[i].slot.value
+        if value_escapes_arena(v, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+        track_weak_value(v, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+    }
+    // Discover all WeakMap/WeakSet identities and live function identities reachable from surviving state.
+    for i in 0..ph {
+        for j in 0..vm.heap[i].properties.len() {
+            track_weak_value(vm.heap[i].properties[j].value, ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+            for k in 0..vm.heap[i].properties[j].setters.len() {
+                track_weak_value(vm.heap[i].properties[j].setters[k], ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+            }
+        }
+        for j in 0..vm.heap[i].items.len() {
+            track_weak_value(vm.heap[i].items[j], ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+        }
+        for j in 0..vm.heap[i].keys.len() {
+            track_weak_value(vm.heap[i].keys[j], ph, mut weak_ids, mut non_weak_ids, mut live_fn_ids)
+        }
+    }
+    for fk in dirty_fns {
+        if live_fn_ids.contains(fk) { return false }
+    }
+    if !dirty_fns.is_empty() && (!vm.mocks.is_empty() || !vm.builtin_spies.is_empty() || !vm.stubbed.properties.is_empty() || !vm.stubbed_env.properties.is_empty() || !vm.commonjs.is_empty() || !vm.object_urls.is_empty() || !vm.dyn_errors.is_empty() || !vm.symbol_values.is_empty() || !vm.duplex_classes.is_empty()) {
+        for i in 0..vm.stubbed.properties.len() {
+            let v = vm.stubbed.properties[i].value
+            if v.kind == Kind.Function && vm.functions.lookup(v.number.to_u64()) is .Some(idx) && idx >= ph { return false }
+        }
+        for i in 0..vm.stubbed_env.properties.len() {
+            let v = vm.stubbed_env.properties[i].value
+            if v.kind == Kind.Function && vm.functions.lookup(v.number.to_u64()) is .Some(idx) && idx >= ph { return false }
+        }
+        for m in vm.mocks {
+            if (m.initial.value.kind == Kind.Function && vm.functions.lookup(m.initial.value.number.to_u64()) is .Some(idx) && idx >= ph) ||
+               (m.current.value.kind == Kind.Function && vm.functions.lookup(m.current.value.number.to_u64()) is .Some(idx) && idx >= ph) { return false }
+            for b in m.once {
+                if b.value.kind == Kind.Function && vm.functions.lookup(b.value.number.to_u64()) is .Some(idx) && idx >= ph { return false }
+            }
+            if m.spy is .Some(spy) {
+                if (spy.original.kind == Kind.Function && vm.functions.lookup(spy.original.number.to_u64()) is .Some(idx) && idx >= ph) ||
+                   (spy.prev_stub.kind == Kind.Function && vm.functions.lookup(spy.prev_stub.number.to_u64()) is .Some(idx) && idx >= ph) ||
+                   (spy.prev_slot.kind == Kind.Function && vm.functions.lookup(spy.prev_slot.number.to_u64()) is .Some(idx) && idx >= ph) { return false }
+            }
+        }
+        for i in 0..cj_keys.len() {
+            if vm.commonjs.get_view(cj_keys[i]) is .Some(v) && v.kind == Kind.Function && vm.functions.lookup(v.number.to_u64()) is .Some(idx) && idx >= ph { return false }
+        }
+        if value_map_has_dirty_fn(vm.builtin_spies, vm.functions, ph) ||
+           value_map_has_dirty_fn(vm.object_urls, vm.functions, ph) ||
+           value_map_has_dirty_fn(vm.dyn_errors, vm.functions, ph) ||
+           value_map_has_dirty_fn(vm.symbol_values, vm.functions, ph) ||
+           value_map_has_dirty_fn(vm.duplex_classes, vm.functions, ph) { return false }
+    }
+    if weak_ids.is_empty() && dirty_fns.is_empty() { return false }
+    // Verify zero strong references exist from [0..ph) into the callback suffix.
+    // WeakMap/WeakSet entries whose keys live strictly inside the callback suffix
+    // are recorded as dirty and pruned only if the entire scan succeeds.
+    let dirty_weak: Vec<u64> = []
+    for i in 0..ph {
+        if vm.heap[i].prototype != std.u64.MAX && vm.heap[i].prototype >= ph { return false }
+        if vm.heap[i].private_store != std.u64.MAX && vm.heap[i].private_store >= ph { return false }
+        for j in 0..vm.heap[i].properties.len() {
+            if value_escapes_arena(vm.heap[i].properties[j].value, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+            for k in 0..vm.heap[i].properties[j].setters.len() {
+                if value_escapes_arena(vm.heap[i].properties[j].setters[k], ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+            }
+        }
+        let is_weak = weak_ids.contains(i) && !non_weak_ids.contains(i)
+        if is_weak {
+            let dead = false
+            let klen = vm.heap[i].keys.len()
+            let ilen = vm.heap[i].items.len()
+            if klen > 0 && klen == ilen {
+                for j in 0..klen {
+                    if is_dead_weak_key(vm.heap[i].keys[j], ph, ps, pl, sb, sv, sc_len, sd, snf) {
+                        dead = true
+                    } else if value_escapes_arena(vm.heap[i].keys[j], ph, ps, pl, sb, sv, sc_len, sd, snf) ||
+                              value_escapes_arena(vm.heap[i].items[j], ph, ps, pl, sb, sv, sc_len, sd, snf) {
+                        return false
+                    }
+                }
+            } else if klen == 0 {
+                for j in 0..ilen {
+                    if is_dead_weak_key(vm.heap[i].items[j], ph, ps, pl, sb, sv, sc_len, sd, snf) {
+                        dead = true
+                    } else if value_escapes_arena(vm.heap[i].items[j], ph, ps, pl, sb, sv, sc_len, sd, snf) {
+                        return false
+                    }
+                }
+            } else {
+                for j in 0..ilen {
+                    if value_escapes_arena(vm.heap[i].items[j], ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+                }
+                for j in 0..klen {
+                    if value_escapes_arena(vm.heap[i].keys[j], ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+                }
+            }
+            if dead { dirty_weak.push(i) }
+        } else {
+            for j in 0..vm.heap[i].items.len() {
+                if value_escapes_arena(vm.heap[i].items[j], ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+            }
+            for j in 0..vm.heap[i].keys.len() {
+                if value_escapes_arena(vm.heap[i].keys[j], ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+            }
+        }
+    }
+    if dirty_weak.is_empty() && dirty_fns.is_empty() { return false }
+    // Atomically prune dead entries from vm.functions and verified WeakMap/WeakSet tables.
+    for fk in dirty_fns {
+        let _ = vm.functions.remove(fk)
+    }
+    for id in dirty_weak {
+        let klen = vm.heap[id].keys.len()
+        if klen > 0 {
+            let new_keys: Vec<Value> = []
+            let new_items: Vec<Value> = []
+            let new_map = Map.new<str, u64>()
+            for j in 0..klen {
+                if is_dead_weak_key(vm.heap[id].keys[j], ph, ps, pl, sb, sv, sc_len, sd, snf) { continue }
+                let k = vm.heap[id].keys[j].clone()
+                let v = vm.heap[id].items[j].clone()
+                let at = new_keys.len()
+                new_map.insert(weak_key_token(k), at)
+                new_keys.push(k)
+                new_items.push(v)
+            }
+            vm.heap[id].keys = move new_keys
+            vm.heap[id].items = move new_items
+            vm.heap[id].fields = if new_map.is_empty() { NameIndex {} } else { NameIndex { tables: [new_map] } }
+        } else {
+            let new_items: Vec<Value> = []
+            for j in 0..vm.heap[id].items.len() {
+                if is_dead_weak_key(vm.heap[id].items[j], ph, ps, pl, sb, sv, sc_len, sd, snf) { continue }
+                new_items.push(vm.heap[id].items[j].clone())
+            }
+            if !vm.heap[id].fields.is_empty() && new_items.len() >= 6 {
+                let new_map = Map.new<str, u64>()
+                for j in 0..new_items.len() {
+                    new_map.insert(weak_key_token(new_items[j]), j)
+                }
+                vm.heap[id].fields = NameIndex { tables: [new_map] }
+            } else {
+                vm.heap[id].fields = NameIndex {}
+            }
+            vm.heap[id].items = move new_items
+        }
+    }
+    true
+}
+
 fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool = false, receiver: Value = Value {}) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let timed = handle.kind == Kind.Builtin && handle.text == "vitest.timedCallback"
     let callback = if timed { run.vm.heap[handle.index].items[0].clone() } else { handle.clone() }
@@ -219,6 +600,9 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
     let keep = false
     run.vm.steps = allowance
     defer {
+        if !keep && run.vm.escaped && run.vm.try_reclaim_weak_entries(saved) {
+            run.vm.escaped = false
+        }
         run.vm.end_callbacks(saved, keep)
         run.replenish_bytes()
         // Even an empty hook can be repeated across many table rows.

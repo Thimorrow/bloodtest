@@ -232,8 +232,7 @@ class JSONAPI(unittest.TestCase):
 
     def test_unsupported_forms_cannot_be_silenced(self):
         for expression, message in [
-            ('JSON.parse("1", (k, v) => v)', "Unsupported JSON.parse reviver"),
-            ('JSON.parse("1", Number)', "Unsupported JSON.parse reviver"),
+            ('JSON.parse("1", async (k, v) => v)', "Only test callbacks may be async"),
             ('JSON.parse(["1"])', "Unsupported array input to JSON.parse"),
             ('JSON.stringify(1, async (k, v) => v)', "Only test callbacks may be async"),
             ('JSON.stringify([{toJSON: async () => 1}])', "Only test callbacks may be async"),
@@ -308,9 +307,9 @@ class JSONAPI(unittest.TestCase):
             # The failed case never stores the value that the next one reads.
             self.assertEqual((report["passed"], report["failed"]), (3 - 2 * failures, 2 * failures), report)
         path.write_text('import {expect, test} from "vitest";'
-                        'test("reviver", () => { expect(() => JSON.parse("1", () => 1)).toThrow(); });', encoding="utf-8")
+                        'test("unsupported", () => { expect(() => JSON.parse(["1"])).toThrow(); });', encoding="utf-8")
         report = json.loads(self.cli("bloodjs", "--test", "--json", path, status=1).stdout)
-        self.assertIn("Unsupported JSON.parse reviver", report["errors"][0])
+        self.assertIn("Unsupported array input to JSON.parse", report["errors"][0])
 
     def test_hybrid_declines_forms_the_interpreter_rejects(self):
         cases = {
