@@ -16,15 +16,27 @@ typedef struct {
 static int retired = -1;
 
 uintptr_t bt_watch(void) {
+  Watch *w = calloc(1, sizeof *w);
+  if (!w)
+    abort();
+  w->queue = -1;
+  return (uintptr_t)w;
+}
+
+void bt_watch_begin(Watch *w) {
+  if (!w)
+    return;
   if (retired >= 0) {
     close(retired);
     retired = -1;
   }
-  Watch *w = calloc(1, sizeof *w);
-  if (!w)
-    abort();
+  if (w->queue >= 0)
+    retired = w->queue;
   w->queue = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-  return (uintptr_t)w;
+}
+
+void bt_watch_sweep(Watch *w) {
+  (void)w;
 }
 
 void bt_add(Watch *w, const char *path, size_t len) {
@@ -49,6 +61,11 @@ void bt_wait(Watch *w) {
 }
 
 void bt_done(Watch *w) {
-  retired = w->queue;
+  if (retired >= 0) {
+    close(retired);
+    retired = -1;
+  }
+  if (w && w->queue >= 0)
+    close(w->queue);
   free(w);
 }
