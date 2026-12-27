@@ -1,6 +1,6 @@
 # BloodJS, BloodRun and BloodPack
 
-These experimental programs share one parser and module loader written in Blood. They have no dependency on JavaScriptCore, Node, Bun, Go or esbuild. Building from source needs Blood 0.0.23 and its native toolchain. Run `blood pkg fetch` to populate a fresh build cache with the locked Blood Brotli decoder. Running `bloodpack --compile` also needs the Blood compiler on `PATH`.
+These experimental programs share one parser and module loader written in Blood. They have no dependency on JavaScriptCore, Node, Bun, Go or esbuild. Building from source needs Blood 0.0.25 and its native toolchain. Run `blood pkg fetch` to populate a fresh build cache with the locked Blood Brotli decoder. Running `bloodpack --compile` also needs the Blood compiler on `PATH`.
 
 ## Commands
 
