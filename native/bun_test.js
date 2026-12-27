@@ -2,7 +2,7 @@
 // first, then register its leaves on the native runner for filtering/reporting.
 function createBunTest(api, mocks, host) {
   const { hostTime, invoke, AssertionPromise } = host;
-  const nextTurn = globalThis.process.nextTick.bind(globalThis.process);
+  const nextTurn = (fn) => globalThis.process.nextTick(fn);
   const schedule = globalThis.setTimeout,
     cancel = globalThis.clearTimeout;
   let root, current, active, only, defaultTimeout, parallel;
@@ -505,17 +505,107 @@ function createBunTest(api, mocks, host) {
   function setDefaultTimeout(ms) {
     defaultTimeout = count(ms, "timeout");
   }
-  const tools = host.createBunMocks(mocks, guard, setDefaultTimeout, {
-    register(name, factory) {
-      if (!host.modules) unsupported("mock.module without a native module graph");
-      const origin = host.url().fileURLToPath(jsc.callerSourceOrigin());
-      host.modules.register(origin, name, factory);
-    },
-    binding: (object, key) => host.modules?.binding(object, key),
+  // Keep Date and Date.now stable when the clock changes, without loading
+  // bun_mocks or mocks unless a test actually touches mocks or fake timers.
+  const NativeDate = globalThis.Date;
+  let clockDate = NativeDate, clockInstalled = false;
+  const date = function Date(...args) {
+    if (!new.target) return clockDate(...args);
+    return Reflect.construct(clockDate, args, new.target);
+  };
+  Object.defineProperties(date, {
+    length: { value: NativeDate.length },
+    prototype: { value: NativeDate.prototype, writable: false },
+    parse: Object.getOwnPropertyDescriptor(NativeDate, "parse"),
+    UTC: Object.getOwnPropertyDescriptor(NativeDate, "UTC"),
+    now: { ...Object.getOwnPropertyDescriptor(NativeDate, "now"),
+      value: function now() { return clockDate.now(); } },
   });
+  let tools;
+  function getTools() {
+    return (tools ??= host.createBunMocks(mocks, guard, setDefaultTimeout, {
+      register(name, factory) {
+        if (!host.modules) unsupported("mock.module without a native module graph");
+        const origin = host.url().fileURLToPath(jsc.callerSourceOrigin());
+        host.modules.register(origin, name, factory);
+      },
+      binding: (object, key) => host.modules?.binding(object, key),
+      clock: {
+        NativeDate,
+        date,
+        setClockDate(next) { clockDate = next; },
+      },
+    }));
+  }
+  const hostRestores = [];
+  function trackProperty(object, key) {
+    const had = Object.prototype.hasOwnProperty.call(object, key);
+    const prev = had ? Object.getOwnPropertyDescriptor(object, key) : undefined;
+    hostRestores.push([object, key, had, prev]);
+  }
+  function replaceProperty(object, key, change) {
+    const current = Object.getOwnPropertyDescriptor(object, key);
+    trackProperty(object, key);
+    Object.defineProperty(object, key, { ...current, ...change });
+  }
   function provide(name, value) {
-    if (!(name in globalThis))
-      mocks.load().stub("bun", globalThis, name, value);
+    if (!(name in globalThis)) {
+      trackProperty(globalThis, name);
+      Object.defineProperty(globalThis, name, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    }
+  }
+  function provideLazy(name, load) {
+    if (name in globalThis) return;
+    trackProperty(globalThis, name);
+    function set(value) {
+      Object.defineProperty(globalThis, name, {
+        value,
+        writable: true,
+        configurable: true,
+      });
+    }
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      get() {
+        const value = load();
+        set(value);
+        return value;
+      },
+      set,
+    });
+  }
+  function installClock() {
+    if (clockInstalled) return;
+    clockInstalled = true;
+    replaceProperty(globalThis, "Date", { value: date });
+    replaceProperty(NativeDate.prototype, "constructor", { value: date });
+    // Default formatting uses the VM's wall clock internally, bypassing
+    // Date.now. Preserve explicit timestamps and the native bound function.
+    const prototype = globalThis.Intl?.DateTimeFormat?.prototype;
+    if (!prototype) return;
+    const getter = Object.getOwnPropertyDescriptor(prototype, "format")?.get;
+    if (getter) {
+      const bound = new WeakMap();
+      replaceProperty(prototype, "format", {
+        get() {
+          const format = getter.call(this);
+          if (!bound.has(format)) bound.set(format, (value) =>
+            format(value === undefined ? clockDate.now() : value));
+          return bound.get(format);
+        },
+      });
+    }
+    const parts = prototype.formatToParts;
+    if (parts) replaceProperty(prototype, "formatToParts", {
+      value: function formatToParts(value) {
+        return parts.call(this, value === undefined ? clockDate.now() : value);
+      },
+    });
   }
   const Stack = Error;
   function heap(...args) {
@@ -539,20 +629,23 @@ function createBunTest(api, mocks, host) {
     "bun:jsc",
   );
   function installHost() {
-    tools.activate();
-    // Some embedded JSC builds expose native shared memory to WebAssembly
-    // without publishing its constructor globally. Never substitute an
-    // ordinary ArrayBuffer when the engine lacks real shared storage.
+    installClock();
+    mocks.useBunJest(() => getTools().jest);
+    // Defer creating a shared WebAssembly.Memory (which reserves a 4 GiB
+    // guard region in JSC) until a test actually reads SharedArrayBuffer.
     if (!("SharedArrayBuffer" in globalThis) && typeof globalThis.WebAssembly?.Memory === "function") {
-      let shared;
-      try {
-        shared = new WebAssembly.Memory({ initial: 0, maximum: 1, shared: true }).buffer;
-      } catch {
-        // A platform may disable shared WebAssembly memory altogether.
-      }
-      if (Object.prototype.toString.call(shared) === "[object SharedArrayBuffer]" &&
-          typeof shared.constructor === "function" && shared.constructor !== ArrayBuffer)
-        provide("SharedArrayBuffer", shared.constructor);
+      provideLazy("SharedArrayBuffer", () => {
+        let shared;
+        try {
+          shared = new WebAssembly.Memory({ initial: 0, maximum: 1, shared: true }).buffer;
+        } catch {
+          // A platform may disable shared WebAssembly memory altogether.
+        }
+        if (Object.prototype.toString.call(shared) === "[object SharedArrayBuffer]" &&
+            typeof shared.constructor === "function" && shared.constructor !== ArrayBuffer)
+          return shared.constructor;
+        return undefined;
+      });
     }
     provide("setImmediate", (fn, ...args) => schedule(fn, 0, ...args));
     provide("clearImmediate", cancel);
@@ -584,8 +677,16 @@ function createBunTest(api, mocks, host) {
       ),
     );
   }
+  const lazyVi = new Proxy({}, {
+    get: (_, key) => getTools().api.vi[key],
+    set: (_, key) => { throw TypeError("Cannot replace vi." + String(key)); },
+  });
   const exports = {
-    ...tools.api,
+    get mock() { return getTools().api.mock; },
+    get spyOn() { return getTools().api.spyOn; },
+    get vi() { return getTools().api.vi; },
+    get jest() { return mocks.fileJest; },
+    get setSystemTime() { return getTools().api.setSystemTime; },
     test,
     it: test,
     describe,
@@ -614,13 +715,26 @@ function createBunTest(api, mocks, host) {
       "afterEach",
       "beforeAll",
       "afterAll",
-      "jest",
-      "vi",
       "xtest",
       "xit",
       "xdescribe",
     ]) {
       globals[key] = globalThis[key] = exposed[key];
+    }
+    globals.jest = globalThis.jest = mocks.fileJest;
+    globals.vi = globalThis.vi = lazyVi;
+  }
+  function restore() {
+    clockDate = NativeDate;
+    clockInstalled = false;
+    try {
+      tools?.finish();
+    } finally {
+      while (hostRestores.length) {
+        const [object, key, had, prev] = hostRestores.pop();
+        if (had) Object.defineProperty(object, key, prev);
+        else delete object[key];
+      }
     }
   }
   return {
@@ -636,6 +750,6 @@ function createBunTest(api, mocks, host) {
     installHost,
     collect,
     reset,
-    restore: tools.finish,
+    restore,
   };
 }

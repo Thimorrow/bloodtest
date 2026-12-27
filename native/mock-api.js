@@ -99,7 +99,10 @@ function createMockApi(Match, equal, UnsupportedComparison) {
   // Factories bind the global before evaluating imports. Keep that handle
   // stable and direct only the current file's Bun alias to bun:test.
   const fileJest = new Proxy({ ...jest }, {
-    get: (_, key) => (host?.bunJest ?? jest)[key],
+    get: (_, key) => {
+      const target = host?.bunJest;
+      return (typeof target === "function" ? target() : (target ?? jest))[key];
+    },
     set: (_, key) => { throw TypeError("Cannot replace jest." + String(key)); },
     defineProperty: () => false,
     deleteProperty: () => false,

@@ -13,6 +13,7 @@ async function compact(code) {
   return (
     await transform(code, {
       minifyWhitespace: true,
+      minifySyntax: true,
       charset: "ascii",
       target: "esnext",
     })
