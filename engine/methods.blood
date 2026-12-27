@@ -196,14 +196,14 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
 // Error fields use ordinary lookup, including across a suspended argument.
 // Only host methods dispatched by name need the pending marker.
 fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let computed = prop.op == "index"
+    let computed = prop.form == Form.Index || prop.op == "index"
     let name = if computed { vm.eval_node(p, prop.children[1], scope)?.property_key(line)? } else { prop.text.clone() }
-    if (base.kind is .Map | .Set) && vm.heap[base.index].own_property(true, name) is .Some(i) {
+    if (base.kind is .Map | .Set) && !vm.heap[base.index].properties.is_empty() && vm.heap[base.index].own_property(true, name) is .Some(i) {
         let raw = vm.heap[base.index].properties[i].read_value()
         if raw.is_getter() { return vm.call_accessor(p, raw, [], line, base)? }
         return raw
     }
-    if (base.kind == Kind.Array && vm.heap[base.index].property(name).is_some()) ||
+    if (base.kind == Kind.Array && !vm.heap[base.index].properties.is_empty() && vm.heap[base.index].property(name).is_some()) ||
         (symbol_key(name) && base.collection_iterable() && name == iterator_symbol().property_key(line)?) {
         return vm.read_member(p, base, name, line)?
     }
@@ -216,128 +216,138 @@ fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, s
 }
 
 fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if base.kind == Kind.Object && base.text == "node.storage" { return vm.storage_method(p, base, name, args, line)? }
-    if base.kind == Kind.Object && (base.text is "node.hash" | "node.keyObject" | "node.sign" | "node.verify" | "node.x509") { return vm.hash_method(base, name, args, line)? }
-    if base.kind == Kind.Array && base.text == "template" && (name is "sort" | "push" | "pop" | "shift" | "unshift" | "splice" | "fill" | "reverse") {
-        fail vm.node_error(line, "", "Cannot modify a frozen template")?
-    }
-    if base.async_generator() { return vm.generator_request(p, base, name, args, line)? }
-    if base.generator_iterator() { return vm.generator_method(p, base, name, args, line)? }
-    if base.kind == Kind.Bytes && byte_codec_method(name) { return vm.byte_codec(p, base, name, args, line)? }
-    if base.typed_array() && name == "set" { return vm.typed_set(p, base, args, line)? }
-    if base.typed_array() && (name is "keys" | "values" | "entries") && args.is_empty() {
-        return vm.collection_method(base, name, args, line)?
-    }
-    if base.byte_view() { return vm.byte_method(p, base, name, args, line)? }
-    if base.kind == Kind.Url { return vm.url_method(base, name, line)? }
-    if base.kind == Kind.Params { return vm.params_method(p, base, name, args, line)? }
-    if base.kind == Kind.Array && name == "sort" { return vm.sort_array(p, base, args, line)? }
-    if base.kind == Kind.Array && (name is "flat" | "toReversed" | "toSorted" | "toSpliced" | "with" | "copyWithin") {
-        return vm.array_proto_call(p, base, name, args, line)?
-    }
-    if base.kind == Kind.Array && name == "shift" {
-        let count = vm.heap[base.index].items.len()
-        if vm.heap[base.index].frozen {
-            let field = if count > 0 { "0" } else { "length" }
-            fail vm.node_error(line, "", "Cannot assign to read only property '$field' of object '[object Array]'")?
-        }
-        if count > 0 && vm.heap[base.index].sealed {
-            fail vm.node_error(line, "", "Cannot delete property '${count - 1}' of [object Array]")?
-        }
-        vm.spend_steps(count, line)?
-        let item = vm.heap[base.index].items.remove(0) ?? Value {}
-        return item.element()
-    }
-    if base.kind == Kind.Array && name == "toString" { return vm.join_js(p, base, [], line)? }
-    if base.kind == Kind.Array && name == "pop" {
-        let count = vm.heap[base.index].items.len()
-        if vm.heap[base.index].frozen {
-            let field = if count > 0 { "${count - 1}" } else { "length" }
-            fail vm.node_error(line, "", "Cannot assign to read only property '$field' of object '[object Array]'")?
-        }
-        if count > 0 && vm.heap[base.index].sealed {
-            fail vm.node_error(line, "", "Cannot delete property '${count - 1}' of [object Array]")?
-        }
-        return try { vm.heap[base.index].items.pop()?.element() } catch { std.NotFound { .. } => Value {} }
-    }
-    if base.kind == Kind.Array && (name is "push" | "unshift" | "reverse") { return vm.array_change(base, name, args, line)? }
-    if base.kind == Kind.Array && (name is "keys" | "values" | "entries") {
-        return vm.collection_method(base, name, args, line)?
-    }
-    if base.kind == Kind.Array && (name is "splice" | "fill" | "at" | "slice" | "concat" | "indexOf" | "lastIndexOf") {
-        return vm.array_api(base, name, args, line)?
-    }
-    if base.kind == Kind.Array && name == "join" { return vm.join_js(p, base, args, line)? }
-    if base.kind == Kind.String && name == "replace" && args.len() == 2 && args[1].callable() {
-        return vm.replace_callback(p, base, args[0], args[1], line)?
-    }
-    if base.kind == Kind.String && name == "slice" && args.len() <= 2 &&
-        (for arg in args { if arg.kind == Kind.Object { break true } } else { false }) {
-        // Evaluate each valueOf once, left to right, before slicing by UTF-16 units.
-        let bounds = args.clone()
-        for value in mut bounds {
-            if value.kind == Kind.Object {
-                let method = vm.read_member(p, value, "valueOf", line)?
-                if !method.callable() { fail Issue { line, message: "Unsupported object slice bound" } }
-                let primitive = vm.call(p, method, [], line, false, value)?
-                value = number(vm.array_number(primitive, line)?)
-            } else if !(value.kind is .Number | .Undefined) {
-                fail Issue { line, message: "Expected a number argument for 'slice'" }
+    match base.kind {
+        .Map | .Set => {
+            if !vm.heap[base.index].properties.is_empty() && vm.heap[base.index].own_property(true, name) is .Some(i) {
+                let raw = vm.heap[base.index].properties[i].read_value()
+                let target = if raw.is_getter() { vm.call_accessor(p, raw, [], line, base)? } else { raw }
+                return vm.call(p, target, args, line, false, base)?
             }
-        }
-        return vm.string_method(base.text, name, bounds, line)?
-    }
-    if base.kind == Kind.String && (name is "includes" | "startsWith" | "endsWith") {
-        return vm.string_search(p, base.text, name, args, line)?
-    }
-    if base.kind == Kind.String && name == "normalize" { return vm.normalize_text(p, base.text, args, line)? }
-    if base.kind == Kind.String { return vm.string_method(base.text, name, args, line)? }
-    if base.kind == Kind.Pattern && name == "exec" && args.len() == 1 && args[0].kind == Kind.String {
-        return vm.match_text(args[0].text, base, name, line)?
-    }
-    if base.kind == Kind.Pattern && name == "test" && args.len() == 1 && args[0].kind == Kind.String {
-        // An exact literal with no cursor or folding can search UTF-8 bytes
-        // directly. No match offsets or capture registers are observable.
-        if !base.flags.global && !base.flags.sticky && !base.flags.ignore_case && literal_pattern(base.text) {
-            let text = args[0].text
-            vm.spend_steps(base.text.len() + text.len() / 64 + 1, line)?
-            return boolean(text.contains(base.text))
-        }
-        return boolean(vm.search_pattern(base, args[0].text, line)?.is_some())
-    }
-    if base.kind is .Map | .Set {
-        if vm.heap[base.index].own_property(true, name) is .Some(i) {
-            let raw = vm.heap[base.index].properties[i].read_value()
-            let target = if raw.is_getter() { vm.call_accessor(p, raw, [], line, base)? } else { raw }
-            return vm.call(p, target, args, line, false, base)?
-        }
-    }
-    if (base.kind == Kind.Set || base.kind == Kind.Map) && name == "forEach" {
-        if base.text is "WeakSet" | "WeakMap" { fail Issue { line, message: "Unsupported weak collection method" } }
-        return vm.collection_foreach(p, base, base, args, line)?
-    }
-    if base.kind == Kind.Map && name == "getOrInsertComputed" {
-        return vm.collection_get_or_insert_computed(p, base, args, line)?
-    }
-    if base.kind == Kind.Set || base.kind == Kind.Map || base.kind == Kind.Iterator {
-        return vm.collection_method(base, name, args, line)?
-    }
-    if base.kind == Kind.Date && locale_date_method(name) { return vm.locale_date(p, base, name, args, line)? }
-    if base.kind == Kind.Date { return vm.date_method(base, name, line)? }
-    if base.kind == Kind.Array && name == "includes" && args.len() != 1 {
-        return vm.index_array_like(p, base, name, args, line)?
-    }
-    if base.kind == Kind.Array && name == "includes" && args.len() == 1 {
-        vm.charge(1, line)?
-        for item in vm.heap[base.index].items {
-            if vm.steps == 0 { fail Issue { line, message: "Collection search limit exceeded" } }
-            vm.steps -= 1
-            if same_zero(item, args[0]) { return boolean(true) }
-        }
-        return boolean(false)
-    }
-    if base.kind == Kind.Array && array_callback_method(name) {
-        return vm.array_iteration(p, base, name, args, line)?
+            if name == "forEach" {
+                if base.text is "WeakSet" | "WeakMap" { fail Issue { line, message: "Unsupported weak collection method" } }
+                return vm.collection_foreach(p, base, base, args, line)?
+            }
+            if base.kind == Kind.Map && name == "getOrInsertComputed" {
+                return vm.collection_get_or_insert_computed(p, base, args, line)?
+            }
+            return vm.collection_method(base, name, args, line)?
+        },
+        .String => {
+            if name == "replace" && args.len() == 2 && args[1].callable() {
+                return vm.replace_callback(p, base, args[0], args[1], line)?
+            }
+            if name == "slice" && args.len() <= 2 &&
+                (for arg in args { if arg.kind == Kind.Object { break true } } else { false }) {
+                let bounds = args.clone()
+                for value in mut bounds {
+                    if value.kind == Kind.Object {
+                        let method = vm.read_member(p, value, "valueOf", line)?
+                        if !method.callable() { fail Issue { line, message: "Unsupported object slice bound" } }
+                        let primitive = vm.call(p, method, [], line, false, value)?
+                        value = number(vm.array_number(primitive, line)?)
+                    } else if !(value.kind is .Number | .Undefined) {
+                        fail Issue { line, message: "Expected a number argument for 'slice'" }
+                    }
+                }
+                return vm.string_method(base.text, name, bounds, line)?
+            }
+            if name is "includes" | "startsWith" | "endsWith" {
+                return vm.string_search(p, base.text, name, args, line)?
+            }
+            if name == "normalize" { return vm.normalize_text(p, base.text, args, line)? }
+            return vm.string_method(base.text, name, args, line)?
+        },
+        .Array => {
+            if base.text == "template" && (name is "sort" | "push" | "pop" | "shift" | "unshift" | "splice" | "fill" | "reverse") {
+                fail vm.node_error(line, "", "Cannot modify a frozen template")?
+            }
+            match name {
+                "push" | "unshift" | "reverse" => return vm.array_change(base, name, args, line)?,
+                "pop" => {
+                    let count = vm.heap[base.index].items.len()
+                    if vm.heap[base.index].frozen {
+                        let field = if count > 0 { "${count - 1}" } else { "length" }
+                        fail vm.node_error(line, "", "Cannot assign to read only property '$field' of object '[object Array]'")?
+                    }
+                    if count > 0 && vm.heap[base.index].sealed {
+                        fail vm.node_error(line, "", "Cannot delete property '${count - 1}' of [object Array]")?
+                    }
+                    return try { vm.heap[base.index].items.pop()?.element() } catch { std.NotFound { .. } => Value {} }
+                },
+                "shift" => {
+                    let count = vm.heap[base.index].items.len()
+                    if vm.heap[base.index].frozen {
+                        let field = if count > 0 { "0" } else { "length" }
+                        fail vm.node_error(line, "", "Cannot assign to read only property '$field' of object '[object Array]'")?
+                    }
+                    if count > 0 && vm.heap[base.index].sealed {
+                        fail vm.node_error(line, "", "Cannot delete property '${count - 1}' of [object Array]")?
+                    }
+                    vm.spend_steps(count, line)?
+                    let item = vm.heap[base.index].items.remove(0) ?? Value {}
+                    return item.element()
+                },
+                "includes" => {
+                    if args.len() != 1 { return vm.index_array_like(p, base, name, args, line)? }
+                    vm.charge(1, line)?
+                    for item in vm.heap[base.index].items {
+                        if vm.steps == 0 { fail Issue { line, message: "Collection search limit exceeded" } }
+                        vm.steps -= 1
+                        if same_zero(item, args[0]) { return boolean(true) }
+                    }
+                    return boolean(false)
+                },
+                "splice" | "fill" | "at" | "slice" | "concat" | "indexOf" | "lastIndexOf" => return vm.array_api(base, name, args, line)?,
+                "join" => return vm.join_js(p, base, args, line)?,
+                "sort" => return vm.sort_array(p, base, args, line)?,
+                "toString" => return vm.join_js(p, base, [], line)?,
+                "keys" | "values" | "entries" => return vm.collection_method(base, name, args, line)?,
+                "flat" | "toReversed" | "toSorted" | "toSpliced" | "with" | "copyWithin" => return vm.array_proto_call(p, base, name, args, line)?,
+                _ => {
+                    if array_callback_method(name) { return vm.array_iteration(p, base, name, args, line)? }
+                },
+            }
+        },
+        .Iterator => {
+            if base.async_generator() { return vm.generator_request(p, base, name, args, line)? }
+            if base.generator_iterator() { return vm.generator_method(p, base, name, args, line)? }
+            return vm.collection_method(base, name, args, line)?
+        },
+        .Object => {
+            if base.text == "node.storage" { return vm.storage_method(p, base, name, args, line)? }
+            if base.text is "node.hash" | "node.keyObject" | "node.sign" | "node.verify" | "node.x509" { return vm.hash_method(base, name, args, line)? }
+            if base.async_generator() { return vm.generator_request(p, base, name, args, line)? }
+            if base.generator_iterator() { return vm.generator_method(p, base, name, args, line)? }
+        },
+        .Pattern => {
+            if name == "exec" && args.len() == 1 && args[0].kind == Kind.String {
+                return vm.match_text(args[0].text, base, name, line)?
+            }
+            if name == "test" && args.len() == 1 && args[0].kind == Kind.String {
+                if !base.flags.global && !base.flags.sticky && !base.flags.ignore_case && literal_pattern(base.text) {
+                    let text = args[0].text
+                    vm.spend_steps(base.text.len() + text.len() / 64 + 1, line)?
+                    return boolean(text.contains(base.text))
+                }
+                return boolean(vm.search_pattern(base, args[0].text, line)?.is_some())
+            }
+        },
+        .Date => {
+            if locale_date_method(name) { return vm.locale_date(p, base, name, args, line)? }
+            return vm.date_method(base, name, line)?
+        },
+        .Url => return vm.url_method(base, name, line)?,
+        .Params => return vm.params_method(p, base, name, args, line)?,
+        _ => {
+            if base.async_generator() { return vm.generator_request(p, base, name, args, line)? }
+            if base.generator_iterator() { return vm.generator_method(p, base, name, args, line)? }
+            if base.kind == Kind.Bytes && byte_codec_method(name) { return vm.byte_codec(p, base, name, args, line)? }
+            if base.typed_array() && name == "set" { return vm.typed_set(p, base, args, line)? }
+            if base.typed_array() && (name is "keys" | "values" | "entries") && args.is_empty() {
+                return vm.collection_method(base, name, args, line)?
+            }
+            if base.byte_view() { return vm.byte_method(p, base, name, args, line)? }
+        },
     }
     fail Issue { line, message: "Unsupported ${base.kind.name()} method or arguments for '$name'" }
 }
