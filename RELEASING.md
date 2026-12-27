@@ -19,3 +19,22 @@ codesign --verify "$bin/bloodtest"
 On Linux x86-64 use `sha256sum`, the `bloodtest-linux-x86_64` archive and its matching directory. Skip the macOS signature check. Inspect all four programs and the license files. The local macOS signature is ad hoc.
 
 Record the checksum and tested commit together. Hold distribution on unexpected failures, mismatched contents or unresolved rights. Tagging, publishing and signing for distribution require separate maintainer decisions.
+
+## npm packages
+
+Run `make npm-package` on both release hosts from the same commit. It verifies
+the platform archive, packs the runner and launcher under `build/`, then installs
+both tarballs offline in a temporary project. Both engines must report a failed
+assertion and pass after repair. This check does not publish anything.
+
+Keep the root build package private. Match the version in
+[npm/package.json](npm/package.json), including both optional dependencies,
+to the CLI version. Review the tarball contents and compare the launcher
+tarballs from both hosts before publishing.
+
+After separate approval, publish the two scoped tarballs with public access
+first (`@thimorrow/bloodtest-darwin-arm64` and `@thimorrow/bloodtest-linux-x64`).
+Verify both versions on npm before publishing the single matching `bloodtest`
+launcher tarball. Use the tested tarballs, not the source directories.
+In a fresh project on each host, install `bloodtest` alone by exact version
+and check `npx bloodtest --version` and both engines.

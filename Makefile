@@ -90,3 +90,7 @@ bench-blood: all
 package: all
 	./tools/package.sh
 	cd build && $(SHA256) -c $(ARCHIVE).tar.gz.sha256
+
+.PHONY: npm-package
+npm-package: package
+	python3 tools/npm_package.py $(ARCHIVE)
