@@ -23,8 +23,11 @@ func (b *bundleBatch) plan(first string) {
 	for _, path := range b.entries {
 		// The first caller already missed. Do not lose that miss if another
 		// process writes an entry before the other files are checked.
-		if path != first && cacheFolder() != nil && loadBundle(path) != nil {
-			continue
+		if path != first && cacheFolder() != nil {
+			if hit := loadBundle(path); hit != nil {
+				b.cached.Store(path, hit)
+				continue
+			}
 		}
 		if len(b.entries) > 1 && hints.component(path) {
 			components = append(components, path)

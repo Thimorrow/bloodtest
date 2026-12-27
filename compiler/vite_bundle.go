@@ -41,8 +41,11 @@ func (s *viteBundleSources) load(a api.OnLoadArgs) (api.OnLoadResult, error) {
 	code, loader := string(src), sourceLoader(a.Path)
 	m := &inputModule{name: strings.TrimPrefix(a.Path, "/"), readable: true,
 		esModule: bytes.Contains(src, []byte("__esModule"))}
+	if s.config == nil && bytes.Contains(src, []byte("@vitest-environment")) {
+		m.dom = bytes.Contains(src, []byte("@vitest-environment happy-dom")) || bytes.Contains(src, []byte("@vitest-environment jsdom"))
+	}
 	var dirs map[string]bool
-	if bytes.Contains(src, []byte("glob")) && globCall.Match(src) {
+	if s.config != nil && bytes.Contains(src, []byte("glob")) && globCall.Match(src) {
 		m.lazy = map[string]bool{}
 		code, dirs, err = transformGlobs(a.Path, code, loader, s.config, m.lazy)
 		if err != nil {
@@ -62,9 +65,6 @@ func (s *viteBundleSources) globEdge(importer, spec string) bool {
 }
 
 func (s *viteBundleSources) addTo(g *inputGraph) {
-	if s.config == nil {
-		return
-	}
 	s.files.Range(func(key, value any) bool {
 		in := value.(viteBundleSource)
 		g.modules[key.(string)] = in.module

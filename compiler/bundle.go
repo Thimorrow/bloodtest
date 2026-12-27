@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"maps"
 	"os"
 	"path/filepath"
@@ -64,6 +65,25 @@ var frameworks = []string{
 	"node:fs", "node:fs/promises", "node:url", "node:buffer", "node:crypto",
 	"node:path", "node:path/posix", "node:process", "node:util",
 	"fs", "fs/promises", "buffer", "crypto", "path", "path/posix", "url", "util", "assert",
+}
+
+var frameworkSet = func() map[string]bool {
+	set := make(map[string]bool, len(frameworks))
+	for _, f := range frameworks {
+		set[f] = true
+	}
+	return set
+}()
+
+var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+const cacheChecksumSize = 8
+
+func cacheChecksum(body []byte) [cacheChecksumSize]byte {
+	var sum [cacheChecksumSize]byte
+	cacheOrder.PutUint32(sum[:4], crc32.Checksum(body, crc32cTable))
+	cacheOrder.PutUint32(sum[4:], crc32.ChecksumIEEE(body))
+	return sum
 }
 
 var bundles sync.Map // Entry path to *bundle, for error locations.
@@ -157,11 +177,11 @@ func loadBundle(entry string) *bundle {
 	}
 	id := cacheID(entry)
 	data := readCache(dir, hex.EncodeToString(id[:]))
-	if len(data) <= 2*sha256.Size+8 {
+	if len(data) <= sha256.Size+cacheChecksumSize+8 {
 		return nil
 	}
-	body := data[:len(data)-sha256.Size]
-	sum := sha256.Sum256(body)
+	body := data[:len(data)-cacheChecksumSize]
+	sum := cacheChecksum(body)
 	if !bytes.Equal(sum[:], data[len(body):]) || !bytes.Equal(body[:len(id)], id[:]) {
 		return nil
 	}
@@ -198,7 +218,7 @@ func (b *bundle) store(entry string) {
 		return
 	}
 	id := cacheID(entry)
-	size := len(id) + 8 + len(b.code) + sha256.Size
+	size := len(id) + 8 + len(b.code) + cacheChecksumSize
 	for path := range b.Probes {
 		size += len(path) + 1 + stampSize
 	}
@@ -225,7 +245,7 @@ func (b *bundle) store(entry string) {
 		data = append(data, s.text...)
 	}
 	data = append(data, b.code...)
-	sum := sha256.Sum256(data)
+	sum := cacheChecksum(data)
 	writeCache(dir, hex.EncodeToString(id[:]), append(data, sum[:]...))
 }
 
@@ -280,7 +300,7 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 		plugins = append([]api.Plugin{config.resolvePlugin(sources)}, plugins...)
 		plugins = append(plugins, sources.plugin())
 	} else {
-		plugins = append(plugins, denoImportPlugin, dynamicExternals)
+		plugins = append(plugins, denoImportPlugin, dynamicExternals, sources.plugin())
 	}
 	for i, entry := range entries {
 		if config != nil || strings.Contains(entry, "\n") {
@@ -625,6 +645,7 @@ type bundleBatch struct {
 	once    sync.Once
 	entries []string
 	plans   map[string]func() map[string]*bundle
+	cached  sync.Map // Entry path -> *bundle populated during plan().
 }
 
 var batch bundleBatch
@@ -689,12 +710,7 @@ func (g *inputGraph) probeImport(m *inputModule, dir, spec string) {
 }
 
 func isFramework(name string) bool {
-	for _, f := range frameworks {
-		if name == f {
-			return true
-		}
-	}
-	return false
+	return frameworkSet[name]
 }
 
 // Freshly built scripts are immutable. Let the VM start as soon as the code
@@ -735,7 +751,12 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	if config := vitest.Load(); config != nil && (config.Tsconfig || config.environmentError != "" || config.hooks != nil || config.Lingui || config.KitRuntime != "" || config.moduleEntries[path]) {
 		return nil // The module loader handles mapped, mocked and invalid entries.
 	}
-	b := loadBundle(path)
+	var b *bundle
+	if v, ok := batch.cached.LoadAndDelete(path); ok {
+		b = v.(*bundle)
+	} else {
+		b = loadBundle(path)
+	}
 	if b == nil {
 		if b = batch.build(path); b == nil {
 			return nil
