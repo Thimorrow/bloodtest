@@ -289,64 +289,17 @@ function createBunMocks(mocks, guard, setDefaultTimeout, modules) {
     }),
     "mock",
   );
-  // Bun keeps Date and Date.now stable when the clock changes. The shared
-  // timer implementation owns scheduling and elapsed time. Forward calls
-  // to its current constructor without exposing its replacement identity.
-  const NativeDate = globalThis.Date;
-  let clockDate = NativeDate, clockInstalled = false;
-  const date = function Date(...args) {
-    if (!new.target) return clockDate(...args);
-    return Reflect.construct(clockDate, args, new.target);
-  };
-  Object.defineProperties(date, {
-    length: { value: NativeDate.length },
-    prototype: { value: NativeDate.prototype, writable: false },
-    parse: Object.getOwnPropertyDescriptor(NativeDate, "parse"),
-    UTC: Object.getOwnPropertyDescriptor(NativeDate, "UTC"),
-    now: { ...Object.getOwnPropertyDescriptor(NativeDate, "now"),
-      value: function now() { return clockDate.now(); } },
-  });
-  function installClock() {
-    if (clockInstalled) return;
-    clockInstalled = true;
-    const replace = (object, key, change) => {
-      const current = Object.getOwnPropertyDescriptor(object, key);
-      mocks.load().stub("bun", object, key, change.value);
-      Object.defineProperty(object, key, { ...current, ...change });
-    };
-    replace(globalThis, "Date", { value: date });
-    replace(NativeDate.prototype, "constructor", { value: date });
-    // Default formatting uses the VM's wall clock internally, bypassing
-    // Date.now. Preserve explicit timestamps and the native bound function.
-    const prototype = globalThis.Intl?.DateTimeFormat?.prototype;
-    if (!prototype) return;
-    const getter = Object.getOwnPropertyDescriptor(prototype, "format")?.get;
-    if (getter) {
-      const bound = new WeakMap();
-      replace(prototype, "format", {
-        get() {
-          const format = getter.call(this);
-          if (!bound.has(format)) bound.set(format, (value) =>
-            format(value === undefined ? clockDate.now() : value));
-          return bound.get(format);
-        },
-      });
-    }
-    const parts = prototype.formatToParts;
-    if (parts) replace(prototype, "formatToParts", {
-      value: function formatToParts(value) {
-        return parts.call(this, value === undefined ? clockDate.now() : value);
-      },
-    });
-  }
+  // Clock state is managed by bun_test.js so Date and Intl remain stable
+  // without loading bun_mocks unless a test touches mocks or fake timers.
+  const { NativeDate, date, setClockDate } = modules.clock;
   function changeClock(key, args) {
     const old = globalThis.Date;
     const result = mocks.vi[key](...args);
     if (globalThis.Date !== date && globalThis.Date !== old) {
-      clockDate = globalThis.Date;
+      setClockDate(globalThis.Date);
       globalThis.Date = date;
     } else if (key === "useRealTimers" || key === "useFakeTimers") {
-      clockDate = NativeDate;
+      setClockDate(NativeDate);
     }
     return result;
   }
@@ -406,14 +359,9 @@ function createBunMocks(mocks, guard, setDefaultTimeout, modules) {
     jest = handle("jest");
   return {
     api: { mock, spyOn, vi, jest: mocks.fileJest, setSystemTime },
-    activate() {
-      installClock();
-      mocks.useBunJest(jest);
-    },
+    jest,
     restoreAllMocks,
     finish() {
-      clockDate = NativeDate;
-      clockInstalled = false;
       restoreAllMocks();
     },
   };

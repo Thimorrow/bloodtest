@@ -28,40 +28,142 @@ typedef struct {
   pthread_t thread;
   void (*fn)(void *);
   void *arg;
-} *Task;
-static void *enter_task(void *opaque) {
-  Task task = opaque;
-  task->fn(task->arg);
+} *OsThread;
+static void *enter_os_thread(void *opaque) {
+  OsThread t = opaque;
+  t->fn(t->arg);
   return NULL;
 }
-static Task start_task(void (*fn)(void *), void *arg) {
-  Task task = malloc(sizeof *task);
-  if (!task)
+static OsThread start_os_thread(void (*fn)(void *), void *arg) {
+  OsThread t = malloc(sizeof *t);
+  if (!t)
     abort();
-  task->fn = fn;
-  task->arg = arg;
-  // The macOS default of 512 KB is too small for deeply recursive tests.
+  t->fn = fn;
+  t->arg = arg;
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, 8 << 20))
     abort();
 #ifdef __APPLE__
   pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
 #endif
-  if (pthread_create(&task->thread, &attr, enter_task, task))
+  if (pthread_create(&t->thread, &attr, enter_os_thread, t))
     abort();
   pthread_attr_destroy(&attr);
+  return t;
+}
+static void wait_os_thread(OsThread t) {
+  if (pthread_join(t->thread, NULL))
+    abort();
+  free(t);
+}
+
+// Persistent C-only thread pool for JavaScriptCore. JSC can suspend and scan
+// VM threads between runs, while Blood workers enter Go and switch stacks.
+// Keeping these threads alive avoids per-file pthread_create and 8 MiB stack
+// allocation overhead while guaranteeing they never enter Go.
+typedef struct TaskNode {
+  void (*fn)(void *);
+  void *arg;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  bool done;
+  struct TaskNode *next;
+} *Task;
+
+static pthread_mutex_t vm_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vm_pool_cv = PTHREAD_COND_INITIALIZER;
+static Task vm_pool_head, vm_pool_tail;
+static size_t vm_pool_idle;
+
+static void *vm_pool_worker(void *opaque) {
+  (void)opaque;
+  for (;;) {
+    pthread_mutex_lock(&vm_pool_mu);
+    vm_pool_idle++;
+    while (!vm_pool_head)
+      pthread_cond_wait(&vm_pool_cv, &vm_pool_mu);
+    vm_pool_idle--;
+    Task task = vm_pool_head;
+    vm_pool_head = task->next;
+    if (!vm_pool_head)
+      vm_pool_tail = NULL;
+    pthread_mutex_unlock(&vm_pool_mu);
+
+    task->fn(task->arg);
+
+    pthread_mutex_lock(&task->mu);
+    task->done = true;
+    pthread_cond_signal(&task->cv);
+    pthread_mutex_unlock(&task->mu);
+  }
+  return NULL;
+}
+
+static void submit_vm_task(Task task) {
+  task->done = false;
+  task->next = NULL;
+  pthread_mutex_lock(&vm_pool_mu);
+  if (vm_pool_tail)
+    vm_pool_tail->next = task;
+  else
+    vm_pool_head = task;
+  vm_pool_tail = task;
+  bool need_thread = (vm_pool_idle == 0);
+  if (!need_thread)
+    pthread_cond_signal(&vm_pool_cv);
+  pthread_mutex_unlock(&vm_pool_mu);
+
+  if (need_thread) {
+    // The macOS default of 512 KB is too small for deeply recursive tests.
+    pthread_t thread;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, 8 << 20) ||
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED))
+      abort();
+#ifdef __APPLE__
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+#endif
+    if (pthread_create(&thread, &attr, vm_pool_worker, NULL))
+      abort();
+    pthread_attr_destroy(&attr);
+  }
+}
+
+static Task start_task(void (*fn)(void *), void *arg) {
+  Task task = malloc(sizeof *task);
+  if (!task)
+    abort();
+  task->fn = fn;
+  task->arg = arg;
+  pthread_mutex_init(&task->mu, NULL);
+  pthread_cond_init(&task->cv, NULL);
+  submit_vm_task(task);
   return task;
 }
+
 static void wait_task(Task task) {
-  if (pthread_join(task->thread, NULL))
-    abort();
+  pthread_mutex_lock(&task->mu);
+  while (!task->done)
+    pthread_cond_wait(&task->cv, &task->mu);
+  pthread_mutex_unlock(&task->mu);
+  pthread_cond_destroy(&task->cv);
+  pthread_mutex_destroy(&task->mu);
   free(task);
 }
 
-// JSC can suspend and scan VM threads between runs. Blood workers also
-// enter Go, which switches stacks. Only enter the VM from a separate thread.
 static void on_vm_thread(void (*fn)(void *), void *arg) {
-  wait_task(start_task(fn, arg));
+  struct TaskNode task;
+  task.fn = fn;
+  task.arg = arg;
+  pthread_mutex_init(&task.mu, NULL);
+  pthread_cond_init(&task.cv, NULL);
+  submit_vm_task(&task);
+  pthread_mutex_lock(&task.mu);
+  while (!task.done)
+    pthread_cond_wait(&task.cv, &task.mu);
+  pthread_mutex_unlock(&task.mu);
+  pthread_cond_destroy(&task.cv);
+  pthread_mutex_destroy(&task.mu);
 }
 
 #include "node.h"
@@ -99,6 +201,30 @@ typedef struct {
   char *text;
 } File;
 
+static pthread_once_t strings_once = PTHREAD_ONCE_INIT;
+static JSStringRef s_runtime;
+static JSStringRef s_handle_rejection;
+static JSStringRef s_tick;
+static JSStringRef s_report;
+static JSStringRef s_factory_args[2];
+static JSStringRef s_host_args[9];
+static pthread_mutex_t lib_strings_mu = PTHREAD_MUTEX_INITIALIZER;
+static JSStringRef s_libraries[sizeof bt_libraries / sizeof *bt_libraries];
+
+static void init_strings(void) {
+  s_runtime = JSStringCreateWithUTF8CString(bt_runtime);
+  s_handle_rejection = JSStringCreateWithUTF8CString("handleRejection");
+  s_tick = JSStringCreateWithUTF8CString("tick");
+  s_report = JSStringCreateWithUTF8CString("report");
+  s_factory_args[0] = JSStringCreateWithUTF8CString("api");
+  s_factory_args[1] = JSStringCreateWithUTF8CString("console");
+  const char *args[9] = {"librarySource", "fsCall", "cryptoCall", "hostTime",
+                         "systemCall", "binaryCall", "heapCall", "beginCallback",
+                         "sharpBinding"};
+  for (size_t i = 0; i < 9; i++)
+    s_host_args[i] = JSStringCreateWithUTF8CString(args[i]);
+}
+
 static _Thread_local File *running_file;
 static _Thread_local int rejected;
 static JSValueRef unhandled(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
@@ -106,10 +232,8 @@ static JSValueRef unhandled(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                             JSValueRef *error) {
   File *f = running_file;
   if (f && f->ctx == ctx && argc == 2) {
-    JSStringRef key = JSStringCreateWithUTF8CString("handleRejection");
     JSValueRef exception = NULL;
-    JSValueRef handler = JSObjectGetProperty(ctx, f->run, key, &exception);
-    JSStringRelease(key);
+    JSValueRef handler = JSObjectGetProperty(ctx, f->run, s_handle_rejection, &exception);
     if (!exception && handler && JSValueIsObject(ctx, handler) &&
         JSObjectIsFunction(ctx, (JSObjectRef)handler)) {
       JSValueRef handled = JSObjectCallAsFunction(
@@ -195,6 +319,9 @@ static bool should_terminate(JSContextRef ctx, void *data) {
   return false;
 }
 
+#define MAX_WORKERS 16
+static size_t worker_limit = 8;
+
 static pthread_once_t options_once = PTHREAD_ONCE_INIT;
 static void set_options(void) {
   clock_gettime(CLOCK_MONOTONIC, &perf_start);
@@ -204,6 +331,12 @@ static void set_options(void) {
   setenv("JSC_usePollingTraps", "1", 1);
   // The default for embedders collects garbage from the first megabyte on.
   setenv("JSC_smallHeapSize", "67108864", 0);
+  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  if (cpus < 4)
+    cpus = 4;
+  if (cpus > MAX_WORKERS)
+    cpus = MAX_WORKERS;
+  worker_limit = (size_t)cpus;
 }
 
 static File *new_file(void) {
@@ -232,9 +365,20 @@ __attribute__((constructor)) static void prepare_native(int argc, char **argv) {
       hybrid = true;
     else if (!strcmp(arg, "--no-isolate"))
       shared = true;
-    else if (!strcmp(arg, "-t") || !strcmp(arg, "--filter")) {
+    else if (!strcmp(arg, "--framework") || !strcmp(arg, "--config") ||
+             !strcmp(arg, "--rstest-config") || !strcmp(arg, "--vitest-project")) {
       if (++i == argc)
         return;
+      native = true;
+    } else if (!strncmp(arg, "--framework=", 12) || !strncmp(arg, "--config=", 9) ||
+               !strncmp(arg, "--rstest-config=", 16) ||
+               !strncmp(arg, "--vitest-project=", 17)) {
+      native = true;
+    } else if (!strcmp(arg, "-t") || !strcmp(arg, "--filter") ||
+               !strcmp(arg, "--mode")) {
+      if (++i == argc)
+        return;
+    } else if (!strncmp(arg, "--mode=", 7)) {
     } else if (*arg == '-' && strcmp(arg, "--json") && strcmp(arg, "--serial"))
       return;
   }
@@ -524,19 +668,6 @@ static JSStringRef string(const char *p, size_t n) {
   return str;
 }
 
-static JSObjectRef function(JSContextRef ctx, JSStringRef code, JSStringRef url,
-                            size_t n, const char **args, JSValueRef *err) {
-  // Both callers pass a small, fixed list. Bootstrap needs one key per
-  // host function, which is more than the two parameters of a module.
-  JSStringRef keys[n ? n : 1];
-  for (size_t i = 0; i < n; i++)
-    keys[i] = JSStringCreateWithUTF8CString(args[i]);
-  JSObjectRef fn = JSObjectMakeFunction(ctx, NULL, n, keys, code, url, 1, err);
-  for (size_t i = 0; i < n; i++)
-    JSStringRelease(keys[i]);
-  return fn;
-}
-
 // The VMs of a process share the source of implicit class constructors. JSC
 // can crash if several VMs compile their first class at the same time.
 static _Thread_local JSGlobalContextRef first;
@@ -579,10 +710,18 @@ static JSValueRef library_source(JSContextRef ctx, JSObjectRef fn,
   double index = JSValueToNumber(ctx, args[0], error);
   if (!(index >= 0 && index < sizeof bt_libraries / sizeof *bt_libraries))
     return JSValueMakeUndefined(ctx);
-  JSStringRef code = JSStringCreateWithUTF8CString(bt_libraries[(size_t)index]);
-  JSValueRef result = JSValueMakeString(ctx, code);
-  JSStringRelease(code);
-  return result;
+  size_t i = (size_t)index;
+  JSStringRef code = __atomic_load_n(&s_libraries[i], __ATOMIC_ACQUIRE);
+  if (!code) {
+    pthread_mutex_lock(&lib_strings_mu);
+    code = s_libraries[i];
+    if (!code) {
+      code = JSStringCreateWithUTF8CString(bt_libraries[i]);
+      __atomic_store_n(&s_libraries[i], code, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&lib_strings_mu);
+  }
+  return JSValueMakeString(ctx, code);
 }
 
 static JSGlobalContextRef new_context(JSContextGroupRef group) {
@@ -683,15 +822,13 @@ static JSValueRef sharp_binding(JSContextRef ctx, JSObjectRef fn,
 }
 
 static void bootstrap(File *f, JSContextGroupRef group) {
+  pthread_once(&strings_once, init_strings);
   JSValueRef err = NULL;
   JSGlobalContextRef ctx = f->ctx = new_context(group);
   if (!f->run) {
-    JSStringRef code = JSStringCreateWithUTF8CString(bt_runtime);
-    const char *args[] = {"librarySource", "fsCall", "cryptoCall", "hostTime",
-                          "systemCall", "binaryCall", "heapCall", "beginCallback",
-                          "sharpBinding"};
-    const size_t count = sizeof args / sizeof *args;
-    JSObjectRef initialize = function(ctx, code, NULL, count, args, &err);
+    const size_t count = sizeof s_host_args / sizeof *s_host_args;
+    JSObjectRef initialize =
+        JSObjectMakeFunction(ctx, NULL, count, s_host_args, s_runtime, NULL, 1, &err);
     if (initialize) {
       JSValueRef host[] = {
           JSObjectMakeFunctionWithCallback(ctx, NULL, library_source),
@@ -705,14 +842,13 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           getenv("BLOODTEST_SHARP_BRIDGE")
               ? JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding)
               : JSValueMakeUndefined(ctx)};
-      _Static_assert(sizeof host / sizeof *host == sizeof args / sizeof *args,
+      _Static_assert(sizeof host / sizeof *host == sizeof s_host_args / sizeof *s_host_args,
                      "Host argument count must match the runtime bootstrap");
       JSValueRef fn =
           JSObjectCallAsFunction(ctx, initialize, NULL, count, host, &err);
       if (fn && JSValueIsObject(ctx, fn))
         f->run = (JSObjectRef)fn;
     }
-    JSStringRelease(code);
     if (!f->run)
       return;
     JSValueProtect(ctx, f->run);
@@ -737,9 +873,7 @@ static void boot(void *opaque) { bootstrap(opaque, NULL); }
 static int64_t drain_timers(File *f, JSObjectRef state) {
   JSContextRef ctx = f->ctx;
   JSValueRef err = NULL;
-  JSStringRef key = JSStringCreateWithUTF8CString("tick");
-  JSValueRef tick = JSObjectGetProperty(ctx, state, key, &err);
-  JSStringRelease(key);
+  JSValueRef tick = JSObjectGetProperty(ctx, state, s_tick, &err);
   if (err)
     return result(f, err, 1);
   if (!tick || !JSValueIsObject(ctx, tick))
@@ -799,7 +933,7 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
     if (!p->error) {
       p->track = f->async_hooks;
       p->bun = f->bun_modules;
-      wait_task(start_task(compile_deferred, m));
+      wait_os_thread(start_os_thread(compile_deferred, m));
       --f->deferred;
     }
     if (p->error) {
@@ -813,8 +947,8 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
   JSStringRef code = f->bun_modules && m->bun_linked ? m->bun_linked : m->source;
   if (f->async_hooks && m->lowered)
     code = m->lowered;
-  JSObjectRef fn = function(f->ctx, code, m->url, 2,
-                            (const char *[]){"api", "console"}, err);
+  JSObjectRef fn =
+      JSObjectMakeFunction(f->ctx, NULL, 2, s_factory_args, code, m->url, 1, err);
   if (!fn || *err)
     return NULL;
   // Root the function in the protected, private table before retaining
@@ -895,9 +1029,7 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   if (failed)
     return failed;
   // Promise jobs drain at the outermost JSC API boundary.
-  JSStringRef key = JSStringCreateWithUTF8CString("report");
-  JSValueRef report = JSObjectGetProperty(ctx, (JSObjectRef)state, key, &err);
-  JSStringRelease(key);
+  JSValueRef report = JSObjectGetProperty(ctx, (JSObjectRef)state, s_report, &err);
   if (!report || !JSValueIsString(ctx, report))
     return error(
         f, "Promise did not settle. No pending timers.");
@@ -922,7 +1054,7 @@ typedef struct {
   JSContextGroupRef group;
   unsigned uses;
 } Worker;
-static Worker workers[8];
+static Worker workers[MAX_WORKERS];
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
 
@@ -930,7 +1062,7 @@ static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
 // file must not block a sibling while another slot is available. The lock
 // protects reservations only, never creation, execution or collection.
 static Worker *acquire_worker(bool related) {
-  size_t count = related ? 4 : sizeof workers / sizeof *workers;
+  size_t count = related ? (worker_limit < 8 ? worker_limit : 8) : worker_limit;
   pthread_mutex_lock(&pool_lock);
   for (;;) {
     for (size_t i = 0; i < count; i++) {
@@ -967,7 +1099,7 @@ static void run_js(void *opaque) {
     release(f);
     // Released realms can stay alive until the VM's next collection.
     // Bound retention and immediately retire any interrupted VM.
-    if (run->result <= 0 || ++worker->uses == 8) {
+    if (run->result <= 0 || ++worker->uses == 16) {
       JSContextGroupRelease(worker->group);
       worker->group = NULL;
       worker->uses = 0;

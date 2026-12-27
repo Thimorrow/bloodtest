@@ -1085,6 +1085,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       bun ??= createBunTest(api, mocks, {
         hostTime, equal, show, Asymmetric, AssertionPromise, createBunExpect, createBunMocks,
         state, timerIds: state.timerIds, track, heapCall,
+        nextTick: (fn) => realNextTick(fn),
         url: urlModule, modules: bunModules,
         register(name, fn) {
           const previous = current.runnable;
@@ -1836,7 +1837,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           objectURLs?.clear();
           node?.runner?.reset();
         } finally {
-          mocks.restoreFileState();
+          try {
+            mocks.restoreFileState();
+          } finally {
+            bun?.restoreHost();
+          }
         }
       } catch (e) {
         report.failed++;
