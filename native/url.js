@@ -726,6 +726,30 @@ function createURLModule(loadIDNA, cwd, getBuffer) {
     return serialize(record);
   }
 
+  // Legacy url.parse for HTTP request targets. Keep the raw path (including
+  // dot segments) and accept relative targets and the OPTIONS asterisk.
+  function parseRequest(input, parseQueryString, slashesDenoteHost) {
+    if (typeof input !== "string") throw invalidType("url", "of type string");
+    if (parseQueryString || slashesDenoteHost)
+      throw TypeError("Unsupported url.parse options");
+    const href = input.trim();
+    const [, authority, rawPath, search = null, hash = null] =
+      /^(https?:\/\/[^/?#]*)?([^?#]*)(\?[^#]*)?(#[\s\S]*)?$/i.exec(href);
+    const url = authority ? new URL(authority) : null;
+    const pathname = rawPath || (url ? "/" : null);
+    return {
+      protocol: url?.protocol ?? null,
+      slashes: url ? true : null,
+      auth: url?.username || url?.password
+        ? decodeURIComponent(url.username + (url.password ? ":" + url.password : "")) : null,
+      host: url?.host ?? null,
+      port: url?.port || null,
+      hostname: url?.hostname.replace(/^\[|\]$/g, "") ?? null,
+      hash, search, query: search === null ? null : search.slice(1),
+      pathname, path: (pathname || "") + (search || "") || null, href,
+    };
+  }
+
   function urlToHttpOptions(url) {
     if (!url || typeof url !== "object" || Array.isArray(url))
       throw invalidType("url", "of type object");
@@ -827,6 +851,7 @@ function createURLModule(loadIDNA, cwd, getBuffer) {
     domainToASCII,
     domainToUnicode,
     format,
+    parse: parseRequest,
     urlToHttpOptions,
   };
 }

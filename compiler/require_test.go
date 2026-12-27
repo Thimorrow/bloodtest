@@ -23,7 +23,7 @@ func TestRequireModuleEdges(t *testing.T) {
 			t.Errorf("missing %s in %s", call, got.code)
 		}
 	}
-	if got := transform("x.js", `require("dual");require.resolve("dual")`); got.ok || !strings.Contains(got.info, "Unsupported import: dual") {
+	if got := transform("x.js", `require("dual");require.resolve("dual")`); !got.ok || got.info != `["\u0000dual (require)","\u0000\u0000Rdual"]` {
 		t.Errorf("unexpected resolution: %+v", got)
 	}
 }

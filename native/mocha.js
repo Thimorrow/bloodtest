@@ -9,6 +9,7 @@ function createMocha({
   diagnostic,
   filter,
   now,
+  begin,
   state,
   schedule,
   cancel,
@@ -361,7 +362,10 @@ function createMocha({
     async function perform(item) {
       const ctx = item.ctx;
       ctx.test = ctx._runnable = item;
-      const start = now();
+      // Leave the host limit a second behind, so Mocha reports its own timeout.
+      const extend = () => begin(item.timeout() + 1000);
+      item._reset = extend;
+      const start = extend();
       let timer,
         expired = false;
       function timeout() {
@@ -384,6 +388,7 @@ function createMocha({
           };
           item._reset = () => {
             cancel(timer);
+            extend();
             if (item.timeout())
               timer = schedule(() => {
                 expired = true;

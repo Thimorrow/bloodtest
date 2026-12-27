@@ -81,9 +81,22 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 
 For [Jest projects](docs/jest.md), use `bloodtest --framework jest --json` to discover files, read supported configuration options and run setup modules.
 
+### Individual Jest and Vitest results
+
+Run `./bloodtest --native --json --test-ids path/to/tests` to include a
+`tests` array. Each entry has a `file`, a `titles` array from outer suite
+to leaf, and a `status` of `passed`, `failed` or `skipped`. Named Vitest
+projects also report `project`. Repeated titles appear once per registration.
+Keep their occurrence order when comparing results. A load or suite failure
+may have no corresponding test, so always check the exit code and errors.
+
+Use this option for a single isolated JSC run. Watch, stdin, shared globals,
+other adapters and other engines are unsupported. For configured projects,
+use `--framework vitest` or `--framework jest` with `--json --test-ids`.
+
 ### Vitest configuration in the native runner
 
-Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment. The report shows `"engine":"blood"`. No Node or Vitest process is started.
+Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment unless the configuration sets [`test.isolate: false`](docs/vitest.md#configuration-and-discovery). The report shows `"engine":"blood"`. No Node or Vitest process is started.
 
 The configured loader supports multiple test projects, setup files, aliases, environment files, assets, CSS module class names and `import.meta.glob`. It can render Svelte 5 components with the project's installed compiler and jsdom. See [Native Vitest](docs/vitest.md) for a runnable example, file-level environments, module mocks, watch behavior and limits.
 
@@ -107,7 +120,7 @@ The configured loader supports multiple test projects, setup files, aliases, env
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
 | `--config PATH` | Apply a static Vitest configuration in the isolated native runner. |
 
-In native `--watch` and `--stdin` sessions, Bloodtest prepares one clean JavaScriptCore environment while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for that environment to be ready. Only `--hot` keeps a file's globals between runs.
+In native `--watch` and `--stdin` sessions, Bloodtest prepares up to four clean JavaScriptCore environments while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for them to be ready. Only `--hot` keeps a file's globals between runs.
 
 Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates, coverage and global setup.
 
@@ -128,7 +141,14 @@ With `bun:test` imports or the Bun globals preset, both engines treat two distin
 | Mocha | BDD and TDD imports and globals, `done`, suite and test hooks, context, timeouts, retries and pending tests. |
 | AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration, steps, hooks, timeouts and pending timer checks. Deno permission changes, AVA workers and remote imports are unsupported. |
 
-Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with a five-second queue limit, text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers, `EventTarget`, custom and message events, and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter includes SHA digests, HMAC-SHA256, byte comparisons, random bytes and UUIDs. The Web Crypto subset includes `getRandomValues`, `randomUUID` and `subtle.digest`.
+Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with per-test queue deadlines for framework adapters (and a five-second default guard), text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers, `EventTarget`, custom and message events, and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter includes MD5 and SHA digests, HMAC-SHA256, byte comparisons, random bytes and UUIDs. The Web Crypto subset includes `getRandomValues`, `randomUUID` and `subtle.digest`.
+
+The native Node adapter supports the legacy punycode codec and a subset of
+`node:vm`. Use `createContext`, `isContext`, `runInContext` and
+`runInNewContext` for values from a separate JavaScriptCore global context.
+Use trusted code only. Contexts share the file's VM. Script objects,
+per-call timeouts and top-level `var` or function declarations in evaluated
+code are unsupported. Use `let`, `const` or assignments.
 
 The Node adapter also handles `EventEmitter`, `process.nextTick`, in-memory readable and writable streams, transforms, pipes, async iteration and the promise versions of `pipeline` and `finished`. It can convert between Node and web readable streams. Web writers, stream composition, `Readable.map` and `Readable.filter` are unsupported. Buffer operations include concatenation, comparison, UTF-8, UTF-16LE, Latin-1, ASCII, hex and base64. `node:string_decoder` and `Readable.setEncoding()` share an incremental decoder that preserves partial characters across chunks.
 

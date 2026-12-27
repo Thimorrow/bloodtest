@@ -385,7 +385,7 @@ class VitestConfig(unittest.TestCase):
             ("export default { test: { globalSetup: './setup.ts' } }", "test.globalSetup"),
             ("export default { test: { setupFiles: ['./setup.ts', './absent.ts'] } }", "./absent.ts"),
             ("export default { test: { projects: ['a'] } }", "test.projects"),
-            ("export default { test: { isolate: false } }", "test.isolate"),
+            ("export default { test: { isolate: process.argv.length } }", "test.isolate"),
             ("export default { test: ", "vitest.config.ts:1:"),
             ("console.log('config ran'); export default {}", "runs code"),
             ("", "no default export"),

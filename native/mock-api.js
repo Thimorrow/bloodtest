@@ -70,6 +70,8 @@ function createMockApi(Match, equal, UnsupportedComparison) {
         resetAllMocks,
         restoreAllMocks,
         ...(vitest && {
+          setConfig: (config) => load().setConfig(config),
+          resetConfig: () => mocks?.resetConfig(),
           useFakeTimers: (options) => timers().useFakeTimers(options),
           useRealTimers: () => timers().useRealTimers(),
           isFakeTimers: () => timers().isFakeTimers(),
@@ -292,6 +294,7 @@ function createMockApi(Match, equal, UnsupportedComparison) {
   return {
     load,
     timers,
+    get testTimeout() { return mocks?.testTimeout; },
     beginTimers(state) {
       // A detached real callback can install a clock after file cleanup.
       host?.fake?.useRealTimers();

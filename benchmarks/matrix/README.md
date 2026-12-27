@@ -1,0 +1,115 @@
+# Upstream compatibility
+
+The [generated matrix](RESULTS.md) records 23 pinned projects at
+[de9226e](https://github.com/Thimorrow/bloodtest/commit/de9226e656d96e27d3c3e3c370f43d2039a9f4f6).
+Eleven match every recorded selection, nine have a mix of results and three
+have no matching selection. A selection may be a single test file. These
+figures describe the sampled files and configurations, not the percentage
+of compatible JavaScript projects.
+
+## Second compatibility pass
+
+The [follow-up capture](followup/RESULTS.md) covers five groups on macOS
+ARM64. It is separate from the original 23-project inventory. No timings
+were taken for these changes. Counts include matching skips and cover
+complete files. The two Yup modes overlap.
+
+| Selection | First candidate | Second candidate |
+| --- | ---: | ---: |
+| Hono, derived Vitest config | 2,068 | 2,238 |
+| Immer, upstream config | 484 | 575 |
+| Zustand, derived Node config | 94 | 112 |
+| Yup, async | 278 | 344 |
+| Yup, sync | 281 | 347 |
+
+Hono now agrees on 22 files with 82 skips. Its three remaining blocked files
+cover 362 cases. The trie mutation still produced 172 matching failures.
+Immer's large base suite now executes but still has failing assertions.
+Zustand's jsdom setup still needs `require.resolve`. Yup now runs its own
+project definitions instead of the earlier setup-file substitution. The
+remaining title mismatches and date parsing failure count against parity.
+The DOM Testing Library selection uses its original tr46 dependency. Its
+snapshot serializer still blocks the original setup. The p-map suite gets
+past `node:vm` but hits the five-second timer limit.
+
+Run `python3.13 benchmarks/matrix/verify_ids.py` after preparing the two
+[upstream selections](../public/real/README.md). The second candidate matched
+259 JavaScript Algorithms and 296 Zod titles, including repeated occurrences
+and outcomes. Zod uses direct JSC. Both failure and repair controls also
+matched the reference. The earlier timed captures remain unchanged.
+
+## First compatibility pass
+
+[Hono and Express before](backend/results.json) and [after](backend/candidate.json)
+use the same harness on macOS ARM64. The candidate adds Vitest context skips,
+parent suite metadata and the instanceOf matcher. The Hono harness uses a
+derived Vitest configuration on both sides, with the original source and tests.
+
+| Hono selection | Baseline | Candidate |
+| --- | ---: | ---: |
+| Files with matching results | 11 | 18 |
+| Passed tests in those files | 462 | 1,986 |
+| Skips in those files | 0 | 82 |
+| Cases in blocked files | 2,033 | 427 |
+| Cases in files with a mismatch | 105 | 105 |
+
+The candidate reproduced 172 failing IDs after changing trie node ordering.
+Both runners returned to green on repair. Express stayed at 20 matching and
+106 blocked cases. The candidate was also checked against the Graph and Zod
+[failure controls](../public/real/controls.jsonl). Other rows and all
+[timings](../public/real/RESULTS.md) describe the baseline.
+
+## Reading the evidence
+
+- **Match** covers the row's setup. Direct JSC, derived configurations and
+  adapted dependencies are separate from running the original configuration.
+  In particular, both DOM projects remain blocked with upstream setup.
+- **Blocked** records an unsupported prerequisite or configuration.
+  **Mismatch** includes differences in titles, collection or outcomes.
+  A file with one difference can put every test in that file in this group.
+- Counts overlap across modes. In particular, Yup sync and async are one
+  project. Do not sum table rows. Configured and direct runs can cover the
+  same files. Inspect the linked JSON for the exact selection.
+- Native JSON reports counts and errors. The individual harnesses use
+  additional hooks, title filters or controlled failures to identify cases.
+  These probes are separate from performance measurements. The two
+  [upstream selections](../public/real/README.md) use title-filter checks
+  and aggregate timed results. No identity guarantee applies to each timed run.
+- The upstream and utils captures ran on macOS ARM64. The other project
+  groups ran on Linux x86-64. Backend results were reproduced on both.
+  Sources are pinned by archive hash. Dependency resolution varies by group,
+  including frozen locks and explicit package versions without a complete
+  transitive lock. Check the group's run.py before comparing new captures.
+
+## Reproduce
+
+From the repository root, render the checked-in evidence offline with Python 3.13.
+
+```sh
+python3.13 benchmarks/matrix/report.py --expect-projects 23 > benchmarks/matrix/RESULTS.md
+python3.13 benchmarks/matrix/test_report.py
+python3.13 benchmarks/matrix/upstream/rows.py
+```
+
+For a new comparison, build Bloodtest first with the [repository prerequisites](../../README.md#run-the-examples).
+Use a disposable checkout without credentials. Runs download dependencies
+and execute upstream code. Select the affected groups and a new output directory.
+The command copies the executable once and records its hash, Node version,
+platform and individual group exits. Each run keeps its own JSON and Markdown.
+
+```sh
+python3.13 benchmarks/matrix/capture.py build/check backend state
+python3.13 benchmarks/matrix/capture.py build/all async backend dates dom parsing schema state strings utils
+```
+
+Use `--binary /path/to/bloodtest` for another build. Exit 0 requires all
+selected rows to match. Exit 1 can indicate a completed report with gaps.
+A missing RESULTS.md means the capture was incomplete. Individual run.py
+scripts write to their own group by default, including checked-in results.
+Use capture.py to preserve those files.
+
+The [benchmark guide](../public/real/README.md) describes the separate
+preparation for JavaScript Algorithms and Zod. After that run, use
+`python3.13 benchmarks/matrix/upstream/rows.py build/real` to regenerate
+those rows and `build/real/env/bin/python benchmarks/matrix/test_controls.py`
+to check that the verifier rejects duplicated or misattributed cases.

@@ -1,6 +1,6 @@
 // EventEmitter and the helpers it shares with node:stream. Listeners run
 // synchronously. The runtime supplies nextTick for deferred work.
-function createEvents(warn, nextTick) {
+function createEvents(warn, nextTick, eventTargetListeners) {
   const resolved = Promise.resolve();
   const then = Promise.prototype.then;
   function microtask(fn) {
@@ -503,8 +503,11 @@ function createEvents(warn, nextTick) {
     if (typeof emitter?.on !== "function")
       throw invalidType("emitter", "an instance of EventEmitter", emitter);
   }
-  // The web AbortSignal keeps its listeners private. Reject an EventTarget
-  // here rather than report that it has no listeners.
+  const targetLimits = new WeakMap();
+  function checkLimitEmitter(emitter, method) {
+    if (typeof emitter?.on !== "function" || typeof emitter[method] !== "function")
+      throw invalidType("emitter", "an instance of EventEmitter or EventTarget", emitter);
+  }
   Object.assign(EventEmitter, {
     addAbortListener(signal, listener) {
       if (signal === undefined)
@@ -520,14 +523,20 @@ function createEvents(warn, nextTick) {
     once,
     on,
     getEventListeners(emitter, type) {
+      if (emitter instanceof EventTarget)
+        return eventTargetListeners ? eventTargetListeners(emitter, type) : [];
       checkEmitter(emitter);
       return emitter.listeners(type);
     },
     getMaxListeners(emitter) {
-      checkEmitter(emitter);
+      if (emitter instanceof EventTarget)
+        return targetLimits.get(emitter) ?? defaultMaxListeners;
+      checkLimitEmitter(emitter, "getMaxListeners");
       return emitter.getMaxListeners();
     },
     listenerCount(emitter, type) {
+      if (emitter instanceof EventTarget)
+        return eventTargetListeners ? eventTargetListeners(emitter, type).length : 0;
       checkEmitter(emitter);
       return emitter.listenerCount(type);
     },
@@ -535,7 +544,11 @@ function createEvents(warn, nextTick) {
       checkLimit(n, "setMaxListeners");
       if (!emitters.length) defaultMaxListeners = n;
       for (const emitter of emitters) {
-        checkEmitter(emitter);
+        if (emitter instanceof EventTarget) {
+          targetLimits.set(emitter, n);
+          continue;
+        }
+        checkLimitEmitter(emitter, "setMaxListeners");
         emitter.setMaxListeners(n);
       }
     },

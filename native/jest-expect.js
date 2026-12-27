@@ -1,7 +1,7 @@
 // Each file owns its matchers. Never patch the shared Match prototype:
 // in a reused VM a different file may import another framework.
 function createJestExpect(base, host, guard) {
-  const { equal, Asymmetric, show, track, getPath } = host;
+  const { equal, Asymmetric, show, track, getPath, matcherUtils: utils } = host;
   const samples = new WeakMap();
   const snapshotMethods = new Set([
     "toMatchSnapshot",
@@ -10,8 +10,11 @@ function createJestExpect(base, host, guard) {
     "toThrowErrorMatchingInlineSnapshot",
   ]);
   let snapshots;
+  const serializers = [];
   function snapshotFile() {
-    return (snapshots ??= host.createJestSnapshots(host, samples, mismatch));
+    return (snapshots ??= host.createJestSnapshots(
+      host, samples, mismatch, serializers,
+    ));
   }
   // test.failing is deliberately conservative. Invert verified assertion
   // mismatches only. Missing APIs, malformed snapshots, timeouts and host
@@ -95,13 +98,6 @@ function createJestExpect(base, host, guard) {
     if (args.length) throw TypeError("expect.hasAssertions takes no arguments");
     state.isExpectingAssertions = true;
   }
-  const utils = {
-    printReceived: show,
-    printExpected: show,
-    stringify: show,
-    matcherHint: (name, received = "received", expected = "expected") =>
-      "expect(" + received + ")." + name + "(" + expected + ")",
-  };
   function context(isNot, promise) {
     return {
       ...state,
@@ -264,6 +260,9 @@ function createJestExpect(base, host, guard) {
     assertions,
     hasAssertions,
     extend,
+    addSnapshotSerializer(plugin) {
+      serializers.unshift(host.checkSerializer(plugin));
+    },
     getState: () => state,
     setState: (extra) => {
       Object.assign(state, extra);

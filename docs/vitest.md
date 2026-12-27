@@ -69,6 +69,7 @@ The native reader understands declarative configuration, local imports, object s
 - A configuration can read local UTF-8 data with `readFileSync`, check `existsSync` and use `JSON.parse` without a reviver. Watch mode tracks these files, including values captured by plugin hooks. Helpers can validate a string with a regular expression or a fixed set of strings and throw an error with a literal message. Arbitrary configuration scripts remain unsupported.
 - Use `--vitest-project NAME` to select projects by name. It implies native Vitest discovery and works with `--config`. Matches are case-insensitive. Repeat the flag to select several names, use `*` for any text and prefix exclusions with `!`. For example, `bloodtest --config . --vitest-project 'web*' --vitest-project '!web-e2e'` selects web projects except web-e2e. Exclusions take precedence. A container name includes all its children. To select a single child, use its full label, such as `'app (unit)'`. An empty selection fails. Without this flag all projects are checked, including any that need a real browser.
 - Setup files execute in order in each fresh test environment. Imported test APIs work without globals. Set `test.globals` to expose them globally. Test and hook timeouts remain subject to the native host's execution limits.
+- With `test.isolate: false`, a single run groups files into up to four VMs, or one with `--serial`, `fileParallelism: false` or a single worker. Files in a group share globals, imported modules and the jsdom document. As in Vitest, setup files run again before each test file. Unlike Vitest, stubbed globals, stubbed environment variables and fake timers are restored after each file. Files that need their own module graph, for example for `vi.mock` or a dynamic import, still run in separate VMs, and stderr reports how many. An endless loop fails every file in its group. Watch and stdin sessions isolate every file. The `vmThreads` and `vmForks` pools ignore the setting. `poolOptions` can override it for Vitest 3 and earlier.
 - Use `test.provide` for JSON values and import `inject` from `vitest` to read them in a test. Child projects inherit the parent's values and can override individual keys. Each file gets a fresh copy.
 - Set `test.expect.requireAssertions` to reject tests without an assertion, including tests declaring `expect.assertions(0)`. Focused tests and suites support `.only`, including nested groups and `.each`. Set `test.allowOnly` to `false` to reject focused runs before executing their callbacks.
 - Vite mode defaults to `test`. The loader reads `.env`, `.env.local` and their mode-specific variants from the configured `envDir`. Keep secrets outside `envPrefix` (normally `VITE_`). Values explicitly selected by `loadEnv`, `test.env` or `define` can also reach the tests. Runtime environment values are passed separately from compiled scripts.
@@ -113,6 +114,35 @@ A local object plugin can supply declarative `config`, `resolveId`, `load` and `
 The test can then use `import { label } from "virtual:label"`. Hooks may use local constants, conditionals, supported string operations, literal return values, and objects containing `code` and an optional `map`. The loader respects `enforce` order and the `serve` or `build` filter. Load and transform hooks can read local UTF-8 files with `readFileSync`, use `existsSync`, and declare watch inputs with `this.addWatchFile`. Their generated modules stay out of the disk cache.
 
 These hooks use the same restricted expression reader as the configuration. Stateful plugin APIs, arbitrary JavaScript effects, network requests and general Rollup plugin execution are outside this subset. An unsupported operation in an active hook fails the run.
+
+## Native assertions and parameterized tests
+
+`test.each` accepts arrays and tagged tables with a header and interpolated cells.
+Vitest 5 renders string fields such as `$method` without quotes. Older
+configured projects retain quoted fields. Use `--json --test-ids` to inspect
+each title and result, including repeated titles and runtime skips.
+
+The Vitest adapter compares enumerable properties of ordinary class instances
+with plain objects for `toEqual`. Use `toStrictEqual` when prototypes matter.
+Inline snapshots support ordinary functions, simple errors and maps. Mocks,
+aggregate errors and errors with a cause are outside this subset.
+
+Set `vi.setConfig({ testTimeout: 10000 })` before registering tests to override
+the file's default timeout. Explicit test and suite timeouts take precedence.
+`vi.resetConfig()` restores the default for later registrations. Other
+`vi.setConfig` keys are unsupported. Vite configuration can define direct
+`global.NAME` and `globalThis.NAME` properties as source replacements.
+They do not assign fields on the global object.
+
+## Conditional skips
+
+A native test or beforeEach hook can call `skip()`, `skip("reason")` or
+`skip(condition, "reason")` on its Vitest context. Passing false continues
+the test. A skip unwinds the callback and still runs cleanup. A cleanup error
+or an outstanding failed promise assertion fails the test. For nested suites,
+`task.suite` exposes the immediate parent with `name`, `type` and `suite`.
+Top-level tests have no parent suite. The Vitest expectation adapter also
+accepts `expect(value).instanceOf(Constructor)`.
 
 ## Boundaries
 

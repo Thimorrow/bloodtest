@@ -1,7 +1,7 @@
 // Jest-specific registration and lifetime. Keep the common scheduler, suite
 // tree, promise tracking, diagnostics and the file isolation policy intact.
 function createJest(api, host) {
-  const { validateCallback, hostTime, show } = host;
+  const { validateCallback, hostTime, show, begin } = host;
   const settings = host.settings ?? {};
   // Keep the host scheduler independent of jest.useFakeTimers().
   const schedule = globalThis.setTimeout,
@@ -84,8 +84,9 @@ function createJest(api, host) {
     validateCallback(fn, args.length + 1);
     if (ms !== undefined) duration(ms);
     return () => {
-      const start = hostTime(),
-        limit = ms ?? timeout;
+      const limit = ms ?? timeout;
+      // Leave the host limit a second behind, so Jest reports its own timeout.
+      const start = begin(limit + 1000);
       const expired = () =>
         Error(
           "Jest " + (hook ? "hook" : "test") + " timed out in " + limit + "ms",
@@ -385,6 +386,14 @@ function createJest(api, host) {
           if (key !== "jest") globalThis[key] = value;
       }
       if (settings.fakeTimers?.enableGlobally) spies.jest.useFakeTimers();
+      // addSnapshotSerializer prepends. Give the first configured plugin
+      // priority and let later setup files override the configured list.
+      for (let i = settings.snapshotSerializers?.length ?? 0; i > 0; i--) {
+        const serializer = load(settings.snapshotSerializers[i - 1]);
+        if (serializer.pending) await serializer.pending;
+        const mod = serializer.exports();
+        exports.expect.addSnapshotSerializer(mod?.default ?? mod);
+      }
       if (settings.setupFilesAfterEnv) await setup(settings.setupFilesAfterEnv);
       startTests();
     },

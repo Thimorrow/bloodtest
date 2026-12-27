@@ -152,7 +152,7 @@ function createWeb(getBlobs, getForms, abortTimer) {
     get reason() { return this.#reason; }
   }
 
-  let abortCleanups, dispatch;
+  let abortCleanups, dispatch, eventTargetListeners;
   function captureFlag(options) {
     return Boolean(typeof options === "object" ? options?.capture : options);
   }
@@ -202,6 +202,12 @@ function createWeb(getBlobs, getForms, abortTimer) {
       return dispatch(this, event, false);
     }
     static {
+      eventTargetListeners = (target, type) => {
+        if (!target || typeof target !== "object" || !(#listeners in target))
+          return [];
+        const entries = target.#listeners.get(String(type));
+        return entries ? [...entries].map((e) => e.callback) : [];
+      };
       dispatch = (target, event, trusted) => {
         const state = eventStateOf(event);
         if (state.current)
@@ -641,9 +647,15 @@ function createWeb(getBlobs, getForms, abortTimer) {
     if (!isObject(init)) throw TypeError("Expected an options object");
     return init;
   }
-  // Without a URL parser, accept only http(s) URLs that it would not change,
-  // except for adding the root path.
   function checkUrl(input) {
+    if (typeof URL !== "undefined") {
+      const parsed = new URL(input);
+      if (parsed.username || parsed.password)
+        throw TypeError("Request URL cannot contain credentials");
+      return parsed.href;
+    }
+    // Bare hosts without a URL parser accept only normalized http(s) URLs,
+    // except for adding the root path.
     const url = `${input}`;
     const [, origin, host, port, path, rest] =
       /^(https?:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*)(?::(\d+))?)(\/[\w.~!$&'()*+,;=:@%/[\]-]*)?((?:\?[\w.~!$&()*+,;=:@%/?[\]-]*)?(?:#[\w.~!$&'()*+,;=:@%/?[\]-]*)?)$/.exec(
@@ -679,9 +691,25 @@ function createWeb(getBlobs, getForms, abortTimer) {
       "only-if-cached",
     ],
     redirect: ["follow", "error", "manual"],
-    referrer: ["about:client"],
-    referrerPolicy: [""],
+    duplex: ["half"],
+    referrerPolicy: [
+      "",
+      "no-referrer",
+      "no-referrer-when-downgrade",
+      "same-origin",
+      "origin",
+      "strict-origin",
+      "origin-when-cross-origin",
+      "strict-origin-when-cross-origin",
+      "unsafe-url",
+    ],
   };
+  function parseReferrer(value) {
+    const text = `${value}`;
+    if (text === "" || text === "no-referrer") return "";
+    if (text === "about:client") return "about:client";
+    return checkUrl(text);
+  }
   class Request extends Body {
     #url;
     #method;
@@ -708,6 +736,10 @@ function createWeb(getBlobs, getForms, abortTimer) {
         keepalive: Boolean(
           init.keepalive === undefined ? from?.keepalive : init.keepalive,
         ),
+        referrer:
+          init.referrer === undefined
+            ? (from?.referrer ?? "about:client")
+            : parseReferrer(init.referrer),
       };
       for (const [key, values] of Object.entries(choices)) {
         options[key] =
@@ -743,7 +775,7 @@ function createWeb(getBlobs, getForms, abortTimer) {
       this.#signal = following;
     }
     static {
-      for (const key of [...Object.keys(choices), "integrity", "keepalive"])
+      for (const key of [...Object.keys(choices), "integrity", "keepalive", "referrer"])
         Object.defineProperty(Request.prototype, key, {
           configurable: true,
           enumerable: true,
@@ -837,5 +869,5 @@ function createWeb(getBlobs, getForms, abortTimer) {
       value: name,
       configurable: true,
     });
-  return classes;
+  return { ...classes, eventTargetListeners };
 }

@@ -101,14 +101,19 @@ function installTimers(state) {
     const id = enqueue(false, fn, delay, []);
     timers.get(id).abort = true;
   };
-  // Only Node modules need object handles, ref/unref and immediate jobs.
+  globalThis.setImmediate = (fn, ...args) => {
+    if (typeof fn !== "function") throw TypeError("Expected a timer callback");
+    return enqueue(false, fn, 0, args);
+  };
+  globalThis.clearImmediate = clearTimeout;
+  // Only Node modules need object handles and ref/unref.
   const original = {
     setTimeout, setInterval, clearTimeout, clearInterval,
     setImmediate: globalThis.setImmediate, clearImmediate: globalThis.clearImmediate,
   };
   state.nodeTimers = (capture) => createNodeTimers({
     original, schedule, capture, cancel: original.clearTimeout,
-    immediate: (fn) => enqueue(false, fn, 0, []),
+    immediate: original.setImmediate,
     reference(id, on) {
       const timer = timers?.get(id);
       if (timer) timer.unref = !on;

@@ -1,12 +1,38 @@
-// Compare Jest v1 snapshots in memory. A .snap file is data: only accept
-// the literal assignments written by Jest, never evaluate JS from disk.
+// Compare Jest and Vitest v1 snapshots in memory. A .snap file is data: only
+// accept the literal assignments they write, never evaluate JS from disk.
 function createJestSnapshots(
   { equal, Asymmetric, getFS, getPath, snapshotFormat },
   samples,
   mismatch,
+  serializers = [],
+  vitest = false,
 ) {
+  const label = vitest ? "Vitest" : "Jest";
   const format = snapshotFormat ?? {};
-  const pad = " ".repeat(format.indent ?? 2);
+  const color = { open: "", close: "" };
+  // Serializers receive the complete pretty-format configuration. The adapter
+  // owns the plugin list, newest first, so it outlives a single file.
+  const defaults = {
+    callToJSON: true,
+    colors: { comment: color, content: color, prop: color, tag: color, value: color },
+    compareKeys: undefined,
+    escapeRegex: format.escapeRegex !== false,
+    escapeString: Boolean(format.escapeString),
+    indent: " ".repeat(format.indent ?? 2),
+    maxDepth: Infinity,
+    maxWidth: Infinity,
+    min: false,
+    plugins: serializers,
+    printBasicPrototype: Boolean(format.printBasicPrototype),
+    printFunctionName: false,
+    spacingInner: "\n",
+    spacingOuter: "\n",
+  };
+  // print() cannot honor changes to these. Never ignore one silently.
+  const fixed = [
+    "callToJSON", "compareKeys", "maxDepth", "maxWidth", "min",
+    "printFunctionName", "spacingInner", "spacingOuter",
+  ];
   const counters = new Map();
   let snapshots;
   function read() {
@@ -24,16 +50,16 @@ function createJestSnapshots(
       return (snapshots = entries);
     const data = fs.readFileSync(file, "utf8").replace(/\r\n?/g, "\n");
     if (
-      !/^\/\/ Jest Snapshot v1, https:\/\/jestjs\.io\/docs\/snapshot-testing(?:\n|$)/.test(
+      !/^\/\/ (?:Jest Snapshot v1, https:\/\/(?:jestjs\.io\/docs\/snapshot-testing|goo\.gl\/fbAQLP)|Vitest Snapshot v1, https:\/\/vitest\.dev\/guide\/snapshot\.html)(?:\n|$)/.test(
         data,
       )
     )
-      throw Error("Invalid Jest snapshot header in " + file);
+      throw Error("Invalid " + label + " snapshot header in " + file);
     let at = data.indexOf("\n");
     if (at < 0) at = data.length;
     const tick = String.fromCharCode(96);
     function invalid() {
-      throw Error("Invalid Jest snapshot data at offset " + at + " in " + file);
+      throw Error("Invalid " + label + " snapshot data at offset " + at + " in " + file);
     }
     function space() {
       while (at < data.length && /\s/.test(data[at])) at++;
@@ -78,12 +104,15 @@ function createJestSnapshots(
     return (snapshots = entries);
   }
   function unsupported() {
-    throw TypeError("Unsupported Jest snapshot value or property matcher");
+    throw TypeError(
+      "Unsupported " + label + " snapshot value or property matcher",
+    );
   }
-  function dom(value, indent, parents) {
+  function dom(value, indent, parents, depth, config) {
     // Match real DOM instances only. A plain object with a nodeType
     // property is still ordinary application data.
-    const next = indent + pad;
+    const next = indent + config.indent;
+    const child = (v) => print(v, next, parents, depth + 1, config);
     const line = "\n" + next;
     const end = "\n" + indent;
     if (value.nodeType === 3 || value.nodeType === 8) {
@@ -96,22 +125,60 @@ function createJestSnapshots(
     let result = "<" + tag;
     const names = fragment ? [] : value.getAttributeNames().sort();
     for (const name of names)
-      result +=
-        line + name + "=" + print(value.getAttribute(name), next, parents);
+      result += line + name + "=" + child(value.getAttribute(name));
     if (!value.childNodes.length)
       return result + (names.length ? end : " ") + "/>";
     result += (names.length ? end : "") + ">";
     // Keep adjacent text nodes distinct. React can split interpolations
     // into separate nodes even when textContent is identical.
-    for (const child of value.childNodes)
-      result += line + print(child, next, parents);
+    for (const node of value.childNodes) result += line + child(node);
     return result + end + "</" + tag + ">";
   }
-  function print(value, indent = "", parents = new Set()) {
+  function serialize(plugin, value, indent, parents, depth, config) {
+    let text;
+    // pretty-format prefers the newer shape when a plugin has both.
+    if (plugin.serialize != null)
+      text = plugin.serialize(value, config, indent, depth, [...parents], printer);
+    else {
+      const next = indent + config.indent;
+      text = plugin.print(
+        value,
+        (v) => print(v, indent, parents, depth, config),
+        (lines) => next + lines.replace(/\n/g, "\n" + next),
+        {
+          edgeSpacing: config.spacingOuter,
+          min: config.min,
+          spacing: config.spacingInner,
+        },
+        config.colors,
+      );
+    }
+    if (typeof text !== "string")
+      throw TypeError(
+        "A snapshot serializer must return a string, got " + typeof text,
+      );
+    return text;
+  }
+  function printer(value, config, indent, depth, refs) {
+    for (const key of fixed)
+      if (config[key] !== defaults[key])
+        throw TypeError("Unsupported pretty-format option: " + key);
+    return print(value, indent, new Set(refs), depth, config);
+  }
+  function print(
+    value,
+    indent = "",
+    parents = new Set(),
+    depth = 0,
+    config = defaults,
+  ) {
+    for (const plugin of config.plugins)
+      if (plugin.test(value))
+        return serialize(plugin, value, indent, parents, depth, config);
     if (typeof value === "string")
       return (
         '"' +
-        (format.escapeString ? value.replace(/["\\]/g, "\\$&") : value) +
+        (config.escapeString ? value.replace(/["\\]/g, "\\$&") : value) +
         '"'
       );
     if (typeof value === "bigint") return value + "n";
@@ -126,7 +193,8 @@ function createJestSnapshots(
       if (name === "anything") return "Anything";
       if (name === "arrayOf")
         return (
-          (inverse ? "NotArrayOf " : "ArrayOf ") + print(arg, indent, parents)
+          (inverse ? "NotArrayOf " : "ArrayOf ") +
+          print(arg, indent, parents, depth, config)
         );
       if (name === "closeTo")
         return (
@@ -151,6 +219,8 @@ function createJestSnapshots(
           name === "stringMatching" ? new RegExp(arg) : arg,
           indent,
           parents,
+          depth,
+          config,
         )
       );
     }
@@ -159,13 +229,16 @@ function createJestSnapshots(
     if (value instanceof Error)
       return "[" + Error.prototype.toString.call(value) + "]";
     if (value instanceof RegExp)
-      return format.escapeRegex === false
+      return !config.escapeRegex
         ? String(value)
         : String(value).replace(/[$()*+.?[\\\]^{|}]/g, "\\$&");
     if (parents.has(value)) return "[Circular]";
     parents.add(value);
     try {
       if (typeof value === "function") {
+        // The label of a Vitest mock differs between major versions.
+        if (vitest && ("mock" in value || "_isMockFunction" in value))
+          unsupported();
         if (value._isMockFunction !== true) return "[Function]";
         const name = value.getMockName();
         const label =
@@ -178,11 +251,13 @@ function createJestSnapshots(
             { calls: value.mock.calls, results: value.mock.results },
             indent,
             parents,
+            depth,
+            config,
           )
         );
       }
-      const next = indent + pad;
-      const child = (v) => print(v, next, parents);
+      const next = indent + config.indent;
+      const child = (v) => print(v, next, parents, depth + 1, config);
       let open = "{",
         close = "}",
         rows;
@@ -190,7 +265,7 @@ function createJestSnapshots(
         globalThis.__bloodtest_jsdom__ &&
         typeof globalThis[name] === "function" &&
         value instanceof globalThis[name];
-      if (domType("Node")) return dom(value, indent, parents);
+      if (domType("Node")) return dom(value, indent, parents, depth, config);
       if (domType("NodeList") || domType("HTMLCollection")) {
         open = value.constructor.name + " [";
         close = "]";
@@ -215,7 +290,7 @@ function createJestSnapshots(
         (ArrayBuffer.isView(value) && !(value instanceof DataView))
       ) {
         open =
-          (Array.isArray(value) && !format.printBasicPrototype
+          (Array.isArray(value) && !config.printBasicPrototype
             ? ""
             : value.constructor.name + " ") + "[";
         close = "]";
@@ -229,7 +304,7 @@ function createJestSnapshots(
           typeof value.toJSON === "function"
         )
           unsupported();
-        if (format.printBasicPrototype) open = "Object {";
+        if (config.printBasicPrototype) open = "Object {";
         const keys = Object.keys(value).sort();
         for (const key of Object.getOwnPropertySymbols(value))
           if (Object.prototype.propertyIsEnumerable.call(value, key))
@@ -285,6 +360,19 @@ function createJestSnapshots(
     return copy;
   }
   function thrown(value, promise) {
+    // Vitest serializes the thrown value itself, Jest only its message.
+    if (vitest) {
+      if (typeof value !== "function") {
+        if (promise) return value;
+        throw TypeError("Expected a throwing function");
+      }
+      try {
+        value();
+      } catch (reason) {
+        return reason;
+      }
+      throw Error("Expected function to throw for snapshot");
+    }
     let error = value;
     if (!promise) {
       if (typeof value !== "function")
@@ -309,6 +397,11 @@ function createJestSnapshots(
     }
     return text;
   }
+  function increment(name) {
+    const count = (counters.get(name) ?? 0) + 1;
+    counters.set(name, count);
+    return count;
+  }
   function match(method, value, args, promise, state) {
     const inline = method.endsWith("InlineSnapshot");
     const error = method.startsWith("toThrow");
@@ -320,33 +413,44 @@ function createJestSnapshots(
       (text !== undefined && typeof text !== "string") ||
       (inline && text === undefined)
     )
-      throw TypeError("Expected a supplied Jest snapshot or a string hint");
+      throw TypeError(
+        "Expected a supplied " + label + " snapshot or a string hint",
+      );
     const title = state.currentTestName;
     if (typeof title !== "string")
       throw Error("Snapshots require a running test");
-    const fullName = !inline && text ? title + ": " + text : title;
-    const count = (counters.get(fullName) ?? 0) + 1;
-    counters.set(fullName, count);
+    const fullName =
+      !inline && text ? title + (vitest ? " > " : ": ") + text : title;
+    const count = increment(fullName);
     const key =
-      fullName.replaceAll("\r", "\\r").replaceAll("\n", "\\n") + " " + count;
+      (vitest
+        ? fullName.replace(/\r\n?/g, "\n")
+        : fullName.replaceAll("\r", "\\r").replaceAll("\n", "\\n")) +
+      " " +
+      count;
     if (props) {
       if (
         value === null ||
         typeof value !== "object" ||
         !equal(value, args[0], "subset")
       )
-        throw mismatch(Error("Jest snapshot properties do not match: " + key));
+        throw mismatch(
+          Error(label + " snapshot properties do not match: " + key),
+        );
       value = merge(value, args[0]);
     }
-    const expected = inline ? unindent(text) : read().get(key);
-    if (expected === undefined) throw Error("Missing Jest snapshot: " + key);
+    let expected = inline ? unindent(text) : read().get(key);
+    if (expected === undefined)
+      throw Error("Missing " + label + " snapshot: " + key);
     if (!inline) snapshots.delete(key);
     let actual = print(value).replace(/\r\n?/g, "\n");
     if (actual.includes("\n")) actual = "\n" + actual + "\n";
+    if (vitest) [actual, expected] = [actual.trim(), expected.trim()];
     if (actual !== expected)
       throw mismatch(
         Error(
-          "Jest snapshot mismatch: " +
+          label +
+            " snapshot mismatch: " +
             key +
             "\nExpected: " +
             expected +
@@ -357,10 +461,13 @@ function createJestSnapshots(
   }
   return {
     match,
+    increment,
     verify() {
       const entries = read();
       if (entries.size)
-        throw Error("Obsolete Jest snapshot: " + entries.keys().next().value);
+        throw Error(
+          "Obsolete " + label + " snapshot: " + entries.keys().next().value,
+        );
     },
   };
 }

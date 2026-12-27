@@ -166,6 +166,62 @@ class NativeVitest(unittest.TestCase):
                                  "rejects", "mock", "snapshot", "strict"):
                         self.assertTrue(any(f" > {name}: " in e for e in report["errors"]), report)
 
+    def test_suite_hierarchy_for_conditional_skip(self):
+        with TemporaryDirectory() as folder:
+            Path(folder, "case.test.js").write_text("""
+                import {test, expect, describe, beforeEach} from "vitest"
+                beforeEach(({task, skip}) => skip(task.suite?.name === "ignore"))
+                test("root", ({task}) => expect(task.suite).toBeUndefined())
+                describe("outer > title", () => {
+                    describe("ignore", () => test("skip", () => { throw Error("ran") }))
+                    describe("inner", () => test("run", ({task}) => {
+                        expect(task.suite.name).toBe("inner")
+                        expect(task.suite.suite.name).toBe("outer > title")
+                        expect(task.suite.suite.suite).toBeUndefined()
+                    }))
+                })
+            """)
+            [report] = self.run_native(folder)
+            self.assertEqual((report["passed"], report["failed"], report["skipped"]),
+                             (2, 0, 1), report)
+
+    def test_runtime_skip_and_instance_of(self):
+        with TemporaryDirectory() as folder:
+            Path(folder, "case.test.js").write_text("""
+                import {test, expect, beforeEach, afterEach} from "vitest"
+                let cleaned = 0, stale
+                beforeEach(({task, skip}) => { if (task.name === "setup") skip() })
+                afterEach(() => { cleaned++ })
+                test("setup", () => { throw Error("unreachable") })
+                test("async", async ({skip}) => {
+                    stale = skip
+                    await Promise.resolve()
+                    skip(true, "reason")
+                    throw Error("unreachable")
+                })
+                test("normal", ({skip}) => {
+                    skip(false)
+                    expect(cleaned).toBe(2)
+                    expect(stale).toThrow()
+                    expect(new TypeError()).instanceOf(Error)
+                    expect({}).not.instanceOf(Error)
+                })
+                test("bad instance", () => expect({}).instanceOf(Error))
+                test("bad cleanup", ({skip, onTestFinished}) => {
+                    onTestFinished(() => { throw Error("cleanup failed") })
+                    skip("reason")
+                })
+                test("unobserved", ({skip}) => {
+                    expect(Promise.resolve(1)).resolves.toBe(2)
+                    skip()
+                })
+            """)
+            [report] = self.run_native(folder)
+            self.assertEqual((report["passed"], report["failed"], report["skipped"]),
+                             (1, 3, 2), report)
+            for title in ("bad instance", "bad cleanup", "unobserved"):
+                self.assertTrue(any(" > " + title in e for e in report["errors"]), report)
+
     def test_strict_equality(self):
         with TemporaryDirectory() as folder:
             Path(folder, "case.test.js").write_text(EQUALITY)

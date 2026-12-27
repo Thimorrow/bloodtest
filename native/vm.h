@@ -1,0 +1,139 @@
+// Real global contexts for node:vm. A new context joins the file's VM, so its
+// values cross over without copying while keeping their own constructors.
+// JSC exports this SPI on macOS and in JavaScriptCoreGTK 4.1. Unlike
+// JSObjectSetPrivate, the collector traces the value.
+extern bool JSObjectSetPrivateProperty(JSContextRef, JSObjectRef, JSStringRef,
+                                       JSValueRef);
+extern JSValueRef JSObjectGetPrivateProperty(JSContextRef, JSObjectRef,
+                                             JSStringRef);
+
+static pthread_once_t realm_once = PTHREAD_ONCE_INIT;
+static JSClassRef realm_class;
+static JSStringRef s_sandbox, s_seal, s_fixed[3];
+
+// The three immutable globals always belong to the realm. The lookup is empty
+// until realm_call attaches the sandbox, and outside a run.
+static JSObjectRef realm_sandbox(JSContextRef ctx, JSObjectRef global,
+                                 JSStringRef name) {
+  if (!running_file)
+    return NULL;
+  for (size_t i = 0; name && i < 3; i++)
+    if (JSStringIsEqual(name, s_fixed[i]))
+      return NULL;
+  JSValueRef value = JSObjectGetPrivateProperty(ctx, global, s_sandbox);
+  return value && JSValueIsObject(ctx, value) ? (JSObjectRef)value : NULL;
+}
+
+static bool realm_has(JSContextRef ctx, JSObjectRef global, JSStringRef name) {
+  JSObjectRef sandbox = realm_sandbox(ctx, global, name);
+  return sandbox && JSObjectHasProperty(running_file->ctx, sandbox, name);
+}
+
+static JSValueRef realm_get(JSContextRef ctx, JSObjectRef global,
+                            JSStringRef name, JSValueRef *error) {
+  JSObjectRef sandbox = realm_sandbox(ctx, global, name);
+  if (!sandbox || !JSObjectHasProperty(running_file->ctx, sandbox, name))
+    return NULL;
+  return JSObjectGetProperty(running_file->ctx, sandbox, name, error);
+}
+
+static bool realm_set(JSContextRef ctx, JSObjectRef global, JSStringRef name,
+                      JSValueRef value, JSValueRef *error) {
+  JSObjectRef sandbox = realm_sandbox(ctx, global, name);
+  if (!sandbox)
+    return false;
+  JSObjectSetProperty(running_file->ctx, sandbox, name, value,
+                      kJSPropertyAttributeNone, error);
+  return true;
+}
+
+static bool realm_delete(JSContextRef ctx, JSObjectRef global, JSStringRef name,
+                         JSValueRef *error) {
+  JSObjectRef sandbox = realm_sandbox(ctx, global, name);
+  return sandbox && JSObjectHasProperty(running_file->ctx, sandbox, name) &&
+         JSObjectDeleteProperty(running_file->ctx, sandbox, name, error);
+}
+
+static void realm_names(JSContextRef ctx, JSObjectRef global,
+                        JSPropertyNameAccumulatorRef names) {
+  JSObjectRef sandbox = realm_sandbox(ctx, global, NULL);
+  if (!sandbox)
+    return;
+  JSPropertyNameArrayRef keys = JSObjectCopyPropertyNames(running_file->ctx, sandbox);
+  for (size_t i = 0; i < JSPropertyNameArrayGetCount(keys); i++)
+    JSPropertyNameAccumulatorAddName(names, JSPropertyNameArrayGetNameAtIndex(keys, i));
+  JSPropertyNameArrayRelease(keys);
+}
+
+static void init_realms(void) {
+  JSClassDefinition definition = kJSClassDefinitionEmpty;
+  definition.className = "Object";
+  definition.hasProperty = realm_has;
+  definition.getProperty = realm_get;
+  definition.setProperty = realm_set;
+  definition.deleteProperty = realm_delete;
+  definition.getPropertyNames = realm_names;
+  realm_class = JSClassCreate(&definition);
+  s_sandbox = JSStringCreateWithUTF8CString("bloodtest.vm.sandbox");
+  s_seal = JSStringCreateWithUTF8CString("Object.preventExtensions(globalThis)");
+  const char *fixed[] = {"undefined", "NaN", "Infinity"};
+  for (size_t i = 0; i < 3; i++)
+    s_fixed[i] = JSStringCreateWithUTF8CString(fixed[i]);
+}
+
+// Rejections are reported to the realm that created the promise. Forward them
+// so a foreign promise cannot fail unnoticed.
+static JSValueRef realm_rejection(JSContextRef ctx, JSObjectRef fn,
+                                  JSObjectRef self, size_t argc,
+                                  const JSValueRef args[], JSValueRef *error) {
+  if (!running_file) {
+    rejected = 1;
+    return JSValueMakeUndefined(ctx);
+  }
+  return unhandled(running_file->ctx, fn, self, argc, args, error);
+}
+
+// This function is created in the new realm, so ctx is that realm's context.
+static JSValueRef realm_evaluate(JSContextRef ctx, JSObjectRef fn,
+                                 JSObjectRef self, size_t argc,
+                                 const JSValueRef args[], JSValueRef *error) {
+  if (argc != 2 || !JSValueIsString(ctx, args[0]) || !JSValueIsString(ctx, args[1]))
+    return JSValueMakeUndefined(ctx);
+  JSStringRef code = JSValueToStringCopy(ctx, args[0], error);
+  if (!code)
+    return JSValueMakeUndefined(ctx);
+  JSStringRef url = JSValueToStringCopy(ctx, args[1], error);
+  if (!url) {
+    JSStringRelease(code);
+    return JSValueMakeUndefined(ctx);
+  }
+  JSValueRef value = JSEvaluateScript(ctx, code, NULL, url, 1, error);
+  JSStringRelease(url);
+  JSStringRelease(code);
+  return value ? value : JSValueMakeUndefined(ctx);
+}
+
+// Returns the evaluator of a new realm whose global forwards to args[0].
+static JSValueRef realm_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                             size_t argc, const JSValueRef args[],
+                             JSValueRef *error) {
+  if (argc != 1 || !JSValueIsObject(ctx, args[0]))
+    return JSValueMakeUndefined(ctx);
+  pthread_once(&realm_once, init_realms);
+  JSGlobalContextRef realm =
+      JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), realm_class);
+  JSObjectRef global = JSContextGetGlobalObject(realm);
+  // JSC keeps var and function bindings outside the class callbacks, where the
+  // sandbox cannot see them. A sealed global rejects them before any code runs.
+  // Plain assignments still reach realm_set.
+  JSEvaluateScript(realm, s_seal, NULL, NULL, 1, error);
+  if (!*error)
+    JSGlobalContextSetUnhandledRejectionCallback(
+        realm, JSObjectMakeFunctionWithCallback(realm, NULL, realm_rejection), error);
+  JSValueRef evaluate = NULL;
+  if (!*error && JSObjectSetPrivateProperty(realm, global, s_sandbox, args[0]))
+    evaluate = JSObjectMakeFunctionWithCallback(realm, NULL, realm_evaluate);
+  // The evaluator and every value from the realm keep its global alive.
+  JSGlobalContextRelease(realm);
+  return evaluate ? evaluate : JSValueMakeUndefined(ctx);
+}

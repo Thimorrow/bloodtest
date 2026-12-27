@@ -72,7 +72,7 @@ func (c *vitestConfig) withEnvironment(request environmentRequest) *vitestConfig
 	sub := *c
 	sub.projects = nil
 	sub.settings.Env = maps.Clone(c.settings.Env)
-	sub.dom, sub.domOptions = nil, ""
+	sub.dom, sub.domOptions, sub.DOMAsyncHooks = nil, "", false
 	sub.Client = request.name == "jsdom"
 	test := newObject()
 	test.set("environmentOptions", c.environmentOptions)

@@ -72,7 +72,7 @@ function createCrypto(hmac, timingSafe, binary) {
 
   // Advertise only digests implemented by this native bridge. Callers may
   // freely modify the array returned by getHashes without changing support.
-  const hashNames = ["sha1", "sha224", "sha256", "sha384", "sha512"];
+  const hashNames = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"];
   function getHashes() { return hashNames.slice(); }
 
   function hashName(name) {

@@ -74,6 +74,7 @@ func awaitAction(call *js.CallExpr, helper *js.Var) string {
 // watch mode. Once the graph is known, suspend only its static ancestors.
 // Keep hoisted mock registration in the same lexical scope as the body.
 func linkAwaitImports(code string, names []string) (string, error) {
+	code, strict := strings.CutPrefix(code, strictPrologue)
 	tree, err := js.Parse(parse.NewInputString(code), js.Options{})
 	if err != nil {
 		return "", fmt.Errorf("cannot parse an async importer: %w", err)
@@ -126,7 +127,11 @@ func linkAwaitImports(code string, names []string) (string, error) {
 	}
 	wait := &js.ExprStmt{Value: &js.Var{Data: []byte("await require.staticImports(" + quoteJS(names) + ")")}}
 	tree.List = slices.Insert(tree.List, at, js.IStmt(wait))
-	return "require.asyncModule(async () => {\n" + tree.JSString() + "\n});", nil
+	code = "require.asyncModule(async () => {\n" + tree.JSString() + "\n});"
+	if strict {
+		code = strictPrologue + code
+	}
+	return code, nil
 }
 
 // The host gives us a source produced by bt_prepare_source. Extract the

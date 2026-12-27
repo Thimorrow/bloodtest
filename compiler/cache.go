@@ -1,6 +1,10 @@
 package main
 
-import "sync"
+import (
+	"path/filepath"
+	"strings"
+	"sync"
+)
 
 // Keep the source separate from its path so cache hits don't copy the source.
 type cacheKey struct{ path, input string }
@@ -45,6 +49,10 @@ type packageCache struct {
 	resolver packageResolver
 	previous []cacheKey
 	targets  map[cacheKey]string
+	// What the cached targets depend on, recorded before each lookup. Only
+	// a session with several batches needs it.
+	session bool
+	stamps  sync.Map // Path to its stamp.
 	cache[string]
 }
 
@@ -57,6 +65,20 @@ func newPackageCache() *packageCache {
 func (c *packageCache) lookup(dir, spec string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.session {
+		c.watch(dir)
+		if strings.HasPrefix(spec, ".") {
+			c.watch(filepath.Dir(filepath.Join(dir, spec)))
+		}
+	}
+	target := c.resolve(dir, spec)
+	if c.session && target != "" {
+		c.watch(filepath.Dir(target))
+	}
+	return target
+}
+
+func (c *packageCache) resolve(dir, spec string) string {
 	if target, matched := resolveDenoImport(dir, spec); matched {
 		return target
 	}
@@ -68,6 +90,53 @@ func (c *packageCache) lookup(dir, spec string) string {
 		return target
 	}
 	return c.resolver.lookup(dir, spec)
+}
+
+// New siblings, installed packages and manifests of any enclosing directory
+// can change a target.
+func (c *packageCache) watch(dir string) {
+	c.watchScopes(dir)
+	c.stamp(dir)
+}
+
+// Record the outer scopes first, so a known scope implies all of them.
+func (c *packageCache) watchScopes(dir string) {
+	if _, seen := c.stamps.Load(filepath.Join(dir, "package.json")); seen {
+		return
+	}
+	if up := filepath.Dir(dir); up != dir {
+		c.watchScopes(up)
+	}
+	for _, name := range []string{"node_modules", "deno.json", "deno.jsonc", "package.json"} {
+		c.stamp(filepath.Join(dir, name))
+	}
+}
+
+// The first stamp counts. An earlier target can depend on it.
+func (c *packageCache) stamp(path string) {
+	if _, seen := c.stamps.Load(path); !seen {
+		c.stamps.LoadOrStore(path, readStamp(path).text)
+	}
+}
+
+// keep carries known targets into another batch if nothing they depend on
+// has changed. New requests always see the current files.
+func (c *packageCache) keep() {
+	valid := true
+	c.stamps.Range(func(path, text any) bool {
+		valid = text != "" && readStamp(path.(string)).text == text
+		return valid
+	})
+	if !valid {
+		c.clear()
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	denoDirectories.Clear()
+	c.resolver.close()
+	c.resolver, c.targets, c.previous = packageResolver{}, nil, nil
+	c.once = sync.Once{}
 }
 
 func (c *packageCache) clear() {
@@ -86,6 +155,8 @@ func (c *packageCache) clear() {
 	}
 	c.cache.values = nil
 	c.cache.mu.Unlock()
+	c.stamps.Clear()
+	c.session = true
 	c.once = sync.Once{}
 }
 

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added `test.isolate: false` for native Vitest runs, including setup files, jsdom, projects and `--test-ids`.
+- Native watch mode only checks the users of changed files, runs files saved together in one batch and prepares up to four clean environments.
+- Fixed error locations in shared VMs when another file in the group passes.
 - Added standalone Vitest conditional suites, table-driven cases, partial async module mocks, accessor spies and direct top-level awaits in test entries.
 - Extended BloodJS with class expressions, private methods and fields, TypeScript parameter properties, abstract declarations, template literal types, block and loop `var` declarations, and synchronous generators.
 - Added package self-references, conditional export and import maps, explicit Vite resolution conditions and local CommonJS default imports.

@@ -24,6 +24,10 @@ function createAva(api, equal, host) {
   const unsupported = (name) =>
     new Unsupported(name + " is not supported by the native runner");
   const { setTimeout, clearTimeout } = globalThis;
+  // AVA limits the time without progress to ten seconds. Concurrent tests
+  // share the host limit, so none may shorten what another still needs.
+  let running = 0;
+  const progress = () => host.begin(10000, running > 0);
   const isPromise = (x) =>
     x !== null &&
     (typeof x === "object" || typeof x === "function") &&
@@ -359,6 +363,11 @@ function createAva(api, equal, host) {
       if (deadline === undefined) return;
       if (host.now() > deadline) expire();
       clearTimeout(timer);
+      startTimer();
+    }
+    // Leave the host limit a second behind, so AVA can report its own timeout.
+    function startTimer() {
+      host.begin(period + 1000, true);
       deadline = host.now() + period;
       timer = setTimeout(expire, Math.min(period, 2147483647));
     }
@@ -558,8 +567,7 @@ function createAva(api, equal, host) {
       clear();
       period = Number(ms);
       timeoutMessage = message ?? "Test timeout exceeded";
-      deadline = host.now() + period;
-      timer = setTimeout(expire, Math.min(period, 2147483647));
+      startTimer();
     };
     t.timeout.clear = clear;
     t.snapshot = (value, options, label) => {
@@ -726,6 +734,8 @@ function createAva(api, equal, host) {
       if (!hook && plan === undefined && !count)
         save(Error("Test finished without running any assertions"));
     };
+    progress();
+    running++;
     try {
       if (setup) binding = { active: t };
       const context = setup ? bindSetup(binding) : t;
@@ -770,6 +780,8 @@ function createAva(api, equal, host) {
         save(error);
       }
     }
+    running--;
+    progress();
     // A missing feature must never satisfy a known failure.
     if (task.failing && !unsupportedFailure)
       failure = failure
@@ -785,8 +797,24 @@ function createAva(api, equal, host) {
     };
   }
 
-  let titles, hooks, tests, completion, readSnapshot;
+  function packageSerial() {
+    // Stop at the nearest package boundary, even if it has no AVA options.
+    let path = host.path();
+    for (let i = path.lastIndexOf("/"); i >= 0; i = path.lastIndexOf("/")) {
+      path = path.slice(0, i);
+      try {
+        return JSON.parse(host.readFile(path + "/package.json"))?.ava?.serial === true;
+      } catch (error) {
+        if (error.code !== "ENOENT") return false;
+      }
+    }
+    return false;
+  }
+
+  let titles, hooks, tests, completion, readSnapshot, serial;
+
   function reset() {
+    serial = packageSerial();
     readSnapshot = undefined;
     titles = new Set();
     hooks = {
@@ -830,6 +858,7 @@ function createAva(api, equal, host) {
     } else {
       if (!todo && !task.title) throw TypeError("Tests must have a title");
       unique(task.title);
+      if (serial) task.serial = true;
       tests.push(task);
     }
   }
@@ -961,7 +990,10 @@ function createAva(api, equal, host) {
       await phase(hooks.afterAlways, root);
       await phase(setup.reverse(), root);
     }
-    for (const handler of completion) await host.invoke(() => handler());
+    for (const handler of completion) {
+      progress();
+      await host.invoke(() => handler());
+    }
   }
   return {
     test,

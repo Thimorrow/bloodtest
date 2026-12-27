@@ -88,6 +88,7 @@ for (const [file, name] of [
   ["util", "createUtil"],
   ["console", "createConsole"],
   ["worker-threads", "createWorkerThreads"],
+  ["vm", "createVM"],
 ]) {
   library(
     name,

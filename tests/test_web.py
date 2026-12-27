@@ -238,7 +238,11 @@ check("unsupported input is refused", async () => {
     throws("TypeError", () => new Request(bad));
   same(new Request("http://127.0.0.1:3000/a").url, "http://127.0.0.1:3000/a");
   throws("TypeError", () => new Request(url, { mode: "no-cors" }));
-  throws("TypeError", () => new Request(url, { referrerPolicy: "origin" }));
+  throws("TypeError", () => new Request(url, { referrerPolicy: "invalid" }));
+  throws("TypeError", () => new Request(url, { referrer: "not a url" }));
+  same(new Request(url, { referrer: "http://example.com", referrerPolicy: "origin" }).referrer, "http://example.com/");
+  same(new Request(url, { referrer: "no-referrer", referrerPolicy: "no-referrer" }).referrer, "");
+  same(new Request(url, { referrerPolicy: "no-referrer" }).referrerPolicy, "no-referrer");
   for (const tag of ["Blob", "FormData", "ReadableStream"])
     throws("Error", () => new Response({ [Symbol.toStringTag]: tag }));
   const empty = new Response("");

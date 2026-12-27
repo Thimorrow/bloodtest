@@ -104,6 +104,8 @@ function createFakeTimers(vi, host, mocks) {
       Date: mockDate(current),
       setTimeout: (fn, delay, ...args) => schedule(false, fn, delay, args),
       setInterval: (fn, delay, ...args) => schedule(true, fn, delay, args),
+      setImmediate: (fn, ...args) => schedule(false, fn, 0, args),
+      clearImmediate: cancel,
       clearTimeout: cancel,
       clearInterval: cancel,
     };

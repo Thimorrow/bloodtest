@@ -100,5 +100,108 @@ function installWeb(abortTimer) {
       },
       true,
     );
-  return { threadModule, getBlobs };
+  return {
+    threadModule,
+    getBlobs,
+    eventTargetListeners: (target, type) => getWeb().eventTargetListeners(target, type),
+  };
+}
+
+// JSC materializes stack as an own data property, bypassing prototype
+// getters. Keep the native constructor on the ordinary, unformatted path.
+{
+  const NativeError = Error;
+  const capture = NativeError.captureStackTrace;
+  let formatter, wrapped;
+
+  class CallSite {
+    constructor(frame) {
+      const at = frame.indexOf("@");
+      this.name = frame.slice(0, at) || null;
+      this.location = frame.slice(at + 1);
+      const match = /^(.*):(\d+):(\d+)$/.exec(this.location);
+      this.file = match ? match[1] : null;
+      this.line = match ? +match[2] : null;
+      this.column = match ? +match[3] : null;
+    }
+    getFileName() { return this.file; }
+    getLineNumber() { return this.line; }
+    getColumnNumber() { return this.column; }
+    getFunctionName() { return this.name; }
+    getMethodName() { return this.name?.split(".").pop() ?? null; }
+    getTypeName() { return this.name?.includes(".") ? this.name.slice(0, this.name.lastIndexOf(".")) : null; }
+    isNative() { return this.location === "[native code]"; }
+    isEval() { return this.name === "eval code"; }
+    getEvalOrigin() { return this.isEval() ? this.location : undefined; }
+    isToplevel() { return !this.getTypeName() && !this.isConstructor(); }
+    isConstructor() { return this.name === "constructor"; }
+    toString() { return this.name ? this.name + " (" + this.location + ")" : this.location; }
+  }
+
+  function prepare(target, stack = "") {
+    function save(value) {
+      Object.defineProperty(target, "stack", { value, writable: true, configurable: true });
+      return value;
+    }
+    Object.defineProperty(target, "stack", {
+      configurable: true,
+      set: save,
+      get() {
+        if (typeof formatter !== "function") return save(stack);
+        const sites = stack.split("\n").filter(frame => frame.includes("@"))
+          .map(frame => new CallSite(frame));
+        return save(formatter.call(Error, target, sites));
+      },
+    });
+    return target;
+  }
+
+  function captureStackTrace(target, constructorOpt) {
+    if (capture) {
+      capture(target, constructorOpt || captureStackTrace);
+      prepare(target, target.stack);
+    } else {
+      const frames = (new NativeError().stack ?? "").split("\n").slice(1);
+      if (typeof constructorOpt === "function") {
+        const index = frames.findIndex(frame => frame.startsWith(constructorOpt.name + "@"));
+        frames.splice(0, index < 0 ? frames.length : index + 1);
+      }
+      const stack = frames.join("\n");
+      if (typeof formatter === "function") prepare(target, stack);
+      else Object.defineProperty(target, "stack", { value: stack, writable: true, configurable: true });
+    }
+  }
+  if (!capture) Object.defineProperty(NativeError, "captureStackTrace", {
+    value: captureStackTrace, writable: true, configurable: true,
+  });
+  Object.defineProperty(NativeError, "prepareStackTrace", {
+    configurable: true,
+    get() { return formatter; },
+    set(value) {
+      formatter = value;
+      if (typeof value !== "function") {
+        if (globalThis.Error === wrapped) globalThis.Error = NativeError;
+        return;
+      }
+      wrapped ??= new Proxy(NativeError, {
+        get(target, key, receiver) {
+          return key === "captureStackTrace" ? captureStackTrace : Reflect.get(target, key, receiver);
+        },
+        deleteProperty(target, key) {
+          if (key !== "prepareStackTrace") return Reflect.deleteProperty(target, key);
+          target.prepareStackTrace = undefined;
+          return true;
+        },
+        construct(target, args, newTarget) {
+          const error = Reflect.construct(target, args, newTarget);
+          return prepare(error, error.stack);
+        },
+        apply(target, receiver, args) {
+          const error = Reflect.apply(target, receiver, args);
+          return prepare(error, error.stack?.replace(/^apply@.*\n@\[native code\]\n/, ""));
+        },
+      });
+      globalThis.Error = wrapped;
+    },
+  });
 }

@@ -132,7 +132,24 @@ function createMocks(vi, intrinsics) {
   function restoreAllMocks() {
     restoreChanges("spy");
   }
+  let testTimeout;
+  function setConfig(config) {
+    if (!config || typeof config !== "object" || Array.isArray(config))
+      throw TypeError("vi.setConfig requires an object");
+    for (const key of Reflect.ownKeys(config))
+      if (key !== "testTimeout")
+        throw Error("vi.setConfig does not support " + stringify(key));
+    if (!Object.hasOwn(config, "testTimeout")) return;
+    const limit = config.testTimeout;
+    if (!Number.isSafeInteger(limit) || limit < 0)
+      throw TypeError("vi.setConfig testTimeout requires a non-negative integer");
+    testTimeout = limit;
+  }
+  function resetConfig() {
+    testTimeout = undefined;
+  }
   function restoreFileState() {
+    resetConfig();
     restoreChanges();
   }
 
@@ -308,6 +325,9 @@ function createMocks(vi, intrinsics) {
     clearAllMocks,
     resetAllMocks,
     restoreAllMocks,
+    setConfig,
+    resetConfig,
+    get testTimeout() { return testTimeout; },
     restoreFileState,
   };
 }

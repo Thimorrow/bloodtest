@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/evanw/esbuild/pkg/api"
@@ -17,18 +18,32 @@ import (
 
 //export bt_flush
 func bt_flush() {
+	bt_flush_sources()
+	resolved.clear()
+}
+
+// Package resolutions only depend on manifests and directory contents. The
+// watcher keeps them between full scans while just source files change.
+//
+//export bt_keep_packages
+func bt_keep_packages() {
+	resolved.keep()
+}
+
+//export bt_flush_sources
+func bt_flush_sources() {
 	ahead.clear()
 	compiled.clear()
 	asyncFactories.clear()
 	bunFactories.clear()
 	svelteOutputs.clear()
-	resolved.clear()
 }
 
 type result struct {
 	code, info string
 	asyncHooks bool
 	bunModules bool
+	esModule   bool // The source has ES module syntax.
 	ok         bool // A type-only module can succeed with empty code.
 }
 
@@ -36,7 +51,10 @@ type Import struct {
 	Path string
 	Kind string
 }
-type Output struct{ Imports []Import }
+type Output struct {
+	Imports []Import
+	Format  string // Of an input: "esm", "cjs" or empty if it has no such syntax.
+}
 
 //export bt_glob_changed
 func bt_glob_changed(data *C.char, length C.size_t) C.int {
@@ -77,11 +95,19 @@ func bt_compile_leaf(filename *C.char, source *C.char, length C.int, message **C
 		*message = C.CString(out.info)
 		return nil
 	}
-	if out.asyncHooks || out.bunModules || (out.info != "[]" && out.info != quoteJS([]string{asyncModuleEdge})) {
+	if out.asyncHooks || out.bunModules || !leafImports(out.info) {
 		*message = C.CString("Unexpected dependency in a deferred leaf module")
 		return nil
 	}
 	return C.CString(out.code)
+}
+
+// Nothing watches the compiler's own probes in a one-shot run.
+func leafImports(info string) bool {
+	var imports []string
+	return json.Unmarshal([]byte(info), &imports) == nil && !slices.ContainsFunc(imports, func(edge string) bool {
+		return edge != asyncModuleEdge && !strings.HasPrefix(edge, compilerProbe+"P")
+	})
 }
 
 func module(code []byte, imports string) result {
@@ -267,12 +293,16 @@ func transform(path, src string) (transformed result) {
 		// With globals, vi.mock needs no import to name a dependency.
 		(config == nil || !strings.Contains(src, "vi")) &&
 		(!rstestGlobals.Load() || !strings.Contains(src, "rs")) &&
-		(nativeJest.Load() == nil || !strings.Contains(src, "jest"))
+		(nativeJest.Load() == nil || !strings.Contains(src, "jest")) &&
+		// Compiled packages can contain the helper that identifies an ES
+		// module below. The dependency pass knows the original syntax.
+		!strings.Contains(src, "__toCommonJS")
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
 			Sourcefile: path, Loader: loader, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
 			Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
+			LogOverride: map[string]api.LogLevel{"direct-eval": api.LogLevelSilent},
 		})
 		if messages := append(r.Errors, r.Warnings...); len(messages) != 0 {
 			if !needsTopLevelAwait(messages) {
@@ -280,7 +310,12 @@ func transform(path, src string) (transformed result) {
 			}
 			// Check emitted code too, e.g. for an escaped require identifier.
 		} else if loader == api.LoaderJSON || !bytes.Contains(r.Code, []byte("require")) && !bytes.Contains(r.Code, []byte("import(")) {
-			return withProbes(module(r.Code, "[]"), probes)
+			out := module(r.Code, "[]")
+			if loader != api.LoaderJSON {
+				out.esModule = bytes.Contains(r.Code, []byte("module.exports = __toCommonJS("))
+				out, probes = out.strict(path, probes)
+			}
+			return withProbes(out, probes)
 		}
 	}
 	options := api.BuildOptions{
@@ -290,6 +325,7 @@ func transform(path, src string) (transformed result) {
 		Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig,
 		Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 		LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
+		LogOverride: map[string]api.LogLevel{"direct-eval": api.LogLevelSilent},
 	}
 	// The output metafile calls both ESM imports and CommonJS requires
 	// "require-call". Preserve the distinction before lowering to CommonJS.
@@ -307,6 +343,7 @@ func transform(path, src string) (transformed result) {
 	if out.ok && external && strings.Contains(out.code, "__toESM") {
 		out, probes = externalDefaults(path, out, probes)
 	}
+	out, probes = out.strict(path, probes)
 	return withProbes(out, probes)
 }
 
@@ -333,6 +370,7 @@ func buildModule(options api.BuildOptions) result {
 		return diagnostics(messages)
 	}
 	var meta struct{ Inputs, Outputs map[string]Output }
+	esModule := markers != nil
 	if json.Unmarshal([]byte(built.Metafile), &meta) != nil || len(built.OutputFiles) != 1 || len(meta.Outputs) != 1 {
 		return result{info: "Invalid compiler output"}
 	}
@@ -343,6 +381,7 @@ func buildModule(options api.BuildOptions) result {
 	deferred := make(map[string]bool)
 	var computed map[string]bool
 	for _, input := range meta.Inputs {
+		esModule = esModule || input.Format == "esm"
 		for _, imp := range input.Imports {
 			if options.Bundle && imp.Kind == "import-statement" && localGlob(imp.Path) && strings.Contains(imp.Path, "*") {
 				if computed == nil {
@@ -378,7 +417,11 @@ func buildModule(options api.BuildOptions) result {
 				}
 			case "require-resolve":
 				if !bunAPI {
-					return result{info: "Unsupported import: " + imp.Path}
+					// Track lookup changes without compiling or evaluating the target.
+					if !isFramework(imp.Path) {
+						imports = append(imports, "\x00\x00R"+imp.Path)
+					}
+					continue
 				}
 				if _, known := deferred[imp.Path]; !known {
 					deferred[imp.Path] = true
@@ -456,6 +499,7 @@ func buildModule(options api.BuildOptions) result {
 	data, _ := json.Marshal(imports)
 	result := module(code, string(data))
 	result.asyncHooks = asyncHooks
+	result.esModule = esModule
 	result.bunModules = bunAPI && bunModuleCandidate(code)
 	return withProbes(result, computed)
 }
@@ -468,6 +512,12 @@ func main() {}
 //export bt_package
 func bt_package(base, name *C.char) *C.char {
 	return C.CString(resolved.get(C.GoString(base), C.GoString(name)))
+}
+
+//export bt_require_resolve
+func bt_require_resolve(importer, name *C.char) *C.char {
+	dir := filepath.Dir(C.GoString(importer))
+	return C.CString(resolved.get(dir, C.GoString(name)+requireSuffix))
 }
 
 type packageResolver struct {

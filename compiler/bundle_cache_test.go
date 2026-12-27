@@ -150,6 +150,43 @@ func TestBundleCacheChangedDuringBuild(t *testing.T) {
 	}
 }
 
+// Scripts of one batch share the stamps read after compilation. An edit
+// between two of their writes must not make the later script look current.
+func TestBundleCacheSharedStamps(t *testing.T) {
+	dir := bundleTestDir(t)
+	lib := filepath.Join(dir, "lib.ts")
+	writeFixture(t, lib, "export const n = 1")
+	entries := []string{filepath.Join(dir, "a.test.ts"), filepath.Join(dir, "b.test.ts")}
+	for _, entry := range entries {
+		writeFixture(t, entry, `import {n} from "./lib"; console.log(n)`)
+	}
+	time.Sleep(35 * time.Millisecond)
+	built := buildBundles(entries)
+	built[entries[0]].store(entries[0])
+	read := builtStamps.paths[lib].read
+	writeFixture(t, lib, "export const n = 2")
+	built[entries[1]].store(entries[1])
+	if again := builtStamps.paths[lib].read; read.IsZero() || !again.Equal(read) {
+		t.Error("read a shared probe twice")
+	}
+	stamps.Clear()
+	for _, entry := range entries {
+		if loadBundle(entry) != nil {
+			t.Errorf("stale hit for %q", entry)
+		}
+	}
+	// A later build must not trust stamps from before it started.
+	time.Sleep(35 * time.Millisecond)
+	built = buildBundles(entries)
+	stamps.Clear()
+	for _, entry := range entries {
+		built[entry].store(entry)
+		if got := loadBundle(entry); got == nil || !bytes.Contains(got.code, []byte("n = 2")) {
+			t.Errorf("missing the repaired script for %q", entry)
+		}
+	}
+}
+
 func TestBundleCacheCorruption(t *testing.T) {
 	dir := bundleTestDir(t)
 	entry := filepath.Join(dir, "a.test.ts")

@@ -54,8 +54,9 @@ function createIDNA() {
     return offset + Math.floor((36 * d) / (d + 38));
   }
 
-  function encode(label) {
-    const points = Array.from(label, (c) => c.codePointAt(0));
+  const codePoints = (text) => Array.from(text, (c) => c.codePointAt(0));
+  function encode(label, raw = false) {
+    const points = codePoints(label);
     const slots = positions(points.length, false);
     const later = [];
     let output = "";
@@ -65,7 +66,7 @@ function createIDNA() {
         slots.add(i);
       } else later.push(i);
     }
-    if (!later.length) return output;
+    if (!later.length && !raw) return output;
     let size = output.length;
     if (size) output += "-";
     later.sort((a, b) => points[a] - points[b] || a - b);
@@ -75,6 +76,7 @@ function createIDNA() {
     for (const index of later) {
       const rank = slots.rank(index);
       const delta = (points[index] - n) * (size + 1) + rank - cursor;
+      if (raw && delta > 0x7fffffff) overflow();
       let value = delta;
       for (let k = 36; ; k += 36) {
         const t = threshold(k, bias);
@@ -88,15 +90,22 @@ function createIDNA() {
       cursor = rank + 1;
       bias = adapt(delta, ++size, index === later[0]);
     }
-    return "xn--" + output;
+    return raw ? output : "xn--" + output;
   }
 
-  function decode(label) {
-    const body = label.slice(4);
-    if (!body || /[^\x00-\x7f]/.test(body)) return null;
+  function overflow() {
+    throw new RangeError("Overflow: input needs wider integers to process");
+  }
+
+  function decode(label, raw = false) {
+    const body = raw ? label : label.slice(4);
     const separator = body.lastIndexOf("-");
-    if (separator === 0 || separator === body.length - 1) return null;
+    if (separator === 0 || (!raw && separator === body.length - 1)) return null;
     const plain = separator < 0 ? "" : body.slice(0, separator);
+    if (/[^\x00-\x7f]/.test(plain)) {
+      if (!raw) return null;
+      throw new RangeError("Illegal input >= 0x80 (not a basic code point)");
+    }
     let at = separator + 1,
       n = 128,
       insertion = 0,
@@ -108,18 +117,22 @@ function createIDNA() {
       let weight = 1;
       for (let k = 36; ; k += 36) {
         if (at === body.length) return null;
-        const digit = digits.indexOf(body[at++]);
+        const ch = body[at++];
+        if (ch.charCodeAt(0) >= 128) return null;
+        const digit = digits.indexOf(raw ? ch.toLowerCase() : ch);
         if (digit < 0) return null;
         insertion += digit * weight;
+        if (raw && insertion > 0x7fffffff) overflow();
         if (!Number.isSafeInteger(insertion)) return null;
         const t = threshold(k, bias);
         if (digit < t) break;
         weight *= 36 - t;
+        if (raw && weight > 0x7fffffff) overflow();
       }
       const size = plain.length + points.length + 1;
       bias = adapt(insertion - start, size, points.length === 0);
       n += Math.floor(insertion / size);
-      if (n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return null;
+      if (!raw && (n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff))) return null;
       insertion %= size;
       points.push(String.fromCodePoint(n));
       indices.push(insertion++);
@@ -216,5 +229,26 @@ function createIDNA() {
       .join(".");
   }
 
-  return { toASCII, toUnicode };
+  // Node's legacy API converts labels without URL mapping or validation.
+  function mapDomain(input, convert) {
+    const parts = input.split("@");
+    const local = parts.length > 1 ? parts.shift() + "@" : "";
+    return local + parts[0].split(/[.\u3002\uff0e\uff61]/).map(convert).join(".");
+  }
+  function decodeRaw(body) {
+    const result = decode(body, true);
+    if (result === null) throw new RangeError("Invalid input");
+    return result;
+  }
+  const punycode = {
+    version: "2.1.0",
+    ucs2: { decode: codePoints, encode: (points) => String.fromCodePoint(...points) },
+    decode: decodeRaw,
+    encode: (label) => encode(label, true),
+    toASCII: (input) => mapDomain(input, (label) =>
+      /[^\x00-\x7f]/.test(label) ? "xn--" + encode(label, true) : label),
+    toUnicode: (input) => mapDomain(input, (label) =>
+      label.startsWith("xn--") ? decodeRaw(label.slice(4).toLowerCase()) : label),
+  };
+  return { toASCII, toUnicode, punycode };
 }
