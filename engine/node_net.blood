@@ -150,19 +150,124 @@ priv fn Machine.socket_clear_listeners(mut vm: Machine, socket: Value, args: Vec
     vm.heap[list].items.clear()
 }
 
+priv fn is_loopback_host(host: str) -> bool {
+    host is "127.0.0.1" | "localhost" | "::1" | "0.0.0.0"
+}
+
+priv fn parse_net_port(value: Value) -> Option<u64> {
+    if value.kind == Kind.Number {
+        let n = value.number
+        if !n.is_finite() || n < 0.0 || n > 65535.0 || n.trunc() != n { return .None }
+        return .Some(n.to_u64())
+    }
+    if value.kind == Kind.String {
+        let s = value.text.trim()
+        if s.is_empty() || s.len() > 5 { return .None }
+        let out = 0u64
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if !std.text.is_ascii_digit(b) { return .None }
+            out = out * 10 + (b - '0').to_u64()
+        }
+        if out > 65535 { return .None }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn Machine.net_refused_error(mut vm: Machine, addr: str, port: u64, line: u64) -> Value fails { Issue } {
+    let issue = vm.node_error(line, "ECONNREFUSED", "connect ECONNREFUSED $addr:$port", "Error")?
+    let error = issue.value ?? fail Issue { line, message: "Failed to build ECONNREFUSED error" }
+    let id = error.scope - 1
+    vm.heap[id].append_field("errno", number(-61.0))
+    vm.heap[id].append_field("syscall", string("connect"))
+    vm.heap[id].append_field("address", string(addr))
+    vm.heap[id].append_field("port", number(port.to_f64()))
+    error
+}
+
+priv fn Machine.net_socket_close_state(mut vm: Machine, socket: Value) {
+    vm.heap[socket.index].set_field("connecting", boolean(false))
+    vm.heap[socket.index].set_field("destroyed", boolean(true))
+    vm.heap[socket.index].set_field("readable", boolean(false))
+    vm.heap[socket.index].set_field("writable", boolean(false))
+    vm.heap[socket.index].set_field("readyState", string("closed"))
+}
+
+priv fn Machine.net_socket_connect(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { fail Issue { line, message: "Network sockets are offline in BloodJS" } }
+    let port = 0u64
+    let host = "127.0.0.1"
+    let listener = Value {}
+    if args[0].kind == Kind.Object {
+        let path = vm.member(args[0], "path", line)?
+        if !path.nullish() { fail Issue { line, message: "Network sockets are offline in BloodJS" } }
+        let port_val = vm.member(args[0], "port", line)?
+        let .Some(parsed) = parse_net_port(port_val) else {
+            fail Issue { line, message: "Network sockets are offline in BloodJS" }
+        }
+        port = parsed
+        let host_val = vm.member(args[0], "host", line)?
+        if !host_val.nullish() {
+            if host_val.kind != Kind.String { fail Issue { line, message: "Network sockets are offline in BloodJS" } }
+            host = host_val.text.clone()
+        }
+        if args.len() > 1 && args[1].callable() { listener = args[1].clone() }
+    } else if args[0].kind is Kind.Number | Kind.String {
+        let .Some(parsed) = parse_net_port(args[0]) else {
+            fail Issue { line, message: "Network sockets are offline in BloodJS" }
+        }
+        port = parsed
+        if args.len() > 1 && !args[1].nullish() {
+            if args[1].callable() { listener = args[1].clone() }
+            else if args[1].kind == Kind.String {
+                host = args[1].text.clone()
+                if args.len() > 2 && args[2].callable() { listener = args[2].clone() }
+            } else {
+                fail Issue { line, message: "Network sockets are offline in BloodJS" }
+            }
+        } else if args.len() > 2 && args[2].callable() {
+            listener = args[2].clone()
+        }
+    } else {
+        fail Issue { line, message: "Network sockets are offline in BloodJS" }
+    }
+    if !is_loopback_host(host) || !vm.bun.running {
+        fail Issue { line, message: "Network sockets are offline in BloodJS" }
+    }
+    let addr = if host == "localhost" { "127.0.0.1" } else { host }
+    vm.heap[base.index].set_field("connecting", boolean(true))
+    vm.heap[base.index].set_field("readyState", string("opening"))
+    if listener.callable() {
+        let _ = vm.emitter_call(p, base, builtin("node.events.once"), [string("connect"), listener], line)?
+    }
+    let error = vm.net_refused_error(addr, port, line)?
+    let cb_err = Value { kind: Kind.Builtin, text: "offline.net.Socket.deferredError", index: base.index }
+    let _ = vm.bun_timer(p, "node.callback", [cb_err, base.clone(), error], line)?
+    let cb_close = Value { kind: Kind.Builtin, text: "offline.net.Socket.deferredClose", index: base.index }
+    let _ = vm.bun_timer(p, "node.callback", [cb_close, base.clone(), boolean(true)], line)?
+    base.clone()
+}
+
 fn Machine.net_socket_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text
     if name == "offline.net.Socket" { return vm.new_net_socket(args, line)? }
     if name == "offline.net.Socket.deferredError" {
-        if args.len() >= 2 && vm.socket_has_listener(args[0], "error") {
-            let _ = vm.emit_event(p, args[0], "error", [args[1].clone()], line)?
+        if args.len() >= 2 {
+            vm.net_socket_close_state(args[0])
+            if vm.socket_has_listener(args[0], "error") {
+                let _ = vm.emit_event(p, args[0], "error", [args[1].clone()], line)?
+            }
         }
         return Value {}
     }
     if name == "offline.net.Socket.deferredClose" {
-        if !args.is_empty() && vm.socket_has_listener(args[0], "close") {
-            let had_error = if args.len() > 1 { args[1].clone() } else { boolean(false) }
-            let _ = vm.emit_event(p, args[0], "close", [had_error], line)?
+        if !args.is_empty() {
+            vm.net_socket_close_state(args[0])
+            if vm.socket_has_listener(args[0], "close") {
+                let had_error = if args.len() > 1 { args[1].clone() } else { boolean(false) }
+                let _ = vm.emit_event(p, args[0], "close", [had_error], line)?
+            }
         }
         return Value {}
     }
@@ -171,7 +276,7 @@ fn Machine.net_socket_call(mut vm: Machine, p: Program, target: Value, base: Val
     }
     let method = name["offline.net.Socket.".len()..name.len()].clone()
     match method {
-        "connect" => fail Issue { line, message: "Network sockets are offline in BloodJS" },
+        "connect" => vm.net_socket_connect(p, base, args, line)?,
         "address" => vm.record(Kind.Object, Record { ordinary: true }, line)?,
         "setTimeout" => {
             let ms = if args.is_empty() { 0.0 } else { args[0].numeric(line)? }

@@ -165,6 +165,7 @@ priv fn Machine.async_step(mut vm: Machine, p: Program, mut task: AsyncTask, ste
             let source = task.pop(line)?
             if task.signal.is_empty() { task.value = source }
             else {
+                if n.op == "for_in" { let _ = task.pop(line)? }
                 if matches && task.signal == "break" { task.signal = "" }
                 if n.op == "for_await" {
                     task.stack.push(task.value.clone())
@@ -231,7 +232,7 @@ priv fn Machine.async_step(mut vm: Machine, p: Program, mut task: AsyncTask, ste
         } else if n.op == "block" {
             let local = if n.form == Form.PlainBlock { scope } else { vm.enter(scope, line)? }
             task.push("body", id, local)
-        } else if n.op is "for_of" | "for_await" {
+        } else if n.op is "for_of" | "for_in" | "for_await" {
             let header = vm.enter(scope, line)?
             if !n.text.is_empty() { vm.reserve_bindings(p, n.children[0], header)? }
             task.push("iterate", id, scope)
@@ -327,8 +328,28 @@ priv fn Machine.async_loop(mut vm: Machine, p: Program, mut task: AsyncTask, ste
         return
     }
     let cursor = step.number.to_u64()
+    let original = if n.op == "for_in" {
+        if step.text == "next" { task.pop(line)? } else { task.value.clone() }
+    } else { Value {} }
     let source = if step.text == "item" { task.pop(line)? } else { task.value.clone() }
-    let item = if step.text == "item" {
+    let item = if n.op == "for_in" {
+        if step.text == "iterate" {
+            if original.nullish() { return }
+            source = vm.for_in_names(p, original, line)?
+        }
+        let found = Value {}
+        let has_item = false
+        while true {
+            let .Some(candidate) = vm.iterator_item(p, source, mut cursor, line)? else { break }
+            if vm.for_in_live(p, original, candidate, line)? {
+                found = candidate
+                has_item = true
+                break
+            }
+        }
+        if !has_item { return }
+        found
+    } else if step.text == "item" {
         if vm.member(task.value, "done", line)?.truth() { return }
         vm.member(task.value, "value", line)?
     } else if n.op == "for_await" {
@@ -346,6 +367,7 @@ priv fn Machine.async_loop(mut vm: Machine, p: Program, mut task: AsyncTask, ste
     }
     // Install the close boundary before binding. A default initializer
     // can throw before the first statement in the loop body.
+    if n.op == "for_in" { task.stack.push(original) }
     task.stack.push(source)
     task.push("next", step.index, scope, cursor)
     let local = vm.enter(scope, line)?
@@ -356,6 +378,70 @@ priv fn Machine.async_loop(mut vm: Machine, p: Program, mut task: AsyncTask, ste
         vm.bind(p, n.children[0], item, local, n.text == "let", first)?
     }
     task.push("execute", n.children[2], local)
+}
+
+// Collect enumerable string keys across own properties and prototype chain,
+// matching Proxy enumeration for Proxy targets.
+priv fn Machine.for_in_names(mut vm: Machine, p: Program, original: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if original.kind == Kind.Proxy { return vm.proxy_for_names(p, original, line)? }
+    let names = vm.object_api("Object.keys", [original.clone()], line)?
+    if !(original.kind is .Object | .Class | .Map | .Set | .Pattern | .Error | .Array) { return names }
+    let own_index = if original.kind == Kind.Error {
+        let .Some(i) = vm.application_index(original) else { return names }
+        i
+    } else { original.index }
+    let proto = vm.heap[own_index].prototype
+    if proto == std.u64.MAX { return names }
+    let seen: Set<str> = Set.new()
+    for item in vm.heap[names.index].items { let _ = seen.insert(item.text.clone()) }
+    for prop in vm.heap[own_index].properties {
+        if !symbol_key(prop.name) { let _ = seen.insert(key_string(prop.name)) }
+    }
+    for depth in 0..128 {
+        let inherited = vm.object_api("Object.getOwnPropertyNames", [Value { kind: Kind.Object, index: proto }], line)?
+        for i in 0..vm.heap[inherited.index].items.len() {
+            let item = vm.heap[inherited.index].items[i].clone()
+            if !seen.insert(item.text.clone()) { continue }
+            let .Some(at) = vm.heap[proto].property(string_key(item.text)) else { continue }
+            if vm.heap[proto].properties[at].enumerable {
+                vm.charge(64 + item.text.len(), line)?
+                vm.heap[names.index].items.push(item)
+            }
+        }
+        proto = vm.heap[proto].prototype
+        if proto == std.u64.MAX { return names }
+    }
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
+// Re-check enumerability before each iteration so deleted or non-enumerable
+// keys are skipped.
+priv fn Machine.for_in_live(mut vm: Machine, p: Program, original: Value, item: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if original.kind == Kind.Proxy {
+        return vm.proxy_for_enumerable(p, original, string_key(item.text), line)?
+    }
+    let key = string_key(item.text)
+    if original.kind is .Object | .Class | .Map | .Set | .Pattern | .Error | .Array {
+        let own_index = if original.kind == Kind.Error {
+            vm.application_index(original) ?? std.u64.MAX
+        } else { original.index }
+        if own_index != std.u64.MAX {
+            let is_coll = original.kind is .Map | .Set
+            if vm.heap[own_index].own_property(is_coll, key) is .Some(at) {
+                return vm.heap[own_index].properties[at].enumerable
+            }
+            if vm.object_api("Object.hasOwn", [original.clone(), item.clone()], line)?.truth() {
+                return true
+            }
+            let proto = vm.heap[own_index].prototype
+            if proto != std.u64.MAX {
+                let .Some(found) = vm.lookup_property(proto, key, line)? else { return false }
+                return vm.heap[found.0].properties[found.1].enumerable
+            }
+            return false
+        }
+    }
+    vm.object_api("Object.hasOwn", [original.clone(), item.clone()], line)?.truth()
 }
 
 // Test callbacks run directly in the evaluator. Drive just this statement
