@@ -344,6 +344,13 @@ class NodeGlobals(unittest.TestCase):
                 assert.equal(copy.list[3], -0);
                 copy.child.value = 2;
                 assert.equal(child.value, 1);
+                const plain = structuredClone({a: 1});
+                assert.equal(plain.hasOwnProperty("a"), true);
+                Object.defineProperty(plain, "b", {value: 2, enumerable: true, configurable: true});
+                assert.equal(plain.b, 2);
+                const proto = {inherited: 7};
+                Object.setPrototypeOf(plain, proto);
+                assert.equal(plain.inherited, 7);
             });
             test("collections", () => {
                 const key = {a: 1};

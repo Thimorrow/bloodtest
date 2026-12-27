@@ -256,6 +256,39 @@ class Descriptors(unittest.TestCase):
                 self.suite('test("fatal", () => {try {' + call + ';} catch(e) {}});', error, node=False)
                 self.assertEqual(self.input.read_bytes(), b"abcdef")
 
+    def test_shared_writable_descriptors_preserve_writes(self):
+        self.suite("""
+            import os from "node:os";
+            import path from "node:path";
+            import {mkdtempSync, writeFileSync, readFileSync, writeSync} from "node:fs";
+            test("two r+ and two append descriptors share backing contents", () => {
+                const dir = mkdtempSync(path.join(os.tmpdir(), "fd-shared-"));
+                const target = path.join(dir, "data.txt");
+                writeFileSync(target, "abc");
+                const fd1 = openSync(target, "r+");
+                const fd2 = openSync(target, "r+");
+                assert.equal(writeSync(fd1, "X", 0), 1);
+                assert.equal(writeSync(fd2, "Y", 1), 1);
+                const buf = Buffer.alloc(3);
+                assert.equal(readSync(fd1, buf, 0, 3, 0), 3);
+                assert.equal(buf.toString(), "XYc");
+                assert.equal(readFileSync(target, "utf8"), "XYc");
+                closeSync(fd1);
+                closeSync(fd2);
+
+                const app = path.join(dir, "append.txt");
+                writeFileSync(app, "a");
+                const a1 = openSync(app, "a+");
+                const a2 = openSync(app, "a+");
+                assert.equal(writeSync(a1, "b"), 1);
+                assert.equal(writeSync(a2, "c"), 1);
+                assert.equal(fstatSync(a1).size, 3);
+                assert.equal(readFileSync(app, "utf8"), "abc");
+                closeSync(a1);
+                closeSync(a2);
+            });
+        """)
+
     def test_failure_and_repair(self):
         for data, error in [(b"01", "short header"), (b"012", "")]:
             self.input.write_bytes(data)
