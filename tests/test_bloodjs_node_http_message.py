@@ -267,9 +267,9 @@ true OK
                 self.write("case.mjs", IMPORTS + "const res = new ServerResponse({});" + op)
                 result = self.cli(CLI, "case.mjs", status=1)
                 self.assertIn("not callable", result.stderr)
-        self.write("case.mjs", 'import {request} from "node:http"; console.log("ran");')
+        self.write("case.mjs", 'import {request} from "node:http"; request("http://example.invalid"); console.log("ran");')
         result = self.cli(CLI, "case.mjs", status=1)
-        self.assertIn("unsupported import 'request'", result.stderr)
+        self.assertIn("Network sockets are offline in BloodJS", result.stderr)
         self.assertEqual(result.stdout, "")
 
     def test_typescript_failure_and_repair(self):

@@ -97,16 +97,58 @@ priv fn brotli_encode(input: [u8], first: bool, last: bool, opts: CodecOptions) 
 
 fn zlib_source(source: str) -> bool { source is "node:zlib" | "zlib" }
 
+fn zlib_class_name(name: str) -> bool {
+    name is "Gzip" | "Gunzip" | "Deflate" | "Inflate" |
+        "DeflateRaw" | "InflateRaw" | "Unzip" |
+        "BrotliCompress" | "BrotliDecompress" |
+        "ZstdCompress" | "ZstdDecompress"
+}
+
+fn zlib_class_key(name: str) -> bool {
+    name.starts_with("node.zlib.") && zlib_class_name(name[10..name.len()])
+}
+
+priv fn zlib_class_op(name: str) -> str {
+    "${std.text.ascii_lower_str(name[0..1].clone())}${name[1..name.len()]}"
+}
+
 fn zlib_api(name: str) -> bool {
-    name is "createGzip" | "createGunzip" | "createDeflate" | "createInflate" |
+    zlib_class_name(name) ||
+    (name is "createGzip" | "createGunzip" | "createDeflate" | "createInflate" |
         "createDeflateRaw" | "createInflateRaw" | "createBrotliCompress" | "createBrotliDecompress" |
         "createZstdCompress" | "createZstdDecompress" |
         "gzipSync" | "gunzipSync" | "deflateSync" | "inflateSync" | "deflateRawSync" | "inflateRawSync" |
         "unzipSync" | "brotliCompressSync" | "brotliDecompressSync" |
         "zstdCompressSync" | "zstdDecompressSync" |
-        "gzip" | "gunzip" | "deflate" | "inflate" | "deflateRaw" | "inflateRaw" |
+        "gzip" | "gunzip" | "deflate" | "inflate" | "deflateRaw" | "inflateRaw" | "crc32" |
         "unzip" | "brotliCompress" | "brotliDecompress" |
-        "zstdCompress" | "zstdDecompress"
+        "zstdCompress" | "zstdDecompress")
+}
+
+fn Machine.zlib_class(mut vm: Machine, name: str, line: u64) -> Value fails { Issue } {
+    if !zlib_class_name(name) { fail Issue { line, message: "Unsupported zlib class '$name'" } }
+    let key = "node.zlib.$name"
+    if vm.duplex_classes.get_cloned(key) is .Some(class) { return class }
+    let base = vm.stream_constructor("node.Transform", line)?
+    let class = vm.record(Kind.Class, Record { items: [base.clone(), Value {}, string(name), Value {}], prototype: base.index }, line)?
+    class.text = key.clone()
+    let proto = vm.record(Kind.Object, Record { prototype: vm.heap[base.index].items[3].index }, line)?
+    proto.text = "prototype"
+    proto.scope = class.index
+    vm.heap[class.index].items[3] = proto.clone()
+    vm.define_data(proto, "constructor", class, line, false)?
+    vm.define_data(class, "length", number(1.0), line, false)?
+    for method in ["on", "addListener", "once", "removeListener", "off", "emit", "pipe", "unpipe",
+                   "write", "end", "flush", "close", "reset", "push", "destroy"] {
+        vm.define_data(proto, method, builtin("codec.$method"), line, false)?
+    }
+    for prop in ["destroyed", "closed", "writableEnded", "writableFinished", "readableEnded",
+                 "readable", "writable", "bytesWritten"] {
+        vm.define_data(proto, prop, Value { kind: Kind.Builtin, text: "codec.get.$prop", scope: 1 }, line, false)?
+    }
+    if vm.prior_heap > 0 { vm.escaped = true }
+    vm.duplex_classes.insert(key, class.clone())
+    class
 }
 
 fn Machine.zlib_namespace(mut vm: Machine, line: u64) -> Value fails { Issue } {
@@ -120,6 +162,13 @@ fn Machine.zlib_export(mut vm: Machine, name: str, line: u64) -> Value fails { I
     vm.ensure_zlib_constants(line)?
     if vm.zlib_module.kind == Kind.Undefined {
         let data = Record {}
+        for key in ["Gzip", "Gunzip", "Deflate", "Inflate",
+                    "DeflateRaw", "InflateRaw", "Unzip",
+                    "BrotliCompress", "BrotliDecompress",
+                    "ZstdCompress", "ZstdDecompress"] {
+            let class = vm.zlib_class(key, line)?
+            data.append_field(key, class)
+        }
         for key in ["createGzip", "createGunzip", "createDeflate", "createInflate",
                     "createDeflateRaw", "createInflateRaw", "createBrotliCompress", "createBrotliDecompress",
                     "createZstdCompress", "createZstdDecompress",
@@ -128,7 +177,7 @@ fn Machine.zlib_export(mut vm: Machine, name: str, line: u64) -> Value fails { I
                     "zstdCompressSync", "zstdDecompressSync",
                     "gzip", "gunzip", "deflate", "inflate", "deflateRaw", "inflateRaw",
                     "unzip", "brotliCompress", "brotliDecompress",
-                    "zstdCompress", "zstdDecompress"] {
+                    "zstdCompress", "zstdDecompress", "crc32"] {
             data.append_field(key, builtin("node.zlib.$key"))
         }
         data.append_field("constants", vm.zlib_constants.clone())
@@ -285,7 +334,8 @@ priv fn Machine.codec_input(mut vm: Machine, data: Value, enc: Value, line: u64)
 struct CodecStream {
     op: str, opts: CodecOptions, input: Vec<u8> = [], emitted: u64 = 0,
     adler: u32 = 1, received: u64 = 0, retry_at: u64 = 0, started: bool = false,
-    ended: bool = false, destroyed: bool = false, complete: bool = false,
+    ended: bool = false, finished: bool = false, readable_ended: bool = false,
+    destroyed: bool = false, complete: bool = false,
     listeners: Vec<EventListener> = [], pipes: Vec<Value> = [],
     gzip: Option<std.compress.gzip.Decoder> = .None,
 }
@@ -332,7 +382,7 @@ priv fn CodecStream.process(mut s: CodecStream, input: [u8], last: bool, cap: u6
         return
     }
     let is_gzip = input.len >= 2 && input[0] == 31 && input[1] == 139
-    if s.op == "gunzip" || (s.op == "unzip" && is_gzip) {
+    if s.op == "gunzip" || (s.op == "unzip" && (s.gzip.is_some() || is_gzip)) {
         if !s.started && last {
             let _ = std.compress.gzip.decompress_into(input, cap, mut out)?
             return
@@ -462,7 +512,67 @@ priv fn Machine.codec_buffer(mut vm: Machine, move bytes: Vec<u8>, line: u64) ->
     result
 }
 
+fn Machine.codec_id(vm: Machine, base: Value) -> Option<u64> {
+    if base.kind != Kind.Object { return .None }
+    if base.text == "ZlibTransform" { return .Some(base.scope) }
+    let slot = vm.private_slot(base, "node.zlib") ?? return .None
+    .Some(vm.heap[slot.0].properties[slot.1].value.scope)
+}
+
+fn Machine.init_zlib_codec(mut vm: Machine, p: Program, class_text: str, receiver: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = class_text[10..class_text.len()].clone()
+    let op = zlib_class_op(name)
+    let options = args.get_cloned(0) ?? Value {}
+    let opts = vm.codec_options(p, op, options, line)?
+    let stream = CodecStream { op, opts }
+    let id = vm.codecs.len()
+    vm.charge(1024, line)?
+    vm.codecs.push(move stream)
+    let state = vm.record(Kind.Object, Record {}, line)?
+    state.text = "ZlibTransform"
+    state.scope = id
+    vm.add_private(receiver, "node.zlib", state, line)?
+}
+
 fn Machine.codec_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "crc32" {
+        if args.is_empty() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView.")? }
+        let input: Vec<u8> = []
+        if args[0].kind == Kind.String {
+            let s = args[0].text
+            for i in 0..s.len() { input.push(s.byte(i)) }
+        } else if args[0].byte_view() || args[0].kind == Kind.Buffer {
+            let v = node_byte_view(args[0], vm.buffers, vm.views)
+            vm.charge(v.size, line)?
+            input = vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+        } else {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView.")?
+        }
+        let init = 0u32
+        if args.len() > 1 && args[1].kind != Kind.Undefined {
+            if args[1].kind != Kind.Number || args[1].number.is_nan() || !args[1].number.is_finite() || args[1].number < 0.0 || args[1].number > 4294967295.0 || args[1].number.trunc() != args[1].number {
+                fail vm.node_error(line, "ERR_OUT_OF_RANGE", "The value of \"value\" is out of range.")?
+            }
+            init = args[1].number.to_u64().to_u32()
+        }
+        vm.spend_steps(input.len() / 64 + 1, line)?
+        let crc = init ^ 0xffffffffu32
+        for b in input {
+            crc ^= b.to_u32()
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1u32)
+                crc = (crc >> 1) ^ (0xedb88320u32 & mask)
+            }
+        }
+        return number((crc ^ 0xffffffffu32).to_u64().to_f64())
+    }
+    if zlib_class_name(name) {
+        if name is "ZstdCompress" | "ZstdDecompress" {
+            fail vm.node_error(line, "", "Class constructor $name cannot be invoked without 'new'")?
+        }
+        let class = vm.zlib_class(name, line)?
+        return vm.construct_class(p, class, args, line)?
+    }
     let create = name.starts_with("create")
     let sync = name.ends_with("Sync")
     let callback = args.get_cloned(args.len().saturating_sub(1)) ?? Value {}
@@ -475,7 +585,12 @@ fn Machine.codec_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, 
     let stream = CodecStream { op, opts }
     if create {
         vm.charge(1024, line)?
+        let class_name = name[6..name.len()].clone()
+        let class = vm.zlib_class(class_name, line)?
+        let proto = vm.heap[class.index].items[3].clone()
         let handle = vm.readable_handle("ZlibTransform", vm.codecs.len(), line)?
+        vm.heap[handle.index].prototype = proto.index
+        vm.heap[handle.index].keys = [proto]
         vm.codecs.push(move stream)
         return handle
     }
@@ -497,11 +612,25 @@ fn Machine.codec_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, 
 }
 
 fn Machine.codec_member(vm: Machine, base: Value, key: str) -> Value {
-    let s = vm.codecs[base.scope]
+    let .Some(id) = vm.codec_id(base) else { return Value {} }
+    let s = vm.codecs[id]
+    if key == "constructor" && base.kind == Kind.Object && base.text == "ZlibTransform" &&
+        vm.heap[base.index].prototype != std.u64.MAX {
+        let proto = vm.heap[base.index].prototype
+        if vm.heap[proto].property("constructor") is .Some(at) {
+            return vm.heap[proto].properties[at].read_value()
+        }
+    }
     if key == "destroyed" { return boolean(s.destroyed) }
+    if key == "closed" { return boolean(s.destroyed) }
     if key == "writableEnded" { return boolean(s.ended) }
+    if key == "writableFinished" { return boolean(s.finished) }
+    if key == "readableEnded" { return boolean(s.readable_ended) }
+    if key == "readable" { return boolean(!s.destroyed && !s.readable_ended) }
+    if key == "writable" { return boolean(!s.destroyed && !s.ended) }
     if key == "bytesWritten" { return number(s.received.to_f64()) }
-    if key is "on" | "addListener" | "once" | "removeListener" | "off" | "pipe" | "unpipe" | "write" | "end" | "destroy" {
+    if key is "on" | "addListener" | "once" | "removeListener" | "off" | "emit" |
+              "pipe" | "unpipe" | "write" | "end" | "flush" | "close" | "reset" | "push" | "destroy" {
         return builtin("codec.$key")
     }
     Value {}
@@ -514,11 +643,54 @@ priv fn Machine.codec_schedule(mut vm: Machine, p: Program, base: Value, event: 
     let _ = vm.bun_timer(p, "bun.queueMicrotask", [job], line)?
 }
 
-fn Machine.codec_method(mut vm: Machine, p: Program, base: Value, key: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    if base.kind != Kind.Object || base.text != "ZlibTransform" { fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a compression stream")? }
-    let id = base.scope
+fn Machine.codec_method(mut vm: Machine, p: Program, base: Value, key: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let .Some(id) = vm.codec_id(base) else { fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a compression stream")? }
     if base.index < vm.prior_heap { vm.escaped = true }
+    if key.starts_with("get.") { return vm.codec_member(base, key[4..key.len()]) }
     let arg = args.get_cloned(0) ?? Value {}
+    if key == "emit" {
+        if arg.kind != Kind.String { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected event name")? }
+        return boolean(vm.codec_emit_raw(p, base, arg.text, args.slice(1, args.len()), line)?)
+    }
+    if key == "push" {
+        if arg.kind == Kind.Null || arg.kind == Kind.Undefined { return boolean(false) }
+        let raw_enc = args.get_cloned(1) ?? Value {}
+        let enc = if raw_enc.kind == Kind.String { raw_enc } else { Value {} }
+        let data = if arg.kind == Kind.String {
+            vm.codec_buffer(vm.codec_input(arg, enc, line)?, line)?
+        } else { arg }
+        let _ = vm.codec_emit_dispatch(p, base, "data", [data], line)?
+        return boolean(true)
+    }
+    if key == "flush" {
+        let callback = args.get_cloned(1) ?? Value {}
+        if !callback.callable() && callback.kind != Kind.Builtin { callback = args.get_cloned(0) ?? Value {} }
+        if !callback.callable() && callback.kind != Kind.Builtin { callback = Value {} }
+        if !vm.codecs[id].destroyed && callback.kind != Kind.Undefined {
+            vm.codec_schedule(p, base, "write", Value {}, callback, line)?
+        }
+        return Value {}
+    }
+    if key == "close" {
+        let callback = args.get_cloned(0) ?? Value {}
+        if !callback.callable() && callback.kind != Kind.Builtin { callback = Value {} }
+        if !vm.codecs[id].destroyed {
+            vm.codecs[id].destroyed = true
+            vm.codec_schedule(p, base, "close", Value {}, callback, line)?
+        } else if callback.kind != Kind.Undefined {
+            vm.codec_schedule(p, base, "write", Value {}, callback, line)?
+        }
+        return Value {}
+    }
+    if key == "reset" {
+        if vm.codecs[id].destroyed { return Value {} }
+        let op = vm.codecs[id].op.clone()
+        let opts = vm.codecs[id].opts
+        let listeners = std.mem.take(mut vm.codecs[id].listeners)
+        let pipes = std.mem.take(mut vm.codecs[id].pipes)
+        vm.codecs[id] = CodecStream { op, opts, listeners, pipes }
+        return Value {}
+    }
     if key is "on" | "addListener" | "once" | "off" | "removeListener" {
         if arg.kind != Kind.String || args.len() < 2 || (!args[1].callable() && args[1].kind != Kind.Builtin) { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected event name and listener")? }
         if key is "off" | "removeListener" {
@@ -539,7 +711,7 @@ fn Machine.codec_method(mut vm: Machine, p: Program, base: Value, key: str, args
         return base.clone()
     }
     if key == "pipe" {
-        if arg.kind != Kind.Object || (arg.text != "ZlibTransform" && (!vm.member(arg, "write", line)?.callable() || !vm.member(arg, "end", line)?.callable())) {
+        if arg.kind != Kind.Object || (vm.codec_id(arg).is_none() && (!vm.member(arg, "write", line)?.callable() || !vm.member(arg, "end", line)?.callable())) {
             fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a writable stream")?
         }
         vm.charge(96, line)?
@@ -561,15 +733,19 @@ fn Machine.codec_method(mut vm: Machine, p: Program, base: Value, key: str, args
         return base.clone()
     }
     let last = key == "end"
-    let callback = args.get_cloned(args.len().saturating_sub(1)) ?? Value {}
+    let callback = args.get_cloned(2) ?? Value {}
+    if !callback.callable() && callback.kind != Kind.Builtin { callback = args.get_cloned(1) ?? Value {} }
+    if last && !callback.callable() && callback.kind != Kind.Builtin { callback = args.get_cloned(0) ?? Value {} }
     if !callback.callable() && callback.kind != Kind.Builtin { callback = Value {} }
     if vm.codecs[id].ended || vm.codecs[id].destroyed {
         let issue = vm.node_error(line, "ERR_STREAM_WRITE_AFTER_END", "write after end", "Error")?
         vm.codec_schedule(p, base, "error", issue.value ?? string(issue.message), callback, line)?
         return if last { base.clone() } else { boolean(false) }
     }
+    let raw_enc = args.get_cloned(1) ?? Value {}
+    let enc = if (raw_enc.callable() || raw_enc.kind == Kind.Builtin) || (last && arg.callable()) { Value {} } else { raw_enc }
     let bytes = if last && (arg.nullish() || arg.callable()) { [] }
-        else { vm.codec_input(arg, args.get_cloned(1) ?? Value {}, line)? }
+        else { vm.codec_input(arg, enc, line)? }
     let s = std.mem.replace(mut vm.codecs[id], CodecStream { op: "", opts: CodecOptions {} })
     s.ended = last
     let out = try { vm.codec_process(mut s, bytes, last, line)? } catch {
@@ -595,8 +771,8 @@ fn Machine.codec_method(mut vm: Machine, p: Program, base: Value, key: str, args
     if last { base.clone() } else { boolean(true) }
 }
 
-priv fn Machine.codec_emit(mut vm: Machine, p: Program, stream: Value, event: str, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let id = stream.scope
+priv fn Machine.codec_emit_raw(mut vm: Machine, p: Program, stream: Value, event: str, args: Vec<Value>, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let .Some(id) = vm.codec_id(stream) else { return false }
     let handled = false
     for i in 0..vm.codecs[id].listeners.len() {
         vm.tick(line)?
@@ -612,10 +788,24 @@ priv fn Machine.codec_emit(mut vm: Machine, p: Program, stream: Value, event: st
         let pipes = vm.codecs[id].pipes.clone()
         for dest in pipes {
             vm.tick(line)?
+            handled = true
             let method = vm.member(dest, if event == "end" { "end" } else { "write" }, line)?
             let _ = vm.call(p, method, args, line, false, dest)?
         }
     }
+    handled
+}
+
+priv fn Machine.codec_emit_dispatch(mut vm: Machine, p: Program, stream: Value, event: str, args: Vec<Value>, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if stream.instance() {
+        let emit_fn = vm.read_member(p, stream, "emit", line)?
+        if emit_fn.kind == Kind.Function || (emit_fn.kind == Kind.Builtin && emit_fn.text != "codec.emit") {
+            let call_args: Vec<Value> = [string(event)]
+            for a in args { call_args.push(a.clone()) }
+            return vm.call(p, emit_fn, call_args, line, false, stream)?.truth()
+        }
+    }
+    vm.codec_emit_raw(p, stream, event, args, line)?
 }
 
 fn Machine.codec_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -626,19 +816,43 @@ fn Machine.codec_job(mut vm: Machine, p: Program, job: Value, line: u64) needs {
     let saved = vm.async_context
     vm.async_context = job.scope
     defer { vm.async_context = saved }
-    if vm.codecs[stream.scope].destroyed && !(kind is "error" | "close") { return }
-    if callback.kind != Kind.Undefined {
+    let .Some(id) = vm.codec_id(stream) else { return }
+    if vm.codecs[id].destroyed && !(kind is "error" | "close") { return }
+    if kind != "close" && callback.kind != Kind.Undefined {
         let args: Vec<Value> = if kind == "error" { [data.clone()] } else { [] }
         let _ = vm.call(p, callback, args, line)?
     }
-    if kind is "data" | "error" { vm.codec_emit(p, stream, kind, [data], line)? }
-    if kind == "end" {
-        vm.codec_emit(p, stream, "finish", [], line)?
-        vm.codec_emit(p, stream, "end", [], line)?
+    if kind == "data" {
+        if stream.instance() {
+            let push = vm.read_member(p, stream, "push", line)?
+            if push.kind == Kind.Function || (push.kind == Kind.Builtin && push.text != "codec.push") {
+                let _ = vm.call(p, push, [data], line, false, stream)?
+            } else {
+                let _ = vm.codec_emit_dispatch(p, stream, "data", [data], line)?
+            }
+        } else {
+            let _ = vm.codec_emit_raw(p, stream, "data", [data], line)?
+        }
+    } else if kind == "error" {
+        let _ = vm.codec_emit_dispatch(p, stream, "error", [data], line)?
+    } else if kind == "end" {
+        vm.codecs[id].finished = true
+        let _ = vm.codec_emit_dispatch(p, stream, "finish", [], line)?
+        if stream.instance() {
+            let push = vm.read_member(p, stream, "push", line)?
+            if push.kind == Kind.Function || (push.kind == Kind.Builtin && push.text != "codec.push") {
+                let _ = vm.call(p, push, [Value { kind: Kind.Null }], line, false, stream)?
+            }
+        }
+        vm.codecs[id].readable_ended = true
+        let _ = vm.codec_emit_dispatch(p, stream, "end", [], line)?
     }
     if kind is "end" | "error" | "close" {
-        vm.codecs[stream.scope].destroyed = true
-        vm.codec_emit(p, stream, "close", [], line)?
+        vm.codecs[id].destroyed = true
+        let _ = vm.codec_emit_dispatch(p, stream, "close", [], line)?
+    }
+    if kind == "close" && callback.kind != Kind.Undefined {
+        let _ = vm.call(p, callback, [], line)?
     }
 }
 

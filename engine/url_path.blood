@@ -118,9 +118,606 @@ priv fn Machine.format_path(mut vm: Machine, args: Vec<Value>, line: u64) -> Val
     Value { kind: Kind.String, text: result }
 }
 
+priv fn glob_utf16_units(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i < text.len() {
+        let dec = std.text.decode_char(text, i)
+        let code = dec.c.to_u64().to_u32()
+        if code <= 0xffff {
+            out.push(code)
+        } else {
+            let v = code - 0x10000
+            out.push(0xd800 + (v >> 10))
+            out.push(0xdc00 + (v & 0x3ff))
+        }
+        i += dec.len
+    }
+    out
+}
+
+priv fn glob_swap_ascii_case(c: u32) -> u32 {
+    if c >= 97 && c <= 122 { return c - 32 }
+    if c >= 65 && c <= 90 { return c + 32 }
+    c
+}
+
+priv fn glob_replace_backslashes(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\\' { out.push("/") }
+        else { out.push_char(std.text.Char(b.to_u32())) }
+    }
+    out
+}
+
+priv fn glob_find_class_end(pat: str, start: u64) -> Option<u64> {
+    let i = start + 1
+    if i >= pat.len() { return .None }
+    if pat.byte(i) is '!' | '^' { i += 1 }
+    if i < pat.len() && pat.byte(i) == ']' { i += 1 }
+    while i < pat.len() {
+        if pat.byte(i) == ']' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn glob_class_matches(body: str, negated: bool, ch: u32) -> bool {
+    let units = glob_utf16_units(body)
+    let matched = false
+    let i = 0u64
+    while i < units.len() {
+        let lo = units[i]
+        if i + 2 < units.len() && units[i + 1] == 45 {
+            let hi = units[i + 2]
+            if lo <= ch && ch <= hi {
+                matched = true
+                break
+            }
+            let alt = glob_swap_ascii_case(ch)
+            if alt != ch && lo <= alt && alt <= hi {
+                matched = true
+                break
+            }
+            i += 3
+        } else {
+            if lo == ch {
+                matched = true
+                break
+            }
+            i += 1
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
+priv fn glob_class_allows_leading_dot(pat: str) -> bool {
+    if pat.starts_with(".") { return true }
+    if !pat.starts_with("[") { return false }
+    let .Some(end) = glob_find_class_end(pat, 0) else { return false }
+    let body = pat[1..end]
+    if body.is_empty() || body.byte(0) is '!' | '^' { return false }
+    glob_class_matches(body, false, 46)
+}
+
+priv fn glob_find_extglob_end(pat: str, open_paren: u64) -> Option<u64> {
+    let depth = 1u64
+    let i = open_paren + 1
+    while i < pat.len() {
+        let b = pat.byte(i)
+        if b == '[' {
+            if glob_find_class_end(pat, i) is .Some(end) {
+                i = end + 1
+                continue
+            }
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn glob_split_extglob_alts(body: str) -> Vec<str> {
+    let alts: Vec<str> = []
+    let depth = 0u64
+    let start = 0u64
+    let i = 0u64
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '[' {
+            if glob_find_class_end(body, i) is .Some(end) {
+                i = end + 1
+                continue
+            }
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' && depth > 0 {
+            depth -= 1
+        } else if b == '|' && depth == 0 {
+            alts.push(body[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    alts.push(body[start..body.len()].clone())
+    alts
+}
+
+@derive(Copy, std.Eq)
+priv enum GlobTokKind {
+    Lit,
+    Any,
+    Star,
+    Class,
+    Ext,
+}
+
+priv struct GlobTok {
+    kind: GlobTokKind = .Lit,
+    ch: u32 = 0,
+    negated: bool = false,
+    body: str = "",
+    op: u8 = 0,
+    alts: Vec<str> = [],
+}
+
+priv fn glob_tokenize_segment(pat: str) -> Vec<GlobTok> {
+    let toks: Vec<GlobTok> = []
+    let i = 0u64
+    while i < pat.len() {
+        let b = pat.byte(i)
+        if b == '*' {
+            if i + 1 < pat.len() && pat.byte(i + 1) == '(' {
+                if glob_find_extglob_end(pat, i + 1) is .Some(end) {
+                    let body = pat[i + 2..end]
+                    toks.push(GlobTok { kind: .Ext, op: '*', alts: glob_split_extglob_alts(body) })
+                    i = end + 1
+                    continue
+                }
+            }
+            if toks.is_empty() || toks[toks.len() - 1].kind != .Star {
+                toks.push(GlobTok { kind: .Star })
+            }
+            i += 1
+            continue
+        }
+        if b == '?' {
+            if i + 1 < pat.len() && pat.byte(i + 1) == '(' {
+                if glob_find_extglob_end(pat, i + 1) is .Some(end) {
+                    let body = pat[i + 2..end]
+                    toks.push(GlobTok { kind: .Ext, op: '?', alts: glob_split_extglob_alts(body) })
+                    i = end + 1
+                    continue
+                }
+            }
+            toks.push(GlobTok { kind: .Any })
+            i += 1
+            continue
+        }
+        if (b is '!' | '+' | '@') && i + 1 < pat.len() && pat.byte(i + 1) == '(' {
+            if glob_find_extglob_end(pat, i + 1) is .Some(end) {
+                let body = pat[i + 2..end]
+                toks.push(GlobTok { kind: .Ext, op: b, alts: glob_split_extglob_alts(body) })
+                i = end + 1
+                continue
+            }
+        }
+        if b == '[' {
+            if glob_find_class_end(pat, i) is .Some(end) {
+                let negated = false
+                let start = i + 1
+                if start < end && pat.byte(start) is '!' | '^' {
+                    negated = true
+                    start += 1
+                }
+                toks.push(GlobTok { kind: .Class, negated, body: pat[start..end].clone() })
+                i = end + 1
+                continue
+            }
+        }
+        let dec = std.text.decode_char(pat, i)
+        let code = dec.c.to_u64().to_u32()
+        if code <= 0xffff {
+            toks.push(GlobTok { kind: .Lit, ch: code })
+        } else {
+            let v = code - 0x10000
+            toks.push(GlobTok { kind: .Lit, ch: 0xd800 + (v >> 10) })
+            toks.push(GlobTok { kind: .Lit, ch: 0xdc00 + (v & 0x3ff) })
+        }
+        i += dec.len
+    }
+    toks
+}
+
+priv fn Machine.glob_match_slice(mut vm: Machine, pat: str, units: Vec<u32>, start: u64, end: u64, line: u64, depth: u64) -> bool fails { Issue } {
+    if depth > 12 { fail Issue { line, message: "path.matchesGlob pattern nesting limit exceeded" } }
+    let toks = glob_tokenize_segment(pat)
+    let m = toks.len()
+    let n = end - start
+    // Fast O(n * m) DP for segments without extglobs.
+    let has_ext = for tok in toks {
+        if tok.kind == .Ext { break true }
+    } else { false }
+    if !has_ext {
+        let cur = Vec.filled<bool>(n + 1, false)
+        cur[0] = true
+        for ti in 0..m {
+            vm.tick(line)?
+            let tok = toks[ti]
+            let next = Vec.filled<bool>(n + 1, false)
+            if tok.kind == .Star {
+                let seen = false
+                for i in 0..n + 1 {
+                    if cur[i] { seen = true }
+                    next[i] = seen
+                }
+            } else {
+                for i in 0..n {
+                    if !cur[i] { continue }
+                    let ch = units[start + i]
+                    let ok = match tok.kind {
+                        .Lit => ch == tok.ch,
+                        .Any => true,
+                        .Class => glob_class_matches(tok.body, tok.negated, ch),
+                        _ => false,
+                    }
+                    if ok { next[i + 1] = true }
+                }
+            }
+            cur = next
+        }
+        return cur[n]
+    }
+    // Memoized DP for segments containing extglobs: 0=unknown, 1=false, 2=true.
+    let stride = n + 1
+    let cells = (m + 1) * stride
+    if cells > 262144 { fail Issue { line, message: "path.matchesGlob pattern complexity limit exceeded" } }
+    vm.charge(cells, line)?
+    let dp = Vec.filled<bool>(cells, false)
+    dp[m * stride + n] = true
+    let ti = m
+    while ti > 0 {
+        ti -= 1
+        vm.tick(line)?
+        let tok = toks[ti]
+        let pos = n + 1
+        while pos > 0 {
+            pos -= 1
+            let ok = false
+            match tok.kind {
+                .Lit => {
+                    if pos < n && units[start + pos] == tok.ch {
+                        ok = dp[(ti + 1) * stride + (pos + 1)]
+                    }
+                },
+                .Any => {
+                    if pos < n {
+                        ok = dp[(ti + 1) * stride + (pos + 1)]
+                    }
+                },
+                .Class => {
+                    if pos < n && glob_class_matches(tok.body, tok.negated, units[start + pos]) {
+                        ok = dp[(ti + 1) * stride + (pos + 1)]
+                    }
+                },
+                .Star => {
+                    ok = dp[(ti + 1) * stride + pos] || (pos < n && dp[ti * stride + (pos + 1)])
+                },
+                .Ext => {
+                    if tok.op == '!' {
+                        // Match Node 24/minimatch negative lookahead semantics for !(alt|...).
+                        let blocked = false
+                        if ti + 1 == m {
+                            for alt in tok.alts {
+                                if vm.glob_match_slice(alt, units, start + pos, end, line, depth + 1)? {
+                                    blocked = true
+                                    break
+                                }
+                            }
+                            ok = !blocked
+                        } else {
+                            for alt in tok.alts {
+                                if vm.glob_match_slice(alt, units, start + pos, end, line, depth + 1)? {
+                                    blocked = true
+                                    break
+                                }
+                            }
+                            if !blocked {
+                                let k = pos
+                                while k <= n {
+                                    vm.tick(line)?
+                                    if dp[(ti + 1) * stride + k] {
+                                        let prefix_blocked = for alt in tok.alts {
+                                            if vm.glob_match_slice(alt, units, start + pos, start + k, line, depth + 1)? {
+                                                break true
+                                            }
+                                        } else { false }
+                                        if !prefix_blocked { ok = true; break }
+                                    }
+                                    k += 1
+                                }
+                            }
+                        }
+                    } else if tok.op == '@' {
+                        let k = pos
+                        while k <= n {
+                            if dp[(ti + 1) * stride + k] {
+                                for alt in tok.alts {
+                                    if vm.glob_match_slice(alt, units, start + pos, start + k, line, depth + 1)? {
+                                        ok = true
+                                        break
+                                    }
+                                }
+                                if ok { break }
+                            }
+                            k += 1
+                        }
+                    } else if tok.op == '?' {
+                        if dp[(ti + 1) * stride + pos] {
+                            ok = true
+                        } else {
+                            let k = pos
+                            while k <= n {
+                                if dp[(ti + 1) * stride + k] {
+                                    for alt in tok.alts {
+                                        if vm.glob_match_slice(alt, units, start + pos, start + k, line, depth + 1)? {
+                                            ok = true
+                                            break
+                                        }
+                                    }
+                                    if ok { break }
+                                }
+                                k += 1
+                            }
+                        }
+                    } else if tok.op is '*' | '+' {
+                        // Compute reachable indices from pos using one or more alternatives.
+                        let reach = Vec.filled<bool>(n + 1, false)
+                        if tok.op == '*' { reach[pos] = true }
+                        let work = Vec.filled<bool>(n + 1, false)
+                        work[pos] = true
+                        let s = pos
+                        while s <= n {
+                            if work[s] {
+                                let k = s
+                                while k <= n {
+                                    vm.tick(line)?
+                                    if !reach[k] {
+                                        let hit = for alt in tok.alts {
+                                            if vm.glob_match_slice(alt, units, start + s, start + k, line, depth + 1)? {
+                                                break true
+                                            }
+                                        } else { false }
+                                        if hit {
+                                            reach[k] = true
+                                            if k > s { work[k] = true }
+                                        }
+                                    }
+                                    k += 1
+                                }
+                            }
+                            s += 1
+                        }
+                        for k in pos..n + 1 {
+                            if reach[k] && dp[(ti + 1) * stride + k] { ok = true; break }
+                        }
+                    }
+                },
+            }
+            dp[ti * stride + pos] = ok
+        }
+    }
+    dp[0]
+}
+
+priv fn Machine.glob_match_segment(mut vm: Machine, pat: str, name: str, line: u64) -> bool fails { Issue } {
+    if name == "." { return pat == "." }
+    if name == ".." { return pat == ".." }
+    if name.starts_with(".") && !glob_class_allows_leading_dot(pat) { return false }
+    let units = glob_utf16_units(name)
+    vm.glob_match_slice(pat, units, 0, units.len(), line, 0)?
+}
+
+priv struct GlobExpanded {
+    patterns: Vec<str> = [],
+    bytes: u64 = 0,
+}
+
+priv fn glob_find_brace_pair(pat: str) -> Option<(u64, u64, Vec<str>)> {
+    let i = 0u64
+    while i < pat.len() {
+        let b = pat.byte(i)
+        if b == '[' {
+            if glob_find_class_end(pat, i) is .Some(end) {
+                i = end + 1
+                continue
+            }
+        }
+        if b == '{' {
+            let depth = 1u64
+            let j = i + 1
+            let start = j
+            let items: Vec<str> = []
+            while j < pat.len() {
+                let c = pat.byte(j)
+                if c == '[' {
+                    if glob_find_class_end(pat, j) is .Some(end) {
+                        j = end + 1
+                        continue
+                    }
+                } else if c == '{' {
+                    depth += 1
+                } else if c == '}' {
+                    depth -= 1
+                    if depth == 0 {
+                        if !items.is_empty() {
+                            items.push(pat[start..j].clone())
+                            return .Some((i, j, items))
+                        }
+                        break
+                    }
+                } else if c == ',' && depth == 1 {
+                    items.push(pat[start..j].clone())
+                    start = j + 1
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn Machine.glob_expand_braces(mut vm: Machine, mut out: GlobExpanded, pat: str, line: u64, depth: u64 = 0) fails { Issue } {
+    vm.tick(line)?
+    if depth > 8 || out.patterns.len() >= 256 || out.bytes + pat.len() > 32768 {
+        fail Issue { line, message: "path.matchesGlob brace expansion limit exceeded" }
+    }
+    let .Some((open, close, items)) = glob_find_brace_pair(pat) else {
+        out.bytes += pat.len() + 1
+        out.patterns.push(pat.clone())
+        return
+    }
+    let head = pat[0..open]
+    let tail = pat[close + 1..pat.len()]
+    for item in items {
+        vm.glob_expand_braces(mut out, "$head$item$tail", line, depth + 1)?
+    }
+}
+
+priv struct GlobParts {
+    absolute: bool = false,
+    trailing: bool = false,
+    segs: Vec<str> = [],
+}
+
+priv fn glob_split_path(raw: str, collapse_globstar: bool) -> GlobParts {
+    let absolute = raw.starts_with("/")
+    let trailing = raw.ends_with("/")
+    let segs: Vec<str> = []
+    if raw.is_empty() { return GlobParts { absolute, trailing, segs } }
+    let parts = raw.split("/")
+    // Strip empty segments caused by leading/trailing/repeated slashes,
+    // keeping explicit leading "./" and trailing "/." to match Node 24.
+    let kept: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() { continue }
+        kept.push(seg.clone())
+    }
+    let keep_leading_dot = !absolute && !kept.is_empty() && kept[0] == "."
+    let keep_trailing_dot = kept.len() > 1 && kept[kept.len() - 1] == "." && !trailing
+    for i in 0..kept.len() {
+        let seg = kept[i]
+        if seg == "." {
+            if (i == 0 && keep_leading_dot) || (i + 1 == kept.len() && keep_trailing_dot) {
+                segs.push(seg.clone())
+            }
+            continue
+        }
+        if seg == ".." {
+            if !segs.is_empty() && segs[segs.len() - 1] != ".." && segs[segs.len() - 1] != "." {
+                let _ = segs.pop() ?? ""
+            } else if !absolute {
+                segs.push(seg.clone())
+            }
+            continue
+        }
+        if collapse_globstar && seg == "**" && !segs.is_empty() && segs[segs.len() - 1] == "**" {
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    GlobParts { absolute, trailing, segs }
+}
+
+priv fn Machine.glob_match_one(mut vm: Machine, path: GlobParts, pat_raw: str, line: u64) -> bool fails { Issue } {
+    let pat = glob_split_path(pat_raw, true)
+    if pat.absolute && !path.absolute { return false }
+    if !pat.absolute && path.absolute && (pat.segs.is_empty() || pat.segs[0] != "**") {
+        return false
+    }
+    if pat.trailing && !path.trailing { return false }
+    let m = pat.segs.len()
+    let n = path.segs.len()
+    let cur = Vec.filled<bool>(n + 1, false)
+    cur[0] = true
+    for j in 0..m {
+        vm.tick(line)?
+        let ps = pat.segs[j]
+        let next = Vec.filled<bool>(n + 1, false)
+        if ps == "**" {
+            let trailing_star = j > 0 && j + 1 == m
+            if trailing_star {
+                for i in 0..n {
+                    if (cur[i] || next[i]) && !path.segs[i].starts_with(".") {
+                        next[i + 1] = true
+                    }
+                }
+                if path.trailing && cur[n] { next[n] = true }
+            } else {
+                for i in 0..n + 1 {
+                    if cur[i] { next[i] = true }
+                }
+                for i in 0..n {
+                    if next[i] && !path.segs[i].starts_with(".") {
+                        next[i + 1] = true
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                if cur[i] && vm.glob_match_segment(ps, path.segs[i], line)? {
+                    next[i + 1] = true
+                }
+            }
+        }
+        cur = next
+    }
+    cur[n]
+}
+
+priv fn Machine.matches_glob(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let path_str = vm.path_argument(args, 0, line, "path")?
+    let pat_str = vm.path_argument(args, 1, line, "pattern")?
+    if path_str.is_empty() {
+        return boolean(pat_str.is_empty() || pat_str == "**")
+    }
+    if pat_str.is_empty() { return boolean(false) }
+    let norm_pat = glob_replace_backslashes(pat_str)
+    let path = glob_split_path(path_str, false)
+    let expanded = GlobExpanded {}
+    vm.glob_expand_braces(mut expanded, norm_pat, line)?
+    for candidate in expanded.patterns {
+        if vm.glob_match_one(path, candidate, line)? { return boolean(true) }
+    }
+    boolean(false)
+}
+
 fn Machine.path_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if name.starts_with("node.path.win32.") {
+        let short = name["node.path.win32.".len()..name.len()].clone()
+        let norm: Vec<Value> = []
+        for a in args {
+            if a.kind == Kind.String { norm.push(string(a.text.replace("\\", "/"))) }
+            else { norm.push(a.clone()) }
+        }
+        let res = vm.path_call("node.path.$short", norm, line)?
+        if res.kind == Kind.String && (short is "join" | "dirname" | "normalize" | "resolve" | "relative" | "format" | "toNamespacedPath") {
+            return string(res.text.replace("/", "\\"))
+        }
+        return res
+    }
     if name == "node.path.toNamespacedPath" { return if args.is_empty() { Value {} } else { args[0].clone() } }
     if name == "node.path.format" { return vm.format_path(args, line)? }
+    if name == "node.path.matchesGlob" { return vm.matches_glob(args, line)? }
     let text = if name == "node.path.join" || name == "node.path.resolve" {
         vm.join_paths(args, name == "node.path.resolve", line)?
     } else if name == "node.path.relative" {

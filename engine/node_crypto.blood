@@ -331,6 +331,7 @@ fn Machine.crypto_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64) 
     }
     if name == "node.new.X509Certificate" { return vm.crypto_x509(args, line)? }
     if name == "node.hash" { return vm.crypto_hash(args, line)? }
+    if name == "node.pbkdf2Sync" || name == "node.crypto.pbkdf2Sync" { return vm.crypto_pbkdf2_sync(args, line)? }
     if name == "node.timingSafeEqual" { return vm.timing_safe_equal(args, line)? }
     if name == "node.randomBytes" {
         let input = if args.is_empty() { Value {} } else { args[0].clone() }
@@ -1849,10 +1850,166 @@ test "RSA and EC JWK KeyObject equality and details" {
     assert vm.member(details, "modulusLength", 1)?.number == 17.0
 }
 
+priv fn pbkdf2_hmac_md5(key: [u8], data: [u8]) -> [u8; 16] {
+    let block = [0u8; 64]
+    if key.len() > 64 {
+        let hashed = std.crypto.md5(key)
+        for i in 0..16 { block[i] = hashed[i] }
+    } else {
+        for i in 0..key.len() { block[i] = key[i] }
+    }
+    let inner: Vec<u8> = Vec.with_capacity<u8>(64 + data.len())
+    for i in 0..64 { inner.push(block[i] ^ 0x36) }
+    for b in data { inner.push(b) }
+    let ih = std.crypto.md5(inner.view_of())
+    let outer: Vec<u8> = Vec.with_capacity<u8>(80)
+    for i in 0..64 { outer.push(block[i] ^ 0x5c) }
+    for b in ih { outer.push(b) }
+    std.crypto.md5(outer.view_of())
+}
+
+priv fn pbkdf2_hmac(alg: str, key: [u8], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match alg {
+        "sha1" => for b in std.crypto.hmac_sha1(key, data) { out.push(b) },
+        "sha256" => for b in std.crypto.hmac_sha256(key, data) { out.push(b) },
+        "sha384" => {
+            let mac = std.crypto.HmacSha384.new(key)
+            mac.update(data)
+            for b in mac.finish() { out.push(b) }
+        },
+        "sha512" => for b in std.crypto.hmac_sha512(key, data) { out.push(b) },
+        _ => for b in pbkdf2_hmac_md5(key, data) { out.push(b) },
+    }
+    out
+}
+
+priv fn Machine.pbkdf2_int(mut vm: Machine, value: Value, name: str, min: u64, max: u64, line: u64) -> u64 fails { Issue } {
+    if value.kind != Kind.Number {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE",
+            "The \"$name\" argument must be of type number. Received type ${crypto_type_name(value)}")?
+    }
+    let n = value.number
+    if !n.is_finite() || n != n.trunc() || n < min.to_f64() || n > max.to_f64() {
+        let expected = if !n.is_finite() || n != n.trunc() { "an integer" } else { ">= $min && <= $max" }
+        fail vm.node_error(line, "ERR_OUT_OF_RANGE",
+            "The value of \"$name\" is out of range. It must be $expected. Received ${number_text(n)}", "RangeError")?
+    }
+    n.to_u64()
+}
+
+fn Machine.crypto_pbkdf2_sync(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    for i in 0..2 {
+        if i >= args.len() || (!(args[i].kind is .String | .Buffer) && !args[i].byte_view()) {
+            let key = if i == 0 { "password" } else { "salt" }
+            let received = if i >= args.len() { "undefined" } else { "type ${crypto_type_name(args[i])}" }
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE",
+                "The \"$key\" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received $received")?
+        }
+    }
+    let iterations = vm.pbkdf2_int(args.get_cloned(2) ?? Value {}, "iterations", 1, 2147483647, line)?
+    let keylen = vm.pbkdf2_int(args.get_cloned(3) ?? Value {}, "keylen", 0, 2147483647, line)?
+    let digest_arg = args.get_cloned(4) ?? Value {}
+    if digest_arg.kind != Kind.String {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE",
+            "The \"digest\" argument must be of type string. Received ${if digest_arg.kind == Kind.Undefined { "undefined" } else { "type ${crypto_type_name(digest_arg)}" }}")?
+    }
+    let raw_digest = digest_arg.text.clone()
+    let (alg, hlen) = match std.text.ascii_lower_str(raw_digest) {
+        "sha1" | "sha-1" => ("sha1", 20u64),
+        "sha256" | "sha-256" => ("sha256", 32u64),
+        "sha384" | "sha-384" => ("sha384", 48u64),
+        "sha512" | "sha-512" => ("sha512", 64u64),
+        "md5" => ("md5", 16u64),
+        _ => fail vm.node_error(line, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: $raw_digest")?,
+    }
+    if keylen == 0 {
+        fail vm.node_error(line, "", "Deriving bits failed", "Error")?
+    }
+    if keylen > 1_048_576 {
+        fail Issue { line, message: "BloodJS pbkdf2Sync keylen limit exceeded" }
+    }
+    let pw = if args[0].kind == Kind.String {
+        let buf = Vec.with_capacity<u8>(args[0].text.len())
+        for i in 0..args[0].text.len() { buf.push(args[0].text.byte(i)) }
+        buf
+    } else {
+        let v = node_byte_view(args[0], vm.buffers, vm.views)
+        vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+    }
+    let salt = if args[1].kind == Kind.String {
+        let buf = Vec.with_capacity<u8>(args[1].text.len())
+        for i in 0..args[1].text.len() { buf.push(args[1].text.byte(i)) }
+        buf
+    } else {
+        let v = node_byte_view(args[1], vm.buffers, vm.views)
+        vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+    }
+    vm.charge(keylen + 128, line)?
+    vm.spend_steps(pw.len() + salt.len() + keylen, line)?
+    let blocks = (keylen + hlen - 1) / hlen
+    let derived: Vec<u8> = Vec.with_capacity<u8>(keylen)
+    let salt_block: Vec<u8> = Vec.with_capacity<u8>(salt.len() + 4)
+    for b in salt { salt_block.push(b) }
+    salt_block.push(0); salt_block.push(0); salt_block.push(0); salt_block.push(0)
+    let base_len = salt.len()
+    for block_idx in 1..blocks + 1 {
+        salt_block[base_len] = ((block_idx >> 24) & 0xff).to_u8()
+        salt_block[base_len + 1] = ((block_idx >> 16) & 0xff).to_u8()
+        salt_block[base_len + 2] = ((block_idx >> 8) & 0xff).to_u8()
+        salt_block[base_len + 3] = (block_idx & 0xff).to_u8()
+        vm.tick(line)?
+        let u = pbkdf2_hmac(alg, pw.view_of(), salt_block.view_of())
+        let t = u.clone()
+        for _ in 1..iterations {
+            vm.tick(line)?
+            u = pbkdf2_hmac(alg, pw.view_of(), u.view_of())
+            for j in 0..hlen { t[j] = t[j] ^ u[j] }
+        }
+        let need = std.num.min(hlen, keylen - derived.len())
+        for j in 0..need { derived.push(t[j]) }
+    }
+    let result = vm.owned_bytes(move derived, line)?
+    result.text = "Buffer"
+    result
+}
+
 test "X509Certificate rejects invalid inputs cleanly" {
     let vm = Machine {}
     let bad_pem = try { let _ = vm.crypto_x509([string("not a cert")], 1)?; false } catch { e => e.thrown }
     assert bad_pem
     let bad_type = try { let _ = vm.crypto_x509([number(123.0)], 1)?; false } catch { e => e.thrown }
     assert bad_type
+}
+
+test "pbkdf2Sync matches Node 24 RFC 2898 vectors and error handling" {
+    provide { std.sys.Host } {
+        let vm = Machine {}
+        let cases: Vec<(str, str)> = [
+            ("sha1", "ae3fe5f5707e07f3e7c117fb885cd052"),
+            ("sha256", "653cc888d937efe22810a5cbdb25a5bd"),
+            ("SHA256", "653cc888d937efe22810a5cbdb25a5bd"),
+            ("sha-256", "653cc888d937efe22810a5cbdb25a5bd"),
+            ("sha384", "e03f8ca570b98475a9bcd7f73442f399"),
+            ("sha512", "ded5fd36ace28019108070acb5acc9db"),
+            ("md5", "d77d26f3ce166f9dc607a5de3a00718c"),
+        ]
+        for (alg, expected) in cases {
+            let out = vm.crypto_call("node.pbkdf2Sync", [string("password"), string("salt"), number(10.0), number(16.0), string(alg)], 1)?
+            assert(out.is_buffer())
+            let v = vm.views[out.index]
+            let hex = std.enc.hex_str(vm.buffers[v.buffer].view_of()[v.start..v.start + v.size])
+            assert(hex == expected)
+        }
+        let bad_iter = try { let _ = vm.crypto_pbkdf2_sync([string("p"), string("s"), number(0.0), number(8.0), string("sha256")], 1)?; false } catch { e => e.thrown && e.message.contains("iterations") }
+        assert bad_iter
+        let bad_keylen = try { let _ = vm.crypto_pbkdf2_sync([string("p"), string("s"), number(1.0), number(-1.0), string("sha256")], 1)?; false } catch { e => e.thrown && e.message.contains("keylen") }
+        assert bad_keylen
+        let zero_keylen = try { let _ = vm.crypto_pbkdf2_sync([string("p"), string("s"), number(1.0), number(0.0), string("sha256")], 1)?; false } catch { e => e.thrown && e.message.contains("Deriving bits failed") }
+        assert zero_keylen
+        let bad_digest = try { let _ = vm.crypto_pbkdf2_sync([string("p"), string("s"), number(1.0), number(8.0), string("nope")], 1)?; false } catch { e => e.thrown && e.message.contains("Invalid digest") }
+        assert bad_digest
+        let undef_digest = try { let _ = vm.crypto_pbkdf2_sync([string("p"), string("s"), number(1.0), number(8.0)], 1)?; false } catch { e => e.thrown && e.message.contains("digest") }
+        assert undef_digest
+    }
 }
