@@ -143,6 +143,17 @@ func prepareModule(code []byte) bool {
 	return true
 }
 
+// A warning points out suspicious source, such as a duplicate case, that runs
+// all the same. Only an empty import.meta changes the value a test would see.
+func failures(out, warnings []api.Message) []api.Message {
+	for _, w := range warnings {
+		if w.ID == "empty-import-meta" {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 func diagnostics(messages []api.Message) result {
 	return result{info: strings.Join(api.FormatMessages(messages, api.FormatMessagesOptions{Kind: api.ErrorMessage}), "")}
 }
@@ -319,13 +330,13 @@ func transform(path, src string) (transformed result) {
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 			LogOverride: map[string]api.LogLevel{"direct-eval": api.LogLevelSilent},
 		})
-		if messages := append(r.Errors, r.Warnings...); len(messages) != 0 {
+		if messages := failures(r.Errors, r.Warnings); len(messages) != 0 {
 			if !needsTopLevelAwait(messages) {
 				return diagnostics(messages)
 			}
 			// Check emitted code too, e.g. for an escaped require identifier.
 		} else if loader == api.LoaderJSON || !bytes.Contains(r.Code, []byte("require")) && !bytes.Contains(r.Code, []byte("import(")) {
-			out := module(r.Code, "[]")
+			out := module(config.spyableExports(path, r.Code), "[]")
 			if loader != api.LoaderJSON {
 				out.esModule = bytes.Contains(r.Code, []byte("module.exports = __toCommonJS("))
 				out, probes = out.strict(path, probes)
@@ -392,7 +403,7 @@ func buildModule(options api.BuildOptions) result {
 			return result{info: err.Error()}
 		}
 	}
-	if messages := append(built.Errors, built.Warnings...); len(messages) != 0 {
+	if messages := failures(built.Errors, built.Warnings); len(messages) != 0 {
 		return diagnostics(messages)
 	}
 	var meta struct{ Inputs, Outputs map[string]Output }
@@ -475,6 +486,9 @@ func buildModule(options api.BuildOptions) result {
 		}
 	}
 	code := built.OutputFiles[0].Contents
+	if options.Stdin != nil {
+		code = vitest.Load().spyableExports(options.Stdin.Sourcefile, code)
+	}
 	if bytes.Contains(code, []byte(".require")) {
 		importer := ""
 		if options.Stdin != nil {

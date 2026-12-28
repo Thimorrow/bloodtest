@@ -39,26 +39,45 @@ func replacesModule(factory js.IExpr, code []byte) bool {
 	return false
 }
 
-// Only a directly returned import is necessarily an asynchronous factory.
-// A string or an exported function containing import() is not one.
-func returnsImport(body []js.IStmt) bool {
-	for _, stmt := range body {
-		if ret, ok := stmt.(*js.ReturnStmt); ok {
-			if call, ok := ret.Value.(*js.CallExpr); ok {
-				if op, ok := call.X.(*js.LiteralExpr); ok && op.TokenType == js.ImportToken {
-					return true
-				}
-			}
+// A factory can also return a promise without being an async function. Static
+// importers have to wait for it, so any call that could produce one counts:
+// import(), importOriginal() or a helper. A plain object never does.
+func mayReturnPromise(factory js.IExpr) bool {
+	var params js.Params
+	var body []js.IStmt
+	switch fn := factory.(type) {
+	case *js.ArrowFunc:
+		if fn.Async {
+			return true
 		}
+		params, body = fn.Params, fn.Body.List
+	case *js.FuncDecl:
+		if fn.Async {
+			return true
+		}
+		params, body = fn.Params, fn.Body.List
+	default:
+		_, variable := factory.(*js.Var)
+		return variable
 	}
-	return false
+	if len(params.List) > 0 || params.Rest != nil {
+		return true
+	}
+	return slices.ContainsFunc(body, func(stmt js.IStmt) bool {
+		ret, ok := stmt.(*js.ReturnStmt)
+		if !ok {
+			return false
+		}
+		_, call := ret.Value.(*js.CallExpr)
+		return call
+	})
 }
 
 // A module mock must be registered before any importer runs. Keep these
 // graphs in the module loader, where links identify the resolved files.
 func mayHoist(code []byte) bool {
 	return (bytes.Contains(code, []byte(`require("vitest")`)) || bytes.Contains(code, []byte("globalThis.vi."))) &&
-		(bytes.Contains(code, []byte(".hoisted(")) || bytes.Contains(code, []byte(".mock(")) || runtimeVitestCalls(code))
+		(bytes.Contains(code, []byte(".hoisted(")) || bytes.Contains(code, []byte(".mock(")) || bytes.Contains(code, []byte(".unmock(")) || runtimeVitestCalls(code))
 }
 
 func topCall(stmt js.IStmt) *js.CallExpr {
@@ -123,7 +142,7 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 			continue
 		}
 		method, ok := call.X.(*js.DotExpr)
-		if !ok || method.Optional || (method.Y.String() != "hoisted" && method.Y.String() != "mock") {
+		if !ok || method.Optional || !slices.Contains([]string{"hoisted", "mock", "unmock"}, method.Y.String()) {
 			rest = append(rest, stmt)
 			continue
 		}
@@ -133,9 +152,9 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 			continue
 		}
 		args := call.Args.List
-		if method.Y.String() == "mock" {
-			if len(args) != 2 || args[0].Rest || args[1].Rest {
-				return nil, nil, fmt.Errorf("vi.mock requires a literal module name and a factory or spy options")
+		if op := method.Y.String(); op != "hoisted" {
+			if len(args) == 0 || len(args) > 2 || op == "unmock" && len(args) != 1 || slices.ContainsFunc(args, func(a js.Arg) bool { return a.Rest }) {
+				return nil, nil, fmt.Errorf("vi.%s requires a literal module name%s", op, map[string]string{"mock": " and an optional factory or spy options"}[op])
 			}
 			// Vitest allows import("./foo") for editor type checking. It
 			// identifies the mock and must never evaluate the original.
@@ -154,14 +173,30 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 				args[0].Value = &js.LiteralExpr{TokenType: js.StringToken, Data: []byte(quoteJS(name))}
 			}
 			if err != nil || name == "" || strings.IndexByte(name, 0) >= 0 || isFramework(name) {
-				return nil, nil, fmt.Errorf("vi.mock requires a literal non-host module name")
+				return nil, nil, fmt.Errorf("vi.%s requires a literal non-host module name", op)
 			}
-			if replacesModule(args[1].Value, code) {
+			if op == "mock" && len(args) == 1 {
+				redirect, probes := config.mockFile(importer, name)
+				imports = append(imports, probes...)
+				if redirect != "" {
+					imports = append(imports, deferredEdge+redirect)
+					factory, err := js.Parse(parse.NewInputString("() => require.dynamic("+quoteJS(redirect)+")"), js.Options{})
+					if err != nil {
+						return nil, nil, err
+					}
+					args = append(args, js.Arg{Value: factory.List[0].(*js.ExprStmt).Value})
+				}
+			}
+			switch {
+			case len(args) == 2 && replacesModule(args[1].Value, code):
 				replacements = append(replacements, mockReplacement+name)
-			} else {
+			default:
+				// An automock copies the shape of the original.
 				originals = append(originals, mockOriginal+name)
 			}
-			missing = append(missing, mockMissing+name)
+			if len(args) == 2 {
+				missing = append(missing, mockMissing+name)
+			}
 			if !slices.Contains(imports, name) && !slices.Contains(imports, deferredEdge+name) {
 				// A mock registration alone isn't an import. Its factory must
 				// stay dormant until something actually imports the target.
@@ -169,17 +204,11 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 			}
 			// A later async_hooks lowering may turn the async factory into
 			// a plain function returning a promise. Preserve its original kind.
-			var delayed bool
-			switch factory := args[1].Value.(type) {
-			case *js.ArrowFunc:
-				delayed = factory.Async || returnsImport(factory.Body.List)
-			case *js.FuncDecl:
-				delayed = factory.Async || returnsImport(factory.Body.List)
-			}
-			if delayed {
+			if len(args) == 2 && mayReturnPromise(args[1].Value) {
 				async = true
-				call.Args.List = append(args, js.Arg{Value: &js.LiteralExpr{TokenType: js.TrueToken, Data: []byte("true")}})
+				args = append(args, js.Arg{Value: &js.LiteralExpr{TokenType: js.TrueToken, Data: []byte("true")}})
 			}
+			call.Args.List = args
 		} else {
 			// A vi.hoisted callback may itself load a dependency before a
 			// later registration. Preserve that evaluation and diagnostic.

@@ -56,11 +56,11 @@ func resetForAwait(code []byte) []byte {
 var asyncFactories = cache[result]{build: lowerAsyncFactory}
 
 func lowerAsyncFactory(_ string, src string) result {
-	out := api.Transform(src, api.TransformOptions{
+	out := api.Transform(keepAsyncPrototypes(src), api.TransformOptions{
 		Supported: asyncFeatures, Target: api.ESNext, Charset: api.CharsetUTF8,
 		TreeShaking: api.TreeShakingFalse, LogLevel: api.LogLevelSilent,
 	})
-	if messages := append(out.Errors, out.Warnings...); len(messages) != 0 {
+	if messages := failures(out.Errors, out.Warnings); len(messages) != 0 {
 		return diagnostics(messages)
 	}
 	out.Code = resetForAwait(out.Code)

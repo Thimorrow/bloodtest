@@ -28,6 +28,9 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 		}
 		return decompress("zstdDecompress", input, option, uint64(1)<<bits, false)
 	}
+	if strings.HasPrefix(name, "source:") {
+		return runtimeSource(name, input)
+	}
 	switch name {
 	case "crypto":
 		return cryptoOperation(input)

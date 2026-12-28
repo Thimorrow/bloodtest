@@ -13,7 +13,7 @@ function rstestGuard(target, label) {
       if (
         typeof key === "string" &&
         !(key in object) &&
-        !["then", "toJSON", "__esModule"].includes(key)
+        !["then", "next", "toJSON", "__esModule"].includes(key)
       )
         throw new RstestUnsupported(label + "." + key);
       return Reflect.get(object, key, receiver);

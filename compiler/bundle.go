@@ -347,7 +347,8 @@ func linkBundles(entries []string, supported map[string]bool, links *groupLinks)
 	if domHooks {
 		supported = asyncFeatures
 	}
-	sources := &viteBundleSources{config: config}
+	_, lowered := supported["async-await"]
+	sources := &viteBundleSources{config: config, lowered: lowered}
 	if config != nil {
 		plugins = append([]api.Plugin{config.resolvePlugin(sources)}, plugins...)
 		plugins = append(plugins, sources.plugin())
@@ -415,11 +416,12 @@ outputs:
 		if !ok {
 			return nil
 		}
-		if needsOwnLocation(file.Contents, config) {
+		namespaces := config.needsNamespaces(file.Contents)
+		if namespaces || needsOwnLocation(file.Contents, config) {
 			if links != nil {
 				_, segments := splitBundle(file.Contents, output)
 				for _, s := range segments {
-					if needsOwnLocation(s.code, config) {
+					if needsOwnLocation(s.code, config) || namespaces && bytes.Contains(s.code, []byte("spyOn(")) {
 						links.blame(setupSource(s.name))
 					}
 				}
@@ -805,7 +807,7 @@ func (g *inputGraph) probeImport(m *inputModule, dir, spec string) {
 }
 
 func isFramework(name string) bool {
-	return frameworkSet[name]
+	return frameworkSet[name] || dataURL(name)
 }
 
 // Freshly built scripts are immutable. Let the VM start as soon as the code

@@ -46,9 +46,14 @@ function library(name, code) {
 for (const [file, name] of [
   ["mocks", "createMocks"],
   ["dynamic-import", "createImporter"],
+  ["data-modules", "createDataModules"],
   ["fake-timers", "createFakeTimers"],
   ["vitest", "createVitest"],
   ["vitest-modules", "createVitestModules"],
+  ["vitest-chai", "createVitestChai"],
+  ["vitest-poll", "createVitestPoll"],
+  ["vitest-extras", "createVitestExtras"],
+  ["vitest-fixtures", "createVitestFixtures"],
   ["jest", "createJest"],
   ["jest-mocks", "createJestMocks"],
   ["jest-modules", "createJestModules"],
@@ -133,6 +138,7 @@ library(
 for (const [name, pkg] of [
   ["loadTypes", "expect-type"],
   ["loadStreams", "web-streams-polyfill"],
+  ["loadChai", "chai"],
 ]) {
   const bundle = await build({
     stdin: {
@@ -143,7 +149,10 @@ for (const [name, pkg] of [
     format: "cjs",
     bundle: true,
     write: false,
-    minify: true,
+    minifyWhitespace: true,
+    minifySyntax: true,
+    // Chai prints and exposes the names of its own functions.
+    minifyIdentifiers: pkg !== "chai",
     legalComments: "inline",
     charset: "ascii",
   });

@@ -23,7 +23,7 @@ type vitestCalls struct {
 }
 
 func runtimeVitestCalls(code []byte) bool {
-	for _, method := range []string{".importActual(", ".doMock(", ".doUnmock(", ".resetModules("} {
+	for _, method := range []string{".importActual(", ".importMock(", ".doMock(", ".doUnmock(", ".resetModules("} {
 		if bytes.Contains(code, []byte(method)) {
 			return true
 		}
@@ -41,7 +41,7 @@ func (v *vitestCalls) Enter(n js.INode) js.IVisitor {
 		return v
 	}
 	op := method.Y.String()
-	if op != "importActual" && op != "doMock" && op != "doUnmock" && op != "resetModules" {
+	if op != "importActual" && op != "importMock" && op != "doMock" && op != "doUnmock" && op != "resetModules" {
 		return v
 	}
 	owner, ok := method.X.(*js.DotExpr)
@@ -55,8 +55,8 @@ func (v *vitestCalls) Enter(n js.INode) js.IVisitor {
 	}
 	args := call.Args.List
 	count := 1
-	if op == "doMock" {
-		count = 2
+	if op == "doMock" && len(args) == 2 {
+		count = 2 // Without a factory, the module is mocked automatically.
 	}
 	if op == "resetModules" {
 		count = 0
@@ -83,7 +83,7 @@ func (v *vitestCalls) Enter(n js.INode) js.IVisitor {
 			return nil
 		}
 		args[0].Value = &js.LiteralExpr{TokenType: js.StringToken, Data: []byte(quoteJS(name))}
-		if op != "doMock" {
+		if count == 1 {
 			v.originals = append(v.originals, mockOriginal+name)
 		}
 		if !slices.Contains(v.imports, name) && !slices.Contains(v.imports, deferredEdge+name) {

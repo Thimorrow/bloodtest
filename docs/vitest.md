@@ -107,11 +107,11 @@ The configured loader handles aliases, custom extensions, dependency deduplicati
 
 Use literal patterns with `import.meta.glob`. For example, `import.meta.glob(["./messages/*.txt", "!./messages/draft.txt"], { eager: true, query: "?raw", import: "default" })` loads a map of strings. Lazy imports, named exports, aliases, `base` and `exhaustive` are supported. Watch mode tracks directories so a new matching file can change a previously empty result.
 
-A source file using `import.meta.vitest` needs a matching `test.includeSource` pattern. The API is visible in the selected entry only. Top-level await works in test entries, setup files, static ESM dependencies and dynamic imports. CommonJS `require` cannot consume an unfinished asynchronous module. A static import cycle through an asynchronous module fails with a diagnostic.
+A source file using `import.meta.vitest` needs a matching `test.includeSource` pattern. The API is visible in the selected entry only. Top-level await works in test entries, setup files, static ESM dependencies and dynamic imports. CommonJS `require` cannot consume an unfinished asynchronous module. In a static import cycle through an asynchronous module, the module that closes the cycle reads live exports that may still be empty, as in Vitest. Imports of `data:` URLs accept JavaScript, WebAssembly and, with `{ with: { type: "json" } }`, JSON.
 
 The runner recognizes common React, Svelte, Svelte Testing Library and TypeScript path-mapping plugin declarations. For component tests install the project's Svelte 5 compiler, jsdom or happy-dom, and testing dependencies locally. The Svelte plugin enables runes in names such as `Counter.svelte.test.ts`. The Node environment also exposes web events and abort signals. The jsdom and happy-dom environments use the package's own document, selectors, events and storage. happy-dom also supplies `fetch`, `Request`, `Response` and `Headers`, as in Vitest. After the last hook of a file its pending timers and requests are aborted. Its `fetch` can reach an HTTP server started by the same test. Mock other network requests. Synchronous requests and WebSocket connections are unsupported.
 
-Use `vi.hoisted` for synchronous values, and `vi.mock` with a literal path or `import("./module")`. A full replacement can avoid compiling the original dependency tree. An earlier setup import, an `importOriginal` callback or `{ spy: true }` keeps the real module available. An unresolved target, failed factory or failed assertion is still an error.
+Use `vi.hoisted` for synchronous values, and `vi.mock` with a literal path or `import("./module")`. Without a factory, a file in an adjacent `__mocks__` directory (or the one in the project root for a package) replaces the module. Otherwise its functions and classes are mocked and its arrays emptied. A full replacement can avoid compiling the original dependency tree. An earlier setup import, an `importOriginal` callback or `{ spy: true }` keeps the real module available. While a factory runs, modules that it loads see the original instead of the mock. That needs a factory with an `importOriginal` parameter, or a call to `vi.importActual`, since a full replacement leaves the original out of the graph. An unresolved target, failed factory or failed assertion is still an error.
 
 ## SvelteKit projects
 
@@ -155,10 +155,41 @@ aggregate errors and errors with a cause are outside this subset.
 
 Set `vi.setConfig({ testTimeout: 10000 })` before registering tests to override
 the file's default timeout. Explicit test and suite timeouts take precedence.
-`vi.resetConfig()` restores the default for later registrations. Other
-`vi.setConfig` keys are unsupported. Vite configuration can define direct
+`vi.resetConfig()` restores the default for later registrations. It also accepts
+`hookTimeout`, `retry` and the options that clear or restore mocks and stubs.
+Other `vi.setConfig` keys are unsupported. Vite configuration can define direct
 `global.NAME` and `globalThis.NAME` properties as source replacements.
 They do not assign fields on the global object.
+
+## API coverage
+
+The adapter exports every name of Vitest 5.1 except `TestRunner`, `Snapshots`,
+`EvaluatedModules` and `recordArtifact`. Reading one of those is an error. The
+same goes for the `bench` context function and `toBeFasterThan` and
+`toBeSlowerThan`. Other unknown names are undefined, as in Vitest.
+
+- `vi.spyOn(namespace, "name")` changes the export for every importer if
+  Vitest would transform the module itself. Installed packages and Node
+  builtins keep a fixed namespace, and the call throws. A call inside the
+  module that declares the function does not see the spy. This needs native
+  Vitest discovery, not `--native`.
+- `expect.poll` and promise assertions have to be awaited. Vitest 5 fails a
+  test that drops one, and so does this adapter. Projects with an older
+  Vitest only fail if the dropped assertion fails. Defaults for `expect.poll`
+  in the configuration are not read.
+- Built-in matchers report shorter messages than Vitest and throw an `Error`.
+  Chai's own assertions keep their text and `AssertionError`.
+- `test.concurrent`, `describe.concurrent` and `describe.shuffle` register
+  ordinary tests that run in order. Tests that wait for each other do not
+  settle.
+- The context's `signal` aborts when a test skips itself. A test that exceeds
+  its timeout is judged after its callback settles, so the signal does not
+  abort early. Annotations are kept on the task and not reported.
+- `vi.useFakeTimers({ toFake: ["nextTick"] })` throws, as in the default pool
+  of Vitest.
+
+The [API tests](../tests/test_vitest_api.py) run the same sources natively and,
+if `BLOODTEST_RUNNERS` names a project with Vitest 5.1, in that runner.
 
 ## Conditional skips
 

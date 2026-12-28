@@ -73,7 +73,7 @@ func prepareAwait(options api.BuildOptions) (api.BuildResult, *awaitMarkers, err
 		Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone, TreeShaking: api.TreeShakingFalse,
 		Supported: options.Supported, LogLevel: api.LogLevelSilent,
 	})
-	if messages := append(r.Errors, r.Warnings...); len(messages) != 0 {
+	if messages := failures(r.Errors, r.Warnings); len(messages) != 0 {
 		return api.BuildResult{}, nil, fmt.Errorf("%s", diagnostics(messages).info)
 	}
 	tree, err := js.Parse(parse.NewInputBytes(r.Code), js.Options{})

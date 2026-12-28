@@ -16,6 +16,9 @@ function createMocks(vi, intrinsics) {
   const changes = new PropertyMap();
   const layers = new WeakMap();
   let order = 0;
+  let vitestMethods;
+  const { then } = Promise.prototype;
+  const { ownKeys } = Reflect; // A test can spy on this one.
 
   function checkImplementation(fn, optional) {
     if (typeof fn !== "function" && !(optional && fn === undefined))
@@ -38,6 +41,7 @@ function createMocks(vi, intrinsics) {
       invocationCallOrder: [],
       results: [],
     };
+    if (state.vitest) fresh.settledResults = [];
     // Vitest keeps the identity of mock.mock. Jest and Bun replace it.
     if (state.vitest && state.log) Object.assign(state.log, fresh);
     else
@@ -132,28 +136,65 @@ function createMocks(vi, intrinsics) {
   function restoreAllMocks() {
     restoreChanges("spy");
   }
-  let testTimeout;
-  function setConfig(config) {
-    if (!config || typeof config !== "object" || Array.isArray(config))
+  // The runtime reads the current values before each test or hook.
+  let config = {};
+  const settable = {
+    testTimeout: "number", hookTimeout: "number", retry: "number",
+    clearMocks: "boolean", mockReset: "boolean", restoreMocks: "boolean",
+    unstubEnvs: "boolean", unstubGlobals: "boolean",
+  };
+  function setConfig(changes) {
+    if (!changes || typeof changes !== "object" || Array.isArray(changes))
       throw TypeError("vi.setConfig requires an object");
-    for (const key of Reflect.ownKeys(config))
-      if (key !== "testTimeout")
-        throw Error("vi.setConfig does not support " + stringify(key));
-    if (!Object.hasOwn(config, "testTimeout")) return;
-    const limit = config.testTimeout;
-    if (!Number.isSafeInteger(limit) || limit < 0)
-      throw TypeError("vi.setConfig testTimeout requires a non-negative integer");
-    testTimeout = limit;
+    for (const key of Reflect.ownKeys(changes)) {
+      const type = Object.hasOwn(settable, key) && settable[key];
+      if (!type) throw Error("vi.setConfig does not support " + stringify(key));
+      const value = changes[key];
+      if (type === "number" ? !Number.isSafeInteger(value) || value < 0 : typeof value !== "boolean")
+        throw TypeError("vi.setConfig " + key + " requires a " +
+          (type === "number" ? "non-negative integer" : "boolean"));
+    }
+    config = { ...config, ...changes };
   }
   function resetConfig() {
-    testTimeout = undefined;
+    config = {};
   }
   function restoreFileState() {
     resetConfig();
     restoreChanges();
   }
 
-  function create(initial, vitest, defaultName) {
+  const incomplete = Object.freeze({ type: "incomplete", value: undefined });
+  const next = (state) => state.once.length ? state.once.shift() : state.fn;
+  function begin(log, args, receiver) {
+    const index = log.calls.length;
+    log.calls.push(args);
+    log.contexts.push(receiver);
+    log.instances.push(receiver);
+    log.invocationCallOrder.push(order);
+    log.results.push(incomplete);
+    log.settledResults?.push(incomplete);
+    return index;
+  }
+  // Clearing during the call replaces the arrays, so keep writing to the ones
+  // that hold this entry.
+  function finish(entries, index, type, value, constructed) {
+    const { results, settledResults, contexts, instances } = entries;
+    results[index] = { type, value };
+    if (constructed) contexts[index] = instances[index] = value;
+    if (!settledResults) return;
+    if (type === "return" && value instanceof Promise)
+      then.call(
+        value,
+        (value) => { settledResults[index] = { type: "fulfilled", value }; },
+        (value) => { settledResults[index] = { type: "rejected", value }; },
+      );
+    else settledResults[index] = { type: type === "throw" ? "rejected" : "fulfilled", value };
+  }
+
+  // Automocked classes give every instance its own methods. Each of them also
+  // records in the mock on the prototype and falls back to its behavior.
+  function create(initial, vitest, defaultName, { parent, members, original } = {}) {
     checkImplementation(initial, true);
     const state = { initial, vitest, defaultName, log: undefined };
     reset(state);
@@ -161,15 +202,12 @@ function createMocks(vi, intrinsics) {
 
     function mock(...args) {
       // Clearing during a call must not write into the new history.
-      const { calls, contexts, instances, invocationCallOrder, results } =
-        state.log;
-      const index = calls.length;
-      calls.push(args);
-      contexts.push(this);
-      instances.push(this);
-      invocationCallOrder.push(++order);
-      results.push({ type: "incomplete", value: undefined });
-      const fn = state.once.length ? state.once.shift() : state.fn;
+      const { log } = state;
+      const outer = parent && states.get(parent).log;
+      order++;
+      const index = begin(log, args, this);
+      const outerIndex = outer && begin(outer, args, this);
+      const fn = next(state) ?? (parent && next(states.get(parent)));
       try {
         let value;
         // Jest and Bun also accept arrow functions here, Vitest does not.
@@ -177,12 +215,20 @@ function createMocks(vi, intrinsics) {
           // A class passed to mockImplementation brings its own prototype.
           const target = new.target === mock ? fn : new.target;
           value = Reflect.construct(fn, args, target);
-          contexts[index] = instances[index] = value;
         } else if (fn) value = Reflect.apply(fn, this, args);
-        results[index] = { type: "return", value };
+        else if (new.target && vitest) value = this;
+        if (new.target && members)
+          for (const key of members) {
+            const method = value[key];
+            if (method !== mock.prototype[key] || !states.has(method)) continue;
+            value[key] = create(undefined, true, states.get(method).defaultName, { parent: method });
+          }
+        finish(log, index, "return", value, new.target);
+        if (outer) finish(outer, outerIndex, "return", value, new.target);
         return value;
       } catch (error) {
-        results[index] = { type: "throw", value: error };
+        finish(log, index, "throw", error);
+        if (outer) finish(outer, outerIndex, "throw", error);
         throw error;
       }
     }
@@ -229,9 +275,30 @@ function createMocks(vi, intrinsics) {
         return mock;
       },
       getMockName: () => state.name,
-      getMockImplementation: () => (vitest && state.once[0]) || state.fn,
+      getMockImplementation: () => (vitest && state.once[0]) || (state.fn === original ? undefined : state.fn),
     };
-    for (const name of Object.keys(methods))
+    if (vitest) {
+      const throws = (error) => () => { throw error; };
+      methods.mockThrow = (error) => always(throws(error));
+      methods.mockThrowOnce = (error) => once(throws(error));
+      methods.withImplementation = (fn, callback) => {
+        const { fn: previous, once: queue } = state;
+        state.fn = checkImplementation(fn);
+        state.once = [];
+        const restore = () => {
+          state.fn = previous;
+          state.once = queue;
+          return mock;
+        };
+        const result = callback();
+        return typeof result?.then === "function" ? result.then(restore) : restore();
+      };
+      methods[Symbol.dispose] = () => methods.mockRestore();
+      methods._isMockFunction = true;
+    }
+    // Every Vitest mock has the same methods, and so has every other mock.
+    const names = vitest ? (vitestMethods ??= ownKeys(methods)) : Object.keys(methods);
+    for (const name of names)
       Object.defineProperty(mock, name, {
         value: methods[name],
         configurable: true,
@@ -260,7 +327,9 @@ function createMocks(vi, intrinsics) {
       if (descriptor) return descriptor;
     }
   }
+  let findNamespace;
   function spyOn(vitest, object, key, accessType) {
+    if (vitest) object = findNamespace?.(object) ?? object;
     if (
       object === null ||
       (typeof object !== "object" && typeof object !== "function")
@@ -277,25 +346,30 @@ function createMocks(vi, intrinsics) {
       if (states.has(found[accessType])) return found[accessType];
       if (own && !own.configurable)
         throw TypeError("spyOn cannot replace the read-only property " + label);
-      const spy = create(found[accessType], true, label);
+      const spy = create(found[accessType], true, label, { original: found[accessType] });
       defineProperty(object, key, { ...found, configurable: true, [accessType]: spy });
       remember("spy", object, key, own, spy, accessType);
       return spy;
     }
-    // The globals of a DOM environment read their methods from its window.
-    const accessor = !("value" in found);
-    const original = !accessor ? found.value : object === globalThis && object[key];
-    if (accessor && (typeof original !== "function" || !found.configurable))
+    // A getter can return the function, like every export of an ES module.
+    const getter = !("value" in found);
+    if (getter && !(vitest && findNamespace))
       throw Error(
         "spyOn does not support accessors or module exports: " + label,
       );
+    if (getter && !found.get) throw TypeError("spyOn requires a function property: " + label);
+    const original = getter ? Reflect.apply(found.get, object, []) : found.value;
     if (states.has(original)) return original;
     if (typeof original !== "function")
       throw TypeError("spyOn requires a function property: " + label);
+    if (getter && own && !own.configurable)
+      throw TypeError('Cannot spy on export "' + label + '". Module namespace is not configurable in ESM. ' +
+        "See: https://vitest.dev/guide/mocking/modules#mocking-a-module");
     if (own ? !own.configurable && !own.writable : !Object.isExtensible(object))
       throw TypeError("spyOn cannot replace the read-only property " + label);
 
-    const spy = create(original, vitest, label);
+    // Vitest only reports an implementation that replaced the original.
+    const spy = create(original, vitest, label, { original: vitest ? original : undefined });
     // Expose static members, such as those of a spied class.
     Object.setPrototypeOf(spy, original);
     Object.defineProperty(spy, "name", {
@@ -305,8 +379,8 @@ function createMocks(vi, intrinsics) {
     Object.defineProperty(
       object,
       key,
-      accessor
-        ? { ...found, get: () => spy }
+      getter
+        ? { ...found, configurable: true, get: () => spy }
         : own
         ? { ...own, value: spy }
         : {
@@ -331,7 +405,8 @@ function createMocks(vi, intrinsics) {
     restoreAllMocks,
     setConfig,
     resetConfig,
-    get testTimeout() { return testTimeout; },
+    get config() { return config; },
+    useNamespaces(find) { findNamespace = find; },
     restoreFileState,
   };
 }

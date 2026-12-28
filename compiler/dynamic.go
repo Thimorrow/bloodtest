@@ -26,8 +26,8 @@ func (v *dynamicCalls) Enter(n js.INode) js.IVisitor {
 	if !ok || lit.TokenType != js.ImportToken {
 		return v
 	}
-	if len(call.Args.List) != 1 || call.Args.List[0].Rest {
-		v.err = fmt.Errorf("unsupported import attributes")
+	if n := len(call.Args.List); n == 0 || n > 2 || call.Args.List[0].Rest || call.Args.List[n-1].Rest {
+		v.err = fmt.Errorf("unsupported import() arguments")
 		return nil
 	}
 	call.X = &js.Var{Data: v.helper}
@@ -57,6 +57,6 @@ func lowerDynamicImports(code []byte) ([]byte, error) {
 	}
 	var out bytes.Buffer
 	tree.JS(&out)
-	fmt.Fprintf(&out, "\nfunction %s(name) { return require.dynamic(name); }\n", v.helper)
+	fmt.Fprintf(&out, "\nfunction %s(name, options) { return require.dynamic(name, options); }\n", v.helper)
 	return out.Bytes(), nil
 }

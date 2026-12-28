@@ -189,7 +189,7 @@ class NativeIds(unittest.TestCase):
     def test_invalid_describe_callback_still_fails(self):
         path = self.write("arity.test.js", """
             import {test, describe} from "vitest";
-            describe("x", (extra) => { test("y", () => {}) });
+            describe("x", function* () { test("y", () => {}) });
         """)
         self.assertEqual(self.cli("--native", "--json", path).returncode, 1)
         self.assertEqual(self.run_ids(1, path)["tests"], [])

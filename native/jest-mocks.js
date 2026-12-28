@@ -334,7 +334,7 @@ function createJestMocks(
         advanceTimers > 2147483647)
     )
       throw TypeError("advanceTimers must be a boolean or a positive interval");
-    mocks.vi.useFakeTimers({ now, loopLimit: timerLimit ?? 100000, toFake });
+    mocks.vi.useFakeTimers({ now, loopLimit: timerLimit ?? 100000, toFake, basic: true });
     legacyTimers = legacyFakeTimers;
     stopDriver();
     try {

@@ -19,7 +19,7 @@ function createJest(api, host) {
         if (
           typeof key === "string" &&
           !(key in object) &&
-          !["toJSON", "then", "__esModule"].includes(key)
+          !["toJSON", "then", "next", "__esModule"].includes(key)
         )
           throw Error(label + "." + key + " is unsupported");
         return Reflect.get(object, key, receiver);

@@ -30,6 +30,13 @@ if (typeof WebAssembly !== "undefined") {
   };
 }
 const compileLibrary = Function; // Capture before tests can replace it.
+// Source that only exists at run time still needs the compiler, see
+// runtimeSource. It runs outside the VM, on bytes, like compression.
+function compileSource(kind, source) {
+  buffer ??= createBuffer();
+  const output = binaryCall("source:" + kind + (asyncHooks ? ":async" : ""), buffer.from(source), 0);
+  return buffer.from(output).toString();
+}
 let types, streams, urls, buffer, asyncHooks, perfHooks, system;
 const systemModules = () => (system ??= createSystem(systemCall));
 function lazyGlobal(name, load) {
@@ -366,6 +373,16 @@ function sameCycle(a, b, stack) {
 // Compare plain data with matching keys directly and leave everything else to
 // equalAny before reading any value. A getter may answer differently the next
 // time, so no part of a comparison may be repeated by another path.
+let equalityTesters; // From expect.addEqualityTesters, which few files use.
+function equalWith(testers, a, b, mode) {
+  const previous = equalityTesters;
+  if (testers?.length) equalityTesters = [...new Set([...(previous ?? []), ...testers])];
+  try {
+    return equal(a, b, mode);
+  } finally {
+    equalityTesters = previous;
+  }
+}
 function equal(a, b, mode, stack) {
   // Avoid prototype walks until a matcher has actually been constructed.
   // Keep the flag for the lifetime of the VM, including hot reruns.
@@ -373,6 +390,11 @@ function equal(a, b, mode, stack) {
     const asymmetric = matchAsymmetric(a, b);
     if (asymmetric !== undefined) return asymmetric;
   }
+  if (equalityTesters && mode !== "node" && mode !== "nodeSkipPrototype")
+    for (const tester of equalityTesters) {
+      const result = tester.call({ equals: (a, b) => equal(a, b, mode) }, a, b, equalityTesters);
+      if (result !== undefined) return result;
+    }
   if (!a || !b || typeof a !== "object" || typeof b !== "object")
     return is(a, b);
   stack ??= [];
@@ -710,13 +732,14 @@ function closeTo(value, expected, precision = 2) {
   );
 }
 class Match {
-  constructor(x, neg, track) {
+  constructor(x, neg, track, message) {
     this.track = track;
     this.x = x;
     this.neg = neg;
+    this.message = message;
   }
   get not() {
-    return new Match(this.x, !this.neg, this.track);
+    return new Match(this.x, !this.neg, this.track, this.message);
   }
   get resolves() {
     return new PromiseMatch(this, false);
@@ -726,14 +749,14 @@ class Match {
     // Invoke once, even when multiple assertions share this rejects chain.
     const match =
       typeof input === "function"
-        ? new Match(input(), this.neg, this.track)
+        ? new Match(input(), this.neg, this.track, this.message)
         : this;
     return new PromiseMatch(match, true);
   }
   check(ok, method, expected) {
     if (Boolean(ok) === this.neg) {
       const error = Error(
-        "expected " +
+        (this.message ? this.message + ": " : "") + "expected " +
           show(this.x) +
           (this.neg ? " not " : " ") +
           method +
@@ -899,7 +922,7 @@ class Match {
     try {
       fn();
     } catch (error) {
-      return new Match(error, this.neg, this.track).toMatchInlineSnapshot(
+      return new Match(error, this.neg, this.track, this.message).toMatchInlineSnapshot(
         ...args,
       );
     }
@@ -944,6 +967,7 @@ class PromiseMatch {
     return new PromiseMatch(this.match.not, this.rejectsExpected);
   }
 }
+const matchers = () => namesOf(Match.prototype).filter((name) => name.startsWith("to"));
 // Await and Promise.resolve observe a subclass through its then method.
 // Derived promises are ordinary promises with normal rejection handling.
 class AssertionPromise extends Promise {
@@ -959,9 +983,7 @@ const mocks = createMockApi(Match, equal, UnsupportedComparison);
 // Snapshot the built-in matcher names before tests can change the prototype.
 // Install their promise wrappers once per VM, on the first resolves or rejects.
 const defineMatcher = Object.defineProperty;
-let matcherNames = namesOf(Match.prototype).filter((name) =>
-  name.startsWith("to"),
-);
+let matcherNames = matchers();
 function installPromiseMatchers() {
   for (let i = 0; i < matcherNames.length; i++) {
     const name = matcherNames[i];
@@ -974,7 +996,7 @@ function installPromiseMatchers() {
   }
   matcherNames = undefined;
 }
-function promiseMatcher(name, custom) {
+function promiseMatcher(name, custom, word = name) {
   return function (...args) {
     const { match, rejectsExpected } = this;
     const then = match.x?.then;
@@ -999,17 +1021,19 @@ function promiseMatcher(name, custom) {
           };
         } else if (typeof value !== "function") value = () => {};
       }
-      const settled = new Match(value, match.neg, match.track);
+      const settled = new Match(value, match.neg, match.track, match.message);
       return custom ? custom(settled, ...args) : settled[name](...args);
     }
     function wrong(value) {
       const message = rejectsExpected
         ? "expected promise to reject, but it resolved with "
         : "expected promise to resolve, but it rejected with ";
-      throw Error(message + show(value));
+      throw Error((match.message ? match.message + ": " : "") + message + show(value));
     }
     return match.track(
       rejectsExpected ? input.then(wrong, check) : input.then(check, wrong),
+      "expect(actual)." + (rejectsExpected ? "rejects." : "resolves.") + (match.neg ? "not." : "") +
+        word + (args.length ? "(expected)" : "()"),
     );
   };
 }
@@ -1017,7 +1041,13 @@ function promiseMatcher(name, custom) {
 // functions still use the console of that execution.
 let runHostPhase, hostReport;
 function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths, resolveModule, configRequest) {
-  if (trackContext) asyncHooks ??= createAsyncHooks();
+  equalityTesters = undefined;
+  if (trackContext)
+    asyncHooks ??= createAsyncHooks((source) => {
+      const module = {};
+      compileLibrary("module", compileSource("function", "module.exports = " + source))(module);
+      return module.exports;
+    });
   const selectedFramework = links.framework;
   const jestSettings = links.jest;
   const rstestSettings = links.rstest;
@@ -1048,7 +1078,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   function expect(x) {
     return new Match(x, false, track);
   }
-  function track(assertion) {
+  // Vitest 5 fails a test that drops the promise of an assertion.
+  let droppedAssertions = false;
+  const dropped = (label) => Error("Promise returned by `" + label + "` was not awaited. This assertion is " +
+    "asynchronous and must be awaited; otherwise, it is not guaranteed to complete before the test finishes:\n\nawait " + label);
+  function unawaited(label) {
+    if (!acceptingAssertions)
+      throw Error("Promise assertions require a running test or hook");
+    const promise = { observed: false };
+    (pending ??= []).push({ promise, outcome: { error: dropped(label) } });
+    return () => { promise.observed = true; };
+  }
+  function track(assertion, label) {
     // Observe rejection immediately, even while the callback awaits other work.
     const promise = new AssertionPromise((ok, fail) =>
       assertion.then(ok, fail),
@@ -1062,7 +1103,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     );
     if (!acceptingAssertions)
       throw Error("Promise assertions require a running test or hook");
-    (pending ??= []).push({ promise, outcome });
+    (pending ??= []).push({ promise, outcome, label });
     return promise;
   }
   async function finish(value) {
@@ -1077,9 +1118,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       // Assertions can enqueue further assertions while settling. Drain them
       // even if the callback threw, without masking its original error.
       if (pending) {
-        for (const { promise, outcome } of pending) {
+        for (const { promise, outcome, label } of pending) {
           const settled = await outcome;
-          if (!promise.observed) failure ??= settled;
+          if (!promise.observed)
+            failure ??= settled ?? (droppedAssertions && label && activeName !== undefined
+              ? { error: dropped(label) } : undefined);
         }
         pending = undefined;
       }
@@ -1125,7 +1168,8 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     return work ? work.then(check) : check();
   }
   const invokeTest = (fn) => timed(fn, vitest?.timeout(fn) ?? settings?.testTimeout, "Test");
-  const invokeHook = (fn) => timed(fn, vitest?.timeout(fn) ?? settings?.hookTimeout, "Hook");
+  const invokeHook = (fn) =>
+    timed(fn, vitest?.timeout(fn) ?? mocks.config?.hookTimeout ?? settings?.hookTimeout, "Hook");
   // Vitest unwinds the hooks of a suite in reverse unless told otherwise.
   const unwind = (hooks) =>
     settings?.hooks === "stack" ? hooks.slice().reverse() : hooks;
@@ -1397,8 +1441,21 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     return formatted + args.slice(pos, count).map(value =>
       " " + (typeof value === "object" ? eachDisplay(value) : String(value))).join("");
   }
+  // The callback of a test.for row, for its fixtures.
+  const eachSources = new WeakMap();
   function each(register, withContext = false, vitestRows = false) {
-    return (rows, ...values) => (template, fn) => {
+    return (rows, ...values) => (template, fn, options) => {
+      if (vitestRows) {
+        if (typeof template === "function") template = template.name || "<anonymous>";
+        if (typeof fn !== "function") [fn, options] = [options, fn];
+        if (fn === undefined) {
+          fn = () => {};
+          options = { ...options, todo: true };
+        }
+      }
+      // Keep the argument order, which decides how options are read.
+      const add = (name, run) => vitestRows && typeof options === "object"
+        ? register(name, options, run) : register(name, run, options);
       if (vitestRows && isArray(rows) && hasOwn(rows, "raw")) {
         const keys = rows[0].trim().split("|").map(key => key.trim());
         if (!values.length || values.length % keys.length || keys.some(k => !k || /[\r\n]/.test(k)) ||
@@ -1419,7 +1476,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         // Validate the callback before the wrapper hides its arity.
         checkCallback(
           fn,
-          withContext ? 2 : spread ? args.length : 1,
+          vitestRows ? Infinity : withContext ? 2 : spread ? args.length : 1,
           register === test.skip,
         );
         let pos = 0;
@@ -1435,14 +1492,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           },
         );
         const isAsync = Object.prototype.toString.call(fn) === "[object AsyncFunction]";
-        register(
-          name,
-          withContext
-            ? (isAsync ? async (ctx) => fn(row, ctx) : (ctx) => fn(row, ctx))
-            : spread
-              ? (isAsync ? async () => fn(...args) : () => fn(...args))
-              : (isAsync ? async () => fn(row) : () => fn(row)),
-        );
+        const run = withContext === "test"
+          ? (isAsync ? async (ctx) => fn(row, ctx) : (ctx) => fn(row, ctx))
+          : spread && !withContext
+            ? (isAsync ? async () => fn(...args) : () => fn(...args))
+            : (isAsync ? async () => fn(row) : () => fn(row));
+        if (withContext === "test") eachSources.set(run, fn);
+        add(name, run);
       }
     };
   }
@@ -1598,11 +1654,22 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           const name = path.resolve(path.dirname(testPath), file);
           return framework("node:fs").readFileSync(name, "utf8");
         }, equal, {
+          cwd, Match, matcherNames: matchers, track, unawaited, diagnostic, equalWith,
+          loadChai, createVitestChai, createVitestPoll, createVitestFixtures,
+          equalityTesters: () => equalityTesters ?? [],
+          addEqualityTesters(testers) { equalityTesters = [...(equalityTesters ?? []), ...testers]; },
+          realTimers: () => mocks.timers().host,
+          eachSource: (fn) => eachSources.get(fn),
+          around(key, fn) {
+            checkCallback(fn, 1);
+            (current[key] ??= []).push(fn);
+          },
           Asymmetric, matcherUtils, checkSerializer, createJestSnapshots, RealError,
           getFS: () => framework("node:fs"), getPath: () => testPath,
         });
       // A CommonJS helper may first require Vitest inside a test.
       if (activeName !== undefined) vitest.begin(activeName, activeChain);
+      droppedAssertions = !!settings && !settings.quoteEachStrings;
       return vitest.api;
     }
     if (name === "@rstest/core")
@@ -1933,11 +2000,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (!("suite" in globalThis)) globalThis.suite = describe;
   }
   function resetMocks() {
-    if (settings.restoreMocks) mocks.vi.restoreAllMocks();
-    if (settings.mockReset) mocks.vi.resetAllMocks();
-    if (settings.clearMocks) mocks.vi.clearAllMocks();
-    if (settings.unstubEnvs) mocks.vi.unstubAllEnvs();
-    if (settings.unstubGlobals) mocks.vi.unstubAllGlobals();
+    const changed = mocks.config; // From vi.setConfig.
+    const enabled = (key) => changed?.[key] ?? settings?.[key];
+    if (enabled("restoreMocks")) mocks.vi.restoreAllMocks();
+    if (enabled("mockReset")) mocks.vi.resetAllMocks();
+    if (enabled("clearMocks")) mocks.vi.clearAllMocks();
+    if (enabled("unstubEnvs")) mocks.vi.unstubAllEnvs();
+    if (enabled("unstubGlobals")) mocks.vi.unstubAllGlobals();
   }
   // A fresh CommonJS module table on every run, even in --hot mode.
   let cache = [];
@@ -1952,6 +2021,19 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     },
   });
   let importModule;
+  // Live exports by namespace object. vi.spyOn changes the exports, which every
+  // importer reads.
+  let namespaces;
+  const importer = () => (importModule ??= createImporter(
+    (target) => evaluations?.get(target),
+    (namespace, exports) => { if (namespaces?.has(exports)) namespaces.set(namespace, exports); },
+  ));
+  let dataModules;
+  const data = () => (dataModules ??= createDataModules({
+    compileSource, compileLibrary, importer, URL: urlModule().URL, Buffer: framework("node:buffer").Buffer,
+    builtin: (name) => framework("node:module").isBuiltin(name),
+    host: (id) => modules[id] ??= framework(id),
+  }));
   let rstestModules;
   let vitestModules;
   let jestModules;
@@ -1994,6 +2076,16 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     const again = () => enter(use);
     return ready.then(() => asyncHooks ? asyncHooks.invoke(again) : again());
   }
+  mocks.whenImportsSettle(async () => {
+    const { turn } = mocks.timers().host;
+    await turn();
+    while (evaluations?.size) {
+      const jobs = [...evaluations.values()].filter((job) => !failedEvaluations?.has(job));
+      if (!jobs.length) return;
+      await Promise.allSettled(jobs);
+      await turn();
+    }
+  });
   function trackModule(index, promise) {
     const jobs = (evaluations ??= new Map());
     const job = promise.then(() => { jobs.delete(index); }, (error) => {
@@ -2006,6 +2098,8 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   function load(index, canAwait = false) {
     if (cache[index]) {
+      const original = !canAwait && vitestModules?.resolving(index);
+      if (original) return original.exports;
       if (!canAwait && evaluations?.has(index))
         throw Error("Cannot synchronously load a module with pending top-level await");
       return cache[index].exports;
@@ -2027,6 +2121,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (index >= links.length)
       throw Error("Cannot load an original module before its vi.mock registration");
     const external = hasOwn(links[index], "\0\0X");
+    let cyclic;
     function require(name, dynamic = false) {
       const replacement = bunModules?.find(index, name);
       if (replacement) return bunModules.read(replacement, false);
@@ -2038,7 +2133,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           return jestModules.get(target);
         if (target !== null) {
           const real = external && vitestModules?.original(target);
-          return real ? real.exports : load(target, dynamic);
+          return real ? real.exports : load(target, dynamic || cyclic?.has(target));
         }
         const path = name.replace(/ \((?:require|import)\)$/, "");
         const error = Error("Cannot resolve " + path);
@@ -2092,6 +2187,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         ].includes(name)
       )
         name = "node:" + name;
+      if (typeof name === "string" && name.startsWith("data:")) {
+        const entry = data().load(name, "json");
+        if (entry.pending) throw Error("Cannot synchronously load a data: module with top-level await");
+        return entry.exports;
+      }
       if (jestModules?.wants(name)) return jestModules.get(name);
       if (typeof name === "string" && name.startsWith("bloodtest:jest:virtual:")) {
         const error = Error("Cannot resolve " + name.slice("bloodtest:jest:virtual:".length));
@@ -2140,6 +2240,15 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       },
     });
     require.hoisted = hoisted;
+    require.esm = (exports) => {
+      if (!namespaces) {
+        namespaces = new WeakMap();
+        mocks.useNamespaces((object) => namespaces.get(object));
+      }
+      namespaces.set(exports, exports);
+      return exports;
+    };
+    require.isESM = (exports) => namespaces?.get(exports) === exports;
     Object.defineProperty(require, "jest", { get: () => framework("@jest/globals").jest });
     require.jestModule = (...args) => jestRegistry().invoke(index, ...args);
     require.rstest = (...args) => {
@@ -2159,20 +2268,24 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return (
         rstestModules?.find(index, name)?.dynamic() ??
         jestModules?.dynamic(index, name) ??
-        (importModule ??= createImporter((target) => evaluations?.get(target)))(
+        importer()(
           links[index], require, name, !!jestSettings && typeof name === "string" && name.endsWith(".cjs"),
         )
       );
     }
-    require.dynamic = (name) => {
+    require.dynamic = (name, options) => {
+      if (name !== null && typeof name === "object") name = String(name);
+      if (typeof name === "string" && name.startsWith("data:")) return data().import(name, options);
       if (bunModules) {
         const replacement = bunModules.find(index, name);
         if (replacement) return bunModules.dynamic(replacement);
         return importDependency(name).then((value) => bunModules.alias(index, name, value, true));
       }
-      if (vitestModules)
-        return Promise.resolve().then(() => vitestModules.prepare(links[index][name]))
+      if (vitestModules) {
+        const inside = vitestModules.insideFactory(index);
+        return Promise.resolve().then(() => vitestModules.prepare(links[index][name], false, inside))
           .then(() => importDependency(name));
+      }
       return importDependency(name);
     };
     require.staticImports = (names) => {
@@ -2182,8 +2295,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       try {
         for (const name of names) {
           const slot = links[index][name];
-          if (linking.has(slot))
-            throw Error("Cyclic static import with top-level await: " + name);
+          // Inside a mock factory, the original graph sees the original.
+          const original = vitestModules?.resolving(slot);
+          if (original) {
+            if (original.pending && !linking.has(slot)) pending.push(original.pending);
+            continue;
+          }
+          // A cycle cannot wait for itself. As in Vitest, the module that
+          // closes it reads the live exports of the one still loading.
+          if (linking.has(slot)) {
+            (cyclic ??= new Set()).add(slot);
+            continue;
+          }
           // Start siblings in source order. Only evaluation jobs are awaited,
           // never a value exported by a CommonJS thenable.
           require(name, true);
@@ -2225,6 +2348,8 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     function vitestRegistry() {
       return vitestModules ??= createVitestModules({
         links, load, cache, initialize, vi: mocks.vi, trackModule,
+        mockObject: mocks.mockObject,
+        register: (exports) => { if (namespaces) namespaces.set(exports, exports); },
         evaluation: (id) => evaluations?.get(id),
         pending(id) {
           if (!evaluations?.size) return false;
@@ -2244,13 +2369,16 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (!collecting) throw Error("vi.mock must be registered before tests run");
       vitestRegistry().register(index, name, factory, delayed);
     };
+    require.unmock = (name) => vitestRegistry().unregister(index, name);
     require.prepareMocks = () => vitestModules.prepare(index);
     const factory = typeof factories === "function" ? factories(index) : factories[index];
     factory(rstestSettings ? globalThis : globals, console)(module, module.exports, require);
     if (bunModules) bunModules.loaded(index, module.exports);
     return module.exports;
   }
+  let lastFailure;
   function diagnostic(name, error) {
+    lastFailure = error;
     vitest?.failed(error);
     let text = "Unprintable thrown value";
     try {
@@ -2263,8 +2391,134 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     }
     report.errors.push(name + ": " + text);
   }
+  // Each hook receives a function that runs everything inside it. Failures in
+  // there are already recorded, so only the hook itself can reject.
+  async function wrap(hooks, name, inner) {
+    async function next(i) {
+      if (i === hooks.length) return inner();
+      let calls = 0;
+      await invoke(() => hooks[i](async () => {
+        if (calls++) throw Error("The `" + name[1] + "` callback was called multiple times in the `" + name[0] + "` hook.");
+        await next(i + 1);
+        acceptingAssertions = true;
+      }));
+      if (!calls)
+        throw Error("The `" + name[1] + "` callback was not called in the `" + name[0] + "` hook. " +
+          "Make sure to call `" + name[1] + "` to run the " + (name[0] === "aroundEach" ? "test" : "suite") + ".");
+    }
+    await next(0);
+  }
   async function run(s, parents) {
     if (!s.runnable) return;
+    if (!s.aroundAll) return runSuite(s, parents);
+    const failedBefore = report.failed;
+    let started = false;
+    try {
+      await wrap(s.aroundAll, ["aroundAll", "runSuite()"], () => {
+        started = true;
+        return runSuite(s, parents);
+      });
+    } catch (e) {
+      diagnostic(s.name + "aroundAll", e);
+      if (!started) report.failed += s.runnable;
+      else if (report.failed === failedBefore) report.failed++;
+    }
+  }
+  // Run one attempt of a test with its hooks. Returns whether it was skipped.
+  function attempt(item, chain, before, after, around) {
+    vitest?.begin(activeName, chain, item.fn);
+    return around ? runAround(item, before, after, around) : runHooksAndTest(item, before, after);
+  }
+  async function runHooksAndTest(item, before, after, inside = false) {
+    let skipped = false;
+    let setup = true;
+    let cleanups;
+    try {
+      if (settings || mocks.config) resetMocks();
+      jestAdapter?.beforeEach();
+      if (before.length)
+        for (const f of before) {
+          const cleanup = await invokeHook(f);
+          if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
+        }
+      setup = false;
+      const work = invokeTest(item.fn);
+      if (work) await work;
+      vitest?.complete();
+    } catch (e) {
+      if (vitest?.isSkip(e)) skipped = true;
+      else diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
+    }
+    if (after.length || cleanups)
+      for (const f of cleanups ? after.concat(unwindCleanups(cleanups)) : after) {
+        try {
+          await invokeHook(f);
+        } catch (e) {
+          diagnostic(item.name + " (afterEach)", e);
+        }
+      }
+    if (vitest && !inside) {
+      const ending = finishAttempt(item);
+      if (ending) await ending;
+    }
+    return skipped;
+  }
+  const releaseFixtures = (item, from) =>
+    vitest.release((error) => diagnostic(item.name + " (fixture)", error), from);
+  function finishAttempt(item) {
+    const end = () => vitest.end(invoke, (key, error) => diagnostic(item.name + " (" + key + ")", error));
+    const releasing = releaseFixtures(item);
+    return releasing ? releasing.then(end) : end();
+  }
+  async function runAround(item, before, after, around) {
+    let skipped = false;
+    try {
+      await wrap(around, ["aroundEach", "runTest()"], async () => {
+        // Fixtures of the outer hooks outlive the ones that start in here.
+        const started = vitest.startedFixtures();
+        skipped = await runHooksAndTest(item, before, after, true);
+        await releaseFixtures(item, started);
+      });
+    } catch (e) {
+      if (vitest.isSkip(e)) skipped = true;
+      else diagnostic(item.name + " (aroundEach)", e);
+    }
+    const ending = finishAttempt(item);
+    if (ending) await ending;
+    return skipped;
+  }
+  // Only a Vitest test with options can take more than one attempt. The errors
+  // of a failed attempt disappear once a later one passes.
+  async function attemptAll(plan, item, chain, before, after, around) {
+    const { errors } = report;
+    for (let repeat = 0; repeat <= plan.repeats; repeat++) {
+      const start = errors.length;
+      for (let retry = 0; ; retry++) {
+        const previous = errors.length;
+        if (await attempt(item, chain, before, after, around)) return true;
+        if (plan.fails) {
+          if (errors.length === previous) diagnostic(item.name, Error("Expect test to fail"));
+          else errors.length = previous;
+        }
+        if (errors.length === previous) {
+          errors.length = start;
+          break;
+        }
+        const { condition } = plan;
+        if (retry >= plan.retry || (condition && !(typeof condition === "function"
+          ? condition(lastFailure) : matches(String(lastFailure?.message ?? lastFailure), condition)))) break;
+        // Only the errors of the last attempt are of interest.
+        vitest.retry(item.name);
+        errors.length = previous;
+        if (plan.delay) {
+          beginCallback(plan.delay);
+          await new Promise((done) => mocks.timers().host.setTimeout(done, plan.delay));
+        }
+      }
+    }
+    return false;
+  }
+  async function runSuite(s, parents) {
     const failedBefore = report.failed;
     const suiteCleanups = [];
     const chain = parents.concat(s);
@@ -2273,6 +2527,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       .slice()
       .reverse()
       .flatMap((g) => unwind(g.afterEach));
+    const around = chain.some((g) => g.aroundEach) && chain.flatMap((g) => g.aroundEach ?? []);
     try {
       for (const f of s.beforeAll) {
         try {
@@ -2291,57 +2546,16 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           continue;
         }
         const previous = report.errors.length;
-        let skipped;
-        for (let attempt = 0; ; attempt++) {
-          activeName = item.name.slice(s.name.length);
-          activeChain = chain;
-          jestAdapter?.begin(item.name, item.fn);
-          vitest?.begin(activeName, chain);
-          let setup = true;
-          skipped = false;
-          let cleanups;
-          try {
-            if (settings) resetMocks();
-            jestAdapter?.beforeEach();
-            if (before.length)
-              for (const f of before) {
-                const cleanup = await invokeHook(f);
-                if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
-              }
-            setup = false;
-            const work = invokeTest(item.fn);
-            if (work) await work;
-            vitest?.complete();
-          } catch (e) {
-            if (vitest?.isSkip(e)) skipped = true;
-            else diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
-          }
-          if (after.length || cleanups)
-            for (const f of cleanups ? after.concat(unwindCleanups(cleanups)) : after) {
-              try {
-                await invokeHook(f);
-              } catch (e) {
-                diagnostic(item.name + " (afterEach)", e);
-              }
-            }
-          if (vitest) {
-            const ending = vitest.end(invoke, (key, error) =>
-              diagnostic(item.name + " (" + key + ")", error),
-            );
-            if (ending) await ending;
-          }
-          if (jestAdapter) {
-            try { jestAdapter.end(); }
-            catch (e) { diagnostic(item.name, e); }
-          }
-          if (skipped || previous === report.errors.length || !(attempt < settings?.retry)) break;
-          // Only the errors of a test that fails every time are of interest.
-          vitest?.retry(item.name);
-          report.errors.length = previous;
-          if (settings.retryDelay) {
-            beginCallback(settings.retryDelay);
-            await new Promise((done) => realSleep(done, settings.retryDelay));
-          }
+        activeName = item.name.slice(s.name.length);
+        activeChain = chain;
+        jestAdapter?.begin(item.name, item.fn);
+        const plan = vitest?.plan(item.fn);
+        const skipped = plan && (plan.retry || plan.repeats || plan.fails)
+          ? await attemptAll(plan, item, chain, before, after, around)
+          : await attempt(item, chain, before, after, around);
+        if (jestAdapter) {
+          try { jestAdapter.end(); }
+          catch (e) { diagnostic(item.name, e); }
         }
         activeName = undefined;
         if (previous !== report.errors.length) report.failed++;
@@ -2397,6 +2611,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         if (testIds) cases = [];
         await mocha.run(current, report, recordCase);
       } else await run(current, []);
+      const teardown = vitest?.teardown((error) => {
+        report.failed++;
+        diagnostic("Fixture cleanup", error);
+      });
+      if (teardown) await teardown;
       if (ava?.hasTests) await ava.run(report, filter, diagnostic, recordCase);
       if (deno?.size) await deno.run(report, recordCase);
       if (node?.runner) await node.runner.run(report, recordCase);

@@ -180,7 +180,7 @@ func expandFileImports(file, src string, loader api.Loader, config *vitestConfig
 			"import.meta.filename": quoteJS(file), "__dirname": quoteJS(dir), "__filename": quoteJS(file),
 		},
 	})
-	if len(out.Errors)+len(out.Warnings) > 0 {
+	if len(failures(out.Errors, out.Warnings)) > 0 {
 		return src, nil, nil
 	}
 	tree, err := js.Parse(parse.NewInputBytes(out.Code), js.Options{})
