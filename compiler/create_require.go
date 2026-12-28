@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,13 +15,37 @@ import (
 // other import names. Follow the created function through a plain variable and
 // add its literal requests to the graph. They stay unevaluated until called.
 type createdRequires struct {
-	functions map[*js.Var]bool
-	names     []string
+	functions map[*js.Var]string
+	paths     fileImports
+	requests  []createdRequest
 }
 
-func createsRequire(x js.IExpr) bool {
+// dir is empty if the origin is only known at run time. Such a request, like
+// most, is then taken to start from the importing file.
+type createdRequest struct{ dir, name string }
+
+func (c *createdRequires) origin(x js.IExpr) (string, bool) {
 	call, ok := x.(*js.CallExpr)
-	if !ok || call.Optional {
+	if !ok || !createsRequire(call) {
+		return "", false
+	}
+	if len(call.Args.List) == 1 && !call.Args.List[0].Rest {
+		path := c.paths.value(call.Args.List[0].Value)
+		if text, ok := path.(string); ok && strings.HasPrefix(text, "file:") {
+			path = newURL([]any{text}, unknown{})
+		}
+		if u, ok := path.(fileURL); ok {
+			path = u.u.Path
+		}
+		if text, ok := path.(string); ok && filepath.IsAbs(text) {
+			return filepath.Dir(text), true
+		}
+	}
+	return "", true
+}
+
+func createsRequire(call *js.CallExpr) bool {
+	if call.Optional {
 		return false
 	}
 	callee := call.X
@@ -44,16 +69,23 @@ func (c *createdRequires) Enter(n js.INode) js.IVisitor {
 	switch node := n.(type) {
 	case *js.VarDecl:
 		for _, item := range node.List {
-			if id := jsBinding(item.Binding); id != nil && createsRequire(item.Default) {
-				c.functions[id] = true
+			id := jsBinding(item.Binding)
+			if id == nil {
+				continue
+			}
+			if dir, ok := c.origin(item.Default); ok {
+				c.functions[id] = dir
 			}
 		}
 	case *js.CallExpr:
 		if len(node.Args.List) != 1 || node.Args.List[0].Rest {
 			return c
 		}
-		id := jsBinding(node.X)
-		if !(id != nil && c.functions[id]) && !createsRequire(node.X) {
+		dir, ok := c.origin(node.X)
+		if id := jsBinding(node.X); id != nil {
+			dir, ok = c.functions[id]
+		}
+		if !ok {
 			return c
 		}
 		name := jestString(node.Args.List[0].Value)
@@ -63,8 +95,8 @@ func (c *createdRequires) Enter(n js.INode) js.IVisitor {
 		if !strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") && !filepath.IsAbs(name) {
 			name += requireSuffix
 		}
-		if !slices.Contains(c.names, name) {
-			c.names = append(c.names, name)
+		if request := (createdRequest{dir, name}); !slices.Contains(c.requests, request) {
+			c.requests = append(c.requests, request)
 		}
 	}
 	return c
@@ -72,7 +104,7 @@ func (c *createdRequires) Enter(n js.INode) js.IVisitor {
 
 func (*createdRequires) Exit(js.INode) {}
 
-func createdRequireNames(code []byte) []string {
+func createdRequireNames(code []byte) []createdRequest {
 	if !bytes.Contains(code, []byte("createRequire")) {
 		return nil
 	}
@@ -80,13 +112,27 @@ func createdRequireNames(code []byte) []string {
 	if err != nil {
 		return nil
 	}
-	c := &createdRequires{functions: map[*js.Var]bool{}}
+	cwd, _ := os.Getwd()
+	c := &createdRequires{functions: map[*js.Var]string{},
+		paths: fileImports{hosts: map[string]any{}, constants: map[*js.Var]func() any{}}}
+	c.paths.bind(tree, cwd)
 	js.Walk(c, tree)
-	return c.names
+	return c.requests
 }
 
-func appendCreatedRequires(code []byte, imports []string) []string {
-	for _, name := range createdRequireNames(code) {
+func appendCreatedRequires(code []byte, imports []string, importer string) []string {
+	for _, request := range createdRequireNames(code) {
+		name := request.name
+		if request.dir != "" && request.dir != filepath.Dir(importer) && !filepath.IsAbs(name) {
+			if strings.HasSuffix(name, requireSuffix) {
+				name = resolved.get(request.dir, name)
+			} else {
+				name = filepath.Join(request.dir, name)
+			}
+			if name == "" {
+				continue
+			}
+		}
 		if !slices.Contains(imports, name) && !slices.Contains(imports, deferredEdge+name) {
 			imports = append(imports, deferredEdge+name)
 		}

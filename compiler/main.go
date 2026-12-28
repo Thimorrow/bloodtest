@@ -503,14 +503,14 @@ func buildModule(options api.BuildOptions) result {
 	if options.Stdin != nil {
 		code = viteNamespaces(options.Stdin.Sourcefile, code)
 	}
+	importer := ""
+	if options.Stdin != nil {
+		importer = options.Stdin.Sourcefile
+	}
 	if bytes.Contains(code, []byte(".require")) {
-		importer := ""
-		if options.Stdin != nil {
-			importer = options.Stdin.Sourcefile
-		}
 		code, imports = appendModuleRequireEdges(code, imports, importer)
 	}
-	imports = appendCreatedRequires(code, imports)
+	imports = appendCreatedRequires(code, imports, importer)
 	if nativeJest.Load() != nil || mayUseJestModules(code) {
 		var err error
 		code, imports, err = lowerJestModules(code, imports, options.Stdin.Sourcefile)

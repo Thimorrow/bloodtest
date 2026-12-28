@@ -112,11 +112,12 @@ class GlobalSetup(Project):
 
     def test_variables_of_the_configuration_reach_the_setup(self):
         self.write("vitest.config.ts", 'process.env.KEPT = "1"; process.env.GONE = "1"; export default { test: { globalSetup: "./setup.ts", env: { TEST_ENV: "1" } } };')
-        self.write("setup.ts", 'export default ({ provide }) => { provide("seen", ["KEPT", "GONE", "TEST_ENV", "HOST"].map((key) => process.env[key] ?? null)); delete process.env.GONE; };')
+        self.write("setup.ts", 'const early = process.env.HOST; export default ({ provide }) => { provide("early", early); provide("seen", ["KEPT", "GONE", "TEST_ENV", "HOST"].map((key) => process.env[key] ?? null)); delete process.env.GONE; };')
         self.write("a.test.ts", """
             import { expect, inject, test } from "vitest";
             test("a", () => {
               expect(inject("seen" as never)).toEqual(["1", "1", null, "host"]);
+              expect(inject("early" as never)).toBe("host");
               expect(["KEPT", "GONE", "TEST_ENV", "HOST"].map((key) => process.env[key] ?? null)).toEqual(["1", null, "1", null]);
             });
         """)
@@ -157,6 +158,7 @@ class GlobalSetup(Project):
         self.fixture('export const teardown = () => { throw Error("cannot stop"); };')
         report = self.check(passed=1, failed=1)
         self.assertIn("Error: cannot stop", report["errors"][0])
+        self.assertEqual(self.lines(report), ["up"])  # Vitest stops at the first failure, too.
 
     def test_async_context(self):
         self.write("vitest.config.ts", 'export default { test: { globalSetup: "./setup.ts" } };')

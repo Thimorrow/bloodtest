@@ -260,7 +260,7 @@ function createHost({ builtin, request, fileURLToPath, pathToFileURL, transfer, 
       resolveURL: (from, name) => name.startsWith(".")
         ? new URL(name, pathToFileURL(from)).href : pathToFileURL(createRequire(from).resolve(name)).href,
     };
-    await entry()();
+    await (await entry())();
     if (!("default" in api.exports)) throw Error("the configuration has no default export");
     const value = await resolved(api.exports.default,
       { mode: host.mode, command: "serve", isSsrBuild: false, isPreview: false });
@@ -312,7 +312,7 @@ function createHost({ builtin, request, fileURLToPath, pathToFileURL, transfer, 
       onTestsRerun: (fn) => { session.reruns.push(fn); },
     });
     // Load and check every file before the first one has an effect.
-    const modules = entry()();
+    const modules = (await entry())();
     for (const [i, module] of modules.entries()) {
       const file = host.files[i];
       const api = typeof module === "function" ? { default: module } : module;

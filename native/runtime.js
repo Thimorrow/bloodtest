@@ -2921,8 +2921,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         await evaluations?.get(0);
         return value;
       };
-      const start = await (host.phase === "config" || host.phase === "setup" ? entry() : undefined);
-      report.host = await runHostPhase(host, () => start);
+      report.host = await runHostPhase(host, entry);
     } catch (error) {
       report.failed++;
       report.errors.push(String(error));
