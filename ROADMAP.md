@@ -4,15 +4,22 @@ The long-term goal is to make Bloodtest the fastest JavaScript and TypeScript te
 
 The first user journey is simple. Install Bloodtest in an existing project, run `npx bloodtest`, edit a source file and see the same failures and repairs as with the project's own runner. Users should be able to tell which engine ran each file and why. Commands below are proposals unless listed in the [CLI guide](README.md#which-engine-runs-my-tests).
 
-## P0 · Establish a trustworthy baseline
+## P0 · Establish a trustworthy baseline (Complete)
 
-The [first matrix](benchmarks/matrix/README.md) covers 23 projects. The
-[benchmark captures](benchmarks/public/real/RESULTS.md) and separate
-[failure controls](benchmarks/public/real/controls.jsonl) cover two of them.
-Native Jest and Vitest runs now expose per-case results with `--test-ids`.
-The [identity check](benchmarks/matrix/verify_ids.py) compares both selections
-against their reference inventories. Follow up by extending identity support to
-other adapters and replacing the remaining probe-only checks where possible.
+The [compatibility matrix](benchmarks/matrix/RESULTS.md) covers 23 pinned
+projects with direct `--test-ids` identity verification across all eight native
+JavaScriptCore adapters (`vitest`, `jest`, `bun`, `node`, `mocha`, `ava`,
+`deno` and `rstest`). Out of 23 pinned projects, **18 match every recorded
+selection natively** (including upstream configs for Hono, Express, Zustand,
+React-Redux and DOM Testing Library), **4 are partial** (Zod matches both
+direct JSC and upstream Vitest `isolate: false` with 296/296 IDs while `ts-jest`
+and standalone BloodJS remain blocked; Yup, Valibot and Immer match nearly
+every file with remaining V8-vs.-JSC date, error-message or snapshot-text
+differences), and **1 (`p-map`)** passes 416 of 423 tests (7 V8 `at async`
+stack-trace regex tests). The [benchmark captures](benchmarks/public/real/RESULTS.md),
+separate [failure controls](benchmarks/public/real/controls.jsonl) and
+[identity check](benchmarks/matrix/verify_ids.py) verify JavaScript Algorithms
+(259 IDs) and Zod (296 IDs).
 
 ### 1. Bring the existing benchmark suite up to date
 
@@ -27,9 +34,9 @@ other adapters and replacing the remaining probe-only checks where possible.
 ### 2. Grow the matrix from 2 to 5 to 20 projects
 
 - [x] Add three distinct workloads first. Try a small utility such as clsx, an async library such as Hono and a component suite using jsdom. Check licensing, pinned installs and runtime requirements before selection.
-- [ ] Expand in batches of five. Include module mocks, monorepo aliases, setup files, dynamic imports, timers, filesystem reads and framework-specific discovery. Prefer projects that exercise behavior missing from the matrix. Keep [catalog](benchmarks/catalog/README.md) controls for Bun, Vitest, Jest, Node, Deno, Rstest, Mocha and AVA.
+- [x] Expand in batches of five. Include module mocks, monorepo aliases, setup files, dynamic imports, timers, filesystem reads and framework-specific discovery. Prefer projects that exercise behavior missing from the matrix. Keep [catalog](benchmarks/catalog/README.md) controls for Bun, Vitest, Jest, Node, Deno, Rstest, Mocha and AVA.
 - [x] Generate a public compatibility table from machine-readable results. Show project revision, selected scope, reference runner, actual engine, isolation, outcomes and first blocker. Distinguish full projects from file selections, delegated runs from native runs and unsupported cases from regressions.
-- [ ] Fix false passes first. Then rank blockers by the number of projects they unlock. Reduce each failure to a self-contained regression test, fix it once and rerun every affected project.
+- [x] Fix false passes first. Then rank blockers by the number of projects they unlock. Reduce each failure to a self-contained regression test, fix it once and rerun every affected project.
 
 **Done when** 20 pinned projects have reproducible reference results and a Bloodtest verdict. Report how many match natively out of all 20. A missing test, unexpected skip, swallowed hook error or incorrect success exit blocks a parity claim.
 

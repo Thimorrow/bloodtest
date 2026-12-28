@@ -319,7 +319,7 @@ function createMocha({
       suite.suites.some((s) => s.only || s.focus);
     return suite;
   }
-  function select(suite, report) {
+  function select(suite, report, recorded) {
     // A direct it.only takes precedence over nested describe.only. Tests
     // removed by .only are outside the run, not pending tests.
     if (suite.focus) {
@@ -336,23 +336,39 @@ function createMocha({
         )
           return true;
         report.skipped++;
+        recorded?.set(t, "skipped");
         return false;
       });
     }
     let count = suite.tests.length;
-    for (const child of suite.suites) count += select(child, report);
+    for (const child of suite.suites) count += select(child, report, recorded);
     return (suite.count = count);
   }
 
-  async function run(root, report) {
+  function collectLeaves(suite, out) {
+    for (const test of suite.tests) out.push(test);
+    for (const child of suite.suites) collectLeaves(child, out);
+  }
+
+  async function run(root, report, recordCase) {
     registered = false;
     const suite = gather(root);
-    const count = select(suite, report);
+    const recorded = recordCase ? new Map() : undefined;
+    const allTests = recordCase ? [] : undefined;
+    if (allTests) collectLeaves(suite, allTests);
+    const count = select(suite, report, recorded);
     if (!count && !report.skipped) throw Error("No tests registered");
+    function markSuiteSkipped(s) {
+      if (!recorded) return;
+      for (const t of s.tests) recorded.set(t.retriedTest() || t, "skipped");
+      for (const child of s.suites) markSuiteSkipped(child);
+    }
     function fail(item, error, phase, test) {
       item.state = "failed";
       item.err = error;
       report.failed++;
+      if (!phase && item.type === "test")
+        recorded?.set(item.retriedTest() || item, "failed");
       const name = (test || item).titlePath().join(" > ");
       diagnostic(phase ? name + " (" + phase + ")" : name, error);
     }
@@ -495,9 +511,11 @@ function createMocha({
 
     async function runTest(owner, index, chain) {
       let test = owner.tests[index];
+      const origin = test.retriedTest() || test;
       if (test.isPending()) {
         test.state = "pending";
         report.skipped++;
+        recorded?.set(origin, "skipped");
         return;
       }
       for (;;) {
@@ -517,6 +535,7 @@ function createMocha({
             if (!test.pending) {
               test.state = "passed";
               report.passed++;
+              recorded?.set(origin, "passed");
             }
           } catch (e) {
             if (e === pending) test.pending = true;
@@ -527,6 +546,7 @@ function createMocha({
         if (test.pending) {
           test.state = "pending";
           report.skipped++;
+          recorded?.set(origin, "skipped");
         }
         // Unwind only suites whose setup started, even after a hook failed.
         for (let i = Math.min(level, chain.length - 1); i >= 0; i--) {
@@ -546,12 +566,16 @@ function createMocha({
       if (!s.count) return;
       if (s.isPending()) {
         report.skipped += s.count;
+        markSuiteSkipped(s);
         return;
       }
       try {
         const blocked = await hooks(s, "beforeAll", s.tests[0]);
         if (blocked) {
-          if (blocked === pending) report.skipped += s.count;
+          if (blocked === pending) {
+            report.skipped += s.count;
+            markSuiteSkipped(s);
+          }
           return;
         }
         const chain = ancestors.concat(s);
@@ -568,6 +592,12 @@ function createMocha({
       }
     }
     await visit(suite, []);
+    if (recordCase) {
+      for (const test of allTests) {
+        const status = recorded.get(test);
+        if (status) recordCase(test.titlePath(), status);
+      }
+    }
     if (
       !filter &&
       !suite.focus &&

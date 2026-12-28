@@ -146,14 +146,21 @@ def reference(root, file):
 
 
 def native(bloodtest, root, file, titles):
-    """Return the exit code, report, failing titles and errors that name no known title."""
-    result = run([bloodtest, "--native", "--json", file], root)
+    """Return the exit code, report, failing titles, observed test states and other errors."""
+    result = run([bloodtest, "--native", "--json", "--test-ids", file], root)
     try:
         report = json.loads(result.stdout)
     except ValueError:
         raise HarnessError(f"{file}: no native report\n{result.stdout[-2000:]}{result.stderr[-2000:]}") from None
     if report["engine"] != "blood":
         raise HarnessError(f"{file}: unexpected engine {report['engine']}")
+    observed = {}
+    status_map = {"passed": "pass", "failed": "fail", "skipped": "skip"}
+    for entry in report.get("tests", []):
+        name = " > ".join(entry["titles"])
+        if name in observed:
+            raise HarnessError(f"{file}: duplicate native title {name!r}")
+        observed[name] = status_map[entry["status"]]
     failed, other = set(), []
     for error in report["errors"]:
         error = error.removeprefix(f"{root / file} > ")
@@ -163,7 +170,7 @@ def native(bloodtest, root, file, titles):
             failed.add(max(found, key=len))
         else:
             other.append(error.splitlines()[0].replace(str(root), "."))
-    return result.returncode, report, failed, other
+    return result.returncode, report, failed, other, observed
 
 
 def select(states, state):
@@ -171,10 +178,11 @@ def select(states, state):
 
 
 def agrees(ref, nat):
-    """Compare exit codes, counts, skips and the exact failing titles."""
-    (ref_exit, states), (nat_exit, report, failed, other) = ref, nat
+    """Compare exit codes, counts, skips and exact per-test IDs and outcomes."""
+    (ref_exit, states), (nat_exit, report, failed, other, observed) = ref, nat
     failures = select(states, "fail")
     return (ref_exit == nat_exit == (1 if failures else 0) and failed == failures and not other
+            and observed == states
             and report["failed"] == len(failures) and report["files"] == 1
             and report["passed"] == len(select(states, "pass"))
             and report["skipped"] == len(select(states, "skip")))
@@ -192,7 +200,7 @@ def compare(project, root, bloodtest):
         baseline[file] = ref[1]
         total += len(ref[1])
         nat = native(bloodtest, root, file, ref[1])
-        nat_exit, report, failed, other = nat
+        nat_exit, report, failed, other, _ = nat
         skips = len(select(ref[1], "skip"))
         if agrees(ref, nat):
             statuses.append("match")

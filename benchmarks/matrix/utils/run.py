@@ -22,11 +22,6 @@ PROJECTS = [
      "755e718a8b85060009f58e99fbb72390d75d7c27de8e0a7eea1f5c698549061e",
      "if (TOKEN_REGEXP.test(str))", "if (!str || TOKEN_REGEXP.test(str))"),
 ]
-HOOK = """afterEach(function () {
-  const t = this.currentTest;
-  console.log('CASE=' + JSON.stringify([t.fullTitle(), t.state]));
-});
-"""
 
 
 def prepare(tmp, project, revision, digest, mocha):
@@ -69,12 +64,9 @@ def compare(root, files, phase):
             raise ValueError("unexpected reference skips or missing tests")
         if code != len(ref["failures"]) or (phase != "mutated" and code):
             raise ValueError(f"{phase} Mocha exit {code} in {path}")
-        # Native JSON has counts only. Observe outcomes without editing the suite.
-        (root / "observe.js").write_text(HOOK + f"require('./{path}');\n")
         exit_code, native = report(root, BINARY, "--native", "--framework", "mocha",
-                                   "--json", "observe.js")
-        actual = sorted(tuple(json.loads(line.split("CASE=", 1)[1]))
-                        for line in native["logs"] if "CASE=" in line)
+                                   "--json", "--test-ids", str(path))
+        actual = sorted((" ".join(t["titles"]), t["status"]) for t in native["tests"])
         if native["engine"] != "blood" or native["files"] != 1:
             raise ValueError("expected isolated native JavaScriptCore")
         counts = (native["passed"], native["failed"], native["skipped"])

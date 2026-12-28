@@ -1,4 +1,4 @@
-"""Individual JavaScriptCore results for Jest and Vitest, one fresh VM per file."""
+"""Individual JavaScriptCore results across all native test adapters."""
 import json
 from pathlib import Path
 import subprocess
@@ -194,23 +194,117 @@ class NativeIds(unittest.TestCase):
         self.assertEqual(self.cli("--native", "--json", path).returncode, 1)
         self.assertEqual(self.run_ids(1, path)["tests"], [])
 
-    def test_other_adapters_fail_explicitly(self):
-        sources = {
-            "node:test": 'import {test} from "node:test"; test("x", () => {});',
-            "bun:test": 'import {test} from "bun:test"; test("x", () => {});',
-            "mocha": 'import {it} from "mocha"; it("x", () => {});',
-            "ava": 'import test from "ava"; test("x", t => t.pass());',
-            "@rstest/core": 'import {test} from "@rstest/core"; test("x", () => {});',
-            "mixed": 'import {test} from "vitest"; import {test as t} from "node:test"; test("x", () => {}); t("y", () => {});',
-        }
-        for name, source in sources.items():
+    def test_all_native_adapters(self):
+        cases = [
+            ("bun:test", [], """
+                import {test, describe, expect} from "bun:test";
+                describe("math", () => {
+                    test("pass", () => expect(1).toBe(1));
+                    test("fail", () => expect(1).toBe(2));
+                    test.skip("skip", () => {});
+                });
+            """, [(["math", "pass"], "passed"), (["math", "fail"], "failed"), (["math", "skip"], "skipped")]),
+            ("bun-globals", ["--framework", "bun"], """
+                test("g1", () => expect(2).toBe(2));
+                test.todo("g2");
+            """, [(["g1"], "passed"), (["g2"], "skipped")]),
+            ("node:test", [], """
+                import {test, describe} from "node:test";
+                import assert from "node:assert/strict";
+                describe("suite", () => {
+                    test("ok", async (t) => {
+                        await t.test("sub", () => assert.equal(1, 1));
+                    });
+                    test("bad", () => assert.equal(1, 2));
+                    test.skip("skipped", () => {});
+                });
+            """, [
+                (["suite", "ok"], "passed"),
+                (["suite", "ok", "sub"], "passed"),
+                (["suite", "bad"], "failed"),
+                (["suite", "skipped"], "skipped"),
+            ]),
+            ("mocha", [], """
+                import {describe, it} from "mocha";
+                describe("outer", () => {
+                    it("passes", () => {});
+                    it("fails", () => { throw Error("nope") });
+                    it.skip("skipped", () => {});
+                    it("runtime skip", function () { this.skip(); });
+                });
+            """, [
+                (["outer", "passes"], "passed"),
+                (["outer", "fails"], "failed"),
+                (["outer", "skipped"], "skipped"),
+                (["outer", "runtime skip"], "skipped"),
+            ]),
+            ("mocha-globals", ["--framework", "mocha"], """
+                describe("g", () => { it("ok", () => {}); it("pending"); });
+            """, [(["g", "ok"], "passed"), (["g", "pending"], "skipped")]),
+            ("ava", [], """
+                import test from "ava";
+                test("first", async t => {
+                    await new Promise(r => setTimeout(r, 10));
+                    t.pass();
+                });
+                test.serial("second", t => t.is(1, 2));
+                test.skip("third", t => t.pass());
+                test.todo("fourth");
+            """, [
+                (["first"], "passed"),
+                (["second"], "failed"),
+                (["third"], "skipped"),
+                (["fourth"], "skipped"),
+            ]),
+            ("deno", ["--framework", "deno"], """
+                Deno.test("steps", async (t) => {
+                    await t.step("s1", () => {});
+                    await t.step({ name: "s2", ignore: true, fn: () => {} });
+                });
+                Deno.test("broken", () => { throw Error("boom") });
+                Deno.test({ name: "ignored", ignore: true, fn: () => {} });
+            """, [
+                (["steps", "s1"], "passed"),
+                (["steps", "s2"], "skipped"),
+                (["steps"], "passed"),
+                (["broken"], "failed"),
+                (["ignored"], "skipped"),
+            ]),
+            ("@rstest/core", [], """
+                import {describe, test, expect} from "@rstest/core";
+                describe("rs", () => {
+                    test("ok", () => expect(3).toBe(3));
+                    test("bad", () => expect(3).toBe(4));
+                    test.skip("skip", () => {});
+                });
+            """, [
+                (["rs", "ok"], "passed"),
+                (["rs", "bad"], "failed"),
+                (["rs", "skip"], "skipped"),
+            ]),
+            ("rstest-globals", ["--framework", "rstest"], """
+                test("ok", () => expect(1).toBe(1));
+                test.todo("later");
+            """, [(["ok"], "passed"), (["later"], "skipped")]),
+        ]
+        for name, extra_flags, source, expected in cases:
             with self.subTest(name):
-                path = self.write("other.test.js", source)
-                control = self.cli("--native", "--json", path)
-                self.assertEqual(control.returncode, 0, control)
-                result = self.run_ids(1, path)
-                self.assertEqual(result["tests"], [])
-                self.assertIn("--test-ids supports only Jest and Vitest tests", " ".join(result["errors"]))
+                path = self.write("adapter.test.js", source)
+                want_status = 1 if any(s == "failed" for _, s in expected) else 0
+                flags = ["--json", "--test-ids", *extra_flags] if extra_flags else IDS
+                result = self.run_ids(want_status, path, flags=flags)
+                self.assertEqual(self.cases(result, path), expected, result)
+                self.assert_totals(result)
+
+    def test_rstest_config_ids(self):
+        path = self.write("cfg.test.js", """
+            test("cfg pass", () => expect(1).toBe(1));
+            test("cfg fail", () => expect(1).toBe(2));
+        """)
+        self.write("rstest.config.mjs", "export default { globals: true };")
+        result = self.run_ids(1, "--rstest-config", "rstest.config.mjs", flags=["--json", "--test-ids"])
+        self.assertEqual(self.cases(result, path), [(["cfg pass"], "passed"), (["cfg fail"], "failed")])
+        self.assert_totals(result)
 
     def test_unsupported_modes_never_run_tests(self):
         path = self.write("marker.test.js", """
@@ -219,9 +313,7 @@ class NativeIds(unittest.TestCase):
         """)
         for args in (["--test-ids"], ["--test-ids", "--json"], ["--test-ids", "--native"],
                      *([*IDS, flag] for flag in ("--watch", "--stdin", "--hot", "--no-isolate")),
-                     *(["--test-ids", "--json", flag] for flag in ("--blood", "--hybrid", "--project")),
-                     *([*IDS, "--framework", name] for name in ("bun", "mocha", "deno", "rstest")),
-                     ["--test-ids", "--json", "--rstest-config", "."]):
+                     *(["--test-ids", "--json", flag] for flag in ("--blood", "--hybrid", "--project"))):
             with self.subTest(args):
                 proc = self.cli(*args, path)
                 self.assertEqual((proc.returncode, proc.stdout), (2, ""), proc)

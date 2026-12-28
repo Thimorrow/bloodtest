@@ -166,13 +166,22 @@ def reference(p, tree, files, env):
 def native(p, binary, tree, files, env):
     mode = ["--native", "--framework", "jest"] if p["runner"] == "jest" else ["--config", "."]
     # An empty PATH rules out a hidden fallback to Node or a project runner.
-    done = execute([binary, *mode, "--json", *files], tree, env | {"PATH": "/nonexistent"})
+    done = execute([binary, *mode, "--json", "--test-ids", *files], tree, env | {"PATH": "/nonexistent"})
     try:
         report = json.loads(done.stdout)
     except ValueError:
         raise RuntimeError(f"native wrote no report\n{done.stderr[-1500:]}") from None
     check(report["engine"] == "blood" and report["files"] == len(files), "unexpected engine or file count")
     return done.returncode, report
+
+
+def observed_by_file(report, tree):
+    result = {}
+    root = tree.resolve()
+    for test in report.get("tests", []):
+        rel = str(Path(test["file"]).resolve().relative_to(root))
+        result.setdefault(rel, Counter())[" > ".join(test["titles"]), test["status"]] += 1
+    return result
 
 
 def failures(report, tree, expected, marker=""):
@@ -229,8 +238,33 @@ def compare(name, p, binary, work, env):
     # 1. Every selected file with the upstream setup.
     code, report = native(p, binary, nat, everything, env)
     reasons = Counter(m[0] for e in report["errors"] if (m := re.search(p["blocker"], e)))
-    if code == 0 and (report["passed"], report["failed"], report["skipped"]) == (count(everything), 0, 0):
-        row("match", everything, f"{len(everything)} files pass by count with {p['upstream']}.")
+    observed = observed_by_file(report, nat)
+    if (code == 0 and (report["passed"], report["failed"], report["skipped"]) == (count(everything), 0, 0)
+            and observed == baseline):
+        # Upstream passes every file with exact IDs. Verify mutation and repair on the same upstream setup.
+        (nat / path).write_text(source.replace(old, new))
+        (ref_code, mutated), (repair_code, repaired) = pending.result()
+        wanted = Counter({(f, test): n for f, t in mutated.items() for (test, s), n in t.items() if s == "failed"})
+        mut_code, mut_report = native(p, binary, nat, selected, env)
+        mut_obs = observed_by_file(mut_report, nat)
+        nat_failed = Counter({(f, test): n for f, t in mut_obs.items()
+                              for (test, s), n in t.items() if s == "failed"})
+        (nat / path).write_text(source)
+        rep_code, rep_report = native(p, binary, nat, selected, env)
+        rep_obs = observed_by_file(rep_report, nat)
+        sel_base = {f: baseline[f] for f in selected}
+        ok = (ref_code == mut_code == 1 and wanted and nat_failed == wanted
+              and mut_report["passed"] == count(selected) - wanted.total()
+              and repair_code == rep_code == 0 and repaired == sel_base and rep_obs == sel_base)
+        row("match" if ok else "mismatch", everything,
+            f"{len(everything)} files pass with {p['upstream']}. Exact IDs and outcomes equal (--test-ids), "
+            f"0 skipped, exits 0. Mutating {path} fails the same {wanted.total()} IDs in both (exit 1), "
+            "and the repair passes in both." if ok else
+            f"{len(everything)} files passed baseline with {p['upstream']}, but mutation/repair failed "
+            f"(ref {wanted.total()} vs native {nat_failed.total()}).")
+        check(before == digest(ref / p["tests"]), f"{name}: reference tests changed")
+        check(before == digest(nat / p["tests"]), f"{name}: native tests changed")
+        return rows
     else:
         blocked = report["passed"] == 0 and reasons.total() == report["failed"] == len(everything)
         causes = ", ".join(f"{k} ({v} files)" for k, v in sorted(reasons.items()))

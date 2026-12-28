@@ -1,11 +1,19 @@
 # Upstream compatibility
 
-The [generated matrix](RESULTS.md) records 23 pinned projects at
-[de9226e](https://github.com/Thimorrow/bloodtest/commit/de9226e656d96e27d3c3e3c370f43d2039a9f4f6).
-Eleven match every recorded selection, nine have a mix of results and three
-have no matching selection. A selection may be a single test file. These
-figures describe the sampled files and configurations, not the percentage
-of compatible JavaScript projects.
+The [generated matrix](RESULTS.md) records 23 pinned projects refreshed on
+macOS ARM64 with Node 24.22.2 and direct `--test-ids` verification across all
+native adapters. Eighteen match every recorded selection (including upstream
+configurations for Hono, Express, Zustand, React-Redux, DOM Testing Library,
+`p-limit`, `p-throttle`, `p-props`, `p-min-delay`, JavaScript Algorithms,
+`date-fns`, `dayjs`, `camelcase`, `string-width`, `media-typer`,
+`range-parser`, `content-disposition` and `content-type`), four are partial
+(Zod matches direct JSC and upstream Vitest `isolate: false` while `ts-jest`
+and standalone BloodJS remain blocked; Yup, Valibot and Immer match nearly
+every file with remaining JSC-vs.-V8 date, JSON/regex message or revoked-proxy
+snapshot differences), and one (`p-map`) passes 416 of 423 tests with 7
+V8-specific `at async` stack-trace regex assertions failing. A selection may
+be a single test file. These figures describe the sampled files and
+configurations, not the percentage of compatible JavaScript projects.
 
 ## Second compatibility pass
 
@@ -70,11 +78,12 @@ Both runners returned to green on repair. Express stayed at 20 matching and
 - Counts overlap across modes. In particular, Yup sync and async are one
   project. Do not sum table rows. Configured and direct runs can cover the
   same files. Inspect the linked JSON for the exact selection.
-- Native JSON reports counts and errors. The individual harnesses use
-  additional hooks, title filters or controlled failures to identify cases.
-  These probes are separate from performance measurements. The two
-  [upstream selections](../public/real/README.md) use title-filter checks
-  and aggregate timed results. No identity guarantee applies to each timed run.
+- Native JSON now supports `--test-ids` across all eight native JavaScriptCore
+  adapters (`vitest`, `jest`, `bun`, `node`, `mocha`, `ava`, `deno` and
+  `rstest`). The matrix harnesses use `--test-ids` directly to verify exact
+  per-file case IDs, skips and outcomes alongside mutation and repair controls.
+  The historical [timed captures](../public/real/RESULTS.md) remain separate
+  from these compatibility checks.
 - The upstream and utils captures ran on macOS ARM64. The other project
   groups ran on Linux x86-64. Backend results were reproduced on both.
   Sources are pinned by archive hash. Dependency resolution varies by group,

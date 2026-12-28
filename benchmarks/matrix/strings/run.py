@@ -50,7 +50,7 @@ def verify(suite, ids, broken):
         raise ValueError("expected AVA assertion failures for every title")
     if not BINARY.is_file():
         raise ValueError("missing native bloodtest binary")
-    run = subprocess.run([BINARY, "--native", "--json", "test.js"], cwd=suite,
+    run = subprocess.run([BINARY, "--native", "--json", "--test-ids", "test.js"], cwd=suite,
                          capture_output=True, text=True, timeout=60)
     report = json.loads(run.stdout)
     if report["engine"] != "blood" or report["files"] != 1:
@@ -59,15 +59,10 @@ def verify(suite, ids, broken):
     expected_counts = (0, len(ids), 0) if broken else (len(ids), 0, 0)
     if run.returncode != ref.returncode or counts != expected_counts:
         raise AssertionError(f"native pass/fail/skip {counts}, exit {run.returncode}")
-    # Native JSON only names failures. The mutant must expose every exact ID.
-    titles = []
-    for line in report["errors"]:
-        match = re.search(r"(?:^|/)test\.js > (.+?): AssertionError:", line)
-        if not match:
-            raise AssertionError("unexpected native error outside test.js assertions")
-        titles.append(match[1])
-    if sorted(titles) != (sorted(ids) if broken else []):
-        raise AssertionError("native failure titles differ from AVA")
+    expected_cases = sorted((title, "failed" if broken else "passed") for title in ids)
+    actual_cases = sorted((" > ".join(t["titles"]), t["status"]) for t in report["tests"])
+    if actual_cases != expected_cases:
+        raise AssertionError("native case IDs or outcomes differ from AVA")
 
 
 def measure(project, tag, digest, deps):

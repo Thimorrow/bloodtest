@@ -1135,10 +1135,14 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   describe.skip = (name, fn) => group(name, fn, true);
   // Only --test-ids replaces the registration functions. Record every leaf in
   // source order, including repeated titles and tests that never run.
-  let cases, outcomes;
+  let cases, outcomes, recordedCases;
+  const recordCase = testIds
+    ? (titles, status) => recordedCases.push({ titles: titles.map(title), status })
+    : undefined;
   if (testIds) {
     cases = [];
     outcomes = new Map();
+    recordedCases = [];
     const addTest = add;
     add = (name, fn, skip) => {
       const target = current, count = target.items.length;
@@ -1152,17 +1156,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   function title(name) {
     return typeof name === "function" ? name.name || "<anonymous>" : String(name);
   }
-  // Other adapters keep their own trees. Never return a partial list for them.
-  function requireTestIds() {
-    if ((selectedFramework && selectedFramework !== "jest") || bun || mocha?.registered ||
-        ava?.hasTests || deno?.size || node?.runner?.registered || rstest?.registered) {
-      cases = [];
-      throw Error("--test-ids supports only Jest and Vitest tests");
-    }
-  }
   function reportWithIds() {
     // A file that failed to load never selected its tests.
-    cases = collecting ? [] : cases.flat(Infinity);
+    const listed = collecting ? [] : cases.flat(Infinity);
     const selected = new Set();
     const visit = (s) => {
       for (const item of s.items) if (item.items) visit(item); else selected.add(item);
@@ -1170,11 +1166,21 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     visit(current);
     // Focus filters remove items after registration. A selected test blocked
     // by a beforeAll failure counts as failed, just like in the totals.
-    const statuses = cases.map(({ item }) =>
-      !selected.has(item) ? "skipped" : (outcomes.get(item) ?? "failed"));
+    const titles = [];
+    const statuses = [];
+    for (const c of listed) {
+      titles.push(c.titles);
+      statuses.push(!selected.has(c.item) ? "skipped" : (outcomes.get(c.item) ?? "failed"));
+    }
+    if (!collecting) {
+      for (const c of recordedCases) {
+        titles.push(c.titles);
+        statuses.push(c.status);
+      }
+    }
     // The host maps path:line: in diagnostics to the source. Escape the colons
     // so that a title with the same text stays exact.
-    const names = JSON.stringify(cases.map((c) => c.titles)).replaceAll(":", "\\u003a");
+    const names = JSON.stringify(titles).replaceAll(":", "\\u003a");
     return JSON.stringify({ ...report, statuses }).slice(0, -1) + ',"titles":' + names + "}";
   }
   // Vitest displays object fields with quoted strings and signed zero.
@@ -2123,11 +2129,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (bun) await bun.collect();
       if (pendingGroups) await collectGroups();
       collecting = false;
-      if (testIds) requireTestIds();
       if (rstest?.registered) {
         if (current.items.length || current.skipped || deno?.size || ava?.hasTests || node?.runner?.registered)
           throw Error("Cannot mix Rstest and other test registrations in one file");
-        await rstest.run(report, filter, diagnostic);
+        if (testIds) cases = [];
+        await rstest.run(report, filter, diagnostic, recordCase);
         return;
       }
       jestAdapter?.select(current);
@@ -2135,12 +2141,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (!current.items.length && !current.skipped && !deno?.size && !ava?.hasTests && !node?.runner?.registered)
         throw Error("No tests registered");
       report.skipped = current.skipped;
-      if (mocha?.registered) await mocha.run(current, report);
-      else await run(current, []);
-      if (ava?.hasTests) await ava.run(report, filter, diagnostic);
-      if (deno?.size) await deno.run(report);
-      if (node?.runner) await node.runner.run(report);
-      if (testIds) requireTestIds();
+      if (mocha?.registered) {
+        if (testIds) cases = [];
+        await mocha.run(current, report, recordCase);
+      } else await run(current, []);
+      if (ava?.hasTests) await ava.run(report, filter, diagnostic, recordCase);
+      if (deno?.size) await deno.run(report, recordCase);
+      if (node?.runner) await node.runner.run(report, recordCase);
     } catch (e) {
       report.failed++;
       diagnostic("suite", e);
@@ -2237,6 +2244,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (testIds) {
         cases = [];
         outcomes = new Map();
+        recordedCases = [];
       }
       beginCallback(0);
       renewVitest();
@@ -2300,7 +2308,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         state.disposeTimers();
       }
       if (mocha)
-        Object.defineProperty(state, "report", { get: () => JSON.stringify(report) });
+        Object.defineProperty(state, "report", {
+          get: () => (testIds ? reportWithIds() : JSON.stringify(report)),
+        });
       else state.report = testIds ? reportWithIds() : JSON.stringify(report);
       return;
     }

@@ -660,9 +660,16 @@ function createNodeRunner(host, assert, errors) {
             (row.failures === 1 ? " subtest failed" : " subtests failed"),
         ),
       );
-    if ((row.skip || row.todo) && !row.violation) report.skipped++;
-    else if (row.failed) report.failed++;
-    else report.passed++;
+    if ((row.skip || row.todo) && !row.violation) {
+      report.skipped++;
+      row.outcome = "skipped";
+    } else if (row.failed) {
+      report.failed++;
+      row.outcome = "failed";
+    } else {
+      report.passed++;
+      row.outcome = "passed";
+    }
   }
   function cancelled(row) {
     if (row.suite) {
@@ -671,9 +678,13 @@ function createNodeRunner(host, assert, errors) {
       row.skip ||
       row.todo ||
       (filter && !row.fullName.includes(filter))
-    )
+    ) {
       report.skipped++;
-    else report.failed++;
+      row.outcome = "skipped";
+    } else {
+      report.failed++;
+      row.outcome = "failed";
+    }
     row.resolve?.();
   }
   async function executeSuite(row) {
@@ -692,7 +703,10 @@ function createNodeRunner(host, assert, errors) {
         row.skip ||
         (!row.suite && filter && !row.fullName.includes(filter))
       ) {
-        if (!row.suite) report.skipped++;
+        if (!row.suite) {
+          report.skipped++;
+          row.outcome = "skipped";
+        }
         return;
       }
       if (row.suite) await executeSuite(row);
@@ -759,7 +773,7 @@ function createNodeRunner(host, assert, errors) {
     get registered() {
       return root.children.length > 0 || !!fileError;
     },
-    async run(result) {
+    async run(result, recordCase) {
       report = result;
       // Preserve the empty-selection error for other frameworks and filters.
       const onlyNode =
@@ -769,6 +783,21 @@ function createNodeRunner(host, assert, errors) {
       await build(root);
       collecting = undefined;
       await executeSuite(root);
+      if (recordCase) {
+        const titlesOf = (row) => {
+          const names = [];
+          for (let at = row; at && at !== root; at = at.parent)
+            names.push(at.name);
+          return names.reverse();
+        };
+        const emit = (node) => {
+          for (const child of node.children) {
+            if (child.outcome) recordCase(titlesOf(child), child.outcome);
+            if (child.children.length) emit(child);
+          }
+        };
+        emit(root);
+      }
       if (fileError) {
         diagnostic("node:test", fileError);
         report.failed++;

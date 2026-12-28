@@ -196,6 +196,7 @@ function createDeno({
       pending: new Set(),
       failed: 0,
       closed: false,
+      titles: parent ? [...parent.titles, options.name] : [options.name],
       label: parent ? parent.label + " > " + options.name : options.name,
     };
     node.context = {
@@ -225,6 +226,7 @@ function createDeno({
         }
         if (def.ignore) {
           results.skipped++;
+          results.cases.push([[...node.titles, def.name], "skipped"]);
           return false;
         }
         const child = scope(
@@ -244,6 +246,7 @@ function createDeno({
                 child.label,
                 Error("Overlapping test steps with sanitizers"),
               ]);
+              results.cases.push([child.titles, "failed"]);
               return false;
             }
           }
@@ -255,7 +258,11 @@ function createDeno({
         if (error) {
           node.failed++;
           results.errors.push([child.label, error.value]);
-        } else results.passed++;
+          results.cases.push([child.titles, "failed"]);
+        } else {
+          results.passed++;
+          results.cases.push([child.titles, "passed"]);
+        }
         // Reporting the body and settling step() are distinct promise jobs.
         // A parent can finish in between, leaving a completed body unawaited.
         await Promise.resolve();
@@ -274,6 +281,7 @@ function createDeno({
         child.label,
         Error("Didn't complete before parent"),
       ]);
+      results.cases.push([child.titles, "failed"]);
     }
     node.pending.clear();
   }
@@ -309,7 +317,7 @@ function createDeno({
     for (const fn of hooks[key]) await invoke(fn);
   }
   async function attempt(item, url) {
-    const result = { origin: url, errors: [], passed: 0, skipped: 0 };
+    const result = { origin: url, errors: [], passed: 0, skipped: 0, cases: [] };
     const root = scope(item, result);
     const finish = timerScope(item);
     const limit = item.timeout;
@@ -358,7 +366,7 @@ function createDeno({
     return result;
   }
 
-  async function run(report) {
+  async function run(report, recordCase) {
     const url = origin();
     const matches = (item) => !filter || item.name.includes(filter);
     const only = tests.some((item) => item.only && matches(item));
@@ -371,11 +379,15 @@ function createDeno({
     } catch (error) {
       fail("Deno.test.beforeAll", error);
       report.skipped += tests.length;
+      if (recordCase) {
+        for (const item of tests) recordCase([item.name], "skipped");
+      }
       tests = [];
     }
     for (const item of tests) {
       if (item.ignore || (only && !item.only) || !matches(item)) {
         report.skipped++;
+        recordCase?.([item.name], "skipped");
         continue;
       }
       let result;
@@ -388,10 +400,18 @@ function createDeno({
         report.passed += result.passed;
         report.skipped += result.skipped;
         for (const [name, error] of result.errors) fail(name, error);
+        if (recordCase) {
+          for (const [titles, status] of result.cases) recordCase(titles, status);
+        }
         if (result.error) break;
       }
-      if (result.error) fail(item.name, result.error.value);
-      else report.passed++;
+      if (result.error) {
+        fail(item.name, result.error.value);
+        recordCase?.([item.name], "failed");
+      } else {
+        report.passed++;
+        recordCase?.([item.name], "passed");
+      }
     }
     try {
       if (hooks.afterAll.length) await hook("afterAll");

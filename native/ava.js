@@ -924,22 +924,28 @@ function createAva(api, equal, host) {
     completion.push(handler);
   };
 
-  async function run(report, filter, diagnostic) {
+  async function run(report, filter, diagnostic, recordCase) {
     const only = !filter && tests.some((task) => task.only);
+    const outcomes = recordCase ? new Map() : undefined;
     const selected = [];
     for (const task of tests) {
       if (only && !task.only) continue;
-      if (task.skip || task.todo || (filter && !task.title.includes(filter)))
+      if (task.skip || task.todo || (filter && !task.title.includes(filter))) {
         report.skipped++;
-      else selected.push(task);
+        outcomes?.set(task, "skipped");
+      } else selected.push(task);
     }
     async function perform(task, ref, options) {
       const result = await execute(task, ref, options);
       for (const line of result.logs) report.logs.push(line);
       if (!result.passed) {
         report.failed++;
+        if (!task.hook) outcomes?.set(task, "failed");
         diagnostic(result.title, result.error);
-      } else if (!task.hook) report.passed++;
+      } else if (!task.hook) {
+        report.passed++;
+        outcomes?.set(task, "passed");
+      }
       return result.passed;
     }
 
@@ -993,6 +999,12 @@ function createAva(api, equal, host) {
     for (const handler of completion) {
       progress();
       await host.invoke(() => handler());
+    }
+    if (recordCase) {
+      for (const task of tests) {
+        const status = outcomes.get(task);
+        if (status) recordCase([task.title], status);
+      }
     }
   }
   return {

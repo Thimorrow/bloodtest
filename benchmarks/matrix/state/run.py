@@ -184,7 +184,7 @@ class Project:
 
     def native(self, config, files):
         done = subprocess.run(
-            [self.binary, "--config", config, "--json", *files],
+            [self.binary, "--config", config, "--json", "--test-ids", *files],
             cwd=self.root, capture_output=True, text=True, timeout=180,
             env={"PATH": "/nonexistent", "HOME": str(self.work), "CI": "1"},
         )
@@ -196,25 +196,15 @@ class Project:
             raise SystemExit(f"{self.name}: unexpected native run {done.stdout[:300]}")
         return done.returncode, report
 
-    def executed(self, config, file):
-        """Name every test the native engine ran in one file."""
-        observe = f"bt-observe-{Path(config).name}"
-        (self.root / observe).write_text(OBSERVE_CONFIG % config)
-        code, report = self.native(observe, [file])
-        prefix, suffix = f"{self.root / file} > ", f" (afterEach): Error: {MARKER}"
-        names = Counter()
-        for error in report["errors"]:
-            name, found, _ = error.partition(suffix)
-            if not found or not name.startswith(prefix):
-                return None
-            names[name[len(prefix):]] += 1
-        return names if code == 1 and sum(names.values()) == report["failed"] else None
-
     def compare(self, config, file, expected):
         """Return (status, (missing features, outcome)) for one unmodified file."""
         code, report = self.native(config, [file])
-        passed = Counter({n: c for (n, s), c in expected.items() if s == "passed"})
-        skipped = sum(expected.values()) - sum(passed.values())
+        norm_expected = Counter({
+            (n, "skipped" if s in ("skipped", "pending", "todo") else s): c
+            for (n, s), c in expected.items()
+        })
+        passed = sum(c for (_, s), c in norm_expected.items() if s == "passed")
+        skipped = sum(c for (_, s), c in norm_expected.items() if s == "skipped")
         counts = f"{report['passed']} passed, {report['failed']} failed natively"
         if report["errors"] or report["failed"]:
             errors = [e.replace(f"{self.root}/", "") for e in report["errors"]]
@@ -225,17 +215,19 @@ class Project:
                           if not UNSUPPORTED.search(e)), "no error text")
             first = first.removeprefix(f"{file} > ")[:300]
             return "mismatch", ("", f"native exit {code}, {counts}. {first}")
-        if (code, report["passed"], report["skipped"]) != (0, sum(passed.values()), skipped):
+        if (code, report["passed"], report["skipped"]) != (0, passed, skipped):
             return "mismatch", (
                 "", f"native exit {code}, {counts}, {report['skipped']} skipped")
-        names = self.executed(config, file)
-        if names is None:
-            return "mismatch", ("", f"{counts}, but the observer run was unreadable")
-        if names != passed:
+        actual = Counter(
+            (" > ".join(t["titles"]), t["status"])
+            for t in report.get("tests", [])
+            if Path(t["file"]).resolve() == (self.root / file).resolve()
+        )
+        if actual != norm_expected:
             return "mismatch", (
                 "", f"native exit 0, {counts}, but test IDs differ. "
-                f"Vitest only: {sorted(passed - names)}. "
-                f"Native only: {sorted(names - passed)}")
+                f"Vitest only: {sorted(norm_expected - actual)}. "
+                f"Native only: {sorted(actual - norm_expected)}")
         return "match", ("", "")
 
     def failures(self, report, expected):
@@ -317,8 +309,8 @@ class Project:
                     good, mutation = self.mutate(config, names, expected)
                     status = "match" if good else "mismatch"
                     detail = (
-                        f"{len(names)} files. Both exit 0. Executed IDs equal, "
-                        f"{skips} skipped in both (count only). {mutation} "
+                        f"{len(names)} files. Both exit 0. Exact IDs and outcomes equal "
+                        f"(--test-ids), {skips} skipped in both. {mutation} "
                         f"Files: {', '.join(names)}"
                     )
                 else:

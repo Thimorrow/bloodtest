@@ -387,7 +387,7 @@ function createRstest(host) {
     return result;
   }
 
-  async function run(report, filter, diagnostic) {
+  async function run(report, filter, diagnostic, recordCase) {
     await collect(root);
     current = undefined;
     select(root, root.focused, filter);
@@ -411,6 +411,7 @@ function createRstest(host) {
         }
       }
       report[result.status]++;
+      recordCase?.(item.names, result.status);
     }
     async function visit(group, parent, blocked = false) {
       const context = { filepath: path(), meta: group.options.meta ?? {} };
@@ -434,8 +435,10 @@ function createRstest(host) {
       }
       for (const item of group.items) {
         if (item.isSuite) await visit(item, hooks, blocked);
-        else if (blocked || item.skip) report.skipped++;
-        else await runCase(item, hooks);
+        else if (blocked || item.skip) {
+          report.skipped++;
+          recordCase?.(item.names, "skipped");
+        } else await runCase(item, hooks);
       }
       if (runHooks) {
         for (const { fn, limit } of unwind(group.afterAll).concat(unwind(cleanups))) {
