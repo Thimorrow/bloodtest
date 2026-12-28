@@ -4,6 +4,7 @@ import json
 import os
 import select
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -248,6 +249,70 @@ class BloodJSCliParity(unittest.TestCase):
                 self.write("src/math.ts", "export const n = 1;")
                 proc = self.cli(mode, "--json", "--last-failed")
                 self.assertEqual(proc.returncode, 0, proc)
+
+    def watcher(self, *args):
+        """Start a watcher. Return functions that read its next report and replace a file."""
+        proc = subprocess.Popen([BIN, "--watch", "--json", *args], cwd=self.root, env=self.env(no_cache=True),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+
+        def stop():
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+            proc.stdout.close()
+
+        self.addCleanup(stop)
+        pending = b""
+
+        def report(passed, failed, seconds=5):
+            nonlocal pending
+            end = time.monotonic() + seconds
+            while b"\n" not in pending:
+                left = end - time.monotonic()
+                if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                    self.fail(f"timed out waiting for a watch report ({passed=}, {failed=})")
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    self.fail(f"watcher exited with status {proc.poll()}")
+                pending += chunk
+            line, _, pending = pending.partition(b"\n")
+            r = json.loads(line)
+            self.assertEqual((r["passed"], r["failed"]), (passed, failed), r)
+            return r
+
+        def replace(path, text):
+            staged = self.root / ".next"
+            staged.write_text(text)
+            staged.replace(path)
+
+        return report, replace
+
+    def test_watch_notices_shadowing_and_missing_modules(self):
+        lib = self.write("src/lib/index.ts", "export const n = 1;")
+        test = self.write("a.test.ts", 'import {test, expect} from "vitest"; import {n} from "./src/lib"; test("n", () => expect(n).toBe(1));')
+        report, replace = self.watcher("--blood", test)
+        report(1, 0)
+        replace(self.root / "src/lib.ts", "export const n = 2;")
+        report(0, 1)
+        (self.root / "src/lib.ts").unlink()
+        report(1, 0)
+        lib.unlink()
+        self.assertIn("cannot resolve", report(0, 1)["errors"][0])
+        replace(lib, "export const n = 1;")
+        report(1, 0)
+
+    def test_blood_watch_recovers_from_a_broken_dependency(self):
+        dep = self.write("src/dep.ts", "export const n = 1;")
+        test = self.write("a.test.ts", 'import {test, expect} from "vitest"; import {n} from "./src/dep"; test("n", () => expect(n).toBe(1));')
+        report, replace = self.watcher("--blood", test)
+        report(1, 0)
+        replace(dep, "export const = 1;")
+        report(0, 1)
+        replace(dep, "export const n = 1;")
+        report(1, 0)
 
     def test_blood_watch_reruns_affected_dependency_only(self):
         from time import monotonic

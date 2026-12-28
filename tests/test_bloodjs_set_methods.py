@@ -112,6 +112,44 @@ class SetMethods(unittest.TestCase):
             console.log(JSON.stringify({ sup, disj, log }));
         """)
 
+    def test_short_circuit_checks_close_the_iterator(self):
+        self.compare("""
+            const log = [];
+            const like = (size, keys) => ({size, has: () => false, keys});
+            function* generated(...items) {
+                try { for (const x of items) { log.push(x); yield x; } } finally { log.push("closed"); }
+            }
+            const manual = (items, close) => () => {
+                let i = 0;
+                return {
+                    next() { log.push(i); return i < items.length ? {value: items[i++], done: false} : {done: true}; },
+                    ...(close && {return: close}),
+                };
+            };
+            const attempt = f => { try { return f(); } catch (e) { return e.name + ":" + (e.message === "stop"); } };
+            const s = new Set([1, 2, 3]);
+            const out = [
+                new Set([1]).isSupersetOf(like(0, function* () { yield 2; throw new Error("unreachable"); })),
+                s.isSupersetOf(like(0, function* () { for (let i = 1;; i++) yield i; })),
+                s.isDisjointFrom(like(0, function* () { for (let i = 9;; i--) yield i; })),
+                s.isSupersetOf(like(2, () => generated(1, 2))),
+                s.isSupersetOf(like(2, () => generated(1, 9, 2))),
+                s.isDisjointFrom(like(2, () => generated(8, 9))),
+                s.isDisjointFrom(like(2, () => generated(8, 2, 9))),
+                s.isSupersetOf(like(1, manual([1, 9, 2], () => { log.push("return"); return {}; }))),
+                s.isSupersetOf(like(1, manual([1, 9, 2]))),
+                s.isDisjointFrom(like(1, manual([7, 8], () => { log.push("unused"); return {}; }))),
+                attempt(() => s.isSupersetOf(like(1, manual([9], () => { throw new Error("stop"); })))),
+                attempt(() => s.isSupersetOf(like(1, manual([9], () => 1)))),
+                attempt(() => s.isSupersetOf(like(1, () => 1))),
+                attempt(() => s.isSupersetOf(like(1, () => ({})))),
+                s.isSupersetOf(new Map([[1, 0], [2, 0]])),
+                s.isDisjointFrom(new Map([[2, 0]])),
+                [...s.union(like(1, () => generated(4)))],
+            ];
+            console.log(JSON.stringify([out, log]));
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
