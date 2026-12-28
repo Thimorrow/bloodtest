@@ -70,6 +70,7 @@ class XRayCompatFixes(unittest.TestCase):
             (root / "dep.js").write_text("module.exports = { answer: 7 };\n")
             (root / "dep2.js").write_text("module.exports = { answer: 9 };\n")
             (root / "dep3.js").write_text("module.exports = { answer: 11 };\n")
+            (root / "invalid-fixture.js").write_text("const = ;\n")
             (root / "mapped").mkdir()
             (root / "mapped" / "helper.js").write_text("module.exports = { tag: 'mapped-ok' };\n")
             (root / "loader.js").write_text(
@@ -84,14 +85,14 @@ class XRayCompatFixes(unittest.TestCase):
                 "const beforeReassign = reassigned('./dep3');\n"
                 "reassigned = (x) => x;\n"
                 "export function readVal() {\n"
-                "  return [dep.answer, dep2.answer, beforeReassign.answer, mapped.tag, fs.readFileSync('x'), reassigned('@app/helper')].join(':');\n"
+                "  return [dep.answer, dep2.answer, beforeReassign.answer, mapped.tag, fs.readFileSync('x'), reassigned('@app/helper'), reassigned('./invalid-fixture.js')].join(':');\n"
                 "}\n"
             )
             (root / "loader.test.js").write_text(
                 "import { readVal } from './loader';\n"
                 "jest.mock('fs', () => ({ readFileSync: jest.fn(() => 'mocked') }));\n"
                 "test('module.require alias respects moduleNameMapper, property writes, and pre/post reassignment calls', () => {\n"
-                "  expect(readVal()).toBe('7:9:11:mapped-ok:mocked:@app/helper');\n"
+                "  expect(readVal()).toBe('7:9:11:mapped-ok:mocked:@app/helper:./invalid-fixture.js');\n"
                 "});\n"
             )
             code, rep = self.run_bt(root, "--native", "--framework", "jest", "--json")

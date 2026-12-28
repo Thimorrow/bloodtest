@@ -88,41 +88,49 @@ func isAssignOp(op js.TokenType) bool {
 	return false
 }
 
-func (r *bindingRecorder) markTarget(n js.INode) {
+func markTargetBindings(n js.INode, dst map[*js.Var]bool, value bool) {
 	switch target := n.(type) {
 	case *js.Var:
-		r.reassigned[jsBinding(target)] = true
+		if value {
+			dst[jsBinding(target)] = true
+		} else {
+			delete(dst, jsBinding(target))
+		}
 	case *js.GroupExpr:
-		r.markTarget(target.X)
+		markTargetBindings(target.X, dst, value)
 	case *js.BinaryExpr:
 		if target.Op == js.EqToken {
-			r.markTarget(target.X)
+			markTargetBindings(target.X, dst, value)
 		}
 	case *js.ArrayExpr:
 		for _, elem := range target.List {
-			r.markTarget(elem.Value)
+			markTargetBindings(elem.Value, dst, value)
 		}
 	case *js.ObjectExpr:
 		for _, prop := range target.List {
-			r.markTarget(prop.Value)
+			markTargetBindings(prop.Value, dst, value)
 		}
 	case *js.BindingArray:
 		for _, elem := range target.List {
-			r.markTarget(elem.Binding)
+			markTargetBindings(elem.Binding, dst, value)
 		}
-		r.markTarget(target.Rest)
+		markTargetBindings(target.Rest, dst, value)
 	case *js.BindingObject:
 		for _, item := range target.List {
-			r.markTarget(item.Value.Binding)
+			markTargetBindings(item.Value.Binding, dst, value)
 		}
 		if target.Rest != nil {
-			r.markTarget(target.Rest)
+			markTargetBindings(target.Rest, dst, value)
 		}
 	case *js.VarDecl:
 		for _, item := range target.List {
-			r.markTarget(item.Binding)
+			markTargetBindings(item.Binding, dst, value)
 		}
 	}
+}
+
+func (r *bindingRecorder) markTarget(n js.INode) {
+	markTargetBindings(n, r.reassigned, true)
 }
 
 func (r *bindingRecorder) Enter(n js.INode) js.IVisitor {
@@ -211,10 +219,21 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 	switch node := n.(type) {
 	case *js.VarDecl:
 		for _, item := range node.List {
-			if id, ok := item.Binding.(*js.Var); ok && item.Default != nil && isModuleRequireExpr(item.Default) {
-				w.aliases[jsBinding(id)] = true
+			if id, ok := item.Binding.(*js.Var); ok {
+				b := jsBinding(id)
+				if item.Default != nil && isModuleRequireExpr(item.Default) {
+					w.aliases[b] = true
+				} else if item.Default != nil {
+					delete(w.aliases, b)
+				}
+			} else if item.Default != nil {
+				markTargetBindings(item.Binding, w.aliases, false)
 			}
 		}
+	case *js.ForInStmt:
+		markTargetBindings(node.Init, w.aliases, false)
+	case *js.ForOfStmt:
+		markTargetBindings(node.Init, w.aliases, false)
 	case *js.CallExpr:
 		if node.Optional || len(node.Args.List) == 0 {
 			return w
@@ -244,7 +263,23 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 	return w
 }
 
-func (*moduleRequireWalker) Exit(js.INode) {}
+func (w *moduleRequireWalker) Exit(n js.INode) {
+	switch node := n.(type) {
+	case *js.BinaryExpr:
+		if isAssignOp(node.Op) {
+			if id, ok := node.X.(*js.Var); ok && node.Op == js.EqToken && isModuleRequireExpr(node.Y) {
+				w.aliases[jsBinding(id)] = true
+			} else {
+				markTargetBindings(node.X, w.aliases, false)
+			}
+		}
+	case *js.UnaryExpr:
+		switch node.Op {
+		case js.IncrToken, js.DecrToken, js.PostIncrToken, js.PostDecrToken:
+			markTargetBindings(node.X, w.aliases, false)
+		}
+	}
+}
 
 // Libraries that hide CommonJS loads from bundlers via module.require or an
 // alias (e.g. `const r = module && module.require; r.call(module, "pkg")`)
