@@ -26,7 +26,7 @@ The three JavaScript dependencies are bundled and minified at build time. The up
 
 ## Source tree and test data
 
-The [Unicode 17.0 general categories, binary properties and case folding data](https://www.unicode.org/Public/17.0.0/ucd/) in `engine/unicode_marks.blood` and `engine/unicode_regex_binary.blood` use the [Unicode license](licenses/unicode.txt). Regenerate them with [generate_regex_categories.py](tools/generate_regex_categories.py) and [generate_regex_binary.py](tools/generate_regex_binary.py).
+The [Unicode 17.0 general categories, binary properties, grapheme break properties and case folding data](https://www.unicode.org/Public/17.0.0/ucd/) in `engine/unicode_marks.blood`, `engine/unicode_regex_binary.blood` and `engine/unicode_grapheme.blood` use the [Unicode license](licenses/unicode.txt). Regenerate them with [generate_regex_categories.py](tools/generate_regex_categories.py), [generate_regex_binary.py](tools/generate_regex_binary.py) and [generate_grapheme_break.py](tools/generate_grapheme_break.py).
 
 The source checkout includes a [pinned Test262 sample](tests/test262/README.md) with two harness scripts under the [Test262 BSD terms](tests/test262/LICENSE). Preserve the original headers and license when redistributing it. The [synthetic catalog](benchmarks/catalog/README.md) has its own [MIT notice](benchmarks/catalog/LICENSE). Neither fixture set is part of the binary archive. Optional comparison runners are installed separately.
 

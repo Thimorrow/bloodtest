@@ -287,7 +287,7 @@ class BloodJS(unittest.TestCase):
                 self.assertIn("bloodjs:", r.stderr)
         missing = self.cli("bloodtest", "--blood", "--json", CASE, fails=True)
         self.assertEqual(json.loads(missing.stdout)["failed"], 1)
-        for flag in ("--native", "--watch", "--hot", "--project"):
+        for flag in ("--native", "--hot", "--project", "--no-isolate"):
             self.cli("bloodtest", "--blood", flag, CASE, fails=True)
 
 

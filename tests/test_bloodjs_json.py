@@ -232,10 +232,9 @@ class JSONAPI(unittest.TestCase):
 
     def test_unsupported_forms_cannot_be_silenced(self):
         for expression, message in [
-            ('JSON.parse("1", async (k, v) => v)', "Only test callbacks may be async"),
             ('JSON.parse(["1"])', "Unsupported array input to JSON.parse"),
-            ('JSON.stringify(1, async (k, v) => v)', "Only test callbacks may be async"),
-            ('JSON.stringify([{toJSON: async () => 1}])', "Only test callbacks may be async"),
+            ('JSON.stringify(1, async (k, v) => v)', "Unsupported Promise value"),
+            ('JSON.stringify([{toJSON: async () => 1}])', "Unsupported Promise value"),
             ('JSON.stringify({x:1}, (k,v) => k === "x" ? new Uint8Array([3]) : v)', "Unsupported Uint8Array"),
             ('JSON.stringify({get x(){return new Uint8Array([3])}}, ["x"])', "Unsupported Uint8Array"),
             ('JSON.stringify({toJSON(){return new Uint8Array([1])}})', "Unsupported Uint8Array"),

@@ -352,7 +352,7 @@ class NativeIds(unittest.TestCase):
         """)
         for args in (["--test-ids"], ["--test-ids", "--json"], ["--test-ids", "--native"],
                      *([*IDS, flag] for flag in ("--watch", "--stdin", "--hot", "--no-isolate")),
-                     *(["--test-ids", "--json", flag] for flag in ("--blood", "--hybrid", "--project"))):
+                     ["--test-ids", "--json", "--project"]):
             with self.subTest(args):
                 proc = self.cli(*args, path)
                 self.assertEqual((proc.returncode, proc.stdout), (2, ""), proc)

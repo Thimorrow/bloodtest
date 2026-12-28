@@ -46,6 +46,13 @@
 - `AsyncLocalStorage` works in `test.globalSetup` and its teardown.
 - In-memory temporary files belong to the current user instead of root.
 - `require` with a computed absolute path loads JSON files.
+- Made BloodJS-first hybrid routing the default for built-in isolated `bloodtest` runs (with automatic per-file JavaScriptCore fallback only for unsupported APIs; `--native`, `--blood`, `--hybrid`, and `--project` remain explicit). Modernized hybrid preflight for real timers, `Proxy.revocable`, `Intl.Segmenter`, async AVA, UTC `Date` setters, `Date.now()`, and `process.hrtime`/`nextTick`.
+- Added a mark-and-sweep arena garbage collector to BloodJS (`engine/gc.blood`). Long loops and files with many tests that write to shared state now reuse the memory of unreachable objects, closures, scopes, and strings instead of hitting the allocation limit.
+- Added real call-stack frames, lazy `Error.stack`, `Error.captureStackTrace`, `Error.prepareStackTrace`, `Error.stackTraceLimit`, and the V8 `CallSite` API to BloodJS (`engine/stack_frames.blood`).
+- Added native `Intl.Segmenter` with Unicode 17.0 UAX #29 grapheme, word, and sentence segmentation (`engine/intl_segmenter.blood`, `engine/unicode_grapheme.blood`).
+- Added native JSX and TSX parsing and classic/automatic AST transforms to BloodJS (`engine/jsx.blood`), plus RegExp `/d` (`hasIndices`), ECMAScript Unicode `trim`/`trimStart`/`trimEnd`, balanced folding of long logical operator chains, Vitest `beforeEach`/`afterEach` context (`task.suite` and `ctx.skip()`), unified `toThrow` prototype-getter matching, and AVA custom `Error` subclass `instanceOf` checks.
+- Added one event loop to BloodJS for scripts and all eight test APIs, with suspending async functions and mocks, real timers, `process.nextTick`, `Promise.any`, AVA's async assertions and top-level `await` in scripts. Timers now stay pending across callbacks in a file.
+- Added `Proxy.revocable`, the remaining `Proxy` traps except `construct`, proxied arrays and `Object.defineProperty` on array elements and `length` to BloodJS.
 
 ## 0.1.0
 

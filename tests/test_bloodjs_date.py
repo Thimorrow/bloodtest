@@ -139,18 +139,19 @@ class Dates(unittest.TestCase):
         for code in ('new Date("2024-01-01T10:00")', 'Date.parse("2024-01-01T10:00:00.5")'):
             with self.subTest(code=code):
                 self.rejects(code, "local date string")
-        self.rejects("new Date(2024, 0)", "Local date components")
+        self.assertEqual(execute(JS, "-p", "new Date(2024, 0).getTime()").stdout.strip(), "1704067200000")
+        self.assertEqual(execute(JS, "-p", "new Date(99, 11, 31, 23, 59, 59, 500).toISOString()").stdout.strip(), "1999-12-31T23:59:59.500Z")
         self.rejects('new Date("2024-02-30")', "Engines disagree")
         self.rejects('Date.parse("2023-02-29T00:00Z")', "Engines disagree")
         for text in ("1", "Jan 1 2024", "2024-1-1", "2024/01/01", "20240101", " 2024-01-01", "2024-01-01 ",
                      "2024-01-01Z", "2024-01-01 10:00Z", "2024-01-01t10:00z", "2024-01-01T10Z", "2024-01-01T10:00+0530",
                      "2024-01-01T10:00:00.Z", "2024-01-01T10:00:00.0542228069Z", "+2024-01-01", "2024-", "2024-01-01T", "2024-01-01T10:00ZZ",
-                     "Thu, 01 Jan 1970 00:00:00 GMT"):
+                     "Thu, 01 Jan 1970 00:00:00"):
             with self.subTest(text=text):
                 self.rejects(f"new Date({json.dumps(text)})", "Unsupported date string")
         self.compare('console.log(new Date(0).toLocaleDateString("en-US", {timeZone:"UTC"}))', ["1/1/1970"])
         self.rejects('new Date(0).toLocaleDateString("en-US", {timeZone:"Europe/London"})', "Unsupported Intl timeZone")
-        for name in ("getHours", "getFullYear", "getTimezoneOffset", "toString", "toDateString", "setTime"):
+        for name in ("getYear", "setYear", "toTemporalInstant"):
             with self.subTest(name=name):
                 self.rejects(f"new Date(0).{name}()", f"Unsupported date method '{name}'")
 
@@ -178,7 +179,7 @@ class Dates(unittest.TestCase):
         ])
         for code in ("Date.parse(new Date(0))",
                      "new Date([])", "new Date({})", "const d = new Date(0); d.x = 1",
-                     "try { new Date(0).getHours() } catch { console.log('hidden') }"):
+                     "try { new Date(0).getYear() } catch { console.log('hidden') }"):
             with self.subTest(code=code):
                 self.rejects(code, "Unsupported")
         self.rejects("[new Date(0)].join()", "Expected primitive values")
@@ -216,12 +217,12 @@ class Dates(unittest.TestCase):
             expect(start).toBeGreaterThan(0);
             expect(new Date().getTime()).toBeGreaterThanOrEqual(start);
           });
-          test("local", () => expect(() => new Date().getHours()).toThrow());
+          test("local", () => expect(() => new Date("2024-01-01T10:00")).toThrow());
         """
         r = self.run_tests("--blood", {"a.test.ts": code}, 1)
         self.assertEqual((r["engine"], r["passed"], r["failed"]), ("bloodjs", 2, 2), r)
         self.assertIn("2024-01-01T00:00:00.000Z toEqual 1970-01-01T00:00:00.000Z", r["errors"][0])
-        self.assertIn("no clock", r["errors"][1])
+        self.assertIn("local date string", r["errors"][1])
 
     def test_hybrid_selects_before_running(self):
         def case(body):
@@ -232,17 +233,17 @@ class Dates(unittest.TestCase):
             "utc": "expect(Date.UTC(2024, 0)).toBe(1704067200000)",
             "bad": "expect(new Date('invalid').getTime()).toBeNaN()",
             "key": "expect({Date: 1}.Date).toBe(1)",
-        }
-        there = {
             "now": "expect(Date.now() > 0).toBe(true)",
             "new": "expect(new Date() > 0).toBe(true)",
+            "setter": "const d = new Date(0); d.setUTCDate(2); expect(d.getTime()).toBe(86400000)",
+        }
+        there = {
             "call": "expect(typeof Date()).toBe('string')",
             "parts": "expect(new Date(2024, 0, 2).getDate()).toBe(2)",
             "local": "expect(new Date('2024-01-01T10:00').getHours()).toBe(10)",
             "literal": "expect(Date.parse('2024-01-01T10:00') > 0).toBe(true)",
             "zone": "expect(new Date(0).getHours()).toBe(5)",
             "index": "expect(new Date(0)['getHours']()).toBe(5)",
-            "setter": "const d = new Date(0); d.setUTCDate(2); expect(d.getTime()).toBe(86400000)",
             "legacy": "expect(new Date('Thu, 01 Jan 1970 00:00:00 GMT').getTime()).toBe(0)",
             "month": "expect(typeof new Date('2024-02-30').getTime()).toBe('number')",
             "bare": "expect(new Date(0)).toBeInstanceOf(Date)",

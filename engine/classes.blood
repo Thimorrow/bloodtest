@@ -150,7 +150,7 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
         vm.heap[result.index].private_store = table.index
     }
     if !n.text.is_empty() { vm.define(names, n.text, Slot { value: result.clone() })? }
-    for field in statics { vm.initialize_field(p, field, result)? }
+    for field in statics { vm.initialize_field(p, field, result, n.line)? }
     result
 }
 
@@ -180,14 +180,15 @@ fn Machine.define_data(mut vm: Machine, receiver: Value, key: str, value: Value,
     if vm.heap[receiver.index].property(key) is .Some(at) { vm.heap[receiver.index].properties[at].enumerable = enumerable }
 }
 
-priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, receiver: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, receiver: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let init = p.nodes[field.index]
     let id = if init.op == "private_init" { init.children[0] } else { field.index }
     let n = p.nodes[id]
     let value = if n.op == "noop" { Value {} } else {
         let local = vm.enter(field.scope, n.line)?
         let first = vm.locals.len()
-        defer vm.leave(local, first)
+        vm.push_initializer(id, local, line, receiver.kind == Kind.Class)
+        defer { vm.pop_frame(); vm.leave(local, first) }
         vm.append_local(local, "this", Slot { value: receiver.clone() })?
         if n.op == "block" {
             let _ = vm.block(p, field.index, local)?
@@ -225,7 +226,7 @@ fn Machine.instance_fields(mut vm: Machine, p: Program, class: Value, receiver: 
     vm.parameter_properties(p, ctor, receiver)?
     for i in 0..vm.heap[class.index].keys.len() {
         let field = vm.heap[class.index].keys[i].clone()
-        vm.initialize_field(p, field, receiver)?
+        vm.initialize_field(p, field, receiver, line)?
     }
 }
 
@@ -312,6 +313,8 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
     if base.kind == Kind.Function && (key is "prototype" | "name" | "length") {
         let _ = vm.function_object(p, base, line)?
     }
+    if base.nullish() { fail vm.nullish_error(base, key, line) }
+    if key == "stack" && (base.kind == Kind.Error || base.instance()) { vm.settle_stack(p, base, line)? }
     let value = vm.member(base, key, line)?
     if value.is_getter() { return vm.call_accessor(p, value, [], line, base)? }
     value
@@ -410,7 +413,7 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
         vm.define_data(receiver, "name", string(name), line, false)?
         vm.define_data(receiver, "message", string(msg), line, false)?
         vm.define_data(receiver, "code", number(dom_exception_code(name)), line, false)?
-        vm.define_data(receiver, "stack", string("$title\n    at line $line"), line, false)?
+        vm.capture_instance_stack(receiver, title, line)?
     } else if current.byte_base() {
         value = vm.init_byte_class(p, receiver, args, line)?
     } else if current.collection_base() {
@@ -430,7 +433,7 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
             vm.object_primitive(p, args[0], true, line)?.display()
         }
         let title = if msg.is_empty() { current.text.clone() } else { "${current.text}: $msg" }
-        vm.define_data(receiver, "stack", string("$title\n    at line $line"), line, false)?
+        vm.capture_instance_stack(receiver, title, line)?
         if !args.is_empty() && args[0].kind != Kind.Undefined { vm.define_data(receiver, "message", string(msg), line, false)? }
         if args.len() > 1 && args[1].kind == Kind.Object && vm.lookup_property(args[1].index, "cause", line)?.is_some() {
             let cause = vm.read_member(p, args[1], "cause", line)?
@@ -500,10 +503,7 @@ fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Val
     if base.kind == Kind.Array {
         if target.name == "length" { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
         if property_index(target.name) is .Some(i) {
-            if vm.heap[base.index].sealed || vm.heap[base.index].frozen || base.text == "template" {
-                fail vm.node_error(line, "", "Cannot delete non-configurable property")?
-            }
-            if i < vm.heap[base.index].items.len() { vm.heap[base.index].items[i] = array_hole() }
+            if !vm.delete_element(base, i, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
             return boolean(true)
         }
         if !vm.delete_own(base.index, target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
@@ -523,6 +523,12 @@ fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Val
         let idx: Option<u64> = if base.scope > 0 { .Some(base.scope - 1) } else { vm.error_fields.lookup(base.index) }
         if idx is .Some(id) {
             if !vm.delete_own(id, target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        }
+        return boolean(true)
+    }
+    if base.kind == Kind.Builtin && base.text == "Array.prototype" && property_index(target.name).is_some() {
+        if vm.builtin_record(base.text) is .Some(id) && !vm.delete_own(id, target.name, line)? {
+            fail vm.node_error(line, "", "Cannot delete non-configurable property")?
         }
         return boolean(true)
     }
@@ -1068,7 +1074,7 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
             return .Some(builtin("Intl.$key"))
         }
         if date_proto_arity(key).is_some() {
-            let name = "Date.prototype.$key"
+            let name = date_proto_name(key)
             if !vm.builtin_spies.is_empty() && vm.builtin_spies.get_cloned(name) is .Some(spy) { return .Some(spy) }
             return .Some(builtin(name))
         }

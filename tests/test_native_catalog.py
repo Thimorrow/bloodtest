@@ -54,8 +54,7 @@ class NativeCatalog(unittest.TestCase):
                     with self.subTest(phase=phase):
                         (folder / "catalog.mjs").write_text(code)
                         self.check_report(folder, FAULTS if phase == "fault" else [])
-                        if name in ("bun", "vitest", "jest", "rstest", "ava"):
-                            self.check_report(folder, FAULTS if phase == "fault" else [], "--blood")
+                        self.check_report(folder, FAULTS if phase == "fault" else [], "--blood")
 
     def check_report(self, folder, failures, mode="--native"):
         proc = subprocess.run(

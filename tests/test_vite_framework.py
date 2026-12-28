@@ -79,8 +79,8 @@ class Framework(ViteProject, unittest.TestCase):
             ["--mode", "qa"], ["--framework", "vitest", "--mode"],
             ["--framework", "vitest", "--mode="], ["--mode", "qa", "--mode", "dev", "--config", "."],
             ["--framework", "vitest", "--project"], ["--framework", "vitest", "--hot"],
-            ["--framework", "vitest", "--no-isolate"], ["--framework", "vitest", "--blood"],
-            ["--framework", "vitest", "--hybrid"], ["--framework", "vitest", "--parallel"],
+            ["--framework", "vitest", "--no-isolate"],
+            ["--framework", "vitest", "--parallel"],
             ["--framework", "vitest", "--config", "--serial"], ["--config=.", "--config", "."],
         ):
             with self.subTest(args):

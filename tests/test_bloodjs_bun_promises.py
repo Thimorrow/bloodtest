@@ -1,4 +1,4 @@
-"""Immediately settled Bun mock promises through both interpreter entry points."""
+"""Bun mock promises through both interpreter entry points."""
 
 import unittest
 
@@ -93,14 +93,14 @@ class BunPromises(unittest.TestCase):
             test.failing("unhandled", () => { mock().mockRejectedValue("lost")(); });
             test.failing("not JS", async () => { await mock(async () => missingBuiltIn())(); });
             test.failing("thenable", async () => { await mock().mockResolvedValue({then: () => {}})(); });
-            test.failing("suspends", () => mock(async () => { await 1; return 2; }));
+            test.failing("suspends", () => mock(async () => { await 1; return missingBuiltIn(); })());
             test("clean", async () => { const f = mock(async () => 3); expect(await f()).toBe(3); });
         """, 1, 6)
         for error, part in zip(report["errors"], ["ignored", "returned rejection", "lost", "missingBuiltIn",
-                                                  "did not settle", "suspend"]):
+                                                  "did not settle", "missingBuiltIn"]):
             self.assertIn(part, error)
 
-    def test_vitest_suspension_is_scoped_to_its_mock_owner(self):
+    def test_every_mock_owner_can_suspend(self):
         header = 'import {test, expect, vi} from "vitest";\n'
         source = """
             test("other", async () => {
@@ -111,6 +111,7 @@ class BunPromises(unittest.TestCase):
         self.check(source, 1, header=header)
         report = self.check(source.replace("toBe(5)", "toBe(6)"), 0, 1, header=header)
         self.assertIn("expected 5 toBe 6", report["errors"][0])
-        report = self.check('test("other", () => jest.fn(async () => 5));', 0, 1,
-                            header='import {test, jest} from "@jest/globals";\n')
-        self.assertIn("Async mock implementations are unsupported", report["errors"][0])
+        header = 'import {test, expect, jest} from "@jest/globals";\n'
+        self.check(source.replace("vi.fn", "jest.fn"), 1, header=header)
+        report = self.check(source.replace("vi.fn", "jest.fn").replace("toBe(5)", "toBe(6)"), 0, 1, header=header)
+        self.assertIn("expected 5 toBe 6", report["errors"][0])

@@ -1,6 +1,6 @@
 namespace bloodjs
 
-// Only test entries may suspend. A direct, unconditional import can link
+// Only entries may suspend. A direct, unconditional import can link
 // ahead of time, but the new dependency suffix belongs to its statement.
 // Repeated imports (including .js aliases of .ts files) add no new bodies.
 struct ModuleAwait {
@@ -11,6 +11,16 @@ struct ModuleAwait {
     module: u64 = std.u64.MAX,
     specifier: str = "",
     local: str = "",
+    refused: Option<Issue> = .None,
+}
+
+// The loader cannot tell a test from a script. It records why a test may
+// not suspend here. Tests refuse to load, while scripts simply wait.
+fn Program.refused_await(p: Program) -> Option<Issue> {
+    if p.modules.is_empty() { return .None }
+    let m = p.modules[p.modules.len() - 1]
+    if m.awaits.is_empty() { return .None }
+    m.awaits[0].refused.clone()
 }
 
 priv fn module_suspends(nodes: Vec<Node>, id: u64) -> bool {
@@ -42,9 +52,18 @@ fn Loader.plan_entry(mut loader: Loader, mut m: Module, offset: u64, end: u64) n
     let names = Map.new<str, str>()
     let body = loader.program.nodes[m.body].children.clone()
     for id in body {
+        if !vitest {
+            if !module_suspends(loader.program.nodes, id) { continue }
+            let refused = try {
+                let at = entry_operand(loader.program.nodes, id)? ?? id
+                Issue { line: loader.program.nodes[at].line, message: "Top-level await requires a Vitest test entry" }
+            } catch { e => e }
+            let first = loader.program.modules.len()
+            m.awaits.push(ModuleAwait { statement: id, first, end: first, importing: false, refused: .Some(refused) })
+            return
+        }
         let .Some(operand) = entry_operand(loader.program.nodes, id)? else { continue }
         let line = loader.program.nodes[operand].line
-        if !vitest { fail Issue { line, message: "Top-level await requires a Vitest test entry" } }
         let first = loader.program.modules.len()
         let importing = loader.program.nodes[operand].op is "linked_import" | "dynamic_import"
         let plan = ModuleAwait { statement: id, first, end: first, importing }
@@ -92,11 +111,8 @@ fn Machine.import_namespace(mut vm: Machine, p: Program, scopes: Vec<u64>, mut n
 // An import job follows queued promise reactions, including their children.
 // It does not advance unrelated timeouts or the virtual clock.
 fn Machine.import_checkpoint(mut vm: Machine, p: Program, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    while !vm.bun.events.timers.is_empty() {
-        vm.spend_steps(vm.bun.events.timers.len(), line)?
-        if vm.bun.events.timers[vm.bun.events.earliest()].at > 1 { break }
-        vm.bun_checkpoint(p, line)?
-    }
+    vm.flush_microtasks(p, line)?
+    vm.bun.resumed = true
 }
 
 fn Machine.await_entry(mut vm: Machine, p: Program, scopes: Vec<u64>, mut namespaces: Map<u64, u64>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -106,21 +122,13 @@ fn Machine.await_entry(mut vm: Machine, p: Program, scopes: Vec<u64>, mut namesp
     let entry = p.modules.len() - 1
     let m = p.modules[entry]
     let scope = scopes[entry]
-    vm.bun.started = std.perf.now_ns()
-    vm.bun.duration = 0
-    vm.bun.running = true
-    defer {
-        vm.bun.running = false
-        vm.bun.resumed = false
-        vm.bun.rejections.clear()
-        vm.bun.events.timers.clear()
-        vm.bun.outstanding = 0
-    }
     for plan in m.awaits {
         if !plan.local.is_empty() { vm.define(scope, plan.local, Slot { value: Value { kind: Kind.Pending } })? }
     }
     vm.vitest_evaluate(p, 0, m.awaits[0].first, true)?
     let next = 0u64
+    vm.push_module(m.body, scope, 0)
+    defer vm.pop_frame()
     for id in p.nodes[m.body].children {
         if next < m.awaits.len() && m.awaits[next].statement == id {
             let plan = m.awaits[next]
@@ -135,8 +143,5 @@ fn Machine.await_entry(mut vm: Machine, p: Program, scopes: Vec<u64>, mut namesp
         }
         let _ = vm.execute(p, id, scope)?
     }
-    vm.bun_drain(p, 0)?
-    vm.bun_check_rejections(0)?
-    if vm.bun.outstanding != 0 { fail Issue { line: 0, message: "Unsettled promise at module exit" } }
     vm.vitest_scopes[entry] = 0
 }

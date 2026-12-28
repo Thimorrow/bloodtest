@@ -1,4 +1,4 @@
-"""Restrict primitive await to immediate values without pending host jobs."""
+"""Await resumes after queued jobs for primitives, objects and thenables."""
 import json
 import os
 import subprocess
@@ -41,22 +41,22 @@ class AwaitValue(unittest.TestCase):
             });
         """, 1, 0)
 
-    def test_objects_and_thenables_are_not_unwrapped(self):
+    def test_objects_and_thenables(self):
         result = self.run_source("""
-            test("object", async () => { const x = {}; await x; });
-            test("thenable", async () => { const x = { then: () => console.log("invalid") }; await x; });
-        """, 0, 2)
-        self.assertEqual(result["logs"], [])
-        self.assertTrue(all("primitive" in e for e in result["errors"]), result)
+            test("object", async () => { const x = {}; expect(await x).toBe(x); });
+            test("thenable", async () => { expect(await { then: done => done(7) }).toBe(7); });
+            test("stuck", async () => { await { then: () => console.log("called") }; });
+        """, 2, 1)
+        self.assertEqual([log.split(" > ")[1] for log in result["logs"]], ["called"])
+        self.assertIn("did not settle", result["errors"][0])
 
-    def test_pending_mocha_next_tick_is_not_resumed_out_of_order(self):
+    def test_pending_mocha_next_tick_runs_before_the_continuation(self):
         result = self.run_source("""
             import { it } from "mocha";
             it("queued job", async () => {
                 process.nextTick(() => console.log("tick"));
                 await 1;
-                console.log("incorrect synchronous resumption");
+                console.log("resumed");
             });
-        """, 0, 1)
-        self.assertIn("nextTick", result["errors"][0])
-        self.assertNotIn("incorrect synchronous", str(result["logs"]))
+        """, 1, 0)
+        self.assertEqual([log.split(" > ")[1] for log in result["logs"]], ["tick", "resumed"])

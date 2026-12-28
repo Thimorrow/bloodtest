@@ -1,0 +1,968 @@
+namespace bloodjs
+
+// Mark-and-sweep recycling for the record, scope and local arenas.
+//
+// Native frames hold bare arena indices that no root list describes, so a
+// collection never runs inside an expression. It runs only from a loop that
+// owns a GcSpan, between two of its iterations. Every native frame above
+// that loop is suspended and can only refer to things that existed before
+// the span was opened. The collector therefore keeps everything older than
+// the span, whether or not it looks reachable, and frees only newer records
+// and scopes that nothing refers to. Records never move.
+//
+// Marking is conservative. Internal records keep arena indices in several
+// fields (some one-based, some as numbers or text), and an unrelated number
+// that happens to match an index only delays reclamation.
+//
+// Machine fields that cannot refer to an arena are listed here.
+// tests/test_bloodjs_gc.py checks that each remaining one is traced.
+// gc-untraced AvaActive: count token
+// gc-untraced AvaTask: report_index token
+// gc-untraced BunAction: options
+// gc-untraced BunEntry: options
+// gc-untraced BunOptions: repeats retry timeout
+// gc-untraced BunState: duration outstanding started suspended timeout token turn waits
+// gc-untraced ByteView: buffer start
+// gc-untraced CallFrame: line node
+// gc-untraced Case: report_index
+// gc-untraced CodecOptions: quality window zstd_window_log
+// gc-untraced CodecStream: emitted opts received retry_at
+// gc-untraced DenoCase: repeats retry
+// gc-untraced DenoFrame: returned token
+// gc-untraced EventTargetState: dispatches
+// gc-untraced FileDescriptors: next
+// gc-untraced IntlNumber: integer maximum minimum
+// gc-untraced Issue: line
+// gc-untraced Machine: addresses argument_pool array_indices bytes captured collecting cpu_count current_resource_id
+// gc-untraced Machine: dates_stale decoders deprecation_codes depth dyn_active dyn_loading dyn_programs dyn_root
+// gc-untraced Machine: empty_items empty_properties escaped expr_depth filter frame_base gc identity implicit_globals invocations
+// gc-untraced Machine: large next_resource_id plan preparing_stack prior_heap prior_locals prior_scopes
+// gc-untraced Machine: quote_attributes report_cases retained rng skipped stack_files steps symbols testing time_origin utf16_cache
+// gc-untraced Machine: vite_globals vitest
+// gc-untraced Mocha: start turn
+// gc-untraced MochaEvents: limit next
+// gc-untraced MochaTimer: at id
+// gc-untraced Mock: empty_count empty_start next
+// gc-untraced OfflineState: start
+// gc-untraced ProgCache: addresses
+// gc-untraced Results: failed skipped
+// gc-untraced StackFile: body
+// gc-untraced StackFrame: column line
+// gc-untraced StackSite: frame previous
+// gc-untraced StackTraces: held_end
+// gc-untraced Suite: end start
+// gc-untraced SyncFile: cursor
+// gc-untraced TempEntry: file_id gid mode uid
+// gc-untraced TempFs: next_fd next_file serial
+// gc-untraced VirtualClock: elapsed
+// gc-untraced VitestEntry: line
+
+const GC_FREE: u64 = std.u64.MAX
+const GC_HOLES: u64 = 16384
+// Bytes a callback may have returned for each step it is allowed.
+const GC_YIELD: u64 = 256
+
+struct Gc {
+    // Creation stamp of every heap slot. It advances when a span opens.
+    epoch: u64 = 1,
+    born: Vec<u64> = [],
+    // Recyclable slots in ascending order. The highest is used first.
+    free_heap: Vec<u64> = [],
+    free_scopes: Vec<u64> = [],
+    // The epoch in which the running callback started.
+    callback: u64 = 0,
+    // Whether slots below the callback's own region may be recycled, and
+    // whether one was. Its region then cannot be cut off afterwards.
+    recycle: bool = false,
+    reused: bool = false,
+    // Newer values of the polling frame itself, only during a collection.
+    held: Vec<Value> = [],
+    // Charges for text that lives outside the VM, and added file budget.
+    pinned: u64 = 0,
+    granted: u64 = 0,
+    // Budget returned to the running callback or script so far.
+    reclaimed: u64 = 0,
+    // Size of everything that survived the last collection.
+    live_bytes: u64 = 0,
+    cycles: u64 = 0,
+}
+
+@derive(Copy)
+struct GcSpan {
+    floor: u64,
+    identity: u64,
+    scopes: u64,
+    locals: u64,
+    entry: u64,
+    // Collect once the remaining budget drops below this.
+    threshold: u64,
+    // Budget plus live size after this span's previous collection. Zero
+    // until then. Whatever native frames hold is a constant share of it.
+    total: u64 = 0,
+}
+
+@inline(always)
+priv fn Machine.gc_threshold(vm: Machine) -> u64 {
+    // Scale with the live size, so marking stays proportional to allocation.
+    if vm.bytes < 131072 { return 0 }
+    let step = std.num.max(if vm.large { 33554432u64 } else { 1048576u64 }, vm.gc.live_bytes / 2)
+    vm.bytes - std.num.min(step, vm.bytes / 2)
+}
+
+// Open this directly before a loop. Values the loop's own native frame
+// obtains later must be passed to gc_poll or live in a scope passed to it.
+@inline(always)
+fn Machine.gc_span(mut vm: Machine) -> GcSpan {
+    vm.gc.epoch += 1
+    GcSpan {
+        floor: vm.gc.epoch, identity: vm.identity, scopes: vm.scopes.len(), locals: vm.locals.len(),
+        entry: vm.bytes, threshold: vm.gc_threshold(),
+    }
+}
+
+@inline(always)
+fn Machine.gc_poll(mut vm: Machine, mut span: GcSpan, scope: u64) {
+    if vm.bytes < span.threshold { vm.gc_collect(mut span, scope) }
+}
+
+// The async drivers keep their operands and pending statements in a task.
+@inline(always)
+fn Machine.gc_poll_task(mut vm: Machine, mut span: GcSpan, task: AsyncTask) {
+    if vm.bytes >= span.threshold { return }
+    vm.gc.held = task.stack.clone()
+    vm.gc.held.push(task.value.clone())
+    vm.gc_poll(mut span, std.u64.MAX)
+    vm.gc.held.clear()
+}
+
+// Whether the running callback created this record.
+fn Machine.gc_recent(vm: Machine, index: u64) -> bool {
+    index >= vm.prior_heap || (index < vm.gc.born.len() && vm.gc.born[index] >= vm.gc.callback)
+}
+
+// A slot below prior_heap counts as shared state everywhere in the engine.
+// Using one can mark a callback as escaped that did not escape, and that
+// hides a promise nobody can settle. Do so only once it no longer matters or
+// when many dead slots have piled up under the survivors of earlier tests.
+@inline(always)
+fn Machine.gc_heap_slot(mut vm: Machine) -> Option<u64> {
+    let count = vm.gc.free_heap.len()
+    if count == 0 { return .None }
+    let index = vm.gc.free_heap[count - 1]
+    if index < vm.prior_heap {
+        if !vm.escaped && !vm.gc.recycle { return .None }
+        vm.gc.reused = true
+    }
+    vm.gc.free_heap.truncate(count - 1)
+    .Some(index)
+}
+
+@inline(always)
+fn Machine.gc_scope_slot(mut vm: Machine) -> Option<u64> {
+    let count = vm.gc.free_scopes.len()
+    if count == 0 { return .None }
+    let scope = vm.gc.free_scopes[count - 1]
+    if scope < vm.prior_scopes {
+        if !vm.escaped && !vm.gc.recycle { return .None }
+        vm.gc.reused = true
+    }
+    vm.gc.free_scopes.truncate(count - 1)
+    // The recycled scope can sit below its parent. Machine.leave assumes
+    // parents point backwards, so keep every open frame for the collector.
+    vm.captured = vm.scopes.len()
+    .Some(scope)
+}
+
+fn Machine.gc_callback(mut vm: Machine) {
+    vm.gc.epoch += 1
+    vm.gc.callback = vm.gc.epoch
+    vm.gc.recycle = vm.gc.free_heap.len() + vm.gc.free_scopes.len() > GC_HOLES
+    vm.gc.reused = false
+}
+
+// The callback arenas have just been cut back to their prior lengths.
+fn Machine.gc_truncated(mut vm: Machine) {
+    vm.gc.born.truncate(vm.heap.len())
+    while !vm.gc.free_heap.is_empty() && vm.gc.free_heap[vm.gc.free_heap.len() - 1] >= vm.heap.len() {
+        vm.gc.free_heap.truncate(vm.gc.free_heap.len() - 1)
+    }
+    while !vm.gc.free_scopes.is_empty() && vm.gc.free_scopes[vm.gc.free_scopes.len() - 1] >= vm.scopes.len() {
+        vm.gc.free_scopes.truncate(vm.gc.free_scopes.len() - 1)
+    }
+}
+
+struct GcMarker {
+    identity: u64,
+    // Free slots start out marked, so a stale number cannot revive them.
+    heap: Vec<bool>,
+    scopes: Vec<bool>,
+    // Owning scope of each local.
+    owner: Vec<u64>,
+    // Heap indices, doubled, with the low bit set for a JS collection
+    // whose numeric items are user data.
+    work: Vec<u64> = [],
+    frames: Vec<u64> = [],
+    weak: Vec<u64> = [],
+    // Entries of each weak collection already traced, and counted once.
+    entries: Vec<Vec<bool>> = [],
+    // Identities newer than the span. Older ones always count as live.
+    functions: Set<u64> = Set.new(),
+    errors: Set<u64> = Set.new(),
+    // No local below this may move.
+    pin: u64 = 0,
+    bytes: u64 = 0,
+}
+
+@inline(always)
+priv fn GcMarker.slot(mut m: GcMarker, index: u64, plain: bool = false) {
+    if index < m.heap.len() && !m.heap[index] {
+        m.heap[index] = true
+        m.work.push(index * 2 + (if plain { 1u64 } else { 0u64 }))
+    }
+}
+
+@inline(always)
+priv fn GcMarker.scope(mut m: GcMarker, scope: u64) {
+    if scope < m.scopes.len() && !m.scopes[scope] {
+        m.scopes[scope] = true
+        m.frames.push(scope)
+    }
+}
+
+// An internal field of unknown meaning. Several are one-based.
+priv fn GcMarker.raw(mut m: GcMarker, index: u64) {
+    m.slot(index)
+    m.scope(index)
+    if index > 0 && index != std.u64.MAX {
+        m.slot(index - 1)
+        m.scope(index - 1)
+    }
+}
+
+priv fn GcMarker.number(mut m: GcMarker, n: f64) {
+    if n >= 0.0 && n <= m.heap.len().to_f64() && n.trunc() == n { m.raw(n.to_u64()) }
+}
+
+// Dir, waitFor and private names store a heap index in their text.
+priv fn GcMarker.digits(mut m: GcMarker, text: str, from: u64) {
+    let value = 0u64
+    let i = from
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) && i - from < 18 {
+        value = value * 10 + (text.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if i > from { m.raw(value) }
+}
+
+priv fn GcMarker.function(mut m: GcMarker, vm: Machine, n: f64) {
+    if n < 0.0 || n > vm.identity.to_f64() { return }
+    let id = n.to_u64()
+    if id > m.identity { let _ = m.functions.insert(id) }
+    if vm.functions.lookup(id) is .Some(index) { m.slot(index) }
+}
+
+priv fn GcMarker.binding(mut m: GcMarker, local: u64) {
+    if local >= m.owner.len() { return }
+    m.pin = std.num.max(m.pin, local + 1)
+    if m.owner[local] != std.u64.MAX { m.scope(m.owner[local]) }
+}
+
+priv fn GcMarker.value(mut m: GcMarker, vm: Machine, v: Value) {
+    m.bytes += v.text.len()
+    match v.kind {
+        .Object | .Array if v.scope == 0 && v.text.is_empty() => { m.slot(v.index, v.kind == Kind.Array); return },
+        .Function if v.text.is_empty() => { m.scope(v.scope); m.function(vm, v.number); return },
+        .Error => {
+            if v.scope != 0 { m.raw(v.scope) }
+            if v.index > m.identity { let _ = m.errors.insert(v.index) }
+            if vm.error_fields.lookup(v.index) is .Some(index) { m.slot(index) }
+            if vm.error_stacks.traces.get_view(v.index) is .Some(trace) && trace.held > 0 { m.slot(trace.held - 1) }
+            return
+        },
+        .Import => { m.binding(v.index); m.raw(v.scope); return },
+        .Map | .Set => {
+            m.slot(v.index, true)
+            if v.scope != 0 { m.raw(v.scope) }
+            return
+        },
+        _ => {},
+    }
+    if v.index != 0 { m.raw(v.index) }
+    if v.scope != 0 { m.raw(v.scope) }
+    if v.kind is .Number | .Boolean | .String | .BigInt | .Date | .Undefined | .Null { return }
+    m.slot(v.index)
+    if v.kind is .Function | .Builtin { m.function(vm, v.number) }
+    if v.kind == Kind.Function {
+        if v.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter" { m.slot(v.scope) }
+        return
+    }
+    m.number(v.number)
+    if v.kind == Kind.Builtin && !v.text.is_empty() {
+        let at = v.text.len()
+        while at > 0 && std.text.is_ascii_digit(v.text.byte(at - 1)) { at -= 1 }
+        m.digits(v.text, at)
+    }
+}
+
+priv fn GcMarker.values(mut m: GcMarker, vm: Machine, list: Vec<Value>) {
+    m.bytes += list.len() * 64
+    for v in list { m.value(vm, v) }
+}
+
+priv fn GcMarker.table(mut m: GcMarker, vm: Machine, table: Map<str, Value>) {
+    for key in table.keys_view() { m.bytes += 96 + key.len() }
+    for v in table.values_view() { m.value(vm, v) }
+}
+
+// Everything but the items and keys, which a weak collection holds back.
+priv fn GcMarker.header(mut m: GcMarker, vm: Machine, rec: Record) {
+    m.bytes += (rec.items.len() + rec.keys.len()) * 64
+    if !rec.fields.is_empty() { m.bytes += rec.fields.tables[0].len() * 96 }
+    m.slot(rec.prototype)
+    if rec.private_store < vm.heap.len() {
+        m.slot(rec.private_store)
+        // Private names begin with the heap index of their class.
+        for prop in vm.heap[rec.private_store].properties {
+            m.digits(prop.name, 0)
+            if prop.name == "error.stack" && prop.value.kind == Kind.Number && prop.value.number > 0.0 {
+                let id = prop.value.number.to_u64()
+                if id > m.identity { let _ = m.errors.insert(id) }
+                if vm.error_stacks.traces.get_view(id) is .Some(trace) && trace.held > 0 { m.slot(trace.held - 1) }
+            }
+        }
+    }
+    for prop in rec.properties {
+        m.bytes += 96 + prop.name.len()
+        m.value(vm, prop.value)
+        if !prop.setters.is_empty() { m.values(vm, prop.setters) }
+    }
+}
+
+priv fn GcMarker.record(mut m: GcMarker, vm: Machine, rec: Record, plain: bool = false) {
+    m.header(vm, rec)
+    // Small internal records also store indices as numbers.
+    let numbers = !plain && rec.items.len() <= 16
+    for v in rec.items {
+        if v.kind == Kind.Number && v.index == 0 && v.scope == 0 {
+            if numbers { m.number(v.number) }
+        } else { m.value(vm, v) }
+    }
+    for v in rec.keys { m.value(vm, v) }
+}
+
+priv fn GcMarker.drain(mut m: GcMarker, vm: Machine) {
+    while true {
+        if !m.work.is_empty() {
+            let item = m.work.pop() ?? break
+            let slot = item / 2
+            if vm.suspended_frames.get_view(slot) is .Some(frame) {
+                m.scope(frame.scope)
+                if frame.identity > 0 { m.function(vm, frame.identity.to_f64()) }
+            }
+            let rec = vm.heap[slot]
+            if rec.weak {
+                // The entries wait until everything else is marked.
+                m.weak.push(slot)
+                m.entries.push(Vec.filled<bool>(rec.items.len(), false))
+                m.header(vm, rec)
+            } else { m.record(vm, rec, item % 2 == 1) }
+            continue
+        }
+        let scope = m.frames.pop() ?? break
+        m.scope(vm.scopes[scope].parent)
+        let at = vm.scopes[scope].head
+        while at < vm.locals.len() {
+            let local = vm.locals[at]
+            m.value(vm, local.slot.value)
+            if local.slot.value.kind == Kind.String && local.name.starts_with("#") { m.digits(local.slot.value.text, 0) }
+            at = local.previous
+        }
+    }
+}
+
+priv fn GcMarker.issue(mut m: GcMarker, vm: Machine, error: Option<Issue>) {
+    if error is .Some(e) {
+        m.bytes += e.message.len()
+        if e.value is .Some(v) { m.value(vm, v) }
+    }
+}
+
+priv fn GcMarker.events(mut m: GcMarker, vm: Machine, queue: MochaEvents) {
+    for timer in queue.timers {
+        m.bytes += 192 + timer.args.len() * 8
+        m.value(vm, timer.callback)
+        m.values(vm, timer.args)
+    }
+    for signal in queue.signals { m.bytes += 64 + signal.name.len() }
+}
+
+priv fn GcMarker.case(mut m: GcMarker, vm: Machine, item: Case) {
+    m.bytes += 96 + item.name.len()
+    m.value(vm, item.callback)
+    m.values(vm, item.args)
+}
+
+priv fn GcMarker.suite(mut m: GcMarker, vm: Machine, suite: Suite) {
+    m.bytes += 96 + suite.name.len()
+    m.values(vm, suite.before_all)
+    m.values(vm, suite.after_all)
+    m.values(vm, suite.before_each)
+    m.values(vm, suite.after_each)
+    for entry in suite.pending { m.case(vm, entry.item) }
+    for child in suite.children { m.suite(vm, child) }
+}
+
+priv fn GcMarker.bun_entries(mut m: GcMarker, vm: Machine, entries: Vec<BunEntry>) {
+    for entry in entries {
+        m.bytes += 96 + entry.name.len()
+        m.value(vm, entry.callback)
+        m.values(vm, entry.args)
+        m.suite(vm, entry.suite)
+        m.bun_entries(vm, entry.children)
+    }
+}
+
+priv fn GcMarker.bun(mut m: GcMarker, vm: Machine, bun: BunState) {
+    for name in bun.modules.keys_view() {
+        if bun.modules.get_view(name) is .Some(module) {
+            m.value(vm, module.factory)
+            if module.namespace_id is .Some(id) { m.raw(id) }
+        }
+    }
+    for id in bun.writable_hooks.items_view() { m.raw(id) }
+    for id in bun.continued.items_view() { m.raw(id) }
+    for id in bun.rejections { m.raw(id) }
+    m.bytes += (bun.writable_hooks.len() + bun.continued.len() + bun.rejections.len()) * 16
+    m.events(vm, bun.events)
+    m.value(vm, bun.owner)
+    m.value(vm, bun.interval)
+    m.issue(vm, bun.uncaught)
+    m.issue(vm, bun.failure)
+    m.bun_entries(vm, bun.pending)
+    for action in bun.actions { m.bytes += 96; m.value(vm, action.callback) }
+    m.values(vm, bun.active.after_all)
+    m.values(vm, bun.active.after_each)
+    m.values(vm, bun.active.finished)
+}
+
+priv fn GcMarker.mocha_items(mut m: GcMarker, vm: Machine, items: Vec<MochaItem>) {
+    for item in items {
+        m.bytes += 192 + item.name.len() + item.title.len()
+        m.value(vm, item.handle)
+        m.value(vm, item.callback)
+    }
+}
+
+priv fn GcMarker.mocha_suite(mut m: GcMarker, vm: Machine, suite: MochaSuite) {
+    m.bytes += 192 + suite.title.len() + suite.prefix.len()
+    m.value(vm, suite.handle)
+    m.value(vm, suite.ctx)
+    m.mocha_items(vm, suite.tests)
+    m.mocha_items(vm, suite.before)
+    m.mocha_items(vm, suite.after)
+    m.mocha_items(vm, suite.setup)
+    m.mocha_items(vm, suite.teardown)
+    for child in suite.children { m.mocha_suite(vm, child) }
+}
+
+priv fn GcMarker.ava_tasks(mut m: GcMarker, vm: Machine, tasks: Vec<AvaTask>) {
+    for task in tasks {
+        m.bytes += 96 + task.name.len()
+        m.value(vm, task.callback)
+        m.values(vm, task.args)
+    }
+}
+
+priv fn GcMarker.adapters(mut m: GcMarker, vm: Machine) {
+    for item in vm.cases { m.case(vm, item) }
+    m.suite(vm, vm.suite)
+    m.bun(vm, vm.bun)
+    m.mocha_suite(vm, vm.mocha.group)
+    m.values(vm, vm.mocha.parents)
+    m.events(vm, vm.mocha.events)
+    m.value(vm, vm.mocha.hook_error)
+    m.events(vm, vm.clock.events)
+    m.ava_tasks(vm, vm.ava.tests)
+    m.ava_tasks(vm, vm.ava.hooks)
+    m.values(vm, vm.ava.complete)
+    for title in vm.ava.titles.items_view() { m.bytes += 48 + title.len() }
+    m.value(vm, vm.ava.active.passed)
+    m.value(vm, vm.ava.active.context)
+    m.issue(vm, vm.ava.active.error)
+    m.values(vm, vm.ava.active.cleanups)
+    for item in vm.deno.file.cases {
+        m.bytes += 96 + item.name.len()
+        m.value(vm, item.body)
+        m.values(vm, item.args)
+    }
+    m.values(vm, vm.deno.file.before_all)
+    m.values(vm, vm.deno.file.before_each)
+    m.values(vm, vm.deno.file.after_each)
+    m.values(vm, vm.deno.file.after_all)
+    m.value(vm, vm.deno.frame.context)
+    m.value(vm, vm.deno.host)
+    m.lines(vm.deno.steps.errors)
+    m.results(vm.deno.step_results)
+    for i in 0..vm.mocks.len() {
+        let mock = vm.mocks[i]
+        m.bytes += 512 + mock.name.len() + mock.once.len() * 96
+        m.raw(mock.instances)
+        m.raw(mock.history)
+        m.raw(mock.contexts)
+        m.value(vm, mock.calls)
+        m.value(vm, mock.results)
+        m.value(vm, mock.order)
+        m.value(vm, mock.initial.value)
+        m.value(vm, mock.current.value)
+        for item in mock.once { m.value(vm, item.value) }
+        if mock.spy is .Some(spy) {
+            m.bytes += 96 + spy.key.len()
+            m.raw(spy.object)
+            m.binding(spy.slot)
+            m.value(vm, spy.original)
+            m.value(vm, spy.prev_stub)
+            m.value(vm, spy.prev_slot)
+        }
+    }
+}
+
+priv fn GcMarker.lines(mut m: GcMarker, lines: Vec<str>) {
+    for line in lines { m.bytes += line.len() + 24 }
+}
+
+priv fn GcMarker.names(mut m: GcMarker, index: NameIndex) {
+    if index.is_empty() { return }
+    for name in index.tables[0].keys_view() { m.bytes += 96 + name.len() }
+}
+
+priv fn GcMarker.results(mut m: GcMarker, results: Vec<CaseResult>) {
+    for item in results { m.bytes += 32; m.lines(item.titles) }
+}
+
+// Buffers, streams and files are never collected here. They still count
+// towards the live size. An entry that measures less than it was charged
+// would hand out the difference again on every collection.
+priv fn GcMarker.host(mut m: GcMarker, vm: Machine) {
+    for i in 0..vm.buffers.len() { m.bytes += vm.buffers[i].len() + 32 }
+    m.bytes += vm.views.len() * 32 + vm.decoders.len() * 32 + vm.number_formats.len() * 512 + vm.date_times.len() * 48
+    for i in 0..vm.codecs.len() {
+        let codec = vm.codecs[i]
+        m.bytes += 1024 + codec.input.len() + codec.pipes.len() * 32
+        m.listeners(vm, codec.listeners)
+        m.values(vm, codec.pipes)
+    }
+    for i in 0..vm.ciphers.len() {
+        m.bytes += 256 + vm.ciphers[i].aad.len() + vm.ciphers[i].data.len() + vm.ciphers[i].key.len()
+    }
+    for i in 0..vm.targets.len() {
+        let target = vm.targets[i]
+        m.bytes += 192 + target.dependents.len() * 32 + target.pipes.len() * 16
+        m.listeners(vm, target.listeners)
+        m.values(vm, target.dependents)
+        for id in target.pipes { m.raw(id) }
+        m.value(vm, target.reason)
+        m.value(vm, target.onabort)
+    }
+    for i in 0..vm.web_readables.len() {
+        let state = vm.web_readables[i]
+        m.bytes += 640
+        m.value(vm, state.source)
+        m.value(vm, state.pull)
+        m.value(vm, state.cancel)
+        m.value(vm, state.controller)
+        m.value(vm, state.reader)
+        m.value(vm, state.reason)
+        m.value(vm, state.tee_cancel_reason)
+        for id in [state.transform, state.tee_parent, state.tee_cancel_promise] { if id is .Some(at) { m.raw(at) } }
+        for id in state.tee_branches { m.raw(id) }
+        for j in 0..state.chunks.len() { if state.chunks.get(j) is .Some(v) { m.bytes += 96; m.value(vm, v) } }
+        for j in 0..state.reads.len() { if state.reads.get(j) is .Some(id) { m.bytes += 8; m.raw(id) } }
+    }
+    for i in 0..vm.writables.len() {
+        let state = vm.writables[i]
+        m.bytes += 896
+        m.value(vm, state.sink)
+        m.value(vm, state.write)
+        m.value(vm, state.close)
+        m.value(vm, state.abort)
+        m.value(vm, state.size)
+        m.value(vm, state.signal)
+        m.value(vm, state.controller)
+        m.value(vm, state.readable)
+        m.value(vm, state.writer)
+        m.value(vm, state.reason)
+        m.value(vm, state.aborting)
+        for j in 0..state.queue.len() {
+            if state.queue.get(j) is .Some(request) { m.bytes += 192; m.value(vm, request.result); m.value(vm, request.chunk) }
+        }
+        if state.active is .Some(request) { m.value(vm, request.result); m.value(vm, request.chunk) }
+    }
+    for id in vm.descriptors.files.keys_view() {
+        if vm.descriptors.files.get_view(id) is .Some(file) {
+            m.bytes += 128 + file.bytes.len() + file.path.len() + file.key.len()
+            m.record(vm, file.stat)
+        }
+    }
+    for path in vm.temp_fs.files.keys_view() {
+        if vm.temp_fs.files.get_view(path) is .Some(file) { m.bytes += 192 + path.len() + file.data.len() + file.link.len() }
+    }
+    m.table(vm, vm.offline.modules)
+    m.table(vm, vm.offline.channels)
+    m.values(vm, vm.offline.entries)
+    m.values(vm, vm.offline.observers)
+}
+
+priv fn GcMarker.listeners(mut m: GcMarker, vm: Machine, listeners: Vec<EventListener>) {
+    for item in listeners {
+        m.bytes += 192 + item.name.len()
+        m.value(vm, item.callback)
+        if item.signal is .Some(id) { m.raw(id) }
+    }
+}
+
+priv fn GcMarker.program_cache(mut m: GcMarker, vm: Machine, commonjs: Map<u64, Value>, template_sites: Map<u64, u64>) {
+    for v in commonjs.values_view() { m.value(vm, v) }
+    for index in template_sites.values_view() { m.slot(index) }
+    m.bytes += (commonjs.len() + template_sites.len()) * 48
+}
+
+priv fn GcMarker.roots(mut m: GcMarker, vm: Machine) {
+    m.value(vm, vm.zlib_constants)
+    m.value(vm, vm.buffer_constants)
+    m.value(vm, vm.fs_constants)
+    m.value(vm, vm.crypto_constants_cache)
+    m.value(vm, vm.zlib_module)
+    m.value(vm, vm.zlib_star)
+    m.value(vm, vm.fs_namespace)
+    m.value(vm, vm.fs_module)
+    m.value(vm, vm.fs_promise_namespace)
+    m.value(vm, vm.async_hooks)
+    m.value(vm, vm.error_prepare_stack_trace)
+    m.value(vm, vm.error_stack_trace_limit)
+    m.value(vm, vm.object_proto)
+    m.value(vm, vm.error_proto)
+    m.value(vm, vm.regexp_proto)
+    m.value(vm, vm.array_buffer_proto)
+    m.value(vm, vm.process)
+    m.value(vm, vm.event_emitter)
+    m.value(vm, vm.http_messages)
+    m.value(vm, vm.inspect_custom)
+    m.value(vm, vm.promisify_custom)
+    m.value(vm, vm.vite_env)
+    for id in [vm.http2_module, vm.query_namespace, vm.async_context, vm.global_root] { m.raw(id) }
+    m.table(vm, vm.symbol_values)
+    m.table(vm, vm.duplex_classes)
+    m.table(vm, vm.dyn_errors)
+    m.table(vm, vm.builtin_spies)
+    m.table(vm, vm.object_urls)
+    m.program_cache(vm, vm.commonjs, vm.template_sites)
+    for cache in vm.dyn_caches { m.program_cache(vm, cache.commonjs, cache.template_sites) }
+    for cache in vm.dyn_root_caches { m.program_cache(vm, cache.commonjs, cache.template_sites) }
+    for scope in vm.vitest_scopes { m.raw(scope) }
+    for entry in vm.computed_targets.values_view() { m.raw(entry.1) }
+    for entry in vm.dyn_modules.values_view() { m.raw(entry.1) }
+    for v in vm.gc.held { m.value(vm, v) }
+    m.record(vm, vm.stubbed)
+    m.record(vm, vm.stubbed_env)
+    // A suspended native frame may hold an older function or error whose
+    // properties live only in these identity tables.
+    for id in vm.functions.keys_view() {
+        if id <= m.identity && vm.functions.lookup(id) is .Some(index) { m.slot(index) }
+    }
+    for id in vm.error_fields.keys_view() {
+        if id <= m.identity && vm.error_fields.lookup(id) is .Some(index) { m.slot(index) }
+    }
+    m.bytes += (vm.functions.len() + vm.error_fields.len() + vm.map_cursors.len()) * 48
+    for id in vm.error_stacks.traces.keys_view() {
+        if vm.error_stacks.traces.get_view(id) is .Some(trace) {
+            m.bytes += 64 + trace.header.len() + trace.sites.len() * 8
+            if id <= m.identity && trace.held > 0 { m.slot(trace.held - 1) }
+        }
+    }
+    m.bytes += vm.error_stacks.sites.len() * 96 + vm.error_stacks.heads.len() * 32
+    for frame in vm.frames {
+        m.scope(frame.scope)
+        if frame.identity > 0 { m.function(vm, frame.identity.to_f64()) }
+        m.bytes += 64 + frame.name.len()
+    }
+    m.bytes += vm.suspended_frames.len() * 64
+    m.names(vm.symbols)
+    m.names(vm.deprecation_codes)
+    m.lines(vm.logs)
+    m.lines(vm.deprecations)
+    m.lines(vm.report_titles)
+    m.results(vm.case_results)
+    m.adapters(vm)
+    m.host(vm)
+}
+
+// A key older than the span may be held by a native frame. Kinds without a
+// record of their own have no liveness to test and keep their entry.
+priv fn GcMarker.key_live(m: GcMarker, key: Value) -> bool {
+    if key.kind == Kind.Function { return key.number.to_u64() <= m.identity || m.functions.contains(key.number.to_u64()) }
+    if key.kind == Kind.Error { return key.index <= m.identity || m.errors.contains(key.index) }
+    if key.kind is .Object | .Array | .Map | .Set | .Proxy | .Class | .Iterator | .BunPromise {
+        return key.index >= m.heap.len() || m.heap[key.index]
+    }
+    true
+}
+
+// A weak entry keeps its value alive only while its key is alive. Long
+// chains through one table would need a pass per link. Stop following them
+// after a few passes and keep the rest for the next collection.
+priv fn GcMarker.weak_entries(mut m: GcMarker, vm: Machine) {
+    for round in 0..9 {
+        let changed = false
+        let at = 0u64
+        while at < m.weak.len() {
+            let id = m.weak[at]
+            let mapped = !vm.heap[id].keys.is_empty()
+            for i in 0..vm.heap[id].items.len() {
+                let key = if mapped { vm.heap[id].keys[i] } else { vm.heap[id].items[i] }
+                if m.entries[at][i] || (round < 8 && !m.key_live(key)) { continue }
+                m.entries[at][i] = true
+                m.value(vm, key)
+                if mapped { m.value(vm, vm.heap[id].items[i]) }
+                if !m.work.is_empty() || !m.frames.is_empty() { changed = true; m.drain(vm) }
+            }
+            at += 1
+        }
+        if !changed { return }
+    }
+}
+
+priv fn Machine.gc_mark(vm: Machine, span: GcSpan, scope: u64) -> GcMarker {
+    let m = GcMarker {
+        identity: span.identity, heap: Vec.filled<bool>(vm.heap.len(), false),
+        scopes: Vec.filled<bool>(vm.scopes.len(), false), owner: Vec.filled<u64>(vm.locals.len(), std.u64.MAX),
+    }
+    for index in vm.gc.free_heap { m.heap[index] = true }
+    for index in vm.gc.free_scopes { m.scopes[index] = true }
+    for i in 0..vm.scopes.len() {
+        let at = vm.scopes[i].head
+        while at < vm.locals.len() {
+            m.owner[at] = i
+            at = vm.locals[at].previous
+        }
+    }
+    m.scope(scope)
+    for i in 0..vm.scopes.len() {
+        if vm.scopes[i].born < span.floor { m.scope(i) }
+    }
+    m.roots(vm)
+    m.drain(vm)
+    // Records reached above are known by kind. The rest of the older ones
+    // may still be held by a native frame.
+    for i in 0..vm.heap.len() {
+        if vm.gc.born[i] < span.floor { m.slot(i) }
+    }
+    m.drain(vm)
+    if !m.weak.is_empty() { m.weak_entries(vm) }
+    m
+}
+
+priv fn Machine.gc_prune_weak(mut vm: Machine, m: GcMarker) {
+    for id in m.weak {
+        let mapped = !vm.heap[id].keys.is_empty()
+        let dead = for key in if mapped { vm.heap[id].keys } else { vm.heap[id].items } {
+            if !m.key_live(key) { break true }
+        } else { false }
+        if !dead { continue }
+        let keys = std.mem.take(mut vm.heap[id].keys)
+        let items = std.mem.take(mut vm.heap[id].items)
+        let indexed = !vm.heap[id].fields.is_empty()
+        let table = Map.new<str, u64>()
+        for i in 0..items.len() {
+            let key = if mapped { keys[i].clone() } else { items[i].clone() }
+            if !m.key_live(key) { continue }
+            if indexed { table.insert(collection_key_token(key), vm.heap[id].items.len()) }
+            vm.heap[id].items.push(items[i].clone())
+            if mapped { vm.heap[id].keys.push(key) }
+        }
+        vm.heap[id].fields = if table.is_empty() { NameIndex {} } else { NameIndex { tables: [table] } }
+    }
+}
+
+// Forget identities whose record died, before any slot is used again.
+priv fn Machine.gc_prune_tables(mut vm: Machine, m: GcMarker) {
+    let dead: Vec<u64> = []
+    for id in vm.functions.keys_view() {
+        if vm.functions.lookup(id) is .Some(index) && index < m.heap.len() && !m.heap[index] { dead.push(id) }
+    }
+    for id in dead { let _ = vm.functions.remove(id) }
+    dead.clear()
+    for id in vm.error_fields.keys_view() {
+        if vm.error_fields.lookup(id) is .Some(index) && index < m.heap.len() && !m.heap[index] { dead.push(id) }
+    }
+    for id in dead { let _ = vm.error_fields.remove(id) }
+    dead.clear()
+    for id in vm.error_stacks.traces.keys_view() {
+        if id > m.identity && !m.errors.contains(id) { dead.push(id) }
+    }
+    for id in dead { let _ = vm.error_stacks.traces.remove(id) }
+    dead.clear()
+    for owner in vm.suspended_frames.keys_view() {
+        if owner < m.heap.len() && !m.heap[owner] { dead.push(owner) }
+    }
+    for owner in dead { let _ = vm.suspended_frames.remove(owner) }
+    vm.map_cursors.retain { id => id < m.heap.len() && m.heap[id] }
+}
+
+// Returns the size of the record storage that was given up. Text is left
+// out, since it is not always charged when it is copied.
+priv fn Machine.gc_sweep_heap(mut vm: Machine, m: GcMarker) -> u64 {
+    let freed = 0u64
+    for i in 0..vm.heap.len() {
+        if m.heap[i] { continue }
+        freed += (vm.heap[i].items.len() + vm.heap[i].keys.len()) * 64 + vm.heap[i].properties.len() * 96
+        vm.heap[i] = Record {}
+        vm.gc.born[i] = GC_FREE
+    }
+    // A mock is dropped with its region by comparing its birth length with
+    // prior_heap. Keep both on the same side when the arena gets shorter.
+    let mocks = !vm.mocks.is_empty() && vm.mocks[vm.mocks.len() - 1].born >= vm.prior_heap
+    let least = vm.prior_heap + (if mocks { 1u64 } else { 0u64 })
+    let size = vm.heap.len()
+    while size > least && vm.gc.born[size - 1] == GC_FREE { size -= 1 }
+    freed += (vm.heap.len() - size) * 96
+    vm.heap.truncate(size)
+    vm.gc.born.truncate(size)
+    if vm.error_stacks.held_end > size { vm.error_stacks.held_end = size }
+    for i in 0..vm.mocks.len() {
+        if vm.mocks[i].born >= size && size > 0 { vm.mocks[i].born = size - 1 }
+    }
+    vm.gc.free_heap.clear()
+    for i in 0..size { if vm.gc.born[i] == GC_FREE { vm.gc.free_heap.push(i) } }
+    freed
+}
+
+// Slide the newer locals of surviving scopes together. Only their scopes,
+// import links and spies refer to them, and those two pin their targets.
+priv fn Machine.gc_sweep_scopes(mut vm: Machine, span: GcSpan, m: GcMarker) -> u64 {
+    let start = std.num.min(std.num.max(std.num.max(span.locals, vm.prior_locals), m.pin), vm.locals.len())
+    let moved = Vec.filled<u64>(vm.locals.len() - start, std.u64.MAX)
+    let next = start
+    for i in std.num.min(span.locals, start)..start {
+        let owner = m.owner[i]
+        if owner == std.u64.MAX || !m.scopes[owner] { vm.locals[i].slot = Slot { value: Value {} } }
+    }
+    for i in start..vm.locals.len() {
+        let owner = m.owner[i]
+        if owner == std.u64.MAX || !m.scopes[owner] { continue }
+        moved[i - start] = next
+        if i != next {
+            let previous = vm.locals[i].previous
+            vm.locals[next] = Local {
+                name: vm.locals[i].name.clone(), slot: std.mem.replace(mut vm.locals[i].slot, Slot { value: Value {} }),
+                previous: if previous >= start && previous != std.u64.MAX { moved[previous - start] } else { previous },
+            }
+        }
+        next += 1
+    }
+    let freed = (vm.locals.len() - next) * 112
+    if freed != 0 {
+        for i in 0..vm.scopes.len() {
+            let head = vm.scopes[i].head
+            if !m.scopes[i] || head < start || head == std.u64.MAX { continue }
+            vm.scopes[i].head = moved[head - start]
+            let first = vm.scopes[i].first
+            if first >= start { vm.scopes[i].first = moved[first - start] }
+            if vm.scopes[i].index.is_empty() { continue }
+            let at = vm.scopes[i].head
+            while at != std.u64.MAX && at >= start {
+                vm.scopes[i].index.insert(vm.locals[at].name.clone(), at)
+                at = vm.locals[at].previous
+            }
+        }
+        vm.locals.truncate(next)
+    }
+    for i in 0..vm.scopes.len() {
+        if !m.scopes[i] { vm.scopes[i] = Scope { parent: std.u64.MAX, born: GC_FREE } }
+    }
+    let size = vm.scopes.len()
+    let least = std.num.max(span.scopes, vm.prior_scopes)
+    while size > least && vm.scopes[size - 1].born == GC_FREE { size -= 1 }
+    freed += (vm.scopes.len() - size) * 96
+    vm.scopes.truncate(size)
+    if vm.captured > size { vm.captured = size }
+    vm.gc.free_scopes.clear()
+    for i in 0..size { if vm.scopes[i].born == GC_FREE { vm.gc.free_scopes.push(i) } }
+    freed
+}
+
+// Return the budget spent on garbage. Charges made by native frames above
+// the span are invisible here, so nothing charged before it opened is ever
+// returned. Between two collections of the same span their share cannot
+// change, and the budget follows the live size exactly.
+priv fn Machine.gc_collect(mut vm: Machine, mut span: GcSpan, scope: u64) {
+    if vm.gc.born.len() != vm.heap.len() || vm.bytes == 0 { span.threshold = 0; return }
+    let work = vm.heap.len() + vm.scopes.len() + vm.locals.len()
+    let m = vm.gc_mark(span, scope)
+    vm.gc_prune_weak(m)
+    vm.gc_prune_tables(m)
+    let freed = vm.gc_sweep_heap(m) + vm.gc_sweep_scopes(span, m)
+    let live = m.bytes + vm.gc.pinned + (vm.heap.len() + vm.scopes.len()) * 96 + vm.locals.len() * 112
+    let capacity = (if vm.large { LARGE_TEST_BYTES } else { 16777216u64 }) + vm.gc.granted
+    let target = if span.total == 0 { vm.bytes + freed } else { span.total.saturating_sub(live) }
+    target = std.num.min(target, std.num.min(span.entry, capacity.saturating_sub(live)))
+    // A few steps can copy megabytes. Without a cap on the total, a loop that
+    // only makes garbage would run far longer than its step budget suggests.
+    let most = (if vm.large { LARGE_TEST_STEPS } else { 2000000u64 }) * GC_YIELD
+    let credit = std.num.min(target.saturating_sub(vm.bytes), most.saturating_sub(vm.gc.reclaimed))
+    vm.bytes += credit
+    vm.gc.reclaimed += credit
+    span.total = vm.bytes + live
+    vm.gc.live_bytes = live
+    vm.gc.cycles += 1
+    span.threshold = vm.gc_threshold()
+    vm.steps = vm.steps.saturating_sub(work / 64 + credit / 1024)
+}
+
+test "a collection frees only newer unreachable records" {
+    let vm = Machine {}
+    let scope = vm.enter(std.u64.MAX, 1)?
+    // Nothing refers to this one, but a native frame could.
+    let old = vm.record(Kind.Object, Record {}, 1)?
+    let span = vm.gc_span()
+    let inner = vm.record(Kind.Object, Record {}, 1)?
+    let kept = vm.record(Kind.Array, Record { items: [inner.clone()] }, 1)?
+    vm.append_local(scope, "kept", Slot { value: kept.clone() })?
+    let dropped = vm.record(Kind.Array, Record { items: [inner.clone(), kept.clone()] }, 1)?
+    let last = vm.record(Kind.Object, Record {}, 1)?
+    vm.append_local(scope, "last", Slot { value: last.clone() })?
+    vm.gc_collect(mut span, scope)
+    assert vm.gc.free_heap == [dropped.index]
+    assert vm.heap.len() == 5
+    assert vm.heap[kept.index].items[0].index == inner.index
+    assert vm.gc.born[old.index] != GC_FREE
+    // The slot is used again, and a callback leaves older slots alone.
+    let before = vm.begin_callbacks()
+    assert vm.record(Kind.Object, Record {}, 1)?.index == 5
+    vm.end_callbacks(before)
+    assert vm.heap.len() == 5
+    assert vm.record(Kind.Object, Record {}, 1)?.index == dropped.index
+}
+
+test "scopes of dead closures are recycled and live bindings slide down" {
+    let vm = Machine {}
+    let root = vm.enter(std.u64.MAX, 1)?
+    vm.append_local(root, "f", Slot { value: Value {}, writable: true })?
+    let span = vm.gc_span()
+    for i in 0..4 {
+        let scope = vm.enter(root, 1)?
+        vm.append_local(scope, "junk", Slot { value: Value {} })?
+        vm.append_local(scope, "i", Slot { value: number(i.to_f64()) })?
+        vm.store(root, "f", vm.function_value(7, scope), 1)?
+    }
+    let live = vm.read(root, "f", 1)?
+    vm.gc_collect(mut span, root)
+    assert vm.gc.free_scopes == [1, 2, 3]
+    assert vm.locals.len() == 3
+    assert vm.read(live.scope, "i", 1)?.number == 3.0
+    let used = vm.bytes
+    let next = vm.enter(live.scope, 1)?
+    assert next == 3 && vm.bytes == used
+    assert vm.captured == vm.scopes.len()
+    vm.leave(next, vm.locals.len())
+    assert vm.read(next, "i", 1)?.number == 3.0
+}

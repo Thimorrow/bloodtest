@@ -22,7 +22,9 @@ SOURCES = {
         "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
     ),
 }
-for prop in ("ID_Start", "ID_Continue"):
+for prop in ("Emoji", "Emoji_Presentation", "Emoji_Modifier", "Emoji_Modifier_Base", "Emoji_Component"):
+    SOURCES[prop] = SOURCES["Extended_Pictographic"]
+for prop in ("ID_Start", "ID_Continue", "Alphabetic", "Uppercase", "Lowercase"):
     SOURCES[prop] = SOURCES["Default_Ignorable_Code_Point"]
 
 HEADER = """namespace bloodjs
