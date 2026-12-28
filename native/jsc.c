@@ -1696,9 +1696,6 @@ int64_t bt_request(File *f) {
 int64_t bt_lower(File *f) {
   free(f->text);
   f->text = NULL;
-  for (size_t i = 0; i < f->count; i++)
-    if (f->modules[i].bun_modules && !f->bun_modules)
-      return error(f, "Bun module mocks require a static import of their module");
   return lower_modules(f) ? 0 : -(int64_t)strlen(f->text);
 }
 

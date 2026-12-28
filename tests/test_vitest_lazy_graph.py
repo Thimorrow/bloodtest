@@ -163,6 +163,27 @@ class LazyGraph(ViteProject, unittest.TestCase):
         """)
         self.cli()
 
+    def test_bun_mock_functions_work_in_late_modules_but_module_mocks_do_not(self):
+        self.write("value.ts", "export const value = () => 1")
+        self.write("fn.ts", "import {mock} from 'bun:test'; export const fn = mock(() => 7)")
+        self.write("module.ts", "import {mock} from 'bun:test'; mock.module('./value', () => ({value: () => 2}))")
+        self.write("spy.ts", """
+          import {spyOn} from 'bun:test'
+          import * as target from './value'
+          spyOn(target, 'value').mockReturnValue(2)
+        """)
+        self.write("app.test.ts", """
+          import {test, expect} from 'vitest'
+          test('late', async () => {
+            const {fn} = await import('./fn')
+            expect(fn()).toBe(7)
+            expect(fn.mock.calls.length).toBe(1)
+            await expect(import('./module')).rejects.toThrow('mock.module without a native module graph')
+            await expect(import('./spy')).rejects.toThrow()
+          })
+        """)
+        self.cli()
+
     def test_unresolved_and_broken_imports_reject_only_when_they_run(self):
         self.write("holes.ts", "import './not-there'; export {}")
         self.write("broken.ts", "export const = ;")
