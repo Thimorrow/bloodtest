@@ -80,7 +80,7 @@ The default destination is `~/.local/bin/bloodtest`. Add that directory to your 
 
 Use `./bloodtest --blood --json examples` for the opt-in BloodJS interpreter. It runs independent files in parallel, keeps their output in discovery order and reports `"engine":"bloodjs"`. Use `--serial` for one file at a time. Unsupported code fails the run. There is no retry on a different engine. The standalone command `./bloodjs --test --json examples/simple.test.ts` takes explicit files and uses the same interpreter.
 
-Try `./bloodtest --hybrid --json tests/` to mix BloodJS and JavaScriptCore in one run. Each file gets a fresh environment. Bloodtest first tries to parse and link the file and its imports in BloodJS. A graph that cannot be loaded there, or that references selected host APIs such as `process` or `fetch`, goes to JavaScriptCore before any module runs. The report lists paths under `bloodjs_files` and `jsc_files`, omitting empty lists. Runtime errors and failed assertions are final. This selection cannot predict every unsupported method. Use `--native` directly for code outside the [BloodJS subset](BLOODJS.md).
+Try `./bloodtest --hybrid --json tests/` to mix BloodJS and JavaScriptCore in one run. Each file gets a fresh environment. Bloodtest first tries to parse and link the file and its imports in BloodJS. BloodJS handles ordinary modules, classes, `for await`, `Buffer`, `new Array`, `new Promise`, `globalThis`, and safe `process` fields (`env`, `version`, `argv`, etc.). A graph that cannot be loaded there, or that references host APIs such as `fetch`, `eval`, real timers, DOM globals, `node:vm`, or unsupported `process` methods, goes to JavaScriptCore before any module runs. The report lists paths under `bloodjs_files` and `jsc_files`, omitting empty lists. Runtime errors and failed assertions are final. This selection cannot predict every unsupported method. Use `--native` directly for code outside the [BloodJS subset](BLOODJS.md).
 
 Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
 
@@ -92,20 +92,21 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 
 For [Jest projects](docs/jest.md), use `bloodtest --framework jest --json` to discover files, read supported configuration options and run setup modules.
 
-### Individual native test results
+### Individual test results
 
-Run `./bloodtest --native --json --test-ids path/to/tests` to include a
-`tests` array. Each entry has a `file`, a `titles` array from outer suite
-to leaf, and a `status` of `passed`, `failed` or `skipped`. Named Vitest
-projects also report `project`. Repeated titles appear once per registration.
-Keep their occurrence order when comparing results. A load or suite failure
-may have no corresponding test, so always check the exit code and errors.
+Run `./bloodtest --native --json --test-ids path/to/tests` (or replace
+`--native` with `--blood` or `--hybrid`) to include a `tests` array. Each entry
+has a `file`, a `titles` array from outer suite to leaf, and a `status` of
+`passed`, `failed` or `skipped`. Named Vitest projects also report `project`.
+Repeated titles appear once per registration. Keep their occurrence order when
+comparing results. A load or suite failure may have no corresponding test, so
+always check the exit code and errors.
 
-This option works across all eight native JavaScriptCore adapters (`vitest`,
-`jest`, `bun`, `node`, `mocha`, `ava`, `deno` and `rstest`) for a single
-isolated run. Watch, stdin, shared globals and other engines are unsupported.
-For configured projects, combine `--json --test-ids` with `--framework NAME`,
-`--config PATH` or `--rstest-config PATH`.
+This option works across all eight adapters (`vitest`, `jest`, `bun`, `node`,
+`mocha`, `ava`, `deno` and `rstest`) in `--native`, `--blood` and `--hybrid`
+for a single isolated run. Watch, stdin, shared globals and project-runner mode
+are unsupported. For configured projects, combine `--json --test-ids` with
+`--framework NAME`, `--config PATH` or `--rstest-config PATH`.
 
 ### Run only the affected or failed files
 
@@ -115,11 +116,11 @@ bloodtest --framework vitest --changed --json
 bloodtest --native --last-failed --fail-fast
 ```
 
-These flags work for single native runs with `--native`, `--framework` or `--config`. They choose whole test files and run them exactly as a full run would.
+These flags work for single runs with `--native`, `--blood`, `--hybrid`, `--framework` or `--config`. They choose whole test files and run them exactly as a full run would.
 
 - `--related PATH` selects the tests that depend on a file or directory, directly or through other imports and setup files. Repeat it for several paths.
 - `--changed` does the same for staged, unstaged and untracked changes against `HEAD`. A clean tree selects nothing and succeeds.
-- `--last-failed` selects the files that failed in their last native run in this directory with this configuration. A file leaves the list once it passes without `-t`. If nothing is recorded, or a failed file was renamed or deleted, everything runs.
+- `--last-failed` selects the files that failed in their last run in this directory with this engine and configuration. A file leaves the list once it passes without `-t`. If nothing is recorded, or a failed file was renamed or deleted, everything runs.
 - `--fail-fast` starts no further files after the first failure. If files were left out, the report has `"incomplete": true` and their number as `not_run_files`. Files that share an environment through `test.isolate: false` stop as a group.
 - `--why` explains each selected file with its import chain. With `--json` the reasons are listed under `selection_reasons`, each with a `kind`, a `message` and usually a `file`, `path` and `chain`. A reason without a `file` applies to all files.
 
@@ -137,23 +138,23 @@ The configured loader supports multiple test projects, setup files, aliases, env
 
 | Option | Behavior |
 | --- | --- |
-| `--blood` | Experimental BloodJS interpreter for a single run. Supports paths, `--json`, `--serial` and name filters. |
-| `--hybrid` | Choose an engine per file before execution. Supports the same options as `--blood` and runs files in parallel unless given `--serial`. |
-| `--framework vitest` | Use native Vitest discovery with an optional configuration. |
+| `--blood` | BloodJS interpreter. Supports paths, `--json`, `--test-ids`, `--watch`, `--stdin`, `--related`, `--changed`, `--last-failed`, `--why`, `--fail-fast`, `--framework`, static `--config`, `--large`, `--pngjs`, `--serial` and `-t`. |
+| `--hybrid` | Choose BloodJS or JavaScriptCore per file before execution. Supports the same CLI options as `--blood` (plus `--mode`, `--vitest-project`, `--rstest-config`), running files in parallel unless given `--serial`. |
+| `--framework vitest` | Use Vite discovery with an optional configuration. |
 | `--vitest-project NAME` | Select a native Vitest project by name. Repeat for multiple names, use `*` for wildcards and `!` for exclusions. |
 | `--mode NAME` | Select the Vite environment mode with `--framework vitest` or `--config`. Defaults to `test`. |
-| `--framework NAME` | Select `mocha`, `jest`, `rstest`, `bun` or `deno` globals for an isolated JavaScriptCore run. Direct framework imports also work with `--native`. |
+| `--framework NAME` | Select `mocha`, `jest`, `rstest`, `bun` or `deno` globals for isolated runs (`--native`, `--blood` or `--hybrid`). Direct framework imports also work. |
 | `--rstest-config PATH` | Read a static Rstest config file or discover one in a directory. Runs isolated files with their configured setup, aliases, environment and filters. |
-| `--watch` | Run once, then react to edits. Native mode reruns affected files and outstanding failures. |
+| `--watch` | Run once, then react to edits. Reruns affected files and outstanding failures in `--native`, `--blood` and `--hybrid`. |
 | `--hot` | Reuse each file's JavaScript environment. Changes to globals and prototypes can survive a rerun. |
 | `--stdin` | Run the selection for each input line. Useful with `--json`. |
 | `--json` | Emit a machine-readable report with an engine name and test counts. |
 | `-t text` | Select tests by name. |
 | `--no-isolate` | Group native files into up to four shared VMs for a single run. Combine with `--serial` for one VM. Files in a group can affect each other. Files that cannot be bundled run separately. |
-| `--serial` | Run native test files one at a time. |
+| `--serial` | Run test files one at a time. |
 | `--parallel` | Request three Bun workers for a one-shot project run. This changes isolation. |
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
-| `--config PATH` | Apply a static Vitest configuration in the isolated native runner. |
+| `--config PATH` | Apply a static Vitest configuration in `--native`, `--blood` or `--hybrid`. |
 
 In native `--watch` and `--stdin` sessions, Bloodtest prepares up to four clean JavaScriptCore environments while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for them to be ready. Only `--hot` keeps a file's globals between runs.
 
@@ -165,7 +166,7 @@ The experimental `--blood` and standalone `bloodjs --test` modes recognize a ser
 
 ### Native compatibility
 
-The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each API with an empty executable search path. It checks all 16 expected failures after a change, then all 80 passes after repair. JavaScriptCore covers all eight adapters. BloodJS also runs the Bun, Vitest, Jest and Rstest forms. This covers common APIs. Custom reporters and unsupported plugins still need the project runner.
+The [catalog matrix](tests/test_native_catalog.py) runs 80 cases through each API with an empty executable search path. It checks all 16 expected failures after a change, then all 80 passes after repair. Both JavaScriptCore (`--native`) and BloodJS (`--blood`) pass all eight adapters (`bun`, `vitest`, `jest`, `rstest`, `node`, `mocha`, `deno` and `ava`). This covers common APIs. Custom reporters and unsupported plugins still need the project runner.
 
 With `bun:test` imports or the Bun globals preset, both engines treat two distinct invalid dates as unequal. `toEqual` allows trailing undefined array entries where `toStrictEqual` requires the same length. `toMatch` reads and updates the cursor of a global or sticky RegExp. Run `python3 tests/test_bun_matcher_parity.py` after building to exercise these cases. With Bun on PATH, the [comparison tests](tests/test_bun_matcher_parity.py) also check the names of failing tests against Bun.
 

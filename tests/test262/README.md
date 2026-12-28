@@ -30,17 +30,20 @@ The sample covers 319 files in 73 areas. Default scripts run in sloppy and
 strict variants. The strict variant prepends a directive. BloodJS can differ
 from ECMAScript Script semantics, including how it treats strict mode.
 
-| Group with Node 24.22.1 | Pass | Fail | Unsupported | Skip |
+| Group with Node 24.22.2 | Pass | Fail | Unsupported | Skip |
 | --- | ---: | ---: | ---: | ---: |
-| Test262 positive | 369 | 7 | 48 | 117 |
+| Test262 positive | 382 | 2 | 40 | 117 |
 | Parse negative | 60 | 0 | 6 | 0 |
 | Runtime negative | 6 | 0 | 0 | 0 |
 | Differential | 159 | 0 | 0 | 0 |
 
 The sample cannot estimate suite-wide conformance. Dynamic evaluation of
-strings accounts for 32 of the 54 unsupported results. The seven failures
-involve array species through a proxy, `arguments`, `await`, `yield` and `let`
-as names in sloppy or script code. The generated matrix covers 16 operators
+strings accounts for 32 of the 46 unsupported results. The 2 remaining failures
+are the sloppy and strict variants of `typeof/get-value.js`, which call
+`Object.defineProperties(this, ...)` at script top level: BloodJS now throws a
+spec-compliant `TypeError` for non-object targets (previously classified as
+unsupported), while top-level `this` remains `undefined` as in module code.
+The generated matrix covers 16 operators
 and nine operand pairs each. Another 15 scripts exercise closures, control
 flow, receivers, strings, arrays, collections and other semantics. Node
 supplies typed result strings, including distinct NaN and signed zero

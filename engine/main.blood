@@ -12,7 +12,18 @@ pub struct Results {
 }
 
 @derive(std.Json)
-struct CaseResult { titles: Vec<str>, status: str }
+pub struct CaseResult { titles: Vec<str>, status: str }
+
+pub struct FileReport {
+    passed: u64 = 0,
+    failed: u64 = 0,
+    skipped: u64 = 0,
+    pending_only: bool = false,
+    errors: Vec<str> = [],
+    logs: Vec<str> = [],
+    cases: Vec<CaseResult> = [],
+    modules: Vec<str> = [],
+}
 
 @derive(std.Json)
 struct CaseFile { file: str = "", tests: Vec<CaseResult> = [] }
@@ -54,8 +65,18 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, pre
         vm.mocha.start = std.perf.now_ns()
     }
     let run = TestRun { program, prefix, vm }
-    // Preserve warnings even when collection or a later callback fails.
-    defer r.report_deprecations(run.vm, prefix)
+    // Preserve warnings and recorded case results even when a callback or AVA phase fails.
+    defer {
+        r.report_deprecations(run.vm, prefix)
+        if run.vm.report_cases {
+            let kept: Vec<CaseResult> = []
+            let recorded = std.mem.take(mut run.vm.case_results)
+            for item in move recorded {
+                if !item.status.is_empty() { kept.push(item) }
+            }
+            report.tests = move kept
+        }
+    }
     run.vm.run(program)?
     if run.vm.vitest { run.vm.vitest_collect(program, 0)? }
     run.vm.drain_writers(program)?
@@ -71,43 +92,176 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, pre
     run.execute(mut r)
     if !run.vm.ava.tests.is_empty() { run.execute_ava(mut r)? }
     run.deno_cases(mut r)
-    if run.vm.report_cases { report.tests = std.mem.take(mut run.vm.case_results) }
     for line in run.vm.logs { r.logs.push("$prefix$line") }
     pending
 }
 
+priv fn record_disk_path(path: str, mut seen: Set<str>, mut out: Vec<str>) {
+    let clean = if path.ends_with("?raw") || path.ends_with("?url") { path[0..path.len() - 4].clone() } else { path.clone() }
+    if clean.is_empty() || clean.starts_with("<") || clean.starts_with("bloodjs:") { return }
+    if seen.insert(clean.clone()) { out.push(clean) }
+}
+
+priv fn program_files(program: Program) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for m in program.modules { record_disk_path(m.path, mut seen, mut out) }
+    program.commonjs.json_sources.for_each { path, _ => record_disk_path(path, mut seen, mut out) }
+    program.commonjs.bodies.for_each { path, _ => record_disk_path(path, mut seen, mut out) }
+    program.commonjs.created.for_each { _, target => record_disk_path(target.path, mut seen, mut out) }
+    out
+}
+
+pub struct BloodConfig {
+    config: ViteConfig = ViteConfig {},
+    files: Vec<str> = [],
+    inputs: Vec<str> = [],
+    error: str = "",
+}
+
+priv fn absolutize_files(root: str, move files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in move files {
+        if f.starts_with("/") { out.push(f) }
+        else { out.push(std.path.join(root, f)) }
+    }
+    out
+}
+
+pub fn load_blood_config(path: str, implicit: bool) -> BloodConfig needs { std.sys.Fs } {
+    let target = path.clone()
+    if implicit || try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false } {
+        let dir = if implicit { "." } else { path }
+        target = ""
+        for prefix in ["vitest.config.", "vite.config."] {
+            for ext in ["ts", "mts", "js", "mjs"] {
+                let candidate = if dir == "." { "$prefix$ext" } else { std.path.join(dir, "$prefix$ext") }
+                if try { std.sys.Fs.stat(candidate)?.kind == .File } catch { std.sys.IoError { .. } => false } {
+                    target = candidate
+                    break
+                }
+            }
+            if !target.is_empty() { break }
+        }
+        if target.is_empty() {
+            if !implicit { return BloodConfig { error: "Vitest configuration: No configuration file in $path" } }
+            let root = try { std.sys.Fs.resolve(".")? } catch {
+                std.sys.IoError { .. } => return BloodConfig { error: "Vitest configuration: Cannot resolve working directory" },
+            }
+            let cfg = ViteConfig { root, conditions: ["module", "node", "development"] }
+            let files = try { cfg.discover()? } catch { e => return BloodConfig { error: e.description() } }
+            return BloodConfig { files: absolutize_files(cfg.root, move files), config: cfg }
+        }
+    }
+    let cfg = try { vite_config(target)? } catch { e => return BloodConfig { error: e.description() } }
+    let files = try { cfg.discover()? } catch { e => return BloodConfig { error: e.description() } }
+    let resolved = try { std.sys.Fs.resolve(target)? } catch { std.sys.IoError { .. } => target }
+    BloodConfig { files: absolutize_files(cfg.root, move files), config: cfg, inputs: [resolved] }
+}
+
+pub fn try_vite_config(path: str) -> Option<ViteConfig> needs { std.sys.Fs } {
+    try { .Some(vite_config(path)?) } catch { Issue { .. } => .None }
+}
+
+pub fn run_file(path: str, options: TestOptions) -> FileReport needs { std.sys.Fs, std.sys.Clock } {
+    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha,
+        pngjs: options.pngjs, large: options.large }
+    let report = CaseFile {}
+    if options.report_cases { report.file = path.clone() }
+    let result = Results { files: 1 }
+    let program = try { load_entry(path, loader)? } catch {
+        e => {
+            result.failure(e.description())
+            return FileReport { failed: result.failed, errors: move result.errors, modules: [path.clone()] }
+        },
+    }
+    let modules = program_files(program)
+    let pending = try {
+        result.file(mut report, program, "", options.filter, options.cpu_count, options.mocha, options.bun, options.large, options.config)?
+    } catch {
+        e => { result.failure(e.description()); false },
+    }
+    FileReport {
+        passed: result.passed,
+        failed: result.failed,
+        skipped: result.skipped,
+        pending_only: pending,
+        errors: move result.errors,
+        logs: move result.logs,
+        cases: move report.tests,
+        modules,
+    }
+}
+
+priv fn safe_process_access(nodes: Vec<Node>) -> bool {
+    let uses = 0u64
+    let safe = 0u64
+    for n in nodes {
+        if n.op == "get" && n.text == "process" { return false }
+        if n.op == "id" && n.text == "process" { uses += 1 }
+        if n.op == "get" && nodes[n.children[0]].op == "id" && nodes[n.children[0]].text == "process" {
+            if n.text is "env" | "version" | "argv" | "execArgv" | "pid" | "ppid" | "cwd" | "platform" | "arch" {
+                safe += 1
+            } else { return false }
+        }
+    }
+    uses == safe
+}
+
 // Only decline before running module initializers. Once evaluation starts,
 // every error is final, even an unsupported operation in a callback.
-pub fn try_file(path: str, filter: str) -> Option<Results> needs { std.sys.Fs, std.sys.Clock } {
-    let program = try { load_file(path)? } catch { Issue { .. } => return .None }
+pub fn try_file(path: str, filter: str, options: TestOptions = TestOptions {}) -> Option<FileReport> needs { std.sys.Fs, std.sys.Clock } {
+    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha,
+        pngjs: options.pngjs, large: options.large }
+    let program = try { load_entry(path, loader)? } catch { Issue { .. } => return .None }
     if !ava_supported(program) || !mocks_supported(program) { return .None }
     // Bun and Jest mocks opt into the interpreter with --blood. The
     // hybrid preflight cannot yet determine their full dynamic method set.
     for module in program.modules {
         for imp in module.imports {
-            if imp.source == "bloodjs:png" { return .None }
+            if imp.source is "bloodjs:png" | "node:vm" | "vm" | "node:process" | "process" { return .None }
             if imp.source == "bun:test" && bun_api(imp.name) { return .None }
             if imp.source == "@jest/globals" && imp.name == "jest" { return .None }
         }
     }
+    if !safe_process_access(program.nodes) { return .None }
     for n in program.nodes {
-        if n.op is "dynamic_import" | "class" | "for_await" { return .None }
-        if n.op == "construct" && n.text == "custom" { return .None }
-        if n.op == "construct" && (program.nodes[n.children[0]].text is "Promise" | "Array") { return .None }
+        if n.op == "dynamic_import" { return .None }
+        if (n.op is "construct" | "call") && program.nodes[n.children[0]].op == "id" && program.nodes[n.children[0]].text == "Function" {
+            return .None
+        }
+        if n.op == "get" && (n.text is "setTimeout" | "setInterval" | "eval" | "revocable" |
+            "Function" | "fetch" | "WebAssembly" | "Bun" | "Deno" | "jest" | "window" | "document" | "HTMLElement" | "DOMParser") {
+            return .None
+        }
         if n.op != "id" { continue }
         match n.text {
-            "process" | "Bun" | "Deno" | "fetch" | "globalThis" | "Buffer" | "require" |
-            "module" | "exports" | "eval" | "jest" |
-            "setTimeout" | "setInterval" => return .None,
+            "Bun" | "Deno" | "fetch" | "require" | "module" | "exports" | "eval" | "jest" |
+            "setTimeout" | "setInterval" | "WebAssembly" | "window" | "document" | "HTMLElement" | "DOMParser" => return .None,
             _ => {},
         }
     }
     if date_unsupported(program.nodes) { return .None }
     if !json_static(program) { return .None }
+    let modules = program_files(program)
     let result = Results { files: 1 }
     let report = CaseFile {}
-    try { let _ = result.file(mut report, program, "", filter)? } catch { e => result.failure(e.description()) }
-    .Some(result)
+    if options.report_cases { report.file = path.clone() }
+    let pending = try {
+        result.file(mut report, program, "", filter, options.cpu_count, options.mocha, options.bun, options.large, options.config)?
+    } catch {
+        e => { result.failure(e.description()); false },
+    }
+    .Some(FileReport {
+        passed: result.passed,
+        failed: result.failed,
+        skipped: result.skipped,
+        pending_only: pending,
+        errors: move result.errors,
+        logs: move result.logs,
+        cases: move report.tests,
+        modules,
+    })
 }
 
 priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, options: TestOptions) -> bool needs { std.sys.Fs, std.sys.Clock } {

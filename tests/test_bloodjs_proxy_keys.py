@@ -284,8 +284,6 @@ class ProxyKeys(unittest.TestCase):
              "Reflect.set(p,'__proto__',{})", "Unsupported Reflect.set"),
             ("const p=new Proxy({x:1},{getOwnPropertyDescriptor(){return Object.getOwnPropertyDescriptor(p,'x');}});Object.keys(p)", "recursion limit"),
             ("const p=new Proxy({x:1},{getOwnPropertyDescriptor(){return {get enumerable(){return Object.hasOwn(p,'x');}};}});Object.keys(p)", "recursion limit"),
-            ("const h={};const p=new Proxy({},h);h.isExtensible=()=>true;Reflect.isExtensible(p)", "isExtensible"),
-            ("const h={};const p=new Proxy({},h);h.preventExtensions=()=>true;Object.preventExtensions(p)", "preventExtensions"),
         ):
             with self.subTest(source=source):
                 result = self.cli(ROOT / "bloodjs", "-e", "try{" + source + "}catch{console.log('hidden');}", status=1)

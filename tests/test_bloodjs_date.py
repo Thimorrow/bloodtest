@@ -145,12 +145,12 @@ class Dates(unittest.TestCase):
         for text in ("1", "Jan 1 2024", "2024-1-1", "2024/01/01", "20240101", " 2024-01-01", "2024-01-01 ",
                      "2024-01-01Z", "2024-01-01 10:00Z", "2024-01-01t10:00z", "2024-01-01T10Z", "2024-01-01T10:00+0530",
                      "2024-01-01T10:00:00.Z", "2024-01-01T10:00:00.0542228069Z", "+2024-01-01", "2024-", "2024-01-01T", "2024-01-01T10:00ZZ",
-                     "Thu, 01 Jan 1970 00:00:00 GMT"):
+                     "Thu, 01 Jan 1970 00:00:00"):
             with self.subTest(text=text):
                 self.rejects(f"new Date({json.dumps(text)})", "Unsupported date string")
         self.compare('console.log(new Date(0).toLocaleDateString("en-US", {timeZone:"UTC"}))', ["1/1/1970"])
         self.rejects('new Date(0).toLocaleDateString("en-US", {timeZone:"Europe/London"})', "Unsupported Intl timeZone")
-        for name in ("getHours", "getFullYear", "getTimezoneOffset", "toString", "toDateString", "setTime"):
+        for name in ("getYear", "setYear", "toTemporalInstant"):
             with self.subTest(name=name):
                 self.rejects(f"new Date(0).{name}()", f"Unsupported date method '{name}'")
 
@@ -178,7 +178,7 @@ class Dates(unittest.TestCase):
         ])
         for code in ("Date.parse(new Date(0))",
                      "new Date([])", "new Date({})", "const d = new Date(0); d.x = 1",
-                     "try { new Date(0).getHours() } catch { console.log('hidden') }"):
+                     "try { new Date(0).getYear() } catch { console.log('hidden') }"):
             with self.subTest(code=code):
                 self.rejects(code, "Unsupported")
         self.rejects("[new Date(0)].join()", "Expected primitive values")
@@ -216,12 +216,12 @@ class Dates(unittest.TestCase):
             expect(start).toBeGreaterThan(0);
             expect(new Date().getTime()).toBeGreaterThanOrEqual(start);
           });
-          test("local", () => expect(() => new Date().getHours()).toThrow());
+          test("local", () => expect(() => new Date(2024, 0)).toThrow());
         """
         r = self.run_tests("--blood", {"a.test.ts": code}, 1)
         self.assertEqual((r["engine"], r["passed"], r["failed"]), ("bloodjs", 2, 2), r)
         self.assertIn("2024-01-01T00:00:00.000Z toEqual 1970-01-01T00:00:00.000Z", r["errors"][0])
-        self.assertIn("no clock", r["errors"][1])
+        self.assertIn("Local date components", r["errors"][1])
 
     def test_hybrid_selects_before_running(self):
         def case(body):

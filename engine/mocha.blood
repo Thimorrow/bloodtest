@@ -23,6 +23,7 @@ struct Mocha {
 struct MochaSuite {
     handle: Value = Value {},
     ctx: Value = Value {},
+    title: str = "",
     prefix: str = "",
     pending: bool = false,
     only: bool = false,
@@ -40,6 +41,7 @@ struct MochaItem {
     handle: Value,
     callback: Value,
     name: str,
+    title: str = "",
     pending: bool = false,
     only: bool = false,
 }
@@ -152,7 +154,7 @@ priv fn Machine.mocha_suite(mut vm: Machine, title: str, skip: bool, only: bool,
     ctx.scope = vm.mocha.parents.len()
     let pending = skip || vm.mocha.group.pending
     let handle = vm.mocha_handle(title, "suite", ctx, pending, line)?
-    MochaSuite { handle, ctx, prefix, pending, only }
+    MochaSuite { handle, ctx, title: title.clone(), prefix, pending, only }
 }
 
 // A child's context inherits live fields from its parent. Writes always
@@ -356,7 +358,7 @@ fn Machine.mocha_call(mut vm: Machine, p: Program, target: Value, args: Vec<Valu
     }
     let handle = vm.mocha_handle(display, if body { "test" } else { "hook" }, ctx, pending, line)?
     if !pending { vm.heap[handle.index].set_field("fn", callback.clone()) }
-    let item = MochaItem { handle: handle.clone(), callback, name: label, pending, only }
+    let item = MochaItem { handle: handle.clone(), callback, name: label, title, pending, only }
     if body {
         if only { vm.mocha.group.direct_only = true; vm.mocha.group.focus = true }
         vm.mocha.group.tests.push(item)
@@ -373,12 +375,20 @@ fn Machine.mocha_call(mut vm: Machine, p: Program, target: Value, args: Vec<Valu
 
 // Determine exclusivity before applying a name filter. A direct test.only
 // outranks every nested suite. Count filtered cases using Bloodtest's policy.
-priv fn MochaSuite.select(mut s: MochaSuite, filter: str, mut r: Results) -> u64 {
+priv fn MochaSuite.select(mut s: MochaSuite, filter: str, mut r: Results, mut vm: Machine) -> u64 {
+    let pushed = vm.report_cases && !s.title.is_empty()
+    if pushed { vm.report_titles.push(s.title.clone()) }
+    defer { if pushed { vm.report_titles.truncate(vm.report_titles.len() - 1) } }
     let count = 0u64
     let tests = std.mem.take(mut s.tests)
     for item in move tests {
         if s.focus && !item.only { continue }
         if !filter.is_empty() && !item.name.contains(filter) && !item.name.replace(" > ", " ").contains(filter) {
+            if vm.report_cases {
+                let titles = vm.report_titles.clone()
+                titles.push(item.title.clone())
+                vm.case_results.push(CaseResult { titles: move titles, status: "skipped" })
+            }
             r.skipped += 1
             continue
         }
@@ -388,7 +398,7 @@ priv fn MochaSuite.select(mut s: MochaSuite, filter: str, mut r: Results) -> u64
     let children = std.mem.take(mut s.children)
     for child in move children {
         if s.direct_only || (s.focus && !child.only && !child.focus) { continue }
-        let found = child.select(filter, mut r)
+        let found = child.select(filter, mut r, mut vm)
         if found > 0 { s.children.push(child); count += found }
     }
     count
@@ -474,10 +484,32 @@ priv struct MochaHooks {
     teardown: view Vec<MochaItem>,
 }
 
+priv fn TestRun.mocha_record(mut run: TestRun, title: str, status: str) {
+    if !run.vm.report_cases { return }
+    let titles = run.vm.report_titles.clone()
+    titles.push(title.clone())
+    run.vm.case_results.push(CaseResult { titles: move titles, status: status.clone() })
+}
+
+priv fn TestRun.mocha_skip_suite(mut run: TestRun, group: MochaSuite, mut r: Results) {
+    for i in 0..group.tests.len() {
+        run.mocha_record(group.tests[i].title, "skipped")
+        r.skipped += 1
+    }
+    for i in 0..group.children.len() {
+        let title = group.children[i].title.clone()
+        let pushed = run.vm.report_cases && !title.is_empty()
+        if pushed { run.vm.report_titles.push(title) }
+        run.mocha_skip_suite(group.children[i], mut r)
+        if pushed { run.vm.report_titles.truncate(run.vm.report_titles.len() - 1) }
+    }
+}
+
 priv fn TestRun.mocha_test(mut run: TestRun, mut r: Results, current: MochaItem, chain: Vec<MochaHooks>) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     let handle = current.handle.clone()
     if current.pending {
         run.vm.heap[handle.index].set_field("state", string("pending"))
+        run.mocha_record(current.title.clone(), "skipped")
         r.skipped += 1
         return std.u64.MAX
     }
@@ -493,16 +525,17 @@ priv fn TestRun.mocha_test(mut run: TestRun, mut r: Results, current: MochaItem,
             let status = run.mocha_hooks(mut r, level.setup, level.ctx, handle, "beforeEach", current.name)
             if status == .Passed { continue }
             last = i + 1
-            if status == .Skipped { skipped = true } else { stop = i }
+            if status == .Skipped { skipped = true } else { stop = i; run.mocha_record(current.title, "failed") }
             break
         }
         if !skipped && stop == std.u64.MAX {
             try {
-                let active = MochaItem { handle: handle.clone(), callback: current.callback.clone(), name: current.name.clone() }
+                let active = MochaItem { handle: handle.clone(), callback: current.callback.clone(), name: current.name.clone(), title: current.title.clone() }
                 let status = run.mocha_invoke(active, chain[chain.len() - 1].ctx, Value {})?
                 skipped = status == .Skipped
                 if !skipped {
                     run.vm.heap[handle.index].set_field("state", string("passed"))
+                    run.mocha_record(current.title, "passed")
                     r.passed += 1
                 }
             } catch {
@@ -513,6 +546,7 @@ priv fn TestRun.mocha_test(mut run: TestRun, mut r: Results, current: MochaItem,
                     if e.thrown && attempt.to_f64() < limit { retry = true }
                     else {
                         run.vm.heap[handle.index].set_field("state", string("failed"))
+                        run.mocha_record(current.title, "failed")
                         r.failed += 1
                         run.diagnostic(mut r, "${run.prefix}${current.name}: ${e.description()}")
                     }
@@ -522,6 +556,7 @@ priv fn TestRun.mocha_test(mut run: TestRun, mut r: Results, current: MochaItem,
         if skipped {
             run.vm.heap[handle.index].set_field("pending", boolean(true))
             run.vm.heap[handle.index].set_field("state", string("pending"))
+            run.mocha_record(current.title, "skipped")
             r.skipped += 1
         }
         for i in 0..last {
@@ -529,7 +564,10 @@ priv fn TestRun.mocha_test(mut run: TestRun, mut r: Results, current: MochaItem,
             let level = chain[at]
             if run.mocha_hooks(mut r, level.teardown, level.ctx, handle, "afterEach", current.name) == .Failed { stop = at }
         }
-        if !retry || stop != std.u64.MAX { return stop }
+        if !retry || stop != std.u64.MAX {
+            if retry { run.mocha_record(current.title, "failed") }
+            return stop
+        }
         // A retry gets a distinct test object and shares its suite context.
         // Preserve the original handle for retriedTest() and saved references.
         handle = try { run.vm.mocha_retry(current.handle, handle)? } catch {
@@ -559,6 +597,9 @@ priv fn Machine.mocha_retry(mut vm: Machine, original: Value, old: Value) -> Val
 }
 
 priv fn TestRun.mocha_group(mut run: TestRun, mut r: Results, group: MochaSuite, parents: Vec<MochaHooks>) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let pushed = run.vm.report_cases && !group.title.is_empty()
+    if pushed { run.vm.report_titles.push(group.title.clone()) }
+    defer { if pushed { run.vm.report_titles.truncate(run.vm.report_titles.len() - 1) } }
     let chain: Vec<MochaHooks> = []
     for item in parents { chain.push(MochaHooks { ctx: item.ctx, setup: item.setup, teardown: item.teardown }) }
     chain.push(MochaHooks { ctx: group.ctx, setup: group.setup, teardown: group.teardown })
@@ -571,7 +612,7 @@ priv fn TestRun.mocha_group(mut run: TestRun, mut r: Results, group: MochaSuite,
     let status = if group.pending { MochaResult.Skipped } else { run.mocha_hooks(mut r, group.before, group.ctx, first, "before", label) }
     if status == .Failed { return std.u64.MAX }
     if status == .Skipped {
-        r.skipped += group.mocha_count()
+        run.mocha_skip_suite(group, mut r)
         return std.u64.MAX
     }
     for i in 0..group.tests.len() {
@@ -602,7 +643,7 @@ fn TestRun.mocha_execute(mut run: TestRun, mut r: Results) needs { std.sys.Fs, s
     }
     let root = std.mem.replace(mut run.vm.mocha.group, MochaSuite {})
     if root.mocha_count() == 0 { r.failure("${run.prefix}No tests registered"); return }
-    if root.select(run.vm.filter, mut r) > 0 {
+    if root.select(run.vm.filter, mut r, mut run.vm) > 0 {
         let _ = run.mocha_group(mut r, root, [])
         run.mocha_drain(mut r)
     }

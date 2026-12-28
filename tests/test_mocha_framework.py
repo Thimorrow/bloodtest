@@ -66,7 +66,7 @@ class FrameworkSelection(unittest.TestCase):
             ("--framework=mocha", "--framework", "mocha"),
             ("--framework", "mocha", "--config", "vitest.config.js"),
         ] + [("--framework=mocha", flag) for flag in (
-            "--project", "--hybrid", "--hot", "--parallel", "--no-isolate",
+            "--project", "--hot", "--parallel", "--no-isolate",
         )]:
             with self.subTest(args=args):
                 self.cli(*args, status=2)

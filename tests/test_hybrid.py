@@ -61,13 +61,12 @@ class Hybrid(unittest.TestCase):
     def test_dependency_changes_engine_before_execution(self):
         dep = self.root / "lib.ts"
         self.js.write_text('import {n} from "./lib"; test("plain", () => expect(n).toBe(5));')
-        self.jsc.write_text('import {basename} from "node:path"; test("path", () => { '
-                            'expect(basename("/a/b")).toBe("b"); expect(process.env.NODE_ENV).toBe("test"); });')
+        self.jsc.write_text('test("eval", () => { expect(eval("2 + 3")).toBe(5); });')
         dep.write_text("export const n: number = 5;")
         r = self.report(2, 0)
         self.assertEqual(r["bloodjs_files"], [str(self.js)])
         self.assertEqual(r["jsc_files"], [str(self.jsc)])
-        dep.write_text("class Foo { static n = 6; } export const n = Foo.n;")
+        dep.write_text('export const n = eval("6");')
         r = self.report(1, 1, "--serial")
         self.assertEqual(r["jsc_files"], [str(self.js), str(self.jsc)])
         self.assertIn("plain", r["errors"][0])
@@ -77,9 +76,37 @@ class Hybrid(unittest.TestCase):
         self.assertIn("BloodJS  " + str(self.js), output)
         self.assertIn("JavaScriptCore  " + str(self.jsc), output)
 
+    def test_modern_bloodjs_features_stay_on_bloodjs(self):
+        self.js.write_text("""
+            import {basename} from "node:path";
+            class Box {
+                #v: number;
+                constructor(v: number) { this.#v = v; }
+                get value() { return this.#v; }
+            }
+            async function* seq() { yield 1; yield 2; }
+            test("classes, Buffer, process.env, Array, Promise, for-await", async () => {
+                const box = new Box(42);
+                expect(box.value).toBe(42);
+                expect(basename("/a/b")).toBe("b");
+                expect(process.env.NODE_ENV).toBe("test");
+                expect(Buffer.from("hi").toString("hex")).toBe("6869");
+                expect(new Array(3).fill(1)).toEqual([1, 1, 1]);
+                const resolved = await new Promise(resolve => resolve(7));
+                expect(resolved).toBe(7);
+                let sum = 0;
+                for await (const x of seq()) sum += x;
+                expect(sum).toBe(3);
+            });
+        """)
+        r = self.report(1, 0)
+        self.assertEqual(r["bloodjs_files"], [str(self.js)])
+        self.assertNotIn("jsc_files", r)
+        self.assertEqual(r["compiled"], 0)
+
     def test_filter_applies_to_the_combined_result(self):
         self.js.write_text('test("math", () => expect(1).toBe(1))')
-        self.jsc.write_text('test("env", () => expect(process.env.NODE_ENV).toBe("test"))')
+        self.jsc.write_text('test("env", () => expect(eval("1 + 1")).toBe(2))')
         for name in ("env", "math"):
             r = self.report(1, 0, "-t", name)
             self.assertEqual(r["skipped"], 1, r)
@@ -99,7 +126,7 @@ class Hybrid(unittest.TestCase):
 
     def test_batch_compiles_only_declined_files_and_shares_inputs(self):
         dep = self.root / "shared.ts"
-        dep.write_text("export class State { static n = 1 }")
+        dep.write_text('export const State = { n: eval("1") }')
         self.js.write_text('test("jit-free", () => { console.log("one"); expect(1).toBe(2); })')
         native = [self.root / f"case{i}.test.ts" for i in range(6)]
         for i, path in enumerate(native):
@@ -111,7 +138,7 @@ class Hybrid(unittest.TestCase):
         self.assertEqual(r["jsc_files"], [str(p) for p in native])
         self.assertEqual(r["logs"], [f"{self.js} > one"])
         self.assertIn("jit-free", r["errors"][0])
-        dep.write_text("export class State { static n = 2 }")
+        dep.write_text('export const State = { n: eval("2") }')
         r = self.report(0, 7)
         self.assertEqual(r["logs"], [f"{self.js} > one"])
         self.assertEqual(r["compiled"], 7)
@@ -126,8 +153,8 @@ class Hybrid(unittest.TestCase):
         self.assertIn("Cannot read", self.report(0, 1, "missing.ts")["errors"][0])
 
     def test_conflicting_flags(self):
-        for flag in ("--native", "--blood", "--watch", "--project", "--parallel",
-                     "--stdin", "--hot", "--no-isolate"):
+        for flag in ("--native", "--blood", "--project", "--parallel",
+                     "--hot", "--no-isolate"):
             with self.subTest(flag=flag):
                 self.assertIn("--hybrid", self.cli(flag, status=2).stderr)
 

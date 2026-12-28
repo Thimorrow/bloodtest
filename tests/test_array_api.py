@@ -286,7 +286,7 @@ class ArrayAPI(unittest.TestCase):
         """
         blood.write_text(supported, encoding="utf-8")
         native.write_text("""
-            test("native environment", () => expect(process.env.NODE_ENV).toBe("test"));
+            test("native environment", () => expect(eval("1 + 1")).toBe(2));
         """, encoding="utf-8")
         for failures, source in [
             (0, supported),

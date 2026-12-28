@@ -85,8 +85,9 @@ class ProtoBuiltinsOps(unittest.TestCase):
                 try { Date.prototype[m].call({}); console.log("miss"); } catch (e) { console.log(e.name); }
             }
         """)
-        self.assert_rejected("Date.prototype.getHours.call(new Date(0))", "Unsupported date method 'getHours'")
-        self.assert_rejected("Date.prototype.setTime.call(new Date(0), 1)", "Unsupported date method 'setTime'")
+        # The local methods use UTC in BloodJS, whatever the host time zone.
+        p = self.cli(BLOODJS, "-e", "console.log(Date.prototype.getHours.call(new Date(0)), Date.prototype.setTime.call(new Date(0), 1))")
+        self.assertEqual(p.stdout, "0 1\n")
 
     def test_string_prototype_methods_and_borrow(self):
         self.assert_matches_node("""
@@ -332,10 +333,9 @@ class ProtoBuiltinsOps(unittest.TestCase):
                 try { fn(); console.log("miss"); } catch (e) { console.log(e.name); }
             }
         """)
-        # Date prefers string coercion in + (UTC in BloodJS), while local toString() remains rejected.
-        self.assert_rejected("new Date(0).toString()", "Unsupported date method 'toString'")
-        p = self.cli(BLOODJS, "-e", "console.log(new Date(0) + 1)")
-        self.assertEqual(p.stdout, "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)1\n")
+        # Date prefers string coercion in +, with the text of toString() (UTC in BloodJS).
+        p = self.cli(BLOODJS, "-e", "const d = new Date(0); console.log(d + 1); console.log(d.toString() + 1)")
+        self.assertEqual(p.stdout, "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)1\n" * 2)
 
 
 if __name__ == "__main__":

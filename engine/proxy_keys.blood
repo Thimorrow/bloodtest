@@ -2,7 +2,7 @@ namespace bloodjs
 
 // A sealed or merely non-extensible target still has its own descriptors.
 // The latter can have configurable keys, which ownKeys must also report.
-fn Machine.proxy_extensibility(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.proxy_extensibility(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let base = if args.is_empty() { Value {} } else { args[0].clone() }
     let query = name.ends_with("isExtensible")
     if !base.object_like() { return if query { boolean(false) } else { base } }
@@ -10,12 +10,14 @@ fn Machine.proxy_extensibility(mut vm: Machine, p: Program, name: str, args: Vec
         if query { return boolean(false) }
         return if name == "Reflect.preventExtensions" { boolean(true) } else { base }
     }
-    let index = if base.kind == Kind.Proxy {
-        let handler = vm.heap[base.index].items[1].index
-        let key = if query { "isExtensible" } else { "preventExtensions" }
-        if vm.lookup_property(handler, key, line)?.is_some() { fail Issue { line, message: "Unsupported Proxy trap '$key'" } }
-        base.scope
-    } else if base.kind == Kind.Function { vm.function_object(p, base, line)? }
+    if base.kind == Kind.Proxy {
+        if query { return boolean(vm.proxy_extensible(p, base, line)?) }
+        let done = vm.proxy_prevent(p, base, line)?
+        if name == "Reflect.preventExtensions" { return boolean(done) }
+        if !done { fail vm.node_error(line, "", "'preventExtensions' on proxy: trap returned falsish")? }
+        return base
+    }
+    let index = if base.kind == Kind.Function { vm.function_object(p, base, line)? }
     else if base.kind is .Array | .Class | .Map | .Set | .Pattern { base.index }
     else if base.kind == Kind.Object && (base.text.is_empty() || base.text == "accessor" || base.instance()) { base.index }
     else { fail Issue { line, message: "Unsupported target for $name" } }
@@ -32,14 +34,14 @@ fn Machine.proxy_keys(mut vm: Machine, p: Program, proxy: Value, line: u64) -> V
     vm.depth += step
     defer { vm.depth -= step }
     vm.tick(line)?
-    let handler = vm.heap[proxy.index].items[1].clone()
-    let target = vm.heap[proxy.index].items[0].clone()
+    let (target, handler) = vm.proxy_slots(proxy, "ownKeys", line)?
     let trap = vm.proxy_trap(p, handler, "ownKeys", line)?
     if trap.nullish() {
+        if target.kind == Kind.Proxy { return vm.proxy_keys(p, target, line)? }
         let keys = vm.descriptor_api(p, "Reflect.ownKeys", [target], line)?
         return std.mem.take(mut vm.heap[keys.index].items)
     }
-    let list = vm.call(p, trap, [target], line, false, handler)?
+    let list = vm.call(p, trap, [target.clone()], line, false, handler)?
     if !list.object_like() { fail vm.node_error(line, "", "Proxy ownKeys must return an object")? }
     if !(list.kind is .Array | .Object | .Function | .Proxy | .Bytes) {
         fail Issue { line, message: "Unsupported Proxy ownKeys result object" }
@@ -66,6 +68,10 @@ fn Machine.proxy_keys(mut vm: Machine, p: Program, proxy: Value, line: u64) -> V
 
     // The trap and even the result's indexed getters may mutate the target.
     // Check the final set, before any filtering by key type or enumerability.
+    if target.kind is .Array | .Proxy {
+        vm.check_target_keys(p, target, seen, line)?
+        return keys
+    }
     let target_record = vm.heap[proxy.scope]
     vm.spend_steps(target_record.properties.len(), line)?
     for prop in target_record.properties {
@@ -77,6 +83,47 @@ fn Machine.proxy_keys(mut vm: Machine, p: Program, proxy: Value, line: u64) -> V
         fail vm.node_error(line, "", "Proxy ownKeys added keys to a non-extensible target")?
     }
     keys
+}
+
+// Array elements and length, and the keys of another proxy, are not in a
+// property list. Require the same set of names from them.
+priv fn Machine.check_target_keys(mut vm: Machine, p: Program, target: Value, seen: Set<str>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let extensible = vm.target_extensible(p, target, target.index, line)?
+    let required: Vec<str> = []
+    let total = 0u64
+    if target.kind == Kind.Proxy {
+        for item in vm.proxy_keys(p, target, line)? {
+            let key = item.property_key(line)?
+            total += 1
+            let fixed = if vm.proxy_descriptor(p, target, key, line)? is .Some(prop) { !prop.configurable } else { false }
+            if fixed || !extensible { required.push(key) }
+        }
+    } else {
+        required.push("length")
+        total = 1 + vm.heap[target.index].properties.len()
+        vm.spend_steps(total + vm.heap[target.index].items.len(), line)?
+        for prop in vm.heap[target.index].properties {
+            if !prop.configurable || !extensible { required.push(prop.name.clone()) }
+        }
+        if !extensible {
+            for i in 0..vm.heap[target.index].items.len() {
+                if vm.heap[target.index].items[i].hole() { continue }
+                vm.charge(32, line)?
+                total += 1
+                required.push("$i")
+            }
+        } else if vm.element_rules(target.index) is .Some(rules) {
+            for prop in vm.heap[rules].properties {
+                if !prop.configurable { required.push(prop.name.clone()) }
+            }
+        }
+    }
+    for key in required {
+        if !seen.contains(key) { fail vm.node_error(line, "", "Proxy ownKeys omitted a required key")? }
+    }
+    if !extensible && seen.len() != total {
+        fail vm.node_error(line, "", "Proxy ownKeys added keys to a non-extensible target")?
+    }
 }
 
 // Read descriptor fields in ToPropertyDescriptor order. Missing fields are
@@ -129,22 +176,19 @@ fn Machine.proxy_descriptor(mut vm: Machine, p: Program, proxy: Value, key: str,
     vm.depth += step
     defer { vm.depth -= step }
     vm.tick(line)?
-    let handler = vm.heap[proxy.index].items[1].clone()
+    let (target, handler) = vm.proxy_slots(proxy, "getOwnPropertyDescriptor", line)?
     let trap = vm.proxy_trap(p, handler, "getOwnPropertyDescriptor", line)?
     let result = Value {}
     if !trap.nullish() {
-        let target = vm.heap[proxy.index].items[0].clone()
-        result = vm.call(p, trap, [target, vm.trap_key(key, line)?], line, false, handler)?
+        result = vm.call(p, trap, [target.clone(), vm.trap_key(key, line)?], line, false, handler)?
         if result.kind != Kind.Undefined && !result.object_like() {
             fail vm.node_error(line, "", "Invalid Proxy getOwnPropertyDescriptor result")?
         }
     }
     // Snapshot after the trap call but before descriptor field getters run.
-    let current: Option<Property> = if vm.heap[proxy.scope].property(key) is .Some(i) {
-        .Some(vm.heap[proxy.scope].properties[i].clone())
-    } else { .None }
+    let current = vm.target_property(p, target, proxy.scope, key, line)?
     if trap.nullish() { return current }
-    let extensible = vm.heap[proxy.scope].extensible
+    let extensible = vm.target_extensible(p, target, proxy.scope, line)?
     if result.kind == Kind.Undefined {
         if current is .Some(old) && (!old.configurable || !extensible) {
             fail vm.node_error(line, "", "Proxy getOwnPropertyDescriptor hid a protected key")?

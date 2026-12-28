@@ -25,6 +25,8 @@ import (
 
 // See Options in main.blood.
 type selectionOptions struct {
+	Blood        bool
+	Hybrid       bool
 	Related      []string
 	Changed      bool
 	LastFailed   bool `json:"last_failed"`
@@ -600,7 +602,13 @@ type runRecord struct {
 // outcomes when files share a VM group.
 func failureKey(root string, o selectionOptions, configShared bool) string {
 	shared := o.Shared || configShared
-	key, _ := json.Marshal([]any{failureVersion, root, o.Framework, o.Config, configTarget.path, o.Mode, shared, shared && o.Serial})
+	parts := []any{failureVersion, root, o.Framework, o.Config, configTarget.path, o.Mode, shared, shared && o.Serial}
+	if o.Blood {
+		parts = append(parts, "bloodjs")
+	} else if o.Hybrid {
+		parts = append(parts, "hybrid")
+	}
+	key, _ := json.Marshal(parts)
 	return fmt.Sprintf("%x", sha256.Sum256(key))
 }
 
