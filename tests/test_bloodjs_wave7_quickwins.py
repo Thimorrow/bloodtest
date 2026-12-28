@@ -297,6 +297,45 @@ class Wave7QuickWins(unittest.TestCase):
         if NODE:
             self.assertEqual(json.loads(self.run_js(NODE, script)), out)
 
+    def test_iterator_own_properties_optional_return_and_ava_aggregate_error(self):
+        script = self.write("iter_override.mjs", """
+            async function* gen() { yield 1; yield 2; }
+            const g = gen();
+            const origReturn = g.return;
+            let closed = false;
+            g.return = (v) => { closed = true; return origReturn.call(g, v); };
+            const first = await g.next();
+            const ret = await g.return("done");
+            const arrIter = [10, 20][Symbol.iterator]();
+            const optRet = arrIter.return?.();
+            const nextFn = arrIter.next;
+            const item = nextFn.call(arrIter);
+            console.log(JSON.stringify([first.value, closed, ret, optRet === undefined, item.value]));
+        """)
+        out = json.loads(self.run_js(BLOODJS, script))
+        self.assertEqual(out, [1, True, {"value": "done", "done": True}, True, 10])
+        if NODE:
+            self.assertEqual(json.loads(self.run_js(NODE, script)), out)
+
+        case = self.write("ava_agg.test.js", """
+            import test from "ava";
+            test("AVA instanceOf AggregateError and t.timeout", t => {
+                t.timeout(1000);
+                t.throws(() => { throw new AggregateError([new Error("a")], "boom"); }, { instanceOf: AggregateError });
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
 
 if __name__ == "__main__":
     unittest.main()
