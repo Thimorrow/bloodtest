@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -215,8 +216,101 @@ func (w *moduleRequireWalker) record(arg *js.Arg, allowRewrite bool) {
 	}
 }
 
+func (w *moduleRequireWalker) walkBranch(nodes ...js.INode) {
+	saved := maps.Clone(w.aliases)
+	for _, node := range nodes {
+		if node != nil {
+			js.Walk(w, node)
+		}
+	}
+	w.aliases = saved
+}
+
 func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 	switch node := n.(type) {
+	case *js.FuncDecl:
+		w.walkBranch(&node.Params, &node.Body)
+		return nil
+	case *js.ArrowFunc:
+		w.walkBranch(&node.Params, &node.Body)
+		return nil
+	case *js.MethodDecl:
+		js.Walk(w, &node.Name)
+		w.walkBranch(&node.Params, &node.Body)
+		return nil
+	case *js.IfStmt:
+		if node.Cond != nil {
+			js.Walk(w, node.Cond)
+		}
+		w.walkBranch(node.Body)
+		w.walkBranch(node.Else)
+		return nil
+	case *js.SwitchStmt:
+		if node.Init != nil {
+			js.Walk(w, node.Init)
+		}
+		for i := range node.List {
+			w.walkBranch(&node.List[i])
+		}
+		return nil
+	case *js.TryStmt:
+		w.walkBranch(node.Body)
+		if node.Catch != nil {
+			w.walkBranch(node.Catch)
+		}
+		if node.Finally != nil {
+			js.Walk(w, node.Finally)
+		}
+		return nil
+	case *js.WhileStmt:
+		w.walkBranch(node.Cond, node.Body)
+		return nil
+	case *js.DoWhileStmt:
+		w.walkBranch(node.Body, node.Cond)
+		return nil
+	case *js.ForStmt:
+		if node.Init != nil {
+			js.Walk(w, node.Init)
+		}
+		w.walkBranch(node.Cond, node.Body, node.Post)
+		return nil
+	case *js.ForInStmt:
+		if node.Value != nil {
+			js.Walk(w, node.Value)
+		}
+		saved := maps.Clone(w.aliases)
+		markTargetBindings(node.Init, w.aliases, false)
+		if node.Body != nil {
+			js.Walk(w, node.Body)
+		}
+		w.aliases = saved
+		return nil
+	case *js.ForOfStmt:
+		if node.Value != nil {
+			js.Walk(w, node.Value)
+		}
+		saved := maps.Clone(w.aliases)
+		markTargetBindings(node.Init, w.aliases, false)
+		if node.Body != nil {
+			js.Walk(w, node.Body)
+		}
+		w.aliases = saved
+		return nil
+	case *js.CondExpr:
+		if node.Cond != nil {
+			js.Walk(w, node.Cond)
+		}
+		w.walkBranch(node.X)
+		w.walkBranch(node.Y)
+		return nil
+	case *js.BinaryExpr:
+		if node.Op == js.AndToken || node.Op == js.OrToken || node.Op == js.NullishToken {
+			if node.X != nil {
+				js.Walk(w, node.X)
+			}
+			w.walkBranch(node.Y)
+			return nil
+		}
 	case *js.VarDecl:
 		for _, item := range node.List {
 			if id, ok := item.Binding.(*js.Var); ok {
@@ -230,10 +324,6 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 				markTargetBindings(item.Binding, w.aliases, false)
 			}
 		}
-	case *js.ForInStmt:
-		markTargetBindings(node.Init, w.aliases, false)
-	case *js.ForOfStmt:
-		markTargetBindings(node.Init, w.aliases, false)
 	case *js.CallExpr:
 		if node.Optional || len(node.Args.List) == 0 {
 			return w
@@ -267,6 +357,9 @@ func (w *moduleRequireWalker) Exit(n js.INode) {
 	switch node := n.(type) {
 	case *js.BinaryExpr:
 		if isAssignOp(node.Op) {
+			if node.Op == js.OrEqToken || node.Op == js.NullishEqToken || node.Op == js.AndEqToken {
+				return
+			}
 			if id, ok := node.X.(*js.Var); ok && node.Op == js.EqToken && isModuleRequireExpr(node.Y) {
 				w.aliases[jsBinding(id)] = true
 			} else {

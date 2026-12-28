@@ -70,6 +70,8 @@ class XRayCompatFixes(unittest.TestCase):
             (root / "dep.js").write_text("module.exports = { answer: 7 };\n")
             (root / "dep2.js").write_text("module.exports = { answer: 9 };\n")
             (root / "dep3.js").write_text("module.exports = { answer: 11 };\n")
+            (root / "dep4.js").write_text("module.exports = { answer: 13 };\n")
+            (root / "dep5.js").write_text("module.exports = { answer: 17 };\n")
             (root / "invalid-fixture.js").write_text("const = ;\n")
             (root / "mapped").mkdir()
             (root / "mapped" / "helper.js").write_text("module.exports = { tag: 'mapped-ok' };\n")
@@ -84,15 +86,21 @@ class XRayCompatFixes(unittest.TestCase):
                 "let reassigned = module.require;\n"
                 "const beforeReassign = reassigned('./dep3');\n"
                 "reassigned = (x) => x;\n"
+                "let fnScoped = module.require;\n"
+                "export function resetUnused() { fnScoped = (x) => x; return fnScoped('./invalid-fixture.js'); }\n"
+                "export function loadAfterUnusedReset() { return fnScoped('./dep4').answer; }\n"
+                "let loopReq = module.require;\n"
+                "let loopVal = 0;\n"
+                "for (loopReq of [loopReq('./dep5')]) { loopVal = loopReq.answer; }\n"
                 "export function readVal() {\n"
-                "  return [dep.answer, dep2.answer, beforeReassign.answer, mapped.tag, fs.readFileSync('x'), reassigned('@app/helper'), reassigned('./invalid-fixture.js')].join(':');\n"
+                "  return [dep.answer, dep2.answer, beforeReassign.answer, loadAfterUnusedReset(), loopVal, mapped.tag, fs.readFileSync('x'), reassigned('@app/helper'), reassigned('./invalid-fixture.js')].join(':');\n"
                 "}\n"
             )
             (root / "loader.test.js").write_text(
                 "import { readVal } from './loader';\n"
                 "jest.mock('fs', () => ({ readFileSync: jest.fn(() => 'mocked') }));\n"
-                "test('module.require alias respects moduleNameMapper, property writes, and pre/post reassignment calls', () => {\n"
-                "  expect(readVal()).toBe('7:9:11:mapped-ok:mocked:@app/helper:./invalid-fixture.js');\n"
+                "test('module.require alias respects moduleNameMapper, property writes, branches, loops, and reassignment', () => {\n"
+                "  expect(readVal()).toBe('7:9:11:13:17:mapped-ok:mocked:@app/helper:./invalid-fixture.js');\n"
                 "});\n"
             )
             code, rep = self.run_bt(root, "--native", "--framework", "jest", "--json")
