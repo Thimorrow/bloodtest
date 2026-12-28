@@ -82,6 +82,36 @@ class SetMethods(unittest.TestCase):
             console.log(JSON.stringify(errs));
         """)
 
+    def test_short_circuit_closes_set_like_iterator(self):
+        self.compare("""
+            const log = [];
+            function makeLike(first) {
+                return {
+                    size: 1,
+                    has() { return false; },
+                    keys() {
+                        let step = 0;
+                        return {
+                            next() {
+                                step += 1;
+                                log.push("next:" + step);
+                                if (step === 1) return { value: first, done: false };
+                                throw new Error("should not read past decisive key");
+                            },
+                            return() {
+                                log.push("return");
+                                return { value: undefined, done: true };
+                            },
+                        };
+                    },
+                };
+            }
+            const s = new Set([1, 2]);
+            const sup = s.isSupersetOf(makeLike(99));
+            const disj = s.isDisjointFrom(makeLike(2));
+            console.log(JSON.stringify({ sup, disj, log }));
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()

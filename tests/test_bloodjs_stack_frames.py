@@ -519,6 +519,27 @@ test("intentional failure", () => { assert.match(new Error("x").stack, /intentio
         report = json.loads(self.execute(ROOT / "bloodjs", "--test", "--json", path, code=1))
         self.assertEqual([report["passed"], report["failed"]], [0, 1], report)
 
+    def test_stack_descriptors_run_prepare_stack_trace(self):
+        self.check("""
+class SubError extends Error {}
+let calls = 0;
+Error.prepareStackTrace = (err, sites) => {
+    calls += 1;
+    return `prepared:${calls}:${err.message}:${sites.length > 0}`;
+};
+const e1 = new Error("one");
+const d1 = Object.getOwnPropertyDescriptor(e1, "stack");
+const e2 = new Error("two");
+const d2 = Reflect.getOwnPropertyDescriptor(e2, "stack");
+const e3 = new Error("three");
+const d3 = Object.getOwnPropertyDescriptors(e3).stack;
+const e4 = new SubError("four");
+const d4 = Object.getOwnPropertyDescriptor(e4, "stack");
+const e5 = new SubError("five");
+const d5 = Object.getOwnPropertyDescriptors(e5).stack;
+console.log(JSON.stringify([d1.value, d2.value, d3.value, d4.value, d5.value, calls]));
+""", '["prepared:1:one:true","prepared:2:two:true","prepared:3:three:true","prepared:4:four:true","prepared:5:five:true",5]', node=False)
+
 
 if __name__ == "__main__":
     unittest.main()

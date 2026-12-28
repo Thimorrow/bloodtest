@@ -303,6 +303,73 @@ class BloodJSCliParity(unittest.TestCase):
             finally:
                 proc.stdout.close()
 
+    def test_blood_watch_detects_shadowing_import_and_package_exports(self):
+        from time import monotonic
+        self.write("dep.js", "export const v = 'js';")
+        self.write("node_modules/pkg/a.js", "export const p = 'a';")
+        self.write("node_modules/pkg/b.js", "export const p = 'b';")
+        pkg_json = self.write("node_modules/pkg/package.json", json.dumps({
+            "name": "pkg",
+            "type": "module",
+            "exports": {".": "./a.js"},
+        }))
+        self.write("watch.test.ts", """
+            import { test, expect } from "vitest";
+            import { v } from "./dep";
+            import { p } from "pkg";
+            test("resolved", () => { expect(v).toBe("js"); expect(p).toBe("a"); });
+        """)
+        proc = subprocess.Popen(
+            [str(BIN), "--blood", "--watch", "--json", "."],
+            cwd=self.root,
+            env=self.env(no_cache=True),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+        )
+        pending = b""
+        try:
+            def next_report():
+                nonlocal pending
+                end = monotonic() + 5
+                while b"\n" not in pending:
+                    left = end - monotonic()
+                    if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                        self.fail("timed out waiting for watch report")
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        self.fail(f"watcher exited with status {proc.poll()}")
+                    pending += chunk
+                line, _, pending = pending.partition(b"\n")
+                return json.loads(line)
+
+            first = next_report()
+            self.assertEqual((first["engine"], first["passed"], first["failed"]), ("bloodjs", 1, 0), first)
+
+            # Higher-priority dep.ts shadows dep.js and must trigger a rerun.
+            dep_ts = self.write("dep.ts", "export const v = 'ts';")
+            second = next_report()
+            self.assertEqual((second["engine"], second["passed"], second["failed"]), ("bloodjs", 0, 1), second)
+
+            dep_ts.unlink()
+            third = next_report()
+            self.assertEqual((third["engine"], third["passed"], third["failed"]), ("bloodjs", 1, 0), third)
+
+            # Editing package.json exports must trigger a rerun.
+            staged = self.root / ".pkg_next"
+            staged.write_text(json.dumps({"name": "pkg", "type": "module", "exports": {".": "./b.js"}}))
+            staged.replace(pkg_json)
+            fourth = next_report()
+            self.assertEqual((fourth["engine"], fourth["passed"], fourth["failed"]), ("bloodjs", 0, 1), fourth)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+            finally:
+                proc.stdout.close()
+
     def test_blood_and_hybrid_stdin(self):
         self.write("a.test.ts", 'import {test, expect} from "vitest"; test("ok", () => expect(1).toBe(1));')
         for mode, engine in (("--blood", "bloodjs"), ("--hybrid", "hybrid")):

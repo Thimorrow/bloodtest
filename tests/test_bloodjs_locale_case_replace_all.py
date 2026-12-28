@@ -65,6 +65,22 @@ class LocaleCaseAndReplaceAll(unittest.TestCase):
             }
             console.log(JSON.stringify(results));
         """)
+        # ECMA-402 CanonicalizeLocaleList validates every entry in the locale list.
+        self.entry.write_text(r"""
+            const results = [];
+            for (const arg of [["en", "bad_"], ["en", 123], ["tr", "en", "123"]]) {
+                try {
+                    "abc".toLocaleLowerCase(arg);
+                    results.push("ok");
+                } catch (err) {
+                    results.push(err.name);
+                }
+            }
+            console.log(JSON.stringify(results));
+        """)
+        for tool in ("bloodjs", "bloodrun"):
+            with self.subTest(tool=tool):
+                self.assertEqual(json.loads(self.cli(tool, self.entry).stdout), ["RangeError", "TypeError", "RangeError"])
 
     def test_replace_all_callbacks(self):
         self.compare(r"""
@@ -75,13 +91,17 @@ class LocaleCaseAndReplaceAll(unittest.TestCase):
             });
             const r2 = "a-b-a".replaceAll("a", (m, offset, str) => `${m}@${offset}/${str.length}`);
             const r3 = "ab".replaceAll("", (m, offset) => `[${offset}]`);
+            const astralOffsets = [];
+            const r4 = "😀".replaceAll("", (m, offset) => { astralOffsets.push(offset); return ""; });
+            const r5 = "😀".replaceAll("", (m, offset) => offset === 1 ? "-" : "");
+            const r5Codes = [r5.charCodeAt(0), r5.charCodeAt(1), r5.charCodeAt(2)];
             let nonGlobalErr = "";
             try {
                 "abc".replaceAll(/a/u, () => "x");
             } catch (err) {
                 nonGlobalErr = err.name;
             }
-            console.log(JSON.stringify({ r1, r2, r3, log, nonGlobalErr }));
+            console.log(JSON.stringify({ r1, r2, r3, r4, astralOffsets, r5Len: r5.length, r5Codes, log, nonGlobalErr }));
         """)
 
 

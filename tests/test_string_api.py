@@ -436,7 +436,6 @@ class StringAPI(unittest.TestCase):
             '"abc".split(",", "2")',
             '"abc".split(",", 1, 2)',
             '"abc".replaceAll(/a/, "b")',
-            '"abc".replaceAll("a", x => x)',
             '"abc".replaceAll("a", "$&")',
             '"abc".replaceAll("a", "$$")',
             '"abc".replaceAll("a")',

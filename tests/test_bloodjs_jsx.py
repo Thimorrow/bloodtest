@@ -62,7 +62,7 @@ class Jsx(unittest.TestCase):
         return json.loads(self.output(source, entry))
 
     def auto(self, expression, setup="", pragma="/** @jsxImportSource pkg */"):
-        self.package("pkg", {"jsx-runtime": RUNTIME})
+        self.package("pkg", {"index": REACT, "jsx-runtime": RUNTIME})
         source = f"{pragma}\n{setup}\nconsole.log(JSON.stringify({expression}));\n"
         return json.loads(self.output(source))
 
@@ -121,7 +121,9 @@ class Jsx(unittest.TestCase):
             ("<p>x{1}</p>", ["jsxs", "p", {"children": ["x", 1]}]),
             ("<p key='k' id='a'/>", ["jsx", "p", {"id": "a"}, "k"]),
             ("<p {...{a: 1}} key={'k' + 1}><b/><i/></p>",
-             ["jsxs", "p", {"a": 1, "children": [["jsx", "b", {}], ["jsx", "i", {}]]}, "k1"]),
+             ["el", "p", {"a": 1, "key": "k1"}, ["jsx", "b", {}], ["jsx", "i", {}]]),
+            ("<p {...{key: 'old', a: 1}} key='new'/>",
+             ["el", "p", {"key": "new", "a": 1}]),
             ("<>x</>", ["jsx", "AUTO", {"children": "x"}]),
             ("<>{1}{2}</>", ["jsxs", "AUTO", {"children": [1, 2]}]),
             ("<p>{...[1, 2]}</p>", ["jsxs", "p", {"children": [1, 2]}]),
