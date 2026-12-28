@@ -16,7 +16,8 @@ Bloodtest's original source is [MIT licensed](LICENSE). The following projects s
 | doublestar | [4.9.1](https://github.com/bmatcuk/doublestar/tree/v4.9.1) | [MIT](licenses/doublestar.txt) |
 | json5 | [1.0.0](https://github.com/titanous/json5/tree/v1.0.0) | [license](licenses/json5.txt) |
 | parse | [v2.8.20](https://github.com/tdewolff/parse/tree/v2.8.20) | [MIT](licenses/parse.txt) |
-| golang.org/x/sys | [c0bba94af5f8](https://github.com/golang/sys/tree/c0bba94af5f8) | [BSD](licenses/go-sys.txt) |
+| golang.org/x/crypto (scrypt) | [v0.62.0](https://github.com/golang/crypto/tree/v0.62.0) | [BSD](licenses/go-crypto.txt) |
+| golang.org/x/sys | [v0.51.0](https://github.com/golang/sys/tree/v0.51.0) | [BSD](licenses/go-sys.txt) |
 | expect-type | [1.3.0](https://www.npmjs.com/package/expect-type/v/1.3.0) | [Apache 2.0](licenses/expect-type.txt) |
 | web-streams-polyfill | [4.2.0](https://www.npmjs.com/package/web-streams-polyfill/v/4.2.0) | [MIT](licenses/web-streams-polyfill.txt) |
 

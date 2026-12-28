@@ -79,15 +79,29 @@ function urlModule() {
 for (const name of ["URL", "URLSearchParams"])
   lazyGlobal(name, () => urlModule()[name]);
 lazyGlobal("Buffer", () => (buffer ??= createBuffer()));
-let nodeCrypto;
+let baseCrypto, nodeCrypto;
+// Random values need neither digests nor keys. Load those on first use.
 function cryptoModule() {
-  return (nodeCrypto ??= createCrypto(
-    (a, b) => cryptoCall(false, a, b),
+  return (baseCrypto ??= createCrypto(
     (a, b) => cryptoCall(true, a, b),
     binaryCall,
+    (...args) => realImmediate(...args), nodeEvents,
+    () => nodeCryptoModule().subtle,
   ));
 }
+function nodeCryptoModule() {
+  return (nodeCrypto ??= createNodeCrypto(cryptoModule(), {
+    binary: binaryCall,
+    hmac: (a, b) => cryptoCall(false, a, b),
+    events: nodeEvents,
+    stream: () => (stream ??= createStream(nodeEvents(), (buffer ??= createBuffer()), nodeDecoders())),
+    decoder: () => nodeDecoders().StringDecoder,
+    constants: () => loadConstants(),
+    createKeys: createCryptoKeys, createSubtle,
+  }));
+}
 lazyGlobal("crypto", () => cryptoModule().webcrypto);
+lazyGlobal("CryptoKey", () => nodeCryptoModule().CryptoKey);
 lazyGlobal(
   "performance",
   () => (perfHooks ??= createPerfHooks(hostTime)).performance,
@@ -1613,7 +1627,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         },
       };
     }
-    if (name === "node:crypto") return cryptoModule();
+    if (name === "node:crypto") return nodeCryptoModule().api;
     if (name.startsWith("node:") || name === "assert/strict")
       return (node ??= createNodeTest(equal, {
         runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic,

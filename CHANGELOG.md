@@ -6,6 +6,7 @@
 - `vi.mock` accepts a module that is not installed, as long as nothing imports it for real. Mocks no longer reach the imports of packages that Vitest leaves to Node.
 - Fixed `for await` loops that rethrew an earlier error when a function ran a second time.
 - `--framework vitest` exits 0 when every test is skipped, like Vitest.
+- Extended `node:crypto` in the native engine with key derivation (`scrypt`, `pbkdf2`, `hkdf`), AES ciphers, key objects, signatures, key agreement and the matching `crypto.subtle` methods.
 
 ## 0.1.0
 

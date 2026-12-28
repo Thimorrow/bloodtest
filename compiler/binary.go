@@ -29,6 +29,8 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 		return decompress("zstdDecompress", input, option, uint64(1)<<bits, false)
 	}
 	switch name {
+	case "crypto":
+		return cryptoOperation(input)
 	case "random":
 		if option < 0 || option > maxBinaryBytes {
 			return nil, errors.New("invalid random byte count")

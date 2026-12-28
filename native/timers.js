@@ -3,7 +3,7 @@
 const RealDate = Date;
 const clock = RealDate.now;
 let timerId = 0;
-let realNextTick;
+let realNextTick, realImmediate;
 function installTimers(state) {
   let timers, queue, cutoff;
   // Vitest tears down the file environment after its final hooks. Drain
@@ -88,6 +88,8 @@ function installTimers(state) {
     state.tick = tick;
     return id;
   }
+  // Host work completes on the real queue, even with fake test timers.
+  realImmediate = (fn, ...args) => enqueue(false, fn, 0, args);
   globalThis.setTimeout = (fn, delay, ...args) =>
     schedule(false, fn, delay, args);
   globalThis.setInterval = (fn, delay, ...args) =>
