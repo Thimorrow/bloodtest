@@ -6,6 +6,17 @@ A JavaScript and TypeScript test runner built with [Blood](https://github.com/an
 
 **[Website](https://bloodtest.thimofej.de) · Experimental · macOS on Apple Silicon · Linux x86-64 · [MIT](LICENSE)**
 
+## Install from npm
+
+Requires Node.js 22.15 or later in the 22.x series, or Node.js 24 or later. The Linux package needs glibc 2.38 or later, so Alpine is not supported. On Ubuntu 24.04, install `libjavascriptcoregtk-4.1-0` first.
+
+```sh
+npm install --save-dev bloodtest
+npx bloodtest
+```
+
+Simple unit tests run in JavaScriptCore. Projects that need their own framework setup use their installed runner. `npx bloodtest doctor` shows the choice and the reason without running tests. The npm package contains the `bloodtest` command only. [Build from source](#run-the-examples) for the standalone tools.
+
 ## Run the examples
 
 Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Go 1.27.4, Node.js 24.22.2 with npm (see [.node-version](.node-version)), and Python 3.9 or later. Bun is optional for the examples.
