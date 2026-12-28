@@ -88,20 +88,40 @@ func isAssignOp(op js.TokenType) bool {
 	return false
 }
 
-type targetMarker struct{ reassigned map[*js.Var]bool }
-
-func (m *targetMarker) Enter(n js.INode) js.IVisitor {
-	if id, ok := n.(*js.Var); ok {
-		m.reassigned[jsBinding(id)] = true
-	}
-	return m
-}
-
-func (*targetMarker) Exit(js.INode) {}
-
 func (r *bindingRecorder) markTarget(n js.INode) {
-	if n != nil {
-		js.Walk(&targetMarker{reassigned: r.reassigned}, n)
+	switch target := n.(type) {
+	case *js.Var:
+		r.reassigned[jsBinding(target)] = true
+	case *js.GroupExpr:
+		r.markTarget(target.X)
+	case *js.BinaryExpr:
+		if target.Op == js.EqToken {
+			r.markTarget(target.X)
+		}
+	case *js.ArrayExpr:
+		for _, elem := range target.List {
+			r.markTarget(elem.Value)
+		}
+	case *js.ObjectExpr:
+		for _, prop := range target.List {
+			r.markTarget(prop.Value)
+		}
+	case *js.BindingArray:
+		for _, elem := range target.List {
+			r.markTarget(elem.Binding)
+		}
+		r.markTarget(target.Rest)
+	case *js.BindingObject:
+		for _, item := range target.List {
+			r.markTarget(item.Value.Binding)
+		}
+		if target.Rest != nil {
+			r.markTarget(target.Rest)
+		}
+	case *js.VarDecl:
+		for _, item := range target.List {
+			r.markTarget(item.Binding)
+		}
 	}
 }
 
@@ -157,23 +177,27 @@ func isModuleRequireExpr(x js.IExpr) bool {
 	return false
 }
 
-func (w *moduleRequireWalker) rewriteAndAdd(arg *js.Arg) {
+func (w *moduleRequireWalker) record(arg *js.Arg, allowRewrite bool) {
 	spec := jestString(arg.Value)
 	if spec == "" || strings.ContainsRune(spec, 0) {
 		return
 	}
-	mapped := w.config.alias(spec)
-	if virtual := w.config.virtualID(w.importer, mapped); virtual != "" {
-		mapped = virtual
+	target := spec
+	if allowRewrite {
+		mapped := w.config.alias(spec)
+		if virtual := w.config.virtualID(w.importer, mapped); virtual != "" {
+			mapped = virtual
+		}
+		if mapped != spec {
+			*arg = jestArg(mapped)
+			w.changed = true
+		}
+		target = mapped
 	}
-	if mapped != spec {
-		*arg = jestArg(mapped)
-		w.changed = true
-	}
-	if mapped == "" || strings.ContainsRune(mapped, 0) || isFramework(mapped) {
+	if target == "" || strings.ContainsRune(target, 0) || isFramework(target) {
 		return
 	}
-	edgeSpec := mapped
+	edgeSpec := target
 	if !strings.HasPrefix(edgeSpec, "./") && !strings.HasPrefix(edgeSpec, "../") && !filepath.IsAbs(edgeSpec) {
 		edgeSpec += requireSuffix
 	}
@@ -188,10 +212,7 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 	case *js.VarDecl:
 		for _, item := range node.List {
 			if id, ok := item.Binding.(*js.Var); ok && item.Default != nil && isModuleRequireExpr(item.Default) {
-				b := jsBinding(id)
-				if !w.reassigned[b] {
-					w.aliases[b] = true
-				}
+				w.aliases[jsBinding(id)] = true
 			}
 		}
 	case *js.CallExpr:
@@ -199,18 +220,24 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 			return w
 		}
 		if isModuleRequireExpr(node.X) && len(node.Args.List) == 1 && !node.Args.List[0].Rest {
-			w.rewriteAndAdd(&node.Args.List[0])
+			w.record(&node.Args.List[0], true)
 			return w
 		}
-		if id, ok := node.X.(*js.Var); ok && w.aliases[jsBinding(id)] && len(node.Args.List) == 1 && !node.Args.List[0].Rest {
-			w.rewriteAndAdd(&node.Args.List[0])
-			return w
+		if id, ok := node.X.(*js.Var); ok {
+			b := jsBinding(id)
+			if w.aliases[b] && len(node.Args.List) == 1 && !node.Args.List[0].Rest {
+				w.record(&node.Args.List[0], !w.reassigned[b])
+				return w
+			}
 		}
 		if dot, ok := node.X.(*js.DotExpr); ok && !dot.Optional && dot.Y.String() == "call" && len(node.Args.List) == 2 && !node.Args.List[1].Rest {
-			if id, ok := dot.X.(*js.Var); ok && w.aliases[jsBinding(id)] {
-				w.rewriteAndAdd(&node.Args.List[1])
+			if id, ok := dot.X.(*js.Var); ok {
+				b := jsBinding(id)
+				if w.aliases[b] {
+					w.record(&node.Args.List[1], !w.reassigned[b])
+				}
 			} else if isModuleRequireExpr(dot.X) {
-				w.rewriteAndAdd(&node.Args.List[1])
+				w.record(&node.Args.List[1], true)
 			}
 		}
 	}

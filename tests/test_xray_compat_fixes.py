@@ -68,24 +68,30 @@ class XRayCompatFixes(unittest.TestCase):
                 '};\n'
             )
             (root / "dep.js").write_text("module.exports = { answer: 7 };\n")
+            (root / "dep2.js").write_text("module.exports = { answer: 9 };\n")
+            (root / "dep3.js").write_text("module.exports = { answer: 11 };\n")
             (root / "mapped").mkdir()
             (root / "mapped" / "helper.js").write_text("module.exports = { tag: 'mapped-ok' };\n")
             (root / "loader.js").write_text(
                 "const nodeRequire = module && module.require;\n"
                 "const dep = nodeRequire.call(module, './dep');\n"
-                "const mapped = module.require('@app/helper');\n"
+                "const withProp = module.require;\n"
+                "withProp.customProp = {};\n"
+                "const dep2 = withProp('./dep2');\n"
+                "const mapped = withProp('@app/helper');\n"
                 "const fs = nodeRequire.call(module, 'fs');\n"
                 "let reassigned = module.require;\n"
+                "const beforeReassign = reassigned('./dep3');\n"
                 "reassigned = (x) => x;\n"
                 "export function readVal() {\n"
-                "  return dep.answer + ':' + mapped.tag + ':' + fs.readFileSync('x') + ':' + reassigned('@app/helper');\n"
+                "  return [dep.answer, dep2.answer, beforeReassign.answer, mapped.tag, fs.readFileSync('x'), reassigned('@app/helper')].join(':');\n"
                 "}\n"
             )
             (root / "loader.test.js").write_text(
                 "import { readVal } from './loader';\n"
                 "jest.mock('fs', () => ({ readFileSync: jest.fn(() => 'mocked') }));\n"
-                "test('module.require alias respects moduleNameMapper, jest.mock, and does not rewrite reassigned aliases', () => {\n"
-                "  expect(readVal()).toBe('7:mapped-ok:mocked:@app/helper');\n"
+                "test('module.require alias respects moduleNameMapper, property writes, and pre/post reassignment calls', () => {\n"
+                "  expect(readVal()).toBe('7:9:11:mapped-ok:mocked:@app/helper');\n"
                 "});\n"
             )
             code, rep = self.run_bt(root, "--native", "--framework", "jest", "--json")
