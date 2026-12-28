@@ -1,0 +1,825 @@
+namespace bloodjs
+
+// Code from eval() and the Function constructors is parsed by the ordinary
+// parser and joins the table of dynamic programs. Its functions name their
+// program through their scope, exactly like those of a computed import.
+//
+// A program borrowed by a running native frame cannot be lent out again.
+// Re-entering one needs another copy, which then stays ready for the next
+// call. The number of copies follows the nesting depth, not the call count.
+struct DynamicProgram {
+    used: bool = false,
+    // Evaluated source, as opposed to a module that import() keeps forever.
+    script: bool = false,
+    // Native frames running this program at the moment.
+    active: u64 = 0,
+    copies: u64 = 0,
+    // Allocation budget held by the source, its syntax tree and any copies.
+    cost: u64 = 0,
+    // Recursion depth charged for each entry. Nested statements use native
+    // stack without counting themselves, so follow the height of the tree.
+    weight: u64 = 1,
+    // What a Function constructor built, for Function.prototype.toString.
+    function: u64 = std.u64.MAX,
+    source: str = "",
+    ready: Vec<Program> = [],
+}
+
+struct DynamicState {
+    // Parallel to Machine.dyn_programs.
+    programs: Vec<DynamicProgram> = [],
+    root: DynamicProgram = DynamicProgram { used: true },
+    // Program numbers whose code can no longer run.
+    vacant: Vec<u64> = [],
+    // Look for unreachable programs once the table reaches this size.
+    scan_at: u64 = 64,
+    // Set once eval adds a var to a running function. A name's lexical
+    // distance can then differ between two calls of the same code.
+    extended: bool = false,
+    // Whether the code in a file starts out strict, by path.
+    strict_files: Map<str, bool> = Map.new(),
+}
+
+priv const DYNAMIC_NODE_BYTES: u64 = 192
+// Copies a program may have before further ones count as allocations.
+priv const FREE_COPIES: u64 = 4
+
+fn dynamic_constructor(name: str) -> bool {
+    name is "Function" | "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction"
+}
+
+// The value of the last statement, kept in a slot no source can name.
+priv fn completion_name() -> str { "*completion*" }
+// The scope that receives var and function declarations of nested evals.
+priv fn variables_name() -> str { "*variables*" }
+
+// Programs
+
+// The root program belongs to the caller of the VM. Copy it before any code
+// that could call back into it runs under another program.
+fn Machine.snapshot_root(mut vm: Machine, p: Program, line: u64) fails { Issue } {
+    if !vm.dyn_root.is_empty() || vm.dyn_active != 0 { return }
+    vm.spend_steps(1 + p.nodes.len() / 16, line)?
+    vm.dyn_root.push(p.clone())
+}
+
+priv fn Machine.lease_program(mut vm: Machine, prog: u64, line: u64) -> Program fails { Issue } {
+    let ready: Option<Program> = if prog == 0 { try { .Some(vm.dynamic.root.ready.pop()?) } catch { std.NotFound { .. } => .None } }
+        else { try { .Some(vm.dynamic.programs[prog - 1].ready.pop()?) } catch { std.NotFound { .. } => .None } }
+    if move ready is .Some(program) { return program }
+    if prog == 0 && vm.dyn_root.is_empty() { fail Issue { line, message: "Unsupported call from dynamic code" } }
+    let size = if prog == 0 { vm.dyn_root[0].nodes.len() } else { vm.dyn_programs[prog - 1].nodes.len() }
+    let copies = if prog == 0 { vm.dynamic.root.copies } else { vm.dynamic.programs[prog - 1].copies }
+    vm.spend_steps(1 + size / 16, line)?
+    let cost = if copies < FREE_COPIES { 0u64 } else { size * DYNAMIC_NODE_BYTES }
+    vm.charge(cost, line)?
+    if prog == 0 {
+        vm.dynamic.root.copies += 1
+        vm.dynamic.root.cost += cost
+        return vm.dyn_root[0].clone()
+    }
+    vm.dynamic.programs[prog - 1].copies += 1
+    vm.dynamic.programs[prog - 1].cost += cost
+    vm.dyn_programs[prog - 1].clone()
+}
+
+priv fn Machine.program_weight(vm: Machine, prog: u64) -> u64 {
+    if prog == 0 { 1 } else { vm.dynamic.programs[prog - 1].weight }
+}
+
+// Switch the syntax tree and the caches keyed by its node numbers. The heap,
+// scopes, event loop and budgets stay the same. Pair with exit_program.
+fn Machine.enter_program(mut vm: Machine, prog: u64, line: u64) -> (Program, u64) fails { Issue } {
+    let weight = vm.program_weight(prog)
+    if vm.depth + weight > vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    let program = vm.lease_program(prog, line)?
+    let previous = vm.dyn_active
+    vm.save_prog_cache(previous)
+    vm.load_prog_cache(prog)
+    if prog != 0 { vm.dynamic.programs[prog - 1].active += 1 }
+    vm.depth += weight
+    (program, previous)
+}
+
+fn Machine.exit_program(mut vm: Machine, prog: u64, previous: u64, move program: Program) {
+    vm.depth -= vm.program_weight(prog)
+    vm.save_prog_cache(prog)
+    vm.load_prog_cache(previous)
+    if prog == 0 { vm.dynamic.root.ready.push(program); return }
+    vm.dynamic.programs[prog - 1].active -= 1
+    vm.dynamic.programs[prog - 1].ready.push(program)
+}
+
+priv fn Machine.release_program(mut vm: Machine, prog: u64) {
+    vm.dyn_programs[prog - 1] = Program {}
+    vm.dyn_caches[prog - 1] = ProgCache {}
+    vm.dynamic.programs[prog - 1] = DynamicProgram {}
+    if prog < vm.stack_files.len() { vm.stack_files[prog] = [] }
+    vm.dynamic.vacant.push(prog)
+}
+
+// Every closure, class and suspended body of a program holds one of its
+// scopes, so code without a scope is unreachable. Returns the budget held by
+// the dropped programs and by the remaining ones.
+fn Machine.sweep_programs(mut vm: Machine) -> (u64, u64) {
+    let count = vm.dynamic.programs.len()
+    if count == 0 { return (0, 0) }
+    let live = Vec.filled<bool>(count, false)
+    for scope in vm.scopes { if scope.prog != 0 { live[scope.prog - 1] = true } }
+    let freed = 0u64
+    let held = vm.dynamic.root.cost
+    for i in 0..count {
+        let item = vm.dynamic.programs[i]
+        if !item.used { continue }
+        let cost = item.cost
+        if !item.script || item.active != 0 || live[i] { held += cost; continue }
+        freed += cost
+        vm.release_program(i + 1)
+    }
+    (freed, held)
+}
+
+fn Machine.has_programs(vm: Machine) -> bool {
+    vm.dynamic.vacant.len() < vm.dyn_programs.len()
+}
+
+// Code that reads no property and calls nothing cannot reach the root
+// program. Function("return this")() must not copy a large bundle.
+priv fn self_contained(nodes: Vec<Node>) -> bool {
+    for n in nodes {
+        let plain = match n.op {
+            "unary" => n.text is "typeof" | "!" | "void",
+            "binary" => n.text is "&&" | "||" | "??" | "===" | "!==",
+            "assign" => n.text == "=" && nodes[n.children[0]].op == "id",
+            _ => n.op is "block" | "stmt" | "return" | "noop" | "if" | "ternary" | "sequence" | "id" | "num" | "str" |
+                "bool" | "null" | "this" | "var" | "let" | "const" | "fn" | "function",
+        }
+        if !plain { return false }
+    }
+    true
+}
+
+priv fn Machine.install_program(mut vm: Machine, p: Program, move program: Program, strict: bool, height: u64, cost: u64, line: u64) -> u64 fails { Issue } {
+    if !self_contained(program.nodes) { vm.snapshot_root(p, line)? }
+    if vm.dynamic.vacant.is_empty() && vm.dyn_programs.len() >= vm.dynamic.scan_at {
+        let _ = vm.sweep_programs()
+        vm.dynamic.scan_at = std.num.max(64, 2 * (vm.dyn_programs.len() - vm.dynamic.vacant.len()))
+    }
+    let size = program.nodes.len()
+    // Only a function needs the tree after its first run.
+    let reusable = for n in program.nodes { if n.function_node() || n.op == "class" { break true } } else { false }
+    let master = if reusable { program.clone() } else { Program {} }
+    let cache = ProgCache { addresses: Vec.filled<Address>(size, Address {}) }
+    let info = DynamicProgram { used: true, script: true, copies: 1, cost, weight: 2 + height / 4, ready: [program] }
+    let files: Vec<StackFile> = [StackFile { body: size, path: "<anonymous>", strict }]
+    let vacant = vm.dynamic.vacant.pop() ?? 0
+    if vacant != 0 {
+        vm.dyn_programs[vacant - 1] = master
+        vm.dyn_caches[vacant - 1] = cache
+        vm.dynamic.programs[vacant - 1] = info
+        vm.stack_files[vacant] = files
+        return vacant
+    }
+    vm.dyn_programs.push(master)
+    vm.dyn_caches.push(cache)
+    vm.dynamic.programs.push(info)
+    let prog = vm.dyn_programs.len()
+    if prog < vm.stack_files.len() { vm.stack_files[prog] = files } else { vm.stack_files.push(files) }
+    prog
+}
+
+// Functions met outside their own program
+
+// The program that a function's node number belongs to.
+fn Machine.function_program(vm: Machine, value: Value) -> u64 {
+    if vm.dyn_programs.is_empty() { return vm.dyn_active }
+    let current = value.clone()
+    for _ in 0..128 {
+        if current.kind != Kind.Function { return vm.dyn_active }
+        if !(current.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter") {
+            return if current.scope < vm.scopes.len() { vm.scopes[current.scope].prog } else { vm.dyn_active }
+        }
+        if current.scope >= vm.heap.len() || vm.heap[current.scope].items.is_empty() { return vm.dyn_active }
+        current = vm.heap[current.scope].items[0].clone()
+    }
+    vm.dyn_active
+}
+
+priv fn required_arity(nodes: Vec<Node>, id: u64) -> u64 {
+    let params = nodes[id].children
+    for i in 0..params.len() - 1 {
+        if nodes[params[i]].op is "default" | "rest_param" | "rest_pattern" | "pattern_default" { return i }
+    }
+    params.len() - 1
+}
+
+fn Machine.function_node(vm: Machine, p: Program, value: Value) -> Node {
+    let prog = vm.function_program(value)
+    if prog == vm.dyn_active { return p.nodes[value.index].clone() }
+    if prog != 0 { return vm.dyn_programs[prog - 1].nodes[value.index].clone() }
+    vm.dyn_root[0].nodes[value.index].clone()
+}
+
+fn Machine.function_arity(vm: Machine, p: Program, value: Value) -> u64 {
+    let prog = vm.function_program(value)
+    if prog == vm.dyn_active { return required_arity(p.nodes, value.index) }
+    if prog != 0 { return required_arity(vm.dyn_programs[prog - 1].nodes, value.index) }
+    required_arity(vm.dyn_root[0].nodes, value.index)
+}
+
+// Builtins inspect a callback's node through their own program argument.
+// Run one under the program of its first callback if that is another.
+@inline(always)
+fn Machine.foreign_program(vm: Machine, args: Vec<Value>) -> Option<u64> {
+    if vm.dyn_programs.is_empty() { return .None }
+    for arg in args {
+        if arg.kind != Kind.Function { continue }
+        let prog = vm.function_program(arg)
+        return if prog == vm.dyn_active { .None } else { .Some(prog) }
+    }
+    .None
+}
+
+@inline(never)
+fn Machine.host_in_program(mut vm: Machine, prog: u64, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.snapshot_root(p, line)?
+    let (program, previous) = vm.enter_program(prog, line)?
+    defer vm.exit_program(prog, previous, move program)
+    vm.host_call(program, target, args, line, receiver)?
+}
+
+@inline(never)
+fn Machine.method_in_program(mut vm: Machine, prog: u64, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.snapshot_root(p, line)?
+    let (program, previous) = vm.enter_program(prog, line)?
+    defer vm.exit_program(prog, previous, move program)
+    vm.method(program, base, name, args, line)?
+}
+
+@inline(never)
+fn Machine.fields_in_program(mut vm: Machine, prog: u64, class: Value, receiver: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let (program, previous) = vm.enter_program(prog, line)?
+    defer vm.exit_program(prog, previous, move program)
+    vm.instance_fields(program, class, receiver, line)?
+}
+
+@inline(never)
+fn Machine.parameters_in_program(mut vm: Machine, prog: u64, ctor: Value, receiver: Value, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let (program, previous) = vm.enter_program(prog, 0)?
+    defer vm.exit_program(prog, previous, move program)
+    vm.parameter_properties(program, ctor, receiver, scope)?
+}
+
+@inline(never)
+fn Machine.generator_in_program(mut vm: Machine, prog: u64, iterator: Value, name: str, value: Value, line: u64) -> GeneratorResult needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let (program, previous) = vm.enter_program(prog, line)?
+    defer vm.exit_program(prog, previous, move program)
+    vm.sync_generator_request(program, iterator, name, value, line)?
+}
+
+@inline(never)
+fn Machine.async_generator_in_program(mut vm: Machine, prog: u64, iterator: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let (program, previous) = vm.enter_program(prog, line)?
+    defer vm.exit_program(prog, previous, move program)
+    vm.generator_request(program, iterator, name, args, line)?
+}
+
+// Field initializers and parameter properties share the constructor's program.
+fn Machine.class_program(vm: Machine, class: Value) -> u64 {
+    if vm.dyn_programs.is_empty() { return vm.dyn_active }
+    let data = vm.heap[class.index]
+    if data.items[1].kind == Kind.Function { return vm.function_program(data.items[1]) }
+    if data.keys.is_empty() || data.keys[0].scope >= vm.scopes.len() { return vm.dyn_active }
+    vm.scopes[data.keys[0].scope].prog
+}
+
+// Which constructor in the Function family created this function.
+fn Machine.function_kind(vm: Machine, p: Program, value: Value) -> str {
+    if value.kind != Kind.Function || (value.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter") { return "Function" }
+    let n = vm.function_node(p, value)
+    if n.generator() { return if n.asynchronous() { "AsyncGeneratorFunction" } else { "GeneratorFunction" } }
+    if n.asynchronous() { "AsyncFunction" } else { "Function" }
+}
+
+// Only code built by a Function constructor still has its source text.
+fn Machine.dynamic_source(vm: Machine, value: Value) -> Option<str> {
+    if value.kind != Kind.Function || (value.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter") { return .None }
+    let prog = vm.function_program(value)
+    if prog == 0 || vm.dynamic.programs[prog - 1].function != value.index { return .None }
+    .Some(vm.dynamic.programs[prog - 1].source.clone())
+}
+
+// Sources
+
+// The parser reports most malformed input without claiming an error class,
+// since it can also lack a feature. Name the gaps, so that a program never
+// catches a SyntaxError for valid code. Everything else is malformed.
+priv fn parser_gap(e: Issue) -> bool {
+    if e.syntax { return false }
+    let m = e.message
+    m.starts_with("Unsupported") || m.starts_with("Invalid or unsupported") || m.starts_with("Expected a supported") ||
+        m.ends_with(" unsupported") || m.ends_with(" limit reached") || m.ends_with(" limit exceeded") ||
+        m.contains(" is only supported ") || m.starts_with("Duplicate declaration") || m.starts_with("Tagged templates require") ||
+        (m is "Program too complex" | "Regular expression too long" | "Expected a literal dynamic import" |
+            "Invalid destructuring target" | "Invalid rest assignment target" | "Expected a name in a classic for declaration list")
+}
+
+priv fn Machine.syntax_error(mut vm: Machine, message: str, line: u64) -> Issue {
+    vm.identity += 1
+    let error = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Syntax, text: message.clone() }
+    vm.trace_error(error, line)
+    Issue { line, message: "SyntaxError: $message", thrown: true, value: .Some(error) }
+}
+
+priv fn Machine.source_error(mut vm: Machine, e: Issue, line: u64) -> Issue {
+    if parser_gap(e) { return Issue { line, message: e.message.clone() } }
+    vm.syntax_error(e.message, line)
+}
+
+// Tokens and nodes exist before their exact cost is known. Hold a bound for
+// ordinary source first, then replace it with the size of the finished tree.
+priv fn Machine.reserve_source(mut vm: Machine, size: u64, line: u64) -> u64 fails { Issue } {
+    if size > vm.bytes { vm.bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
+    vm.spend_steps(1 + size / 4, line)?
+    vm.charge(8 * size, line)?
+    8 * size
+}
+
+priv fn Machine.settle_source(mut vm: Machine, reserved: u64, size: u64, nodes: u64, line: u64) -> u64 fails { Issue } {
+    if vm.bytes != 0 { vm.bytes += reserved }
+    let cost = 256 + size + nodes * DYNAMIC_NODE_BYTES
+    vm.charge(cost, line)?
+    vm.spend_steps(nodes, line)?
+    cost
+}
+
+priv fn reject_imports(nodes: Vec<Node>) fails { Issue } {
+    for n in nodes {
+        if n.op is "dynamic_import" | "computed_import" {
+            fail Issue { line: n.line, message: "Unsupported import() in dynamic code" }
+        }
+    }
+}
+
+// Completion values
+
+// Loops, branches and try statements never complete empty. Everything they
+// contain can only replace the undefined they start with.
+priv fn resets_completion(op: str) -> bool {
+    op is "if" | "for" | "for_of" | "for_in" | "while" | "do" | "switch" | "try"
+}
+
+priv fn Parser.store_completion(mut p: Parser, value: u64, name: str, line: u64) -> u64 fails { Issue } {
+    let target = p.put("id", line, name)?
+    let assign = p.put("assign", line, "=", [target, value])?
+    p.put("stmt", line, "", [assign])?
+}
+
+priv fn Parser.clear_completion(mut p: Parser, line: u64) -> u64 fails { Issue } {
+    let zero = p.put("num", line, "0")?
+    let value = p.put("unary", line, "void", [zero])?
+    p.store_completion(value, completion_name(), line)?
+}
+
+// Record each statement's value on the way. Nested functions have none.
+priv fn Parser.record_completion(mut p: Parser, id: u64, mut saved: Vec<str>) -> u64 fails { Issue } {
+    let op = p.nodes[id].op.clone()
+    let line = p.nodes[id].line
+    if op == "stmt" {
+        if p.nodes[id].lowered { return id }
+        let value = p.nodes[id].children[0]
+        // An assignment would lend its hidden name to an anonymous function.
+        if p.nodes[value].function_node() || p.nodes[value].op == "class" { value = p.put("sequence", line, "", [value])? }
+        return p.store_completion(value, completion_name(), line)?
+    }
+    if op == "update" {
+        p.nodes[id].op = "postfix_update"
+        p.nodes[id].form = Form.PostfixUpdate
+        return p.store_completion(id, completion_name(), line)?
+    }
+    if op == "block" {
+        p.record_block(id, mut saved)?
+        return id
+    }
+    let bodies: Vec<u64> = match op {
+        "if" => if p.nodes[id].children.len() == 3 { [1, 2] } else { [1] },
+        "while" | "do" | "switch" => [1],
+        "for" => [3],
+        "for_of" | "for_in" => [2],
+        "labeled" => [0],
+        "try" => [0, 1, 2],
+        _ => return id,
+    }
+    for at in bodies {
+        let child = p.nodes[id].children[at]
+        if op == "try" && at > 0 && p.nodes[child].op == "block" { p.record_handler(child, at == 2, mut saved)?; continue }
+        let nested = p.nodes[child].op.clone()
+        let next = p.record_completion(child, mut saved)?
+        // A lone statement has no list to hold its reset.
+        if resets_completion(nested) {
+            let clear = p.clear_completion(line)?
+            next = p.put("block", line, "", [clear, next])?
+        }
+        p.nodes[id].children[at] = next
+    }
+    id
+}
+
+priv fn Parser.record_block(mut p: Parser, id: u64, mut saved: Vec<str>) fails { Issue } {
+    let children = std.mem.take(mut p.nodes[id].children)
+    let body: Vec<u64> = []
+    for child in children {
+        if resets_completion(p.nodes[child].op) { body.push(p.clear_completion(p.nodes[child].line)?) }
+        body.push(p.record_completion(child, mut saved)?)
+    }
+    p.nodes[id].children = move body
+}
+
+// A catch block discards what its try block completed with. A finally block
+// does so only if it does not run to its end.
+priv fn Parser.record_handler(mut p: Parser, id: u64, final: bool, mut saved: Vec<str>) fails { Issue } {
+    let line = p.nodes[id].line
+    p.record_block(id, mut saved)?
+    let body: Vec<u64> = []
+    let name = "*finally${saved.len()}*"
+    if final {
+        saved.push(name.clone())
+        let current = p.put("id", line, completion_name())?
+        body.push(p.store_completion(current, name, line)?)
+    }
+    body.push(p.clear_completion(line)?)
+    for child in p.nodes[id].children { body.push(child) }
+    if final {
+        let previous = p.put("id", line, name)?
+        body.push(p.store_completion(previous, completion_name(), line)?)
+    }
+    p.nodes[id].children = move body
+}
+
+// eval
+
+priv struct EvalUnit { program: Program, body: u64, height: u64, strict: bool, saved: Vec<str>, cost: u64 }
+
+// What the calling code can name besides its variables.
+priv struct EvalContext { method: str = "", target: bool = false, instance: bool = false, private: Vec<PrivateNames> = [] }
+
+priv fn Machine.eval_context(mut vm: Machine, scope: u64, line: u64) -> EvalContext fails { Issue } {
+    let context = EvalContext {
+        target: vm.find_slot(scope, "*new.target*") != std.u64.MAX,
+        instance: vm.find_slot(scope, "*instance*") != std.u64.MAX,
+    }
+    if context.target { context.method = "function" }
+    if vm.find_slot(scope, "*super*") != std.u64.MAX { context.method = "derived" }
+    if vm.find_slot(scope, "*class*") == std.u64.MAX { return context }
+    let names = PrivateNames {}
+    let at = scope
+    while at != std.u64.MAX {
+        vm.spend_steps(1 + vm.scopes[at].size, line)?
+        let i = vm.scopes[at].head
+        while i != std.u64.MAX {
+            if vm.locals[i].name.starts_with("#") { names.members.insert(vm.locals[i].name.clone(), "field") }
+            i = vm.locals[i].previous
+        }
+        at = vm.scopes[at].parent
+    }
+    context.private.push(names)
+    context
+}
+
+priv fn eval_unit(text: str, move context: EvalContext, strict: bool, large: bool) -> EvalUnit fails { Issue } {
+    let private = !context.private.is_empty()
+    let p = Parser {
+        tokens: tokenize(text, LexMode.JavaScript)?, typed: false, large, strict,
+        method: context.method.clone(), private_names: move context.private,
+    }
+    let body = p.module_body()?
+    if !p.imports.is_empty() || !p.exports.is_empty() || p.meta.used() || p.empty_export() {
+        fail Issue { line: 1, message: "Cannot use module syntax in eval", syntax: true }
+    }
+    if private { p.finish_private_names()? }
+    reject_imports(p.nodes)?
+    for n in p.nodes {
+        if n.op == "new_target" && !context.target { fail Issue { line: n.line, message: "new.target outside a function", syntax: true } }
+        if n.op == "call" && p.nodes[n.children[0]].op == "id" && p.nodes[n.children[0]].text == "*super*" && !context.instance {
+            fail Issue { line: n.line, message: "'super' keyword unexpected here", syntax: true }
+        }
+    }
+    let height = p.heights[body]
+    let saved: Vec<str> = []
+    p.record_block(body, mut saved)?
+    EvalUnit { strict: p.strict, body, height, saved, cost: 0, program: Program { nodes: move p.nodes } }
+}
+
+// Standalone .js files without module syntax are sloppy, as in Node. Vitest
+// and every other kind of file treat them as modules.
+priv fn Machine.strict_file(mut vm: Machine, p: Program, node: u64, prog: u64) -> bool needs { std.sys.Fs } fails { Issue } {
+    let .Some(at) = vm.stack_file(prog, node) else { return false }
+    let path = vm.stack_files[prog][at].path.clone()
+    if p.commonjs.bodies.contains(path) { return vm.stack_files[prog][at].strict }
+    if vm.vitest { return true }
+    if vm.dynamic.strict_files.lookup(path) is .Some(known) { return known }
+    let strict = path != "<eval>" && (!path.ends_with(".js") || js_package_type(path)? == "module")
+    for m in p.modules {
+        if m.path == path && (!m.imports.is_empty() || !m.exports.is_empty() || m.meta.used()) { strict = true }
+    }
+    vm.dynamic.strict_files.insert(path, strict)
+    strict
+}
+
+priv fn Machine.strict_caller(mut vm: Machine, p: Program, id: u64, scope: u64) -> bool needs { std.sys.Fs } fails { Issue } {
+    if vm.scopes[scope].strict || p.nodes[id].text == "strict" { return true }
+    let prog = vm.scopes[scope].prog
+    if prog != 0 && vm.dynamic.programs[prog - 1].script { return false }
+    vm.strict_file(p, id, prog)?
+}
+
+// Where a sloppy eval declares its variables, and the block whose lexical
+// declarations share that scope. Scope 0 stands for the global object.
+@derive(Copy)
+priv struct VariableScope { scope: u64 = 0, node: u64 = std.u64.MAX }
+
+priv fn separate_params(nodes: Vec<Node>, id: u64) -> bool {
+    let children = nodes[id].children
+    for i in 0..children.len() - 1 { if nodes[children[i]].form != Form.Name { return true } }
+    false
+}
+
+priv fn Machine.variable_scope(vm: Machine, p: Program, scope: u64) -> VariableScope {
+    let top = vm.frames.len()
+    while top > 0 && vm.frames[top - 1].kind == FrameKind.Module && vm.frames[top - 1].name == "eval" { top -= 1 }
+    let owner = if top > 0 { vm.frames[top - 1].scope } else { std.u64.MAX }
+    let at = scope
+    let below = std.u64.MAX
+    let receiver = 0u64
+    while at != 0 && at != std.u64.MAX {
+        let marked = vm.local_slot(at, variables_name())
+        if marked != std.u64.MAX { return VariableScope { scope: vm.locals[marked].slot.value.number.to_u64() } }
+        if at == owner {
+            let frame = vm.frames[top - 1]
+            if vm.scopes[at].prog != vm.dyn_active { return VariableScope { scope: at } }
+            if frame.kind == FrameKind.Initializer { return VariableScope { scope: at } }
+            if frame.kind == FrameKind.Module { return VariableScope { scope: at, node: frame.node } }
+            let children = p.nodes[frame.node].children
+            let body = children[children.len() - 1]
+            // Non-simple parameters give the body a scope of its own.
+            if below != std.u64.MAX && separate_params(p.nodes, frame.node) { return VariableScope { scope: below, node: body } }
+            return VariableScope { scope: at, node: body }
+        }
+        if receiver == 0 && vm.local_slot(at, "this") != std.u64.MAX { receiver = at }
+        below = at
+        at = vm.scopes[at].parent
+    }
+    VariableScope { scope: receiver }
+}
+
+// A var or function cannot cross a let, const or class of the same name.
+priv fn Machine.check_hoisting(mut vm: Machine, p: Program, name: str, from: u64, vars: VariableScope, line: u64) fails { Issue } {
+    let conflict = false
+    let at = from
+    while !conflict && at != vars.scope && at != 0 && at != std.u64.MAX {
+        vm.tick(line)?
+        let i = vm.local_slot(at, name)
+        conflict = i != std.u64.MAX && !(vm.scopes[at].catches && i == vm.scopes[at].first)
+        at = vm.scopes[at].parent
+    }
+    if vars.scope != 0 {
+        let i = vm.local_slot(vars.scope, name)
+        if i != std.u64.MAX && !vm.locals[i].slot.writable && name != "arguments" { conflict = true }
+        if i != std.u64.MAX && vars.node != std.u64.MAX {
+            vm.spend_steps(p.nodes[vars.node].children.len(), line)?
+            for child in p.nodes[vars.node].children {
+                if (p.nodes[child].op is "let" | "const" | "unpack") && declared_names(p.nodes, child).contains(name) { conflict = true }
+            }
+        }
+    }
+    if conflict { fail vm.syntax_error("Identifier '$name' has already been declared", line) }
+}
+
+// A var keeps the value of an existing binding, a function replaces it.
+priv fn Machine.hoist_binding(mut vm: Machine, scope: u64, name: str, value: Option<Value>, line: u64) fails { Issue } {
+    let i = vm.local_slot(scope, name)
+    if scope == 0 {
+        if value is .Some(function) { return vm.define_global(name, function, line)? }
+        if vm.global_owner(name).is_some() { return }
+        let current = if i == std.u64.MAX { Value {} } else { vm.locals[i].slot.value.clone() }
+        return vm.define_global(name, current, line)?
+    }
+    if i != std.u64.MAX {
+        if value is .Some(function) {
+            if i < vm.prior_locals { vm.escaped = true }
+            vm.locals[i].slot = Slot { value: function.clone(), writable: true }
+        }
+        return
+    }
+    if scope < vm.prior_scopes { vm.escaped = true }
+    vm.append_local(scope, name, Slot { value: value.clone() ?? Value {}, writable: true })?
+    // The slot lies above those of every open block. Pin all of them, or
+    // leaving a block would cut it off again.
+    vm.captured = vm.scopes.len()
+    vm.dynamic.extended = true
+}
+
+fn Machine.define_global(mut vm: Machine, name: str, value: Value, line: u64) fails { Issue } {
+    vm.define_data(vm.global_object(), name, value, line)?
+}
+
+fn Machine.global_object(vm: Machine) -> Value { Value { kind: Kind.Object, index: vm.global_root, text: "globalThis" } }
+
+// Sloppy dynamic code can create a global by assigning to it. Files declare
+// theirs up front in Machine.implicit_globals.
+fn Machine.sloppy_dynamic(vm: Machine, scope: u64) -> bool {
+    let prog = vm.scopes[scope].prog
+    prog != 0 && !vm.scopes[scope].strict && vm.dynamic.programs[prog - 1].script
+}
+
+// Its functions also see the global object in place of a missing receiver.
+fn Machine.dynamic_receiver(vm: Machine, scope: u64, receiver: Value) -> Value {
+    if receiver.nullish() && vm.sloppy_dynamic(scope) { vm.global_object() } else { receiver.clone() }
+}
+
+priv fn Machine.declare_eval(mut vm: Machine, program: Program, body: u64, scope: u64, vars: u64) fails { Issue } {
+    for i in program.nodes[body].children {
+        let n = program.nodes[i]
+        if n.op == "unpack" { vm.reserve_bindings(program, n.children[0], scope, false)? }
+        else if n.op is "let" | "const" {
+            vm.append_local(scope, n.text, Slot { value: Value { kind: Kind.Pending }, writable: n.op == "let" })?
+        } else if n.op == "var" { vm.hoist_binding(vars, n.text, .None, n.line)? }
+        else if n.op is "fn" | "generator_decl" { vm.hoist_binding(vars, n.text, .Some(vm.function_value(i, scope)), n.line)? }
+    }
+}
+
+// Without a calling scope this is an indirect eval in the global scope.
+priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Option<u64>, strict: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // The parser, the program switch and the statement loop all add to the
+    // native stack of the expression that called eval.
+    let step = if vm.large { 2u64 } else { 6u64 }
+    if vm.depth >= vm.depth_limit(152) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += step
+    defer { vm.depth -= step }
+    if text.contains(UNIT_PREFIX) { fail Issue { line, message: "Unsupported unpaired surrogate in dynamic code" } }
+    let outer = caller ?? 0
+    let context = if caller.is_some() { vm.eval_context(outer, line)? } else { EvalContext {} }
+    let reserved = vm.reserve_source(text.len(), line)?
+    let unit = try { eval_unit(text, move context, strict, vm.large)? } catch {
+        e => {
+            if vm.bytes != 0 { vm.bytes += reserved }
+            fail vm.source_error(e, line)
+        },
+    }
+    unit.cost = vm.settle_source(reserved, text.len(), unit.program.nodes.len(), line)?
+    let vars = if unit.strict { VariableScope {} } else if caller.is_some() { vm.variable_scope(p, outer) } else { VariableScope {} }
+    if !unit.strict {
+        for id in unit.program.nodes[unit.body].children {
+            let n = unit.program.nodes[id]
+            if n.op is "var" | "fn" | "generator_decl" { vm.check_hoisting(p, n.text, outer, vars, line)? }
+        }
+    }
+    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, unit.cost, line)?
+    let scope = vm.enter(outer, line)?
+    defer vm.finish_eval(prog, scope)
+    let first = vm.locals.len()
+    defer vm.leave(scope, first)
+    vm.scopes[scope].prog = prog
+    vm.scopes[scope].strict = unit.strict
+    let target = if unit.strict { scope } else { vars.scope }
+    vm.append_local(scope, variables_name(), Slot { value: number(target.to_f64()) })?
+    vm.append_local(scope, completion_name(), Slot { value: Value {}, writable: true })?
+    for name in unit.saved { vm.append_local(scope, name, Slot { value: Value {}, writable: true })? }
+    if caller.is_none() { vm.append_local(scope, "this", Slot { value: vm.global_object() })? }
+    vm.run_eval(prog, unit.body, scope, target, line)?
+    vm.locals[vm.local_slot(scope, completion_name())].slot.value.clone()
+}
+
+priv fn Machine.run_eval(mut vm: Machine, prog: u64, body: u64, scope: u64, vars: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let (program, previous) = vm.enter_program(prog, line)?
+    defer vm.exit_program(prog, previous, move program)
+    if vars == scope { vm.declare_block(program, body, scope)? }
+    else { vm.declare_eval(program, body, scope, vars)? }
+    vm.frames.push(CallFrame { kind: FrameKind.Module, name: "eval", node: body, scope, line })
+    defer vm.pop_frame()
+    let _ = vm.block_body(program, body, scope)?
+}
+
+// If no closure kept the scope, the program cannot be entered again.
+priv fn Machine.finish_eval(mut vm: Machine, prog: u64, scope: u64) {
+    if vm.captured > scope { return }
+    let cost = vm.dynamic.programs[prog - 1].cost
+    vm.release_program(prog)
+    if vm.bytes != 0 { vm.bytes += cost }
+}
+
+// eval(x) reaches the caller's variables only under that very name, and not
+// through an optional call. Any other value is returned as it is.
+fn Machine.direct_eval(mut vm: Machine, p: Program, id: u64, args: Vec<Value>, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { return Value {} }
+    if args[0].kind != Kind.String { return args[0].clone() }
+    let strict = vm.strict_caller(p, id, scope)?
+    vm.eval_source(p, args[0].text, .Some(scope), strict, line)?
+}
+
+@inline(always)
+fn Program.calls_eval(p: Program, n: Node, target: Value) -> bool {
+    n.op == "call" && !n.optional && target.kind == Kind.Builtin && target.text == "eval" &&
+        p.nodes[n.children[0]].op == "id" && p.nodes[n.children[0]].text == "eval"
+}
+
+fn Machine.indirect_eval(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { return Value {} }
+    if args[0].kind != Kind.String { return args[0].clone() }
+    vm.eval_source(p, args[0].text, .None, false, line)?
+}
+
+// Function constructors
+
+priv struct FunctionUnit { program: Program, node: u64, height: u64, strict: bool }
+
+// Lex and parse the parameters and the body on their own terms. Neither can
+// close the other's brackets or comments. Line numbers match V8, which puts
+// the body two lines below the parameters.
+priv fn function_unit(kind: str, params: str, body: str, large: bool) -> FunctionUnit fails { Issue } {
+    let tokens = tokenize("($params\n)", LexMode.JavaScript)?
+    let size = tokens.len() - 1
+    tokens.truncate(size)
+    let above = tokens[size - 1].line - 1
+    let rest = tokenize("{\n$body\n}", LexMode.JavaScript)?
+    for token in move rest {
+        token.line += above
+        tokens.push(token)
+    }
+    let asynchronous = kind is "AsyncFunction" | "AsyncGeneratorFunction"
+    let generator = kind is "GeneratorFunction" | "AsyncGeneratorFunction"
+    let p = Parser { tokens, typed: false, large }
+    let children = p.params()?
+    if p.pos != size { fail p.early("Unexpected token in function parameters") }
+    let block = p.constructed_body(kind)?
+    if p.tokens[p.pos].kind != "eof" { fail p.early("Unexpected token '${p.tokens[p.pos].text}'") }
+    children.push(block)
+    let op = if generator { "generator" } else if asynchronous { "async_function" } else { "function" }
+    let node = p.put(op, 1, "anonymous", move children)?
+    p.nodes[node].async_decl = generator && asynchronous
+    p.check_scopes()?
+    if p.meta.used() { fail Issue { line: 1, message: "Cannot use 'import.meta' outside a module", syntax: true } }
+    reject_imports(p.nodes)?
+    let strict = strict_directive(p.nodes, block)
+    if strict && separate_params(p.nodes, node) {
+        fail Issue { line: 1, message: "Illegal 'use strict' directive in function with non-simple parameter list", syntax: true }
+    }
+    FunctionUnit { node, height: p.heights[node], strict, program: Program { nodes: move p.nodes } }
+}
+
+fn Machine.dynamic_function(mut vm: Machine, p: Program, kind: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let step = if vm.large { 2u64 } else { 6u64 }
+    if vm.depth >= vm.depth_limit(152) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += step
+    defer { vm.depth -= step }
+    let params = ""
+    let body = ""
+    for i in 0..args.len() {
+        let text = vm.string_value(p, args[i], line)?.text
+        vm.charge(text.len(), line)?
+        if i + 1 == args.len() { body = text; break }
+        if i > 0 { params.push(",") }
+        params.push(text)
+    }
+    if params.contains(UNIT_PREFIX) || body.contains(UNIT_PREFIX) {
+        fail Issue { line, message: "Unsupported unpaired surrogate in dynamic code" }
+    }
+    let size = params.len() + body.len()
+    let reserved = vm.reserve_source(size, line)?
+    let unit = try { function_unit(kind, params, body, vm.large)? } catch {
+        e => {
+            if vm.bytes != 0 { vm.bytes += reserved }
+            fail vm.source_error(e, line)
+        },
+    }
+    let cost = vm.settle_source(reserved, size, unit.program.nodes.len(), line)?
+    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, cost, line)?
+    let head = match kind {
+        "AsyncFunction" => "async function", "GeneratorFunction" => "function*",
+        "AsyncGeneratorFunction" => "async function*", _ => "function",
+    }
+    vm.dynamic.programs[prog - 1].function = unit.node
+    vm.dynamic.programs[prog - 1].source = "$head anonymous($params\n) {\n$body\n}"
+    // Closures over the global scope, never over the caller's variables.
+    let scope = vm.enter(0, line)?
+    vm.scopes[scope].prog = prog
+    vm.function_value(unit.node, scope)
+}
+
+test "limits of the parser are not syntax errors" {
+    assert parser_gap(Issue { line: 1, message: "Expression nesting limit reached" })
+    assert parser_gap(Issue { line: 1, message: "Program too complex" })
+    assert parser_gap(Issue { line: 1, message: "Unsupported yield inside 'case'" })
+    assert !parser_gap(Issue { line: 1, message: "Duplicate declaration 'a'", syntax: true })
+    // Quoted source text cannot pass for a limit.
+    assert !parser_gap(Issue { line: 1, message: "Expected ')', got 'limit'" })
+}
+
+test "function source keeps parameters and body apart" {
+    for (params, body) in [("a){", "}"), ("/*", "*/){"), ("", "}, function(){"), ("a", "return"), ("...a, b", "")] {
+        let valid = try { let _ = function_unit("Function", params, body, false)?; true } catch { Issue { .. } => false }
+        assert valid == (params == "a")
+    }
+    let unit = function_unit("AsyncGeneratorFunction", "a // note", "yield await a", false)?
+    assert unit.program.nodes[unit.node].generator() && unit.program.nodes[unit.node].asynchronous()
+}
