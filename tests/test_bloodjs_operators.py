@@ -76,9 +76,13 @@ class Operators(unittest.TestCase):
                                                 "abc abax a🙂b", "6", "RangeError"])
 
     def test_sparse_and_resource_limits_fail_closed(self):
+        sparse = self.run_js("-e", """
+            const filled = Array(4).fill(1, 2);
+            const mapped = Array(4).map(() => true);
+            console.log(0 in filled, 2 in filled, filled[2], 0 in mapped, mapped.length);
+        """)
+        self.assertEqual(sparse.strip(), "false true 1 false 4")
         for expr, reason in [
-            ("Array(4).map(() => true)", "Sparse"),
-            ("Array(4).fill(1, 2)", "Sparse"),
             ("Array(4294967295).fill(0)", "allocation limit"),
             ("'x'.padStart(1e9)", "allocation limit"),
             ("'x'.padEnd(2, '🙂')", "surrogate"),

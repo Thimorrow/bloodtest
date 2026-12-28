@@ -299,9 +299,8 @@ class ProtoBuiltinsOps(unittest.TestCase):
             const arr = [1, 2, 3];
             console.log(arr.getSQL, arr.foo, arr.nonExistent, arr.then, arr.length, arr[1]);
             arr.getSQL = "ok";
-            console.log(arr.getSQL, arr.slice(1).join(","));
+            console.log(arr.getSQL, arr.slice(1).join(","), [1, 2].toLocaleString());
         """)
-        self.assert_rejected("[1, 2].toLocaleString", "Unsupported array property 'toLocaleString'")
 
     def test_binary_plus_to_primitive(self):
         self.assert_matches_node("""
