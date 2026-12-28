@@ -80,7 +80,9 @@ function installDOM(host, load, options) {
   // Without runScripts, jsdom aliases iframe.contentWindow JS intrinsics to the
   // outer global. Contextify each iframe window into its own JSC realm lazily
   // on access so cross-realm constructors belong to the iframe while iframe
-  // Function/eval still resolve the child window's document and globals.
+  // Function still resolves the child window's document and globals. Leave
+  // jsdom's existing eval intact because contextified JSC realms seal their
+  // global and would reject top-level var/function declarations.
   const iframeProto = win.HTMLIFrameElement?.prototype;
   const iframeDesc = iframeProto && Object.getOwnPropertyDescriptor(iframeProto, "contentWindow");
   if (iframeDesc?.get) {
@@ -93,7 +95,7 @@ function installDOM(host, load, options) {
       "Map", "Number", "Object", "Promise", "RangeError", "ReferenceError",
       "RegExp", "Set", "String", "SyntaxError", "TypeError", "URIError",
       "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array",
-      "WeakMap", "WeakSet", "eval",
+      "WeakMap", "WeakSet",
     ];
     const readIntrinsics = "({" + intrinsics.map((k) => k + ":" + k).join(",") + "})";
     Object.defineProperty(iframeProto, "contentWindow", {

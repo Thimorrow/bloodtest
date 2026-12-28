@@ -75,13 +75,17 @@ class XRayCompatFixes(unittest.TestCase):
                 "const dep = nodeRequire.call(module, './dep');\n"
                 "const mapped = module.require('@app/helper');\n"
                 "const fs = nodeRequire.call(module, 'fs');\n"
-                "export function readVal() { return dep.answer + ':' + mapped.tag + ':' + fs.readFileSync('x'); }\n"
+                "let reassigned = module.require;\n"
+                "reassigned = (x) => x;\n"
+                "export function readVal() {\n"
+                "  return dep.answer + ':' + mapped.tag + ':' + fs.readFileSync('x') + ':' + reassigned('@app/helper');\n"
+                "}\n"
             )
             (root / "loader.test.js").write_text(
                 "import { readVal } from './loader';\n"
                 "jest.mock('fs', () => ({ readFileSync: jest.fn(() => 'mocked') }));\n"
-                "test('module.require alias respects moduleNameMapper and jest.mock', () => {\n"
-                "  expect(readVal()).toBe('7:mapped-ok:mocked');\n"
+                "test('module.require alias respects moduleNameMapper, jest.mock, and does not rewrite reassigned aliases', () => {\n"
+                "  expect(readVal()).toBe('7:mapped-ok:mocked:@app/helper');\n"
                 "});\n"
             )
             code, rep = self.run_bt(root, "--native", "--framework", "jest", "--json")

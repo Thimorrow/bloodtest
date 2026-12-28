@@ -180,6 +180,7 @@ class RealDOM(ViteProject, unittest.TestCase):
               expect(win.Function("return window")()).toBe(win)
               expect(win.Function("return this.document")()).toBe(iframe.contentDocument)
               expect(win.Function("return new Date(456)")() instanceof Date).toBe(false)
+              expect(win.eval("var value = 1; function twice(n) { return n * 2; } twice(value)")).toBe(2)
             } finally {
               iframe.remove()
             }

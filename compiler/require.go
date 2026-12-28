@@ -64,11 +64,85 @@ func moduleEdges(importer string) api.Plugin {
 }
 
 type moduleRequireWalker struct {
-	aliases  map[*js.Var]bool
-	edges    []string
-	config   *jestConfig
-	importer string
-	changed  bool
+	aliases    map[*js.Var]bool
+	reassigned map[*js.Var]bool
+	edges      []string
+	config     *jestConfig
+	importer   string
+	changed    bool
+}
+
+type bindingRecorder struct {
+	declared   map[*js.Var]bool
+	reassigned map[*js.Var]bool
+}
+
+func isAssignOp(op js.TokenType) bool {
+	switch op {
+	case js.EqToken, js.AddEqToken, js.SubEqToken, js.MulEqToken, js.DivEqToken,
+		js.ModEqToken, js.ExpEqToken, js.LtLtEqToken, js.GtGtEqToken, js.GtGtGtEqToken,
+		js.BitAndEqToken, js.BitXorEqToken, js.BitOrEqToken, js.AndEqToken,
+		js.OrEqToken, js.NullishEqToken:
+		return true
+	}
+	return false
+}
+
+type targetMarker struct{ reassigned map[*js.Var]bool }
+
+func (m *targetMarker) Enter(n js.INode) js.IVisitor {
+	if id, ok := n.(*js.Var); ok {
+		m.reassigned[jsBinding(id)] = true
+	}
+	return m
+}
+
+func (*targetMarker) Exit(js.INode) {}
+
+func (r *bindingRecorder) markTarget(n js.INode) {
+	if n != nil {
+		js.Walk(&targetMarker{reassigned: r.reassigned}, n)
+	}
+}
+
+func (r *bindingRecorder) Enter(n js.INode) js.IVisitor {
+	switch node := n.(type) {
+	case *js.VarDecl:
+		for _, item := range node.List {
+			if id, ok := item.Binding.(*js.Var); ok {
+				b := jsBinding(id)
+				if r.declared[b] {
+					r.reassigned[b] = true
+				}
+				r.declared[b] = true
+			}
+		}
+	case *js.BinaryExpr:
+		if isAssignOp(node.Op) {
+			r.markTarget(node.X)
+		}
+	case *js.UnaryExpr:
+		switch node.Op {
+		case js.IncrToken, js.DecrToken, js.PostIncrToken, js.PostDecrToken:
+			r.markTarget(node.X)
+		}
+	case *js.ForInStmt:
+		r.markTarget(node.Init)
+	case *js.ForOfStmt:
+		r.markTarget(node.Init)
+	}
+	return r
+}
+
+func (*bindingRecorder) Exit(js.INode) {}
+
+func reassignedBindings(tree *js.AST) map[*js.Var]bool {
+	rec := &bindingRecorder{
+		declared:   map[*js.Var]bool{},
+		reassigned: map[*js.Var]bool{},
+	}
+	js.Walk(rec, tree)
+	return rec.reassigned
 }
 
 func isModuleRequireExpr(x js.IExpr) bool {
@@ -114,7 +188,10 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 	case *js.VarDecl:
 		for _, item := range node.List {
 			if id, ok := item.Binding.(*js.Var); ok && item.Default != nil && isModuleRequireExpr(item.Default) {
-				w.aliases[jsBinding(id)] = true
+				b := jsBinding(id)
+				if !w.reassigned[b] {
+					w.aliases[b] = true
+				}
 			}
 		}
 	case *js.CallExpr:
@@ -152,10 +229,11 @@ func appendModuleRequireEdges(code []byte, imports []string, importer string) ([
 		return code, imports
 	}
 	w := &moduleRequireWalker{
-		aliases:  map[*js.Var]bool{},
-		edges:    imports,
-		config:   nativeJest.Load(),
-		importer: importer,
+		aliases:    map[*js.Var]bool{},
+		reassigned: reassignedBindings(tree),
+		edges:      imports,
+		config:     nativeJest.Load(),
+		importer:   importer,
 	}
 	js.Walk(w, tree)
 	if !w.changed {
