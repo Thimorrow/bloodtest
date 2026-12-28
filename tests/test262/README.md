@@ -32,18 +32,14 @@ from ECMAScript Script semantics, including how it treats strict mode.
 
 | Group with Node 24.22.2 | Pass | Fail | Unsupported | Skip |
 | --- | ---: | ---: | ---: | ---: |
-| Test262 positive | 382 | 2 | 40 | 117 |
-| Parse negative | 60 | 0 | 6 | 0 |
+| Test262 positive | 424 | 0 | 0 | 117 |
+| Parse negative | 66 | 0 | 0 | 0 |
 | Runtime negative | 6 | 0 | 0 | 0 |
 | Differential | 159 | 0 | 0 | 0 |
 
-The sample cannot estimate suite-wide conformance. Dynamic evaluation of
-strings accounts for 32 of the 46 unsupported results. The 2 remaining failures
-are the sloppy and strict variants of `typeof/get-value.js`, which call
-`Object.defineProperties(this, ...)` at script top level: BloodJS now throws a
-spec-compliant `TypeError` for non-object targets (previously classified as
-unsupported), while top-level `this` remains `undefined` as in module code.
-The generated matrix covers 16 operators
+The sample cannot estimate suite-wide conformance. All 655 active cases in
+this sample currently pass (0 fail, 0 unsupported), with 117 skipped cases
+requiring unsupported Test262 harness features. The generated matrix covers 16 operators
 and nine operand pairs each. Another 15 scripts exercise closures, control
 flow, receivers, strings, arrays, collections and other semantics. Node
 supplies typed result strings, including distinct NaN and signed zero

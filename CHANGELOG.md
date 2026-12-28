@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added native `eval()`, `Function`/`AsyncFunction`/`GeneratorFunction`/`AsyncGeneratorFunction` (`engine/dynamic_eval.blood`), `node:vm` (`engine/node_vm.blood`), and destructuring `catch` bindings to BloodJS, bringing the offline Test262 sample to 655/655 active passes (0 fail, 0 unsupported).
+- Added read-only `.snap` snapshot matchers (`engine/snapshots.blood`), custom properties on `Request`/`Response`/`Headers` (`engine/web_props.blood`), `CompressionStream`/`DecompressionStream`, streaming `Request.clone()`/`Response.clone()` via `ReadableStream.tee()`, `BigInt.prototype.toString(radix)`, `EvalError`/`URIError`, `EventEmitter` mixins on functions and `process`, `events.getEventListeners`, non-strict `node:assert` for Mocha, and CommonJS test-mode export scanning to BloodJS.
 - Made BloodJS-first hybrid routing the default for built-in isolated `bloodtest` runs (with automatic per-file JavaScriptCore fallback only for unsupported APIs; `--native`, `--blood`, `--hybrid`, and `--project` remain explicit). Modernized hybrid preflight for real timers, `Proxy.revocable`, `Intl.Segmenter`, async AVA, UTC `Date` setters, `Date.now()`, and `process.hrtime`/`nextTick`.
 - Added a mark-and-sweep arena garbage collector to BloodJS (`engine/gc.blood`). Long loops and files with many tests that write to shared state now reuse the memory of unreachable objects, closures, scopes, and strings instead of hitting the allocation limit.
 - Added real call-stack frames, lazy `Error.stack`, `Error.captureStackTrace`, `Error.prepareStackTrace`, `Error.stackTraceLimit`, and the V8 `CallSite` API to BloodJS (`engine/stack_frames.blood`).
