@@ -474,7 +474,7 @@ class NodeTimersNetSuite(unittest.TestCase):
         """)
 
         for blocked_src, expected in [
-            ('test("vm", async () => { await import("node:vm"); });', "Dynamic import requires a static import"),
+            ('test("cluster", async () => { await import("node:cluster"); });', "Dynamic import requires a static import"),
             ('test("cp", async () => { const cp = await import("node:child_process"); cp.execSync("echo hi"); });', "Child processes are unsupported in BloodJS"),
         ]:
             self.run_vitest(blocked_src, passed=0, failed=1, error=expected)

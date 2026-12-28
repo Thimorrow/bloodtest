@@ -1,0 +1,801 @@
+namespace bloodjs
+
+// node:vm. Every script is one more program beside the main one, so its
+// functions stay callable from anywhere (see computed_imports.blood). A
+// context is a root scope whose missing names live on the caller's object.
+// Each script runs in its own scope. One that declares let, const or a class
+// becomes the parent of the next script, which gives a context its shared
+// lexical bindings without ever growing a scope that is already in use.
+//
+// Contexts have their own globals but share the intrinsics of this VM. An
+// array made in a context is therefore an instance of the outer Array.
+struct NodeVM {
+    // A WeakMap from each context object to its root scope.
+    contexts: Value = Value {},
+    // The scope that runInThisContext scripts share, above the VM globals.
+    main: u64 = std.u64.MAX,
+    // Parsed scripts by file name, line offset and source.
+    scripts: Map<str, u64> = Map.new(),
+    // Idle copies of each program, one for every level of re-entry so far.
+    spares: Vec<Vec<Program>> = [],
+    // Whether the running program is a script.
+    active: bool = false,
+    // Machine.tick asks for a clock check once the steps reach the floor.
+    floor: u64 = 0,
+    deadline: u64 = 0,
+    // Steps a timed script leaves for its caller.
+    reserve: u64 = 0,
+    expired: bool = false,
+    starved: bool = false,
+}
+
+struct ScriptOptions { filename: str = "evalmachine.<anonymous>", offset: i64 = 0, timeout: u64 = 0 }
+
+// Where a script finds a name that may be global.
+@derive(Copy)
+enum GlobalName { Lexical, Late(u64), Main, Context(u64) }
+
+const VM_SCRIPT_LIMIT: u64 = 4096
+
+fn vm_exports() -> Vec<str> {
+    ["Script", "createContext", "createScript", "runInContext", "runInNewContext", "runInThisContext",
+        "isContext", "compileFunction", "measureMemory", "constants"]
+}
+
+fn Machine.vm_constants(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let data = Record { ordinary: true, extensible: false, sealed: true, frozen: true }
+    for (name, text) in [("USE_MAIN_CONTEXT_DEFAULT_LOADER", "vm_dynamic_import_main_context_default"), ("DONT_CONTEXTIFY", "vm_context_no_contextify")] {
+        vm.identity += 1
+        let value = vm.remember_symbol(Value { kind: Kind.Symbol, scope: 1, index: vm.identity, text: text.clone() }, line)?
+        data.properties.push(Property { name: name.clone(), value, writable: false, configurable: false })
+    }
+    vm.dictionary(move data, line)?
+}
+
+// Names
+
+// Globals that ECMAScript itself defines. Host APIs are not among them.
+priv fn intrinsic_global(name: str) -> bool {
+    name is "undefined" | "NaN" | "Infinity" | "Object" | "Function" | "Array" | "Number" | "Boolean" | "String" | "Symbol" | "BigInt" |
+        "Date" | "Promise" | "RegExp" | "Error" | "AggregateError" | "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" |
+        "TypeError" | "URIError" | "JSON" | "Math" | "Intl" | "ArrayBuffer" | "SharedArrayBuffer" | "Atomics" | "DataView" |
+        "Uint8Array" | "Int8Array" | "Uint8ClampedArray" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" |
+        "Float16Array" | "Float32Array" | "Float64Array" | "BigInt64Array" | "BigUint64Array" |
+        "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "Iterator" | "Proxy" | "Reflect" |
+        "parseInt" | "parseFloat" | "isNaN" | "isFinite" | "encodeURI" | "decodeURI" | "encodeURIComponent" | "decodeURIComponent" |
+        "escape" | "unescape" | "eval"
+}
+
+priv fn Machine.hidden_local(vm: Machine, scope: u64, name: str) -> Value {
+    let i = vm.local_slot(scope, name)
+    if i == std.u64.MAX { Value {} } else { vm.locals[i].slot.value.clone() }
+}
+
+// A scope reference the collector recognizes in an ordinary value.
+priv fn scope_value(scope: u64) -> Value { Value { kind: Kind.Number, scope } }
+
+priv fn Machine.global_name(vm: Machine, scope: u64, name: str) -> GlobalName {
+    let at = scope
+    let root = scope
+    while at != std.u64.MAX {
+        if vm.local_slot(at, name) != std.u64.MAX { return if at == 0 { GlobalName.Main } else { GlobalName.Lexical } }
+        root = at
+        at = vm.scopes[at].parent
+    }
+    let base = if root == 0 { vm.node_vm.main } else { root }
+    // A function can also use bindings that a later script declared.
+    if base != std.u64.MAX {
+        let late = vm.hidden_local(base, "*head*").scope
+        while late != base && late < vm.scopes.len() {
+            let i = vm.local_slot(late, name)
+            if i != std.u64.MAX { return .Late(i) }
+            late = vm.scopes[late].parent
+        }
+    }
+    if root == 0 { .Main } else { .Context(root) }
+}
+
+priv fn Machine.context_has(mut vm: Machine, p: Program, object: Value, name: str, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if object.kind == Kind.Object && object.text.is_empty() && vm.heap[object.index].property(name).is_some() { return true }
+    vm.operation(p, "in", string(name), object, line)?.truth()
+}
+
+// The console of a new context has no output unless the caller passes one.
+priv fn Machine.context_builtin(mut vm: Machine, root: u64, name: str, line: u64) -> Option<Value> fails { Issue } {
+    if name == "globalThis" { return .Some(vm.hidden_local(root, "this")) }
+    if name == "console" {
+        let known = vm.hidden_local(root, "*console*")
+        if known.kind == Kind.Object { return .Some(known) }
+        let data = Record { ordinary: true }
+        for method in ["log", "warn", "error", "info", "debug", "dir", "table", "trace", "assert", "group", "groupEnd", "time", "timeEnd"] {
+            data.append_field(method, builtin("offline.vm.noop"))
+        }
+        let console = vm.record(Kind.Object, move data, line)?
+        vm.append_local(root, "*console*", Slot { value: console.clone() })?
+        vm.captured = vm.scopes.len()
+        return .Some(console)
+    }
+    if !intrinsic_global(name) {
+        return if vm.local_slot(root, "var:$name") == std.u64.MAX { .None } else { .Some(Value {}) }
+    }
+    let i = vm.local_slot(0, name)
+    if i == std.u64.MAX { return .None }
+    .Some(vm.locals[i].slot.value.clone())
+}
+
+priv fn Machine.context_value(mut vm: Machine, p: Program, root: u64, name: str, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let object = vm.hidden_local(root, "*context*")
+    if vm.context_has(p, object, name, line)? { return .Some(vm.read_member(p, object, name, line)?) }
+    vm.context_builtin(root, name, line)?
+}
+
+priv fn Machine.missing_global(mut vm: Machine, name: str, line: u64) -> Issue {
+    vm.identity += 1
+    let error = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Reference, text: "$name is not defined" }
+    vm.trace_error(error, line)
+    Issue { line, message: "ReferenceError: ${error.text}", thrown: true, value: .Some(error) }
+}
+
+// None leaves the name to the ordinary scope chain.
+fn Machine.vm_lookup(mut vm: Machine, p: Program, scope: u64, name: str, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    match vm.global_name(scope, name) {
+        .Lexical | .Main => .None,
+        .Late(slot) => .Some(vm.read_lexical(slot, name, line)?),
+        .Context(root) => {
+            if vm.context_value(p, root, name, line)? is .Some(value) { return .Some(value) }
+            fail vm.missing_global(name, line)
+        },
+    }
+}
+
+fn Machine.vm_name(mut vm: Machine, p: Program, scope: u64, id: u64, name: str, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let addr = vm.addresses[id]
+    if addr.offset != std.u32.MAX {
+        let at = scope
+        let left = addr.hops
+        while left > 0 && at != std.u64.MAX {
+            at = vm.scopes[at].parent
+            left -= 1
+        }
+        if at != std.u64.MAX && vm.local_slot(at, name) != std.u64.MAX { return .None }
+        // The same script ran in a context with other lexical scopes.
+        vm.addresses[id] = Address {}
+    }
+    vm.vm_lookup(p, scope, name, line)?
+}
+
+// Some(true) if typeof must answer without reading the name.
+fn Machine.vm_unbound(mut vm: Machine, p: Program, scope: u64, name: str, line: u64) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    match vm.global_name(scope, name) {
+        .Lexical | .Main => .None,
+        .Late(_) => .Some(false),
+        .Context(root) => {
+            let object = vm.hidden_local(root, "*context*")
+            .Some(!vm.context_has(p, object, name, line)? && vm.context_builtin(root, name, line)?.is_none())
+        },
+    }
+}
+
+fn Machine.vm_local(vm: Machine, scope: u64, name: str) -> bool { vm.global_name(scope, name) is .Lexical }
+
+// An existing property of the context object behaves like a member access,
+// including its setter and any Proxy traps.
+fn Machine.vm_receiver(mut vm: Machine, p: Program, scope: u64, name: str, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let .Context(root) = vm.global_name(scope, name) else { return .None }
+    let object = vm.hidden_local(root, "*context*")
+    if vm.context_has(p, object, name, line)? { .Some(object) } else { .None }
+}
+
+fn Machine.vm_assign(mut vm: Machine, p: Program, scope: u64, name: str, value: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    match vm.global_name(scope, name) {
+        .Lexical => false,
+        .Late(slot) => {
+            let _ = vm.read_lexical(slot, name, line)?
+            if !vm.locals[slot].slot.writable { fail vm.node_error(line, "", "Cannot assign to '$name'")? }
+            vm.escaped = true
+            vm.locals[slot].slot.value = value.clone()
+            true
+        },
+        .Main => {
+            if vm.scopes[scope].strict || vm.local_slot(0, name) != std.u64.MAX || vm.global_owner(name).is_some() ||
+                vm.stubbed.property(name).is_some() { return false }
+            vm.main_global(name, value, line)?
+            true
+        },
+        .Context(root) => {
+            let object = vm.hidden_local(root, "*context*")
+            if vm.scopes[scope].strict && !vm.context_has(p, object, name, line)? && vm.context_builtin(root, name, line)?.is_none() {
+                fail vm.missing_global(name, line)
+            }
+            vm.assign_ref(p, Reference { name: name.clone(), receiver: .Some(object) }, value, scope, line)?
+            true
+        },
+    }
+}
+
+fn Machine.vm_delete(mut vm: Machine, scope: u64, name: str, line: u64) -> Value fails { Issue } {
+    match vm.global_name(scope, name) {
+        .Context(_) => boolean(true),
+        .Main => {
+            let .Some(index) = vm.global_owner(name) else { return boolean(vm.local_slot(0, name) == std.u64.MAX) }
+            vm.escaped = true
+            boolean(vm.delete_own(index, name, line)?)
+        },
+        _ => boolean(false),
+    }
+}
+
+// Sloppy functions see the global object in place of a missing receiver.
+fn Machine.vm_this(vm: Machine, scope: u64, receiver: Value) -> Value {
+    if !receiver.nullish() || vm.scopes[scope].strict { return receiver.clone() }
+    let root = scope
+    while vm.scopes[root].parent != std.u64.MAX { root = vm.scopes[root].parent }
+    vm.hidden_local(root, if root == 0 { "globalThis" } else { "this" })
+}
+
+priv fn Machine.main_global(mut vm: Machine, name: str, value: Value, line: u64) fails { Issue } {
+    vm.charge(96 + name.len(), line)?
+    vm.escaped = true
+    vm.heap[vm.global_root].set_field(name, value.clone())
+}
+
+// Contexts
+
+priv fn Machine.context_root(mut vm: Machine, object: Value, line: u64) -> Option<u64> fails { Issue } {
+    if vm.node_vm.contexts.kind != Kind.Map || !object.object_like() { return .None }
+    let contexts = vm.node_vm.contexts.clone()
+    let found = vm.collection_method(contexts, "get", [object.clone()], line)?
+    if found.kind == Kind.Number { .Some(found.scope) } else { .None }
+}
+
+priv fn Machine.remember_context(mut vm: Machine, object: Value, root: u64, line: u64) fails { Issue } {
+    if vm.node_vm.contexts.kind != Kind.Map { vm.node_vm.contexts = vm.new_collection("WeakMap", [], line)? }
+    let contexts = vm.node_vm.contexts.clone()
+    let _ = vm.collection_method(contexts, "set", [object.clone(), scope_value(root)], line)?
+}
+
+priv fn Machine.new_context(mut vm: Machine, p: Program, object: Value, line: u64) -> u64 fails { Issue } {
+    // The registry outlives a test callback, and so must its scopes.
+    vm.escaped = true
+    let handler = Record { ordinary: true }
+    handler.append_field("get", builtin("offline.vm.get"))
+    handler.append_field("has", builtin("offline.vm.has"))
+    let traps = vm.record(Kind.Object, move handler, line)?
+    // new_proxy accepts fewer kinds of plain objects than a context can have.
+    let global = if object.kind == Kind.Object {
+        let proxy = vm.record(Kind.Proxy, Record { items: [object.clone(), traps] }, line)?
+        proxy.scope = object.index
+        proxy.null_prototype = object.null_prototype
+        proxy
+    } else { vm.new_proxy(p, [object.clone(), traps], line)? }
+    global.text = "globalThis"
+    let root = vm.enter(std.u64.MAX, line)?
+    vm.captured = vm.scopes.len()
+    vm.append_local(root, "*context*", Slot { value: object.clone() })?
+    vm.append_local(root, "*head*", Slot { value: scope_value(root) })?
+    vm.append_local(root, "this", Slot { value: global })?
+    vm.remember_context(object, root, line)?
+    root
+}
+
+priv fn Machine.main_context(mut vm: Machine, line: u64) -> u64 fails { Issue } {
+    if vm.node_vm.main == std.u64.MAX {
+        vm.escaped = true
+        let root = vm.enter(0, line)?
+        vm.captured = vm.scopes.len()
+        vm.append_local(root, "*head*", Slot { value: scope_value(root) })?
+        vm.append_local(root, "this", Slot { value: vm.hidden_local(0, "globalThis") })?
+        vm.node_vm.main = root
+    }
+    vm.node_vm.main
+}
+
+// Compiling
+
+priv fn Machine.syntax_error(mut vm: Machine, message: str, header: str, line: u64) -> Issue {
+    vm.identity += 1
+    let error = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Syntax, text: message.clone() }
+    vm.trace_error(error, line, "${header}SyntaxError: $message")
+    Issue { line, message: "SyntaxError: $message", thrown: true, value: .Some(error) }
+}
+
+// The parser also rejects valid code beyond its limits or subset. A script
+// must not be able to mistake that for its own syntax error.
+priv fn parser_gap(message: str) -> bool {
+    message == "Program too complex" || message.ends_with(" limit reached") || message.ends_with(" unsupported") ||
+        (message.starts_with("Unsupported ") && !message.starts_with("Unsupported character "))
+}
+
+priv fn parse_script(source: str, large: bool) -> Program fails { Issue } {
+    let parser = Parser { tokens: tokenize(source, LexMode.JavaScript)?, typed: false, large, vm_script: true }
+    let file = parser.program()?
+    if !file.modules[0].imports.is_empty() { fail Issue { line: 1, message: "Cannot use import statement outside a module" } }
+    if !file.modules[0].exports.is_empty() { fail Issue { line: 1, message: "Unexpected token 'export'" } }
+    if file.modules[0].meta.used() { fail Issue { line: 1, message: "Cannot use 'import.meta' outside a module" } }
+    file
+}
+
+priv fn source_line(source: str, line: u64) -> str {
+    let at = 1u64
+    for text in source.split("\n") {
+        if at == line { return if text.len() > 200 { "" } else { text.clone() } }
+        at += 1
+    }
+    ""
+}
+
+priv fn shift_line(line: u64, offset: i64) -> u64 {
+    let shifted = line.to_i64() + offset
+    if shifted < 0 { 0 } else { shifted.to_u64() }
+}
+
+// Statements write their completion value to a hidden local. A wrapper
+// node keeps the local's name from being inferred for functions.
+struct Completion { nodes: Vec<Node> }
+
+priv fn Completion.add(mut c: Completion, move node: Node) -> u64 {
+    c.nodes.push(node)
+    c.nodes.len() - 1
+}
+
+priv fn Completion.assign(mut c: Completion, value: u64) -> u64 {
+    let line = c.nodes[value].line
+    let target = c.add(Node { op: "id", form: Form.Name, text: "*completion*", line })
+    let last = c.add(Node { op: "sequence", line, children: [value] })
+    c.add(Node { op: "assign", form: Form.Assign, text: "=", line, children: [target, last] })
+}
+
+priv fn Completion.reset(mut c: Completion, line: u64) -> u64 {
+    let zero = c.add(Node { op: "null", form: Form.Null, line })
+    let nothing = c.add(Node { op: "unary", form: Form.Unary, text: "void", line, children: [zero] })
+    let assign = c.assign(nothing)
+    c.add(Node { op: "stmt", form: Form.Stmt, line, children: [assign] })
+}
+
+priv fn Completion.list(mut c: Completion, children: Vec<u64>) {
+    for id in children { c.record(id) }
+}
+
+priv fn Completion.record(mut c: Completion, id: u64) {
+    let n = c.nodes[id].clone()
+    match n.op {
+        // The parser lowers a repeated or nested var to an assignment.
+        "stmt" if !n.lowered => c.nodes[id].children = [c.assign(n.children[0])],
+        "update" => {
+            let value = n.clone()
+            value.op = "postfix_update"
+            value.form = Form.PostfixUpdate
+            let old = c.add(move value)
+            c.nodes[id] = Node { op: "stmt", form: Form.Stmt, line: n.line, children: [c.assign(old)] }
+        },
+        "block" => c.list(n.children),
+        "labeled" => c.record(n.children[0]),
+        "if" => { c.list(n.children.slice(1, n.children.len())); c.wrap(id, n.line) },
+        "while" | "do" | "for" | "for_of" | "for_in" => { c.record(n.children[n.children.len() - 1]); c.wrap(id, n.line) },
+        "switch" => { c.record(n.children[1]); c.wrap(id, n.line) },
+        "try" => {
+            c.record(n.children[0])
+            if c.nodes[n.children[1]].op == "block" {
+                c.record(n.children[1])
+                let body: Vec<u64> = [c.reset(n.line)]
+                for child in c.nodes[n.children[1]].children { body.push(child) }
+                c.nodes[n.children[1]].children = body
+            }
+            c.wrap(id, n.line)
+        },
+        _ => {},
+    }
+}
+
+// Put the reset and the original statement in place of the statement.
+priv fn Completion.wrap(mut c: Completion, id: u64, line: u64) {
+    let first = c.reset(line)
+    let inner = c.add(c.nodes[id].clone())
+    c.nodes[id] = Node { op: "block", form: Form.PlainBlock, line, children: [first, inner] }
+}
+
+// Split the script into its statements and a second body that holds the
+// functions and var names to create on the global object first.
+priv fn prepare_script(move file: Program, filename: str, offset: i64) -> Program {
+    let body = file.modules[0].body
+    // Read the directive before its statement is rewritten.
+    let mode = if strict_directive(file.nodes, body) { "strict" } else { "" }
+    let globals: Vec<u64> = []
+    let statements: Vec<u64> = []
+    let c = Completion { nodes: std.mem.take(mut file.nodes) }
+    let items = c.nodes[body].children.clone()
+    for id in items {
+        let n = c.nodes[id].clone()
+        if n.op is "fn" | "generator_decl" { globals.push(id); continue }
+        if n.op != "var" { statements.push(id); continue }
+        globals.push(id)
+        if n.children.is_empty() { continue }
+        let target = c.add(Node { op: "id", form: Form.Name, text: n.text.clone(), line: n.line })
+        let assign = c.add(Node { op: "assign", form: Form.Assign, text: "=", line: n.line, children: [target, n.children[0]] })
+        statements.push(c.add(Node { op: "stmt", form: Form.Stmt, line: n.line, lowered: true, children: [assign] }))
+    }
+    // Only what can still be the last value needs to be recorded.
+    let from = 0u64
+    for i in 0..statements.len() {
+        let n = c.nodes[statements[i]]
+        if n.op == "update" || (n.op == "stmt" && !n.lowered) { from = i }
+    }
+    for i in from..statements.len() { c.record(statements[i]) }
+    c.nodes[body].children = statements
+    let declarations = c.add(Node { op: "block", form: Form.Block, text: mode, children: globals })
+    if offset != 0 { for n in mut c.nodes { n.line = shift_line(n.line, offset) } }
+    file.nodes = move c.nodes
+    file.modules[0].path = filename.clone()
+    file.modules.push(Module { path: "", body: declarations, imports: [], exports: [] })
+    file
+}
+
+// Return the program number of a script, which is one-based.
+priv fn Machine.compile_script(mut vm: Machine, p: Program, source: str, options: ScriptOptions, function: bool, line: u64) -> u64 fails { Issue } {
+    let key = "$function:${options.offset}:${options.filename.len()}:${options.filename}$source"
+    vm.spend_steps(1 + source.len() / 64, line)?
+    if vm.node_vm.scripts.lookup(key) is .Some(prog) { return prog }
+    if vm.node_vm.scripts.len() >= VM_SCRIPT_LIMIT { fail Issue { line, message: "node:vm script limit exceeded" } }
+    // Parsed code stays for the lifetime of the VM.
+    let cost = 1024 + source.len() * 16
+    vm.spend_steps(source.len() / 8, line)?
+    vm.charge(cost, line)?
+    let file = try { parse_script(source, vm.large)? } catch {
+        Issue { line: at, message, .. } => {
+            let place = "${options.filename}:${shift_line(at, options.offset)}"
+            if parser_gap(message) { fail Issue { line, message: "$place: $message" } }
+            let text = if message.starts_with("Duplicate declaration ") {
+                "Identifier ${message["Duplicate declaration ".len()..]} has already been declared"
+            } else { message.clone() }
+            fail vm.syntax_error(text, "$place\n${source_line(source, at)}\n\n", line)
+        },
+    }
+    if function {
+        let body = file.nodes[file.modules[0].body].children
+        let whole = body.len() == 1 && file.nodes[body[0]].op == "stmt" && file.nodes[file.nodes[body[0]].children[0]].form == Form.FnExpr
+        if !whole { fail vm.syntax_error("Unexpected token '}'", "", line) }
+    }
+    vm.retained += cost
+    vm.gc.pinned += cost
+    let prog = vm.add_program(p, prepare_script(move file, options.filename, options.offset), true)
+    let declarations = vm.dyn_programs[prog - 1].modules[1].body
+    let strict = vm.dyn_programs[prog - 1].nodes[declarations].text == "strict"
+    for item in mut vm.stack_files[prog] { item.strict = strict }
+    vm.node_vm.scripts.insert(key, prog)
+    prog
+}
+
+// Running
+
+priv fn Machine.lexical_conflict(vm: Machine, root: u64, name: str) -> bool {
+    let at = vm.hidden_local(root, "*head*").scope
+    while at != root && at < vm.scopes.len() {
+        if vm.local_slot(at, name) != std.u64.MAX { return true }
+        at = vm.scopes[at].parent
+    }
+    false
+}
+
+priv fn Machine.declare_global(mut vm: Machine, p: Program, root: u64, n: Node, id: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let function = n.op != "var"
+    if root == vm.node_vm.main {
+        if !function && vm.global_owner(n.text).is_some() { return }
+        // A var that repeats a builtin keeps its value.
+        let value = if function { vm.function_value(id, scope) } else { vm.hidden_local(0, n.text) }
+        return vm.main_global(n.text, value, n.line)?
+    }
+    let object = vm.hidden_local(root, "*context*")
+    if function {
+        let value = vm.function_value(id, scope)
+        return vm.assign_ref(p, Reference { name: n.text.clone(), receiver: .Some(object) }, value, scope, n.line)?
+    }
+    // As in Node, the object gains a var only with its first assignment.
+    if vm.context_has(p, object, n.text, n.line)? || vm.context_builtin(root, n.text, n.line)?.is_some() { return }
+    vm.captured = vm.scopes.len()
+    vm.append_local(root, "var:${n.text}", Slot { value: Value {} })?
+}
+
+priv fn Machine.script_body(mut vm: Machine, p: Program, prog: u64, root: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let body = p.modules[0].body
+    let globals = p.nodes[p.modules[1].body].children
+    let lexical = false
+    for id in p.nodes[body].children {
+        for name in declared_names(p.nodes, id) {
+            lexical = true
+            if vm.lexical_conflict(root, name) { fail vm.syntax_error("Identifier '$name' has already been declared", "", line) }
+        }
+    }
+    for id in globals {
+        let name = p.nodes[id].text
+        if vm.lexical_conflict(root, name) { fail vm.syntax_error("Identifier '$name' has already been declared", "", line) }
+    }
+    let scope = vm.enter(vm.hidden_local(root, "*head*").scope, line)?
+    vm.scopes[scope].prog = prog
+    vm.scopes[scope].strict = p.nodes[p.modules[1].body].text == "strict"
+    let first = vm.locals.len()
+    vm.push_module(body, scope, line)
+    defer { vm.pop_frame(); vm.leave(scope, first) }
+    vm.append_local(scope, "*completion*", Slot { value: Value {}, writable: true })?
+    vm.declare_block(p, body, scope)?
+    if lexical {
+        vm.captured = vm.scopes.len()
+        let head = vm.local_slot(root, "*head*")
+        vm.locals[head].slot.value = scope_value(scope)
+    }
+    for id in globals { vm.declare_global(p, root, p.nodes[id], id, scope)? }
+    let _ = vm.block_body(p, body, scope)?
+    vm.hidden_local(scope, "*completion*")
+}
+
+priv fn Machine.run_script(mut vm: Machine, prog: u64, root: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    let step = if vm.large { 2u64 } else { 8u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    // Per-program caches can refer to anything the script creates.
+    vm.escaped = true
+    let previous = vm.dyn_active
+    let p = vm.enter_prog(prog)
+    defer vm.exit_prog(prog, previous, move p)
+    vm.script_body(p, prog, root, line)?
+}
+
+// The slow half of Machine.tick. Only a script with a timeout has a floor.
+@inline(never)
+fn Machine.step_limit(mut vm: Machine, line: u64) fails { Issue } {
+    if vm.steps == 0 { fail Issue { line, message: "BloodJS execution limit exceeded" } }
+    vm.node_vm.starved = vm.steps <= vm.node_vm.reserve
+    vm.node_vm.expired = vm.node_vm.starved || std.perf.now_ns() >= vm.node_vm.deadline
+    // Not a JavaScript throw, so the script cannot catch it.
+    if vm.node_vm.expired { fail Issue { line, message: "Script execution timed out" } }
+    vm.node_vm.floor = std.num.max(vm.node_vm.reserve, vm.steps.saturating_sub(1024))
+}
+
+// The interpreter can use up its step budget long before the deadline. The
+// caller then gets the same timeout error, with the reason as its cause, and
+// keeps a quarter of the remaining steps to handle it.
+priv fn Machine.run_timed(mut vm: Machine, prog: u64, root: u64, timeout: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if timeout == 0 { return vm.run_script(prog, root, line)? }
+    let floor = vm.node_vm.floor
+    let deadline = vm.node_vm.deadline
+    let reserve = vm.node_vm.reserve
+    let limit = std.perf.now_ns() + timeout * 1000000
+    vm.node_vm.deadline = if deadline == 0 { limit } else { std.num.min(deadline, limit) }
+    vm.node_vm.reserve = std.num.max(reserve, vm.steps / 4)
+    vm.node_vm.floor = vm.steps
+    vm.node_vm.expired = false
+    let result = try { vm.run_script(prog, root, line)? }
+    let expired = vm.node_vm.expired
+    let starved = vm.node_vm.starved
+    vm.node_vm.floor = floor
+    vm.node_vm.deadline = deadline
+    vm.node_vm.reserve = reserve
+    vm.node_vm.expired = false
+    if expired && result is .Err(e) && !e.thrown {
+        let issue = vm.node_error(line, "ERR_SCRIPT_EXECUTION_TIMEOUT", "Script execution timed out after ${timeout}ms", "Error")?
+        if starved && issue.value is .Some(error) {
+            vm.heap[error.scope - 1].properties.push(Property { name: "cause", value: string("BloodJS execution limit exceeded"), enumerable: false })
+        }
+        fail issue
+    }
+    result?
+}
+
+// Arguments
+
+priv fn received(vm: Machine, v: Value) -> str {
+    if v.nullish() { return v.kind.name() }
+    if v.kind == Kind.String { return "type string ('${v.text}')" }
+    if v.primitive() || (v.kind is .BigInt | .Symbol) { return "type ${v.kind.name()} (${v.display()})" }
+    if v.host_callable() { return "function " }
+    if v.kind == Kind.Array { "an instance of Array" } else { "an instance of Object" }
+}
+
+priv fn Machine.vm_type(mut vm: Machine, name: str, expected: str, value: Value, line: u64) -> Issue fails { Issue } {
+    let place = if name.contains(".") { "property" } else { "argument" }
+    vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"$name\" $place must be $expected. Received ${received(vm, value)}")?
+}
+
+priv fn Machine.vm_unsupported(mut vm: Machine, what: str, line: u64) -> Issue fails { Issue } {
+    vm.node_error(line, "ERR_NOT_IMPLEMENTED", "BloodJS node:vm does not support $what", "Error")?
+}
+
+priv fn vm_object(v: Value) -> bool { v.object_like() && v.kind != Kind.Class && !v.host_callable() }
+
+priv fn Machine.vm_integer(mut vm: Machine, p: Program, options: Value, key: str, low: f64, high: f64, line: u64) -> Option<f64> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = vm.read_member(p, options, key, line)?
+    if value.kind == Kind.Undefined { return .None }
+    let name = "options.$key"
+    if value.kind != Kind.Number { fail vm.vm_type(name, "of type number", value, line)? }
+    let n = value.number
+    if n.is_nan() || n.trunc() != n || n < low || n > high {
+        let range = if n.is_nan() || n.trunc() != n { "an integer" } else { ">= ${number_text(low)} && <= ${number_text(high)}" }
+        fail vm.node_error(line, "ERR_OUT_OF_RANGE", "The value of \"$name\" is out of range. It must be $range. Received ${number_text(n)}", "RangeError")?
+    }
+    .Some(n)
+}
+
+priv fn Machine.script_options(mut vm: Machine, p: Program, options: Value, line: u64) -> ScriptOptions needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let out = ScriptOptions {}
+    if options.kind == Kind.Undefined { return out }
+    if options.kind == Kind.String { out.filename = options.text.clone(); return out }
+    if !vm_object(options) { fail vm.vm_type("options", "of type object", options, line)? }
+    let filename = vm.read_member(p, options, "filename", line)?
+    if filename.kind == Kind.String { out.filename = filename.text.clone() }
+    else if filename.kind != Kind.Undefined { fail vm.vm_type("options.filename", "of type string", filename, line)? }
+    out.offset = (vm.vm_integer(p, options, "lineOffset", -2147483648.0, 2147483647.0, line)? ?? 0.0).to_i64()
+    // Stack frames have no columns, so there is nothing to shift.
+    let _ = vm.vm_integer(p, options, "columnOffset", -2147483648.0, 2147483647.0, line)?
+    out.timeout = (vm.vm_integer(p, options, "timeout", 1.0, 4294967295.0, line)? ?? 0.0).to_u64()
+    for key in ["displayErrors", "breakOnSigint"] {
+        let flag = vm.read_member(p, options, key, line)?
+        if !(flag.kind is .Undefined | .Boolean) { fail vm.vm_type("options.$key", "of type boolean", flag, line)? }
+    }
+    out
+}
+
+priv fn Machine.context_options(mut vm: Machine, p: Program, options: Value, names: Vec<str>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if options.kind is .Undefined | .String { return }
+    if !vm_object(options) { fail vm.vm_type("options", "of type object", options, line)? }
+    for i in 0..2u64 {
+        let value = vm.read_member(p, options, names[i], line)?
+        if !(value.kind is .Undefined | .String) { fail vm.vm_type("options.${names[i]}", "of type string", value, line)? }
+    }
+    let generation = vm.read_member(p, options, names[2], line)?
+    if generation.kind != Kind.Undefined {
+        if !vm_object(generation) { fail vm.vm_type("options.${names[2]}", "of type object", generation, line)? }
+        for key in ["strings", "wasm"] {
+            let flag = vm.read_member(p, generation, key, line)?
+            if !(flag.kind is .Undefined | .Boolean) { fail vm.vm_type("options.${names[2]}.$key", "of type boolean", flag, line)? }
+            if flag.kind == Kind.Boolean && !flag.truth() { fail vm.vm_unsupported("codeGeneration limits", line)? }
+        }
+    }
+    if vm.read_member(p, options, "microtaskMode", line)?.kind != Kind.Undefined { fail vm.vm_unsupported("the microtaskMode option", line)? }
+}
+
+// API
+
+priv fn Machine.create_context(mut vm: Machine, p: Program, input: Value, line: u64) -> Value fails { Issue } {
+    let object = input.clone()
+    if object.kind == Kind.Symbol {
+        let api = vm.offline_import("vm", "constants", line)?
+        if object.same(vm.member(api, "DONT_CONTEXTIFY", line)?, true) {
+            let root = vm.new_context(p, vm.record(Kind.Object, Record { ordinary: true }, line)?, line)?
+            let global = vm.hidden_local(root, "this")
+            vm.remember_context(global, root, line)?
+            return global
+        }
+    }
+    if object.kind == Kind.Undefined { object = vm.record(Kind.Object, Record { ordinary: true }, line)? }
+    if !vm_object(object) { fail vm.vm_type("object", "of type object", object, line)? }
+    if vm.context_root(object, line)?.is_none() { vm.new_context(p, object, line)? }
+    object
+}
+
+priv fn Machine.need_context(mut vm: Machine, object: Value, name: str, line: u64) -> u64 fails { Issue } {
+    if !vm_object(object) { fail vm.vm_type(if name.contains(".") { name } else { "object" }, "of type object", object, line)? }
+    vm.context_root(object, line)? ?? fail vm.vm_type(name, if name.contains(".") { "an instance of Context" } else { "an vm.Context" }, object, line)?
+}
+
+priv fn Machine.script_source(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let code = offline_arg(args, 0)
+    if code.kind == Kind.String { return code.text }
+    vm.string_value(p, code, line)?.text
+}
+
+fn Machine.new_vm_script(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let source = vm.script_source(p, args, line)?
+    let options = vm.script_options(p, offline_arg(args, 1), line)?
+    let prog = vm.compile_script(p, source, options, false, line)?
+    let data = Record { items: [number(prog.to_f64())] }
+    data.offline_methods("vm.script", ["runInContext", "runInNewContext", "runInThisContext", "createCachedData"])
+    vm.offline_object("vm.Script", move data, line)?
+}
+
+priv fn Machine.compile_function(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let code = offline_arg(args, 0)
+    if code.kind != Kind.String { fail vm.vm_type("code", "of type string", code, line)? }
+    let params = offline_arg(args, 1)
+    let names = ""
+    if params.kind == Kind.Array {
+        for i in 0..vm.heap[params.index].items.len() {
+            let name = vm.heap[params.index].items[i].clone()
+            if name.kind != Kind.String { fail vm.vm_type("params[$i]", "of type string", name, line)? }
+            // A parameter is a single identifier, never a piece of syntax.
+            let tokens = tokenize(name.text, LexMode.JavaScript) ?? []
+            if tokens.len() != 2 || tokens[0].kind != "id" { fail vm.syntax_error("Invalid parameter name '${name.text}'", "", line) }
+            if i > 0 { names.push(",") }
+            names.push(name.text)
+        }
+    } else if params.kind != Kind.Undefined { fail vm.vm_type("params", "an instance of Array", params, line)? }
+    let extra = offline_arg(args, 2)
+    let options = vm.script_options(p, extra, line)?
+    if extra.kind != Kind.Undefined && vm_object(extra) {
+        let scopes = vm.read_member(p, extra, "contextExtensions", line)?
+        if scopes.kind != Kind.Undefined && (scopes.kind != Kind.Array || !vm.heap[scopes.index].items.is_empty()) {
+            fail vm.vm_unsupported("the contextExtensions option", line)?
+        }
+        let context = vm.read_member(p, extra, "parsingContext", line)?
+        if context.kind != Kind.Undefined {
+            let root = vm.need_context(context, "options.parsingContext", line)?
+            let prog = vm.compile_script(p, "(function ($names) {${code.text}\n})", options, true, line)?
+            return vm.run_script(prog, root, line)?
+        }
+    }
+    let prog = vm.compile_script(p, "(function ($names) {${code.text}\n})", options, true, line)?
+    vm.run_script(prog, vm.main_context(line)?, line)?
+}
+
+fn Machine.vm_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text["offline.vm.".len()..].clone()
+    let context_names: Vec<str> = ["contextName", "contextOrigin", "contextCodeGeneration"]
+    if name == "noop" { return Value {} }
+    // Traps of a context's global object, which adds the builtins.
+    if name is "get" | "has" {
+        if args.len() < 2 || args[1].kind != Kind.String || vm.context_has(p, args[0], args[1].text, line)? {
+            let object = offline_arg(args, 0)
+            let key = offline_arg(args, 1)
+            if name == "has" { return vm.operation(p, "in", key, object, line)? }
+            return vm.read_member(p, object, key.property_key(line)?, line)?
+        }
+        let root = vm.context_root(args[0], line)? ?? return Value {}
+        let found = vm.context_builtin(root, args[1].text, line)?
+        return if name == "has" { boolean(found.is_some()) } else { found ?? Value {} }
+    }
+    if name.starts_with("script.") {
+        if base.kind != Kind.Object || base.text != "offline.vm.Script" { fail vm.node_error(line, "ERR_INVALID_THIS", "Value of \"this\" must be of type Script")? }
+        let prog = vm.heap[base.index].items[0].number.to_u64()
+        match name {
+            "script.runInContext" => {
+                let root = vm.need_context(offline_arg(args, 0), "contextifiedObject", line)?
+                let options = vm.script_options(p, offline_arg(args, 1), line)?
+                return vm.run_timed(prog, root, options.timeout, line)?
+            },
+            "script.runInNewContext" => {
+                let options = vm.script_options(p, offline_arg(args, 1), line)?
+                vm.context_options(p, offline_arg(args, 1), context_names, line)?
+                let object = vm.create_context(p, offline_arg(args, 0), line)?
+                return vm.run_timed(prog, vm.need_context(object, "contextifiedObject", line)?, options.timeout, line)?
+            },
+            "script.runInThisContext" => {
+                let options = vm.script_options(p, offline_arg(args, 0), line)?
+                return vm.run_timed(prog, vm.main_context(line)?, options.timeout, line)?
+            },
+            _ => fail vm.vm_unsupported("cached data", line)?,
+        }
+    }
+    match name {
+        "isContext" => {
+            let object = offline_arg(args, 0)
+            if !vm_object(object) { fail vm.vm_type("object", "of type object", object, line)? }
+            boolean(vm.context_root(object, line)?.is_some())
+        },
+        "createContext" => {
+            vm.context_options(p, offline_arg(args, 1), ["name", "origin", "codeGeneration"], line)?
+            vm.create_context(p, offline_arg(args, 0), line)?
+        },
+        "createScript" => vm.new_vm_script(p, args, line)?,
+        "runInContext" => {
+            let root = vm.need_context(offline_arg(args, 1), "contextifiedObject", line)?
+            let options = vm.script_options(p, offline_arg(args, 2), line)?
+            let source = vm.script_source(p, args, line)?
+            vm.run_timed(vm.compile_script(p, source, options, false, line)?, root, options.timeout, line)?
+        },
+        "runInNewContext" => {
+            let options = vm.script_options(p, offline_arg(args, 2), line)?
+            vm.context_options(p, offline_arg(args, 2), context_names, line)?
+            let object = vm.create_context(p, offline_arg(args, 1), line)?
+            let source = vm.script_source(p, args, line)?
+            let prog = vm.compile_script(p, source, options, false, line)?
+            vm.run_timed(prog, vm.need_context(object, "contextifiedObject", line)?, options.timeout, line)?
+        },
+        "runInThisContext" => {
+            let options = vm.script_options(p, offline_arg(args, 1), line)?
+            let source = vm.script_source(p, args, line)?
+            vm.run_timed(vm.compile_script(p, source, options, false, line)?, vm.main_context(line)?, options.timeout, line)?
+        },
+        "compileFunction" => vm.compile_function(p, args, line)?,
+        "Script" => fail vm.node_error(line, "", "Class constructor Script cannot be invoked without 'new'")?,
+        _ => fail vm.vm_unsupported(name, line)?,
+    }
+}

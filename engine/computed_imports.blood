@@ -113,6 +113,7 @@ priv fn Machine.save_prog_cache(mut vm: Machine, prog: u64) {
         addresses: std.mem.take(mut vm.addresses),
         commonjs: std.mem.replace(mut vm.commonjs, Map.new()),
         template_sites: std.mem.replace(mut vm.template_sites, Map.new()),
+        script: vm.node_vm.active,
     }
     if prog == 0 {
         if vm.dyn_root_caches.is_empty() { vm.dyn_root_caches.push(cache) }
@@ -129,10 +130,62 @@ priv fn Machine.load_prog_cache(mut vm: Machine, prog: u64) {
     } else {
         std.mem.replace(mut vm.dyn_caches[prog - 1], empty)
     }
+    vm.node_vm.active = cache.script
     vm.addresses = move cache.addresses
     vm.commonjs = move cache.commonjs
     vm.template_sites = move cache.template_sites
     vm.dyn_active = prog
+}
+
+// Returns the program's number. Only the root program can be running while
+// there are no others, so the first call also records that one.
+fn Machine.add_program(mut vm: Machine, p: Program, move added: Program, script: bool = false) -> u64 {
+    if vm.dyn_root.is_empty() {
+        vm.dyn_root.push(p.clone())
+        vm.dyn_root_caches.push(ProgCache {})
+        vm.node_vm.spares.push([])
+    }
+    let prog = vm.dyn_programs.len() + 1
+    vm.index_stack_files(added, prog)
+    vm.dyn_caches.push(ProgCache { addresses: Vec.filled<Address>(added.nodes.len(), Address {}), script })
+    vm.dyn_programs.push(added)
+    vm.node_vm.spares.push([])
+    prog
+}
+
+// A program is borrowed for a whole call while the VM changes, so each level
+// of re-entry needs its own copy. Keep them for the next call.
+fn Machine.enter_prog(mut vm: Machine, prog: u64) -> Program {
+    vm.save_prog_cache(vm.dyn_active)
+    vm.load_prog_cache(prog)
+    vm.node_vm.spares[prog].pop() ?? if prog == 0 { vm.dyn_root[0].clone() } else { vm.dyn_programs[prog - 1].clone() }
+}
+
+fn Machine.exit_prog(mut vm: Machine, prog: u64, previous: u64, move copy: Program) {
+    vm.node_vm.spares[prog].push(copy)
+    vm.save_prog_cache(prog)
+    vm.load_prog_cache(previous)
+}
+
+// The program that holds a function's code, seen through any wrappers.
+fn Machine.source_prog(vm: Machine, fn_value: Value) -> u64 {
+    if vm.dyn_programs.is_empty() { return vm.dyn_active }
+    let target = fn_value.clone()
+    for _ in 0..64u64 {
+        if target.kind == Kind.Proxy { target = vm.heap[target.index].items[0].clone() }
+        else if target.kind != Kind.Function { break }
+        else if target.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter" {
+            target = vm.heap[target.scope].items[0].clone()
+        } else { return vm.scopes[target.scope].prog }
+    }
+    vm.dyn_active
+}
+
+fn Machine.source_node(vm: Machine, p: Program, fn_value: Value) -> view Node from { vm, p } {
+    let prog = vm.source_prog(fn_value)
+    if prog == vm.dyn_active { return p.nodes[fn_value.index] }
+    if prog == 0 { return vm.dyn_root[0].nodes[fn_value.index] }
+    vm.dyn_programs[prog - 1].nodes[fn_value.index]
 }
 
 // Switch AST program and node-id-keyed caches when calling across dynamic modules
@@ -143,13 +196,8 @@ fn Machine.call_in_prog(
     new_target: Option<u64> = .None, operand: Operand = .Ordinary,
 ) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let prev_prog = vm.dyn_active
-    vm.save_prog_cache(prev_prog)
-    vm.load_prog_cache(prog)
-    defer {
-        vm.save_prog_cache(prog)
-        vm.load_prog_cache(prev_prog)
-    }
-    let dp = if prog == 0 { vm.dyn_root[0].clone() } else { vm.dyn_programs[prog - 1].clone() }
+    let dp = vm.enter_prog(prog)
+    defer vm.exit_prog(prog, prev_prog, move dp)
     vm.call(dp, target, args, line, test_body, receiver, new_target, operand)?
 }
 
@@ -168,13 +216,8 @@ fn Machine.task_prog(vm: Machine, stack: Vec<Value>) -> u64 {
 
 fn Machine.async_resume_in_prog(mut vm: Machine, prog: u64, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let prev_prog = vm.dyn_active
-    vm.save_prog_cache(prev_prog)
-    vm.load_prog_cache(prog)
-    defer {
-        vm.save_prog_cache(prog)
-        vm.load_prog_cache(prev_prog)
-    }
-    let dp = if prog == 0 { vm.dyn_root[0].clone() } else { vm.dyn_programs[prog - 1].clone() }
+    let dp = vm.enter_prog(prog)
+    defer vm.exit_prog(prog, prev_prog, move dp)
     vm.async_resume(dp, job, line)?
 }
 
@@ -237,21 +280,9 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
         let err = vm.dyn_import_error("Cannot find module '$resolved'", "ERR_MODULE_NOT_FOUND", line)?
         return vm.schedule_import_reject(p, err, line)?
     }
-    // Snapshot root program and caches once, before the first dynamic module runs.
-    if vm.dyn_root.is_empty() {
-        vm.dyn_root.push(p.clone())
-        vm.dyn_root_caches.push(ProgCache {
-            addresses: vm.addresses.clone(),
-            commonjs: vm.commonjs.clone(),
-            template_sites: vm.template_sites.clone(),
-        })
-    }
     let _ = vm.dyn_loading.insert(resolved.clone())
     defer { let _ = vm.dyn_loading.remove(resolved.clone()) }
-    let prog_id = vm.dyn_programs.len() + 1
-    let dp_addrs = Vec.filled<Address>(dp.nodes.len(), Address {})
-    vm.dyn_programs.push(dp.clone())
-    vm.dyn_caches.push(ProgCache { addresses: dp_addrs })
+    let prog_id = vm.add_program(p, dp.clone())
     let prev_prog = vm.dyn_active
     vm.save_prog_cache(prev_prog)
     vm.load_prog_cache(prog_id)
@@ -288,7 +319,6 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
 }
 
 priv fn Machine.dyn_init_program(mut vm: Machine, dp: Program, prog_id: u64, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    vm.index_stack_files(dp, prog_id)
     let global = 0u64
     let scopes: Vec<u64> = []
     let namespaces = Map.new<u64, u64>()
