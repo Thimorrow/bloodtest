@@ -298,6 +298,7 @@ func (c *jestConfig) read(o *object) error {
 		return fmt.Errorf("Jest testMatch and testRegex are mutually exclusive")
 	}
 	c.ignore = []*regexp.Regexp{regexp.MustCompile("/node_modules/")}
+	var testURL string
 	for _, key := range o.keys {
 		v := o.get(key)
 		switch key {
@@ -316,12 +317,7 @@ func (c *jestConfig) read(o *object) error {
 			if !ok || url == "" {
 				return fmt.Errorf("invalid Jest testURL")
 			}
-			if c.environment.options == nil {
-				c.environment.options = map[string]any{}
-			}
-			if _, exists := c.environment.options["url"]; !exists {
-				c.environment.options["url"] = url
-			}
+			testURL = url
 		case "injectGlobals", "clearMocks", "resetMocks", "restoreMocks", "automock", "resetModules":
 			val, err := boolean(key, v, false)
 			if err != nil {
@@ -488,6 +484,14 @@ func (c *jestConfig) read(o *object) error {
 			}
 		default:
 			return fmt.Errorf("unsupported Jest option %s", key)
+		}
+	}
+	if testURL != "" {
+		if c.environment.options == nil {
+			c.environment.options = map[string]any{}
+		}
+		if _, exists := c.environment.options["url"]; !exists {
+			c.environment.options["url"] = testURL
 		}
 	}
 	if len(c.roots) == 0 {

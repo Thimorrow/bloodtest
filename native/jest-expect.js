@@ -197,6 +197,20 @@ function createJestExpect(base, host, guard) {
           "to contain",
           args[0],
         );
+      } else if (name === "toMatchObject") {
+        const expected = args[0];
+        if (
+          !received ||
+          !expected ||
+          typeof received !== "object" ||
+          typeof expected !== "object"
+        )
+          throw TypeError("toMatchObject requires two objects");
+        target.check(
+          equal(received, expected, "jestSubset"),
+          "toMatchObject",
+          expected,
+        );
       } else {
         target[name](...args);
       }

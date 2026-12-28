@@ -237,7 +237,7 @@ function createJestMocks(
     }
     replace("clearTimeout", mark((id) => clear(id)));
     replace("clearInterval", mark((id) => clear(id)));
-    replace("setImmediate", mark((fn, ...args) => timers.schedule(fn, 0, ...args)));
+    replace("setImmediate", mark((fn, ...args) => timers.scheduleImmediate(fn, ...args)));
     replace("clearImmediate", mark((id) => clear(id)));
     if (typeof globalThis.requestAnimationFrame === "function") {
       replace("requestAnimationFrame", mark((fn) => {
@@ -415,7 +415,7 @@ function createJestMocks(
         throw TypeError(
           "`jest.runAllImmediates()` is only available when using legacy fake timers.",
         );
-      if (enabled("runAllImmediates")) mocks.vi.runAllTimers();
+      if (enabled("runAllImmediates")) mocks.timers().runAllImmediates();
       return jest;
     },
     getRealSystemTime: mocks.vi.getRealSystemTime,

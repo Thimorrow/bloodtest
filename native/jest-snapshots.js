@@ -439,7 +439,7 @@ function createJestSnapshots(
       if (
         value === null ||
         typeof value !== "object" ||
-        !equal(value, args[0], "subset")
+        !equal(value, args[0], vitest ? "subset" : "jestSubset")
       )
         throw mismatch(
           Error(label + " snapshot properties do not match: " + key),

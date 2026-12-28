@@ -108,13 +108,17 @@ class XRayCompatFixes(unittest.TestCase):
                 "  jest.advanceTimersByTime(50);\n"
                 "  expect(ran).toBe(true);\n"
                 "});\n"
-                "test('legacy fake timers mark _isMockFunction and allow runAllImmediates', () => {\n"
+                "test('legacy fake timers mark _isMockFunction and runAllImmediates drains only immediates', () => {\n"
                 "  jest.useFakeTimers('legacy');\n"
                 "  expect(setTimeout._isMockFunction).toBe(true);\n"
-                "  let ran = false;\n"
-                "  setImmediate(() => { ran = true; });\n"
+                "  const events = [];\n"
+                "  setTimeout(() => events.push('timeout0'), 0);\n"
+                "  setTimeout(() => events.push('timeout'), 1000);\n"
+                "  setInterval(() => events.push('interval'), 100);\n"
+                "  setImmediate(() => events.push('immediate'));\n"
                 "  jest.runAllImmediates();\n"
-                "  expect(ran).toBe(true);\n"
+                "  expect(events).toEqual(['immediate']);\n"
+                "  expect(jest.getTimerCount()).toBe(3);\n"
                 "});\n"
                 "test('toMatchObject and inline snapshot match Jest 29 RegExp semantics', () => {\n"
                 "  expect({ args: [/hello/i] }).toMatchObject({ args: [/hello/] });\n"
@@ -174,9 +178,15 @@ class XRayCompatFixes(unittest.TestCase):
                 "    vi.useRealTimers();\n"
                 "  }\n"
                 "});\n"
+                "test('vitest toMatchObject still compares RegExp pattern and flags', () => {\n"
+                "  const { expect: vExpect } = require('vitest');\n"
+                "  vExpect({ pattern: /expected/i }).toMatchObject({ pattern: /expected/i });\n"
+                "  vExpect({ pattern: /wrong/ }).not.toMatchObject({ pattern: /expected/ });\n"
+                "  vExpect({ pattern: /expected/i }).not.toMatchObject({ pattern: /expected/ });\n"
+                "});\n"
             )
             code, rep = self.run_bt(root, "--native", "--json", "native.test.js")
-            self.assertEqual((code, rep["passed"], rep["failed"]), (0, 3, 0), rep)
+            self.assertEqual((code, rep["passed"], rep["failed"]), (0, 4, 0), rep)
 
 
 if __name__ == "__main__":

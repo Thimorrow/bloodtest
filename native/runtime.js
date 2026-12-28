@@ -418,13 +418,16 @@ function equalAny(a, b, mode, stack) {
   const vitest = mode === "vitest";
   const pa = prototypeOf(a),
     pb = prototypeOf(b);
+  const isSubset = mode === "subset" || mode === "jestSubset";
   const isSpecialSubset = (v) =>
-    v instanceof Date || v instanceof Set || v instanceof Map ||
+    v instanceof Date ||
+    (mode !== "jestSubset" && v instanceof RegExp) ||
+    v instanceof Set || v instanceof Map ||
     v instanceof Error || ArrayBuffer.isView(v) || v instanceof ArrayBuffer ||
     boxedTags.has(Object.prototype.toString.call(v)) ||
     blobTags.has(Object.prototype.toString.call(v));
   if (
-    mode === "subset" &&
+    isSubset &&
     (pb === Object.prototype || pb === null || isArray(b) || (pb === pa && !isSpecialSubset(b)))
   ) {
     if (isArray(b) && (!isArray(a) || a.length !== b.length))

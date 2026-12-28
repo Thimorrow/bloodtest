@@ -77,7 +77,7 @@ function createFakeTimers(vi, host, mocks) {
     };
     current.epoch = current.start;
 
-    function schedule(repeat, callback, delay, args) {
+    function schedule(repeat, callback, delay, args, immediate = false) {
       if (typeof callback !== "function")
         throw TypeError("Expected a timer callback");
       if (current !== clock) throw Error("Fake timers were uninstalled");
@@ -94,6 +94,7 @@ function createFakeTimers(vi, host, mocks) {
         callback: host.capture(callback),
         args,
         interval: repeat ? ms : null,
+        immediate,
       });
       return id;
     }
@@ -104,7 +105,7 @@ function createFakeTimers(vi, host, mocks) {
       Date: mockDate(current),
       setTimeout: (fn, delay, ...args) => schedule(false, fn, delay, args),
       setInterval: (fn, delay, ...args) => schedule(true, fn, delay, args),
-      setImmediate: (fn, ...args) => schedule(false, fn, 0, args),
+      setImmediate: (fn, ...args) => schedule(false, fn, 0, args, true),
       clearImmediate: cancel,
       clearTimeout: cancel,
       clearInterval: cancel,
@@ -123,6 +124,7 @@ function createFakeTimers(vi, host, mocks) {
       });
     }
     current.setTimeout = replacements.setTimeout;
+    current.setImmediate = replacements.setImmediate;
     if (toFake !== undefined) {
       if (!Array.isArray(toFake)) throw TypeError("toFake must be an array");
       for (const key of toFake)
@@ -283,6 +285,38 @@ function createFakeTimers(vi, host, mocks) {
     });
   }
 
+  function runAllImmediates() {
+    const current = active();
+    if (current.advancing)
+      throw Error("A timer advance is already in progress");
+    let count = 0;
+    current.advancing = true;
+    try {
+      while (current === clock) {
+        let next;
+        for (const timer of current.queue.values()) {
+          if (timer.immediate) {
+            next = timer;
+            break;
+          }
+        }
+        if (!next) return vi;
+        if (++count > current.loopLimit)
+          throw Error(
+            "Aborting after running " +
+              current.loopLimit +
+              " timers, assuming an infinite loop!",
+          );
+        current.queue.delete(next.id);
+        current.ticking = true;
+        Reflect.apply(next.callback, null, next.args);
+      }
+    } finally {
+      current.advancing = current.ticking = false;
+    }
+    return vi;
+  }
+
   return {
     useFakeTimers,
     useRealTimers,
@@ -291,6 +325,7 @@ function createFakeTimers(vi, host, mocks) {
     // the global timeout function was explicitly excluded from faking.
     elapsed: () => active().elapsed,
     schedule: (fn, delay, ...args) => active().setTimeout(fn, delay, ...args),
+    scheduleImmediate: (fn, ...args) => active().setImmediate(fn, ...args),
     cancel: (id) => active().queue.delete(Number(id)),
     setSystemTime,
     getMockedSystemTime: () => (clock ? new RealDate(wallTime(clock)) : null),
@@ -307,6 +342,7 @@ function createFakeTimers(vi, host, mocks) {
     advanceTimersByTimeAsync: (ms) => runAsync(ms),
     runAllTimers: () => run(0, true),
     runAllTimersAsync: () => runAsync(0, true),
+    runAllImmediates,
     pending,
     waitFor,
   };
