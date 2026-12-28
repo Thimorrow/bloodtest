@@ -256,7 +256,6 @@ class ReadableStream(unittest.TestCase):
         for body, message in [
             ('new ReadableStream({type:"bytes"})', "BYOB"),
             ('new ReadableStream().getReader({mode:"byob"})', "BYOB"),
-            ('new Response(new ReadableStream()).clone()', "Cloning a streaming Response body is unsupported"),
             ('new ReadableStream({}, {size() {return 1}})', "custom size"),
             ('new ReadableStream({}, {highWaterMark:4097})', "highWaterMark limit"),
             ('new ReadableStream({start(c){for(let i=0;i<4097;i++)c.enqueue(i)}})', "queue limit"),

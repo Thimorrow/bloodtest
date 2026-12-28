@@ -413,6 +413,52 @@ class Wave7QuickWins(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
 
+    def test_compression_streams_text_encoder_object_and_streaming_clone(self):
+        case = self.write("web_streams_extra.test.js", """
+            import { test, expect } from "vitest";
+            test("TextEncoder coerces objects, streaming Request/Response clone, CompressionStream round-trip", async () => {
+                const boxed = new String("hello hono");
+                const encoded = new TextEncoder().encode(boxed);
+                expect(new TextDecoder().decode(encoded)).toBe("hello hono");
+
+                const mkStream = () => new ReadableStream({
+                    start(c) {
+                        c.enqueue(new TextEncoder().encode("part1-"));
+                        c.enqueue(new TextEncoder().encode("part2"));
+                        c.close();
+                    },
+                });
+                const res = new Response(mkStream());
+                const res2 = res.clone();
+                expect(await res.text()).toBe("part1-part2");
+                expect(await res2.text()).toBe("part1-part2");
+
+                const req = new Request("data:,x", { method: "POST", body: mkStream() });
+                const req2 = req.clone();
+                expect(await req.text()).toBe("part1-part2");
+                expect(await req2.text()).toBe("part1-part2");
+
+                for (const fmt of ["gzip", "deflate", "deflate-raw"]) {
+                    const compressed = new Response(mkStream().pipeThrough(new CompressionStream(fmt)));
+                    const bytes = new Uint8Array(await compressed.arrayBuffer());
+                    expect(bytes.byteLength).toBeGreaterThan(0);
+                    const roundtrip = new Response(new Response(bytes).body.pipeThrough(new DecompressionStream(fmt)));
+                    expect(await roundtrip.text()).toBe("part1-part2");
+                }
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
 
 if __name__ == "__main__":
     unittest.main()
