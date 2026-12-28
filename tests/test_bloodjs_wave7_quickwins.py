@@ -479,6 +479,11 @@ class Wave7QuickWins(unittest.TestCase):
                 expect(ev.origin).toBe("https://example.test");
                 expect(ev.lastEventId).toBe("42");
                 expect(ev.ports).toEqual([]);
+                expect((255n).toString(16)).toBe("ff");
+                expect((-255n).toString(2)).toBe("-11111111");
+                expect((123456789012345678901234567890n).toString(36)).toBe("byw97um9s91dlz68tsi");
+                expect([127n, 0n, 0n, 1n].join(".")).toBe("127.0.0.1");
+                expect(() => (1n).toString(37)).toThrow(RangeError);
             });
         """)
         proc = subprocess.run(
