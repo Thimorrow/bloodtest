@@ -17,9 +17,14 @@ import (
 //go:embed vite_dom.js
 var domAdapter string
 
+// The key of each supported DOM package in test.environmentOptions. The names
+// of the packages are also the names of their Vitest environments.
+var domPackages = map[string]string{"jsdom": "jsdom", "happy-dom": "happyDOM"}
+
 // Only immutable code is shared. Each file constructs its own DOM and runs
-// jsdom itself in its own VM before setup files or application code.
+// the package itself in its own VM before setup files or application code.
 type domProgram struct {
+	name   string
 	entry  string
 	code   string
 	key    string
@@ -30,9 +35,10 @@ type domProgram struct {
 	asyncHooks bool
 }
 
+// Projects and files can use different packages in one run.
 var domCache struct {
 	sync.Mutex
-	program *domProgram
+	programs map[string]*domProgram
 }
 
 func (d *domProgram) current(entry string) bool {
@@ -47,14 +53,14 @@ func (d *domProgram) current(entry string) bool {
 	return true
 }
 
-// jsdom imports optional network clients at module scope. Do not initialize
+// DOM packages import optional network clients at module scope. Do not initialize
 // them (or a Node process) just to create a document. The adapter throws if
 // a test attempts to use those clients. Keep the project's DOM, parser,
 // event dispatch, CSS, storage and selector implementations intact.
-func loadDOM(entry string) (*domProgram, error) {
+func loadDOM(name, entry string) (*domProgram, error) {
 	domCache.Lock()
 	defer domCache.Unlock()
-	if d := domCache.program; d.current(entry) {
+	if d := domCache.programs[entry]; d.current(entry) {
 		return d, nil
 	}
 	offline := api.Plugin{Name: "jsdom-offline", Setup: func(build api.PluginBuild) {
@@ -109,7 +115,7 @@ func loadDOM(entry string) (*domProgram, error) {
 		KeepNames: true,
 	})
 	if len(out.Errors) > 0 {
-		return nil, fmt.Errorf("cannot bundle jsdom: %s", diagnostics(out.Errors).info)
+		return nil, fmt.Errorf("cannot bundle %s: %s", name, diagnostics(out.Errors).info)
 	}
 	inputs, err := metafileInputs(out.Metafile)
 	var meta struct{ Outputs map[string]Output }
@@ -117,9 +123,9 @@ func loadDOM(entry string) (*domProgram, error) {
 		err = json.Unmarshal([]byte(out.Metafile), &meta)
 	}
 	if err != nil || len(out.OutputFiles) != 1 || !prepareModule(out.OutputFiles[0].Contents) {
-		return nil, fmt.Errorf("invalid jsdom compiler output")
+		return nil, fmt.Errorf("invalid %s compiler output", name)
 	}
-	d := &domProgram{entry: entry, code: string(out.OutputFiles[0].Contents), stamps: map[string]string{}}
+	d := &domProgram{name: name, entry: entry, code: string(out.OutputFiles[0].Contents), stamps: map[string]string{}}
 	for _, output := range meta.Outputs {
 		for _, imp := range output.Imports {
 			d.asyncHooks = d.asyncHooks || asyncHooksModule(imp.Path)
@@ -158,7 +164,10 @@ func loadDOM(entry string) (*domProgram, error) {
 		d.inputs = append(d.inputs, path)
 	}
 	slices.Sort(d.inputs)
-	domCache.program = d
+	if domCache.programs == nil {
+		domCache.programs = map[string]*domProgram{}
+	}
+	domCache.programs[entry] = d
 	return d, nil
 }
 
@@ -170,10 +179,37 @@ func (c *vitestConfig) prepareDOM(test *object) error {
 	if err != nil {
 		return err
 	}
-	opts, err := section("test.environmentOptions.jsdom", env.get("jsdom"))
+	key := domPackages[c.environment]
+	opts, err := section("test.environmentOptions."+key, env.get(key))
 	if err != nil {
 		return err
 	}
+	if c.environment == "jsdom" {
+		if err := checkJSDOMOptions(opts); err != nil {
+			return err
+		}
+	}
+	options, problem := plain(opts)
+	if problem != nil {
+		return fmt.Errorf("cannot apply %s options: %s", c.environment, describe(problem))
+	}
+	resolver := newPackageResolverFor(nil)
+	entry := resolver.lookup(c.root, c.environment)
+	resolver.close()
+	if entry == "" {
+		return fmt.Errorf("test.environment %q requires %s installed in the project. %s", c.environment, c.environment, useVitest)
+	}
+	d, err := loadDOM(c.environment, entry)
+	if err != nil {
+		return err
+	}
+	c.dom = d
+	c.DOMAsyncHooks = d.asyncHooks
+	c.domOptions = quoteJS(options)
+	return nil
+}
+
+func checkJSDOMOptions(opts *object) error {
 	for _, key := range opts.keys {
 		v := opts.get(key)
 		if v == nil {
@@ -195,27 +231,10 @@ func (c *vitestConfig) prepareDOM(test *object) error {
 		}
 		return unsupported("test.environmentOptions.jsdom."+key, v)
 	}
-	options, problem := plain(opts)
-	if problem != nil {
-		return fmt.Errorf("cannot apply jsdom options: %s", describe(problem))
-	}
-	resolver := newPackageResolverFor(nil)
-	entry := resolver.lookup(c.root, "jsdom")
-	resolver.close()
-	if entry == "" {
-		return fmt.Errorf(`test.environment "jsdom" requires jsdom installed in the project. %s`, useVitest)
-	}
-	d, err := loadDOM(entry)
-	if err != nil {
-		return err
-	}
-	c.dom = d
-	c.DOMAsyncHooks = d.asyncHooks
-	c.domOptions = quoteJS(options)
 	return nil
 }
 
-// Add this after loading the compiled test from disk. Neither jsdom options
+// Add this after loading the compiled test from disk. Neither DOM options
 // nor a copy of the entire DOM implementation belongs in each cache entry.
 func (c *vitestConfig) bootstrap(script string) string {
 	if c == nil || c.dom == nil {
@@ -226,7 +245,13 @@ func (c *vitestConfig) bootstrap(script string) string {
 		// contains sloppy code. Keep the script on its own lines.
 		script = "(() => { " + script + "\n})();"
 	}
-	return "(()=>{" + domAdapter + "\ninstallDOM(require,function(module,exports,require,SharedArrayBuffer){" + c.dom.code + "\n}," + c.domOptions + ");})();\n" + script
+	// The runtime installs the DOM, waits until the document has loaded and
+	// calls the script again. See require.environment in runtime.js.
+	return "if(require.environment(()=>" + c.dom.install(c.domOptions) + "))return;\n" + script
+}
+
+func (d *domProgram) install(options string) string {
+	return "{" + domAdapter + "\nreturn installDOM(require,function(module,exports,require,SharedArrayBuffer){" + d.code + "\n}," + options + "," + quoteJS(d.name) + ");}"
 }
 
 func (c *vitestConfig) domKey() string {

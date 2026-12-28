@@ -110,14 +110,17 @@ function createFakeTimers(vi, host, mocks) {
       clearTimeout: cancel,
       clearInterval: cancel,
     };
-    for (const key of [
-      "setTimeout",
-      "setInterval",
-      "setImmediate",
-      "clearTimeout",
-      "clearInterval",
-      "clearImmediate",
-    ]) {
+    // Only a DOM environment has animation frames. They fire every 16 ms.
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      replacements.requestAnimationFrame = (fn) => {
+        if (typeof fn !== "function") throw TypeError("Expected a frame callback");
+        const frame = 16 - (Math.floor(current.elapsed) % 16);
+        return schedule(false, () => fn(current.elapsed), frame, []);
+      };
+      replacements.cancelAnimationFrame = cancel;
+    }
+    for (const key of Object.keys(replacements)) {
+      if (key === "Date") continue;
       Object.defineProperty(replacements[key], "clock", {
         value: current,
         configurable: true,

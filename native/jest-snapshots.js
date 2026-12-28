@@ -127,9 +127,16 @@ function createJestSnapshots(
     const names = fragment ? [] : value.getAttributeNames().sort();
     for (const name of names)
       result += line + name + "=" + child(value.getAttribute(name));
-    if (!value.childNodes.length)
+    const shadow = !fragment && value.shadowRoot?.children;
+    if (!value.childNodes.length && !shadow?.length)
       return result + (names.length ? end : " ") + "/>";
     result += (names.length ? end : "") + ">";
+    if (shadow?.length) {
+      const deeper = next + config.indent;
+      result += line + "#shadow-root";
+      for (const node of shadow)
+        result += "\n" + deeper + print(node, deeper, parents, depth + 1, config);
+    }
     // Keep adjacent text nodes distinct. React can split interpolations
     // into separate nodes even when textContent is identical.
     for (const node of value.childNodes) result += line + child(node);
@@ -263,7 +270,7 @@ function createJestSnapshots(
         close = "}",
         rows;
       const domType = (name) =>
-        globalThis.__bloodtest_jsdom__ &&
+        globalThis.__bloodtest_dom__ &&
         typeof globalThis[name] === "function" &&
         value instanceof globalThis[name];
       if (domType("Node")) return dom(value, indent, parents, depth, config);

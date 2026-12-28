@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -174,11 +175,8 @@ func (c *vitestConfig) resolvePlugin(sources *viteBundleSources) api.Plugin {
 	type resolved struct{}
 	return api.Plugin{Name: "vite-resolve", Setup: func(build api.PluginBuild) {
 		if c.dom != nil {
-			build.OnLoad(api.OnLoadOptions{Filter: ".*/jsdom/.*", Namespace: "file"}, func(a api.OnLoadArgs) (api.OnLoadResult, error) {
-				if a.Path != c.dom.entry {
-					return api.OnLoadResult{}, nil
-				}
-				source := "module.exports = globalThis.__bloodtest_jsdom__;"
+			build.OnLoad(api.OnLoadOptions{Filter: "^" + regexp.QuoteMeta(c.dom.entry) + "$", Namespace: "file"}, func(a api.OnLoadArgs) (api.OnLoadResult, error) {
+				source := "module.exports = globalThis.__bloodtest_dom__.exports;"
 				return api.OnLoadResult{Contents: &source, Loader: api.LoaderJS}, nil
 			})
 		}

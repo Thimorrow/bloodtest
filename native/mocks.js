@@ -282,11 +282,13 @@ function createMocks(vi, intrinsics) {
       remember("spy", object, key, own, spy, accessType);
       return spy;
     }
-    if (!("value" in found))
+    // The globals of a DOM environment read their methods from its window.
+    const accessor = !("value" in found);
+    const original = !accessor ? found.value : object === globalThis && object[key];
+    if (accessor && (typeof original !== "function" || !found.configurable))
       throw Error(
         "spyOn does not support accessors or module exports: " + label,
       );
-    const original = found.value;
     if (states.has(original)) return original;
     if (typeof original !== "function")
       throw TypeError("spyOn requires a function property: " + label);
@@ -303,7 +305,9 @@ function createMocks(vi, intrinsics) {
     Object.defineProperty(
       object,
       key,
-      own
+      accessor
+        ? { ...found, get: () => spy }
+        : own
         ? { ...own, value: spy }
         : {
             value: spy,

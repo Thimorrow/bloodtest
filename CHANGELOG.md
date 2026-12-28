@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added the Vitest environment `happy-dom` to configured native runs, using the project's installed package. It works through `test.environment`, projects, file comments and `environmentOptions.happyDOM`.
+- DOM tests start after the document has loaded. DOM nodes compare with `isEqualNode`, inline snapshots print elements and shadow roots, and `vi.spyOn` and `vi.useFakeTimers` cover window functions and animation frames. Assigning a window property such as `innerWidth` also updates the DOM's own window.
 - Tests that import sharp 0.35.5 run in the native engine without setup. The bridge ships with Bloodtest and finds the installed addon in npm, hoisted and pnpm layouts.
 - `vi.mock` accepts a module that is not installed, as long as nothing imports it for real. Mocks no longer reach the imports of packages that Vitest leaves to Node.
 - Fixed `for await` loops that rethrew an earlier error when a function ran a second time.

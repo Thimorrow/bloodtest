@@ -100,7 +100,7 @@ EXCHANGE = RECORD + r"""
         const changed = Buffer.from(signature);
         changed[changed.length - 1] ^= 1;
         want(crypto.verify(algorithm, text, key, changed) === false, name + label + " changed");
-        want(crypto.verify(algorithm, text, key, signature.subarray(1)) === false, name + label + " short");
+        want(crypto.verify(algorithm, text, key, signature.subarray(0, -1)) === false, name + label + " short");
         if (algorithm) want(crypto.createVerify(hash).update(text).verify(key, value, "base64") === true, name + label + " stream");
         count++;
       }

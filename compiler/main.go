@@ -167,7 +167,7 @@ func transform(path, src string) (transformed result) {
 		return dom
 	}
 	if c := vitest.Load(); c != nil && c.dom != nil && c.dom.entry == path {
-		return module([]byte("module.exports = globalThis.__bloodtest_jsdom__;"), "[]")
+		return module([]byte("module.exports = globalThis.__bloodtest_dom__.exports;"), "[]")
 	}
 	if c := vitest.Load(); c != nil && len(path) >= 4 && path[len(path)-4] == '?' {
 		switch suffix := path[len(path)-4:]; suffix {

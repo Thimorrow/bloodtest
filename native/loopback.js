@@ -221,6 +221,9 @@ function createLoopback(net, { Duplex, Readable, Writable }, EventEmitter, nextT
       }
       return result;
     }
+    // The names are already lowercase. Repeated values get one pair each.
+    const rawHeaders = (fields) => Object.entries(fields).flatMap(
+      ([name, value]) => [value].flat().flatMap((item) => [name, item]));
     class ServerResponse extends Writable {
       constructor(client) {
         super();
@@ -254,7 +257,7 @@ function createLoopback(net, { Duplex, Readable, Writable }, EventEmitter, nextT
         if (!this.headersSent) this.writeHead(this.statusCode, this.statusMessage);
         Object.assign(this.response, {
           statusCode: this.statusCode, statusMessage: this.statusMessage,
-          headers: this.headers, socket: this.client.socket,
+          headers: this.headers, rawHeaders: rawHeaders(this.headers), socket: this.client.socket,
         });
         nextTick(() => {
           if (!this.client.emit("response", this.response)) this.response.resume();
@@ -334,7 +337,8 @@ function createLoopback(net, { Duplex, Readable, Writable }, EventEmitter, nextT
           return;
         }
         this.incoming = Object.assign(new IncomingMessage(), {
-          method: this.method, url: this.path, headers: this.headers, socket: this.socket,
+          method: this.method, url: this.path, headers: this.headers,
+          rawHeaders: rawHeaders(this.headers), socket: this.socket,
         });
         this.reply = new ServerResponse(this);
         // Never run application listeners inside Writable._final. Its

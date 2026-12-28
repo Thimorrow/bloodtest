@@ -41,9 +41,10 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
     if (match.neg) throw Error("Snapshot matchers cannot be used with not");
     const currentTestName = title();
     // The built-in check covers a smaller set of values and rejects property
-    // matchers and hints. Only registered serializers need the full printer.
+    // matchers and hints. Registered serializers and DOM nodes need the full
+    // printer.
     if (name.endsWith("InlineSnapshot") &&
-        !(serializers.length && args.length === 1 && typeof args[0] === "string")) {
+        !((serializers.length || globalThis.__bloodtest_dom__) && args.length === 1 && typeof args[0] === "string")) {
       // Inline and external snapshots of a test share one counter.
       if (active) snapshots().increment(currentTestName);
       return match[name](...args);

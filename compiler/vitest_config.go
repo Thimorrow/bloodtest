@@ -31,6 +31,7 @@ type vitestConfig struct {
 	env                viteEnv
 	dom                *domProgram
 	domOptions         string
+	environment        string
 	environmentOptions any
 	environmentError   string
 	moduleEntries      map[string]bool
@@ -324,7 +325,8 @@ func (r *settingsReader) read(value any) error {
 		}
 	}
 	c.PublicDir, c.InlineLimit = filepath.Join(c.root, "public"), 4096
-	c.Client = test.get("environment") == "jsdom"
+	c.environment, _ = test.get("environment").(string)
+	c.Client = domPackages[c.environment] != ""
 	c.environmentOptions = test.get("environmentOptions")
 	if c.Client {
 		c.settings.Env["SSR"] = ""
@@ -643,10 +645,10 @@ func (r *settingsReader) test(key string, v any) error {
 		}
 		return nil
 	case "environment":
-		if v == "node" || v == "jsdom" {
+		if v == "node" || c.Client {
 			return nil
 		}
-		return fmt.Errorf("%s %s is unsupported by the native engine. Use \"node\" or an installed jsdom. %s", name, describe(v), useVitest)
+		return fmt.Errorf("%s %s is unsupported by the native engine. Use \"node\" or an installed jsdom or happy-dom. %s", name, describe(v), useVitest)
 	case "include", "exclude", "includeSource":
 		list, err := stringList(name, v)
 		if err != nil {

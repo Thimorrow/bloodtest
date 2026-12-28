@@ -504,6 +504,12 @@ function ordinary(value) {
   }
   return true;
 }
+// Iterating these host classes shows their whole state.
+const entryTags = new Set(["[object Headers]", "[object URLSearchParams]", "[object FormData]"]);
+function isDOMNode(value) {
+  return typeof value.nodeType === "number" && typeof value.nodeName === "string" &&
+    typeof value.isEqualNode === "function";
+}
 function equalAny(a, b, mode, stack) {
   const node = mode === "node" || mode === "nodeSkipPrototype";
   const bun = mode === "bun" || mode === "bunStrict";
@@ -533,6 +539,11 @@ function equalAny(a, b, mode, stack) {
         return false;
     return true;
   }
+  const dom = !node && !bun && globalThis.__bloodtest_dom__;
+  if (dom && isDOMNode(a) && isDOMNode(b)) return a.isEqualNode(b);
+  // The package's own classes run here as they do in Vitest, so their visible
+  // state is the same. Compare it the same way.
+  const window = dom && dom.owns(a) && dom.owns(b);
   if (isArray(a)) {
     if (!isArray(b) || (mode !== "bun" && a.length !== b.length)) return false;
   } else if (isArray(b)) return false;
@@ -578,13 +589,19 @@ function equalAny(a, b, mode, stack) {
       if (tag !== otherTag || !is(a.valueOf(), b.valueOf())) return false;
       // Only Bun continues with any properties added to the wrapper.
       if (!bun) return true;
+    } else if (window || (vitest && entryTags.has(tag))) {
+      if (tag !== otherTag) return false;
+      if (tag === "[object URL]") return a.href === b.href;
+      if (Symbol.iterator in a && Symbol.iterator in b &&
+          (a.constructor !== b.constructor || !equal([...a], [...b], mode, stack)))
+        return false;
     } else if (blobTags.has(tag) && tag === otherTag) {
       if (!sameBlob(a, b, bun)) return false;
     } else if (!bun && (blobTags.has(tag) || blobTags.has(otherTag))) {
       return false;
     } else {
       // Both the host URL and jsdom's URL keep their state off enumerable keys.
-      const domURL = globalThis.__bloodtest_jsdom__ && globalThis.jsdom?.window?.URL;
+      const domURL = globalThis.__bloodtest_dom__ && globalThis.jsdom?.window?.URL;
       const isURL = (value) => (urls && value instanceof urls.URL) ||
         (typeof domURL === "function" && value instanceof domURL);
       const left = isURL(a), right = isURL(b);
@@ -1940,7 +1957,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   // Static importers can also suspend after the graph has been linked.
   // Never treat arbitrary CommonJS exports (including thenables) as jobs.
-  let evaluations, linking, failedEvaluations;
+  let evaluations, linking, failedEvaluations, environment;
+  // Load the entry again after its DOM environment is ready. See bootstrap()
+  // in vite_dom.go.
+  function enter(use) {
+    const entry = load(0, true);
+    const ready = environment?.ready;
+    if (!ready) return use(entry);
+    environment.ready = undefined;
+    delete cache[0];
+    const again = () => enter(use);
+    return ready.then(() => asyncHooks ? asyncHooks.invoke(again) : again());
+  }
   function trackModule(index, promise) {
     const jobs = (evaluations ??= new Map());
     const job = promise.then(() => { jobs.delete(index); }, (error) => {
@@ -2071,6 +2099,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         throw Object.assign(Error("Cannot resolve " + name), { code: "MODULE_NOT_FOUND" });
       };
     }
+    // A DOM finishes loading in later turns. Report whether the caller has to
+    // return and wait for that. See enter().
+    require.environment = (install) => {
+      if (environment) return false;
+      environment = { ready: install() };
+      return !!environment.ready;
+    };
     let bunMeta;
     Object.defineProperty(require, "bunMeta", {
       get() {
@@ -2303,7 +2338,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       deno?.reset();
       if (selectedFramework === "deno") void globals.Deno;
       const ready = asyncHooks ? asyncHooks.invoke(load) : load();
-      if (jestSettings && ready) await ready;
+      if ((jestSettings || environment) && ready) await ready;
       const startup = evaluations?.get(0);
       if (startup) await startup;
       deno?.load();
@@ -2394,13 +2429,21 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     return /"failed":[1-9]/.test(text) ? text.replaceAll('"failed":0', '"failed": 0') : text;
   }
   // Configured files also need their own results, failures and adapter state.
+  async function closeDOM() {
+    try {
+      await globalThis.__bloodtest_dom__?.close?.();
+    } catch (error) {
+      report.failed++;
+      diagnostic("DOM teardown", error);
+    }
+  }
   async function runShared(reports) {
     const paths = links[0]["*"];
     let entries;
     Object.defineProperty(state, "report", { get: () => groupReport("[" + reports.join() + "]") });
     try {
       configure();
-      entries = load(0);
+      await enter((value) => { entries = value; });
     } catch (error) {
       entries = paths.map(() => () => { throw error; });
     }
@@ -2434,6 +2477,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (reports.length === paths.length - 1) {
         // A leaked interval must not keep the finished group alive.
         beginCallback(0);
+        await closeDOM();
         state.finishTimers();
         execute.fileRejection = state.onTimerError = undefined;
       }
@@ -2475,11 +2519,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           // silently call the built-in expect with a different signature.
           Object.defineProperty(globals, "expect", { get: () => globalThis.expect });
         }
-        const entry = load(0, true);
-        if (selector) entry[selector - 1]();
+        return enter((entry) => { if (selector) entry[selector - 1](); });
       });
       if (settings) {
         beginCallback(0);
+        await closeDOM();
         state.finishTimers();
       } else if (jestSettings?.dom) {
         beginCallback(0);
