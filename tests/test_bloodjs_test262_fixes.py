@@ -285,6 +285,35 @@ class Test262Fixes(unittest.TestCase):
             console.log(JSON.stringify({a: 1, 2: "two", true: 3}, [new String("a"), new Number(2), new Boolean(true)]));
         """, ['{"a":1,"2":"two"}'])
 
+    def test_iterator_getter_on_plain_object(self):
+        self.check("""
+            const withGetter = {
+                get label() { return "ok"; },
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return { next() { return i < 2 ? { value: ++i, done: false } : { value: undefined, done: true }; } };
+                },
+            };
+            const defined = Object.defineProperty({}, Symbol.iterator, {
+                get() {
+                    let i = 2;
+                    return () => ({ next() { return i < 4 ? { value: ++i, done: false } : { value: undefined, done: true }; } });
+                },
+            });
+            const out = [];
+            for (const v of withGetter) out.push(v);
+            const [a, b] = defined;
+            console.log(out.join(), [...withGetter].join(), [...defined].join(), a, b);
+        """, ["1,2 1,2 3,4 3 4"])
+
+    def test_sloppy_loop_assignments_create_globals(self):
+        self.check("""
+            for ([x] of [[1]]) {}
+            for ({a: y} of [{a: 2}]) {}
+            for (k in {z: 3}) {}
+            console.log(x, y, k);
+        """, ["1 2 z"], name="case.js")
+
 
 if __name__ == "__main__":
     unittest.main()
