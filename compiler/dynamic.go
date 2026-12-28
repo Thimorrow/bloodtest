@@ -17,6 +17,18 @@ type dynamicCalls struct {
 	err     error
 }
 
+// Matches { with: { type: "json" } } without anything that has to run.
+func staticAttributes(options *js.ObjectExpr) bool {
+	if len(options.List) != 1 || options.List[0].Name == nil || propertyKey(options.List[0].Name.String()) != "with" {
+		return false
+	}
+	attributes, ok := options.List[0].Value.(*js.ObjectExpr)
+	if !ok || len(attributes.List) != 1 || attributes.List[0].Name == nil {
+		return false
+	}
+	return propertyKey(attributes.List[0].Name.String()) == "type" && jestString(attributes.List[0].Value) == "json"
+}
+
 func (v *dynamicCalls) Enter(n js.INode) js.IVisitor {
 	call, ok := n.(*js.CallExpr)
 	if !ok {
@@ -26,8 +38,14 @@ func (v *dynamicCalls) Enter(n js.INode) js.IVisitor {
 	if !ok || lit.TokenType != js.ImportToken {
 		return v
 	}
-	if len(call.Args.List) != 1 || call.Args.List[0].Rest {
-		v.err = fmt.Errorf("unsupported import attributes")
+	// The file name already selects the loader for { with: { type: "json" } }.
+	if len(call.Args.List) == 2 && !call.Args.List[1].Rest {
+		if options, ok := call.Args.List[1].Value.(*js.ObjectExpr); ok && staticAttributes(options) {
+			call.Args.List = call.Args.List[:1]
+		}
+	}
+	if n := len(call.Args.List); n == 0 || n > 2 || call.Args.List[0].Rest || call.Args.List[n-1].Rest {
+		v.err = fmt.Errorf("unsupported import() arguments")
 		return nil
 	}
 	call.X = &js.Var{Data: v.helper}
@@ -57,6 +75,6 @@ func lowerDynamicImports(code []byte) ([]byte, error) {
 	}
 	var out bytes.Buffer
 	tree.JS(&out)
-	fmt.Fprintf(&out, "\nfunction %s(name) { return require.dynamic(name); }\n", v.helper)
+	fmt.Fprintf(&out, "\nfunction %s(name, options) { return require.dynamic(name, options); }\n", v.helper)
 	return out.Bytes(), nil
 }

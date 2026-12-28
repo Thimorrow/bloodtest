@@ -148,7 +148,12 @@ class VitestLoopback(ViteProject, unittest.TestCase):
           import {once} from "node:events"
           test("no OS listeners or outbound requests", async () => {
             const server = net.createServer()
-            expect(() => server.listen(8080, "0.0.0.0")).toThrow("offline")
+            server.listen(8080, "0.0.0.0")
+            await once(server, "listening")
+            expect(server.address()).toEqual({address:"0.0.0.0", family:"IPv4", port:8080})
+            await new Promise(resolve => server.close(resolve))
+            server.listen(8080, "192.0.2.1")
+            expect((await once(server, "error"))[0].code).toBe("EADDRNOTAVAIL")
             expect(() => https.get("https://example.invalid")).toThrow("offline")
             const listener = net.createServer(() => { throw Error("outside connection") })
             listener.listen(8181, "127.0.0.1")
@@ -218,7 +223,8 @@ class VitestLoopback(ViteProject, unittest.TestCase):
           import {once} from "node:events"
           test("abort and delete", async () => {
             const methods = []
-            let aborted = false
+            let aborted
+            const noticed = new Promise(resolve => { aborted = resolve })
             const controller = new AbortController()
             const server = http.createServer((request, response) => {
               methods.push(request.method)
@@ -226,7 +232,7 @@ class VitestLoopback(ViteProject, unittest.TestCase):
                 response.writeHead(204).end()
                 return
               }
-              request.on("aborted", () => { aborted = true })
+              request.on("aborted", () => aborted(true))
               request.on("data", () => controller.abort())
             })
             server.listen(0, "127.0.0.1")
@@ -236,7 +242,8 @@ class VitestLoopback(ViteProject, unittest.TestCase):
             const failed = once(put, "error")
             put.write(Buffer.from([0,1]))
             expect((await failed)[0].name).toBe("AbortError")
-            expect(aborted).toBe(true)
+            // As in Node, the server learns of it after the client.
+            expect(await noticed).toBe(true)
             const remove = http.request({...target, method:"DELETE"})
             const received = once(remove, "response")
             remove.end()

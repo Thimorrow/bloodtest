@@ -1,9 +1,11 @@
 """Individual JavaScriptCore results across all native test adapters."""
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 IDS = ["--native", "--json", "--test-ids"]
@@ -189,7 +191,7 @@ class NativeIds(unittest.TestCase):
     def test_invalid_describe_callback_still_fails(self):
         path = self.write("arity.test.js", """
             import {test, describe} from "vitest";
-            describe("x", (extra) => { test("y", () => {}) });
+            describe("x", function* () { test("y", () => {}) });
         """)
         self.assertEqual(self.cli("--native", "--json", path).returncode, 1)
         self.assertEqual(self.run_ids(1, path)["tests"], [])
@@ -357,6 +359,8 @@ class NativeIds(unittest.TestCase):
                 self.assertIn("--test-ids", proc.stderr)
         self.assertFalse((self.root / "ran").exists())
 
+    # On a busy machine, only the second run might read the bundle cache.
+    @patch.dict(os.environ, BLOODTEST_NO_CACHE="1")
     def test_default_report_is_unchanged(self):
         path = self.write("plain.test.js", 'import {test} from "vitest"; test("x", () => {});')
         plain = json.loads(self.cli("--native", "--json", path).stdout)

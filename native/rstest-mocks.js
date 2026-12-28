@@ -31,6 +31,8 @@ function rstestMocks(vi, config) {
     });
     Object.defineProperty(mock.mock, "settledResults", {
       get: () => settled.slice(),
+      // The shared log also resets this field when it is cleared.
+      set() {},
     });
     function dispatch(...args) {
       if (new.target && mock.prototype) {
@@ -166,7 +168,9 @@ function rstestMocks(vi, config) {
         "rs.fn() expects a function or no argument. Received: " +
           (impl === null ? "null" : typeof impl),
       );
-    return decorate(vi.fn(impl), impl, impl?.name || "rstest.fn()");
+    // vi.fn returns a mock that it receives. Rstest wraps it.
+    const wrapped = vi.isMockFunction(impl) ? function (...args) { return Reflect.apply(impl, this, args); } : impl;
+    return decorate(vi.fn(wrapped), impl, impl?.name || "rstest.fn()");
   }
   function spyOn(obj, key, access) {
     const own = Object.getOwnPropertyDescriptor(obj, key);

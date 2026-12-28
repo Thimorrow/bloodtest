@@ -19,6 +19,7 @@ shareable extern service Engine {
     fn done(w: u64) = "bt_done"
     fn package_path(id: u64, parent: [u8], name: [u8]) -> i64 = "bt_resolve"
     fn vitest(id: u64, options: [u8]) -> i64 = "bt_vitest"
+    fn interrupted() -> i32 = "bt_interrupted"
     fn rstest(id: u64, options: [u8]) -> i64 = "bt_rstest"
     fn rstest_globals() = "bt_rstest_globals"
     fn jest(id: u64, options: [u8]) -> i64 = "bt_jest"
@@ -333,6 +334,19 @@ struct ConfigProject {
     // The effective test.isolate is false. Some files stay separate anyway.
     shared: bool = false,
     separate: Vec<str> = [],
+    // The ID of its own global setup, or zero.
+    setup: u64 = 0,
+}
+
+// See globalSetupPlan in compiler/vitest_setup.go.
+@derive(std.Json)
+struct GlobalSetup {
+    id: u64,
+    name: str,
+    path: str,
+    settings: str,
+    host: str,
+    root: bool,
 }
 
 @derive(std.Json)
@@ -349,6 +363,10 @@ struct Plan {
     key: str = "",
     inputs: Vec<str> = [],
     notes: str = "",
+    setups: Vec<GlobalSetup> = [],
+    setup_key: str = "",
+    // There are no test files, and the configuration accepts that.
+    empty: bool = false,
 }
 
 priv fn Plan.shares_files(plan: Plan) -> bool {
@@ -365,6 +383,13 @@ priv fn read_config(o: Options, id: u64) -> Plan needs { Engine } {
     }
 }
 
+// What a global setup leaves for the tests, as JSON for native/runtime.js.
+@derive(std.Json)
+struct HostReport {
+    env: str = "{}",
+    provide: str = "{}",
+}
+
 @derive(std.Json)
 struct Report {
     passed: u64 = 0,
@@ -378,6 +403,7 @@ struct Report {
     // Parallel lists in registration order, only sent for --test-ids.
     titles: Vec<Vec<str>> = [],
     statuses: Vec<str> = [],
+    host: HostReport = HostReport {},
 }
 
 // Source contents, file eligibility and package resolutions have different
@@ -519,6 +545,8 @@ struct Work {
     filter: str,
     // JSON for native/runtime.js, or empty without a Vitest configuration.
     settings: str = "",
+    // Set for a global setup, which registers no tests.
+    host: str = "",
     framework: str = "",
     test_ids: bool = false,
     // Only link the module graph. Nothing runs and no VM starts.
@@ -573,6 +601,11 @@ priv fn resolve(id: u64, parent: str, name: str, configured: bool, mut inputs: V
         }
     }
     .None
+}
+
+// NUL keeps the key of a module without a file apart from every real path.
+priv fn unresolved(parent: str, name: str) -> str {
+    if name.starts_with("./") || name.starts_with("../") { "\0${std.path.normalize(std.path.join(parent, name))}" } else { "\0$name" }
 }
 
 priv fn interpret(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
@@ -658,6 +691,26 @@ priv fn interpret_chunk(_: u64, mut chunk: [Work]) needs { Engine, std.sys.Fs, s
     }
 }
 
+// Walk only the static imports from the entry. A require() or import() can sit
+// in a branch that never runs, and throws the same reason if it does.
+priv fn certain_failure(table: Vec<Map<str, Option<u64>>>, failures: Map<u64, str>) -> Option<str> {
+    let seen = Set.new<u64>()
+    let slots: Vec<u64> = [0]
+    let at = 0u64
+    while at < slots.len() {
+        let slot = slots[at]
+        at += 1
+        if !seen.insert(slot) { continue }
+        if failures.lookup(slot) is .Some(reason) { return .Some(reason.clone()) }
+        if slot >= table.len() { continue }
+        for (name, link) in table[slot].entries() {
+            if name.starts_with("\0") || table[slot].contains("\0$name") { continue }
+            if link is .Some(target) { slots.push(target) }
+        }
+    }
+    .None
+}
+
 // Only ESM import statements make a parent asynchronous. CommonJS calls,
 // dynamic imports and the generated setup sequence retain their own timing.
 priv fn link_async(id: u64, generated: bool, table: Vec<Map<str, Option<u64>>>, mut modules: Vec<Module>, mut jobs: Vec<u64>) -> Option<str> needs { Engine } {
@@ -728,6 +781,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
         let sequence: Vec<SetupEntry> = []
         let next_entry = 0u64
         let entry_slot = 0u64
+        let failures = Map.new<u64, str>()
         let i: u64 = 0
         while i < paths.len() {
             let path = paths[i].clone()
@@ -738,9 +792,9 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
             let stat: Option<std.sys.Stat> = if virtual { .None } else { metadata(source) }
             let source_input = inputs.len()
             if !virtual && (!generated || i > 0) { inputs.push(Input { path: source.clone(), stat }) }
-            if stat is .Some(info) && info.kind != .File {
-                return problem(mut work, "Not a regular source file: $path", inputs)
-            }
+            // Why this module cannot run. It only matters once something loads it.
+            let failure = ""
+            if stat is .Some(info) && info.kind != .File { failure = "Not a regular source file: $path" }
             let imports: Vec<str> = []
             let reusable = i < work.file.modules.len() && work.file.modules[i].path == path && work.file.modules[i].stat == stat && !work.file.modules[i].linked
             let compiler: Vec<Input> = []
@@ -764,7 +818,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
             for probe in compiler { inputs.push(probe.clone()) }
             if reusable {
                 imports = work.file.modules[i].imports.clone()
-            } else {
+            } else if failure.is_empty() {
                 let src = ""
                 let retried = false
                 let waited = false
@@ -779,9 +833,10 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                         break
                     }
                     src = try { std.sys.Fs.read_text(source)? } catch {
-                        std.sys.IoError { .. } => return problem(mut work, "Cannot read $path", inputs),
-                        std.Malformed { .. } => return problem(mut work, "Invalid UTF-8 in $path", inputs),
+                        std.sys.IoError { .. } => { failure = "Cannot read $path"; "" },
+                        std.Malformed { .. } => { failure = "Invalid UTF-8 in $path"; "" },
                     }
+                    if !failure.is_empty() { break }
                     if !work.watch || work.file.modules.is_empty() || waited { break }
                     // A save can truncate the file before writing its new text.
                     // Recheck before compilation, never after executing a test.
@@ -794,15 +849,15 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                     retried = true
                     stat = observed
                     inputs[source_input].stat = stat
-                    if !eligible(stat) { return problem(mut work, "Cannot read $path", inputs) }
+                    if !eligible(stat) { failure = "Cannot read $path"; break }
                 }
                 if !generated && !asset && (src.contains("@vitest-environment happy-dom") || src.contains("@vitest-environment jsdom")) {
                     return problem(mut work, "DOM test environment is unsupported: $path", inputs)
                 }
                 let lazy = if can_defer && lazy_slots.contains(i) { 1u32 } else { 0u32 }
-                let n = Engine.build(id, i, path, src, lazy)
-                let text = message(id, n)
-                if n <= 0 {
+                let n = if failure.is_empty() { Engine.build(id, i, path, src, lazy) } else { 0i64 }
+                let text = if failure.is_empty() { message(id, n) } else { "[]" }
+                if n <= 0 && failure.is_empty() {
                     // A missing file read by a load hook can be repaired
                     // without touching the importing source.
                     if vite && i > 0 {
@@ -810,20 +865,32 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                         let probes = try { std.json.decode<Vec<str>>(details)? } catch { std.json.Bad { .. } => [] }
                         for probe in probes { inputs.push(Input { path: probe.clone(), stat: metadata(probe) }) }
                     }
-                    return problem(mut work, text, inputs)
+                    failure = text
+                    text = "[]"
                 }
                 imports = try { std.json.decode<Vec<str>>(text)? } catch { std.json.Bad { .. } => return problem(mut work, "Invalid import list", inputs) }
                 work.compiled += 1
             }
             let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
             let links = Map.new<str, Option<u64>>()
+            // Node loads this package, so it sees the original of a mock.
+            let external = imports.contains("\0\0X")
             for edge in imports {
                 if edge == "\0\0A" { async_modules.push(i); continue }
-                if edge == "\0\0M" { links.insert(edge.clone(), .None); continue }
+                if edge == "\0\0M" || edge == "\0\0X" { links.insert(edge.clone(), .None); continue }
                 if edge.starts_with("\0\0R") {
                     let name = "${edge[3..edge.len()]} (require)"
                     let target = package_target(id, parent, name)
                     inputs.push(Input { path: parent.clone(), stat: .None, package_name: name, resolved: target })
+                    continue
+                }
+                if edge.starts_with("\0\0?") {
+                    let name = edge[3..edge.len()].clone()
+                    let target = unresolved(parent, name)
+                    if i == entry_slot && !factories.contains(target) && resolve(id, parent, name, vite, mut inputs).is_none() {
+                        let key = factories.len()
+                        factories.insert(target, key)
+                    }
                     continue
                 }
                 if edge.starts_with("\0\0+") || edge.starts_with("\0\0-") {
@@ -859,20 +926,23 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                 }
                 let deferred = edge.starts_with("\0")
                 let name = if deferred { edge[1..edge.len()].clone() } else { edge.clone() }
-                let .Some(target) = resolve(id, parent, name, vite, mut inputs) else {
+                let found = resolve(id, parent, name, vite, mut inputs)
+                if found.is_none() && !external && factories.contains(unresolved(parent, name)) { found = .Some(unresolved(parent, name)) }
+                let .Some(target) = found else {
                     // A require() or import() can be in an unused branch.
                     // Keep the failed probes so watch can see a later install.
                     if deferred {
                         links.insert(name, .None)
                         continue
                     }
-                    return problem(mut work, "Cannot resolve $name from $path", inputs)
+                    failure = "Cannot resolve $name from $path"
+                    break
                 }
                 if vite && i == 0 {
                     sequence.push(SetupEntry { name, target })
                     continue
                 }
-                if !originals.contains(target) && factories.lookup(target) is .Some(factory) {
+                if !external && !originals.contains(target) && factories.lookup(target) is .Some(factory) {
                     factory_links.push(FactoryLink { importer: i, name, target, factory })
                     if deferred { links.insert(edge.clone(), .None) }
                     continue
@@ -901,8 +971,20 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                 // for asynchronous mock factories. NUL is never a valid import.
                 if deferred { links.insert(edge.clone(), .None) }
             }
+            if !failure.is_empty() {
+                // Like Vitest, fail the import that evaluates this module. Its
+                // other imports stay unreachable through it.
+                if i == 0 { return problem(mut work, failure, inputs) }
+                let code = if failure.starts_with("Cannot resolve ") { "{code: \"ERR_MODULE_NOT_FOUND\"}" } else { "{}" }
+                let n = Engine.build(id, i, path, "throw Object.assign(Error(${std.json.encode(failure)}), $code);", 2)
+                if n <= 0 { return problem(mut work, message(id, n), inputs) }
+                failures.insert(i, failure)
+                imports = []
+                links = Map.new<str, Option<u64>>()
+            }
             table.push(links)
-            modules.push(Module { path, stat, imports, compiler, inputs_end: inputs.len() })
+            // A stub is never reused, even if the source has not changed.
+            modules.push(Module { path, stat, imports, compiler, inputs_end: inputs.len(), linked: failures.contains(i) })
             i += 1
             // Finish the previous file's transitive imports before the
             // next setup (or the test) is allowed to replace a dependency.
@@ -922,6 +1004,10 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
             // A later spy or partial override may have restored this file.
             let slot = slots.lookup(link.target) ?? (modules.len() + link.factory)
             table[link.importer].insert(link.name, .Some(slot))
+        }
+        // A static import is certain to run, so report it before any test does.
+        if !failures.is_empty() && certain_failure(table, failures) is .Some(reason) {
+            return problem(mut work, reason, inputs)
         }
         Engine.trim(id, modules.len())
         if !async_modules.is_empty() && link_async(id, generated, table, mut modules, mut async_modules) is .Some(reason) {
@@ -945,7 +1031,8 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
     } else if work.settings.is_empty() {
         Engine.run(id, work.mode.code(), work.filter, work.file.links, work.standby)
     } else {
-        let wrapped = "{$ids\"vitest\":${work.settings},\"links\":${work.file.links}}"
+        let host = if work.host.is_empty() { "" } else { "\"host\":${work.host}," }
+        let wrapped = "{$ids$host\"vitest\":${work.settings},\"links\":${work.file.links}}"
         Engine.run(id, work.mode.code(), work.filter, wrapped, work.standby)
     }
     if work.mode.once() && bundled < 0 { work.compiled -= Engine.deferred(id) }
@@ -970,6 +1057,9 @@ priv fn execute_chunk(_: u64, mut chunk: [Work]) needs { Engine, std.sys.Fs, std
         if job.done { continue }
         if job.fail_fast && Engine.stopped() != 0 { job.skipped = true; continue }
         execute(mut job)
+        // Nothing reads the graph of a finished file again in a one-shot run.
+        // A large suite would otherwise keep one for every file.
+        if job.mode is .Batch { job.file = File { id: job.file.id } }
         if job.fail_fast && job.report.failed > 0 { Engine.stop() }
     }
 }
@@ -1202,6 +1292,15 @@ struct Session {
     scanned: u64 = 0,
     // What the files of a single run have shown, for --last-failed.
     outcomes: Vec<Outcome> = [],
+    // Global setups wait here for their teardown, in the order they started.
+    setups: Vec<ActiveSetup> = [],
+    setup_key: str = "",
+}
+
+struct ActiveSetup {
+    plan: GlobalSetup,
+    file: File,
+    result: HostReport,
 }
 
 @derive(std.Json)
@@ -1522,6 +1621,8 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         if !once && plan.shares_files() && !session.config.shares_files() {
             std.sys.Stdio.eprintln("test.isolate: false applies to single runs. This session runs each file in a fresh environment")
         }
+        if plan.setup_key != session.setup_key { finish_setups(mut session, mut total) }
+        session.setup_key = plan.setup_key.clone()
         let was_bloodjs = session.allow_bloodjs
         session.config = plan
         session.blood_config = bloodjs.ViteConfig {}
@@ -1531,7 +1632,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             if leaf.starts_with(".env") && eligible(metadata(inp)) { break true }
         } else { false }
         if use_hybrid && !o.rstest_config && o.framework.is_empty() && o.mode.is_empty() &&
-            session.config.projects.is_empty() && !session.config.volatile && !session.config.shared && !has_dotenv {
+            session.config.projects.is_empty() && session.config.setups.is_empty() && !session.config.volatile && !session.config.shared && !has_dotenv {
             let bc = bloodjs.load_blood_config(o.config, o.implicit_config)
             let same_root = bc.inputs.is_empty() || (std.path.parent(bc.inputs[0]) ?? ".") == bc.config.root
             if bc.error.is_empty() && same_root {
@@ -1543,7 +1644,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         if !session.config.error.is_empty() {
             if first != 0 { Engine.destroy(first) }
             if repeated { return 2 }
-            total.failed = 1
+            total.failed += 1
             total.errors.push(session.config.error.clone())
             return finish(mut total, o.json, start)?
         }
@@ -1590,6 +1691,11 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         total.logs.push("No test files are affected")
         return report(mut total, o.json, start)?
     }
+    if configured && scan && session.config.empty {
+        clear_files(mut session.files)
+        total.logs.push("No test files found (test.passWithNoTests)")
+        return report(mut total, o.json, start)?
+    }
     let mode = if once {
         if count == 1 { RunMode.Single } else { RunMode.Batch }
     } else if o.hot { RunMode.Hot } else { RunMode.Fresh }
@@ -1627,7 +1733,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             if rebuild { total.rebuilt += 1 }
             jobs.push(Work { path: path.clone(), watch: o.watch, blood: o.blood, hybrid: use_hybrid, allow_bloodjs: session.allow_bloodjs, large: o.large, pngjs: o.pngjs, cpu_count: std.tasks.Tasks.width(), vite_config: session.blood_config.clone(), file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
         }
-        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, jobs })
+        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, setup: project.setup, jobs })
     }
     clear_files(mut session.files)
     session.files = next
@@ -1638,6 +1744,23 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         }
         return 2
     }
+    if !session.config.setups.is_empty() {
+        start_setups(mut session, mut total, selections)
+        if total.failed > 0 {
+            // No test runs. Try again with the next edit.
+            finish_setups(mut session, mut total)
+            for selection in move selections {
+                let id = selection.id
+                for job in move selection.jobs {
+                    let file = job.file
+                    file.failed = true
+                    session.files.insert(project_key(id, job.path), file)
+                }
+            }
+            return report(mut total, o.json, start)?
+        }
+        apply_setups(session, mut selections)
+    }
     let pending_only = false
     for selection in move selections {
         if selection.jobs.is_empty() { continue }
@@ -1646,6 +1769,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     if !tests.is_empty() {
         Engine.record_failures("{\"options\":${std.json.encode(o)},\"tests\":${std.json.encode(tests)},\"results\":${std.json.encode(session.outcomes)},\"shared\":${session.config.shares_files()}}")
     }
+    if once { finish_setups(mut session, mut total) }
     finish(mut total, o.json, start, pending_only, compact_blood)?
 }
 
@@ -1661,7 +1785,96 @@ struct Selection {
     shared: bool,
     separate: Vec<str>,
     first: u64,
+    setup: u64,
     jobs: Vec<Work>,
+}
+
+priv fn setup_context(active: ActiveSetup, own: bool) -> str {
+    let provide = if own || active.plan.root { active.result.provide.clone() } else { "{}" }
+    "{\"root\":${active.plan.root},\"env\":${active.result.env},\"provide\":$provide}"
+}
+
+priv fn setup_messages(plan: GlobalSetup, r: Report, mut total: Summary) {
+    let prefix = if plan.name.is_empty() { "" } else { "[${plan.name}] " }
+    for line in r.errors { total.errors.push("${prefix}test.globalSetup > $line") }
+    for line in r.logs { total.logs.push("${prefix}test.globalSetup > $line") }
+    total.failed += r.failed
+}
+
+// Continue in the VM that ran the setup.
+priv fn setup_phase(mut active: ActiveSetup, phase: str, mut total: Summary) -> bool needs { Engine } {
+    let id = active.file.id
+    let links = "{\"host\":{\"phase\":\"$phase\"},\"vitest\":${active.plan.settings},\"links\":[{}]}"
+    let n = Engine.run(id, RunMode.Hot.code(), "", links, 0)
+    let text = message(id, n)
+    let r = if n <= 0 { Report { failed: 1, errors: [text.clone()] } } else {
+        try { std.json.decode<Report>(text)? } catch { std.json.Bad { .. } => Report { failed: 1, errors: ["Invalid JavaScript report"] } }
+    }
+    setup_messages(active.plan, r, mut total)
+    if r.failed > 0 { return false }
+    if phase == "rerun" { active.result = r.host }
+    true
+}
+
+// Run the teardowns in reverse. One that fails does not stop the others.
+priv fn finish_setups(mut session: Session, mut total: Summary) needs { Engine } {
+    let setups = std.mem.take(mut session.setups)
+    let count = setups.len()
+    for i in 1..count + 1 {
+        if setups[count - i].file.valid { let _ = setup_phase(mut setups[count - i], "teardown", mut total) }
+        Engine.destroy(setups[count - i].file.id)
+    }
+}
+
+// The end of a session has no report left for a failed teardown.
+priv fn end_setups(mut session: Session, status: u8) -> u8 needs { Engine, std.sys.Stdio } {
+    let total = Summary {}
+    finish_setups(mut session, mut total)
+    for line in total.logs { std.sys.Stdio.eprintln(line) }
+    for line in total.errors { std.sys.Stdio.eprintln("FAIL $line") }
+    if total.failed > 0 { 1 } else { status }
+}
+
+// Like Vitest, only prepare projects with a selected file, and the root last.
+priv fn start_setups(mut session: Session, mut total: Summary, selections: Vec<Selection>) needs { Engine, std.sys.Fs, std.sys.Clock } {
+    let wanted: Vec<u64> = []
+    for selection in selections {
+        if !selection.jobs.is_empty() && selection.setup != 0 && !wanted.contains(selection.setup) { wanted.push(selection.setup) }
+    }
+    for plan in session.config.setups { if plan.root && !wanted.contains(plan.id) { wanted.push(plan.id) } }
+    for i in 0..session.setups.len() {
+        if !setup_phase(mut session.setups[i], "rerun", mut total) { return }
+    }
+    for id in wanted {
+        let active = for item in session.setups { if item.plan.id == id { break true } } else { false }
+        if active { continue }
+        for plan in session.config.setups {
+            if plan.id != id { continue }
+            let contexts: Vec<str> = []
+            for item in session.setups { contexts.push(setup_context(item, false)) }
+            let host = "{\"context\":[${std.text.join(contexts, ",")}],${plan.host[1..plan.host.len()]}"
+            Engine.select_vitest(id)
+            // Hot keeps the VM, and compiles the modules one by one.
+            let work = Work { path: plan.path.clone(), file: File { id: Engine.create() }, rebuild: true, mode: RunMode.Hot, filter: "", settings: plan.settings.clone(), host }
+            execute(mut work)
+            setup_messages(plan, work.report, mut total)
+            session.setups.push(ActiveSetup { plan: plan.clone(), file: work.file, result: work.report.host.clone() })
+            if work.report.failed > 0 { return }
+        }
+    }
+}
+
+priv fn apply_setups(session: Session, mut selections: Vec<Selection>) {
+    if session.setups.is_empty() { return }
+    for i in 0..selections.len() {
+        let contexts: Vec<str> = []
+        for item in session.setups { contexts.push(setup_context(item, item.plan.id == selections[i].setup)) }
+        let text = std.text.join(contexts, ",")
+        for j in 0..selections[i].jobs.len() {
+            let settings = selections[i].jobs[j].settings.clone()
+            selections[i].jobs[j].settings = "{\"context\":[$text],${settings[1..settings.len()]}"
+        }
+    }
 }
 
 priv fn add_test_ids(mut total: Summary, mut r: Report, path: str, project: str) {
@@ -1728,7 +1941,8 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
     // Every selected file must confirm an actual pending declaration.
     // Filter misses, empty files and mixed adapters keep the zero-test guard.
     let node_run = (o.native_only || o.hybrid) && o.framework.is_empty() && o.config.is_empty()
-    let pending_only = (o.blood || o.hybrid || o.framework == "mocha" || node_run) && o.filter.is_empty() && !jobs.is_empty()
+    let vitest_run = o.framework == "vitest" || !o.config.is_empty()
+    let pending_only = (o.blood || o.hybrid || o.framework == "mocha" || node_run || vitest_run) && o.filter.is_empty() && !jobs.is_empty()
     // Each job owns its file graph. Split the jobs into disjoint mutable
     // chunks so a warm run never clones all modules and watch inputs.
     if parallel && pending > 1 {
@@ -1752,7 +1966,7 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
         }
         let r = move job.report
         if o.test_ids { add_test_ids(mut total, mut r, path, selection.name) }
-        let file_pending = if job.interpreted { r.mocha_pending } else if node_run { r.node_pending } else { r.mocha_pending }
+        let file_pending = if job.interpreted { r.mocha_pending } else if node_run { r.node_pending } else if vitest_run { r.skipped > 0 } else { r.mocha_pending }
         pending_only = pending_only && file_pending
         total.passed += r.passed
         total.failed += r.failed
@@ -1934,7 +2148,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
             }
             buf.clear()
         }
-        return status
+        return end_setups(mut session, status)
     }
     let wake = Wake {}
     status = batch(o, mut session, true, wake)?
@@ -1942,7 +2156,14 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
     let configured = !o.config.is_empty() || o.framework == "jest"
     let watcher = Engine.watch()
     defer Engine.done(watcher)
+    // Once caught, interrupts have to be answered here.
+    let guarded = false
     while o.watch {
+        guarded = guarded || !session.setups.is_empty()
+        if guarded {
+            let code = Engine.interrupted()
+            if code != 0 { let _ = end_setups(mut session, 0); return code.to_u8() }
+        }
         // The suite size is known now, and the first run is over.
         if warm { prepare_standby(mut session, session.files.len()) }
         if wake.scope is .All { session.scanned = std.perf.now_ns() }

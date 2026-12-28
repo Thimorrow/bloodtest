@@ -45,7 +45,8 @@ class FrameworkFixtures(unittest.TestCase):
                     data.fill(2)
                     expect([...(await p.readFile(file))]).toEqual([0,255])
                     expect(fs.statSync(file).size).toBe(2)
-                    expect(await p.realpath(file)).toBe(file)
+                    // macOS links its temporary directory to /private.
+                    expect(await p.realpath(file)).toBe(join(fs.realpathSync(tmpdir()), file.slice(tmpdir().length)))
                     expect(await p.readdir(dir,{recursive:true})).toEqual(["a","a/b","a/b/c"])
                     const entries = fs.readdirSync(dir,{recursive:true,withFileTypes:true})
                     expect(entries[2].isFile()).toBe(true)

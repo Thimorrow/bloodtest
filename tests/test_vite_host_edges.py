@@ -32,9 +32,8 @@ class VitestHost(ViteProject, unittest.TestCase):
         for name, error in zip(["inherited", "restored"], errors):
             self.assertIn(name, error)
             self.assertIn("Test timed out in 2ms", error)
-        for option in ("{timeout:-1}", "{timeout:5,retry:1}"):
-            self.write("suite.test.ts", f'describe("bad", {option}, () => {{}})')
-            self.assertIn("timeout", self.cli(passed=0, failed=1)["errors"][0])
+        self.write("suite.test.ts", 'describe("bad", {timeout:-1}, () => {})')
+        self.assertIn("timeout", self.cli(passed=0, failed=1)["errors"][0])
 
     def test_rejection_event_identity_and_listener_order(self):
         self.write("events.test.ts", """

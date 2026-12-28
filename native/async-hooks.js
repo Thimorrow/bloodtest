@@ -2,7 +2,7 @@
 // Promise reactions in the whole importing graph, including helper modules.
 // Native JSC await bypasses .then, so distinguish the runner's empty context
 // from an untracked VM job (e.g. async code compiled by eval).
-function createAsyncHooks() {
+function createAsyncHooks(lower) {
   const root = new Map();
   // Resource ids belong to this realm. Promise jobs share the uninstrumented
   // id 0, while explicit resources and scheduled callbacks get their own id.
@@ -129,6 +129,23 @@ function createAsyncHooks() {
       return AsyncResource.bind((fn, ...args) => Reflect.apply(fn, undefined, args));
     }
   }
+  // The compiler lowers async functions, but not those built from a string.
+  // Their constructors, which it reaches through these two samples, lower the
+  // new function too. See keepAsyncPrototypes.
+  const samples = { function: async function () {}, generator: async function* () {} };
+  for (const sample of Object.values(samples)) {
+    const prototype = Object.getPrototypeOf(sample);
+    const { constructor } = prototype;
+    function build(...args) {
+      // The native constructor reports syntax errors in the original source.
+      return lower("(" + Reflect.construct(constructor, args) + ")");
+    }
+    Object.defineProperty(build, "name", { value: constructor.name, configurable: true });
+    Object.defineProperty(build, "length", { value: 1, configurable: true });
+    Object.defineProperty(build, "prototype", { value: prototype, writable: false });
+    Object.defineProperty(prototype, "constructor", { value: build, configurable: true });
+  }
+  Object.defineProperty(globalThis, "__bloodtest_async__", { value: samples, configurable: true });
   // Capture where each reaction is registered, not where the promise was
   // created or resolved. Non-functions must retain Promise pass-through.
   const originalThen = Promise.prototype.then;
@@ -180,9 +197,11 @@ function createAsyncHooks() {
       const value = call(root, fn, undefined, [], entry);
       // Lowered async generators lose the function tag used by collection.
       // An unconsumed iterator would pass without running the test body.
+      // Ask for the symbol first. A callback can also return a framework
+      // object, which rejects names that it does not know.
       if (
-        typeof value?.next === "function" &&
-        typeof value[Symbol.asyncIterator] === "function"
+        typeof value?.[Symbol.asyncIterator] === "function" &&
+        typeof value.next === "function"
       )
         throw TypeError("Generator callbacks are unsupported");
       return value;

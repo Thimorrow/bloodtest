@@ -158,7 +158,7 @@ func projectLocations(root string, entries []any, inputs *[]string) ([]any, []pr
 
 func (r *settingsReader) projectFile(file string, inputs *[]string) (*object, error) {
 	e := &evaluator{cwd: r.config.cwd, env: viteEnv{mode: r.config.env.mode}, modules: map[string]*object{}, viteConfig: true}
-	value, files, err := e.loadConfig(file, r.excludes)
+	value, files, err := r.host.load(e, file, r.excludes)
 	*inputs = append(*inputs, files...)
 	*inputs = append(*inputs, e.env.inputs...)
 	if err != nil {
@@ -222,10 +222,11 @@ func (r *settingsReader) fileProjects(locations []projectLocation, path string, 
 			copy := *c
 			copy.projects = nil
 			copy.declaringProject = true
+			copy.global = nil // The root runs it for all projects.
 			sub = &copy
 		} else {
 			sub = &vitestConfig{cwd: c.cwd, root: loc.dir, env: viteEnv{mode: c.env.mode}}
-			reader := settingsReader{config: sub, excludes: r.excludes, older: r.older}
+			reader := settingsReader{config: sub, excludes: r.excludes, older: r.older, clearMocks: r.clearMocks, host: r.host}
 			if container {
 				reader.filter = r.filter.nested(name)
 			}

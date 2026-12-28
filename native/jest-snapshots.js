@@ -35,6 +35,7 @@ function createJestSnapshots(
     "printFunctionName", "spacingInner", "spacingOuter",
   ];
   const counters = new Map();
+  let used = [];
   let snapshots;
   function read() {
     if (snapshots) return snapshots;
@@ -127,9 +128,16 @@ function createJestSnapshots(
     const names = fragment ? [] : value.getAttributeNames().sort();
     for (const name of names)
       result += line + name + "=" + child(value.getAttribute(name));
-    if (!value.childNodes.length)
+    const shadow = !fragment && value.shadowRoot?.children;
+    if (!value.childNodes.length && !shadow?.length)
       return result + (names.length ? end : " ") + "/>";
     result += (names.length ? end : "") + ">";
+    if (shadow?.length) {
+      const deeper = next + config.indent;
+      result += line + "#shadow-root";
+      for (const node of shadow)
+        result += "\n" + deeper + print(node, deeper, parents, depth + 1, config);
+    }
     // Keep adjacent text nodes distinct. React can split interpolations
     // into separate nodes even when textContent is identical.
     for (const node of value.childNodes) result += line + child(node);
@@ -263,7 +271,7 @@ function createJestSnapshots(
         close = "}",
         rows;
       const domType = (name) =>
-        globalThis.__bloodtest_jsdom__ &&
+        globalThis.__bloodtest_dom__ &&
         typeof globalThis[name] === "function" &&
         value instanceof globalThis[name];
       if (domType("Node")) return dom(value, indent, parents, depth, config);
@@ -449,7 +457,10 @@ function createJestSnapshots(
     let expected = inline ? unindent(text) : read().get(key);
     if (expected === undefined)
       throw Error("Missing " + label + " snapshot: " + key);
-    if (!inline) snapshots.delete(key);
+    if (!inline) {
+      snapshots.delete(key);
+      if (vitest) used.push([state.currentTestName, fullName, key, expected]);
+    }
     let actual = print(value).replace(/\r\n?/g, "\n");
     if (actual.includes("\n")) actual = "\n" + actual + "\n";
     if (vitest) [actual, expected] = [actual.trim(), expected.trim()];
@@ -469,6 +480,16 @@ function createJestSnapshots(
   return {
     match,
     increment,
+    // A retried test compares the same snapshots again, from the start.
+    restart(name) {
+      counters.delete(name);
+      for (const [test, counter, key, value] of used) {
+        if (test !== name) continue;
+        counters.delete(counter);
+        snapshots.set(key, value);
+      }
+      used = used.filter(([test]) => test !== name);
+    },
     verify() {
       const entries = read();
       if (entries.size)

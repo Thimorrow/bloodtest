@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,5 +49,15 @@ func TestAsyncHooksOnlyLowerAffectedBundles(t *testing.T) {
 		if cached := loadBundle(path); cached == nil || cached.asyncHooks != want || cached.Modules != b.Modules {
 			t.Fatalf("lost context mode or module count in cache for %s", path)
 		}
+	}
+}
+
+func TestLoweredAsyncGeneratorPrototype(t *testing.T) {
+	src := `const proto = Object.getPrototypeOf(Object.getPrototypeOf(/* c8 ignore next */ async function* () {}).prototype);
+		async function* values() { yield 1 }`
+	out := lowerAsyncFactory("", src)
+	if !out.ok || strings.Count(out.code, `(0, Function)("return async function*(){}")()`) != 1 ||
+		!strings.Contains(out.code, "__asyncGenerator(this, null, function* () {\n    yield 1") {
+		t.Fatalf("lost the native prototype or a lowered generator: %s", out.code)
 	}
 }

@@ -41,9 +41,10 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
     if (match.neg) throw Error("Snapshot matchers cannot be used with not");
     const currentTestName = title();
     // The built-in check covers a smaller set of values and rejects property
-    // matchers and hints. Only registered serializers need the full printer.
+    // matchers and hints. Registered serializers and DOM nodes need the full
+    // printer.
     if (name.endsWith("InlineSnapshot") &&
-        !(serializers.length && args.length === 1 && typeof args[0] === "string")) {
+        !((serializers.length || globalThis.__bloodtest_dom__) && args.length === 1 && typeof args[0] === "string")) {
       // Inline and external snapshots of a test share one counter.
       if (active) snapshots().increment(currentTestName);
       return match[name](...args);
@@ -52,15 +53,29 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
   }
 
   const custom = new Map();
-  function matcherContext(isNot, promise) {
+  const state = {};
+  // Testers return undefined for values that they leave to the next one.
+  const iterableEquality = (a, b) =>
+    typeof a?.[Symbol.iterator] === "function" && typeof b?.[Symbol.iterator] === "function" &&
+    typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)
+      ? equal(a, b, "vitest") : undefined;
+  const subsetEquality = (a, b) =>
+    a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(b) ? equal(a, b, "subset") : undefined;
+  function matcherContext(isNot, promise, flags) {
     return {
+      ...state,
+      soft: !!flags?.soft,
+      poll: !!flags?.poll,
+      task: active && context().task,
+      customTesters: host.equalityTesters(),
       currentTestName: title(),
       testPath: host.getPath(),
       assertionCalls: active ? active.local.count + active.global.count : 0,
       isNot,
       promise,
-      equals: (a, b, _, strict) => equal(a, b, strict ? "strict" : "vitest"),
-      utils: host.matcherUtils,
+      equals: (a, b, testers, strict) =>
+        host.equalWith(testers?.filter((t) => t !== iterableEquality && t !== subsetEquality), a, b, strict ? "strict" : "vitest"),
+      utils: { ...host.matcherUtils, iterableEquality, subsetEquality },
       expand: false,
     };
   }
@@ -69,13 +84,16 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
       throw TypeError(name + " must return a matcher result with pass");
     return Boolean(result.pass);
   }
-  function checkCustom(name, match, args, promise) {
+  function checkCustom(name, match, args, promise, flags) {
     function judge(result) {
       if (passed(name, result) !== match.neg) return;
-      const { message } = result;
-      throw Error((typeof message === "function" ? message() : message) ?? "Matcher failed: " + name);
+      const { message, actual, expected } = result;
+      const text = (typeof message === "function" ? message() : message) ?? "Matcher failed: " + name;
+      const error = Error((match.message ? match.message + ": " : "") + text);
+      if ("actual" in result || "expected" in result) Object.assign(error, { actual, expected });
+      throw error;
     }
-    const result = custom.get(name).call(matcherContext(match.neg, promise), match.x, ...args);
+    const result = custom.get(name).call(matcherContext(match.neg, promise, flags), match.x, ...args);
     return typeof result?.then === "function" ? Promise.resolve(result).then(judge) : judge(result);
   }
   statics.extend = (matchers) => {
@@ -85,6 +103,8 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
       if (["not", "resolves", "rejects", "__proto__", "then"].includes(name))
         throw TypeError("Invalid matcher: " + name);
       custom.set(name, fn);
+      direct.delete(name);
+      bridge?.define(name);
       const asymmetric = (neg) => (...args) =>
         new Asymmetric(name, (value) => {
           const result = fn.call(matcherContext(neg, ""), value, ...args);
@@ -100,13 +120,25 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
       statics.not[name] = asymmetric(true);
     }
   };
+  for (const inverse of [false, true])
+    (inverse ? statics.not : statics).schemaMatching = (schema) => {
+      const validate = schema?.["~standard"]?.validate;
+      if (typeof validate !== "function")
+        throw TypeError("SchemaMatching expected to receive a Standard Schema.");
+      return new Asymmetric("schemaMatching", (value) => {
+        const result = validate.call(schema["~standard"], value);
+        if (result instanceof Promise)
+          throw TypeError("Async schema validation is not supported in asymmetric matchers.");
+        return !result.issues?.length;
+      }, inverse);
+    };
   statics.addSnapshotSerializer = (plugin) => {
     serializers.unshift(host.checkSerializer(plugin));
   };
 
   // The promise wrapper tracks its own result, including unawaited
   // mismatches. Keep the comparison synchronous to avoid tracking it twice.
-  const promiseSnapshot = promiseMatcher("toMatchFileSnapshot", checkSnapshot);
+  const promiseSnapshot = promiseMatcher("toMatchFileSnapshot", checkSnapshot, "toMatchFileSnapshot");
   function checkSnapshot(match, file, ...extra) {
     if (match.neg || typeof match.x !== "string" || typeof file !== "string" || extra.length)
       throw TypeError("toMatchFileSnapshot requires text and a file path");
@@ -116,61 +148,134 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
     if (match.x !== expected) throw Error("File snapshot mismatch: " + file);
   }
 
-  const promiseEqual = promiseMatcher("toEqual", checkEqual);
+  const promiseEqual = promiseMatcher("toEqual", checkEqual, "toEqual");
   function checkEqual(match, expected) {
     match.check(equal(match.x, expected, "vitest"), "toEqual", expected);
   }
 
-  function guard(target, label) {
+  // These exist in Vitest but not here. Fail even behind an optional call.
+  // Any other unknown name is undefined, so probing a value stays harmless.
+  function guard(target, label, missing) {
     return new Proxy(target, {
       get(object, key, receiver) {
-        if (label === "expect()" && (custom.has(key) || snapshotMethods.has(key))) {
-          const check = custom.has(key) ? checkCustom : snapshot;
-          if ("x" in object)
-            return (...args) => {
-              const pending = check(key, object, args, "");
-              if (pending) return object.track(pending);
-            };
-          // Built-in names adapt the settled value for toThrow. A custom
-          // matcher always receives it unchanged.
-          const promise = object.rejectsExpected ? "rejects" : "resolves";
-          return promiseMatcher(
-            check === snapshot ? key : "custom",
-            (match, ...args) => check(key, match, args, promise),
-          ).bind(object);
-        }
-        if (label === "expect()" && key === "instanceOf")
-          return object.toBeInstanceOf.bind(object);
-        if (label === "expect()" && key === "toHaveProperty" && "x" in object)
-          return (path, ...args) => object.toHaveProperty(
-            typeof path === "string" && object.x != null && Object.hasOwn(object.x, path)
-              ? [path] : path, ...args,
-          );
-        if (label === "expect()" && key === "toEqual")
-          return "x" in object
-            ? (expected) => checkEqual(object, expected)
-            : promiseEqual.bind(object);
-        if (label === "expect()" && key === "toMatchFileSnapshot") {
-          if (!("x" in object)) return promiseSnapshot.bind(object);
-          return (...args) => object.track(Promise.resolve().then(() => checkSnapshot(object, ...args)));
-        }
-        if (
-          typeof key === "string" &&
-          !(key in object) &&
-          key !== "then" &&
-          key !== "toJSON" &&
-          key !== "__esModule"
-        )
+        if (missing.includes(key) && !(key in object))
           throw Error(label + "." + key + " is unsupported");
-        const value = Reflect.get(object, key, receiver);
-        if (
-          label === "expect()" &&
-          (key === "not" || key === "resolves" || key === "rejects")
-        )
-          return guard(value, label);
-        return value;
+        return Reflect.get(object, key, receiver);
       },
     });
+  }
+
+  // Most assertions use a built-in matcher that needs no adaptation.
+  const direct = new Map();
+  function isDirect(key) {
+    let known = direct.get(key);
+    if (known === undefined) {
+      known = isMatcher(key) && !custom.has(key) && !snapshotMethods.has(key) &&
+        !["instanceOf", "toHaveProperty", "toEqual", "toMatchFileSnapshot"].includes(key);
+      direct.set(key, known);
+    }
+    return known;
+  }
+  const isMatcher = (key) =>
+    custom.has(key) || snapshotMethods.has(key) || key === "toMatchFileSnapshot" ||
+    key === "instanceOf" || (key.startsWith("to") && key.length > 2 && key in host.Match.prototype);
+  // The function behind a matcher name, for a value or a promise.
+  function matcher(object, key, flags) {
+    const value = "x" in object;
+    if (custom.has(key) || snapshotMethods.has(key)) {
+      const check = custom.has(key) ? checkCustom : snapshot;
+      if (value)
+        return (...args) => {
+          const pending = check(key, object, args, "", flags);
+          if (pending) return flags?.poll ? pending : object.track(pending);
+        };
+      // Built-in names adapt the settled value for toThrow. A custom
+      // matcher always receives it unchanged.
+      const promise = object.rejectsExpected ? "rejects" : "resolves";
+      return promiseMatcher(
+        check === snapshot ? key : "custom",
+        (match, ...args) => check(key, match, args, promise, flags),
+        key,
+      ).bind(object);
+    }
+    if (key === "instanceOf") key = "toBeInstanceOf";
+    if (key === "toHaveProperty" && value)
+      return (path, ...args) => object.toHaveProperty(
+        typeof path === "string" && object.x != null && Object.hasOwn(object.x, path)
+          ? [path] : path, ...args,
+      );
+    if (key === "toEqual")
+      return value ? (expected) => checkEqual(object, expected) : promiseEqual.bind(object);
+    if (key === "toMatchFileSnapshot") {
+      if (!value) return promiseSnapshot.bind(object);
+      return (...args) => object.track(
+        Promise.resolve().then(() => checkSnapshot(object, ...args)),
+        "expect(actual).toMatchFileSnapshot(expected)",
+      );
+    }
+    return object[key].bind(object);
+  }
+
+  let bridge;
+  const chai = () => (bridge ??= host.createVitestChai(host.loadChai(), {
+    matchers: [...host.matcherNames(), ...custom.keys(), ...snapshotMethods, "toMatchFileSnapshot"],
+    call({ value, negated, message, promise }, name, args) {
+      if (name.startsWith("toThrow") && !custom.has(name)) {
+        if (promise === "rejects") {
+          const reason = value;
+          value = () => { throw reason; };
+        } else if (promise === "resolves" && typeof value !== "function") value = () => {};
+      }
+      const match = new host.Match(value, negated, host.track, message);
+      return matcher(match, name)(...args);
+    },
+  }));
+
+  // Report a soft failure and carry on. The test still fails.
+  function softly(run) {
+    try {
+      const result = run();
+      return typeof result?.then === "function" ? result.then(() => {}, recordSoft) : result;
+    } catch (error) {
+      recordSoft(error);
+    }
+  }
+  function recordSoft(error) {
+    if (!active) throw Error("expect.soft() can only be used inside a test");
+    host.diagnostic(title(), error);
+  }
+  function assertion(object, flags) {
+    return new Proxy(object, {
+      get(_, key) {
+        if (typeof key !== "string") return Reflect.get(object, key);
+        if (!flags && isDirect(key)) return object[key].bind(object);
+        if (key === "not") return assertion(object.not, flags);
+        if (key === "resolves" || key === "rejects") return assertion(object[key], flags);
+        if (isMatcher(key)) {
+          const check = matcher(object, key, flags);
+          return flags?.soft ? (...args) => softly(() => check(...args)) : check;
+        }
+        // Chai leaves these undefined so that promises and printers work.
+        if (["then", "catch", "inspect", "toJSON", "__esModule"].includes(key)) return;
+        // Like Vitest, soft only covers its own matchers and settled promises.
+        if ("x" in object) return chai().start(object)[key];
+        const name = object.rejectsExpected ? "rejects" : "resolves";
+        const run = (word, check) => {
+          const work = () => promiseMatcher("chai", (match) => check(match.x), word).call(object);
+          return flags?.soft ? softly(work) : work();
+        };
+        return chai().settle(object.match, name, run)[key];
+      },
+    });
+  }
+
+  let poller;
+  function poll(expect, owner, fn, options) {
+    if (typeof fn !== "function") throw TypeError("expect.poll() requires a function");
+    if (!active || (owner && active !== owner)) throw Error("expect.poll() must be called inside a test");
+    expect(null); // Counts once, however often it retries.
+    poller ??= host.createVitestPoll({ host, mocks, assertion, isMatcher, snapshotMethods });
+    return poller(fn, options);
   }
   function running(owner = active) {
     if (!owner || active !== owner)
@@ -186,8 +291,8 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
   }
   function register(key, owner, fn, options) {
     const test = running(owner);
-    if (test.finishing || options !== undefined)
-      throw Error(key + " requires a running test and no timeout");
+    if (test.finishing) throw Error(key + " requires a running test");
+    timeoutOption(options);
     callback(fn);
     (test[key] ??= []).push(fn);
   }
@@ -197,13 +302,49 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
       if (test.done) throw Error("Assertion plans must be set before teardown");
       return owner ? test.local : test.global;
     }
-    function expect(value) {
+    function create(value, message, flags) {
       if (owner) running(owner);
       if (active) (owner ? active.local : active.global).count++;
-      return guard(api.expect(value), "expect()");
+      const match = api.expect(value);
+      if (message !== undefined) match.message = String(message);
+      return assertion(match, flags);
     }
+    const expect = (value, message) => create(value, message);
     Object.assign(expect, statics);
-    expect.not = guard(statics.not, "expect.not");
+    expect.soft = (value, message) => create(value, message, { soft: true });
+    expect.poll = (fn, options) => poll(expect, owner, fn, options);
+    expect.not = guard(statics.not, "expect.not", ["toBeFasterThan", "toBeSlowerThan"]);
+    expect.unreachable = (message) => {
+      throw Error("expected" + (message ? ' "' + message + '" ' : " ") + "not to be reached");
+    };
+    expect.addEqualityTesters = (testers) => {
+      if (!Array.isArray(testers) || testers.some((tester) => typeof tester !== "function"))
+        throw TypeError("expect.addEqualityTesters requires an array of functions");
+      host.addEqualityTesters(testers);
+    };
+    Object.defineProperties(expect, {
+      assert: { configurable: true, enumerable: true, get: () => chai().chai.assert },
+      fail: { configurable: true, enumerable: true, get: () => chai().chai.expect.fail },
+    });
+    const own = {};
+    expect.getState = () => {
+      const counts = active && (owner ? active.local : active.global);
+      return {
+        ...matcherContext(false, ""),
+        assertionCalls: counts?.count ?? 0,
+        expectedAssertionsNumber: counts?.required ?? null,
+        isExpectingAssertions: !!counts?.some,
+        snapshotState: undefined,
+        ...own,
+      };
+    };
+    // Custom matchers read this state through their context.
+    expect.setState = (values) => {
+      const { assertionCalls, ...rest } = values;
+      Object.assign(own, rest);
+      Object.assign(state, rest);
+      if (assertionCalls !== undefined && active) (owner ? active.local : active.global).count = assertionCalls;
+    };
     expect.assertions = (n) => {
       if (!Number.isSafeInteger(n) || n < 0)
         throw TypeError("expect.assertions requires a non-negative integer");
@@ -214,23 +355,50 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
         throw TypeError("expect.hasAssertions takes no arguments");
       plan().some = true;
     };
-    return guard(expect, "expect");
+    return guard(expect, "expect", ["toBeFasterThan", "toBeSlowerThan"]);
   }
   // Use collection boundaries so titles containing " > " stay intact.
   function ancestry(chain) {
     let suite;
     for (let i = 1; i < chain.length; i++) {
       const name = chain[i].name.slice(chain[i - 1].name.length, -3);
-      suite = guard({ name, type: "suite", suite }, "task.suite");
+      suite = {
+        name, type: "suite", mode: "run", suite, file: file(),
+        fullName: file().name + " > " + chain[i].name.slice(0, -3),
+        fullTestName: chain[i].name.slice(0, -3), meta: chain[i].meta ?? {},
+      };
     }
     return suite;
   }
+  function file() {
+    const filepath = host.getPath();
+    const base = host.cwd() + "/";
+    return { type: "suite", name: filepath.startsWith(base) ? filepath.slice(base.length) : filepath, filepath };
+  }
+  function taskOf(test) {
+    const { options = {} } = test.plan ?? {};
+    return {
+      id: title(), name: test.name, fullTestName: title(), type: "test", mode: "run", result: test.result,
+      timeout: test.plan?.timeout ?? settings?.testTimeout, retry: options.retry, repeats: options.repeats,
+      each: options.each, fails: options.fails, concurrent: options.concurrent,
+      meta: { ...options.meta }, tags: options.tags ?? [], annotations: [], artifacts: [], benchmarks: [],
+      shuffle: options.shuffle,
+      get fullName() { return file().name + " > " + this.fullTestName; },
+      get suite() { return (test.suite ??= ancestry(test.chain)); },
+      get file() { return file(); },
+    };
+  }
   function context() {
     const test = running();
-    return (test.context ??= guard(
+    if (test.context) return test.context;
+    let controller;
+    return (test.context = guard(
       {
         get expect() {
           return (test.expect ??= makeExpect(test));
+        },
+        get signal() {
+          return (controller ??= new AbortController()).signal;
         },
         skip(condition, note) {
           running(test);
@@ -238,21 +406,26 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
           if (condition === false) return;
           test.result.pending = true;
           test.result.note = typeof condition === "string" ? condition : note;
+          controller?.abort(Error("test is skipped"));
           throw (test.skipSignal ??= Error("test is skipped; abort execution"));
         },
-        task: guard(
-          {
-            name: test.name, type: "test", result: test.result,
-            get suite() { return (test.suite ??= ancestry(test.chain)); },
-          },
-          "task",
-        ),
+        get task() {
+          return (test.task ??= taskOf(test));
+        },
+        async annotate(message, type, attachment) {
+          running(test);
+          if (type !== null && typeof type === "object") [type, attachment] = [undefined, type];
+          const annotation = { message, type: type ?? "notice", ...(attachment && { attachment }) };
+          (test.task ??= taskOf(test)).annotations.push(annotation);
+          return annotation;
+        },
         onTestFinished: (fn, options) =>
           register("onTestFinished", test, fn, options),
         onTestFailed: (fn, options) =>
           register("onTestFailed", test, fn, options),
       },
       "Vitest context",
+      ["bench"],
     ));
   }
   // Keep the focus tree separate from the shared runner. Each level can
@@ -265,41 +438,101 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
       for (let group = branch; group; group = group.parent) group.focused = true;
     return { only, parent: branch };
   }
-  let timeouts = new WeakMap();
-  function timeoutOption(options) {
-    if (options === undefined) return;
-    if (options && typeof options === "object" && !Array.isArray(options) &&
-        Object.keys(options).length === 1 && Object.hasOwn(options, "timeout"))
-      options = options.timeout;
-    if (!Number.isSafeInteger(options) || options < 0)
+  let plans = new WeakMap();
+  // The fixture library only loads for test.extend.
+  let fixtures;
+  const fixtureTools = () => (fixtures ??= host.createVitestFixtures({
+    file: () => focus, inject: (key) => exports.inject(key), sourceOf: host.eachSource,
+  }));
+  function timeoutOption(value) {
+    if (value === undefined) return;
+    if (value === Infinity) return 0;
+    if (!Number.isSafeInteger(value) || value < 0)
       throw TypeError("Expected a non-negative Vitest timeout");
-    return options;
+    return value;
   }
-  function test(name, fn, options, only = false) {
-    if (typeof options === "function" && typeof fn !== "function")
-      [fn, options] = [options, fn];
+  // Vitest takes (name, options, fn) and (name, fn, timeout). Version 3 also
+  // accepted (name, fn, options).
+  function parse(second, third) {
+    let fn = second, options = third;
+    if (typeof second !== "function") [fn, options] = [third, second];
+    if (typeof fn === "function" && typeof options === "function")
+      throw TypeError("Cannot use two functions as arguments. Please use the second argument for options.");
+    if (fn !== undefined && typeof fn !== "function") throw TypeError("Expected a Vitest callback");
+    if (typeof options === "number") options = { timeout: options };
+    if (options !== undefined && (options === null || typeof options !== "object"))
+      throw TypeError("Expected Vitest options or a timeout");
+    if (fn === second && typeof third === "object" && !settings?.quoteEachStrings)
+      throw TypeError('Signature "test(name, fn, { ... })" was deprecated in Vitest 3 and removed in Vitest 4. ' +
+        "Please, provide options as a second argument instead.");
+    return { fn, options };
+  }
+  const plain = Object.freeze({});
+  function combine(flags, options = plain) {
+    if (!branch.options && flags === plain && options === plain) return plain;
+    const result = { ...branch.options };
+    for (const source of [flags, options])
+      for (const key of Object.keys(source))
+        if (source[key] !== undefined) result[key] = source[key];
+    if (branch.options?.meta && options.meta) result.meta = { ...branch.options.meta, ...options.meta };
+    result.tags = [...new Set([branch.options?.tags ?? [], options.tags ?? []].flat())];
+    result.timeout = timeoutOption(result.timeout);
+    return result;
+  }
+  function attempts(value, name) {
+    if (value === undefined) return 0;
+    if (!Number.isSafeInteger(value) || value < 0)
+      throw TypeError("Expected a non-negative Vitest " + name + " count");
+    return value;
+  }
+  function test(name, second, third, flags, definitions) {
+    const { fn, options: given } = parse(second, third);
+    const options = combine(flags, given);
+    if (!options.only && (options.skip || options.todo) || !fn) {
+      api.test.skip(name);
+      return;
+    }
+    // The wrapper of a test.for row keeps its callback for the fixtures.
     callback(fn);
-    const invoke = () => fn(context());
+    const invoke = () => withFixtures(fn);
     // Capture the file override before a later resetConfig.
-    timeouts.set(invoke, timeoutOption(options) ?? branch.timeout ?? mocks.testTimeout);
-    membership.set(invoke, mark(only));
+    membership.set(invoke, mark(!!options.only));
+    if (options === plain && !definitions && !mocks.config && !settings?.retry) {
+      plans.set(invoke, (branch.plan ??= { options, branch }));
+      return api.test(name, invoke);
+    }
+    const retry = options.retry ?? mocks.config?.retry ?? { count: settings?.retry, delay: settings?.retryDelay };
+    const { count, delay = 0, condition } = typeof retry === "object" && retry ? retry : { count: retry };
+    plans.set(invoke, {
+      options, branch, definitions, delay, condition, fails: !!options.fails,
+      timeout: options.timeout ?? mocks.testTimeout,
+      retry: attempts(count, "retry"), repeats: attempts(options.repeats, "repeat"),
+    });
     api.test(name, invoke);
   }
-  function group(name, fn, options, only, skip) {
-    if (typeof options === "function" && typeof fn !== "function")
-      [fn, options] = [options, fn];
-    const timeout = timeoutOption(options) ?? branch.timeout;
-    checkCallback(fn, 0);
-    const register = skip ? api.describe.skip : api.describe;
-    const child = mark(only);
+  function withFixtures(fn, ...rest) {
+    const { plan } = running();
+    return plan?.definitions
+      ? fixtureTools().call(plan.definitions, plan.branch, context(), fn, rest)
+      : fn(context(), ...rest);
+  }
+  function group(name, second, third, flags) {
+    const { fn, options: given } = parse(second, third);
+    const options = combine(flags, given);
+    if (!fn) return api.describe.skip(name, () => {});
+    checkCallback(fn, 1);
+    const register = !options.only && (options.skip || options.todo) ? api.describe.skip : api.describe;
+    const child = mark(!!options.only);
     child.name = name;
-    child.timeout = timeout;
+    // Focus and skipping belong to this suite. Its tests inherit the rest.
+    child.options = options === plain
+      ? undefined : { ...options, only: undefined, skip: undefined, todo: undefined };
     if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
       return register(name, async () => {
         const parent = branch;
         branch = child;
         try {
-          await fn();
+          await fn(it);
         } finally {
           branch = parent;
         }
@@ -309,7 +542,7 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
       const parent = branch;
       branch = child;
       try {
-        return fn();
+        return fn(it);
       } finally {
         branch = parent;
       }
@@ -347,63 +580,111 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
     });
     suite.skipped += previous - suite.runnable;
   }
-  function hook(register, suite = false) {
+  function hook(register, name, definitions) {
+    const suite = name.endsWith("All");
     return (fn, options) => {
-      callback(fn, suite ? 0 : 1);
-      const invoke = suite ? () => fn() : () => fn(context());
-      timeouts.set(invoke, timeoutOption(options));
-      register(invoke);
+      if (typeof options === "object" && options) options = options.timeout;
+      callback(fn, 2);
+      const owner = branch;
+      const invoke = suite
+        ? () => fixtureTools().suiteHook(definitions, owner, fn, name)
+        : () => withFixtures(fn, context().task.suite ?? file());
+      // Only suite hooks that name a parameter need the fixture library.
+      const plain = suite && !definitions && !fn.length ? () => fn() : invoke;
+      plans.set(plain, { timeout: timeoutOption(options) });
+      register(plain);
     };
   }
-  function conditional(register, skip) {
-    register.skip = skip;
-    register.skipIf = (condition) => (condition ? skip : register);
-    register.runIf = (condition) => (condition ? register : skip);
-    register.each = each(register);
-    return guard(register, "Vitest registration");
+  // aroundEach and aroundAll wrap everything inside, including other hooks.
+  function around(key, definitions) {
+    const suite = key === "aroundAll";
+    return (fn, options) => {
+      callback(fn, 3);
+      timeoutOption(options);
+      const owner = branch;
+      host.around(key, (run) => suite
+        ? fixtureTools().suiteHook(definitions, owner, fn, key, run)
+        : running().plan?.definitions
+          ? fixtureTools().call(active.plan.definitions, active.plan.branch, context(), fn, [], run)
+          : fn(run, context(), context().task.suite ?? file()));
+    };
   }
-  test.todo = api.test.todo;
-  test.for = each(test, true);
-  test.only = (name, fn, options) => test(name, fn, options, true);
-  test.only.each = each(test.only);
-  test.only.for = each(test.only, true);
-  const it = conditional(test, api.test.skip);
-  const describe = conditional(
-    (name, fn, options) => group(name, fn, options, false, false),
-    (name, fn, options) => group(name, fn, options, false, true),
-  );
-  describe.only = (name, fn, options) => group(name, fn, options, true, false);
-  describe.only.each = each(describe.only);
-  describe.skip.each = each(describe.skip);
+  const hooks = (definitions) => ({
+    beforeAll: hook(api.beforeAll, "beforeAll", definitions),
+    afterAll: hook(api.afterAll, "afterAll", definitions),
+    beforeEach: hook(api.beforeEach, "beforeEach"),
+    afterEach: hook(api.afterEach, "afterEach"),
+    aroundAll: around("aroundAll", definitions),
+    aroundEach: around("aroundEach"),
+  });
+  // Every modifier returns a new function with the flags so far. Tests run one
+  // at a time, so concurrent and shuffle only change what a test can observe.
+  function chainable(create, flags, definitions) {
+    const run = (name, second, third) =>
+      create(typeof name === "function" ? name.name || "<anonymous>" : String(name), second, third, flags, definitions);
+    const suite = create === group;
+    const words = ["concurrent", "skip", "only", "todo", suite ? "shuffle" : "fails"];
+    // Vitest 5 removed sequential.
+    if (settings?.quoteEachStrings) words.push("sequential");
+    for (const word of words)
+      Object.defineProperty(run, word, {
+        configurable: true,
+        enumerable: true,
+        get: () => chainable(create, { ...flags, [word]: true }, definitions),
+      });
+    const marked = (name, second, third) =>
+      create(name, second, third, { ...flags, each: true }, definitions);
+    run.each = each(marked);
+    run.for = each(run, suite ? "suite" : "test");
+    run.skipIf = (condition) => (condition ? run.skip : run);
+    run.runIf = (condition) => (condition ? run : run.skip);
+    if (!suite) {
+      run.extend = (...args) =>
+        chainable(create, flags, fixtureTools().extend(definitions, branch, args));
+      run.override = (...args) => {
+        fixtureTools().override(definitions, branch, args);
+        return run;
+      };
+      run.scoped = run.override;
+      Object.assign(run, { describe, suite: describe }, hooks(definitions));
+    }
+    return run;
+  }
+  const describe = chainable(group, plain);
+  const it = chainable(test, plain);
   const exports = Object.defineProperties(
     { ...mocks.modules.vitest },
     Object.getOwnPropertyDescriptors(api),
   );
-  function assert(value, message) {
-    if (!value) throw Error(message || "Assertion failed");
-  }
-  assert.ok = assert;
-  assert.fail = (message) => { throw Error(message || "Explicit failure"); };
   Object.assign(exports, {
-    assert: guard(assert, "assert"),
-    beforeAll: hook(api.beforeAll, true),
-    afterAll: hook(api.afterAll, true),
+    ...hooks(),
     test: it,
     it,
     describe,
     suite: describe,
-    beforeEach: hook(api.beforeEach),
-    afterEach: hook(api.afterEach),
+    assertType() {},
     onTestFinished: (fn, options) =>
       register("onTestFinished", active, fn, options),
     onTestFailed: (fn, options) =>
       register("onTestFailed", active, fn, options),
     expect: makeExpect(),
+    createExpect: () => makeExpect(),
     inject(key) {
       const values = settings?.provide;
       return values && Object.hasOwn(values, key) ? values[key] : undefined;
     },
   });
+  for (const [name, get] of Object.entries({
+    chai: () => chai().chai,
+    assert: () => chai().chai.assert,
+    should: () => chai().chai.should,
+  }))
+    Object.defineProperty(exports, name, { configurable: true, enumerable: true, get });
+  // Until version 5 a test file could import bench and only failed on a call.
+  if (settings?.quoteEachStrings) {
+    const bench = () => { throw Error("`bench()` is only available in benchmark mode."); };
+    exports.bench = Object.assign(bench, { skip: bench, only: bench, todo: bench, skipIf: () => bench, runIf: () => bench });
+  }
 
   async function finish(test, invoke, fail) {
     for (const key of ["onTestFinished", "onTestFailed"]) {
@@ -423,8 +704,12 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
     active = undefined;
   }
   return {
-    api: guard(exports, "vitest"),
-    timeout: (fn) => timeouts.get(fn),
+    api: guard(exports, "vitest", ["TestRunner", "Snapshots", "EvaluatedModules", "recordArtifact"]),
+    timeout: (fn) => plans.get(fn)?.timeout,
+    plan: (fn) => plans.get(fn),
+    teardown: (fail) => fixtures?.teardown(fail),
+    startedFixtures: () => fixtures?.started(active.context) ?? 0,
+    release: (fail, from) => active.context && fixtures?.release(active.context, fail, from),
     select(suite, report) {
       if (!focus.focused) return;
       const forbidden = settings?.allowOnly === false;
@@ -436,14 +721,18 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
         return false;
       }
     },
-    begin(name, chain) {
+    begin(name, chain, fn) {
       active = {
         chain,
+        plan: plans.get(fn),
         name,
         result: { state: "run" },
         local: { count: 0 },
         global: { count: 0 },
       };
+    },
+    retry(name) {
+      snapshotFile?.restart(name);
     },
     failed(error) {
       if (!active) return;
@@ -483,7 +772,8 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
       focus = { parent: null };
       branch = focus;
       membership = new WeakMap();
-      timeouts = new WeakMap();
+      plans = new WeakMap();
+      fixtures = undefined;
     },
     end(invoke, fail) {
       active.finishing = true;

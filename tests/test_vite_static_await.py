@@ -158,12 +158,15 @@ class StaticAwait(ViteProject, unittest.TestCase):
         self.write("leaf.ts", "export const value=2")
         report()
 
-    def test_cycles_and_unsettled_static_dependencies_report_failures(self):
-        self.write("index.test.ts", "import './x'; test('cannot pass',()=>{})")
-        self.write("x.ts", "import './y'; await Promise.resolve()")
-        self.write("y.ts", "import './x'")
-        self.assertIn("Cyclic static import", self.cli(passed=0, failed=1)["errors"][0])
+    def test_cycles_load_and_unsettled_static_dependencies_fail(self):
+        self.write("index.test.ts", "import {both} from './x'; test('live',()=>expect(both()).toBe('xyx'))")
+        self.write("x.ts", "import {back} from './y'; await Promise.resolve(); export const x='x', both=()=>x+back()")
+        self.write("y.ts", "import {x} from './x'; export const back=()=>'y'+x")
+        self.cli()
+        self.write("y.ts", "import {x} from './x'; export const back=()=>'n'+x")
+        self.assertIn("live:", self.cli(passed=0, failed=1)["errors"][0])
         self.write("x.ts", "await new Promise(()=>{})")
         self.assertIn("settle", self.cli(passed=0, failed=1)["errors"][0])
-        self.write("x.ts", "import './y';export const x=1")
+        self.write("x.ts", "import {back} from './y'; export const x='x', both=()=>x+back()")
+        self.write("y.ts", "import {x} from './x'; export const back=()=>'y'+x")
         self.cli()

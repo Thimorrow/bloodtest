@@ -15,12 +15,12 @@ endif
 .PHONY: all test check install tools
 ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood)
 TOOLS = bloodjs bloodrun bloodpack
-all: bloodtest $(TOOLS)
+all: bloodtest bloodtest-sharp.so $(TOOLS)
 tools: $(TOOLS)
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 755 bloodtest $(TOOLS) "$(DESTDIR)$(PREFIX)/bin/"
+	install -m 755 bloodtest bloodtest-sharp.so $(TOOLS) "$(DESTDIR)$(PREFIX)/bin/"
 
 # A Blood build takes ownership of its compiler slot. Give the four entry
 # points separate slots so make -j cannot cancel a sibling compilation.
@@ -41,7 +41,7 @@ node_modules/.bloodtest: package.json package-lock.json
 	npm ci --ignore-scripts --no-audit --no-fund
 	touch $@
 
-build/runtime.h: package.blood $(wildcard native/*.js native/*.mjs) node_modules/.bloodtest
+build/runtime.h: package.blood $(wildcard native/*.js native/*.mjs) native/sharp/versions.json node_modules/.bloodtest
 	mkdir -p build
 	node native/embed.mjs
 
@@ -52,7 +52,7 @@ build/include/JavaScriptCore/JavaScript.h:
 	dir="$$(pkg-config --variable=includedir javascriptcoregtk-4.1)" && \
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
-bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/fs.h native/binary.h native/vm.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
+bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/node-host.h native/fs.h native/binary.h native/vm.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
 	blood build --slot $@ --release -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)
@@ -60,6 +60,10 @@ ifeq ($(PLATFORM),Darwin)
 	codesign --verify build/bloodtest.tmp
 endif
 	mv build/bloodtest.tmp ./bloodtest
+
+# The CLI loads this library from its own directory when a test imports sharp.
+bloodtest-sharp.so: native/sharp/bridge.cc native/sharp/build.sh
+	native/sharp/build.sh
 
 check: all
 	blood test

@@ -92,7 +92,13 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 	// The test name, root and list of children identify the declaring
 	// project. A child can pick its own root relative to that directory.
 	parent = withoutOptions(root, "root", "test")
-	parent.set("test", withoutOptions(test, "name", "projects", "root"))
+	own := []string{"name", "projects", "root"}
+	if major >= 5 && len(ancestors) == 0 {
+		// The root's global setup runs once for all projects. Earlier versions
+		// repeated it for every project that extends the root.
+		own = append(own, "globalSetup")
+	}
+	parent.set("test", withoutOptions(test, own...))
 	c := r.config
 	entries, locations, err := projectLocations(c.root, entries, inputs)
 	if err != nil {
@@ -156,7 +162,7 @@ func (r *settingsReader) readProjects(value any, path string, major int, inputs 
 		// Read settings anew; neither edits nor aliases in one project
 		// should mutate any of its siblings.
 		sub := &vitestConfig{cwd: c.cwd, root: c.root, env: viteEnv{mode: c.env.mode}}
-		reader := settingsReader{config: sub, excludes: r.excludes, older: r.older}
+		reader := settingsReader{config: sub, excludes: r.excludes, older: r.older, clearMocks: r.clearMocks, host: r.host}
 		if err := reader.readWithInputs(merged, inputs); err != nil {
 			return fmt.Errorf("%s (%s): %w", label, name, err)
 		}
@@ -217,6 +223,7 @@ func (c *vitestConfig) addProject(name string, sub *vitestConfig) error {
 	defaults := maps.Clone(c.settings.Env)
 	maps.Copy(defaults, sub.settings.Env)
 	sub.settings.Env = defaults
+	sub.settings.OwnProvide = slices.Sorted(maps.Keys(sub.settings.Provide))
 	supplied := maps.Clone(c.settings.Provide)
 	maps.Copy(supplied, sub.settings.Provide)
 	sub.settings.Provide = supplied
@@ -233,6 +240,7 @@ type vitestProjectPlan struct {
 	Serial   bool     `json:"serial"`
 	Shared   bool     `json:"shared"`
 	Separate []string `json:"separate,omitempty"`
+	Setup    int      `json:"setup"` // The ID of its own global setup, or zero.
 }
 
 func (c *vitestConfig) planProjects(roots []string, plan *vitestPlan) error {
@@ -241,11 +249,15 @@ func (c *vitestConfig) planProjects(roots []string, plan *vitestPlan) error {
 		if err != nil {
 			return err
 		}
+		if len(files) == 0 {
+			plan.Empty = true
+			return nil
+		}
 		groups, err := c.testEnvironments(files, &plan.Inputs)
 		if err != nil {
 			return err
 		}
-		if len(groups) == 1 && groups[0].config == c {
+		if len(groups) == 1 && groups[0].config == c && c.global == nil {
 			plan.Files = files
 			return nil
 		}
@@ -261,6 +273,11 @@ func (c *vitestConfig) planProjects(roots []string, plan *vitestPlan) error {
 		}
 		files[index] = list
 		all = append(all, list...)
+	}
+	if len(all) == 0 && c.passEmpty && len(roots) == 0 {
+		c.projects = nil
+		plan.Empty = true
+		return nil
 	}
 	if len(all) == 0 {
 		return fmt.Errorf("no test files match test.projects")
@@ -298,6 +315,7 @@ func (c *vitestConfig) planEnvironments(groups []environmentGroup, plan *vitestP
 	key := sha256.New()
 	notes := slices.Clone(c.notes)
 	c.projects = nil
+	setups := &setupPlanner{root: c.global, plan: plan}
 	for index, group := range groups {
 		child := group.config
 		if child == c {
@@ -306,9 +324,13 @@ func (c *vitestConfig) planEnvironments(groups []environmentGroup, plan *vitestP
 			child = &copy
 		}
 		c.projects = append(c.projects, child)
+		if child.global == nil && c.global == nil {
+			child.settings.OwnProvide = nil // Only decides about values of a global setup.
+		}
 		settings, _ := json.Marshal(child.settings)
 		project := vitestProjectPlan{ID: index + 1, Name: child.projectName, Files: group.files, Settings: string(settings), Serial: c.serial || child.serial}
 		project.Shared, project.Separate = child.sharedPlan(group.files)
+		project.Setup = setups.add(child)
 		plan.Volatile = plan.Volatile || child.volatile()
 		plan.Projects = append(plan.Projects, project)
 		// The watch state is keyed by project and path. Invalidate the
@@ -320,6 +342,10 @@ func (c *vitestConfig) planEnvironments(groups []environmentGroup, plan *vitestP
 			}
 		}
 	}
+	if c.global != nil {
+		setups.add(c)
+	}
+	c.projects = append(c.projects, setups.configs(len(groups))...)
 	plan.Key = fmt.Sprintf("%x", key.Sum(nil))
 	if len(notes) > 0 {
 		plan.Notes = "Not applied by the native engine: " + strings.Join(notes, ", ")

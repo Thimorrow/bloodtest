@@ -69,7 +69,7 @@ func resolveBatch(keys []cacheKey) map[cacheKey]string {
 	out := api.Build(api.BuildOptions{
 		EntryPoints: probes, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", Platform: api.PlatformNeutral,
-		MainFields: []string{"module", "main"}, LogLevel: api.LogLevelSilent,
+		MainFields: config.mainFields(), LogLevel: api.LogLevelSilent,
 		TsconfigRaw: config.tsconfig(), Conditions: config.conditions(), ResolveExtensions: config.extensions(),
 		Plugins: []api.Plugin{plugin},
 	})

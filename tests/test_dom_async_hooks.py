@@ -98,16 +98,17 @@ class DOMAsyncHooks(ViteProject, unittest.TestCase):
     def test_only_files_with_the_dom_are_tracked(self):
         native = """
           test("native", () => {
-            const name = (async () => {}).constructor.name
-            expect(name).toBe("KIND")
+            const lowered = String(async () => {}).includes("__async")
+            expect(lowered).toBe(KIND)
+            expect((async () => {}).constructor.name).toBe("AsyncFunction")
           })
         """
-        self.write("dom.test.ts", native.replace("KIND", "Function"))
-        self.write("node.test.ts", "// @vitest-environment node\n" + native.replace("KIND", "AsyncFunction"))
+        self.write("dom.test.ts", native.replace("KIND", "true"))
+        self.write("node.test.ts", "// @vitest-environment node\n" + native.replace("KIND", "false"))
         self.cli(passed=2)
         self.cli(passed=2, stdin=True)
         self.write("node_modules/jsdom/index.js", PLAIN)
-        self.write("dom.test.ts", native.replace("KIND", "AsyncFunction"))
+        self.write("dom.test.ts", native.replace("KIND", "false"))
         self.cli(passed=2)
 
     def test_jest_environment(self):

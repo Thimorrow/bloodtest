@@ -18,8 +18,9 @@ import (
 // factories. Save the normal compatibility checks during this read. The
 // input graph can reuse them after esbuild has finished, without more I/O.
 type viteBundleSources struct {
-	config *vitestConfig
-	files  sync.Map // esbuild input name -> viteBundleSource
+	config  *vitestConfig
+	lowered bool     // esbuild also lowers async functions.
+	files   sync.Map // esbuild input name -> viteBundleSource
 }
 
 type viteBundleSource struct {
@@ -39,6 +40,9 @@ func (s *viteBundleSources) load(a api.OnLoadArgs) (api.OnLoadResult, error) {
 		return api.OnLoadResult{}, err
 	}
 	code, loader := string(src), sourceLoader(a.Path)
+	if s.lowered {
+		code = keepAsyncPrototypes(code, loader)
+	}
 	m := &inputModule{name: strings.TrimPrefix(a.Path, "/"), readable: true,
 		esModule: bytes.Contains(src, []byte("__esModule"))}
 	if s.config == nil && bytes.Contains(src, []byte("@vitest-environment")) {

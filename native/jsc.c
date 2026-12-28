@@ -5,6 +5,10 @@
 #include "../build/runtime.h"
 #include <JavaScriptCore/JavaScript.h>
 #include <dlfcn.h>
+#include <limits.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -61,6 +65,10 @@ static void wait_os_thread(OsThread t) {
 // VM threads between runs, while Blood workers enter Go and switch stacks.
 // Keeping these threads alive avoids per-file pthread_create and 8 MiB stack
 // allocation overhead while guaranteeing they never enter Go.
+//
+// Go calls made by a running test use a second pool. A VM can boot on one
+// thread and run on another, and stays registered with both. If its collector
+// scanned a thread that is on a goroutine stack, JSC would abort the process.
 typedef struct TaskNode {
   void (*fn)(void *);
   void *arg;
@@ -70,24 +78,29 @@ typedef struct TaskNode {
   struct TaskNode *next;
 } *Task;
 
-static pthread_mutex_t vm_pool_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t vm_pool_cv = PTHREAD_COND_INITIALIZER;
-static Task vm_pool_head, vm_pool_tail;
-static size_t vm_pool_idle;
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  Task head, tail;
+  size_t idle;
+} Pool;
 
-static void *vm_pool_worker(void *opaque) {
-  (void)opaque;
+static Pool vm_pool = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0};
+static Pool go_pool = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0};
+
+static void *pool_worker(void *opaque) {
+  Pool *pool = opaque;
   for (;;) {
-    pthread_mutex_lock(&vm_pool_mu);
-    vm_pool_idle++;
-    while (!vm_pool_head)
-      pthread_cond_wait(&vm_pool_cv, &vm_pool_mu);
-    vm_pool_idle--;
-    Task task = vm_pool_head;
-    vm_pool_head = task->next;
-    if (!vm_pool_head)
-      vm_pool_tail = NULL;
-    pthread_mutex_unlock(&vm_pool_mu);
+    pthread_mutex_lock(&pool->mu);
+    pool->idle++;
+    while (!pool->head)
+      pthread_cond_wait(&pool->cv, &pool->mu);
+    pool->idle--;
+    Task task = pool->head;
+    pool->head = task->next;
+    if (!pool->head)
+      pool->tail = NULL;
+    pthread_mutex_unlock(&pool->mu);
 
     task->fn(task->arg);
 
@@ -99,19 +112,19 @@ static void *vm_pool_worker(void *opaque) {
   return NULL;
 }
 
-static void submit_vm_task(Task task) {
+static void submit_task(Pool *pool, Task task) {
   task->done = false;
   task->next = NULL;
-  pthread_mutex_lock(&vm_pool_mu);
-  if (vm_pool_tail)
-    vm_pool_tail->next = task;
+  pthread_mutex_lock(&pool->mu);
+  if (pool->tail)
+    pool->tail->next = task;
   else
-    vm_pool_head = task;
-  vm_pool_tail = task;
-  bool need_thread = (vm_pool_idle == 0);
+    pool->head = task;
+  pool->tail = task;
+  bool need_thread = (pool->idle == 0);
   if (!need_thread)
-    pthread_cond_signal(&vm_pool_cv);
-  pthread_mutex_unlock(&vm_pool_mu);
+    pthread_cond_signal(&pool->cv);
+  pthread_mutex_unlock(&pool->mu);
 
   if (need_thread) {
     // The macOS default of 512 KB is too small for deeply recursive tests.
@@ -123,7 +136,7 @@ static void submit_vm_task(Task task) {
 #ifdef __APPLE__
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
 #endif
-    if (pthread_create(&thread, &attr, vm_pool_worker, NULL))
+    if (pthread_create(&thread, &attr, pool_worker, pool))
       abort();
     pthread_attr_destroy(&attr);
   }
@@ -137,7 +150,7 @@ static Task start_task(void (*fn)(void *), void *arg) {
   task->arg = arg;
   pthread_mutex_init(&task->mu, NULL);
   pthread_cond_init(&task->cv, NULL);
-  submit_vm_task(task);
+  submit_task(&vm_pool, task);
   return task;
 }
 
@@ -151,13 +164,13 @@ static void wait_task(Task task) {
   free(task);
 }
 
-static void on_vm_thread(void (*fn)(void *), void *arg) {
+static void on_pool(Pool *pool, void (*fn)(void *), void *arg) {
   struct TaskNode task;
   task.fn = fn;
   task.arg = arg;
   pthread_mutex_init(&task.mu, NULL);
   pthread_cond_init(&task.cv, NULL);
-  submit_vm_task(&task);
+  submit_task(pool, &task);
   pthread_mutex_lock(&task.mu);
   while (!task.done)
     pthread_cond_wait(&task.cv, &task.mu);
@@ -165,6 +178,9 @@ static void on_vm_thread(void (*fn)(void *), void *arg) {
   pthread_cond_destroy(&task.cv);
   pthread_mutex_destroy(&task.mu);
 }
+
+static void on_vm_thread(void (*fn)(void *), void *arg) { on_pool(&vm_pool, fn, arg); }
+static void on_go_thread(void (*fn)(void *), void *arg) { on_pool(&go_pool, fn, arg); }
 
 #include "node.h"
 #include "fs.h"
@@ -176,7 +192,16 @@ typedef struct {
   bool track, bun;
 } Deferred;
 
+// Compiled text is immutable. Every file that imports a module refers to one
+// host string, while its factory and its instances belong to a single context.
 typedef struct {
+  size_t refs;
+  pthread_mutex_t mu; // Guards lowered.
+  JSStringRef source, lowered;
+} SharedSource;
+
+typedef struct {
+  SharedSource *shared; // Owner of source, or NULL after a private rewrite.
   JSStringRef source, url, lowered, bun_linked;
   JSObjectRef factory;
   int async_hooks;
@@ -404,6 +429,8 @@ static void set_options(void) {
   // Strict code would otherwise drop the caller of every returned call from
   // stack traces, and endless recursion would never overflow. Node keeps both.
   setenv("JSC_useTailCalls", "0", 1);
+  // Node exposes it. The heap still reserves nothing until a buffer is made.
+  setenv("JSC_useSharedArrayBuffer", "1", 0);
   // The default for embedders collects garbage from the first megabyte on.
   setenv("JSC_smallHeapSize", "67108864", 0);
   long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -488,9 +515,38 @@ static void discard_pending(Deferred *p) {
   free(p);
 }
 
+uintptr_t bt_prepare_source(const char *code);
+uintptr_t bt_share_source(const char *code) {
+  SharedSource *s = calloc(1, sizeof *s);
+  if (!s)
+    abort();
+  s->refs = 1;
+  pthread_mutex_init(&s->mu, NULL);
+  s->source = (JSStringRef)bt_prepare_source(code);
+  return (uintptr_t)s;
+}
+
+void bt_drop_source(uintptr_t shared) {
+  SharedSource *s = (SharedSource *)shared;
+  if (!s || __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL))
+    return;
+  JSStringRelease(s->source);
+  if (s->lowered)
+    JSStringRelease(s->lowered);
+  pthread_mutex_destroy(&s->mu);
+  free(s);
+}
+
+static void share_module(Module *m, uintptr_t shared) {
+  m->shared = (SharedSource *)shared;
+  __atomic_add_fetch(&m->shared->refs, 1, __ATOMIC_RELAXED);
+  m->source = JSStringRetain(m->shared->source);
+}
+
 static void discard(Module *m) {
   if (m->pending)
     discard_pending(m->pending);
+  bt_drop_source((uintptr_t)m->shared);
   if (m->source)
     JSStringRelease(m->source);
   if (m->lowered)
@@ -657,25 +713,38 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
   free(f->text);
   f->text = NULL;
   char *s = strndup(path, n);
+  // Blood supplies the code of a module that cannot be linked. It only throws.
+  if (lazy == 2) {
+    char *code = strndup(src, len);
+    if (!code)
+      abort();
+    install(f, slot, s, (JSStringRef)bt_prepare_source(code));
+    free(code);
+    free(s);
+    f->text = strdup("[]");
+    return 2;
+  }
   if (lazy && defer_leaf(f, slot, s, src, len)) {
     f->text = strdup("[]");
     if (!f->text)
       abort();
     return 2;
   }
-  int async_hooks = 0, bun_modules = 0;
-  char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count,
-                          &f->text, &async_hooks, &bun_modules);
-  if (!code) {
+  int async_hooks = 0, bun_modules = 0, has_async = 0, has_exports = 0;
+  uintptr_t shared = bt_compile(s, len ? src : "", (int)len, slot == f->count,
+                                &f->text, &async_hooks, &bun_modules,
+                                &has_async, &has_exports);
+  if (!shared) {
     free(s);
     return -(int64_t)strlen(f->text);
   }
-  install(f, slot, s, (JSStringRef)bt_prepare_source(code));
-  f->modules[slot].async_hooks = async_hooks;
-  f->modules[slot].has_async = strstr(code, "async") != NULL;
-  f->modules[slot].bun_modules = bun_modules;
-  f->modules[slot].has_exports = strstr(code, "__export") || strstr(code, "__toESM");
-  free(code);
+  install(f, slot, s, NULL);
+  Module *m = &f->modules[slot];
+  share_module(m, shared);
+  m->async_hooks = async_hooks;
+  m->has_async = has_async;
+  m->bun_modules = bun_modules;
+  m->has_exports = has_exports;
   free(s);
   return (int64_t)strlen(f->text);
 }
@@ -709,6 +778,8 @@ int64_t bt_await_imports(File *f, size_t slot, const char *names, size_t n) {
   if (!code)
     return -(int64_t)strlen(f->text);
   JSStringRelease(m->source);
+  bt_drop_source((uintptr_t)m->shared);
+  m->shared = NULL;
   m->source = (JSStringRef)bt_prepare_source(code);
   if (m->lowered)
     JSStringRelease(m->lowered);
@@ -851,47 +922,107 @@ char *bt_svelte(const char *script, size_t *length, int *failed) {
   return call.text;
 }
 
-// The optional bridge exports the Node-API symbols used by one trusted
-// addon. Both paths come only from the launching host, never from JS or
-// project configuration. Keep both libraries resident for JSC finalizers.
+// The bridge ships next to the executable and exports the Node-API symbols
+// used by one trusted addon. Load it when a test first imports sharp, so
+// Bloodtest starts without it. Only the launching host can override the paths
+// (the VM has its own process.env). Libraries stay loaded for JSC finalizers.
 typedef JSValueRef (*SharpInit)(JSContextRef, const char *, JSValueRef *);
 static pthread_once_t sharp_once = PTHREAD_ONCE_INIT;
 static SharpInit sharp_init;
-static const char *sharp_addon;
 static char *sharp_failure;
 
-static void load_sharp_bridge(void) {
-  const char *bridge = getenv("BLOODTEST_SHARP_BRIDGE");
-  const char *addon = getenv("BLOODTEST_SHARP_ADDON");
-  if (!bridge || !addon || bridge[0] != '/' || addon[0] != '/') {
-    sharp_failure = strdup("Both sharp paths must be absolute");
-    return;
-  }
+static char *sharp_bridge_path(void) {
+  const char *override = getenv("BLOODTEST_SHARP_BRIDGE");
+  if (override && *override)
+    return strdup(override);
 #ifdef __APPLE__
-  const char *filename = "sharp-darwin-arm64-0.35.5.node";
+  char name[PATH_MAX];
+  uint32_t size = sizeof name;
+  char *exe = _NSGetExecutablePath(name, &size) ? NULL : realpath(name, NULL);
 #else
-  const char *filename = "sharp-linux-x64-0.35.5.node";
+  char *exe = realpath("/proc/self/exe", NULL);
 #endif
-  if (strcmp(strrchr(addon, '/') + 1, filename)) {
-    sharp_failure = strdup("Expected the platform binary for sharp 0.35.5");
-    return;
-  }
-  void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
-  if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
-  if (sharp_init) {
-    sharp_addon = strdup(addon);
-  } else {
-    const char *reason = dlerror();
-    sharp_failure = strdup(reason ? reason : "Invalid sharp bridge");
-  }
+  if (!exe)
+    return NULL;
+  static const char file[] = "bloodtest-sharp.so";
+  size_t dir = (size_t)(strrchr(exe, '/') + 1 - exe);
+  char *path = malloc(dir + sizeof file);
+  if (!path)
+    abort();
+  memcpy(path, exe, dir);
+  memcpy(path + dir, file, sizeof file);
+  free(exe);
+  return path;
 }
 
+static void load_sharp_bridge(void) {
+  char *bridge = sharp_bridge_path();
+  const char *reason = NULL;
+  if (!bridge) {
+    reason = "The running executable was moved or replaced";
+  } else if (bridge[0] != '/') {
+    reason = "The sharp bridge path must be absolute";
+  } else {
+    void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
+    if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
+    if (!sharp_init) reason = dlerror();
+  }
+  if (!sharp_init) {
+    static const char format[] = "Cannot load Bloodtest's sharp bridge. Reinstall "
+                                 "bloodtest, or run make in a source checkout: %s";
+    if (!reason) reason = "Invalid sharp bridge";
+    size_t size = sizeof format + strlen(reason);
+    sharp_failure = malloc(size);
+    if (!sharp_failure)
+      abort();
+    snprintf(sharp_failure, size, format, reason);
+  }
+  free(bridge);
+}
+
+static bool sharp_file(const char *name, const char *platform) {
+  size_t prefix = strlen(platform);
+  if (strncmp(name, platform, prefix))
+    return false;
+  for (size_t i = 0; i < sizeof bt_sharp_versions / sizeof *bt_sharp_versions; i++) {
+    size_t length = strlen(bt_sharp_versions[i]);
+    if (!strncmp(name + prefix, bt_sharp_versions[i], length) &&
+        !strcmp(name + prefix + length, ".node"))
+      return true;
+  }
+  return false;
+}
+
+// Returns undefined without a path, unless the host selected an addon.
 static JSValueRef sharp_binding(JSContextRef ctx, JSObjectRef fn,
                                 JSObjectRef self, size_t argc,
                                 const JSValueRef args[], JSValueRef *error) {
-  pthread_once(&sharp_once, load_sharp_bridge);
-  if (sharp_init) return sharp_init(ctx, sharp_addon, error);
-  JSValueRef message = text_value(ctx, sharp_failure);
+#ifdef __APPLE__
+  static const char platform[] = "/sharp-darwin-arm64-";
+#else
+  static const char platform[] = "/sharp-linux-x64-";
+#endif
+  const char *override = getenv("BLOODTEST_SHARP_ADDON");
+  if (!argc && !(override && *override))
+    return JSValueMakeUndefined(ctx);
+  char *addon = argc ? argument(ctx, args[0]) : strdup(override);
+  const char *failure = NULL, *name = addon ? strrchr(addon, '/') : NULL;
+  JSValueRef binding = NULL;
+  if (!addon || addon[0] != '/')
+    failure = "The sharp addon path must be absolute";
+  else if (!sharp_file(name, platform))
+    failure = bt_sharp_expected;
+  else {
+    pthread_once(&sharp_once, load_sharp_bridge);
+    if (sharp_init)
+      binding = sharp_init(ctx, addon, error);
+    else
+      failure = sharp_failure;
+  }
+  free(addon);
+  if (!failure)
+    return binding;
+  JSValueRef message = text_value(ctx, failure);
   *error = JSObjectMakeError(ctx, 1, &message, NULL);
   return JSValueMakeUndefined(ctx);
 }
@@ -916,9 +1047,7 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           JSObjectMakeFunctionWithCallback(ctx, NULL, binary_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, heap_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, begin_callback),
-          getenv("BLOODTEST_SHARP_BRIDGE")
-              ? JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding)
-              : JSValueMakeUndefined(ctx),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding),
           JSObjectMakeFunctionWithCallback(ctx, NULL, realm_call)};
       _Static_assert(sizeof host / sizeof *host == sizeof s_host_args / sizeof *s_host_args,
                      "Host argument count must match the runtime bootstrap");
@@ -1055,32 +1184,75 @@ static JSValueRef requested_factory(JSContextRef ctx, JSObjectRef fn,
 
 typedef struct {
   char *importer, *name, *path;
+  int esm;
 } ResolveCall;
 
 static void resolve_worker(void *arg) {
   ResolveCall *call = arg;
-  call->path = bt_require_resolve(call->importer, call->name);
+  call->path = bt_require_resolve(call->importer, call->name, call->esm);
 }
 
+// (importer, name, esm) resolves a require() or import request. The importer is
+// a slot or a path.
+// (slot) returns its path and (path) returns its slot.
 static JSValueRef resolve_module(JSContextRef ctx, JSObjectRef fn,
                                  JSObjectRef self, size_t argc,
                                  const JSValueRef args[], JSValueRef *err) {
   File *f = running_file;
-  if (!f || argc != 2 || !JSValueIsNumber(ctx, args[0]))
+  if (!f || !argc || argc > 3)
     return JSValueMakeUndefined(ctx);
-  double index = JSValueToNumber(ctx, args[0], err);
-  if (!(index >= 0 && index < f->count && index <= UINT32_MAX) ||
-      index != (unsigned)index)
+  JSValueRef importer = args[0];
+  if (JSValueIsNumber(ctx, args[0])) {
+    double index = JSValueToNumber(ctx, args[0], err);
+    if (!(index >= 0 && index < f->count && index <= UINT32_MAX) ||
+        index != (unsigned)index)
+      return JSValueMakeUndefined(ctx);
+    importer = JSValueMakeString(ctx, f->modules[(size_t)index].url);
+    if (argc == 1)
+      return importer;
+  } else if (!JSValueIsString(ctx, args[0]))
     return JSValueMakeUndefined(ctx);
-  JSStringRef url = f->modules[(size_t)index].url;
-  ResolveCall call = {.importer = argument(ctx, JSValueMakeString(ctx, url)),
-                      .name = argument(ctx, args[1])};
+  if (argc == 1) {
+    JSStringRef path = JSValueToStringCopy(ctx, args[0], err);
+    size_t slot = 0;
+    while (path && slot < f->count && !JSStringIsEqual(path, f->modules[slot].url))
+      slot++;
+    if (path)
+      JSStringRelease(path);
+    return slot < f->count ? JSValueMakeNumber(ctx, (double)slot)
+                           : JSValueMakeUndefined(ctx);
+  }
+  ResolveCall call = {.importer = argument(ctx, importer),
+                      .name = argument(ctx, args[1]),
+                      .esm = argc == 3 && JSValueToBoolean(ctx, args[2])};
   if (call.importer && call.name)
-    on_vm_thread(resolve_worker, &call);
+    on_go_thread(resolve_worker, &call);
   JSValueRef result = call.path ? text_value(ctx, call.path) : JSValueMakeUndefined(ctx);
   free(call.importer);
   free(call.name);
   free(call.path);
+  return result;
+}
+
+// A running configuration asks the compiler for environment files and the
+// location of packages. Go must not run on a thread that JSC scans.
+typedef struct {
+  char *request, *reply;
+} ConfigCall;
+
+static void config_worker(void *arg) {
+  ConfigCall *call = arg;
+  call->reply = bt_config_request(call->request);
+}
+
+static JSValueRef config_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                              size_t argc, const JSValueRef args[], JSValueRef *err) {
+  ConfigCall call = {.request = argc == 1 ? argument(ctx, args[0]) : NULL};
+  if (call.request)
+    on_go_thread(config_worker, &call);
+  JSValueRef result = call.reply ? text_value(ctx, call.reply) : JSValueMakeUndefined(ctx);
+  free(call.request);
+  free(call.reply);
   return result;
 }
 
@@ -1127,7 +1299,8 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
                        JSValueMakeNumber(ctx, f->selector),
                        JSValueMakeBoolean(ctx, f->async_hooks),
                        JSValueMakeString(ctx, f->modules[0].url), paths,
-                       JSObjectMakeFunctionWithCallback(ctx, NULL, resolve_module)};
+                       JSObjectMakeFunctionWithCallback(ctx, NULL, resolve_module),
+                       JSObjectMakeFunctionWithCallback(ctx, NULL, config_call)};
   JSStringRelease(name);
   rejected = 0;
   JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL,
@@ -1194,7 +1367,8 @@ static void run_js(void *opaque) {
   Run *run = opaque;
   File *f = run->file;
   Worker *worker = NULL;
-  if (!f->ctx && f->pooled && run->mode == BATCH) {
+  // bun:jsc can inspect the heap, which a pooled VM shares with earlier files.
+  if (!f->ctx && f->pooled && !f->bun_modules && run->mode == BATCH) {
     worker = acquire_worker(f->selector != 0);
     if (!worker->group)
       worker->group = JSContextGroupCreate();
@@ -1273,6 +1447,15 @@ static bool lower_module(Module *m, bool track, bool bun, char **error) {
   if (!track || !m->has_async || m->lowered)
     return true;
   JSStringRef source = bun && m->bun_linked ? m->bun_linked : m->source;
+  if (m->shared && source == m->source) {
+    pthread_mutex_lock(&m->shared->mu);
+    if (!m->shared->lowered)
+      m->shared->lowered = transform_factory(source, error, bt_lower_async);
+    if (m->shared->lowered)
+      m->lowered = JSStringRetain(m->shared->lowered);
+    pthread_mutex_unlock(&m->shared->mu);
+    return m->lowered != NULL;
+  }
   m->lowered = transform_factory(source, error, bt_lower_async);
   return m->lowered != NULL;
 }
@@ -1347,6 +1530,21 @@ int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
     return run.result < 0 ? -len : len;
   }
   return run.result;
+}
+
+// Run one generated script in a VM of its own and return its report. The
+// compiler calls this for a configuration that it cannot read statically.
+char *bt_script(const char *path, const char *code, const char *links,
+                size_t *length, int *failed) {
+  File *f = new_file();
+  install(f, 0, path, JSStringCreateWithUTF8CString(code));
+  int64_t n = bt_run(f, FRESH, "", 0, links, strlen(links), NULL);
+  char *text = f->text;
+  f->text = NULL;
+  *failed = n <= 0;
+  *length = text ? strlen(text) : 0;
+  bt_destroy(f);
+  return text;
 }
 
 // Evaluate the configuration for the next batch. A clean VM can start meanwhile.

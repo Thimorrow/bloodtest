@@ -279,7 +279,7 @@ class NativeVitest(unittest.TestCase):
 
     def test_invalid_uses_fail_even_under_negation(self):
         cases = [
-            "ctx.missing?.()", "ctx.onTestFinished(42)", "ctx.onTestFailed(function* () {})",
+            "ctx.missing()", "ctx.bench?.()", "ctx.onTestFinished(42)", "ctx.onTestFailed(function* () {})",
             "ctx.onTestFinished(() => ctx.onTestFinished(() => {}))",
             "ctx.expect.assertions(2); ctx.expect(1).toBe(1)", "expect.hasAssertions()",
             "expect(1).not.toSatisfy(null)", "expect(1).toSatisfy(async () => false)",
@@ -300,7 +300,7 @@ class NativeVitest(unittest.TestCase):
             "expect(same(new DataView(new ArrayBuffer(1)), new ArrayBuffer(1), true)).toBe(false)",
             "expect(1).toMatchInlineSnapshot()", "expect(1).not.toMatchInlineSnapshot('2')",
             "expect(new Map()).toMatchInlineSnapshot('{}')", "expect({}).toMatchInlineSnapshot({}, '{}')",
-            "expect(1).unknown()", "expect.soft?.(1)", "expect(1).not.unknown?.()",
+            "expect(1).unknown()", "expect.soft(1).toBe(2)", "expect.toBeFasterThan?.(1)", "expect(1).not.unknown?.()",
             "expect(Promise.resolve(1)).resolves.unknown?.()",
         ]
         source = 'import {test, expect, vi} from "vitest";\n'

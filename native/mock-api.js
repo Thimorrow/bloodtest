@@ -36,16 +36,22 @@ function createMockApi(Match, equal, UnsupportedComparison) {
       mocks?.restoreFileState();
     }
   }
-  // Fail on every missing feature, even behind an optional call.
-  function guard(target, name) {
+  // Vitest compiles these away. Any that remain at run time have a form that
+  // cannot be linked, such as a computed path or a call inside a function.
+  const compiled = [
+    "hoisted", "mock", "unmock", "doMock", "doUnmock", "importActual", "importMock", "resetModules",
+  ];
+  // Fail on every missing feature, even behind an optional call. The surface of
+  // vi is complete, so a name it lacks is undefined there, as in Vitest.
+  function guard(target, name, missing) {
     return new Proxy(Object.freeze(target), {
       get(object, key) {
-        // Chainable timer methods also return vi through promises.
+        // Chainable timer methods also return vi through promises. Libraries
+        // probe returned values for iterators and thenables.
         if (
           typeof key === "string" &&
           !(key in object) &&
-          key !== "toJSON" &&
-          key !== "then"
+          (missing ? missing.includes(key) : !["toJSON", "then", "next"].includes(key))
         )
           throw Error(
             name + "." + key + " is unsupported. Use the project's runner.",
@@ -59,10 +65,20 @@ function createMockApi(Match, equal, UnsupportedComparison) {
     });
   }
   const isMockFunction = (x) => mocks?.states.has(x) ?? false;
+  let extras, importsSettled;
+  const tools = () => (extras ??= createVitestExtras({
+    create: load().create, states: load().states, equal, show,
+  }));
+  function chain(method) {
+    return (...args) => {
+      method(...args);
+      return vi;
+    };
+  }
   function makeApi(name, vitest) {
     return guard(
       {
-        fn: (fn) => load().create(fn, vitest, name + ".fn()"),
+        fn: (fn) => vitest && isMockFunction(fn) ? fn : load().create(fn, vitest, name + ".fn()"),
         spyOn: (...args) => load().spyOn(vitest, ...args),
         isMockFunction,
         mocked: (x) => x,
@@ -70,6 +86,16 @@ function createMockApi(Match, equal, UnsupportedComparison) {
         resetAllMocks,
         restoreAllMocks,
         ...(vitest && {
+          clearAllMocks: chain(clearAllMocks),
+          resetAllMocks: chain(resetAllMocks),
+          restoreAllMocks: chain(restoreAllMocks),
+          mockObject: (value, options) => tools().mockObject(value, options?.spy),
+          when: (spy, options) => tools().when(spy, options),
+          isWhenChain: (value) => tools().isWhenChain(value),
+          defineHelper: (fn) => function (...args) {
+            return Reflect.apply(fn, this, args);
+          },
+          dynamicImportSettled: () => importsSettled(),
           setConfig: (config) => load().setConfig(config),
           resetConfig: () => mocks?.resetConfig(),
           useFakeTimers: (options) => timers().useFakeTimers(options),
@@ -85,7 +111,15 @@ function createMockApi(Match, equal, UnsupportedComparison) {
             timers().advanceTimersByTimeAsync(ms),
           runAllTimers: () => timers().runAllTimers(),
           runAllTimersAsync: () => timers().runAllTimersAsync(),
+          runOnlyPendingTimers: () => timers().pending(true, false),
+          runOnlyPendingTimersAsync: () => timers().pending(true, true),
+          advanceTimersToNextTimer: () => timers().pending(false, false),
+          advanceTimersToNextTimerAsync: () => timers().pending(false, true),
+          advanceTimersToNextFrame: () => timers().advanceTimersToNextFrame(),
+          runAllTicks: () => timers().runAllTicks(),
+          setTimerTickMode: (mode, interval) => timers().setTickMode(mode, interval),
           waitFor: (fn, options) => timers().waitFor(fn, options),
+          waitUntil: (fn, options) => timers().waitUntil(fn, options),
           stubGlobal: (key, value) => load().stub("global", root, key, value),
           unstubAllGlobals: () => load().restoreChanges("global"),
           stubEnv: (key, value) =>
@@ -94,6 +128,7 @@ function createMockApi(Match, equal, UnsupportedComparison) {
         }),
       },
       name,
+      vitest && compiled,
     );
   }
   const vi = makeApi("vi", true);
@@ -129,7 +164,7 @@ function createMockApi(Match, equal, UnsupportedComparison) {
       count: calls.length,
       calls: calls.slice(0, 10),
     };
-    new Match(subject, match.neg, match.track).check(ok, method, expected);
+    new Match(subject, match.neg, match.track, match.message).check(ok, method, expected);
   }
   function count(value, minimum, method) {
     if (!Number.isSafeInteger(value) || value < minimum)
@@ -276,6 +311,35 @@ function createMockApi(Match, equal, UnsupportedComparison) {
       check(this, state, ok, `to have call ${n} with`, expected);
     },
   };
+  // Settled results wait for a returned promise.
+  function settled(name, select) {
+    matchers[name] = function (...args) {
+      const state = stateOf(this.x, name);
+      const { settledResults } = state.log;
+      if (!settledResults) throw TypeError(name + " requires a Vitest mock");
+      const values = settledResults.map((result) => result.type === "fulfilled" ? [result.value] : undefined);
+      select(this, state, values, ...args);
+    };
+  }
+  const matchesValue = (item, value) => !!item && equal(item[0], value);
+  settled("toHaveResolved", (match, state, values) =>
+    check(match, state, values.some(Boolean), "to have resolved", ""));
+  settled("toHaveResolvedTimes", (match, state, values, times) => {
+    count(times, 0, "toHaveResolvedTimes");
+    check(match, state, values.filter(Boolean).length === times, "to have resolved times", times);
+  });
+  settled("toHaveResolvedWith", (match, state, values, value) =>
+    check(match, state, anyEqual(values.filter(Boolean).map(([item]) => item), value), "to have resolved", value));
+  settled("toHaveLastResolvedWith", (match, state, values, value) =>
+    check(match, state, matchesValue(values.at(-1), value), "to have last resolved", value));
+  settled("toHaveNthResolvedWith", (match, state, values, n, value) => {
+    count(n, 1, "toHaveNthResolvedWith");
+    check(match, state, matchesValue(values[n - 1], value), "to have resolved on call " + n, value);
+  });
+  matchers.toHaveBeenExhausted = function () {
+    const { exhausted, pending } = tools().diagnose(this.x);
+    this.check(exhausted, "to have been exhausted", pending);
+  };
   Object.assign(matchers, {
     toBeCalled: matchers.toHaveBeenCalled,
     toBeCalledTimes: matchers.toHaveBeenCalledTimes,
@@ -294,7 +358,12 @@ function createMockApi(Match, equal, UnsupportedComparison) {
   return {
     load,
     timers,
-    get testTimeout() { return mocks?.testTimeout; },
+    get testTimeout() { return mocks?.config.testTimeout; },
+    get config() { return mocks?.config; },
+    whenImportsSettle(wait) { importsSettled = wait; },
+    mockObject: (value, spy) => tools().mockObject(value, spy),
+    // Calls made through an import namespace have to change its module.
+    useNamespaces(find) { load().useNamespaces(find); },
     beginTimers(state) {
       // A detached real callback can install a clock after file cleanup.
       host?.fake?.useRealTimers();

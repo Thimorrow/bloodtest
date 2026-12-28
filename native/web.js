@@ -381,8 +381,21 @@ function createWeb(getBlobs, getForms, abortTimer) {
   function isObject(x) {
     return (typeof x === "object" && x !== null) || typeof x === "function";
   }
+  let freezeHeaders, sentHeaders;
   class Headers {
     #map = new Map();
+    // The headers of a received response are read-only.
+    #frozen = false;
+    // The spelling in which a request sends each name.
+    #names = new Map();
+    static {
+      freezeHeaders = (headers) => { headers.#frozen = true; };
+      sentHeaders = (headers) => [...headers.#map.keys()].map((name) =>
+        [headers.#names.get(name) ?? name, headers.get(name)]);
+    }
+    #change() {
+      if (this.#frozen) throw TypeError("immutable");
+    }
     constructor(init) {
       if (init === undefined) return;
       if (!isObject(init)) throw TypeError("Invalid headers");
@@ -400,13 +413,19 @@ function createWeb(getBlobs, getForms, abortTimer) {
     }
     append(...args) {
       const [name, value] = headerEntry(args);
+      this.#change();
       const values = this.#map.get(name);
       if (values) values.push(value);
-      else this.#map.set(name, [value]);
+      else {
+        this.#map.set(name, [value]);
+        this.#names.set(name, `${args[0]}`);
+      }
     }
     set(...args) {
       const [name, value] = headerEntry(args);
+      this.#change();
       this.#map.set(name, [value]);
+      this.#names.set(name, `${args[0]}`);
     }
     get(name) {
       return this.#map.get(headerName(name))?.join(", ") ?? null;
@@ -415,7 +434,9 @@ function createWeb(getBlobs, getForms, abortTimer) {
       return this.#map.has(headerName(name));
     }
     delete(name) {
-      this.#map.delete(headerName(name));
+      name = headerName(name);
+      this.#change();
+      this.#map.delete(name);
     }
     getSetCookie() {
       return [...(this.#map.get("set-cookie") ?? [])];
@@ -487,6 +508,8 @@ function createWeb(getBlobs, getForms, abortTimer) {
     ];
   }
   let hasBody, takeBody, copyBody;
+  // Body streams of received responses. They carry bytes only.
+  const received = new WeakSet();
   class Body {
     // Null, well-formed text, bytes, or a stream consumed on demand.
     #data;
@@ -512,6 +535,7 @@ function createWeb(getBlobs, getForms, abortTimer) {
         body.#check();
         if (body.#streaming) {
           const [a, b] = body.#data.tee();
+          if (received.has(body.#data)) received.add(a).add(b);
           body.#data = a;
           return b;
         }
@@ -550,11 +574,14 @@ function createWeb(getBlobs, getForms, abortTimer) {
         const source = () => (reader ??= this.#data.getReader());
         this.#stream = new ReadableStream(
           {
+            type: received.has(this.#data) ? "bytes" : undefined,
             pull: async (controller) => {
               this.#used = true;
               const { done, value } = await source().read();
-              if (done) controller.close();
-              else controller.enqueue(value);
+              if (done) {
+                controller.close();
+                controller.byobRequest?.respond(0);
+              } else controller.enqueue(value);
             },
             cancel: (reason) => {
               this.#used = true;
@@ -797,9 +824,21 @@ function createWeb(getBlobs, getForms, abortTimer) {
       return new Request(this, { body: copyBody(this), duplex: "half" });
     }
   }
+  let createResponse;
   class Response extends Body {
     #status;
     #statusText;
+    // Set for a response from a server: its URL and whether it was redirected.
+    #origin;
+    static {
+      createResponse = (body, { status, statusText, headers, ...origin }) => {
+        if (body) received.add(body);
+        const response = new Response(body, { status, statusText, headers });
+        response.#origin = origin;
+        freezeHeaders(response.headers);
+        return response;
+      };
+    }
     constructor(body, init) {
       init = dictionary(init);
       const status = init.status === undefined ? 200 : init.status & 65535;
@@ -816,6 +855,20 @@ function createWeb(getBlobs, getForms, abortTimer) {
       super(data, type, headers);
       this.#status = status;
       this.#statusText = statusText;
+    }
+    static error() {
+      const response = new Response(null);
+      response.#status = 0;
+      response.#origin = { type: "error" };
+      freezeHeaders(response.headers);
+      return response;
+    }
+    static redirect(url, status = 302) {
+      let target;
+      try { target = new URL(url).href; }
+      catch (cause) { throw TypeError("Failed to parse URL from " + url, { cause }); }
+      if (![301, 302, 303, 307, 308].includes(status)) throw RangeError("Invalid status code " + status);
+      return new Response(null, { status, headers: { location: target } });
     }
     static json(value, init) {
       const text = JSON.stringify(value);
@@ -834,20 +887,23 @@ function createWeb(getBlobs, getForms, abortTimer) {
       return this.#statusText;
     }
     get ok() {
-      return this.#status < 300;
+      return this.#status >= 200 && this.#status < 300;
     }
     get type() {
-      return "default";
+      return this.#origin ? this.#origin.type ?? "basic" : "default";
     }
     get url() {
-      return "";
+      return this.#origin?.url ?? "";
     }
     get redirected() {
-      return false;
+      return this.#origin?.redirected ?? false;
     }
     clone() {
+      if (this.type === "error") return Response.error();
       const { status, statusText, headers } = this;
-      return new Response(copyBody(this), { status, statusText, headers });
+      const init = { status, statusText, headers };
+      const body = copyBody(this);
+      return this.#origin ? createResponse(body, { ...init, ...this.#origin }) : new Response(body, init);
     }
   }
 
@@ -869,5 +925,5 @@ function createWeb(getBlobs, getForms, abortTimer) {
       value: name,
       configurable: true,
     });
-  return { ...classes, eventTargetListeners };
+  return { ...classes, eventTargetListeners, takeBody, createResponse, sentHeaders };
 }

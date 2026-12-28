@@ -53,6 +53,8 @@ function createNodeTimers(queue) {
     Timeout.prototype[Symbol.dispose] = function () {
       this.close();
     };
+  // happy-dom checks the class name before it cancels an animation frame.
+  class Immediate extends Timeout {}
   const clear = (handle) => {
     if (handle instanceof Timeout) handle.close();
     else if (typeof handle === "number" || typeof handle === "string")
@@ -65,7 +67,7 @@ function createNodeTimers(queue) {
     setInterval: (fn, delay, ...args) =>
       new Timeout(fn, delay, args, "setInterval"),
     clearInterval: clear,
-    setImmediate: (fn, ...args) => new Timeout(fn, 0, args, "setImmediate"),
+    setImmediate: (fn, ...args) => new Immediate(fn, 0, args, "setImmediate"),
     clearImmediate: clear,
   };
   const fakeTimerMark = Symbol.for("bloodtest.fakeTimer");

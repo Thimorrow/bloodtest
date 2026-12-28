@@ -54,7 +54,7 @@ func TestDoctorSupportedVitest(t *testing.T) {
 		"src/a.test.ts": `import { expect, test } from "vitest"; test("a", () => {})`, "src/b.check.ts": "",
 		"vitest.config.ts": `import { defineConfig } from "vitest/config";
 			export default defineConfig({ resolve: { alias: { "@": "/src" } },
-				test: { globals: true, retry: 2, setupFiles: ["./setup.ts"], include: ["src/*.check.ts"], coverage: { enabled: false } } })`,
+				test: { globals: true, retry: 2, bail: 1, setupFiles: ["./setup.ts"], include: ["src/*.check.ts"], coverage: { enabled: false } } })`,
 	})
 	r := diagnose(dir)
 	if r.Status != "attention" || r.Predicted.Engine != "vitest" || r.Predicted.Mode != "project" {
@@ -63,13 +63,13 @@ func TestDoctorSupportedVitest(t *testing.T) {
 	if n := r.Predicted.Native; len(n) != 1 || n[0].Status != "supported" || n[0].Config != filepath.Join(dir, "vitest.config.ts") || n[0].Files != 1 {
 		t.Errorf("unexpected native plan\n%s", r.text())
 	}
-	for _, option := range []string{"resolve", "test.globals", "test.setupFiles", "test.include", "test.coverage"} {
+	for _, option := range []string{"resolve", "test.globals", "test.setupFiles", "test.include", "test.coverage", "test.retry"} {
 		if !hasItem(r.Predicted.Supported, "vitest", option, "") {
 			t.Errorf("%s is missing from the supported options", option)
 		}
 	}
-	if !hasItem(r.Predicted.NotApplied, "vitest", "test.retry", "") || hasItem(r.Predicted.Supported, "vitest", "test.retry", "") {
-		t.Errorf("test.retry has no effect natively\n%s", r.text())
+	if !hasItem(r.Predicted.NotApplied, "vitest", "test.bail", "") || hasItem(r.Predicted.Supported, "vitest", "test.bail", "") {
+		t.Errorf("test.bail has no effect natively\n%s", r.text())
 	}
 	// The configured glob decides, not the usual file names.
 	if f := r.Observed.TestFiles; f.Count != 1 || f.Sample[0] != filepath.Join(dir, "src/b.check.ts") {
@@ -130,7 +130,7 @@ func TestDoctorVitestSetupProblems(t *testing.T) {
 		"runtime value": {map[string]string{"vitest.config.ts": `import { flag } from "somewhere"; export default { test: { globals: flag } }`}, "test.globals", "static boolean", "test.globals"},
 		"runtime spread": {map[string]string{"vitest.config.ts": `import { all } from "somewhere"; export default { ...all }`},
 			"configuration", "only known at runtime", "configuration"},
-		"workspace": {map[string]string{"vitest.workspace.ts": `export default ["packages/*"]`}, "root", "workspace", ""},
+		"workspace": {map[string]string{"vitest.workspace.ts": `export default ["packages/*"]`, "node_modules/vitest/package.json": `{"version":"3.2.4"}`}, "root", "workspace", ""},
 		"project": {map[string]string{"vitest.config.ts": `export default { test: { projects: [{ test: { name: "ui", browser: { enabled: true } } }] } }`},
 			"setup", "test.browser.enabled", ""},
 		"file environment": {map[string]string{"vitest.config.ts": `export default {}`, "b.test.ts": "// @vitest-environment happy-dom\n"}, "environment", "happy-dom", ""},

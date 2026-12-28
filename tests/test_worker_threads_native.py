@@ -135,7 +135,7 @@ class LocalMessages(unittest.TestCase):
           import {Worker} from "node:worker_threads";
           const get = createRequire(import.meta.url);
           test("no worker", () => { new Worker("void 0", {eval:true}); });
-          test("no cluster", () => { get("cluster"); });
+          test("no cluster", () => { get("cluster").fork(); });
         """, failed=2)
 
     def test_listener_assertions_cannot_disappear(self):

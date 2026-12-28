@@ -32,13 +32,19 @@ function createStringDecoder({ failure, invalidType }, Buffer) {
       : Buffer.from(view.buffer, view.byteOffset, view.byteLength);
   }
 
-  class StringDecoder {
+  // Older libraries such as iconv-lite 0.4 call StringDecoder on an object of
+  // their own. Returning that object installs the private state on it.
+  class Receiver {
+    constructor(self) { return self; }
+  }
+  class Decoder extends Receiver {
     #tail = Buffer.alloc(4);
     #total = 0;
     #used = 0;
     #mode;
 
-    constructor(label) {
+    constructor(self, label) {
+      super(self);
       this.encoding = this.#mode = label == null || label === "" ? "utf8" : encodingName(label);
     }
     get lastNeed() { return this.#total - this.#used; }
@@ -109,5 +115,10 @@ function createStringDecoder({ failure, invalidType }, Buffer) {
       return this.write(chunk.slice(offset));
     }
   }
+  function StringDecoder(encoding) {
+    new Decoder(this, encoding);
+  }
+  const { constructor: _, ...methods } = Object.getOwnPropertyDescriptors(Decoder.prototype);
+  Object.defineProperties(StringDecoder.prototype, methods);
   return { StringDecoder, encodingName, toBuffer };
 }

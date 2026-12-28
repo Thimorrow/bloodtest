@@ -13,11 +13,16 @@ class CryptoMetadata(unittest.TestCase):
     check = test_host.Host.check
 
     def test_hash_names_match_the_existing_implementations(self):
-        self.check("""
+        self.check(r"""
           import {getHashes, createHash} from "node:crypto";
           test("report only available algorithms and return a fresh array", () => {
             const names = getHashes();
-            expect(names).toEqual(["md5","sha1","sha224","sha256","sha384","sha512"]);
+            const plain = names.filter((name) => /^(md5|sha(?!2-)\d[-\d]*|shake\d+)$/.test(name));
+            expect(plain).toEqual(["md5","sha1","sha224","sha256","sha3-224","sha3-256","sha3-384","sha3-512",
+              "sha384","sha512","sha512-224","sha512-256","shake128","shake256"]);
+            // Every other name is an OpenSSL alias of these.
+            const digests = new Set(plain.map((name) => createHash(name).update("test").digest("hex")));
+            for (const name of names) expect(digests.has(createHash(name).update("test").digest("hex"))).toBe(true);
             for (const name of names) expect(createHash(name).update("test").digest().length).toBeGreaterThan(0);
             names.push("unsupported");
             expect(require("crypto").getHashes().includes("unsupported")).toBe(false);

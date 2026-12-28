@@ -73,13 +73,16 @@ class CommonConfig(ViteProject, unittest.TestCase):
         self.assertIn("ES module", report(0, 1)["errors"][0])
         self.write("package.json", '{"type":"commonjs"}')
         report()
+        for source in ["console.log('runs'); " + config, "module.exports = {}; " + config]:
+            self.write("vite.config.js", source)
+            report()
+        # This assigns to a local variable, so that the configuration is empty.
+        self.write("vite.config.js", "const module = {}; " + config)
+        self.assertIn("globalThis.test", report(0, 1)["errors"][0])
         for source in [
-            "console.log('unexpected'); " + config,
-            "const module = {}; " + config,
             "const plugin = require('unknown-package'); " + config,
             "const file = './shared'; const data = require(file); " + config,
             "const data = require('./shared.mjs'); " + config,
-            "module.exports = {}; " + config,
         ]:
             self.write("vite.config.js", source)
             broken = report(0, 1)

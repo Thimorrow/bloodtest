@@ -118,6 +118,48 @@ class NativeVM(unittest.TestCase):
           });
         """, passed=2)
 
+    def test_script_and_this_context(self):
+        self.check("""
+          import vm from "node:vm";
+          test("one script runs in several contexts", () => {
+            const script = new vm.Script("n = (typeof n === 'number' ? n : 0) + 1");
+            const context = vm.createContext({n: 4});
+            expect([script.runInContext(context), script.runInContext(context)]).toEqual([5, 6]);
+            expect(script.runInNewContext({n: 1})).toBe(2);
+            expect(vm.createScript("1 + 1").runInThisContext()).toBe(2);
+            expect(() => script.runInContext({})).toThrow("vm.Context");
+          });
+          test("the constructor reports syntax errors and runs nothing", () => {
+            expect(() => new vm.Script("globalThis.ran = true; a b")).toThrow(SyntaxError);
+            new vm.Script("globalThis.ran = true");
+            expect(globalThis.ran).toBeUndefined();
+          });
+          test("this context shares its globals and keeps declarations", () => {
+            vm.runInThisContext("var three = 3; function getThree() { return three; }");
+            expect(globalThis.getThree()).toBe(3);
+            expect(vm.runInThisContext("[]") instanceof Array).toBe(true);
+            let stack;
+            try { vm.runInThisContext("\\nthrow Error('x')", {filename: "here.js"}); }
+            catch (error) { stack = error.stack; }
+            expect(stack).toContain("here.js:2");
+          });
+        """, passed=3)
+
+    def test_context_that_names_itself(self):
+        self.check("""
+          import vm from "node:vm";
+          test("a window is the global object inside its context", () => {
+            const window = {}; window.globalThis = window.self = window;
+            vm.createContext(window);
+            expect(vm.runInContext("[typeof globalThis.Array, globalThis === this, self === this].join()", window))
+              .toBe("function,true,true");
+            expect(vm.runInContext("self", window) === window).toBe(false);
+            vm.runInContext("self.found = 1", window);
+            expect(window.found).toBe(1);
+            expect(vm.runInNewContext("globalThis", {globalThis: 3})).toBe(3);
+          });
+        """, passed=1)
+
     def test_unsupported_features_fail_explicitly(self):
         self.check("""
           import vm from "node:vm";
@@ -136,8 +178,8 @@ class NativeVM(unittest.TestCase):
             expect(vm.runInNewContext("(() => { var x = 1; return x; })()")).toBe(1);
           });
           test("API", () => {
-            for (const name of ["Script", "createScript", "runInThisContext", "compileFunction",
-                                "measureMemory", "SourceTextModule", "SyntheticModule"])
+            for (const name of ["compileFunction", "measureMemory",
+                                "SourceTextModule", "SyntheticModule"])
               expect(code(() => new vm[name]("1"))).toBe("ERR_NOT_IMPLEMENTED");
             for (const options of [{timeout: 5}, {microtaskMode: "afterEvaluate"},
                                    {importModuleDynamically() {}}])

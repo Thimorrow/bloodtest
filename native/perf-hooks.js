@@ -22,13 +22,14 @@ function createPerfHooks(hostTime) {
       return records.get(this).name;
     }
     get entryType() {
-      return "resource";
+      return records.get(this).type ?? "resource";
     }
     get startTime() {
       return records.get(this).timing.startTime;
     }
     get duration() {
-      return records.get(this).timing.endTime - this.startTime;
+      const { timing } = records.get(this);
+      return timing.duration ?? timing.endTime - timing.startTime;
     }
     toJSON() {
       return {
@@ -137,7 +138,12 @@ function createPerfHooks(hostTime) {
     });
   }
   const ordered = (values) => values.sort((a, b) => a.startTime - b.startTime);
-  return {
+  // node-perf.js builds marks and measures on the same entry class.
+  const shared = {
+    createEntry: (name, type, startTime, duration) => [internal, { name, type, timing: { startTime, duration } }],
+    resources: () => entries,
+  };
+  return Object.defineProperties({
     PerformanceEntry,
     PerformanceResourceTiming,
     performance: {
@@ -174,5 +180,5 @@ function createPerfHooks(hostTime) {
         capacity = Number(size) >>> 0;
       },
     },
-  };
+  }, Object.fromEntries(Object.entries(shared).map(([key, value]) => [key, { value }])));
 }

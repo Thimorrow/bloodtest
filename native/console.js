@@ -1,7 +1,8 @@
 // An explicit node:console import shares the test's reporter. Instances
 // instead write to the supplied in-memory streams, including Transforms.
-function createConsole(reporter, util) {
-  const { format, inspect, types } = util;
+function createConsole(reporter, util, now, replaceable) {
+  const { types } = util;
+  const inspect = (...args) => util.inspect(...args);
 
   function streamError(name) {
     throw Object.assign(
@@ -29,6 +30,16 @@ function createConsole(reporter, util) {
     return count;
   }
 
+  function duration(ms) {
+    if (ms < 1000) return Number(ms.toFixed(3)) + "ms";
+    if (ms < 60000) return (ms / 1000).toFixed(3) + "s";
+    const hours = Math.floor(ms / 3600000), minutes = Math.floor(ms / 60000) % 60;
+    const pad = (value) => String(value).padStart(2, "0");
+    const [seconds, fraction] = ((ms % 60000) / 1000).toFixed(3).split(".");
+    return (hours ? hours + ":" + pad(minutes) : minutes) + ":" + pad(seconds) + "." + fraction +
+      ` (${hours ? "h:m" : ""}m:ss.mmm)`;
+  }
+
   function grid(header, rows) {
     const widths = header.map(width);
     for (const row of rows)
@@ -49,26 +60,16 @@ function createConsole(reporter, util) {
     ].join("\n");
   }
 
-  function table(data, properties, colors) {
+  function table(data, properties, options) {
     if (properties !== undefined && !Array.isArray(properties))
       throw Object.assign(TypeError("Expected an array of table properties"), {
         code: "ERR_INVALID_ARG_TYPE",
       });
-    if (data === null || typeof data !== "object") return format(data);
+    if (data === null || typeof data !== "object") return util.formatWithOptions(options, data);
     function cell(value) {
-      const shown = inspect(value, { depth: 0 });
-      if (!colors) return shown;
-      if (value === null) return "\x1b[1m" + shown + "\x1b[22m";
-      const code = {
-        string: 32,
-        symbol: 32,
-        boolean: 33,
-        number: 33,
-        bigint: 33,
-        undefined: 90,
-        function: 36,
-      }[typeof value];
-      return code ? "\x1b[" + code + "m" + shown + "\x1b[39m" : shown;
+      const depth = value !== null && typeof value === "object" && !Array.isArray(value) &&
+        Object.keys(value).length > 2 ? -1 : 0;
+      return inspect(value, { depth, maxArrayLength: 3, breakLength: Infinity, ...options });
     }
     if (types.isMap(data)) {
       return grid(
@@ -116,10 +117,11 @@ function createConsole(reporter, util) {
     #out;
     #err;
     #ignore;
-    #colors;
+    #options;
     #indent = "";
     #step;
     #counts = new Map();
+    #timers = new Map();
     constructor(target, ...rest) {
       const opts =
         typeof target?.write === "function"
@@ -150,10 +152,14 @@ function createConsole(reporter, util) {
       this.#out = stdout;
       this.#err = stderr;
       this.#ignore = opts.ignoreErrors !== false;
-      this.#colors = inspectOptions?.colors ?? colorMode === true;
+      this.#options = { colors: colorMode === true, ...inspectOptions };
       this.#step = " ".repeat(groupIndentation);
       for (const key of Object.getOwnPropertyNames(Console.prototype))
         if (key !== "constructor") this[key] = this[key].bind(this);
+    }
+    #format(args) {
+      return args.length === 1 && typeof args[0] === "string" ? args[0]
+        : util.formatWithOptions(this.#options, ...args);
     }
     #write(stream, body) {
       const indent = this.#indent;
@@ -167,7 +173,7 @@ function createConsole(reporter, util) {
       }
     }
     log(...args) {
-      this.#write(this.#out, format(...args));
+      this.#write(this.#out, this.#format(args));
     }
     info(...args) {
       this.log(...args);
@@ -176,7 +182,7 @@ function createConsole(reporter, util) {
       this.log(...args);
     }
     error(...args) {
-      this.#write(this.#err, format(...args));
+      this.#write(this.#err, this.#format(args));
     }
     warn(...args) {
       this.error(...args);
@@ -184,17 +190,17 @@ function createConsole(reporter, util) {
     dir(value, options) {
       this.#write(
         this.#out,
-        inspect(value, { customInspect: false, ...options }),
+        inspect(value, { customInspect: false, ...this.#options, ...options }),
       );
     }
     dirxml(...args) {
       this.log(...args);
     }
     assert(condition, ...args) {
-      if (!condition)
-        this.error(
-          "Assertion failed" + (args.length ? ": " + format(...args) : ""),
-        );
+      if (condition) return;
+      if (typeof args[0] === "string") args[0] = "Assertion failed: " + args[0];
+      else args.unshift("Assertion failed");
+      this.warn(...args);
     }
     count(label = "default") {
       const key = String(label),
@@ -204,6 +210,43 @@ function createConsole(reporter, util) {
     }
     countReset(label = "default") {
       this.#counts.delete(String(label));
+    }
+    time(label = "default") {
+      label = `${label}`;
+      if (this.#timers.has(label))
+        process.emitWarning(`Label '${label}' already exists for console.time()`);
+      else this.#timers.set(label, now(false));
+    }
+    #report(name, label, data) {
+      label = `${label}`;
+      const start = this.#timers.get(label);
+      if (start === undefined)
+        process.emitWarning(`No such label '${label}' for console.${name}()`);
+      else this.log("%s: %s", label, duration(now(false) - start), ...data);
+      return label;
+    }
+    timeEnd(label = "default") {
+      this.#timers.delete(this.#report("timeEnd", label, []));
+    }
+    timeLog(label = "default", ...data) {
+      this.#report("timeLog", label, data);
+    }
+    trace(...args) {
+      const error = { name: "Trace", message: this.#format(args) };
+      Error.captureStackTrace(error, this.trace);
+      const { name, message, stack } = error;
+      this.error(name + (message && ": " + message) + "\n" + String(stack).replace(/^Trace.*\n/, "")
+        .replace(/^/gm, "    at "));
+    }
+    clear() {
+      if (this.#out.isTTY && process.env.TERM !== "dumb") this.#out.write("\x1b[1;1H\x1b[0J");
+    }
+    // Only an attached inspector would show these. There never is one.
+    profile() {}
+    profileEnd() {}
+    timeStamp() {}
+    context() {
+      return reporter;
     }
     group(...args) {
       if (args.length) this.log(...args);
@@ -216,7 +259,7 @@ function createConsole(reporter, util) {
       if (this.#step) this.#indent = this.#indent.slice(0, -this.#step.length);
     }
     table(data, properties) {
-      this.#write(this.#out, table(data, properties, this.#colors));
+      this.#write(this.#out, table(data, properties, this.#options));
     }
   }
 
@@ -225,7 +268,7 @@ function createConsole(reporter, util) {
     ignoreErrors: false,
   });
   for (const key of Object.keys(output))
-    if (!(key in reporter)) reporter[key] = output[key];
+    if (!(key in reporter) || replaceable(reporter[key])) reporter[key] = output[key];
   reporter.Console = Console;
   return reporter;
 }

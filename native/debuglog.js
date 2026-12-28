@@ -1,6 +1,6 @@
 // Read only the test environment captured at startup. Host NODE_DEBUG is
 // private, and later writes to process.env do not enable existing loggers.
-function createDebugLog(selector, log, getInspect) {
+function createDebugLog(selector, log, format) {
   const patterns = selector
     ? selector
         .toUpperCase()
@@ -22,50 +22,6 @@ function createDebugLog(selector, log, getInspect) {
     return pos + end.length <= name.length;
   }
 
-  function message(args) {
-    const display = (value) =>
-      typeof value === "string" ? value : getInspect()(value);
-    if (typeof args[0] !== "string" || args.length < 2)
-      return args.map(display).join(" ");
-    let next = 1;
-    const body = args[0].replace(/%[sdifjoOc%]/g, (token) => {
-      if (next === args.length) return token;
-      if (token === "%%") return "%";
-      const value = args[next++];
-      switch (token) {
-        case "%c":
-          return "";
-        case "%s":
-          return display(value);
-        case "%o":
-        case "%O":
-          return getInspect()(value);
-        case "%j":
-          try {
-            return JSON.stringify(value);
-          } catch (error) {
-            if (
-              error instanceof TypeError &&
-              /circular|cyclic/i.test(error.message)
-            )
-              return "[Circular]";
-            throw error;
-          }
-        default:
-          if (typeof value === "symbol") return "NaN";
-          if (typeof value === "bigint" && token !== "%f") return value + "n";
-          const number =
-            token === "%i"
-              ? parseInt(value)
-              : token === "%f"
-                ? parseFloat(value)
-                : Number(value);
-          return Object.is(number, -0) ? "-0" : String(number);
-      }
-    });
-    return [body, ...args.slice(next).map(display)].join(" ");
-  }
-
   function status(fn, get) {
     return Object.defineProperty(fn, "enabled", {
       configurable: true,
@@ -85,7 +41,7 @@ function createDebugLog(selector, log, getInspect) {
         const enabled = patterns.some((parts) => matches(name, parts));
         // Native logs carry the test path. There is no separate Node PID.
         const sink = enabled
-          ? (...args) => log(name + ": " + message(args))
+          ? (...args) => log(name + ": " + format(...args))
           : function noop() {};
         output = status(sink, () => enabled);
         outputs.set(name, output);
@@ -107,5 +63,5 @@ function createDebugLog(selector, log, getInspect) {
     });
   }
 
-  return { debuglog, format: (...args) => message(args) };
+  return debuglog;
 }

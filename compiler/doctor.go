@@ -657,11 +657,20 @@ func (d *doctor) checkVitest() {
 	root := newObject()
 	if path != "" {
 		e := &evaluator{cwd: d.configDir, modules: map[string]*object{}, viteConfig: true}
-		value, _, err := e.loadConfig(path, excludes)
+		// List the options that the plan has used. It already ran the
+		// configuration if necessary, so that this reads the same value again.
+		var host *configHost
+		if plan.host != nil {
+			host = &configHost{}
+		}
+		value, _, err := host.load(e, path, excludes)
 		if err == nil {
 			root, err = section("the configuration", value)
 		}
 		if err != nil {
+			if plan.Error != "" {
+				err = errors.New(plan.Error)
+			}
 			d.unreadable(n, path, err)
 			return
 		}

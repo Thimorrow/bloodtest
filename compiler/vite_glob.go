@@ -70,7 +70,7 @@ func transformGlobs(file, src string, loader api.Loader, config *vitestConfig, l
 		Format: api.FormatDefault, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 		LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 	})
-	if messages := append(out.Errors, out.Warnings...); len(messages) > 0 {
+	if messages := failures(out.Errors, out.Warnings); len(messages) > 0 {
 		return "", nil, fmt.Errorf("%s", diagnostics(messages).info)
 	}
 	tree, err := js.Parse(parse.NewInputBytes(out.Code), js.Options{})

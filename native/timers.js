@@ -3,7 +3,7 @@
 const RealDate = Date;
 const clock = RealDate.now;
 let timerId = 0;
-let realNextTick;
+let realNextTick, realImmediate, realInterval;
 function installTimers(state) {
   let timers, queue, cutoff;
   // Vitest tears down the file environment after its final hooks. Drain
@@ -58,7 +58,10 @@ function installTimers(state) {
       if (!timer.unref && (!timer.abort || state.report === undefined)) referenced = true;
       if (!next || timer.at < next.at) next = timer;
     }
-    if (!referenced && !state.keepTimers?.()) return -1;
+    // A Vitest worker stays alive on its own, so a running test can wait for
+    // an unreferenced timer. Such timers only stop counting after the last one.
+    const running = state.workerAlive && cutoff === undefined;
+    if (!referenced && !running && !state.keepTimers?.()) return -1;
     if (cutoff !== undefined && next.at > cutoff) return -1;
     const now = clock();
     if (now < next.at) return next.at - now;
@@ -88,6 +91,14 @@ function installTimers(state) {
     state.tick = tick;
     return id;
   }
+  // Host work completes on the real queue, even with fake test timers.
+  realImmediate = (fn, ...args) => enqueue(false, fn, 0, args);
+  // Never keeps the file alive. Returns a function that stops it.
+  realInterval = (fn, ms) => {
+    const id = enqueue(true, fn, ms, []);
+    timers.get(id).unref = true;
+    return () => { timers.delete(id); };
+  };
   globalThis.setTimeout = (fn, delay, ...args) =>
     schedule(false, fn, delay, args);
   globalThis.setInterval = (fn, delay, ...args) =>
@@ -103,6 +114,14 @@ function installTimers(state) {
     const id = enqueue(false, fn, delay, []);
     timers.get(id).abort = true;
   };
+  // The library's own timers, such as socket timeouts. They ignore fake test
+  // timers and never keep a finished file alive.
+  state.hostTimer = (fn, delay, repeat = false) => {
+    const id = enqueue(repeat, fn, delay, []);
+    timers.get(id).unref = true;
+    return id;
+  };
+  state.clearHostTimer = (id) => { timers?.delete(id); };
   globalThis.setImmediate = (fn, ...args) => {
     if (typeof fn !== "function") throw TypeError("Expected a timer callback");
     return enqueue(false, fn, 0, args);

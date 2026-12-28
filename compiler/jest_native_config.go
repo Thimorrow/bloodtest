@@ -150,7 +150,7 @@ func jestObject(path string, data []byte) (*object, error) {
 		Define:   map[string]string{"__dirname": quoteJS(filepath.Dir(path)), "__filename": quoteJS(path)},
 		LogLevel: api.LogLevelSilent,
 	})
-	if messages := append(out.Errors, out.Warnings...); len(messages) != 0 {
+	if messages := failures(out.Errors, out.Warnings); len(messages) != 0 {
 		return nil, fmt.Errorf("%s", diagnostics(messages).info)
 	}
 	tree, err := js.Parse(parse.NewInputBytes(out.Code), js.Options{})

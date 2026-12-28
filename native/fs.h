@@ -130,10 +130,11 @@ static double fs_ms(struct timespec t) {
   return t.tv_sec * 1000.0 + t.tv_nsec / 1000000.0;
 }
 
-static JSValueRef fs_stat(JSContextRef ctx, const char *path, JSValueRef *error) {
+static JSValueRef fs_stat(JSContextRef ctx, const char *path, bool follow,
+                          JSValueRef *error) {
   struct stat st;
-  if (stat(path, &st))
-    return fs_failure(ctx, error, errno, "stat");
+  if (follow ? stat(path, &st) : lstat(path, &st))
+    return fs_failure(ctx, error, errno, follow ? "stat" : "lstat");
 #ifdef __APPLE__
   struct timespec at = st.st_atimespec, mt = st.st_mtimespec, ct = st.st_ctimespec;
 #else
@@ -168,7 +169,19 @@ static JSValueRef fs_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
   else if (!strcmp(op, "readdir"))
     result = fs_readdir(ctx, path, error);
   else if (!strcmp(op, "stat"))
-    result = fs_stat(ctx, path, error);
+    result = fs_stat(ctx, path, true, error);
+  else if (!strcmp(op, "lstat"))
+    result = fs_stat(ctx, path, false, error);
+  else if (!strcmp(op, "readlink")) {
+    char target[4096];
+    ssize_t n = readlink(path, target, sizeof target - 1);
+    if (n < 0)
+      fs_failure(ctx, error, errno, "readlink");
+    else {
+      target[n] = 0;
+      result = fs_name(ctx, target, error, "readlink");
+    }
+  }
   else if (!strcmp(op, "realpath")) {
     char *resolved = realpath(path, NULL);
     if (!resolved)
