@@ -152,6 +152,39 @@ class Hybrid(unittest.TestCase):
         self.assertIn("DOM test environment", self.report(0, 1)["errors"][0])
         self.assertIn("Cannot read", self.report(0, 1, "missing.ts")["errors"][0])
 
+    def test_default_cli_runs_bloodjs_first_while_native_forces_jsc(self):
+        self.js.write_text("""
+            test("timers, revocable proxy, segmenter", async () => {
+                const { proxy, revoke } = Proxy.revocable({ n: 1 }, {});
+                expect(proxy.n).toBe(1);
+                revoke();
+                const segs = [...new Intl.Segmenter("en", { granularity: "grapheme" }).segment("a👨‍👩‍👧‍👦b")];
+                expect(segs.length).toBe(3);
+                const delayed = await new Promise(resolve => setTimeout(() => resolve(9), 1));
+                expect(delayed).toBe(9);
+            });
+        """)
+        self.jsc.write_text('test("eval fallback", () => expect(eval("2 + 2")).toBe(4));')
+        default_proc = sp.run(
+            [BIN, "--json"], cwd=self.root, capture_output=True, check=False,
+            text=True, timeout=20, env={**os.environ, "PATH": ""},
+        )
+        self.assertEqual(default_proc.returncode, 0, default_proc)
+        default_report = json.loads(default_proc.stdout)
+        self.assertEqual((default_report["passed"], default_report["failed"]), (2, 0), default_report)
+        self.assertEqual(default_report.get("bloodjs_files"), [str(self.js)], default_report)
+        self.assertEqual(default_report.get("jsc_files"), [str(self.jsc)], default_report)
+
+        native_proc = sp.run(
+            [BIN, "--native", "--json"], cwd=self.root, capture_output=True, check=False,
+            text=True, timeout=20, env={**os.environ, "PATH": ""},
+        )
+        self.assertEqual(native_proc.returncode, 0, native_proc)
+        native_report = json.loads(native_proc.stdout)
+        self.assertEqual((native_report["engine"], native_report["passed"], native_report["failed"]), ("blood", 2, 0), native_report)
+        self.assertNotIn("bloodjs_files", native_report)
+        self.assertNotIn("jsc_files", native_report)
+
     def test_conflicting_flags(self):
         for flag in ("--native", "--blood", "--project", "--parallel",
                      "--hot", "--no-isolate"):

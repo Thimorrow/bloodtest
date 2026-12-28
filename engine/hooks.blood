@@ -39,8 +39,8 @@ fn Machine.timed_callback(mut vm: Machine, callback: Value, timeout: Value, role
 fn Machine.register_hook(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) fails { Issue } {
     if !vm.collecting { fail Issue { line, message: "Cannot register hooks after collection" } }
     let timed = vm.vitest && args.len() == 2
-    if (!timed && args.len() != 1) || args[0].kind != Kind.Function || p.nodes[args[0].index].children.len() != 1 {
-        fail Issue { line, message: "$name needs a zero-argument function" }
+    if (!timed && args.len() != 1) || args[0].kind != Kind.Function {
+        fail Issue { line, message: "$name needs a function" }
     }
     let hook = args[0].clone()
     if timed && args[1].kind != Kind.Undefined {
@@ -79,7 +79,7 @@ fn Machine.describe(mut vm: Machine, p: Program, label: str, callback: Value, sk
     if result.kind == Kind.BunPromise || vm.may_have_protocol(result, "then") {
         fail Issue { line, message: "async describe is unsupported" }
     }
-    if vm.vitest { vm.vitest_collect(p, depth + 1)? }
+    if vm.vitest || !vm.suite.pending.is_empty() { vm.vitest_collect(p, depth + 1)? }
 }
 
 @derive(Copy)
@@ -337,6 +337,7 @@ fn Machine.try_reclaim_weak_entries(mut vm: Machine, saved: Mark) -> bool {
     if saved.targets > 0 || saved.web_readables > 0 || saved.writables > 0 || saved.ciphers > 0 || saved.codecs > 0 { return false }
     if !vm.suite.before_all.is_empty() || !vm.suite.after_all.is_empty() || !vm.suite.before_each.is_empty() || !vm.suite.after_each.is_empty() || !vm.suite.pending.is_empty() { return false }
     if vm.mocha.enabled || !vm.ava.tests.is_empty() || !vm.ava.hooks.is_empty() || !vm.ava.complete.is_empty() || !vm.suite.children.is_empty() { return false }
+    if vm.error_stacks.held_end > ph { return false }
     // Check non-heap side tables conservatively before scanning the heap.
     if value_escapes_arena(vm.crypto_constants_cache, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
        value_escapes_arena(vm.zlib_constants, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
@@ -626,8 +627,7 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
     .None
 }
 
-priv fn TestRun.setup(mut run: TestRun, hooks: Vec<Value>, mut cleanups: Vec<Value>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let args: Vec<Value> = []
+priv fn TestRun.setup(mut run: TestRun, hooks: Vec<Value>, mut cleanups: Vec<Value>, args: Vec<Value> = []) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     for i in 0..hooks.len() {
         if run.invoke(hooks[i], args, true)? is .Some(cleanup) { cleanups.push(cleanup) }
     }
@@ -646,11 +646,11 @@ fn TestRun.diagnostic(mut run: TestRun, mut r: Results, move message: str) {
     }
 }
 
-priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str, hooks: Vec<Value>, reverse: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str, hooks: Vec<Value>, reverse: bool, args: Vec<Value> = []) needs { std.sys.Fs, std.sys.Clock } {
     for i in 0..hooks.len() {
         let index = if reverse { hooks.len() - 1 - i } else { i }
         try {
-            let _ = run.invoke(hooks[index], [])?
+            let _ = run.invoke(hooks[index], args)?
         } catch {
             e => {
                 run.diagnostic(mut r, "${run.prefix}$name$phase: ${e.description()}")
@@ -660,17 +660,59 @@ priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str
     }
 }
 
+priv fn TestRun.vitest_context(mut run: TestRun, name: str) -> Value fails { Issue } {
+    let parts = name.split(" > ")
+    let leaf = if parts.is_empty() { name.clone() } else { parts[parts.len() - 1].clone() }
+    let suite_val = Value {}
+    if parts.len() > 1 {
+        for i in 0..(parts.len() - 1) {
+            let srec = Record {}
+            srec.append_field("name", string(parts[i]))
+            if suite_val.kind == Kind.Object { srec.append_field("suite", suite_val.clone()) }
+            suite_val = run.vm.record(Kind.Object, move srec, 0)?
+        }
+    }
+    let task = Record {}
+    task.append_field("name", string(leaf))
+    if suite_val.kind == Kind.Object { task.append_field("suite", suite_val) }
+    let task_val = run.vm.record(Kind.Object, move task, 0)?
+    let ctx = Record {}
+    ctx.append_field("expect", builtin("expect"))
+    ctx.append_field("task", task_val)
+    ctx.append_field("skip", builtin("vi.contextSkip"))
+    run.vm.record(Kind.Object, move ctx, 0)?
+}
+
+priv fn callback_takes_arg(p: Program, cb: Value) -> bool {
+    cb.kind == Kind.Function && p.nodes[cb.index].children.len() > 1
+}
+
+priv fn chain_takes_arg(p: Program, chain: Vec<EachHooks>) -> bool {
+    for group in chain {
+        for h in group.before_each { if callback_takes_arg(p, h) { return true } }
+        for h in group.after_each { if callback_takes_arg(p, h) { return true } }
+    }
+    false
+}
+
 priv fn TestRun.test_case(mut run: TestRun, mut r: Results, item: Case, chain: Vec<EachHooks>) needs { std.sys.Fs, std.sys.Clock } {
     if item.callback.bun_action() { run.bun_case(mut r, item, chain); return }
     run.vm.plan = AssertionPlan { active: true }
     defer { run.vm.plan.active = false }
     if chain.is_empty() {
+        let before = run.vm.begin_callbacks()
+        defer run.vm.end_callbacks(before)
         try {
-            let _ = run.invoke(item.callback, item.args)?
+            let need_ctx = item.args.is_empty() && (run.vm.vitest || callback_takes_arg(run.program, item.callback))
+            let call_args: Vec<Value> = if need_ctx { [run.vitest_context(item.name)?] } else { item.args.clone() }
+            let _ = run.invoke(item.callback, call_args)?
             run.vm.plan.verify()?
             r.passed += 1
         } catch {
-            e => r.failure("${run.prefix}${item.name}: ${e.description()}"),
+            e => {
+                if !e.thrown && e.message == "__bloodjs_context_skip__" { r.skipped += 1 }
+                else { r.failure("${run.prefix}${item.name}: ${e.description()}") }
+            },
         }
         return
     }
@@ -679,26 +721,38 @@ priv fn TestRun.test_case(mut run: TestRun, mut r: Results, item: Case, chain: V
     let previous = r.errors.len()
     let cleanups: Vec<Value> = []
     let setup = true
+    let skipped = false
+    let ctx_args: Vec<Value> = []
     try {
-        for group in chain { run.setup(group.before_each, mut cleanups)? }
+        if run.vm.vitest || chain_takes_arg(run.program, chain) || (item.args.is_empty() && callback_takes_arg(run.program, item.callback)) {
+            ctx_args.push(run.vitest_context(item.name)?)
+        }
+        for group in chain { run.setup(group.before_each, mut cleanups, ctx_args)? }
         setup = false
-        let _ = run.invoke(item.callback, item.args)?
+        let call_args = if item.args.is_empty() && !ctx_args.is_empty() { ctx_args.clone() } else { item.args.clone() }
+        let _ = run.invoke(item.callback, call_args)?
     } catch {
         e => {
-            let phase = if setup { " (beforeEach)" } else { "" }
-            run.diagnostic(mut r, "${run.prefix}${item.name}$phase: ${e.description()}")
+            if !e.thrown && e.message == "__bloodjs_context_skip__" {
+                skipped = true
+            } else {
+                let phase = if setup { " (beforeEach)" } else { "" }
+                run.diagnostic(mut r, "${run.prefix}${item.name}$phase: ${e.description()}")
+            }
         },
     }
     for i in 0..chain.len() {
-        run.teardown(mut r, item.name, " (afterEach)", chain[chain.len() - 1 - i].after_each, run.vm.vitest)
+        run.teardown(mut r, item.name, " (afterEach)", chain[chain.len() - 1 - i].after_each, run.vm.vitest, ctx_args)
     }
     run.teardown(mut r, item.name, " (afterEach)", cleanups, true)
-    if previous == r.errors.len() {
+    if !skipped && previous == r.errors.len() {
         try { run.vm.plan.verify()? } catch {
             e => run.diagnostic(mut r, "${run.prefix}${item.name}: ${e.description()}"),
         }
     }
-    if previous == r.errors.len() { r.passed += 1 } else { r.failed += 1 }
+    if skipped && previous == r.errors.len() { r.skipped += 1 }
+    else if previous == r.errors.len() { r.passed += 1 }
+    else { r.failed += 1 }
 }
 
 priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite: Suite, parents: Vec<EachHooks>) needs { std.sys.Fs, std.sys.Clock } {
@@ -754,10 +808,11 @@ priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite:
             child += 1
         } else {
             let previous = r.failed
+            let previous_skipped = r.skipped
             run.test_case(mut r, cases[i], chain)
             let index = cases[i].report_index
             if index != std.u64.MAX {
-                run.vm.case_results[index].status = if r.failed == previous { "passed" } else { "failed" }
+                run.vm.case_results[index].status = if r.failed > previous { "failed" } else if r.skipped > previous_skipped { "skipped" } else { "passed" }
             }
             i += 1
         }

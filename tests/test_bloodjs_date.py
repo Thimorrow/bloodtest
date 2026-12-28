@@ -233,17 +233,17 @@ class Dates(unittest.TestCase):
             "utc": "expect(Date.UTC(2024, 0)).toBe(1704067200000)",
             "bad": "expect(new Date('invalid').getTime()).toBeNaN()",
             "key": "expect({Date: 1}.Date).toBe(1)",
-        }
-        there = {
             "now": "expect(Date.now() > 0).toBe(true)",
             "new": "expect(new Date() > 0).toBe(true)",
+            "setter": "const d = new Date(0); d.setUTCDate(2); expect(d.getTime()).toBe(86400000)",
+        }
+        there = {
             "call": "expect(typeof Date()).toBe('string')",
             "parts": "expect(new Date(2024, 0, 2).getDate()).toBe(2)",
             "local": "expect(new Date('2024-01-01T10:00').getHours()).toBe(10)",
             "literal": "expect(Date.parse('2024-01-01T10:00') > 0).toBe(true)",
             "zone": "expect(new Date(0).getHours()).toBe(5)",
             "index": "expect(new Date(0)['getHours']()).toBe(5)",
-            "setter": "const d = new Date(0); d.setUTCDate(2); expect(d.getTime()).toBe(86400000)",
             "legacy": "expect(new Date('Thu, 01 Jan 1970 00:00:00 GMT').getTime()).toBe(0)",
             "month": "expect(typeof new Date('2024-02-30').getTime()).toBe('number')",
             "bare": "expect(new Date(0)).toBeInstanceOf(Date)",

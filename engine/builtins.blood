@@ -175,28 +175,6 @@ priv fn proto_method_meta(text: str, key: str) -> Option<Value> {
     .None
 }
 
-priv fn Machine.has_stack_frames(vm: Machine) -> bool {
-    let limit = vm.error_stack_trace_limit
-    if limit.kind == Kind.Number {
-        return !limit.number.is_nan() && limit.number > 0.0
-    }
-    if limit.kind == Kind.Boolean { return limit.truth() }
-    if limit.kind == Kind.String {
-        let s = limit.text.trim()
-        if s.is_empty() { return false }
-        let n = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return false }
-        return !n.is_nan() && n > 0.0
-    }
-    false
-}
-
-fn Machine.capture_error_stack(mut vm: Machine, error: Value, line: u64) fails { Issue } {
-    let header = if error.text.is_empty() { error.error_type.name() } else { "${error.error_type.name()}: ${error.text}" }
-    let stack = if vm.has_stack_frames() { "$header\n    at line $line" } else { header }
-    vm.charge(stack.len() + 32, line)?
-    vm.error_stacks.insert(error.index, stack)
-}
-
 priv fn Machine.string_proto_call(mut vm: Machine, p: Program, receiver: Value, op: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let unwrapped = if receiver.kind == Kind.String { receiver.clone() }
         else if vm.wrapper_storage(receiver) is .Some(w) && w.kind == Kind.String { w }
@@ -491,7 +469,8 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         }
         if base.text == "node.BlockList" && key == "isBlockList" { return builtin("node.isBlockList") }
         if base.text == "Date" && key == "prototype" { return builtin("Date.prototype") }
-        if base.text == "Intl" && (key is "DateTimeFormat" | "NumberFormat" | "Collator") { return builtin("Intl.$key") }
+        if base.text == "Intl" && (key is "DateTimeFormat" | "NumberFormat" | "Collator" | "Segmenter") { return builtin("Intl.$key") }
+        if base.text.starts_with("Intl.Segment") && segmenter_static(base.text, key) is .Some(found) { return found }
         if base.text == "Intl.Collator" && key == "supportedLocalesOf" { return builtin("Intl.Collator.supportedLocalesOf") }
         if base.text is "node.scrypt" | "node.scryptSync" | "node.createCipheriv" | "node.createDecipheriv" {
             if key == "length" { return number(if base.text == "node.scryptSync" { 3.0 } else { 4.0 }) }
@@ -917,8 +896,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
                 }
                 if vm.error_stacks.lookup(base.index) is .Some(saved) { return string(saved) }
                 let header = if base.text.is_empty() { base.error_type.name() } else { "${base.error_type.name()}: ${base.text}" }
-                if !vm.has_stack_frames() { return string(header) }
-                return string("$header\n    at line $line")
+                return string(header)
             }
             if base.scope != 0 {
                 let details = vm.heap[base.scope - 1]
@@ -1061,6 +1039,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if base.text_decoder() { return vm.decoder_member(base, key) }
         if base.text == "Intl.NumberFormat" { return number_format_member(base, key, line)? }
         if base.text == "Intl.Collator" { return collator_member(base, key, line)? }
+        if base.text is "Intl.Segmenter" | "Intl.Segments" { return segmenter_member(base, key, line)? }
         if base.index == vm.regexp_proto.index {
             if key == "__proto__" { return vm.object_proto.clone() }
             if key is "hasOwnProperty" | "isPrototypeOf" { return builtin("RegExp.$key") }
@@ -1239,22 +1218,13 @@ fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         let rejected = vm.heap[actual.index].items[2].truth()
         if rejected != (target.scope == 3) { fail Issue { line, message: "Unexpected promise settlement", thrown: true } }
         actual = vm.heap[actual.index].items[0].clone()
-        if rejected && vm.vitest && (target.text is "toThrow" | "toThrowError") {
+        if rejected && (target.text is "toThrow" | "toThrowError") {
             vm.vitest_rejects_throw(p, target, actual, args, line)?
-            return
-        }
-        if rejected && target.text == "toThrow" {
-            if args.len() > 1 || (!args.is_empty() && !(args[0].kind is .String | .Pattern)) {
-                fail Issue { line, message: "rejects.toThrow expects a string or RegExp" }
-            }
-            let ok = actual.kind == Kind.Error && (args.is_empty() || vm.text_matches(string(actual.text), args[0], line)?)
-            if ok == (target.number == 1.0) { fail Issue { line, message: "Unexpected rejection: ${vm.render(actual)}", thrown: true } }
             return
         }
     }
     let name = if target.text == "toThrowError" { "toThrow" } else { target.text }
-    let error_pattern = name == "toThrow" && args.len() == 1 && (args[0].kind is .Pattern | .Error)
-    if (target.scope == 1 || (!vm.vitest && error_pattern)) && vm.bun_check(p, actual, name, args, line)? is .Some(ok) {
+    if target.scope == 1 && vm.bun_check(p, actual, name, args, line)? is .Some(ok) {
         if ok == (target.number == 1.0) {
             let op = if target.number == 1.0 { "not.$name" } else { name.clone() }
             fail Issue { line, message: "expected ${vm.render(actual)} $op", thrown: true }
@@ -1262,7 +1232,7 @@ fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         return
     }
     if mock_check(name) is .Some(rule) { return vm.mock_assertion(rule, target, actual, args, line)? }
-    if vm.vitest && vm.vitest_check(p, actual, name, args, line)? is .Some(ok) {
+    if (vm.vitest || (name is "toBeOneOf" | "toBeTypeOf" | "toBeNullable" | "toSatisfy")) && vm.vitest_check(p, actual, name, args, line)? is .Some(ok) {
         if ok == (target.number == 1.0) {
             let op = if target.number == 1.0 { "not.$name" } else { name.clone() }
             let expected = if args.is_empty() { "" } else { " ${vm.render(args[0])}" }
@@ -1274,25 +1244,8 @@ fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     let check = false
     if name == "toBeCloseTo" { check = jest_close(actual, args, line)? }
     else if name == "toHaveProperty" { check = vm.has_property(p, actual, args, line)? }
-    else if vm.vitest && name == "toThrow" { check = vm.vitest_sync_throw(p, actual, args, line)? }
-    else if name == "toThrow" {
-        let constructor = args.len() == 1 && (args[0].error_base() || (args[0].kind is .Function | .Class))
-        if !actual.callable() || args.len() > 1 || (args.len() == 1 && !constructor && args[0].kind != Kind.String) {
-            fail Issue { line, message: "toThrow expects a function and an optional message substring" }
-        }
-        // A missing feature, invalid call or exhausted budget must not be
-        // mistaken for an exception deliberately thrown by the program.
-        check = try {
-            let _ = vm.call(p, actual, [], line)?
-            false
-        } catch {
-            Issue { thrown: true, message, value, .. } => {
-                if constructor { value is .Some(error) && vm.vitest_instance(p, error, args[0], line)? }
-                else { args.is_empty() || message.contains(args[0].text) }
-            },
-            _ => ?,
-        }
-    } else if name == "toBeTruthy" || name == "toBeFalsy" || name == "toBeNull" || name == "toBeDefined" || name == "toBeUndefined" || name == "toBeNaN" {
+    else if name == "toThrow" { check = vm.vitest_sync_throw(p, actual, args, line)? }
+    else if name == "toBeTruthy" || name == "toBeFalsy" || name == "toBeNull" || name == "toBeDefined" || name == "toBeUndefined" || name == "toBeNaN" {
         if !args.is_empty() { fail Issue { line, message: "$name expects no arguments" } }
         if name == "toBeTruthy" { check = actual.truth() }
         if name == "toBeFalsy" { check = !actual.truth() }
@@ -1390,34 +1343,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         let msg_text = if msg.kind == Kind.Undefined { "" } else { vm.implicit_text(p, msg, line)? }
         return string(if msg_text.is_empty() { name_text } else if name_text.is_empty() { msg_text } else { "$name_text: $msg_text" })
     }
-    if name == "Error.captureStackTrace" {
-        if args.is_empty() || !args[0].object_like() {
-            fail vm.node_error(line, "", "invalid_argument")?
-        }
-        let target_obj = args[0].clone()
-        if target_obj.kind == Kind.Error {
-            vm.capture_error_stack(target_obj, line)?
-            return Value {}
-        }
-        let label = vm.read_member(p, target_obj, "name", line)?
-        let name_text = if label.kind == Kind.Undefined { "Error" } else { vm.implicit_text(p, label, line)? }
-        let msg = vm.read_member(p, target_obj, "message", line)?
-        let msg_text = if msg.kind == Kind.Undefined { "" } else { vm.implicit_text(p, msg, line)? }
-        let header = if msg_text.is_empty() { name_text } else if name_text.is_empty() { msg_text } else { "$name_text: $msg_text" }
-        let stack = if vm.has_stack_frames() { "$header\n    at line $line" } else { header }
-        vm.charge(stack.len() + 96, line)?
-        if target_obj.kind == Kind.Object {
-            if !vm.heap[target_obj.index].extensible && vm.heap[target_obj.index].property("stack").is_none() {
-                return Value {}
-            }
-            if vm.heap[target_obj.index].frozen { return Value {} }
-            vm.heap[target_obj.index].set_field("stack", string(stack))
-            if vm.heap[target_obj.index].property("stack") is .Some(at) {
-                vm.heap[target_obj.index].properties[at].enumerable = false
-            }
-        }
-        return Value {}
-    }
+    if name == "Error.captureStackTrace" { return vm.capture_stack_trace(p, args, line)? }
     if name.starts_with("Date.prototype.") {
         let op = name["Date.prototype.".len()..name.len()].clone()
         let date_val = if receiver.kind == Kind.Date { receiver.clone() }

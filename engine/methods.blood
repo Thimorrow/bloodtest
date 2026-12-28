@@ -4,20 +4,6 @@ fn same_zero(a: Value, b: Value) -> bool {
     a.same(b, false) || (a.kind == Kind.Number && b.kind == Kind.Number && a.number.is_nan() && b.number.is_nan())
 }
 
-priv fn dom_stack_enabled(limit: Value) -> bool {
-    if limit.kind == Kind.Number {
-        return !limit.number.is_nan() && limit.number > 0.0
-    }
-    if limit.kind == Kind.Boolean { return limit.truth() }
-    if limit.kind == Kind.String {
-        let s = limit.text.trim()
-        if s.is_empty() { return false }
-        let n = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return false }
-        return !n.is_nan() && n > 0.0
-    }
-    false
-}
-
 priv fn Machine.dom_text(mut vm: Machine, arg: Value, fallback: str, role: str, line: u64) -> str fails { Issue } {
     if arg.kind == Kind.Undefined { return fallback.clone() }
     if arg.kind == Kind.Symbol {
@@ -34,7 +20,7 @@ priv fn Machine.new_dom_exception(mut vm: Machine, args: Vec<Value>, line: u64) 
     let dom_name = if args.len() < 2 { "Error" } else { vm.dom_text(args[1], "Error", "name", line)? }
     let code = dom_exception_code(dom_name)
     let header = if text.is_empty() { dom_name.clone() } else { "$dom_name: $text" }
-    let stack = if dom_stack_enabled(vm.error_stack_trace_limit) { "$header\n    at line $line" } else { header }
+    let stack = vm.stack_text(header, line)
     vm.charge(4 * 96 + text.len() + dom_name.len() + stack.len(), line)?
     let details = Record {
         keys: [builtin("DOMException.prototype")],
@@ -120,6 +106,34 @@ fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line
     fail Issue { line, message: "Unsupported constructor or arguments" }
 }
 
+priv fn is_js_whitespace(c: std.text.Char) -> bool {
+    c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D || c == 0x20 ||
+        c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+priv fn js_trim(text: str, trim_left: bool, trim_right: bool) -> str {
+    let start = 0u64
+    let end = text.len()
+    if trim_left {
+        while start < end {
+            let ch = std.text.decode_char(text, start)
+            if !is_js_whitespace(ch.c) { break }
+            start += ch.len
+        }
+    }
+    if trim_right {
+        while end > start {
+            let at = end - 1
+            while at > start && (text.byte(at) & 0xC0) == 0x80 { at -= 1 }
+            let ch = std.text.decode_char(text, at)
+            if !is_js_whitespace(ch.c) { break }
+            end = at
+        }
+    }
+    text[start..end].clone()
+}
+
 priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if name == "concat" {
         vm.charge(text.len() + 1, line)?
@@ -164,9 +178,9 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
     if name == "toLocaleUpperCase" { return vm.string_locale_case(text, args, true, line)? }
     if args.is_empty() {
         vm.charge(text.len() + 1, line)?
-        if name == "trim" { return string(text.trim()) }
-        if name == "trimEnd" { return string(text.trim_end()) }
-        if name == "trimStart" { return string(text.trim_start()) }
+        if name == "trim" { return string(js_trim(text, true, true)) }
+        if name is "trimEnd" | "trimRight" { return string(js_trim(text, false, true)) }
+        if name is "trimStart" | "trimLeft" { return string(js_trim(text, true, false)) }
         if name == "toLowerCase" { return string(std.text.lower(text)) }
         if name == "toUpperCase" { return string(std.text.upper(text)) }
     }
@@ -251,10 +265,10 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
                 for arg in args { parts.push(if arg.boxed() { string(vm.to_primitive_default(p, arg, line, "string")?.display()) } else { arg.clone() }) }
                 return vm.string_method(base.text, name, parts, line)?
             }
-            if name == "replace" && args.len() == 2 && args[1].callable() {
+            if name == "replace" && args.len() == 2 && (args[1].callable() || (args[1].kind == Kind.Builtin && !host_object(args[1].text))) {
                 return vm.replace_callback(p, base, args[0], args[1], line)?
             }
-            if name == "replaceAll" && args.len() == 2 && args[1].callable() {
+            if name == "replaceAll" && args.len() == 2 && (args[1].callable() || (args[1].kind == Kind.Builtin && !host_object(args[1].text))) {
                 return vm.replace_all_callback(p, base, args[0], args[1], line)?
             }
             if name == "slice" && args.len() <= 2 &&
@@ -378,7 +392,7 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
     fail Issue { line, message: "Unsupported ${base.kind.name()} method or arguments for '$name'" }
 }
 
-priv fn row_name(template: str, row: Vec<Value>, index: u64, line: u64) -> str fails { Issue } {
+priv fn Machine.row_name(vm: Machine, template: str, row: Vec<Value>, index: u64) -> str {
     let result = ""
     let i = 0u64
     let pos = 0u64
@@ -392,8 +406,9 @@ priv fn row_name(template: str, row: Vec<Value>, index: u64, line: u64) -> str f
         if spec == '%' { result.push("%") }
         else if spec == '#' { result.push("$index") }
         else if (spec is 's' | 'd' | 'i' | 'j' | 'p') && pos < row.len() {
-            if !row[pos].primitive() { fail Issue { line, message: "Table labels only support primitive values" } }
-            if (spec == 'j' || spec == 'p') && row[pos].kind == Kind.String { result.push(std.json.encode(row[pos].text)) }
+            if !row[pos].primitive() {
+                result.push(vm.render(row[pos]))
+            } else if (spec == 'j' || spec == 'p') && row[pos].kind == Kind.String { result.push(std.json.encode(row[pos].text)) }
             else { result.push(row[pos].display()) }
             pos += 1
         } else { result.push("%"); i += 1; continue }
@@ -410,7 +425,7 @@ fn Machine.register_table(mut vm: Machine, p: Program, target: Value, args: Vec<
         let item = vm.heap[target.index].items[i].clone()
         let row: Vec<Value> = if item.kind == Kind.Array { vm.heap[item.index].items.clone() } else { [item] }
         if p.nodes[args[1].index].children.len() > row.len() + 1 { fail Issue { line, message: "Missing test.each argument" } }
-        let title = row_name(args[0].text, row, i, line)?
+        let title = vm.row_name(args[0].text, row, i)
         let label = "${vm.suite.name}$title"
         vm.charge(label.len() + 96 + 64 * row.len(), line)?
         let report_index = std.u64.MAX

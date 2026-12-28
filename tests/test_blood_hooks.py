@@ -176,8 +176,8 @@ class BloodHooks(unittest.TestCase):
 
     def test_invalid_callbacks_and_thenables_fail_closed(self):
         for setup, reason in [
-            ("beforeEach(1)", "zero-argument"),
-            ("afterEach((done) => done())", "zero-argument"),
+            ("beforeEach(1)", "needs a function"),
+            ("beforeEach((done) => done())", "not callable"),
             ("beforeAll(() => ({then: () => {}}))", "thenables"),
             ("beforeEach(() => [1].slice({}))", "Unsupported conversion"),
             ("beforeEach(() => test('late', () => {}))", "after collection"),
