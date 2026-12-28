@@ -382,6 +382,37 @@ class Wave7QuickWins(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
 
+    def test_global_vitest_helpers_empty_each_and_symbol_observable(self):
+        case = self.write("global_helpers.test.ts", """
+            describe.runIf(true)("runs", () => {
+                test.skipIf(false)("expectTypeOf global, empty each, Symbol.observable", () => {
+                    expectTypeOf(1).toBeNumber();
+                    assertType<number>(1);
+                    expect((Symbol as any).observable).toBeUndefined();
+                });
+                test.skipIf(true)("skipped", () => {
+                    throw new Error("should not run");
+                });
+                test.each([])("empty %s", () => {
+                    throw new Error("should not run");
+                });
+            });
+            describe.skipIf(true)("skipped group", () => {
+                test("never", () => { throw new Error("should not run"); });
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
 
 if __name__ == "__main__":
     unittest.main()
