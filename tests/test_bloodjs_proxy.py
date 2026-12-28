@@ -678,6 +678,40 @@ class Proxies(unittest.TestCase):
                     if failed:
                         self.assertIn("12", report["errors"][0])
 
+    def test_proxy_strict_equal_preserves_prototype_identity(self):
+        case = self.root / "proto_strict.test.js"
+        case.write_text("""
+            import {test, expect} from "vitest";
+            class Box { constructor(v) { this.v = v; } }
+            class Other { constructor(v) { this.v = v; } }
+            test("strict equal respects class and null prototypes through proxies", () => {
+                const p = new Proxy(new Box(1), {});
+                expect(p).toStrictEqual(new Box(1));
+                expect(p).not.toStrictEqual({v: 1});
+                expect(p).not.toStrictEqual(new Other(1));
+                expect({nested: p}).toStrictEqual({nested: new Box(1)});
+                expect({nested: p}).not.toStrictEqual({nested: {v: 1}});
+                const nullP = new Proxy(Object.assign(Object.create(null), {a: 1}), {});
+                expect(nullP).toStrictEqual(Object.assign(Object.create(null), {a: 1}));
+                expect(nullP).not.toStrictEqual({a: 1});
+                const spoof = new Proxy({v: 1}, { getPrototypeOf() { return Box.prototype; } });
+                expect(spoof).toStrictEqual(new Box(1));
+                expect(spoof).not.toStrictEqual({v: 1});
+                const sparse = new Proxy([1, , 3], {});
+                expect(sparse).toStrictEqual([1, , 3]);
+                expect(sparse).not.toStrictEqual([1, undefined, 3]);
+            });
+        """)
+        for binary, mode in (("bloodjs", "--test"), ("bloodtest", "--blood")):
+            with self.subTest(binary=binary):
+                proc = self.cli(ROOT / binary, mode, "--json", case, status=0)
+                report = json.loads(proc.stdout)
+                self.assertEqual(
+                    [report[k] for k in ("engine", "files", "passed", "failed", "skipped")],
+                    ["bloodjs", 1, 1, 0, 0], report,
+                )
+
+
 
 if __name__ == "__main__":
     unittest.main()

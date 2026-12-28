@@ -456,6 +456,56 @@ class NodeVM(unittest.TestCase):
             });
         """)
 
+    def test_direct_eval_retains_context_name_resolution(self):
+        self.parity("""
+            const a = vm.runInNewContext('eval("x")', {x: 42});
+            const box = {x: 10};
+            const b = vm.runInNewContext('const local = 5; eval("local + x")', box);
+            const c = vm.runInNewContext('eval("x = 99"); x', box);
+            const fn = vm.runInNewContext('eval("() => x + 1")', box);
+            const d = vm.runInNewContext('Function("return x")()', {x: 7});
+            const e = vm.runInNewContext('(() => { const inner = 1; return [Function("return x")(), Function("return typeof inner")(), Function("return this === globalThis")()]; })()', {x: 8});
+            const fbox = {x: 11};
+            const f = vm.runInNewContext('[(0, eval)("x"), (0, eval)("this === globalThis"), ((0, eval)("var y = 12"), y)]', fbox);
+            console.log(JSON.stringify([a, b, c, box.x, fn(), d, e, f, fbox.y]));
+        """)
+
+    def test_finally_completion_and_deleted_globals_match_node(self):
+        self.parity("""
+            const f1 = vm.runInNewContext("try { 39 } finally { 42 }");
+            const f2 = vm.runInNewContext("do { try { 39 } finally { 42; break; } } while (false)");
+            const f3 = vm.runInNewContext("do { try { 39 } finally { break; } } while (false)");
+            const f4 = vm.runInNewContext("let i = 0; while (i++ < 1) { try { 39 } finally { 42; continue; } }");
+            const d1 = vm.runInNewContext('[delete Array, typeof Array, "Array" in globalThis]');
+            const d2 = vm.runInNewContext('[delete globalThis.Map, typeof Map, "Map" in globalThis]');
+            const d3 = vm.runInNewContext('[delete undefined, delete NaN, delete Infinity]');
+            const d4 = vm.runInNewContext('[delete x, typeof x, "x" in this]', {x: 1});
+            const d5 = vm.runInNewContext('var v = 1; [delete v, v]', {});
+            console.log(JSON.stringify([f1, f2, f3 === undefined, f4, d1, d2, d3, d4, d5]));
+        """)
+
+    def test_prior_global_declarations_conflict_with_lexical_bindings(self):
+        self.parity("""
+            const check = (fn) => { try { return ["ok", fn()]; } catch (e) { return [e.name]; } };
+            const c1 = vm.createContext({});
+            vm.runInContext("var x = 1", c1);
+            const r1 = check(() => vm.runInContext("ran = 1; let x = 2; x", c1));
+            const c2 = vm.createContext({});
+            vm.runInContext("function f() { return 1; }", c2);
+            const r2 = check(() => vm.runInContext("let f = 2; f", c2));
+            const c3 = vm.createContext({x: 1});
+            const r3 = check(() => vm.runInContext("let x = 2; x", c3));
+            const c4 = vm.createContext({x: 1});
+            vm.runInContext("var x = 1", c4);
+            const r4 = check(() => vm.runInContext("let x = 2; x", c4));
+            const c5 = vm.createContext({});
+            vm.runInContext("var x = 1", c5);
+            const r5 = check(() => vm.runInContext("var x = 2; x", c5));
+            vm.runInThisContext("var __vm_prior_global_decl = 1");
+            const r6 = check(() => vm.runInThisContext("let __vm_prior_global_decl = 2"));
+            console.log(JSON.stringify([r1, c1.ran === undefined, r2, r3, r4, r5, r6]));
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -159,7 +159,7 @@ priv fn self_contained(nodes: Vec<Node>) -> bool {
     true
 }
 
-priv fn Machine.install_program(mut vm: Machine, p: Program, move program: Program, strict: bool, height: u64, cost: u64, line: u64) -> u64 fails { Issue } {
+priv fn Machine.install_program(mut vm: Machine, p: Program, move program: Program, strict: bool, height: u64, cost: u64, line: u64, vm_context: bool = false) -> u64 fails { Issue } {
     if !self_contained(program.nodes) { vm.snapshot_root(p, line)? }
     if vm.dynamic.vacant.is_empty() && vm.dyn_programs.len() >= vm.dynamic.scan_at {
         let _ = vm.sweep_programs()
@@ -169,7 +169,7 @@ priv fn Machine.install_program(mut vm: Machine, p: Program, move program: Progr
     // Only a function needs the tree after its first run.
     let reusable = for n in program.nodes { if n.function_node() || n.op == "class" { break true } } else { false }
     let master = if reusable { program.clone() } else { Program {} }
-    let cache = ProgCache { addresses: Vec.filled<Address>(size, Address {}) }
+    let cache = ProgCache { addresses: Vec.filled<Address>(size, Address {}), script: vm_context }
     let info = DynamicProgram { used: true, script: true, copies: 1, cost, weight: 2 + height / 4, ready: [program] }
     let files: Vec<StackFile> = [StackFile { body: size, path: "<anonymous>", strict }]
     let vacant = vm.dynamic.vacant.pop() ?? 0
@@ -596,7 +596,17 @@ priv fn Machine.check_hoisting(mut vm: Machine, p: Program, name: str, from: u64
 }
 
 // A var keeps the value of an existing binding, a function replaces it.
-priv fn Machine.hoist_binding(mut vm: Machine, scope: u64, name: str, value: Option<Value>, line: u64) fails { Issue } {
+priv fn Machine.hoist_binding(mut vm: Machine, p: Program, scope: u64, name: str, value: Option<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.node_vm.active && scope != 0 && vm.scopes[scope].parent == std.u64.MAX {
+        let object = vm.hidden_local(scope, "*context*")
+        if value is .Some(function) {
+            return vm.assign_ref(p, Reference { name: name.clone(), receiver: .Some(object) }, function, scope, line)?
+        }
+        if !vm.context_has(p, object, name, line)? {
+            return vm.assign_ref(p, Reference { name: name.clone(), receiver: .Some(object) }, Value {}, scope, line)?
+        }
+        return
+    }
     let i = vm.local_slot(scope, name)
     if scope == 0 {
         if value is .Some(function) { return vm.define_global(name, function, line)? }
@@ -632,19 +642,32 @@ fn Machine.sloppy_dynamic(vm: Machine, scope: u64) -> bool {
     prog != 0 && !vm.scopes[scope].strict && vm.dynamic.programs[prog - 1].script
 }
 
-// Its functions also see the global object in place of a missing receiver.
-fn Machine.dynamic_receiver(vm: Machine, scope: u64, receiver: Value) -> Value {
-    if receiver.nullish() && vm.sloppy_dynamic(scope) { vm.global_object() } else { receiver.clone() }
+priv fn Machine.active_context_root(vm: Machine) -> u64 {
+    if !vm.node_vm.active || vm.frames.is_empty() { return 0 }
+    let root = vm.frames[vm.frames.len() - 1].scope
+    while root < vm.scopes.len() && vm.scopes[root].parent != std.u64.MAX {
+        root = vm.scopes[root].parent
+    }
+    if root < vm.scopes.len() { root } else { 0 }
 }
 
-priv fn Machine.declare_eval(mut vm: Machine, program: Program, body: u64, scope: u64, vars: u64) fails { Issue } {
+// Its functions also see the global object in place of a missing receiver.
+fn Machine.dynamic_receiver(vm: Machine, scope: u64, receiver: Value) -> Value {
+    if receiver.nullish() && vm.sloppy_dynamic(scope) {
+        if vm.node_vm.active { return vm.vm_this(scope, receiver) }
+        return vm.global_object()
+    }
+    receiver.clone()
+}
+
+priv fn Machine.declare_eval(mut vm: Machine, program: Program, body: u64, scope: u64, vars: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     for i in program.nodes[body].children {
         let n = program.nodes[i]
         if n.op == "unpack" { vm.reserve_bindings(program, n.children[0], scope, false)? }
         else if n.op is "let" | "const" {
             vm.append_local(scope, n.text, Slot { value: Value { kind: Kind.Pending }, writable: n.op == "let" })?
-        } else if n.op == "var" { vm.hoist_binding(vars, n.text, .None, n.line)? }
-        else if n.op is "fn" | "generator_decl" { vm.hoist_binding(vars, n.text, .Some(vm.function_value(i, scope)), n.line)? }
+        } else if n.op == "var" { vm.hoist_binding(program, vars, n.text, .None, n.line)? }
+        else if n.op is "fn" | "generator_decl" { vm.hoist_binding(program, vars, n.text, .Some(vm.function_value(i, scope)), n.line)? }
     }
 }
 
@@ -657,7 +680,8 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
     vm.depth += step
     defer { vm.depth -= step }
     if text.contains(UNIT_PREFIX) { fail Issue { line, message: "Unsupported unpaired surrogate in dynamic code" } }
-    let outer = caller ?? 0
+    let ctx_root = vm.active_context_root()
+    let outer = caller ?? ctx_root
     let context = if caller.is_some() { vm.eval_context(outer, line)? } else { EvalContext {} }
     let reserved = vm.reserve_source(text.len(), line)?
     let unit = try { eval_unit(text, move context, strict, vm.large)? } catch {
@@ -667,14 +691,15 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
         },
     }
     unit.cost = vm.settle_source(reserved, text.len(), unit.program.nodes.len(), line)?
-    let vars = if unit.strict { VariableScope {} } else if caller.is_some() { vm.variable_scope(p, outer) } else { VariableScope {} }
+    let vars = if unit.strict { VariableScope {} } else if caller.is_some() { vm.variable_scope(p, outer) } else { VariableScope { scope: ctx_root } }
     if !unit.strict {
         for id in unit.program.nodes[unit.body].children {
             let n = unit.program.nodes[id]
             if n.op is "var" | "fn" | "generator_decl" { vm.check_hoisting(p, n.text, outer, vars, line)? }
         }
     }
-    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, unit.cost, line)?
+    let vm_context = (caller.is_some() && vm.node_vm.active) || ctx_root != 0
+    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, unit.cost, line, vm_context)?
     let scope = vm.enter(outer, line)?
     defer vm.finish_eval(prog, scope)
     let first = vm.locals.len()
@@ -685,7 +710,10 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
     vm.append_local(scope, variables_name(), Slot { value: number(target.to_f64()) })?
     vm.append_local(scope, completion_name(), Slot { value: Value {}, writable: true })?
     for name in unit.saved { vm.append_local(scope, name, Slot { value: Value {}, writable: true })? }
-    if caller.is_none() { vm.append_local(scope, "this", Slot { value: vm.global_object() })? }
+    if caller.is_none() {
+        let this_val = if ctx_root != 0 { vm.hidden_local(ctx_root, "this") } else { vm.global_object() }
+        vm.append_local(scope, "this", Slot { value: this_val })?
+    }
     vm.run_eval(prog, unit.body, scope, target, line)?
     vm.locals[vm.local_slot(scope, completion_name())].slot.value.clone()
 }
@@ -793,15 +821,16 @@ fn Machine.dynamic_function(mut vm: Machine, p: Program, kind: str, args: Vec<Va
         },
     }
     let cost = vm.settle_source(reserved, size, unit.program.nodes.len(), line)?
-    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, cost, line)?
+    let ctx_root = vm.active_context_root()
+    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, cost, line, ctx_root != 0)?
     let head = match kind {
         "AsyncFunction" => "async function", "GeneratorFunction" => "function*",
         "AsyncGeneratorFunction" => "async function*", _ => "function",
     }
     vm.dynamic.programs[prog - 1].function = unit.node
     vm.dynamic.programs[prog - 1].source = "$head anonymous($params\n) {\n$body\n}"
-    // Closures over the global scope, never over the caller's variables.
-    let scope = vm.enter(0, line)?
+    // Closures over the global scope (or active vm context), never over caller locals.
+    let scope = vm.enter(ctx_root, line)?
     vm.scopes[scope].prog = prog
     vm.function_value(unit.node, scope)
 }

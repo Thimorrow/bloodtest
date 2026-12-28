@@ -849,6 +849,48 @@ b"
         report = self.run_files("case.test.ts")
         self.assertEqual(self.counts(report), (2, 0, 0), report["errors"])
 
+    def test_dynamic_callback_loads_snapshots(self):
+        self.snapshot("""
+            test("saved", eval("() => expect(1).toMatchSnapshot()"));
+            test("fn", new Function("expect", "expect(2).toMatchSnapshot()").bind(null, expect));
+        """, VITEST + "exports[`saved 1`] = `1`;\n\nexports[`fn 1`] = `2`;\n")
+        report = self.run_files("case.test.ts")
+        self.assertEqual(self.counts(report), (2, 0, 0), report["errors"])
+
+    def test_empty_to_be_one_of_and_compression_buffer_copy(self):
+        self.write("review_fixes.test.ts", """
+            import { test, expect } from "vitest";
+            test("empty toBeOneOf rejects values", () => {
+                expect({ value: 123 }).not.toEqual({ value: expect.toBeOneOf([]) });
+                expect({ value: 123 }).not.toEqual({ value: expect.toBeOneOf(new Set()) });
+                expect({ value: 123 }).toEqual({ value: expect.not.toBeOneOf([]) });
+                expect({ value: 123 }).toEqual({ value: expect.toBeOneOf([123]) });
+            });
+            test("CompressionStream copies chunk bytes before write settles", async () => {
+                const cs = new CompressionStream("gzip");
+                const ds = new DecompressionStream("gzip");
+                const readable = cs.readable.pipeThrough(ds);
+                const writer = cs.writable.getWriter();
+                const chunk = new Uint8Array([104, 101, 108, 108, 111]);
+                const reader = readable.getReader();
+                const out = [];
+                const drain = (async () => {
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        out.push(...value);
+                    }
+                })();
+                await writer.write(chunk);
+                chunk.fill(88);
+                await writer.close();
+                await drain;
+                expect(new TextDecoder().decode(new Uint8Array(out))).toBe("hello");
+            });
+        """)
+        report = self.run_files("review_fixes.test.ts")
+        self.assertEqual(self.counts(report), (2, 0, 0), report["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()
