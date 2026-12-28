@@ -362,6 +362,11 @@ class Wave7QuickWins(unittest.TestCase):
                 expect(lib.set(10, 5)).toBe(15);
                 const inner = new Proxy({ a: 1 }, {});
                 expect([inner]).toEqual([{ a: 1 }]);
+                expect(Object.isFrozen(new Uint8Array(4))).toBe(false);
+                expect(Object.isExtensible(new Uint8Array(4))).toBe(true);
+                expect(Number.isNaN(Date.parse({}))).toBe(true);
+                expect(() => { const x = undefined; x.polluted = 1; }).toThrow(TypeError);
+                expect(Object.prototype.toString.polluted).toBe(undefined);
             });
         """)
         proc = subprocess.run(
