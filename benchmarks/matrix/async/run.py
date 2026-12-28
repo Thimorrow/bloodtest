@@ -42,7 +42,14 @@ UNUSED = ("xo", "tsd", "nz", "@typescript/native")
 PROJECTS = [
     ("p-limit", "4d4ec71803d8736567249c3dde06ea82795ae7c7",
      "3df0505c74c961418ebb4b9e3fa6fbfd0c01f71f4a44c1898d1c7c0db37440fb",
-     "02a0b7b18b2f8e290c1dec8666a880f489acebfd53036e0d4801ff0329c983ad", ["test.js"], []),
+     "02a0b7b18b2f8e290c1dec8666a880f489acebfd53036e0d4801ff0329c983ad", ["test.js"], [
+         ("throw on creation",
+          "validateConcurrency(concurrency);",
+          "throw new Error('broken');\n\tvalidateConcurrency(concurrency);"),
+         ("skip validation",
+          "if (!((Number.isInteger(concurrency) || concurrency === Number.POSITIVE_INFINITY) && concurrency > 0)) {",
+          "if (false && !((Number.isInteger(concurrency) || concurrency === Number.POSITIVE_INFINITY) && concurrency > 0)) {"),
+     ]),
     ("p-map", "0efc93a561d6b6953153eca1b610d3cf3488a95d",
      "aa931a1d2494f5b46aaac6e2ae5175019e2a343f98958ef7d13bcbccf95e5354",
      "6563cd8f6587f4d6124bf088f94e2a3c4a9c93f617ec6fab0eae612988c4e9fe", ["test.js"], []),
@@ -200,7 +207,8 @@ def compare(project, root, bloodtest):
             f"{nat_exit}: {'; '.join(reasons)}.")
         causes = {error.split(": ", 1)[1].splitlines()[0] for error in report["errors"]
                   if failed and ": " in error}
-        causes = {re.sub(r"^.*?(?=AssertionError|TypeError)", "", cause) for cause in causes}
+        causes = {re.sub(r"^.*?(?=AssertionError|TypeError)", "", cause).replace(str(root.parent), "<tmp>")
+                  for cause in causes}
         if causes:
             notes.append(f"Cause: {'; '.join(sorted(causes))}.")
     status = next((s for s in ("mismatch", "blocked") if s in statuses), "match")

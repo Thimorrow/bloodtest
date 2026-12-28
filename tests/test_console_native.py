@@ -98,7 +98,7 @@ class NativeConsole(unittest.TestCase):
               expect(process.versions.bloodtest).toBe(VERSION);
               expect(process.version).toBe("v" + VERSION);
               expect(version).toBe(process.version);
-              expect(process.versions.node).toBeUndefined();
+              expect(process.versions.node).toBe("24.22.2");
               expect(process.versions.icu).toBeUndefined();
               expect(() => new Console({})).toThrow(TypeError);
               expect(() => new Console({stdout:{write(){}}, stderr:{}})).toThrow(TypeError);

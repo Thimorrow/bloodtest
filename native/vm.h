@@ -97,8 +97,16 @@ static JSValueRef realm_rejection(JSContextRef ctx, JSObjectRef fn,
 static JSValueRef realm_evaluate(JSContextRef ctx, JSObjectRef fn,
                                  JSObjectRef self, size_t argc,
                                  const JSValueRef args[], JSValueRef *error) {
-  if (argc != 2 || !JSValueIsString(ctx, args[0]) || !JSValueIsString(ctx, args[1]))
+  if ((argc != 2 && argc != 3) || !JSValueIsString(ctx, args[0]) ||
+      !JSValueIsString(ctx, args[1]))
     return JSValueMakeUndefined(ctx);
+  int start_line = 1;
+  if (argc == 3 && JSValueIsNumber(ctx, args[2])) {
+    double line = JSValueToNumber(ctx, args[2], error);
+    if (*error)
+      return JSValueMakeUndefined(ctx);
+    start_line = (int)line;
+  }
   JSStringRef code = JSValueToStringCopy(ctx, args[0], error);
   if (!code)
     return JSValueMakeUndefined(ctx);
@@ -107,19 +115,37 @@ static JSValueRef realm_evaluate(JSContextRef ctx, JSObjectRef fn,
     JSStringRelease(code);
     return JSValueMakeUndefined(ctx);
   }
-  JSValueRef value = JSEvaluateScript(ctx, code, NULL, url, 1, error);
+  JSValueRef value = JSEvaluateScript(ctx, code, NULL, url, start_line, error);
   JSStringRelease(url);
   JSStringRelease(code);
   return value ? value : JSValueMakeUndefined(ctx);
 }
 
-// Returns the evaluator of a new realm whose global forwards to args[0].
+// Returns the evaluator of a new realm whose global forwards to args[0], or
+// [global, evaluate] when called with no object (vm.constants.DONT_CONTEXTIFY).
 static JSValueRef realm_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                              size_t argc, const JSValueRef args[],
                              JSValueRef *error) {
+  pthread_once(&realm_once, init_realms);
+  if (argc == 0 || JSValueIsUndefined(ctx, args[0])) {
+    JSGlobalContextRef realm =
+        JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), NULL);
+    JSObjectRef global = JSContextGetGlobalObject(realm);
+    JSGlobalContextSetUnhandledRejectionCallback(
+        realm, JSObjectMakeFunctionWithCallback(realm, NULL, realm_rejection), error);
+    JSValueRef out = JSValueMakeUndefined(ctx);
+    if (!*error) {
+      JSValueRef pair[2] = {
+          global,
+          JSObjectMakeFunctionWithCallback(realm, NULL, realm_evaluate),
+      };
+      out = JSObjectMakeArray(ctx, 2, pair, error);
+    }
+    JSGlobalContextRelease(realm);
+    return out;
+  }
   if (argc != 1 || !JSValueIsObject(ctx, args[0]))
     return JSValueMakeUndefined(ctx);
-  pthread_once(&realm_once, init_realms);
   JSGlobalContextRef realm =
       JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), realm_class);
   JSObjectRef global = JSContextGetGlobalObject(realm);

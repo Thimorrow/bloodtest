@@ -3,6 +3,33 @@ for (const name of ["dispose", "asyncDispose"])
   if (!(name in Symbol))
     Object.defineProperty(Symbol, name, { value: Symbol.for("Symbol." + name) });
 
+{
+  const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+  if (iterProto && typeof iterProto[Symbol.dispose] !== "function") {
+    Object.defineProperty(iterProto, Symbol.dispose, {
+      writable: true,
+      configurable: true,
+      value() {
+        const ret = this.return;
+        if (ret != null) ret.call(this);
+      },
+    });
+  }
+  const asyncIterProto = Object.getPrototypeOf(
+    Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())),
+  );
+  if (asyncIterProto && typeof asyncIterProto[Symbol.asyncDispose] !== "function") {
+    Object.defineProperty(asyncIterProto, Symbol.asyncDispose, {
+      writable: true,
+      configurable: true,
+      async value() {
+        const ret = this.return;
+        if (ret != null) await ret.call(this);
+      },
+    });
+  }
+}
+
 function installEncoding() {
   function lazy(name, create) {
     if (name in globalThis) return;

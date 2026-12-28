@@ -10,6 +10,8 @@ function installTimers(state) {
   // nextTick, immediates and the first timer turn for late errors, without
   // keeping the finished file alive for background intervals or timeouts.
   state.finishTimers = () => { cutoff = clock() + 1; };
+  // jest-environment-jsdom closes window on teardown, cancelling pending DOM timers.
+  state.disposeTimers = () => { timers?.clear(); };
   // The Deno sanitizer compares pending host timers at scope boundaries.
   state.timerIds = () => timers?.keys() ?? [];
   // The host drains promise jobs between ticks. Flush work scheduled by a

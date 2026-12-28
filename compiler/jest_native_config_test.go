@@ -131,3 +131,41 @@ func TestJestSnapshotSerializers(t *testing.T) {
 		}
 	}
 }
+
+func TestJestTestURLFallbackOrder(t *testing.T) {
+	root := realPath(t.TempDir())
+	file := writeProjectFile(t, root, "a.test.js", "")
+	writeProjectFile(t, root, "node_modules/jsdom/index.js", "module.exports = {};")
+	// testURL listed before testEnvironmentOptions without url must survive.
+	writeProjectFile(t, root, "jest.config.js", `module.exports = {
+		testURL: "http://example.test/from-test-url",
+		testEnvironment: "jsdom",
+		testEnvironmentOptions: { html: "<main/>" },
+	};`)
+	c, _, err := planJest(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.environment.options["url"] != "http://example.test/from-test-url" ||
+		c.environment.options["html"] != "<main/>" ||
+		!strings.Contains(c.environment.files[file], "http://example.test/from-test-url") {
+		t.Fatalf("unexpected jsdom options: %#v / %s", c.environment.options, c.environment.files[file])
+	}
+	// Explicit testEnvironmentOptions.url must win over testURL regardless of key order.
+	writeProjectFile(t, root, "jest.config.js", `module.exports = {
+		testURL: "http://fallback.test/",
+		testEnvironment: "jsdom",
+		testEnvironmentOptions: { url: "http://explicit.test/" },
+	};`)
+	c, _, err = planJest(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.environment.options["url"] != "http://explicit.test/" {
+		t.Fatalf("explicit url should win: %#v", c.environment.options)
+	}
+	writeProjectFile(t, root, "jest.config.js", `module.exports = { testURL: "" };`)
+	if _, _, err := planJest(root, nil); err == nil || !strings.Contains(err.Error(), "testURL") {
+		t.Fatalf("empty testURL should fail: %v", err)
+	}
+}

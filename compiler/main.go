@@ -340,8 +340,8 @@ func transform(path, src string) (transformed result) {
 	}
 	out := buildModule(options)
 	external := config.externalDependency(path) || config == nil && nativeJest.Load() == nil && strings.Contains(path, "/node_modules/")
-	if out.ok && external && strings.Contains(out.code, "__toESM") {
-		out, probes = externalDefaults(path, out, probes)
+	if out.ok && strings.Contains(out.code, "__toESM") {
+		out, probes = externalDefaults(path, out, probes, external)
 	}
 	out, probes = out.strict(path, probes)
 	return withProbes(out, probes)
@@ -449,6 +449,13 @@ func buildModule(options api.BuildOptions) result {
 		}
 	}
 	code := built.OutputFiles[0].Contents
+	if bytes.Contains(code, []byte(".require")) {
+		importer := ""
+		if options.Stdin != nil {
+			importer = options.Stdin.Sourcefile
+		}
+		code, imports = appendModuleRequireEdges(code, imports, importer)
+	}
 	if nativeJest.Load() != nil || mayUseJestModules(code) {
 		var err error
 		code, imports, err = lowerJestModules(code, imports, options.Stdin.Sourcefile)
