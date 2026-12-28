@@ -5,7 +5,10 @@ import subprocess
 import tempfile
 import unittest
 
-from test262 import run
+if __package__:
+    from .test262 import run
+else:
+    from test262 import run
 
 
 class Test262Harness(unittest.TestCase):

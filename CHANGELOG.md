@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Extended `--test-ids` across all eight native JavaScriptCore adapters (`vitest`, `jest`, `bun`, `node`, `mocha`, `ava`, `deno` and `rstest`) and updated the 23-project compatibility matrix to verify exact per-case IDs directly (18/23 full native match, 4 partial, 1 V8-stack-trace mismatch).
+- Added `--related`, `--changed` and `--last-failed` to select native test files by their module graph or last result, `--why` to explain the selection and `--fail-fast` to stop after the first failure.
+- Added `bloodtest doctor [path] [--json]` to diagnose project configuration and predicted engine selection without executing tests.
+- Improved standalone BloodJS ECMAScript parity on the offline Test262 sample (boxed primitives, object coercions, custom iterables, parser escapes and sloppy global assignments; 443 to 594 passes).
 - Added `test.isolate: false` for native Vitest runs, including setup files, jsdom, projects and `--test-ids`.
 - Native watch mode only checks the users of changed files, runs files saved together in one batch and prepares up to four clean environments.
 - Fixed error locations in shared VMs when another file in the group passes.

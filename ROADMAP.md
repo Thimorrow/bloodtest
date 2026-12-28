@@ -44,10 +44,10 @@ separate [failure controls](benchmarks/public/real/controls.jsonl) and
 
 ### 3. Share one test selection engine
 
-- [ ] Reuse the watch dependency graph for `--related <path>` first. Add `--why` to show the import chain and reasons for broad reruns. Include outstanding failures in watch mode.
-- [ ] Build `--changed` on the same selector. Default to staged, unstaged and untracked changes against HEAD. Test deletions, renames, globs, shared setup, configuration and package changes. If dependencies are uncertain, broaden the run and say why.
-- [ ] Add `--last-failed` using stable IDs scoped to the project and configuration. Handle renamed tests and stale state explicitly. Add `--fail-fast` and mark interrupted runs incomplete. Never reuse a cached pass.
-- [ ] Replay edits against a fresh full run as the oracle. Verify the same failures and repairs, including a change that affects two files and leaves a third untouched. Test a new process as well as a running watcher.
+- [x] Reuse the watch dependency graph for `--related <path>` first. Add `--why` to show the import chain and reasons for broad reruns. Include outstanding failures in watch mode.
+- [x] Build `--changed` on the same selector. Default to staged, unstaged and untracked changes against HEAD. Test deletions, renames, globs, shared setup, configuration and package changes. If dependencies are uncertain, broaden the run and say why.
+- [x] Add `--last-failed` scoped to the project and configuration (file-level selection; handles renamed/deleted files and stale state explicitly). Add `--fail-fast` and mark interrupted runs incomplete. Never reuse a cached pass.
+- [x] Replay edits against a fresh full run as the oracle. Verify the same failures and repairs, including a change that affects two files and leaves a third untouched. Test a new process as well as a running watcher.
 
 ### 4. Measure before optimizing
 
@@ -59,7 +59,7 @@ separate [failure controls](benchmarks/public/real/controls.jsonl) and
 ### 5. Explain results to developers and coding agents
 
 - [ ] Define a versioned JSON result shared by the CLI and integrations. Include stable IDs, actual engine, selection reasons, source locations, errors, skipped work and completion status. Keep stdout parseable and test existing consumers.
-- [ ] Build `bloodtest doctor` from the existing configuration and engine selection logic. Show supported options, incompatible setup and unknowns. Separate predictions from observed results. Never retry a failed assertion on another engine.
+- [x] Build `bloodtest doctor` from the existing configuration and engine selection logic. Show supported options, incompatible setup and unknowns. Separate predictions from observed results. Never retry a failed assertion on another engine.
 - [ ] Test an agent workflow end to end. Edit a dependency, run `--changed --json`, locate the failure, fix it, rerun `--last-failed --json` and confirm with a full run. Verify malformed configuration and interrupted runs cannot look green.
 
 ### 6. Advance BloodJS independently

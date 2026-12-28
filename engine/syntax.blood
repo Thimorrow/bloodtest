@@ -1,6 +1,11 @@
 namespace bloodjs
 
-struct Issue { line: u64, message: str, thrown: bool = false, value: Option<Value> = .None, missing_package: bool = false }
+struct Issue {
+    line: u64, message: str, thrown: bool = false, value: Option<Value> = .None, missing_package: bool = false,
+    // Set only for definite ECMAScript early errors in module code. Other
+    // rejections can be parser limitations and must not claim an error class.
+    syntax: bool = false,
+}
 
 // Decode frequent expression and statement forms once. Keep the source
 // operation for diagnostics and the two code generators.
@@ -97,6 +102,9 @@ struct Parser {
     can_await: bool = false,
     can_yield: bool = false,
     can_infer: bool = false,
+    // A loop pattern without a declaration also permits property targets,
+    // which this parser does not accept yet.
+    assigning: bool = false,
     method: str = "",
     uses_new_target: bool = false,
     private_names: Vec<PrivateNames> = [],
@@ -119,9 +127,12 @@ fn Parser.line(p: Parser) -> u64 { p.tokens[p.pos].line }
 fn Parser.error(p: Parser, message: str) -> Issue {
     Issue { line: p.line(), message: message.clone() }
 }
+fn Parser.early(p: Parser, message: str) -> Issue {
+    Issue { line: p.line(), message: message.clone(), syntax: true }
+}
 fn Parser.at(p: Parser, text: str) -> bool {
     let token = p.tokens[p.pos]
-    (token.kind == "op" || token.kind == "id") && token.text == text
+    (token.kind == "op" || (token.kind == "id" && !token.escaped)) && token.text == text
 }
 fn Parser.eat(mut p: Parser, text: str) -> bool {
     if !p.at(text) { return false }
@@ -130,6 +141,10 @@ fn Parser.eat(mut p: Parser, text: str) -> bool {
 }
 fn Parser.need(mut p: Parser, text: str) fails { Issue } {
     if !p.eat(text) { fail p.error("Expected '$text', got '${p.tokens[p.pos].text}'") }
+}
+// For punctuation that has no alternative in any JavaScript grammar.
+priv fn Parser.need_early(mut p: Parser, text: str) fails { Issue } {
+    if !p.eat(text) { fail p.early("Expected '$text', got '${p.tokens[p.pos].text}'") }
 }
 priv fn reserved(name: str) -> bool {
     for word in ["let","const","var","return","if","else","while","for","in","switch","case","class","new","this","super","yield","function","import","export","default","await","break","continue","throw","try","catch","finally","delete","void","debugger","do","with","null","true","false","typeof","instanceof","extends","enum","implements","interface","package","private","protected","public","static","arguments","eval"] {
@@ -140,7 +155,12 @@ priv fn reserved(name: str) -> bool {
 fn Parser.name(mut p: Parser, property: bool = false) -> str fails { Issue } {
     let t = p.tokens[p.pos].clone()
     if t.kind != "id" || (!property && reserved(t.text)) {
-        fail p.error("Expected identifier, got '${t.text}'")
+        let message = "Expected identifier, got '${t.text}'"
+        // TypeScript declarations, await and yield can be missing features.
+        if !property && !p.assigning && (t.kind == "private" || (t.kind == "id" && !p.typed && !(t.text is "await" | "yield"))) {
+            fail p.early(message)
+        }
+        fail p.error(message)
     }
     p.pos += 1
     t.text
@@ -292,11 +312,16 @@ priv fn Parser.binding(mut p: Parser) -> u64 fails { Issue } {
             continue
         }
         if p.eat("...") {
-            let name = p.name()?
-            if !names.insert(name.clone()) { fail p.error("Duplicate rest binding") }
-            let target = p.put("id", at, name)?
+            let target = if array && (p.at("{") || p.at("[")) { p.binding()? } else {
+                let name = p.name()?
+                p.put("id", at, name)?
+            }
+            for name in binding_names(p.nodes, target) {
+                if !names.insert(name.clone()) { fail p.error("Duplicate rest binding") }
+            }
             fields.push(p.put("rest", at, "", [target])?)
-            p.need(end)?
+            // A rest element is last and has neither a comma nor a default.
+            if p.assigning { p.need(end)? } else { p.need_early(end)? }
             break
         }
         let literal = !array && (p.tokens[p.pos].kind is "str" | "num" | "bigint")
@@ -336,7 +361,7 @@ priv fn Parser.binding(mut p: Parser) -> u64 fails { Issue } {
         if computed { fields.push(p.put("computed_field", at, "", [local, expression])?) }
         else { fields.push(p.put("field", at, key, [local])?) }
         if p.eat(end) { break }
-        p.need(",")?
+        if explicit { p.need(",")? } else { p.need_early(",")? }
     }
     p.put("binding", line, if array { "array" } else { "object" }, move fields)?
 }
@@ -375,7 +400,7 @@ priv fn Parser.parameter_list(mut p: Parser, allow_this: bool, constructor: bool
         if p.eat("...") {
             let rest = p.binding()?
             for name in binding_names(p.nodes, rest) {
-                if !names.insert(name.clone()) { fail p.error("Duplicate rest parameter") }
+                if !names.insert(name.clone()) { fail p.early("Duplicate rest parameter") }
                 p.bind_query(name)
             }
             p.annotation()?
@@ -387,7 +412,7 @@ priv fn Parser.parameter_list(mut p: Parser, allow_this: bool, constructor: bool
         let property = constructor && p.typed && p.parameter_property()?
         let param = p.binding()?
         for name in binding_names(p.nodes, param) {
-            if !names.insert(name.clone()) { fail p.error("Duplicate parameter '$name'") }
+            if !names.insert(name.clone()) { fail p.early("Duplicate parameter '$name'") }
             p.bind_query(name)
         }
         let optional = p.typed && p.eat("?")
@@ -621,7 +646,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
             }
         }
         if p.typed && p.at("<") { p.type_arguments()? }
-        if p.at("?.") { fail p.error("Optional chain cannot be a constructor target") }
+        if p.at("?.") { fail p.early("Optional chain cannot be a constructor target") }
         // A new expression without an argument list still evaluates its
         // constructor reference once and passes an empty list.
         if !p.at("(") { return p.put("construct", line, if custom { "custom" } else { "" }, [callee])? }
@@ -730,7 +755,9 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
                 let method = p.put(if asynchronous { "async_function" } else { "function" }, at, "", move args)?
                 p.nodes[method].concise_method = true
                 method
-            } else if key.kind == "id" && (key.text == "arguments" || !reserved(key.text)) { p.put("id", at, key.text)? } else { fail p.error("Expected ':'") }
+            } else if key.kind == "id" && (key.text == "arguments" || !reserved(key.text)) { p.put("id", at, key.text)? }
+                else if key.escaped && reserved(key.text) { fail p.early("Reserved word cannot be a shorthand property") }
+                else { fail p.error("Expected ':'") }
             pairs.push(p.put(if accessor.is_empty() { "pair" } else { "object_$accessor" }, at, key.text, [val])?)
             if p.eat("}") { break }
             p.need(",")?
@@ -744,7 +771,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     }
     if p.eat("++") || p.eat("--") {
         let target = p.expr(14)?
-        if !assignable(p.nodes[target]) { fail p.error("Invalid update target") }
+        if !assignable(p.nodes[target]) { fail p.early("Invalid update target") }
         return p.put("prefix_update", line, token.text, [target])?
     }
     if p.eat("~") || p.eat("!") || p.eat("-") || p.eat("+") || p.eat("typeof") || p.eat("void") || (p.can_await && p.eat("await")) {
@@ -774,7 +801,7 @@ priv fn Parser.postfix(mut p: Parser) -> u64 fails { Issue } {
             if p.at("?.") { continue }
         }
         if p.tokens[p.pos].kind is "tag_part" | "tag_end" {
-            if chain { fail p.error("Optional chains cannot be template tags") }
+            if chain { fail p.early("Optional chains cannot be template tags") }
             if p.tokens[p.pos - 1].text == ")" && !(p.nodes[lhs].grouped && (p.nodes[lhs].op is "function" | "arrow" | "sequence")) {
                 fail p.error("Tagged templates require a named tag or a function expression")
             }
@@ -815,7 +842,10 @@ priv fn Parser.postfix(mut p: Parser) -> u64 fails { Issue } {
         } else { break }
         p.nodes[lhs].optional = optional
     }
-    if !chain && assignable(p.nodes[lhs]) && p.tokens[p.pos - 1].line == p.line() && (p.at("++") || p.at("--")) {
+    if p.tokens[p.pos - 1].line == p.line() && (p.at("++") || p.at("--")) {
+        // Sloppy scripts reject a call target only when it is evaluated.
+        if !chain && p.nodes[lhs].op == "call" { return lhs }
+        if chain || !assignable(p.nodes[lhs]) { fail p.early("Expected end of statement near '${p.tokens[p.pos].text}'") }
         let op = p.tokens[p.pos].clone()
         p.pos += 1
         return p.put("postfix_update", op.line, op.text, [lhs])?
@@ -885,7 +915,7 @@ priv fn Parser.object_targets(mut p: Parser) -> u64 fails { Issue } {
                 parts.push(target)
             }
         } else {
-            if computed || key.kind != "id" || reserved(key.text) { fail p.error("Expected assignment target after property name") }
+            if computed || key.kind != "id" || reserved(key.text) { fail p.early("Expected assignment target after property name") }
             parts.push(p.put("id", at, key.text)?)
         }
         if p.eat("=") { parts.push(p.expr(1)?) }
@@ -969,7 +999,7 @@ priv fn Parser.expr(mut p: Parser, min: u64, pending: u64 = 0) -> u64 fails { Is
             if t.text != "as" || !p.eat("const") { p.annotation(true)? }
             continue
         }
-        if t.kind != "op" && !(t.kind == "id" && (t.text is "in" | "instanceof")) { break }
+        if t.kind != "op" && !(t.kind == "id" && !t.escaped && (t.text is "in" | "instanceof")) { break }
         let power = precedence(t.text)
         if power < min { break }
         p.pos += 1
@@ -983,16 +1013,16 @@ priv fn Parser.expr(mut p: Parser, min: u64, pending: u64 = 0) -> u64 fails { Is
                 for child in p.nodes[lhs].children {
                     if p.nodes[child].op != "elision" && !assignable(p.nodes[child]) { fail p.error("Invalid destructuring target") }
                 }
-            } else if !assignable(p.nodes[lhs]) { fail p.error("Invalid assignment target") }
+            } else if !assignable(p.nodes[lhs]) { fail p.early("Invalid assignment target") }
             let rhs = p.expr(1, pending)?
             lhs = p.put("assign", t.line, t.text, [lhs, rhs])?
         } else {
             if t.text == "**" && p.nodes[lhs].op == "unary" && !p.nodes[lhs].grouped {
-                fail p.error("Parentheses required around unary operand of **")
+                fail p.early("Parentheses required around unary operand of **")
             }
             let rhs = p.expr(if t.text == "**" { power } else { power + 1 })?
             if mixed_logical(p.nodes[lhs], t.text) || mixed_logical(p.nodes[rhs], t.text) {
-                fail p.error("Parentheses required when mixing ?? with && or ||")
+                fail p.early("Parentheses required when mixing ?? with && or ||")
             }
             lhs = p.put("binary", t.line, t.text, [lhs, rhs])?
         }
@@ -1362,6 +1392,16 @@ priv fn Parser.simple(mut p: Parser) -> u64 fails { Issue } {
     }
     p.put("stmt", line, "", [x])?
 }
+// Repeated functions are legal at the top of a function or script. A
+// lexical declaration of the same name is an early error everywhere.
+priv fn duplicate_declaration(nodes: Vec<Node>, body: Vec<u64>, name: str, line: u64) -> Issue {
+    let syntax = for id in body {
+        if nodes[id].op is "var" | "fn" | "generator_decl" { continue }
+        if declared_names(nodes, id).contains(name) { break true }
+    } else { false }
+    Issue { line, message: "Duplicate declaration '$name'", syntax }
+}
+
 // Lower block and loop var declarations into a shared binding plus an
 // assignment at the original execution point. A skipped branch still
 // contributes its binding. Nested functions drain only their own suffix.
@@ -1392,7 +1432,7 @@ priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, bounda
     for i in first..p.hoisted_vars.len() {
         let id = p.hoisted_vars[i]
         let decl = p.nodes[id]
-        if lexical.contains(decl.text) { fail Issue { line: decl.line, message: "Duplicate declaration '${decl.text}'" } }
+        if lexical.contains(decl.text) { fail duplicate_declaration(p.nodes, body, decl.text, decl.line) }
         if boundary && vars.insert(decl.text.clone()) { body.push(id) }
     }
     if boundary { p.hoisted_vars.truncate(first) }
@@ -1447,7 +1487,27 @@ priv fn Parser.for_declarations(mut p: Parser) -> u64 fails { Issue } {
 priv fn Parser.check_loop_vars(p: Parser, first: u64, names: Vec<str>) fails { Issue } {
     for i in first..p.hoisted_vars.len() {
         let decl = p.nodes[p.hoisted_vars[i]]
-        if names.contains(decl.text) { fail Issue { line: decl.line, message: "Duplicate declaration '${decl.text}'" } }
+        if names.contains(decl.text) { fail Issue { line: decl.line, message: "Duplicate declaration '${decl.text}'", syntax: true } }
+    }
+}
+
+// An unenclosed 'in' always belongs to a for-in head. The middle operand of
+// a conditional is the one unbracketed position that still permits it.
+priv fn Parser.check_for_init(p: Parser, start: u64, end: u64) fails { Issue } {
+    let depth = 0u64
+    let conditional = 0u64
+    for i in start..end {
+        let t = p.tokens[i]
+        if t.kind == "op" {
+            if t.text is "(" | "[" | "{" { depth += 1 }
+            else if t.text is ")" | "]" | "}" { depth -= 1 }
+            else if depth == 0 && t.text == "?" { conditional += 1 }
+            else if depth == 0 && t.text == ":" && conditional > 0 { conditional -= 1 }
+            continue
+        }
+        if depth > 0 || conditional > 0 || t.kind != "id" || t.text != "in" { continue }
+        if i > start && p.tokens[i - 1].kind == "op" && (p.tokens[i - 1].text is "." | "?.") { continue }
+        fail Issue { line: t.line, message: "Unenclosed 'in' in for initializer", syntax: true }
     }
 }
 
@@ -1476,7 +1536,7 @@ priv fn Parser.is_for_iteration(p: Parser, start: u64) -> bool {
 
 priv fn Parser.branch(mut p: Parser) -> u64 fails { Issue } {
     if p.at("function") || p.at("let") || p.at("const") || p.at("class") {
-        fail p.error("Expected a block around this declaration")
+        fail p.early("Expected a block around this declaration")
     }
     p.statement()?
 }
@@ -1512,10 +1572,10 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
             let name = p.name()?
             p.need(":")?
             for outer in p.labels {
-                if p.tokens[outer.at].text == name { fail p.error("Duplicate label") }
+                if p.tokens[outer.at].text == name { fail p.early("Duplicate label") }
             }
             for prior in ats {
-                if p.tokens[prior].text == name { fail p.error("Duplicate label") }
+                if p.tokens[prior].text == name { fail p.early("Duplicate label") }
             }
             ats.push(at)
             if p.depth + ats.len() > 96 { fail p.error("Statement nesting limit reached") }
@@ -1546,11 +1606,11 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
             let found: Option<Label> = for entry in p.labels {
                 if p.tokens[entry.at].text == name { break .Some(entry) }
             } else { .None }
-            let .Some(target_label) = found else { fail p.error("Unknown label") }
-            if is_continue && !target_label.is_loop { fail p.error("Expected a loop label for continue") }
+            let .Some(target_label) = found else { fail p.early("Unknown label") }
+            if is_continue && !target_label.is_loop { fail p.early("Expected a loop label for continue") }
             p.nodes[id].label = target_label.target
         } else if p.loops == 0 && (p.switches == 0 || is_continue) {
-            fail p.error("Loop control outside a loop")
+            fail p.early("Loop control outside a loop")
         }
         p.end()?
         return id
@@ -1597,11 +1657,11 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
             p.block()?
         } else { p.put("noop", line)? }
         let cleanup = if p.eat("finally") { p.block()? } else { p.put("noop", line)? }
-        if p.nodes[handler].op == "noop" && p.nodes[cleanup].op == "noop" { fail p.error("Missing catch or finally") }
+        if p.nodes[handler].op == "noop" && p.nodes[cleanup].op == "noop" { fail p.early("Missing catch or finally") }
         return p.put("try", line, name, [body, handler, cleanup])?
     }
     if p.eat("return") {
-        if p.functions == 0 { fail p.error("Return outside function") }
+        if p.functions == 0 { fail p.early("Return outside function") }
         let args: Vec<u64> = []
         if p.line() == line && !p.at(";") && !p.at("}") && p.tokens[p.pos].kind != "eof" { args.push(p.sequence()?) }
         p.end()?
@@ -1610,15 +1670,15 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         return p.put("return", line, "", move args)?
     }
     if p.eat("throw") {
-        if p.line() != line { fail p.error("Unexpected newline after throw") }
+        if p.line() != line { fail p.early("Unexpected newline after throw") }
         let x = p.sequence()?
         p.end()?
         return p.put("throw", line, "", [x])?
     }
     if p.eat("do") {
         let body = p.loop_body()?
-        p.need("while")?
-        p.need("(")?
+        p.need_early("while")?
+        p.need_early("(")?
         let cond = p.expr(1)?
         p.need(")")?
         // After do...while, ASI also applies before a same-line statement.
@@ -1628,7 +1688,7 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
     if p.at("if") || p.at("while") {
         let op = p.tokens[p.pos].text.clone()
         p.pos += 1
-        p.need("(")?
+        p.need_early("(")?
         let cond = p.sequence()?
         p.need(")")?
         let body = if op == "while" { p.loop_body()? } else { p.branch()? }
@@ -1638,16 +1698,19 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
     }
     if p.eat("for") {
         let awaited = p.can_await && p.eat("await")
-        p.need("(")?
+        p.need_early("(")?
+        let start = p.pos
         let declares = p.at("let") || p.at("const") || p.at("var")
         let at = if declares { p.pos + 1 } else { p.pos }
         let next = p.tokens[at]
-        let destructured = declares && (next.text == "{" || next.text == "[")
+        let destructured = next.kind == "op" && (next.text == "{" || next.text == "[")
         if (destructured && p.is_for_iteration(at)) ||
             (next.kind == "id" && p.tokens[at + 1].kind == "id" && (p.tokens[at + 1].text is "of" | "in")) {
             let kind = if declares { p.tokens[p.pos].text.clone() } else { "" }
             p.pos = at
+            let assigning = std.mem.replace(mut p.assigning, !declares)
             let target = p.binding()?
+            p.assigning = assigning
             if kind == "var" {
                 p.hoist_pattern(target, line)?
                 kind = ""
@@ -1673,6 +1736,7 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         }
         let init = if p.at("let") || p.at("const") { p.for_declarations()? } else if p.at(";") { p.put("noop", line)? } else { p.simple()? }
         p.need(";")?
+        p.check_for_init(start, p.pos - 1)?
         let cond = if p.at(";") { p.put("bool", line, "true")? } else { p.sequence()? }
         p.need(";")?
         let step = if p.at(")") { p.put("noop", line)? } else { p.simple()? }
@@ -2126,14 +2190,14 @@ priv fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
         for i in node.children {
             let item = p.nodes[i]
             for name in declared_names(p.nodes, i) {
-                if !local.insert(name.clone()) { fail Issue { line: item.line, message: "Duplicate declaration '$name'" } }
+                if !local.insert(name.clone()) { fail duplicate_declaration(p.nodes, node.children, name, item.line) }
             }
         }
     }
     for i in body {
         let item = p.nodes[i]
         for name in declared_names(p.nodes, i) {
-            if !names.insert(name.clone()) { fail Issue { line: item.line, message: "Duplicate declaration '$name'" } }
+            if !names.insert(name.clone()) { fail duplicate_declaration(p.nodes, body, name, item.line) }
         }
     }
     p.resolve_import_uses(body)?

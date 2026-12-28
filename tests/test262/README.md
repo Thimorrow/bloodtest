@@ -30,20 +30,21 @@ The sample covers 319 files in 73 areas. Default scripts run in sloppy and
 strict variants. The strict variant prepends a directive. BloodJS can differ
 from ECMAScript Script semantics, including how it treats strict mode.
 
-| Group at c7e5681 with Node 24.22.2 | Pass | Fail | Unsupported | Skip |
+| Group with Node 24.22.1 | Pass | Fail | Unsupported | Skip |
 | --- | ---: | ---: | ---: | ---: |
-| Test262 positive | 124 | 148 | 152 | 117 |
-| Parse negative | 0 | 2 | 64 | 0 |
-| Runtime negative | 0 | 6 | 0 | 0 |
-| Differential | 157 | 2 | 0 | 0 |
+| Test262 positive | 369 | 7 | 48 | 117 |
+| Parse negative | 60 | 0 | 6 | 0 |
+| Runtime negative | 6 | 0 | 0 | 0 |
+| Differential | 159 | 0 | 0 | 0 |
 
-The sample cannot estimate suite-wide conformance. For example, BloodJS
-accepts both variants of `conditional/in-condition.js`. The differential
-failures involve a destructuring hole and postfix increment under short
-circuiting. The generated matrix covers 16 operators and nine operand pairs
-each. Another 15 scripts exercise closures, control flow, receivers, strings,
-arrays, collections and other semantics. Node supplies typed result strings,
-including distinct NaN and signed zero representations for scalar numbers.
+The sample cannot estimate suite-wide conformance. Dynamic evaluation of
+strings accounts for 32 of the 54 unsupported results. The seven failures
+involve array species through a proxy, `arguments`, `await`, `yield` and `let`
+as names in sloppy or script code. The generated matrix covers 16 operators
+and nine operand pairs each. Another 15 scripts exercise closures, control
+flow, receivers, strings, arrays, collections and other semantics. Node
+supplies typed result strings, including distinct NaN and signed zero
+representations for scalar numbers.
 
 - **Pass** requires the reference outcome and successful completion with
   the expected output, or an exact negative phase and error class.
@@ -51,9 +52,11 @@ including distinct NaN and signed zero representations for scalar numbers.
   accepted invalid syntax and wrong or missing exceptions.
 - **Unsupported** covers explicit BloodJS limitations and untyped parse
   rejections. `--check` also links, so a nonzero status alone cannot establish
-  SyntaxError. Parse negatives never execute. Runtime negatives must first
-  pass `--check`, then produce the expected named error in the CLI diagnostic.
-  The CLI exposes text rather than structured exception identity.
+  SyntaxError. BloodJS names that class only for definite early errors in
+  module code, never for syntax its parser may simply lack. Parse negatives
+  never execute. Runtime negatives must first pass `--check`, then produce the
+  expected named error in the CLI diagnostic. The CLI exposes text rather than
+  structured exception identity.
 - **Skip** covers unsupported harness requirements, including extra includes,
   async flags and mixed assertion APIs. Node 24 and 26 throw Test262Error on
   the sloppy `compound-assignment/S11.13.2_A5.10_T1.js` with-binding test.

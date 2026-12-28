@@ -36,6 +36,14 @@ shareable extern service Engine {
     fn finish_cache() = "bt_finish_cache"
     fn bundle(id: u64, path: [u8]) -> i64 = "bt_bundle"
     fn quit(status: i32) = "bt_quit"
+    fn doctor(args: [u8]) -> i32 = "bt_doctor"
+    fn selection_begin(request: [u8]) -> i64 = "bt_selection_begin"
+    fn selection_graph(graph: [u8]) -> i32 = "bt_selection_graph"
+    fn selection_finish() -> i64 = "bt_selection_finish"
+    fn selection_copy(mut out: [u8]) = "bt_selection_copy"
+    fn record_failures(run: [u8]) = "bt_record_failures"
+    fn stop() = "bt_stop"
+    fn stopped() -> i32 = "bt_stopped"
 }
 
 priv fn message(id: u64, n: i64) -> str needs { Engine } {
@@ -69,10 +77,19 @@ struct Options {
     serial: bool = false,
     report_cases: bool = false,
     test_ids: bool = false,
+    related: Vec<str> = [],
+    changed: bool = false,
+    last_failed: bool = false,
+    why: bool = false,
+    fail_fast: bool = false,
     json: bool = false,
     help: bool = false,
     version: bool = false,
     error: str = "",
+}
+
+priv fn Options.selects(o: Options) -> bool {
+    o.changed || o.last_failed || !o.related.is_empty()
 }
 
 priv fn options(args: Vec<str>) -> Options {
@@ -82,6 +99,7 @@ priv fn options(args: Vec<str>) -> Options {
     let take_mode = false
     let take_vitest_project = false
     let take_framework = false
+    let take_related = false
     let paths_only = false
     for a in args {
         if take_name { o.filter = a.clone(); take_name = false }
@@ -108,6 +126,11 @@ priv fn options(args: Vec<str>) -> Options {
             o.framework = a.clone()
             take_framework = false
         }
+        else if take_related {
+            if a.is_empty() || a.starts_with("-") { o.error = "Missing argument for --related"; return o }
+            o.related.push(a.clone())
+            take_related = false
+        }
         else if paths_only { o.roots.push(a.clone()) }
         else if a == "--" { paths_only = true }
         else if a == "--pngjs" { o.pngjs = true }
@@ -125,6 +148,16 @@ priv fn options(args: Vec<str>) -> Options {
         else if a == "--json" { o.json = true }
         else if a == "--vitest-cases" { o.report_cases = true; o.json = true }
         else if a == "--test-ids" { o.test_ids = true }
+        else if a == "--changed" { o.changed = true }
+        else if a == "--last-failed" { o.last_failed = true }
+        else if a == "--why" { o.why = true }
+        else if a == "--fail-fast" { o.fail_fast = true }
+        else if a == "--related" { take_related = true }
+        else if a.starts_with("--related=") {
+            let path = a["--related=".len()..a.len()].clone()
+            if path.is_empty() { o.error = "Missing argument for --related"; return o }
+            o.related.push(path)
+        }
         else if a == "--help" || a == "-h" { o.help = true }
         else if a == "--version" || a == "-V" { o.version = true }
         else if a == "-t" || a == "--filter" { take_name = true }
@@ -173,6 +206,7 @@ priv fn options(args: Vec<str>) -> Options {
         else { o.roots.push(a.clone()) }
     }
     if take_name { o.error = "Missing argument for -t" }
+    if take_related { o.error = "Missing argument for --related"; return o }
     if o.native_only && o.project { o.error = "Choose --native or --project" }
     if o.pngjs && !o.blood { o.error = "--pngjs requires --blood" }
     if o.report_cases && !o.blood { o.error = "--vitest-cases requires --blood" }
@@ -233,6 +267,18 @@ priv fn test_ids_error(o: Options) -> str {
     if o.watch || o.stdin || o.hot || o.shared {
         return "--test-ids runs fresh isolated files once. It cannot be combined with --watch, --stdin, --hot or --no-isolate"
     }
+    ""
+}
+
+// Selection compares module graphs, which only the native loader provides.
+priv fn selection_error(o: Options) -> str {
+    if o.why && !o.selects() { return "--why requires --related, --changed or --last-failed" }
+    if !o.selects() && !o.fail_fast { return "" }
+    if o.last_failed && (o.changed || !o.related.is_empty()) { return "--last-failed cannot be combined with --related or --changed" }
+    let flag = if !o.related.is_empty() { "--related" } else if o.changed { "--changed" } else if o.last_failed { "--last-failed" } else { "--fail-fast" }
+    if !o.native_only { return "$flag requires --native, --framework or --config" }
+    if o.watch || o.stdin || o.hot { return "$flag applies to a single run. It cannot be combined with --watch, --stdin or --hot" }
+    if o.fail_fast && o.shared { return "--fail-fast stops between isolated files. It cannot be combined with --no-isolate" }
     ""
 }
 
@@ -350,6 +396,8 @@ struct Module {
     // Rebuild this factory from its ordinary source when the dependency
     // graph changes. A child can add or remove a top-level await on edit.
     linked: bool = false,
+    // Its inputs end here in the list of the file, after those of the slot before.
+    inputs_end: u64 = 0,
 }
 
 struct File {
@@ -451,6 +499,11 @@ struct Work {
     settings: str = "",
     framework: str = "",
     test_ids: bool = false,
+    // Only link the module graph. Nothing runs and no VM starts.
+    graph_only: bool = false,
+    fail_fast: bool = false,
+    // An earlier failure stopped the run before this file.
+    skipped: bool = false,
     report: Report = Report {},
     compiled: u64 = 0,
     done: bool = false,
@@ -556,7 +609,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
     // Slot 0 is the entry. Assign each dependency a stable index on first
     // encounter, including cycles. Recompile a slot if its path or stat changed.
     let id = work.file.id
-    if work.standby == 0 && (!work.mode.once() || work.hybrid) && work.rebuild { Engine.begin(id) }
+    if !work.graph_only && work.standby == 0 && (!work.mode.once() || work.hybrid) && work.rebuild { Engine.begin(id) }
     let rstest_config = work.framework == "rstest" && !work.settings.is_empty()
     let bundled = if work.mode.once() && !rstest_config { Engine.bundle(id, work.path) } else { -1 }
     if bundled >= 0 {
@@ -759,7 +812,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                 if deferred { links.insert(edge.clone(), .None) }
             }
             table.push(links)
-            modules.push(Module { path, stat, imports, compiler })
+            modules.push(Module { path, stat, imports, compiler, inputs_end: inputs.len() })
             i += 1
             // Finish the previous file's transitive imports before the
             // next setup (or the test) is allowed to replace a dependency.
@@ -786,6 +839,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
         }
         work.file = File { id, inputs, modules, links: std.json.encode(table), valid: true }
     }
+    if work.graph_only { return }
     let ids = if work.test_ids { "\"testIds\":true," } else { "" }
     let n = if rstest_config {
         let wrapped = "{$ids\"framework\":\"rstest\",\"rstest\":${work.settings},\"links\":${work.file.links}}"
@@ -822,7 +876,12 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
 }
 
 priv fn execute_chunk(_: u64, mut chunk: [Work]) needs { Engine, std.sys.Fs, std.sys.Clock } {
-    for job in mut chunk { if !job.done { execute(mut job) } }
+    for job in mut chunk {
+        if job.done { continue }
+        if job.fail_fast && Engine.stopped() != 0 { job.skipped = true; continue }
+        execute(mut job)
+        if job.fail_fast && job.report.failed > 0 { Engine.stop() }
+    }
 }
 
 // Files that share one VM. Nothing here can turn a missing result into a pass.
@@ -834,12 +893,15 @@ struct Group {
     filter: str,
     settings: str = "",
     test_ids: bool = false,
+    fail_fast: bool = false,
+    skipped: bool = false,
     reports: Vec<Report> = [],
     compiled: u64 = 0,
     bundled: bool = false,
 }
 
 priv fn execute_group(mut group: Group) needs { Engine } {
+    if group.fail_fast && Engine.stopped() != 0 { group.skipped = true; return }
     Engine.begin(group.id)
     // The line breaks mark a shared bundle, even for a single file.
     let names = "${std.text.join(group.paths, "\n")}\n"
@@ -861,6 +923,9 @@ priv fn execute_group(mut group: Group) needs { Engine } {
     while group.reports.len() < group.paths.len() {
         group.reports.push(Report { failed: 1, errors: [text.clone()] })
     }
+    if group.fail_fast {
+        for report in group.reports { if report.failed > 0 { Engine.stop() } }
+    }
 }
 
 priv fn execute_groups(_: u64, mut chunk: [Group]) needs { Engine } {
@@ -874,7 +939,7 @@ priv fn group_jobs(jobs: Vec<Work>, members: Vec<u64>, count: u64, mut groups: V
     let left = 0u64
     for i in members {
         if left == 0 {
-            groups.push(Group { id: jobs[i].file.id, paths: [], jobs: [], filter: jobs[i].filter.clone(), settings: jobs[i].settings.clone(), test_ids: jobs[i].test_ids })
+            groups.push(Group { id: jobs[i].file.id, paths: [], jobs: [], filter: jobs[i].filter.clone(), settings: jobs[i].settings.clone(), test_ids: jobs[i].test_ids, fail_fast: jobs[i].fail_fast })
             left = size
         }
         let at = groups.len() - 1
@@ -904,6 +969,10 @@ priv fn share(mut jobs: Vec<Work>, serial: bool, separate: Vec<str>) needs { Eng
         else { execute_groups(0, mut groups) }
         let smaller: Vec<Group> = []
         for group in groups {
+            if group.skipped {
+                for i in group.jobs { jobs[i].skipped = true; jobs[i].done = true }
+                continue
+            }
             if !group.bundled {
                 if round < 3 && group.jobs.len() > 1 { group_jobs(jobs, group.jobs, 2, mut smaller) }
                 continue
@@ -929,6 +998,22 @@ struct TestResult {
     status: str,
 }
 
+// Why a test file was selected. Without a file, it applies to all of them.
+// See selectionReason in compiler/selection.go.
+@derive(std.Json)
+struct Reason {
+    @std.Json(omit_empty)
+    file: str = "",
+    @std.Json(omit_empty)
+    project: str = "",
+    kind: str,
+    @std.Json(omit_empty)
+    path: str = "",
+    @std.Json(omit_empty)
+    chain: Vec<str> = [],
+    message: str,
+}
+
 @derive(std.Json)
 struct Summary {
     engine: str = "blood",
@@ -948,6 +1033,20 @@ struct Summary {
     logs: Vec<str> = [],
     @std.Json(omit_empty)
     tests: Option<Vec<TestResult>> = .None,
+    @std.Json(omit_empty)
+    selection_reasons: Option<Vec<Reason>> = .None,
+    // Set if --fail-fast left selected files without a result.
+    @std.Json(omit_empty)
+    incomplete: Option<bool> = .None,
+    @std.Json(omit_empty)
+    not_run_files: Option<u64> = .None,
+}
+
+priv fn Reason.line(reason: Reason) -> str {
+    let place = if reason.project.is_empty() { "" } else { "[${reason.project}] " }
+    let file = if reason.file.is_empty() { "all files" } else { "$place${reason.file}" }
+    let chain = if reason.chain.len() > 1 { " (${std.text.join(reason.chain, " -> ")})" } else { "" }
+    "WHY $file: ${reason.message}$chain"
 }
 
 priv fn finish(mut total: Summary, json: bool, start: u64, pending_only: bool = false) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -955,17 +1054,25 @@ priv fn finish(mut total: Summary, json: bool, start: u64, pending_only: bool = 
         total.errors.push("No runnable tests matched")
         total.failed = 1
     }
+    report(mut total, json, start)?
+}
+
+priv fn report(mut total: Summary, json: bool, start: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     total.elapsed_us = (std.perf.now_ns() - start) / 1000
     if json {
         std.sys.Stdio.write_out("${std.json.encode(total)}\n")?
     } else {
+        if total.selection_reasons is .Some(reasons) {
+            for reason in reasons { std.sys.Stdio.write_out("${reason.line()}\n")? }
+        }
         for line in total.logs { std.sys.Stdio.write_out("$line\n")? }
         for line in total.errors { std.sys.Stdio.eprintln("FAIL $line") }
         for path in total.bloodjs_files { std.sys.Stdio.write_out("BloodJS  $path\n")? }
         for path in total.jsc_files { std.sys.Stdio.write_out("JavaScriptCore  $path\n")? }
         std.sys.Stdio.write_out("${total.engine} · ${total.passed} passed, ${total.failed} failed, ${total.skipped} skipped | ${total.files} files, ${total.unchanged_files} unchanged, ${total.rebuilt} rebuilt | ${total.elapsed_us} µs\n")?
     }
-    if total.failed == 0 { 0 } else { 1 }
+    if total.not_run_files is .Some(count) && !json { std.sys.Stdio.eprintln("INCOMPLETE $count selected files did not run after the first failure") }
+    if total.failed == 0 && total.incomplete.is_none() { 0 } else { 1 }
 }
 
 priv fn clear_files(mut files: Map<str, File>) needs { Engine } {
@@ -989,6 +1096,162 @@ struct Session {
     reindex: bool = true,
     // The end of the last full scan.
     scanned: u64 = 0,
+    // What the files of a single run have shown, for --last-failed.
+    outcomes: Vec<Outcome> = [],
+}
+
+@derive(std.Json)
+struct TestFile {
+    file: str,
+    project: str,
+}
+
+@derive(std.Json)
+struct Outcome {
+    file: str,
+    project: str,
+    failed: bool,
+    // The titles of the failed tests, if --test-ids lists them.
+    tests: Vec<Vec<str>> = [],
+}
+
+// See selectionResult in compiler/selection.go.
+@derive(std.Json)
+struct Chosen {
+    error: str = "",
+    graphs: bool = false,
+    missing: bool = false,
+    selected: Vec<u64> = [],
+    broad: bool = false,
+    reasons: Vec<Reason> = [],
+}
+
+@derive(std.Json)
+struct GraphModule {
+    path: str,
+    inputs: Vec<str> = [],
+    globs: Vec<str> = [],
+    targets: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct Graph {
+    index: u64,
+    error: str = "",
+    modules: Vec<GraphModule> = [],
+}
+
+struct Probe {
+    index: u64,
+    // A changed path no longer exists, so lookups that failed matter as well.
+    missing: bool,
+    sent: bool = false,
+    work: Work,
+}
+
+// The same graph that watch mode uses to invalidate this file.
+priv fn module_graph(work: Work, index: u64, missing: bool) -> str {
+    let graph = Graph { index }
+    let links = "[]"
+    if work.file.valid {
+        links = work.file.links.clone()
+        let at = 0u64
+        for m in work.file.modules {
+            let node = GraphModule { path: m.path.clone() }
+            while at < m.inputs_end {
+                let input = work.file.inputs[at].clone()
+                at += 1
+                if input.glob {
+                    // The directories only wake a watcher.
+                    if !input.resolved.is_empty() { node.globs.push(input.resolved) }
+                } else if !input.package_name.is_empty() {
+                    if missing { node.targets.push(if input.resolved.is_empty() { input.package_name.clone() } else { input.resolved.clone() }) }
+                    if !input.resolved.is_empty() { node.inputs.push(input.resolved) }
+                } else if input.path != m.path && (missing || eligible(input.stat)) { node.inputs.push(input.path) }
+            }
+            graph.modules.push(node)
+        }
+    } else {
+        graph.error = if work.report.errors.is_empty() { "the module graph is incomplete" } else { work.report.errors[0].clone() }
+    }
+    let text = std.json.encode(graph)
+    "{\"links\":$links,${text[1..text.len()]}"
+}
+
+priv fn probe_chunk(_: u64, mut chunk: [Probe]) needs { Engine, std.sys.Fs, std.sys.Clock } {
+    for probe in mut chunk {
+        execute(mut probe.work)
+        probe.sent = Engine.selection_graph(module_graph(probe.work, probe.index, probe.missing)) != 0
+        // Large suites would otherwise hold every compiled graph at once.
+        let id = probe.work.file.id
+        Engine.trim(id, 0)
+        probe.work.file = File { id }
+    }
+}
+
+priv fn selection_reply(n: i64) -> Chosen needs { Engine } {
+    let bytes = Vec.filled<u8>(n.to_u64(), 0)
+    Engine.selection_copy(mut bytes)
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => return Chosen { error: "Invalid UTF-8 in the test selection" },
+    }
+    try { std.json.decode<Chosen>(text)? } catch {
+        std.json.Bad { .. } => Chosen { error: "Invalid test selection" },
+    }
+}
+
+// Keep only the files that --related, --changed or --last-failed ask for. The
+// graphs are discarded, so the selected files run exactly as in a full run.
+priv fn choose(o: Options, config: Plan, tests: Vec<TestFile>, mut projects: Vec<ConfigProject>, mut total: Summary) needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let request = "{\"options\":${std.json.encode(o)},\"tests\":${std.json.encode(tests)},\"inputs\":${std.json.encode(config.inputs)},\"volatile\":${config.volatile}}"
+    let chosen = selection_reply(Engine.selection_begin(request))
+    if chosen.graphs {
+        let index = 0u64
+        let complete = true
+        for project in projects {
+            if project.id != 0 { Engine.select_vitest(project.id) }
+            let probes: Vec<Probe> = []
+            for path in project.files {
+                let work = Work { path: path.clone(), file: File { id: Engine.create() }, rebuild: true, mode: RunMode.Fresh, filter: "", settings: project.settings.clone(), framework: o.framework.clone(), graph_only: true }
+                probes.push(Probe { index, missing: chosen.missing, work })
+                index += 1
+            }
+            if !probes.is_empty() { std.tasks.par_for_chunks_mut(mut probes, 1, probe_chunk) }
+            for probe in probes {
+                complete = complete && probe.sent
+                Engine.destroy(probe.work.file.id)
+            }
+        }
+        chosen = if complete { selection_reply(Engine.selection_finish()) } else { Chosen { error: "Cannot read the module graphs of all tests" } }
+    }
+    if !chosen.error.is_empty() {
+        total.failed = 1
+        total.errors.push(chosen.error.clone())
+        return
+    }
+    if chosen.broad {
+        for reason in chosen.reasons {
+            if reason.file.is_empty() { std.sys.Stdio.eprintln("Running all ${tests.len()} files: ${reason.message}") }
+        }
+    }
+    if o.why { total.selection_reasons = .Some(chosen.reasons.clone()) }
+    if !o.last_failed { total.unchanged_files = tests.len() - chosen.selected.len() }
+    // Both lists are in execution order.
+    let index = 0u64
+    let next = 0u64
+    let kept: Vec<ConfigProject> = []
+    for project in projects {
+        let files: Vec<str> = []
+        for path in project.files {
+            if next < chosen.selected.len() && chosen.selected[next] == index { files.push(path.clone()); next += 1 }
+            index += 1
+        }
+        if files.is_empty() { continue }
+        let part = project.clone()
+        part.files = files
+        kept.push(part)
+    }
+    projects = kept
 }
 
 // What a batch has to look at.
@@ -1109,9 +1372,20 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         session.projects = [ConfigProject { files: paths, settings, serial, shared: session.config.shared, separate: session.config.separate.clone() }]
     }
     let projects = session.projects.clone()
+    let tests: Vec<TestFile> = []
+    if once && !o.hybrid {
+        for project in projects { for path in project.files { tests.push(TestFile { file: path.clone(), project: project.name.clone() }) } }
+    }
+    if o.selects() && !tests.is_empty() { choose(o, session.config, tests, mut projects, mut total) }
     let count = 0u64
     for project in projects { count += project.files.len() }
-    if first != 0 && count == 0 { Engine.destroy(first) }
+    if first != 0 && (count == 0 || total.failed > 0) { Engine.destroy(first) }
+    if total.failed > 0 { return finish(mut total, o.json, start)? }
+    if count == 0 && !tests.is_empty() {
+        // Not the same as finding no tests at all, which is a failure.
+        total.logs.push("No test files are affected")
+        return report(mut total, o.json, start)?
+    }
     let mode = if once {
         if count == 1 { RunMode.Single } else { RunMode.Batch }
     } else if o.hot { RunMode.Hot } else { RunMode.Fresh }
@@ -1147,7 +1421,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             }
             let rebuild = modified || !file.valid
             if rebuild { total.rebuilt += 1 }
-            jobs.push(Work { path: path.clone(), watch: o.watch, hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids })
+            jobs.push(Work { path: path.clone(), watch: o.watch, hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
         }
         selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, jobs })
     }
@@ -1164,6 +1438,9 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     for selection in move selections {
         if selection.jobs.is_empty() { continue }
         pending_only = run_selection(o, mut session, mut total, selection)
+    }
+    if !tests.is_empty() {
+        Engine.record_failures("{\"options\":${std.json.encode(o)},\"tests\":${std.json.encode(tests)},\"results\":${std.json.encode(session.outcomes)}}")
     }
     finish(mut total, o.json, start, pending_only)?
 }
@@ -1260,6 +1537,14 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
             if job.interpreted { total.bloodjs_files.push(path.clone()) }
             else { total.jsc_files.push(path.clone()) }
         }
+        if job.skipped {
+            total.files -= 1
+            total.rebuilt -= 1
+            total.not_run_files = .Some((total.not_run_files ?? 0) + 1)
+            total.incomplete = .Some(true)
+            session.files.insert(project_key(id, path), job.file)
+            continue
+        }
         let r = move job.report
         if o.test_ids { add_test_ids(mut total, mut r, path, selection.name) }
         pending_only = pending_only && if node_run { r.node_pending } else { r.mocha_pending }
@@ -1271,6 +1556,11 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
         total.compiled += job.compiled
         let file = move job.file
         file.failed = r.failed > 0
+        if once {
+            let failed: Vec<Vec<str>> = []
+            for i in 0..r.statuses.len() { if r.statuses[i] == "failed" && i < r.titles.len() { failed.push(r.titles[i].clone()) } }
+            session.outcomes.push(Outcome { file: path.clone(), project: selection.name.clone(), failed: file.failed, tests: failed })
+        }
         if !once { let _ = session.updated.insert(file.id) }
         session.files.insert(project_key(id, path), file)
     }
@@ -1369,15 +1659,22 @@ priv fn watch_next(w: u64, mut session: Session, last: Wake, configured: bool) -
 }
 
 priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
-    let o = options(std.os.args())
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "doctor" {
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        return Engine.doctor(std.json.encode(rest)).to_u8()
+    }
+    let o = options(args)
     if o.error.is_empty() { o.error = test_ids_error(o) }
+    if o.error.is_empty() { o.error = selection_error(o) }
     if !o.error.is_empty() { std.sys.Stdio.eprintln(o.error); return 2 }
     if o.version {
         std.sys.Stdio.write_out("bloodtest 0.1.0\n")?
         return 0
     }
     if o.help {
-        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the experimental BloodJS interpreter (supports --framework bun or mocha)\n  --pngjs        Use the built-in RGBA8 PNG reader with --blood\n  --large        Raise interpreter limits for trusted tests with --blood\n  --hybrid       Choose BloodJS or JavaScriptCore before running each file\n  --native       Only use Blood and JavaScriptCore\n  --framework NAME  Select native globals for mocha, jest, deno, rstest or bun\n  --project      Use the configured project runner\n  --framework vitest  Use native Vite discovery with or without a configuration\n  --vitest-project NAME  Select native Vitest projects by name (repeatable, * and ! supported)\n  --mode NAME    Choose the Vite environment mode (default: test)\n  --rstest-config PATH  Apply a static Rstest configuration in isolated JavaScriptCore VMs\n  --config PATH  Apply a Vitest or Vite configuration with JavaScriptCore\n  -t, --filter   Select test names containing the given text\n  --vitest-cases Emit individual Vitest titles and outcomes with --blood\n  --test-ids     List each Jest or Vitest test with --native --json\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
+        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the experimental BloodJS interpreter (supports --framework bun or mocha)\n  --pngjs        Use the built-in RGBA8 PNG reader with --blood\n  --large        Raise interpreter limits for trusted tests with --blood\n  --hybrid       Choose BloodJS or JavaScriptCore before running each file\n  --native       Only use Blood and JavaScriptCore\n  --framework NAME  Select native globals for mocha, jest, deno, rstest or bun\n  --project      Use the configured project runner\n  --framework vitest  Use native Vite discovery with or without a configuration\n  --vitest-project NAME  Select native Vitest projects by name (repeatable, * and ! supported)\n  --mode NAME    Choose the Vite environment mode (default: test)\n  --rstest-config PATH  Apply a static Rstest configuration in isolated JavaScriptCore VMs\n  --config PATH  Apply a Vitest or Vite configuration with JavaScriptCore\n  -t, --filter   Select test names containing the given text\n  --vitest-cases Emit individual Vitest titles and outcomes with --blood\n  --test-ids     List each Jest or Vitest test with --native --json\n  --related PATH Run the native test files that depend on a file or directory (repeatable)\n  --changed      Run the native test files affected by uncommitted Git changes\n  --last-failed  Run the native test files that failed in their last run\n  --why          Explain each selected file, also as selection_reasons with --json\n  --fail-fast    Start no further native files after the first failure\n  --json         Print machine-readable results\n  --serial       Run native files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
         return 0
     }
     if o.blood {
@@ -1494,6 +1791,87 @@ test "individual results require fresh native JSON runs" {
     }
     assert !test_ids_error(options(["--test-ids", "--json"])).is_empty()
     assert !test_ids_error(options(["--test-ids", "--native"])).is_empty()
+}
+
+test "selection flags need one native run and a selector to explain" {
+    let accepted: Vec<Vec<str>> = [
+        ["--native", "--related", "src/a.ts", "--related=src/b.ts", "--why"],
+        ["--native", "--related", "src/a.ts", "--changed", "--fail-fast"],
+        ["--framework=jest", "--changed", "--json"],
+        ["--config=vitest.config.ts", "--last-failed", "--why"],
+        ["--native", "--no-isolate", "--changed"],
+        ["--json"],
+    ]
+    for args in accepted {
+        let o = options(args)
+        assert o.error.is_empty() && selection_error(o).is_empty()
+    }
+    let o = options(["--native", "--related", "src/a.ts", "--related=src/b.ts", "tests"])
+    assert o.selects() && o.related.len() == 2 && o.related[1] == "src/b.ts" && o.roots.len() == 1
+    let rejected: Vec<Vec<str>> = [
+        ["--native", "--why"],
+        ["--native", "--why", "--fail-fast"],
+        ["--changed"],
+        ["--project", "--related", "a.ts"],
+        ["--hybrid", "--last-failed"],
+        ["--blood", "--fail-fast"],
+        ["--native", "--last-failed", "--changed"],
+        ["--native", "--last-failed", "--related", "a.ts"],
+        ["--native", "--changed", "--watch"],
+        ["--native", "--related", "a.ts", "--stdin"],
+        ["--native", "--last-failed", "--hot"],
+        ["--native", "--fail-fast", "--watch"],
+        ["--native", "--fail-fast", "--no-isolate"],
+    ]
+    for args in rejected { assert !selection_error(options(args)).is_empty() }
+    let unfinished: Vec<Vec<str>> = [["--native", "--related"], ["--native", "--related="], ["--related", "--native"], ["--related", ""]]
+    for args in unfinished {
+        assert options(args).error == "Missing argument for --related"
+    }
+}
+
+test "module graphs keep the inputs of each module apart" {
+    let used: Option<std.sys.Stat> = provide { std.sys.MemFs } {
+        std.sys.write_text("a", "")?
+        metadata("a")
+    }
+    let inputs: Vec<Input> = [
+        Input { path: "/t.test.ts", stat: used },
+        Input { path: "/lib", stat: .None, candidate: true },
+        Input { path: "/lib.ts", stat: used, candidate: true },
+        Input { path: "/lib.ts", stat: used },
+        Input { path: "/locales", stat: used, glob: true },
+        Input { path: "/lib.ts", stat: used, glob: true, resolved: "{}" },
+        Input { path: "/", stat: .None, package_name: "pkg", resolved: "/node_modules/pkg/index.js" },
+        Input { path: "/", stat: .None, package_name: "gone" },
+    ]
+    let modules: Vec<Module> = [
+        Module { path: "/t.test.ts", stat: used, imports: ["./lib"], inputs_end: 3 },
+        Module { path: "/lib.ts", stat: used, imports: ["pkg"], inputs_end: 8 },
+    ]
+    let work = Work { path: "/t.test.ts", file: File { id: 0, inputs, modules, links: "[{\"./lib\":1},{}]", valid: true }, rebuild: true, mode: RunMode.Fresh, filter: "" }
+    let graph = std.json.decode<Graph>(module_graph(work, 4, false))?
+    assert graph.index == 4 && graph.error.is_empty() && graph.modules.len() == 2
+    assert graph.modules[0].inputs == ["/lib.ts"]
+    assert graph.modules[1].inputs == ["/node_modules/pkg/index.js"] && graph.modules[1].globs == ["{}"]
+    assert graph.modules[1].targets.is_empty()
+    // A deleted file can be behind any lookup that fails now.
+    graph = std.json.decode<Graph>(module_graph(work, 4, true))?
+    assert graph.modules[0].inputs == ["/lib", "/lib.ts"]
+    assert graph.modules[1].targets == ["/node_modules/pkg/index.js", "gone"]
+    work.file = File { id: 0 }
+    work.report = Report { failed: 1, errors: ["Cannot resolve ./lib"] }
+    graph = std.json.decode<Graph>(module_graph(work, 4, false))?
+    assert graph.modules.is_empty() && graph.error == "Cannot resolve ./lib"
+}
+
+test "reports only mention selection and interruption when they apply" {
+    let plain = std.json.encode(Summary {})
+    assert !plain.contains("selection_reasons") && !plain.contains("incomplete") && !plain.contains("not_run_files")
+    let reason = Reason { file: "/a.test.ts", kind: "import", path: "/b.ts", chain: ["/a.test.ts", "/b.ts"], message: "imports /b.ts" }
+    assert reason.line() == "WHY /a.test.ts: imports /b.ts (/a.test.ts -> /b.ts)"
+    let stopped = std.json.encode(Summary { failed: 1, incomplete: .Some(true), not_run_files: .Some(2), selection_reasons: .Some([reason]) })
+    assert stopped.contains("\"incomplete\":true") && stopped.contains("\"not_run_files\":2") && stopped.contains("\"kind\":\"import\"")
 }
 
 test "the pool prefers the latest VM that had time to boot" {

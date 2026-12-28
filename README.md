@@ -96,6 +96,28 @@ isolated run. Watch, stdin, shared globals and other engines are unsupported.
 For configured projects, combine `--json --test-ids` with `--framework NAME`,
 `--config PATH` or `--rstest-config PATH`.
 
+### Run only the affected or failed files
+
+```sh
+bloodtest --native --related src/math.ts --why
+bloodtest --framework vitest --changed --json
+bloodtest --native --last-failed --fail-fast
+```
+
+These flags work for single native runs with `--native`, `--framework` or `--config`. They choose whole test files and run them exactly as a full run would.
+
+- `--related PATH` selects the tests that depend on a file or directory, directly or through other imports and setup files. Repeat it for several paths.
+- `--changed` does the same for staged, unstaged and untracked changes against `HEAD`. A clean tree selects nothing and succeeds.
+- `--last-failed` selects the files that failed in their last native run in this directory with this configuration. A file leaves the list once it passes without `-t`. If nothing is recorded, or a failed file was renamed or deleted, everything runs.
+- `--fail-fast` starts no further files after the first failure. If files were left out, the report has `"incomplete": true` and their number as `not_run_files`. Files that share an environment through `test.isolate: false` stop as a group.
+- `--why` explains each selected file with its import chain. With `--json` the reasons are listed under `selection_reasons`, each with a `kind`, a `message` and usually a `file`, `path` and `chain`. A reason without a `file` applies to all files.
+
+Every file runs if a configuration file, package manifest or lockfile changed, if configured plugins can read any file, or if no test is known to use a changed file. The reason is printed to stderr. Tests that import `fs` or load computed module names in project code always run, because their dependencies are only known at run time. Selection cannot see files ignored by Git, or project files that only an installed package reads. Run the full suite before relying on the result.
+
+### Diagnose a project
+
+Run `bloodtest doctor [path]` (or add `--json` for `"schema_version": 1` output) to inspect a project's configuration, discovered test files and predicted engine selection without running any tests. Output separates observed facts (config files, syntax errors, test commands) from predictions (supported options, incompatible setup, unknowns and recommended command). Malformed configurations exit nonzero.
+
 ### Vitest configuration in the native runner
 
 Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment unless the configuration sets [`test.isolate: false`](docs/vitest.md#configuration-and-discovery). The report shows `"engine":"blood"`. No Node or Vitest process is started.
@@ -166,7 +188,7 @@ The project adapters use each framework's own discovery and configuration. With 
 
 ## Compile cache
 
-A single native run stores compiled scripts in the user cache directory, such as `~/Library/Caches/bloodtest`. Related tests can share a compiled script. Each file still runs in a fresh JavaScript environment by default. Editing one input can recompile the group. Before every use Bloodtest checks the source files, directories and package manifests the script depends on. Test results are never cached. Set `BLOODTEST_NO_CACHE=1` to turn the cache off. You can delete the directory at any time.
+A single native run stores compiled scripts in the user cache directory, such as `~/Library/Caches/bloodtest`. Related tests can share a compiled script. Each file still runs in a fresh JavaScript environment by default. Editing one input can recompile the group. Before every use Bloodtest checks the source files, directories and package manifests the script depends on. Passing results are never stored. For `--last-failed` the directory also holds the paths of failed test files, and their test names with `--test-ids`, until they pass. Set `BLOODTEST_NO_CACHE=1` to turn both off. You can delete the directory at any time.
 
 ## Development
 
