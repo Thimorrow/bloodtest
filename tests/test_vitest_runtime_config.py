@@ -114,6 +114,24 @@ class RuntimeConfig(Project):
         self.write("src/alpha.ts", 'export const alpha = "broken";')
         self.assertIn("[unit]", " ".join(self.check(failed=2)["errors"]))
 
+    def test_machine_facts_and_guarded_scripts(self):
+        self.write("script.mjs", """
+            export const value = 1;
+            if (import.meta.main) throw Error("must only run as a script");
+        """)
+        self.write("setup.ts", 'import { value } from "./script.mjs"; export default ({ provide }) => provide("value", value);')
+        self.write("vitest.config.ts", """
+            import { loadavg } from "node:os";
+            const busy = loadavg().every((load) => load >= 0);
+            export default { test: { globalSetup: "./setup.ts", ...(busy ? { env: { BUSY: "yes" } } : {}) } };
+        """)
+        self.write("a.test.ts", """
+            import { expect, inject, test } from "vitest";
+            import { value } from "./script.mjs";
+            test("values", () => expect([process.env.BUSY, inject("value"), value, import.meta.main]).toEqual(["yes", 1, 1, false]));
+        """)
+        self.check(passed=1)
+
     def test_forms_of_an_export(self):
         self.values("test", "2")
         self.write("extra.mjs", 'export const env = (mode) => ({ A: mode, B: "2" });')

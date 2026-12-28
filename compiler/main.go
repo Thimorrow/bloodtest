@@ -279,6 +279,7 @@ func transform(path, src string) (transformed result) {
 			c.meta(path, define)
 		} else if vitest.Load() != nil {
 			define["import.meta.vitest"] = "globalThis." + sourceGlobal(path)
+			define["import.meta.main"] = "false" // Scripts often guard their entry with it.
 		} else {
 			// Resolve Bun's aliases in the requesting VM, not in the shared
 			// compile cache. Non-Bun modules see no Bun-only values.

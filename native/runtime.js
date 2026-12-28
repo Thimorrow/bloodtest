@@ -2532,7 +2532,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         exposeEnv({ ...settings.env });
       }
       runHostPhase ??= createHost({
-        builtin: (name) => (modules[name] ??= framework(name)),
+        builtin: nodeModule,
         request: configRequest, clone: structuredClone,
         fileURLToPath: (url) => urlModule().fileURLToPath(url),
         pathToFileURL: (path) => urlModule().pathToFileURL(path),
