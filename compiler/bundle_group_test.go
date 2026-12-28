@@ -162,15 +162,138 @@ func TestGroupLeavesOutHostGlobals(t *testing.T) {
 	}
 }
 
-func TestGroupWithAsyncHooksUsesIndependentScripts(t *testing.T) {
+func TestGroupWithAsyncHooksIsLowered(t *testing.T) {
 	files := groupProject(t, 20, 1)
 	writeFixture(t, filepath.Join(filepath.Dir(files[0]), "../lib.ts"),
-		`import {AsyncLocalStorage} from "node:async_hooks"; export const n = new AsyncLocalStorage()`)
+		`import {AsyncLocalStorage} from "node:async_hooks"; export const n = new AsyncLocalStorage(); (async () => { await 0 })()`)
+	time.Sleep(35 * time.Millisecond)
 	got, _ := runBatch(files)
 	for _, path := range files {
-		if b := got[path]; b == nil || b.selector != 0 || !b.asyncHooks {
-			t.Fatalf("expected an independent lowered script for %q", path)
+		if b := got[path]; b == nil || b.selector == 0 || !b.asyncHooks || strings.Contains(string(b.code), "await 0") {
+			t.Fatalf("expected a lowered group for %q", path)
 		}
+	}
+	if blobs := cacheBlobs(t); blobs != 2 {
+		t.Errorf("stored %d scripts", blobs)
+	}
+	got, compiled := runBatch(files)
+	if compiled != 0 || !got[files[0]].asyncHooks {
+		t.Errorf("recompiled %d modules, or lost the context mode", compiled)
+	}
+}
+
+// Whether a file is lowered must not depend on the files it is grouped with,
+// however the graph spells its use of async_hooks.
+func TestGroupLowersOnlyWhatIndependentScriptsLower(t *testing.T) {
+	sources := map[string]string{
+		"bare":     `import "node:async_hooks";`,
+		"unused":   `import {AsyncLocalStorage} from "node:async_hooks";`,
+		"used":     `import {AsyncLocalStorage} from "async_hooks"; export const s = new AsyncLocalStorage();`,
+		"reexport": `export {AsyncLocalStorage} from "node:async_hooks";`,
+		"star":     `export * from "node:async_hooks";`,
+		"cjs":      `const h = require("node:async_hooks"); exports.s = () => new h.AsyncLocalStorage();`,
+		"lazycjs":  `exports.s = () => require("node:async_hooks");`,
+		"shaken":   `export function s() { return require("node:async_hooks") }`,
+		"kept":     `export function s() { return require("node:async_hooks") } s();`,
+		"partial":  `import {AsyncLocalStorage} from "node:async_hooks"; export function s() { return new AsyncLocalStorage() }`,
+		"pure":     `import {AsyncLocalStorage as A} from "node:async_hooks"; export const s = () => A; export const other = 1;`,
+		"local":    `import {unused} from "./through"; export const s = 1;`,
+		"through":  `export * from "./through";`,
+		"typeonly": `import type {AsyncLocalStorage} from "node:async_hooks"; export let s: AsyncLocalStorage<number>;`,
+		"dead":     `if (false) require("node:async_hooks"); export const s = 1;`,
+		"none":     `export const s = "node:async_hooks";`,
+	}
+	for name, src := range sources {
+		for _, ext := range []string{".js", ".ts"} {
+			if name == "typeonly" && ext == ".js" {
+				continue
+			}
+			t.Run(name+ext, func(t *testing.T) {
+				files := groupProject(t, 16, 1)
+				dir := filepath.Dir(files[0])
+				writeFixture(t, filepath.Join(dir, "hooks"+ext), src)
+				writeFixture(t, filepath.Join(dir, "through"+ext), `import {AsyncLocalStorage} from "node:async_hooks"; export function unused() { return AsyncLocalStorage }`)
+				writeFixture(t, filepath.Join(dir, "always.ts"), `import {AsyncLocalStorage} from "node:async_hooks"; console.log(AsyncLocalStorage)`)
+				for i, path := range files {
+					// Another file can use what this one leaves out.
+					extra := []string{"", `import "./hooks";`, `import * as h from "./hooks"; console.log(h);`, `import "./always";`, `import "./always"; import {s} from "./hooks"; console.log(s);`}[i%5]
+					if !strings.Contains(src, " s") && !strings.Contains(src, "exports.s") {
+						extra = strings.Replace(extra, "{s}", "* as s", 1)
+					}
+					writeFixture(t, path, `import {n} from "../lib"; `+extra+` (async () => { await n })()`)
+				}
+				time.Sleep(35 * time.Millisecond)
+				got, _ := runBatch(files)
+				grouped := 0
+				for _, path := range files {
+					alone, b := buildBundles([]string{path})[path], got[path]
+					if (alone == nil) != (b == nil) {
+						t.Fatalf("%q: bundled %v, alone %v", path, b != nil, alone != nil)
+					}
+					if b == nil {
+						continue
+					}
+					if b.asyncHooks != alone.asyncHooks {
+						t.Errorf("%q: lowered %v, alone %v", path, b.asyncHooks, alone.asyncHooks)
+					}
+					if b.selector != 0 {
+						grouped++
+					}
+				}
+				if grouped < minGroupEntries {
+					t.Errorf("only %d files share a script", grouped)
+				}
+				if _, compiled := runBatch(files); compiled != 0 {
+					t.Errorf("recompiled %d modules", compiled)
+				}
+			})
+		}
+	}
+}
+
+// One module that needs the loader must not cost a link per importing file.
+func TestGroupRejectionSkipsImportersOnly(t *testing.T) {
+	for name, source := range map[string]string{
+		"filename": `export const file = () => __filename`,
+		"dynamic":  `export const load = () => import("./other")`,
+		"resolve":  `export const at = () => require.resolve("./other")`,
+		"warning":  `export const url = () => import.meta.url`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := groupProject(t, 16, 1)
+			dir := filepath.Dir(files[0])
+			writeFixture(t, filepath.Join(dir, "other.ts"), "export default 1")
+			writeFixture(t, filepath.Join(dir, "bad.ts"), source)
+			writeFixture(t, filepath.Join(dir, "between.ts"), `export * from "./bad"`)
+			for _, path := range files[:6] {
+				writeFixture(t, path, `import {n} from "../lib"; import * as bad from "./between"; console.log(n, bad)`)
+			}
+			time.Sleep(35 * time.Millisecond)
+			built, rest := isolatedEntries(files)
+			if len(built) != 6 || !slices.Equal(rest, files[6:]) {
+				t.Fatalf("%d files need the loader, %d are left", len(built), len(rest))
+			}
+			for path, b := range built {
+				if b != nil || buildBundles([]string{path})[path] != nil {
+					t.Errorf("%q can be bundled", path)
+				}
+			}
+			got, _ := runBatch(files)
+			for i, path := range files {
+				if (got[path] != nil) != (i >= 6) {
+					t.Errorf("wrong script for file %d", i)
+				}
+			}
+			// Repairing the module makes the files eligible again.
+			writeFixture(t, filepath.Join(dir, "bad.ts"), "export const ok = 1")
+			time.Sleep(35 * time.Millisecond)
+			got, _ = runBatch(files)
+			for i, path := range files {
+				if got[path] == nil {
+					t.Errorf("file %d still uses the loader", i)
+				}
+			}
+		})
 	}
 }
 

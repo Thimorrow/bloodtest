@@ -319,6 +319,21 @@ var dynamicExternals = api.Plugin{Name: "defer-dynamic", Setup: func(build api.P
 }}
 
 func buildWithFeatures(entries []string, supported map[string]bool) map[string]*bundle {
+	return linkBundles(entries, supported, nil)
+}
+
+// needsOwnLocation reports code that depends on the file it came from, or on
+// the graph that only the module loader keeps. CommonJS file paths, for
+// example, need an individual source location.
+func needsOwnLocation(code []byte, config *vitestConfig) bool {
+	// Computed import() calls are absent from esbuild's import list.
+	return config != nil && bytes.Contains(code, []byte("import(")) ||
+		bytes.Contains(code, []byte("require.resolve")) || mayUseBunModules(code) || mayUseJestModules(code) || usesRstestModules(code) || mayHoist(code) ||
+		bytes.Contains(code, []byte("__dirname")) || bytes.Contains(code, []byte("__filename"))
+}
+
+// linkBundles also describes the graph of a group in links, if requested.
+func linkBundles(entries []string, supported map[string]bool, links *groupLinks) map[string]*bundle {
 	start := time.Now()
 	tsconfig := denoTSConfig(entries...)
 	if tsconfig == "" {
@@ -369,10 +384,19 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 		LogOverride: map[string]api.LogLevel{"direct-eval": api.LogLevelSilent},
 	})
 	var meta struct{ Inputs, Outputs map[string]bundledFile }
-	if len(out.Errors)+len(out.Warnings) > 0 || len(out.OutputFiles) != len(entries) || json.Unmarshal([]byte(out.Metafile), &meta) != nil {
+	if len(out.Errors) > 0 || len(out.OutputFiles) != len(entries) || json.Unmarshal([]byte(out.Metafile), &meta) != nil {
 		return nil
 	}
 	independentSetups := foldSetups(meta.Inputs)
+	links.record(meta.Inputs)
+	if len(out.Warnings) > 0 {
+		for _, warning := range out.Warnings {
+			if warning.Location != nil {
+				links.blame(setupSource(warning.Location.File))
+			}
+		}
+		return nil
+	}
 	var lower []string
 	graph := newInputGraph(meta.Inputs, sources)
 	built := make(map[string]*bundle, len(entries))
@@ -387,29 +411,36 @@ outputs:
 		if !independentSetups && strings.Contains(entry, "\n") {
 			continue
 		}
-		// Computed import() calls are absent from esbuild's import list.
-		if config != nil && bytes.Contains(file.Contents, []byte("import(")) {
-			continue
-		}
-		// CommonJS file paths need an individual source location.
-		if bytes.Contains(file.Contents, []byte("require.resolve")) || mayUseBunModules(file.Contents) || mayUseJestModules(file.Contents) || usesRstestModules(file.Contents) || mayHoist(file.Contents) || bytes.Contains(file.Contents, []byte("__dirname")) || bytes.Contains(file.Contents, []byte("__filename")) {
-			continue
-		}
 		output, ok := meta.Outputs[strings.TrimPrefix(file.Path, "/")]
 		if !ok {
 			return nil
+		}
+		if needsOwnLocation(file.Contents, config) {
+			if links != nil {
+				_, segments := splitBundle(file.Contents, output)
+				for _, s := range segments {
+					if needsOwnLocation(s.code, config) {
+						links.blame(setupSource(s.name))
+					}
+				}
+			}
+			continue
 		}
 		track := domHooks
 		for _, imp := range output.Imports {
 			if imp.Kind == "dynamic-import" {
 				// A dynamic edge survived tree shaking. Keep the module loader's
 				// namespace, error and mock semantics for this entry.
+				links.blameDynamic(imp.Path)
 				continue outputs
 			}
 			if imp.Kind != "require-call" || !isFramework(imp.Path) {
 				return nil
 			}
 			track = track || asyncHooksModule(imp.Path)
+		}
+		if track {
+			links.findHooks(file.Contents, output)
 		}
 		if track && supported == nil {
 			lower = append(lower, entry)
@@ -427,8 +458,12 @@ outputs:
 			b.code = resetForAwait(b.code)
 			b.Size = len(b.code)
 		}
-		if prepareModule(b.code) && b.addInputs(graph, config.sources(bundledFiles(entry))) {
-			built[entry] = b
+		if prepareModule(b.code) {
+			if rejected := b.addInputs(graph, config.sources(bundledFiles(entry))); rejected == nil {
+				built[entry] = b
+			} else {
+				links.blame(rejected.name)
+			}
 		}
 	}
 	// Re-link only affected entries with lowered await, retaining esbuild's
@@ -648,9 +683,9 @@ func (g *inputGraph) check(m *inputModule) bool {
 	return true
 }
 
-// addInputs follows the imports of the entries and reports whether the bundle
-// behaves like its separate modules.
-func (b *bundle) addInputs(g *inputGraph, entries []string) bool {
+// addInputs follows the imports of the entries. It returns a module that would
+// not behave the same in the bundle, or nil if there is none.
+func (b *bundle) addInputs(g *inputGraph, entries []string) *inputModule {
 	var queue []*inputModule
 	add := func(m *inputModule) {
 		if m.seen != b {
@@ -663,7 +698,7 @@ func (b *bundle) addInputs(g *inputGraph, entries []string) bool {
 	}
 	for i := 0; i < len(queue); i++ {
 		if !g.check(queue[i]) {
-			return false
+			return queue[i]
 		}
 		for _, target := range queue[i].imports {
 			add(target)
@@ -675,7 +710,7 @@ func (b *bundle) addInputs(g *inputGraph, entries []string) bool {
 		for i, m := range queue {
 			b.sources[i] = m.name
 		}
-		return true
+		return nil
 	}
 	// Modules share most probes, so collect them before filling the map.
 	used := make([]bool, len(g.probes))
@@ -694,13 +729,14 @@ func (b *bundle) addInputs(g *inputGraph, entries []string) bool {
 			b.Probes[path] = ""
 		}
 	}
-	return true
+	return nil
 }
 
 // Test files share most of their imports. Build all files without a cached
 // bundle together, so each import is parsed once.
 type bundleBatch struct {
 	once    sync.Once
+	files   int // All files of the run, including those the module loader handles.
 	entries []string
 	plans   map[string]func() map[string]*bundle
 	cached  sync.Map // Entry path -> *bundle populated during plan().
@@ -711,6 +747,7 @@ var batch bundleBatch
 //export bt_expect
 func bt_expect(entry *C.char, n C.size_t) {
 	path := C.GoStringN(entry, C.int(n))
+	batch.files++
 	if c := vitest.Load(); c != nil && (c.hooks != nil || c.Lingui || c.KitRuntime != "" || c.moduleEntries[path]) {
 		return
 	}
@@ -804,6 +841,12 @@ func bt_finish_cache() {
 func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selector, pooled, asyncHooks *C.int) *C.char {
 	path := C.GoString(entry)
 	*compiled = 0
+	// Large batches can reuse the VM behind each fresh context, so modules that
+	// several files import are parsed once per VM. Shared-mode groups have
+	// their own VMs.
+	if batch.files > maxGroupEntries && !strings.Contains(path, "\n") {
+		*pooled = 1
+	}
 	if nativeJest.Load().modules() {
 		return nil // Per-file setup phases and Jest moduleNameMapper use graph slots.
 	}
@@ -830,12 +873,8 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	if b.asyncHooks {
 		*asyncHooks = 1
 	}
-	// Large batches keep independent scripts but can still reuse the VM
-	// behind each fresh context. Shared-mode groups have their own VMs.
-	if b.selector != 0 || (len(batch.entries) > maxGroupEntries && first == path) {
-		*pooled = 1
-	}
 	if b.selector != 0 {
+		*pooled = 1
 		*shared = C.uintptr_t(b.source())
 		*selector = C.int(b.selector)
 		return nil

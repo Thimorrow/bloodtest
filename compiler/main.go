@@ -39,6 +39,7 @@ func bt_keep_packages() {
 func bt_flush_sources() {
 	ahead.clear()
 	compiled.clear()
+	dropModuleSources()
 	asyncFactories.clear()
 	bunFactories.clear()
 	svelteOutputs.clear()
@@ -48,8 +49,9 @@ type result struct {
 	code, info string
 	asyncHooks bool
 	bunModules bool
-	esModule   bool // The source has ES module syntax.
-	ok         bool // A type-only module can succeed with empty code.
+	esModule   bool          // The source has ES module syntax.
+	ok         bool          // A type-only module can succeed with empty code.
+	source     *moduleSource // Set by the batch cache only.
 }
 
 type Import struct {
@@ -69,25 +71,29 @@ func bt_glob_changed(data *C.char, length C.size_t) C.int {
 	return 0
 }
 
+func setFlag(flag *C.int, set bool) {
+	if set {
+		*flag = 1
+	}
+}
+
 //export bt_compile
-func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char, asyncHooks, bunModules *C.int) *C.char {
+func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char, asyncHooks, bunModules, hasAsync, hasExports *C.int) C.uintptr_t {
 	path := C.GoString(filename)
 	src := C.GoStringN(source, length)
 	out := compiled.get(path, src)
 	*message = C.CString(out.info)
 	if !out.ok {
-		return nil
+		return 0
 	}
-	if out.asyncHooks {
-		*asyncHooks = 1
-	}
-	if out.bunModules {
-		*bunModules = 1
-	}
+	setFlag(asyncHooks, out.asyncHooks)
+	setFlag(bunModules, out.bunModules)
+	setFlag(hasAsync, out.source.hasAsync)
+	setFlag(hasExports, out.source.hasExports)
 	if added != 0 {
 		ahead.imports(path, out.info)
 	}
-	return C.CString(out.code)
+	return C.uintptr_t(out.source.host())
 }
 
 // A deferred leaf can suspend its own evaluation but cannot change the

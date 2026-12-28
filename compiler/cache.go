@@ -38,7 +38,13 @@ func (c *cache[T]) clear() {
 	c.mu.Unlock()
 }
 
-var compiled = cache[result]{build: transform}
+var compiled = cache[result]{build: func(path, src string) result {
+	out := transform(path, src)
+	if out.ok {
+		out.source = newModuleSource(out.code)
+	}
+	return out
+}}
 
 // Share esbuild's resolver setup across distinct package requests. Keep
 // the context alive until all lookups finish, then discard its filesystem

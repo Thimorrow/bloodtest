@@ -192,7 +192,16 @@ typedef struct {
   bool track, bun;
 } Deferred;
 
+// Compiled text is immutable. Every file that imports a module refers to one
+// host string, while its factory and its instances belong to a single context.
 typedef struct {
+  size_t refs;
+  pthread_mutex_t mu; // Guards lowered.
+  JSStringRef source, lowered;
+} SharedSource;
+
+typedef struct {
+  SharedSource *shared; // Owner of source, or NULL after a private rewrite.
   JSStringRef source, url, lowered, bun_linked;
   JSObjectRef factory;
   int async_hooks;
@@ -504,9 +513,38 @@ static void discard_pending(Deferred *p) {
   free(p);
 }
 
+uintptr_t bt_prepare_source(const char *code);
+uintptr_t bt_share_source(const char *code) {
+  SharedSource *s = calloc(1, sizeof *s);
+  if (!s)
+    abort();
+  s->refs = 1;
+  pthread_mutex_init(&s->mu, NULL);
+  s->source = (JSStringRef)bt_prepare_source(code);
+  return (uintptr_t)s;
+}
+
+void bt_drop_source(uintptr_t shared) {
+  SharedSource *s = (SharedSource *)shared;
+  if (!s || __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL))
+    return;
+  JSStringRelease(s->source);
+  if (s->lowered)
+    JSStringRelease(s->lowered);
+  pthread_mutex_destroy(&s->mu);
+  free(s);
+}
+
+static void share_module(Module *m, uintptr_t shared) {
+  m->shared = (SharedSource *)shared;
+  __atomic_add_fetch(&m->shared->refs, 1, __ATOMIC_RELAXED);
+  m->source = JSStringRetain(m->shared->source);
+}
+
 static void discard(Module *m) {
   if (m->pending)
     discard_pending(m->pending);
+  bt_drop_source((uintptr_t)m->shared);
   if (m->source)
     JSStringRelease(m->source);
   if (m->lowered)
@@ -679,19 +717,21 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
       abort();
     return 2;
   }
-  int async_hooks = 0, bun_modules = 0;
-  char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count,
-                          &f->text, &async_hooks, &bun_modules);
-  if (!code) {
+  int async_hooks = 0, bun_modules = 0, has_async = 0, has_exports = 0;
+  uintptr_t shared = bt_compile(s, len ? src : "", (int)len, slot == f->count,
+                                &f->text, &async_hooks, &bun_modules,
+                                &has_async, &has_exports);
+  if (!shared) {
     free(s);
     return -(int64_t)strlen(f->text);
   }
-  install(f, slot, s, (JSStringRef)bt_prepare_source(code));
-  f->modules[slot].async_hooks = async_hooks;
-  f->modules[slot].has_async = strstr(code, "async") != NULL;
-  f->modules[slot].bun_modules = bun_modules;
-  f->modules[slot].has_exports = strstr(code, "__export") || strstr(code, "__toESM");
-  free(code);
+  install(f, slot, s, NULL);
+  Module *m = &f->modules[slot];
+  share_module(m, shared);
+  m->async_hooks = async_hooks;
+  m->has_async = has_async;
+  m->bun_modules = bun_modules;
+  m->has_exports = has_exports;
   free(s);
   return (int64_t)strlen(f->text);
 }
@@ -725,6 +765,8 @@ int64_t bt_await_imports(File *f, size_t slot, const char *names, size_t n) {
   if (!code)
     return -(int64_t)strlen(f->text);
   JSStringRelease(m->source);
+  bt_drop_source((uintptr_t)m->shared);
+  m->shared = NULL;
   m->source = (JSStringRef)bt_prepare_source(code);
   if (m->lowered)
     JSStringRelease(m->lowered);
@@ -1255,7 +1297,8 @@ static void run_js(void *opaque) {
   Run *run = opaque;
   File *f = run->file;
   Worker *worker = NULL;
-  if (!f->ctx && f->pooled && run->mode == BATCH) {
+  // bun:jsc can inspect the heap, which a pooled VM shares with earlier files.
+  if (!f->ctx && f->pooled && !f->bun_modules && run->mode == BATCH) {
     worker = acquire_worker(f->selector != 0);
     if (!worker->group)
       worker->group = JSContextGroupCreate();
@@ -1334,6 +1377,15 @@ static bool lower_module(Module *m, bool track, bool bun, char **error) {
   if (!track || !m->has_async || m->lowered)
     return true;
   JSStringRef source = bun && m->bun_linked ? m->bun_linked : m->source;
+  if (m->shared && source == m->source) {
+    pthread_mutex_lock(&m->shared->mu);
+    if (!m->shared->lowered)
+      m->shared->lowered = transform_factory(source, error, bt_lower_async);
+    if (m->shared->lowered)
+      m->lowered = JSStringRetain(m->shared->lowered);
+    pthread_mutex_unlock(&m->shared->mu);
+    return m->lowered != NULL;
+  }
   m->lowered = transform_factory(source, error, bt_lower_async);
   return m->lowered != NULL;
 }

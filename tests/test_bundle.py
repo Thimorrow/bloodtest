@@ -181,6 +181,69 @@ class Bundle(unittest.TestCase):
         self.assertIn("35.test.ts", r["errors"][0])
         self.assertIn("36.test.ts", r["errors"][1])
 
+    def test_reused_vms_isolate_files_of_the_module_loader(self):
+        # The dynamic import keeps every file out of a bundle. With more than
+        # 16 files, their contexts take turns in a few VMs.
+        self.write("lazy.ts", "export const lazy = 1")
+        self.write("clock.ts", "export const now = () => 'real'")
+        shared = """import {AsyncLocalStorage} from 'node:async_hooks'
+            import {now} from './clock'
+            export const store = new AsyncLocalStorage(), state = {n: 0}
+            export const load = () => import('./lazy')
+            export async function read() { await null; return [store.getStore(), now()] }"""
+        self.write("shared.ts", shared)
+        for i in range(24):
+            mock = i % 3 == 0
+            self.write(
+                f"f{i:02}.test.ts",
+                f"""import {{test, expect{", vi" if mock else ""}}} from 'vitest'
+                import {{store, state, load, read}} from './shared'
+                {f"vi.mock('./clock', () => ({{now: () => 'mock{i}'}}))" if mock else ""}
+                test('fresh', async () => {{
+                  expect([state.n++, globalThis.leak, [].leak, Array.prototype.map.leak]).toEqual([0, undefined, undefined, undefined])
+                  globalThis.leak = Array.prototype.leak = Array.prototype.map.leak = {i}
+                  expect(Object.hasOwn(Promise.prototype, 'patched') || String(Promise.prototype.finally).includes('patched')).toBe(false)
+                  Promise.prototype.patched = Promise.prototype.finally = () => {{ throw Error('patched by {i}') }}
+                  setInterval(() => {{ state.n++ }}, 1)
+                  expect(await store.run({i}, read)).toEqual([{i}, {f"'mock{i}'" if mock else "'real'"}])
+                  expect((await load()).lazy).toBe(1)
+                }})""",
+            )
+        stuck = self.write("g0.test.ts", "import {test} from 'vitest'; import './shared'; test('stuck', () => { for (;;); })")
+        self.write("g1.test.ts", "import './shared'; throw Error('not loaded')")
+        report = self.run_cli("--framework", "vitest")
+        self.assertEqual((report["passed"], report["failed"], report["files"]), (24, 2, 26), report["errors"])
+        self.assertEqual(sorted(Path(e.split(" > ")[0]).name for e in report["errors"]), ["g0.test.ts", "g1.test.ts"])
+        stuck.unlink()
+        report = self.run_cli("--framework", "vitest", "--serial")
+        self.assertEqual((report["passed"], report["failed"], report["files"]), (24, 1, 25), report["errors"])
+        # Shared sources never outlive an edit.
+        self.write("lazy.ts", "export const lazy = 2")
+        report = self.run_cli("--framework", "vitest")
+        self.assertEqual((report["passed"], report["failed"]), (0, 25))
+
+    def test_reused_vms_isolate_lowered_groups(self):
+        self.write("shared.ts", "import {AsyncLocalStorage} from 'node:async_hooks'\nexport const store = new AsyncLocalStorage(), state = {n: 0}")
+        for i in range(20):
+            self.write(
+                f"f{i:02}.test.ts",
+                f"""import {{test, expect}} from 'vitest'
+                import {{store, state}} from './shared'
+                test('fresh', async () => {{
+                  expect([state.n++, globalThis.leak]).toEqual([0, undefined])
+                  globalThis.leak = {i}
+                  expect(await store.run({i}, async () => {{ await null; return store.getStore() }})).toBe({i})
+                }})""",
+            )
+        self.write("plain.test.ts", "import {test, expect} from 'vitest'; test('native', () => expect((async () => {}).constructor.name).toBe('AsyncFunction'))")
+        first = self.run_cli()
+        self.assertEqual((first["passed"], first["failed"]), (21, 0), first["errors"])
+        # Each group compiles the shared module once.
+        self.assertLess(first["compiled"], 30)
+        self.assertEqual(self.run_cli()["compiled"], 0)
+        self.write("shared.ts", "export const store = {run: (n) => -1}, state = {n: 0}")
+        self.assertEqual(self.run_cli()["failed"], 20)
+
     def test_first_classes_in_parallel_files(self):
         for i in range(16):
             self.write(f"{i}.test.ts", "class A {} test('a', () => { new A() })")
