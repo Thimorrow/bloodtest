@@ -85,6 +85,7 @@ for (const [file, name] of [
   ["path", "createPath"],
   ["primordials", "createPrimordials"],
   ["disposable", "createDisposables"],
+  ["web-locks", "createLocks"],
   ["inspect", "createInspect"],
   ["web-inspect", "createWebInspect"],
   ["buffer", "createBuffer"],

@@ -115,13 +115,37 @@ function createVM(createRealm, exposedCollector) {
     code = `${code}`;
     return evaluate(code, createContext(contextObject), filename, lineOffset);
   }
+  let evaluateHere;
+  const here = (...args) => (evaluateHere ??= createRealm(globalThis))(...args);
+  class Script {
+    #code; #filename; #line;
+    constructor(code, options) {
+      const { filename, lineOffset } = runOptionsOf(options);
+      this.#code = `${code}`;
+      this.#filename = filename;
+      this.#line = 1 + lineOffset;
+      here(this.#code, filename, this.#line, true);
+    }
+    runInThisContext(options) {
+      checkOptions(options, ["displayErrors"]);
+      return here(this.#code + "\n//", this.#filename, this.#line);
+    }
+    runInContext(contextObject, options) {
+      if (!isContext(contextObject)) throw invalid("contextifiedObject", "a vm.Context");
+      checkOptions(options, ["displayErrors"]);
+      return evaluate(this.#code, contextObject, this.#filename, this.#line - 1);
+    }
+    runInNewContext(contextObject, options) {
+      return this.runInContext(createContext(contextObject), options);
+    }
+  }
   const unavailable = (name) => function () { throw unsupported(name); };
   return {
     constants,
     createContext, isContext, runInContext, runInNewContext,
-    Script: unavailable("Script"),
-    createScript: unavailable("createScript"),
-    runInThisContext: unavailable("runInThisContext"),
+    Script,
+    createScript: (code, options) => new Script(code, options),
+    runInThisContext: (code, options) => new Script(code, options).runInThisContext(),
     compileFunction: unavailable("compileFunction"),
     measureMemory: unavailable("measureMemory"),
     SourceTextModule: unavailable("SourceTextModule"),

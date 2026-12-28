@@ -179,10 +179,11 @@ With `bun:test` imports or the Bun globals preset, both engines treat two distin
 Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with per-test queue deadlines for framework adapters (and a five-second default guard), text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers, `EventTarget`, custom and message events, and abort signals. In Vitest runs `fetch` and `node:http` reach [servers of the same test file](docs/node.md#servers-in-vitest-runs) in memory. Mock requests to any other host. The Node crypto adapter covers MD5, SHA-1, SHA-2, SHA-3 and SHAKE digests, HMAC, scrypt, PBKDF2, HKDF, AES in GCM, CBC and CTR mode, key objects in PEM, DER and JWK form, RSA, ECDSA and Ed25519 signatures, RSA-OAEP, ECDH and X25519, and random values. Web Crypto offers the same algorithms through `crypto.subtle`. Asynchronous calls compute on the thread of their own test file. Argon2, finite-field Diffie-Hellman, prime generation, X.509 objects, PKCS #1 v1.5 encryption, secp256k1 and the 448-bit curves are unsupported.
 
 The native Node adapter supports the legacy punycode codec and a subset of
-`node:vm`. Use `createContext`, `isContext`, `runInContext` and
-`runInNewContext` for values from a separate JavaScriptCore global context.
-Use trusted code only. Contexts share the file's VM. Script objects,
-per-call timeouts and top-level `var` or function declarations in evaluated
+`node:vm`. Use `createContext`, `isContext`, `runInContext`,
+`runInNewContext` and `Script` for values from a separate JavaScriptCore
+global context, and `runInThisContext` for the file's own.
+Use trusted code only. Contexts share the file's VM. Per-call timeouts and,
+in a separate context, top-level `var` or function declarations in evaluated
 code are unsupported. Use `let`, `const` or assignments.
 
 Tests can import [sharp](https://sharp.pixelplumbing.com) 0.35.5 or 0.35.6 with its installed prebuilt addon, for in-memory images only. This runs the addon with the privileges of the Bloodtest process, as in Node. Other versions of sharp and all other `.node` addons are unsupported. See [the sharp adapter](native/sharp/README.md) for its limits.

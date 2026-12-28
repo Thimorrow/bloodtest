@@ -40,6 +40,11 @@
 - `using` and `await using` work with mocks and servers. Added `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`, `navigator`, `SharedArrayBuffer` and the stream reader and controller globals.
 - Opening a symbolic link with `O_NOFOLLOW` fails with `ELOOP`. Read streams open at once and report a missing file without a reader.
 - `v8.setFlagsFromString("--expose-gc")` with `vm.runInNewContext("gc")` returns a working collector. Added `perf_hooks.monitorEventLoopDelay`.
+- Added `vm.Script`, `vm.createScript`, `vm.runInThisContext` and `navigator.locks`. A happy-dom window created inside a test can evaluate scripts.
+- Mock call, `toContainEqual`, `toHaveProperty` and asymmetric matchers compare class instances and values of another realm like `toEqual` does in Vitest.
+- The text of a function no longer contains the `__name` helper in Vitest projects that call `toString()`.
+- In-memory temporary files belong to the current user instead of root.
+- `require` with a computed absolute path loads JSON files.
 
 ## 0.1.0
 

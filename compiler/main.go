@@ -324,9 +324,12 @@ func transform(path, src string) (transformed result) {
 		// Compiled packages can contain the helper that identifies an ES
 		// module below. The dependency pass knows the original syntax.
 		!strings.Contains(src, "__toCommonJS")
+	// Vite does not keep names either. The helper that restores them would end
+	// up in the text of a function that a project sends to another realm.
+	keepNames := config == nil || !strings.Contains(src, ".toString()") || config.externalDependency(path)
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
-			Sourcefile: path, Loader: loader, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
+			Sourcefile: path, Loader: loader, KeepNames: keepNames, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
 			Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 			LogOverride: map[string]api.LogLevel{"direct-eval": api.LogLevelSilent},
@@ -349,7 +352,7 @@ func transform(path, src string) (transformed result) {
 	options := api.BuildOptions{
 		Stdin: &api.StdinOptions{Contents: src, Sourcefile: path, Loader: loader},
 		JSX:   api.JSXAutomatic,
-		Write: false, Metafile: true, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
+		Write: false, Metafile: true, KeepNames: keepNames, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
 		Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig,
 		Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 		LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,

@@ -8,7 +8,8 @@ function createTempFS({ path, constants, tmpdir, random, filename, options, fail
     const now = Date.now();
     return {
       mode: type | (mode & ~process.umask() & 0o7777), data, ino: ++inode, nlink: 1,
-      atime: now, mtime: now, ctime: now, uid: 0, gid: 0,
+      atime: now, mtime: now, ctime: now,
+      uid: process.geteuid(), gid: process.getegid(),
     };
   }
   const isDirectory = (item) => item?.data instanceof Map;

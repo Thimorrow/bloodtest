@@ -133,7 +133,9 @@ let disposables;
 for (const key of ["DisposableStack", "AsyncDisposableStack", "SuppressedError"])
   lazyGlobal(key, () => (disposables ??= createDisposables())[key]);
 lazyGlobal("navigator", () => {
+  let locks;
   class Navigator {
+    get locks() { return locks ??= createLocks(nodeInternals().codes); }
     get hardwareConcurrency() { return systemModules().os.availableParallelism(); }
     get language() { return "en-US"; }
     get languages() { return Object.freeze(["en-US"]); }
@@ -457,7 +459,10 @@ function equalWith(testers, a, b, mode) {
     equalityTesters = previous;
   }
 }
+// Every matcher of a Vitest file compares like toEqual, not only toEqual.
+let defaultMode;
 function equal(a, b, mode, stack) {
+  mode ??= defaultMode;
   // Avoid prototype walks until a matcher has actually been constructed.
   // Keep the flag for the lifetime of the VM, including hot reruns.
   if (hasAsymmetric && mode !== "node" && mode !== "nodeSkipPrototype") {
@@ -661,12 +666,13 @@ function equalAny(a, b, mode, stack) {
   ) {
     const tag = Object.prototype.toString.call(a),
       otherTag = Object.prototype.toString.call(b);
-    if (a instanceof Date || b instanceof Date)
-      return a instanceof Date && b instanceof Date && (bun ? +a === +b : is(+a, +b));
-    if (a instanceof RegExp || b instanceof RegExp)
-      return (
-        a instanceof RegExp && b instanceof RegExp && String(a) === String(b)
-      );
+    // Another realm has its own Date and RegExp. Vitest only looks at the tag.
+    const date = (value, tag) => value instanceof Date || (vitest && tag === "[object Date]");
+    const regexp = (value, tag) => value instanceof RegExp || (vitest && tag === "[object RegExp]");
+    if (date(a, tag) || date(b, otherTag))
+      return date(a, tag) && date(b, otherTag) && (bun ? +a === +b : is(+a, +b));
+    if (regexp(a, tag) || regexp(b, otherTag))
+      return regexp(a, tag) && regexp(b, otherTag) && String(a) === String(b);
     if (
       a instanceof Set ||
       b instanceof Set ||
@@ -1769,6 +1775,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           Asymmetric, matcherUtils, checkSerializer, createJestSnapshots, RealError,
           getFS: () => framework("node:fs"), getPath: () => testPath,
         });
+      defaultMode = "vitest";
       // A CommonJS helper may first require Vitest inside a test.
       if (activeName !== undefined) vitest.begin(activeName, activeChain);
       droppedAssertions = !!settings && !settings.quoteEachStrings;
@@ -2348,6 +2355,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         const error = Error("Cannot resolve " + name.slice("bloodtest:jest:virtual:".length));
         error.code = dynamic ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
         throw error;
+      }
+      // A computed path to data, such as a package reading its own version.
+      if (typeof name === "string" && /^\/.*\.json$/.test(name)) {
+        const fs = framework("node:fs");
+        if (fs.existsSync(name)) return JSON.parse(fs.readFileSync(name, "utf8"));
       }
       const value = nodeModule(name);
       if (!value)
