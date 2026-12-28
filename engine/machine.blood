@@ -5,7 +5,8 @@ fn Machine.enter(mut vm: Machine, parent: u64, line: u64) -> u64 fails { Issue }
     vm.charge(96, line)?
     let scope = vm.scopes.len()
     let prog = if parent != std.u64.MAX { vm.scopes[parent].prog } else { 0 }
-    vm.scopes.push(Scope { parent, prog })
+    let strict = if parent != std.u64.MAX { vm.scopes[parent].strict } else { false }
+    vm.scopes.push(Scope { parent, prog, strict })
     scope
 }
 
@@ -143,12 +144,16 @@ priv fn Machine.read_name(mut vm: Machine, scope: u64, id: u64, name: str, line:
     if vm.clock.active && (name is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval") { return builtin("timer.$name") }
     if vm.promise_timer(name) { return builtin("bun.$name") }
     // Missing host calls must still escape assertion handlers.
-    if operand != Operand.Callee && (!vm.testing || vm.vitest) {
-        vm.identity += 1
-        let error = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Reference, text: "$name is not defined" }
-        fail Issue { line, message: "Undefined name '$name'", thrown: true, value: .Some(error) }
-    }
+    if operand != Operand.Callee { fail vm.undefined_name(name, line) }
     fail Issue { line, message: "Undefined name '$name'" }
+}
+
+fn Machine.undefined_name(mut vm: Machine, name: str, line: u64) -> Issue {
+    let message = "Undefined name '$name'"
+    if vm.testing && !vm.vitest { return Issue { line, message } }
+    vm.identity += 1
+    let error = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Reference, text: "$name is not defined" }
+    Issue { line, message, thrown: true, value: .Some(error) }
 }
 
 priv fn Machine.uninitialized(mut vm: Machine, name: str, line: u64) -> Issue {
@@ -183,7 +188,15 @@ fn Machine.store(mut vm: Machine, scope: u64, name: str, value: Value, line: u64
         vm.heap[index].set_field(name, value.clone())
         return
     }
-    if i == std.u64.MAX { fail Issue { line, message: "Undefined name '$name'" } }
+    if i == std.u64.MAX {
+        // The global scope's slots are part of the frame stack. A name
+        // created inside a call has to outlive that frame.
+        if vm.stubbed.property(name).is_some() || (!vm.scopes[scope].strict && vm.implicit_globals.contains(name)) {
+            vm.charge(96 + name.len(), line)?
+            return vm.stubbed.set_field(name, value.clone())
+        }
+        fail vm.undefined_name(name, line)
+    }
     let slot = vm.locals[i].slot
     if slot.value.kind == Kind.Pending { fail vm.uninitialized(name, line) }
     if !slot.writable { fail vm.node_error(line, "", "Cannot assign to '$name'")? }
@@ -264,19 +277,19 @@ priv fn Machine.execute_iteration(mut vm: Machine, p: Program, n: Node, scope: u
     } else if original.kind == Kind.Map { vm.collection_method(original, "entries", [], line)? }
     else if original.encoded_units() { vm.unit_items(original.text, line)? }
     else if original.kind == Kind.Set || original.kind.big_elements() { vm.collection_method(original, "values", [], line)? }
-    else { vm.class_iterator(p, original, line)? ?? original.clone() }
+    else { vm.sync_iterator(p, original, line)? ?? original.clone() }
     let cursor = 0u64
     while true {
         let .Some(item) = vm.iterator_item(p, source, mut cursor, line)? else { break }
         let result = try { vm.iteration_body(p, n, scope, original, move item)? } catch {
             e => {
-                if source.generator_iterator() && e.thrown { vm.close_after_throw(p, source, line)? }
+                if source.closable_iterator() && e.thrown { vm.close_after_throw(p, source, line)? }
                 fail e
             },
         }
         if result is .Some(out) {
             if out.kind == Kind.Continue && (out.index == 0 || out.index == n.label) { continue }
-            if source.generator_iterator() { vm.close_generator(p, source, line)? }
+            if source.closable_iterator() { vm.close_iterator(p, source, line)? }
             if out.kind == Kind.Break && (out.index == 0 || out.index == n.label) { break }
             return .Some(out)
         }
@@ -548,7 +561,7 @@ priv fn Machine.arguments(mut vm: Machine, p: Program, n: Node, scope: u64) -> V
         let arg = p.nodes[n.children[i]]
         if arg.op == "spread" {
             let input = vm.eval_node(p, arg.children[0], scope)?
-            let source = vm.class_iterator(p, input, arg.line)? ?? input
+            let source = vm.sync_iterator(p, input, arg.line)? ?? input
             if source.kind.big_elements() { source = vm.collection_iterator(source, arg.line)? }
             if source.encoded_units() { source = vm.unit_items(source.text, arg.line)? }
             let cursor = 0u64
@@ -706,15 +719,15 @@ priv fn Machine.literal_expression(mut vm: Machine, p: Program, n: Node, scope: 
     for child in n.children {
         if p.nodes[child].op == "spread" {
             let input = vm.eval_node(p, p.nodes[child].children[0], scope)?
-            let source = if n.op == "array" { vm.class_iterator(p, input, line)? ?? input } else { input }
+            let source = if n.op == "array" { vm.sync_iterator(p, input, line)? ?? input } else { input }
             if n.op == "object" && (source.kind is .Object | .Proxy) {
                 vm.copy_fields(p, mut data, source, [], line)?
-            } else if n.op == "array" && source.generator_iterator() {
+            } else if n.op == "array" && source.closable_iterator() {
+                let cursor = 0u64
                 while true {
-                    let next = vm.resume_generator(p, source, line)?
-                    if next.done { break }
+                    let .Some(next) = vm.iterator_item(p, source, mut cursor, line)? else { break }
                     if data.items.len() >= vm.bytes / 64 { fail Issue { line, message: "Array spread limit exceeded" } }
-                    data.items.push(next.value)
+                    data.items.push(next)
                 }
             } else if n.op == "array" && source.encoded_units() {
                 vm.spread(mut data, n.op, vm.unit_items(source.text, line)?, line)?
@@ -752,8 +765,8 @@ priv fn Machine.array_assign_expression(mut vm: Machine, p: Program, n: Node, sc
     // Evaluate the source first. Resolve each target just before reading
     // its element, so earlier writes can affect later keys and values.
     let input = vm.eval_node(p, n.children[1], scope)?
-    let source = vm.class_iterator(p, input, line)? ?? input.clone()
-    if !source.generator_iterator() && !(source.kind is .Array | .Bytes | .Float32 | .Uint32 | .String | .Map | .Set | .Params | .Headers) {
+    let source = vm.sync_iterator(p, input, line)? ?? input.clone()
+    if !source.closable_iterator() && !(source.kind is .Array | .Bytes | .Float32 | .Uint32 | .String | .Map | .Set | .Params | .Headers | .Iterator) {
         fail Issue { line, message: "Unsupported destructuring source" }
     }
     let cursor = 0u64
@@ -769,11 +782,11 @@ priv fn Machine.array_assign_expression(mut vm: Machine, p: Program, n: Node, sc
         }
     } catch {
         e => {
-            if source.generator_iterator() && e.thrown { vm.close_after_throw(p, source, line)? }
+            if source.closable_iterator() && e.thrown { vm.close_after_throw(p, source, line)? }
             fail e
         },
     }
-    if source.generator_iterator() { vm.close_generator(p, source, line)? }
+    if source.closable_iterator() { vm.close_iterator(p, source, line)? }
     return input
 }
 
@@ -913,10 +926,7 @@ priv fn Machine.unary_expression(mut vm: Machine, p: Program, n: Node, scope: u6
         if left.kind == Kind.Null { return string("object") }
         return string(left.kind.name())
     }
-    if left.kind == Kind.BigInt { return vm.bigint_unary(n.text, left, line)? }
-    if n.text == "~" { return signed_bits(js_bits(vm.array_number(left, line)?) ^ 0xffffffff) }
-    let x = left.numeric(line)?
-    number(if n.text == "-" { -x } else { x })
+    vm.numeric_unary(p, n.text, left, line)?
 }
 
 priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, scope: u64, operand: Operand, inferred: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -1114,6 +1124,11 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
         return encoder
     }
     if target.text == "Object" { return vm.object_construct(args, line)? }
+    if target.text is "Number" | "String" | "Boolean" {
+        let result = vm.box_record(target.text, line)?
+        vm.init_wrapper_class(p, target, result, args, line)?
+        return result
+    }
     if target.text == "Array" { return vm.new_array(args, operand == Operand.Chained, line)? }
     if web_constructor(target.text) { return vm.web_construct(p, target.text, args, line)? }
     if target.text is "Blob" | "File" { return vm.new_blob(p, target.text == "File", args, line)? }
@@ -1362,6 +1377,9 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
     }
     let scope = vm.enter(target.scope, line)?
     let count = f.children.len() - 1
+    if !vm.scopes[scope].strict && strict_directive(p.nodes, f.children[count]) {
+        vm.scopes[scope].strict = true
+    }
     let first = vm.locals.len()
     defer vm.leave(scope, first)
     // Bind before evaluating parameter defaults. Arrows retain their

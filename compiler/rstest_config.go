@@ -210,7 +210,9 @@ func rstestCommonJS(e *evaluator, path string) (any, error) {
 	return e.eval(value, &env{vars: map[string]func() any{}}), nil
 }
 
-func readRstestConfig(path, cwd string) (*rstestConfig, []string, error) {
+// loadRstestConfig evaluates the file and merges its layers without judging
+// any option. The doctor command uses it to inspect every option separately.
+func loadRstestConfig(path, cwd string) (*object, []string, error) {
 	m := callable("@rstest/core")
 	m.set("defineConfig", builtin(func(args []any) any {
 		value := firstArg(args)
@@ -233,9 +235,12 @@ func readRstestConfig(path, cwd string) (*rstestConfig, []string, error) {
 		return nil, inputs, fmt.Errorf("expected a static Rstest configuration, got %s", describe(value))
 	}
 	o, err := section("Rstest config", rstestMerge([]any{value}))
-	if err != nil {
-		return nil, inputs, err
-	}
+	return o, inputs, err
+}
+
+// newRstestConfig applies the defaults and the root, which every other
+// option depends on.
+func newRstestConfig(o *object, cwd string) (*rstestConfig, error) {
 	c := &rstestConfig{
 		Root: cwd, Env: map[string]string{}, Rules: map[string]any{},
 		include: []string{defaultInclude},
@@ -244,9 +249,21 @@ func readRstestConfig(path, cwd string) (*rstestConfig, []string, error) {
 	if root := o.get("root"); root != nil {
 		name, ok := root.(string)
 		if !ok || name == "" {
-			return nil, inputs, rstestBad("root")
+			return nil, rstestBad("root")
 		}
 		c.Root = realPath(absolute(cwd, name))
+	}
+	return c, nil
+}
+
+func readRstestConfig(path, cwd string) (*rstestConfig, []string, error) {
+	o, inputs, err := loadRstestConfig(path, cwd)
+	if err != nil {
+		return nil, inputs, err
+	}
+	c, err := newRstestConfig(o, cwd)
+	if err != nil {
+		return nil, inputs, err
 	}
 	for _, key := range o.keys {
 		if err := c.option(key, o.get(key)); err != nil {

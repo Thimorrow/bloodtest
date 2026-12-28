@@ -2,6 +2,7 @@
 package main
 
 /*
+#include <stdint.h>
 #include <stdlib.h>
 */
 import "C"
@@ -9,9 +10,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/evanw/esbuild/pkg/api"
 )
@@ -512,6 +516,92 @@ func buildModule(options api.BuildOptions) result {
 }
 
 func main() {}
+
+// Diagnose a project without running its tests. The input is a JSON array of
+// the arguments after "doctor". The report goes to stdout. See doctor.go.
+//
+//export bt_doctor
+func bt_doctor(input *C.char, n C.size_t) C.int {
+	var args []string
+	if err := json.Unmarshal([]byte(C.GoStringN(input, C.int(n))), &args); err != nil {
+		os.Stderr.WriteString(err.Error() + "\n")
+		return 2
+	}
+	return C.int(runDoctor(args, os.Stdout, os.Stderr))
+}
+
+var (
+	activeSelector *selector
+	selectionText  []byte
+)
+
+func selectionReply(r selectionResult) C.int64_t {
+	// Blood expects lists, even if they are empty.
+	if r.Selected == nil {
+		r.Selected = []int{}
+	}
+	if r.Reasons == nil {
+		r.Reasons = []selectionReason{}
+	}
+	selectionText, _ = json.Marshal(r)
+	return C.int64_t(len(selectionText))
+}
+
+// Test selection runs in three steps, see choose in main.blood. Each reply is
+// read with bt_selection_copy before the next step.
+//
+//export bt_selection_begin
+func bt_selection_begin(data *C.char, n C.size_t) C.int64_t {
+	var q selectionRequest
+	if err := json.Unmarshal([]byte(C.GoStringN(data, C.int(n))), &q); err != nil {
+		return selectionReply(selectionResult{Error: "Invalid test selection: " + err.Error()})
+	}
+	s, result := beginSelection(q)
+	activeSelector = s
+	return selectionReply(result)
+}
+
+//export bt_selection_graph
+func bt_selection_graph(data *C.char, n C.size_t) C.int {
+	var g selectionGraph
+	if json.Unmarshal([]byte(C.GoStringN(data, C.int(n))), &g) != nil {
+		return 0
+	}
+	activeSelector.graph(g)
+	return 1
+}
+
+//export bt_selection_finish
+func bt_selection_finish() C.int64_t {
+	return selectionReply(activeSelector.finish())
+}
+
+//export bt_selection_copy
+func bt_selection_copy(out *C.char, n C.size_t) {
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(out)), int(n)), selectionText)
+}
+
+//export bt_record_failures
+func bt_record_failures(data *C.char, n C.size_t) {
+	var r runRecord
+	if json.Unmarshal([]byte(C.GoStringN(data, C.int(n))), &r) == nil {
+		recordFailures(r)
+	}
+}
+
+// Set by the first failure with --fail-fast, read before each file.
+var stopped atomic.Bool
+
+//export bt_stop
+func bt_stop() { stopped.Store(true) }
+
+//export bt_stopped
+func bt_stopped() C.int {
+	if stopped.Load() {
+		return 1
+	}
+	return 0
+}
 
 // Resolve npm exports using esbuild's own package resolver. The resulting
 // absolute path enters the same Blood dependency graph as a local import.
