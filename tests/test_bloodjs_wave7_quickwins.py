@@ -231,6 +231,38 @@ class Wave7QuickWins(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
 
+    def test_proxy_join_to_equal_symbol_member_object_proto_desc_and_readonly_errors(self):
+        case = self.write("immer_extra.test.js", """
+            import { test, expect } from "vitest";
+            test("proxy join/toEqual, Symbol property read, Object.prototype desc, constructor(1), readonly errors", () => {
+                const p = new Proxy({ a: 1, toString() { return "P"; } }, {});
+                expect([p, p].join("-")).toBe("P-P");
+                expect([1, 2].toLocaleString()).toBe("1,2");
+                expect(p).toEqual({ a: 1, toString: p.toString });
+                const s = Symbol("s");
+                const k = Symbol("k");
+                expect(s[k]).toBe(undefined);
+                expect(Object.getOwnPropertyDescriptor(Object.prototype, "constructor").value).toBe(Object);
+                expect(new Array().constructor(1).length).toBe(1);
+                expect(new Object().constructor(1).valueOf()).toBe(1);
+                const frozen = Object.freeze({ value: 1 });
+                expect(() => { frozen.value = 2; }).toThrow("Cannot assign to read only property 'value'");
+                const getterOnly = { get y() { return 1; } };
+                expect(() => { getterOnly.y = 2; }).toThrow("Cannot set property y");
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
 
 if __name__ == "__main__":
     unittest.main()

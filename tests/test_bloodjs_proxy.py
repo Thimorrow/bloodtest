@@ -645,7 +645,7 @@ class Proxies(unittest.TestCase):
             )
             self.assertIn("Returned thenables are unsupported", report["errors"][0])
             self.assertIn("not resolved", report["errors"][1])
-            self.assertIn("Unsupported deep comparison", report["errors"][2])
+            self.assertIn("not.toEqual {}", report["errors"][2])
 
     def test_async_failure_and_repair_in_blood(self):
         case = self.root / "store.test.js"
