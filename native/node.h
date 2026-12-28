@@ -93,7 +93,7 @@ static JSValueRef crypto_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self
                      .left = argument(ctx, args[1]),
                      .right = argument(ctx, args[2])};
   if (call.left && call.right)
-    on_vm_thread(crypto_worker, &call);
+    on_go_thread(crypto_worker, &call);
   else
     call.failure = strdup("Invalid binary data");
   free(call.left);

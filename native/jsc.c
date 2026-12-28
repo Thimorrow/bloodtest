@@ -65,6 +65,10 @@ static void wait_os_thread(OsThread t) {
 // VM threads between runs, while Blood workers enter Go and switch stacks.
 // Keeping these threads alive avoids per-file pthread_create and 8 MiB stack
 // allocation overhead while guaranteeing they never enter Go.
+//
+// Go calls made by a running test use a second pool. A VM can boot on one
+// thread and run on another, and stays registered with both. If its collector
+// scanned a thread that is on a goroutine stack, JSC would abort the process.
 typedef struct TaskNode {
   void (*fn)(void *);
   void *arg;
@@ -74,24 +78,29 @@ typedef struct TaskNode {
   struct TaskNode *next;
 } *Task;
 
-static pthread_mutex_t vm_pool_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t vm_pool_cv = PTHREAD_COND_INITIALIZER;
-static Task vm_pool_head, vm_pool_tail;
-static size_t vm_pool_idle;
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  Task head, tail;
+  size_t idle;
+} Pool;
 
-static void *vm_pool_worker(void *opaque) {
-  (void)opaque;
+static Pool vm_pool = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0};
+static Pool go_pool = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0};
+
+static void *pool_worker(void *opaque) {
+  Pool *pool = opaque;
   for (;;) {
-    pthread_mutex_lock(&vm_pool_mu);
-    vm_pool_idle++;
-    while (!vm_pool_head)
-      pthread_cond_wait(&vm_pool_cv, &vm_pool_mu);
-    vm_pool_idle--;
-    Task task = vm_pool_head;
-    vm_pool_head = task->next;
-    if (!vm_pool_head)
-      vm_pool_tail = NULL;
-    pthread_mutex_unlock(&vm_pool_mu);
+    pthread_mutex_lock(&pool->mu);
+    pool->idle++;
+    while (!pool->head)
+      pthread_cond_wait(&pool->cv, &pool->mu);
+    pool->idle--;
+    Task task = pool->head;
+    pool->head = task->next;
+    if (!pool->head)
+      pool->tail = NULL;
+    pthread_mutex_unlock(&pool->mu);
 
     task->fn(task->arg);
 
@@ -103,19 +112,19 @@ static void *vm_pool_worker(void *opaque) {
   return NULL;
 }
 
-static void submit_vm_task(Task task) {
+static void submit_task(Pool *pool, Task task) {
   task->done = false;
   task->next = NULL;
-  pthread_mutex_lock(&vm_pool_mu);
-  if (vm_pool_tail)
-    vm_pool_tail->next = task;
+  pthread_mutex_lock(&pool->mu);
+  if (pool->tail)
+    pool->tail->next = task;
   else
-    vm_pool_head = task;
-  vm_pool_tail = task;
-  bool need_thread = (vm_pool_idle == 0);
+    pool->head = task;
+  pool->tail = task;
+  bool need_thread = (pool->idle == 0);
   if (!need_thread)
-    pthread_cond_signal(&vm_pool_cv);
-  pthread_mutex_unlock(&vm_pool_mu);
+    pthread_cond_signal(&pool->cv);
+  pthread_mutex_unlock(&pool->mu);
 
   if (need_thread) {
     // The macOS default of 512 KB is too small for deeply recursive tests.
@@ -127,7 +136,7 @@ static void submit_vm_task(Task task) {
 #ifdef __APPLE__
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
 #endif
-    if (pthread_create(&thread, &attr, vm_pool_worker, NULL))
+    if (pthread_create(&thread, &attr, pool_worker, pool))
       abort();
     pthread_attr_destroy(&attr);
   }
@@ -141,7 +150,7 @@ static Task start_task(void (*fn)(void *), void *arg) {
   task->arg = arg;
   pthread_mutex_init(&task->mu, NULL);
   pthread_cond_init(&task->cv, NULL);
-  submit_vm_task(task);
+  submit_task(&vm_pool, task);
   return task;
 }
 
@@ -155,13 +164,13 @@ static void wait_task(Task task) {
   free(task);
 }
 
-static void on_vm_thread(void (*fn)(void *), void *arg) {
+static void on_pool(Pool *pool, void (*fn)(void *), void *arg) {
   struct TaskNode task;
   task.fn = fn;
   task.arg = arg;
   pthread_mutex_init(&task.mu, NULL);
   pthread_cond_init(&task.cv, NULL);
-  submit_vm_task(&task);
+  submit_task(pool, &task);
   pthread_mutex_lock(&task.mu);
   while (!task.done)
     pthread_cond_wait(&task.cv, &task.mu);
@@ -169,6 +178,9 @@ static void on_vm_thread(void (*fn)(void *), void *arg) {
   pthread_cond_destroy(&task.cv);
   pthread_mutex_destroy(&task.mu);
 }
+
+static void on_vm_thread(void (*fn)(void *), void *arg) { on_pool(&vm_pool, fn, arg); }
+static void on_go_thread(void (*fn)(void *), void *arg) { on_pool(&go_pool, fn, arg); }
 
 #include "node.h"
 #include "fs.h"
@@ -1125,7 +1137,7 @@ static JSValueRef resolve_module(JSContextRef ctx, JSObjectRef fn,
   ResolveCall call = {.importer = argument(ctx, JSValueMakeString(ctx, url)),
                       .name = argument(ctx, args[1])};
   if (call.importer && call.name)
-    on_vm_thread(resolve_worker, &call);
+    on_go_thread(resolve_worker, &call);
   JSValueRef result = call.path ? text_value(ctx, call.path) : JSValueMakeUndefined(ctx);
   free(call.importer);
   free(call.name);

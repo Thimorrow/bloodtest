@@ -52,7 +52,7 @@ static JSValueRef binary_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self
     char *name = argument(ctx, args[0]);
     if (name) {
       job.name = name;
-      on_vm_thread(binary_worker, &job);
+      on_go_thread(binary_worker, &job);
       free(name);
     }
   }
