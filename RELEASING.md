@@ -2,8 +2,8 @@
 
 Record the candidate with `git rev-parse HEAD` in a clean checkout. Use the [pinned build tools](README.md#run-the-examples). Review the [changelog](CHANGELOG.md), [known engine limits](BLOODJS.md) and [notices](THIRD_PARTY.md) against that commit.
 
-1. Check [Linux CI](.github/workflows/ci.yml) for the exact SHA. Record the platform, engines, failures and skips. A project runner result only covers that runner.
-2. Before a release, a maintainer manually runs [Release preflight](.github/workflows/release-preflight.yml) on the trusted candidate ref. Check the resulting SHA. This job is **Apple Silicon macOS only**. It tests, packages and checks a temporary installation. It does not publish or upload the archive.
+1. Check [Linux CI](.github/workflows/ci.yml) for the exact SHA. Start it manually on the candidate ref to keep the tested Linux packages as the run artifact `bloodtest-linux-x64`. Record the platform, engines, failures and skips. A project runner result only covers that runner.
+2. Before a release, a maintainer manually runs [Release preflight](.github/workflows/release-preflight.yml) on the trusted candidate ref. Check the resulting SHA. This job is **Apple Silicon macOS only**. It tests, packages and checks a temporary installation. It keeps the tested archive and npm tarballs as the run artifact `bloodtest-darwin-arm64`. It does not publish them.
 3. For each binary target, build from the same commit on that platform. Run `make test`, `blood check`, `blood lint` and `make package`. Verify the archive again after copying it to a clean directory. On Apple Silicon, run these checks from the checkout root.
 
 ```sh
@@ -35,6 +35,6 @@ tarballs from both hosts before publishing.
 After separate approval, publish the two scoped tarballs with public access
 first (`@thimorrow/bloodtest-darwin-arm64` and `@thimorrow/bloodtest-linux-x64`).
 Verify both versions on npm before publishing the single matching `bloodtest`
-launcher tarball. Use the tested tarballs, not the source directories.
+launcher tarball. Use the tested tarballs from the two run artifacts, not the source directories.
 In a fresh project on each host, install `bloodtest` alone by exact version
 and check `npx bloodtest --version` and both engines.
