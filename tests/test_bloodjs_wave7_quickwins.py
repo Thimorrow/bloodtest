@@ -1,0 +1,200 @@
+"""Wave 7 quick wins: process EventEmitter, writable globals, WeakMap/WeakSet prototypes, script `this`, and unused TS type imports."""
+
+import json
+import os
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+BLOODJS = ROOT / "bloodjs"
+BLOODTEST = ROOT / "bloodtest"
+NODE = shutil.which("node")
+
+
+class Wave7QuickWins(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def write(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def run_js(self, tool, path, status=0):
+        proc = subprocess.run(
+            [tool, str(path)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, status, proc)
+        return proc.stdout
+
+    def test_process_is_event_emitter(self):
+        script = self.write("proc.mjs", """
+            import EventEmitter from "node:events";
+            const log = [];
+            const fn = (a, b) => log.push(`on:${a}:${b}`);
+            process.on("custom", fn);
+            process.once("custom", (a) => log.push(`once:${a}`));
+            log.push("isEE:" + (process instanceof EventEmitter));
+            log.push("count1:" + process.listenerCount("custom"));
+            log.push("listeners:" + process.listeners("custom").length);
+            log.push("raw:" + process.rawListeners("custom").length);
+            process.emit("custom", 1, 2);
+            process.emit("custom", 3, 4);
+            log.push("count2:" + process.listenerCount("custom"));
+            process.removeAllListeners("custom");
+            log.push("count3:" + process.listenerCount("custom"));
+            console.log(JSON.stringify(log));
+        """)
+        out = json.loads(self.run_js(BLOODJS, script))
+        self.assertEqual(out, [
+            "isEE:true",
+            "count1:2",
+            "listeners:2",
+            "raw:2",
+            "on:1:2",
+            "once:1",
+            "on:3:4",
+            "count2:1",
+            "count3:0",
+        ])
+        if NODE:
+            self.assertEqual(json.loads(self.run_js(NODE, script)), out)
+
+    def test_writable_builtin_globals_and_mock_date_prototype(self):
+        script = self.write("date_mock.js", """
+            const RealDate = Date;
+            function MockDate() {
+                return new RealDate(1700000000000);
+            }
+            MockDate.prototype = RealDate.prototype;
+            Date = MockDate;
+            const d = new Date();
+            const isMock = d instanceof MockDate;
+            const isReal = d instanceof RealDate;
+            const sameGlobal = globalThis.Date === MockDate;
+            Date = RealDate;
+            console.log(JSON.stringify([d.getTime(), isMock, isReal, sameGlobal, Date === RealDate]));
+        """)
+        out = json.loads(self.run_js(BLOODJS, script))
+        self.assertEqual(out, [1700000000000, True, True, True, True])
+        if NODE:
+            self.assertEqual(json.loads(self.run_js(NODE, script)), out)
+
+    def test_weakmap_and_weakset_prototype_methods(self):
+        script = self.write("weak_proto.mjs", """
+            const wm = new WeakMap();
+            const ws = new WeakSet();
+            const k1 = {};
+            const k2 = {};
+            WeakMap.prototype.set.call(wm, k1, 42);
+            WeakSet.prototype.add.call(ws, k1);
+            const res = {
+                wmHas: WeakMap.prototype.has.call(wm, k1),
+                wmHasMissing: WeakMap.prototype.has.call(wm, k2),
+                wmGet: WeakMap.prototype.get.call(wm, k1),
+                wmDel: WeakMap.prototype.delete.call(wm, k1),
+                wmAfterDel: WeakMap.prototype.has.call(wm, k1),
+                wsHas: WeakSet.prototype.has.call(ws, k1),
+                wsDel: WeakSet.prototype.delete.call(ws, k1),
+                wsAfterDel: WeakSet.prototype.has.call(ws, k1),
+                names: [WeakMap.prototype.has.name, WeakMap.prototype.has.length, WeakSet.prototype.add.name, WeakSet.prototype.add.length],
+            };
+            console.log(JSON.stringify(res));
+        """)
+        out = json.loads(self.run_js(BLOODJS, script))
+        self.assertEqual(out, {
+            "wmHas": True,
+            "wmHasMissing": False,
+            "wmGet": 42,
+            "wmDel": True,
+            "wmAfterDel": False,
+            "wsHas": True,
+            "wsDel": True,
+            "wsAfterDel": False,
+            "names": ["has", 1, "add", 1],
+        })
+        if NODE:
+            self.assertEqual(json.loads(self.run_js(NODE, script)), out)
+
+    def test_top_level_script_this_and_global_getter(self):
+        for prefix in ("", '"use strict";\n'):
+            with self.subTest(strict=bool(prefix)):
+                script = self.write("top_this.js", prefix + """
+                    var count = 0;
+                    Object.defineProperties(this, {
+                        x: { value: 1 },
+                        y: { get() { count++; return 2; } },
+                    });
+                    this.z = 3;
+                    var prev = this.z++;
+                    console.log(JSON.stringify([this === globalThis, typeof x, typeof y, count, prev, this.z]));
+                """)
+                out = json.loads(self.run_js(BLOODJS, script))
+                self.assertEqual(out, [True, "number", "number", 1, 3, 4])
+
+    def test_function_prototype_instanceof_and_unused_ts_type_import(self):
+        script = self.write("fp.js", """
+            Function.prototype.prototype = true;
+            console.log(JSON.stringify([0 instanceof Function.prototype, "a" instanceof Function.prototype]));
+        """)
+        self.assertEqual(json.loads(self.run_js(BLOODJS, script)), [False, False])
+
+        self.write("types.ts", "export type UnusedType = { id: number }; export const live = 7;")
+        self.write("barrel.ts", 'export * from "./types";')
+        case = self.write("unused.test.ts", """
+            import { test, expect, vi } from "vitest";
+            import { UnusedType, live } from "./barrel";
+            vi.setConfig({ testTimeout: 2000 });
+            test("unused type import elided", () => {
+                expect(live).toBe(7);
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
+    def test_sparse_array_chain_jest_genmock_and_tobe_message(self):
+        case = self.write("dayjs_compat.test.js", """
+            test("sparse join, genMockFunction, toBe message, console.warn", () => {
+                expect(new Array(4).join("0")).toBe("000", "three zeroes");
+                expect([1, 2]).toEqual([1, 2], "equal list");
+                const fn = jest.genMockFunction();
+                fn("a");
+                expect(fn).toHaveBeenCalledWith("a");
+                console.warn("notice");
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--framework=jest", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
+
+if __name__ == "__main__":
+    unittest.main()
