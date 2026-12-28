@@ -374,7 +374,7 @@ func TestSavedFailures(t *testing.T) {
 			t.Errorf("shared with %+v: %+v", other, r)
 		}
 	}
-	name := filepath.Join(folder, failureKey(dir, selectionOptions{}))
+	name := filepath.Join(folder, failureKey(dir, selectionOptions{}, false))
 	data, err := os.ReadFile(name)
 	if err != nil || strings.Contains(string(data), a) || !json.Valid(data) {
 		t.Fatalf("stored a pass: %s %v", data, err)
@@ -440,5 +440,23 @@ func TestHasRuntimeInputsWithComments(t *testing.T) {
 	}
 	if hasRuntimeInputs([]byte(`const x = require(/* comment */ "./math")`), false) {
 		t.Error("unexpected runtime inputs for commented relative literal")
+	}
+}
+
+func TestFailureKeySeparatesIsolationAndGrouping(t *testing.T) {
+	iso := failureKey("/project", selectionOptions{}, false)
+	isoSerial := failureKey("/project", selectionOptions{Serial: true}, false)
+	if iso != isoSerial {
+		t.Fatalf("isolated parallel and serial runs should share failure key: %s vs %s", iso, isoSerial)
+	}
+	shared := failureKey("/project", selectionOptions{Shared: true}, false)
+	sharedSerial := failureKey("/project", selectionOptions{Shared: true, Serial: true}, false)
+	cfgShared := failureKey("/project", selectionOptions{}, true)
+	cfgSharedSerial := failureKey("/project", selectionOptions{Serial: true}, true)
+	if shared != cfgShared || sharedSerial != cfgSharedSerial {
+		t.Fatalf("CLI --no-isolate and config isolate:false should share grouping keys")
+	}
+	if iso == shared || iso == sharedSerial || shared == sharedSerial {
+		t.Fatalf("expected distinct keys for isolated (%s), shared (%s), and shared-serial (%s)", iso, shared, sharedSerial)
 	}
 }

@@ -279,6 +279,7 @@ class Test262Fixes(unittest.TestCase):
             }
         """, ["2", "ReferenceError undefined"], name="case.js")
         self.check('function f() {} "use strict"; x = 1; console.log(x);', ["1"], name="case.js")
+        self.check('x = 1; function f() { "use strict"; x = 2; } f(); console.log(x);', ["2"], name="case.js")
 
     def test_boxed_json_stringify_replacer_array(self):
         self.check("""

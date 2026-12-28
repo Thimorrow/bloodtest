@@ -34,6 +34,8 @@ type selectionOptions struct {
 	Filter       string
 	Roots        []string
 	OnlyProjects []string `json:"vitest_projects"`
+	Shared       bool     `json:"shared"`
+	Serial       bool     `json:"serial"`
 }
 
 type selectionTest struct {
@@ -46,6 +48,7 @@ type selectionRequest struct {
 	Tests    []selectionTest // Everything a full run would execute, in order.
 	Inputs   []string        // Files that the configuration was read from.
 	Volatile bool            // Configured plugins can read any file.
+	Shared   bool            // Configured test.isolate: false.
 }
 
 // A reason without a file applies to every test file.
@@ -589,12 +592,15 @@ type runRecord struct {
 	Options selectionOptions
 	Tests   []selectionTest // Everything a full run would execute.
 	Results []runResult     // The files that finished.
+	Shared  bool            // Configured test.isolate: false.
 }
 
 // The project directory and everything that decides how its files run. Name
-// filters and paths only choose among the same results.
-func failureKey(root string, o selectionOptions) string {
-	key, _ := json.Marshal([]any{failureVersion, root, o.Framework, o.Config, configTarget.path, o.Mode})
+// filters and paths only choose among the same results. Serial only changes
+// outcomes when files share a VM group.
+func failureKey(root string, o selectionOptions, configShared bool) string {
+	shared := o.Shared || configShared
+	key, _ := json.Marshal([]any{failureVersion, root, o.Framework, o.Config, configTarget.path, o.Mode, shared, shared && o.Serial})
 	return fmt.Sprintf("%x", sha256.Sum256(key))
 }
 
@@ -633,7 +639,7 @@ func selectFailures(q selectionRequest, root string) selectionResult {
 	var failures []failedFile
 	if dir := openCacheDir(unix.AT_FDCWD, filepath.Join(base, "bloodtest", failureFolder)); dir != nil {
 		defer dir.Close()
-		if failures, err = readFailures(dir, failureKey(root, q.Options)); err != nil {
+		if failures, err = readFailures(dir, failureKey(root, q.Options, q.Shared)); err != nil {
 			return all("state", "", "the saved failures are unreadable: "+err.Error())
 		}
 	}
@@ -761,7 +767,7 @@ func recordFailures(r runRecord) {
 	if err != nil || cwdErr != nil {
 		return
 	}
-	name := failureKey(realPath(cwd), r.Options)
+	name := failureKey(realPath(cwd), r.Options, r.Shared)
 	path := filepath.Join(base, "bloodtest", failureFolder, name)
 	_, err = os.Lstat(path)
 	if os.IsNotExist(err) && !slices.ContainsFunc(r.Results, func(r runResult) bool { return r.Failed }) {
