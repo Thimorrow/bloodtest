@@ -459,6 +459,40 @@ class Wave7QuickWins(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
 
+    def test_tagged_template_each_globals_regex_line_sep_and_message_event(self):
+        case = self.write("hono_extra.test.ts", """
+            test.each`
+                a    | b    | sum
+                ${1} | ${2} | ${3}
+                ${4} | ${5} | ${9}
+            `("table $a + $b = $sum", ({ a, b, sum }) => {
+                expect(a + b).toBe(sum);
+            });
+            test("RegExp line separators and MessageEvent", () => {
+                const re = new RegExp("a\\u2028b\\u2029c");
+                expect(re.test("a\\u2028b\\u2029c")).toBe(true);
+                expect(re.source).toBe("a\\\\u2028b\\\\u2029c");
+                const ev = new MessageEvent("message", { data: "hello", origin: "https://example.test", lastEventId: "42" });
+                expect(ev instanceof Event).toBe(true);
+                expect(ev.type).toBe("message");
+                expect(ev.data).toBe("hello");
+                expect(ev.origin).toBe("https://example.test");
+                expect(ev.lastEventId).toBe("42");
+                expect(ev.ports).toEqual([]);
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (3, 0), report)
+
 
 if __name__ == "__main__":
     unittest.main()
