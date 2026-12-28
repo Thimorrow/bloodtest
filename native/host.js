@@ -1,7 +1,7 @@
 // The part of Vitest that runs outside of tests: a configuration that the
 // compiler cannot read statically, and global setup files. One VM holds the
 // session of a global setup until its teardown.
-function createHost({ builtin, request, fileURLToPath, pathToFileURL, transfer, clone }) {
+function createHost({ builtin, request, fileURLToPath, pathToFileURL, transfer, clone, invoke }) {
   // process.env holds only strings in Node.
   function environment(values) {
     return new Proxy(Object.assign(Object.create(null), values), {
@@ -230,7 +230,7 @@ function createHost({ builtin, request, fileURLToPath, pathToFileURL, transfer, 
   // Resolve what Vite awaits, and drop unselected host variables.
   let withheld = false;
   async function resolved(value, env) {
-    value = await (typeof value === "function" ? value({ ...env }) : value);
+    value = await (typeof value === "function" ? invoke(() => value({ ...env })) : value);
     if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
     value = { ...value };
     if (value.plugins) value.plugins = await settle(value.plugins);
@@ -327,7 +327,7 @@ function createHost({ builtin, request, fileURLToPath, pathToFileURL, transfer, 
       file: host.files[i], setup: api.default ?? api.setup, teardown: api.default ? undefined : api.teardown,
     }));
     for (const item of session.files) {
-      const teardown = await item.setup?.(project);
+      const teardown = await invoke(() => item.setup?.(project));
       if (teardown == null || item.teardown) continue;
       if (typeof teardown !== "function")
         throw TypeError(`invalid return value in globalSetup file ${item.file}. Must return a function`);
@@ -336,11 +336,11 @@ function createHost({ builtin, request, fileURLToPath, pathToFileURL, transfer, 
     return report();
   }
   async function rerun() {
-    for (const fn of session.reruns) await fn();
+    for (const fn of session.reruns) await invoke(fn);
     return report();
   }
   async function teardown() {
-    for (const item of [...(session?.files ?? [])].reverse()) await item.teardown?.();
+    for (const item of [...(session?.files ?? [])].reverse()) await invoke(() => item.teardown?.());
     return {};
   }
   const phases = { config, setup, rerun, teardown };

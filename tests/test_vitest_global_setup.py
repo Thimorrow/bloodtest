@@ -158,6 +158,27 @@ class GlobalSetup(Project):
         report = self.check(passed=1, failed=1)
         self.assertIn("Error: cannot stop", report["errors"][0])
 
+    def test_async_context(self):
+        self.write("vitest.config.ts", 'export default { test: { globalSetup: "./setup.ts" } };')
+        self.write("helper.ts", "export const pause = async () => { await null; await new Promise((r) => setTimeout(r, 1)); };")
+        self.write("setup.ts", """
+            import { AsyncLocalStorage } from "node:async_hooks";
+            import { pause } from "./helper";
+            const storage = new AsyncLocalStorage();
+            const inside = (value) => storage.run(value, async () => { await pause(); return storage.getStore(); });
+            export default async function ({ provide }) {
+              await pause();
+              provide("value", [storage.getStore() ?? null, await inside(4)]);
+              return async () => { await pause(); throw Error("teardown saw " + await inside(5)); };
+            }
+        """)
+        self.write("a.test.ts", """
+            import { expect, inject, it } from "vitest";
+            it("value", () => expect(inject("value")).toEqual([null, 4]));
+        """)
+        report = self.check(passed=1, failed=1)
+        self.assertIn("teardown saw 5", str(report["errors"]))
+
     def test_module_forms(self):
         self.write("vitest.config.ts", 'export default { test: { globalSetup: "./setup.ts" } }')
         self.write("dynamic.ts", "export const value = 2;")

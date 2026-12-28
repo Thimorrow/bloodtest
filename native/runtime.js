@@ -2914,6 +2914,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         fileURLToPath: (url) => urlModule().fileURLToPath(url),
         pathToFileURL: (path) => urlModule().pathToFileURL(path),
         transfer: createTransfer(),
+        invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
       });
       const entry = async () => {
         const value = load(0, true);

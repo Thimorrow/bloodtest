@@ -43,6 +43,7 @@
 - Added `vm.Script`, `vm.createScript`, `vm.runInThisContext` and `navigator.locks`. A happy-dom window created inside a test can evaluate scripts.
 - Mock call, `toContainEqual`, `toHaveProperty` and asymmetric matchers compare class instances and values of another realm like `toEqual` does in Vitest.
 - The text of a function no longer contains the `__name` helper in Vitest projects that call `toString()`.
+- `AsyncLocalStorage` works in `test.globalSetup` and its teardown.
 - In-memory temporary files belong to the current user instead of root.
 - `require` with a computed absolute path loads JSON files.
 
