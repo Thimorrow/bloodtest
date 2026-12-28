@@ -423,6 +423,10 @@ outputs:
 			}
 			b.code, b.Size = strict, len(strict)
 		}
+		if domHooks || supported["for-await"] == false && supported != nil {
+			b.code = resetForAwait(b.code)
+			b.Size = len(b.code)
+		}
 		if prepareModule(b.code) && b.addInputs(graph, config.sources(bundledFiles(entry))) {
 			built[entry] = b
 		}

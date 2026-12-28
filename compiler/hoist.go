@@ -19,6 +19,10 @@ const (
 	mockReplacement = "\x00\x00+"
 	mockOriginal    = "\x00\x00-"
 	mockBarrier     = "\x00\x00M"
+	// Any vi.mock can stand in for a module that isn't installed.
+	mockMissing = "\x00\x00?"
+	// Vitest hands this module to Node, so mocks never replace its imports.
+	externalModule = "\x00\x00X"
 )
 
 // A zero-argument arrow never sees the factory's importOriginal argument.
@@ -86,7 +90,7 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 	}
 	var setup, hoisted, rest []js.IStmt
 	var async, earlyImport bool
-	var originals, replacements []string
+	var originals, replacements, missing []string
 	var runtimeCalls bool
 	if runtimeVitestCalls(code) {
 		imports, originals, runtimeCalls, err = lowerVitestCalls(tree, code, imports, importer)
@@ -157,6 +161,7 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 			} else {
 				originals = append(originals, mockOriginal+name)
 			}
+			missing = append(missing, mockMissing+name)
 			if !slices.Contains(imports, name) && !slices.Contains(imports, deferredEdge+name) {
 				// A mock registration alone isn't an import. Its factory must
 				// stay dormant until something actually imports the target.
@@ -227,7 +232,7 @@ func hoistVitest(code []byte, imports []string, importer string, alreadyAsync bo
 	if earlyImport {
 		replacements = nil
 	}
-	imports = slices.Concat(originals, replacements, imports)
+	imports = slices.Concat(originals, replacements, missing, imports)
 	if async && !alreadyAsync {
 		return []byte("require.asyncModule(async () => {\n" + tree.JSString() + "\n});"), imports, nil
 	}

@@ -177,5 +177,13 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
     }
     return visit();
   }
-  return { register, instantiate, prepare, request };
+  // The real module behind a mock, for packages that Vitest leaves to Node.
+  function original(id) {
+    const item = registry.get(id);
+    if (!item) return;
+    const source = actual(id, item);
+    if (source.pending) throw Error("A package cannot require a mocked module with top-level await");
+    return source;
+  }
+  return { register, instantiate, prepare, request, original };
 }

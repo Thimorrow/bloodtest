@@ -1805,6 +1805,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     // Never return empty exports if one is reached before registration.
     if (index >= links.length)
       throw Error("Cannot load an original module before its vi.mock registration");
+    const external = hasOwn(links[index], "\0\0X");
     function require(name, dynamic = false) {
       const replacement = bunModules?.find(index, name);
       if (replacement) return bunModules.read(replacement, false);
@@ -1814,7 +1815,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         const target = links[index][name];
         if (jestModules && (!jestSettings || index !== 0) && jestModules.wants(target))
           return jestModules.get(target);
-        if (target !== null) return load(target, dynamic);
+        if (target !== null) {
+          const real = external && vitestModules?.original(target);
+          return real ? real.exports : load(target, dynamic);
+        }
         const path = name.replace(/ \((?:require|import)\)$/, "");
         const error = Error("Cannot resolve " + path);
         error.code = dynamic ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";

@@ -110,7 +110,7 @@ func bt_compile_leaf(filename *C.char, source *C.char, length C.int, message **C
 func leafImports(info string) bool {
 	var imports []string
 	return json.Unmarshal([]byte(info), &imports) == nil && !slices.ContainsFunc(imports, func(edge string) bool {
-		return edge != asyncModuleEdge && !strings.HasPrefix(edge, compilerProbe+"P")
+		return edge != asyncModuleEdge && edge != externalModule && !strings.HasPrefix(edge, compilerProbe+"P")
 	})
 }
 
@@ -346,6 +346,9 @@ func transform(path, src string) (transformed result) {
 	external := config.externalDependency(path) || config == nil && nativeJest.Load() == nil && strings.Contains(path, "/node_modules/")
 	if out.ok && strings.Contains(out.code, "__toESM") {
 		out, probes = externalDefaults(path, out, probes, external)
+	}
+	if external && out.ok && out.info != "[]" && nodeLoads(path, out.esModule, &probes) {
+		out.info = out.info[:len(out.info)-1] + "," + quoteJS(externalModule) + "]"
 	}
 	out, probes = out.strict(path, probes)
 	return withProbes(out, probes)

@@ -2,6 +2,9 @@ package main
 
 import "C"
 import (
+	"bytes"
+	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/evanw/esbuild/pkg/api"
@@ -28,6 +31,26 @@ var asyncFeatures = map[string]bool{
 	"async-await": false, "async-generator": false, "for-await": false,
 }
 
+var forAwaitExit = regexp.MustCompile(`(\s)([\w$]+) && \(([\w$]+) = ([\w$]+)\.return\) && \(yield ((?:new __await\()?)([\w$]+)\.call\(([\w$]+)\)(\)?)\);(\s*\} finally \{\s*)if \(([\w$]+)\)(\s*)throw ([\w$]+)\[0\];`)
+
+// esbuild 0.27.3 (and 0.28.2) declares the state of a lowered "for await"
+// with var and never resets it. A second pass through the same loop then
+// rethrows the error of the first. Clear that state when the loop exits.
+func resetForAwait(code []byte) []byte {
+	if !bytes.Contains(code, []byte("__forAwait(")) {
+		return code
+	}
+	return forAwaitExit.ReplaceAllFunc(code, func(m []byte) []byte {
+		g := forAwaitExit.FindSubmatch(m)
+		more, temp, iter, failed := g[2], g[3], g[4], g[10]
+		if !bytes.Equal(temp, g[6]) || !bytes.Equal(iter, g[7]) || !bytes.Equal(failed, g[12]) {
+			return m
+		}
+		return fmt.Appendf(nil, "%s%s && (%s = false, %s = %s.return) && (yield %s%s.call(%s)%s);%sif (%s)%sthrow %s = %s[0], %s = void 0, %s;",
+			g[1], more, more, temp, iter, g[5], temp, iter, g[8], g[9], failed, g[11], temp, failed, failed, temp)
+	})
+}
+
 // Two entries can import the same async graph. Transform its compiled
 // source once per batch, while keeping VM objects private to each file.
 var asyncFactories = cache[result]{build: lowerAsyncFactory}
@@ -40,6 +63,7 @@ func lowerAsyncFactory(_ string, src string) result {
 	if messages := append(out.Errors, out.Warnings...); len(messages) != 0 {
 		return diagnostics(messages)
 	}
+	out.Code = resetForAwait(out.Code)
 	if !prepareModule(out.Code) {
 		return result{info: "Invalid async factory: NUL in generated JavaScript"}
 	}
