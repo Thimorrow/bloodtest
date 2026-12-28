@@ -193,7 +193,7 @@ func cryptoHash(name string) (crypto.Hash, error) {
 }
 
 func hashBytes(q *cryptoRequest, in [][]byte) ([]byte, error) {
-	if q.Length < 0 || q.Length > maxBinaryBytes {
+	if q.Length < 0 || q.Length > maxGeneratedBytes {
 		return nil, errors.New("digest exceeds 64 MiB limit")
 	}
 	switch q.Hash {
@@ -222,7 +222,7 @@ func hmacBytes(q *cryptoRequest, in [][]byte) ([]byte, error) {
 }
 
 func derivedLength(n int) error {
-	if n < 0 || n > maxBinaryBytes {
+	if n < 0 || n > maxGeneratedBytes {
 		return errors.New("derived key exceeds 64 MiB limit")
 	}
 	return nil

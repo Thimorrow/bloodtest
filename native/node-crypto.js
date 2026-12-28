@@ -5,7 +5,8 @@ function createNodeCrypto(base, host) {
     bytes, failure, invalidType, outOfRange, invalidValue, checkFunction, checkInteger, randomRange, later,
   } = base.tools;
   const maxInt = 2 ** 31 - 1;
-  const maxBytes = 67108864;
+  // Limits of one transfer to the host and of generated output.
+  const maxBytes = 536870912, maxDerived = 67108864;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const empty = Buffer.alloc(0);
@@ -30,7 +31,7 @@ function createNodeCrypto(base, host) {
   function frame(header, inputs) {
     const chunks = [encoder.encode(JSON.stringify(header)), ...inputs];
     const size = chunks.reduce((sum, chunk) => sum + 4 + chunk.length, 0);
-    if (size > maxBytes) throw RangeError("Crypto input exceeds 64 MiB limit");
+    if (size > maxBytes) throw RangeError("Crypto input exceeds 512 MiB limit");
     const data = new Uint8Array(size);
     const view = new DataView(data.buffer);
     let at = 0;
@@ -161,7 +162,7 @@ function createNodeCrypto(base, host) {
     chunks = [];
     size = 0;
     add(chunk) {
-      if (chunk.length > maxBytes - this.size) throw RangeError("Crypto input exceeds 64 MiB limit");
+      if (chunk.length > maxBytes - this.size) throw RangeError("Crypto input exceeds 512 MiB limit");
       this.size += chunk.length;
       this.chunks.push(chunk);
     }
@@ -323,7 +324,7 @@ function createNodeCrypto(base, host) {
 
   // Key derivation. Validate everything before scheduling, like Node.
   function derivedLength(value, name) {
-    if (value > maxBytes) throw RangeError("Derived key exceeds 64 MiB limit");
+    if (value > maxDerived) throw RangeError("Derived key exceeds 64 MiB limit");
     return value + 0;
   }
   function scryptJob(password, salt, length, options) {
@@ -518,7 +519,7 @@ function createNodeCrypto(base, host) {
     state.started = true;
     if (state.mode !== "cbc") {
       if (state.mode === "gcm" && data.length > maxBytes - state.message.size)
-        throw RangeError("Crypto input exceeds 64 MiB limit");
+        throw RangeError("Crypto input exceeds 512 MiB limit");
       const result = crypt(state, data);
       state.offset += data.length;
       // The authentication tag covers the complete ciphertext.
@@ -646,7 +647,7 @@ function createNodeCrypto(base, host) {
     createHash: (algorithm, options) => new Hash(algorithm, options),
     createHmac: (algorithm, key, options) => new Hmac(algorithm, key, options),
     getCiphers, getCipherInfo, getHashes, hash, hkdf, hkdfSync, pbkdf2, pbkdf2Sync, scrypt, scryptSync,
-    randomBytes: base.randomBytes, randomFill, randomFillSync: base.randomFillSync, randomInt,
+    randomBytes: base.randomBytes, pseudoRandomBytes: base.randomBytes, randomFill, randomFillSync: base.randomFillSync, randomInt,
     randomUUID: base.randomUUID, timingSafeEqual: base.timingSafeEqual, getRandomValues: base.getRandomValues,
     getFips: () => 0, Cipheriv, Decipheriv, Hash, Hmac, ...keys.api,
     get constants() {

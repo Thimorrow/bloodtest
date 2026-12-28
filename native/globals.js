@@ -63,6 +63,10 @@ function installEncoding() {
   );
 }
 
+// Configured Vitest runs install a fetch for the servers of the same file.
+let networkFetch;
+const offlineFetch = () => Error("fetch is unsupported: there is no network. Mock it.");
+
 // A subset of the WHATWG fetch classes, built on first use. There is no
 // network. Input outside the subset throws instead of being approximated.
 function installWeb(abortTimer) {
@@ -122,14 +126,17 @@ function installWeb(abortTimer) {
   if (!("fetch" in globalThis))
     define(
       "fetch",
-      async function fetch() {
-        throw Error("fetch is unsupported: there is no network. Mock it.");
+      async function fetch(...args) {
+        if (networkFetch) return networkFetch(...args);
+        throw offlineFetch();
       },
       true,
     );
   return {
     threadModule,
     getBlobs,
+    getWeb,
+    getForms,
     eventTargetListeners: (target, type) => getWeb().eventTargetListeners(target, type),
   };
 }

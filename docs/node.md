@@ -9,7 +9,20 @@ Importing any module below always works. A function that has no offline equivale
 - **Files.** Plain `--native` runs are read-only, and `node:fs` has no write functions there. Vitest, Jest and Bun runs can also write, but only below a directory that `fs.mkdtemp` created directly in `os.tmpdir()`. That tree lives in memory and disappears with the test file. Any other write fails with `EROFS`, including one through a symbolic link. Every operation is available as `nameSync`, `name` with a callback and `fs.promises.name`. File descriptors belong to the test file and never reach the operating system.
 - **The process.** `process.exit()` fails the test with `process.exit unexpectedly called with "1"`, as in Vitest. `process.kill()` only accepts signal 0 for the current process. `process.abort()` and changes to user or group ids throw. `process.chdir()` throws `ERR_WORKER_UNSUPPORTED_OPERATION`, because test files share one process. `process.umask()` and `process.exitCode` only affect the test file. `process.stdin` is empty.
 - **The home directory.** `os.homedir()` and `os.userInfo().homedir` never return the account's real home directory.
-- **The network.** There are no host sockets and no name lookups. Configured Vitest runs have an in-memory loopback for `net` and `http`. `tls.rootCertificates` is empty.
+- **The network.** There are no host sockets and no name lookups, except that `localhost` is always the loopback address. Vitest runs have an [in-memory network](#servers-in-vitest-runs) for the servers of the same file. In other modes `fetch`, `net` and `http` refuse every connection. `tls.rootCertificates` is empty.
+
+## Servers in Vitest runs
+
+With `--framework vitest` or a Vitest configuration, a test can start a `net` or `http` server and talk to it through `fetch`, `http.request`, `net.connect` or a library on top of them. Connections stay in memory. `node:http` is a port of Node's own client, server and agent, and real HTTP/1.1 bytes pass between them. `fetch` sends the request headers and reports the errors of undici, the implementation in Node.
+
+- A server can listen on `localhost`, any `127.x.x.x` address, `::1`, `0.0.0.0`, `::` or no address. Any other address fails with `EADDRNOTAVAIL`. Ports belong to the test file and are neither taken from nor visible on the host.
+- A connection to a loopback port without a listener fails with `ECONNREFUSED`. `fetch` to any other host fails with `fetch is unsupported: there is no network. Mock it.`, and sockets fail with `ENETUNREACH`.
+- `vi.stubGlobal("fetch")`, msw, nock and the dispatchers of the undici package, such as `MockAgent`, replace or intercept requests as they do in Node, also for other hosts.
+- There is no TLS, HTTP/2, Unix domain socket, UDP socket or `WebSocket` global. A TLS handshake with a local listener fails before any data is sent. The `ws` package works.
+- A gzip or deflate response is decoded as it arrives while its decoded size is below 256 KiB. Larger ones arrive in fewer, larger steps. Brotli and Zstandard responses are decoded at their end. `flush()` of a compression stream takes effect for gzip and Zstandard.
+- Socket timeouts and keep-alive use real time, also with fake timers.
+
+Compression and hashing copy their data between the engine and Go. Each operation accepts up to 512 MiB. Buffers, streams and request bodies have no such limit.
 
 ## Differences between the engines
 
@@ -33,7 +46,7 @@ Importing any module below always works. A function that has no offline equivale
 | `node:domain` | `Domain`, `create`, `createDomain` |
 | `node:fs` | `statfs`, `statfsSync`, `watch`, `watchFile` |
 | `node:fs/promises` | `statfs`, `watch` |
-| `node:http` | `OutgoingMessage`, `WebSocket`, `setGlobalProxyFromEnv` |
+| `node:http` | `WebSocket`, `setGlobalProxyFromEnv` |
 | `node:http2` | `Http2ServerRequest`, `Http2ServerResponse`, `performServerHandshake` |
 | `node:inspector` | `Session`, `open`, `waitForDebugger` |
 | `node:inspector/promises` | `Session`, `open`, `waitForDebugger` |
@@ -53,7 +66,7 @@ Importing any module below always works. A function that has no offline equivale
 | `node:wasi` | `WASI` |
 | `node:worker_threads` | `moveMessagePortToContext`, `postMessageToThread` |
 
-`net.Socket` and `net.Stream` exist in configured Vitest runs, where `net.connect()` creates them. They throw in other modes. `node:child_process`, `node:crypto` and `node:vm` are subsets. See the [README](../README.md#native-compatibility).
+`net.Socket`, `net.Stream`, `tls.TLSSocket` and `http.OutgoingMessage` exist in Vitest runs only. They throw in other modes. `node:child_process`, `node:crypto` and `node:vm` are subsets. See the [README](../README.md#native-compatibility).
 
 ## Names that are not provided
 

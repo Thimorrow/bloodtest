@@ -36,6 +36,10 @@ During the initial link of a related group the compiler raises Go's garbage coll
 
 Blood reserves up to four clean VMs, and no more than the suite has files, for the first selected files in a watch or stdin batch. It prefers the VM prepared most recently that had time to boot. The C host borrows the file's compiled sources only during execution. Before the worker tears down the old VM and creates a new one, it returns the report and drops every reference to the borrowed module table. This bounds idle memory to four prepared VMs even for large suites. The first file can change between batches. Back-to-back requests wait for preparation to complete.
 
+## Run servers in memory, over real HTTP bytes
+
+Vitest runs give each file an in-memory network instead of host sockets, so tests cannot depend on the machine, leak a port or reach a real service. The boundary is the TCP handle in `native/loopback.js`. Everything above it follows Node: `native/node-http.js` is a port of its client, server and agent, `native/http-parser.js` replaces its parser, and `native/fetch.js` sends requests like undici. Passing request objects between client and server was smaller, but broke every library with its own HTTP parser, upgrades and raw sockets. Reads arrive in separate turns of the timer queue, in the async context that opened the connection.
+
 ## Trust watch events only for what they prove
 
 An event names the changed path. If that path is still a regular file with known users, and is neither a manifest nor a configuration input, only its users and outstanding failures are checked. Anything else scans the whole project, including a lost event, a removal, a directory or a pause of 500 ms. An edit to a configured test file plans the run again, because a comment can select another environment. Package targets survive between full scans only while the directories and manifests they depend on keep their stamps.

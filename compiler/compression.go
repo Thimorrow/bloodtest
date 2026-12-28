@@ -63,7 +63,7 @@ func decompress(format string, input []byte, limit int, window uint64, syncFlush
 		stream, err := zstd.NewReader(r,
 			zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
 			zstd.WithDecoderMaxMemory(maxBinaryBytes),
-			zstd.WithDecoderMaxWindow(min(window, maxBinaryBytes)),
+			zstd.WithDecoderMaxWindow(min(window, maxZstdWindow)),
 			zstd.WithDecodeBuffersBelow(0))
 		if err != nil {
 			return nil, err

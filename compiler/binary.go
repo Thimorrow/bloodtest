@@ -14,7 +14,16 @@ import (
 	"unsafe"
 )
 
-const maxBinaryBytes = 64 << 20
+// Every input and result of an operation is copied between the engine and Go,
+// and a small compressed input can expand without bound. Bound both. The value
+// must match native/binary.h, native/zlib.js and native/node-crypto.js.
+const maxBinaryBytes = 512 << 20
+
+// Random bytes, derived keys and extendable digests come from a short request.
+const maxGeneratedBytes = 64 << 20
+
+// The history that a Zstandard frame may ask the decoder to keep.
+const maxZstdWindow = 64 << 20
 
 // binaryOperation is deliberately a closed set of in-memory operations.
 // The host transfers byte views, never a JS object or a path to open.
@@ -35,7 +44,7 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 	case "crypto":
 		return cryptoOperation(input)
 	case "random":
-		if option < 0 || option > maxBinaryBytes {
+		if option < 0 || option > maxGeneratedBytes {
 			return nil, errors.New("invalid random byte count")
 		}
 		result := make([]byte, option)
@@ -60,9 +69,9 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 		sum := sha512.Sum512(input)
 		return sum[:], nil
 	case "gunzip", "inflate", "inflateRaw", "unzip", "brotliDecompress", "zstdDecompress":
-		return decompress(name, input, option, maxBinaryBytes, false)
+		return decompress(name, input, option, maxZstdWindow, false)
 	case "gunzip:sync", "inflate:sync", "inflateRaw:sync", "unzip:sync":
-		return decompress(strings.TrimSuffix(name, ":sync"), input, option, maxBinaryBytes, true)
+		return decompress(strings.TrimSuffix(name, ":sync"), input, option, maxZstdWindow, true)
 	case "gzip", "deflate", "deflateRaw", "brotliCompress", "zstdCompress":
 		return compress(name, input, option)
 	default:

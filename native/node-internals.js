@@ -31,6 +31,29 @@ function createNodeInternals({ AbortError, inspect }) {
     return sign + digits.replace(/\B(?=(\d{3})+$)/g, "_");
   }
   const messages = {
+    ERR_HTTP_BODY_NOT_ALLOWED: () => "Adding content for this request method or response status is not allowed.",
+    ERR_HTTP_CONTENT_LENGTH_MISMATCH: (actual, expected) => `Response body's content-length of ${actual} byte(s) ` +
+      `does not match the content-length of ${expected} byte(s) set in header`,
+    ERR_HTTP_HEADERS_SENT: (action) => `Cannot ${action} headers after they are sent to the client`,
+    ERR_HTTP_INVALID_HEADER_VALUE: (value, name) => `Invalid value "${value}" for header "${name}"`,
+    ERR_HTTP_INVALID_STATUS_CODE: (status) => "Invalid status code: " + status,
+    ERR_HTTP_REQUEST_TIMEOUT: () => "Request timeout",
+    ERR_HTTP_SOCKET_ASSIGNED: () => "ServerResponse has an already assigned socket",
+    ERR_HTTP_SOCKET_ENCODING: () => "Changing the socket encoding is not allowed per RFC7230 Section 3.",
+    ERR_HTTP_TRAILER_INVALID: () => "Trailers are invalid with this transfer encoding",
+    ERR_INVALID_CHAR: (name, field) => `Invalid character in ${name}` + (field === undefined ? "" : ` ["${field}"]`),
+    ERR_INVALID_HTTP_TOKEN: (name, value) => `${name} must be a valid HTTP token ["${value}"]`,
+    ERR_INVALID_PROTOCOL: (actual, expected) => `Protocol "${actual}" not supported. Expected "${expected}"`,
+    ERR_METHOD_NOT_IMPLEMENTED: (name) => `The ${name} method is not implemented`,
+    ERR_SERVER_ALREADY_LISTEN: () => "Listen method has been called more than once without closing.",
+    ERR_SERVER_NOT_RUNNING: () => "Server is not running.",
+    ERR_STREAM_ALREADY_FINISHED: (name) => `Cannot call ${name} after a stream was finished`,
+    ERR_STREAM_CANNOT_PIPE: () => "Cannot pipe, not readable",
+    ERR_STREAM_DESTROYED: (name) => `Cannot call ${name} after a stream was destroyed`,
+    ERR_STREAM_NULL_VALUES: () => "May not write null values to stream",
+    ERR_STREAM_WRITE_AFTER_END: () => "write after end",
+    ERR_UNESCAPED_CHARACTERS: (name) => name + " contains unescaped characters",
+    ERR_UNKNOWN_ENCODING: (name) => "Unknown encoding: " + name,
     ERR_INVALID_ARG_TYPE(name, expected, actual) {
       const types = [], instances = [], other = [];
       for (const value of [expected].flat()) {
@@ -93,6 +116,11 @@ function createNodeInternals({ AbortError, inspect }) {
     ERR_FALSY_VALUE_REJECTION: () => "Promise was rejected with falsy value",
   };
   const bases = {
+    ERR_HTTP_INVALID_STATUS_CODE: RangeError,
+    ...Object.fromEntries(["HTTP_BODY_NOT_ALLOWED", "HTTP_CONTENT_LENGTH_MISMATCH", "HTTP_HEADERS_SENT",
+      "HTTP_REQUEST_TIMEOUT", "HTTP_SOCKET_ASSIGNED", "HTTP_SOCKET_ENCODING", "HTTP_TRAILER_INVALID",
+      "METHOD_NOT_IMPLEMENTED", "SERVER_ALREADY_LISTEN", "SERVER_NOT_RUNNING", "STREAM_ALREADY_FINISHED",
+      "STREAM_CANNOT_PIPE", "STREAM_DESTROYED", "STREAM_WRITE_AFTER_END"].map((name) => ["ERR_" + name, Error])),
     ERR_OUT_OF_RANGE: RangeError, ERR_SOCKET_BAD_PORT: RangeError, ERR_INVALID_URI: URIError,
     ERR_USE_AFTER_CLOSE: Error, ERR_FALSY_VALUE_REJECTION: Error,
   };

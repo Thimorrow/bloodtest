@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Vitest runs reuse resolved imports between test files. A monorepo with 638 test files finished in 290 instead of 597 seconds on a busy Mac (isolated JavaScriptCore).
+- happy-dom and jsdom are also found next to Vitest, as pnpm installs them for workspace members.
 - Added the Vitest environment `happy-dom` to configured native runs, using the project's installed package. It works through `test.environment`, projects, file comments and `environmentOptions.happyDOM`.
 - DOM tests start after the document has loaded. DOM nodes compare with `isEqualNode`, inline snapshots print elements and shadow roots, and `vi.spyOn` and `vi.useFakeTimers` cover window functions and animation frames. Assigning a window property such as `innerWidth` also updates the DOM's own window.
 - Extended the native Vitest API with `expect.poll`, `expect.soft`, `expect.schemaMatching`, `expect.addEqualityTesters`, custom assertion messages, the complete chai `assert` and assertion chains, `test.extend`, retries, repeats, `test.fails`, `aroundEach`, `aroundAll`, `vi.waitUntil`, `vi.when`, `vi.mockObject` and settled mock results.
@@ -24,6 +26,11 @@
 - Applied `test.retry` with `count` and `delay`, `test.passWithNoTests`, and the Vitest 5 default of `test.clearMocks`. Custom sequencers, `test.sequence.shuffle` and memory flags in `test.execArgv` no longer stop a run. Vitest 4 and later ignore `vitest.workspace` files.
 - Extended `node:crypto` in the native engine with key derivation (`scrypt`, `pbkdf2`, `hkdf`), AES ciphers, key objects, signatures, key agreement and the matching `crypto.subtle` methods.
 - Completed the public API of Node's built-in modules in the native runtime. Added `readline`, `v8`, `stream/consumers`, `path/win32`, legacy `url` functions, `util.types.isProxy`, `util.parseArgs`, `perf_hooks` marks, measures and observers, file handles and the missing `fs` variants. The remaining modules can be imported and throw when an unsupported function is called. [docs/node.md](docs/node.md) lists every gap.
+- Vitest tests can start a server and call it in the same file with `fetch`, `node:http`, `node:net` or libraries such as Express, Fastify, Hono, supertest, axios, undici, msw, ws and the MCP SDK. `node:http` is now a port of Node's implementation, with streaming, keep-alive, upgrades, trailers and informational responses. Nothing leaves the process. Requests to other hosts still fail.
+- `server.listen()` accepts all loopback and wildcard addresses and every form of arguments. A refused connection fails with Node's `ECONNREFUSED` error.
+- A running Vitest test can wait for unreferenced timers. This failed with "Promise did not settle. No pending timers."
+- Raised the limit of one compression or hashing operation from 64 MiB to 512 MiB. gzip and deflate streams pass on data as it arrives, compression streams have `flush()`, and unknown zlib options are ignored like in Node.
+- Added `Response.error()`, `Response.redirect()`, `crypto.pseudoRandomBytes()` and the `process` string tag. `StringDecoder` can be called without `new` by older libraries. `dns.lookup("localhost")` returns the loopback address.
 - Fixed a rare crash of the whole run when a test compressed, hashed or resolved a path while another file collected garbage.
 - Large native suites whose dependencies cannot be bundled reuse VMs, compiled sources and the result of a failed group link. Files using `async_hooks` can share a script.
 

@@ -58,7 +58,10 @@ function installTimers(state) {
       if (!timer.unref && (!timer.abort || state.report === undefined)) referenced = true;
       if (!next || timer.at < next.at) next = timer;
     }
-    if (!referenced && !state.keepTimers?.()) return -1;
+    // A Vitest worker stays alive on its own, so a running test can wait for
+    // an unreferenced timer. Such timers only stop counting after the last one.
+    const running = state.workerAlive && cutoff === undefined;
+    if (!referenced && !running && !state.keepTimers?.()) return -1;
     if (cutoff !== undefined && next.at > cutoff) return -1;
     const now = clock();
     if (now < next.at) return next.at - now;
@@ -105,6 +108,14 @@ function installTimers(state) {
     const id = enqueue(false, fn, delay, []);
     timers.get(id).abort = true;
   };
+  // The library's own timers, such as socket timeouts. They ignore fake test
+  // timers and never keep a finished file alive.
+  state.hostTimer = (fn, delay, repeat = false) => {
+    const id = enqueue(repeat, fn, delay, []);
+    timers.get(id).unref = true;
+    return id;
+  };
+  state.clearHostTimer = (id) => { timers?.delete(id); };
   globalThis.setImmediate = (fn, ...args) => {
     if (typeof fn !== "function") throw TypeError("Expected a timer callback");
     return enqueue(false, fn, 0, args);

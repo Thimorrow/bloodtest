@@ -31,12 +31,25 @@ var asyncFeatures = map[string]bool{
 	"async-await": false, "async-generator": false, "for-await": false,
 }
 
+var asyncGeneratorPrototype = regexp.MustCompile(`Object\.getPrototypeOf\((\s*(?:/\*[^*]*\*/\s*)?)function\s*\(\)\s*\{\s*return __asyncGenerator\d*\(this, null, function\s*\*\s*\(\)\s*\{\s*\}\);?\s*\}(\s*)\)`)
+
+// Libraries reach %AsyncGeneratorFunction.prototype% through an empty async
+// generator. A lowered one is an ordinary function, so build a native one.
+func nativeAsyncGenerators(code []byte) []byte {
+	if !bytes.Contains(code, []byte("__asyncGenerator")) {
+		return code
+	}
+	return asyncGeneratorPrototype.ReplaceAll(code,
+		[]byte(`Object.getPrototypeOf($1(0, Function)("return async function*(){}")()$2)`))
+}
+
 var forAwaitExit = regexp.MustCompile(`(\s)([\w$]+) && \(([\w$]+) = ([\w$]+)\.return\) && \(yield ((?:new __await\()?)([\w$]+)\.call\(([\w$]+)\)(\)?)\);(\s*\} finally \{\s*)if \(([\w$]+)\)(\s*)throw ([\w$]+)\[0\];`)
 
 // esbuild 0.27.3 (and 0.28.2) declares the state of a lowered "for await"
 // with var and never resets it. A second pass through the same loop then
 // rethrows the error of the first. Clear that state when the loop exits.
 func resetForAwait(code []byte) []byte {
+	code = nativeAsyncGenerators(code)
 	if !bytes.Contains(code, []byte("__forAwait(")) {
 		return code
 	}

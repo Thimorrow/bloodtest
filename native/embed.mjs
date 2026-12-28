@@ -85,6 +85,9 @@ for (const [file, name] of [
   ["temp-fs", "createTempFS"],
   ["system", "createSystem"],
   ["loopback", "createLoopback"],
+  ["http-parser", "createHTTPParser"],
+  ["node-http", "createNodeHTTP"],
+  ["fetch", "createFetch"],
   ["events", "createEvents"],
   ["stream", "createStream"],
   ["string-decoder", "createStringDecoder"],
@@ -181,7 +184,7 @@ library("loadModule", await compact(
 ));
 library("loadHTTP", await compact(
   '"use strict";' + source("http") +
-  `\nreturn Events => createHTTP(Events, ${JSON.stringify({METHODS, STATUS_CODES, maxHeaderSize})}, ${JSON.stringify(http2)});`,
+  `\nreturn (Events, network) => createHTTP(Events, ${JSON.stringify({METHODS, STATUS_CODES, maxHeaderSize})}, ${JSON.stringify(http2)}, network);`,
 ));
 // Embed public build-time defaults only. No certificates or local trust store.
 const tlsDefaults = Object.fromEntries([

@@ -1,7 +1,13 @@
 // Whole-buffer compression and bounded, buffered Transform streams. The
 // native decoder enforces the output limit before allocating the JS view.
 function createZlib(binary, { Transform }, Buffer) {
-  const maxBytes = 64 * 1024 * 1024;
+  const maxBytes = 512 * 1024 * 1024;
+  // Decoded size up to which a decoder passes on data with every chunk.
+  const eagerBytes = 256 * 1024;
+  const flushMark = Buffer.alloc(0);
+  // Options with an effect on the bytes that the native codecs cannot honor.
+  const unsupported = ["flush", "finishFlush", "windowBits", "memLevel", "strategy", "dictionary",
+    "info", "params", "rejectGarbageAfterEnd", "pledgedSrcSize"];
   const constants = {
     Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3,
     Z_FINISH: 4, Z_BLOCK: 5, Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2,
@@ -72,7 +78,7 @@ function createZlib(binary, { Transform }, Buffer) {
       if (key === "finishFlush" && value === 4) continue;
       if (key === "windowBits" && value === 15) continue;
       if (key === "memLevel" && value === 8) continue;
-      throw Error("Unsupported zlib option: " + key);
+      if (unsupported.includes(key)) throw Error("Unsupported zlib option: " + key);
     }
     if (levels[op]) opt = { ...opt, level: encoderLevel(op, opt.params) };
     const { level = -1, chunkSize = 16384, maxOutputLength = maxBytes } = opt;
@@ -80,8 +86,9 @@ function createZlib(binary, { Transform }, Buffer) {
       throw RangeError("Invalid compression level");
     if (!Number.isInteger(chunkSize) || chunkSize < 64)
       throw RangeError("Expected chunkSize >= 64");
-    if (!Number.isInteger(maxOutputLength) || maxOutputLength < 1 || maxOutputLength > maxBytes)
-      throw RangeError("Invalid maxOutputLength (64 MiB limit)");
+    if (!Number.isInteger(maxOutputLength) || maxOutputLength < 1)
+      throw RangeError("Invalid maxOutputLength");
+    if (maxOutputLength > maxBytes) opt = { ...opt, maxOutputLength: maxBytes };
     return windowLog ? {...opt, windowLog} : opt;
   }
   for (const name of ["Gzip", "Gunzip", "Deflate", "DeflateRaw", "Inflate", "InflateRaw",
@@ -96,7 +103,7 @@ function createZlib(binary, { Transform }, Buffer) {
       if (compress && opt.strategy && opt.strategy !== constants.Z_HUFFMAN_ONLY)
         throw Error("Unsupported compression strategy: " + opt.strategy);
       const data = bytes(input);
-      if (data.length > maxBytes) throw RangeError("Input exceeds 64 MiB limit");
+      if (data.length > maxBytes) throw RangeError("Input exceeds 512 MiB limit");
       let result;
       try {
         let operation = op;
@@ -120,19 +127,51 @@ function createZlib(binary, { Transform }, Buffer) {
     function Codec(opts) {
       if (!(this instanceof Codec)) return new Codec(opts);
       const config = { ...configOf(opts) };
+      const partial = ["gunzip", "inflate", "inflateRaw", "unzip"].includes(op);
+      // Frames of these formats can follow each other in one stream.
+      const framed = op === "gzip" || op === "zstdCompress";
       let chunks = [];
-      let size = 0;
+      let size = 0, total = 0, sent = 0, checked = 0, frames = 0;
+      const emit = (output, from) => {
+        const step = config.chunkSize ?? 16384;
+        for (let i = from; i < output.length; i += step)
+          this.push(output.subarray(i, i + step));
+      };
       Transform.call(this, {
         signal: config.signal,
         highWaterMark: config.highWaterMark,
         transform(chunk, encoding, done) {
+          if (chunk === flushMark) {
+            if (!framed || !size) return done();
+            try { emit(run(Buffer.concat(chunks, size), config), 0); }
+            catch (error) { return done(error); }
+            chunks = [];
+            size = 0;
+            frames++;
+            return done();
+          }
           if (chunk.length > maxBytes - size)
-            return done(RangeError("Input exceeds 64 MiB limit"));
+            return done(RangeError("Input exceeds 512 MiB limit"));
           chunks.push(Buffer.from(chunk));
           size += chunk.length;
+          total += chunk.length;
+          // A response can stay open for long. Decode the prefix again while
+          // that is cheap, and later only each time the input has doubled.
+          if (partial && (sent <= eagerBytes || size >= 2 * checked)) {
+            checked = size;
+            try {
+              const output = run(Buffer.concat(chunks, size), { ...config, finishFlush: constants.Z_SYNC_FLUSH });
+              emit(output, sent);
+              sent = output.length;
+            } catch (error) {
+              if (error.code !== "Z_BUF_ERROR") return done(error);
+            }
+          }
           done();
         },
         flush(done) {
+          this.bytesWritten = total;
+          if (frames && !size) return done();
           let output;
           try {
             output = run(Buffer.concat(chunks, size), config);
@@ -141,16 +180,24 @@ function createZlib(binary, { Transform }, Buffer) {
           } finally {
             chunks = null;
           }
-          this.bytesWritten = size;
-          const step = config.chunkSize ?? 16384;
-          for (let i = 0; i < output.length; i += step)
-            this.push(output.subarray(i, i + step));
+          emit(output, sent);
           done();
         },
       });
     }
     Object.defineProperty(Codec, "name", { value: name });
     Object.setPrototypeOf(Codec.prototype, Transform.prototype);
+    // Formats without frames keep their output until the end.
+    Codec.prototype.flush = function flush(kind, callback) {
+      if (typeof kind === "function") callback = kind;
+      if (this.writableEnded || this.destroyed) {
+        if (callback) process.nextTick(callback);
+      } else this.write(flushMark, callback);
+    };
+    Codec.prototype.close = function close(callback) {
+      if (callback) this.once("close", callback);
+      this.destroy();
+    };
     api[name] = Codec;
     api["create" + name] = (opts) => new Codec(opts);
     api[op + "Sync"] = (input, opts) => run(input, configOf(opts));

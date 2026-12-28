@@ -195,6 +195,13 @@ func (c *vitestConfig) prepareDOM(test *object) error {
 	}
 	resolver := newPackageResolverFor(nil)
 	entry := resolver.lookup(c.root, c.environment)
+	if entry == "" {
+		// Vitest imports the environment itself. With pnpm, only its own
+		// folder may link the package that a workspace member installs.
+		if runner := resolver.lookup(c.root, "vitest"); runner != "" {
+			entry = resolver.lookup(filepath.Dir(runner), c.environment)
+		}
+	}
 	resolver.close()
 	if entry == "" {
 		return fmt.Errorf("test.environment %q requires %s installed in the project. %s", c.environment, c.environment, useVitest)

@@ -1,6 +1,7 @@
 // Binary standard-library operations run on a worker outside JSC's stack.
 // Copy inputs once before handing them off. The output becomes a Uint8Array
 // whose backing storage is released by JavaScriptCore, just like fs reads.
+#define BINARY_LIMIT (512 << 20) // maxBinaryBytes in compiler/binary.go
 typedef struct {
   const char *name;
   void *data;
@@ -22,7 +23,7 @@ static JSValueRef binary_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self
   if (argc != 3 || !JSValueIsString(ctx, args[0]) || !JSValueIsNumber(ctx, args[2]))
     return JSValueMakeUndefined(ctx);
   double option = JSValueToNumber(ctx, args[2], error);
-  if (!(option >= -2 && option <= 67108864) || option != (int)option)
+  if (!(option >= -2 && option <= BINARY_LIMIT) || option != (int)option)
     return JSValueMakeUndefined(ctx);
   ByteJob job = {.option = (int)option};
   if (!JSValueIsNull(ctx, args[1])) {
@@ -37,8 +38,8 @@ static JSValueRef binary_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self
     if (*error) return JSValueMakeUndefined(ctx);
     size_t size = JSObjectGetArrayBufferByteLength(ctx, buffer, error);
     if (*error) return JSValueMakeUndefined(ctx);
-    if (off > size || job.len > size - off || job.len > 67108864)
-      job.failure = strdup("Invalid or oversized binary input (64 MiB limit)");
+    if (off > size || job.len > size - off || job.len > BINARY_LIMIT)
+      job.failure = strdup("Invalid or oversized binary input (512 MiB limit)");
     else if (job.len) {
       const uint8_t *base = JSObjectGetArrayBufferBytesPtr(ctx, buffer, error);
       if (*error) return JSValueMakeUndefined(ctx);

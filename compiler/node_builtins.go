@@ -7,6 +7,8 @@ var nodeBuiltins = []string{
 	"cluster", "dgram", "domain", "inspector", "inspector/promises", "path/win32",
 	"readline", "readline/promises", "repl", "stream/consumers", "sys", "trace_events",
 	"v8", "wasi",
+	// Interceptors such as msw drive Node's HTTP parser through this module.
+	"_http_common",
 }
 
 // Node only accepts these with the prefix.

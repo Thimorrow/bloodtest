@@ -11,7 +11,7 @@ const RealError = Error;
 globalThis.global = globalThis;
 installEncoding();
 let abortTimer;
-const { threadModule, getBlobs, eventTargetListeners } = installWeb((fn, delay) => abortTimer(fn, delay));
+const { threadModule, getBlobs, getWeb, getForms, eventTargetListeners } = installWeb((fn, delay) => abortTimer(fn, delay));
 globalThis.queueMicrotask ??= function queueMicrotask(fn) {
   if (typeof fn !== "function") throw TypeError("Expected a callback");
   Promise.resolve().then(() => {
@@ -228,6 +228,8 @@ lazyGlobal("process", () => {
   };
   process.hrtime.bigint = () => memberOf().hrtime.bigint();
   process.memoryUsage.rss = () => memberOf().memoryUsage.rss();
+  // Libraries such as axios recognize Node by this tag.
+  Object.defineProperty(process, Symbol.toStringTag, { value: "process" });
   return process;
 });
 for (const key of [
@@ -502,7 +504,7 @@ function sameBlob(a, b, bun) {
 // enumerable symbols. Comparing only their visible keys could pass falsely.
 const opaqueHosts = new Set([
   "AsyncResource", "AsyncLocalStorage", "BlockList", "Channel", "Console",
-  "FileType", "MockTimers", "MockTracker", "StringDecoder", "Timeout",
+  "FileType", "MockTimers", "MockTracker", "Timeout",
 ]);
 // Vitest compares ordinary instances by their enumerable own keys alone.
 function ordinary(value) {
@@ -518,9 +520,8 @@ function ordinary(value) {
   ) {
     const type = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
     if (
-      typeof type === "function" &&
-      opaqueHosts.has(type.name) &&
-      Function.prototype.toString.call(type).includes("#")
+      typeof type === "function" && (type === decoders?.StringDecoder ||
+        (opaqueHosts.has(type.name) && Function.prototype.toString.call(type).includes("#")))
     )
       return false;
   }
@@ -1064,6 +1065,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   mocks.beginTimers(state);
   const realSleep = setTimeout;
   abortTimer = state.abortTimer;
+  state.workerAlive = Boolean(settings);
   const emptyReport = () => ({
     passed: 0,
     failed: 0,
@@ -1598,13 +1600,46 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   let jestAdapter, bun;
   let rstest;
   let nodeTimers;
-  let http, home, loopback;
+  let http, home, loopback, nodeHTTP;
+  const capture = (fn) => asyncHooks ? asyncHooks.capture(fn) : fn;
+  function systemError(code, syscall, address, port) {
+    const [errno, , text] = nodeMetadata().errors.find((entry) => entry[1] === code) ?? [];
+    const at = address === undefined ? "" : " " + address + (port ? ":" + port : "");
+    const message = syscall + " " + code + (syscall === "listen" ? ": " + text : "") + at;
+    return Object.assign(Error(message), { errno, code, syscall }, address === undefined ? {} : { address, port });
+  }
   function localNetwork() {
     return loopback ??= createLoopback(
-      systemModules().net, framework("node:stream"), nodeEvents().EventEmitter,
-      realNextTick, buffer ??= createBuffer(),
+      systemModules().net, framework("node:stream"), nodeEvents().EventEmitter, buffer ??= createBuffer(), {
+        internals: nodeInternals(), capture, systemError, nextTick: realNextTick, turn: realImmediate, now: clock,
+        timer: state.hostTimer, clear: state.clearHostTimer,
+        offline: () => Object.assign(Error("Native network is offline outside the VM loopback"), { code: "ENETUNREACH" }),
+      },
     );
   }
+  function localHTTP() {
+    if (nodeHTTP) return nodeHTTP;
+    const { METHODS, STATUS_CODES, maxHeaderSize } = loadHTTP(framework("node:events")).http;
+    const network = localNetwork();
+    // Share the module that tests see, so that a spy on it takes effect.
+    const net = nodeModule("node:net");
+    const dc = nodeModule("node:diagnostics_channel");
+    return nodeHTTP = createNodeHTTP({
+      ...createHTTPParser(METHODS, buffer, { capture, now: clock }), METHODS, STATUS_CODES, maxHeaderSize,
+      net, dc, stream: framework("node:stream"), events: nodeEvents(), Buffer: buffer, internals: nodeInternals(),
+      nextTick: realNextTick, capture, now: clock, timer: state.hostTimer, clear: state.clearHostTimer,
+      AbortController: getWeb().AbortController, urlToHttpOptions: urlModule().urlToHttpOptions,
+      isStale: network.isStale, resetContext: network.resetContext,
+    });
+  }
+  // Built on the first call. A test that stubs fetch never pays for it.
+  let localFetch;
+  networkFetch = settings && ((...args) => (localFetch ??= createFetch({
+    ...localHTTP(), https: () => nodeModule("node:https"), zlib: nodeModule("node:zlib"),
+    Readable: framework("node:stream").Readable, Buffer: buffer, web: getWeb(), NodeFormData: getForms().FormData,
+    isLocalHost: localNetwork().isLocalHost, isIntercepted: localNetwork().isIntercepted, offline: offlineFetch,
+    channel: (name) => nodeModule("node:diagnostics_channel").channel(name),
+  }))(...args));
   function framework(name) {
     if (name === "node:test" || name === "node:timers" || name === "node:timers/promises") {
       if (!nodeTimers) {
@@ -1718,7 +1753,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:net") return settings ? localNetwork().net : systemModules().net;
     if (name === "node:tls") {
       const tls = loadTLS(buffer ??= createBuffer());
-      if (settings) tls.connect = localNetwork().tlsConnect;
+      if (settings) Object.assign(tls, localNetwork().tls);
       return tls;
     }
     if (name === "node:tty") {
@@ -1817,11 +1852,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       );
     if (name === "node:http" || name === "node:https" || name === "node:http2") {
       if (!http) {
-        http = loadHTTP(framework("node:events"));
-        if (settings) Object.assign(http.http, localNetwork().http(http.http));
+        http = loadHTTP(framework("node:events"),
+          settings && { ...localNetwork(), ...localHTTP(), tls: nodeModule("node:tls") });
       }
       return http[name.slice(5)];
     }
+    if (name === "node:_http_common" && settings) return localHTTP().common;
     if (name === "node:events")
       return nodeEvents().EventEmitter;
     if (name === "node:stream/web") return (streams ??= loadStreams());
@@ -2165,6 +2201,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           "http",
           "https",
           "http2",
+          "_http_common",
           "timers",
           "timers/promises",
           "process",

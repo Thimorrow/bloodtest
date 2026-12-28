@@ -150,6 +150,16 @@ class HappyDOMConfig(ViteProject, unittest.TestCase):
         self.cli(passed=6)
         self.cli(passed=6, stdin=True)
 
+    def test_package_next_to_vitest_is_found(self):
+        store = self.root / "node_modules/.pnpm/vitest@5/node_modules"
+        store.mkdir(parents=True)
+        (self.root / "node_modules/happy-dom").rename(store / "happy-dom")
+        self.write(f"{store.relative_to(self.root)}/vitest/package.json", '{"main":"index.js"}')
+        self.write(f"{store.relative_to(self.root)}/vitest/index.js", "")
+        (self.root / "node_modules/vitest").symlink_to(store / "vitest")
+        self.write("a.test.ts", 'test("window", () => expect(document.window).toBeDefined())')
+        self.cli(passed=1)
+
     def test_missing_or_broken_package_never_runs_tests(self):
         self.write("a.test.ts", 'test("never", () => console.log("unexpected"))')
         self.write("node_modules/happy-dom/index.js", 'throw Error("broken happy-dom")')
