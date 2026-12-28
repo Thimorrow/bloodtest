@@ -216,63 +216,78 @@ func (w *moduleRequireWalker) record(arg *js.Arg, allowRewrite bool) {
 	}
 }
 
-func (w *moduleRequireWalker) walkBranch(nodes ...js.INode) {
+func (w *moduleRequireWalker) walkBranch(nodes ...js.INode) map[*js.Var]bool {
 	saved := maps.Clone(w.aliases)
 	for _, node := range nodes {
 		if node != nil {
 			js.Walk(w, node)
 		}
 	}
+	out := w.aliases
 	w.aliases = saved
+	return out
+}
+
+func (w *moduleRequireWalker) joinBranch(nodes ...js.INode) {
+	maps.Copy(w.aliases, w.walkBranch(nodes...))
 }
 
 func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 	switch node := n.(type) {
 	case *js.FuncDecl:
-		w.walkBranch(&node.Params, &node.Body)
+		w.joinBranch(&node.Params, &node.Body)
 		return nil
 	case *js.ArrowFunc:
-		w.walkBranch(&node.Params, &node.Body)
+		w.joinBranch(&node.Params, &node.Body)
 		return nil
 	case *js.MethodDecl:
 		js.Walk(w, &node.Name)
-		w.walkBranch(&node.Params, &node.Body)
+		w.joinBranch(&node.Params, &node.Body)
 		return nil
 	case *js.IfStmt:
 		if node.Cond != nil {
 			js.Walk(w, node.Cond)
 		}
-		w.walkBranch(node.Body)
-		w.walkBranch(node.Else)
+		thenOut := w.walkBranch(node.Body)
+		if node.Else != nil {
+			elseOut := w.walkBranch(node.Else)
+			maps.Copy(thenOut, elseOut)
+			w.aliases = thenOut
+		} else {
+			maps.Copy(w.aliases, thenOut)
+		}
 		return nil
 	case *js.SwitchStmt:
 		if node.Init != nil {
 			js.Walk(w, node.Init)
 		}
+		joined := maps.Clone(w.aliases)
 		for i := range node.List {
-			w.walkBranch(&node.List[i])
+			maps.Copy(joined, w.walkBranch(&node.List[i]))
 		}
+		w.aliases = joined
 		return nil
 	case *js.TryStmt:
-		w.walkBranch(node.Body)
+		bodyOut := w.walkBranch(node.Body)
 		if node.Catch != nil {
-			w.walkBranch(node.Catch)
+			maps.Copy(w.aliases, w.walkBranch(node.Catch))
 		}
+		maps.Copy(w.aliases, bodyOut)
 		if node.Finally != nil {
 			js.Walk(w, node.Finally)
 		}
 		return nil
 	case *js.WhileStmt:
-		w.walkBranch(node.Cond, node.Body)
+		w.joinBranch(node.Cond, node.Body)
 		return nil
 	case *js.DoWhileStmt:
-		w.walkBranch(node.Body, node.Cond)
+		w.joinBranch(node.Body, node.Cond)
 		return nil
 	case *js.ForStmt:
 		if node.Init != nil {
 			js.Walk(w, node.Init)
 		}
-		w.walkBranch(node.Cond, node.Body, node.Post)
+		w.joinBranch(node.Cond, node.Body, node.Post)
 		return nil
 	case *js.ForInStmt:
 		if node.Value != nil {
@@ -283,7 +298,9 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 		if node.Body != nil {
 			js.Walk(w, node.Body)
 		}
+		out := w.aliases
 		w.aliases = saved
+		maps.Copy(w.aliases, out)
 		return nil
 	case *js.ForOfStmt:
 		if node.Value != nil {
@@ -294,21 +311,25 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 		if node.Body != nil {
 			js.Walk(w, node.Body)
 		}
+		out := w.aliases
 		w.aliases = saved
+		maps.Copy(w.aliases, out)
 		return nil
 	case *js.CondExpr:
 		if node.Cond != nil {
 			js.Walk(w, node.Cond)
 		}
-		w.walkBranch(node.X)
-		w.walkBranch(node.Y)
+		xOut := w.walkBranch(node.X)
+		yOut := w.walkBranch(node.Y)
+		maps.Copy(xOut, yOut)
+		w.aliases = xOut
 		return nil
 	case *js.BinaryExpr:
 		if node.Op == js.AndToken || node.Op == js.OrToken || node.Op == js.NullishToken {
 			if node.X != nil {
 				js.Walk(w, node.X)
 			}
-			w.walkBranch(node.Y)
+			w.joinBranch(node.Y)
 			return nil
 		}
 	case *js.VarDecl:
