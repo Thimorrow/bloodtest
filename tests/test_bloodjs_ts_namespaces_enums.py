@@ -172,6 +172,57 @@ class TSNamespacesAndEnums(unittest.TestCase):
         self.assertEqual(s.returncode, 0, s)
         self.assertEqual(json.loads(s.stdout)["passed"], 1)
 
+    def test_semicolonless_overloads_async_string_methods_and_type_reexports(self):
+        self.write("types.ts", """
+            export type Draft<T> = { value: T }
+            export interface PatchPath { segments: string[] }
+            export const tag = "v1"
+        """)
+        self.write("internal.ts", """
+            export * from "./types"
+            export function unwrap<T>(x: Draft<T>): T
+            export function unwrap(x: any): any {
+                return x.value
+            }
+            export function fetchTag(prefix: string): Promise<string>
+            export async function fetchTag(prefix: any) {
+                return prefix + ":" + tag
+            }
+            import { tag } from "./types"
+        """)
+        self.write("barrel.ts", """
+            export { Draft, PatchPath, unwrap, fetchTag } from "./internal"
+        """)
+        test_file = self.write("ts_ergonomics.test.ts", """
+            import { test, expect } from "vitest";
+            import { unwrap, fetchTag, PatchPath } from "./barrel";
+
+            test("overloads, async string/computed methods, and type re-exports", async () => {
+                const _p: PatchPath = { segments: ["a"] };
+                expect(_p.segments[0]).toBe("a");
+                expect(unwrap({ value: 42 })).toBe(42);
+                expect(await fetchTag("ok")).toBe("ok:v1");
+                const sym = Symbol("run");
+                const runner = {
+                    async "~run"(x: number) { return x + 1; },
+                    async [sym](x: number) { return x * 2; },
+                };
+                expect(await runner["~run"](4)).toBe(5);
+                expect(await runner[sym](4)).toBe(8);
+            });
+        """)
+        r = self.run_blood(test_file)
+        self.assertEqual((r["engine"], r["passed"], r["failed"]), ("bloodjs", 1, 0), r)
+
+        # Genuinely missing runtime exports still fail loudly.
+        bad = self.write("bad.test.ts", """
+            import { test } from "vitest";
+            import { NotDeclaredAnywhere } from "./barrel";
+            test("missing", () => { console.log(NotDeclaredAnywhere); });
+        """)
+        br = self.run_blood(bad, status=1)
+        self.assertIn("does not export 'NotDeclaredAnywhere'", br["errors"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

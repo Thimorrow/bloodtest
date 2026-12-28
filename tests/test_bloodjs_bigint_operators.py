@@ -138,13 +138,27 @@ class BigIntOperators(unittest.TestCase):
             ('BigInt(1)<<BigInt(50000)', "execution limit"),
             ('const a=BigInt("9".repeat(300));for(let i=0;i<500;i++) a*a', "execution limit"),
             ('const a=BigInt(1);const pad="x".repeat(16700000);for(let i=0;i<500;i++) a+a', "allocation limit"),
-            ('BigInt(1)<2', "Unsupported mixed BigInt comparison"),
-            ('1==BigInt(1)', "Unsupported mixed BigInt comparison"),
         ):
             self.entry.write_text("try {" + code + ";} catch(e) {}")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(expected, self.cli(tool, status=1).stderr)
+
+    def test_mixed_bigint_comparisons(self):
+        self.compare("""
+            const out = [
+                BigInt(1) < 2, BigInt(2) < 2, BigInt(2) <= 2, BigInt(2) > 1.5, BigInt(1) < 1.5,
+                1.5 < BigInt(2), 1.5 > BigInt(2), -1.5 > BigInt(-2), -1.5 < BigInt(-1),
+                BigInt(1) < Infinity, BigInt(1) > -Infinity, BigInt(1) < NaN, BigInt(1) >= NaN,
+                BigInt("1000000000000000000000") > 1e20, BigInt("1000000000000000000000") < 1e22,
+                BigInt(1) == 1, BigInt(1) == 1.0, BigInt(1) == 1.5, BigInt(1) != 2,
+                BigInt(0) == false, BigInt(1) == true, BigInt(1) == "1", BigInt(16) == "0x10",
+                BigInt(0) == "", BigInt(1) == "1.5", BigInt(1) == "abc",
+                BigInt(1) < "2", BigInt(1) < "1.5", BigInt(1) < null, BigInt(0) <= null,
+                BigInt(1) < undefined, BigInt(1) >= undefined, BigInt(1) == null, BigInt(0) == undefined,
+            ];
+            return out;
+        """)
 
     def test_async_counter_failure_and_repair(self):
         code = """

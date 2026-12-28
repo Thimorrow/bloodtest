@@ -8,7 +8,6 @@ struct CommonJSGraph {
     calls: Map<u64, CommonJSCall> = Map.new(),
     invalid: Map<str, u64> = Map.new(),
     diagnostics: Vec<str> = [],
-    uses_promise: bool = false,
     created: Map<str, CreatedTarget> = Map.new(),
     uses_create_require: bool = false,
 }
@@ -170,11 +169,11 @@ fn require_inside(root: str, path: str) -> bool {
 // Relative JS and JSON files. A created require keeps its narrower
 // JavaScript-only boundary. Never apply aliases or TS substitutions.
 fn require_relative(dir: str, spec: str, root: str = "") -> Option<str> needs { std.sys.Fs } {
-    if !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains("\0") ||
+    if !(spec is "." | ".." || spec.starts_with("./") || spec.starts_with("../")) || spec.contains("\0") ||
         spec.contains("?") || spec.contains("#") || spec.contains("\\") { return .None }
     let base = std.path.join(dir, spec)
     if !root.is_empty() {
-        if spec.ends_with("/") || spec.ends_with("/.") || spec.ends_with("/..") { return .None }
+        if spec is "." | ".." || spec.ends_with("/") || spec.ends_with("/.") || spec.ends_with("/..") { return .None }
         base = std.path.normalize(base)
         if !require_inside(root, base) { return .None }
     }
@@ -251,7 +250,6 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
     sites.visit(file.nodes, file.modules[0].body)
     let body = offset + file.modules[0].body
     for node in move file.nodes {
-        if node.form == Form.Name && node.text == "Promise" { loader.program.commonjs.uses_promise = true }
         for child in mut node.children { child += offset }
         loader.program.nodes.push(node)
     }
@@ -261,9 +259,6 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
     for local in sites.calls {
         let id = local + offset
         let arg = loader.program.nodes[loader.program.nodes[id].children[1]]
-        if arg.text is "stream" | "node:stream" | "stream/promises" | "node:stream/promises" | "crypto" | "node:crypto" | "dns" | "node:dns" | "dns/promises" | "node:dns/promises" | "fs/promises" | "node:fs/promises" {
-            loader.program.commonjs.uses_promise = true
-        }
         let resolved = try {
             if root.is_empty() { require_path(path, arg.text)? } else { require_relative(dir, arg.text, root) }
         } catch {
@@ -297,7 +292,6 @@ fn Machine.require_builtin(mut vm: Machine, name: str, line: u64) -> Value fails
     if name is "node.buffer" | "node.bufferConstants" { vm.ensure_buffer_constants(line)? }
     if name.starts_with("node.http2.") { return vm.http2_export(name["node.http2.".len()..name.len()].clone(), line)? }
     if name == "node.querystring" { return vm.query_module(false, line)? }
-    if name is "node.Stream" | "node.streamPromises" { vm.readables = true }
     if name == "node.Stream" || duplex_api(name) { return vm.stream_constructor(name, line)? }
     if name == "node.httpMessages" || http_message_class(name) { return vm.http_message_export(name, line)? }
     if name == "node.http.STATUS_CODES" { return vm.http_status_codes(line)? }
@@ -342,7 +336,11 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Va
     if call.children.len() == 2 && p.nodes[call.children[1]].form == Form.String {
         let spec = p.nodes[call.children[1]].text
         if !offline_module(spec).is_empty() { return vm.offline_import(spec, "default", line)? }
-        if assert_module(spec) { return builtin(if spec.ends_with("/strict") { "node.assert" } else { "node.assert.ok" }) }
+        if spec == "mocha" && vm.mocha.explicit { return builtin("mocha.api") }
+        if assert_module(spec) {
+            if vm.mocha.explicit && !spec.ends_with("/strict") { return builtin("mocha.assert") }
+            return builtin(if spec.ends_with("/strict") { "node.assert" } else { "node.assert.ok" })
+        }
         if spec == "node:test" && vm.testing { return builtin("nodeTest") }
         // Use the same allowlisted adapters and VM-local state as ESM.
         // A CommonJS require must never invoke the host package loader.
@@ -469,10 +467,11 @@ fn Parser.script_require(p: Parser) -> bool {
     false
 }
 
-fn script_entry(move file: Program, large: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
+priv fn script_entry(move file: Program, large: bool = false, mocha: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
     if file.modules.len() != 1 || !file.modules[0].script_require || !commonjs_script(file) { return file }
     let path = file.modules[0].path.clone()
-    if path != "<eval>" && (!path.ends_with(".js") || js_package_type(path)? == "module") { return file }
+    if !mocha && path != "<eval>" && (!path.ends_with(".js") || js_package_type(path)? == "module") { return file }
+    if mocha && !path.ends_with(".cjs") && (!path.ends_with(".js") || js_package_type(path)? == "module") { return file }
     // The dependency graph budget includes the already parsed entry.
     let bytes = if path == "<eval>" { 0u64 } else {
         try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot stat $path" } }
@@ -487,7 +486,14 @@ fn script_entry(move file: Program, large: bool = false) -> Program needs { std.
 // An explicit .cjs entry uses exactly the dependency wrapper and resolver.
 // The Mocha adapter retains its separate require and registration policy.
 fn load_entry(path: str, options: LoadOptions = LoadOptions {}) -> Program needs { std.sys.Fs } fails { Issue } {
-    if options.mocha_entry || !options.config.root.is_empty() { return load_file(path, options)? }
+    let program = load_graph(path, options)?
+    if program.refused_await() is .Some(error) { fail error }
+    program
+}
+
+priv fn load_graph(path: str, options: LoadOptions) -> Program needs { std.sys.Fs } fails { Issue } {
+    if !options.config.root.is_empty() { return load_file(path, options)? }
+    if options.mocha_entry { return script_entry(load_file(path, options)?, options.large, true)? }
     if !path.ends_with(".cjs") { return script_entry(load_file(path, options)?, options.large)? }
     let resolved = std.sys.Fs.resolve(path) ?? fail Issue { line: 0, message: "Cannot read $path" }
     let loader = Loader {}
@@ -496,4 +502,39 @@ fn load_entry(path: str, options: LoadOptions = LoadOptions {}) -> Program needs
     if target is .Invalid(index) { fail Issue { line: 0, message: loader.program.commonjs.diagnostics[index].clone() } }
     let _ = loader.load(resolved)?
     loader.program
+}
+
+// In a classic script await is an ordinary identifier. Read an entry as an
+// async module only if it needs that, and otherwise report the first error.
+fn load_script(path: str) -> Program needs { std.sys.Fs } fails { Issue } {
+    let classic = try { load_entry(path)? }
+    if !path.ends_with(".cjs") && needs_await(classic) {
+        let waiting = try { load_file(path, LoadOptions { test_entry: true })? }
+        if waiting is .Ok(program) && program.refused_await().is_some() { return program.clone() }
+    }
+    classic?
+}
+
+fn eval_script(source: str, typed: bool) -> Program needs { std.sys.Fs } fails { Issue } {
+    let classic = try { eval_program(source, typed, false)? }
+    if needs_await(classic) {
+        let waiting = try { eval_program(source, typed, true)? }
+        if waiting is .Ok(program) && program.refused_await().is_some() { return program.clone() }
+    }
+    classic?
+}
+
+priv fn needs_await(loaded: Result<Program, Issue>) -> bool {
+    let .Ok(program) = loaded else { return true }
+    for n in program.nodes { if n.form == Form.Name && n.text == "await" { return true } }
+    false
+}
+
+priv fn eval_program(source: str, typed: bool, waiting: bool) -> Program needs { std.sys.Fs } fails { Issue } {
+    let loader = Loader { test_entry: if waiting { "<eval>" } else { "" } }
+    loader.program.entry_path = "<eval>"
+    let _ = loader.add("<eval>", source, typed)?
+    loader.link_created_requires()?
+    if waiting { return loader.program }
+    script_entry(move loader.program)?
 }

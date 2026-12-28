@@ -162,7 +162,7 @@ Only run trusted projects. Loading a test file, an installed compiler or a frame
 
 Relative Vite asset imports work with `--native`, `--blood` and `--hybrid`. Use `import text from "./message.po?raw"` for UTF-8 data and `import url from "./image.png?url"` for a URL rooted at the working directory. URL imports must stay under that root. Assets are tracked separately from ordinary imports of the same file.
 
-The experimental `--blood` and standalone `bloodjs --test` modes recognize a serial subset of `Deno.test` in explicit files. This includes directly awaited steps, hooks, tables and immediately settled results. Use the JavaScriptCore path for real timer work. The interpreter rejects detached steps, permission changes and unsupported timeout options.
+The experimental `--blood` and standalone `bloodjs --test` modes recognize a serial subset of `Deno.test` in explicit files. This includes directly awaited steps, hooks, tables, promises and real timers. The interpreter rejects detached steps, permission changes and unsupported timeout options.
 
 ### Native compatibility
 

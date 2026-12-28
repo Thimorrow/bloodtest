@@ -2,6 +2,7 @@
 
 ## 0.1.0
 
+- Added one event loop to BloodJS for scripts and all eight test APIs, with suspending async functions and mocks, real timers, `process.nextTick`, `Promise.any`, AVA's async assertions and top-level `await` in scripts. Timers now stay pending across callbacks in a file.
 - Extended `--test-ids` across all eight native JavaScriptCore adapters (`vitest`, `jest`, `bun`, `node`, `mocha`, `ava`, `deno` and `rstest`) and updated the 23-project compatibility matrix to verify exact per-case IDs directly (18/23 full native match, 4 partial, 1 V8-stack-trace mismatch).
 - Added `--related`, `--changed` and `--last-failed` to select native test files by their module graph or last result, `--why` to explain the selection and `--fail-fast` to stop after the first failure.
 - Added `bloodtest doctor [path] [--json]` to diagnose project configuration and predicted engine selection without executing tests.

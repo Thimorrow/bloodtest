@@ -139,7 +139,8 @@ class Dates(unittest.TestCase):
         for code in ('new Date("2024-01-01T10:00")', 'Date.parse("2024-01-01T10:00:00.5")'):
             with self.subTest(code=code):
                 self.rejects(code, "local date string")
-        self.rejects("new Date(2024, 0)", "Local date components")
+        self.assertEqual(execute(JS, "-p", "new Date(2024, 0).getTime()").stdout.strip(), "1704067200000")
+        self.assertEqual(execute(JS, "-p", "new Date(99, 11, 31, 23, 59, 59, 500).toISOString()").stdout.strip(), "1999-12-31T23:59:59.500Z")
         self.rejects('new Date("2024-02-30")', "Engines disagree")
         self.rejects('Date.parse("2023-02-29T00:00Z")', "Engines disagree")
         for text in ("1", "Jan 1 2024", "2024-1-1", "2024/01/01", "20240101", " 2024-01-01", "2024-01-01 ",
@@ -216,12 +217,12 @@ class Dates(unittest.TestCase):
             expect(start).toBeGreaterThan(0);
             expect(new Date().getTime()).toBeGreaterThanOrEqual(start);
           });
-          test("local", () => expect(() => new Date(2024, 0)).toThrow());
+          test("local", () => expect(() => new Date("2024-01-01T10:00")).toThrow());
         """
         r = self.run_tests("--blood", {"a.test.ts": code}, 1)
         self.assertEqual((r["engine"], r["passed"], r["failed"]), ("bloodjs", 2, 2), r)
         self.assertIn("2024-01-01T00:00:00.000Z toEqual 1970-01-01T00:00:00.000Z", r["errors"][0])
-        self.assertIn("Local date components", r["errors"][1])
+        self.assertIn("local date string", r["errors"][1])
 
     def test_hybrid_selects_before_running(self):
         def case(body):

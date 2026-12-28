@@ -1,11 +1,5 @@
 namespace bloodjs
 
-// Only callbacks with a live promise queue provide these host jobs.
-// Lexical names and fake timers take precedence over this fallback.
-fn Machine.promise_timer(vm: Machine, name: str) -> bool {
-    vm.vitest && vm.bun.running && !vm.offline.jobs_only && (name is "queueMicrotask" | "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate")
-}
-
 // Only modules importing bun:test or opting in with --framework bun see
 // the Bun bindings. Locals win.
 fn Machine.bun_environment(mut vm: Machine, m: Module, parent: u64) -> u64 fails { Issue } {
@@ -14,64 +8,62 @@ fn Machine.bun_environment(mut vm: Machine, m: Module, parent: u64) -> u64 fails
         if !used { return parent }
     }
     let scope = vm.enter(parent, 0)?
-    for name in ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask", "Bun"] {
-        vm.define(scope, name, Slot { value: builtin("bun.$name") })?
-    }
+    vm.define(scope, "Bun", Slot { value: builtin("bun.Bun") })?
     scope
 }
 
 fn Machine.bun_enqueue_microtask(mut vm: Machine, move job: Value, line: u64) fails { Issue } {
-    if !vm.bun.running { fail Issue { line, message: "Bun timers require a running callback" } }
-    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending Bun timers" } }
+    vm.start_host_jobs()
+    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending timers" } }
     let now = std.perf.now_ns()
     if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
     vm.bun.events.next += 1
     let id = vm.bun.events.next
     vm.charge(192, line)?
     vm.escaped = true
-    vm.bun.events.timers.push(MochaTimer { id, at: 1u64, callback: job, args: [] })
+    vm.bun.events.timers.push(MochaTimer { id, at: MICROTASK, callback: job, args: [] })
 }
 
-fn Machine.bun_timer(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    if !vm.bun.running { fail Issue { line, message: "Bun timers require a running callback" } }
+fn Machine.bun_timer(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if name is "bun.clearTimeout" | "bun.clearImmediate" | "bun.clearInterval" {
         if args.is_empty() || args[0].kind != Kind.Number { return Value {} }
         vm.spend_steps(vm.bun.events.timers.len(), line)?
         for i in 0..vm.bun.events.timers.len() {
-            if vm.bun.events.timers[i].at >= 3 && !(vm.bun.events.timers[i].callback.text is "node.callback" | "promise.timeout") &&
+            if vm.bun.events.timers[i].at >= MACROTASK && !(vm.bun.events.timers[i].callback.text is "node.callback" | "promise.timeout") &&
                 vm.bun.events.timers[i].id.to_f64() == args[0].number {
                 if vm.bun.events.timers[i].callback.text == "promise.interval" {
                     vm.heap[vm.bun.events.timers[i].callback.index].items[2] = boolean(false)
                 }
                 let _ = vm.bun.events.timers.swap_remove(i) ?? return Value {}
-                break
+                return Value {}
             }
+        }
+        // An interval is out of the queue while its own callback runs.
+        if vm.bun.interval.kind == Kind.Builtin && vm.bun.interval.number == args[0].number {
+            vm.heap[vm.bun.interval.index].items[2] = boolean(false)
         }
         return Value {}
     }
     // Node completions use the immediate queue, but have no cancellable
     // timer handle or done() requirement. The caller validates the function.
     let host = name == "node.callback"
-    if args.is_empty() || !(host || (vm.vitest && args[0].callable()) || (args[0].kind == Kind.Function && !p.nodes[args[0].index].asynchronous()) ||
-        (args[0].kind == Kind.Builtin && (args[0].text.starts_with("promise.") ||
-            (args[0].text is "node.duplex.written" | "bun.done" | "bun.fulfill" | "bun.reject" | "bun.resume" | "bun.react")))) {
-        fail Issue { line, message: "Bun timers require a synchronous callback or done" }
+    if args.is_empty() || !(host || args[0].host_callable()) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function")?
     }
-    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending Bun timers" } }
+    vm.start_host_jobs()
+    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending timers" } }
     let interval = name == "bun.setInterval"
     let timer = name == "bun.setTimeout" || interval
     let micro = name == "bun.queueMicrotask"
     let tick = name == "bun.nextTick"
     let first = if micro { args.len() } else if timer && args.len() > 1 { 2u64 } else { 1u64 }
-    let delay = if timer && args.len() > 1 { args[1].numeric(line)? } else { 0.0 }
+    let delay = if timer && args.len() > 1 && args[1].kind != Kind.Undefined { args[1].numeric(line)? } else { 0.0 }
     let wait = if delay >= 1.0 && delay <= 2147483647.0 { delay.trunc().to_u64() } else { 1u64 }
-    // nextTick runs ahead of microtasks at the end of a synchronous turn.
-    // A nextTick created by an await continuation follows that microtask turn.
     let now = std.perf.now_ns()
-    let at = if tick { if vm.bun.resumed { 2u64 } else { 0u64 } }
-        // Import settlement follows the current microtask turn, before timers.
-        else if name == "vitest.import" { 2u64 }
-        else if micro { 1u64 } else if !timer { 3u64 } else { now + wait * 1000000 }
+    // An immediate precedes timers set in the same turn, but it cannot
+    // starve one that was already due when this turn began.
+    let at = if tick { TICK } else if name == "vitest.import" { SETTLED } else if micro { MICROTASK }
+        else if timer { now + wait * 1000000 } else { std.num.max(vm.bun.turn, MACROTASK) }
     if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
     vm.bun.events.next += 1
     let id = vm.bun.events.next
@@ -79,9 +71,8 @@ fn Machine.bun_timer(mut vm: Machine, p: Program, name: str, args: Vec<Value>, l
     let callback = args[0].clone()
     if interval {
         let state = vm.record(Kind.Object, Record { items: [callback, number(wait.to_f64()), boolean(true), number(0.0)] }, line)?
-        callback = Value { kind: Kind.Builtin, text: "promise.interval", index: state.index, scope: vm.async_context }
-        vm.escaped = true
-    } else if host || (vm.vitest && callback.callable()) {
+        callback = Value { kind: Kind.Builtin, text: "promise.interval", index: state.index, scope: vm.async_context, number: id.to_f64() }
+    } else if host || callback.callable() {
         let captured = vm.record(Kind.Object, Record { items: [callback.clone()] }, line)?
         callback = Value { kind: Kind.Builtin, text: if host { "node.callback" } else { "promise.callback" }, index: captured.index, scope: vm.async_context }
     }
@@ -89,12 +80,27 @@ fn Machine.bun_timer(mut vm: Machine, p: Program, name: str, args: Vec<Value>, l
     if micro || tick { Value {} } else { number(id.to_f64()) }
 }
 
+// The code awaiting a different promise at dispatch cannot catch this.
+priv fn Machine.run_job(mut vm: Machine, p: Program, context: u64, callback: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try { let _ = vm.in_context(p, context, callback, args, line)? } catch {
+        Issue { thrown: true, message, value, .. } => {
+            let text = "Uncaught async callback exception: $message"
+            vm.bun.uncaught = .Some(Issue { line, message: text.clone(), thrown: true, value })
+            fail Issue { line, message: text }
+        },
+        _ => ?,
+    }
+}
+
 fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let job = vm.bun.events.timers.swap_remove(index) ?? fail Issue { line, message: "Invalid Bun timer queue" }
-    let resumed = vm.bun.resumed
-    vm.bun.resumed = job.at == 1
-    defer { vm.bun.resumed = resumed }
+    vm.bun.resumed = job.at == MICROTASK
+    if job.at >= MACROTASK { vm.bun.turn = std.perf.now_ns() }
+    let nested = std.mem.replace(mut vm.bun.events.dispatching, true)
+    defer { vm.bun.events.dispatching = nested }
     if job.callback.kind == Kind.Builtin {
+        // An await that failed or timed out leaves its token unclaimed.
+        if job.callback.text == "bun.resume" { let _ = vm.bun.continued.insert(job.callback.index); return }
         if job.callback.text == "node.fscb.dispatch" { return vm.fs_callback_job(p, job.callback, job.args)? }
         if job.callback.text.starts_with("promise.web.") { return vm.web_job(p, job.callback, line)? }
         if job.callback.text == "node.duplex.job" { return vm.duplex_job(p, job.callback, job.args)? }
@@ -123,10 +129,11 @@ fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64) need
         if job.callback.text == "promise.pipeline" { return vm.pipeline_step(p, job.callback, [], line)? }
         if job.callback.text == "promise.iterator" { return vm.iterator_reaction(p, job.callback, line)? }
         if job.callback.text.starts_with("promise.blob.") { return vm.blob_job(p, job.callback, line)? }
+        if job.callback.text == "promise.ava" { return vm.ava_reaction(p, job.callback)? }
         if job.callback.text == "promise.assert" { return vm.assert_reaction(p, job.callback)? }
         if job.callback.text.starts_with("promise.readable.") { return vm.readable_reaction(p, job.callback, line)? }
         if job.callback.text is "promise.continue" | "promise.generator" { return vm.async_resume(p, job.callback, line)? }
-        if job.callback.text is "promise.all" | "promise.allSettled" | "promise.race" {
+        if job.callback.text is "promise.all" | "promise.allSettled" | "promise.any" | "promise.race" {
             return vm.combine_reaction(p, job.callback, line)?
         }
         if job.callback.text is "promise.adopt" | "promise.forward" { return vm.adopt_reaction(p, job.callback, line)? }
@@ -135,97 +142,24 @@ fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64) need
             let state = job.callback.index
             if !vm.heap[state].items[2].truth() { return }
             let fired = vm.heap[state].items[3].number.to_u64() + 1
-            if fired > 4096 || vm.bun.events.timers.len() >= 4096 {
-                fail Issue { line, message: "Too many pending Bun timers" }
-            }
+            if fired > 4096 { fail Issue { line, message: "Too many pending timers: an interval ran 4096 times" } }
             vm.heap[state].items[3] = number(fired.to_f64())
-            let wait = vm.heap[state].items[1].number.to_u64()
-            let next_at = std.perf.now_ns() + wait * 1000000
+            let running = std.mem.replace(mut vm.bun.interval, job.callback.clone())
+            defer { vm.bun.interval = running }
             let cb = vm.heap[state].items[0].clone()
-            vm.bun.events.timers.push(MochaTimer { id: job.id, at: next_at, callback: job.callback.clone(), args: job.args.clone() })
-            let _ = try { vm.in_context(p, job.callback.scope, cb, job.args, line)? } catch {
-                Issue { thrown: true, message, .. } => fail Issue { line, message: "Uncaught async callback exception: $message" },
-                _ => ?,
+            vm.run_job(p, job.callback.scope, cb, job.args, line)?
+            // Like Node, measure the next period from the end of the callback.
+            if vm.heap[state].items[2].truth() {
+                let wait = vm.heap[state].items[1].number.to_u64()
+                let next_at = std.perf.now_ns() + wait * 1000000
+                vm.bun.events.timers.push(MochaTimer { id: job.id, at: next_at, callback: job.callback.clone(), args: job.args.clone() })
             }
             return
         }
     }
-    let result = if job.callback.kind == Kind.Builtin && (job.callback.text is "promise.callback" | "node.callback") {
+    if job.callback.kind == Kind.Builtin && (job.callback.text is "promise.callback" | "node.callback") {
         let callback = vm.heap[job.callback.index].items[0].clone()
-        // An exception from a separate job cannot be caught by the code
-        // that happened to be awaiting a different promise at dispatch.
-        try { vm.in_context(p, job.callback.scope, callback, job.args, line)? } catch {
-            Issue { thrown: true, message, .. } => fail Issue { line, message: "Uncaught async callback exception: $message" },
-            _ => ?,
-        }
-    } else { vm.call(p, job.callback, job.args, line)? }
-    if vm.may_have_protocol(result, "then") {
-        fail Issue { line, message: "Bun timer thenables are unsupported" }
+        return vm.run_job(p, job.callback.scope, callback, job.args, line)?
     }
-}
-
-// The continuation itself is a microtask. Do not drain a second generation
-// of queued microtasks ahead of it. Timer deadlines cannot overtake it.
-fn Machine.bun_checkpoint(mut vm: Machine, p: Program, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let fence = vm.bun.events.next
-    while !vm.bun.events.timers.is_empty() {
-        vm.spend_steps(vm.bun.events.timers.len(), line)?
-        let index = vm.bun.events.earliest()
-        let at = vm.bun.events.timers[index].at
-        if at > 1 || (at == 1 && vm.bun.events.timers[index].id > fence) { break }
-        vm.bun_dispatch(p, index, line)?
-    }
-    vm.bun.resumed = true
-}
-
-fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, waiting: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let start = vm.bun.started
-    let timeout = vm.bun.duration
-    let deadline = if timeout == 0 { std.u64.MAX } else { start + timeout * 1000000 }
-    while !vm.bun.events.timers.is_empty() {
-        vm.spend_steps(vm.bun.events.timers.len(), line)?
-        let index = vm.bun.events.earliest()
-        let at = vm.bun.events.timers[index].at
-        if waiting && vm.bun.events.timers[index].callback.text == "bun.resume" {
-            let _ = vm.bun.events.timers.swap_remove(index) ?? fail Issue { line, message: "Invalid await continuation" }
-            vm.bun.resumed = true
-            return
-        }
-        // An observer attached by a later timer is too late. All reactions
-        // in this microtask turn have had a chance to handle a rejection.
-        if vm.vitest && at >= 3 && !vm.bun.rejections.is_empty() { vm.bun_check_rejections(line)? }
-        if !waiting && vm.vitest && at >= 3 && !(vm.bun.events.timers[index].callback.text is "node.callback" | "promise.timeout") && !vm.bun.events.timers[index].callback.text.starts_with("promise.offline.") {
-            // Returning from a Vitest callback does not wait for unawaited
-            // real timers (which teardown hooks often cancel via clearTimeout).
-            break
-        }
-        if !waiting && !vm.vitest && !(vm.bun.events.timers[index].callback.text is "node.callback" | "promise.timeout") && !vm.bun.events.timers[index].callback.text.starts_with("promise.offline.") && at >= 3 && (vm.bun.token == 0 || vm.bun.settled) {
-            fail Issue { line, message: "A pending Bun timer needs a matching done() callback" }
-        }
-        // AbortSignal.timeout is unreferenced. It cannot keep an otherwise
-        // idle VM alive, but it can settle a pending wait.
-        if !waiting && vm.bun.outstanding == 0 && vm.bun.events.timers[index].callback.text == "promise.timeout" &&
-            (for timer in vm.bun.events.timers { if timer.callback.text != "promise.timeout" { break false } } else { true }) {
-            vm.bun.events.timers.clear()
-            return
-        }
-        let wake = if at > deadline { deadline } else { at }
-        let now = std.perf.now_ns()
-        // All producers store the same five-second file deadline. Extend it
-        // only at consumption so nested drains never renew the budget.
-        let limit = vm.bun.events.limit + (if vm.large { 55000000000u64 } else { 0u64 })
-        if wake > limit || now > limit {
-            if vm.large { fail Issue { line, message: "Bun timer queue exceeded the sixty-second file limit" } }
-            fail Issue { line, message: "Bun timer queue exceeded the five-second file limit" }
-        }
-        if wake > now { std.time.sleep(std.time.nanos(wake - now)) }
-        if std.perf.now_ns() >= deadline {
-            if vm.vitest { fail Issue { line, message: "Vitest callback timed out after ${timeout}ms" } }
-            fail Issue { line, message: "Bun callback timed out after ${timeout}ms" }
-        }
-        vm.bun_dispatch(p, index, line)?
-    }
-    if !waiting && !vm.bun.writable_hooks.is_empty() {
-        fail Issue { line, message: "Writable hook did not call its callback and no jobs remain" }
-    }
+    vm.run_job(p, vm.async_context, job.callback, job.args, line)?
 }

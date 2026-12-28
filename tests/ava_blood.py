@@ -234,7 +234,7 @@ class BloodAVA(unittest.TestCase):
             self.assertEqual(r["jsc_files"], [str(special)])
             self.assertEqual(r["logs"], ["once"])
             self.assertIn("broken", r["errors"][0])
-        self.check_cli([special], (0, 1, 0), "--blood")
+        self.check_cli([special], (1, 0, 0), "--blood")
 
     def test_callback_receivers(self):
         self.compare("""

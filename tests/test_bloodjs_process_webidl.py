@@ -75,7 +75,7 @@ class ProcessAndWebIDL(unittest.TestCase):
                 for expected, actual in zip(errors, report["errors"]):
                     self.assertIn(expected, actual)
 
-    def test_process_argv_and_metadata_without_next_tick(self):
+    def test_process_argv_and_metadata(self):
         script = self.write(
             "argv.mjs",
             """
@@ -128,7 +128,7 @@ class ProcessAndWebIDL(unittest.TestCase):
                 expect(process.stderr.write("ignored")).toBe(true);
                 expect(process.emitWarning("ignored")).toBeUndefined();
                 expect(process.versions.node).toBeUndefined();
-                expect(typeof process.nextTick).toBe("undefined");
+                expect(typeof process.nextTick).toBe("function");
             });
             """,
             passed=1,

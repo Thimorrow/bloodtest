@@ -72,6 +72,9 @@ struct Module {
     script_require: bool = false,
     mocked: bool = false,
     vitest_start: u64 = std.u64.MAX,
+    // Classic JSX uses a factory that this module does not declare.
+    jsx_unbound: bool = false,
+    type_exports: Set<str> = Set.new(),
     awaits: Vec<ModuleAwait> = [],
 }
 struct Program {
@@ -95,6 +98,9 @@ struct Parser {
     pos: u64 = 0,
     typed: bool,
     vite: bool = false,
+    jsx: bool = false,
+    jsx_config: JsxConfig = JsxConfig {},
+    jsx_use: JsxUse = JsxUse {},
     nodes: Vec<Node> = [],
     heights: Vec<u64> = [],
     depth: u64 = 0,
@@ -119,6 +125,7 @@ struct Parser {
     exports: Vec<Export> = [],
     published: Set<str> = Set.new(),
     types: Set<str> = Set.new(),
+    type_exports: Set<str> = Set.new(),
     type_references: Set<str> = Set.new(),
     type_locals: Set<str> = Set.new(),
     type_stack: Vec<str> = [],
@@ -193,7 +200,7 @@ fn Parser.name(mut p: Parser, property: bool = false) -> str fails { Issue } {
     t.text
 }
 
-priv fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: Vec<u64> = []) -> u64 fails { Issue } {
+fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: Vec<u64> = []) -> u64 fails { Issue } {
     let height = 1u64
     let suspends = op == "yield"
     let uses_arguments = op == "id" && text == "arguments"
@@ -572,6 +579,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
         p.nodes[id].flags = token.flags
         return id
     }
+    if token.kind == "jsx_open" { return p.jsx_element()? }
     // import() creates a promise even in an ordinary (non-async) function.
     if (p.can_await || p.functions > 0) && p.at("import") && p.tokens[p.pos + 1].text == "(" {
         p.pos += 2
@@ -734,13 +742,19 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
             let sync_gen = !async_gen && p.eat("*")
             let generator = async_gen || sync_gen
             if async_gen { p.pos += 2 }
+            let async_computed = !generator && p.at("async") && p.tokens[p.pos + 1].line == at && p.tokens[p.pos + 1].kind == "op" && p.tokens[p.pos + 1].text == "["
+            if async_computed { p.pos += 1 }
             if p.eat("[") {
                 let key = p.expr(1)?
                 p.need("]")?
-                let value = if generator { p.generator_method(at, "", "", async_gen)? } else if p.at("(") {
+                let value = if generator { p.generator_method(at, "", "", async_gen)? } else if async_computed || p.at("(") {
+                    if p.typed && p.at("<") {
+                        p.type_parameters()?
+                        if !p.at("(") { fail p.error("Expected a generic method") }
+                    }
                     let args = p.params()?
-                    args.push(p.function_block(false)?)
-                    let method = p.put("function", at, "", move args)?
+                    args.push(p.function_block(async_computed)?)
+                    let method = p.put(if async_computed { "async_function" } else { "function" }, at, "", move args)?
                     p.nodes[method].concise_method = true
                     method
                 } else { p.need(":")?; p.expr(1)? }
@@ -753,7 +767,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
                 p.pos += 1
                 p.tokens[p.pos - 1].text.clone()
             } else { "" }
-            let asynchronous = !generator && p.at("async") && p.tokens[p.pos + 1].kind == "id" && p.tokens[p.pos + 1].line == at
+            let asynchronous = !generator && p.at("async") && (p.tokens[p.pos + 1].kind is "id" | "str" | "num") && p.tokens[p.pos + 1].line == at
             if asynchronous { p.pos += 1 }
             let key = p.tokens[p.pos].clone()
             if key.kind == "num" {
@@ -998,7 +1012,8 @@ fn Parser.expr(mut p: Parser, min: u64, pending: u64 = 0) -> u64 fails { Issue }
         if p.arrow_start(pending) { return p.arrow(true, pending)? }
         p.pos = start
     }
-    if min == 1 && p.typed && p.at("<") && p.generic_arrow_start(pending) {
+    // In TSX a lone <T> is an element, so an arrow needs <T,> or a constraint.
+    if min == 1 && p.typed && p.at("<") && !(p.jsx && p.jsx_lone_type()) && p.generic_arrow_start(pending) {
         let outer_types = p.type_stack.len()
         defer p.restore_types(outer_types)
         p.type_parameters()?
@@ -1012,6 +1027,7 @@ fn Parser.expr(mut p: Parser, min: u64, pending: u64 = 0) -> u64 fails { Issue }
         let source = p.expr(1, pending)?
         return p.put("object_assign", line, "", [pattern, source])?
     }
+    if p.jsx && p.at("<") { fail p.jsx_angle_error() }
     let lhs = if p.typed && p.eat("<") {
         if !p.eat("const") { p.annotation(true)? }
         p.close_angle()?
@@ -2186,7 +2202,10 @@ priv fn Parser.export_list(mut p: Parser) fails { Issue } {
         let local = p.module_name(types_only)?
         if erased && (quoted || reserved(local)) { needs_source = true }
         let name = if p.eat("as") { p.module_name(erased)? } else { local.clone() }
-        if erased { erased_locals.push(local) }
+        if erased {
+            erased_locals.push(local)
+            let _ = p.type_exports.insert(name)
+        }
         else { items.push(Export { name, local, line }) }
         if p.eat("}") { break }
         p.need(",")?
@@ -2264,7 +2283,10 @@ priv fn Parser.link_exports(mut p: Parser, names: Set<str>, body: Vec<u64>) fail
     let kept: Vec<Export> = []
     for item in p.exports {
         if !names.contains(item.local) {
-            if p.types.contains(item.local) { continue }
+            if p.types.contains(item.local) {
+                let _ = p.type_exports.insert(item.name.clone())
+                continue
+            }
             fail Issue { line: item.line, message: "Exported name '${item.local}' is not declared" }
         }
         kept.push(item.clone())
@@ -2312,7 +2334,8 @@ priv fn Parser.body_item(mut p: Parser, mut body: Vec<u64>, exported: bool, var_
         p.pos += 1
         let name = p.name()?
         p.bind_type(name)
-        if p.functions == 0 && var_scope { let _ = p.types.insert(name) }
+        if p.functions == 0 && var_scope { let _ = p.types.insert(name.clone()) }
+        if mod_export { let _ = p.type_exports.insert(name) }
         let outer_types = p.type_stack.len()
         defer p.restore_types(outer_types)
         if !alias { return p.interface_body()? }
@@ -2385,22 +2408,32 @@ priv fn Parser.body_item(mut p: Parser, mut body: Vec<u64>, exported: bool, var_
     // declaration. Keep the implementation and publish its binding once.
     if p.typed && p.eat("function") {
         let name = p.name()?
+        let async_impl = false
         while true {
             let member_types = p.type_stack.len()
             defer p.restore_types(member_types)
             let line = p.tokens[p.pos - 1].line
             p.type_parameters()?
             let args = p.params()?
-            if !p.eat(";") {
-                args.push(p.function_block()?)
-                body.push(p.put("fn", line, name, move args)?)
+            if p.at("{") {
+                args.push(p.function_block(async_impl)?)
+                let id = p.put("fn", line, name, move args)?
+                p.nodes[id].async_decl = async_impl
+                body.push(id)
                 if mod_export { p.publish(name, name, line)? }
                 return
             }
+            if async_impl { fail p.error("Async modifier is not allowed on an overload signature") }
+            p.end()?
             for arg in args {
                 if initialized_binding(p.nodes, arg) { fail p.error("Initializer in overload signature") }
             }
             if exported { p.need("export")? }
+            if p.at("async") && p.tokens[p.pos + 1].text == "function" && p.tokens[p.pos + 1].kind == "id" &&
+                p.tokens[p.pos + 1].line == p.line() {
+                p.pos += 1
+                async_impl = true
+            }
             p.need("function")?
             if p.name()? != name { fail p.error("Expected implementation for '$name'") }
         }
@@ -2498,6 +2531,7 @@ priv fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
         p.body_item(mut body, exported, true)?
     }
     p.finish_vars(mut body, 0, true)?
+    p.link_jsx()
     let names = Set.new<str>()
     for imp in p.imports {
         if !imp.local.is_empty() && !names.insert(imp.local.clone()) { fail p.error("Duplicate import '${imp.local}'") }
@@ -2531,6 +2565,7 @@ priv fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
             if !names.insert(name.clone()) { fail duplicate_declaration(p.nodes, body, name, item.line) }
         }
     }
+    p.jsx_use.unbound = p.jsx_unbound(names)
     p.resolve_import_uses(body)?
     p.link_exports(names, body)?
     p.put("block", 1, "", move body)?
@@ -2569,7 +2604,8 @@ fn parse_file(source: str, typed: bool) -> Program fails { Issue } {
 
 fn Parser.program(move p: Parser) -> Program fails { Issue } {
     let body = p.module_body()?
+    let jsx_unbound = p.jsx_use.unbound
     let script_require = p.imports.is_empty() && p.exports.is_empty() && !p.meta.used() && p.script_require()
-    let m = Module { path: "", body, imports: move p.imports, exports: move p.exports, meta: p.meta, script_require }
+    let m = Module { path: "", body, imports: move p.imports, exports: move p.exports, meta: p.meta, script_require, jsx_unbound, type_exports: move p.type_exports }
     Program { nodes: move p.nodes, modules: [m] }
 }

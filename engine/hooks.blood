@@ -74,7 +74,9 @@ fn Machine.describe(mut vm: Machine, p: Program, label: str, callback: Value, sk
         }
     }
     let result = vm.call(p, callback, args, line)?
-    if vm.may_have_protocol(result, "then") {
+    // Vitest finishes collecting an async suite before its next sibling.
+    if vm.vitest && result.kind == Kind.BunPromise { result = vm.bun_wait(p, result, line)? }
+    if result.kind == Kind.BunPromise || vm.may_have_protocol(result, "then") {
         fail Issue { line, message: "async describe is unsupported" }
     }
     if vm.vitest { vm.vitest_collect(p, depth + 1)? }
@@ -95,7 +97,6 @@ struct TestRun {
     remaining: u64 = 20000000,
     file_bytes_reserve: u64 = 0,
     stopped: bool = false,
-    promise_jobs: bool = false,
 }
 
 priv fn TestRun.replenish_bytes(mut run: TestRun) {
@@ -118,35 +119,13 @@ fn TestRun.execute(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys
     }
     if run.vm.mocha.enabled { return run.mocha_execute(mut r) }
     if run.vm.cases.is_empty() { return }
-    // Reuse the interpreter's promise queue for ordinary executor-based
-    // tests without exposing Bun globals or changing primitive-only awaits.
-    if run.vm.readables || uses_readable(run.program) || uses_codecs(run.program) || uses_host_jobs(run.program) || uses_blob_import(run.program) || uses_dns(run.program) || uses_scrypt(run.program) || run.program.commonjs.uses_create_require || run.program.commonjs.uses_promise { run.promise_jobs = true }
-    // Promise can be stored on an instance or passed as an argument to
-    // a factory. In that case the constructor expression has another name.
-    let indirect = false
-    let promise = false
-    for node in run.program.nodes {
-        if node.form == Form.Name && node.text == "Promise" { promise = true }
-        if node.op == "construct" && node.text == "custom" { indirect = true }
-        if uses_web_jobs(node) || ((node.op is "id" | "get" | "str") && (node.text is "Blob" | "File")) || (node.generator() && node.asynchronous()) || (indirect && promise) || (node.form == Form.Name && node.text == "TransformStream") ||
-            (node.op == "construct" && run.program.nodes[node.children[0]].text == "Promise") ||
-            (run.vm.vitest && (node.asynchronous() || (node.op is "linked_import" | "computed_import") || (node.op == "get" &&
-                (bun_promise_method(node.text) || (node.text is "resolves" | "rejects"))))) {
-            run.promise_jobs = true
-            break
-        }
-    }
-    // A microtask alone does not opt a synchronous test into host timers.
-    if run.vm.offline.jobs && !run.promise_jobs {
-        run.vm.offline.jobs_only = true
-        run.promise_jobs = true
-    }
     // Registration is closed. Borrow callbacks and rows directly while
     // their captured scopes and objects stay in the mutable VM.
     let cases = std.mem.take(mut run.vm.cases)
     let suite = std.mem.replace(mut run.vm.suite, Suite {})
     suite.end = cases.len()
     run.group(mut r, cases, suite, [])
+    run.finish_file(mut r)
 }
 
 // A setup callback can return a closure. Keep its region until teardown,
@@ -599,7 +578,7 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
     let timed = handle.kind == Kind.Builtin && handle.text == "vitest.timedCallback"
     let callback = if timed { run.vm.heap[handle.index].items[0].clone() } else { handle.clone() }
     let timeout = if timed { handle.number.to_u64() } else { 0u64 }
-    let start = if timed || run.promise_jobs { std.perf.now_ns() } else { 0u64 }
+    let start = std.perf.now_ns()
     if run.remaining == 0 || run.vm.bytes == 0 { fail Issue { line: 0, message: "File resource limit exceeded" } }
     let allowance = std.num.min(run.remaining, if run.vm.large { LARGE_TEST_STEPS } else { 2000000u64 })
     let saved = run.vm.begin_callbacks()
@@ -620,28 +599,13 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
         run.vm.bun_invoke(run.program, callback, args)?
         return .None
     }
-    if run.promise_jobs {
-        run.vm.bun.started = start
-        run.vm.bun.duration = timeout
-        run.vm.bun.running = true
-    }
-    defer {
-        if run.promise_jobs {
-            run.vm.bun.outstanding = 0
-            run.vm.bun.running = false
-            run.vm.bun.resumed = false
-            run.vm.bun.rejections.clear()
-        }
-        run.vm.bun.events.timers.clear()
-        run.vm.bun.writable_hooks.clear()
-    }
-    let returned = run.vm.call(run.program, callback, args, 0, true, receiver)?
-    if run.promise_jobs {
-        if returned.kind == Kind.BunPromise { returned = run.vm.bun_wait(run.program, returned, 0)? }
-        run.vm.bun_drain(run.program, 0)?
-        run.vm.bun_check_rejections(0)?
-        if !run.vm.vitest && run.vm.bun.outstanding != 0 { fail Issue { line: 0, message: "Unsettled promise at callback exit" } }
-    }
+    run.vm.open_loop(start, timeout)
+    if run.vm.mocha.enabled { run.vm.bun.owner = run.vm.member(receiver, "test", 0)? }
+    defer run.vm.close_loop()
+    let returned = try {
+        let value = run.vm.call(run.program, callback, args, 0, true, receiver)?
+        run.vm.finish_callback(run.program, callback, value, 0)?
+    } catch { e => fail run.vm.job_failure(run.program, e) }
     if run.vm.may_be_thenable(returned) {
         // A cleanup can be a callable proxy. Only functions carry an AST index.
         let source = if callback.callable_proxy() { run.vm.heap[callback.index].items[0].clone() } else { callback.clone() }
@@ -798,4 +762,17 @@ priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite:
             i += 1
         }
     }
+}
+
+// A failure after the last callback still belongs to the file. Mocha and
+// node:test keep their process alive for leftover timers. The other
+// runners discard them with the environment.
+fn TestRun.finish_file(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys.Clock } {
+    if run.vm.bun.events.timers.is_empty() { return }
+    if !run.vm.mocha.enabled && !(for m in run.program.modules {
+        if (for imp in m.imports { if imp.source == "node:test" { break true } } else { false }) { break true }
+    } else { false }) { return }
+    run.vm.steps = std.num.min(run.remaining, if run.vm.large { LARGE_TEST_STEPS } else { 2000000u64 })
+    run.vm.bun.finishing = true
+    try { run.vm.finish_host_jobs(run.program)? } catch { e => r.failure("${run.prefix}timer: ${e.description()}") }
 }

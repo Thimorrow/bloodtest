@@ -142,7 +142,7 @@ priv fn Machine.read_name(mut vm: Machine, scope: u64, id: u64, name: str, line:
     // A stub never changes the layout of a cached lexical scope.
     if vm.stubbed.property(name) is .Some(i) { return vm.stubbed.properties[i].value.clone() }
     if vm.clock.active && (name is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval") { return builtin("timer.$name") }
-    if vm.promise_timer(name) { return builtin("bun.$name") }
+    if host_timer(name) { return builtin("bun.$name") }
     // Missing host calls must still escape assertion handlers.
     if operand != Operand.Callee { fail vm.undefined_name(name, line) }
     fail Issue { line, message: "Undefined name '$name'" }
@@ -814,8 +814,6 @@ priv fn Machine.assign_expression(mut vm: Machine, p: Program, n: Node, scope: u
 }
 
 priv fn Machine.await_expression(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    // A primitive cannot be a thenable. Only resume inline if there
-    // is no queued work that has to run before this continuation.
     let call = p.nodes[n.children[0]]
     if call.op == "linked_import" {
         vm.tick(line)?
@@ -823,7 +821,7 @@ priv fn Machine.await_expression(mut vm: Machine, p: Program, n: Node, scope: u6
         if ns.kind != Kind.Namespace || vm.heap[ns.index].property("then").is_some() {
             fail Issue { line, message: "Unsupported dynamic namespace" }
         }
-        if vm.bun.running { vm.bun_checkpoint(p, line)? }
+        vm.bun_checkpoint(p, line)?
         return ns
     }
     if call.op == "dynamic_import" {
@@ -834,36 +832,12 @@ priv fn Machine.await_expression(mut vm: Machine, p: Program, n: Node, scope: u6
     if vm.deno.frame.token != 0 && call.form == Form.Method && p.nodes[call.children[0]].text == "step" {
         return vm.deno_result(p, n.children[0], scope, line)?
     }
-    if vm.vitest && vm.bun.running {
-        let value = vm.eval_node(p, n.children[0], scope)?
-        return vm.bun_wait(p, vm.bun_promise(value, false, line)?, line)?
-    }
-    if (call.form is .Number | .String | .Name) || (call.op is "null" | "bool") {
-        let value = vm.eval_node(p, n.children[0], scope)?
-        if vm.bun.running && value.kind == Kind.BunPromise { return vm.bun_wait(p, value, line)? }
-        if !value.primitive() { fail Issue { line, message: "Expected a primitive await operand" } }
-        for timer in vm.mocha.events.timers {
-            if timer.at == 0 { fail Issue { line, message: "Unsupported await with pending Mocha nextTick" } }
-        }
-        if vm.bun.running { vm.bun_checkpoint(p, line)? }
+    let value = vm.eval_node(p, n.children[0], scope)?
+    if value.primitive() {
+        vm.bun_checkpoint(p, line)?
         return value
     }
-    if vm.bun.running {
-        let value = vm.eval_node(p, n.children[0], scope)?
-        return vm.bun_wait(p, value, line)?
-    }
-    if call.op == "call" && call.children.len() == 2 {
-        let member = p.nodes[call.children[0]]
-        if member.op == "get" && (member.text == "resolve" || member.text == "reject") {
-            let base = vm.eval_node(p, member.children[0], scope)?
-            if base.kind == Kind.Builtin && base.text == "Promise" {
-                let value = vm.eval_node(p, call.children[1], scope)?
-                if member.text == "reject" { fail Issue { line, message: "Rejected: ${vm.render(value)}" } }
-                if value.primitive() { return value }
-            }
-        }
-    }
-    fail Issue { line, message: "Expected await Promise.resolve(primitive) or await Promise.reject(reason)" }
+    vm.bun_wait(p, vm.bun_promise(value, false, line)?, line)?
 }
 
 priv fn Machine.call_expression(mut vm: Machine, p: Program, n: Node, id: u64, scope: u64, left: Value, operand: Operand, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -910,7 +884,7 @@ priv fn Machine.unary_expression(mut vm: Machine, p: Program, n: Node, scope: u6
     if n.text == "typeof" {
         let arg = p.nodes[n.children[0]]
         if arg.op == "id" && !bigint_literal(arg.text) && vm.find_slot(scope, arg.text) == std.u64.MAX && vm.stubbed.property(arg.text).is_none() && vm.global_owner(arg.text).is_none() &&
-            !(vm.clock.active && (arg.text is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval")) && !vm.promise_timer(arg.text) { return string("undefined") }
+            !host_timer(arg.text) { return string("undefined") }
     }
     let left = vm.eval_node(p, n.children[0], scope)?
     if left.kind == Kind.Short { return left }
@@ -1138,6 +1112,7 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     if multibyte_array_kind(target.text) is .Some(kind) { return vm.new_multibyte_array(p, kind, args, line)? }
     if target.text == "Proxy" { return vm.new_proxy(p, args, line)? }
     if target.text == "Promise" { return vm.bun_executor(p, args, line)? }
+    if target.text == "AggregateError" { return vm.new_aggregate_error(p, args, line)? }
     if target.text == "Intl.DateTimeFormat" { return vm.new_date_formatter(p, args, line)? }
     // A feature probe can catch this rejection and select its ordinary,
     // non-generated implementation.
@@ -1375,8 +1350,7 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
     let f = p.nodes[target.index]
     if f.generator() && test_body { fail Issue { line, message: "Generator test callbacks are unsupported" } }
     if f.asynchronous() && !f.generator() && !test_body {
-        if vm.bun.running && (vm.resumable_jobs() || vm.readables || vm.custom_promisifier(target, line)?) { return vm.bun_async_mock(p, target, args, line, receiver)? }
-        fail Issue { line, message: "Only test callbacks may be async" }
+        return vm.bun_async_mock(p, target, args, line, receiver)?
     }
     let scope = vm.enter(target.scope, line)?
     let count = f.children.len() - 1
@@ -1456,11 +1430,8 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
     let body_scope = if separate { vm.enter(scope, line)? } else { scope }
     if f.generator() && f.asynchronous() { return vm.start_async_generator(f.children[count], body_scope, line)? }
     if f.generator() { return vm.start_generator(p, f.children[count], body_scope, line)? }
-    if operand == Operand.AsyncHelper || (f.asynchronous() && vm.readables && vm.bun.running) {
+    if operand == Operand.AsyncHelper {
         return vm.async_start(p, f.children[count], body_scope, line)?
-    }
-    if test_body && vm.vitest && !vm.bun.running && !vm.collecting {
-        return vm.sync_promise_body(p, f.children[count], body_scope, line)?
     }
     let result = vm.block(p, f.children[count], body_scope)? ?? Value {}
     if new_target.is_some() {
@@ -1514,7 +1485,7 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
         console = vm.record(Kind.Object, move data, 0)?
     }
     vm.define(global, "console", Slot { value: console })?
-    for name in ["Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Set", "Map", "WeakMap", "WeakSet", "BigInt", "Proxy", "Reflect", "Object", "Array",
+    for name in ["Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "AggregateError", "Set", "Map", "WeakMap", "WeakSet", "BigInt", "Proxy", "Reflect", "Object", "Array",
         "ArrayBuffer", "DataView", "Uint8Array", "Int8Array", "Uint8ClampedArray", "Uint16Array", "Int16Array", "Int32Array", "Float32Array", "Uint32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
         "Blob", "File", "Promise", "Date", "Intl", "JSON", "URL", "URLSearchParams", "RegExp", "Symbol", "Function", "eval",
         "Headers", "Request", "Response", "FormData", "fetch", "Event", "CustomEvent", "EventTarget", "AbortSignal", "AbortController", "DOMException", "TextEncoder", "TextDecoder",
@@ -1536,18 +1507,15 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     vm.error_proto = vm.record(Kind.Object, Record {}, 0)?
     vm.regexp_proto = vm.make_regexp_prototype()?
     vm.array_buffer_proto = vm.make_array_buffer_prototype()?
-    // A typeof Deno feature probe in a dependency must not remove Node globals.
     let deno = p.uses_deno && !vm.vitest && deno_file(p)
-    if !deno {
-        let root = vm.record(Kind.Object, Record {}, 0)?
-        root.text = "globalThis"
-        vm.global_root = root.index
-        vm.define(global, "global", Slot { value: root.clone() })?
-        vm.define(global, "globalThis", Slot { value: root })?
-        vm.define(global, "localStorage", Slot { value: vm.new_storage()? })?
-        vm.define(global, "sessionStorage", Slot { value: vm.new_storage()? })?
-        vm.node_globals(p, global)?
-    }
+    let root = vm.record(Kind.Object, Record {}, 0)?
+    root.text = "globalThis"
+    vm.global_root = root.index
+    vm.define(global, "global", Slot { value: root.clone() })?
+    vm.define(global, "globalThis", Slot { value: root })?
+    vm.define(global, "localStorage", Slot { value: vm.new_storage()? })?
+    vm.define(global, "sessionStorage", Slot { value: vm.new_storage()? })?
+    vm.node_globals(p, global)?
     vm.define(global, "NaN", Slot { value: number(std.f64.NAN) })?
     vm.define(global, "Infinity", Slot { value: number(std.f64.INFINITY) })?
     vm.define(global, "undefined", Slot { value: Value {} })?
@@ -1566,7 +1534,8 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     if vm.vite_env.kind == Kind.Object {
         vm.define(global, "*import.meta.env*", Slot { value: vm.vite_env.clone() })?
     }
-    vm.offline_globals(p, global)?
+    vm.offline_globals(global)?
+    vm.start_host_jobs()
     vm.collecting = vm.testing
     defer { vm.collecting = false }
     let scopes: Vec<u64> = []
@@ -1585,7 +1554,8 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
             vm.define(parent, "__filename", Slot { value: string(m.path) })?
             vm.define(parent, "__dirname", Slot { value: string(dir) })?
         }
-        if vm.mocha.explicit && m.path == vm.mocha.file && (m.path.ends_with(".js") || m.path.ends_with(".cjs")) {
+        if vm.mocha.explicit && m.path == vm.mocha.file && p.commonjs.bodies.lookup(m.path).is_none() &&
+            (m.path.ends_with(".js") || m.path.ends_with(".cjs")) {
             parent = vm.enter(parent, 0)?
             vm.define(parent, "require", Slot { value: builtin("mocha.require") })?
         }
@@ -1615,7 +1585,6 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
                 if imp.source == "node:test" && !vm.testing { fail Issue { line: 0, message: "Run test imports in test mode" } }
                 if imp.name.is_empty() { continue }
                 let .Some(api) = node_binding(imp.source, imp.name) else { fail Issue { line: 0, message: "Unsupported host import" } }
-                if imp.source is "node:stream" | "stream" | "node:stream/promises" | "stream/promises" { vm.readables = true }
                 if !offline_module(imp.source).is_empty() { vm.offline_import(imp.source, imp.name, 0)? }
                 else if query_source(imp.source) && imp.name == "*" { vm.query_module(true, 0)? }
                 else if api.starts_with("node.process.") {
@@ -1655,9 +1624,7 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     }
     if cyclic { vm.finish_imports()? }
     if computed { vm.index_imports(p, scopes, mut namespaces)? }
-    let awaits = !p.modules.is_empty() && !p.modules[p.modules.len() - 1].awaits.is_empty()
-    let jobs = !awaits && !vm.bun.running && (uses_readable(p) || (vm.offline.jobs && !vm.bun.explicit && !vm.mocha.enabled))
-    if jobs { vm.bun.running = true }
+    let awaits = !p.modules.is_empty() && !p.modules[p.modules.len() - 1].awaits.is_empty() && p.refused_await().is_none()
     if awaits {
         // Keep a separate scope index for namespace creation after evaluation.
         vm.vitest_scopes = scopes.clone()
@@ -1668,15 +1635,9 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     } else {
         for i in 0..p.modules.len() { let _ = vm.block_body(p, p.modules[i].body, scopes[i])? }
     }
-    // A module can start a Blob read or microtask before any test callback runs.
-    if (vm.testing || jobs) && vm.bun.running {
-        vm.bun_drain(p, 0)?
-        vm.bun_check_rejections(0)?
-        if vm.testing && vm.bun.outstanding != 0 { fail Issue { line: 0, message: "Unsettled promise at module exit" } }
-        vm.bun.rejections.clear()
-        vm.bun.running = false
-        vm.bun.resumed = false
-    } else if !vm.bun.events.timers.is_empty() { vm.bun_drain(p, 0)? }
+    // A module can start work before any test callback runs. Scripts keep
+    // the same turn open until their caller drains the remaining jobs.
+    if vm.testing { vm.finish_host_jobs(p)? }
     if vm.testing && deno { vm.deno_event(p, "onload")? }
     if !vm.bun.pending.is_empty() { vm.bun_collect(p)? }
 }

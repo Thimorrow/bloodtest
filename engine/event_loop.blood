@@ -1,0 +1,208 @@
+namespace bloodjs
+
+// One queue serves scripts and every test adapter. A job's deadline is
+// also its phase: ticks and microtasks have reserved deadlines, while
+// immediates and timers use the monotonic clock.
+const TICK: u64 = 0
+const MICROTASK: u64 = 1
+// Import settlement and stream events follow both, ahead of any macrotask.
+const SETTLED: u64 = 2
+const MACROTASK: u64 = 3
+
+fn host_timer(name: str) -> bool {
+    name is "queueMicrotask" | "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate"
+}
+
+// Node finishes the running phase before switching: ticks queued by a
+// microtask wait for the remaining microtasks, and the reverse.
+fn MochaEvents.next_job(q: MochaEvents, micro: bool) -> u64 {
+    let best = 0u64
+    let rank = std.u64.MAX
+    for i in 0..q.timers.len() {
+        let at = q.timers[i].at
+        let own = if micro && at <= MICROTASK { MICROTASK - at } else { at }
+        if own < rank || (own == rank && q.timers[i].id < q.timers[best].id) { best = i; rank = own }
+    }
+    best
+}
+
+fn Machine.start_host_jobs(mut vm: Machine) {
+    if vm.bun.running { return }
+    vm.open_loop(std.perf.now_ns(), 0)
+}
+
+// A zero duration leaves only the step, queue and file time budgets.
+fn Machine.open_loop(mut vm: Machine, started: u64, duration: u64) {
+    vm.bun.started = started
+    vm.bun.duration = duration
+    vm.bun.running = true
+}
+
+// Timers outlive the callback that created them, as in every reference
+// runner. A pending job keeps the callback's heap region alive.
+fn Machine.close_loop(mut vm: Machine) {
+    vm.bun.outstanding = 0
+    vm.bun.suspended = 0
+    vm.bun.running = false
+    vm.bun.resumed = false
+    vm.bun.owner = Value {}
+    vm.bun.uncaught = .None
+    vm.bun.continued.clear()
+    vm.bun.writable_hooks.clear()
+    vm.bun.rejections.clear()
+    if !vm.bun.events.timers.is_empty() { vm.escaped = true }
+}
+
+fn awaits_work(p: Program, callback: Value, returned: Value) -> bool {
+    returned.kind == Kind.BunPromise || (callback.kind == Kind.Function && p.nodes[callback.index].asynchronous())
+}
+
+// Settle the work a callback returned or awaited. Libraries abandon
+// promises on purpose, so only a synchronous callback that leaves one
+// behind counts as a forgotten await or return.
+fn Machine.finish_callback(mut vm: Machine, p: Program, callback: Value, move returned: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let waits = awaits_work(p, callback, returned)
+    let result = if returned.kind == Kind.BunPromise { vm.bun_wait(p, returned, line)? } else { returned }
+    vm.bun_drain(p, line)?
+    vm.bun_check_rejections(line)?
+    if !waits && vm.stranded() { fail Issue { line, message: "Unsettled promise at callback exit" } }
+    result
+}
+
+// A later timer or a closure stored outside this callback may still settle
+// a promise. Otherwise its resolver is unreachable.
+fn Machine.stranded(vm: Machine) -> bool {
+    !vm.vitest && vm.bun.outstanding != 0 && !vm.escaped && vm.bun.events.timers.is_empty()
+}
+
+// Surrounding JavaScript must not catch an exception from a separate job,
+// but it remains an ordinary test failure for retries and test.failing.
+// After a throw the other microtasks still run. An exhausted budget or a
+// missing feature can stop halfway through an operation, so its jobs must
+// never reach a later callback.
+fn Machine.job_failure(mut vm: Machine, p: Program, move error: Issue) -> Issue needs { std.sys.Fs, std.sys.Clock } {
+    let cause = if vm.bun.uncaught is .Some(uncaught) { uncaught.clone() } else { error }
+    let intact = (cause.thrown || vm.mocha.skipping) &&
+        (try { vm.flush_microtasks(p, 0)?; true } catch { Issue { .. } => false })
+    if !intact { vm.bun.events.timers.clear() }
+    cause
+}
+
+fn Machine.finish_host_jobs(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.bun.events.timers.is_empty() && !vm.bun.running { return }
+    vm.start_host_jobs()
+    defer vm.close_loop()
+    vm.bun_drain(p, 0)?
+    vm.bun_check_rejections(0)?
+    // Nothing is left that could resume an async function.
+    if !vm.testing && vm.bun.suspended != 0 { fail Issue { line: 0, message: "Unsettled promise at script exit" } }
+}
+
+// The continuation itself is a microtask. Do not drain a second generation
+// of queued microtasks ahead of it. Timer deadlines cannot overtake it.
+fn Machine.bun_checkpoint(mut vm: Machine, p: Program, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let fence = vm.bun.events.next
+    while !vm.bun.events.timers.is_empty() {
+        vm.spend_steps(vm.bun.events.timers.len(), line)?
+        let micro = vm.bun.resumed
+        let index = vm.bun.events.next_job(micro)
+        let at = vm.bun.events.timers[index].at
+        if at > MICROTASK || (at == TICK && micro) || (at == MICROTASK && vm.bun.events.timers[index].id > fence) { break }
+        vm.bun_dispatch(p, index, line)?
+    }
+    vm.bun.resumed = true
+}
+
+// Run every tick and microtask, including those they queue themselves.
+fn Machine.flush_microtasks(mut vm: Machine, p: Program, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    while !vm.bun.events.timers.is_empty() {
+        vm.spend_steps(vm.bun.events.timers.len(), line)?
+        let index = vm.bun.events.next_job(vm.bun.resumed)
+        if vm.bun.events.timers[index].at > MICROTASK { break }
+        vm.bun_dispatch(p, index, line)?
+    }
+}
+
+// Host completions and an unanswered done() hold a test callback open.
+// Its own unawaited timers do not. Scripts and files run to completion.
+priv fn Machine.holds_callback(vm: Machine, job: Value) -> bool {
+    !vm.testing || vm.bun.finishing || (vm.bun.token != 0 && !vm.bun.settled) || (vm.mocha.waiting && !vm.mocha.called) ||
+        (job.text is "node.callback" | "promise.timeout") || job.text.starts_with("promise.offline.")
+}
+
+// Mocha callbacks can change their own deadline while they are running.
+priv fn Machine.callback_timeout(vm: Machine) -> f64 {
+    if vm.bun.owner.kind != Kind.Object { return vm.bun.duration.to_f64() }
+    let rec = vm.heap[vm.bun.owner.index]
+    let .Some(i) = rec.property("_timeout") else { return 0.0 }
+    rec.properties[i].value.number
+}
+
+priv fn Machine.callback_expired(mut vm: Machine, timeout: f64, line: u64) -> Issue {
+    let ms = number_text(timeout)
+    if vm.mocha.enabled {
+        vm.mocha_expire()
+        return Issue { line, message: "Timeout of ${ms}ms exceeded", thrown: true }
+    }
+    Issue { line, message: "${if vm.vitest { "Vitest" } else { "Bun" }} callback timed out after ${ms}ms" }
+}
+
+priv fn Machine.loop_expired(vm: Machine, line: u64) -> Issue {
+    let limit = if vm.large { "sixty-second" } else { "five-second" }
+    if vm.mocha.enabled { return Issue { line, message: "Mocha timer queue exceeded the $limit limit" } }
+    Issue { line, message: "Timer queue exceeded the $limit file limit" }
+}
+
+// Drain ticks and microtasks before each macrotask, and sleep only until
+// the next deadline. An await stops at the continuation with its token.
+fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let waiting = token != 0
+    // A nested await may have dispatched this continuation already.
+    while !(waiting && vm.bun.continued.remove(token)) && !vm.bun.events.timers.is_empty() {
+        vm.spend_steps(vm.bun.events.timers.len(), line)?
+        let index = vm.bun.events.next_job(vm.bun.resumed)
+        let at = vm.bun.events.timers[index].at
+        if at >= MACROTASK {
+            // An observer attached by a later timer is too late. All reactions
+            // in this microtask turn have had a chance to handle a rejection.
+            vm.bun_check_rejections(line)?
+            if !waiting && !vm.holds_callback(vm.bun.events.timers[index].callback) { break }
+        }
+        // AbortSignal.timeout is unreferenced. It cannot keep an otherwise
+        // idle VM alive, but it can settle a pending wait.
+        if !waiting && vm.bun.outstanding == 0 && vm.bun.events.timers[index].callback.text == "promise.timeout" &&
+            (for timer in vm.bun.events.timers { if timer.callback.text != "promise.timeout" { break false } } else { true }) {
+            vm.bun.events.timers.clear()
+            return
+        }
+        let timeout = vm.callback_timeout()
+        let deadline = if timeout > 0.0 && timeout < 2147483647.0 { vm.bun.started + (timeout * 1000000.0).to_u64() } else { std.u64.MAX }
+        let wake = if at > deadline { deadline } else { at }
+        let now = std.perf.now_ns()
+        // All producers store the same five-second file deadline. Extend it
+        // only at consumption so nested drains never renew the budget.
+        let limit = vm.bun.events.limit + (if vm.large { 55000000000u64 } else { 0u64 })
+        if wake > limit || now > limit { fail vm.loop_expired(line) }
+        if wake > now { std.time.sleep(std.time.nanos(wake - now)) }
+        if std.perf.now_ns() >= deadline { fail vm.callback_expired(timeout, line) }
+        vm.bun_dispatch(p, index, line)?
+    }
+    if !waiting && !vm.bun.writable_hooks.is_empty() {
+        fail Issue { line, message: "Writable hook did not call its callback and no jobs remain" }
+    }
+}
+
+test "a running phase finishes before ticks and microtasks switch" {
+    let q = MochaEvents {}
+    for (id, at) in [(1u64, 900u64), (2u64, MICROTASK), (3u64, TICK), (4u64, MICROTASK), (5u64, SETTLED), (6u64, TICK)] {
+        q.timers.push(MochaTimer { id, at, callback: Value {}, args: [] })
+    }
+    let order: Vec<u64> = []
+    let micro = true
+    while !q.timers.is_empty() {
+        let job = q.timers.swap_remove(q.next_job(micro))?
+        micro = job.at == MICROTASK
+        order.push(job.id)
+    }
+    assert order == [2, 4, 3, 6, 5, 1]
+}

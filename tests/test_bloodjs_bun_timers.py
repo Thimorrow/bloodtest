@@ -112,23 +112,24 @@ class BloodBunTimers(unittest.TestCase):
     def test_untracked_jobs_and_unsupported_callbacks_do_not_disappear(self):
         data = self.check("""
             test.failing("pending", () => setTimeout(() => {}, 1));
-            test.failing("async timer", done => setImmediate(async () => done()));
+            test.failing("async timer", done => setImmediate(async () => { await null; unsupportedHost(); done(); }));
             test.failing("late", done => { setTimeout(done, 5); done(); });
             test.failing("unsupported", done => setTimeout(() => { unsupportedHost(); done(); }, 1));
             test("clean", done => process.nextTick(done));
         """, 1, 4)
         self.assertIn("pending Bun timer", data["errors"][0])
-        self.assertIn("synchronous callback", data["errors"][1])
+        self.assertIn("unsupportedHost", data["errors"][1])
         self.assertIn("unsupportedHost", data["errors"][-1])
 
-    def test_no_injection_in_other_modules_or_frameworks(self):
+    def test_other_frameworks_share_the_timers_and_locals_win(self):
         self.check("""
             test("globals", () => {
                 expect(typeof process).toBe("object");
                 expect(process.env.NODE_ENV).toBe("test");
-                expect(typeof process.nextTick).toBe("undefined");
-                expect(typeof setImmediate).toBe("undefined");
-                expect(typeof setTimeout).toBe("undefined");
+                expect(typeof process.nextTick).toBe("function");
+                expect(typeof setImmediate).toBe("function");
+                expect(typeof setTimeout).toBe("function");
+                expect(typeof Bun).toBe("undefined");
                 expect(typeof queueMicrotask).toBe("function");
                 expect(queueMicrotask).toBe(globalThis.queueMicrotask);
             });

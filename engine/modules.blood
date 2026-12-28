@@ -115,7 +115,7 @@ fn test_api(name: str) -> bool {
     name == "test" || name == "it" || name == "expect" || name == "describe" || hook_name(name)
 }
 priv fn Loader.find_module(loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
-    if (!spec.starts_with("./") && !spec.starts_with("../")) || spec.contains("\0") {
+    if (!(spec is "." | "..") && !spec.starts_with("./") && !spec.starts_with("../")) || spec.contains("\0") {
         return resolve_package(parent, spec, loader.config)?
     }
     let dir = try { std.path.parent(parent)? } catch { std.NotFound { .. } => "." }
@@ -131,7 +131,7 @@ priv fn Loader.find_module(loader: Loader, parent: str, spec: str) -> str needs 
         if target is .Some(path) && path.ends_with(".json") { return path.clone() }
         fail Issue { line: 0, message: "$parent: cannot resolve JSON module '$spec'" }
     }
-    for ext in ["", ".ts", ".js", ".mts", ".mjs", "/index.ts", "/index.js", "/index.mts", "/index.mjs"] {
+    for ext in ["", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mts", "/index.mjs"] {
         let path = "$base$ext"
         try {
             if source_file(path)? is .Some(target) { return target.clone() }
@@ -139,10 +139,9 @@ priv fn Loader.find_module(loader: Loader, parent: str, spec: str) -> str needs 
     }
     // Only relative source imports use the TypeScript counterpart of
     // an emitted extension. Package map targets are exact filenames.
-    if base.ends_with(".js") || base.ends_with(".mjs") {
-        let source = if base.ends_with(".mjs") { "${base[0..base.len() - 4]}.mts" }
-            else { "${base[0..base.len() - 3]}.ts" }
-        let fallback = source_file(source) ?? .None
+    for emitted in [(".js", ".ts"), (".js", ".tsx"), (".js", ".jsx"), (".jsx", ".tsx"), (".mjs", ".mts")] {
+        if !base.ends_with(emitted.0) { continue }
+        let fallback = source_file("${base[0..base.len() - emitted.0.len()]}${emitted.1}") ?? .None
         if fallback is .Some(target) { return target.clone() }
     }
     fail Issue { line: 0, message: "$parent: cannot resolve '$spec'" }
@@ -163,11 +162,14 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         try {
             let candidate = loader.active.len() > 1 && (path.ends_with(".js") || path.ends_with(".cjs") || extensionless_dependency(path))
             let vite = !loader.config.root.is_empty()
-            let strict = typed || path.ends_with(".mjs") || path.ends_with(".mts") || path == "<eval>"
-            if !candidate && !vite && !loader.large && path != loader.test_entry && strict == typed { parse_file(source, typed)? }
+            let jsx = jsx_source(path)
+            let strict = typed || jsx || path.ends_with(".mjs") || path.ends_with(".mts") || path == "<eval>"
+            if !candidate && !vite && !jsx && !loader.large && path != loader.test_entry && strict == typed { parse_file(source, typed)? }
             else {
-                let tokens = tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })?
-                let parser = Parser { tokens, typed, strict, vite, large: loader.large, can_await: path == loader.test_entry }
+                let jsx_config = loader.config.jsx.clone()
+                let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
+                    else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
+                let parser = Parser { tokens, typed, strict, vite, jsx, jsx_config, large: loader.large, can_await: path == loader.test_entry }
                 empty_export = candidate && parser.empty_export()
                 parser.program()?
             }
@@ -208,6 +210,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     let pending: Vec<(str, u64)> = []
     let reexport = false
     let exported = Set.new<str>()
+    let elided_reexports: Vec<str> = []
     let next = 0u64
     let index = std.u64.MAX
     for imp in mut m.imports {
@@ -268,9 +271,21 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             pending.push((ancestor.clone(), at))
             continue
         }
-        if index < loader.deferred { loader.check_binding(path, index, imp.name)? }
+        if index < loader.deferred {
+            if ts_extension(path) && !imp.name.is_empty() && imp.name != "*" &&
+                loader.linked[index].names.get_view(imp.name).is_none() &&
+                loader.program.modules[index].type_exports.contains(imp.name) {
+                if imp.local.starts_with("*") { elided_reexports.push(imp.local.clone()) }
+                imp.name = ""
+                imp.local = ""
+                imp.index = index
+                continue
+            }
+            loader.check_binding(path, index, imp.name)?
+        }
         imp.index = index
     }
+    for local in elided_reexports { elide_type_reexport(mut m, local) }
     if path == loader.test_entry { loader.plan_entry(mut m, offset, end)? }
     let index = loader.program.modules.len()
     // Ordinary cycles only need index fixups. A re-export back edge can
@@ -293,9 +308,17 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         if loader.deferred != std.u64.MAX { loader.link_cycles()? }
         for edge in loader.back_edges {
             if edge.module >= loader.deferred { continue }
-            let m = loader.program.modules[edge.module]
-            let imp = m.imports[edge.binding]
-            loader.check_binding(m.path, imp.index, imp.name)?
+            let mod_path = loader.program.modules[edge.module].path.clone()
+            let imp = loader.program.modules[edge.module].imports[edge.binding].clone()
+            if ts_extension(mod_path) && !imp.name.is_empty() && imp.name != "*" &&
+                loader.linked[imp.index].names.get_view(imp.name).is_none() &&
+                loader.program.modules[imp.index].type_exports.contains(imp.name) {
+                if imp.local.starts_with("*") { elide_type_reexport(mut loader.program.modules[edge.module], imp.local) }
+                loader.program.modules[edge.module].imports[edge.binding].name = ""
+                loader.program.modules[edge.module].imports[edge.binding].local = ""
+                continue
+            }
+            loader.check_binding(mod_path, imp.index, imp.name)?
         }
         loader.deferred = std.u64.MAX
         loader.back_edges.clear()
@@ -525,7 +548,7 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
         loader.require_only -= 1
         return loader.add(path, "", false)?
     }
-    let typed = path.ends_with(".ts") || path.ends_with(".mts")
+    let typed = path.ends_with(".ts") || path.ends_with(".mts") || path.ends_with(".tsx")
     let raw = path.ends_with("?raw")
     if path.ends_with("?url") {
         let .Some(url) = asset_url(path[0..path.len() - 4]) else {
@@ -542,7 +565,7 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
         loader.bytes -= text.len()
         return loader.add(path, text, false)?
     }
-    if !raw && !json && !typed && !path.ends_with(".js") && !path.ends_with(".mjs") &&
+    if !raw && !json && !typed && !jsx_source(path) && !path.ends_with(".js") && !path.ends_with(".mjs") &&
         !((mocha_entry || !loader.active.is_empty()) && path.ends_with(".cjs")) &&
         !(!loader.active.is_empty() && extensionless_dependency(path)) {
         fail Issue { line: 0, message: "Expected a JS, TS or JSON file, got $path" }
