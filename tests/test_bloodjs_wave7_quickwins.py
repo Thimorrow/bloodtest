@@ -488,6 +488,14 @@ class Wave7QuickWins(unittest.TestCase):
                 try { throw { msg: "ok" }; } catch ({ msg }) { caught = msg; }
                 expect(caught).toBe("ok");
                 expect(typeof WeakRef.prototype.deref).toBe("function");
+                expect(new EvalError("e") instanceof EvalError).toBe(true);
+                expect(new URIError("u") instanceof URIError).toBe(true);
+                expect(typeof Object.getPrototypeOf([][Symbol.iterator]()).next).toBe("function");
+                expect([].__proto__).toBe(Array.prototype);
+                const mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+                expect(mapSize.call(new Map([["a", 1], ["b", 2]]))).toBe(2);
+                const setSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+                expect(setSize.call(new Set([1, 2, 3]))).toBe(3);
             });
         """)
         proc = subprocess.run(
