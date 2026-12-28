@@ -322,6 +322,11 @@ class Wave7QuickWins(unittest.TestCase):
             test("AVA instanceOf AggregateError and t.timeout", t => {
                 t.timeout(1000);
                 t.throws(() => { throw new AggregateError([new Error("a")], "boom"); }, { instanceOf: AggregateError });
+                t.deepEqual(Object.assign(Object.create(null), { a: 1 }), { a: 1 });
+                class MyMap extends Map {}
+                const entries = [];
+                for (const [k, v] of new MyMap([["x", 1], ["y", 2]])) entries.push([k, v]);
+                t.deepEqual(entries, [["x", 1], ["y", 2]]);
             });
         """)
         proc = subprocess.run(
