@@ -8,7 +8,7 @@ A JavaScript and TypeScript test runner built with [Blood](https://github.com/an
 
 ## Install from npm
 
-Requires Node.js 22.15 or later in the 22.x series, or Node.js 24 or later. On Ubuntu 24.04, install `libjavascriptcoregtk-4.1-0` first.
+Requires Node.js 22.15 or later in the 22.x series, or Node.js 24 or later. The Linux package needs glibc 2.38 or later, so Alpine is not supported. On Ubuntu 24.04, install `libjavascriptcoregtk-4.1-0` first.
 
 ```sh
 npm install --save-dev bloodtest
