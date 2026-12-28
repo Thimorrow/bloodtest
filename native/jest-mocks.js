@@ -196,26 +196,56 @@ function createJestMocks(
   function nextFrame() {
     return 16 - (mocks.timers().elapsed() % 16);
   }
-  function installClockExtras(exclude) {
+  let legacyTimers = false;
+  function installClockExtras(exclude, legacy) {
     const timers = mocks.timers();
+    const clock = globalThis.setTimeout?.clock ?? {};
+    function mark(fn) {
+      if (legacy) {
+        Object.defineProperty(fn, "_isMockFunction", {
+          value: true,
+          configurable: true,
+        });
+      } else {
+        Object.defineProperty(fn, "clock", {
+          value: clock,
+          configurable: true,
+        });
+      }
+      return fn;
+    }
     function replace(key, value) {
       if (!exclude?.includes(key))
         mocks.load().stub("timer", globalThis, key, value);
     }
+    if (legacy) {
+      for (const key of [
+        "setTimeout",
+        "setInterval",
+        "clearTimeout",
+        "clearInterval",
+      ]) {
+        if (!exclude?.includes(key) && typeof globalThis[key] === "function")
+          Object.defineProperty(globalThis[key], "_isMockFunction", {
+            value: true,
+            configurable: true,
+          });
+      }
+    }
     function clear(id) {
       if (!timers.cancel(id)) cancelReal(id);
     }
-    replace("clearTimeout", clear);
-    replace("clearInterval", clear);
-    replace("setImmediate", (fn, ...args) => timers.schedule(fn, 0, ...args));
-    replace("clearImmediate", clear);
+    replace("clearTimeout", mark((id) => clear(id)));
+    replace("clearInterval", mark((id) => clear(id)));
+    replace("setImmediate", mark((fn, ...args) => timers.schedule(fn, 0, ...args)));
+    replace("clearImmediate", mark((id) => clear(id)));
     if (typeof globalThis.requestAnimationFrame === "function") {
-      replace("requestAnimationFrame", (fn) => {
+      replace("requestAnimationFrame", mark((fn) => {
         if (typeof fn !== "function")
           throw TypeError("Expected a frame callback");
         return timers.schedule(() => fn(timers.elapsed()), nextFrame());
-      });
-      replace("cancelAnimationFrame", clear);
+      }));
+      replace("cancelAnimationFrame", mark((id) => clear(id)));
     }
     if (!exclude?.includes("performance")) {
       let entries = [];
@@ -255,14 +285,25 @@ function createJestMocks(
     }
   }
   function useFakeTimers(options = {}) {
+    if (options === "modern") options = {};
+    else if (options === "legacy") options = { legacyFakeTimers: true };
+    else if (
+      options === null ||
+      typeof options !== "object" ||
+      Array.isArray(options)
+    )
+      throw TypeError("Expected Jest timer options");
     const { enableGlobally, ...clock } = defaults ?? {};
     const {
       now,
       timerLimit,
       doNotFake,
       advanceTimers = false,
+      legacyFakeTimers = false,
       ...other
     } = { ...clock, ...options };
+    if (typeof legacyFakeTimers !== "boolean")
+      throw TypeError("legacyFakeTimers must be a boolean");
     if (Object.keys(other).length)
       throw Error("Unsupported Jest timer configuration");
     const keys = [
@@ -296,15 +337,17 @@ function createJestMocks(
     )
       throw TypeError("advanceTimers must be a boolean or a positive interval");
     mocks.vi.useFakeTimers({ now, loopLimit: timerLimit ?? 100000, toFake });
+    legacyTimers = legacyFakeTimers;
     stopDriver();
     try {
-      installClockExtras(doNotFake);
+      installClockExtras(doNotFake, legacyFakeTimers);
       if (advanceTimers !== false)
         setTimerTickMode({
           mode: "interval",
           delta: advanceTimers === true ? 20 : advanceTimers,
         });
     } catch (error) {
+      legacyTimers = false;
       mocks.vi.useRealTimers();
       throw error;
     }
@@ -368,9 +411,12 @@ function createJestMocks(
     getTimerCount: () =>
       enabled("getTimerCount") ? mocks.vi.getTimerCount() : 0,
     runAllImmediates() {
-      throw TypeError(
-        "`jest.runAllImmediates()` is only available when using legacy fake timers.",
-      );
+      if (!legacyTimers)
+        throw TypeError(
+          "`jest.runAllImmediates()` is only available when using legacy fake timers.",
+        );
+      if (enabled("runAllImmediates")) mocks.vi.runAllTimers();
+      return jest;
     },
     getRealSystemTime: mocks.vi.getRealSystemTime,
     runOnlyPendingTimers() {
@@ -392,7 +438,10 @@ function createJestMocks(
     "setSystemTime",
   ]) {
     api[name] = (...args) => {
-      if (name === "useRealTimers") stopDriver();
+      if (name === "useRealTimers") {
+        legacyTimers = false;
+        stopDriver();
+      }
       if (name === "useRealTimers" || enabled(name)) mocks.vi[name](...args);
       return jest;
     };

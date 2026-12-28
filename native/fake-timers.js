@@ -109,6 +109,19 @@ function createFakeTimers(vi, host, mocks) {
       clearTimeout: cancel,
       clearInterval: cancel,
     };
+    for (const key of [
+      "setTimeout",
+      "setInterval",
+      "setImmediate",
+      "clearTimeout",
+      "clearInterval",
+      "clearImmediate",
+    ]) {
+      Object.defineProperty(replacements[key], "clock", {
+        value: current,
+        configurable: true,
+      });
+    }
     current.setTimeout = replacements.setTimeout;
     if (toFake !== undefined) {
       if (!Array.isArray(toFake)) throw TypeError("toFake must be an array");

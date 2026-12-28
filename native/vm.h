@@ -113,13 +113,31 @@ static JSValueRef realm_evaluate(JSContextRef ctx, JSObjectRef fn,
   return value ? value : JSValueMakeUndefined(ctx);
 }
 
-// Returns the evaluator of a new realm whose global forwards to args[0].
+// Returns the evaluator of a new realm whose global forwards to args[0], or
+// [global, evaluate] when called with no object (vm.constants.DONT_CONTEXTIFY).
 static JSValueRef realm_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                              size_t argc, const JSValueRef args[],
                              JSValueRef *error) {
+  pthread_once(&realm_once, init_realms);
+  if (argc == 0 || JSValueIsUndefined(ctx, args[0])) {
+    JSGlobalContextRef realm =
+        JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), NULL);
+    JSObjectRef global = JSContextGetGlobalObject(realm);
+    JSGlobalContextSetUnhandledRejectionCallback(
+        realm, JSObjectMakeFunctionWithCallback(realm, NULL, realm_rejection), error);
+    JSValueRef out = JSValueMakeUndefined(ctx);
+    if (!*error) {
+      JSValueRef pair[2] = {
+          global,
+          JSObjectMakeFunctionWithCallback(realm, NULL, realm_evaluate),
+      };
+      out = JSObjectMakeArray(ctx, 2, pair, error);
+    }
+    JSGlobalContextRelease(realm);
+    return out;
+  }
   if (argc != 1 || !JSValueIsObject(ctx, args[0]))
     return JSValueMakeUndefined(ctx);
-  pthread_once(&realm_once, init_realms);
   JSGlobalContextRef realm =
       JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), realm_class);
   JSObjectRef global = JSContextGetGlobalObject(realm);

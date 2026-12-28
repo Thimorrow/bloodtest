@@ -66,18 +66,73 @@ func needsNodeDefault(target string, probes map[string]bool) bool {
 	return false
 }
 
-// This gate only avoids parsing irrelevant files. Resolve the real binding
-// in the emitted JavaScript before enabling esbuild's Node interop flag.
-var relativeInterop = regexp.MustCompile(`__toESM[0-9]*\(require\("\.\.?/[^"\n]+\.c?js"\)`)
+func sourceHasESM(target string, probes map[string]bool) bool {
+	probes["P"+target] = true
+	src, err := os.ReadFile(target)
+	if err != nil {
+		return false
+	}
+	tree, err := js.Parse(parse.NewInputBytes(src), js.Options{})
+	if err != nil {
+		return false
+	}
+	for _, stmt := range tree.List {
+		switch stmt.(type) {
+		case *js.ImportStmt, *js.ExportStmt:
+			return true
+		}
+	}
+	return false
+}
 
-func externalDefaults(file string, out result, probes map[string]bool) (result, map[string]bool) {
-	if !relativeInterop.MatchString(out.code) {
+// esbuild emits __toESM(require(spec), 1) whenever an .mjs/ESM file imports an
+// external dependency. Because Bloodtest compiles ESM dependencies separately
+// to CommonJS (__toCommonJS), isNodeMode=1 would wrap the exports object as
+// default instead of unwrapping its default export. Detect real ESM targets so
+// we keep isNodeMode=1 only for CommonJS targets.
+func targetIsESM(importer, spec string, probes map[string]bool) bool {
+	var target string
+	if strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../") || filepath.IsAbs(spec) {
+		base := spec
+		if !filepath.IsAbs(base) {
+			base = filepath.Join(filepath.Dir(importer), base)
+		}
+		target = sourceFile(base)
+		if target == "" {
+			target = base
+		}
+	} else if !isFramework(spec) {
+		target = resolved.get(filepath.Dir(importer), spec)
+	}
+	if target == "" {
+		return false
+	}
+	switch filepath.Ext(target) {
+	case ".mjs", ".mts", ".ts", ".tsx", ".jsx":
+		return true
+	case ".cjs", ".cts", ".json":
+		return false
+	case ".js":
+		return packageESM(target, probes) || sourceHasESM(target, probes)
+	}
+	return false
+}
+
+// This gate only avoids parsing irrelevant files. Resolve the real binding
+// in the emitted JavaScript before adjusting esbuild's Node interop flag.
+var relativeInterop = regexp.MustCompile(`__toESM[0-9]*\(require\("[^"\n]+"\)`)
+var nodeModeInterop = regexp.MustCompile(`__toESM[0-9]*\(require\("[^"\n]+"\),\s*1\)`)
+
+func externalDefaults(file string, out result, probes map[string]bool, external bool) (result, map[string]bool) {
+	hasNodeMode := nodeModeInterop.MatchString(out.code)
+	if !hasNodeMode && !(external && relativeInterop.MatchString(out.code)) {
 		return out, probes
 	}
 	if probes == nil {
 		probes = make(map[string]bool)
 	}
-	if !packageESM(file, probes) {
+	isESMFile := external && packageESM(file, probes)
+	if !hasNodeMode && !isESMFile {
 		return out, probes
 	}
 	tree, err := js.Parse(parse.NewInputString(out.code), js.Options{})
@@ -105,7 +160,18 @@ func externalDefaults(file string, out result, probes map[string]bool) (result, 
 			continue
 		}
 		call := topCall(stmt)
-		if call == nil || call.Optional || jsBinding(call.X) != helper || len(call.Args.List) != 1 {
+		if call == nil || call.Optional || jsBinding(call.X) != helper {
+			continue
+		}
+		if len(call.Args.List) == 2 && call.Args.List[1].Value.String() == "1" {
+			spec := requireName(call.Args.List[0].Value)
+			if spec != "" && targetIsESM(file, spec, probes) {
+				call.Args.List = call.Args.List[:1]
+				changed = true
+			}
+			continue
+		}
+		if !isESMFile || len(call.Args.List) != 1 {
 			continue
 		}
 		spec := requireName(call.Args.List[0].Value)

@@ -1,12 +1,13 @@
 // Compare Jest and Vitest v1 snapshots in memory. A .snap file is data: only
 // accept the literal assignments they write, never evaluate JS from disk.
 function createJestSnapshots(
-  { equal, Asymmetric, getFS, getPath, snapshotFormat },
+  { equal, Asymmetric, getFS, getPath, snapshotFormat, RealError },
   samples,
   mismatch,
   serializers = [],
   vitest = false,
 ) {
+  const SnapshotError = RealError ?? Error;
   const label = vitest ? "Vitest" : "Jest";
   const format = snapshotFormat ?? {};
   const color = { open: "", close: "" };
@@ -343,6 +344,12 @@ function createJestSnapshots(
     )
       return properties;
     if (
+      !vitest &&
+      value instanceof RegExp &&
+      properties instanceof RegExp
+    )
+      return { ...value };
+    if (
       !Array.isArray(properties) &&
       Object.getPrototypeOf(properties) !== Object.prototype
     )
@@ -448,7 +455,7 @@ function createJestSnapshots(
     if (vitest) [actual, expected] = [actual.trim(), expected.trim()];
     if (actual !== expected)
       throw mismatch(
-        Error(
+        SnapshotError(
           label +
             " snapshot mismatch: " +
             key +

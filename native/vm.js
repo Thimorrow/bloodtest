@@ -2,6 +2,8 @@
 // for every context. Anything it cannot reproduce fails with an explicit error.
 function createVM(createRealm) {
   const realms = new WeakMap();
+  const DONT_CONTEXTIFY = Symbol("vm.constants.DONT_CONTEXTIFY");
+  const constants = Object.freeze({ DONT_CONTEXTIFY });
   function unsupported(what) {
     return Object.assign(Error("Native node:vm does not support " + what), {
       code: "ERR_NOT_IMPLEMENTED",
@@ -23,7 +25,12 @@ function createVM(createRealm) {
   }
   function filenameOf(options) {
     if (typeof options === "string") return options;
-    const { filename = "evalmachine.<anonymous>" } = checkOptions(options, ["filename"]);
+    const { filename = "evalmachine.<anonymous>" } = checkOptions(options, [
+      "filename",
+      "lineOffset",
+      "columnOffset",
+      "displayErrors",
+    ]);
     if (typeof filename !== "string") throw invalid("options.filename", "a string");
     return filename;
   }
@@ -32,6 +39,14 @@ function createVM(createRealm) {
     return realms.has(object);
   }
   function createContext(contextObject = {}, options) {
+    if (contextObject === DONT_CONTEXTIFY) {
+      checkOptions(options, []);
+      const pair = createRealm();
+      if (!Array.isArray(pair) || !pair[0] || typeof pair[1] !== "function")
+        throw Error("Could not create a JavaScriptCore context");
+      realms.set(pair[0], pair[1]);
+      return pair[0];
+    }
     if (!isObject(contextObject)) throw invalid("contextObject", "an object");
     checkOptions(options, []);
     if (realms.has(contextObject)) return contextObject;
@@ -69,6 +84,7 @@ function createVM(createRealm) {
   }
   const unavailable = (name) => function () { throw unsupported(name); };
   return {
+    constants,
     createContext, isContext, runInContext, runInNewContext,
     Script: unavailable("Script"),
     createScript: unavailable("createScript"),

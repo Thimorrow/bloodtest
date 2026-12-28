@@ -77,7 +77,16 @@ function createNodeTimers(queue) {
       enumerable: true,
       configurable: true,
       get() {
-        return assigned ? override : globalThis[name];
+        if (assigned) return override;
+        const current = globalThis[name];
+        // Vitest/Jest fake timers replace globalThis timers without replacing
+        // node:timers (React 19's act() relies on module.require("timers").setImmediate).
+        if (
+          current &&
+          (Object.hasOwn(current, "clock") || current._isMockFunction === true)
+        )
+          return fn;
+        return current;
       },
       set(value) {
         assigned = true;

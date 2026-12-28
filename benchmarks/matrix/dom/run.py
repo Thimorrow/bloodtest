@@ -38,6 +38,7 @@ JEST_CONFIG = """module.exports = {
   testMatch: ["**/__tests__/**/*.js"],
   testPathIgnorePatterns: ["/node_modules/", "/__tests__/helpers/"],
   setupFilesAfterEnv: ["<rootDir>/tests/setup-env.js"],
+  snapshotSerializers: ["jest-snapshot-serializer-raw/always"],
 };
 """
 # Throwing after each test makes the native report name every test that ran.

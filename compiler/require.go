@@ -1,9 +1,13 @@
 package main
 
 import (
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/evanw/esbuild/pkg/api"
+	"github.com/tdewolff/parse/v2"
+	"github.com/tdewolff/parse/v2/js"
 )
 
 // Blood keys links, watch inputs and package lookups by the same string.
@@ -56,4 +60,80 @@ func moduleEdges(importer string) api.Plugin {
 			return api.OnResolveResult{Path: name, External: true}, nil
 		})
 	}}
+}
+
+type moduleRequireWalker struct {
+	aliases map[*js.Var]bool
+	edges   []string
+}
+
+func isModuleRequireExpr(x js.IExpr) bool {
+	if dot, ok := x.(*js.DotExpr); ok && !dot.Optional && dot.Y.String() == "require" {
+		if id, ok := dot.X.(*js.Var); ok && id.String() == "module" {
+			return true
+		}
+	}
+	if bin, ok := x.(*js.BinaryExpr); ok && bin.Op == js.AndToken {
+		return isModuleRequireExpr(bin.Y)
+	}
+	return false
+}
+
+func (w *moduleRequireWalker) add(spec string) {
+	if spec == "" || strings.ContainsRune(spec, 0) || isFramework(spec) {
+		return
+	}
+	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") && !filepath.IsAbs(spec) {
+		spec += requireSuffix
+	}
+	edge := deferredEdge + spec
+	if !slices.Contains(w.edges, spec) && !slices.Contains(w.edges, edge) {
+		w.edges = append(w.edges, edge)
+	}
+}
+
+func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
+	switch node := n.(type) {
+	case *js.VarDecl:
+		for _, item := range node.List {
+			if id, ok := item.Binding.(*js.Var); ok && item.Default != nil && isModuleRequireExpr(item.Default) {
+				w.aliases[jsBinding(id)] = true
+			}
+		}
+	case *js.CallExpr:
+		if node.Optional || len(node.Args.List) == 0 {
+			return w
+		}
+		if isModuleRequireExpr(node.X) && len(node.Args.List) == 1 && !node.Args.List[0].Rest {
+			w.add(jestString(node.Args.List[0].Value))
+			return w
+		}
+		if id, ok := node.X.(*js.Var); ok && w.aliases[jsBinding(id)] && len(node.Args.List) == 1 && !node.Args.List[0].Rest {
+			w.add(jestString(node.Args.List[0].Value))
+			return w
+		}
+		if dot, ok := node.X.(*js.DotExpr); ok && !dot.Optional && dot.Y.String() == "call" && len(node.Args.List) == 2 && !node.Args.List[1].Rest {
+			if id, ok := dot.X.(*js.Var); ok && w.aliases[jsBinding(id)] {
+				w.add(jestString(node.Args.List[1].Value))
+			} else if isModuleRequireExpr(dot.X) {
+				w.add(jestString(node.Args.List[1].Value))
+			}
+		}
+	}
+	return w
+}
+
+func (*moduleRequireWalker) Exit(js.INode) {}
+
+// Libraries that hide CommonJS loads from bundlers via module.require or an
+// alias (e.g. `const r = module && module.require; r.call(module, "pkg")`)
+// still need deferred dependency edges in Bloodtest's static module graph.
+func appendModuleRequireEdges(code []byte, imports []string) []string {
+	tree, err := js.Parse(parse.NewInputBytes(code), js.Options{})
+	if err != nil {
+		return imports
+	}
+	w := &moduleRequireWalker{aliases: map[*js.Var]bool{}, edges: imports}
+	js.Walk(w, tree)
+	return w.edges
 }

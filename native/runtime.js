@@ -7,6 +7,7 @@ const {
 } = Object;
 const { ownKeys } = Reflect;
 const { isArray } = Array;
+const RealError = Error;
 globalThis.global = globalThis;
 installEncoding();
 let abortTimer;
@@ -112,7 +113,7 @@ lazyGlobal("process", () => ({
   cwd,
   argv: ["bloodtest"],
   version: "v" + bloodtestVersion,
-  versions: { bloodtest: bloodtestVersion },
+  versions: { bloodtest: bloodtestVersion, node: "24.22.2" },
   execArgv: [],
   get stdout() { return outputStream(1); },
   get stderr() { return outputStream(2); },
@@ -418,7 +419,7 @@ function equalAny(a, b, mode, stack) {
   const pa = prototypeOf(a),
     pb = prototypeOf(b);
   const isSpecialSubset = (v) =>
-    v instanceof Date || v instanceof RegExp || v instanceof Set || v instanceof Map ||
+    v instanceof Date || v instanceof Set || v instanceof Map ||
     v instanceof Error || ArrayBuffer.isView(v) || v instanceof ArrayBuffer ||
     boxedTags.has(Object.prototype.toString.call(v)) ||
     blobTags.has(Object.prototype.toString.call(v));
@@ -1393,7 +1394,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (!jestAdapter) {
         jestAdapter = createJest(api, {
           createJestExpect, createJestMocks, validateCallback, hostTime, begin: beginCallback, warn: console.warn,
-          createJestSnapshots, getFS: () => framework("node:fs"),
+          createJestSnapshots, getFS: () => framework("node:fs"), RealError,
           settings: jestSettings, snapshotFormat: jestSettings?.snapshotFormat,
           registry: jestRegistry,
           mocks, equal, Asymmetric, show, track, getPath: () => testPath, matcherUtils, checkSerializer,
@@ -1410,7 +1411,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           const name = path.resolve(path.dirname(testPath), file);
           return framework("node:fs").readFileSync(name, "utf8");
         }, equal, {
-          Asymmetric, matcherUtils, checkSerializer, createJestSnapshots,
+          Asymmetric, matcherUtils, checkSerializer, createJestSnapshots, RealError,
           getFS: () => framework("node:fs"), getPath: () => testPath,
         });
       // A CommonJS helper may first require Vitest inside a test.
@@ -1861,6 +1862,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (bunModules && name.startsWith("node:")) bunModules.loaded(name, value);
       return value;
     }
+    module.require = (name) =>
+      require(
+        typeof name === "string" && hasOwn(links[index], name + " (require)")
+          ? name + " (require)"
+          : name,
+      );
     if (bunModules) {
       require.resolve = (name) => bunModules.resolve(index, name);
       require.bunExports = (getters, descriptors) => bunModules.exportsFor(index, getters, descriptors);
@@ -2282,6 +2289,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (settings) {
         beginCallback(0);
         state.finishTimers();
+      } else if (jestSettings?.dom) {
+        beginCallback(0);
+        try {
+          globalThis.jsdom?.window?.close?.();
+        } catch {}
+        state.disposeTimers();
       }
       if (mocha)
         Object.defineProperty(state, "report", { get: () => JSON.stringify(report) });

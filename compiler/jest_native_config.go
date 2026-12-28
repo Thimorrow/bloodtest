@@ -311,6 +311,17 @@ func (c *jestConfig) read(o *object) error {
 			if err := c.environment.read(key, v); err != nil {
 				return err
 			}
+		case "testURL":
+			url, ok := v.(string)
+			if !ok || url == "" {
+				return fmt.Errorf("invalid Jest testURL")
+			}
+			if c.environment.options == nil {
+				c.environment.options = map[string]any{}
+			}
+			if _, exists := c.environment.options["url"]; !exists {
+				c.environment.options["url"] = url
+			}
 		case "injectGlobals", "clearMocks", "resetMocks", "restoreMocks", "automock", "resetModules":
 			val, err := boolean(key, v, false)
 			if err != nil {

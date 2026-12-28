@@ -10,11 +10,7 @@ function installDOM(host, load, options) {
   function offline(name) {
     switch (name.replace(/^node:/, "")) {
       case "vm":
-        return {
-          isContext: () => false,
-          createContext: unsupported("script contexts"),
-          runInContext: unsupported("script contexts"),
-        };
+        return host("vm");
       case "http":
       case "https":
         return {
@@ -67,6 +63,10 @@ function installDOM(host, load, options) {
       console.warn(error.message);
       return;
     }
+    if (error.type === "not implemented" || error.type === "not-implemented") {
+      console.error(error);
+      return;
+    }
     throw error.detail ?? error.cause ?? error;
   });
   const { html = "<!DOCTYPE html>", ...settings } = options;
@@ -77,6 +77,44 @@ function installDOM(host, load, options) {
     virtualConsole,
   });
   const win = dom.window;
+  // Without runScripts, jsdom aliases iframe.contentWindow JS intrinsics to the
+  // outer global. Give each iframe its own real JSC realm lazily on access.
+  const iframeProto = win.HTMLIFrameElement?.prototype;
+  const iframeDesc = iframeProto && Object.getOwnPropertyDescriptor(iframeProto, "contentWindow");
+  if (iframeDesc?.get) {
+    const iframeRealms = new WeakSet();
+    const vmMod = host("vm");
+    const intrinsics = [
+      "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array",
+      "Boolean", "DataView", "Date", "Error", "EvalError", "Float32Array",
+      "Float64Array", "Function", "Int8Array", "Int16Array", "Int32Array",
+      "Map", "Number", "Object", "Promise", "RangeError", "ReferenceError",
+      "RegExp", "Set", "String", "SyntaxError", "TypeError", "URIError",
+      "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array",
+      "WeakMap", "WeakSet",
+    ];
+    Object.defineProperty(iframeProto, "contentWindow", {
+      configurable: true,
+      enumerable: iframeDesc.enumerable,
+      get() {
+        const child = iframeDesc.get.call(this);
+        if (child && !iframeRealms.has(child)) {
+          iframeRealms.add(child);
+          const realm = vmMod.createContext(vmMod.constants.DONT_CONTEXTIFY);
+          for (const key of intrinsics) {
+            if (key in realm) {
+              Object.defineProperty(child, key, {
+                value: realm[key],
+                writable: true,
+                configurable: true,
+              });
+            }
+          }
+        }
+        return child;
+      },
+    });
+  }
   // jsdom omits object URLs. Share the VM registry with node:buffer.
   if (win.URL && !win.URL.createObjectURL) {
     win.URL.createObjectURL = globalThis.URL.createObjectURL;
