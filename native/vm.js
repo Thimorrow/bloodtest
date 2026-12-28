@@ -23,16 +23,40 @@ function createVM(createRealm) {
         throw unsupported("the " + key + " option");
     return options;
   }
-  function filenameOf(options) {
-    if (typeof options === "string") return options;
-    const { filename = "evalmachine.<anonymous>" } = checkOptions(options, [
+  function outOfRange(name) {
+    return Object.assign(RangeError(`The value of "${name}" is out of range`), {
+      code: "ERR_OUT_OF_RANGE",
+    });
+  }
+  function runOptionsOf(options) {
+    if (typeof options === "string") return { filename: options, lineOffset: 0 };
+    const {
+      filename = "evalmachine.<anonymous>",
+      lineOffset = 0,
+      columnOffset = 0,
+      displayErrors = true,
+    } = checkOptions(options, [
       "filename",
       "lineOffset",
       "columnOffset",
       "displayErrors",
     ]);
     if (typeof filename !== "string") throw invalid("options.filename", "a string");
-    return filename;
+    if (typeof displayErrors !== "boolean")
+      throw invalid("options.displayErrors", "a boolean");
+    if (typeof lineOffset !== "number")
+      throw invalid("options.lineOffset", "a number");
+    if (!Number.isInteger(lineOffset) || lineOffset < -2147483648 || lineOffset > 2147483647)
+      throw outOfRange("options.lineOffset");
+    if (lineOffset < 0 || lineOffset > 2147483646)
+      throw unsupported("a negative or max-int32 lineOffset option");
+    if (typeof columnOffset !== "number")
+      throw invalid("options.columnOffset", "a number");
+    if (!Number.isInteger(columnOffset) || columnOffset < -2147483648 || columnOffset > 2147483647)
+      throw outOfRange("options.columnOffset");
+    if (columnOffset !== 0)
+      throw unsupported("a nonzero columnOffset option");
+    return { filename, lineOffset };
   }
   function isContext(object) {
     if (!isObject(object)) throw invalid("object", "an object");
@@ -55,12 +79,12 @@ function createVM(createRealm) {
     realms.set(contextObject, evaluate);
     return contextObject;
   }
-  function evaluate(code, contextObject, filename) {
+  function evaluate(code, contextObject, filename, lineOffset) {
     try {
       // JSC runs a script made only of literal assignments statement by
       // statement, before it checks later declarations. A trailing comment
       // selects the ordinary path without moving any source position.
-      return realms.get(contextObject)(code + "\n//", filename);
+      return realms.get(contextObject)(code + "\n//", filename, 1 + lineOffset);
     } catch (error) {
       const binding = isObject(error) && typeof error.message === "string" &&
         /^Can't declare global (?:variable|function) '([^']+)'/.exec(error.message);
@@ -74,13 +98,13 @@ function createVM(createRealm) {
   }
   function runInContext(code, contextObject, options) {
     if (!isContext(contextObject)) throw invalid("contextifiedObject", "a vm.Context");
-    const filename = filenameOf(options);
-    return evaluate(`${code}`, contextObject, filename);
+    const { filename, lineOffset } = runOptionsOf(options);
+    return evaluate(`${code}`, contextObject, filename, lineOffset);
   }
   function runInNewContext(code, contextObject, options) {
-    const filename = filenameOf(options);
+    const { filename, lineOffset } = runOptionsOf(options);
     code = `${code}`;
-    return evaluate(code, createContext(contextObject), filename);
+    return evaluate(code, createContext(contextObject), filename, lineOffset);
   }
   const unavailable = (name) => function () { throw unsupported(name); };
   return {

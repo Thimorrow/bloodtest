@@ -450,7 +450,11 @@ func buildModule(options api.BuildOptions) result {
 	}
 	code := built.OutputFiles[0].Contents
 	if bytes.Contains(code, []byte(".require")) {
-		imports = appendModuleRequireEdges(code, imports)
+		importer := ""
+		if options.Stdin != nil {
+			importer = options.Stdin.Sourcefile
+		}
+		code, imports = appendModuleRequireEdges(code, imports, importer)
 	}
 	if nativeJest.Load() != nil || mayUseJestModules(code) {
 		var err error

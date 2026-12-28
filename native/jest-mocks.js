@@ -196,22 +196,28 @@ function createJestMocks(
   function nextFrame() {
     return 16 - (mocks.timers().elapsed() % 16);
   }
+  const fakeTimerMark = Symbol.for("bloodtest.fakeTimer");
   let legacyTimers = false;
   function installClockExtras(exclude, legacy) {
     const timers = mocks.timers();
     const clock = globalThis.setTimeout?.clock ?? {};
     function mark(fn) {
       if (legacy) {
-        Object.defineProperty(fn, "_isMockFunction", {
+        const mocked = decorate(base.fn(fn));
+        Object.defineProperty(mocked, fakeTimerMark, {
           value: true,
           configurable: true,
         });
-      } else {
-        Object.defineProperty(fn, "clock", {
-          value: clock,
-          configurable: true,
-        });
+        return mocked;
       }
+      Object.defineProperty(fn, "clock", {
+        value: clock,
+        configurable: true,
+      });
+      Object.defineProperty(fn, fakeTimerMark, {
+        value: true,
+        configurable: true,
+      });
       return fn;
     }
     function replace(key, value) {
@@ -219,17 +225,9 @@ function createJestMocks(
         mocks.load().stub("timer", globalThis, key, value);
     }
     if (legacy) {
-      for (const key of [
-        "setTimeout",
-        "setInterval",
-        "clearTimeout",
-        "clearInterval",
-      ]) {
+      for (const key of ["setTimeout", "setInterval"]) {
         if (!exclude?.includes(key) && typeof globalThis[key] === "function")
-          Object.defineProperty(globalThis[key], "_isMockFunction", {
-            value: true,
-            configurable: true,
-          });
+          replace(key, mark(globalThis[key]));
       }
     }
     function clear(id) {

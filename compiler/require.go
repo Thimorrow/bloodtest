@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -63,8 +64,11 @@ func moduleEdges(importer string) api.Plugin {
 }
 
 type moduleRequireWalker struct {
-	aliases map[*js.Var]bool
-	edges   []string
+	aliases  map[*js.Var]bool
+	edges    []string
+	config   *jestConfig
+	importer string
+	changed  bool
 }
 
 func isModuleRequireExpr(x js.IExpr) bool {
@@ -79,15 +83,28 @@ func isModuleRequireExpr(x js.IExpr) bool {
 	return false
 }
 
-func (w *moduleRequireWalker) add(spec string) {
-	if spec == "" || strings.ContainsRune(spec, 0) || isFramework(spec) {
+func (w *moduleRequireWalker) rewriteAndAdd(arg *js.Arg) {
+	spec := jestString(arg.Value)
+	if spec == "" || strings.ContainsRune(spec, 0) {
 		return
 	}
-	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") && !filepath.IsAbs(spec) {
-		spec += requireSuffix
+	mapped := w.config.alias(spec)
+	if virtual := w.config.virtualID(w.importer, mapped); virtual != "" {
+		mapped = virtual
 	}
-	edge := deferredEdge + spec
-	if !slices.Contains(w.edges, spec) && !slices.Contains(w.edges, edge) {
+	if mapped != spec {
+		*arg = jestArg(mapped)
+		w.changed = true
+	}
+	if mapped == "" || strings.ContainsRune(mapped, 0) || isFramework(mapped) {
+		return
+	}
+	edgeSpec := mapped
+	if !strings.HasPrefix(edgeSpec, "./") && !strings.HasPrefix(edgeSpec, "../") && !filepath.IsAbs(edgeSpec) {
+		edgeSpec += requireSuffix
+	}
+	edge := deferredEdge + edgeSpec
+	if !slices.Contains(w.edges, edgeSpec) && !slices.Contains(w.edges, edge) {
 		w.edges = append(w.edges, edge)
 	}
 }
@@ -105,18 +122,18 @@ func (w *moduleRequireWalker) Enter(n js.INode) js.IVisitor {
 			return w
 		}
 		if isModuleRequireExpr(node.X) && len(node.Args.List) == 1 && !node.Args.List[0].Rest {
-			w.add(jestString(node.Args.List[0].Value))
+			w.rewriteAndAdd(&node.Args.List[0])
 			return w
 		}
 		if id, ok := node.X.(*js.Var); ok && w.aliases[jsBinding(id)] && len(node.Args.List) == 1 && !node.Args.List[0].Rest {
-			w.add(jestString(node.Args.List[0].Value))
+			w.rewriteAndAdd(&node.Args.List[0])
 			return w
 		}
 		if dot, ok := node.X.(*js.DotExpr); ok && !dot.Optional && dot.Y.String() == "call" && len(node.Args.List) == 2 && !node.Args.List[1].Rest {
 			if id, ok := dot.X.(*js.Var); ok && w.aliases[jsBinding(id)] {
-				w.add(jestString(node.Args.List[1].Value))
+				w.rewriteAndAdd(&node.Args.List[1])
 			} else if isModuleRequireExpr(dot.X) {
-				w.add(jestString(node.Args.List[1].Value))
+				w.rewriteAndAdd(&node.Args.List[1])
 			}
 		}
 	}
@@ -127,13 +144,24 @@ func (*moduleRequireWalker) Exit(js.INode) {}
 
 // Libraries that hide CommonJS loads from bundlers via module.require or an
 // alias (e.g. `const r = module && module.require; r.call(module, "pkg")`)
-// still need deferred dependency edges in Bloodtest's static module graph.
-func appendModuleRequireEdges(code []byte, imports []string) []string {
+// still need deferred dependency edges in Bloodtest's static module graph,
+// and must apply Jest's moduleNameMapper so mapped specifiers stay aligned.
+func appendModuleRequireEdges(code []byte, imports []string, importer string) ([]byte, []string) {
 	tree, err := js.Parse(parse.NewInputBytes(code), js.Options{})
 	if err != nil {
-		return imports
+		return code, imports
 	}
-	w := &moduleRequireWalker{aliases: map[*js.Var]bool{}, edges: imports}
+	w := &moduleRequireWalker{
+		aliases:  map[*js.Var]bool{},
+		edges:    imports,
+		config:   nativeJest.Load(),
+		importer: importer,
+	}
 	js.Walk(w, tree)
-	return w.edges
+	if !w.changed {
+		return code, w.edges
+	}
+	var out bytes.Buffer
+	tree.JS(&out)
+	return out.Bytes(), w.edges
 }

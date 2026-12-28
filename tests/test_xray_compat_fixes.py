@@ -61,19 +61,27 @@ class XRayCompatFixes(unittest.TestCase):
     def test_module_require_alias_and_error_spy_safety(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "jest.config.js").write_text('module.exports = { testMatch: ["**/*.test.js"] };\n')
+            (root / "jest.config.js").write_text(
+                'module.exports = {\n'
+                '  testMatch: ["**/*.test.js"],\n'
+                '  moduleNameMapper: { "^@app/(.*)$": "<rootDir>/mapped/$1" },\n'
+                '};\n'
+            )
             (root / "dep.js").write_text("module.exports = { answer: 7 };\n")
+            (root / "mapped").mkdir()
+            (root / "mapped" / "helper.js").write_text("module.exports = { tag: 'mapped-ok' };\n")
             (root / "loader.js").write_text(
                 "const nodeRequire = module && module.require;\n"
                 "const dep = nodeRequire.call(module, './dep');\n"
+                "const mapped = module.require('@app/helper');\n"
                 "const fs = nodeRequire.call(module, 'fs');\n"
-                "export function readVal() { return dep.answer + ':' + fs.readFileSync('x'); }\n"
+                "export function readVal() { return dep.answer + ':' + mapped.tag + ':' + fs.readFileSync('x'); }\n"
             )
             (root / "loader.test.js").write_text(
                 "import { readVal } from './loader';\n"
                 "jest.mock('fs', () => ({ readFileSync: jest.fn(() => 'mocked') }));\n"
-                "test('module.require alias respects jest.mock', () => {\n"
-                "  expect(readVal()).toBe('7:mocked');\n"
+                "test('module.require alias respects moduleNameMapper and jest.mock', () => {\n"
+                "  expect(readVal()).toBe('7:mapped-ok:mocked');\n"
                 "});\n"
             )
             code, rep = self.run_bt(root, "--native", "--framework", "jest", "--json")
@@ -108,17 +116,38 @@ class XRayCompatFixes(unittest.TestCase):
                 "  jest.advanceTimersByTime(50);\n"
                 "  expect(ran).toBe(true);\n"
                 "});\n"
-                "test('legacy fake timers mark _isMockFunction and runAllImmediates drains only immediates', () => {\n"
+                "test('legacy fake timers are Jest mocks and runAllImmediates drains only immediates', () => {\n"
                 "  jest.useFakeTimers('legacy');\n"
                 "  expect(setTimeout._isMockFunction).toBe(true);\n"
+                "  expect(jest.isMockFunction(setTimeout)).toBe(true);\n"
+                "  expect(jest.isMockFunction(setImmediate)).toBe(true);\n"
+                "  expect(Object.prototype.hasOwnProperty.call(setTimeout, 'clock')).toBe(false);\n"
                 "  const events = [];\n"
-                "  setTimeout(() => events.push('timeout0'), 0);\n"
+                "  const cb0 = () => events.push('timeout0');\n"
+                "  setTimeout(cb0, 0);\n"
+                "  expect(setTimeout).toHaveBeenCalledWith(cb0, 0);\n"
+                "  setTimeout.mockClear();\n"
+                "  expect(setTimeout).not.toHaveBeenCalled();\n"
                 "  setTimeout(() => events.push('timeout'), 1000);\n"
                 "  setInterval(() => events.push('interval'), 100);\n"
                 "  setImmediate(() => events.push('immediate'));\n"
                 "  jest.runAllImmediates();\n"
                 "  expect(events).toEqual(['immediate']);\n"
                 "  expect(jest.getTimerCount()).toBe(3);\n"
+                "});\n"
+                "test('node:timers respects ordinary jest.spyOn on globalThis.setTimeout', () => {\n"
+                "  const calls = [];\n"
+                "  const spy = jest.spyOn(globalThis, 'setTimeout').mockImplementation((fn, ms) => {\n"
+                "    calls.push(ms);\n"
+                "    return 12345;\n"
+                "  });\n"
+                "  try {\n"
+                "    const id = require('node:timers').setTimeout(() => {}, 77);\n"
+                "    expect(id).toBe(12345);\n"
+                "    expect(calls).toEqual([77]);\n"
+                "  } finally {\n"
+                "    spy.mockRestore();\n"
+                "  }\n"
                 "});\n"
                 "test('toMatchObject and inline snapshot match Jest 29 RegExp semantics', () => {\n"
                 "  expect({ args: [/hello/i] }).toMatchObject({ args: [/hello/] });\n"
@@ -136,14 +165,14 @@ class XRayCompatFixes(unittest.TestCase):
                 "});\n"
             )
             code, rep = self.run_bt(root, "--native", "--framework", "jest", "--json")
-            self.assertEqual((code, rep["passed"], rep["failed"]), (0, 3, 0), rep)
+            self.assertEqual((code, rep["passed"], rep["failed"]), (0, 4, 0), rep)
 
     def test_iterator_dispose_and_vm_dont_contextify(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "native.test.js").write_text(
                 "import vm from 'node:vm';\n"
-                "test('async and sync generator prototypes support Symbol.dispose/asyncDispose', async () => {\n"
+                "test('async and sync generator prototypes support Symbol.dispose/asyncDispose including null return', async () => {\n"
                 "  let closedSync = false, closedAsync = false;\n"
                 "  function* syncGen() { try { yield 1; } finally { closedSync = true; } }\n"
                 "  async function* asyncGen() { try { yield 1; } finally { closedAsync = true; } }\n"
@@ -157,14 +186,28 @@ class XRayCompatFixes(unittest.TestCase):
                 "  await ag.next();\n"
                 "  await ag[Symbol.asyncDispose]();\n"
                 "  expect(closedAsync).toBe(true);\n"
+                "  const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));\n"
+                "  const asyncIterProto = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())));\n"
+                "  const nullSync = Object.assign(Object.create(iterProto), { return: null });\n"
+                "  expect(() => nullSync[Symbol.dispose]()).not.toThrow();\n"
+                "  const nullAsync = Object.assign(Object.create(asyncIterProto), { return: null });\n"
+                "  await expect(nullAsync[Symbol.asyncDispose]()).resolves.toBeUndefined();\n"
                 "});\n"
-                "test('vm.constants.DONT_CONTEXTIFY creates an isolated realm', () => {\n"
+                "test('vm.constants.DONT_CONTEXTIFY, lineOffset, and columnOffset validation', () => {\n"
                 "  const ctx = vm.createContext(vm.constants.DONT_CONTEXTIFY);\n"
                 "  expect(vm.isContext(ctx)).toBe(true);\n"
-                "  const OtherDate = vm.runInContext('Date', ctx, { filename: 'f.js', lineOffset: 0, displayErrors: false });\n"
+                "  const OtherDate = vm.runInContext('Date', ctx, { filename: 'f.js', lineOffset: 0, columnOffset: 0, displayErrors: false });\n"
                 "  const d = new OtherDate(NaN);\n"
                 "  expect(d instanceof Date).toBe(false);\n"
                 "  expect(d instanceof OtherDate).toBe(true);\n"
+                "  const shifted = vm.runInContext('new Error().stack', ctx, { filename: 'shifted.js', lineOffset: 10 });\n"
+                "  expect(shifted).toContain('shifted.js:11:');\n"
+                "  let colErr;\n"
+                "  try { vm.runInContext('1', ctx, { columnOffset: 4 }); } catch (e) { colErr = e; }\n"
+                "  expect(colErr?.code).toBe('ERR_NOT_IMPLEMENTED');\n"
+                "  let negErr;\n"
+                "  try { vm.runInContext('1', ctx, { lineOffset: -1 }); } catch (e) { negErr = e; }\n"
+                "  expect(negErr?.code).toBe('ERR_NOT_IMPLEMENTED');\n"
                 "});\n"
                 "test('node:timers setImmediate stays real under vi.useFakeTimers', async () => {\n"
                 "  const { vi } = require('vitest');\n"

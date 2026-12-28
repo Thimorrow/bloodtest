@@ -68,6 +68,7 @@ function createNodeTimers(queue) {
     setImmediate: (fn, ...args) => new Timeout(fn, 0, args, "setImmediate"),
     clearImmediate: clear,
   };
+  const fakeTimerMark = Symbol.for("bloodtest.fakeTimer");
   for (const [name, fn] of Object.entries(api)) {
     // Leave preinstalled user replacements alone.
     if (globalThis[name] === queue.original[name]) globalThis[name] = fn;
@@ -81,9 +82,12 @@ function createNodeTimers(queue) {
         const current = globalThis[name];
         // Vitest/Jest fake timers replace globalThis timers without replacing
         // node:timers (React 19's act() relies on module.require("timers").setImmediate).
+        // Ordinary jest.spyOn(globalThis, "setTimeout") spies do not carry the
+        // fake clock mark, so node:timers still forwards to them.
         if (
           current &&
-          (Object.hasOwn(current, "clock") || current._isMockFunction === true)
+          (Object.hasOwn(current, "clock") ||
+            Object.hasOwn(current, fakeTimerMark))
         )
           return fn;
         return current;

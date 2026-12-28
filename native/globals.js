@@ -11,7 +11,7 @@ for (const name of ["dispose", "asyncDispose"])
       configurable: true,
       value() {
         const ret = this.return;
-        if (ret !== undefined) ret.call(this);
+        if (ret != null) ret.call(this);
       },
     });
   }
@@ -24,7 +24,7 @@ for (const name of ["dispose", "asyncDispose"])
       configurable: true,
       async value() {
         const ret = this.return;
-        if (ret !== undefined) await ret.call(this);
+        if (ret != null) await ret.call(this);
       },
     });
   }

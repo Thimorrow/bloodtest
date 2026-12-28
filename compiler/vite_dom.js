@@ -78,7 +78,9 @@ function installDOM(host, load, options) {
   });
   const win = dom.window;
   // Without runScripts, jsdom aliases iframe.contentWindow JS intrinsics to the
-  // outer global. Give each iframe its own real JSC realm lazily on access.
+  // outer global. Contextify each iframe window into its own JSC realm lazily
+  // on access so cross-realm constructors belong to the iframe while iframe
+  // Function/eval still resolve the child window's document and globals.
   const iframeProto = win.HTMLIFrameElement?.prototype;
   const iframeDesc = iframeProto && Object.getOwnPropertyDescriptor(iframeProto, "contentWindow");
   if (iframeDesc?.get) {
@@ -91,8 +93,9 @@ function installDOM(host, load, options) {
       "Map", "Number", "Object", "Promise", "RangeError", "ReferenceError",
       "RegExp", "Set", "String", "SyntaxError", "TypeError", "URIError",
       "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array",
-      "WeakMap", "WeakSet",
+      "WeakMap", "WeakSet", "eval",
     ];
+    const readIntrinsics = "({" + intrinsics.map((k) => k + ":" + k).join(",") + "})";
     Object.defineProperty(iframeProto, "contentWindow", {
       configurable: true,
       enumerable: iframeDesc.enumerable,
@@ -100,14 +103,36 @@ function installDOM(host, load, options) {
         const child = iframeDesc.get.call(this);
         if (child && !iframeRealms.has(child)) {
           iframeRealms.add(child);
-          const realm = vmMod.createContext(vmMod.constants.DONT_CONTEXTIFY);
+          const saved = [];
           for (const key of intrinsics) {
-            if (key in realm) {
-              Object.defineProperty(child, key, {
-                value: realm[key],
-                writable: true,
-                configurable: true,
-              });
+            const desc = Object.getOwnPropertyDescriptor(child, key);
+            if (desc?.configurable) {
+              saved.push([key, desc]);
+              delete child[key];
+            }
+          }
+          let own;
+          try {
+            vmMod.createContext(child);
+            own = vmMod.runInContext(readIntrinsics, child);
+          } finally {
+            for (const [key, desc] of saved) {
+              Object.defineProperty(
+                child,
+                key,
+                own && key in own ? { ...desc, value: own[key] } : desc,
+              );
+            }
+          }
+          if (own) {
+            for (const key of intrinsics) {
+              if (!(key in child) && key in own) {
+                Object.defineProperty(child, key, {
+                  value: own[key],
+                  writable: true,
+                  configurable: true,
+                });
+              }
             }
           }
         }

@@ -97,8 +97,16 @@ static JSValueRef realm_rejection(JSContextRef ctx, JSObjectRef fn,
 static JSValueRef realm_evaluate(JSContextRef ctx, JSObjectRef fn,
                                  JSObjectRef self, size_t argc,
                                  const JSValueRef args[], JSValueRef *error) {
-  if (argc != 2 || !JSValueIsString(ctx, args[0]) || !JSValueIsString(ctx, args[1]))
+  if ((argc != 2 && argc != 3) || !JSValueIsString(ctx, args[0]) ||
+      !JSValueIsString(ctx, args[1]))
     return JSValueMakeUndefined(ctx);
+  int start_line = 1;
+  if (argc == 3 && JSValueIsNumber(ctx, args[2])) {
+    double line = JSValueToNumber(ctx, args[2], error);
+    if (*error)
+      return JSValueMakeUndefined(ctx);
+    start_line = (int)line;
+  }
   JSStringRef code = JSValueToStringCopy(ctx, args[0], error);
   if (!code)
     return JSValueMakeUndefined(ctx);
@@ -107,7 +115,7 @@ static JSValueRef realm_evaluate(JSContextRef ctx, JSObjectRef fn,
     JSStringRelease(code);
     return JSValueMakeUndefined(ctx);
   }
-  JSValueRef value = JSEvaluateScript(ctx, code, NULL, url, 1, error);
+  JSValueRef value = JSEvaluateScript(ctx, code, NULL, url, start_line, error);
   JSStringRelease(url);
   JSStringRelease(code);
   return value ? value : JSValueMakeUndefined(ctx);

@@ -166,6 +166,29 @@ class RealDOM(ViteProject, unittest.TestCase):
         self.write("context.test.ts", source)
         report()
 
+    def test_iframe_realm_preserves_child_document_and_cross_realm_intrinsics(self):
+        source = """
+          test("iframe realm", () => {
+            const iframe = document.createElement("iframe")
+            document.body.appendChild(iframe)
+            try {
+              const win = iframe.contentWindow!
+              const otherDate = new win.Date(123)
+              expect(otherDate instanceof Date).toBe(false)
+              expect(otherDate instanceof win.Date).toBe(true)
+              expect(win.Function("return document")()).toBe(iframe.contentDocument)
+              expect(win.Function("return window")()).toBe(win)
+              expect(win.Function("return this.document")()).toBe(iframe.contentDocument)
+              expect(win.Function("return new Date(456)")() instanceof Date).toBe(false)
+            } finally {
+              iframe.remove()
+            }
+          })
+        """
+        self.write("iframe.test.ts", source)
+        report = self.session()
+        report()
+
     def test_events_storage_selectors_and_errors(self):
         source = """
           import {JSDOM} from "jsdom"
