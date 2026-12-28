@@ -129,12 +129,12 @@ function createLoopback(net, { Duplex, Readable, Writable }, EventEmitter, nextT
         construct: open,
         read() {},
         write(chunk, _, done) {
-          if (this.peer.destroyed) return done(failure("EPIPE", "Peer is closed"));
+          if (!this.peer || this.peer.destroyed) return done(failure("EPIPE", "Peer is closed"));
           this.peer.push(Buffer.from(chunk));
           done();
         },
         final(done) {
-          if (!this.peer.destroyed) this.peer.push(null);
+          if (this.peer && !this.peer.destroyed) this.peer.push(null);
           done();
         },
         destroy(error, done) {
@@ -144,6 +144,7 @@ function createLoopback(net, { Duplex, Readable, Writable }, EventEmitter, nextT
       });
       this.connecting = !!open;
     }
+    connect() { throw Error("Native network is offline. Use net.connect() for the VM loopback"); }
     setNoDelay() { return this; }
     setKeepAlive() { return this; }
   }
@@ -383,7 +384,7 @@ function createLoopback(net, { Duplex, Readable, Writable }, EventEmitter, nextT
   const dial = (...args) => connect(false, ...args);
   return {
     http,
-    net: { ...net, Server, createServer: (fn) => new Server(fn), connect: dial, createConnection: dial },
+    net: { ...net, Socket, Stream: Socket, Server, createServer: (fn) => new Server(fn), connect: dial, createConnection: dial },
     tlsConnect: (...args) => connect(true, ...args),
   };
 }

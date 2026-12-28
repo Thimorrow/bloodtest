@@ -102,10 +102,13 @@ function nodeCryptoModule() {
 }
 lazyGlobal("crypto", () => cryptoModule().webcrypto);
 lazyGlobal("CryptoKey", () => nodeCryptoModule().CryptoKey);
-lazyGlobal(
-  "performance",
-  () => (perfHooks ??= createPerfHooks(hostTime)).performance,
-);
+const perfModule = () => (perfHooks ??= completePerfHooks(createPerfHooks(hostTime), nodeInternals(), {
+  now: () => hostTime(false), getClone: () => structuredClone, providers: nodeMetadata().performance,
+}));
+lazyGlobal("performance", () => perfModule().performance);
+for (const key of ["Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
+  "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming"])
+  lazyGlobal(key, () => perfModule()[key]);
 // Keep output in the reporter, including writes through a retained stream
 // in hot mode. The host stdout can carry machine-readable reports.
 let outputStream, writeOutput, outputs, events, stream;
@@ -123,39 +126,103 @@ function cwd() {
   if (dir === undefined) throw Error("Cannot determine working directory");
   return dir;
 }
-lazyGlobal("process", () => ({
-  cwd,
-  argv: ["bloodtest"],
-  version: "v" + bloodtestVersion,
-  versions: { bloodtest: bloodtestVersion, node: "24.22.2" },
-  execArgv: [],
-  get stdout() { return outputStream(1); },
-  get stderr() { return outputStream(2); },
-  // These listeners belong to this VM. Do not bind to host process events.
-  get on() { return nodeEvents().EventEmitter.prototype.on; },
-  get once() { return nodeEvents().EventEmitter.prototype.once; },
-  get off() { return nodeEvents().EventEmitter.prototype.off; },
-  get addListener() { return nodeEvents().EventEmitter.prototype.addListener; },
-  get removeListener() { return nodeEvents().EventEmitter.prototype.removeListener; },
-  get listeners() { return nodeEvents().EventEmitter.prototype.listeners; },
-  get rawListeners() { return nodeEvents().EventEmitter.prototype.rawListeners; },
-  get removeAllListeners() { return nodeEvents().EventEmitter.prototype.removeAllListeners; },
-  get eventNames() { return nodeEvents().EventEmitter.prototype.eventNames; },
-  get prependListener() { return nodeEvents().EventEmitter.prototype.prependListener; },
-  get prependOnceListener() { return nodeEvents().EventEmitter.prototype.prependOnceListener; },
-  get listenerCount() { return nodeEvents().EventEmitter.prototype.listenerCount; },
-  get emit() { return nodeEvents().EventEmitter.prototype.emit; },
-  emitWarning(warning, type, code) {
-    nodeEvents().emitWarning(globalThis.process, warning, type, code);
-  },
-  nextTick(fn, ...args) {
-    realNextTick(fn, ...args);
-  },
-  get platform() { return systemModules().os.platform(); },
-  get arch() { return systemModules().os.arch(); },
-  get report() { return systemModules().report; },
-  env: Object.assign(Object.create(null), { NODE_ENV: "test" }),
+let internals, metadata, loadBuiltin, nodeExtras;
+const nodeInternals = () => (internals ??= createNodeInternals(nodeEvents()));
+const nodeMetadata = () => (metadata ??= loadNodeMetadata());
+let processMembers;
+const memberOf = () => (processMembers ??= completeProcess(globalThis.process, {
+  host: systemCall, hostTime, heapCall, internals: nodeInternals, metadata: nodeMetadata,
+  load: (id) => loadBuiltin(id), readable: () => loadBuiltin("node:stream").Readable,
 }));
+lazyGlobal("process", () => {
+  const process = {
+    cwd,
+    argv: ["bloodtest"],
+    version: "v" + bloodtestVersion,
+    versions: { bloodtest: bloodtestVersion, node: "24.22.2" },
+    execArgv: [],
+    get stdout() { return outputStream(1); },
+    get stderr() { return outputStream(2); },
+    // These listeners belong to this VM. Do not bind to host process events.
+    get on() { return nodeEvents().EventEmitter.prototype.on; },
+    get once() { return nodeEvents().EventEmitter.prototype.once; },
+    get off() { return nodeEvents().EventEmitter.prototype.off; },
+    get addListener() { return nodeEvents().EventEmitter.prototype.addListener; },
+    get removeListener() { return nodeEvents().EventEmitter.prototype.removeListener; },
+    get listeners() { return nodeEvents().EventEmitter.prototype.listeners; },
+    get rawListeners() { return nodeEvents().EventEmitter.prototype.rawListeners; },
+    get removeAllListeners() { return nodeEvents().EventEmitter.prototype.removeAllListeners; },
+    get eventNames() { return nodeEvents().EventEmitter.prototype.eventNames; },
+    get prependListener() { return nodeEvents().EventEmitter.prototype.prependListener; },
+    get prependOnceListener() { return nodeEvents().EventEmitter.prototype.prependOnceListener; },
+    get listenerCount() { return nodeEvents().EventEmitter.prototype.listenerCount; },
+    get emit() { return nodeEvents().EventEmitter.prototype.emit; },
+    emitWarning(warning, type, code) {
+      nodeEvents().emitWarning(globalThis.process, warning, type, code);
+    },
+    nextTick(fn, ...args) {
+      realNextTick(fn, ...args);
+    },
+    get platform() { return systemModules().os.platform(); },
+    get arch() { return systemModules().os.arch(); },
+    env: Object.assign(Object.create(null), { NODE_ENV: "test" }),
+    // Projects use these without importing anything. Load the implementation on
+    // first use. Methods are plain properties, so a spy can replace them.
+    chdir(...args) { return memberOf().chdir(...args); },
+    umask(...args) { return memberOf().umask(...args); },
+    uptime(...args) { return memberOf().uptime(...args); },
+    cpuUsage(...args) { return memberOf().cpuUsage(...args); },
+    threadCpuUsage(...args) { return memberOf().threadCpuUsage(...args); },
+    resourceUsage(...args) { return memberOf().resourceUsage(...args); },
+    getuid(...args) { return memberOf().getuid(...args); },
+    geteuid(...args) { return memberOf().geteuid(...args); },
+    getgid(...args) { return memberOf().getgid(...args); },
+    getegid(...args) { return memberOf().getegid(...args); },
+    getgroups(...args) { return memberOf().getgroups(...args); },
+    availableMemory(...args) { return memberOf().availableMemory(...args); },
+    constrainedMemory(...args) { return memberOf().constrainedMemory(...args); },
+    getActiveResourcesInfo(...args) { return memberOf().getActiveResourcesInfo(...args); },
+    getBuiltinModule(...args) { return memberOf().getBuiltinModule(...args); },
+    loadEnvFile(...args) { return memberOf().loadEnvFile(...args); },
+    ref(...args) { return memberOf().ref(...args); },
+    unref(...args) { return memberOf().unref(...args); },
+    openStdin(...args) { return memberOf().openStdin(...args); },
+    hasUncaughtExceptionCaptureCallback(...args) { return memberOf().hasUncaughtExceptionCaptureCallback(...args); },
+    setSourceMapsEnabled(...args) { return memberOf().setSourceMapsEnabled(...args); },
+    reallyExit(...args) { return memberOf().reallyExit(...args); },
+    exit(...args) { return memberOf().exit(...args); },
+    kill(...args) { return memberOf().kill(...args); },
+    abort(...args) { return memberOf().abort(...args); },
+    dlopen(...args) { return memberOf().dlopen(...args); },
+    execve(...args) { return memberOf().execve(...args); },
+    initgroups(...args) { return memberOf().initgroups(...args); },
+    setgroups(...args) { return memberOf().setgroups(...args); },
+    setegid(...args) { return memberOf().setegid(...args); },
+    seteuid(...args) { return memberOf().seteuid(...args); },
+    setgid(...args) { return memberOf().setgid(...args); },
+    setuid(...args) { return memberOf().setuid(...args); },
+    setUncaughtExceptionCaptureCallback(...args) { return memberOf().setUncaughtExceptionCaptureCallback(...args); },
+    hrtime(...args) { return memberOf().hrtime(...args); },
+    memoryUsage(...args) { return memberOf().memoryUsage(...args); },
+    get release() { return memberOf().release; },
+    get features() { return memberOf().features; },
+    get config() { return memberOf().config; },
+    get pid() { return memberOf().pid; },
+    get ppid() { return memberOf().ppid; },
+    get stdin() { return memberOf().stdin; },
+    get report() { return memberOf().report; },
+    get sourceMapsEnabled() { return memberOf().sourceMapsEnabled; },
+    get allowedNodeEnvironmentFlags() { return memberOf().allowedNodeEnvironmentFlags; },
+    get execPath() { return memberOf().execPath; }, set execPath(value) { memberOf().execPath = value; },
+    get title() { return memberOf().title; }, set title(value) { memberOf().title = value; },
+    get exitCode() { return memberOf().exitCode; }, set exitCode(value) { memberOf().exitCode = value; },
+    get argv0() { return memberOf().argv0; }, set argv0(value) { memberOf().argv0 = value; },
+    get debugPort() { return memberOf().debugPort; }, set debugPort(value) { memberOf().debugPort = value; },
+  };
+  process.hrtime.bigint = () => memberOf().hrtime.bigint();
+  process.memoryUsage.rss = () => memberOf().memoryUsage.rss();
+  return process;
+});
 for (const key of [
   "TransformStream",
   "ReadableStream",
@@ -165,6 +232,9 @@ for (const key of [
 ]) {
   lazyGlobal(key, () => (streams ??= loadStreams())[key]);
 }
+for (const key of ["TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream"])
+  lazyGlobal(key, () => loadBuiltin("node:stream/web")[key]);
+lazyGlobal("BroadcastChannel", () => loadBuiltin("node:worker_threads").BroadcastChannel);
 function show(x) {
   if (typeof x === "bigint") return x + "n";
   if (typeof x === "number" && !Number.isFinite(x)) return String(x);
@@ -380,6 +450,14 @@ function equalObjects(a, b, mode, stack) {
   return true;
 }
 class UnsupportedComparison extends Error {}
+// Neither check below runs a trap. A revoked proxy has lost its target, but
+// Array.isArray still refuses it, as the specification requires.
+function isProxy(value) {
+  if (systemCall("proxy", value)) return true;
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
+  try { isArray(value); return false; } catch { return true; }
+}
+const lazyMethods = new WeakSet();
 const boxedTags = new Set(["[object Number]", "[object String]", "[object Boolean]"]);
 const blobTags = new Set(["[object Blob]", "[object File]"]);
 // Node keeps the bytes of a Blob out of reach of toEqual, so Vitest matches
@@ -1037,6 +1115,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     );
   }
   const console = { log, error: log, warn: log, info: log, debug: log };
+  // Build the other methods when a test first calls one of them.
+  for (const key of ["assert", "clear", "count", "countReset", "dir", "dirxml", "group",
+    "groupCollapsed", "groupEnd", "table", "time", "timeEnd", "timeLog", "trace"])
+    console[key] = (...args) => framework("node:console")[key](...args);
+  for (const key of keysOf(console).slice(5)) lazyMethods.add(console[key]);
   writeOutput = log;
   outputStream = (fd) => {
     outputs ??= [];
@@ -1380,6 +1463,60 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   let node, ava, mocha, paths, fs, vitest, activeName, activeChain;
   const modules = Object.create(null);
+  // The runtime loads some modules for itself at startup. Finish a module
+  // only when a project asks for it, so that a small file never pays for it.
+  const finished = new Set();
+  function nodeModule(name) {
+    const value = (modules[name] ??= framework(name));
+    if (value && !finished.has(name) && /^node:(?!test$|assert|fs|crypto$)/.test(name)) {
+      finished.add(name);
+      getExtras().complete(name, value);
+    }
+    return value;
+  }
+  loadBuiltin = (id) => {
+    if (typeof id !== "string" || !framework("node:module").isBuiltin(id)) return undefined;
+    return nodeModule(id.startsWith("node:") ? id : "node:" + id);
+  };
+  const getExtras = () => (nodeExtras ??= createNodeModules({
+    internals: nodeInternals(), metadata: nodeMetadata(), load: (id) => loadBuiltin(id), defer: (fn) => realNextTick(fn),
+    info: (operation) => systemCall(operation, null),
+    canonicalAddress: (address) => systemCall(address)[0],
+    addressBits: (address) => systemCall(address)[1],
+    globMatcher: () => createGlobMatcher(),
+    win32: (matchGlob) => createWin32Path(nodeInternals(), cwd, matchGlob),
+    legacyURL: (url) => createLegacyURL(nodeInternals(), {
+      URL: url.URL, toASCII: url.domainToASCII, formatURL: url.format,
+      querystring: loadBuiltin("node:querystring"),
+    }),
+    readline: (tools) => createReadline(tools, {
+      EventEmitter: nodeEvents().EventEmitter, StringDecoder: nodeDecoders().StringDecoder,
+      inspect: loadBuiltin("node:util").inspect, promisify: loadBuiltin("node:util").promisify,
+    }),
+    v8: (tools) => createV8(tools, {
+      Buffer: (buffer ??= createBuffer()), heapCall, totalMemory: () => systemCall("machine", null)[2],
+    }),
+    util: (util) => completeUtil(util, nodeInternals(), {
+      systemErrors: nodeMetadata().errors, signals: nodeMetadata().os.signals, isProxy,
+      isNodeStream: (stream) => stream != null && typeof stream === "object" &&
+        ["write", "pipe", "getReader", "getWriter"].some((key) => typeof stream[key] === "function"),
+      isInstance(kind, value) {
+        const Class = kind === "KeyObject" ? cryptoModule().KeyObject : cryptoModule().webcrypto?.CryptoKey;
+        return typeof Class === "function" && value instanceof Class;
+      },
+      formatter: (inspect) => createDebugLog(undefined, log, () => inspect).format,
+      parseArgs: (tools) => createParseArgs(tools), mime: (tools) => createMIME(tools),
+    }),
+    lazy(object, key, read) {
+      const define = (value) => Object.defineProperty(object, key, {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+      Object.defineProperty(object, key, {
+        enumerable: true, configurable: true, set: define,
+        get() { const value = read(); define(value); return value; },
+      });
+    },
+  }));
   let jestAdapter, bun;
   let rstest;
   let nodeTimers;
@@ -1488,7 +1625,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return asyncHooks.module;
     }
     if (name === "node:perf_hooks")
-      return (perfHooks ??= createPerfHooks(hostTime));
+      return perfModule();
     if (name === "node:net") return settings ? localNetwork().net : systemModules().net;
     if (name === "node:tls") {
       const tls = loadTLS(buffer ??= createBuffer());
@@ -1559,6 +1696,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
             getWritable: () => framework("node:stream").Writable,
             tmpdir: systemModules().os.tmpdir, random: cryptoModule().randomUUID,
           }) : undefined,
+        () => nodeMetadata().fs,
+        (core) => completeFS(core, {
+          internals: nodeInternals(), getEvents: nodeEvents, getBlob: () => getBlobs().Blob,
+          readable: () => framework("node:stream").Readable, lazyStreams: () => framework("node:stream"),
+          output: (fd) => outputStream(fd),
+        }),
       );
       return name === "node:fs" ? fs : fs.promises;
     }
@@ -1568,7 +1711,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return loadModule(
         (id) => {
           if (!id.startsWith("node:")) id = "node:" + id;
-          const value = (modules[id] ??= framework(id));
+          const value = nodeModule(id);
           if (!value) throw Error("Unsupported import " + id);
           return value;
         },
@@ -1608,9 +1751,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:worker_threads") return threadModule();
     if (name === "node:vm") return createVM(realmCall);
     if (name === "node:console")
-      return createConsole(console, (modules["node:util"] ??= framework("node:util")));
+      return createConsole(console, (modules["node:util"] ??= framework("node:util")), hostTime,
+        (method) => lazyMethods.has(method));
     if (name === "node:util/types")
-      return (modules["node:util"] ??= framework("node:util")).types;
+      return nodeModule("node:util").types;
     if (name === "node:util") {
       const helpers = createUtil(nodeEvents, console.warn);
       const { debuglog, format } = createDebugLog(settings?.env?.NODE_DEBUG, log, () => helpers.inspect);
@@ -1628,6 +1772,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       };
     }
     if (name === "node:crypto") return nodeCryptoModule().api;
+    if (/^node:(?!test$|assert)/.test(name)) return getExtras().create(name);
     if (name.startsWith("node:") || name === "assert/strict")
       return (node ??= createNodeTest(equal, {
         runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic,
@@ -1771,7 +1916,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   function jestRegistry() {
     return jestModules ??= createJestModules(framework("@jest/globals").jest, {
       links, load, automock: jestSettings?.automock,
-      builtin: (name) => modules[name] ??= framework(name),
+      builtin: nodeModule,
       swap() {
         const previous = cache, importer = importModule, pending = evaluations;
         cache = [];
@@ -1888,6 +2033,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           "worker_threads",
           "vm",
           "assert",
+          "cluster", "dgram", "domain", "inspector", "inspector/promises", "path/win32",
+          "readline", "readline/promises", "repl", "stream/consumers", "sys", "trace_events",
+          "v8", "wasi",
         ].includes(name)
       )
         name = "node:" + name;
@@ -1897,7 +2045,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         error.code = dynamic ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
         throw error;
       }
-      const value = (modules[name] ??= framework(name));
+      const value = nodeModule(name);
       if (!value)
         throw Error("Unsupported import " + name +
           (/^@img\/sharp-.*\.node$/.test(name) ? ". The native engine only supports sharp 0.35.5" : ""));

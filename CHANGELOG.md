@@ -7,6 +7,7 @@
 - Fixed `for await` loops that rethrew an earlier error when a function ran a second time.
 - `--framework vitest` exits 0 when every test is skipped, like Vitest.
 - Extended `node:crypto` in the native engine with key derivation (`scrypt`, `pbkdf2`, `hkdf`), AES ciphers, key objects, signatures, key agreement and the matching `crypto.subtle` methods.
+- Completed the public API of Node's built-in modules in the native runtime. Added `readline`, `v8`, `stream/consumers`, `path/win32`, legacy `url` functions, `util.types.isProxy`, `util.parseArgs`, `perf_hooks` marks, measures and observers, file handles and the missing `fs` variants. The remaining modules can be imported and throw when an unsupported function is called. [docs/node.md](docs/node.md) lists every gap.
 
 ## 0.1.0
 

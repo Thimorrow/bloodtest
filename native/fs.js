@@ -1,7 +1,15 @@
 // Both module spellings and fs.promises share this adapter. Promise methods
 // run on the VM thread and turn validation and host failures into rejections.
-function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary) {
-  const temp = temporary?.({ filename, options, getBuffer });
+function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary, allConstants, complete) {
+  const temp = temporary?.({
+    filename, options, failure, getBuffer,
+    // Not a watch input: the shared temporary directory changes all the time.
+    realpath(path) {
+      try { return host("realpath", path); }
+      catch { return path; }
+    },
+  });
+  temp?.attach((operation, path) => disk(operation, path));
   function filename(path) {
     if (typeof path !== "string") path = fileURLToPath(path);
     if (path.includes("\0"))
@@ -11,9 +19,30 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
     return path;
   }
 
+  const descriptions = {
+    ENOENT: "no such file or directory", ENOTDIR: "not a directory",
+    EISDIR: "illegal operation on a directory", EACCES: "permission denied",
+    EPERM: "operation not permitted", ELOOP: "too many symbolic links encountered",
+    ENAMETOOLONG: "name too long", EINVAL: "invalid argument", EFBIG: "file too large",
+    EMFILE: "too many open files", ENFILE: "file table overflow", ENOMEM: "not enough memory",
+    ENOTSUP: "operation not supported on socket", EROFS: "read-only file system",
+    ENXIO: "no such device or address", EIO: "i/o error", EEXIST: "file already exists",
+    ENOTEMPTY: "directory not empty", EBADF: "bad file descriptor", EILSEQ: "illegal byte sequence",
+  };
+  const linux = { ENOTEMPTY: -39, ELOOP: -40 }, darwin = { ENOTEMPTY: -66, ELOOP: -62 };
+  const numbers = { ENOENT: -2, EBADF: -9, EACCES: -13, EPERM: -1, EEXIST: -17, ENOTDIR: -20,
+    EISDIR: -21, EINVAL: -22, EROFS: -30 };
+  function failure(code, syscall, path, dest, errno) {
+    errno ??= numbers[code] ?? (process.platform === "darwin" ? darwin : linux)[code];
+    const where = (path === undefined ? "" : ` '${path}'`) + (dest === undefined ? "" : ` -> '${dest}'`);
+    return Object.assign(Error(`${code}: ${descriptions[code]}, ${syscall}${where}`), {
+      errno, code, syscall, ...(path !== undefined && { path }), ...(dest !== undefined && { dest }),
+    });
+  }
+
   let recorded, seen;
   function call(operation, path, mode) {
-    if (temp) return temp.read(operation, path, mode, () => disk(operation, path, mode));
+    if (temp) return temp.read(operation, path, mode, (name) => disk(operation, name, mode));
     return disk(operation, path, mode);
   }
   function disk(operation, path, mode) {
@@ -30,12 +59,10 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
     }
     try {
       return host(operation, path, mode);
-    } catch (failure) {
-      if (!Array.isArray(failure)) throw failure;
-      const [code, errno, syscall] = failure;
-      throw Object.assign(Error(`${code}: ${syscall} '${path}'`), {
-        code, errno, syscall, path,
-      });
+    } catch (reason) {
+      if (!Array.isArray(reason)) throw reason;
+      const [code, errno, syscall] = reason;
+      throw failure(code, syscall, path, undefined, errno);
     }
   }
 
@@ -82,7 +109,7 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
   // tracking. Deliver the buffered file in bounded chunks on demand.
   function createReadStream(path, opts) {
     const config = options(opts, "encoding", "flags", "start", "end",
-      "highWaterMark", "signal", "emitClose", "autoClose");
+      "highWaterMark", "signal", "emitClose", "autoClose", "mode");
     const { start = 0, end = Infinity, flags = "r", highWaterMark = 65536 } = config;
     if (flags !== "r" || config.autoClose === false)
       throw TypeError("Only read-only streams with automatic close are supported");
@@ -152,17 +179,18 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
     return error.code === "ENOENT" || error.code === "ENOTDIR";
   }
 
-  function statSync(path, opts) {
+  const statWith = (operation) => (path, opts) => {
     const { bigint = false, throwIfNoEntry = true } =
       options(opts, "bigint", "throwIfNoEntry");
     if (bigint !== false || typeof throwIfNoEntry !== "boolean")
       throw TypeError("Unsupported stat options");
     try {
-      return new Stats(call("stat", filename(path)));
+      return new Stats(call(operation, filename(path)));
     } catch (error) {
       if (throwIfNoEntry || !missing(error)) throw error;
     }
-  }
+  };
+  const statSync = statWith("stat"), lstatSync = statWith("lstat");
 
   class Dirent extends FileType {
     constructor(name, parentPath, mode) {
@@ -194,7 +222,7 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
     return result;
   }
 
-  const constants = Object.freeze({ F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 });
+  const constants = Object.freeze({ __proto__: null, ...allConstants(), F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 });
   function accessSync(path, mode = constants.F_OK) {
     if (!Number.isInteger(mode) || mode < 0 || mode > 7)
       throw TypeError("Invalid access mode");
@@ -213,6 +241,9 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
     return encode(call("realpath", filename(path)));
   }
   realpathSync.native = realpathSync;
+  function readlinkSync(path, opts) {
+    return nameEncoding(options(opts, "encoding").encoding)(call("readlink", filename(path)));
+  }
 
   // Match a POSIX path component at a time. A standalone ** descends into
   // real directories only, so symlinks cannot introduce traversal cycles.
@@ -278,46 +309,13 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary)
     return results;
   }
 
-  // Only host failures go through the callback. Keep validation synchronous
-  // and invoke user code outside the catch so callback exceptions propagate.
-  function callbackRead(sync) {
-    return (path, opts, callback) => {
-      if (typeof opts === "function" && callback === undefined) {
-        callback = opts;
-        opts = undefined;
-      }
-      if (typeof callback !== "function")
-        throw Object.assign(TypeError("Expected a callback"), { code: "ERR_INVALID_ARG_TYPE" });
-      let result;
-      try {
-        result = sync(path, opts);
-      } catch (error) {
-        if (!error?.syscall) throw error;
-        return process.nextTick(callback, error);
-      }
-      process.nextTick(callback, null, result);
-    };
-  }
-  const realpath = callbackRead(realpathSync);
-  realpath.native = realpath;
-  const promises = {
-    constants,
-    async readFile(...args) { return readFileSync(...args); },
-    async readdir(...args) { return readdirSync(...args); },
-    async stat(...args) { return statSync(...args); },
-    async access(...args) { return accessSync(...args); },
-    async realpath(...args) { return realpathSync(...args); },
-    async *glob(...args) { yield* globSync(...args); },
+  // node-fs.js adds the callback and promise forms, descriptors and streams.
+  const sync = {
+    readFileSync, readdirSync, statSync, lstatSync, accessSync, existsSync, realpathSync,
+    readlinkSync, globSync, ...temp?.methods,
   };
-  if (temp) {
-    for (const [name, fn] of Object.entries(temp.methods))
-      promises[name.slice(0, -4)] = async (...args) => fn(...args);
-  }
-  return {
-    ...temp?.methods, ...(temp && { createWriteStream: temp.createWriteStream }),
-    readFile: callbackRead(readFileSync), readdir: callbackRead(readdirSync),
-    stat: callbackRead(statSync), realpath,
-    promises, constants, Stats, Dirent, readFileSync, readdirSync, statSync,
-    accessSync, existsSync, realpathSync, globSync, createReadStream,
-  };
+  return complete({
+    sync, temp, call, disk, failure, filename, options, constants, Stats, Dirent, createReadStream,
+    getBuffer, getReadable,
+  });
 }

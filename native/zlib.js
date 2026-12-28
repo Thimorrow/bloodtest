@@ -25,14 +25,35 @@ function createZlib(binary, { Transform }, Buffer) {
     if (input instanceof ArrayBuffer) return new Uint8Array(input);
     throw TypeError("Expected a string, ArrayBuffer or view");
   }
+  // The encoders choose their own window. Mode and size hints only affect the
+  // ratio, never the decoded result. A parameter that would is rejected.
+  const levels = {
+    brotliCompress: { key: 1, initial: 11, min: 0, max: 11, hints: [0, 2, 3, 4, 5] },
+    zstdCompress: { key: 100, initial: 3, min: -131072, max: 22, hints: [200, 201] },
+  };
+  function encoderLevel(op, params = {}) {
+    const { key, initial, min, max, hints } = levels[op];
+    let level = initial;
+    for (const [param, value] of Object.entries(params)) {
+      if (Number(param) === key) level = value;
+      else if (!hints.includes(Number(param))) throw Error("Unsupported compression parameter: " + param);
+    }
+    if (!Number.isInteger(level) || level < min || level > max)
+      throw Object.assign(RangeError("Invalid compression level"), { code: "ERR_ZLIB_INITIALIZATION_FAILED" });
+    return Math.max(0, level);
+  }
   function options(opt, op) {
-    if (opt === undefined) return {};
+    if (opt === undefined) return levels[op] ? { level: levels[op].initial } : {};
     if (opt === null || typeof opt !== "object") throw TypeError("Expected zlib options");
     let windowLog = 0;
     for (const [key, value] of Object.entries(opt)) {
       if (value === undefined) continue;
       if (["level", "chunkSize", "maxOutputLength", "signal", "highWaterMark"].includes(key))
         continue;
+      if (key === "params" && levels[op]) continue;
+      if (key === "flush" && op === "brotliCompress" && value === 0) continue;
+      if (key === "finishFlush" && op === "brotliCompress" && value === 2) continue;
+      if (key === "pledgedSrcSize" && op === "zstdCompress") continue;
       if (key === "params" && op === "zstdDecompress") {
         if (!value || typeof value !== "object") throw TypeError("Expected Zstd parameters");
         for (const [param, n] of Object.entries(value)) {
@@ -53,8 +74,9 @@ function createZlib(binary, { Transform }, Buffer) {
       if (key === "memLevel" && value === 8) continue;
       throw Error("Unsupported zlib option: " + key);
     }
+    if (levels[op]) opt = { ...opt, level: encoderLevel(op, opt.params) };
     const { level = -1, chunkSize = 16384, maxOutputLength = maxBytes } = opt;
-    if (!Number.isInteger(level) || level < -1 || level > 9)
+    if (!levels[op] && (!Number.isInteger(level) || level < -1 || level > 9))
       throw RangeError("Invalid compression level");
     if (!Number.isInteger(chunkSize) || chunkSize < 64)
       throw RangeError("Expected chunkSize >= 64");
@@ -63,9 +85,10 @@ function createZlib(binary, { Transform }, Buffer) {
     return windowLog ? {...opt, windowLog} : opt;
   }
   for (const name of ["Gzip", "Gunzip", "Deflate", "DeflateRaw", "Inflate", "InflateRaw",
-                       "Unzip", "BrotliDecompress", "ZstdDecompress"]) {
+                       "Unzip", "BrotliDecompress", "ZstdDecompress", "BrotliCompress", "ZstdCompress"]) {
     const op = name[0].toLowerCase() + name.slice(1);
-    const compress = name === "Gzip" || name.startsWith("Deflate");
+    const encoder = name === "BrotliCompress" || name === "ZstdCompress";
+    const compress = name === "Gzip" || name.startsWith("Deflate") || encoder;
     function run(input, opt = {}) {
       const { level = -1, maxOutputLength = maxBytes } = opt;
       // Some codecs create the matching encoder even when only reading.
@@ -79,7 +102,8 @@ function createZlib(binary, { Transform }, Buffer) {
         let operation = op;
         if (op === "zstdDecompress" && opt.windowLog) operation += ":" + opt.windowLog;
         else if (opt.finishFlush === constants.Z_SYNC_FLUSH) operation += ":sync";
-        result = binary(operation, data, compress ? (opt.strategy === constants.Z_HUFFMAN_ONLY ? -2 : level) : maxOutputLength);
+        if (encoder) result = binary(op, data, opt.level);
+        else result = binary(operation, data, compress ? (opt.strategy === constants.Z_HUFFMAN_ONLY ? -2 : level) : maxOutputLength);
       } catch (e) {
         if (e.message.includes("maxOutputLength"))
           throw Object.assign(RangeError(e.message), { code: "ERR_BUFFER_TOO_LARGE" });

@@ -117,6 +117,11 @@ func compress(format string, input []byte, level int) ([]byte, error) {
 		encoder, err = zlib.NewWriterLevel(&b, level)
 	case "deflateRaw":
 		encoder, err = flate.NewWriter(&b, level)
+	case "brotliCompress":
+		encoder = brotli.NewWriterLevel(&b, level)
+	case "zstdCompress":
+		encoder, err = zstd.NewWriter(&b, zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderCRC(false), zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)))
 	default:
 		return nil, errors.New("unsupported compression format")
 	}

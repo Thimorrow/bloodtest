@@ -1,6 +1,6 @@
 // An explicit node:console import shares the test's reporter. Instances
 // instead write to the supplied in-memory streams, including Transforms.
-function createConsole(reporter, util) {
+function createConsole(reporter, util, now, replaceable) {
   const { format, inspect, types } = util;
 
   function streamError(name) {
@@ -27,6 +27,16 @@ function createConsole(reporter, util) {
       count += wide.test(segment) || segment.includes("\ufe0f") ? 2 : 1;
     }
     return count;
+  }
+
+  function duration(ms) {
+    if (ms < 1000) return Number(ms.toFixed(3)) + "ms";
+    if (ms < 60000) return (ms / 1000).toFixed(3) + "s";
+    const hours = Math.floor(ms / 3600000), minutes = Math.floor(ms / 60000) % 60;
+    const pad = (value) => String(value).padStart(2, "0");
+    const [seconds, fraction] = ((ms % 60000) / 1000).toFixed(3).split(".");
+    return (hours ? hours + ":" + pad(minutes) : minutes) + ":" + pad(seconds) + "." + fraction +
+      ` (${hours ? "h:m" : ""}m:ss.mmm)`;
   }
 
   function grid(header, rows) {
@@ -120,6 +130,7 @@ function createConsole(reporter, util) {
     #indent = "";
     #step;
     #counts = new Map();
+    #timers = new Map();
     constructor(target, ...rest) {
       const opts =
         typeof target?.write === "function"
@@ -205,6 +216,43 @@ function createConsole(reporter, util) {
     countReset(label = "default") {
       this.#counts.delete(String(label));
     }
+    time(label = "default") {
+      label = `${label}`;
+      if (this.#timers.has(label))
+        process.emitWarning(`Label '${label}' already exists for console.time()`);
+      else this.#timers.set(label, now(false));
+    }
+    #report(name, label, data) {
+      label = `${label}`;
+      const start = this.#timers.get(label);
+      if (start === undefined)
+        process.emitWarning(`No such label '${label}' for console.${name}()`);
+      else this.log("%s: %s", label, duration(now(false) - start), ...data);
+      return label;
+    }
+    timeEnd(label = "default") {
+      this.#timers.delete(this.#report("timeEnd", label, []));
+    }
+    timeLog(label = "default", ...data) {
+      this.#report("timeLog", label, data);
+    }
+    trace(...args) {
+      const error = { name: "Trace", message: format(...args) };
+      Error.captureStackTrace(error, this.trace);
+      const { name, message, stack } = error;
+      this.error(name + (message && ": " + message) + "\n" + String(stack).replace(/^Trace.*\n/, "")
+        .replace(/^/gm, "    at "));
+    }
+    clear() {
+      if (this.#out.isTTY && process.env.TERM !== "dumb") this.#out.write("\x1b[1;1H\x1b[0J");
+    }
+    // Only an attached inspector would show these. There never is one.
+    profile() {}
+    profileEnd() {}
+    timeStamp() {}
+    context() {
+      return reporter;
+    }
     group(...args) {
       if (args.length) this.log(...args);
       this.#indent += this.#step;
@@ -225,7 +273,7 @@ function createConsole(reporter, util) {
     ignoreErrors: false,
   });
   for (const key of Object.keys(output))
-    if (!(key in reporter)) reporter[key] = output[key];
+    if (!(key in reporter) || replaceable(reporter[key])) reporter[key] = output[key];
   reporter.Console = Console;
   return reporter;
 }

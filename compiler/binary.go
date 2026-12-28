@@ -60,7 +60,7 @@ func binaryOperation(name string, input []byte, option int) ([]byte, error) {
 		return decompress(name, input, option, maxBinaryBytes, false)
 	case "gunzip:sync", "inflate:sync", "inflateRaw:sync", "unzip:sync":
 		return decompress(strings.TrimSuffix(name, ":sync"), input, option, maxBinaryBytes, true)
-	case "gzip", "deflate", "deflateRaw":
+	case "gzip", "deflate", "deflateRaw", "brotliCompress", "zstdCompress":
 		return compress(name, input, option)
 	default:
 		return nil, errors.New("unsupported binary operation")

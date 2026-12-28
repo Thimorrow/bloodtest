@@ -52,7 +52,7 @@ build/include/JavaScriptCore/JavaScript.h:
 	dir="$$(pkg-config --variable=includedir javascriptcoregtk-4.1)" && \
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
-bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/fs.h native/binary.h native/vm.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
+bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/node-host.h native/fs.h native/binary.h native/vm.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
 	blood build --slot $@ --release -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)

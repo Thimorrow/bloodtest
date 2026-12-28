@@ -6,6 +6,7 @@ import * as tls from "node:tls";
 import { builtinModules } from "node:module";
 import constants from "node:constants";
 import { decoderTables } from "./encoding-tables.mjs";
+import { nodeMetadata } from "./node-metadata.mjs";
 
 const source = (name) => readFileSync(`native/${name}.js`, "utf8");
 async function compact(code) {
@@ -22,7 +23,11 @@ async function compact(code) {
 
 // Keep optional code out of the bootstrap. Each VM asks for a factory only
 // when a file actually uses that API. The index never comes from user code.
-const literal = (code) => JSON.stringify(code).replaceAll("?", "\\?");
+// C has no universal names for control characters, so those become octal.
+const literal = (code) => JSON.stringify(code).replaceAll("?", "\\?").replace(
+  /\\(?:u00([01][\da-f]|7f)|[^])/g,
+  (escape, hex) => hex ? "\\" + parseInt(hex, 16).toString(8).padStart(3, "0") : escape,
+);
 const libraries = [];
 const release = readFileSync("package.blood", "utf8").match(/^\s*version:\s*"([^"]+)"/m);
 if (!release) throw Error("Missing Bloodtest package version");
@@ -92,6 +97,19 @@ for (const [file, name] of [
   ["console", "createConsole"],
   ["worker-threads", "createWorkerThreads"],
   ["vm", "createVM"],
+  ["node-internals", "createNodeInternals"],
+  ["node-modules", "createNodeModules"],
+  ["node-process", "completeProcess"],
+  ["node-fs", "completeFS"],
+  ["node-util", "completeUtil"],
+  ["node-perf", "completePerfHooks"],
+  ["node-v8", "createV8"],
+  ["node-url", "createLegacyURL"],
+  ["node-readline", "createReadline"],
+  ["node-win32-path", "createWin32Path"],
+  ["node-glob", "createGlobMatcher"],
+  ["node-parse-args", "createParseArgs"],
+  ["node-mime", "createMIME"],
 ]) {
   library(
     name,
@@ -141,6 +159,10 @@ const tableSource = JSON.stringify(decoderTables()).replace(
 library("loadDecoderTables", "const tables = " + tableSource + "; return () => tables;");
 // Copy the build host's public metadata once. Keep the tables out of the
 // bootstrap and allocate fresh mutable exports for each file.
+// Z_MAX_CHUNK is Infinity, which JSON cannot express.
+const metadata = JSON.stringify(nodeMetadata(), (_, value) => value === Infinity ? "Infinity" : value)
+  .replaceAll('"Infinity"', "Infinity");
+library("loadNodeMetadata", `"use strict"; return () => (${metadata});`);
 library("loadConstants", `"use strict"; return () => Object.freeze(${JSON.stringify(constants)});`);
 library("loadModule", await compact(
   '"use strict";' + source("module") +

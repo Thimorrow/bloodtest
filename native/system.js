@@ -1,7 +1,7 @@
 // Deliberately offline. Address classification and literal lookups never
 // resolve host names, create sockets or expose the host's environment.
 function createSystem(host) {
-  const [type, machine, release, tmpdir, cpus, glibc] = host();
+  const [type, machine, release, tmpdir, cpus] = host();
   const platform = type === "Darwin" ? "darwin" : type.toLowerCase();
   const arch = { x86_64: "x64", aarch64: "arm64" }[machine] ?? machine;
   const os = {
@@ -139,13 +139,8 @@ function createSystem(host) {
         : callback(null, result.address, result.family));
     },
   };
-  // Packages with prebuilt addons read the C library from here on Linux.
-  const report = glibc === undefined ? undefined : {
-    excludeNetwork: false,
-    getReport: () => ({ header: { glibcVersionRuntime: glibc } }),
-  };
   return {
-    os, dns, report,
+    os, dns,
     net: {
       BlockList, isIP,
       isIPv4: (address) => isIP(address) === 4,

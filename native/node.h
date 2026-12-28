@@ -5,9 +5,6 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
-#ifdef __GLIBC__
-#include <gnu/libc-version.h>
-#endif
 
 static char *argument(JSContextRef ctx, JSValueRef value) {
   if (!JSValueIsString(ctx, value))
@@ -35,6 +32,8 @@ static JSValueRef text_value(JSContextRef ctx, const char *text) {
   return value;
 }
 
+#include "node-host.h"
+
 // Only numeric address parsing, never DNS resolution or socket creation.
 static JSValueRef system_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                               size_t argc, const JSValueRef args[], JSValueRef *error) {
@@ -44,17 +43,13 @@ static JSValueRef system_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self
     const char *temp = getenv("TMPDIR");
     if (!temp || !*temp) temp = getenv("TMP");
     if (!temp || !*temp) temp = getenv("TEMP");
-#ifdef __GLIBC__
-    JSValueRef libc = text_value(ctx, gnu_get_libc_version());
-#else
-    JSValueRef libc = JSValueMakeUndefined(ctx);
-#endif
     JSValueRef data[] = {
         text_value(ctx, host.sysname), text_value(ctx, host.machine),
         text_value(ctx, host.release), text_value(ctx, temp && *temp ? temp : "/tmp"),
-        JSValueMakeNumber(ctx, sysconf(_SC_NPROCESSORS_ONLN)), libc};
+        JSValueMakeNumber(ctx, sysconf(_SC_NPROCESSORS_ONLN))};
     return JSObjectMakeArray(ctx, sizeof data / sizeof *data, data, error);
   }
+  if (argc == 2) return node_host(ctx, args, error);
   char *input = argument(ctx, args[0]);
   if (!input) return JSValueMakeNull(ctx);
   unsigned char bytes[16];
