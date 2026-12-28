@@ -101,7 +101,13 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
     const value = source.exports;
     return value?.__esModule ? value : (source.namespace ??= { ...value, default: value });
   }
-  function request(index, op, name, factory) {
+  async function imported(id) {
+    await prepare(id);
+    load(id, true);
+    await evaluation(id);
+    return namespaceOf(cache[id]);
+  }
+  function request(index, op, name, factory, manual) {
     if (op === "resetModules") {
       if (pending()) throw Error("Cannot reset modules during top-level await");
       // Existing imports retain their references. Mock registrations and
@@ -136,23 +142,24 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
         previous.actual = previous.resolving && !previous.original;
         return importOriginal(id, previous);
       }
-      return (async () => {
-        await prepare(id);
-        load(id, true);
-        await evaluation(id);
-        return namespaceOf(cache[id]);
-      })();
+      return imported(id);
     }
-    if (op === "importMock")
+    // The compiler found a file in __mocks__ for a call without a factory.
+    if (manual !== undefined) manual = links[index][manual];
+    if (op === "importMock") {
+      if (previous?.factory) return imported(id);
+      if (!previous && manual !== undefined) return imported(manual);
       return (async () => {
         const item = previous ?? { original: undefined };
         // A module that was already loaded need not run again.
         if (!previous && cache[id] && !pending(id)) item.original = cache[id];
-        return mockObject(await importOriginal(id, item));
+        return mockObject(await importOriginal(id, item), item.spy);
       })();
+    }
     if (pending(id)) throw Error("Cannot change a mock during module evaluation");
     const original = previous ? previous.original : cache[id];
     if (op === "doMock") {
+      if (manual !== undefined) factory = () => imported(manual);
       if (factory === undefined) registry.set(id, { automock: true, original });
       else if (factory?.spy === true) registry.set(id, { spy: true, original });
       else if (typeof factory !== "function") throw TypeError("vi.doMock requires a factory or { spy: true }");

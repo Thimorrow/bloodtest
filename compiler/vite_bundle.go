@@ -41,7 +41,7 @@ func (s *viteBundleSources) load(a api.OnLoadArgs) (api.OnLoadResult, error) {
 	}
 	code, loader := string(src), sourceLoader(a.Path)
 	if s.lowered {
-		code = keepAsyncPrototypes(code)
+		code = keepAsyncPrototypes(code, loader)
 	}
 	m := &inputModule{name: strings.TrimPrefix(a.Path, "/"), readable: true,
 		esModule: bytes.Contains(src, []byte("__esModule"))}

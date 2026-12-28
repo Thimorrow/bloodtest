@@ -3,25 +3,32 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/evanw/esbuild/pkg/api"
 )
 
 func TestAsyncPrototypesStayNative(t *testing.T) {
 	for src, want := range map[string]string{
-		"Object.getPrototypeOf(async function() {}).constructor": "Object.getPrototypeOf(__bloodtest_async__.function).constructor",
-		"Reflect.getPrototypeOf(async () => null)":               "Reflect.getPrototypeOf(__bloodtest_async__.function)",
-		"x = (async () => {}).constructor":                       "x = (__bloodtest_async__.function).constructor",
-		"await (async () => {}).constructor(a)":                  "await (__bloodtest_async__.function).constructor(a)",
-		"(async function* () { yield 1; }).constructor.name":     "(__bloodtest_async__.generator).constructor.name",
-		"wrap(async () => {}).constructor":                       "",
-		"a.return(async () => {}).constructor":                   "",
-		"(async () => {})()":                                     "",
-		"Object.getPrototypeOf(function*() {}).constructor":      "",
-		"Object.getPrototypeOf(async function() { if (x) {} })":  "",
+		"Object.getPrototypeOf(async function() {}).constructor":             "Object.getPrototypeOf(__bloodtest_async__.function).constructor",
+		"Reflect.getPrototypeOf(async () => null)":                           "Reflect.getPrototypeOf(__bloodtest_async__.function)",
+		"x = (async () => {}).constructor":                                   "x = (__bloodtest_async__.function).constructor",
+		"await (async () => {}).constructor(a)":                              "await (__bloodtest_async__.function).constructor(a)",
+		"(async function* () { yield 1; }).constructor.name":                 "(__bloodtest_async__.generator).constructor.name",
+		"wrap(async () => {}).constructor":                                   "",
+		"a.return(async () => {}).constructor":                               "",
+		"(async () => {})()":                                                 "",
+		"Object.getPrototypeOf(function*() {}).constructor":                  "",
+		"Object.getPrototypeOf(async function() { if (x) {} })":              "",
+		`x = "Object.getPrototypeOf(async function() {}).constructor"`:       "",
+		"x = `(async () => {}).constructor`":                                 "",
+		"/* (async () => {}).constructor */ x":                               "",
+		`x = /"/; y = Object.getPrototypeOf(async () => {}) as any`:          `x = /"/; y = Object.getPrototypeOf(__bloodtest_async__.function) as any`,
+		"x = `(async () => {}).constructor ${(async () => {}).constructor}`": "x = `(async () => {}).constructor ${(__bloodtest_async__.function).constructor}`",
 	} {
 		if want == "" {
 			want = src
 		}
-		if got := keepAsyncPrototypes(src); got != want {
+		if got := keepAsyncPrototypes(src, api.LoaderTS); got != want {
 			t.Errorf("%s becomes %s, want %s", src, got, want)
 		}
 	}

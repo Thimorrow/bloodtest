@@ -647,6 +647,8 @@ GRAPH = {
     "bar.ts": "export const bar = () => 'bar'; export const list = [1]; export class Box { open() { return 1 } }",
     "user.ts": "import { foo, bar } from './index'; export const use = () => foo() + '-' + bar()",
     "manual.ts": "export const kind = 'real'",
+    "loaded.ts": "export const state = { loud: 0 }",
+    "loud.ts": "import { state } from './loaded'; state.loud++; export const loud = 0",
     "__mocks__/manual.ts": "import { vi } from 'vitest'; export const kind = 'manual'; export const extra = vi.fn(() => 1)",
 }
 PARTIAL = "vi.mock('./index', async original => ({ ...(await original<any>()), bar: () => 'BAR' }))\n"
@@ -701,6 +703,47 @@ GRAPHS = {
           expect(manual.kind).toBe('manual')
           expect((manual as any).extra()).toBe(1)
           expect((manual as any).extra).toHaveBeenCalledTimes(1)
+        })
+    """,
+    "import": """
+        import { state } from './loaded'
+        vi.mock('./foo', () => ({ foo: 'factory' }))
+        vi.mock('./lazy', async () => ({ load: await Promise.resolve('async') }))
+        vi.mock('./bar', { spy: true })
+        vi.mock('./virtual', () => ({ here: true }))
+        test("importMock uses the registered mock", async () => {
+          const foo = await vi.importMock<any>('./foo')
+          expect(foo.foo).toBe('factory')
+          expect(await import('./foo')).toBe(foo)
+          expect((await vi.importMock<any>('./lazy')).load).toBe('async')
+          expect((await vi.importMock<any>('./virtual')).here).toBe(true)
+          const bar = await vi.importMock<any>('./bar')
+          expect(bar.bar()).toBe('bar')
+          expect(bar.bar).toHaveBeenCalledTimes(1)
+        })
+        test("later mocks", async () => {
+          vi.doMock('./left', () => ({ l: 'later' }))
+          await import('./async') // Vitest registers vi.doMock with the next import().
+          expect((await vi.importMock<any>('./left')).l).toBe('later')
+          vi.doMock('./loud', () => ({ loud: 1 }))
+          await import('./async')
+          expect((await vi.importMock<any>('./loud')).loud).toBe(1)
+          expect(state.loud).toBe(0)
+        })
+        test("a failing factory", async () => {
+          vi.doMock('./right', () => { throw Error('inside') })
+          await import('./async')
+          await expect(vi.importMock('./right')).rejects.toThrow()
+        })
+        test("importMock prefers __mocks__", async () => {
+          const manual = await vi.importMock<any>('./manual')
+          expect([manual.kind, manual.extra()]).toEqual(['manual', 1])
+          expect((await import('./manual')).kind).toBe('real')
+        })
+        test("doMock prefers __mocks__", async () => {
+          vi.resetModules()
+          vi.doMock('./manual')
+          expect((await import('./manual')).kind).toBe('manual')
         })
     """,
     "mutation": """

@@ -75,12 +75,17 @@ var asyncPrototype = regexp.MustCompile(
 // to Function. Code that only wants the constructor behind it, as in
 // Object.getPrototypeOf(async function() {}).constructor, gets a native
 // function from the VM instead. See createAsyncHooks for that constructor.
-func keepAsyncPrototypes(src string) string {
+func keepAsyncPrototypes(src string, loader api.Loader) string {
 	if !strings.Contains(src, "async") || !strings.Contains(src, "constructor") && !strings.Contains(src, "__proto__") && !strings.Contains(src, "getPrototypeOf") {
 		return src
 	}
-	var out strings.Builder
+	// Each match becomes a marker, which esbuild then renames wherever it is an
+	// expression. The text of strings, templates and comments stays untouched.
+	var marked strings.Builder
+	var matches [][]int
 	last := 0
+	name := func(i int) string { return fmt.Sprintf("__bloodtest_async_%d__", i) }
+	define := map[string]string{}
 	for _, m := range asyncPrototype.FindAllStringSubmatchIndex(src, -1) {
 		direct, access := m[2] >= 0, m[6] >= 0
 		if !direct {
@@ -89,8 +94,27 @@ func keepAsyncPrototypes(src string) string {
 				continue
 			}
 		}
+		marked.WriteString(src[last:m[0]])
+		marked.WriteString("(" + name(len(matches)) + ")")
+		define[name(len(matches))] = name(len(matches)) + "found"
+		last = m[1]
+		matches = append(matches, m)
+	}
+	if len(matches) == 0 {
+		return src
+	}
+	marked.WriteString(src[last:])
+	code := string(api.Transform(marked.String(), api.TransformOptions{
+		Loader: loader, Define: define, Target: api.ESNext, TreeShaking: api.TreeShakingFalse, LogLevel: api.LogLevelSilent,
+	}).Code)
+	var out strings.Builder
+	last = 0
+	for i, m := range matches {
+		if !strings.Contains(code, name(i)+"found") {
+			continue
+		}
 		out.WriteString(src[last:m[0]])
-		if direct {
+		if m[2] >= 0 {
 			out.WriteString(src[m[2]:m[3]])
 		}
 		out.WriteString("(__bloodtest_async__")
@@ -100,7 +124,7 @@ func keepAsyncPrototypes(src string) string {
 			out.WriteString(".function")
 		}
 		out.WriteString(")")
-		if access {
+		if m[6] >= 0 {
 			out.WriteString(src[m[6]:m[7]])
 		}
 		last = m[1]

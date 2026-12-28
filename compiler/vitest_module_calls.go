@@ -83,6 +83,15 @@ func (v *vitestCalls) Enter(n js.INode) js.IVisitor {
 			return nil
 		}
 		args[0].Value = &js.LiteralExpr{TokenType: js.StringToken, Data: []byte(quoteJS(name))}
+		if count == 1 && op != "doUnmock" && op != "importActual" {
+			redirect, probes := config.mockFile(v.importer, name)
+			v.imports = append(v.imports, probes...)
+			if redirect != "" {
+				v.imports = append(v.imports, deferredEdge+redirect)
+				args = append(args, js.Arg{Value: &js.LiteralExpr{TokenType: js.IdentifierToken, Data: []byte("void 0")}},
+					js.Arg{Value: &js.LiteralExpr{TokenType: js.StringToken, Data: []byte(quoteJS(redirect))}})
+			}
+		}
 		if count == 1 {
 			v.originals = append(v.originals, mockOriginal+name)
 		}
