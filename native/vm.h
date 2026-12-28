@@ -36,8 +36,10 @@ static JSValueRef realm_get(JSContextRef ctx, JSObjectRef global,
     return NULL;
   JSValueRef value = JSObjectGetProperty(running_file->ctx, sandbox, name, error);
   // A window names itself. Inside, that is the global object, as in Node.
-  if (value && JSValueIsStrictEqual(ctx, value, sandbox))
-    return JSObjectGetPrivateProperty(ctx, global, s_global);
+  if (value && JSValueIsStrictEqual(ctx, value, sandbox)) {
+    JSValueRef own = JSObjectGetPrivateProperty(ctx, global, s_global);
+    return own ? own : value;
+  }
   return value;
 }
 
@@ -142,7 +144,7 @@ static JSValueRef realm_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
   if (argc == 1 && JSValueIsStrictEqual(ctx, args[0], JSContextGetGlobalObject(ctx)))
     return JSObjectMakeFunctionWithCallback(ctx, NULL, realm_evaluate);
   // A second argument becomes the realm's hidden gc(), like --expose-gc.
-  JSValueRef collector = argc == 2 && JSValueIsObject(ctx, args[1]) ? args[1] : NULL;
+  JSValueRef collector = argc >= 2 && JSValueIsObject(ctx, args[1]) ? args[1] : NULL;
   if (argc == 0 || JSValueIsUndefined(ctx, args[0])) {
     JSGlobalContextRef realm =
         JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), NULL);
@@ -162,7 +164,7 @@ static JSValueRef realm_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
     JSGlobalContextRelease(realm);
     return out;
   }
-  if (argc > 2 || !JSValueIsObject(ctx, args[0]))
+  if (argc > 3 || !JSValueIsObject(ctx, args[0]))
     return JSValueMakeUndefined(ctx);
   JSGlobalContextRef realm =
       JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), realm_class);
@@ -178,8 +180,10 @@ static JSValueRef realm_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
     JSGlobalContextSetUnhandledRejectionCallback(
         realm, JSObjectMakeFunctionWithCallback(realm, NULL, realm_rejection), error);
   JSValueRef evaluate = NULL;
+  // A true third argument leaves the sandbox's own references alone.
+  bool frame = argc == 3 && JSValueToBoolean(ctx, args[2]);
   if (!*error && JSObjectSetPrivateProperty(realm, global, s_sandbox, args[0]) &&
-      JSObjectSetPrivateProperty(realm, global, s_global, global))
+      (frame || JSObjectSetPrivateProperty(realm, global, s_global, global)))
     evaluate = JSObjectMakeFunctionWithCallback(realm, NULL, realm_evaluate);
   // The evaluator and every value from the realm keep its global alive.
   JSGlobalContextRelease(realm);

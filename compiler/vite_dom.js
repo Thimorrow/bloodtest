@@ -152,7 +152,7 @@ function installDOM(host, load, options, environment) {
             }
             let own;
             try {
-              vmMod.createContext(child);
+              vmMod.createContext(child, Symbol.for("bloodtest.vm.frame"));
               own = vmMod.runInContext(readIntrinsics, child);
             } finally {
               for (const [key, desc] of saved) {

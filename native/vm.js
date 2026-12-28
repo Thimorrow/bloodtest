@@ -80,9 +80,11 @@ function createVM(createRealm, exposedCollector) {
       return pair[0];
     }
     if (!isObject(contextObject)) throw invalid("contextObject", "an object");
-    checkOptions(options, []);
+    // The iframe adapter in compiler/vite_dom.js. Its window must keep its identity.
+    const frame = options === Symbol.for("bloodtest.vm.frame");
+    if (!frame) checkOptions(options, []);
     if (realms.has(contextObject)) return contextObject;
-    const evaluate = createRealm(contextObject, exposedCollector());
+    const evaluate = createRealm(contextObject, exposedCollector(), frame);
     if (!evaluate) throw Error("Could not create a JavaScriptCore context");
     shareSymbols(evaluate);
     realms.set(contextObject, evaluate);
