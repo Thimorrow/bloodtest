@@ -35,6 +35,7 @@ function createJestSnapshots(
     "printFunctionName", "spacingInner", "spacingOuter",
   ];
   const counters = new Map();
+  let used = [];
   let snapshots;
   function read() {
     if (snapshots) return snapshots;
@@ -456,7 +457,10 @@ function createJestSnapshots(
     let expected = inline ? unindent(text) : read().get(key);
     if (expected === undefined)
       throw Error("Missing " + label + " snapshot: " + key);
-    if (!inline) snapshots.delete(key);
+    if (!inline) {
+      snapshots.delete(key);
+      if (vitest) used.push([state.currentTestName, fullName, key, expected]);
+    }
     let actual = print(value).replace(/\r\n?/g, "\n");
     if (actual.includes("\n")) actual = "\n" + actual + "\n";
     if (vitest) [actual, expected] = [actual.trim(), expected.trim()];
@@ -476,6 +480,16 @@ function createJestSnapshots(
   return {
     match,
     increment,
+    // A retried test compares the same snapshots again, from the start.
+    restart(name) {
+      counters.delete(name);
+      for (const [test, counter, key, value] of used) {
+        if (test !== name) continue;
+        counters.delete(counter);
+        snapshots.set(key, value);
+      }
+      used = used.filter(([test]) => test !== name);
+    },
     verify() {
       const entries = read();
       if (entries.size)

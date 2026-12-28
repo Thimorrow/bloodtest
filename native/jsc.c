@@ -1187,6 +1187,28 @@ static JSValueRef resolve_module(JSContextRef ctx, JSObjectRef fn,
   return result;
 }
 
+// A running configuration asks the compiler for environment files and the
+// location of packages. Go must not run on a thread that JSC scans.
+typedef struct {
+  char *request, *reply;
+} ConfigCall;
+
+static void config_worker(void *arg) {
+  ConfigCall *call = arg;
+  call->reply = bt_config_request(call->request);
+}
+
+static JSValueRef config_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                              size_t argc, const JSValueRef args[], JSValueRef *err) {
+  ConfigCall call = {.request = argc == 1 ? argument(ctx, args[0]) : NULL};
+  if (call.request)
+    on_go_thread(config_worker, &call);
+  JSValueRef result = call.reply ? text_value(ctx, call.reply) : JSValueMakeUndefined(ctx);
+  free(call.request);
+  free(call.reply);
+  return result;
+}
+
 static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
                       size_t len) {
   JSValueRef err = NULL;
@@ -1230,7 +1252,8 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
                        JSValueMakeNumber(ctx, f->selector),
                        JSValueMakeBoolean(ctx, f->async_hooks),
                        JSValueMakeString(ctx, f->modules[0].url), paths,
-                       JSObjectMakeFunctionWithCallback(ctx, NULL, resolve_module)};
+                       JSObjectMakeFunctionWithCallback(ctx, NULL, resolve_module),
+                       JSObjectMakeFunctionWithCallback(ctx, NULL, config_call)};
   JSStringRelease(name);
   rejected = 0;
   JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL,
@@ -1460,6 +1483,21 @@ int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
     return run.result < 0 ? -len : len;
   }
   return run.result;
+}
+
+// Run one generated script in a VM of its own and return its report. The
+// compiler calls this for a configuration that it cannot read statically.
+char *bt_script(const char *path, const char *code, const char *links,
+                size_t *length, int *failed) {
+  File *f = new_file();
+  install(f, 0, path, JSStringCreateWithUTF8CString(code));
+  int64_t n = bt_run(f, FRESH, "", 0, links, strlen(links), NULL);
+  char *text = f->text;
+  f->text = NULL;
+  *failed = n <= 0;
+  *length = text ? strlen(text) : 0;
+  bt_destroy(f);
+  return text;
 }
 
 // Evaluate the configuration for the next batch. A clean VM can start meanwhile.

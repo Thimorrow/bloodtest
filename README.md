@@ -127,11 +127,11 @@ Every file runs if a configuration file, package manifest or lockfile changed, i
 
 ### Diagnose a project
 
-Run `bloodtest doctor [path]` (or add `--json` for `"schema_version": 1` output) to inspect a project's configuration, discovered test files and predicted engine selection without running any tests. Output separates observed facts (config files, syntax errors, test commands) from predictions (supported options, incompatible setup, unknowns and recommended command). Malformed configurations exit nonzero.
+Run `bloodtest doctor [path]` (or add `--json` for `"schema_version": 1` output) to inspect a project's configuration, discovered test files and predicted engine selection without running any tests. As in a real run, a Vitest configuration is executed if it cannot be read statically. Global setups are not. Output separates observed facts (config files, syntax errors, test commands) from predictions (supported options, incompatible setup, unknowns and recommended command). Malformed configurations exit nonzero.
 
 ### Vitest configuration in the native runner
 
-Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment unless the configuration sets [`test.isolate: false`](docs/vitest.md#configuration-and-discovery). The report shows `"engine":"blood"`. No Node or Vitest process is started.
+Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment unless the configuration sets [`test.isolate: false`](docs/vitest.md#configuration-and-discovery). The report shows `"engine":"blood"`. No Node or Vitest process is started. A configuration that computes its values runs in JavaScriptCore.
 
 The configured loader supports multiple test projects, setup files, aliases, environment files, assets, CSS module class names and `import.meta.glob`. It runs DOM tests with the project's installed jsdom or happy-dom and can render Svelte 5 components with the installed compiler. See [Native Vitest](docs/vitest.md) for a runnable example, file-level environments, module mocks, watch behavior and limits.
 
@@ -153,11 +153,11 @@ The configured loader supports multiple test projects, setup files, aliases, env
 | `--serial` | Run native test files one at a time. |
 | `--parallel` | Request three Bun workers for a one-shot project run. This changes isolation. |
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
-| `--config PATH` | Apply a static Vitest configuration in the isolated native runner. |
+| `--config PATH` | Apply a Vitest configuration in the isolated native runner. |
 
 In native `--watch` and `--stdin` sessions, Bloodtest prepares up to four clean JavaScriptCore environments while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for them to be ready. Only `--hot` keeps a file's globals between runs.
 
-Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates, coverage and global setup.
+Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates and coverage.
 
 Relative Vite asset imports work with `--native`, `--blood` and `--hybrid`. Use `import text from "./message.po?raw"` for UTF-8 data and `import url from "./image.png?url"` for a URL rooted at the working directory. URL imports must stay under that root. Assets are tracked separately from ordinary imports of the same file.
 

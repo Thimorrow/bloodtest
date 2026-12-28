@@ -8,6 +8,9 @@
 - `vi.mock` accepts a module that is not installed, as long as nothing imports it for real. Mocks no longer reach the imports of packages that Vitest leaves to Node.
 - Fixed `for await` loops that rethrew an earlier error when a function ran a second time.
 - `--framework vitest` exits 0 when every test is skipped, like Vitest.
+- Vitest configurations that need to run, with loops, computed lists, async functions or imported packages, are executed in JavaScriptCore when the static reader cannot resolve them. `bloodtest doctor` follows the same path.
+- Added `test.globalSetup` for the root and for projects, including `provide` with structured values, changes to `process.env`, teardown after failed tests and `onTestsRerun` in watch mode.
+- Applied `test.retry` with `count` and `delay`, `test.passWithNoTests`, and the Vitest 5 default of `test.clearMocks`. Custom sequencers, `test.sequence.shuffle` and memory flags in `test.execArgv` no longer stop a run. Vitest 4 and later ignore `vitest.workspace` files.
 - Extended `node:crypto` in the native engine with key derivation (`scrypt`, `pbkdf2`, `hkdf`), AES ciphers, key objects, signatures, key agreement and the matching `crypto.subtle` methods.
 - Completed the public API of Node's built-in modules in the native runtime. Added `readline`, `v8`, `stream/consumers`, `path/win32`, legacy `url` functions, `util.types.isProxy`, `util.parseArgs`, `perf_hooks` marks, measures and observers, file handles and the missing `fs` variants. The remaining modules can be imported and throw when an unsupported function is called. [docs/node.md](docs/node.md) lists every gap.
 - Fixed a rare crash of the whole run when a test compressed, hashed or resolved a path while another file collected garbage.

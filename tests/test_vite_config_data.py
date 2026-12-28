@@ -104,7 +104,7 @@ class ConfigData(ViteProject, unittest.TestCase):
         self.write("settings.json", source)
         report()
 
-    def test_slice_uses_utf16_indices_and_mutation_still_fails(self):
+    def test_slice_uses_utf16_indices_and_mutation_is_applied(self):
         self.write("data.txt", "🍏abc!")
         self.write("app.test.ts", 'test("unicode",()=>expect(process.env.OUT).toBe("abc"))')
         config = """
@@ -116,9 +116,10 @@ class ConfigData(ViteProject, unittest.TestCase):
             self.write("vite.config.ts", config.replace("text.length-1", end))
             self.cli()
         self.write("vite.config.ts", config.replace("slice(2", "slice(1"))
-        self.assertIn("UTF-16", self.cli(passed=0, failed=1)["errors"][0])
+        # Half a surrogate pair has no UTF-8 form in an environment variable.
+        self.assertIn("\ufffdabc", self.cli(passed=0, failed=1)["errors"][0])
         for change, expected in [
-            ('fs.readFileSync("data.txt","base64")', "UTF-8"),
+            ('fs.readFileSync("data.txt","base64")', "+Nj2FiYyE"),
             ('fs.readFileSync("missing","utf8")', "cannot read"),
         ]:
             self.write("vite.config.ts", config.replace('fs.readFileSync("data.txt","utf8")', change))
@@ -128,7 +129,7 @@ class ConfigData(ViteProject, unittest.TestCase):
           const mutation = selected.add("new")
           export default {test:{globals:true,env:{OUT:selected.has("new") ? "abc" : "wrong"}}}
         """)
-        self.assertIn("changes a value", self.cli(passed=0, failed=1)["errors"][0])
+        self.cli()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,14 @@ On macOS, explicit one-shot `--native` runs can prepare their first clean VM dur
 
 Framework features can require the project's own loader, environment or mocking semantics. Automatic selection happens before execution. An assertion failure never triggers another runner. Reports identify the engine and benchmarks require the requested engine explicitly.
 
+## Read configurations statically, and run them only if necessary
+
+The static reader needs no VM and settles ordinary Vitest configurations in a few milliseconds, so it always goes first. If it fails, the configuration is bundled with its packages and runs once in a JavaScriptCore VM of its own. Its value returns in the types of the static reader. Both paths therefore share one set of rules, and an option without native support is refused either way. The error names both reasons if neither path succeeds.
+
+Vite and Vitest cannot run in that VM. A small replacement offers the functions that configurations call and fails on any other. Known plugins become markers, because the compiler already does their work. Plugin hooks return as source text for the static reader. A hook that uses a variable of its surroundings is an error, never a wrong result. Whole copies of the host environment are left out of `test.env` and refused elsewhere, so that a test only sees host variables that the configuration selects.
+
+A global setup gets one VM per project, compiled like a test file of that project. The VM lives until the teardown, which keeps its state. Provided values and environment changes reach the tests as data.
+
 ## Preserve isolation by default
 
 A separate JavaScript environment per file avoids leaking globals across files. The default rerun uses a fresh environment. The optional hot mode reuses it and must be measured separately. Both modes rebuild the module exports and run the test bodies again.

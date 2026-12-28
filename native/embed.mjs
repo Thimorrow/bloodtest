@@ -110,6 +110,8 @@ for (const [file, name] of [
   ["node-glob", "createGlobMatcher"],
   ["node-parse-args", "createParseArgs"],
   ["node-mime", "createMIME"],
+  ["host", "createHost"],
+  ["transfer", "createTransfer"],
 ]) {
   library(
     name,

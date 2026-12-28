@@ -19,6 +19,7 @@ shareable extern service Engine {
     fn done(w: u64) = "bt_done"
     fn package_path(id: u64, parent: [u8], name: [u8]) -> i64 = "bt_resolve"
     fn vitest(id: u64, options: [u8]) -> i64 = "bt_vitest"
+    fn interrupted() -> i32 = "bt_interrupted"
     fn rstest(id: u64, options: [u8]) -> i64 = "bt_rstest"
     fn rstest_globals() = "bt_rstest_globals"
     fn jest(id: u64, options: [u8]) -> i64 = "bt_jest"
@@ -328,6 +329,19 @@ struct ConfigProject {
     // The effective test.isolate is false. Some files stay separate anyway.
     shared: bool = false,
     separate: Vec<str> = [],
+    // The ID of its own global setup, or zero.
+    setup: u64 = 0,
+}
+
+// See globalSetupPlan in compiler/vitest_setup.go.
+@derive(std.Json)
+struct GlobalSetup {
+    id: u64,
+    name: str,
+    path: str,
+    settings: str,
+    host: str,
+    root: bool,
 }
 
 @derive(std.Json)
@@ -344,6 +358,10 @@ struct Plan {
     key: str = "",
     inputs: Vec<str> = [],
     notes: str = "",
+    setups: Vec<GlobalSetup> = [],
+    setup_key: str = "",
+    // There are no test files, and the configuration accepts that.
+    empty: bool = false,
 }
 
 priv fn Plan.shares_files(plan: Plan) -> bool {
@@ -360,6 +378,13 @@ priv fn read_config(o: Options, id: u64) -> Plan needs { Engine } {
     }
 }
 
+// What a global setup leaves for the tests, as JSON for native/runtime.js.
+@derive(std.Json)
+struct HostReport {
+    env: str = "{}",
+    provide: str = "{}",
+}
+
 @derive(std.Json)
 struct Report {
     passed: u64 = 0,
@@ -373,6 +398,7 @@ struct Report {
     // Parallel lists in registration order, only sent for --test-ids.
     titles: Vec<Vec<str>> = [],
     statuses: Vec<str> = [],
+    host: HostReport = HostReport {},
 }
 
 // Source contents, file eligibility and package resolutions have different
@@ -497,6 +523,8 @@ struct Work {
     filter: str,
     // JSON for native/runtime.js, or empty without a Vitest configuration.
     settings: str = "",
+    // Set for a global setup, which registers no tests.
+    host: str = "",
     framework: str = "",
     test_ids: bool = false,
     // Only link the module graph. Nothing runs and no VM starts.
@@ -873,7 +901,8 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
     } else if work.settings.is_empty() {
         Engine.run(id, work.mode.code(), work.filter, work.file.links, work.standby)
     } else {
-        let wrapped = "{$ids\"vitest\":${work.settings},\"links\":${work.file.links}}"
+        let host = if work.host.is_empty() { "" } else { "\"host\":${work.host}," }
+        let wrapped = "{$ids$host\"vitest\":${work.settings},\"links\":${work.file.links}}"
         Engine.run(id, work.mode.code(), work.filter, wrapped, work.standby)
     }
     if work.mode.once() && bundled < 0 { work.compiled -= Engine.deferred(id) }
@@ -1119,6 +1148,15 @@ struct Session {
     scanned: u64 = 0,
     // What the files of a single run have shown, for --last-failed.
     outcomes: Vec<Outcome> = [],
+    // Global setups wait here for their teardown, in the order they started.
+    setups: Vec<ActiveSetup> = [],
+    setup_key: str = "",
+}
+
+struct ActiveSetup {
+    plan: GlobalSetup,
+    file: File,
+    result: HostReport,
 }
 
 @derive(std.Json)
@@ -1418,11 +1456,13 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         if !once && plan.shares_files() && !session.config.shares_files() {
             std.sys.Stdio.eprintln("test.isolate: false applies to single runs. This session runs each file in a fresh environment")
         }
+        if plan.setup_key != session.setup_key { finish_setups(mut session, mut total) }
+        session.setup_key = plan.setup_key.clone()
         session.config = plan
         if !session.config.error.is_empty() {
             if first != 0 { Engine.destroy(first) }
             if repeated { return 2 }
-            total.failed = 1
+            total.failed += 1
             total.errors.push(session.config.error.clone())
             return finish(mut total, o.json, start)?
         }
@@ -1466,6 +1506,11 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         total.logs.push("No test files are affected")
         return report(mut total, o.json, start)?
     }
+    if configured && scan && session.config.empty {
+        clear_files(mut session.files)
+        total.logs.push("No test files found (test.passWithNoTests)")
+        return report(mut total, o.json, start)?
+    }
     let mode = if once {
         if count == 1 { RunMode.Single } else { RunMode.Batch }
     } else if o.hot { RunMode.Hot } else { RunMode.Fresh }
@@ -1503,7 +1548,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             if rebuild { total.rebuilt += 1 }
             jobs.push(Work { path: path.clone(), watch: o.watch, hybrid: o.hybrid, file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
         }
-        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, jobs })
+        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, setup: project.setup, jobs })
     }
     clear_files(mut session.files)
     session.files = next
@@ -1514,6 +1559,23 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         }
         return 2
     }
+    if !session.config.setups.is_empty() {
+        start_setups(mut session, mut total, selections)
+        if total.failed > 0 {
+            // No test runs. Try again with the next edit.
+            finish_setups(mut session, mut total)
+            for selection in move selections {
+                let id = selection.id
+                for job in move selection.jobs {
+                    let file = job.file
+                    file.failed = true
+                    session.files.insert(project_key(id, job.path), file)
+                }
+            }
+            return report(mut total, o.json, start)?
+        }
+        apply_setups(session, mut selections)
+    }
     let pending_only = false
     for selection in move selections {
         if selection.jobs.is_empty() { continue }
@@ -1522,6 +1584,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     if !tests.is_empty() {
         Engine.record_failures("{\"options\":${std.json.encode(o)},\"tests\":${std.json.encode(tests)},\"results\":${std.json.encode(session.outcomes)},\"shared\":${session.config.shares_files()}}")
     }
+    if once { finish_setups(mut session, mut total) }
     finish(mut total, o.json, start, pending_only)?
 }
 
@@ -1537,7 +1600,96 @@ struct Selection {
     shared: bool,
     separate: Vec<str>,
     first: u64,
+    setup: u64,
     jobs: Vec<Work>,
+}
+
+priv fn setup_context(active: ActiveSetup, own: bool) -> str {
+    let provide = if own || active.plan.root { active.result.provide.clone() } else { "{}" }
+    "{\"root\":${active.plan.root},\"env\":${active.result.env},\"provide\":$provide}"
+}
+
+priv fn setup_messages(plan: GlobalSetup, r: Report, mut total: Summary) {
+    let prefix = if plan.name.is_empty() { "" } else { "[${plan.name}] " }
+    for line in r.errors { total.errors.push("${prefix}test.globalSetup > $line") }
+    for line in r.logs { total.logs.push("${prefix}test.globalSetup > $line") }
+    total.failed += r.failed
+}
+
+// Continue in the VM that ran the setup.
+priv fn setup_phase(mut active: ActiveSetup, phase: str, mut total: Summary) -> bool needs { Engine } {
+    let id = active.file.id
+    let links = "{\"host\":{\"phase\":\"$phase\"},\"vitest\":${active.plan.settings},\"links\":[{}]}"
+    let n = Engine.run(id, RunMode.Hot.code(), "", links, 0)
+    let text = message(id, n)
+    let r = if n <= 0 { Report { failed: 1, errors: [text.clone()] } } else {
+        try { std.json.decode<Report>(text)? } catch { std.json.Bad { .. } => Report { failed: 1, errors: ["Invalid JavaScript report"] } }
+    }
+    setup_messages(active.plan, r, mut total)
+    if r.failed > 0 { return false }
+    if phase == "rerun" { active.result = r.host }
+    true
+}
+
+// Run the teardowns in reverse. One that fails does not stop the others.
+priv fn finish_setups(mut session: Session, mut total: Summary) needs { Engine } {
+    let setups = std.mem.take(mut session.setups)
+    let count = setups.len()
+    for i in 1..count + 1 {
+        if setups[count - i].file.valid { let _ = setup_phase(mut setups[count - i], "teardown", mut total) }
+        Engine.destroy(setups[count - i].file.id)
+    }
+}
+
+// The end of a session has no report left for a failed teardown.
+priv fn end_setups(mut session: Session, status: u8) -> u8 needs { Engine, std.sys.Stdio } {
+    let total = Summary {}
+    finish_setups(mut session, mut total)
+    for line in total.logs { std.sys.Stdio.eprintln(line) }
+    for line in total.errors { std.sys.Stdio.eprintln("FAIL $line") }
+    if total.failed > 0 { 1 } else { status }
+}
+
+// Like Vitest, only prepare projects with a selected file, and the root last.
+priv fn start_setups(mut session: Session, mut total: Summary, selections: Vec<Selection>) needs { Engine, std.sys.Fs, std.sys.Clock } {
+    let wanted: Vec<u64> = []
+    for selection in selections {
+        if !selection.jobs.is_empty() && selection.setup != 0 && !wanted.contains(selection.setup) { wanted.push(selection.setup) }
+    }
+    for plan in session.config.setups { if plan.root && !wanted.contains(plan.id) { wanted.push(plan.id) } }
+    for i in 0..session.setups.len() {
+        if !setup_phase(mut session.setups[i], "rerun", mut total) { return }
+    }
+    for id in wanted {
+        let active = for item in session.setups { if item.plan.id == id { break true } } else { false }
+        if active { continue }
+        for plan in session.config.setups {
+            if plan.id != id { continue }
+            let contexts: Vec<str> = []
+            for item in session.setups { contexts.push(setup_context(item, false)) }
+            let host = "{\"context\":[${std.text.join(contexts, ",")}],${plan.host[1..plan.host.len()]}"
+            Engine.select_vitest(id)
+            // Hot keeps the VM, and compiles the modules one by one.
+            let work = Work { path: plan.path.clone(), file: File { id: Engine.create() }, rebuild: true, mode: RunMode.Hot, filter: "", settings: plan.settings.clone(), host }
+            execute(mut work)
+            setup_messages(plan, work.report, mut total)
+            session.setups.push(ActiveSetup { plan: plan.clone(), file: work.file, result: work.report.host.clone() })
+            if work.report.failed > 0 { return }
+        }
+    }
+}
+
+priv fn apply_setups(session: Session, mut selections: Vec<Selection>) {
+    if session.setups.is_empty() { return }
+    for i in 0..selections.len() {
+        let contexts: Vec<str> = []
+        for item in session.setups { contexts.push(setup_context(item, item.plan.id == selections[i].setup)) }
+        let text = std.text.join(contexts, ",")
+        for j in 0..selections[i].jobs.len() {
+            let settings = selections[i].jobs[j].settings.clone()
+            selections[i].jobs[j].settings = "{\"context\":[$text],${settings[1..settings.len()]}"
+        }
+    }
 }
 
 priv fn add_test_ids(mut total: Summary, mut r: Report, path: str, project: str) {
@@ -1788,7 +1940,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
             }
             buf.clear()
         }
-        return status
+        return end_setups(mut session, status)
     }
     let wake = Wake {}
     status = batch(o, mut session, true, wake)?
@@ -1796,7 +1948,14 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
     let configured = !o.config.is_empty() || o.framework == "jest"
     let watcher = Engine.watch()
     defer Engine.done(watcher)
+    // Once caught, interrupts have to be answered here.
+    let guarded = false
     while o.watch {
+        guarded = guarded || !session.setups.is_empty()
+        if guarded {
+            let code = Engine.interrupted()
+            if code != 0 { let _ = end_setups(mut session, 0); return code.to_u8() }
+        }
         // The suite size is known now, and the first run is over.
         if warm { prepare_standby(mut session, session.files.len()) }
         if wake.scope is .All { session.scanned = std.perf.now_ns() }

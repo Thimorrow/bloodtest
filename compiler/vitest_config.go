@@ -49,6 +49,8 @@ type vitestConfig struct {
 	projectName        string
 	declaringProject   bool
 	projects           []*vitestConfig
+	passEmpty          bool
+	global             *globalSetup // Shared by all environments of a project.
 	vitestCompile
 }
 
@@ -72,20 +74,26 @@ type vitestCompile struct {
 	Tsconfig bool
 	// Await is lowered when the DOM needs async_hooks. See async_hooks.go.
 	DOMAsyncHooks bool `json:",omitempty"`
+	// The files of a global setup, for the entry that loads them instead of a test.
+	GlobalSetup []string `json:",omitempty"`
 }
 
 // Read by native/runtime.js before the first setup file.
 type vitestSettings struct {
 	QuoteEachStrings  bool              `json:"quoteEachStrings,omitempty"`
 	Provide           map[string]any    `json:"provide"`
+	OwnProvide        []string          `json:"ownProvide,omitempty"` // Not inherited from the root.
 	RequireAssertions bool              `json:"requireAssertions"`
 	AllowOnly         bool              `json:"allowOnly"`
 	Env               map[string]string `json:"env"`
+	ProcessEnv        map[string]string `json:"processEnv,omitempty"` // Set by the configuration itself.
 	Defines           map[string]any    `json:"defines"`
 	Globals           bool              `json:"globals"`
 	Hooks             string            `json:"hooks"`
 	TestTimeout       float64           `json:"testTimeout"`
 	HookTimeout       float64           `json:"hookTimeout"`
+	Retry             float64           `json:"retry,omitempty"`
+	RetryDelay        float64           `json:"retryDelay,omitempty"`
 	ClearMocks        bool              `json:"clearMocks"`
 	MockReset         bool              `json:"mockReset"`
 	RestoreMocks      bool              `json:"restoreMocks"`
@@ -164,6 +172,31 @@ func readVitest(path, root string) (*vitestConfig, []string, error) {
 }
 
 func readVitestMode(path, root, mode string, projects ...string) (*vitestConfig, []string, error) {
+	c, inputs, _, err := readVitestSource(path, root, mode, projects)
+	return c, inputs, err
+}
+
+// readVitestSource also returns the host, if it had to run a configuration.
+func readVitestSource(path, root, mode string, projects []string) (*vitestConfig, []string, *configHost, error) {
+	c, inputs, err := readVitestWith(nil, path, root, mode, projects)
+	if err == nil || path == "" {
+		return c, inputs, nil, err
+	}
+	host := &configHost{}
+	c, more, failure := readVitestWith(host, path, root, mode, projects)
+	inputs = append(inputs, more...)
+	switch {
+	case failure == nil:
+		return c, inputs, host, nil
+	case errors.Is(failure, errNoConfigHost) || failure.Error() == err.Error():
+		return nil, inputs, nil, err
+	case host.ran:
+		return nil, inputs, host, failure // The rules refuse a value that is known by now.
+	}
+	return nil, inputs, nil, fmt.Errorf("%w. Running the configuration failed: %w", err, failure)
+}
+
+func readVitestWith(host *configHost, path, root, mode string, projects []string) (*vitestConfig, []string, error) {
 	filter, err := compileProjectFilter(projects)
 	if err != nil {
 		return nil, nil, err
@@ -181,7 +214,7 @@ func readVitestMode(path, root, mode string, projects ...string) (*vitestConfig,
 		if err != nil || !info.Mode().IsRegular() {
 			return nil, nil, fmt.Errorf("cannot read the configuration %s", path)
 		}
-		value, inputs, err = e.loadConfig(path, excludes)
+		value, inputs, err = host.load(e, path, excludes)
 		if err != nil {
 			return nil, inputs, fmt.Errorf("%s: %w", path, err)
 		}
@@ -189,7 +222,7 @@ func readVitestMode(path, root, mode string, projects ...string) (*vitestConfig,
 		path = "Vitest defaults"
 	}
 	c := &vitestConfig{cwd: root, root: root, env: e.env}
-	r := &settingsReader{config: c, excludes: excludes, older: older, filter: filter}
+	r := &settingsReader{config: c, excludes: excludes, older: older, clearMocks: major >= 5, filter: filter, host: host}
 	err = r.readProjects(value, path, major, &inputs)
 	if err == nil {
 		// Vitest 5 stopped quoting string-valued $field substitutions.
@@ -198,6 +231,9 @@ func readVitestMode(path, root, mode string, projects ...string) (*vitestConfig,
 			project.settings.QuoteEachStrings = major < 5
 		}
 		c.hookInputs(inputs)
+		if host != nil {
+			c.notes = append(c.notes, host.notes...)
+		}
 	}
 	if err != nil {
 		return nil, inputs, fmt.Errorf("%s: %w", path, err)
@@ -210,6 +246,9 @@ type settingsReader struct {
 	config   *vitestConfig
 	excludes []any
 	older    bool
+	host     *configHost // Nil while static values are enough.
+	// Vitest 5 clears all mocks before each test unless told otherwise.
+	clearMocks bool
 }
 
 const useVitest = "Run this project with Vitest itself, for example with --project"
@@ -276,13 +315,13 @@ func stringList(name string, v any) ([]string, error) {
 var ignoredVite = strings.Fields(`build server preview optimizeDeps logLevel customLogger clearScreen cacheDir
 	appType worker css html devtools builder future legacy envDir envPrefix`)
 var ignoredTest = strings.Fields(`name watch ui open uiBase api silent hideSkippedTests logHeapUsage
-	slowTestThreshold printConsoleTrace disableConsoleIntercept cache forceRerunTriggers
+	slowTestThreshold printConsoleTrace disableConsoleIntercept cache forceRerunTriggers diff
 	watchTriggerPatterns includeTaskLocation attachmentsDir teardownTimeout maxConcurrency chaiConfig benchmark
 	inspect inspectBrk inspector fsModuleCache vmMemoryLimit environmentOptions update expandSnapshotDiff onStackTrace`)
 
 // These have a visible effect in Vitest. Leaving them out can only make a run
 // stricter or quieter about its output, but say so.
-var notedTest = strings.Fields(`reporters outputFile retry bail passWithNoTests onConsoleLog onUnhandledError
+var notedTest = strings.Fields(`reporters outputFile bail onConsoleLog onUnhandledError
 	dangerouslyIgnoreUnhandledErrors`)
 
 func (r *settingsReader) read(value any) error {
@@ -295,7 +334,7 @@ func (r *settingsReader) read(value any) error {
 	if err != nil {
 		return err
 	}
-	c.settings = vitestSettings{Provide: map[string]any{}, AllowOnly: os.Getenv("CI") == "", Hooks: "stack", TestTimeout: 5000, HookTimeout: 10000, Defines: map[string]any{},
+	c.settings = vitestSettings{Provide: map[string]any{}, AllowOnly: os.Getenv("CI") == "", Hooks: "stack", ClearMocks: r.clearMocks, TestTimeout: 5000, HookTimeout: 10000, Defines: map[string]any{},
 		Env: map[string]string{"MODE": c.env.activeMode(), "BASE_URL": "/", "DEV": "1", "PROD": "", "SSR": "1", "TEST": "true",
 			"VITEST": "true", "VITEST_MODE": "RUN", "VITEST_POOL_ID": "1", "VITEST_WORKER_ID": "1"}}
 	test, err := section("test", root.get("test"))
@@ -317,7 +356,11 @@ func (r *settingsReader) read(value any) error {
 	if info, err := os.Stat(c.root); err != nil || !info.IsDir() {
 		return fmt.Errorf("the root %s is not a directory", c.root)
 	}
+	// Vitest 4 and later ignore these files.
 	for _, name := range []string{"vitest.workspace", "vitest.projects"} {
+		if !r.older {
+			break
+		}
 		for _, ext := range append([]string{"json"}, configExtensions...) {
 			if path := filepath.Join(c.root, name+"."+ext); exists(path) {
 				return fmt.Errorf("the workspace %s is unsupported by the native engine. Select one package with --config", path)
@@ -335,8 +378,26 @@ func (r *settingsReader) read(value any) error {
 	if c.Production {
 		c.settings.Env["DEV"], c.settings.Env["PROD"] = "", "1"
 	}
+	reserved := maps.Clone(c.settings.Env)
 	if err := c.applyEnv(root); err != nil {
 		return err
+	}
+	// A configuration can set variables for its test processes. They also take
+	// precedence over the environment files.
+	if r.host != nil {
+		for key, value := range r.host.env {
+			if value == nil {
+				continue
+			}
+			if c.settings.ProcessEnv == nil {
+				c.settings.ProcessEnv = map[string]string{}
+			}
+			c.settings.ProcessEnv[key] = *value
+			_, builtin := reserved[key]
+			if _, found := c.settings.Env[key]; found && !builtin {
+				c.settings.Env[key] = *value
+			}
+		}
 	}
 	for _, key := range root.keys {
 		if err := r.vite(key, root.values[key]); err != nil {
@@ -687,6 +748,40 @@ func (r *settingsReader) test(key string, v any) error {
 			}
 		}
 		return nil
+	case "globalSetup":
+		files, err := stringList(name, v)
+		if err != nil {
+			return err
+		}
+		for i, file := range files {
+			if files[i] = c.setupFile(file); files[i] == "" {
+				return fmt.Errorf("cannot find the global setup file %q from the root %s", file, c.root)
+			}
+		}
+		if len(files) > 0 {
+			c.global = &globalSetup{files: files}
+		}
+		return nil
+	case "passWithNoTests":
+		var err error
+		c.passEmpty, err = boolean(name, v, false)
+		return err
+	case "retry":
+		return r.retry(name, v)
+	case "execArgv":
+		args, err := stringList(name, v)
+		if err != nil {
+			return err
+		}
+		for _, arg := range args {
+			if !harmlessNodeFlag.MatchString(arg) {
+				return unsupported(name, arg)
+			}
+		}
+		if len(args) > 0 {
+			c.notes = append(c.notes, name)
+		}
+		return nil
 	case "provide":
 		o, err := section(name, v)
 		if err != nil {
@@ -788,6 +883,42 @@ func (r *settingsReader) test(key string, v any) error {
 	return unsupported(name, v)
 }
 
+// These flags of a Node worker never decide about a result. A test that needs
+// one, such as for a global gc function, fails without it.
+var harmlessNodeFlag = regexp.MustCompile(`^--(max[-_]old[-_]space[-_]size|max[-_]semi[-_]space[-_]size|stack[-_]trace[-_]limit|disable-warning|heapsnapshot-near-heap-limit)=|^--(expose[-_]gc|no-warnings|no-deprecation|enable-source-maps|trace-warnings|trace-uncaught)$`)
+
+func (r *settingsReader) retry(name string, v any) error {
+	settings := &r.config.settings
+	count := v
+	if o, ok := v.(*object); ok {
+		if _, err := section(name, v); err != nil {
+			return err
+		}
+		for _, key := range o.keys {
+			if key != "count" && key != "delay" && !off(o.values[key]) {
+				return unsupported(name+"."+key, o.values[key])
+			}
+		}
+		count = o.get("count")
+		if delay := o.get("delay"); delay != nil {
+			ms, ok := delay.(float64)
+			if !ok || !(ms >= 0 && ms <= math.MaxInt32) {
+				return unsupported(name+".delay", delay)
+			}
+			settings.RetryDelay = ms
+		}
+	}
+	if count == nil {
+		return nil
+	}
+	n, ok := count.(float64)
+	if !ok || !(n >= 0 && n <= 1<<31) {
+		return fmt.Errorf("%s must be a static number: %s", name, describe(count))
+	}
+	settings.Retry = math.Floor(n)
+	return nil
+}
+
 func (r *settingsReader) isolation(name, pool string, v any) error {
 	value, err := boolean(name, v, true)
 	if r.config.isolate == nil {
@@ -870,6 +1001,12 @@ func (r *settingsReader) sequence(name string, v any) error {
 		}
 		switch {
 		case key == "seed" || key == "groupOrder" || off(option):
+		case key == "shuffle":
+			// A random order includes the declared one.
+			r.config.notes = append(r.config.notes, name+"."+key)
+		case key == "sequencer":
+			// It orders whole files, which run in environments of their own.
+			r.config.notes = append(r.config.notes, name+"."+key)
 		case key == "setupFiles" && (option == "list" || option == "parallel"):
 			// Files load in list order, which is also one valid parallel order.
 		case key == "hooks" && (option == "stack" || option == "list"):
@@ -1291,6 +1428,9 @@ func (c *vitestConfig) setupModule(file string) result {
 		return result{info: c.environmentError}
 	}
 	imports, _ := json.Marshal(c.sources([]string{file}))
+	if len(c.GlobalSetup) > 0 {
+		return result{code: globalSetupModule(string(imports), c.GlobalSetup), info: string(imports), ok: true}
+	}
 	code := "Object.defineProperty(globalThis," + quoteJS(sourceGlobal(file)) + ",{get:()=>require(\"vitest\")});" + "require.sequence(" + string(imports) + ");"
 	return result{code: c.bootstrap(code), info: string(imports), asyncHooks: c.DOMAsyncHooks, ok: true}
 }
@@ -1508,6 +1648,9 @@ func (c *vitestConfig) selectFiles(roots []string) ([]string, error) {
 		return nil, err
 	}
 	if len(files) == 0 {
+		if c.passEmpty && len(roots) == 0 {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("no test files in %s match test.include or test.includeSource", c.dir)
 	}
 	return filterVitestFiles(files, roots)
@@ -1549,11 +1692,15 @@ type vitestPlan struct {
 	Key      string              `json:"key"`                // Changes when compiled files are stale.
 	Inputs   []string            `json:"inputs"`             // Watched along with the tests.
 	Notes    string              `json:"notes"`
+	Empty    bool                `json:"empty"` // No files, which test.passWithNoTests permits.
+	Setups   []globalSetupPlan   `json:"setups,omitempty"`
+	SetupKey string              `json:"setup_key"` // Changes when active global setups are stale.
+	host     *configHost         // Set if the configuration had to run.
 }
 
 func planVitest(path, root string, roots []string, mode string, projects ...string) (*vitestConfig, vitestPlan) {
-	config, inputs, err := readVitestMode(path, root, mode, projects...)
-	plan := vitestPlan{Inputs: inputs, Files: []string{}}
+	config, inputs, host, err := readVitestSource(path, root, mode, projects)
+	plan := vitestPlan{Inputs: inputs, Files: []string{}, host: host}
 	if plan.Inputs == nil {
 		plan.Inputs = []string{}
 	}
@@ -1622,12 +1769,14 @@ func bt_vitest_plan(input *C.char, n C.size_t) *C.char {
 		Mode     string
 		Implicit bool     `json:"implicit_config"`
 		Projects []string `json:"vitest_projects"`
+		Watch    bool
 	}
 	var plan vitestPlan
 	var config *vitestConfig
 	err := json.Unmarshal([]byte(C.GoStringN(input, C.int(n))), &o)
 	if err == nil {
 		err = locateConfig(o.options)
+		watching = o.Watch
 	}
 	path := configTarget.path
 	if err == nil && path == "" {

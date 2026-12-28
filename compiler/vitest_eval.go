@@ -1075,6 +1075,9 @@ func pluginModule(name string) *object {
 		export = "svelte"
 	}
 	m.set(export, builtin(func(args []any) any {
+		if pluginOptions(name, args) {
+			return plugin{name}
+		}
 		if len(args) != 0 {
 			// Server rendering already disables hot component updates.
 			if o, ok := args[0].(*object); ok && export == "svelte" && len(args) == 1 &&
@@ -1088,6 +1091,28 @@ func pluginModule(name string) *object {
 		return plugin{name}
 	}))
 	return m
+}
+
+// Options that only concern the dev server, or repeat what happens anyway.
+func pluginOptions(name string, args []any) bool {
+	if len(args) != 1 {
+		return false
+	}
+	o, ok := args[0].(*object)
+	if !ok || o.open != "" || name != "@vitejs/plugin-react" && name != "@vitejs/plugin-react-swc" {
+		return false
+	}
+	for _, key := range o.keys {
+		v := o.values[key]
+		switch {
+		case v == nil || key == "include" || key == "exclude" || key == "reactRefreshHost":
+		case key == "jsxRuntime" && v == "automatic", key == "jsxImportSource" && v == "react":
+		case key == "babel" && off(v):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func hasPluginModule(name string) bool {

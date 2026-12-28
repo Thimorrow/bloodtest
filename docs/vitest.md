@@ -65,16 +65,41 @@ Run `bloodtest --config . --json`. The report should show two files, two passes,
 The native reader understands declarative configuration, local imports, object spreads, `defineConfig`, `defineProject`, `mergeConfig`, path helpers and individual environment lookups. A directory argument searches for Vitest configuration before Vite configuration. A file argument keeps the caller's working directory. Use `root`, `test.dir`, `test.include`, `test.exclude` and `test.includeSource` to control discovery. Explicit file and directory arguments narrow that selection. Every requested path must match at least one selected file.
 
 - `test.projects` accepts inline definitions, project directories, Vite or Vitest configuration files and glob patterns with exclusions. The runner validates all selected projects before executing tests. A file included in two projects counts twice, with separate setup, module state, aliases and environment. Use `extends: true` for explicit inheritance across Vitest versions. Without an installed Vitest package, the native reader uses Vitest 5 defaults.
-- CommonJS configurations may end with one static `module.exports` assignment. Direct literal `require` bindings support local CommonJS files, JSON and recognized modules such as `node:path` and `vitest/config`. Computed or conditional `require` calls in these configurations fail before tests start.
-- A configuration can read local UTF-8 data with `readFileSync`, check `existsSync` and use `JSON.parse` without a reviver. Watch mode tracks these files, including values captured by plugin hooks. Helpers can validate a string with a regular expression or a fixed set of strings and throw an error with a literal message. Arbitrary configuration scripts remain unsupported.
+- Most configurations are read without running them. If one uses loops, assignments, async functions, top-level await, imported packages or other code, Bloodtest runs it once in JavaScriptCore, which adds a few hundredths of a second. The resolved options follow the same rules, so an unsupported option is still an error. `defineConfig`, `mergeConfig`, `loadEnv` and `configDefaults` work as in Vite and Vitest. Starting a server, a child process or other tools from a configuration is unsupported. Output of the configuration goes to stderr.
+- Changes to `process.env` in a configuration reach the tests. Tests do not inherit the variables of the shell. Select the ones they need, as in `env: { TOKEN: process.env.TOKEN }`. A copy such as `loadEnv(mode, process.cwd(), "")` or `{ ...process.env }` in `test.env` applies values from environment files and leaves unselected host variables out, with a note.
+- A configuration can read local UTF-8 data with `readFileSync`, check `existsSync` and use `JSON.parse` without a reviver. Watch mode tracks these files, including values captured by plugin hooks, and runs a configuration again only when one of its inputs changes.
 - Use `--vitest-project NAME` to select projects by name. It implies native Vitest discovery and works with `--config`. Matches are case-insensitive. Repeat the flag to select several names, use `*` for any text and prefix exclusions with `!`. For example, `bloodtest --config . --vitest-project 'web*' --vitest-project '!web-e2e'` selects web projects except web-e2e. Exclusions take precedence. A container name includes all its children. To select a single child, use its full label, such as `'app (unit)'`. An empty selection fails. Without this flag all projects are checked, including any that need a real browser.
 - Setup files execute in order in each fresh test environment. Imported test APIs work without globals. Set `test.globals` to expose them globally. Test and hook timeouts remain subject to the native host's execution limits.
 - With `test.isolate: false`, a single run groups files into up to four VMs, or one with `--serial`, `fileParallelism: false` or a single worker. Files in a group share globals, imported modules and the DOM document. As in Vitest, setup files run again before each test file. Unlike Vitest, stubbed globals, stubbed environment variables and fake timers are restored after each file. Files that need their own module graph, for example for `vi.mock` or a dynamic import, still run in separate VMs, and stderr reports how many. An endless loop fails every file in its group. Watch and stdin sessions isolate every file. The `vmThreads` and `vmForks` pools ignore the setting. `poolOptions` can override it for Vitest 3 and earlier.
 - Use `test.provide` for JSON values and import `inject` from `vitest` to read them in a test. Child projects inherit the parent's values and can override individual keys. Each file gets a fresh copy.
+- `test.globalSetup` accepts files with a default export, or with `setup` and `teardown`. See [Global setup](#global-setup).
+- `test.retry` accepts a number, or an object with `count` and `delay`. Hooks run again with every attempt. A `condition` is unsupported.
+- Bloodtest runs files and tests in their declared order. `test.sequence.shuffle` and a custom `test.sequence.sequencer` are left out with a note.
 - Set `test.expect.requireAssertions` to reject tests without an assertion, including tests declaring `expect.assertions(0)`. Focused tests and suites support `.only`, including nested groups and `.each`. Set `test.allowOnly` to `false` to reject focused runs before executing their callbacks.
 - Vite mode defaults to `test`. The loader reads `.env`, `.env.local` and their mode-specific variants from the configured `envDir`. Keep secrets outside `envPrefix` (normally `VITE_`). Values explicitly selected by `loadEnv`, `test.env` or `define` can also reach the tests. Runtime environment values are passed separately from compiled scripts.
 - `test.environment` accepts `node`, `jsdom` and `happy-dom`. The DOM package has to be installed in the project. `environmentOptions.happyDOM` takes static values such as `url`, `width`, `height` and `settings`.
 - A file can select an environment with `// @vitest-environment happy-dom` or the corresponding Jest comment. A single-line JSON object following `@vitest-environment-options` replaces the configured options for that file. An imported helper's comment does not change the entry's environment.
+
+## Global setup
+
+A global setup runs once per run, before the first test file. This one offers a value to every test.
+
+```ts
+// global-setup.ts
+import type { TestProject } from "vitest/node"
+
+export default function setup(project: TestProject) {
+  project.provide("startedAt", new Date())
+  process.env.TZ = "UTC"
+  return () => { /* runs after all files, even if tests failed */ }
+}
+```
+
+With `globalSetup: "./global-setup.ts"` in the configuration, `inject("startedAt")` returns a copy of the date in each file. Values can hold anything that `structuredClone` accepts, except blobs. The order follows Vitest: first the projects with a selected file, then the root, and the teardowns in reverse. A failed setup stops the run before any test. A failed teardown fails the run for every Vitest version, although Vitest 4 only prints it.
+
+In watch mode a setup stays active between reruns, calls `onTestsRerun` callbacks and starts over when a configuration file changes. Ctrl+C runs the teardown. Besides `provide`, the project offers `name`, `getProvidedContext`, `isRootProject` and the main fields of `config`. Anything else is an error.
+
+The setup has the same limits as a test, in a VM of its own. It cannot start child processes or reach the network. A server on a local port, temporary files and globals are not visible to the test files.
 
 ## Modules and components
 
@@ -114,7 +139,7 @@ A local object plugin can supply declarative `config`, `resolveId`, `load` and `
 
 The test can then use `import { label } from "virtual:label"`. Hooks may use local constants, conditionals, supported string operations, literal return values, and objects containing `code` and an optional `map`. The loader respects `enforce` order and the `serve` or `build` filter. Load and transform hooks can read local UTF-8 files with `readFileSync`, use `existsSync`, and declare watch inputs with `this.addWatchFile`. Their generated modules stay out of the disk cache.
 
-These hooks use the same restricted expression reader as the configuration. Stateful plugin APIs, arbitrary JavaScript effects, network requests and general Rollup plugin execution are outside this subset. An unsupported operation in an active hook fails the run.
+These hooks always use the restricted expression reader, even if the configuration itself had to run. In that case a hook cannot refer to variables outside of it. Stateful plugin APIs, arbitrary JavaScript effects, network requests and general Rollup plugin execution are outside this subset. An unsupported operation in an active hook fails the run.
 
 ## Native assertions and parameterized tests
 
@@ -147,4 +172,4 @@ accepts `expect(value).instanceOf(Constructor)`.
 
 ## Boundaries
 
-Check stderr for configuration options that affect presentation or retries. Use the project's own runner for real browsers, networked integration setups, arbitrary Vite plugins, global setup, custom preprocessors, coverage and snapshot updates. The native runner rejects unsupported behavior that could change test results. `--project` is an explicit choice and may run package-manager scripts.
+Check stderr for configuration options that affect presentation or retries. Use the project's own runner for real browsers, networked integration setups, arbitrary Vite plugins, custom preprocessors, coverage and snapshot updates. The native runner rejects unsupported behavior that could change test results. `--project` is an explicit choice and may run package-manager scripts.

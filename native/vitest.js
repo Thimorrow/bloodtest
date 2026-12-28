@@ -446,6 +446,9 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
         global: { count: 0 },
       };
     },
+    retry(name) {
+      snapshotFile?.restart(name);
+    },
     failed(error) {
       if (!active) return;
       active.result.state = "fail";

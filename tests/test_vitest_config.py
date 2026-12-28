@@ -382,16 +382,23 @@ class VitestConfig(unittest.TestCase):
         for config, *messages in (
             ('export default { test: { environment: "jsdom" } }', "jsdom", "Vitest itself"),
             ('import vue from "@vitejs/plugin-vue"; export default { plugins: [vue()] }', "@vitejs/plugin-vue"),
-            ("export default { test: { globalSetup: './setup.ts' } }", "test.globalSetup"),
+            ("export default { test: { globalSetup: './absent.ts' } }", "global setup file", "./absent.ts"),
             ("export default { test: { setupFiles: ['./setup.ts', './absent.ts'] } }", "./absent.ts"),
             ("export default { test: { projects: ['a'] } }", "test.projects"),
             ("export default { test: { isolate: process.argv.length } }", "test.isolate"),
             ("export default { test: ", "vitest.config.ts:1:"),
-            ("console.log('config ran'); export default {}", "runs code"),
-            ("", "no default export"),
+            ("console.log('config ran'); export default { test: { css: true } }", "test.css"),
+            ("if (true) throw Error('config broke'); export default {}", "runs code", "Error: config broke"),
+            ("export default undefined", "must export or return an object"),
+            ("export const config = {}", "no default export"),
         ):
             with self.subTest(config):
                 self.refuse(config, *messages)
+        # An empty file is an empty configuration, without the globals of this test.
+        self.write("vitest.config.ts", "")
+        self.assertIn("globalThis.test", self.check(failed=1)["errors"][0])
+        # Vitest 4 removed workspace files.
+        self.write("node_modules/vitest/package.json", '{"version": "3.2.4"}')
         self.write("vitest.workspace.ts", "export default ['a']")
         self.refuse("export default {}", "vitest.workspace.ts")
 
@@ -421,10 +428,10 @@ class VitestConfig(unittest.TestCase):
     def test_settings_left_out_are_reported(self):
         self.write("a.test.ts", 'import { test } from "vitest"; test("a", () => {})')
         self.write(".env", "VITE_KEY=1\n")
-        self.write("vitest.config.ts", "export default { test: { retry: 2, reporters: ['junit'], coverage: { provider: 'v8' } } }")
+        self.write("vitest.config.ts", "export default { test: { bail: 2, reporters: ['junit'], coverage: { provider: 'v8' } } }")
         report = self.check(passed=1)
         self.assertNotIn(".env", report["stderr"])
-        for name in ("test.retry", "test.reporters"):
+        for name in ("test.bail", "test.reporters"):
             self.assertIn(name, report["stderr"])
         self.assertNotIn("coverage", report["stderr"])
 

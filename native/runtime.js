@@ -1013,13 +1013,17 @@ function promiseMatcher(name, custom) {
     );
   };
 }
-function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths, resolveModule) {
+// The session of a global setup outlives the execution that started it. Its
+// functions still use the console of that execution.
+let runHostPhase, hostReport;
+function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths, resolveModule, configRequest) {
   if (trackContext) asyncHooks ??= createAsyncHooks();
   const selectedFramework = links.framework;
   const jestSettings = links.jest;
   const rstestSettings = links.rstest;
   const settings = links.vitest;
   const testIds = links.testIds;
+  const host = links.host;
   if (settings || selectedFramework || testIds) links = links.links;
   // Only the module loader prefixes the entry with a virtual setup module.
   const setupPrefix = "bloodtest:setup:";
@@ -1028,6 +1032,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     : entryPath;
   const state = Object.create(null);
   mocks.beginTimers(state);
+  const realSleep = setTimeout;
   abortTimer = state.abortTimer;
   const emptyReport = () => ({
     passed: 0,
@@ -1127,7 +1132,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   const unwindCleanups = (list) =>
     settings?.hooks === "list" ? list : list.reverse();
   function log(...args) {
-    report.logs.push(
+    (hostReport ?? report).logs.push(
       args.map((x) => (typeof x === "string" ? x : show(x))).join(" "),
     );
   }
@@ -1862,7 +1867,28 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     for (const key of keysOf(settings.defines))
       globalThis[key] = settings.defines[key];
     const { env } = globalThis.process;
+    Object.assign(env, settings.processEnv);
+    applyContexts(env);
     Object.assign(env, settings.env);
+    exposeEnv(env);
+    exposeGlobals();
+  }
+  // Global setups can change process.env and provide values. A project's own
+  // values take precedence over those of the root.
+  function applyContexts(env) {
+    if (!settings.context) return;
+    const { decode } = createTransfer();
+    for (const { env: changed } of settings.context)
+      for (const key of keysOf(changed)) if (changed[key] === null) delete env[key]; else env[key] = changed[key];
+    const values = { ...settings.provide };
+    // The root runs last, but its values are only defaults.
+    for (const { provide, root } of settings.context)
+      for (const key of keysOf(provide))
+        if (!root || !settings.ownProvide?.includes(key) && !settings.context.some((c) => !c.root && hasOwn(c.provide, key)))
+          values[key] = decode(provide[key]);
+    settings.provide = values;
+  }
+  function exposeEnv(env) {
     // The compiler replaces import.meta.env. Three flags are booleans there.
     const flag = (key) => key === "DEV" || key === "PROD" || key === "SSR";
     Object.defineProperty(globalThis, "__vitest_env__", {
@@ -1874,7 +1900,6 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         },
       }),
     });
-    exposeGlobals();
   }
   function exposeGlobals() {
     if (!settings.globals) return;
@@ -2266,46 +2291,57 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           continue;
         }
         const previous = report.errors.length;
-        activeName = item.name.slice(s.name.length);
-        activeChain = chain;
-        jestAdapter?.begin(item.name, item.fn);
-        vitest?.begin(activeName, chain);
-        let setup = true;
-        let skipped = false;
-        let cleanups;
-        try {
-          if (settings) resetMocks();
-          jestAdapter?.beforeEach();
-          if (before.length)
-            for (const f of before) {
-              const cleanup = await invokeHook(f);
-              if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
-            }
-          setup = false;
-          const work = invokeTest(item.fn);
-          if (work) await work;
-          vitest?.complete();
-        } catch (e) {
-          if (vitest?.isSkip(e)) skipped = true;
-          else diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
-        }
-        if (after.length || cleanups)
-          for (const f of cleanups ? after.concat(unwindCleanups(cleanups)) : after) {
-            try {
-              await invokeHook(f);
-            } catch (e) {
-              diagnostic(item.name + " (afterEach)", e);
-            }
+        let skipped;
+        for (let attempt = 0; ; attempt++) {
+          activeName = item.name.slice(s.name.length);
+          activeChain = chain;
+          jestAdapter?.begin(item.name, item.fn);
+          vitest?.begin(activeName, chain);
+          let setup = true;
+          skipped = false;
+          let cleanups;
+          try {
+            if (settings) resetMocks();
+            jestAdapter?.beforeEach();
+            if (before.length)
+              for (const f of before) {
+                const cleanup = await invokeHook(f);
+                if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
+              }
+            setup = false;
+            const work = invokeTest(item.fn);
+            if (work) await work;
+            vitest?.complete();
+          } catch (e) {
+            if (vitest?.isSkip(e)) skipped = true;
+            else diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
           }
-        if (vitest) {
-          const ending = vitest.end(invoke, (key, error) =>
-            diagnostic(item.name + " (" + key + ")", error),
-          );
-          if (ending) await ending;
-        }
-        if (jestAdapter) {
-          try { jestAdapter.end(); }
-          catch (e) { diagnostic(item.name, e); }
+          if (after.length || cleanups)
+            for (const f of cleanups ? after.concat(unwindCleanups(cleanups)) : after) {
+              try {
+                await invokeHook(f);
+              } catch (e) {
+                diagnostic(item.name + " (afterEach)", e);
+              }
+            }
+          if (vitest) {
+            const ending = vitest.end(invoke, (key, error) =>
+              diagnostic(item.name + " (" + key + ")", error),
+            );
+            if (ending) await ending;
+          }
+          if (jestAdapter) {
+            try { jestAdapter.end(); }
+            catch (e) { diagnostic(item.name, e); }
+          }
+          if (skipped || previous === report.errors.length || !(attempt < settings?.retry)) break;
+          // Only the errors of a test that fails every time are of interest.
+          vitest?.retry(item.name);
+          report.errors.length = previous;
+          if (settings.retryDelay) {
+            beginCallback(settings.retryDelay);
+            await new Promise((done) => realSleep(done, settings.retryDelay));
+          }
         }
         activeName = undefined;
         if (previous !== report.errors.length) report.failed++;
@@ -2484,7 +2520,42 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       reports.push(testIds ? reportWithIds() : JSON.stringify(report));
     }
   }
+  async function runHost() {
+    // Vitest sets no limit here. This one only ends a run that hangs.
+    beginCallback(300000);
+    hostReport = report;
+    try {
+      globalThis.console = modules["node:console"] ??= framework("node:console");
+      framework("node:timers");
+      if (host.phase === "setup") {
+        for (const key of keysOf(settings.defines)) globalThis[key] = settings.defines[key];
+        exposeEnv({ ...settings.env });
+      }
+      runHostPhase ??= createHost({
+        builtin: (name) => (modules[name] ??= framework(name)),
+        request: configRequest, clone: structuredClone,
+        fileURLToPath: (url) => urlModule().fileURLToPath(url),
+        pathToFileURL: (path) => urlModule().pathToFileURL(path),
+        transfer: createTransfer(),
+      });
+      const entry = async () => {
+        const value = load(0, true);
+        await evaluations?.get(0);
+        return value;
+      };
+      const start = await (host.phase === "config" || host.phase === "setup" ? entry() : undefined);
+      report.host = await runHostPhase(host, () => start);
+    } catch (error) {
+      report.failed++;
+      report.errors.push(String(error));
+    }
+    // Timers of a finished phase must not keep the run waiting.
+    beginCallback(0);
+    state.finishTimers();
+    state.report = JSON.stringify(report);
+  }
   async function start() {
+    if (host) return runHost();
     if (!links[0]["*"]) {
       await runFile(() => {
         if (settings) configure();
