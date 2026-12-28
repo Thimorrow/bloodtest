@@ -114,35 +114,62 @@ fn framework(name: str) -> bool {
 fn test_api(name: str) -> bool {
     name == "test" || name == "it" || name == "expect" || name == "describe" || hook_name(name)
 }
-priv fn Loader.find_module(loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
-    if (!spec.starts_with("./") && !spec.starts_with("../")) || spec.contains("\0") {
-        return resolve_package(parent, spec, loader.config)?
+fn Loader.note_manifest(mut loader: Loader, start: str) needs { std.sys.Fs } {
+    let dir = start.clone()
+    while !dir.is_empty() && !dir.ends_with("/node_modules") {
+        let manifest = std.path.join(dir, "package.json")
+        if try { std.sys.Fs.stat(manifest)?.kind == .File } catch { std.sys.IoError { .. } => false } {
+            loader.program.watch_manifests.push(manifest)
+            return
+        }
+        dir = std.path.parent(dir) ?? return
     }
+}
+
+priv fn Loader.find_module(mut loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
     let dir = try { std.path.parent(parent)? } catch { std.NotFound { .. } => "." }
+    if (!(spec is "." | "..") && !spec.starts_with("./") && !spec.starts_with("../")) || spec.contains("\0") {
+        let target = try { resolve_package(parent, spec, loader.config)? } catch {
+            e => {
+                // Installing the package may repair this.
+                loader.program.watch_packages.push(PackageProbe { parent: parent.clone(), spec: spec.clone(), resolved: "" })
+                fail e
+            },
+        }
+        loader.program.watch_packages.push(PackageProbe { parent: parent.clone(), spec: spec.clone(), resolved: target.clone() })
+        loader.note_manifest(dir)
+        let tdir = std.path.parent(target) ?? ""
+        if !tdir.is_empty() { loader.note_manifest(tdir) }
+        return target
+    }
     if asset_request(spec) {
         let file = std.path.join(dir, spec[0..spec.len() - 4].clone())
+        loader.program.watch_candidates.push(std.path.normalize(file))
         let target = try { source_file(file)? } catch { std.sys.IoError { .. } => .None }
         if target is .Some(path) { return "$path${spec[spec.len() - 4..spec.len()]}" }
         fail Issue { line: 0, message: "$parent: cannot resolve '$spec'" }
     }
     let base = std.path.join(dir, spec)
     if spec.ends_with(".json") {
+        loader.program.watch_candidates.push(std.path.normalize(base))
         let target = try { source_file(base)? } catch { std.sys.IoError { .. } => .None }
         if target is .Some(path) && path.ends_with(".json") { return path.clone() }
         fail Issue { line: 0, message: "$parent: cannot resolve JSON module '$spec'" }
     }
-    for ext in ["", ".ts", ".js", ".mts", ".mjs", "/index.ts", "/index.js", "/index.mts", "/index.mjs"] {
+    for ext in ["", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mts", "/index.mjs"] {
         let path = "$base$ext"
+        loader.program.watch_candidates.push(std.path.normalize(path))
         try {
             if source_file(path)? is .Some(target) { return target.clone() }
         } catch { std.sys.IoError { .. } => continue }
     }
     // Only relative source imports use the TypeScript counterpart of
     // an emitted extension. Package map targets are exact filenames.
-    if base.ends_with(".js") || base.ends_with(".mjs") {
-        let source = if base.ends_with(".mjs") { "${base[0..base.len() - 4]}.mts" }
-            else { "${base[0..base.len() - 3]}.ts" }
-        let fallback = source_file(source) ?? .None
+    for emitted in [(".js", ".ts"), (".js", ".tsx"), (".js", ".jsx"), (".jsx", ".tsx"), (".mjs", ".mts")] {
+        if !base.ends_with(emitted.0) { continue }
+        let candidate = "${base[0..base.len() - emitted.0.len()]}${emitted.1}"
+        loader.program.watch_candidates.push(std.path.normalize(candidate))
+        let fallback = source_file(candidate) ?? .None
         if fallback is .Some(target) { return target.clone() }
     }
     fail Issue { line: 0, message: "$parent: cannot resolve '$spec'" }
@@ -163,10 +190,14 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         try {
             let candidate = loader.active.len() > 1 && (path.ends_with(".js") || path.ends_with(".cjs") || extensionless_dependency(path))
             let vite = !loader.config.root.is_empty()
-            if !candidate && !vite && !loader.large && path != loader.test_entry { parse_file(source, typed)? }
+            let jsx = jsx_source(path)
+            let strict = typed || jsx || path.ends_with(".mjs") || path.ends_with(".mts") || path == "<eval>"
+            if !candidate && !vite && !jsx && !loader.large && path != loader.test_entry && strict == typed { parse_file(source, typed)? }
             else {
-                let tokens = tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })?
-                let parser = Parser { tokens, typed, vite, large: loader.large, can_await: path == loader.test_entry }
+                let jsx_config = loader.config.jsx.clone()
+                let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
+                    else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
+                let parser = Parser { tokens, typed, strict, vite, jsx, jsx_config, large: loader.large, can_await: path == loader.test_entry }
                 empty_export = candidate && parser.empty_export()
                 parser.program()?
             }
@@ -207,6 +238,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     let pending: Vec<(str, u64)> = []
     let reexport = false
     let exported = Set.new<str>()
+    let elided_reexports: Vec<str> = []
     let next = 0u64
     let index = std.u64.MAX
     for imp in mut m.imports {
@@ -267,9 +299,21 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             pending.push((ancestor.clone(), at))
             continue
         }
-        if index < loader.deferred { loader.check_binding(path, index, imp.name)? }
+        if index < loader.deferred {
+            if ts_extension(path) && imp.local.starts_with("*") && !imp.name.is_empty() && imp.name != "*" &&
+                loader.linked[index].names.get_view(imp.name).is_none() &&
+                loader.program.modules[index].type_exports.contains(imp.name) {
+                elided_reexports.push(imp.local.clone())
+                imp.name = ""
+                imp.local = ""
+                imp.index = index
+                continue
+            }
+            loader.check_binding(path, index, imp.name)?
+        }
         imp.index = index
     }
+    for local in elided_reexports { elide_type_reexport(mut m, local) }
     if path == loader.test_entry { loader.plan_entry(mut m, offset, end)? }
     let index = loader.program.modules.len()
     // Ordinary cycles only need index fixups. A re-export back edge can
@@ -292,9 +336,17 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         if loader.deferred != std.u64.MAX { loader.link_cycles()? }
         for edge in loader.back_edges {
             if edge.module >= loader.deferred { continue }
-            let m = loader.program.modules[edge.module]
-            let imp = m.imports[edge.binding]
-            loader.check_binding(m.path, imp.index, imp.name)?
+            let mod_path = loader.program.modules[edge.module].path.clone()
+            let imp = loader.program.modules[edge.module].imports[edge.binding].clone()
+            if ts_extension(mod_path) && imp.local.starts_with("*") && !imp.name.is_empty() && imp.name != "*" &&
+                loader.linked[imp.index].names.get_view(imp.name).is_none() &&
+                loader.program.modules[imp.index].type_exports.contains(imp.name) {
+                elide_type_reexport(mut loader.program.modules[edge.module], imp.local)
+                loader.program.modules[edge.module].imports[edge.binding].name = ""
+                loader.program.modules[edge.module].imports[edge.binding].local = ""
+                continue
+            }
+            loader.check_binding(mod_path, imp.index, imp.name)?
         }
         loader.deferred = std.u64.MAX
         loader.back_edges.clear()
@@ -524,7 +576,7 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
         loader.require_only -= 1
         return loader.add(path, "", false)?
     }
-    let typed = path.ends_with(".ts") || path.ends_with(".mts")
+    let typed = path.ends_with(".ts") || path.ends_with(".mts") || path.ends_with(".tsx")
     let raw = path.ends_with("?raw")
     if path.ends_with("?url") {
         let .Some(url) = asset_url(path[0..path.len() - 4]) else {
@@ -541,7 +593,7 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
         loader.bytes -= text.len()
         return loader.add(path, text, false)?
     }
-    if !raw && !json && !typed && !path.ends_with(".js") && !path.ends_with(".mjs") &&
+    if !raw && !json && !typed && !jsx_source(path) && !path.ends_with(".js") && !path.ends_with(".mjs") &&
         !((mocha_entry || !loader.active.is_empty()) && path.ends_with(".cjs")) &&
         !(!loader.active.is_empty() && extensionless_dependency(path)) {
         fail Issue { line: 0, message: "Expected a JS, TS or JSON file, got $path" }
@@ -553,7 +605,7 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
     loader.add(path, source, typed)?
 }
 
-fn Loader.resolve_import(loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
     let virtual = "*virtual_mock*:$spec"
     if loader.factories.contains(virtual) || loader.done.contains(virtual) { return virtual }
     for alias in loader.config.aliases {
@@ -594,10 +646,42 @@ fn Loader.configure_limits(mut loader: Loader, large: bool) {
 }
 
 fn load_file(path: str, options: LoadOptions = LoadOptions {}) -> Program needs { std.sys.Fs } fails { Issue } {
+    let inputs = LoadInputs {}
+    load_tracked(path, options, mut inputs)?
+}
+
+// What a failed load had read and looked up. A watcher needs these to
+// notice the repair, which may be in a dependency.
+struct LoadInputs {
+    files: Vec<str> = [],
+    candidates: Vec<str> = [],
+    manifests: Vec<str> = [],
+    packages: Vec<PackageProbe> = [],
+}
+
+fn Loader.failed(mut loader: Loader, mut inputs: LoadInputs) {
+    loader.done.for_each { path, _ => inputs.files.push(path.clone()) }
+    for path in loader.active.items_view() { inputs.files.push(path.clone()) }
+    inputs.candidates = std.mem.take(mut loader.program.watch_candidates)
+    inputs.manifests = std.mem.take(mut loader.program.watch_manifests)
+    inputs.packages = std.mem.take(mut loader.program.watch_packages)
+}
+
+fn load_tracked(path: str, options: LoadOptions, mut inputs: LoadInputs) -> Program needs { std.sys.Fs } fails { Issue } {
+    let loader = Loader { pngjs: options.pngjs, config: options.config.clone() }
+    try { loader.load_entry_file(path, options)? } catch {
+        e => {
+            loader.failed(mut inputs)
+            fail e
+        },
+    }
+    loader.program
+}
+
+priv fn Loader.load_entry_file(mut loader: Loader, path: str, options: LoadOptions) needs { std.sys.Fs } fails { Issue } {
     let resolved = try { std.sys.Fs.resolve(path)? } catch {
         std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot read $path [reason=read]" },
     }
-    let loader = Loader { pngjs: options.pngjs, config: options.config.clone() }
     loader.configure_limits(options.large)
     loader.program.entry_path = resolved.clone()
     for file in options.config.setup {
@@ -612,7 +696,6 @@ fn load_file(path: str, options: LoadOptions = LoadOptions {}) -> Program needs 
         loader.program.nodes[body].text = "*lazy*"
     }
     loader.link_created_requires()?
-    loader.program
 }
 
 // A Vitest prelude and its test body share their defining file. Comparing

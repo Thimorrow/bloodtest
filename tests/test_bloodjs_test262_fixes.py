@@ -315,6 +315,31 @@ class Test262Fixes(unittest.TestCase):
             console.log(x, y, k);
         """, ["1 2 z"], name="case.js")
 
+    def test_array_slice_uses_species_through_nested_proxy(self):
+        self.check("""
+            const array = [1, 2];
+            const proxy = new Proxy(new Proxy(array, {}), {});
+            const Ctor = function() {};
+            array.constructor = function() {};
+            array.constructor[Symbol.species] = Ctor;
+            const out = Array.prototype.slice.call(proxy, 1);
+            show(Object.getPrototypeOf(out) === Ctor.prototype, out[0], out.length);
+        """, ["boolean:true number:2 number:1"])
+
+    def test_contextual_identifiers_in_sloppy_and_nested_functions(self):
+        self.check("""
+            var args;
+            var f = function (x = args = arguments) { let arguments; };
+            f(undefined, 10);
+            var obj = { *g() { (function yield() {}); } };
+            var r = obj.g().next();
+            class C { static { (() => { function await() { return 7; } })(); } }
+            if (false) let
+            x = 1;
+            console.log(typeof args, args.length, r.done, x);
+        """, ["object 2 true 1"], name="case.js")
+        self.rejects('"use strict"; let arguments;', "SyntaxError", name="case.js")
+
 
 if __name__ == "__main__":
     unittest.main()

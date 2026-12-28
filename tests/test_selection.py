@@ -595,8 +595,6 @@ class Options(Project):
             (["--native", "--fail-fast", "--why"], "--why requires"),
             (["--changed"], "--changed requires --native"),
             (["--project", "--last-failed"], "--last-failed requires --native"),
-            (["--hybrid", "--related", "a.ts"], "--related requires --native"),
-            (["--blood", "--fail-fast"], "--fail-fast requires --native"),
             (["--native", "--last-failed", "--changed"], "cannot be combined"),
             (["--native", "--last-failed", "--related", "a.ts"], "cannot be combined"),
             *((["--native", flag, mode], "cannot be combined")

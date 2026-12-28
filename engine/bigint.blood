@@ -82,9 +82,121 @@ fn Machine.bigint_unary(mut vm: Machine, op: str, value: Value, line: u64) -> Va
     vm.bigint_result(result, line)?
 }
 
+priv fn bigint_from_int_f64(v: f64) -> std.bigint.BigInt {
+    if v == 0.0 { return std.bigint.BigInt.zero() }
+    let bits = v.to_bits()
+    let neg = (bits >> 63) != 0
+    let exp = ((bits >> 52) & 0x7ff).to_i64() - 1023
+    if exp < 0 { return std.bigint.BigInt.zero() }
+    let mant = (bits & 0xfffffffffffffu64) | (1u64 << 52)
+    let mag = if exp >= 52 {
+        (std.bigint.BigInt.parse("$mant") ?? std.bigint.BigInt.zero()).shl((exp - 52).to_u64())
+    } else {
+        let shifted = mant >> (52 - exp).to_u64()
+        std.bigint.BigInt.parse("$shifted") ?? std.bigint.BigInt.zero()
+    }
+    if neg { mag.neg() } else { mag }
+}
+
+priv fn Machine.parse_bigint_string(mut vm: Machine, text: str, line: u64) -> Option<std.bigint.BigInt> fails { Issue } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Some(std.bigint.BigInt.zero()) }
+    if trimmed.len() > MAX_BIGINT_BITS / 3 + 4 { fail bigint_limit(line) }
+    vm.spend_steps(trimmed.len(), line)?
+    if trimmed.len() >= 2 && trimmed.byte(0) == '0' && (trimmed.byte(1) is 'x' | 'X' | 'o' | 'O' | 'b' | 'B') {
+        let radix: u32 = match trimmed.byte(1) { 'x' | 'X' => 16, 'o' | 'O' => 8, _ => 2 }
+        let digits = trimmed[2..trimmed.len()]
+        if digits.is_empty() { return .None }
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            let ok = match radix {
+                2 => b == '0' || b == '1',
+                8 => b >= '0' && b <= '7',
+                _ => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F'),
+            }
+            if !ok { return .None }
+        }
+        let parsed = std.bigint.BigInt.parse_radix(digits, radix) ?? return .None
+        if parsed.bit_len() > MAX_BIGINT_BITS { fail bigint_limit(line) }
+        return .Some(parsed)
+    }
+    let start = if trimmed.byte(0) is '+' | '-' { 1u64 } else { 0u64 }
+    if start >= trimmed.len() { return .None }
+    for i in start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let digits = if trimmed.byte(0) == '+' { trimmed[1..trimmed.len()].clone() } else { trimmed.clone() }
+    let parsed = std.bigint.BigInt.parse(digits) ?? return .None
+    if parsed.bit_len() > MAX_BIGINT_BITS { fail bigint_limit(line) }
+    .Some(parsed)
+}
+
+fn Machine.bigint_loose_equal(mut vm: Machine, a: Value, b: Value, line: u64) -> bool fails { Issue } {
+    let big = if a.kind == Kind.BigInt { a } else { b }
+    let other = if a.kind == Kind.BigInt { b } else { a }
+    if other.kind == Kind.Symbol { return false }
+    if other.kind == Kind.Number {
+        if !other.number.is_finite() || other.number != other.number.trunc() { return false }
+        let x = vm.bigint_operand(big, line)?
+        let y = bigint_from_int_f64(other.number)
+        return x == y
+    }
+    if other.kind == Kind.Boolean {
+        let x = vm.bigint_operand(big, line)?
+        let y = if other.truth() { std.bigint.BigInt.one() } else { std.bigint.BigInt.zero() }
+        return x == y
+    }
+    if other.kind == Kind.String {
+        let .Some(y) = vm.parse_bigint_string(other.text, line)? else { return false }
+        let x = vm.bigint_operand(big, line)?
+        return x == y
+    }
+    fail Issue { line, message: "Unsupported loose object comparison" }
+}
+
+priv fn Machine.bigint_compare_mixed(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Value fails { Issue } {
+    let left_big = a.kind == Kind.BigInt
+    let big = if left_big { a } else { b }
+    let other = if left_big { b } else { a }
+    let eff = if left_big { op } else {
+        match op { "<" => ">", ">" => "<", "<=" => ">=", _ => "<=" }
+    }
+    if other.kind == Kind.Undefined { return boolean(false) }
+    if other.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a number")? }
+    let x = vm.bigint_operand(big, line)?
+    if other.kind == Kind.Null {
+        let y = std.bigint.BigInt.zero()
+        return boolean(match eff { "<" => x < y, ">" => x > y, "<=" => x <= y, _ => x >= y })
+    }
+    if other.kind == Kind.Boolean {
+        let y = if other.truth() { std.bigint.BigInt.one() } else { std.bigint.BigInt.zero() }
+        return boolean(match eff { "<" => x < y, ">" => x > y, "<=" => x <= y, _ => x >= y })
+    }
+    if other.kind is .Number | .Date {
+        let n = if other.kind == Kind.Date { vm.date_now(other) } else { other.number }
+        if n.is_nan() { return boolean(false) }
+        if !n.is_finite() {
+            let pos = n > 0.0
+            return boolean(match eff { "<" | "<=" => pos, _ => !pos })
+        }
+        let fl = n.floor()
+        let y = bigint_from_int_f64(fl)
+        if n == fl {
+            return boolean(match eff { "<" => x < y, ">" => x > y, "<=" => x <= y, _ => x >= y })
+        }
+        return boolean(match eff { "<" | "<=" => x <= y, _ => x > y })
+    }
+    if other.kind == Kind.String {
+        let .Some(y) = vm.parse_bigint_string(other.text, line)? else { return boolean(false) }
+        return boolean(match eff { "<" => x < y, ">" => x > y, "<=" => x <= y, _ => x >= y })
+    }
+    fail Issue { line, message: "Unsupported mixed BigInt comparison" }
+}
+
 fn Machine.bigint_binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Value fails { Issue } {
     if a.kind != b.kind {
-        if op is "<" | ">" | "<=" | ">=" { fail Issue { line, message: "Unsupported mixed BigInt comparison" } }
+        if op is "<" | ">" | "<=" | ">=" { return vm.bigint_compare_mixed(op, a, b, line)? }
         fail vm.node_error(line, "", "Cannot mix BigInt and other types, use explicit conversions")?
     }
     if op == ">>>" { fail vm.node_error(line, "", "BigInts have no unsigned right shift")? }

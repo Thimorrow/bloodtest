@@ -1,0 +1,628 @@
+namespace bloodjs
+
+// Segmenters, Segments and their iterators keep their state in the hidden
+// items of a heap record, which ordinary property enumeration never visits.
+//   Intl.Segmenter        [locale, granularity]
+//   Intl.Segments         [input, granularity, byte offset, UTF-16 index]
+//   Intl.SegmentIterator  the same, cleared once it reports completion
+// Offsets always sit on a segment boundary. Every rule below looks back no
+// further than that boundary, so a scan can resume from any stored offset.
+
+// Languages with ICU 78 data. Other valid tags use the default locale.
+const SEGMENTER_LANGUAGES: str = " af ak am ar as az ba be bg bm bn bo br bs ca ce cs cv cy da de dz ee el en eo es et eu fa ff fi fo fr fy ga gd gl gu gv ha he hi hr hu hy ia id ie ig ii is it ja jv ka ki kk kl km kn ko ks ku kw ky lb lg ln lo lt lu lv mg mi mk ml mn mr ms mt my nb nd ne nl nn no oc om or os pa pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl sn so sq sr st su sv sw ta te tg th ti tk tn to tr tt ug uk ur uz vi wo xh yi yo za zh zu ast ceb chr ckb dsb fil fur gsw haw hsb kab kok ksh lij mai mni nds nqo pcm sat scn smn syr szl vec yrl yue "
+
+// Return the canonical language, script and region of a well-formed tag.
+// Variants and extensions are validated, but do not affect segmentation.
+priv fn segmenter_tag(tag: str) -> Option<str> {
+    if tag.len() > 256 { return .None }
+    let out = ""
+    // 0 language, 1 script, 2 region, 3 variant, 4 extension, 5 private use
+    let stage = 0u64
+    let pending = false
+    let seen: Vec<str> = []
+    for raw in std.text.ascii_lower_str(tag).split("-") {
+        let part = raw.clone()
+        let n = part.len()
+        if n == 0 || n > 8 { return .None }
+        let letters = true
+        let digits = true
+        for i in 0..n {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) { return .None }
+            if std.text.is_ascii_digit(b) { letters = false } else { digits = false }
+        }
+        if stage == 0 {
+            if !letters || n == 1 || n == 4 { return .None }
+            out = match part { "iw" => "he", "in" => "id", "ji" => "yi", "jw" => "jv", "mo" => "ro", "tl" => "fil", "cmn" => "zh", _ => part }
+            stage = 1
+            continue
+        }
+        if stage == 5 { pending = false; continue }
+        if n == 1 {
+            if pending || seen.contains(part) { return .None }
+            stage = if part == "x" { 5 } else { 4 }
+            pending = true
+            seen.push(part)
+            continue
+        }
+        if stage == 4 { pending = false; continue }
+        if stage == 1 && n == 4 && letters {
+            let upper = std.text.ascii_upper_str(part)
+            out.push("-")
+            out.push(upper[0..1])
+            out.push(part[1..4])
+            stage = 2
+        } else if stage <= 2 && ((n == 2 && letters) || (n == 3 && digits)) {
+            out.push("-${std.text.ascii_upper_str(part)}")
+            stage = 3
+        } else if n >= 5 || (n == 4 && std.text.is_ascii_digit(part.byte(0))) {
+            if seen.contains(part) { return .None }
+            seen.push(part)
+            stage = 3
+        } else { return .None }
+    }
+    if pending { return .None }
+    .Some(out)
+}
+
+priv fn segmenter_supports(tag: str) -> bool {
+    let language = tag.split("-")[0]
+    SEGMENTER_LANGUAGES.contains(" $language ")
+}
+
+// CanonicalizeLocaleList followed by a lookup of each requested locale.
+priv fn Machine.segmenter_locales(mut vm: Machine, p: Program, input: Value, line: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if input.kind == Kind.Undefined { return [] }
+    if input.kind == Kind.Null { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
+    let tags: Vec<Value> = []
+    if input.kind == Kind.String { tags.push(input.clone()) }
+    else if input.kind is .Array | .Object | .Proxy {
+        let count = vm.array_like_length(p, input, line)?
+        vm.charge(std.num.min(count, vm.bytes) * 64, line)?
+        for i in 0..count {
+            vm.tick(line)?
+            if input.kind == Kind.Array && i < vm.heap[input.index].items.len() && vm.heap[input.index].items[i].hole() { continue }
+            tags.push(vm.read_member(p, input, "$i", line)?)
+        }
+    }
+    let out: Vec<str> = []
+    for value in tags {
+        if value.kind != Kind.String && !value.object_like() {
+            fail vm.node_error(line, "", "Language ID should be string or object.")?
+        }
+        let text = vm.segmenter_text(p, value, line)?
+        vm.spend_steps(std.num.min(text.len(), 256), line)?
+        let tag = segmenter_tag(text) ?? fail vm.node_error(line, "", "Incorrect locale information provided", "RangeError")?
+        if segmenter_supports(tag) && !out.contains(tag) { out.push(tag) }
+    }
+    out
+}
+
+priv fn Machine.segmenter_text(mut vm: Machine, p: Program, value: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+    vm.charge(value.text.len(), line)?
+    vm.string_value(p, value, line)?.text
+}
+
+priv fn Machine.segmenter_option(mut vm: Machine, p: Program, options: Value, key: str, allowed: Vec<str>, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if options.kind == Kind.Undefined { return allowed[0].clone() }
+    let value = vm.read_member(p, options, key, line)?
+    if value.kind == Kind.Undefined { return allowed[0].clone() }
+    let text = vm.segmenter_text(p, value, line)?
+    if !allowed.contains(text) {
+        fail vm.node_error(line, "", "Value $text out of range for Intl.Segmenter options property $key", "RangeError")?
+    }
+    text
+}
+
+fn Machine.new_segmenter(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let locales = vm.segmenter_locales(p, if args.is_empty() { Value {} } else { args[0].clone() }, line)?
+    let options = if args.len() > 1 { args[1].clone() } else { Value {} }
+    if options.kind != Kind.Undefined && !options.object_like() { fail vm.node_error(line, "", "Intl.Segmenter options must be an object")? }
+    let _ = vm.segmenter_option(p, options, "localeMatcher", ["best fit", "lookup"], line)?
+    let granularity = vm.segmenter_option(p, options, "granularity", ["grapheme", "word", "sentence"], line)?
+    let locale = if locales.is_empty() { "en-US" } else { locales[0].clone() }
+    let result = vm.record(Kind.Object, Record { items: [string(locale), string(granularity)] }, line)?
+    result.text = "Intl.Segmenter"
+    result
+}
+
+priv fn segmenter_method(name: str) -> Value { builtin("Intl.Segmenter.$name") }
+
+// Properties of the constructor, its prototype and the method functions.
+fn segmenter_static(name: str, key: str) -> Option<Value> {
+    if name == "Intl.Segmenter.prototype" {
+        if key == "constructor" { return .Some(builtin("Intl.Segmenter")) }
+        if key is "segment" | "resolvedOptions" { return .Some(segmenter_method(key)) }
+        return .None
+    }
+    if name == "Intl.Segmenter" {
+        if key == "supportedLocalesOf" { return .Some(segmenter_method(key)) }
+        if key == "prototype" { return .Some(builtin("Intl.Segmenter.prototype")) }
+    }
+    let (label, arity): (str, f64) = match name {
+        "Intl.Segmenter" => ("Segmenter", 0.0),
+        "Intl.Segmenter.segment" => ("segment", 1.0),
+        "Intl.Segmenter.resolvedOptions" => ("resolvedOptions", 0.0),
+        "Intl.Segmenter.supportedLocalesOf" => ("supportedLocalesOf", 1.0),
+        "Intl.Segments.containing" => ("containing", 1.0),
+        "Intl.Segments.iterator" => ("[Symbol.iterator]", 0.0),
+        _ => return .None,
+    }
+    if key == "name" { return .Some(string(label)) }
+    if key == "length" { return .Some(number(arity)) }
+    .None
+}
+
+fn segmenter_member(base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if base.text == "Intl.Segmenter" {
+        if segmenter_static("Intl.Segmenter.prototype", key) is .Some(found) { return found }
+    } else {
+        if key == "constructor" { return builtin("Object") }
+        if key == "containing" { return builtin("Intl.Segments.containing") }
+        if key == iterator_symbol().property_key(line)? { return builtin("Intl.Segments.iterator") }
+    }
+    object_proto_method_value(key) ?? Value {}
+}
+
+fn Machine.segmenter_call(mut vm: Machine, p: Program, name: str, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "Intl.Segmenter" { fail vm.node_error(line, "", "Constructor Intl.Segmenter requires 'new'")? }
+    let first = if args.is_empty() { Value {} } else { args[0].clone() }
+    if name == "Intl.Segmenter.supportedLocalesOf" {
+        let locales = vm.segmenter_locales(p, first, line)?
+        let options = if args.len() > 1 { args[1].clone() } else { Value {} }
+        if options.kind == Kind.Null { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
+        if options.object_like() { let _ = vm.segmenter_option(p, options, "localeMatcher", ["best fit", "lookup"], line)? }
+        let items: Vec<Value> = []
+        for locale in locales { items.push(string(locale)) }
+        return vm.record(Kind.Array, Record { items }, line)?
+    }
+    let owner = if name.starts_with("Intl.Segments.") { "Intl.Segments" } else { "Intl.Segmenter" }
+    if receiver.kind != Kind.Object || receiver.text != owner {
+        fail vm.node_error(line, "", "Method $name called on incompatible receiver")?
+    }
+    let index = receiver.index
+    match name {
+        "Intl.Segmenter.resolvedOptions" => {
+            let data = Record { ordinary: true }
+            data.append_field("locale", vm.heap[index].items[0].clone())
+            data.append_field("granularity", vm.heap[index].items[1].clone())
+            vm.record(Kind.Object, move data, line)?
+        },
+        "Intl.Segmenter.segment" => {
+            let text = vm.segmenter_text(p, first, line)?
+            vm.charge(text.len(), line)?
+            let mode = vm.heap[index].items[1].clone()
+            let result = vm.record(Kind.Object, Record { items: [string(text), mode, number(0.0), number(0.0)] }, line)?
+            result.text = "Intl.Segments"
+            result
+        },
+        "Intl.Segments.iterator" => vm.segments_iterator(receiver, line)?,
+        "Intl.Segments.containing" => {
+            let n = vm.typed_number(vm.numeric_primitive(p, first, line)?, line)?.trunc()
+            vm.segment_containing(index, if n.is_nan() { 0.0 } else { n }, line)?
+        },
+        _ => fail Issue { line, message: "Unsupported Intl.Segmenter method" },
+    }
+}
+
+fn Machine.segments_iterator(mut vm: Machine, segments: Value, line: u64) -> Value fails { Issue } {
+    vm.charge(vm.heap[segments.index].items[0].text.len(), line)?
+    let items: Vec<Value> = [vm.heap[segments.index].items[0].clone(), vm.heap[segments.index].items[1].clone(), number(0.0), number(0.0)]
+    let result = vm.record(Kind.Iterator, Record { items }, line)?
+    result.text = "Intl.SegmentIterator"
+    result
+}
+
+fn Machine.segments_next(mut vm: Machine, index: u64, line: u64) -> Option<Value> fails { Issue } {
+    let at = vm.heap[index].items[2].number.to_u64()
+    let unit = vm.heap[index].items[3].number.to_u64()
+    if at >= vm.heap[index].items[0].text.len() {
+        vm.heap[index].items.clear()
+        return .None
+    }
+    let span = segment_span(vm.heap[index].items[0].text, at, vm.heap[index].items[1].text)
+    vm.spend_steps(span.work(at), line)?
+    let result = vm.segment_data(index, at, unit, span, line)?
+    vm.heap[index].items[2] = number(span.end.to_f64())
+    vm.heap[index].items[3] = number((unit + span.units).to_f64())
+    .Some(result)
+}
+
+// Ascending queries continue from the previous answer instead of the start.
+priv fn Machine.segment_containing(mut vm: Machine, index: u64, target: f64, line: u64) -> Value fails { Issue } {
+    let size = vm.heap[index].items[0].text.len()
+    // UTF-16 never uses more code units than UTF-8 uses bytes.
+    if target < 0.0 || target >= size.to_f64() { return Value {} }
+    let goal = target.to_u64()
+    let resume = vm.heap[index].items[3].number <= target
+    let at = if resume { vm.heap[index].items[2].number.to_u64() } else { 0u64 }
+    let unit = if resume { vm.heap[index].items[3].number.to_u64() } else { 0u64 }
+    while at < size {
+        let span = segment_span(vm.heap[index].items[0].text, at, vm.heap[index].items[1].text)
+        vm.spend_steps(span.work(at), line)?
+        if goal < unit + span.units {
+            vm.heap[index].items[2] = number(at.to_f64())
+            vm.heap[index].items[3] = number(unit.to_f64())
+            return vm.segment_data(index, at, unit, span, line)?
+        }
+        at = span.end
+        unit += span.units
+    }
+    Value {}
+}
+
+// Each result owns its input, so charge the copy: exhausting a very long
+// string reaches the allocation limit instead of the memory of the host.
+priv fn Machine.segment_data(mut vm: Machine, index: u64, at: u64, unit: u64, span: SegmentSpan, line: u64) -> Value fails { Issue } {
+    vm.charge(vm.heap[index].items[0].text.len() + span.end - at, line)?
+    let data = Record { ordinary: true, properties: Vec.with_capacity<Property>(4) }
+    data.append_field("segment", string(vm.heap[index].items[0].text[at..span.end].clone()))
+    data.append_field("index", number(unit.to_f64()))
+    data.append_field("input", vm.heap[index].items[0].clone())
+    if vm.heap[index].items[1].text == "word" { data.append_field("isWordLike", boolean(span.word)) }
+    vm.record(Kind.Object, move data, line)?
+}
+
+// The exclusive byte end and the UTF-16 length of one segment. A lookahead
+// may read past its end, so callers pay for bytes up to the furthest read.
+@derive(Copy)
+struct SegmentSpan { end: u64, units: u64, word: bool = false, read: u64 = 0 }
+
+priv fn SegmentSpan.work(span: SegmentSpan, at: u64) -> u64 { std.num.max(span.end, span.read) - at }
+
+priv fn segment_span(s: str, at: u64, mode: str) -> SegmentSpan {
+    match mode {
+        "word" => word_span(s, at),
+        "sentence" => sentence_span(s, at),
+        _ => grapheme_span(s, at),
+    }
+}
+
+priv fn code_units(ch: u32) -> u64 { if ch > 0xffff { 2 } else { 1 } }
+
+// UAX #29 extended grapheme clusters, GB1 to GB999.
+priv fn grapheme_span(s: str, at: u64) -> SegmentSpan {
+    let size = s.len()
+    if s.byte(at) < 128 && (at + 1 == size || s.byte(at + 1) < 128) {
+        let pair = at + 1 < size && s.byte(at) == '\r' && s.byte(at + 1) == '\n'
+        return if pair { SegmentSpan { end: at + 2, units: 2 } } else { SegmentSpan { end: at + 1, units: 1 } }
+    }
+    let (first, width) = js_character(s, at)
+    let end = at + width
+    let units = code_units(first)
+    let value = unicode_grapheme_break(first)
+    let prev = value & 15
+    let odd = prev == GCB_REGIONAL_INDICATOR
+    let consonant = (value >> 4) == INCB_CONSONANT
+    let linked = false
+    let emoji = prev == GCB_OTHER && unicode_extended_pictographic(first)
+    let joined = false
+    while end < size && !(prev is GCB_CONTROL | GCB_LF) {
+        let (ch, step) = js_character(s, end)
+        value = unicode_grapheme_break(ch)
+        let next = value & 15
+        let conjunct = value >> 4
+        let picture = next == GCB_OTHER && unicode_extended_pictographic(ch)
+        let extends = if prev == GCB_CR { next == GCB_LF }
+            else if next is GCB_CONTROL | GCB_CR | GCB_LF { false }
+            else if next is GCB_EXTEND | GCB_ZWJ | GCB_SPACINGMARK { true }
+            else {
+                prev == GCB_PREPEND ||
+                    (prev == GCB_L && (next is GCB_L | GCB_V | GCB_LV | GCB_LVT)) ||
+                    ((prev is GCB_LV | GCB_V) && (next is GCB_V | GCB_T)) ||
+                    ((prev is GCB_LVT | GCB_T) && next == GCB_T) ||
+                    (linked && conjunct == INCB_CONSONANT) || (joined && picture) ||
+                    (odd && prev == GCB_REGIONAL_INDICATOR && next == GCB_REGIONAL_INDICATOR)
+            }
+        if !extends { break }
+        // GB9c needs a linker between two consonants, with only extenders.
+        if conjunct == INCB_CONSONANT { consonant = true; linked = false }
+        else if conjunct == INCB_LINKER { linked = consonant }
+        else if conjunct != INCB_EXTEND { consonant = false; linked = false }
+        // GB11 needs ZWJ as the last character after a pictograph's extenders.
+        joined = emoji && next == GCB_ZWJ
+        emoji = picture || (emoji && next == GCB_EXTEND)
+        odd = next == GCB_REGIONAL_INDICATOR && !odd
+        prev = next
+        end += step
+        units += code_units(ch)
+    }
+    SegmentSpan { end, units }
+}
+
+// Word and sentence classes derive from the general category and binary
+// property tables. The listed code points are where UAX #29 departs from
+// them. Scripts that need a dictionary have no such data here: ideographs
+// and Hiragana split per character, and Thai-like runs stay whole.
+const SEGMENT_FORMAT: u32 = 0x2
+const SEGMENT_TITLECASE: u32 = 0x100
+const SEGMENT_MARK: u32 = 0x1c00
+const SEGMENT_DIGIT: u32 = 0x2000
+const SEGMENT_CONNECTOR: u32 = 0x10000
+const SEGMENT_BRACKET: u32 = 0x5c0000
+const SEGMENT_SPACE: u32 = 0x20000000
+
+priv fn within(ch: u32, first: u32, last: u32) -> bool { ch >= first && ch <= last }
+
+priv fn segment_extends(ch: u32, category: u32) -> bool {
+    let value = unicode_grapheme_break(ch) & 15
+    (category & SEGMENT_MARK) != 0 || (value is GCB_EXTEND | GCB_ZWJ | GCB_SPACINGMARK)
+}
+
+// Format characters that number signs, dates and verses are written with.
+priv fn prefixed_number(ch: u32) -> bool {
+    within(ch, 0x600, 0x605) || (ch is 0x6dd | 0x890 | 0x891 | 0x8e2 | 0x110bd | 0x110cd | 0x66b | 0x19da)
+}
+
+@derive(Copy, std.Eq)
+priv enum WordClass { Other, Newline, Extend, Space, Letter, Hebrew, Katakana, Ideograph, Numeric, Connector, MidLetter, MidNum, MidBoth, Apostrophe, Quote, Regional }
+
+priv fn WordClass.letter(class: WordClass) -> bool { class is .Letter | .Hebrew }
+priv fn WordClass.mid_letter(class: WordClass) -> bool { class is .MidLetter | .MidBoth | .Apostrophe }
+priv fn WordClass.mid_number(class: WordClass) -> bool { class is .MidNum | .MidBoth | .Apostrophe }
+priv fn WordClass.word(class: WordClass) -> bool { class is .Letter | .Hebrew | .Katakana | .Ideograph | .Numeric }
+
+priv fn word_class(ch: u32) -> WordClass {
+    if ch < 128 {
+        if within(ch | 32, 'a', 'z') { return .Letter }
+        if within(ch, '0', '9') { return .Numeric }
+    }
+    match ch {
+        ' ' => return .Space,
+        0xa | 0xb | 0xc | 0xd | 0x85 | 0x2028 | 0x2029 => return .Newline,
+        '\'' => return .Apostrophe,
+        '"' => return .Quote,
+        '.' | 0x2018 | 0x2019 | 0x2024 | 0xfe52 | 0xff07 | 0xff0e => return .MidBoth,
+        ':' | 0xb7 | 0x387 | 0x55f | 0x5f4 | 0x2027 | 0xfe13 | 0xfe55 | 0xff1a => return .MidLetter,
+        ',' | ';' | 0x37e | 0x589 | 0x60c | 0x60d | 0x66c | 0x7f8 | 0x2044 | 0xfe50 | 0xfe54 | 0xff0c | 0xff1b => return .MidNum,
+        '_' | 0x202f => return .Connector,
+        0xa0 | 0x2007 | 0x200b => return .Other,
+        0xb8 | 0x2ed | 0x55a | 0x55b | 0x55c | 0x55e | 0x58a | 0x5f3 | 0x70f | 0xa720 | 0xa721 | 0xa789 | 0xa78a | 0xab5b => return .Letter,
+        _ => {},
+    }
+    if ch < 128 { return .Other }
+    if within(ch, 0x1f1e6, 0x1f1ff) { return .Regional }
+    if prefixed_number(ch) { return .Numeric }
+    let category = unicode_categories(ch, false)
+    if (category & SEGMENT_FORMAT) != 0 || segment_extends(ch, category) { return .Extend }
+    if (category & SEGMENT_DIGIT) != 0 { return .Numeric }
+    if (category & SEGMENT_CONNECTOR) != 0 { return .Connector }
+    if (category & SEGMENT_SPACE) != 0 { return .Space }
+    if within(ch, 0x3031, 0x3035) || (ch is 0x309b | 0x309c | 0x30a0) || within(ch, 0x32d0, 0x32fe) || within(ch, 0x3300, 0x3357) { return .Katakana }
+    if within(ch, 0x2c2, 0x2df) || within(ch, 0x2e5, 0x2ff) || within(ch, 0xa708, 0xa716) {
+        // Modifier symbols, apart from the few that UAX #29 leaves out.
+        return if within(ch, 0x2d8, 0x2dd) { .Other } else { .Letter }
+    }
+    if !unicode_alphabetic(ch) { return .Other }
+    if within(ch, 0x5d0, 0x5f2) || within(ch, 0xfb1d, 0xfb4f) { return .Hebrew }
+    if within(ch, 0x30a1, 0x30ff) || within(ch, 0x31f0, 0x31ff) || within(ch, 0xff66, 0xff9d) || within(ch, 0x1aff0, 0x1b000) ||
+        within(ch, 0x1b120, 0x1b122) || ch == 0x1b155 || within(ch, 0x1b164, 0x1b167) { return .Katakana }
+    if (ch is 0x3006 | 0x3007) || within(ch, 0x3021, 0x3029) || within(ch, 0x3038, 0x303a) || within(ch, 0x3041, 0x309f) || within(ch, 0x3400, 0x4dbf) ||
+        within(ch, 0x4e00, 0x9fff) || within(ch, 0xf900, 0xfaff) || within(ch, 0x16ff2, 0x16ff6) || within(ch, 0x17000, 0x1b2fb) || within(ch, 0x20000, 0x3fffd) { return .Ideograph }
+    .Letter
+}
+
+// WB4 looks past extenders to find the character that a rule applies to.
+priv fn following_word_class(s: str, from: u64, mut read: u64) -> WordClass {
+    let at = from
+    while at < s.len() {
+        let (ch, width) = js_character(s, at)
+        let class = word_class(ch)
+        at += width
+        read = std.num.max(read, at)
+        if class != WordClass.Extend { return class }
+    }
+    .Other
+}
+
+// UAX #29 word boundaries, WB1 to WB999.
+priv fn word_span(s: str, at: u64) -> SegmentSpan {
+    let size = s.len()
+    let (last, width) = js_character(s, at)
+    let end = at + width
+    let units = code_units(last)
+    let prev = word_class(last)
+    let before = WordClass.Other
+    let word = prev.word()
+    let odd = prev == WordClass.Regional
+    let read = end
+    if prev == WordClass.Newline {
+        let pair = last == '\r' && end < size && s.byte(end) == '\n'
+        return if pair { SegmentSpan { end: end + 1, units: 2 } } else { SegmentSpan { end, units } }
+    }
+    let spaces = prev == WordClass.Space
+    while end < size {
+        let (ch, step) = js_character(s, end)
+        let next = word_class(ch)
+        if next == WordClass.Newline { break }
+        let extender = next == WordClass.Extend
+        let extends = extender || (last == 0x200d && unicode_extended_pictographic(ch)) || (spaces && next == WordClass.Space) ||
+            match prev {
+                .Letter | .Hebrew => next.letter() || (next is .Numeric | .Connector) ||
+                    (prev == WordClass.Hebrew && next == WordClass.Apostrophe) ||
+                    (next.mid_letter() && following_word_class(s, end + step, mut read).letter()) ||
+                    (prev == WordClass.Hebrew && next == WordClass.Quote && following_word_class(s, end + step, mut read) == WordClass.Hebrew),
+                .Numeric => next.letter() || (next is .Numeric | .Connector) ||
+                    (next.mid_number() && following_word_class(s, end + step, mut read) == WordClass.Numeric),
+                .Katakana => next is .Katakana | .Connector,
+                .Connector => next.letter() || (next is .Numeric | .Katakana | .Connector),
+                .Regional => odd && next == WordClass.Regional,
+                .MidLetter | .MidNum | .MidBoth | .Apostrophe | .Quote =>
+                    (before.letter() && prev.mid_letter() && next.letter()) ||
+                    (before == WordClass.Hebrew && prev == WordClass.Quote && next == WordClass.Hebrew) ||
+                    (before == WordClass.Numeric && prev.mid_number() && next == WordClass.Numeric),
+                _ => false,
+            }
+        if !extends { break }
+        spaces = next == WordClass.Space
+        if !extender {
+            // Like ICU, count a run of connectors as a word, but not a lone one.
+            word = word || next.word() || (prev == WordClass.Connector && next == WordClass.Connector)
+            before = prev
+            prev = next
+            odd = next == WordClass.Regional && !odd
+        }
+        last = ch
+        end += step
+        units += code_units(ch)
+    }
+    SegmentSpan { end, units, word, read }
+}
+
+@derive(Copy, std.Eq)
+priv enum SentenceClass { Other, Separator, Extend, Space, Lower, Upper, Letter, Numeric, Period, Terminal, Close, Continue }
+
+priv fn sentence_terminal(ch: u32) -> bool {
+    (ch is '!' | '?' | 0x589 | 0x61d | 0x61e | 0x61f | 0x6d4 | 0x7f9 | 0x837 | 0x839 | 0x83d | 0x83e | 0x964 | 0x965 | 0x104a | 0x104b |
+        0x1362 | 0x1367 | 0x1368 | 0x166e | 0x1735 | 0x1736 | 0x17d4 | 0x17d5 | 0x1803 | 0x1809 | 0x1944 | 0x1945 | 0x203c | 0x203d |
+        0x2e2e | 0x2e3c | 0x2e53 | 0x2e54 | 0x3002 | 0xa4ff | 0xa60e | 0xa60f | 0xa6f3 | 0xa6f7 | 0xa876 | 0xa877 | 0xa8ce | 0xa8cf |
+        0xa92f | 0xa9c8 | 0xa9c9 | 0xaaf0 | 0xaaf1 | 0xabeb | 0xfe12 | 0xfe15 | 0xfe16 | 0xfe56 | 0xfe57 | 0xff01 | 0xff1f | 0xff61) ||
+        within(ch, 0x700, 0x702) || within(ch, 0x1aa8, 0x1aab) || within(ch, 0x2047, 0x2049) || within(ch, 0x2cf9, 0x2cfb) || within(ch, 0xaa5d, 0xaa5f)
+}
+
+priv fn sentence_class(ch: u32) -> SentenceClass {
+    if ch < 128 {
+        if within(ch, 'a', 'z') { return .Lower }
+        if within(ch, 'A', 'Z') { return .Upper }
+        if within(ch, '0', '9') { return .Numeric }
+    }
+    match ch {
+        ' ' | 0x9 | 0xb | 0xc => return .Space,
+        0xa | 0xd | 0x85 | 0x2028 | 0x2029 => return .Separator,
+        '.' | 0x2024 | 0xfe52 | 0xff0e => return .Period,
+        ',' | '-' | ':' | ';' | 0x37e | 0x55d | 0x60c | 0x60d | 0x7f8 | 0x1802 | 0x1808 | 0x2013 | 0x2014 | 0x3001 | 0xfe10 | 0xfe11 | 0xfe13 | 0xfe14 |
+            0xfe31 | 0xfe32 | 0xfe50 | 0xfe51 | 0xfe54 | 0xfe55 | 0xfe58 | 0xfe63 | 0xff0c | 0xff0d | 0xff1a | 0xff1b | 0xff64 => return .Continue,
+        '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | 0x2e00 | 0x2e01 | 0x2e06 | 0x2e07 | 0x2e08 | 0x2e0b => return .Close,
+        0x5f3 => return .Letter,
+        _ => {},
+    }
+    if sentence_terminal(ch) { return .Terminal }
+    if ch < 128 { return .Other }
+    if within(ch, 0x275b, 0x2760) || within(ch, 0x1f676, 0x1f678) { return .Close }
+    if prefixed_number(ch) || ch == 0x66c { return .Numeric }
+    let category = unicode_categories(ch, false)
+    if (category & SEGMENT_FORMAT) != 0 || segment_extends(ch, category) { return .Extend }
+    if (category & SEGMENT_DIGIT) != 0 { return .Numeric }
+    if (category & SEGMENT_SPACE) != 0 { return .Space }
+    if (category & SEGMENT_BRACKET) != 0 { return .Close }
+    // Georgian has case mappings, but does not capitalize sentences.
+    if within(ch, 0x10d0, 0x10ff) || within(ch, 0x1c90, 0x1cbf) { return if unicode_alphabetic(ch) { .Letter } else { .Other } }
+    if unicode_lowercase(ch) { return .Lower }
+    if unicode_uppercase(ch) || (category & SEGMENT_TITLECASE) != 0 { return .Upper }
+    if unicode_alphabetic(ch) { .Letter } else { .Other }
+}
+
+// SB8: a period does not end a sentence that goes on in lowercase.
+priv fn continues_lowercase(s: str, from: u64, mut read: u64) -> bool {
+    let at = from
+    while at < s.len() {
+        let (ch, width) = js_character(s, at)
+        let class = sentence_class(ch)
+        at += width
+        read = at
+        if class is .Lower | .Upper | .Letter | .Separator | .Period | .Terminal { return class == SentenceClass.Lower }
+    }
+    false
+}
+
+// UAX #29 sentence boundaries, SB1 to SB998.
+priv fn sentence_span(s: str, at: u64) -> SegmentSpan {
+    let size = s.len()
+    let end = at
+    let units = 0u64
+    let prev = SentenceClass.Other
+    // The pending terminator, and whether closers or spaces followed it.
+    let term = SentenceClass.Other
+    let closed = false
+    let spaced = false
+    let cased = false
+    // One lookahead answers SB8 for every closer and space after a period.
+    let lowercase = false
+    let read = at
+    while end < size {
+        let (ch, step) = js_character(s, end)
+        let next = sentence_class(ch)
+        if prev == SentenceClass.Separator { break }
+        if next == SentenceClass.Extend && end != at {
+            end += step
+            units += code_units(ch)
+            continue
+        }
+        let ended = term != SentenceClass.Other
+        if ended {
+            let period = term == SentenceClass.Period
+            let direct = period && !closed && !spaced
+            let extends = (direct && (next == SentenceClass.Numeric || (cased && next == SentenceClass.Upper))) ||
+                (period && lowercase) || (next is .Continue | .Period | .Terminal | .Space | .Separator) ||
+                (!spaced && next == SentenceClass.Close)
+            if !extends { break }
+        }
+        if next is .Period | .Terminal {
+            term = next
+            closed = false
+            spaced = false
+            cased = prev is .Upper | .Lower
+            lowercase = next == SentenceClass.Period && continues_lowercase(s, end + step, mut read)
+        } else if ended {
+            if next == SentenceClass.Space { spaced = true }
+            else if next == SentenceClass.Close && !spaced { closed = true }
+            else { term = .Other }
+        }
+        prev = next
+        end += step
+        units += code_units(ch)
+        if ch == '\r' && end < size && s.byte(end) == '\n' {
+            end += 1
+            units += 1
+        }
+    }
+    SegmentSpan { end, units, read }
+}
+
+priv fn segment_texts(s: str, mode: str) -> str {
+    let parts: Vec<str> = []
+    let at = 0u64
+    while at < s.len() {
+        let span = segment_span(s, at, mode)
+        assert js_length(s[at..span.end]) == span.units
+        parts.push(s[at..span.end].clone())
+        at = span.end
+    }
+    std.text.join(parts, "|")
+}
+
+test "grapheme clusters follow every UAX 29 rule" {
+    assert segment_texts("", "grapheme") == ""
+    assert segment_texts("ab\r\n\n\r", "grapheme") == "a|b|\r\n|\n|\r"
+    assert segment_texts("e\u{301}x\n\u{301}", "grapheme") == "e\u{301}|x|\n|\u{301}"
+    assert segment_texts("\u{1100}\u{1161}\u{11a8}\u{ac00}\u{11a8}\u{ac01}\u{1161}", "grapheme") == "\u{1100}\u{1161}\u{11a8}|\u{ac00}\u{11a8}|\u{ac01}|\u{1161}"
+    assert segment_texts("\u{600}a\u{903}b", "grapheme") == "\u{600}a\u{903}|b"
+    assert segment_texts("\u{915}\u{94d}\u{200d}\u{937}\u{915}\u{937}", "grapheme") == "\u{915}\u{94d}\u{200d}\u{937}|\u{915}|\u{937}"
+    assert segment_texts("👩🏽\u{200d}💻👩\u{200d}\u{200d}💻a\u{200d}💻", "grapheme") == "👩🏽\u{200d}💻|👩\u{200d}\u{200d}|💻|a\u{200d}|💻"
+    assert segment_texts("🇺🇸🇩🇪🇫a", "grapheme") == "🇺🇸|🇩🇪|🇫|a"
+}
+
+test "word and sentence segments cover common text" {
+    assert SEGMENT_FORMAT == category_mask("Cf") && SEGMENT_TITLECASE == category_mask("Lt") && SEGMENT_MARK == category_mask("M")
+    assert SEGMENT_DIGIT == category_mask("Nd") && SEGMENT_CONNECTOR == category_mask("Pc") && SEGMENT_SPACE == category_mask("Zs")
+    assert SEGMENT_BRACKET == (category_mask("Ps") | category_mask("Pe") | category_mask("Pi") | category_mask("Pf"))
+    assert segment_texts("I can't pay $3.50, ok?", "word") == "I| |can't| |pay| |$|3.50|,| |ok|?"
+    assert segment_texts("Mr. Fox (3.5 yrs.) ran.  \"Why?\" he asked.\nEnd", "sentence") == "Mr. |Fox (3.5 yrs.) ran.  |\"Why?\" |he asked.\n|End"
+    assert word_span("abc", 0).word && word_span("1", 0).word && !word_span(" a", 0).word && !word_span("_", 0).word && word_span("__", 0).word
+}
+
+test "segments account for bytes read by a lookahead" {
+    assert sentence_span("a. 11111B", 0).end == 3 && sentence_span("a. 11111B", 0).work(0) == 9
+    assert word_span("a'\u{301}\u{301}-", 0).end == 1 && word_span("a'\u{301}\u{301}-", 0).work(0) == 7
+    assert grapheme_span("ab", 0).work(0) == 1
+}
+
+test "locale tags are canonicalized and validated" {
+    assert (segmenter_tag("EN-us") ?? "") == "en-US" && (segmenter_tag("zh-hans-cn-u-nu-latn") ?? "") == "zh-Hans-CN"
+    assert (segmenter_tag("de-CH-1996") ?? "") == "de-CH" && (segmenter_tag("es-419") ?? "") == "es-419" && (segmenter_tag("en-x-a") ?? "") == "en"
+    for bad in ["", "e", "en-", "en_US", "root", "123", "en-a", "de-DE-DE", "x-private", "abcdefghi", "en-u-nu-latn-u-ca-iso8601"] {
+        assert segmenter_tag(bad).is_none()
+    }
+    assert segmenter_supports("en-US") && segmenter_supports("yue") && !segmenter_supports("xx")
+}

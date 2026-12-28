@@ -1,7 +1,7 @@
 namespace bloodjs
 
-// The standalone interpreter has no event loop. A step must be directly
-// awaited and shares the execution budget of the test that called it.
+// A step must be directly awaited. It runs to completion on the event loop
+// and shares the execution budget of the test that called it.
 struct DenoCase {
     name: str = "",
     body: Value = Value {},
@@ -24,12 +24,14 @@ struct DenoFrame {
     context: Value = Value {},
     token: u64 = 0,
     label: str = "",
+    titles: Vec<str> = [],
     returned: u64 = std.u64.MAX,
 }
 struct DenoState {
     file: DenoFile = DenoFile {},
     frame: DenoFrame = DenoFrame {},
     steps: Results = Results {},
+    step_results: Vec<CaseResult> = [],
     origin: str = "",
     host: Value = Value {},
 }
@@ -54,22 +56,7 @@ fn Machine.deno_global(mut vm: Machine, p: Program, global: u64) fails { Issue }
     let obj = vm.record(Kind.Object, move rec, 0)?
     vm.define(global, "Deno", Slot { value: obj })?
     vm.deno.origin = file_href(p.modules[p.modules.len() - 1].path)
-    // Only expose the three file events here. Code requiring other globals
-    // must continue to fail instead of observing an incomplete global object.
-    let uses = 0u64
-    let events = 0u64
-    for node in p.nodes {
-        if node.op == "id" && node.text == "globalThis" { uses += 1 }
-        if node.op == "get" && (node.text is "onload" | "onunload" | "onbeforeunload") {
-            let base = p.nodes[node.children[0]]
-            if base.op == "id" && base.text == "globalThis" { events += 1 }
-        }
-    }
-    if uses != 0 && uses == events {
-        let obj = vm.record(Kind.Object, Record {}, 0)?
-        vm.deno.host = obj.clone()
-        vm.define(global, "globalThis", Slot { value: obj })?
-    }
+    vm.deno.host = vm.read(global, "globalThis", 0)?
 }
 
 fn Machine.deno_event(mut vm: Machine, p: Program, key: str) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -80,6 +67,7 @@ fn Machine.deno_event(mut vm: Machine, p: Program, key: str) needs { std.sys.Fs,
         fail Issue { line: 0, message: "BloodJS supports only zero-argument Deno file events" }
     }
     let _ = vm.call(p, callback, [], 0, true)?
+    vm.finish_host_jobs(p)?
 }
 
 fn deno_member(name: str, key: str, line: u64) -> Value fails { Issue } {
@@ -186,7 +174,7 @@ fn Machine.deno_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         return Value {}
     }
     if name == "Deno.test.sanitizer" && args.len() == 1 && args[0].kind == Kind.Object {
-        // This interpreter cannot create timers, handles or subprocesses.
+        // This interpreter cannot create host handles or subprocesses.
         for opt in vm.heap[args[0].index].properties {
             if opt.name != "ops" && opt.name != "resources" { fail Issue { line, message: "Invalid sanitizer option '${opt.name}'" } }
         }
@@ -216,12 +204,13 @@ priv fn Machine.deno_context(mut vm: Machine, name: str, line: u64) -> Value fai
     rec.set_field("origin", string(vm.deno.origin))
     rec.set_field("step", Value { kind: Kind.Builtin, text: "Deno.step", index: token })
     let context = vm.record(Kind.Object, move rec, line)?
-    vm.deno.frame = DenoFrame { context: context.clone(), token, label }
+    let titles = current.titles.clone()
+    titles.push(name.clone())
+    vm.deno.frame = DenoFrame { context: context.clone(), token, label, titles }
     context
 }
 
-// A directly returned step or settled promise is equivalent to awaiting it
-// here. Do not extend that shortcut to an arbitrary nested function call.
+// A directly returned step is equivalent to awaiting it here. Do not extend that shortcut to an arbitrary nested function call.
 priv fn deno_returned(p: Program, callback: Value) -> u64 {
     let children = p.nodes[callback.index].children
     let body = p.nodes[children[children.len() - 1]]
@@ -237,28 +226,21 @@ priv fn deno_returned(p: Program, callback: Value) -> u64 {
         let parameter = p.nodes[children[children.len() - 2]]
         if base.op == "id" && parameter.op == "id" && base.text == parameter.text { return id }
     }
-    if prop.text is "resolve" | "reject" {
-        let base = p.nodes[prop.children[0]]
-        if base.op == "id" && base.text == "Promise" && call.children.len() <= 2 { return id }
-    }
     std.u64.MAX
 }
 
 fn Machine.deno_result(mut vm: Machine, p: Program, id: u64, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let call = p.nodes[id]
     let prop = p.nodes[call.children[0]]
-    if prop.text == "step" {
-        let target = vm.eval_node(p, call.children[0], scope)?
-        let args: Vec<Value> = []
-        for i in 1..call.children.len() { args.push(vm.eval_node(p, call.children[i], scope)?) }
-        return vm.deno_step(p, target, args, line)?
-    }
-    let base = vm.read(scope, "Promise", line)?
-    if base.kind != Kind.Builtin || base.text != "Promise" { return vm.eval_node(p, id, scope)? }
-    let value = if call.children.len() == 2 { vm.eval_node(p, call.children[1], scope)? } else { Value {} }
-    if prop.text == "reject" { fail Issue { line, message: "Rejected: ${vm.render(value)}" } }
-    if !value.primitive() { fail Issue { line, message: "Expected a primitive Promise.resolve value" } }
-    value
+    let base = vm.eval_node(p, prop.children[0], scope)?
+    let args: Vec<Value> = []
+    for i in 1..call.children.len() { args.push(vm.eval_node(p, call.children[i], scope)?) }
+    let target = vm.read_member(p, base, prop.text, line)?
+    if target.kind == Kind.Builtin && target.text == "Deno.step" { return vm.deno_step(p, target, args, line)? }
+    // Another object's step method follows the ordinary await path.
+    let value = vm.call(p, target, args, line, false, base)?
+    if value.primitive() { return value }
+    vm.bun_wait(p, vm.bun_promise(value, false, line)?, line)?
 }
 
 priv fn Machine.deno_step(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -266,7 +248,15 @@ priv fn Machine.deno_step(mut vm: Machine, p: Program, target: Value, args: Vec<
         fail Issue { line, message: "Expected a step of the current Deno test" }
     }
     let item = vm.deno_definition(p, args, true, line)?
-    if item.ignore { vm.deno.steps.skipped += 1; return boolean(false) }
+    if item.ignore {
+        if vm.report_cases {
+            let titles = vm.deno.frame.titles.clone()
+            titles.push(item.name.clone())
+            vm.deno.step_results.push(CaseResult { titles: move titles, status: "skipped" })
+        }
+        vm.deno.steps.skipped += 1
+        return boolean(false)
+    }
     let saved = vm.deno.frame.clone()
     let context = vm.deno_context(item.name, line)?
     vm.deno.frame.returned = deno_returned(p, item.body)
@@ -274,18 +264,21 @@ priv fn Machine.deno_step(mut vm: Machine, p: Program, target: Value, args: Vec<
     let failures = vm.deno.steps.failed
     let error: Option<str> = try {
         let value = vm.call(p, item.body, [context], line, true)?
+        if value.kind == Kind.BunPromise { value = vm.bun_wait(p, value, line)? }
         if vm.may_have_protocol(value, "then") {
             fail Issue { line, message: "Returned thenables are unsupported" }
         }
         if vm.deno.steps.failed > failures { .Some("A nested test step failed") } else { .None }
     } catch { e => .Some(e.description()) }
     if error is .Some(message) {
+        if vm.report_cases { vm.deno.step_results.push(CaseResult { titles: vm.deno.frame.titles.clone(), status: "failed" }) }
         let diagnostic = "${vm.deno.frame.label}: $message"
         vm.charge(diagnostic.len() + 24, line)?
         vm.retained += diagnostic.len() + 24
         vm.deno.steps.failure(diagnostic)
         return boolean(false)
     }
+    if vm.report_cases { vm.deno.step_results.push(CaseResult { titles: vm.deno.frame.titles.clone(), status: "passed" }) }
     vm.deno.steps.passed += 1
     boolean(true)
 }
@@ -301,6 +294,7 @@ priv fn TestRun.deno_hooks(mut run: TestRun, hooks: Vec<Value>, reverse: bool) n
 
 priv fn TestRun.deno_attempt(mut run: TestRun, suite: DenoFile, item: DenoCase) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     run.vm.deno.steps = Results {}
+    run.vm.deno.step_results = []
     let error: Option<str> = .None
     try {
         run.deno_hooks(suite.before_each, false)?
@@ -330,13 +324,22 @@ priv fn TestRun.deno_case(mut run: TestRun, mut r: Results, suite: DenoFile, ite
             failure = run.deno_attempt(suite, item)
         }
         let steps = std.mem.replace(mut run.vm.deno.steps, Results {})
+        let step_results = std.mem.take(mut run.vm.deno.step_results)
+        if run.vm.report_cases {
+            for sr in move step_results { run.vm.case_results.push(sr) }
+        }
         r.passed += steps.passed
         r.skipped += steps.skipped
         for message in steps.errors { r.failure("${prefix}$message") }
         if failure.is_some() { break }
     }
-    if failure is .Some(text) { r.failure("${prefix}${item.name}: $text") }
-    else { r.passed += 1 }
+    if failure is .Some(text) {
+        if run.vm.report_cases { run.vm.case_results.push(CaseResult { titles: [item.name.clone()], status: "failed" }) }
+        r.failure("${prefix}${item.name}: $text")
+    } else {
+        if run.vm.report_cases { run.vm.case_results.push(CaseResult { titles: [item.name.clone()], status: "passed" }) }
+        r.passed += 1
+    }
 }
 
 fn TestRun.deno_cases(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys.Clock } {
@@ -357,9 +360,12 @@ priv fn TestRun.deno_suite(mut run: TestRun, mut r: Results, suite: DenoFile) ne
             ready = false
         },
     }
+    let span = run.vm.gc_span()
     for i in 0..suite.cases.len() {
+        run.gc_poll(mut span)
         let item = suite.cases[i]
         if !ready || item.ignore || (only && !item.only) || !run.vm.selected(item.name) {
+            if run.vm.report_cases { run.vm.case_results.push(CaseResult { titles: [item.name.clone()], status: "skipped" }) }
             r.skipped += 1
         } else {
             run.deno_case(mut r, suite, item)

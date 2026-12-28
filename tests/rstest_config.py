@@ -180,7 +180,7 @@ class RstestConfig(unittest.TestCase):
     def test_config_argument_conflicts(self):
         for extra in (
             ["--config", "."], ["--rstest-config=."], ["--framework", "rstest"],
-            ["--project"], ["--blood"], ["--hybrid"], ["--hot"], ["--no-isolate"],
+            ["--project"], ["--blood"], ["--hot"], ["--no-isolate"],
         ):
             with self.subTest(extra=extra):
                 proc = subprocess.run(

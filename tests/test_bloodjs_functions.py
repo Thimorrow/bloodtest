@@ -73,7 +73,9 @@ class BloodJSFunctions(unittest.TestCase):
         report = json.loads(self.cli(ROOT / "bloodjs", "--test", "--json", path, status=1))
         self.assertEqual((report["passed"], report["failed"]), (2, 1), report)
         self.assertIn("denied", report["errors"][0])
-        for bad in ["this = 5", "(async function () {})()",
+        self.assertEqual(self.cli(ROOT / "bloodjs", "-e",
+                                  "(async function () { return 4; })().then(n => console.log(n))"), "4\n")
+        for bad in ["this = 5", "(async function () { throw Error('detached'); })()",
                     "(function (a) { const a = 3; })(2)",
                     "[2,1].sort(async function (x,y) { return x - y; })"]:
             with self.subTest(bad=bad):

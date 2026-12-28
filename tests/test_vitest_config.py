@@ -409,7 +409,7 @@ class VitestConfig(unittest.TestCase):
     def test_incompatible_modes(self):
         self.write("vitest.config.ts", "export default {}")
         self.write("a.test.ts", 'throw Error("must not run")')
-        for args in (["--hot"], ["--no-isolate"], ["--hybrid"], ["--blood"], ["--project"], ["--parallel"]):
+        for args in (["--hot"], ["--no-isolate"], ["--project"], ["--parallel"]):
             proc = subprocess.run([BIN, "--config", "vitest.config.ts", "--json", *args], cwd=self.root,
                                   env=self.env(), capture_output=True, text=True, timeout=20, check=False)
             self.assertEqual((proc.returncode, proc.stdout), (2, ""), proc)

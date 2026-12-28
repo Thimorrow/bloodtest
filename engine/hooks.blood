@@ -39,8 +39,8 @@ fn Machine.timed_callback(mut vm: Machine, callback: Value, timeout: Value, role
 fn Machine.register_hook(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) fails { Issue } {
     if !vm.collecting { fail Issue { line, message: "Cannot register hooks after collection" } }
     let timed = vm.vitest && args.len() == 2
-    if (!timed && args.len() != 1) || args[0].kind != Kind.Function || p.nodes[args[0].index].children.len() != 1 {
-        fail Issue { line, message: "$name needs a zero-argument function" }
+    if (!timed && args.len() != 1) || args[0].kind != Kind.Function {
+        fail Issue { line, message: "$name needs a function" }
     }
     let hook = args[0].clone()
     if timed && args[1].kind != Kind.Undefined {
@@ -56,9 +56,15 @@ fn Machine.register_hook(mut vm: Machine, p: Program, name: str, args: Vec<Value
 }
 
 fn Machine.describe(mut vm: Machine, p: Program, label: str, callback: Value, skip: bool, line: u64, args: Vec<Value> = [], depth: u64 = 0) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let pushed = vm.report_cases && !vm.vitest
+    if pushed {
+        let start = vm.suite.name.len()
+        vm.report_titles.push(label[start..label.len()].clone())
+    }
     let child = Suite { name: "$label > ", start: vm.cases.len(), skip: skip || vm.suite.skip }
     let parent = std.mem.replace(mut vm.suite, move child)
     defer {
+        if pushed { vm.report_titles.truncate(vm.report_titles.len() - 1) }
         let group = std.mem.replace(mut vm.suite, move parent)
         group.end = vm.cases.len()
         // Leave ordinary describes on the flat case path.
@@ -68,10 +74,12 @@ fn Machine.describe(mut vm: Machine, p: Program, label: str, callback: Value, sk
         }
     }
     let result = vm.call(p, callback, args, line)?
-    if vm.may_have_protocol(result, "then") {
+    // Vitest finishes collecting an async suite before its next sibling.
+    if vm.vitest && result.kind == Kind.BunPromise { result = vm.bun_wait(p, result, line)? }
+    if result.kind == Kind.BunPromise || vm.may_have_protocol(result, "then") {
         fail Issue { line, message: "async describe is unsupported" }
     }
-    if vm.vitest { vm.vitest_collect(p, depth + 1)? }
+    if vm.vitest || !vm.suite.pending.is_empty() { vm.vitest_collect(p, depth + 1)? }
 }
 
 @derive(Copy)
@@ -89,13 +97,13 @@ struct TestRun {
     remaining: u64 = 20000000,
     file_bytes_reserve: u64 = 0,
     stopped: bool = false,
-    promise_jobs: bool = false,
 }
 
 priv fn TestRun.replenish_bytes(mut run: TestRun) {
     if !run.vm.large || run.file_bytes_reserve == 0 || run.vm.bytes >= LARGE_TEST_BYTES { return }
     let grant = std.num.min(run.file_bytes_reserve, LARGE_TEST_BYTES - run.vm.bytes)
     run.vm.bytes += grant
+    run.vm.gc.granted += grant
     run.file_bytes_reserve -= grant
 }
 
@@ -112,47 +120,27 @@ fn TestRun.execute(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys
     }
     if run.vm.mocha.enabled { return run.mocha_execute(mut r) }
     if run.vm.cases.is_empty() { return }
-    // Reuse the interpreter's promise queue for ordinary executor-based
-    // tests without exposing Bun globals or changing primitive-only awaits.
-    if run.vm.readables || uses_readable(run.program) || uses_codecs(run.program) || uses_host_jobs(run.program) || uses_blob_import(run.program) || uses_dns(run.program) || uses_scrypt(run.program) || run.program.commonjs.uses_create_require || run.program.commonjs.uses_promise { run.promise_jobs = true }
-    // Promise can be stored on an instance or passed as an argument to
-    // a factory. In that case the constructor expression has another name.
-    let indirect = false
-    let promise = false
-    for node in run.program.nodes {
-        if node.form == Form.Name && node.text == "Promise" { promise = true }
-        if node.op == "construct" && node.text == "custom" { indirect = true }
-        if uses_web_jobs(node) || ((node.op is "id" | "get" | "str") && (node.text is "Blob" | "File")) || (node.generator() && node.asynchronous()) || (indirect && promise) || (node.form == Form.Name && node.text == "TransformStream") ||
-            (node.op == "construct" && run.program.nodes[node.children[0]].text == "Promise") ||
-            (run.vm.vitest && (node.asynchronous() || (node.op is "linked_import" | "computed_import") || (node.op == "get" &&
-                (bun_promise_method(node.text) || (node.text is "resolves" | "rejects"))))) {
-            run.promise_jobs = true
-            break
-        }
-    }
-    // A microtask alone does not opt a synchronous test into host timers.
-    if run.vm.offline.jobs && !run.promise_jobs {
-        run.vm.offline.jobs_only = true
-        run.promise_jobs = true
-    }
     // Registration is closed. Borrow callbacks and rows directly while
     // their captured scopes and objects stay in the mutable VM.
     let cases = std.mem.take(mut run.vm.cases)
     let suite = std.mem.replace(mut run.vm.suite, Suite {})
     suite.end = cases.len()
     run.group(mut r, cases, suite, [])
+    run.finish_file(mut r)
 }
 
 // A setup callback can return a closure. Keep its region until teardown,
 // then reclaim it unless a write to shared state kept the graph alive.
-struct Mark { decoders: u64, targets: u64, web_readables: u64, writables: u64, codecs: u64, ciphers: u64, number_formats: u64, buffers: u64, views: u64, scopes: u64, locals: u64, heap: u64, bytes: u64, escaped: bool, retained: u64 }
+struct Mark { decoders: u64, targets: u64, web_readables: u64, writables: u64, codecs: u64, ciphers: u64, number_formats: u64, buffers: u64, views: u64, scopes: u64, locals: u64, heap: u64, bytes: u64, escaped: bool, retained: u64, callback: u64, recycle: bool, reused: bool }
 
 fn Machine.begin_callbacks(mut vm: Machine) -> Mark {
     let saved = Mark {
         decoders: vm.decoders.len(), targets: vm.targets.len(), web_readables: vm.web_readables.len(), writables: vm.writables.len(), codecs: vm.codecs.len(), ciphers: vm.ciphers.len(), number_formats: vm.number_formats.len(), buffers: vm.buffers.len(), views: vm.views.len(),
         scopes: vm.prior_scopes, locals: vm.prior_locals, heap: vm.prior_heap,
         bytes: vm.bytes, escaped: vm.escaped, retained: vm.retained,
+        callback: vm.gc.callback, recycle: vm.gc.recycle, reused: vm.gc.reused,
     }
+    vm.gc_callback()
     vm.prior_scopes = vm.scopes.len()
     vm.prior_locals = vm.locals.len()
     vm.prior_heap = vm.heap.len()
@@ -162,7 +150,7 @@ fn Machine.begin_callbacks(mut vm: Machine) -> Mark {
 }
 
 fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
-    if !keep && !vm.escaped {
+    if !keep && !vm.escaped && !vm.gc.reused {
         if vm.captured > vm.prior_scopes { vm.captured = vm.prior_scopes }
         vm.scopes.truncate(vm.prior_scopes)
         vm.locals.truncate(vm.prior_locals)
@@ -198,6 +186,23 @@ fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
         vm.decoders.truncate(saved.decoders)
         vm.buffers.truncate(saved.buffers)
         vm.heap.truncate(vm.prior_heap)
+        let stale: Vec<u64> = []
+        for id in vm.functions.keys_view() {
+            if vm.functions.lookup(id) is .Some(index) && index >= vm.prior_heap { stale.push(id) }
+        }
+        for id in stale { let _ = vm.functions.remove(id) }
+        stale.clear()
+        for id in vm.error_fields.keys_view() {
+            if vm.error_fields.lookup(id) is .Some(index) && index >= vm.prior_heap { stale.push(id) }
+        }
+        for id in stale { let _ = vm.error_fields.remove(id) }
+        stale.clear()
+        for owner in vm.suspended_frames.keys_view() {
+            if owner >= vm.prior_heap { stale.push(owner) }
+        }
+        for owner in stale { let _ = vm.suspended_frames.remove(owner) }
+        if vm.error_stacks.held_end > vm.prior_heap { vm.error_stacks.held_end = vm.prior_heap }
+        vm.gc_truncated()
         vm.release_mocks()
         if vm.retained <= saved.bytes { vm.bytes = saved.bytes - vm.retained }
     }
@@ -206,6 +211,9 @@ fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
     vm.prior_heap = saved.heap
     vm.escaped = vm.escaped || saved.escaped
     vm.retained += saved.retained
+    vm.gc.callback = saved.callback
+    vm.gc.recycle = saved.recycle
+    vm.gc.reused = vm.gc.reused || saved.reused
 }
 
 priv fn heap_index_kind(kind: Kind) -> bool {
@@ -352,6 +360,7 @@ fn Machine.try_reclaim_weak_entries(mut vm: Machine, saved: Mark) -> bool {
     if saved.targets > 0 || saved.web_readables > 0 || saved.writables > 0 || saved.ciphers > 0 || saved.codecs > 0 { return false }
     if !vm.suite.before_all.is_empty() || !vm.suite.after_all.is_empty() || !vm.suite.before_each.is_empty() || !vm.suite.after_each.is_empty() || !vm.suite.pending.is_empty() { return false }
     if vm.mocha.enabled || !vm.ava.tests.is_empty() || !vm.ava.hooks.is_empty() || !vm.ava.complete.is_empty() || !vm.suite.children.is_empty() { return false }
+    if vm.error_stacks.held_end > ph { return false }
     // Check non-heap side tables conservatively before scanning the heap.
     if value_escapes_arena(vm.crypto_constants_cache, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
        value_escapes_arena(vm.zlib_constants, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
@@ -589,18 +598,32 @@ fn Machine.try_reclaim_weak_entries(mut vm: Machine, saved: Mark) -> bool {
     true
 }
 
+// Between two callbacks only registrations older than the span are held
+// outside the VM. The work counts against the file rather than a test.
+@inline(always)
+fn TestRun.gc_poll(mut run: TestRun, mut span: GcSpan) {
+    if run.vm.bytes >= span.threshold { return }
+    let steps = std.mem.replace(mut run.vm.steps, run.remaining)
+    run.vm.gc.reclaimed = 0
+    run.vm.gc_poll(mut span, std.u64.MAX)
+    run.remaining = run.vm.steps
+    run.vm.steps = steps
+}
+
 fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool = false, receiver: Value = Value {}) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let timed = handle.kind == Kind.Builtin && handle.text == "vitest.timedCallback"
     let callback = if timed { run.vm.heap[handle.index].items[0].clone() } else { handle.clone() }
     let timeout = if timed { handle.number.to_u64() } else { 0u64 }
-    let start = if timed || run.promise_jobs { std.perf.now_ns() } else { 0u64 }
+    let start = std.perf.now_ns()
     if run.remaining == 0 || run.vm.bytes == 0 { fail Issue { line: 0, message: "File resource limit exceeded" } }
     let allowance = std.num.min(run.remaining, if run.vm.large { LARGE_TEST_STEPS } else { 2000000u64 })
     let saved = run.vm.begin_callbacks()
     let keep = false
     run.vm.steps = allowance
+    run.vm.gc.reclaimed = 0
     defer {
-        if !keep && run.vm.escaped && run.vm.try_reclaim_weak_entries(saved) {
+        // A recycled slot of an older region is not part of this one's tail.
+        if !keep && run.vm.escaped && !run.vm.gc.reused && run.vm.try_reclaim_weak_entries(saved) {
             run.vm.escaped = false
         }
         run.vm.end_callbacks(saved, keep)
@@ -614,28 +637,13 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
         run.vm.bun_invoke(run.program, callback, args)?
         return .None
     }
-    if run.promise_jobs {
-        run.vm.bun.started = start
-        run.vm.bun.duration = timeout
-        run.vm.bun.running = true
-    }
-    defer {
-        if run.promise_jobs {
-            run.vm.bun.outstanding = 0
-            run.vm.bun.running = false
-            run.vm.bun.resumed = false
-            run.vm.bun.rejections.clear()
-        }
-        run.vm.bun.events.timers.clear()
-        run.vm.bun.writable_hooks.clear()
-    }
-    let returned = run.vm.call(run.program, callback, args, 0, true, receiver)?
-    if run.promise_jobs {
-        if returned.kind == Kind.BunPromise { returned = run.vm.bun_wait(run.program, returned, 0)? }
-        run.vm.bun_drain(run.program, 0)?
-        run.vm.bun_check_rejections(0)?
-        if !run.vm.vitest && run.vm.bun.outstanding != 0 { fail Issue { line: 0, message: "Unsettled promise at callback exit" } }
-    }
+    run.vm.open_loop(start, timeout)
+    if run.vm.mocha.enabled { run.vm.bun.owner = run.vm.member(receiver, "test", 0)? }
+    defer run.vm.close_loop()
+    let returned = try {
+        let value = run.vm.call(run.program, callback, args, 0, true, receiver)?
+        run.vm.finish_callback(run.program, callback, value, 0)?
+    } catch { e => fail run.vm.job_failure(run.program, e) }
     if run.vm.may_be_thenable(returned) {
         // A cleanup can be a callable proxy. Only functions carry an AST index.
         let source = if callback.callable_proxy() { run.vm.heap[callback.index].items[0].clone() } else { callback.clone() }
@@ -656,8 +664,7 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
     .None
 }
 
-priv fn TestRun.setup(mut run: TestRun, hooks: Vec<Value>, mut cleanups: Vec<Value>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let args: Vec<Value> = []
+priv fn TestRun.setup(mut run: TestRun, hooks: Vec<Value>, mut cleanups: Vec<Value>, args: Vec<Value> = []) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     for i in 0..hooks.len() {
         if run.invoke(hooks[i], args, true)? is .Some(cleanup) { cleanups.push(cleanup) }
     }
@@ -668,6 +675,7 @@ priv fn TestRun.setup(mut run: TestRun, hooks: Vec<Value>, mut cleanups: Vec<Val
 fn TestRun.diagnostic(mut run: TestRun, mut r: Results, move message: str) {
     let cost = message.len() + 24
     run.vm.retained += cost
+    run.vm.gc.pinned += cost
     try {
         run.vm.charge(cost, 0)?
         r.errors.push(message)
@@ -676,13 +684,14 @@ fn TestRun.diagnostic(mut run: TestRun, mut r: Results, move message: str) {
     }
 }
 
-priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str, hooks: Vec<Value>, reverse: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str, hooks: Vec<Value>, reverse: bool, args: Vec<Value> = []) needs { std.sys.Fs, std.sys.Clock } {
     for i in 0..hooks.len() {
         let index = if reverse { hooks.len() - 1 - i } else { i }
         try {
-            let _ = run.invoke(hooks[index], [])?
+            let _ = run.invoke(hooks[index], args)?
         } catch {
             e => {
+                if !e.thrown && e.message == "__bloodjs_context_skip__" { continue }
                 run.diagnostic(mut r, "${run.prefix}$name$phase: ${e.description()}")
                 if run.remaining == 0 || run.vm.bytes == 0 { break }
             },
@@ -690,17 +699,59 @@ priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str
     }
 }
 
+priv fn TestRun.vitest_context(mut run: TestRun, name: str) -> Value fails { Issue } {
+    let parts = name.split(" > ")
+    let leaf = if parts.is_empty() { name.clone() } else { parts[parts.len() - 1].clone() }
+    let suite_val = Value {}
+    if parts.len() > 1 {
+        for i in 0..(parts.len() - 1) {
+            let srec = Record {}
+            srec.append_field("name", string(parts[i]))
+            if suite_val.kind == Kind.Object { srec.append_field("suite", suite_val.clone()) }
+            suite_val = run.vm.record(Kind.Object, move srec, 0)?
+        }
+    }
+    let task = Record {}
+    task.append_field("name", string(leaf))
+    if suite_val.kind == Kind.Object { task.append_field("suite", suite_val) }
+    let task_val = run.vm.record(Kind.Object, move task, 0)?
+    let ctx = Record {}
+    ctx.append_field("expect", builtin("expect"))
+    ctx.append_field("task", task_val)
+    ctx.append_field("skip", builtin("vi.contextSkip"))
+    run.vm.record(Kind.Object, move ctx, 0)?
+}
+
+priv fn callback_takes_arg(p: Program, cb: Value) -> bool {
+    cb.kind == Kind.Function && p.nodes[cb.index].children.len() > 1
+}
+
+priv fn chain_takes_arg(p: Program, chain: Vec<EachHooks>) -> bool {
+    for group in chain {
+        for h in group.before_each { if callback_takes_arg(p, h) { return true } }
+        for h in group.after_each { if callback_takes_arg(p, h) { return true } }
+    }
+    false
+}
+
 priv fn TestRun.test_case(mut run: TestRun, mut r: Results, item: Case, chain: Vec<EachHooks>) needs { std.sys.Fs, std.sys.Clock } {
     if item.callback.bun_action() { run.bun_case(mut r, item, chain); return }
     run.vm.plan = AssertionPlan { active: true }
     defer { run.vm.plan.active = false }
     if chain.is_empty() {
+        let before = run.vm.begin_callbacks()
+        defer run.vm.end_callbacks(before)
         try {
-            let _ = run.invoke(item.callback, item.args)?
+            let need_ctx = item.args.is_empty() && (run.vm.vitest || callback_takes_arg(run.program, item.callback))
+            let call_args: Vec<Value> = if need_ctx { [run.vitest_context(item.name)?] } else { item.args.clone() }
+            let _ = run.invoke(item.callback, call_args)?
             run.vm.plan.verify()?
             r.passed += 1
         } catch {
-            e => r.failure("${run.prefix}${item.name}: ${e.description()}"),
+            e => {
+                if !e.thrown && e.message == "__bloodjs_context_skip__" { r.skipped += 1 }
+                else { r.failure("${run.prefix}${item.name}: ${e.description()}") }
+            },
         }
         return
     }
@@ -709,26 +760,38 @@ priv fn TestRun.test_case(mut run: TestRun, mut r: Results, item: Case, chain: V
     let previous = r.errors.len()
     let cleanups: Vec<Value> = []
     let setup = true
+    let skipped = false
+    let ctx_args: Vec<Value> = []
     try {
-        for group in chain { run.setup(group.before_each, mut cleanups)? }
+        if run.vm.vitest || chain_takes_arg(run.program, chain) || (item.args.is_empty() && callback_takes_arg(run.program, item.callback)) {
+            ctx_args.push(run.vitest_context(item.name)?)
+        }
+        for group in chain { run.setup(group.before_each, mut cleanups, ctx_args)? }
         setup = false
-        let _ = run.invoke(item.callback, item.args)?
+        let call_args = if item.args.is_empty() && !ctx_args.is_empty() { ctx_args.clone() } else { item.args.clone() }
+        let _ = run.invoke(item.callback, call_args)?
     } catch {
         e => {
-            let phase = if setup { " (beforeEach)" } else { "" }
-            run.diagnostic(mut r, "${run.prefix}${item.name}$phase: ${e.description()}")
+            if !e.thrown && e.message == "__bloodjs_context_skip__" {
+                skipped = true
+            } else {
+                let phase = if setup { " (beforeEach)" } else { "" }
+                run.diagnostic(mut r, "${run.prefix}${item.name}$phase: ${e.description()}")
+            }
         },
     }
     for i in 0..chain.len() {
-        run.teardown(mut r, item.name, " (afterEach)", chain[chain.len() - 1 - i].after_each, run.vm.vitest)
+        run.teardown(mut r, item.name, " (afterEach)", chain[chain.len() - 1 - i].after_each, run.vm.vitest, ctx_args)
     }
     run.teardown(mut r, item.name, " (afterEach)", cleanups, true)
-    if previous == r.errors.len() {
+    if !skipped && previous == r.errors.len() {
         try { run.vm.plan.verify()? } catch {
             e => run.diagnostic(mut r, "${run.prefix}${item.name}: ${e.description()}"),
         }
     }
-    if previous == r.errors.len() { r.passed += 1 } else { r.failed += 1 }
+    if skipped && previous == r.errors.len() { r.skipped += 1 }
+    else if previous == r.errors.len() { r.passed += 1 }
+    else { r.failed += 1 }
 }
 
 priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite: Suite, parents: Vec<EachHooks>) needs { std.sys.Fs, std.sys.Clock } {
@@ -753,7 +816,13 @@ priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite:
                     // itself must still produce a nonzero BloodJS exit.
                     r.skipped += suite.end - suite.start
                     r.failed += 1
-                } else { r.failed += suite.end - suite.start }
+                } else {
+                    r.failed += suite.end - suite.start
+                    for idx in suite.start..suite.end {
+                        let at = cases[idx].report_index
+                        if at != std.u64.MAX { run.vm.case_results[at].status = "failed" }
+                    }
+                }
                 return
             },
         }
@@ -765,7 +834,9 @@ priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite:
     }
     let i = suite.start
     let child = 0u64
+    let span = run.vm.gc_span()
     while i < suite.end && !run.stopped {
+        run.gc_poll(mut span)
         if run.remaining == 0 || run.vm.bytes == 0 {
             r.failure("${run.prefix}File resource limit exceeded")
             r.skipped += cases.len() - i
@@ -778,12 +849,26 @@ priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite:
             child += 1
         } else {
             let previous = r.failed
+            let previous_skipped = r.skipped
             run.test_case(mut r, cases[i], chain)
             let index = cases[i].report_index
             if index != std.u64.MAX {
-                run.vm.case_results[index].status = if r.failed == previous { "passed" } else { "failed" }
+                run.vm.case_results[index].status = if r.failed > previous { "failed" } else if r.skipped > previous_skipped { "skipped" } else { "passed" }
             }
             i += 1
         }
     }
+}
+
+// A failure after the last callback still belongs to the file. Mocha and
+// node:test keep their process alive for leftover timers. The other
+// runners discard them with the environment.
+fn TestRun.finish_file(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys.Clock } {
+    if run.vm.bun.events.timers.is_empty() { return }
+    if !run.vm.mocha.enabled && !(for m in run.program.modules {
+        if (for imp in m.imports { if imp.source == "node:test" { break true } } else { false }) { break true }
+    } else { false }) { return }
+    run.vm.steps = std.num.min(run.remaining, if run.vm.large { LARGE_TEST_STEPS } else { 2000000u64 })
+    run.vm.bun.finishing = true
+    try { run.vm.finish_host_jobs(run.program)? } catch { e => r.failure("${run.prefix}timer: ${e.description()}") }
 }

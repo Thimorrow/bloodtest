@@ -1,6 +1,6 @@
 namespace bloodjs
 
-// AVA's synchronous subset. A hook owns its assertion count and its result.
+// AVA's assertion subset. A hook owns its assertion count and its result.
 // A setup teardown uses its original t again, with a new count and title.
 struct AvaTask {
     name: str,
@@ -13,6 +13,7 @@ struct AvaTask {
     only: bool = false,
     skip: bool = false,
     token: u64 = 0,
+    report_index: u64 = std.u64.MAX,
 }
 
 struct AvaActive {
@@ -38,8 +39,9 @@ struct AvaState {
     active: AvaActive = AvaActive {},
 }
 
-// Hybrid selection is made before module evaluation. Async work, including
-// t.try(), needs the JavaScriptCore queue. Never rerun an executed file.
+// Hybrid selection is made before module evaluation. BloodJS supports AVA
+// async tests, promises, and throwsAsync/notThrowsAsync on its unified event
+// loop, while declining snapshots, timeouts, and t.try to JavaScriptCore.
 fn ava_supported(p: Program) -> bool {
     let used = false
     for m in p.modules {
@@ -48,9 +50,8 @@ fn ava_supported(p: Program) -> bool {
     }
     if !used { return true }
     for n in p.nodes {
-        if n.asynchronous() || (n.op == "id" && (n.text is "Promise" | "Symbol")) { return false }
-        if n.op == "get" && (n.text is "throwsAsync" | "notThrowsAsync" | "timeout" | "try" | "snapshot" |
-            "snapshotDirectory" | "subscribe" | "splice" | "fill" | "charCodeAt" | "codePointAt" | "prototype") { return false }
+        if n.op == "get" && (n.text is "timeout" | "try" | "snapshot" |
+            "snapshotDirectory" | "subscribe" | "prototype") { return false }
         if n.op == "get" && n.text != "log" {
             let base = p.nodes[n.children[0]]
             if base.op == "id" && base.text == "console" { return false }
@@ -247,11 +248,15 @@ priv fn Machine.ava_regex(mut vm: Machine, actual: Value, pattern: Value, line: 
     vm.search_pattern(pattern, actual.text, line)?.is_some()
 }
 
+priv fn Machine.ava_is_error(mut vm: Machine, p: Program, actual: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    actual.kind == Kind.Error || (actual.kind == Kind.Object && vm.vitest_instance(p, actual, builtin("Error"), line)?)
+}
+
 priv fn Machine.ava_exception(mut vm: Machine, p: Program, actual: Value, options: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if options.kind == Kind.Undefined { return actual.kind == Kind.Error }
+    if options.kind == Kind.Undefined { return vm.ava_is_error(p, actual, line)? }
     if options.kind != Kind.Object || vm.heap[options.index].properties.is_empty() { return false }
     let any = vm.member(options, "any", line)?
-    if actual.kind != Kind.Error && !(any.kind == Kind.Boolean && any.truth()) { return false }
+    if !vm.ava_is_error(p, actual, line)? && !(any.kind == Kind.Boolean && any.truth()) { return false }
     let size = vm.heap[options.index].properties.len()
     vm.spend_steps(size, line)?
     for i in 0..size {
@@ -261,10 +266,10 @@ priv fn Machine.ava_exception(mut vm: Machine, p: Program, actual: Value, option
             "any" => { if expected.kind != Kind.Boolean { return false } },
             "is" => { if !actual.same(expected, false) { return false } },
             "instanceOf" => {
-                if expected.kind != Kind.Builtin || expected.text != "Error" {
-                    fail Issue { line, message: "BloodJS supports only Error as an AVA error constructor" }
+                if !expected.error_base() && !(expected.kind is .Function | .Class) {
+                    fail Issue { line, message: "AVA instanceOf expects a constructor" }
                 }
-                if actual.kind != Kind.Error { return false }
+                if !vm.vitest_instance(p, actual, expected, line)? { return false }
             },
             "name" | "code" => {
                 if expected.kind != Kind.String && !(key == "code" && expected.kind == Kind.Number) { return false }
@@ -357,12 +362,47 @@ priv fn Machine.ava_action(mut vm: Machine, p: Program, method: str, args: Vec<V
         vm.ava.active.cleanups.push(args[0].clone())
         return Value {}
     }
-    if method is "throwsAsync" | "notThrowsAsync" | "snapshot" {
-        fail Issue { line, message: "Unsupported AVA assertion t.$method()" }
-    }
+    if method == "snapshot" { fail Issue { line, message: "Unsupported AVA assertion t.$method()" } }
     vm.ava.active.count += 1
     if method.ends_with(".skip") { return Value {} }
+    if method is "throwsAsync" | "notThrowsAsync" { return vm.ava_async(p, method.clone(), args, line)? }
     vm.ava_check(p, method, args, line)?
+}
+
+// The assertion is counted at the call and decided in its own reaction, so
+// sibling jobs keep their order while the test awaits the result.
+priv fn Machine.ava_async(mut vm: Machine, p: Program, move name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let source = ava_arg(args, 0)
+    if source.callable() {
+        source = try { vm.call(p, source, [], line)? } catch {
+            Issue { thrown: true, message, .. } => fail Issue { line, message: "t.$name(): function threw synchronously: $message", thrown: true },
+            _ => ?,
+        }
+    }
+    if source.kind != Kind.BunPromise && vm.may_be_thenable(source) { source = vm.bun_promise(source, false, line)? }
+    if source.kind != Kind.BunPromise { fail Issue { line, message: "t.$name() requires a promise or a function returning one", thrown: true } }
+    let child = vm.bun_pending(line)?
+    vm.charge(216, line)?
+    vm.heap[child.index].keys = [source.clone(), ava_arg(args, 1), Value { kind: Kind.String, text: name, index: vm.ava.active.token }]
+    let job = Value { kind: Kind.Builtin, text: "promise.ava", index: child.index, scope: line, number: vm.async_context.to_f64() }
+    vm.bun_subscribe(p, source.index, move job, line)?
+    child
+}
+
+fn Machine.ava_reaction(mut vm: Machine, p: Program, job: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = job.scope
+    let keys = std.mem.take(mut vm.heap[job.index].keys)
+    let name = keys[2].text
+    vm.ava_current(keys[2].index, line)?
+    let rejected = vm.heap[keys[0].index].items[2].truth()
+    let value = vm.heap[keys[0].index].items[0].clone()
+    let throws = name == "throwsAsync"
+    if rejected == throws && (!throws || vm.ava_exception(p, value, keys[1], line)?) {
+        return vm.bun_settle(p, job.index, if throws { value } else { Value {} }, false, line)?
+    }
+    let error = vm.node_error(line, "", "t.$name(): promise ${if rejected { "rejected with" } else { "resolved to" }} ${vm.render(value)}", "AssertionError")?
+    vm.ava.active.save(error)
+    vm.bun_settle(p, job.index, error.value ?? Value {}, true, line)?
 }
 
 fn Machine.ava_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -407,9 +447,14 @@ priv fn TestRun.ava_invoke(mut run: TestRun, callback: Value, args: Vec<Value>, 
     // AVA calls the declared implementation with null as the receiver.
     // User teardowns and completion handlers are ordinary function calls.
     let receiver = if declared { Value { kind: Kind.Null } } else { Value {} }
-    let value = run.vm.call(run.program, callback, args, 0, true, receiver)?
+    run.vm.open_loop(std.perf.now_ns(), 0)
+    defer run.vm.close_loop()
+    let value = try {
+        let returned = run.vm.call(run.program, callback, args, 0, true, receiver)?
+        run.vm.finish_callback(run.program, callback, returned, 0)?
+    } catch { e => fail run.vm.job_failure(run.program, e) }
     if run.vm.may_have_protocol(value, "then") || run.vm.may_have_protocol(value, "subscribe") {
-        fail Issue { line: 0, message: "AVA promises and observables require JavaScriptCore" }
+        fail Issue { line: 0, message: "AVA thenables and observables require JavaScriptCore" }
     }
 }
 
@@ -453,15 +498,20 @@ priv fn TestRun.ava_end(mut run: TestRun, mut r: Results, task: AvaTask, mut con
     if active.error is .Some(error) {
         if !task.failing || !error.thrown {
             r.failed += 1
+            if body && task.report_index != std.u64.MAX { run.vm.case_results[task.report_index].status = "failed" }
             run.diagnostic(mut r, "${run.prefix}$title: ${error.description()}")
             return false
         }
     } else if task.failing {
         r.failed += 1
+        if body && task.report_index != std.u64.MAX { run.vm.case_results[task.report_index].status = "failed" }
         run.diagnostic(mut r, "${run.prefix}$title: Test was expected to fail, but succeeded")
         return false
     }
-    if body { r.passed += 1 }
+    if body {
+        r.passed += 1
+        if task.report_index != std.u64.MAX { run.vm.case_results[task.report_index].status = "passed" }
+    }
     true
 }
 
@@ -616,25 +666,18 @@ fn TestRun.execute_ava(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std
     let ordinary: Vec<u64> = []
     for i in 0..tests.len() {
         if only && !tests[i].only { continue }
+        if run.vm.report_cases {
+            tests[i].report_index = run.vm.case_results.len()
+            let initial = if tests[i].skip || !run.vm.selected(tests[i].name) { "skipped" } else { "" }
+            run.vm.case_results.push(CaseResult { titles: [tests[i].name.clone()], status: initial })
+        }
         if tests[i].skip || !run.vm.selected(tests[i].name) { r.skipped += 1 }
         else if tests[i].serial { serial.push(i) }
         else { ordinary.push(i) }
     }
-    if ordinary.len() > 1 {
-        for i in ordinary {
-            if run.program.nodes[tests[i].callback.index].asynchronous() {
-                fail Issue { line: 0, message: "Concurrent async AVA tests require JavaScriptCore" }
-            }
-        }
-    }
+    // Ordinary tests run to completion one after another. AVA would interleave
+    // their awaits, but it makes no ordering promise between them.
     if !serial.is_empty() || !ordinary.is_empty() {
-        // A non-serial async hook could interleave with another setup,
-        // which cannot be represented by this synchronous interpreter.
-        for hook in hooks {
-            if !hook.serial && run.program.nodes[hook.callback.index].asynchronous() {
-                fail Issue { line: 0, message: "Concurrent async AVA hooks require JavaScriptCore" }
-            }
-        }
         let context = run.vm.record(Kind.Object, Record {}, 0)?
         let cleanups: Vec<AvaTask> = []
         if run.ava_phase(mut r, hooks, "before", "", mut context, mut cleanups) {

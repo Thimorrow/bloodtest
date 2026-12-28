@@ -227,14 +227,16 @@ class BloodAVA(unittest.TestCase):
           run('broken', t => { t.log('once'); t.is(1, 2); });
         """)
         special = self.root / "b.test.ts"
-        special.write_text(HEADER + "test('async', async t => { await t.notThrowsAsync(Promise.resolve()); });")
+        special.write_text(HEADER + "test('timeout', t => { t.timeout(1000); t.pass(); });")
+        async_case = self.root / "c.test.ts"
+        async_case.write_text(HEADER + "test('async', async t => { await t.notThrowsAsync(Promise.resolve()); });")
         for options in [(), ("--serial",)]:
-            r = self.check_cli([sync, special], (2, 1, 0), "--hybrid", *options)
-            self.assertEqual(r["bloodjs_files"], [str(sync)])
+            r = self.check_cli([sync, special, async_case], (3, 1, 0), "--hybrid", *options)
+            self.assertEqual(r["bloodjs_files"], [str(sync), str(async_case)])
             self.assertEqual(r["jsc_files"], [str(special)])
             self.assertEqual(r["logs"], ["once"])
             self.assertIn("broken", r["errors"][0])
-        self.check_cli([special], (0, 1, 0), "--blood")
+        self.check_cli([async_case], (1, 0, 0), "--blood")
 
     def test_callback_receivers(self):
         self.compare("""

@@ -193,10 +193,10 @@ class JSONReviverTests(unittest.TestCase):
         async_proc = self.cli(
             ROOT / "bloodjs",
             "-e",
-            'try { JSON.parse("1", async (k, v) => v); } catch (e) {} console.log("silenced");',
+            'JSON.parse("1", async (k, v) => v).then(v => console.log(v)); JSON.parse("2", async () => { throw Error("reviver"); });',
             status=1,
         )
-        self.assertIn("Only test callbacks may be async", async_proc.stderr)
+        self.assertIn("Unhandled promise rejection: Error: reviver", async_proc.stderr)
         self.assertEqual(async_proc.stdout, "")
 
         deep_proc = self.cli(

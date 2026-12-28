@@ -105,7 +105,7 @@ class BloodBunMocks(unittest.TestCase):
         report = self.check("""
             test("wrong", () => { const f = mock(() => 8); f(); expect(f).toHaveReturnedWith(7); });
             test("implementation", () => { mock(() => { throw Error("broken"); })(); });
-            test("async", () => mock(async () => { await Promise.resolve(1); return 1; }));
+            test("async", () => mock(async () => { await Promise.resolve(1); throw Error("late"); })());
             test("invalid spy", () => spyOn({field: 2}, "field"));
             test("invalid module", () => mock.module("./absent", () => ({})));
             test("following", () => expect(true).toBeTruthy());
@@ -139,10 +139,11 @@ class BloodBunMocks(unittest.TestCase):
             test("wrong negation", () => expect(3).not.toBeOdd());
             test("invalid bound", () => expect(5).not.toBeWithin(1));
             test("capability", () => expect(() => mock(async () => { await Promise.resolve(1); return 1; })).toThrow(/unsupported/));
-        """, 2, 4)
+            test("suspends", async () => expect(await mock(async n => { await Promise.resolve(1); return n; })(4)).toBe(4));
+        """, 3, 4)
         for index, name in enumerate(("wrong type", "wrong negation", "invalid bound", "capability")):
             self.assertIn(name + ":", data["errors"][index])
-        self.assertIn("Async mock implementations are unsupported", data["errors"][3])
+        self.assertIn("expected function toThrow", data["errors"][3])
 
     def test_spy_calls_the_original_with_its_receiver(self):
         self.check("""

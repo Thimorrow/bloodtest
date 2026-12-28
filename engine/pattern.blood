@@ -14,6 +14,7 @@ fn check_pattern_size(text: str, line: u64, large: bool) fails { Issue } {
 
 @derive(Copy, std.Eq)
 struct RegexFlags {
+    has_indices: bool = false,
     global: bool = false,
     ignore_case: bool = false,
     multiline: bool = false,
@@ -24,6 +25,7 @@ struct RegexFlags {
 
 fn RegexFlags.names(flags: RegexFlags) -> str {
     let result = ""
+    if flags.has_indices { result.push("d") }
     if flags.global { result.push("g") }
     if flags.ignore_case { result.push("i") }
     if flags.multiline { result.push("m") }
@@ -37,6 +39,7 @@ fn regex_flags(text: str, line: u64) -> RegexFlags fails { Issue } {
     let flags = RegexFlags {}
     for i in 0..text.len() {
         match text.byte(i) {
+            'd' if !flags.has_indices => flags.has_indices = true,
             'g' if !flags.global => flags.global = true,
             'i' if !flags.ignore_case => flags.ignore_case = true,
             'm' if !flags.multiline => flags.multiline = true,
@@ -53,6 +56,7 @@ fn regex_flags(text: str, line: u64) -> RegexFlags fails { Issue } {
 // top two bits so a repeated atom stays 32 bytes.
 priv const FOLD_CATEGORIES: u32 = 0x80000000
 priv const FOLD_RANGES: u32 = 0x40000000
+priv const BINARY_RANGE_TAG: u64 = 0x8000000000000000
 
 // Keep ASCII membership inline. Each non-ASCII interval packs its inclusive
 // code point endpoints into one u64 in the pattern's shared range table.
@@ -101,8 +105,11 @@ priv fn PatternCursor.finish_ranges(mut pos: PatternCursor, mut atom: PatternAto
         let last = 0u64
         for i in 1..count {
             let item = ranges[i]
-            let hi = ranges[last] & 0xffffffff
-            if (item >> 32) <= hi + 1 {
+            if (item & BINARY_RANGE_TAG) != 0 && (ranges[last] & BINARY_RANGE_TAG) != 0 {
+                ranges[last] |= item
+            } else if (item & BINARY_RANGE_TAG) == 0 && (ranges[last] & BINARY_RANGE_TAG) == 0 &&
+                (item >> 32) <= (ranges[last] & 0xffffffff) + 1 {
+                let hi = ranges[last] & 0xffffffff
                 ranges[last] = (ranges[last] & 0xffffffff00000000) | std.num.max(hi, item & 0xffffffff)
             } else {
                 last += 1
@@ -222,6 +229,7 @@ fn regex_case_set(c: u32, unicode: bool) -> [u32; 4] {
 priv fn PatternAtom.in_ranges(atom: PatternAtom, ranges: Vec<u64>, c: u32) -> bool {
     let left = atom.range_start.to_u64()
     let right = atom.range_end.to_u64()
+    if left < right && (ranges[right - 1] & BINARY_RANGE_TAG) != 0 { right -= 1 }
     let n = c.to_u64()
     while left < right {
         let mid = (left + right) / 2
@@ -229,6 +237,50 @@ priv fn PatternAtom.in_ranges(atom: PatternAtom, ranges: Vec<u64>, c: u32) -> bo
         if n < (range >> 32) { right = mid }
         else if n > (range & 0xffffffff) { left = mid + 1 }
         else { return true }
+    }
+    false
+}
+
+priv fn binary_property_bits(bit: u32, c: u32, fold: bool) -> u32 {
+    match bit {
+        1 => if fold && (c is 0x24c2 | 0x24dc) { 3u32 } else if unicode_extended_pictographic(c) { 1u32 } else { 2u32 },
+        4 => if unicode_default_ignorable_code_point(c) { 4u32 } else { 8u32 },
+        16 => if fold && (c is 0x345 | 0x399 | 0x3b9 | 0x1fbe) { 48u32 } else if unicode_id_start(c) { 16u32 } else { 32u32 },
+        64 => if unicode_id_continue(c) { 64u32 } else { 128u32 },
+        256 => if unicode_alphabetic(c) { 256u32 } else { 512u32 },
+        1024 => {
+            if !fold { return if unicode_uppercase(c) { 1024u32 } else { 2048u32 } }
+            let mask = 0u32
+            for other in regex_case_set(c, true) {
+                mask |= if unicode_uppercase(other) { 1024u32 } else { 2048u32 }
+            }
+            mask
+        },
+        4096 => {
+            if !fold { return if unicode_lowercase(c) { 4096u32 } else { 8192u32 } }
+            let mask = 0u32
+            for other in regex_case_set(c, true) {
+                mask |= if unicode_lowercase(other) { 4096u32 } else { 8192u32 }
+            }
+            mask
+        },
+        16384 => if fold && (c is 0x24c2 | 0x24dc) { 49152u32 } else if unicode_emoji(c) { 16384u32 } else { 32768u32 },
+        65536 => if unicode_emoji_presentation(c) { 65536u32 } else { 131072u32 },
+        262144 => if unicode_emoji_modifier(c) { 262144u32 } else { 524288u32 },
+        1048576 => if unicode_emoji_modifier_base(c) { 1048576u32 } else { 2097152u32 },
+        4194304 => if unicode_emoji_component(c) { 4194304u32 } else { 8388608u32 },
+        _ => 0u32,
+    }
+}
+
+priv fn binary_matches(active: u32, c: u32, fold: bool) -> bool {
+    let bit = 1u32
+    while bit <= 4194304u32 {
+        let pair = bit | (bit << 1)
+        if (active & pair) != 0 && (active & binary_property_bits(bit, c, fold)) != 0 {
+            return true
+        }
+        bit <<= 2
     }
     false
 }
@@ -249,24 +301,13 @@ fn PatternAtom.accepts(atom: PatternAtom, ranges: Vec<u64>, input: RegexText, i:
             if atom.categories != 0 && (atom.categories & unicode_categories(c, fold)) != 0 {
                 return !atom.negated
             }
-            if (atom.binary & 3) != 0 {
-                let bit = if fold && (c is 0x24c2 | 0x24dc) { 3u8 } else if unicode_extended_pictographic(c) { 1u8 } else { 2u8 }
-                if (atom.binary & bit) != 0 { return !atom.negated }
+            let active = atom.binary.to_u32()
+            if atom.range_end > atom.range_start {
+                let tail = ranges[atom.range_end.to_u64() - 1]
+                if (tail & BINARY_RANGE_TAG) != 0 { active |= ((tail & 0xffffff) << 8).to_u32() }
             }
-            if (atom.binary & 12) != 0 {
-                let bit = if unicode_default_ignorable_code_point(c) { 4u8 } else { 8u8 }
-                if (atom.binary & bit) != 0 { return !atom.negated }
-            }
-            // A simple fold can contain both members and non-members.
-            // In Unicode 17 this happens for circled M and Greek iota.
-            if (atom.binary & 48) != 0 {
-                let bit = if fold && (c is 0x345 | 0x399 | 0x3b9 | 0x1fbe) { 48u8 }
-                    else if unicode_id_start(c) { 16u8 } else { 32u8 }
-                if (atom.binary & bit) != 0 { return !atom.negated }
-            }
-            if (atom.binary & 192) != 0 {
-                let bit = if unicode_id_continue(c) { 64u8 } else { 128u8 }
-                if (atom.binary & bit) != 0 { return !atom.negated }
+            if active != 0 && binary_matches(active, c, fold) {
+                return !atom.negated
             }
             if atom.in_ranges(ranges, c) { return !atom.negated }
             if (atom.categories & FOLD_RANGES) != 0 {
@@ -299,22 +340,59 @@ priv fn PatternCursor.property_class(mut pos: PatternCursor, s: str, mut atom: P
     let mask = category_mask(name)
     pos.at += 1
     if mask == 0 {
+        if start == property {
+            if name == "Any" {
+                if kind == 'p' { pos.include(mut atom, 0, 0x10ffff)? }
+                return true
+            }
+            if name == "ASCII" {
+                if kind == 'p' {
+                    for i in 0..128 { atom.add(i.to_u8()) }
+                    if pos.flags.ignore_case {
+                        pos.include(mut atom, 0x17f, 0x17f)?
+                        pos.include(mut atom, 0x212a, 0x212a)?
+                    }
+                } else {
+                    pos.include(mut atom, 0x80, 0x10ffff)?
+                    if pos.flags.ignore_case { atom.add('S'); atom.add('K') }
+                }
+                return true
+            }
+            if name is "ASCII_Hex_Digit" | "AHex" {
+                for i in 0..128 {
+                    let b = i.to_u8()
+                    let hex = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+                    if hex != (kind == 'P') { atom.add(b) }
+                }
+                if kind == 'P' { pos.include(mut atom, 0x80, 0x10ffff)? }
+                return true
+            }
+        }
         // Each binary property escape contributes
         // a separate positive or negative bit to the enclosing union.
-        let bit: u8 = match name {
+        let bit: u32 = match name {
             "Extended_Pictographic" | "ExtPict" if start == property => 1,
             "Default_Ignorable_Code_Point" | "DI" if start == property => 4,
             "ID_Start" | "IDS" if start == property => 16,
             "ID_Continue" | "IDC" if start == property => 64,
+            "Alphabetic" | "Alpha" if start == property => 256,
+            "Uppercase" | "Upper" if start == property => 1024,
+            "Lowercase" | "Lower" if start == property => 4096,
+            "Emoji" if start == property => 16384,
+            "Emoji_Presentation" | "EPres" if start == property => 65536,
+            "Emoji_Modifier" | "EMod" if start == property => 262144,
+            "Emoji_Modifier_Base" | "EBase" if start == property => 1048576,
+            "Emoji_Component" | "EComp" if start == property => 4194304,
             _ => fail Issue { line: pos.line, message: "Invalid or unsupported Unicode property escape" },
         }
-        atom.binary |= if kind == 'P' { bit << 1 } else { bit }
+        let target = if kind == 'P' { bit << 1 } else { bit }
+        if bit < 256 { atom.binary |= target.to_u8() }
+        else { pos.ranges.push(BINARY_RANGE_TAG | (target >> 8).to_u64()) }
         if pos.flags.ignore_case { atom.categories |= FOLD_CATEGORIES }
         for i in 0..128 {
-            let b = i.to_u8()
-            let member = (bit == 16 && std.text.is_ascii_alpha(b)) ||
-                (bit == 64 && (std.text.is_ascii_alnum(b) || b == '_'))
-            if member != (kind == 'P') { atom.add(b) }
+            if (binary_property_bits(bit, i.to_u32(), pos.flags.ignore_case) & target) != 0 {
+                atom.add(i.to_u8())
+            }
         }
         return true
     }
@@ -465,8 +543,11 @@ fn PatternCursor.unit(mut pos: PatternCursor, s: str) -> PatternAtom fails { Iss
         fail Issue { line: pos.line, message: "Invalid escape in Unicode pattern" }
     }
     let atom = PatternAtom {}
-    if pos.property_class(s, mut atom)? { return atom }
     let start = pos.ranges.len()
+    if pos.property_class(s, mut atom)? {
+        pos.finish_ranges(mut atom, start)
+        return atom
+    }
     if b == '[' { atom = pos.charset(s)? }
     else if b == '.' {
         pos.at += 1

@@ -164,8 +164,8 @@ class NodeGlobals(unittest.TestCase):
             const initial: string = dep.initial;
             test("shared within the file", () => {
                 expect(initial).toBe("test");
-                expect(typeof process.nextTick).toBe("undefined");
-                expect(typeof setTimeout).toBe("undefined");
+                expect(typeof process.nextTick).toBe("function");
+                expect(typeof setTimeout).toBe("function");
                 expect(typeof queueMicrotask).toBe("function");
                 expect(dep.proc).toBe(process);
                 expect(proc).toBe(process);
@@ -221,7 +221,7 @@ class NodeGlobals(unittest.TestCase):
                 assert.equal("window" in globalThis, false);
                 assert.equal(typeof fetch, "function");
                 assert.equal(globalThis.fetch, fetch);
-                assert.equal(typeof process.nextTick, "undefined");
+                assert.equal(typeof process.nextTick, "function");
             });
         """ + f"""
             test("platform", () => {{

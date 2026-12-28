@@ -41,8 +41,8 @@ class ProcessNextTickVitestTest(unittest.TestCase):
                 expect(events).toEqual(["error:ECONNREFUSED", "close", "nextTick"]);
             });
 
-            test("sync test preserves existing typeof process.nextTick === undefined", () => {
-                expect(typeof process.nextTick).toBe("undefined");
+            test("a synchronous test has the same process.nextTick", () => {
+                expect(typeof process.nextTick).toBe("function");
             });
         """, encoding="utf-8")
         proc = subprocess.run(

@@ -1,0 +1,410 @@
+namespace bloodjs
+
+// Array elements are writable, enumerable and configurable unless
+// Object.defineProperty says otherwise. Keep those exceptions in a record
+// named by index, so ordinary arrays stay a dense list of values. The item
+// slot still holds the value of a data element. For an accessor it holds the
+// getter, in the form that evaluating reads already know how to call.
+//
+// The record hangs off keys[1], next to the explicit prototype in keys[0].
+// Arena reclamation already traces that vector.
+fn Machine.element_rules(vm: Machine, index: u64) -> Option<u64> {
+    let keys = vm.heap[index].keys
+    if keys.len() < 2 { .None } else { .Some(keys[1].index) }
+}
+
+// These arrays need a property lookup for each element. Index properties on
+// Array.prototype show through the holes of every array.
+fn Machine.slow_array(vm: Machine, value: Value) -> bool {
+    value.kind == Kind.Array && (vm.array_indices || vm.heap[value.index].keys.len() > 1)
+}
+
+fn Machine.set_element_rules(mut vm: Machine, index: u64, rules: Option<u64>) {
+    let proto = if vm.heap[index].keys.is_empty() { builtin("Array.prototype") } else { vm.heap[index].keys[0].clone() }
+    if index < vm.prior_heap { vm.escaped = true }
+    if rules is .Some(at) { vm.heap[index].keys = [proto, Value { kind: Kind.Object, index: at }] }
+    else { vm.heap[index].keys = [proto] }
+}
+
+fn Machine.element_rule(vm: Machine, index: u64, key: str) -> Option<Property> {
+    let .Some(rules) = vm.element_rules(index) else { return .None }
+    let .Some(at) = vm.heap[rules].property(key) else { return .None }
+    .Some(vm.heap[rules].properties[at].clone())
+}
+
+fn Machine.length_writable(vm: Machine, index: u64) -> bool {
+    if vm.heap[index].frozen { return false }
+    if vm.element_rule(index, "length") is .Some(rule) { rule.writable } else { true }
+}
+
+// The own property of an array, including its elements and length.
+fn Machine.array_property(vm: Machine, base: Value, key: str) -> Option<Property> {
+    let index = base.index
+    let fixed = vm.heap[index].frozen || base.text == "template"
+    if key == "length" {
+        let writable = !fixed && vm.length_writable(index)
+        return .Some(Property { name: "length", value: number(vm.heap[index].items.len().to_f64()), writable, enumerable: false, configurable: false })
+    }
+    if property_index(key) is .Some(i) {
+        if i >= vm.heap[index].items.len() || vm.heap[index].items[i].hole() { return .None }
+        if vm.element_rule(index, key) is .Some(rule) {
+            let prop = rule.clone()
+            if !prop.accessor { prop.value = vm.heap[index].items[i].clone() }
+            return .Some(prop)
+        }
+        return .Some(Property { name: key.clone(), value: vm.heap[index].items[i].clone(), writable: !fixed, configurable: !fixed && !vm.heap[index].sealed })
+    }
+    let .Some(at) = vm.heap[index].property(key) else { return .None }
+    .Some(vm.heap[index].properties[at].clone())
+}
+
+fn Machine.array_has_index(vm: Machine, base: Value, i: u64) -> bool {
+    if i < vm.heap[base.index].items.len() && !vm.heap[base.index].items[i].hole() { return true }
+    vm.array_indices && vm.prototype_element("$i").is_some()
+}
+
+// Array.prototype is itself an array. Its elements live in the record that
+// holds every other property defined on a builtin.
+fn Machine.prototype_element(vm: Machine, key: str) -> Option<Value> {
+    let .Some(record) = vm.builtin_record("Array.prototype") else { return .None }
+    let .Some(at) = vm.heap[record].property(key) else { return .None }
+    .Some(vm.heap[record].properties[at].read_value())
+}
+
+fn Machine.array_prototype_length(vm: Machine) -> f64 {
+    if vm.prototype_element("length") is .Some(value) { value.number } else { 0.0 }
+}
+
+priv fn Machine.set_prototype_length(mut vm: Machine, record: u64, size: f64, line: u64) fails { Issue } {
+    let at = vm.heap[record].property("length") ?? vm.heap[record].properties.len()
+    if at == vm.heap[record].properties.len() {
+        vm.charge(102, line)?
+        vm.heap[record].append_field("length", number(0.0))
+        vm.heap[record].properties[at].enumerable = false
+        vm.heap[record].properties[at].configurable = false
+    }
+    vm.heap[record].properties[at].value = number(size)
+}
+
+// Record an element added to Array.prototype by assignment or definition.
+fn Machine.note_prototype_element(mut vm: Machine, key: str, line: u64) fails { Issue } {
+    let .Some(i) = property_index(key) else { return }
+    let record = vm.ensure_builtin_record("Array.prototype", line)?
+    vm.array_indices = true
+    let size = (i + 1).to_f64()
+    if size > vm.array_prototype_length() { vm.set_prototype_length(record, size, line)? }
+}
+
+fn Machine.write_array_prototype(mut vm: Machine, p: Program, key: str, value: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if key == "length" {
+        let size = vm.array_size(p, value, line)?.to_f64()
+        if size == vm.array_prototype_length() { return }
+        let record = vm.ensure_builtin_record("Array.prototype", line)?
+        let names: Vec<str> = []
+        vm.spend_steps(vm.heap[record].properties.len(), line)?
+        for prop in vm.heap[record].properties {
+            if property_index(prop.name) is .Some(i) && i.to_f64() >= size { names.push(prop.name.clone()) }
+        }
+        for name in names {
+            if !vm.delete_own(record, name, line)? { fail vm.node_error(line, "", "Cannot delete property '$name' of [object Array]")? }
+        }
+        return vm.set_prototype_length(record, size, line)?
+    }
+    let record = vm.ensure_builtin_record("Array.prototype", line)?
+    if vm.heap[record].property(key) is .Some(at) {
+        let prop = vm.heap[record].properties[at].clone()
+        if prop.accessor {
+            let setter = prop.setter()
+            if setter.nullish() { fail vm.node_error(line, "", "Cannot write to a getter without a setter")? }
+            return vm.invoke_setter(p, setter, builtin("Array.prototype"), value, line)?
+        }
+        if !prop.writable { fail vm.node_error(line, "", "Cannot assign to read only property '$key' of object '[object Array]'")? }
+    } else { vm.charge(96 + key.len(), line)? }
+    if record < vm.prior_heap { vm.escaped = true }
+    vm.heap[record].set_field(key, value.clone())
+    vm.note_prototype_element(key, line)?
+}
+
+// ArraySetLength converts its input twice. Both conversions can run user
+// code, and they must agree on an unsigned 32-bit integer.
+fn Machine.array_size(mut vm: Machine, p: Program, value: Value, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let first = vm.typed_number(vm.numeric_primitive(p, value, line)?, line)?
+    let size = if value.object_like() { vm.typed_number(vm.numeric_primitive(p, value, line)?, line)? } else { first }
+    if !(size >= 0.0 && size <= 4294967295.0) || size.trunc() != size || js_bits(first).to_f64() != size {
+        fail vm.node_error(line, "", "Invalid array length", "RangeError")?
+    }
+    if size == 0.0 { 0 } else { size.to_u64() }
+}
+
+priv fn Machine.grow_array(mut vm: Machine, index: u64, size: u64, line: u64) fails { Issue } {
+    let old = vm.heap[index].items.len()
+    if size <= old { return }
+    if size - old > vm.bytes / 64 {
+        vm.bytes = 0
+        fail Issue { line, message: "BloodJS allocation limit exceeded" }
+    }
+    vm.charge((size - old) * 64, line)?
+    vm.spend_steps(size - old, line)?
+    for i in old..size { vm.heap[index].items.push(array_hole()) }
+}
+
+// Elements are removed from the end. The first one that cannot be deleted
+// stops the operation and stays the last element.
+fn Machine.resize_array(mut vm: Machine, index: u64, size: u64, line: u64) -> bool fails { Issue } {
+    let old = vm.heap[index].items.len()
+    if size >= old { vm.grow_array(index, size, line)?; return true }
+    let rules = vm.element_rules(index)
+    let fixed = vm.heap[index].sealed || vm.heap[index].frozen
+    if fixed || rules.is_some() {
+        vm.spend_steps(old - size, line)?
+        let i = old
+        while i > size {
+            i -= 1
+            if vm.heap[index].items[i].hole() { continue }
+            let deleted = if fixed { false } else if rules is .Some(at) { vm.delete_own(at, "$i", line)? } else { true }
+            if !deleted {
+                vm.heap[index].items.truncate(i + 1)
+                return false
+            }
+        }
+    }
+    vm.heap[index].items.truncate(size)
+    true
+}
+
+fn Machine.delete_element(mut vm: Machine, base: Value, i: u64, line: u64) -> bool fails { Issue } {
+    let index = base.index
+    if i >= vm.heap[index].items.len() || vm.heap[index].items[i].hole() { return true }
+    if vm.heap[index].sealed || vm.heap[index].frozen || base.text == "template" { return false }
+    if vm.element_rules(index) is .Some(rules) && !vm.delete_own(rules, "$i", line)? { return false }
+    vm.heap[index].items[i] = array_hole()
+    true
+}
+
+// Validate an element as an ordinary property of the rule record, then move
+// its value into the dense list. Default attributes need no rule at all.
+fn Machine.define_array_property(mut vm: Machine, p: Program, base: Value, key: str, desc: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if key == "length" { return vm.define_array_length(p, base, desc, line)? }
+    let index = base.index
+    let .Some(i) = property_index(key) else { return vm.try_define_property(index, key, desc, line)? }
+    let current = vm.array_property(base, key)
+    if current.is_none() && (!vm.heap[index].extensible || base.text == "template" ||
+        (i >= vm.heap[index].items.len() && !vm.length_writable(index))) { return false }
+    let known = vm.element_rules(index)
+    let rules = if known is .Some(at) { at } else { vm.record(Kind.Object, Record {}, line)?.index }
+    let seeded = false
+    if current is .Some(prop) {
+        let slot = vm.heap[rules].property(key) ?? vm.heap[rules].properties.len()
+        if slot == vm.heap[rules].properties.len() {
+            vm.charge(96 + key.len(), line)?
+            vm.heap[rules].append_field(key, Value {})
+            seeded = true
+        }
+        vm.heap[rules].properties[slot] = prop.clone()
+    }
+    if !vm.try_define_property(rules, key, desc, line)? {
+        // The rejected element may be non-configurable through its array.
+        if seeded { vm.drop_last_field(rules) }
+        return false
+    }
+    vm.grow_array(index, i + 1, line)?
+    if index < vm.prior_heap { vm.escaped = true }
+    let .Some(slot) = vm.heap[rules].property(key) else { fail Issue { line, message: "Missing array element rule" } }
+    let prop = vm.heap[rules].properties[slot].clone()
+    vm.heap[index].items[i] = prop.read_value().element()
+    if !prop.accessor {
+        vm.heap[rules].properties[slot].value = Value {}
+        if prop.writable && prop.enumerable && prop.configurable { let _ = vm.delete_own(rules, key, line)? }
+    }
+    if vm.heap[rules].properties.is_empty() {
+        if known.is_some() { vm.set_element_rules(index, .None) }
+    } else if known.is_none() { vm.set_element_rules(index, .Some(rules)) }
+    true
+}
+
+priv fn Machine.drop_last_field(mut vm: Machine, index: u64) {
+    let last = vm.heap[index].properties.len() - 1
+    vm.heap[index].properties[last].configurable = true
+    let name = vm.heap[index].properties[last].name.clone()
+    let _ = try { vm.delete_own(index, name, 0)? } catch { Issue { .. } => false }
+}
+
+priv fn Machine.define_array_length(mut vm: Machine, p: Program, base: Value, desc: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let index = base.index
+    let input: Option<Value> = if vm.heap[desc.index].property("value") is .Some(at) { .Some(vm.heap[desc.index].properties[at].value.clone()) } else { .None }
+    // The new length is validated before any attribute.
+    let wanted: Option<u64> = if input is .Some(value) { .Some(vm.array_size(p, value, line)?) } else { .None }
+    let writable: Option<bool> = .None
+    for field in vm.heap[desc.index].properties {
+        match field.name {
+            "get" | "set" => return false,
+            "configurable" | "enumerable" => if field.value.truth() { return false },
+            "writable" => writable = .Some(field.value.truth()),
+            _ => {},
+        }
+    }
+    // Converting the value can change the array.
+    let size = wanted ?? vm.heap[index].items.len()
+    if base.text == "template" || !vm.length_writable(index) {
+        return size == vm.heap[index].items.len() && !(writable ?? false)
+    }
+    if index < vm.prior_heap { vm.escaped = true }
+    let done = vm.resize_array(index, size, line)?
+    if !(writable ?? true) {
+        let known = vm.element_rules(index)
+        let rules = if known is .Some(at) { at } else { vm.record(Kind.Object, Record {}, line)?.index }
+        vm.charge(102, line)?
+        let slot = vm.heap[rules].properties.len()
+        vm.heap[rules].append_field("length", Value {})
+        vm.heap[rules].properties[slot].writable = false
+        vm.heap[rules].properties[slot].enumerable = false
+        vm.heap[rules].properties[slot].configurable = false
+        if known.is_none() { vm.set_element_rules(index, .Some(rules)) }
+    }
+    done
+}
+
+// Freezing or sealing also applies to elements that already have a rule.
+fn Machine.lock_elements(mut vm: Machine, index: u64, frozen: bool, line: u64) fails { Issue } {
+    let .Some(rules) = vm.element_rules(index) else { return }
+    vm.spend_steps(vm.heap[rules].properties.len(), line)?
+    for prop in mut vm.heap[rules].properties {
+        prop.configurable = false
+        if frozen { prop.writable = false }
+    }
+}
+
+// Read a descriptor's fields in ToPropertyDescriptor order. The result is a
+// plain record in the order a defineProperty trap observes.
+fn Machine.normal_descriptor(mut vm: Machine, p: Program, input: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !input.object_like() { fail vm.node_error(line, "", "Property description must be an object")? }
+    let index = if input.kind == Kind.Function { vm.function_object(p, input, line)? }
+        else if input.kind is .Object | .Proxy | .Array | .Class { input.index }
+        else { fail Issue { line, message: "Unsupported property descriptor object" } }
+    let found = Record {}
+    for name in ["enumerable", "configurable", "value", "writable", "get", "set"] {
+        let present = if input.kind == Kind.Proxy {
+            vm.proxy_operation(p, "has", input, name, Value {}, input, line)?.truth()
+        } else { vm.lookup_property(index, name, line)?.is_some() }
+        if !present { continue }
+        let value = vm.read_member(p, input, name, line)?
+        if (name is "get" | "set") && value.kind != Kind.Undefined && !value.host_callable() && value.kind != Kind.Class {
+            fail vm.node_error(line, "", "Expected an accessor function")?
+        }
+        found.append_field(name, if name is "value" | "get" | "set" { value } else { boolean(value.truth()) })
+    }
+    if (found.property("get").is_some() || found.property("set").is_some()) &&
+        (found.property("value").is_some() || found.property("writable").is_some()) {
+        fail vm.node_error(line, "", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")?
+    }
+    let fields = Record { ordinary: true }
+    for name in ["value", "writable", "get", "set", "enumerable", "configurable"] {
+        if found.property(name) is .Some(at) { fields.append_field(name, found.properties[at].value.clone()) }
+    }
+    vm.record(Kind.Object, move fields, line)?
+}
+
+// [[DefineOwnProperty]] with a normalized descriptor.
+fn Machine.define_own(mut vm: Machine, p: Program, base: Value, key: str, desc: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if base.kind == Kind.Proxy { return vm.proxy_define(p, base, key, desc, line)? }
+    if base.kind == Kind.Array { return vm.define_array_property(p, base, key, desc, line)? }
+    vm.reflect_define(p, [base.clone(), vm.trap_key(key, line)?, desc.clone()], line)?.truth()
+}
+
+// Object.defineProperty and defineProperties for arrays and proxies. All
+// descriptors are read before the first one is applied.
+fn Machine.define_exotic(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let base = args[0].clone()
+    let input = args.get_cloned(1) ?? Value {}
+    let pending: Vec<(str, Value)> = []
+    if name == "Object.defineProperty" {
+        let key = vm.to_property_key(p, input, line)?
+        pending.push((key, vm.normal_descriptor(p, args.get_cloned(2) ?? Value {}, line)?))
+    } else {
+        if input.nullish() { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
+        if !(input.kind is .Object | .Array | .Proxy | .Function) { fail Issue { line, message: "Unsupported descriptors for $name" } }
+        let keys = if input.kind == Kind.Proxy { vm.proxy_keys(p, input, line)? } else {
+            let list = vm.descriptor_api(p, "Reflect.ownKeys", [input.clone()], line)?
+            std.mem.take(mut vm.heap[list.index].items)
+        }
+        for item in keys {
+            vm.tick(line)?
+            let key = item.property_key(line)?
+            let own: Option<Property> = if input.kind == Kind.Proxy { vm.proxy_descriptor(p, input, key, line)? }
+                else if input.kind == Kind.Array { vm.array_property(input, key) }
+                else {
+                    let at = if input.kind == Kind.Function { vm.function_object(p, input, line)? } else { input.index }
+                    if vm.heap[at].property(key) is .Some(i) { .Some(vm.heap[at].properties[i].clone()) } else { .None }
+                }
+            let .Some(prop) = own else { continue }
+            if !prop.enumerable { continue }
+            pending.push((key, vm.normal_descriptor(p, vm.read_member(p, input, key, line)?, line)?))
+        }
+    }
+    for item in pending {
+        if !vm.define_own(p, base, item.0, item.1, line)? {
+            if base.kind == Kind.Proxy { fail vm.node_error(line, "", "'defineProperty' on proxy: trap returned falsish for property '${item.0}'")? }
+            fail vm.node_error(line, "", "Cannot redefine property: ${item.0}")?
+        }
+    }
+    base
+}
+
+// These iterators read each element through a property lookup. A Proxy also
+// observes the length before every step.
+fn Machine.live_source(vm: Machine, source: Value) -> bool {
+    if vm.slow_array(source) { return true }
+    if source.kind != Kind.Iterator || !(source.text is "values" | "keys" | "entries") || vm.heap[source.index].items.is_empty() { return false }
+    let target = vm.heap[source.index].items[0]
+    target.kind == Kind.Proxy || vm.slow_array(target)
+}
+
+fn Machine.live_item(mut vm: Machine, p: Program, source: Value, mut cursor: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.live_source(source) { return vm.next_item(source, mut cursor, line)? }
+    vm.tick(line)?
+    if source.kind == Kind.Array {
+        if cursor >= vm.heap[source.index].items.len() { return .None }
+        cursor += 1
+        return .Some(vm.elem_get(p, source, cursor - 1, line)?.element())
+    }
+    let index = source.index
+    let target = vm.heap[index].items[0].clone()
+    let i = vm.heap[index].items[1].number.to_u64()
+    if i >= vm.array_like_length(p, target, line)? {
+        vm.heap[index].items.clear()
+        return .None
+    }
+    // A trap can finish this same iterator while computing the length.
+    if vm.heap[index].items.is_empty() { return .None }
+    vm.heap[index].items[1] = number((i + 1).to_f64())
+    let key = number(i.to_f64())
+    if source.text == "keys" { return .Some(key) }
+    let value = vm.elem_get(p, target, i, line)?.element()
+    if source.text == "values" { return .Some(value) }
+    .Some(vm.record(Kind.Array, Record { items: [key, value] }, line)?)
+}
+
+fn Machine.live_next(mut vm: Machine, p: Program, iterator: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let cursor = 0u64
+    let item = vm.live_item(p, iterator, mut cursor, line)?
+    let data = Record { ordinary: true }
+    data.append_field("value", item.clone() ?? Value {})
+    data.append_field("done", boolean(item.is_none()))
+    vm.record(Kind.Object, move data, line)?
+}
+
+// Copy enumerable elements and named properties into a plain record.
+fn Machine.copy_array_fields(mut vm: Machine, p: Program, mut data: Record, source: Value, excluded: Vec<str>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let names: Vec<str> = []
+    for i in 0..vm.heap[source.index].items.len() {
+        vm.tick(line)?
+        names.push("$i")
+    }
+    for prop in vm.heap[source.index].properties { names.push(prop.name.clone()) }
+    for key in names {
+        if excluded.contains(key) { continue }
+        let .Some(prop) = vm.array_property(source, key) else { continue }
+        if !prop.enumerable { continue }
+        data.set_field(key, vm.read_member(p, source, key, line)?)
+    }
+}

@@ -69,6 +69,26 @@ class BinaryProperties(unittest.TestCase):
             console.log(JSON.stringify(re.map(r => [...s].map(c => r.test(c)))));
         """)
 
+    def test_alphabetic_case_emoji_and_ascii_properties(self):
+        self.compare(r"""
+            const s = "aAzZ09fFgG_#*\u00df\u017f\u212a\u03a3\u03c3\u03c2\u0399\u03b9\u0345\u24c2\u24dc😀👍🏽👩\u200d💻雪";
+            const re = [
+                /\p{Alphabetic}/u, /\p{Alpha}/u, /\P{Alpha}/u, /[\p{Alpha}\p{N}_]/u,
+                /\p{Uppercase}/u, /\p{Upper}/iu, /\P{Uppercase}/u, /\P{Upper}/iu,
+                /\p{Lowercase}/u, /\p{Lower}/iu, /\P{Lowercase}/u, /\P{Lower}/iu,
+                /\p{Emoji}/u, /\p{Emoji}/iu, /\P{Emoji}/iu,
+                /\p{Emoji_Presentation}/u, /\p{EPres}/u,
+                /\p{Emoji_Modifier}/u, /\p{EMod}/u,
+                /\p{Emoji_Modifier_Base}/u, /\p{EBase}/u,
+                /\p{Emoji_Component}/u, /\p{EComp}/u,
+                /\p{ASCII}/u, /\p{ASCII}/iu, /\P{ASCII}/u, /\P{ASCII}/iu,
+                /\p{ASCII_Hex_Digit}/u, /\p{AHex}/u, /\P{AHex}/u,
+                /\p{Any}/u, /\P{Any}/u,
+                /[\p{Alpha}\p{Emoji_Presentation}]/u,
+            ];
+            console.log(JSON.stringify(re.map(r => [...s].map(c => r.test(c)))));
+        """)
+
     def test_classes_aliases_complements_and_cursors(self):
         self.compare(r"""
             const s = "A©\u0301☀️👩\u200d💻\ufeff\u{e0100}🇧🇷\nZ";

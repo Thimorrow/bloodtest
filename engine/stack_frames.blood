@@ -1,0 +1,699 @@
+namespace bloodjs
+
+// A running frame holds only what a call already has at hand. File, receiver
+// type and method name are worked out when a trace is captured, so a call
+// that never creates an Error pays for one push and one pop.
+@derive(Copy, std.Eq)
+enum FrameKind { Call, Construct, Module, Initializer }
+
+struct CallFrame {
+    kind: FrameKind = FrameKind.Call,
+    name: str = "",
+    node: u64 = 0,
+    // The lexical scope still holds this and new.target while the frame runs.
+    scope: u64 = 0,
+    // Where the caller was. The frame's own line is known by its callee.
+    line: u64 = 0,
+    identity: u64 = 0,
+}
+
+// The parser arena is contiguous for each file and ends with its body.
+struct StackFile { body: u64, path: str, strict: bool }
+
+struct StackFrame {
+    file: str = "",
+    function_name: str = "",
+    type_name: str = "",
+    method_name: str = "",
+    line: u64 = 0,
+    column: u64 = 1,
+    is_eval: bool = false,
+    eval_origin: str = "",
+    is_toplevel: bool = true,
+    is_native: bool = false,
+    is_constructor: bool = false,
+}
+
+// Repeated errors from the same place share one resolved call site. Traces
+// store site offsets, so throwing in a loop does not duplicate any paths.
+struct StackSite { frame: StackFrame, previous: u64 }
+struct StackTrace {
+    header: str,
+    sites: Vec<u64> = [],
+    // Record index plus one of each site's this and function, in pairs.
+    // Only present if a prepareStackTrace hook existed at capture.
+    held: u64 = 0,
+    // The first read fixes the text, as in V8.
+    settled: bool = false,
+}
+struct StackTraces {
+    sites: Vec<StackSite> = [],
+    heads: Map<u64, u64> = Map.new(),
+    traces: Map<u64, StackTrace> = Map.new(),
+    // Heap length after the newest held record, for the arena reclaimer.
+    held_end: u64 = 0,
+}
+
+fn StackTraces.lookup(stacks: StackTraces, id: u64) -> Option<str> {
+    let .Some(trace) = stacks.traces.get_view(id) else { return .None }
+    .Some(stacks.text(trace.header, trace.sites))
+}
+
+priv fn StackTraces.text(stacks: StackTraces, header: str, sites: Vec<u64>) -> str {
+    let out = header.clone()
+    for id in sites {
+        out.push("\n    at ")
+        out.push(callsite_text(stacks.sites[id].frame))
+    }
+    out
+}
+
+priv fn StackTraces.frames(stacks: StackTraces, sites: Vec<u64>) -> Vec<StackFrame> {
+    let frames = Vec.with_capacity<StackFrame>(sites.len())
+    for id in sites { frames.push(stacks.sites[id].frame.clone()) }
+    frames
+}
+
+priv fn StackTraces.intern(mut stacks: StackTraces, key: u64, move frame: StackFrame) -> u64 {
+    let head = stacks.heads.lookup(key) ?? std.u64.MAX
+    let at = head
+    while at != std.u64.MAX {
+        let known = stacks.sites[at].frame
+        if known.line == frame.line && known.is_constructor == frame.is_constructor &&
+            known.is_toplevel == frame.is_toplevel && known.function_name == frame.function_name &&
+            known.type_name == frame.type_name && known.method_name == frame.method_name &&
+            known.file == frame.file { return at }
+        at = stacks.sites[at].previous
+    }
+    let id = stacks.sites.len()
+    stacks.sites.push(StackSite { frame, previous: head })
+    stacks.heads.insert(key, id)
+    id
+}
+
+@inline(never)
+fn Machine.push_call(mut vm: Machine, f: Node, target: Value, scope: u64, line: u64, constructing: bool) {
+    let name = if target.text.starts_with("name:") { target.text[5..target.text.len()].clone() } else { f.text.clone() }
+    vm.frames.push(CallFrame {
+        kind: if constructing { FrameKind.Construct } else { FrameKind.Call },
+        name, node: target.index, scope, line, identity: target.number.to_u64(),
+    })
+}
+
+@inline(always)
+fn Machine.pop_frame(mut vm: Machine) {
+    let last = vm.frames.len()
+    if last > 0 { vm.frames.truncate(last - 1) }
+}
+
+fn Machine.push_module(mut vm: Machine, body: u64, scope: u64, line: u64) {
+    vm.frames.push(CallFrame { kind: FrameKind.Module, node: body, scope, line })
+}
+
+fn Machine.push_initializer(mut vm: Machine, node: u64, scope: u64, line: u64, shared: bool) {
+    let name = if shared { "<static_initializer>" } else { "<instance_members_initializer>" }
+    vm.frames.push(CallFrame { kind: FrameKind.Initializer, name, node, scope, line })
+}
+
+// A continuation re-enters its body without a call. Remember the frame it
+// had, under the output promise or iterator that owns the continuation.
+fn Machine.suspend_frame(mut vm: Machine, owner: u64) {
+    if vm.frames.len() <= vm.frame_base { return }
+    let frame = vm.frames[vm.frames.len() - 1].clone()
+    vm.suspended_frames.insert(owner, frame)
+}
+
+fn Machine.push_suspended(mut vm: Machine, owner: u64, line: u64) -> bool {
+    let .Some(frame) = vm.suspended_frames.get_cloned(owner) else { return false }
+    frame.line = line
+    vm.frames.push(frame)
+    true
+}
+
+fn Machine.evaluate_module(mut vm: Machine, p: Program, index: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let body = p.modules[index].body
+    // An import of a CommonJS file only wraps the body, which has a frame.
+    let wrapper = p.commonjs.bodies.contains(p.modules[index].path)
+    if !wrapper { vm.push_module(body, scope, 0) }
+    defer { if !wrapper { vm.pop_frame() } }
+    let _ = vm.block_body(p, body, scope)?
+}
+
+// Errors can be created far from any Program. Keep the few facts needed to
+// place a node in its file for every program the VM has loaded.
+fn Machine.index_stack_files(mut vm: Machine, p: Program, prog: u64) {
+    let files: Vec<StackFile> = []
+    for m in p.modules {
+        if !m.path.is_empty() { files.push(StackFile { body: m.body, path: m.path.clone(), strict: true }) }
+    }
+    let paths = p.commonjs.bodies.keys_view()
+    for i in 0..paths.len() {
+        let body = p.commonjs.bodies.lookup(paths[i]) ?? continue
+        files.push(StackFile { body, path: paths[i].clone(), strict: strict_directive(p.nodes, body) })
+    }
+    files.sort_by_key({ file => file.body })
+    // Programs are loaded in order, so a new one always goes at the end.
+    if prog < vm.stack_files.len() { vm.stack_files[prog] = files } else { vm.stack_files.push(files) }
+}
+
+priv fn Machine.stack_file(vm: Machine, prog: u64, node: u64) -> Option<u64> {
+    if prog >= vm.stack_files.len() { return .None }
+    let files = vm.stack_files[prog]
+    let low = 0u64
+    let high = files.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if files[middle].body < node { low = middle + 1 } else { high = middle }
+    }
+    if low < files.len() { .Some(low) } else { .None }
+}
+
+// Boolean, string and missing limits disable frames. This differs from V8
+// only in that it leaves the header in place.
+fn Machine.stack_frame_limit(vm: Machine) -> u64 {
+    let limit = vm.error_stack_trace_limit
+    if limit.kind != Kind.Number || limit.number.is_nan() || limit.number <= 0.0 { return 0 }
+    if limit.number >= std.u32.MAX.to_f64() { return std.u64.MAX }
+    limit.number.to_u64()
+}
+
+priv fn Machine.frame_local(vm: Machine, scope: u64, name: str) -> Value {
+    if scope >= vm.scopes.len() { return Value {} }
+    let at = vm.local_slot(scope, name)
+    if at == std.u64.MAX { Value {} } else { vm.locals[at].slot.value.clone() }
+}
+
+priv fn Machine.class_name(vm: Machine, class: Value) -> str {
+    if class.kind != Kind.Class || class.index >= vm.heap.len() || vm.heap[class.index].items.len() < 3 { return "" }
+    vm.heap[class.index].items[2].text.clone()
+}
+
+priv fn Machine.constructor_name(vm: Machine, value: Value) -> str {
+    if value.kind == Kind.Class { return vm.class_name(value) }
+    if value.kind == Kind.Builtin { return value.text.clone() }
+    if value.kind != Kind.Function { return "" }
+    if value.text.starts_with("name:") { return value.text[5..value.text.len()].clone() }
+    let .Some(index) = vm.functions.lookup(value.number.to_u64()) else { return "" }
+    let .Some(at) = vm.heap[index].property("name") else { return "" }
+    vm.heap[index].properties[at].value.text.clone()
+}
+
+// Only kinds whose value index is a record can be searched for a method.
+priv fn Machine.receiver_record(vm: Machine, value: Value) -> u64 {
+    if value.kind is .Object | .Array | .Map | .Set | .Class | .Pattern { return value.index }
+    if value.kind == Kind.Function { return vm.functions.lookup(value.number.to_u64()) ?? std.u64.MAX }
+    if value.kind is .Error | .BunPromise { return vm.application_index(value) ?? std.u64.MAX }
+    std.u64.MAX
+}
+
+priv fn Machine.receiver_type(vm: Machine, value: Value) -> str {
+    match value.kind {
+        .Array => return "Array", .Pattern => return "RegExp", .Proxy => return "Proxy",
+        .Map => return if value.text.is_empty() { "Map" } else { value.text.clone() },
+        .Set => return if value.text.is_empty() { "Set" } else { value.text.clone() },
+        .Function | .Class | .Mock => return "Function",
+        .Error => return value.error_type.name(),
+        .String => return "String", .Number => return "Number", .Boolean => return "Boolean",
+        .Symbol => return "Symbol", .BigInt => return "BigInt",
+        .Builtin => return if host_object(value.text) { "Object" } else { "Function" },
+        .Namespace => return "Module",
+        .Object => {},
+        // These have no JS class. Never show the engine's name for them.
+        .Iterator | .Expect | .Matcher | .Each | .Ava => return "Object",
+        _ => return value.kind.name(),
+    }
+    if value.instance() {
+        let name = vm.class_name(Value { kind: Kind.Class, index: value.scope })
+        if !name.is_empty() { return name }
+    }
+    let at = value.index
+    for _ in 0..32 {
+        if at >= vm.heap.len() { break }
+        if vm.heap[at].property("constructor") is .Some(i) && !vm.heap[at].properties[i].accessor {
+            let name = vm.constructor_name(vm.heap[at].properties[i].value)
+            if !name.is_empty() { return name }
+        }
+        at = vm.heap[at].prototype
+    }
+    "Object"
+}
+
+priv fn Property.holds_function(prop: Property, identity: u64) -> bool {
+    if prop.value.kind == Kind.Function && prop.value.number.to_u64() == identity { return true }
+    for setter in prop.setters { if setter.kind == Kind.Function && setter.number.to_u64() == identity { return true } }
+    false
+}
+
+// Prefer the property matching the function's own name. An alias needs a
+// search, bounded so a wide receiver cannot make every throw expensive.
+priv fn Machine.receiver_method(vm: Machine, receiver: Value, frame: CallFrame) -> Option<(u64, u64)> {
+    let first = vm.receiver_record(receiver)
+    for named in [true, false] {
+        let at = first
+        for _ in 0..32 {
+            if at >= vm.heap.len() { break }
+            let data = vm.heap[at]
+            if named {
+                if !frame.name.is_empty() && data.property(frame.name) is .Some(i) &&
+                    data.properties[i].holds_function(frame.identity) { return .Some((at, i)) }
+            } else {
+                for i in 0..std.num.min(data.properties.len(), 128) {
+                    if !symbol_key(data.properties[i].name) && data.properties[i].holds_function(frame.identity) { return .Some((at, i)) }
+                }
+            }
+            at = data.prototype
+        }
+    }
+    .None
+}
+
+priv fn Machine.resolve_frame(vm: Machine, frame: CallFrame, line: u64) -> StackFrame {
+    let out = StackFrame { function_name: frame.name.clone(), line }
+    if frame.scope >= vm.scopes.len() { return out }
+    let prog = vm.scopes[frame.scope].prog
+    if vm.stack_file(prog, frame.node) is .Some(at) { out.file = vm.stack_files[prog][at].path.clone() }
+    if frame.kind == FrameKind.Module { return out }
+    if frame.kind == FrameKind.Construct {
+        out.is_toplevel = false
+        out.is_constructor = true
+        // A class constructor's own function is always named constructor.
+        if vm.frame_local(frame.scope, "*new.target*").kind == Kind.Class && frame.name == "constructor" {
+            out.function_name = vm.class_name(vm.frame_class(frame.scope))
+        }
+        return out
+    }
+    let receiver = vm.frame_local(frame.scope, "this")
+    if receiver.nullish() || receiver.kind == Kind.Pending || (receiver.kind == Kind.Object && receiver.text == "globalThis") { return out }
+    out.is_toplevel = false
+    // V8 shows the class itself, not Function, for a static method.
+    out.type_name = if receiver.kind == Kind.Class { vm.class_name(receiver) } else { vm.receiver_type(receiver) }
+    if frame.kind == FrameKind.Call && vm.receiver_method(receiver, frame) is .Some(found) {
+        let prop = vm.heap[found.0].properties[found.1]
+        out.method_name = key_string(prop.name)
+        if prop.accessor && (frame.name.is_empty() || frame.name == prop.name) {
+            let getter = prop.value.kind == Kind.Function && prop.value.number.to_u64() == frame.identity
+            out.function_name = if getter { "get ${out.method_name}" } else { "set ${out.method_name}" }
+        }
+    }
+    out
+}
+
+priv fn Machine.frame_class(vm: Machine, scope: u64) -> Value {
+    let at = vm.find_slot(scope, "*class*")
+    if at == std.u64.MAX { Value {} } else { vm.locals[at].slot.value.clone() }
+}
+
+// Count the frames hidden by a constructor. An implicit constructor has no
+// frame here. Its explicit ancestors run with it as new.target instead.
+priv fn Machine.frames_through(vm: Machine, target: Value) -> Option<u64> {
+    let hidden: Option<u64> = .None
+    let i = vm.frames.len()
+    while i > vm.frame_base {
+        i -= 1
+        let frame = vm.frames[i]
+        let count = vm.frames.len() - i
+        if target.kind == Kind.Function {
+            if (frame.kind is .Call | .Construct) && frame.identity == target.number.to_u64() { return .Some(count) }
+            continue
+        }
+        if target.kind != Kind.Class { return .None }
+        let active = vm.frame_local(frame.scope, "*new.target*")
+        if frame.kind == FrameKind.Construct && active.kind == Kind.Class && active.index == target.index {
+            hidden = .Some(count)
+            if vm.frame_class(frame.scope).index == target.index { return hidden }
+        } else if hidden.is_some() && frame.kind != FrameKind.Initializer { return hidden }
+    }
+    hidden
+}
+
+// Strict functions do not expose their receiver or identity to a hook.
+priv fn Machine.exposed_values(vm: Machine, frame: CallFrame) -> (Value, Value) {
+    if frame.scope >= vm.scopes.len() { return (Value {}, Value {}) }
+    let prog = vm.scopes[frame.scope].prog
+    let strict = if vm.stack_file(prog, frame.node) is .Some(at) { vm.stack_files[prog][at].strict } else { true }
+    if strict || vm.frame_class(frame.scope).kind == Kind.Class { return (Value {}, Value {}) }
+    let receiver = vm.frame_local(frame.scope, "this")
+    if receiver.kind == Kind.Pending { receiver = Value {} }
+    if !(frame.kind is .Call | .Construct) { return (receiver, Value {}) }
+    let fn_value = Value { kind: Kind.Function, index: frame.node, scope: vm.scopes[frame.scope].parent, number: frame.identity.to_f64() }
+    if !frame.name.is_empty() { fn_value.text = "name:${frame.name}" }
+    (receiver, fn_value)
+}
+
+// Capture cannot fail: it also runs while another failure is being built.
+// Exhausting the allocation budget here stops the next ordinary charge.
+priv fn Machine.capture_sites(mut vm: Machine, line: u64, hidden: u64, mut held: Vec<Value>, hold: bool) -> Vec<u64> {
+    let limit = vm.stack_frame_limit()
+    let sites: Vec<u64> = []
+    let i = vm.frames.len() - std.num.min(hidden, vm.frames.len())
+    while i > vm.frame_base && sites.len() < limit {
+        i -= 1
+        let at_line = if i + 1 < vm.frames.len() { vm.frames[i + 1].line } else { line }
+        let frame = vm.frames[i].clone()
+        let site = vm.resolve_frame(frame, at_line)
+        sites.push(vm.error_stacks.intern(frame.node.wrapping_mul(1048576).wrapping_add(at_line), move site))
+        if hold {
+            let pair = vm.exposed_values(frame)
+            held.push(pair.0)
+            held.push(pair.1)
+        }
+    }
+    vm.bytes -= std.num.min(vm.bytes, 8 * sites.len() + 64 * held.len())
+    sites
+}
+
+fn Machine.stack_text(mut vm: Machine, header: str, line: u64) -> str {
+    let held: Vec<Value> = []
+    let sites = vm.capture_sites(line, 0, mut held, false)
+    vm.error_stacks.text(header, sites)
+}
+
+priv fn Machine.store_trace(mut vm: Machine, id: u64, move header: str, line: u64, hidden: u64) {
+    let hold = vm.error_prepare_stack_trace.host_callable() && !vm.preparing_stack
+    let held: Vec<Value> = []
+    let sites = vm.capture_sites(line, hidden, mut held, hold)
+    vm.bytes -= std.num.min(vm.bytes, header.len() + 64)
+    let trace = StackTrace { header, sites }
+    if !held.is_empty() {
+        // Heap storage keeps these values visible to every arena check.
+        vm.heap.push(Record { items: move held })
+        vm.gc.born.push(vm.gc.epoch)
+        trace.held = vm.heap.len()
+        vm.error_stacks.held_end = trace.held
+        vm.escaped = true
+    }
+    vm.error_stacks.traces.insert(id, trace)
+}
+
+fn Machine.trace_error(mut vm: Machine, error: Value, line: u64, header: str = "", hidden: u64 = 0) {
+    let title = if !header.is_empty() { header.clone() }
+        else if error.text.is_empty() { error.error_type.name() }
+        else { "${error.error_type.name()}: ${error.text}" }
+    vm.store_trace(error.index, title, line, hidden)
+}
+
+fn Machine.capture_error_stack(mut vm: Machine, error: Value, line: u64) fails { Issue } {
+    vm.charge(32, line)?
+    vm.trace_error(error, line)
+}
+
+fn Machine.nullish_error(mut vm: Machine, base: Value, key: str, line: u64) -> Issue {
+    vm.identity += 1
+    let message = "Cannot read properties of ${base.kind.name()} (reading '$key')"
+    let error = Value { kind: Kind.Error, error_type: ErrorKind.Type, index: vm.identity, text: message.clone() }
+    vm.trace_error(error, line)
+    Issue { line, message: "TypeError: $message", thrown: true, value: .Some(error) }
+}
+
+priv fn pending_stack_key() -> str { "error.stack" }
+
+// Class instances keep the stack as an ordinary property. A private link to
+// the trace lets the first read apply a later name or prepareStackTrace.
+priv fn Machine.link_instance_stack(mut vm: Machine, receiver: Value, move header: str, line: u64, hidden: u64) fails { Issue } {
+    vm.identity += 1
+    let id = vm.identity
+    vm.store_trace(id, move header, line, hidden)
+    let text = vm.error_stacks.lookup(id) ?? ""
+    vm.charge(text.len(), line)?
+    vm.define_data(receiver, "stack", string(text), line, false)?
+    if vm.private_slot(receiver, pending_stack_key()) is .Some(slot) {
+        vm.heap[slot.0].properties[slot.1].value = number(id.to_f64())
+    } else { vm.add_private(receiver, pending_stack_key(), number(id.to_f64()), line)? }
+}
+
+// The Error constructor hides the constructors running on its behalf.
+fn Machine.capture_instance_stack(mut vm: Machine, receiver: Value, move header: str, line: u64) fails { Issue } {
+    let hidden = vm.frames_through(Value { kind: Kind.Class, index: receiver.scope }) ?? 0
+    if !receiver.instance() { return vm.define_data(receiver, "stack", string(vm.stack_text(header, line)), line, false)? }
+    vm.link_instance_stack(receiver, move header, line, hidden)?
+}
+
+priv fn Machine.error_header(mut vm: Machine, p: Program, target: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let label = vm.read_member(p, target, "name", line)?
+    let name_text = if label.kind == Kind.Undefined { "Error" } else { vm.implicit_text(p, label, line)? }
+    let msg = vm.read_member(p, target, "message", line)?
+    let msg_text = if msg.kind == Kind.Undefined { "" } else { vm.implicit_text(p, msg, line)? }
+    if msg_text.is_empty() { name_text } else if name_text.is_empty() { msg_text } else { "$name_text: $msg_text" }
+}
+
+// Complete a trace on its first read. Later reads see the stored result,
+// even if the error or the hook has changed in between.
+fn Machine.settle_stack(mut vm: Machine, p: Program, base: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = base.index
+    if base.kind == Kind.Error {
+        if vm.application_index(base) is .Some(i) && vm.heap[i].property("stack").is_some() { return }
+    } else {
+        let .Some(slot) = vm.private_slot(base, pending_stack_key()) else { return }
+        id = vm.heap[slot.0].properties[slot.1].value.number.to_u64()
+        // An assignment or redefinition has replaced the captured text.
+        let .Some(at) = vm.heap[base.index].property("stack") else { return }
+        let current = vm.heap[base.index].properties[at]
+        if current.accessor || current.value.kind != Kind.String || !current.writable { return }
+        if (vm.error_stacks.lookup(id) ?? "") != current.value.text { return }
+    }
+    let .Some(trace) = vm.error_stacks.traces.get_cloned(id) else { return }
+    if trace.settled || vm.preparing_stack { return }
+    // Reading name or message can re-enter this property.
+    trace.settled = true
+    vm.error_stacks.traces.insert(id, trace.clone())
+    if vm.error_prepare_stack_trace.host_callable() {
+        let frames = vm.error_stacks.frames(trace.sites)
+        let held = if trace.held == 0 { [] } else { vm.heap[trace.held - 1].items.clone() }
+        if vm.format_prepared_stack(p, base, frames, line, held)? is .Some(prepared) {
+            if base.kind == Kind.Error {
+                return vm.write_ref(Reference { name: "stack", receiver: .Some(base.clone()) }, prepared, 0, line)?
+            }
+            return vm.define_data(base, "stack", prepared, line, false)?
+        }
+    }
+    if base.kind == Kind.Error && vm.application_index(base).is_none() { return }
+    trace.header = try { vm.error_header(p, base, line)? } catch {
+        Issue { thrown: true, .. } => return,
+        _ => ?,
+    }
+    let text = vm.error_stacks.text(trace.header, trace.sites)
+    vm.error_stacks.traces.insert(id, trace)
+    if base.kind != Kind.Error { vm.define_data(base, "stack", string(text), line, false)? }
+}
+
+fn Machine.capture_stack_trace(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() || !args[0].object_like() { fail vm.node_error(line, "", "invalid_argument")? }
+    let target = args[0].clone()
+    // A function that is not running hides every frame, as in V8.
+    let hidden = if args.len() < 2 || !(args[1].kind == Kind.Class || args[1].host_callable()) { 0 }
+        else { vm.frames_through(args[1]) ?? vm.frames.len() }
+    if target.kind == Kind.Error {
+        vm.charge(32, line)?
+        let header = vm.error_header(p, target, line)?
+        vm.trace_error(target, line, header, hidden)
+        if vm.application_index(target) is .Some(i) && vm.heap[i].property("stack").is_some() {
+            let text = vm.error_stacks.lookup(target.index) ?? header
+            vm.write_ref(Reference { name: "stack", receiver: .Some(target.clone()) }, string(text), 0, line)?
+        }
+        return Value {}
+    }
+    if target.kind != Kind.Object { return Value {} }
+    let at = target.index
+    if vm.heap[at].frozen || (!vm.heap[at].extensible && vm.heap[at].property("stack").is_none()) { return Value {} }
+    if target.instance() {
+        let header = vm.error_header(p, target, line)?
+        vm.link_instance_stack(target, header, line, hidden)?
+        return Value {}
+    }
+    let held: Vec<Value> = []
+    let hold = vm.error_prepare_stack_trace.host_callable() && !vm.preparing_stack
+    let sites = vm.capture_sites(line, hidden, mut held, hold)
+    let frames: Vec<StackFrame> = if hold { vm.error_stacks.frames(sites) } else { [] }
+    let prepared: Option<Value> = if hold { vm.format_prepared_stack(p, target, frames, line, held)? } else { .None }
+    let value = if prepared is .Some(result) { result.clone() }
+        else {
+            let header = vm.error_header(p, target, line)?
+            string(vm.error_stacks.text(header, sites))
+        }
+    vm.charge(value.text.len(), line)?
+    vm.define_data(target, "stack", value, line, false)?
+    Value {}
+}
+
+fn callsite_text(frame: StackFrame) -> str {
+    let location = if frame.file.is_empty() { "<anonymous>" }
+        else if frame.line == 0 { frame.file.clone() }
+        else { "${frame.file}:${frame.line}:${frame.column}" }
+    let name = frame.function_name
+    if frame.is_constructor { return "new ${if name.is_empty() { "<anonymous>" } else { name }} ($location)" }
+    if name.is_empty() {
+        if frame.is_toplevel || frame.method_name.is_empty() { return location }
+        return "${frame.type_name}.${frame.method_name} ($location)"
+    }
+    // Accessors, private methods and initializers are shown without a type.
+    if frame.is_toplevel || frame.type_name.is_empty() || name.starts_with("get ") || name.starts_with("set ") ||
+        name.starts_with("#") || name.starts_with("<") { return "$name ($location)" }
+    let owner = if name.starts_with(frame.type_name) { "" } else { "${frame.type_name}." }
+    let method = frame.method_name
+    let alias = if method.is_empty() || name == method || name.ends_with(".$method") { "" } else { " [as $method]" }
+    "$owner$name$alias ($location)"
+}
+
+// Items hold the results of the methods in this order.
+priv const CALL_SITE_METHODS: [str; 15] = ["getFileName", "getLineNumber", "getColumnNumber", "getFunctionName",
+    "getTypeName", "getMethodName", "isEval", "getEvalOrigin", "isToplevel", "isNative",
+    "isConstructor", "toString", "getThis", "getFunction", "isAsync"]
+
+priv fn text_or_null(s: str) -> Value { if s.is_empty() { Value { kind: Kind.Null } } else { string(s) } }
+
+fn Machine.build_call_site(mut vm: Machine, frame: StackFrame, line: u64, receiver: Value = Value {}, function: Value = Value {}) -> Value fails { Issue } {
+    let items: Vec<Value> = [
+        if frame.file.is_empty() { Value {} } else { string(frame.file) },
+        if frame.line > 0 { number(frame.line.to_f64()) } else { Value { kind: Kind.Null } },
+        if frame.line > 0 { number(frame.column.to_f64()) } else { Value { kind: Kind.Null } },
+        text_or_null(frame.function_name),
+        text_or_null(frame.type_name),
+        text_or_null(frame.method_name),
+        boolean(frame.is_eval),
+        if frame.eval_origin.is_empty() { Value {} } else { string(frame.eval_origin) },
+        boolean(frame.is_toplevel),
+        boolean(frame.is_native),
+        boolean(frame.is_constructor),
+        string(callsite_text(frame)),
+        receiver.clone(),
+        function.clone(),
+        boolean(false),
+    ]
+    let data = Record { items }
+    for method in CALL_SITE_METHODS {
+        data.properties.push(Property { name: method.clone(), value: builtin("callsite.$method"), enumerable: false })
+    }
+    let site = vm.record(Kind.Object, move data, line)?
+    site.text = "CallSite"
+    site
+}
+
+fn Machine.callsite_method(mut vm: Machine, name: str, receiver: Value, line: u64) -> Value fails { Issue } {
+    if receiver.kind != Kind.Object || receiver.text != "CallSite" || vm.heap[receiver.index].items.len() < CALL_SITE_METHODS.len() {
+        fail vm.node_error(line, "", "CallSite method requires a CallSite receiver")?
+    }
+    for i in 0..CALL_SITE_METHODS.len() {
+        if name["callsite.".len()..name.len()] == CALL_SITE_METHODS[i] { return vm.heap[receiver.index].items[i].clone() }
+    }
+    fail vm.node_error(line, "", "Unsupported CallSite method '$name'")?
+}
+
+fn Machine.format_prepared_stack(mut vm: Machine, p: Program, err: Value, frames: Vec<StackFrame>, line: u64, held: Vec<Value> = []) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.preparing_stack { return .None }
+    let handler = vm.error_prepare_stack_trace.clone()
+    if !handler.host_callable() { return .None }
+    let count = std.num.min(frames.len(), vm.stack_frame_limit())
+    let sites: Vec<Value> = []
+    for i in 0..count {
+        let known = 2 * i + 1 < held.len()
+        let receiver = if known { held[2 * i].clone() } else { Value {} }
+        let function = if known { held[2 * i + 1].clone() } else { Value {} }
+        sites.push(vm.build_call_site(frames[i], line, receiver, function)?)
+    }
+    let call_sites = vm.record(Kind.Array, Record { items: move sites }, line)?
+    vm.preparing_stack = true
+    defer { vm.preparing_stack = false }
+    let result = vm.call(p, handler, [err.clone(), call_sites], line, false, builtin("Error"))?
+    .Some(result)
+}
+
+test "V8 call site text covers receivers, constructors and anonymous code" {
+    let at = StackFrame { file: "app.js", line: 3 }
+    assert callsite_text(at) == "app.js:3:1"
+    at.function_name = "run"
+    assert callsite_text(at) == "run (app.js:3:1)"
+    at.is_toplevel = false
+    at.type_name = "Worker"
+    at.method_name = "run"
+    assert callsite_text(at) == "Worker.run (app.js:3:1)"
+    at.method_name = "start"
+    assert callsite_text(at) == "Worker.run [as start] (app.js:3:1)"
+    at.function_name = ""
+    assert callsite_text(at) == "Worker.start (app.js:3:1)"
+    at.function_name = "get size"
+    assert callsite_text(at) == "get size (app.js:3:1)"
+    at.function_name = "Worker"
+    at.is_constructor = true
+    assert callsite_text(at) == "new Worker (app.js:3:1)"
+    at.function_name = ""
+    assert callsite_text(at) == "new <anonymous> (app.js:3:1)"
+    assert callsite_text(StackFrame {}) == "<anonymous>"
+}
+
+test "repeated captures share a site and respect the turn boundary" {
+    let vm = Machine {}
+    let scope = vm.enter(std.u64.MAX, 1)?
+    vm.stack_files = [[StackFile { body: 9, path: "a.js", strict: true }, StackFile { body: 20, path: "b.js", strict: true }]]
+    vm.push_module(20, scope, 0)
+    vm.frames.push(CallFrame { name: "work", node: 5, scope, line: 7, identity: 1 })
+    assert vm.stack_text("E", 2) == "E\n    at work (a.js:2:1)\n    at b.js:7:1"
+    assert vm.stack_text("E", 2) == "E\n    at work (a.js:2:1)\n    at b.js:7:1"
+    assert vm.error_stacks.sites.len() == 2
+    vm.frame_base = 1
+    assert vm.stack_text("E", 2) == "E\n    at work (a.js:2:1)"
+    vm.error_stack_trace_limit = number(0.0)
+    assert vm.stack_text("E", 2) == "E"
+    vm.pop_frame()
+    vm.pop_frame()
+    vm.pop_frame()
+    assert vm.frames.is_empty()
+}
+
+test "format_prepared_stack builds CallSite objects and respects guards" {
+    provide { std.sys.Host } {
+        let vm = Machine {}
+        let p = Program {}
+        let err = vm.record(Kind.Object, Record {}, 1)?
+        let frame = StackFrame {
+            file: "app.js",
+            function_name: "run",
+            type_name: "Worker",
+            method_name: "run",
+            line: 12,
+            column: 5,
+            is_toplevel: false,
+        }
+        let site = vm.build_call_site(frame, 12)?
+        assert vm.callsite_method("callsite.getFileName", site, 12)?.text == "app.js"
+        assert vm.callsite_method("callsite.getLineNumber", site, 12)?.number == 12.0
+        assert vm.callsite_method("callsite.getColumnNumber", site, 12)?.number == 5.0
+        assert vm.callsite_method("callsite.getFunctionName", site, 12)?.text == "run"
+        assert vm.callsite_method("callsite.getTypeName", site, 12)?.text == "Worker"
+        assert vm.callsite_method("callsite.getMethodName", site, 12)?.text == "run"
+        assert !vm.callsite_method("callsite.isEval", site, 12)?.truth()
+        assert vm.callsite_method("callsite.getEvalOrigin", site, 12)?.kind == Kind.Undefined
+        assert !vm.callsite_method("callsite.isToplevel", site, 12)?.truth()
+        assert !vm.callsite_method("callsite.isNative", site, 12)?.truth()
+        assert !vm.callsite_method("callsite.isConstructor", site, 12)?.truth()
+        assert vm.callsite_method("callsite.toString", site, 12)?.text == "Worker.run (app.js:12:5)"
+        // Non-callable prepareStackTrace returns None.
+        assert vm.format_prepared_stack(p, err, [frame.clone()], 12)?.is_none()
+        // Re-entrant guard returns None when preparing_stack is active.
+        vm.error_prepare_stack_trace = builtin("Array")
+        vm.preparing_stack = true
+        assert vm.format_prepared_stack(p, err, [frame.clone()], 12)?.is_none()
+        vm.preparing_stack = false
+        // Callable prepareStackTrace receives [err, callSites] and respects stackTraceLimit.
+        let .Some(captured) = vm.format_prepared_stack(p, err, [frame.clone()], 12)? else { assert false }
+        assert !vm.preparing_stack
+        assert captured.kind == Kind.Array
+        let pair_len = vm.heap[captured.index].items.len()
+        let pair_0 = vm.heap[captured.index].items[0].index
+        let sites_idx = vm.heap[captured.index].items[1].index
+        assert pair_len == 2
+        assert pair_0 == err.index
+        let sites_len = vm.heap[sites_idx].items.len()
+        let first_site = vm.heap[sites_idx].items[0].clone()
+        assert sites_len == 1
+        assert vm.callsite_method("callsite.getFileName", first_site, 12)?.text == "app.js"
+        assert vm.callsite_method("callsite.getLineNumber", first_site, 12)?.number == 12.0
+        vm.error_stack_trace_limit = number(0.0)
+        assert vm.stack_frame_limit() == 0
+        let .Some(empty_cap) = vm.format_prepared_stack(p, err, [frame], 12)? else { assert false }
+        assert vm.heap[vm.heap[empty_cap.index].items[1].index].items.is_empty()
+        vm.error_stack_trace_limit = number(3.5)
+        assert vm.stack_frame_limit() == 3
+        vm.error_stack_trace_limit = number(std.f64.INFINITY)
+        assert vm.stack_frame_limit() == std.u64.MAX
+    }
+}
