@@ -328,7 +328,7 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 func needsOwnLocation(code []byte, config *vitestConfig) bool {
 	// Computed import() calls are absent from esbuild's import list.
 	return config != nil && bytes.Contains(code, []byte("import(")) ||
-		bytes.Contains(code, []byte("require.resolve")) || mayUseBunModules(code) || mayUseJestModules(code) || usesRstestModules(code) || mayHoist(code) ||
+		bytes.Contains(code, []byte("require.resolve")) || len(createdRequireNames(code)) > 0 || mayUseBunModules(code) || mayUseJestModules(code) || usesRstestModules(code) || mayHoist(code) ||
 		bytes.Contains(code, []byte("__dirname")) || bytes.Contains(code, []byte("__filename"))
 }
 
@@ -375,7 +375,7 @@ func linkBundles(entries []string, supported map[string]bool, links *groupLinks)
 		JSX:                 api.JSXAutomatic,
 		EntryPointsAdvanced: points, Bundle: true, Write: false, Metafile: true,
 		AbsWorkingDir: "/", Outdir: "/out", TsconfigRaw: tsconfig,
-		KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral, MainFields: []string{"module", "main"},
+		KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral, MainFields: config.mainFields(),
 		External: frameworks, Define: config.scope(nil), Conditions: config.conditions(), ResolveExtensions: config.extensions(),
 		// Drop unused functions, but keep every module with side effects.
 		TreeShaking: api.TreeShakingTrue, IgnoreAnnotations: true,

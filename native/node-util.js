@@ -3,88 +3,8 @@
 function completeUtil(util, internals, host) {
   const { codes, validateString, validateBoolean, validateFunction, validateNumber,
     validateObject, validateOneOf, validateInteger } = internals;
-  const { types, inspect } = util;
-  const { systemErrors, signals, isProxy, formatter, isNodeStream } = host;
-
-  // Function.prototype.toString cannot be spoofed and keeps the modifiers of
-  // every form. Only "async (" is ambiguous: a method of that name, or an
-  // async arrow function. The prototype settles that case.
-  const sourceOf = Function.prototype.toString;
-  const AsyncFunction = Object.getPrototypeOf(async () => {});
-  const comments = "(?:\\s|/\\*[^]*?\\*/|//[^\\n]*\\n)*";
-  const generator = new RegExp(`^(?:async${comments})?(?:function${comments})?\\*`);
-  const asynchronous = new RegExp(`^async(?:${comments}\\*|(?=[\\s/])${comments}[^\\s/(=,;])`);
-  function source(value) {
-    return typeof value === "function" && !isProxy(value) ? sourceOf.call(value) : "";
-  }
-  // These objects have no side-effect-free brand check in JavaScriptCore.
-  // Compare the prototype and the built-in tag instead.
-  const tagOf = (value) => value !== null && typeof value === "object" && !isProxy(value)
-    ? Object.prototype.toString.call(value) : "";
-  const MapIterator = Object.getPrototypeOf(new Map().entries());
-  const SetIterator = Object.getPrototypeOf(new Set().values());
-  const generators = [function* () {}, async function* () {}]
-    .map((fn) => Object.getPrototypeOf(fn.prototype));
-  const inherits = (proto, value) => Object.prototype.isPrototypeOf.call(proto, value);
-  Object.assign(types, {
-    isProxy,
-    isExternal: () => false,
-    isAsyncFunction(value) {
-      const text = source(value);
-      return asynchronous.test(text) ||
-        (text.startsWith("async") && inherits(AsyncFunction, value));
-    },
-    isGeneratorFunction: (value) => generator.test(source(value)),
-    isGeneratorObject: (value) => /^\[object (?:Async)?Generator\]$/.test(tagOf(value)) &&
-      generators.some((proto) => inherits(proto, value)) && !Object.hasOwn(value, Symbol.toStringTag),
-    isArgumentsObject: (value) => tagOf(value) === "[object Arguments]" && !(Symbol.toStringTag in value),
-    isMapIterator: (value) => tagOf(value) === "[object Map Iterator]" && inherits(MapIterator, value),
-    isSetIterator: (value) => tagOf(value) === "[object Set Iterator]" && inherits(SetIterator, value),
-    isModuleNamespaceObject(value) {
-      if (tagOf(value) !== "[object Module]" || Object.getPrototypeOf(value) !== null ||
-          Object.isExtensible(value))
-        return false;
-      const tag = Object.getOwnPropertyDescriptor(value, Symbol.toStringTag);
-      return tag?.value === "Module" && !tag.writable && !tag.configurable &&
-        Object.keys(value).every((key) => Object.getOwnPropertyDescriptor(value, key).writable);
-    },
-    isKeyObject: (value) => host.isInstance("KeyObject", value),
-    isCryptoKey: (value) => host.isInstance("CryptoKey", value),
-  });
-
-  if (!inspect.colors) {
-    const colors = inspect.colors = Object.assign(Object.create(null), {
-      reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24],
-      blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
-      doubleunderline: [21, 24],
-    });
-    const names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
-    names.forEach((name, i) => (colors[name] = [30 + i, 39]));
-    names.forEach((name, i) => (colors["bg" + name[0].toUpperCase() + name.slice(1)] = [40 + i, 49]));
-    colors.framed = [51, 54];
-    colors.overlined = [53, 55];
-    colors.gray = [90, 39];
-    names.slice(1).forEach((name, i) => (colors[name + "Bright"] = [91 + i, 39]));
-    colors.bgGray = [100, 49];
-    names.slice(1).forEach((name, i) =>
-      (colors[`bg${name[0].toUpperCase()}${name.slice(1)}Bright`] = [101 + i, 49]));
-    for (const [target, ...aliases] of [
-      ["gray", "grey", "blackBright"], ["bgGray", "bgGrey", "bgBlackBright"], ["dim", "faint"],
-      ["strikethrough", "crossedout", "strikeThrough", "crossedOut"], ["hidden", "conceal"],
-      ["inverse", "swapColors", "swapcolors"], ["doubleunderline", "doubleUnderline"],
-    ])
-      for (const alias of aliases)
-        Object.defineProperty(colors, alias, {
-          configurable: true,
-          get() { return this[target]; },
-          set(value) { this[target] = value; },
-        });
-    inspect.styles = Object.assign(Object.create(null), {
-      special: "cyan", number: "yellow", bigint: "yellow", boolean: "yellow",
-      undefined: "grey", null: "bold", string: "green", symbol: "green", date: "magenta",
-      regexp: "red", module: "underline",
-    });
-  }
+  const { inspect } = util;
+  const { systemErrors, signals, isNodeStream } = host;
 
   const seq = (code) => `\x1b[${code}m`;
   // Reopen an outer style after an inner one of the same kind closes it.
@@ -300,10 +220,6 @@ function completeUtil(util, internals, host) {
   return Object.assign(util, {
     callbackify, styleText, getCallSites, parseEnv, diff,
     stripVTControlCharacters: internals.stripVTControlCharacters,
-    formatWithOptions(inspectOptions, ...args) {
-      validateObject(inspectOptions, "inspectOptions", { array: true });
-      return formatter((value) => inspect(value, inspectOptions))(...args);
-    },
     getSystemErrorMap: () => new Map(systemErrors.map(([number, name, message]) => [number, [name, message]])),
     getSystemErrorName: (value) => errorNumber(value)?.[1] ?? "Unknown system error " + value,
     getSystemErrorMessage: (value) => errorNumber(value)?.[2] ?? "Unknown system error " + value,

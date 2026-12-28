@@ -8,7 +8,6 @@
 - DOM tests start after the document has loaded. DOM nodes compare with `isEqualNode`, inline snapshots print elements and shadow roots, and `vi.spyOn` and `vi.useFakeTimers` cover window functions and animation frames. Assigning a window property such as `innerWidth` also updates the DOM's own window.
 - Extended the native Vitest API with `expect.poll`, `expect.soft`, `expect.schemaMatching`, `expect.addEqualityTesters`, custom assertion messages, the complete chai `assert` and assertion chains, `test.extend`, retries, repeats, `test.fails`, `aroundEach`, `aroundAll`, `vi.waitUntil`, `vi.when`, `vi.mockObject` and settled mock results.
 - `vi.mock` without a factory mocks a module automatically or uses its `__mocks__` file. Added `vi.unmock` and `vi.importMock`, and factories that return a promise without being async functions.
-- `vi.spyOn` can replace exports of the project's own ES modules for every importer, and functions behind getters. Namespaces of packages and Node builtins still refuse it.
 - `vi.useFakeTimers` also controls `performance`, `process.hrtime`, `Intl`, animation frames and, on request, `queueMicrotask`. It accepts `toNotFake` and `shouldAdvanceTime` and returns timer objects. An error in one timer no longer stops a bounded advance.
 - Tests and hooks can return `vi` in files that use `node:async_hooks`. Names that Vitest does not define are undefined instead of an error.
 - Partial mocks of modules in an import cycle and static cycles through top-level await load as in Vitest instead of failing with "Cannot synchronously load a module with pending top-level await".
@@ -17,7 +16,7 @@
 - Added imports of `data:` URLs with JavaScript, JSON or WebAssembly.
 - `AsyncFunction` and `AsyncGeneratorFunction` constructors work in files that use `node:async_hooks`.
 - Added `console.trace` and `process.hrtime`.
-- Tests that import sharp 0.35.5 run in the native engine without setup. The bridge ships with Bloodtest and finds the installed addon in npm, hoisted and pnpm layouts.
+- Tests that import sharp 0.35.5 or 0.35.6 run in the native engine without setup. The bridge ships with Bloodtest and finds the installed addon in npm, hoisted and pnpm layouts.
 - `vi.mock` accepts a module that is not installed, as long as nothing imports it for real. Mocks no longer reach the imports of packages that Vitest leaves to Node.
 - Fixed `for await` loops that rethrew an earlier error when a function ran a second time.
 - `--framework vitest` exits 0 when every test is skipped, like Vitest.
@@ -33,6 +32,14 @@
 - Added `Response.error()`, `Response.redirect()`, `crypto.pseudoRandomBytes()` and the `process` string tag. `StringDecoder` can be called without `new` by older libraries. `dns.lookup("localhost")` returns the loopback address.
 - Fixed a rare crash of the whole run when a test compressed, hashed or resolved a path while another file collected garbage.
 - Large native suites whose dependencies cannot be bundled reuse VMs, compiled sources and the result of a failed group link. Files using `async_hooks` can share a script.
+- `vi.resetModules()` keeps packages that Vitest leaves to Node, so a second import of a project module no longer registers their state twice. Packages without `exports` load their `main` file, as in Vitest.
+- An import that cannot be resolved or compiled only fails when its module is evaluated, not when it sits behind an `import()` that never runs.
+- `vi.spyOn` can replace exports of modules that Vitest transforms, for every importer, and functions behind getters. Packages that Node loads and Node builtins still refuse it. Reading an export that a `vi.mock` factory forgot throws.
+- `createRequire` loads project files, packages and JSON. Added `import.meta.resolve`, `import.meta.main`, dynamic imports with `{with: {type: "json"}}` and `module.id`, `filename` and `paths` in CommonJS files.
+- Replaced `Buffer`, `util.inspect`, `util.format` and `console` formatting with ports of Node's own implementation. This adds the missing `Buffer` methods, inspect options and formats for web classes.
+- `using` and `await using` work with mocks and servers. Added `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`, `navigator`, `SharedArrayBuffer` and the stream reader and controller globals.
+- Opening a symbolic link with `O_NOFOLLOW` fails with `ELOOP`. Read streams open at once and report a missing file without a reader.
+- `v8.setFlagsFromString("--expose-gc")` with `vm.runInNewContext("gc")` returns a working collector. Added `perf_hooks.monitorEventLoopDelay`.
 
 ## 0.1.0
 

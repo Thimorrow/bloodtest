@@ -601,6 +601,26 @@ priv fn interpret_chunk(_: u64, mut chunk: [Work]) needs { std.sys.Fs, std.sys.C
     }
 }
 
+// Walk only the static imports from the entry. A require() or import() can sit
+// in a branch that never runs, and throws the same reason if it does.
+priv fn certain_failure(table: Vec<Map<str, Option<u64>>>, failures: Map<u64, str>) -> Option<str> {
+    let seen = Set.new<u64>()
+    let slots: Vec<u64> = [0]
+    let at = 0u64
+    while at < slots.len() {
+        let slot = slots[at]
+        at += 1
+        if !seen.insert(slot) { continue }
+        if failures.lookup(slot) is .Some(reason) { return .Some(reason.clone()) }
+        if slot >= table.len() { continue }
+        for (name, link) in table[slot].entries() {
+            if name.starts_with("\0") || table[slot].contains("\0$name") { continue }
+            if link is .Some(target) { slots.push(target) }
+        }
+    }
+    .None
+}
+
 // Only ESM import statements make a parent asynchronous. CommonJS calls,
 // dynamic imports and the generated setup sequence retain their own timing.
 priv fn link_async(id: u64, generated: bool, table: Vec<Map<str, Option<u64>>>, mut modules: Vec<Module>, mut jobs: Vec<u64>) -> Option<str> needs { Engine } {
@@ -671,6 +691,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
         let sequence: Vec<SetupEntry> = []
         let next_entry = 0u64
         let entry_slot = 0u64
+        let failures = Map.new<u64, str>()
         let i: u64 = 0
         while i < paths.len() {
             let path = paths[i].clone()
@@ -681,9 +702,9 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
             let stat: Option<std.sys.Stat> = if virtual { .None } else { metadata(source) }
             let source_input = inputs.len()
             if !virtual && (!generated || i > 0) { inputs.push(Input { path: source.clone(), stat }) }
-            if stat is .Some(info) && info.kind != .File {
-                return problem(mut work, "Not a regular source file: $path", inputs)
-            }
+            // Why this module cannot run. It only matters once something loads it.
+            let failure = ""
+            if stat is .Some(info) && info.kind != .File { failure = "Not a regular source file: $path" }
             let imports: Vec<str> = []
             let reusable = i < work.file.modules.len() && work.file.modules[i].path == path && work.file.modules[i].stat == stat && !work.file.modules[i].linked
             let compiler: Vec<Input> = []
@@ -707,7 +728,7 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
             for probe in compiler { inputs.push(probe.clone()) }
             if reusable {
                 imports = work.file.modules[i].imports.clone()
-            } else {
+            } else if failure.is_empty() {
                 let src = ""
                 let retried = false
                 let waited = false
@@ -722,9 +743,10 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                         break
                     }
                     src = try { std.sys.Fs.read_text(source)? } catch {
-                        std.sys.IoError { .. } => return problem(mut work, "Cannot read $path", inputs),
-                        std.Malformed { .. } => return problem(mut work, "Invalid UTF-8 in $path", inputs),
+                        std.sys.IoError { .. } => { failure = "Cannot read $path"; "" },
+                        std.Malformed { .. } => { failure = "Invalid UTF-8 in $path"; "" },
                     }
+                    if !failure.is_empty() { break }
                     if !work.watch || work.file.modules.is_empty() || waited { break }
                     // A save can truncate the file before writing its new text.
                     // Recheck before compilation, never after executing a test.
@@ -737,15 +759,15 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                     retried = true
                     stat = observed
                     inputs[source_input].stat = stat
-                    if !eligible(stat) { return problem(mut work, "Cannot read $path", inputs) }
+                    if !eligible(stat) { failure = "Cannot read $path"; break }
                 }
                 if !generated && !asset && (src.contains("@vitest-environment happy-dom") || src.contains("@vitest-environment jsdom")) {
                     return problem(mut work, "DOM test environment is unsupported: $path", inputs)
                 }
                 let lazy = if can_defer && lazy_slots.contains(i) { 1u32 } else { 0u32 }
-                let n = Engine.build(id, i, path, src, lazy)
-                let text = message(id, n)
-                if n <= 0 {
+                let n = if failure.is_empty() { Engine.build(id, i, path, src, lazy) } else { 0i64 }
+                let text = if failure.is_empty() { message(id, n) } else { "[]" }
+                if n <= 0 && failure.is_empty() {
                     // A missing file read by a load hook can be repaired
                     // without touching the importing source.
                     if vite && i > 0 {
@@ -753,7 +775,8 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                         let probes = try { std.json.decode<Vec<str>>(details)? } catch { std.json.Bad { .. } => [] }
                         for probe in probes { inputs.push(Input { path: probe.clone(), stat: metadata(probe) }) }
                     }
-                    return problem(mut work, text, inputs)
+                    failure = text
+                    text = "[]"
                 }
                 imports = try { std.json.decode<Vec<str>>(text)? } catch { std.json.Bad { .. } => return problem(mut work, "Invalid import list", inputs) }
                 work.compiled += 1
@@ -822,7 +845,8 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                         links.insert(name, .None)
                         continue
                     }
-                    return problem(mut work, "Cannot resolve $name from $path", inputs)
+                    failure = "Cannot resolve $name from $path"
+                    break
                 }
                 if vite && i == 0 {
                     sequence.push(SetupEntry { name, target })
@@ -857,8 +881,20 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
                 // for asynchronous mock factories. NUL is never a valid import.
                 if deferred { links.insert(edge.clone(), .None) }
             }
+            if !failure.is_empty() {
+                // Like Vitest, fail the import that evaluates this module. Its
+                // other imports stay unreachable through it.
+                if i == 0 { return problem(mut work, failure, inputs) }
+                let code = if failure.starts_with("Cannot resolve ") { "{code: \"ERR_MODULE_NOT_FOUND\"}" } else { "{}" }
+                let n = Engine.build(id, i, path, "throw Object.assign(Error(${std.json.encode(failure)}), $code);", 2)
+                if n <= 0 { return problem(mut work, message(id, n), inputs) }
+                failures.insert(i, failure)
+                imports = []
+                links = Map.new<str, Option<u64>>()
+            }
             table.push(links)
-            modules.push(Module { path, stat, imports, compiler, inputs_end: inputs.len() })
+            // A stub is never reused, even if the source has not changed.
+            modules.push(Module { path, stat, imports, compiler, inputs_end: inputs.len(), linked: failures.contains(i) })
             i += 1
             // Finish the previous file's transitive imports before the
             // next setup (or the test) is allowed to replace a dependency.
@@ -878,6 +914,10 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
             // A later spy or partial override may have restored this file.
             let slot = slots.lookup(link.target) ?? (modules.len() + link.factory)
             table[link.importer].insert(link.name, .Some(slot))
+        }
+        // A static import is certain to run, so report it before any test does.
+        if !failures.is_empty() && certain_failure(table, failures) is .Some(reason) {
+            return problem(mut work, reason, inputs)
         }
         Engine.trim(id, modules.len())
         if !async_modules.is_empty() && link_async(id, generated, table, mut modules, mut async_modules) is .Some(reason) {

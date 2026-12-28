@@ -114,6 +114,11 @@ function createNodeInternals({ AbortError, inspect }) {
     ERR_USE_AFTER_CLOSE: (name) => name + " was closed",
     ERR_WORKER_UNSUPPORTED_OPERATION: (name) => name + " is not supported in workers",
     ERR_FALSY_VALUE_REJECTION: () => "Promise was rejected with falsy value",
+    ERR_BUFFER_OUT_OF_BOUNDS: (name) => name ? `"${name}" is outside of buffer bounds`
+      : "Attempt to access memory outside buffer bounds",
+    ERR_INVALID_BUFFER_SIZE: (bits) => "Buffer size must be a multiple of " + bits,
+    ERR_UNKNOWN_ENCODING: (name) => "Unknown encoding: " +
+      (typeof name === "object" ? inspect(name, { depth: 0 }) : String(name)),
   };
   const bases = {
     ERR_HTTP_INVALID_STATUS_CODE: RangeError,
@@ -122,6 +127,7 @@ function createNodeInternals({ AbortError, inspect }) {
       "METHOD_NOT_IMPLEMENTED", "SERVER_ALREADY_LISTEN", "SERVER_NOT_RUNNING", "STREAM_ALREADY_FINISHED",
       "STREAM_CANNOT_PIPE", "STREAM_DESTROYED", "STREAM_WRITE_AFTER_END"].map((name) => ["ERR_" + name, Error])),
     ERR_OUT_OF_RANGE: RangeError, ERR_SOCKET_BAD_PORT: RangeError, ERR_INVALID_URI: URIError,
+    ERR_BUFFER_OUT_OF_BOUNDS: RangeError, ERR_INVALID_BUFFER_SIZE: RangeError,
     ERR_USE_AFTER_CLOSE: Error, ERR_FALSY_VALUE_REJECTION: Error,
   };
   const codes = {};
@@ -182,6 +188,9 @@ function createNodeInternals({ AbortError, inspect }) {
     if (value.length < min)
       throw new ERR_INVALID_ARG_VALUE(name, value, "must have a length of at least " + min);
   }
+  function validateBuffer(value, name = "buffer") {
+    if (!ArrayBuffer.isView(value)) type(["Buffer", "TypedArray", "DataView"], name, value);
+  }
   const each = (check) => (value, name) => {
     validateArray(value, name);
     for (let i = 0; i < value.length; i++) check(value[i], `${name}[${i}]`);
@@ -232,7 +241,7 @@ function createNodeInternals({ AbortError, inspect }) {
   return {
     AbortError, codes, unsupported, unsupportedError, received,
     validateString, validateBoolean, validateFunction, validateNumber, validateInteger,
-    validateObject, validateArray, validateOneOf, validateUnion, validateAbortSignal, validatePort,
+    validateObject, validateArray, validateBuffer, validateOneOf, validateUnion, validateAbortSignal, validatePort,
     validateInt32: (value, name, min = -2147483648, max = 2147483647) =>
       validateInteger(value, name, min, max),
     validateUint32: (value, name, positive = false) =>

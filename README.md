@@ -185,7 +185,7 @@ Use trusted code only. Contexts share the file's VM. Script objects,
 per-call timeouts and top-level `var` or function declarations in evaluated
 code are unsupported. Use `let`, `const` or assignments.
 
-Tests can import [sharp](https://sharp.pixelplumbing.com) 0.35.5 with its installed prebuilt addon, for in-memory images only. This runs the addon with the privileges of the Bloodtest process, as in Node. Other versions of sharp and all other `.node` addons are unsupported. See [the sharp adapter](native/sharp/README.md) for its limits.
+Tests can import [sharp](https://sharp.pixelplumbing.com) 0.35.5 or 0.35.6 with its installed prebuilt addon, for in-memory images only. This runs the addon with the privileges of the Bloodtest process, as in Node. Other versions of sharp and all other `.node` addons are unsupported. See [the sharp adapter](native/sharp/README.md) for its limits.
 
 Every public Node module can be imported. Functions without an offline equivalent throw `… is unsupported in Bloodtest` when a test calls them. `process.exit()` fails the test, as in Vitest. [Node built-in modules](docs/node.md) lists the limits, every unsupported name and the differences between JavaScriptCore and V8, such as `Intl.DateTimeFormat` separators.
 

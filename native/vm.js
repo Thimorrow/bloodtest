@@ -1,6 +1,6 @@
 // A small node:vm subset. The host creates a separate JavaScriptCore global
 // for every context. Anything it cannot reproduce fails with an explicit error.
-function createVM(createRealm) {
+function createVM(createRealm, exposedCollector) {
   const realms = new WeakMap();
   const DONT_CONTEXTIFY = Symbol("vm.constants.DONT_CONTEXTIFY");
   const constants = Object.freeze({ DONT_CONTEXTIFY });
@@ -62,20 +62,29 @@ function createVM(createRealm) {
     if (!isObject(object)) throw invalid("object", "an object");
     return realms.has(object);
   }
+  // Well-known symbols are the same in every realm. The engine lacks two.
+  function shareSymbols(evaluate) {
+    const RealmSymbol = evaluate("(function () {}).constructor('return typeof Symbol === \"function\" ? Symbol : undefined')()", "", 1);
+    for (const key of ["dispose", "asyncDispose"])
+      if (RealmSymbol && RealmSymbol !== Symbol && !(key in RealmSymbol))
+        Object.defineProperty(RealmSymbol, key, { value: Symbol[key] });
+  }
   function createContext(contextObject = {}, options) {
     if (contextObject === DONT_CONTEXTIFY) {
       checkOptions(options, []);
-      const pair = createRealm();
+      const pair = createRealm(undefined, exposedCollector());
       if (!Array.isArray(pair) || !pair[0] || typeof pair[1] !== "function")
         throw Error("Could not create a JavaScriptCore context");
+      shareSymbols(pair[1]);
       realms.set(pair[0], pair[1]);
       return pair[0];
     }
     if (!isObject(contextObject)) throw invalid("contextObject", "an object");
     checkOptions(options, []);
     if (realms.has(contextObject)) return contextObject;
-    const evaluate = createRealm(contextObject);
+    const evaluate = createRealm(contextObject, exposedCollector());
     if (!evaluate) throw Error("Could not create a JavaScriptCore context");
+    shareSymbols(evaluate);
     realms.set(contextObject, evaluate);
     return contextObject;
   }

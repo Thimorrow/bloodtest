@@ -58,7 +58,7 @@ func TestSpyableExports(t *testing.T) {
 	if !own.ok || !external.ok {
 		t.Fatal(own.info, external.info)
 	}
-	for _, part := range []string{"configurable, ", "require.esm(", "require.isESM("} {
+	for _, part := range []string{"require.isNamespace(to)", "require.namespace(mod)", "require.isNamespace(mod)"} {
 		if !strings.Contains(own.code, part) || strings.Contains(external.code, part) {
 			t.Errorf("wrong use of %q in\n%s\n%s", part, own.code, external.code)
 		}

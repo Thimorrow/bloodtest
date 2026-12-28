@@ -1,7 +1,7 @@
 // Created only when a file actually evaluates import(). A fresh promise
 // is returned on each call, but the namespace (or evaluation error) belongs
 // to the module, even when two specifiers resolve to the same file.
-function createImporter(evaluation, created = () => {}) {
+function createImporter(evaluation, isNamespace) {
   const namespaces = new Map();
   function importModule(links, require, name, nodeCJS = false) {
     return Promise.resolve().then(() => {
@@ -17,11 +17,7 @@ function createImporter(evaluation, created = () => {}) {
         if ("error" in known) throw known.error;
         return known.namespace;
       }
-      function describe(value) {
-        const namespace = namespaceOf(value, host && name === "vitest", nodeCJS);
-        created(namespace, value);
-        return namespace;
-      }
+      const describe = (value) => namespaceOf(value, host && name === "vitest", nodeCJS);
       try {
         const value = host ? target : require(name, true);
         const pending = !host && evaluation(target);
@@ -43,6 +39,7 @@ function createImporter(evaluation, created = () => {}) {
   importModule.namespaceOf = namespaceOf;
   return importModule;
   function namespaceOf(value, vitest, nodeCJS) {
+    if (isNamespace?.(value)) return value;
     const esm = (!nodeCJS && value?.__esModule === true) || vitest;
     const keys = value && ["object", "function"].includes(typeof value)
       ? Object.keys(value)

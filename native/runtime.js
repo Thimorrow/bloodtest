@@ -11,7 +11,7 @@ const RealError = Error;
 globalThis.global = globalThis;
 installEncoding();
 let abortTimer;
-const { threadModule, getBlobs, getWeb, getForms, eventTargetListeners } = installWeb((fn, delay) => abortTimer(fn, delay));
+const { threadModule, getBlobs, getWeb, getForms, eventTargetListeners, loadedWeb } = installWeb((fn, delay) => abortTimer(fn, delay));
 globalThis.queueMicrotask ??= function queueMicrotask(fn) {
   if (typeof fn !== "function") throw TypeError("Expected a callback");
   Promise.resolve().then(() => {
@@ -33,9 +33,16 @@ const compileLibrary = Function; // Capture before tests can replace it.
 // Source that only exists at run time still needs the compiler, see
 // runtimeSource. It runs outside the VM, on bytes, like compression.
 function compileSource(kind, source) {
-  buffer ??= createBuffer();
+  const buffer = getBuffer();
   const output = binaryCall("source:" + kind + (asyncHooks ? ":async" : ""), buffer.from(source), 0);
   return buffer.from(output).toString();
+}
+function lazyValue(load) {
+  let value, loaded = false;
+  return () => {
+    if (!loaded) { value = load(); loaded = true; }
+    return value;
+  };
 }
 let types, streams, urls, buffer, asyncHooks, perfHooks, system;
 const systemModules = () => (system ??= createSystem(systemCall));
@@ -85,7 +92,56 @@ function urlModule() {
 }
 for (const name of ["URL", "URLSearchParams"])
   lazyGlobal(name, () => urlModule()[name]);
-lazyGlobal("Buffer", () => (buffer ??= createBuffer()));
+let utilities, inspector, bufferExports;
+const nodePrimordials = lazyValue(() => createPrimordials());
+const utilModule = () => (utilities ??= createUtil(nodeEvents, (...args) => console.warn(...args), {
+  isProxy,
+  isInstance(kind, value) {
+    const Class = kind === "KeyObject" ? cryptoModule().KeyObject : cryptoModule().webcrypto?.CryptoKey;
+    return typeof Class === "function" && value instanceof Class;
+  },
+}));
+// The formatter is large. Load it for the first value that a file displays.
+const inspectModule = () => (inspector ??= createInspect(nodePrimordials(), nodeInternals(), {
+  types: utilModule().types, isProxy, proxyTarget: (value) => systemCall("proxyTarget", value),
+  getURL: urlModule, getBuffer,
+  createWebInspect: (inspect) => createWebInspect(inspect, () => ({ ...urls, ...loadedWeb(), ...streams, ...encodings() })),
+}));
+// Never load a class only to compare a value with it.
+function encodings() {
+  const found = {};
+  for (const name of ["TextEncoder", "TextDecoder"])
+    found[name] = Object.getOwnPropertyDescriptor(globalThis, name)?.value;
+  return found;
+}
+const inspectValue = (...args) => inspectModule().inspect(...args);
+const bufferModule = () => (bufferExports ??= createBuffer(nodePrimordials(), nodeInternals(), {
+  types: utilModule().types, deprecate: utilModule().deprecate, inspect: inspectValue, untransferable,
+  getOwnNonIndexProperties: (...args) => inspectModule().getOwnNonIndexProperties(...args),
+}));
+// The bundled polyfill has minified class names.
+function getStreams() {
+  if (streams) return streams;
+  streams = loadStreams();
+  for (const [name, value] of Object.entries(streams))
+    if (typeof value === "function") Object.defineProperty(value, "name", { value: name, configurable: true });
+  return streams;
+}
+const getBuffer = () => (buffer ??= bufferModule().Buffer);
+lazyGlobal("Buffer", getBuffer);
+let disposables;
+for (const key of ["DisposableStack", "AsyncDisposableStack", "SuppressedError"])
+  lazyGlobal(key, () => (disposables ??= createDisposables())[key]);
+lazyGlobal("navigator", () => {
+  class Navigator {
+    get hardwareConcurrency() { return systemModules().os.availableParallelism(); }
+    get language() { return "en-US"; }
+    get languages() { return Object.freeze(["en-US"]); }
+    get platform() { return process.platform === "darwin" ? "MacIntel" : process.platform; }
+    get userAgent() { return "Node.js/" + process.versions.node.split(".")[0]; }
+  }
+  return new Navigator();
+});
 let baseCrypto, nodeCrypto;
 // Random values need neither digests nor keys. Load those on first use.
 function cryptoModule() {
@@ -101,7 +157,7 @@ function nodeCryptoModule() {
     binary: binaryCall,
     hmac: (a, b) => cryptoCall(false, a, b),
     events: nodeEvents,
-    stream: () => (stream ??= createStream(nodeEvents(), (buffer ??= createBuffer()), nodeDecoders())),
+    stream: () => (stream ??= createStream(nodeEvents(), getBuffer(), nodeDecoders())),
     decoder: () => nodeDecoders().StringDecoder,
     constants: () => loadConstants(),
     createKeys: createCryptoKeys, createSubtle,
@@ -110,7 +166,7 @@ function nodeCryptoModule() {
 lazyGlobal("crypto", () => cryptoModule().webcrypto);
 lazyGlobal("CryptoKey", () => nodeCryptoModule().CryptoKey);
 const perfModule = () => (perfHooks ??= completePerfHooks(createPerfHooks(hostTime), nodeInternals(), {
-  now: () => hostTime(false), getClone: () => structuredClone, providers: nodeMetadata().performance,
+  now: () => hostTime(false), every: (...args) => realInterval(...args), getClone: () => structuredClone, providers: nodeMetadata().performance,
 }));
 lazyGlobal("performance", () => perfModule().performance);
 for (const key of ["Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
@@ -121,20 +177,29 @@ for (const key of ["Performance", "PerformanceEntry", "PerformanceMark", "Perfor
 let outputStream, writeOutput, outputs, events, stream;
 // A retained stream must enqueue callbacks on the current run's timer queue.
 const nodeEvents = () => (events ??= createEvents(
-  (...args) => writeOutput(...args), (...args) => realNextTick(...args), eventTargetListeners,
+  (...args) => writeOutput(...args), (...args) => realNextTick(...args), eventTargetListeners, inspectValue,
 ));
 let decoders;
 const nodeDecoders = () => (decoders ??= createStringDecoder(
-  nodeEvents(), (buffer ??= createBuffer()),
+  nodeEvents(), getBuffer(),
 ));
 // A test VM has its own environment. Never inherit secrets from the host.
+// v8.setFlagsFromString("--expose-gc") gives contexts created later a gc().
+const engineFlags = { gc: false };
+function gc(options) {
+  // Only the synchronous collector finishes a full collection before it returns.
+  if (!heapCall(true)) heapCall(false);
+  return options?.execution === "async" ? Promise.resolve() : undefined;
+}
 function cwd() {
   const dir = fsCall();
   if (dir === undefined) throw Error("Cannot determine working directory");
   return dir;
 }
 let internals, metadata, loadBuiltin, nodeExtras;
-const nodeInternals = () => (internals ??= createNodeInternals(nodeEvents()));
+const nodeInternals = () => (internals ??= createNodeInternals({
+  AbortError: nodeEvents().AbortError, inspect: inspectValue,
+}));
 const nodeMetadata = () => (metadata ??= loadNodeMetadata());
 let processMembers;
 const memberOf = () => (processMembers ??= completeProcess(globalThis.process, {
@@ -144,7 +209,11 @@ const memberOf = () => (processMembers ??= completeProcess(globalThis.process, {
 lazyGlobal("process", () => {
   const process = {
     cwd,
-    argv: ["bloodtest"],
+    // Two entries precede the arguments, and there are none.
+    get argv() { return (this.argv = Array(2).fill(memberOf().execPath)); },
+    set argv(value) {
+      Object.defineProperty(this, "argv", { value, writable: true, enumerable: true, configurable: true });
+    },
     version: "v" + bloodtestVersion,
     versions: { bloodtest: bloodtestVersion, node: "24.22.2" },
     execArgv: [],
@@ -238,8 +307,11 @@ for (const key of [
   "WritableStream",
   "ByteLengthQueuingStrategy",
   "CountQueuingStrategy",
+  "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+  "ReadableStreamDefaultController", "ReadableByteStreamController", "WritableStreamDefaultWriter",
+  "WritableStreamDefaultController", "TransformStreamDefaultController",
 ]) {
-  lazyGlobal(key, () => (streams ??= loadStreams())[key]);
+  lazyGlobal(key, () => getStreams()[key]);
 }
 for (const key of ["TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream"])
   lazyGlobal(key, () => loadBuiltin("node:stream/web")[key]);
@@ -1368,7 +1440,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return show(value);
     const array = isArray(value);
     if (!array && prototypeOf(value) !== Object.prototype && prototypeOf(value) !== null)
-      return nodeEvents().inspect(value);
+      return inspectValue(value, { compact: true, breakLength: Infinity });
     if (parents.includes(value)) return "[Circular]";
     const keys = keysOf(value);
     if (!keys.length) return array ? "[]" : "{}";
@@ -1574,17 +1646,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       inspect: loadBuiltin("node:util").inspect, promisify: loadBuiltin("node:util").promisify,
     }),
     v8: (tools) => createV8(tools, {
-      Buffer: (buffer ??= createBuffer()), heapCall, totalMemory: () => systemCall("machine", null)[2],
+      Buffer: getBuffer(), heapCall, flags: engineFlags, totalMemory: () => systemCall("machine", null)[2],
     }),
     util: (util) => completeUtil(util, nodeInternals(), {
-      systemErrors: nodeMetadata().errors, signals: nodeMetadata().os.signals, isProxy,
+      systemErrors: nodeMetadata().errors, signals: nodeMetadata().os.signals,
       isNodeStream: (stream) => stream != null && typeof stream === "object" &&
         ["write", "pipe", "getReader", "getWriter"].some((key) => typeof stream[key] === "function"),
-      isInstance(kind, value) {
-        const Class = kind === "KeyObject" ? cryptoModule().KeyObject : cryptoModule().webcrypto?.CryptoKey;
-        return typeof Class === "function" && value instanceof Class;
-      },
-      formatter: (inspect) => createDebugLog(undefined, log, () => inspect).format,
       parseArgs: (tools) => createParseArgs(tools), mime: (tools) => createMIME(tools),
     }),
     lazy(object, key, read) {
@@ -1610,7 +1677,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   function localNetwork() {
     return loopback ??= createLoopback(
-      systemModules().net, framework("node:stream"), nodeEvents().EventEmitter, buffer ??= createBuffer(), {
+      systemModules().net, framework("node:stream"), nodeEvents().EventEmitter, getBuffer(), {
         internals: nodeInternals(), capture, systemError, nextTick: realNextTick, turn: realImmediate, now: clock,
         timer: state.hostTimer, clear: state.clearHostTimer,
         offline: () => Object.assign(Error("Native network is offline outside the VM loopback"), { code: "ENETUNREACH" }),
@@ -1752,7 +1819,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return perfModule();
     if (name === "node:net") return settings ? localNetwork().net : systemModules().net;
     if (name === "node:tls") {
-      const tls = loadTLS(buffer ??= createBuffer());
+      const tls = loadTLS(getBuffer());
       if (settings) Object.assign(tls, localNetwork().tls);
       return tls;
     }
@@ -1796,15 +1863,14 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:diagnostics_channel")
       return createDiagnostics(realNextTick, nodeEvents);
     if (name === "node:querystring")
-      return createQueryString(() => (buffer ??= createBuffer()));
+      return createQueryString(getBuffer);
     if (name === "node:buffer")
-      return {
-        Buffer: (buffer ??= createBuffer()), kMaxLength: 0xffffffff,
+      return Object.defineProperties(bufferModule(), {
         // jsdom replaces the window constructors, but node:buffer retains its own.
-        get Blob() { return getBlobs().Blob; },
-        get File() { return getBlobs().File; },
-        resolveObjectURL,
-      };
+        Blob: { configurable: true, enumerable: true, get: () => getBlobs().Blob },
+        File: { configurable: true, enumerable: true, get: () => getBlobs().File },
+        resolveObjectURL: { configurable: true, enumerable: true, writable: true, value: resolveObjectURL },
+      });
     if (name === "node:zlib")
       return createZlib(binaryCall, framework("node:stream"), buffer);
     if (name === "node:fs" || name === "node:fs/promises") {
@@ -1812,11 +1878,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         fsCall,
         () => report.reads,
         (path) => urlModule().fileURLToPath(path),
-        () => (buffer ??= createBuffer()),
+        getBuffer,
         () => framework("node:stream").Readable,
         settings || jestSettings || selectedFramework === "bun" ? (helpers) =>
           createTempFS({
-            ...helpers, path: framework("node:path"),
+            ...helpers, path: framework("node:path"), constants: () => nodeMetadata().fs,
             getWritable: () => framework("node:stream").Writable,
             tmpdir: systemModules().os.tmpdir, random: cryptoModule().randomUUID,
           }) : undefined,
@@ -1849,6 +1915,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
             return fsCall(operation, path);
           },
         },
+        {
+          resolve: (origin, name) => resolveModule(origin, name),
+          slot: (path) => resolveModule(path),
+          // Node knows nothing about the mocks of a test.
+          load: (slot) => (vitestModules?.original(slot) ?? { exports: load(slot) }).exports,
+        },
       );
     if (name === "node:http" || name === "node:https" || name === "node:http2") {
       if (!http) {
@@ -1860,13 +1932,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:_http_common" && settings) return localHTTP().common;
     if (name === "node:events")
       return nodeEvents().EventEmitter;
-    if (name === "node:stream/web") return (streams ??= loadStreams());
+    if (name === "node:stream/web") return getStreams();
     if (name === "node:string_decoder")
       return { StringDecoder: nodeDecoders().StringDecoder };
     if (name === "node:stream" || name === "node:stream/promises") {
       stream ??= createStream(
         nodeEvents(),
-        (buffer ??= createBuffer()),
+        getBuffer(),
         nodeDecoders(),
       );
       return name === "node:stream" ? stream : stream.promises;
@@ -1874,17 +1946,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
     if (name === "node:worker_threads") return threadModule();
-    if (name === "node:vm") return createVM(realmCall);
+    if (name === "node:vm") return createVM(realmCall, () => engineFlags.gc ? gc : undefined);
     if (name === "node:console")
       return createConsole(console, (modules["node:util"] ??= framework("node:util")), hostTime,
         (method) => lazyMethods.has(method));
     if (name === "node:util/types")
       return nodeModule("node:util").types;
     if (name === "node:util") {
-      const helpers = createUtil(nodeEvents, console.warn);
-      const { debuglog, format } = createDebugLog(settings?.env?.NODE_DEBUG, log, () => helpers.inspect);
-      return {
-        ...helpers, format, TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
+      const format = (...args) => inspectModule().format(...args);
+      const debuglog = createDebugLog(settings?.env?.NODE_DEBUG, log, format);
+      const util = {
+        ...utilModule(), format, formatWithOptions: (...args) => inspectModule().formatWithOptions(...args),
+        TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
         inherits(child, parent) {
           if (typeof child !== "function" || typeof parent !== "function" ||
               !child.prototype || !parent.prototype)
@@ -1895,6 +1968,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           Object.setPrototypeOf(child.prototype, parent.prototype);
         },
       };
+      const define = (value) => Object.defineProperty(util, "inspect", {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+      return Object.defineProperty(util, "inspect", {
+        enumerable: true, configurable: true, set: define,
+        get() { const { inspect } = inspectModule(); define(inspect); return inspect; },
+      });
     }
     if (name === "node:crypto") return nodeCryptoModule().api;
     if (/^node:(?!test$|assert)/.test(name)) return getExtras().create(name);
@@ -2057,12 +2137,8 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     },
   });
   let importModule;
-  // Live exports by namespace object. vi.spyOn changes the exports, which every
-  // importer reads.
-  let namespaces;
   const importer = () => (importModule ??= createImporter(
-    (target) => evaluations?.get(target),
-    (namespace, exports) => { if (namespaces?.has(exports)) namespaces.set(namespace, exports); },
+    (target) => evaluations?.get(target), (value) => namespaces.has(value),
   ));
   let dataModules;
   const data = () => (dataModules ??= createDataModules({
@@ -2132,6 +2208,44 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     });
     jobs.set(index, job);
   }
+  // Vitest shares one extensible namespace between all importers of a module,
+  // so a spy on an export reaches each of them. See viteNamespaces.
+  const namespaces = new WeakSet();
+  function moduleNamespace(exports) {
+    Object.defineProperties(exports, {
+      __esModule: { value: true }, [Symbol.toStringTag]: { value: "Module" },
+    });
+    namespaces.add(exports);
+    return Object.setPrototypeOf(exports, null);
+  }
+  // import.meta of a configured Vitest file.
+  function moduleMeta(filename) {
+    const { href } = urlModule().pathToFileURL(filename);
+    return {
+      __proto__: null, url: href, dirname: framework("node:path").dirname(filename), filename,
+      env: globalThis.__vitest_env__, main: false,
+      resolve(name) {
+        name = `${name}`;
+        if (framework("node:module").isBuiltin(name)) return name.startsWith("node:") ? name : "node:" + name;
+        if (/^(?:\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(name)) return new (urlModule().URL)(name, href).href;
+        const path = resolveModule(filename, name, true);
+        if (path) return urlModule().pathToFileURL(path).href;
+        throw Object.assign(Error(`Cannot find package '${name}' imported from ${filename}`), { code: "ERR_MODULE_NOT_FOUND" });
+      },
+    };
+  }
+  // CommonJS files can read more of their module than its exports.
+  class LoadedModule {
+    #index;
+    exports = {};
+    children = [];
+    constructor(index) { this.#index = index; }
+    get filename() { return resolveModule(this.#index); }
+    get id() { return this.filename; }
+    get path() { return framework("node:path").dirname(this.filename); }
+    get paths() { return nodeModule("node:module")._nodeModulePaths(this.path); }
+    get loaded() { return "require" in this; }
+  }
   function load(index, canAwait = false) {
     if (cache[index]) {
       const original = !canAwait && vitestModules?.resolving(index);
@@ -2140,7 +2254,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         throw Error("Cannot synchronously load a module with pending top-level await");
       return cache[index].exports;
     }
-    const module = (cache[index] = { exports: {} });
+    const module = (cache[index] = new LoadedModule(index));
     try {
       if (rstestModules) return rstestModules.initialize(index, module, canAwait);
       if (vitestModules) return vitestModules.instantiate(index, module, canAwait);
@@ -2238,7 +2352,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       const value = nodeModule(name);
       if (!value)
         throw Error("Unsupported import " + name +
-          (/^@img\/sharp-.*\.node$/.test(name) ? ". The native engine only supports sharp 0.35.5" : ""));
+          (/^@img\/sharp-.*\.node$/.test(name) ? ". The native engine only supports sharp " + sharpVersions.join(" or ") : ""));
       if (bunModules && name.startsWith("node:")) bunModules.loaded(name, value);
       return value;
     }
@@ -2276,16 +2390,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         return (bunMeta ??= bun.moduleMeta(require.resolve));
       },
     });
+    require.namespace = moduleNamespace;
+    require.isNamespace = (value) => namespaces.has(value);
+    let meta;
+    Object.defineProperty(require, "meta", { get: () => (meta ??= moduleMeta(resolveModule(index))) });
     require.hoisted = hoisted;
-    require.esm = (exports) => {
-      if (!namespaces) {
-        namespaces = new WeakMap();
-        mocks.useNamespaces((object) => namespaces.get(object));
-      }
-      namespaces.set(exports, exports);
-      return exports;
-    };
-    require.isESM = (exports) => namespaces?.get(exports) === exports;
     Object.defineProperty(require, "jest", { get: () => framework("@jest/globals").jest });
     require.jestModule = (...args) => jestRegistry().invoke(index, ...args);
     require.rstest = (...args) => {
@@ -2386,7 +2495,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return vitestModules ??= createVitestModules({
         links, load, cache, initialize, vi: mocks.vi, trackModule,
         mockObject: mocks.mockObject,
-        register: (exports) => { if (namespaces) namespaces.set(exports, exports); },
+        markNamespace: (value) => namespaces.add(value),
         evaluation: (id) => evaluations?.get(id),
         pending(id) {
           if (!evaluations?.size) return false;

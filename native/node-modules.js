@@ -467,54 +467,7 @@ function createNodeModules(host) {
       }),
     });
   }
-  function bufferMembers({ Buffer, kMaxLength }) {
-    const { atob, btoa } = globalThis;
-    const maxString = 0x7fffffff; // JavaScriptCore's limit, not V8's.
-    function view(input) {
-      if (input instanceof ArrayBuffer) return new Uint8Array(input);
-      if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-      throw new codes.ERR_INVALID_ARG_TYPE("input", ["ArrayBuffer", "Buffer", "TypedArray"], input);
-    }
-    function SlowBuffer(size) {
-      validateNumber(size, "size", 0, kMaxLength);
-      return Buffer.allocUnsafeSlow(size);
-    }
-    Object.setPrototypeOf(SlowBuffer.prototype, Uint8Array.prototype);
-    Object.setPrototypeOf(SlowBuffer, Uint8Array);
-    const canonical = (name) => {
-      const key = String(name).toLowerCase();
-      return { "utf-8": "utf8", ucs2: "utf16le", "ucs-2": "utf16le", "utf-16le": "utf16le",
-        binary: "latin1", utf8: "utf8", utf16le: "utf16le", latin1: "latin1", ascii: "ascii" }[key];
-    };
-    return {
-      atob, btoa, SlowBuffer, kStringMaxLength: maxString, INSPECT_MAX_BYTES: 50,
-      constants: Object.freeze({ MAX_LENGTH: kMaxLength, MAX_STRING_LENGTH: maxString }),
-      isAscii: (input) => view(input).every((byte) => byte < 128),
-      isUtf8(input) {
-        try {
-          new TextDecoder("utf-8", { fatal: true }).decode(view(input));
-          return true;
-        } catch (error) {
-          if (error.code === "ERR_INVALID_ARG_TYPE") throw error;
-          return false;
-        }
-      },
-      transcode(source, from, to) {
-        if (!(source instanceof Uint8Array))
-          throw new codes.ERR_INVALID_ARG_TYPE("source", ["Buffer", "Uint8Array"], source);
-        if (!source.length) return Buffer.alloc(0);
-        const [input, output] = [canonical(from), canonical(to)];
-        if (!input || !output)
-          throw Object.assign(Error("Unable to transcode Buffer [U_ILLEGAL_ARGUMENT_ERROR]"),
-            { code: "U_ILLEGAL_ARGUMENT_ERROR", errno: 1 });
-        const text = Buffer.from(source).toString(input === "ascii" ? "latin1" : input);
-        if (output === "utf8" || output === "utf16le") return Buffer.from(text, output);
-        const limit = output === "ascii" ? 0x7f : 0xff;
-        // ICU substitutes one character per code point it cannot represent.
-        return Buffer.from(Array.from(text, (char) => char.codePointAt(0) > limit ? "?" : char).join(""), "latin1");
-      },
-    };
-  }
+  const bufferMembers = () => ({ atob: globalThis.atob, btoa: globalThis.btoa });
   let crcTable;
   function crc32(data, value = 0) {
     if (typeof data === "string") data = load("node:buffer").Buffer.from(data);

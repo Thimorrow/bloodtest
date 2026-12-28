@@ -4,42 +4,8 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
-
-var (
-	exportCopy   = regexp.MustCompile(`var __copyProps\d* = \((\w+), (\w+), \w+, \w+\) => \{\n`)
-	exportGetter = regexp.MustCompile(`__defProp\d*\(to, key, \{ get: \(\) => from\[key\], `)
-	exportObject = regexp.MustCompile(`var (__toCommonJS\d*) = \(mod\) => (.*);\n`)
-	exportImport = regexp.MustCompile(`var __toESM\d* = \(mod, isNodeMode, target\) => \(`)
-)
-
-func replaceFirst(code []byte, at *regexp.Regexp, template string) []byte {
-	m := at.FindSubmatchIndex(code)
-	if m == nil {
-		return code
-	}
-	return bytes.Join([][]byte{code[:m[0]], at.Expand(nil, []byte(template), code, m), code[m[1]:]}, nil)
-}
-
-// Vite's module runner exposes one namespace object with configurable getters
-// to every importer, so vi.spyOn(namespace, "name") reaches all of them.
-// esbuild instead copies fixed getters for each importer. Adjust its helpers in
-// modules that Vitest transforms itself. An external package keeps the frozen
-// exports it has in Node. No line may move, since diagnostics use them.
-func (c *vitestConfig) spyableExports(path string, code []byte) []byte {
-	if c == nil || c.externalDependency(path) {
-		return code
-	}
-	if exportObject.Match(code) {
-		// Only an exports object already has __esModule before the copy.
-		code = replaceFirst(code, exportCopy, "${0}  const configurable = Object.hasOwn($1, \"__esModule\");")
-		code = replaceFirst(code, exportGetter, "${0}configurable, ")
-		code = replaceFirst(code, exportObject, "var $1 = (mod) => require.esm($2);\n")
-	}
-	return replaceFirst(code, exportImport, "${0}!isNodeMode && require.isESM(mod)) ? mod : (")
-}
 
 // Without a factory, vi.mock prefers a file with the same name in an adjacent
 // __mocks__ directory, or in the one of the project root for a package. The

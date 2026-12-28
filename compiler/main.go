@@ -290,7 +290,8 @@ func transform(path, src string) (transformed result) {
 			c.meta(path, define)
 		} else if vitest.Load() != nil {
 			define["import.meta.vitest"] = "globalThis." + sourceGlobal(path)
-			define["import.meta.main"] = "false" // Scripts often guard their entry with it.
+			// Everything else, including import.meta itself and unknown properties.
+			define["import.meta"] = "require.meta"
 		} else {
 			// Resolve Bun's aliases in the requesting VM, not in the shared
 			// compile cache. Non-Bun modules see no Bun-only values.
@@ -336,9 +337,10 @@ func transform(path, src string) (transformed result) {
 			}
 			// Check emitted code too, e.g. for an escaped require identifier.
 		} else if loader == api.LoaderJSON || !bytes.Contains(r.Code, []byte("require")) && !bytes.Contains(r.Code, []byte("import(")) {
-			out := module(config.spyableExports(path, r.Code), "[]")
+			out := module(viteNamespaces(path, r.Code), "[]")
 			if loader != api.LoaderJSON {
 				out.esModule = bytes.Contains(r.Code, []byte("module.exports = __toCommonJS("))
+				out, probes = markExternal(path, out, probes, config.externalDependency(path))
 				out, probes = out.strict(path, probes)
 			}
 			return withProbes(out, probes)
@@ -369,11 +371,20 @@ func transform(path, src string) (transformed result) {
 	if out.ok && strings.Contains(out.code, "__toESM") {
 		out, probes = externalDefaults(path, out, probes, external)
 	}
-	if external && out.ok && out.info != "[]" && nodeLoads(path, out.esModule, &probes) {
-		out.info = out.info[:len(out.info)-1] + "," + quoteJS(externalModule) + "]"
-	}
+	out, probes = markExternal(path, out, probes, external)
 	out, probes = out.strict(path, probes)
 	return withProbes(out, probes)
+}
+
+func markExternal(path string, out result, probes map[string]bool, external bool) (result, map[string]bool) {
+	if external && out.ok && nodeLoads(path, out.esModule, &probes) {
+		separator := ","
+		if out.info == "[]" {
+			separator = ""
+		}
+		out.info = out.info[:len(out.info)-1] + separator + quoteJS(externalModule) + "]"
+	}
+	return out, probes
 }
 
 // The CommonJS entry of sharp requires its addon directly. Route these calls
@@ -487,7 +498,7 @@ func buildModule(options api.BuildOptions) result {
 	}
 	code := built.OutputFiles[0].Contents
 	if options.Stdin != nil {
-		code = vitest.Load().spyableExports(options.Stdin.Sourcefile, code)
+		code = viteNamespaces(options.Stdin.Sourcefile, code)
 	}
 	if bytes.Contains(code, []byte(".require")) {
 		importer := ""
@@ -496,6 +507,7 @@ func buildModule(options api.BuildOptions) result {
 		}
 		code, imports = appendModuleRequireEdges(code, imports, importer)
 	}
+	imports = appendCreatedRequires(code, imports)
 	if nativeJest.Load() != nil || mayUseJestModules(code) {
 		var err error
 		code, imports, err = lowerJestModules(code, imports, options.Stdin.Sourcefile)
@@ -648,9 +660,14 @@ func bt_package(base, name *C.char) *C.char {
 }
 
 //export bt_require_resolve
-func bt_require_resolve(importer, name *C.char) *C.char {
-	dir := filepath.Dir(C.GoString(importer))
-	return C.CString(resolved.get(dir, C.GoString(name)+requireSuffix))
+func bt_require_resolve(importer, name *C.char, esm C.int) *C.char {
+	dir, spec := filepath.Dir(C.GoString(importer)), C.GoString(name)
+	if esm == 0 {
+		spec += requireSuffix
+	} else if strings.HasSuffix(spec, requireSuffix) || strings.HasSuffix(spec, importSuffix) {
+		spec += importSuffix
+	}
+	return C.CString(resolved.get(dir, spec))
 }
 
 type packageResolver struct {
@@ -669,7 +686,7 @@ func newPackageResolverFor(config *vitestConfig) packageResolver {
 	var resolve func(string, api.ResolveOptions) api.ResolveResult
 	ctx, err := api.Context(api.BuildOptions{
 		Bundle: true, TsconfigRaw: config.tsconfig(), Conditions: config.conditions(), ResolveExtensions: config.extensions(),
-		Platform: api.PlatformNeutral, MainFields: []string{"module", "main"}, LogLevel: api.LogLevelSilent,
+		Platform: api.PlatformNeutral, MainFields: config.mainFields(), LogLevel: api.LogLevelSilent,
 		Plugins: []api.Plugin{{Name: "resolve", Setup: func(build api.PluginBuild) { resolve = build.Resolve }}},
 	})
 	if err != nil {

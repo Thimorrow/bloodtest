@@ -1,7 +1,7 @@
 // A file has a fresh registry even when --hot reuses its global object.
 // The graph is resolved by Blood; neither mock factories nor importOriginal
 // translate names or use a second filesystem resolver.
-function createVitestModules({ links, load, cache, initialize, vi, evaluation, trackModule, forget, pending, mockObject, register: publish }) {
+function createVitestModules({ links, load, cache, initialize, vi, evaluation, trackModule, forget, pending, mockObject, markNamespace }) {
   const registry = new Map();
   const functions = new WeakMap();
   let async = false;
@@ -18,7 +18,7 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
     } else {
       delayed ||= Object.prototype.toString.call(factory) === "[object AsyncFunction]";
       async ||= delayed;
-      registry.set(id, { factory, delayed, owner: index });
+      registry.set(id, { factory, delayed, owner: index, name });
     }
   }
   function unregister(index, name) {
@@ -36,7 +36,7 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
     if (item.actual) {
       if (!cache[id].exports.__esModule) {
         Object.defineProperty(cache[id].exports, "__esModule", { value: true });
-        publish(cache[id].exports);
+        markNamespace(cache[id].exports);
       }
       return { exports: cache[id].exports };
     }
@@ -106,15 +106,22 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
       if (pending()) throw Error("Cannot reset modules during top-level await");
       // Existing imports retain their references. Mock registrations and
       // their factory results survive a reset, ordinary modules do not.
-      for (let id = 1; id < cache.length; id++) {
-        if (!registry.has(id) || registry.get(id).failed) delete cache[id];
+      for (let id = 1; id < links.length; id++) {
+        // Vitest leaves this package to Node, whose module cache stays as it is.
+        const kept = Object.hasOwn(links[id], "\0\0X"), item = registry.get(id);
+        if (item) {
+          if (item.failed) delete cache[id];
+          delete item.failed;
+          if (!kept) delete item.original, delete item.error;
+        } else if (!kept) delete cache[id];
+        if (!kept || item) forget(id);
       }
-      for (const item of registry.values()) {
-        delete item.original;
-        delete item.error;
+      // Complete replacements have no module on disk.
+      for (const [id, item] of registry) if (id >= links.length && item.failed) {
+        delete cache[id];
         delete item.failed;
+        forget(id);
       }
-      forget();
       return vi;
     }
     const id = links[index][name];
@@ -150,7 +157,7 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
       else if (factory?.spy === true) registry.set(id, { spy: true, original });
       else if (typeof factory !== "function") throw TypeError("vi.doMock requires a factory or { spy: true }");
       else {
-        registry.set(id, { factory, delayed: true, original, owner: index });
+        registry.set(id, { factory, delayed: true, original, owner: index, name });
         async = true;
       }
       delete cache[id];
@@ -172,7 +179,7 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
         if (!module.exports.__esModule) Object.defineProperty(module.exports, "__esModule", { value: true });
       }
       if (item.spy || item.automock) {
-        publish(module.exports);
+        markNamespace(module.exports);
         return module.exports;
       }
       if (!value || typeof value !== "object")
@@ -181,8 +188,17 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
       for (const key of Reflect.ownKeys(value))
         if (!Object.hasOwn(exports, key)) Object.defineProperty(exports, key, Object.getOwnPropertyDescriptor(value, key));
       if (!exports.__esModule) Object.defineProperty(exports, "__esModule", { value: true });
-      publish(exports);
-      return (module.exports = exports);
+      // A forgotten export must not reach the test as undefined.
+      const checked = new Proxy(exports, {
+        get(target, key, receiver) {
+          if (key in target || key === "then" || typeof key === "symbol") return Reflect.get(target, key, receiver);
+          throw Error(`[vitest] No "${key}" export is defined on the "${item.name}" mock. ` +
+            'Did you forget to return it from "vi.mock"?\n' +
+            'If you need to partially mock a module, you can use "importOriginal" helper inside');
+        },
+      });
+      markNamespace(checked);
+      return (module.exports = checked);
     }
     if (item.spy || item.automock) {
       const source = actual(id, item);

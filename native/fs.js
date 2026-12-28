@@ -87,13 +87,16 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary,
 
   function readFileSync(path, opts) {
     const { encoding, flag } = options(opts, "encoding", "flag");
-    if (flag !== undefined && flag !== "r")
-      throw TypeError("Only read-only flag 'r' is supported");
+    const checked = flag === undefined || flag === "r";
+    if (!checked && !temp) throw TypeError("Only read-only flag 'r' is supported");
     if (encoding != null && typeof encoding !== "string")
       throw TypeError("Expected an encoding string");
     if (encoding != null && !getBuffer().isEncoding(encoding))
       throw TypeError("Unsupported Buffer encoding: " + encoding);
-    const bytes = call("readFile", filename(path));
+    const name = filename(path);
+    // Opening applies the flags, e.g. O_NOFOLLOW or the creation of "a+".
+    if (!checked && !temp.open(name, flag).access.read) throw failure("EBADF", "read");
+    const bytes = call("readFile", name);
     const data = getBuffer().from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (encoding == null) return data;
     if (/^(binary|latin1)$/i.test(encoding)) {
@@ -111,7 +114,8 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary,
     const config = options(opts, "encoding", "flags", "start", "end",
       "highWaterMark", "signal", "emitClose", "autoClose", "mode");
     const { start = 0, end = Infinity, flags = "r", highWaterMark = 65536 } = config;
-    if (flags !== "r" || config.autoClose === false)
+    const checked = flags === "r";
+    if ((!checked && !temp) || config.autoClose === false)
       throw TypeError("Only read-only streams with automatic close are supported");
     if (!Number.isSafeInteger(start) || start < 0 || start > end ||
         (end !== Infinity && !Number.isSafeInteger(end)) ||
@@ -123,13 +127,17 @@ function createFS(host, reads, fileURLToPath, getBuffer, getReadable, temporary,
     const reader = new Readable({
       encoding: config.encoding, highWaterMark, signal: config.signal,
       emitClose: config.emitClose,
+      // Like Node, open at once. A stream that nobody reads still reports a
+      // missing file or a refused link.
+      construct(done) {
+        try { data = readFileSync(name, checked ? undefined : { flag: flags }); }
+        catch (error) { done(error); return; }
+        this.pending = false;
+        done();
+        this.emit("open", 0);
+        this.emit("ready");
+      },
       read(size) {
-        if (!data) {
-          try { data = readFileSync(name); }
-          catch (error) { this.destroy(error); return; }
-          this.pending = false;
-          this.emit("ready");
-        }
         const stop = Math.min(data.length, end + 1);
         if (cursor < stop) {
           const next = Math.min(cursor + Math.max(1, size), stop);

@@ -1,6 +1,6 @@
 // node:v8 without V8. serialize and deserialize speak wire format 15, so the
 // bytes match Node's. Heap numbers describe JavaScriptCore's heap.
-function createV8({ codes, validateString, unsupported }, { Buffer, heapCall, totalMemory }) {
+function createV8({ codes, validateString, unsupported }, { Buffer, heapCall, totalMemory, flags }) {
   const errorTags = {
     EvalError: "E", RangeError: "R", ReferenceError: "F", SyntaxError: "S", TypeError: "T", URIError: "U",
   };
@@ -523,6 +523,13 @@ function createV8({ codes, validateString, unsupported }, { Buffer, heapCall, to
       validateString(content, "content");
       return /^[\0-\xff]*$/.test(content);
     },
+    // Only the collector has an equivalent. Other V8 flags tune V8 itself, and
+    // V8 ignores the ones it does not know.
+    setFlagsFromString(text) {
+      validateString(text, "flags");
+      for (const [, no, name] of text.matchAll(/(?:^|\s)--?(no-?|no_)?([\w-]+)/g))
+        if (/^expose[-_]gc$/.test(name)) flags.gc = !no;
+    },
     // No coverage is ever collected, so there is nothing to write or stop.
     takeCoverage() {},
     stopCoverage() {},
@@ -534,7 +541,7 @@ function createV8({ codes, validateString, unsupported }, { Buffer, heapCall, to
     promiseHooks: missing("promiseHooks.createHook", "promiseHooks.onInit", "promiseHooks.onBefore",
       "promiseHooks.onAfter", "promiseHooks.onSettled"),
     ...missing("cachedDataVersionTag", "getHeapSnapshot", "getHeapSpaceStatistics",
-      "getHeapCodeStatistics", "getCppHeapStatistics", "setFlagsFromString", "writeHeapSnapshot",
+      "getHeapCodeStatistics", "getCppHeapStatistics", "writeHeapSnapshot",
       "queryObjects", "setHeapSnapshotNearHeapLimit", "GCProfiler", "startCpuProfile"),
   };
 }

@@ -6,8 +6,9 @@ Importing any module below always works. A function that has no offline equivale
 
 ## Limits by design
 
-- **Files.** Plain `--native` runs are read-only, and `node:fs` has no write functions there. Vitest, Jest and Bun runs can also write, but only below a directory that `fs.mkdtemp` created directly in `os.tmpdir()`. That tree lives in memory and disappears with the test file. Any other write fails with `EROFS`, including one through a symbolic link. Every operation is available as `nameSync`, `name` with a callback and `fs.promises.name`. File descriptors belong to the test file and never reach the operating system.
+- **Files.** Plain `--native` runs are read-only, and `node:fs` has no write functions there. Vitest, Jest and Bun runs can also write, but only below a directory that `fs.mkdtemp` created directly in `os.tmpdir()`. That tree lives in memory and disappears with the test file. Any other write fails with `EROFS`, including one through a symbolic link. `O_NOFOLLOW` and `O_DIRECTORY` apply to every open, also outside of that tree. Every operation is available as `nameSync`, `name` with a callback and `fs.promises.name`. File descriptors belong to the test file and never reach the operating system.
 - **The process.** `process.exit()` fails the test with `process.exit unexpectedly called with "1"`, as in Vitest. `process.kill()` only accepts signal 0 for the current process. `process.abort()` and changes to user or group ids throw. `process.chdir()` throws `ERR_WORKER_UNSUPPORTED_OPERATION`, because test files share one process. `process.umask()` and `process.exitCode` only affect the test file. `process.stdin` is empty.
+- **`createRequire`.** The returned function loads built-in modules, project files and packages that are requested with a literal name, and any JSON file. It ignores mocks, as in Vitest. A computed name can only load code that is already part of the module graph. Native addons are unsupported, apart from sharp.
 - **The home directory.** `os.homedir()` and `os.userInfo().homedir` never return the account's real home directory.
 - **The network.** There are no host sockets and no name lookups, except that `localhost` is always the loopback address. Vitest runs have an [in-memory network](#servers-in-vitest-runs) for the servers of the same file. In other modes `fetch`, `net` and `http` refuse every connection. `tls.rootCertificates` is empty.
 
@@ -31,6 +32,11 @@ Compression and hashing copy their data between the engine and Go. Each operatio
 - `util.types.isProxy` asks the engine and never runs a trap. `isGeneratorObject`, `isMapIterator` and `isSetIterator` compare the prototype and tag, because JavaScriptCore has no check for them without side effects.
 - `util.getCallSites` returns positions in the compiled script.
 - `buffer.constants` reports the limits of JavaScriptCore.
+- Messages of errors that the engine throws itself differ, for example for `undefined.name`, `JSON.parse` and arithmetic with a `BigInt`. Compare the class of such an error or a part of the message that your own code sets.
+- `error.stack` has the frames of JavaScriptCore, without the leading `Error: message` line, and shows positions in the compiled script. `util.inspect` and `console.log` print the header and Node's frame format. Reported failures show source positions.
+- `util.inspect` cannot look into promises, iterators, `WeakMap` and `WeakSet`. It prints every promise as `<pending>` and `<items unknown>` for the others. `showProxy` shows an empty handler.
+- `v8.setFlagsFromString("--expose-gc")` adds a working `gc()` to contexts created later, as in `vm.runInNewContext("gc")`. All other flags are accepted and ignored. The collector scans the stack conservatively, so it can keep a single object alive.
+- `perf_hooks.monitorEventLoopDelay()` samples the event loop of its own test file.
 - Brotli and Zstandard output differs from Node's byte for byte. It decodes to the same data. Unsupported encoder parameters throw.
 - `perf_hooks.eventLoopUtilization()` always returns zeros. A `PerformanceObserver` can observe `function`, `mark`, `measure` and `resource` entries.
 
@@ -53,7 +59,7 @@ Compression and hashing copy their data between the engine and Go. Each operatio
 | `node:module` | `register`, `registerHooks`, `runMain`, `stripTypeScriptTypes` |
 | `node:net` | `BoundSocket` |
 | `node:os` | `setPriority` |
-| `node:perf_hooks` | `createSlidingWindowHistogram`, `importHistogram`, `monitorEventLoopDelay` |
+| `node:perf_hooks` | `createSlidingWindowHistogram`, `importHistogram` |
 | `node:process` | `abort`, `dlopen`, `execve`, `initgroups`, `setUncaughtExceptionCaptureCallback`, `setegid`, `seteuid`, `setgid`, `setgroups`, `setuid` |
 | `node:repl` | `REPLServer`, `start` |
 | `node:sea` | `getAsset`, `getAssetAsBlob`, `getAssetKeys`, `getRawAsset` |
@@ -62,7 +68,7 @@ Compression and hashing copy their data between the engine and Go. Each operatio
 | `node:tls` | `getCertificateCompressionAlgorithms` |
 | `node:trace_events` | `createTracing` |
 | `node:url` | `URLPattern` |
-| `node:v8` | `GCProfiler`, `cachedDataVersionTag`, `getCppHeapStatistics`, `getHeapCodeStatistics`, `getHeapSnapshot`, `getHeapSpaceStatistics`, `queryObjects`, `setFlagsFromString`, `setHeapSnapshotNearHeapLimit`, `startCpuProfile`, `writeHeapSnapshot` |
+| `node:v8` | `GCProfiler`, `cachedDataVersionTag`, `getCppHeapStatistics`, `getHeapCodeStatistics`, `getHeapSnapshot`, `getHeapSpaceStatistics`, `queryObjects`, `setHeapSnapshotNearHeapLimit`, `startCpuProfile`, `writeHeapSnapshot` |
 | `node:wasi` | `WASI` |
 | `node:worker_threads` | `moveMessagePortToContext`, `postMessageToThread` |
 

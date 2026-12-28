@@ -1,6 +1,6 @@
 // One tree per isolated framework execution. Only mkdtemp can create a
 // root, and no mutation is ever passed to the read-only POSIX host.
-function createTempFS({ path, tmpdir, random, filename, options, failure, realpath, getBuffer, getWritable }) {
+function createTempFS({ path, constants, tmpdir, random, filename, options, failure, realpath, getBuffer, getWritable }) {
   const roots = new Map();
   const FILE = 0o100000, DIRECTORY = 0o040000, LINK = 0o120000;
   let inode = 0;
@@ -181,12 +181,12 @@ function createTempFS({ path, tmpdir, random, filename, options, failure, realpa
 
   function parseFlags(flags = "r") {
     if (typeof flags === "number") {
-      const c = process.platform === "darwin"
-        ? { creat: 0x200, trunc: 0x400, excl: 0x800, append: 8 }
-        : { creat: 0o100, excl: 0o200, trunc: 0o1000, append: 0o2000 };
+      const c = constants();
       return {
-        read: (flags & 3) !== 1, write: (flags & 3) !== 0, create: !!(flags & c.creat),
-        exclusive: !!(flags & c.excl), truncate: !!(flags & c.trunc), append: !!(flags & c.append),
+        read: (flags & 3) !== c.O_WRONLY, write: (flags & 3) !== c.O_RDONLY,
+        create: !!(flags & c.O_CREAT), exclusive: !!(flags & c.O_EXCL),
+        truncate: !!(flags & c.O_TRUNC), append: !!(flags & c.O_APPEND),
+        direct: !!(flags & c.O_NOFOLLOW), directory: !!(flags & c.O_DIRECTORY),
       };
     }
     // "s" asks for synchronous writes, which every write here already is.
@@ -200,17 +200,28 @@ function createTempFS({ path, tmpdir, random, filename, options, failure, realpa
       exclusive: !!match[2], truncate: kind === "w", append: kind === "a",
     };
   }
+  function refuse({ direct, directory }, mode, name) {
+    const type = mode & 0o170000;
+    // Linux checks O_DIRECTORY first, Darwin the link.
+    if (directory && type !== DIRECTORY && (type !== LINK || process.platform !== "darwin"))
+      fail("ENOTDIR", "open", name);
+    if (direct && type === LINK) fail("ELOOP", "open", name);
+  }
   // Keep the opened node, just as a descriptor continues to point to
   // the same file if its directory entry is subsequently removed.
   function open(name, flags, mode) {
     const access = parseFlags(flags);
-    const found = access.create ? walk(name, "open", !access.exclusive) : existing(name, "open");
+    // Neither O_EXCL nor O_NOFOLLOW opens the target of a final link.
+    const follow = !(access.create && access.exclusive) && !access.direct;
+    const found = access.create ? walk(name, "open", follow) : existing(name, "open", follow);
     if (found.disk) {
       if (access.write) fail("EROFS", "open", name);
+      refuse(access, host(access.direct ? "lstat" : "stat", found.disk)[0], name);
       return { disk: found.disk, access };
     }
     let { item } = found;
     if (item && access.create && access.exclusive) fail("EEXIST", "open", name);
+    if (item) refuse(access, item.mode, name);
     if (isDirectory(item) && (access.write || access.create)) fail("EISDIR", "open", name);
     if (!item) {
       if (name.endsWith("/")) fail("EISDIR", "open", name);

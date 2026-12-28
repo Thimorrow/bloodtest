@@ -327,9 +327,7 @@ function createMocks(vi, intrinsics) {
       if (descriptor) return descriptor;
     }
   }
-  let findNamespace;
   function spyOn(vitest, object, key, accessType) {
-    if (vitest) object = findNamespace?.(object) ?? object;
     if (
       object === null ||
       (typeof object !== "object" && typeof object !== "function")
@@ -353,7 +351,7 @@ function createMocks(vi, intrinsics) {
     }
     // A getter can return the function, like every export of an ES module.
     const getter = !("value" in found);
-    if (getter && !(vitest && findNamespace))
+    if (getter && !vitest)
       throw Error(
         "spyOn does not support accessors or module exports: " + label,
       );
@@ -406,7 +404,6 @@ function createMocks(vi, intrinsics) {
     setConfig,
     resetConfig,
     get config() { return config; },
-    useNamespaces(find) { findNamespace = find; },
     restoreFileState,
   };
 }

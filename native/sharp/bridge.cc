@@ -1,5 +1,5 @@
-// Optional adapter for the Node-API calls used by sharp 0.35.5. Only the
-// platform binary of that release is loaded. Each call owns its handles and work
+// Optional adapter for the Node-API calls used by sharp. Only the
+// platform binaries of the releases in versions.json are loaded. Each call owns its handles and work
 // until the addon's completion callback returns on the same VM thread.
 #include <JavaScriptCore/JavaScript.h>
 #include <node_api.h>

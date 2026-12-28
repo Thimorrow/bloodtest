@@ -79,7 +79,7 @@ class NodeMetadata(unittest.TestCase):
             expect(() => load("cluster").fork()).toThrow("unsupported in Bloodtest")
             expect(() => new (load("worker_threads").Worker)("throw Error('must not run')", {eval:true}))
               .toThrow("offline")
-            expect(() => load("./side-effect")).toThrow("only supports builtins")
+            expect(() => load("./side-effect")).toThrow("Cannot find module './side-effect'")
             expect(() => http.createServer()).toThrow("offline")
             expect(() => https.get("https://example.invalid")).toThrow("offline")
             expect(() => http2.connect("https://example.invalid")).toThrow("offline")

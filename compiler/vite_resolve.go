@@ -87,6 +87,15 @@ func (c *vitestConfig) extensions() []string {
 	return []string{".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"}
 }
 
+// Vitest clears resolve.mainFields, so a package without exports loads its main
+// entry. Other runners prefer the ES module.
+func (c *vitestConfig) mainFields() []string {
+	if c == nil {
+		return []string{"module", "main"}
+	}
+	return []string{"main"}
+}
+
 func (c *vitestConfig) conditions() []string {
 	if c == nil {
 		return nil

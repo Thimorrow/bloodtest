@@ -1,10 +1,8 @@
 // Expose the build host's public list of Node builtins, including
 // prefix-only names such as node:test. Loading still goes through this
 // file's module table. Never delegate a request to an installed Node.
-function createModule(builtinModules, load, toFilePath, sharpHost) {
+function createModule(builtinModules, load, toFilePath, sharpHost, project, sharpVersions) {
   const sharp = new Map();
-  // The Node-API surface and option layout are specific to this release.
-  const sharpVersion = "0.35.5";
   function sharpDisk(operation, path) {
     try {
       return sharpHost.disk(operation, path);
@@ -14,21 +12,23 @@ function createModule(builtinModules, load, toFilePath, sharpHost) {
         throw Error(failure[0] + ": " + path);
     }
   }
-  function sharpManifest(dir) {
-    const bytes = sharpDisk("readFile", dir + "/package.json");
+  const documents = new Map();
+  function readJSON(path) {
+    const bytes = sharpDisk("readFile", path);
     return bytes && JSON.parse(load("node:buffer").Buffer.from(bytes.buffer).toString());
   }
+  const sharpManifest = (dir) => readJSON(dir + "/package.json");
   // Follow Node's node_modules lookup from the real directory of the package,
   // so nested, hoisted and symlinked (pnpm) installs find their own addon.
-  function findSharpAddon(root, name) {
+  function findSharpAddon(root, name, version) {
     for (let dir = root; ; dir = dir.slice(0, dir.lastIndexOf("/"))) {
       if (dir.endsWith("/node_modules")) continue;
       const pkg = sharpDisk("realpath", dir + "/node_modules/" + name);
       const manifest = pkg && sharpManifest(pkg);
       if (manifest) {
-        if (manifest.name !== name || manifest.version !== sharpVersion)
-          throw Error(`The native sharp bridge requires ${name} ${sharpVersion}, found ${manifest.version} in ${pkg}`);
-        const addon = pkg + "/lib" + name.slice(name.indexOf("/")) + "-" + sharpVersion + ".node";
+        if (manifest.name !== name || manifest.version !== version)
+          throw Error(`The native sharp bridge requires ${name} ${version}, found ${manifest.version} in ${pkg}`);
+        const addon = pkg + "/lib" + name.slice(name.indexOf("/")) + "-" + version + ".node";
         if (sharpDisk("stat", addon)) return addon;
         throw Error("Missing " + addon + ". Reinstall sharp");
       }
@@ -39,10 +39,11 @@ function createModule(builtinModules, load, toFilePath, sharpHost) {
   }
   function loadSharp(root, name) {
     const manifest = sharpManifest(root);
-    if (manifest?.name !== "sharp" || manifest.version !== sharpVersion)
-      throw Error(`The native sharp bridge requires sharp ${sharpVersion}, found ${manifest?.version} in ${root}`);
+    // The Node-API surface and the option layout are specific to a release.
+    if (manifest?.name !== "sharp" || !sharpVersions.includes(manifest.version))
+      throw Error(`The native sharp bridge requires sharp ${sharpVersions.join(" or ")}, found ${manifest?.version} in ${root}`);
     // Without a path, the host only loads an addon set by its own environment.
-    const binding = sharpHost.bind() ?? sharpHost.bind(findSharpAddon(root, name));
+    const binding = sharpHost.bind() ?? sharpHost.bind(findSharpAddon(root, name, manifest.version));
     const { Buffer } = load("node:buffer");
     function noFiles() {
       throw Error("Native sharp supports in-memory images only");
@@ -108,13 +109,10 @@ function createModule(builtinModules, load, toFilePath, sharpHost) {
     function resolve(name) {
       if (typeof name !== "string") throw TypeError("Expected a module name");
       if (isBuiltin(name)) return name;
-      // Static edges have their own resolved slots. A computed disk request
-      // here would bypass watch dependencies and import conditions.
-      const error = Error("createRequire only supports builtins: " + name + " from " + origin);
-      // Sharp probes for local builds and WebAssembly too. Like Node, let it
-      // leave them out of its report so the actual failure stands out.
-      if (sharpPackage) error.code = "MODULE_NOT_FOUND";
-      throw error;
+      const path = project.resolve(origin, name);
+      if (path) return path;
+      throw Object.assign(Error(`Cannot find module '${name}'\nRequire stack:\n- ${origin}`),
+        { code: "MODULE_NOT_FOUND", requireStack: [origin] });
     }
     function require(name) {
       if (sharpPackage) {
@@ -125,9 +123,23 @@ function createModule(builtinModules, load, toFilePath, sharpHost) {
           return sharp.get(root);
         }
       }
-      return load(resolve(name));
+      const path = resolve(name);
+      if (isBuiltin(path)) return load(path);
+      // The compiler adds literal requests to the graph. A computed request
+      // can still reach a module that something else named, or read JSON.
+      const slot = project.slot(path);
+      if (slot !== undefined) return project.load(slot);
+      if (!path.endsWith(".json"))
+        throw Object.assign(Error(path.endsWith(".node") ? "Native addons are unsupported: " + path
+          : "createRequire can only load code through a literal module name: " + name + " from " + origin),
+          { code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" });
+      if (!documents.has(path)) documents.set(path, readJSON(path));
+      return documents.get(path);
     }
     require.resolve = resolve;
+    resolve.paths = (name) => isBuiltin(name) ? null : load("node:module")._nodeModulePaths(origin.slice(0, origin.lastIndexOf("/")) || "/");
+    require.main = undefined;
+    require.cache = Object.create(null);
     return require;
   }
   function Module() {

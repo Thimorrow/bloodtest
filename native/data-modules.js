@@ -39,8 +39,8 @@ function createDataModules({ compileSource, compileLibrary, importer, URL, Buffe
     const esm = (values) => Object.defineProperty(values, "__esModule", { value: true });
     if (/^(?:text|application)\/javascript\s*(?:;\s*charset=utf-?8\s*)?$/i.test(mime)) {
       const require = Object.assign((name) => load(name), {
-        esm: (exports) => exports,
-        isESM: () => false,
+        namespace: esm,
+        isNamespace: () => false,
         dynamic: (name, options) => String(name).startsWith("data:")
           ? importData(String(name), options)
           : Promise.resolve().then(() => importer().namespaceOf(load(String(name)))),

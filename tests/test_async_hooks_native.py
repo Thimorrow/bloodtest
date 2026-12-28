@@ -248,14 +248,14 @@ class NativeAsyncHooks(unittest.TestCase):
               "return (async () => { await 0; return s.getStore() })()"), s));
             test("unsupported hooks", () => hooks.createHook({}));
             test("async generator", async function* () { throw Error("not executed") });
-            test("unsupported perf API", () => require("perf_hooks").monitorEventLoopDelay());
+            test("unsupported perf API", () => require("perf_hooks").createSlidingWindowHistogram());
             """,
             failed=4,
         )
         self.assertIn("untracked JavaScriptCore job", errors[0])
         self.assertIn("createHook", errors[1])
         self.assertIn("Generator callbacks are unsupported", errors[2])
-        self.assertIn("monitorEventLoopDelay", errors[3])
+        self.assertIn("createSlidingWindowHistogram", errors[3])
 
     def test_detached_rejection_fails_the_file(self):
         errors = self.check(

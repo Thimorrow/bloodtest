@@ -1,4 +1,4 @@
-function createClone(getBlobs, threadState = () => undefined) {
+function createClone(getBlobs, threadState = () => undefined, untransferable = new WeakSet(), isProxy = () => false) {
   const errorTypes = {
     Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
   };
@@ -24,8 +24,10 @@ function createClone(getBlobs, threadState = () => undefined) {
   const transfer = ArrayBuffer.prototype.transfer;
   const detached = getter(ArrayBuffer.prototype, "detached");
 
-  function fail() {
-    throw new DOMException("Value could not be cloned", "DataCloneError");
+  function fail(value) {
+    const text = typeof value === "function" ? Function.prototype.toString.call(value)
+      : typeof value === "object" && value !== null ? `#<${value.constructor?.name ?? "Object"}>` : String(value);
+    throw new DOMException(text + " could not be cloned.", "DataCloneError");
   }
 
   return function structuredClone(value, options) {
@@ -42,22 +44,23 @@ function createClone(getBlobs, threadState = () => undefined) {
           !transfer ||
           !(item instanceof ArrayBuffer) ||
           detached(item) ||
-          threadState()?.noTransfer.has(item) ||
+          untransferable.has(item) || threadState()?.noTransfer.has(item) ||
           transfers.has(item)
-        ) fail();
+        ) fail(item);
         transfers.add(item);
       }
     }
 
     const seen = new Map();
     function copy(input) {
-      if (typeof input === "symbol" || typeof input === "function") fail();
+      if (typeof input === "symbol" || typeof input === "function") fail(input);
       if (input === null || typeof input !== "object") return input;
       if (seen.has(input)) return seen.get(input);
+      if (isProxy(input)) fail({});
 
       let out;
       if (input instanceof ArrayBuffer) {
-        if (detached(input)) fail();
+        if (detached(input)) fail(input);
         // Avoid user-controlled constructors or species on the source.
         const bytes = new Uint8Array(input);
         out = new ArrayBuffer(bytes.length, input.resizable
@@ -90,7 +93,7 @@ function createClone(getBlobs, threadState = () => undefined) {
             })
           : new Blob([input], { type: input.type });
       } else if (input instanceof Error) {
-        if (threadState()?.noClone.has(input)) fail();
+        if (threadState()?.noClone.has(input)) fail(input);
         if (input instanceof DOMException)
           out = new DOMException(input.message, input.name);
         else {
@@ -118,7 +121,7 @@ function createClone(getBlobs, threadState = () => undefined) {
         const array = Array.isArray(input);
         if (!array && (threadState()?.noClone.has(input) ||
                        Object.prototype.toString.call(input) !== "[object Object]"))
-          fail();
+          fail(input);
         out = array ? new Array(input.length) : {};
         seen.set(input, out);
         // Clone enumerable own string keys as data, including "__proto__".
@@ -137,12 +140,12 @@ function createClone(getBlobs, threadState = () => undefined) {
     const result = copy(value);
     // A throwing getter or unsupported value must not detach any buffers.
     for (const item of transfers)
-      if (detached(item) || threadState()?.noTransfer.has(item)) fail();
+      if (detached(item) || untransferable.has(item) || threadState()?.noTransfer.has(item)) fail(item);
     for (const item of transfers) {
       try {
         transfer.call(item, 0);
       } catch {
-        fail();
+        fail(item);
       }
     }
     return result;

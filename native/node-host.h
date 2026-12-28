@@ -292,6 +292,13 @@ static JSValueRef node_host(JSContextRef ctx, const JSValueRef args[], JSValueRe
     free(op);
     return host_is_proxy(ctx, args[1], error);
   }
+  // Only for a value that "proxy" or Array.isArray identified.
+  if (!strcmp(op, "proxyTarget")) {
+    free(op);
+    JSObjectRef target = proxy_target && JSValueIsObject(ctx, args[1])
+        ? proxy_target((JSObjectRef)args[1]) : NULL;
+    return target ? target : JSValueMakeUndefined(ctx);
+  }
   HostList out = {ctx, JSObjectMakeArray(ctx, 0, NULL, error), 0, error};
   if (!strcmp(op, "machine")) host_machine(&out);
   else if (!strcmp(op, "cpus")) host_cpus(&out);

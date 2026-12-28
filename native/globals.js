@@ -1,7 +1,7 @@
-// Match esbuild's fallback keys on engines without explicit resource management.
+// Unlike the fallback in compiled helpers, the real symbols are not registered.
 for (const name of ["dispose", "asyncDispose"])
   if (!(name in Symbol))
-    Object.defineProperty(Symbol, name, { value: Symbol.for("Symbol." + name) });
+    Object.defineProperty(Symbol, name, { value: Symbol("Symbol." + name) });
 
 {
   const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
@@ -69,12 +69,15 @@ const offlineFetch = () => Error("fetch is unsupported: there is no network. Moc
 
 // A subset of the WHATWG fetch classes, built on first use. There is no
 // network. Input outside the subset throws instead of being approximated.
+// Buffers of a file share one pool. Detaching it would break all of them.
+const untransferable = new WeakSet();
+
 function installWeb(abortTimer) {
   let web, blobs, forms, clone, workers;
   const getBlobs = () => (blobs ??= createBlobs());
   const getForms = () => (forms ??= createForms(getBlobs));
   const getWeb = () => (web ??= createWeb(getBlobs, getForms, abortTimer));
-  const getClone = () => (clone ??= createClone(() => blobs, () => workers));
+  const getClone = () => (clone ??= createClone(() => blobs, () => workers, untransferable, (value) => isProxy(value)));
   const threadModule = () => (workers ??= createWorkerThreads(
     getWeb(), getClone, fn => realNextTick(fn),
     fn => asyncHooks ? asyncHooks.capture(fn) : fn,
@@ -137,6 +140,7 @@ function installWeb(abortTimer) {
     getBlobs,
     getWeb,
     getForms,
+    loadedWeb: () => ({ ...web, ...blobs, ...forms }),
     eventTargetListeners: (target, type) => getWeb().eventTargetListeners(target, type),
   };
 }

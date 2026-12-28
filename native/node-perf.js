@@ -1,8 +1,8 @@
 // User timing, observers and histograms for node:perf_hooks. perf-hooks.js
 // owns the clock and the resource entries that fetch implementations report.
-function completePerfHooks(perf, internals, { now, getClone, providers }) {
+function completePerfHooks(perf, internals, { now, every, getClone, providers }) {
   const { codes, validateObject, validateNumber, validateFunction, validateString,
-    validateInteger, unsupported } = internals;
+    validateInteger, validateBoolean, unsupported } = internals;
   const { performance, PerformanceEntry, createEntry, resources } = perf;
   const illegal = () => { throw new codes.ERR_ILLEGAL_CONSTRUCTOR(); };
   const internal = Symbol("internal");
@@ -374,6 +374,40 @@ function completePerfHooks(perf, internals, { now, getClone, providers }) {
     return new RecordableHistogram(internal, Number(lowest), Number(highest), figures);
   }
 
+  // Node samples the distance between two turns of a repeating timer, so each
+  // value includes the resolution. This uses the event loop of the test file.
+  class ELDHistogram extends Histogram {
+    #resolution; #stop;
+    constructor(token, resolution) {
+      super(token, 1, 3.6e12, 3);
+      this.#resolution = resolution;
+    }
+    enable() {
+      if (this.#stop) return false;
+      let previous;
+      this.#stop = every(() => {
+        const time = Math.round(now() * 1e6);
+        if (previous !== undefined && time > previous) Histogram.record(this, time - previous);
+        previous = time;
+      }, this.#resolution);
+      return true;
+    }
+    disable() {
+      if (!this.#stop) return false;
+      this.#stop();
+      this.#stop = undefined;
+      return true;
+    }
+    [Symbol.dispose]() { this.disable(); }
+  }
+  function monitorEventLoopDelay(options = {}) {
+    validateObject(options, "options");
+    const { samplePerIteration = false, resolution = 10 } = options;
+    validateBoolean(samplePerIteration, "options.samplePerIteration");
+    validateInteger(resolution, "options.resolution", 1);
+    return new ELDHistogram(internal, resolution);
+  }
+
   const members = {
     mark(name, options = {}) {
       if (!arguments.length) throw new codes.ERR_MISSING_ARGS("name");
@@ -424,7 +458,7 @@ function completePerfHooks(perf, internals, { now, getClone, providers }) {
   return Object.assign(perf, {
     Performance, PerformanceMark, PerformanceMeasure, PerformanceObserver,
     PerformanceObserverEntryList, eventLoopUtilization, timerify, createHistogram,
-    monitorEventLoopDelay: unsupported("perf_hooks.monitorEventLoopDelay"),
+    monitorEventLoopDelay,
     createSlidingWindowHistogram: unsupported("perf_hooks.createSlidingWindowHistogram"),
     importHistogram: unsupported("perf_hooks.importHistogram"),
     constants: Object.freeze({ ...providers }),

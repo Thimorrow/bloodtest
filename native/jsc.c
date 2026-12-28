@@ -429,6 +429,8 @@ static void set_options(void) {
   // Strict code would otherwise drop the caller of every returned call from
   // stack traces, and endless recursion would never overflow. Node keeps both.
   setenv("JSC_useTailCalls", "0", 1);
+  // Node exposes it. The heap still reserves nothing until a buffer is made.
+  setenv("JSC_useSharedArrayBuffer", "1", 0);
   // The default for embedders collects garbage from the first megabyte on.
   setenv("JSC_smallHeapSize", "67108864", 0);
   long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -711,6 +713,17 @@ int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
   free(f->text);
   f->text = NULL;
   char *s = strndup(path, n);
+  // Blood supplies the code of a module that cannot be linked. It only throws.
+  if (lazy == 2) {
+    char *code = strndup(src, len);
+    if (!code)
+      abort();
+    install(f, slot, s, (JSStringRef)bt_prepare_source(code));
+    free(code);
+    free(s);
+    f->text = strdup("[]");
+    return 2;
+  }
   if (lazy && defer_leaf(f, slot, s, src, len)) {
     f->text = strdup("[]");
     if (!f->text)
@@ -967,14 +980,27 @@ static void load_sharp_bridge(void) {
   free(bridge);
 }
 
+static bool sharp_file(const char *name, const char *platform) {
+  size_t prefix = strlen(platform);
+  if (strncmp(name, platform, prefix))
+    return false;
+  for (size_t i = 0; i < sizeof bt_sharp_versions / sizeof *bt_sharp_versions; i++) {
+    size_t length = strlen(bt_sharp_versions[i]);
+    if (!strncmp(name + prefix, bt_sharp_versions[i], length) &&
+        !strcmp(name + prefix + length, ".node"))
+      return true;
+  }
+  return false;
+}
+
 // Returns undefined without a path, unless the host selected an addon.
 static JSValueRef sharp_binding(JSContextRef ctx, JSObjectRef fn,
                                 JSObjectRef self, size_t argc,
                                 const JSValueRef args[], JSValueRef *error) {
 #ifdef __APPLE__
-  static const char filename[] = "/sharp-darwin-arm64-0.35.5.node";
+  static const char platform[] = "/sharp-darwin-arm64-";
 #else
-  static const char filename[] = "/sharp-linux-x64-0.35.5.node";
+  static const char platform[] = "/sharp-linux-x64-";
 #endif
   const char *override = getenv("BLOODTEST_SHARP_ADDON");
   if (!argc && !(override && *override))
@@ -984,8 +1010,8 @@ static JSValueRef sharp_binding(JSContextRef ctx, JSObjectRef fn,
   JSValueRef binding = NULL;
   if (!addon || addon[0] != '/')
     failure = "The sharp addon path must be absolute";
-  else if (strcmp(name, filename))
-    failure = "Expected the platform binary for sharp 0.35.5";
+  else if (!sharp_file(name, platform))
+    failure = bt_sharp_expected;
   else {
     pthread_once(&sharp_once, load_sharp_bridge);
     if (sharp_init)
@@ -1158,26 +1184,47 @@ static JSValueRef requested_factory(JSContextRef ctx, JSObjectRef fn,
 
 typedef struct {
   char *importer, *name, *path;
+  int esm;
 } ResolveCall;
 
 static void resolve_worker(void *arg) {
   ResolveCall *call = arg;
-  call->path = bt_require_resolve(call->importer, call->name);
+  call->path = bt_require_resolve(call->importer, call->name, call->esm);
 }
 
+// (importer, name, esm) resolves a require() or import request. The importer is
+// a slot or a path.
+// (slot) returns its path and (path) returns its slot.
 static JSValueRef resolve_module(JSContextRef ctx, JSObjectRef fn,
                                  JSObjectRef self, size_t argc,
                                  const JSValueRef args[], JSValueRef *err) {
   File *f = running_file;
-  if (!f || argc != 2 || !JSValueIsNumber(ctx, args[0]))
+  if (!f || !argc || argc > 3)
     return JSValueMakeUndefined(ctx);
-  double index = JSValueToNumber(ctx, args[0], err);
-  if (!(index >= 0 && index < f->count && index <= UINT32_MAX) ||
-      index != (unsigned)index)
+  JSValueRef importer = args[0];
+  if (JSValueIsNumber(ctx, args[0])) {
+    double index = JSValueToNumber(ctx, args[0], err);
+    if (!(index >= 0 && index < f->count && index <= UINT32_MAX) ||
+        index != (unsigned)index)
+      return JSValueMakeUndefined(ctx);
+    importer = JSValueMakeString(ctx, f->modules[(size_t)index].url);
+    if (argc == 1)
+      return importer;
+  } else if (!JSValueIsString(ctx, args[0]))
     return JSValueMakeUndefined(ctx);
-  JSStringRef url = f->modules[(size_t)index].url;
-  ResolveCall call = {.importer = argument(ctx, JSValueMakeString(ctx, url)),
-                      .name = argument(ctx, args[1])};
+  if (argc == 1) {
+    JSStringRef path = JSValueToStringCopy(ctx, args[0], err);
+    size_t slot = 0;
+    while (path && slot < f->count && !JSStringIsEqual(path, f->modules[slot].url))
+      slot++;
+    if (path)
+      JSStringRelease(path);
+    return slot < f->count ? JSValueMakeNumber(ctx, (double)slot)
+                           : JSValueMakeUndefined(ctx);
+  }
+  ResolveCall call = {.importer = argument(ctx, importer),
+                      .name = argument(ctx, args[1]),
+                      .esm = argc == 3 && JSValueToBoolean(ctx, args[2])};
   if (call.importer && call.name)
     on_go_thread(resolve_worker, &call);
   JSValueRef result = call.path ? text_value(ctx, call.path) : JSValueMakeUndefined(ctx);

@@ -1,7 +1,8 @@
 // An explicit node:console import shares the test's reporter. Instances
 // instead write to the supplied in-memory streams, including Transforms.
 function createConsole(reporter, util, now, replaceable) {
-  const { format, inspect, types } = util;
+  const { types } = util;
+  const inspect = (...args) => util.inspect(...args);
 
   function streamError(name) {
     throw Object.assign(
@@ -59,26 +60,16 @@ function createConsole(reporter, util, now, replaceable) {
     ].join("\n");
   }
 
-  function table(data, properties, colors) {
+  function table(data, properties, options) {
     if (properties !== undefined && !Array.isArray(properties))
       throw Object.assign(TypeError("Expected an array of table properties"), {
         code: "ERR_INVALID_ARG_TYPE",
       });
-    if (data === null || typeof data !== "object") return format(data);
+    if (data === null || typeof data !== "object") return util.formatWithOptions(options, data);
     function cell(value) {
-      const shown = inspect(value, { depth: 0 });
-      if (!colors) return shown;
-      if (value === null) return "\x1b[1m" + shown + "\x1b[22m";
-      const code = {
-        string: 32,
-        symbol: 32,
-        boolean: 33,
-        number: 33,
-        bigint: 33,
-        undefined: 90,
-        function: 36,
-      }[typeof value];
-      return code ? "\x1b[" + code + "m" + shown + "\x1b[39m" : shown;
+      const depth = value !== null && typeof value === "object" && !Array.isArray(value) &&
+        Object.keys(value).length > 2 ? -1 : 0;
+      return inspect(value, { depth, maxArrayLength: 3, breakLength: Infinity, ...options });
     }
     if (types.isMap(data)) {
       return grid(
@@ -126,7 +117,7 @@ function createConsole(reporter, util, now, replaceable) {
     #out;
     #err;
     #ignore;
-    #colors;
+    #options;
     #indent = "";
     #step;
     #counts = new Map();
@@ -161,10 +152,14 @@ function createConsole(reporter, util, now, replaceable) {
       this.#out = stdout;
       this.#err = stderr;
       this.#ignore = opts.ignoreErrors !== false;
-      this.#colors = inspectOptions?.colors ?? colorMode === true;
+      this.#options = { colors: colorMode === true, ...inspectOptions };
       this.#step = " ".repeat(groupIndentation);
       for (const key of Object.getOwnPropertyNames(Console.prototype))
         if (key !== "constructor") this[key] = this[key].bind(this);
+    }
+    #format(args) {
+      return args.length === 1 && typeof args[0] === "string" ? args[0]
+        : util.formatWithOptions(this.#options, ...args);
     }
     #write(stream, body) {
       const indent = this.#indent;
@@ -178,7 +173,7 @@ function createConsole(reporter, util, now, replaceable) {
       }
     }
     log(...args) {
-      this.#write(this.#out, format(...args));
+      this.#write(this.#out, this.#format(args));
     }
     info(...args) {
       this.log(...args);
@@ -187,7 +182,7 @@ function createConsole(reporter, util, now, replaceable) {
       this.log(...args);
     }
     error(...args) {
-      this.#write(this.#err, format(...args));
+      this.#write(this.#err, this.#format(args));
     }
     warn(...args) {
       this.error(...args);
@@ -195,17 +190,17 @@ function createConsole(reporter, util, now, replaceable) {
     dir(value, options) {
       this.#write(
         this.#out,
-        inspect(value, { customInspect: false, ...options }),
+        inspect(value, { customInspect: false, ...this.#options, ...options }),
       );
     }
     dirxml(...args) {
       this.log(...args);
     }
     assert(condition, ...args) {
-      if (!condition)
-        this.error(
-          "Assertion failed" + (args.length ? ": " + format(...args) : ""),
-        );
+      if (condition) return;
+      if (typeof args[0] === "string") args[0] = "Assertion failed: " + args[0];
+      else args.unshift("Assertion failed");
+      this.warn(...args);
     }
     count(label = "default") {
       const key = String(label),
@@ -237,7 +232,7 @@ function createConsole(reporter, util, now, replaceable) {
       this.#report("timeLog", label, data);
     }
     trace(...args) {
-      const error = { name: "Trace", message: format(...args) };
+      const error = { name: "Trace", message: this.#format(args) };
       Error.captureStackTrace(error, this.trace);
       const { name, message, stack } = error;
       this.error(name + (message && ": " + message) + "\n" + String(stack).replace(/^Trace.*\n/, "")
@@ -264,7 +259,7 @@ function createConsole(reporter, util, now, replaceable) {
       if (this.#step) this.#indent = this.#indent.slice(0, -this.#step.length);
     }
     table(data, properties) {
-      this.#write(this.#out, table(data, properties, this.#colors));
+      this.#write(this.#out, table(data, properties, this.#options));
     }
   }
 

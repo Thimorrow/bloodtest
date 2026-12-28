@@ -29,11 +29,14 @@ const literal = (code) => JSON.stringify(code).replaceAll("?", "\\?").replace(
   (escape, hex) => hex ? "\\" + parseInt(hex, 16).toString(8).padStart(3, "0") : escape,
 );
 const libraries = [];
+// The only list of accepted sharp releases. Test a release before adding it.
+const sharpVersions = JSON.parse(readFileSync("native/sharp/versions.json", "utf8"));
 const release = readFileSync("package.blood", "utf8").match(/^\s*version:\s*"([^"]+)"/m);
 if (!release) throw Error("Missing Bloodtest package version");
 // runtime.js returns the entry point, so all top-level initializers must run first.
 let runtime =
   '"use strict";\n' + "const bloodtestVersion = " + JSON.stringify(release[1]) + ";\n" +
+  "const sharpVersions = " + JSON.stringify(sharpVersions) + ";\n" +
   ["globals", "mock-api", "asymmetric", "timers"].map(source).join("\n");
 function library(name, code) {
   const index = libraries.push(literal(code)) - 1;
@@ -80,6 +83,10 @@ for (const [file, name] of [
   ["mocha", "createMocha"],
   ["url", "createURLModule"],
   ["path", "createPath"],
+  ["primordials", "createPrimordials"],
+  ["disposable", "createDisposables"],
+  ["inspect", "createInspect"],
+  ["web-inspect", "createWebInspect"],
   ["buffer", "createBuffer"],
   ["fs", "createFS"],
   ["temp-fs", "createTempFS"],
@@ -180,7 +187,7 @@ library("loadNodeMetadata", `"use strict"; return () => (${metadata});`);
 library("loadConstants", `"use strict"; return () => Object.freeze(${JSON.stringify(constants)});`);
 library("loadModule", await compact(
   '"use strict";' + source("module") +
-  `\nreturn (load, toFilePath, sharp) => createModule(${JSON.stringify(builtinModules)}, load, toFilePath, sharp);`,
+  `\nreturn (load, toFilePath, sharp, project) => createModule(${JSON.stringify(builtinModules)}, load, toFilePath, sharp, project, ${JSON.stringify(sharpVersions)});`,
 ));
 library("loadHTTP", await compact(
   '"use strict";' + source("http") +
@@ -199,10 +206,12 @@ library("loadTLS", await compact(
 library("createIDNA", await compact(
   '"use strict";' + source("url-idna-data") + "\n" + source("url-idna") + "\nreturn createIDNA;",
 ));
-runtime += "\nfunction createURL() { return createURLModule(createIDNA, cwd, () => (buffer ??= createBuffer())); }\n";
+runtime += "\nfunction createURL() { return createURLModule(createIDNA, cwd, getBuffer); }\n";
 runtime += "\n" + source("runtime");
 writeFileSync(
   "build/runtime.h",
   `static const char *bt_runtime = ${literal(await compact(runtime))};\n` +
+    `static const char *const bt_sharp_versions[] = {${sharpVersions.map((v) => JSON.stringify(v)).join(", ")}};\n` +
+    `static const char bt_sharp_expected[] = ${JSON.stringify("Expected the platform binary for sharp " + sharpVersions.join(" or "))};\n` +
     `static const char *const bt_libraries[] = {\n${libraries.join(",\n")}\n};\n`,
 );
