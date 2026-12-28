@@ -239,11 +239,12 @@ func (s *selector) broadChanges(q selectionRequest) []selectionReason {
 // Dependencies that only exist while a test runs. Comments can match too,
 // which merely selects another file.
 var (
-	runtimeModule = regexp.MustCompile("(?:\\bfrom|\\bimport|\\()\\s*[\"'`](?:node:)?(?:fs|fs/promises|fs-extra|graceful-fs|child_process|worker_threads|module)[\"'`]")
-	runtimeGlobal = regexp.MustCompile(`\bBun\s*\.\s*(?:file|spawn|spawnSync|Glob|Transpiler|\$)|\bDeno\s*\.\s*(?:open|read|stat|lstat|Command)`)
-	loaderCall    = regexp.MustCompile("\\b(?:import|require|require\\s*\\.\\s*resolve|importActual|requireActual)\\s*\\(\\s*")
-	literalName   = regexp.MustCompile("^(?:\"[^\"\\\\\n]*\"|'[^'\\\\\n]*'|`[^`$\\\\]*`)\\s*[,)]")
-	comment       = regexp.MustCompile(`^(?:/\*(?s:.*?)\*/\s*|//[^\n]*\n\s*)+`)
+	runtimeModule     = regexp.MustCompile("(?:\\bfrom|\\bimport|\\()\\s*(?:/\\*(?s:.*?)\\*/\\s*|//[^\\n]*\\n\\s*)*[\"'`](?:node:)?(?:fs|fs/promises|fs-extra|graceful-fs|child_process|worker_threads|module)[\"'`]")
+	runtimeModuleName = regexp.MustCompile("^(?:node:)?(?:fs|fs/promises|fs-extra|graceful-fs|child_process|worker_threads|module)$")
+	runtimeGlobal     = regexp.MustCompile(`\bBun\s*\.\s*(?:file|spawn|spawnSync|Glob|Transpiler|\$)|\bDeno\s*\.\s*(?:open|read|stat|lstat|Command)`)
+	loaderCall        = regexp.MustCompile("\\b(?:import|require|require\\s*\\.\\s*resolve|importActual|requireActual)\\s*\\(\\s*")
+	literalName       = regexp.MustCompile("^(?:\"([^\"\\\\\n]*)\"|'([^'\\\\\n]*)'|`([^`$\\\\]*)`)\\s*[,)]")
+	comment           = regexp.MustCompile(`^(?:/\*(?s:.*?)\*/\s*|//[^\n]*\n\s*)+`)
 )
 
 func hasRuntimeInputs(source []byte, globbed bool) bool {
@@ -253,7 +254,20 @@ func hasRuntimeInputs(source []byte, globbed bool) bool {
 	for _, at := range loaderCall.FindAllIndex(source, -1) {
 		arg := source[at[1]:]
 		arg = arg[len(comment.Find(arg)):]
-		if len(arg) == 0 || arg[0] == ')' || literalName.Match(arg) {
+		if len(arg) == 0 || arg[0] == ')' {
+			continue
+		}
+		if match := literalName.FindSubmatch(arg); match != nil {
+			name := string(match[1])
+			if name == "" {
+				name = string(match[2])
+			}
+			if name == "" {
+				name = string(match[3])
+			}
+			if runtimeModuleName.MatchString(name) {
+				return true
+			}
 			continue
 		}
 		// The compiler tracks the files that match a relative prefix.

@@ -559,6 +559,29 @@ class FailFast(Project):
         self.assertEqual(result["files"] + result.get("not_run_files", 0), 12)
         self.assertEqual(result.get("incomplete", False), result["files"] < 12)
 
+    def test_shared_groups_stay_intact_when_selecting_files(self):
+        # Clean the base fixture files from FailFast.setUp and build a shared-state pair.
+        for p in list(self.root.glob("t*.test.ts")):
+            p.unlink()
+        self.write("state.ts", "export const state = { value: 0 };\n")
+        self.write("a.test.ts", """
+            import {test, expect} from "vitest";
+            import {state} from "./state";
+            test("mutates shared state", () => { state.value = 1; expect(state.value).toBe(1); });
+        """)
+        self.write("b.test.ts", """
+            import {test, expect} from "vitest";
+            import {state} from "./state";
+            test("observes shared state", () => { expect(state.value).toBe(0); });
+        """)
+        self.write("vitest.config.mjs", "export default {test: {isolate: false, fileParallelism: false}};")
+        full = self.run_json(engine=VITEST, status=1)
+        selected = self.run_json("--related", "a.test.ts", "--why", engine=VITEST, status=1)
+        self.assertEqual((selected["files"], selected["passed"], selected["failed"]),
+                         (full["files"], full["passed"], full["failed"]))
+        self.assertTrue(any(r["kind"] == "shared" and r["file"].endswith("b.test.ts")
+                            for r in selected["selection_reasons"]), selected)
+
 
 class Options(Project):
     def test_invalid_combinations_run_nothing(self):

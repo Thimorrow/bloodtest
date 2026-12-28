@@ -426,3 +426,19 @@ func TestSavedFailures(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+func TestHasRuntimeInputsWithComments(t *testing.T) {
+	for _, src := range []string{
+		`const fs = require(/* comment */ "node:fs")`,
+		`const fs = require(// line comment` + "\n" + `'fs/promises')`,
+		`const mod = await import(/* dynamic */ "node:fs")`,
+		`import fs from /* comment */ "node:fs"`,
+	} {
+		if !hasRuntimeInputs([]byte(src), false) {
+			t.Errorf("expected runtime inputs for %q", src)
+		}
+	}
+	if hasRuntimeInputs([]byte(`const x = require(/* comment */ "./math")`), false) {
+		t.Error("unexpected runtime inputs for commented relative literal")
+	}
+}

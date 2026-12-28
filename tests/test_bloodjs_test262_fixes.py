@@ -266,6 +266,25 @@ class Test262Fixes(unittest.TestCase):
             with self.subTest(code=code):
                 self.check(code, ["ReferenceError undefined"], name="case.js")
 
+    def test_uncalled_strict_function_and_late_string_keep_sloppy_script(self):
+        self.check("""
+            function f() { "use strict"; x = 1; }
+            x = 2;
+            console.log(x);
+            try {
+                function g() { "use strict"; y = 1; }
+                g();
+            } catch (e) {
+                console.log(e.name, typeof y);
+            }
+        """, ["2", "ReferenceError undefined"], name="case.js")
+        self.check('function f() {} "use strict"; x = 1; console.log(x);', ["1"], name="case.js")
+
+    def test_boxed_json_stringify_replacer_array(self):
+        self.check("""
+            console.log(JSON.stringify({a: 1, 2: "two", true: 3}, [new String("a"), new Number(2), new Boolean(true)]));
+        """, ['{"a":1,"2":"two"}'])
+
 
 if __name__ == "__main__":
     unittest.main()
