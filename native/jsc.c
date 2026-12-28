@@ -5,6 +5,10 @@
 #include "../build/runtime.h"
 #include <JavaScriptCore/JavaScript.h>
 #include <dlfcn.h>
+#include <limits.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -851,47 +855,94 @@ char *bt_svelte(const char *script, size_t *length, int *failed) {
   return call.text;
 }
 
-// The optional bridge exports the Node-API symbols used by one trusted
-// addon. Both paths come only from the launching host, never from JS or
-// project configuration. Keep both libraries resident for JSC finalizers.
+// The bridge ships next to the executable and exports the Node-API symbols
+// used by one trusted addon. Load it when a test first imports sharp, so
+// Bloodtest starts without it. Only the launching host can override the paths
+// (the VM has its own process.env). Libraries stay loaded for JSC finalizers.
 typedef JSValueRef (*SharpInit)(JSContextRef, const char *, JSValueRef *);
 static pthread_once_t sharp_once = PTHREAD_ONCE_INIT;
 static SharpInit sharp_init;
-static const char *sharp_addon;
 static char *sharp_failure;
 
-static void load_sharp_bridge(void) {
-  const char *bridge = getenv("BLOODTEST_SHARP_BRIDGE");
-  const char *addon = getenv("BLOODTEST_SHARP_ADDON");
-  if (!bridge || !addon || bridge[0] != '/' || addon[0] != '/') {
-    sharp_failure = strdup("Both sharp paths must be absolute");
-    return;
-  }
+static char *sharp_bridge_path(void) {
+  const char *override = getenv("BLOODTEST_SHARP_BRIDGE");
+  if (override && *override)
+    return strdup(override);
 #ifdef __APPLE__
-  const char *filename = "sharp-darwin-arm64-0.35.5.node";
+  char name[PATH_MAX];
+  uint32_t size = sizeof name;
+  char *exe = _NSGetExecutablePath(name, &size) ? NULL : realpath(name, NULL);
 #else
-  const char *filename = "sharp-linux-x64-0.35.5.node";
+  char *exe = realpath("/proc/self/exe", NULL);
 #endif
-  if (strcmp(strrchr(addon, '/') + 1, filename)) {
-    sharp_failure = strdup("Expected the platform binary for sharp 0.35.5");
-    return;
-  }
-  void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
-  if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
-  if (sharp_init) {
-    sharp_addon = strdup(addon);
-  } else {
-    const char *reason = dlerror();
-    sharp_failure = strdup(reason ? reason : "Invalid sharp bridge");
-  }
+  if (!exe)
+    return NULL;
+  static const char file[] = "bloodtest-sharp.so";
+  size_t dir = (size_t)(strrchr(exe, '/') + 1 - exe);
+  char *path = malloc(dir + sizeof file);
+  if (!path)
+    abort();
+  memcpy(path, exe, dir);
+  memcpy(path + dir, file, sizeof file);
+  free(exe);
+  return path;
 }
 
+static void load_sharp_bridge(void) {
+  char *bridge = sharp_bridge_path();
+  const char *reason = NULL;
+  if (!bridge) {
+    reason = "The running executable was moved or replaced";
+  } else if (bridge[0] != '/') {
+    reason = "The sharp bridge path must be absolute";
+  } else {
+    void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
+    if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
+    if (!sharp_init) reason = dlerror();
+  }
+  if (!sharp_init) {
+    static const char format[] = "Cannot load Bloodtest's sharp bridge. Reinstall "
+                                 "bloodtest, or run make in a source checkout: %s";
+    if (!reason) reason = "Invalid sharp bridge";
+    size_t size = sizeof format + strlen(reason);
+    sharp_failure = malloc(size);
+    if (!sharp_failure)
+      abort();
+    snprintf(sharp_failure, size, format, reason);
+  }
+  free(bridge);
+}
+
+// Returns undefined without a path, unless the host selected an addon.
 static JSValueRef sharp_binding(JSContextRef ctx, JSObjectRef fn,
                                 JSObjectRef self, size_t argc,
                                 const JSValueRef args[], JSValueRef *error) {
-  pthread_once(&sharp_once, load_sharp_bridge);
-  if (sharp_init) return sharp_init(ctx, sharp_addon, error);
-  JSValueRef message = text_value(ctx, sharp_failure);
+#ifdef __APPLE__
+  static const char filename[] = "/sharp-darwin-arm64-0.35.5.node";
+#else
+  static const char filename[] = "/sharp-linux-x64-0.35.5.node";
+#endif
+  const char *override = getenv("BLOODTEST_SHARP_ADDON");
+  if (!argc && !(override && *override))
+    return JSValueMakeUndefined(ctx);
+  char *addon = argc ? argument(ctx, args[0]) : strdup(override);
+  const char *failure = NULL, *name = addon ? strrchr(addon, '/') : NULL;
+  JSValueRef binding = NULL;
+  if (!addon || addon[0] != '/')
+    failure = "The sharp addon path must be absolute";
+  else if (strcmp(name, filename))
+    failure = "Expected the platform binary for sharp 0.35.5";
+  else {
+    pthread_once(&sharp_once, load_sharp_bridge);
+    if (sharp_init)
+      binding = sharp_init(ctx, addon, error);
+    else
+      failure = sharp_failure;
+  }
+  free(addon);
+  if (!failure)
+    return binding;
+  JSValueRef message = text_value(ctx, failure);
   *error = JSObjectMakeError(ctx, 1, &message, NULL);
   return JSValueMakeUndefined(ctx);
 }
@@ -916,9 +967,7 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           JSObjectMakeFunctionWithCallback(ctx, NULL, binary_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, heap_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, begin_callback),
-          getenv("BLOODTEST_SHARP_BRIDGE")
-              ? JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding)
-              : JSValueMakeUndefined(ctx),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding),
           JSObjectMakeFunctionWithCallback(ctx, NULL, realm_call)};
       _Static_assert(sizeof host / sizeof *host == sizeof s_host_args / sizeof *s_host_args,
                      "Host argument count must match the runtime bootstrap");

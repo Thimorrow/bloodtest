@@ -15,12 +15,12 @@ endif
 .PHONY: all test check install tools
 ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood)
 TOOLS = bloodjs bloodrun bloodpack
-all: bloodtest $(TOOLS)
+all: bloodtest bloodtest-sharp.so $(TOOLS)
 tools: $(TOOLS)
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 755 bloodtest $(TOOLS) "$(DESTDIR)$(PREFIX)/bin/"
+	install -m 755 bloodtest bloodtest-sharp.so $(TOOLS) "$(DESTDIR)$(PREFIX)/bin/"
 
 # A Blood build takes ownership of its compiler slot. Give the four entry
 # points separate slots so make -j cannot cancel a sibling compilation.
@@ -60,6 +60,10 @@ ifeq ($(PLATFORM),Darwin)
 	codesign --verify build/bloodtest.tmp
 endif
 	mv build/bloodtest.tmp ./bloodtest
+
+# The CLI loads this library from its own directory when a test imports sharp.
+bloodtest-sharp.so: native/sharp/bridge.cc native/sharp/build.sh
+	native/sharp/build.sh
 
 check: all
 	blood test

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Tests that import sharp 0.35.5 run in the native engine without setup. The bridge ships with Bloodtest and finds the installed addon in npm, hoisted and pnpm layouts.
+- `vi.mock` accepts a module that is not installed, as long as nothing imports it for real. Mocks no longer reach the imports of packages that Vitest leaves to Node.
+- Fixed `for await` loops that rethrew an earlier error when a function ran a second time.
+- `--framework vitest` exits 0 when every test is skipped, like Vitest.
+
 ## 0.1.0
 
 - Extended `--test-ids` across all eight native JavaScriptCore adapters (`vitest`, `jest`, `bun`, `node`, `mocha`, `ava`, `deno` and `rstest`) and updated the 23-project compatibility matrix to verify exact per-case IDs directly (18/23 full native match, 4 partial, 1 V8-stack-trace mismatch).

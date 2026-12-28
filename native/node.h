@@ -5,6 +5,9 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#ifdef __GLIBC__
+#include <gnu/libc-version.h>
+#endif
 
 static char *argument(JSContextRef ctx, JSValueRef value) {
   if (!JSValueIsString(ctx, value))
@@ -41,10 +44,15 @@ static JSValueRef system_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self
     const char *temp = getenv("TMPDIR");
     if (!temp || !*temp) temp = getenv("TMP");
     if (!temp || !*temp) temp = getenv("TEMP");
+#ifdef __GLIBC__
+    JSValueRef libc = text_value(ctx, gnu_get_libc_version());
+#else
+    JSValueRef libc = JSValueMakeUndefined(ctx);
+#endif
     JSValueRef data[] = {
         text_value(ctx, host.sysname), text_value(ctx, host.machine),
         text_value(ctx, host.release), text_value(ctx, temp && *temp ? temp : "/tmp"),
-        JSValueMakeNumber(ctx, sysconf(_SC_NPROCESSORS_ONLN))};
+        JSValueMakeNumber(ctx, sysconf(_SC_NPROCESSORS_ONLN)), libc};
     return JSObjectMakeArray(ctx, sizeof data / sizeof *data, data, error);
   }
   char *input = argument(ctx, args[0]);

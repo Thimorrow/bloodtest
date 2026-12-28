@@ -139,6 +139,7 @@ lazyGlobal("process", () => ({
   },
   get platform() { return systemModules().os.platform(); },
   get arch() { return systemModules().os.arch(); },
+  get report() { return systemModules().report; },
   env: Object.assign(Object.create(null), { NODE_ENV: "test" }),
 }));
 for (const key of [
@@ -1558,7 +1559,15 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           return value;
         },
         (url) => urlModule().fileURLToPath(url),
-        sharpBinding,
+        {
+          bind: sharpBinding,
+          // Tests can replace methods of node:fs. Locate the addon on the real
+          // disk and keep each probe as a watch input.
+          disk(operation, path) {
+            report.reads.push(path);
+            return fsCall(operation, path);
+          },
+        },
       );
     if (name === "node:http" || name === "node:https" || name === "node:http2") {
       if (!http) {
@@ -1875,7 +1884,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         throw error;
       }
       const value = (modules[name] ??= framework(name));
-      if (!value) throw Error("Unsupported import " + name);
+      if (!value)
+        throw Error("Unsupported import " + name +
+          (/^@img\/sharp-.*\.node$/.test(name) ? ". The native engine only supports sharp 0.35.5" : ""));
       if (bunModules && name.startsWith("node:")) bunModules.loaded(name, value);
       return value;
     }

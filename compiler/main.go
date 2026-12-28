@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -220,6 +221,9 @@ func transform(path, src string) (transformed result) {
 			return result{info: err.Error()}
 		}
 	}
+	if isSharpLoader(path) {
+		src = sharpRequire.ReplaceAllString(src, `require("node:module").createRequire(__filename)($1)`)
+	}
 	loader := sourceLoader(virtualID(path))
 	if c := nativeJest.Load(); c != nil && c.environment.clientJS(path) {
 		loader = api.LoaderJSX
@@ -352,6 +356,14 @@ func transform(path, src string) (transformed result) {
 	}
 	out, probes = out.strict(path, probes)
 	return withProbes(out, probes)
+}
+
+// The CommonJS entry of sharp requires its addon directly. Route these calls
+// to the same runtime loader as the createRequire calls of the ESM entry.
+var sharpRequire = regexp.MustCompile("\\brequire\\(([\"'`][^()]*\\.node[\"'`])\\)")
+
+func isSharpLoader(path string) bool {
+	return strings.HasSuffix(path, "/sharp/dist/sharp.cjs") || strings.HasSuffix(path, "/sharp/dist/sharp.mjs")
 }
 
 func buildModule(options api.BuildOptions) result {

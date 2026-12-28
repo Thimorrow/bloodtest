@@ -74,7 +74,7 @@ make install
 
 The default destination is `~/.local/bin/bloodtest`. Add that directory to your `PATH` or set `PREFIX` when installing. From a trusted package directory, try `bloodtest --json` to see which runner was selected.
 
-`make install` installs all four programs. On Linux the full `bloodtest` binary requires `libjavascriptcoregtk-4.1-0` at runtime. The three standalone tools have no JavaScriptCore dependency. `make package` builds the platform archive with all four commands and verifies its SHA-256 checksum under `build/`.
+`make install` installs all four programs and `bloodtest-sharp.so`, which has to stay next to `bloodtest` for tests that import sharp. On Linux the full `bloodtest` binary requires `libjavascriptcoregtk-4.1-0` at runtime. The three standalone tools have no JavaScriptCore dependency. `make package` builds the platform archive with all four commands and the sharp library, and verifies its SHA-256 checksum under `build/`.
 
 ## Which engine runs my tests?
 
@@ -184,6 +184,8 @@ The native Node adapter supports the legacy punycode codec and a subset of
 Use trusted code only. Contexts share the file's VM. Script objects,
 per-call timeouts and top-level `var` or function declarations in evaluated
 code are unsupported. Use `let`, `const` or assignments.
+
+Tests can import [sharp](https://sharp.pixelplumbing.com) 0.35.5 with its installed prebuilt addon, for in-memory images only. This runs the addon with the privileges of the Bloodtest process, as in Node. Other versions of sharp and all other `.node` addons are unsupported. See [the sharp adapter](native/sharp/README.md) for its limits.
 
 The Node adapter also handles `EventEmitter`, `process.nextTick`, in-memory readable and writable streams, transforms, pipes, async iteration and the promise versions of `pipeline` and `finished`. It can convert between Node and web readable streams. Web writers, stream composition, `Readable.map` and `Readable.filter` are unsupported. Buffer operations include concatenation, comparison, UTF-8, UTF-16LE, Latin-1, ASCII, hex and base64. `node:string_decoder` and `Readable.setEncoding()` share an incremental decoder that preserves partial characters across chunks.
 
