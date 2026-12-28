@@ -367,6 +367,7 @@ class Wave7QuickWins(unittest.TestCase):
                 expect(Number.isNaN(Date.parse({}))).toBe(true);
                 expect(() => { const x = undefined; x.polluted = 1; }).toThrow(TypeError);
                 expect(Object.prototype.toString.polluted).toBe(undefined);
+                expect(Object.prototype.toString).not.toHaveProperty("polluted");
             });
         """)
         proc = subprocess.run(
