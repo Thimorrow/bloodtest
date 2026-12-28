@@ -24,20 +24,13 @@ SUITES = [
      "a71e1ae372b45fea39ca0a78e71fcf835946342d1081b626a766a54660a3c382",
      b"return -2", b"return -1", "parseRange(len, str) should return -2 for invalid str"),
 ]
-HOOK = """afterEach(function () {
-  const t = this.currentTest
-  console.log('CASE ' + JSON.stringify([t.fullTitle(), t.state]))
-})
-"""
-
-
 def check(condition, message):
     if not condition:
         raise ValueError(message)
 
 
 def verify(root, test, digest, failure, native):
-    command = ([BINARY, "--native", "--framework", "mocha", "--json", "matrix.test.js"]
+    command = ([BINARY, "--native", "--framework", "mocha", "--json", "--test-ids", test]
                if native else ["node", "../node_modules/mocha/bin/_mocha", "--reporter", "json", test])
     proc = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=60)
     failed = int(bool(failure))
@@ -45,7 +38,7 @@ def verify(root, test, digest, failure, native):
     report = json.loads(proc.stdout)
     if native:
         check(report["engine"] == "blood" and report["files"] == 1, "wrong engine or file count")
-        cases = [json.loads(line.split(" > CASE ", 1)[1]) for line in report["logs"]]
+        cases = [[" ".join(t["titles"]), t["status"]] for t in report["tests"]]
         counts = report["passed"], report["failed"], report["skipped"]
     else:
         cases = [[t["fullTitle"], "failed" if t["err"] else "passed"] for t in report["tests"]]
@@ -77,7 +70,6 @@ def run(work, name, version, test, archive, digest, old, new, target):
         root = work / f"{name}-{version}"
         check((root / "LICENSE").is_file() and json.loads((root / "package.json").read_text())["license"] == "MIT",
               "expected MIT license")
-        (root / "matrix.test.js").write_text(HOOK + f"require('./{test}')\n")
         source = root / "index.js"
         original = source.read_bytes()
         check(original.count(old) == 1, "mutation anchor changed")

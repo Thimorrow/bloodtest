@@ -92,15 +92,12 @@ def execute(command, root, env):
 
 
 class Hono:
+    sep = " > "
+
     @staticmethod
-    def config(root, files, census):
-        setup = root / "bloodtest.setup.mjs"
-        setup.write_text("import { afterEach } from 'vitest'\n"
-                         f"afterEach(({{task}}) => {{ if (!task.result.pending) throw Error('{MARK}') }})\n")
-        path = root / f"bloodtest.{'census' if census else 'plain'}.config.mjs"
+    def config(root, files):
+        path = root / "bloodtest.plain.config.mjs"
         options = {"globals": True, "include": files}
-        if census:
-            options["setupFiles"] = ["./" + setup.name]
         path.write_text(f"export default {json.dumps({'test': options})}\n")
         return path.name
 
@@ -109,7 +106,7 @@ class Hono:
         output = root / "bloodtest.reference.json"
         output.unlink(missing_ok=True)
         proc = execute(["node", "node_modules/vitest/vitest.mjs", "--run", "--config",
-                        cls.config(root, files, False), "--reporter=json",
+                        cls.config(root, files), "--reporter=json",
                         f"--outputFile={output}"], root, os.environ)
         rows = []
         for suite in json.loads(output.read_text())["testResults"]:
@@ -118,23 +115,18 @@ class Hono:
                 raise RuntimeError(f"reference could not load {file}")
             for case in suite["assertionResults"]:
                 name = " > ".join([*case["ancestorTitles"], case["title"]])
-                rows.append((file, name, case["status"]))
+                status = {"pending": "skipped", "todo": "skipped"}.get(case["status"], case["status"])
+                rows.append((file, name, status))
         return proc.returncode, rows
 
     @classmethod
-    def native(cls, root, files, census):
-        return ["--config", cls.config(root, files, census)]
-
-    @staticmethod
-    def executed(report, root):
-        # A throwing afterEach hook makes the native report name every test it ran.
-        # Nested hooks can also fail, so only this marker counts.
-        suffix = f" (afterEach): Error: {MARK}"
-        return [tuple(e.split(suffix)[0].removeprefix(f"{root}/").split(" > ", 1))
-                for e in report["errors"] if suffix in e]
+    def native(cls, root, files):
+        return ["--config", cls.config(root, files)]
 
 
 class Express:
+    sep = " "
+
     @staticmethod
     def reference(root, files):
         proc = execute(["node", "node_modules/mocha/bin/mocha.js", "--require", "test/support/env",
@@ -150,34 +142,17 @@ class Express:
              status[case["file"], case["fullTitle"]]) for case in report["tests"]]
 
     @staticmethod
-    def native(root, files, census):
-        if census:
-            wrappers = []
-            for file in files:
-                # The wrapper loads the upstream file unchanged and only adds a root hook.
-                path = root / f"{file}.census.cjs"
-                path.write_text(
-                    f"afterEach(function () {{ console.log('{MARK} ' + "
-                    "JSON.stringify(this.currentTest.fullTitle())) })\n"
-                    f"require({json.dumps('./' + Path(file).name)})\n")
-                wrappers.append(f"{file}.census.cjs")
-            files = wrappers
+    def native(root, files):
         return ["--framework", "mocha", *files]
-
-    @staticmethod
-    def executed(report, root):
-        pattern = re.compile(re.escape(f"{root}/") + r"(.+?)\.census\.cjs > " + MARK + " (.*)")
-        found = (pattern.fullmatch(line) for line in report["logs"])
-        return [(m[1], json.loads(m[2])) for m in found if m]
 
 
 ADAPTERS = {"hono": Hono, "express": Express}
 
 
-def native(binary, adapter, root, files, census=False):
+def native(binary, adapter, root, files):
     with TemporaryDirectory() as home:
         env = {"PATH": "", "HOME": home, "XDG_CACHE_HOME": home, "BLOODTEST_NO_CACHE": "1"}
-        proc = execute([str(binary), "--json", *adapter.native(root, files, census)], root, env)
+        proc = execute([str(binary), "--json", "--test-ids", *adapter.native(root, files)], root, env)
     try:
         report = json.loads(proc.stdout)
     except ValueError as error:
@@ -187,23 +162,17 @@ def native(binary, adapter, root, files, census=False):
     return proc.returncode, report
 
 
-def failures(report, root, rows):
-    """Map native errors to reference IDs. Unknown IDs are kept and will not match."""
-    known = sorted({(f, n) for f, n, _ in rows}, key=lambda x: -len(x[1]))
-    found = []
-    for error in report["errors"]:
-        file, _, text = error.removeprefix(f"{root}/").partition(" > ")
-        # Mocha IDs join titles with spaces, native errors with " > ".
-        name = next((n for f, n in known if f == file and any(
-            text.startswith(n + end) or text.replace(" > ", " ").startswith(n + end)
-            for end in (": ", " ("))), text)
-        found.append((file, name))
-    return Counter(found)
+def observed_cases(report, adapter, root):
+    by_file = defaultdict(Counter)
+    for case in report.get("tests", []):
+        file = Path(case["file"]).resolve().relative_to(root.resolve()).as_posix()
+        by_file[file][adapter.sep.join(case["titles"]), case["status"]] += 1
+    return by_file
 
 
-def classify(file, rows, report, executed, root):
-    """Return a status and reason for one file from the full native runs."""
-    expected = Counter(n for f, n, s in rows if f == file and s == "passed")
+def classify(file, rows, report, observed, root):
+    """Return a status and reason for one file from the full native run."""
+    expected = Counter((n, s) for f, n, s in rows if f == file)
     errors = [e for e in report["errors"] if e.startswith(f"{root}/{file} > ")]
     limits, other = Counter(), []
     for error in errors:
@@ -216,7 +185,7 @@ def classify(file, rows, report, executed, root):
         return "mismatch", f"{len(other)} native errors: " + "; ".join(other)
     if limits:
         return "blocked", "; ".join(f"{k} ({v} errors)" for k, v in limits.items())
-    ran = Counter(n for f, n in executed if f == file)
+    ran = observed[file]
     if ran != expected:
         return "mismatch", (f"test IDs differ: reference {list((expected - ran).elements())[:3]}, "
                             f"native {list((ran - expected).elements())[:3]}")
@@ -236,11 +205,10 @@ def compare(name, project, binary, folder):
     code, rows = adapter.reference(root, files)
     require(code == 0 and {f for f, _, _ in rows} == set(files), f"{name}: reference baseline failed")
     _, report = native(binary, adapter, root, files)
-    _, census = native(binary, adapter, root, files, census=True)
-    executed = adapter.executed(census, root)
+    observed = observed_cases(report, adapter, root)
     groups = defaultdict(dict)
     for file in files:
-        status, reason = classify(file, rows, report, executed, root)
+        status, reason = classify(file, rows, report, observed, root)
         groups[status][file] = reason
 
     good = list(groups["match"])
@@ -255,6 +223,11 @@ def compare(name, project, binary, folder):
         counts = (nat["passed"], nat["failed"], nat["skipped"])
         require((nat_code, *counts) == (0, len(chosen) - skipped, 0, skipped),
                 f"{name}: {label} native exit {nat_code}, counts {counts}")
+        obs = observed_cases(nat, adapter, root)
+        expected_good = defaultdict(Counter)
+        for f, n, s in chosen:
+            expected_good[f][n, s] += 1
+        require(obs == expected_good, f"{name}: {label} native --test-ids mismatch")
 
     green("baseline")
     path, old, new = project["mutation"]
@@ -267,7 +240,8 @@ def compare(name, project, binary, folder):
     finally:
         (root / path).write_bytes(original)
     wanted = Counter((f, n) for f, n, s in ref_rows if s == "failed")
-    broken = failures(nat, root, rows)
+    broken = Counter((f, n) for f, cases in observed_cases(nat, adapter, root).items()
+                     for (n, s), c in cases.items() if s == "failed" for _ in range(c))
     require(ref_code != 0 and nat_code == 1 and wanted, f"{name}: mutation was not detected")
     require(wanted == broken and nat["failed"] == sum(wanted.values()),
             f"{name}: mutation IDs differ: {wanted - broken} / {broken - wanted}")

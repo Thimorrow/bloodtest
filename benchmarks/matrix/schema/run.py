@@ -137,8 +137,9 @@ class Project:
         check(proc.returncode == bool(groups["failed"]), f"Reference exit {proc.returncode}: {proc.stderr[-2000:]}")
         return groups
 
-    def native(self, config, *files):
-        proc = self.run([self.binary, "--config", config, "--json", *files], self.root)
+    def native(self, config, *files, test_ids=False):
+        extra = ["--test-ids"] if test_ids else []
+        proc = self.run([self.binary, "--config", config, "--json", *extra, *files], self.root)
         check(proc.stdout.startswith("{"), f"No native report: {proc.stderr[-2000:]}")
         report = json.loads(proc.stdout)
         check(report["engine"] == "blood", "Unexpected engine")
@@ -149,40 +150,39 @@ class Project:
 
     def config(self, suite):
         (self.root / "bt-mode.mjs").write_text(suite["mode"])
-        (self.root / "bt-census.mjs").write_text(
-            "import { beforeEach } from 'vitest';\nbeforeEach(() => { throw Error('BT_CENSUS'); });\n")
-        # The census never reaches a test body, so it needs no DOM.
-        for name, test in (("run", {**suite["test"], "setupFiles": suite["setup"]}),
-                           ("census", {**suite["test"], "environment": "node",
-                                       "setupFiles": [*suite["setup"], "./bt-census.mjs"]})):
-            (self.root / f"bt-{name}.config.mjs").write_text(f"export default {json.dumps({'test': test})};\n")
+        test = {**suite["test"], "setupFiles": suite["setup"]}
+        (self.root / "bt-run.config.mjs").write_text(f"export default {json.dumps({'test': test})};\n")
 
     def compare(self, suite, *files):
         """Return reference outcomes, native failures and reference IDs native names differently."""
         ref = self.reference(suite, *files)
         selected = ref["passed"] + ref["failed"]
-        census = self.native("bt-census.config.mjs", *files)
-        check(all(CENSUS in e for e in census["errors"]), "A census error came from elsewhere")
-        ids = Counter(e.split(CENSUS)[0] for e in census["errors"])
-        check(not census["passed"], "A test escaped the census")
-        check(Counter(map(file_of, ids.elements())) == Counter(map(file_of, selected.elements())),
-              "Native selected different files or test counts")
-        renamed = selected - ids
         if self.upstream:
             options = ["--vitest-project", suite["args"][1]] if suite["args"] else []
-            report = self.native("vitest.config.ts", *options, *files)
+            report = self.native("vitest.config.ts", *options, *files, test_ids=True)
             if options:
                 prefix = f"[{options[1]}] "
                 check(all(e.startswith(prefix) for e in report["errors"]),
                       "Native failure outside selected Vitest project")
                 report["errors"] = [e.removeprefix(prefix) for e in report["errors"]]
         else:
-            report = self.native("bt-run.config.mjs", *files)
+            report = self.native("bt-run.config.mjs", *files, test_ids=True)
+        native_groups = {"passed": Counter(), "failed": Counter(), "skipped": Counter()}
+        for case in report.get("tests", []):
+            rel = os.path.relpath(Path(case["file"]).resolve(), self.root)
+            name = stable(" > ".join([rel, *case["titles"]]))
+            native_groups[case["status"]][name] += 1
+        ids = native_groups["passed"] + native_groups["failed"]
+        check(Counter(map(file_of, ids.elements())) == Counter(map(file_of, selected.elements())),
+              "Native selected different files or test counts")
+        renamed = (selected - ids) + (ref["skipped"] - native_groups["skipped"])
         failed = {}
         for error in report["errors"]:
             owner = max((i for i in ids if error.startswith(i + ": ")), key=len, default=None)
             check(owner and ids[owner] == 1 and owner not in failed, f"Unattributed failure: {error[:300]}")
             failed[owner] = error[len(owner) + 2:].split("\n")[0][:140]
+        check(Counter(failed.keys()) == native_groups["failed"],
+              f"Native --test-ids failures differ from errors: errors={sorted(failed)} ids={sorted(native_groups['failed'])}")
         for kind, want in (("passed", selected.total() - len(failed)), ("skipped", ref["skipped"].total())):
             check(report[kind] == want, f"Native {kind} {report[kind]}, expected {want}")
         return ref, failed, renamed
@@ -206,7 +206,7 @@ class Project:
         probe = self.native("vitest.config.ts")
         self.upstream = probe["files"] > 0
         rows = []
-        mode = "upstream config, separate title census"
+        mode = "upstream config, exact --test-ids"
         if not self.upstream:
             check(probe["failed"] == 1 and probe["errors"], "Empty upstream selection")
             rows.append(row(f"{spec['name']} (upstream config)", "blocked", 0, probe["errors"][0]))
@@ -222,7 +222,7 @@ class Project:
             good = sum(n for i, n in every.items() if file_of(i) not in bad)
             skipped = "; ".join(ref["skipped"]) or "none"
             rows.append(row(suite["name"], "match", good,
-                            f"{len(files - bad)} of {len(files)} complete files. Executed IDs checked by census, skips by count. "
+                            f"{len(files - bad)} of {len(files)} complete files. Exact IDs and skips checked via --test-ids. "
                             f"Skipped in suite: {skipped}. Native config: {mode}. {mutation}"))
             if bad:
                 tests = every.total() - good

@@ -48,14 +48,14 @@ def prepare(tmp, repo, tag, digest):
 def verify(root, runner, test, count, implementation, old, new, expected):
     jest = runner == "jest"
     flags = ["--coverage=false", "--runInBand", "--json"] if jest else ["run", "--reporter=json"]
-    native = [BINARY, "--native", "--json"]
+    native = [BINARY, "--native", "--json", "--test-ids"]
 
     def reference(mutated):
         proc = command(root, "node_modules/.bin/" + runner, *flags, test)
         data = json.loads(proc.stdout)
         check(proc.returncode == int(mutated) and data["success"] == (not mutated), "reference exit")
         suites = data["testResults"]
-        check(len(suites) == 1 and Path(suites[0]["name"]) == root / test, "reference selection")
+        check(len(suites) == 1 and Path(suites[0]["name"]).resolve() == (root / test).resolve(), "reference selection")
         cases = suites[0]["assertionResults"]
         ids = [" > ".join([*filter(None, c["ancestorTitles"]), c["title"]]) for c in cases]
         check(len(ids) == len(set(ids)) == count == data["numTotalTests"], "reference IDs")
@@ -65,26 +65,20 @@ def verify(root, runner, test, count, implementation, old, new, expected):
         check(bool(failures) == mutated and len(failures) == data["numFailedTests"], "reference failures")
         return sorted(ids), sorted(failures)
 
-    def blood(path, failures, marker=": "):
+    def blood(path, ids, failures):
         proc = command(root, *native, path)
         data = json.loads(proc.stdout)
         check(data["engine"] == "blood" and data["files"] == 1, "native engine or file count")
         check(proc.returncode == int(bool(failures)), "native exit")
         check((data["passed"], data["failed"], data["skipped"]) ==
               (count - len(failures), len(failures), 0), "native totals")
-        check(all(marker in e for e in data["errors"]), "missing native diagnostic")
-        prefix = f"{root / path} > "
-        check(all(e.startswith(prefix) for e in data["errors"]), "native diagnostic file")
-        names = [e.removeprefix(prefix).partition(marker)[0] for e in data["errors"]]
-        check(sorted(names) == failures, "native case IDs")
+        expected_cases = sorted((name, "failed" if name in failures else "passed") for name in ids)
+        actual_cases = sorted((" > ".join(t["titles"]), t["status"]) for t in data["tests"]
+                              if Path(t["file"]).resolve() == (root / path).resolve())
+        check(actual_cases == expected_cases, "native case IDs or outcomes differ")
 
     ids, _ = reference(False)
-    blood(test, [])
-    # Native JSON only names failures. A separate import probe exposes every case ID.
-    probe = Path(test).with_name("matrix.test" + Path(test).suffix)
-    hook = "" if jest else 'import {afterEach} from "vitest";'
-    (root / probe).write_text(hook + f'import "./{Path(test).name}"; afterEach(()=>{{throw Error("matrix-id")}})')
-    blood(probe, ids, " (afterEach): Error: matrix-id")
+    blood(test, ids, [])
     source = root / implementation
     original = source.read_text()
     check(original.count(old) == 1, "mutation target")
@@ -92,12 +86,11 @@ def verify(root, runner, test, count, implementation, old, new, expected):
         source.write_text(original.replace(old, new))
         changed, failures = reference(True)
         check(changed == ids and len(failures) == expected, "unexpected reference mutation results")
-        blood(test, failures)
+        blood(test, ids, failures)
     finally:
         source.write_text(original)
     check(reference(False) == (ids, []), "repair changed IDs")
-    blood(test, [])
-    blood(probe, ids, " (afterEach): Error: matrix-id")
+    blood(test, ids, [])
     return len(failures)
 
 

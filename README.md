@@ -81,7 +81,7 @@ Automatic mode reads the nearest package's test command. Simple unit tests can r
 
 For [Jest projects](docs/jest.md), use `bloodtest --framework jest --json` to discover files, read supported configuration options and run setup modules.
 
-### Individual Jest and Vitest results
+### Individual native test results
 
 Run `./bloodtest --native --json --test-ids path/to/tests` to include a
 `tests` array. Each entry has a `file`, a `titles` array from outer suite
@@ -90,9 +90,11 @@ projects also report `project`. Repeated titles appear once per registration.
 Keep their occurrence order when comparing results. A load or suite failure
 may have no corresponding test, so always check the exit code and errors.
 
-Use this option for a single isolated JSC run. Watch, stdin, shared globals,
-other adapters and other engines are unsupported. For configured projects,
-use `--framework vitest` or `--framework jest` with `--json --test-ids`.
+This option works across all eight native JavaScriptCore adapters (`vitest`,
+`jest`, `bun`, `node`, `mocha`, `ava`, `deno` and `rstest`) for a single
+isolated run. Watch, stdin, shared globals and other engines are unsupported.
+For configured projects, combine `--json --test-ids` with `--framework NAME`,
+`--config PATH` or `--rstest-config PATH`.
 
 ### Vitest configuration in the native runner
 

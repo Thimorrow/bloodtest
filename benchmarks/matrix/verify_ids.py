@@ -28,21 +28,31 @@ def check_ids(root, expected, report, failed=()):
     return wanted.total()
 
 
-def run(project, binary):
+def run(project, binary, *, vitest_config=False):
     verify(project)
     expected = load(project)
     root = (BUILD / project).resolve()
-    flags = ["--framework", "jest"] if project == JS else []
-    data = subprocess.check_output([binary, "--native", "--serial", "--json", "--test-ids",
-                                    *flags, *sorted(expected)], cwd=root, timeout=120)
+    if vitest_config:
+        args = [binary, "--config", "configs/vitest.config.ts", "--json", "--test-ids", *sorted(expected)]
+        lane = "jsc-vitest"
+    else:
+        flags = ["--framework", "jest"] if project == JS else []
+        args = [binary, "--native", "--serial", "--json", "--test-ids", *flags, *sorted(expected)]
+        lane = "blood"
+    data = subprocess.check_output(args, cwd=root, timeout=120)
     count = check_ids(root, expected, json.loads(data))
     verify(project)
-    print(f"{project}: {count} matching IDs and outcomes in {len(expected)} files")
+    print(f"{project} ({lane}): {count} matching IDs and outcomes in {len(expected)} files")
+    return {"project": project, "engine": lane, "files": len(expected), "tests": count, "status": "match"}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "bloodtest")
+    parser.add_argument("--write", type=Path, help="write verified JSON summary for upstream/rows.py")
     args = parser.parse_args()
-    for name in PINS:
-        run(name, args.binary.resolve(strict=True))
+    binary = args.binary.resolve(strict=True)
+    results = [run(name, binary) for name in PINS]
+    results.append(run("zod", binary, vitest_config=True))
+    if args.write:
+        args.write.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

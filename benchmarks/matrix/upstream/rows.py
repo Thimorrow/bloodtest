@@ -9,10 +9,19 @@ from analyze import read, render
 from sources import JS, PINS, require
 
 
+def load_verified(folder):
+    path = Path(__file__).with_name("verify.json")
+    if folder != REAL or not path.is_file():
+        return {}
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    return {(e["project"], e["engine"]): e for e in entries if e.get("status") == "match"}
+
+
 def rows(folder):
     process = read(folder / "process.jsonl")
     render(process, read(folder / "watch.jsonl"))
     controls = [json.loads(line) for line in (folder / "controls.jsonl").read_text().splitlines()]
+    verified = load_verified(folder)
     for project, (_, revision, _) in PINS.items():
         data = [r for r in process if r.get("project") == project]
         meta, = [r for r in data if "manifest" in r]
@@ -25,16 +34,34 @@ def rows(folder):
         base = dict(project=project, revision=revision, tests=meta["passed"],
                     reference="Jest " + meta["packages"]["jest"])
         mode = "Native Jest globals" if project == JS else "Direct JSC without ts-jest"
-        yield dict(**base, engine="blood", status="match",
-                   detail=f"{mode}, {meta['files']} files. Counts and {probe['filters']} "
-                          "title filters agree. No per-run pass IDs. Single-file control: "
-                          f"{len(stages[1]['failures'])} matching failures, then clean repair.")
+        if (project, "blood") in verified:
+            entry = verified[project, "blood"]
+            require((entry["files"], entry["tests"]) == (meta["files"], meta["passed"]),
+                    f"verified mismatch for {project}")
+            detail = (f"{mode}, {meta['files']} files. All {meta['passed']} exact IDs and outcomes match "
+                      f"via --test-ids, 0 skips. Single-file fresh and watch control: "
+                      f"{len(stages[1]['failures'])} matching failures, then clean repair.")
+        else:
+            detail = (f"{mode}, {meta['files']} files. Counts and {probe['filters']} "
+                      "title filters agree. No per-run pass IDs. Single-file control: "
+                      f"{len(stages[1]['failures'])} matching failures, then clean repair.")
+        yield dict(**base, engine="blood", status="match", detail=detail)
         for item in data:
             if "incompatible" in item:
-                yield dict(base, engine=item["runner"], status="blocked",
-                           reference=("Vitest " + meta["packages"]["vitest"]
-                                      if item["runner"] == "jsc-vitest" else base["reference"]),
-                           detail=f"Exit {item['exit']}: {item['incompatible']}")
+                ref = ("Vitest " + meta["packages"]["vitest"]
+                       if item["runner"] == "jsc-vitest" else base["reference"])
+                if (project, item["runner"]) in verified:
+                    entry = verified[project, item["runner"]]
+                    require((entry["files"], entry["tests"]) == (meta["files"], meta["passed"]),
+                            f"verified mismatch for {project} {item['runner']}")
+                    yield dict(base, engine=item["runner"], status="match", reference=ref,
+                               detail=f"Upstream configs/vitest.config.ts (test.isolate: false), "
+                                      f"{meta['files']} files. All {meta['passed']} exact IDs and outcomes match "
+                                      f"via --test-ids, 0 skips. Single-file control: "
+                                      f"{len(stages[1]['failures'])} matching failures, then clean repair.")
+                else:
+                    yield dict(base, engine=item["runner"], status="blocked", reference=ref,
+                               detail=f"Exit {item['exit']}: {item['incompatible']}")
 
 
 if __name__ == "__main__":

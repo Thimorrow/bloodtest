@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Extended `--test-ids` across all eight native JavaScriptCore adapters (`vitest`, `jest`, `bun`, `node`, `mocha`, `ava`, `deno` and `rstest`) and updated the 23-project compatibility matrix to verify exact per-case IDs directly (18/23 full native match, 4 partial, 1 V8-stack-trace mismatch).
 - Added `test.isolate: false` for native Vitest runs, including setup files, jsdom, projects and `--test-ids`.
 - Native watch mode only checks the users of changed files, runs files saved together in one batch and prepares up to four clean environments.
 - Fixed error locations in shared VMs when another file in the group passes.
