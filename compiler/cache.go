@@ -59,12 +59,14 @@ type packageCache struct {
 	// a session with several batches needs it.
 	session bool
 	stamps  sync.Map // Path to its stamp.
+	roots   packageRoots
 	cache[string]
 }
 
 func newPackageCache() *packageCache {
 	c := &packageCache{}
 	c.build = c.lookup
+	c.roots.lookups.build = func(dir, spec string) string { return c.resolver.lookup(dir, spec) }
 	return c
 }
 
@@ -94,6 +96,12 @@ func (c *packageCache) resolve(dir, spec string) string {
 	})
 	if target, ok := c.targets[cacheKey{dir, spec}]; ok {
 		return target
+	}
+	if config := c.resolver.config; config != nil && !config.Tsconfig {
+		name, _ := packageRequest(spec)
+		if root := c.roots.root(config.resolveDir(dir, name), name); root != dir {
+			return c.roots.lookups.get(root, spec)
+		}
 	}
 	return c.resolver.lookup(dir, spec)
 }
@@ -140,6 +148,7 @@ func (c *packageCache) keep() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	denoDirectories.Clear()
+	c.roots.clear()
 	c.resolver.close()
 	c.resolver, c.targets, c.previous = packageResolver{}, nil, nil
 	c.once = sync.Once{}
@@ -149,6 +158,7 @@ func (c *packageCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	denoDirectories.Clear()
+	c.roots.clear()
 	c.resolver.close()
 	c.resolver = packageResolver{}
 	// Retain just the lookup requests, never resolved paths or filesystem

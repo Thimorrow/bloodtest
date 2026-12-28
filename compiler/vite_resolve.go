@@ -161,7 +161,7 @@ func within(root, path string) bool {
 // Assigning every relative import to a separate esbuild Resolve call is
 // costly on large unbundled graphs. For an exact local file, or its first
 // matching configured extension, there is no package metadata to consult.
-// Let esbuild handle directory entries, package exports and JS-to-TS paths.
+// Let esbuild handle directory entries and package exports.
 func (c *vitestConfig) localFile(dir, name string) string {
 	if c == nil || !(filepath.IsAbs(name) || strings.HasPrefix(name, "./") || strings.HasPrefix(name, "../")) {
 		return ""
@@ -173,6 +173,14 @@ func (c *vitestConfig) localFile(dir, name string) string {
 	for _, suffix := range c.extensions() {
 		if info, err := os.Stat(base + suffix); err == nil && info.Mode().IsRegular() {
 			return realPath(base + suffix)
+		}
+	}
+	// TypeScript names the output of the file that it means.
+	ext := filepath.Ext(base)
+	for _, source := range map[string][]string{".js": {".ts", ".tsx"}, ".jsx": {".ts", ".tsx"}, ".mjs": {".mts"}, ".cjs": {".cts"}}[ext] {
+		path := strings.TrimSuffix(base, ext) + source
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return realPath(path)
 		}
 	}
 	return ""

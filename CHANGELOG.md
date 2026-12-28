@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Vitest runs reuse resolved imports between test files. A monorepo with 638 test files finished in 290 instead of 597 seconds on a busy Mac (isolated JavaScriptCore).
+- Configured Vitest runs are much faster in large monorepos. Test files share resolved imports and compiled modules instead of linking a script each, which halved the CPU time of every measured project (macOS ARM64, isolated JavaScriptCore).
 - happy-dom and jsdom are also found next to Vitest, as pnpm installs them for workspace members.
 - Added the Vitest environment `happy-dom` to configured native runs, using the project's installed package. It works through `test.environment`, projects, file comments and `environmentOptions.happyDOM`.
 - DOM tests start after the document has loaded. DOM nodes compare with `isEqualNode`, inline snapshots print elements and shadow roots, and `vi.spyOn` and `vi.useFakeTimers` cover window functions and animation frames. Assigning a window property such as `innerWidth` also updates the DOM's own window.

@@ -852,8 +852,12 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	if nativeJest.Load().modules() {
 		return nil // Per-file setup phases and Jest moduleNameMapper use graph slots.
 	}
-	if config := vitest.Load(); config != nil && (config.needsModuleLoader() || config.moduleEntries[path]) {
-		return nil // The module loader handles mapped, mocked and invalid entries.
+	if config := vitest.Load(); config != nil && (!strings.Contains(path, "\n") || config.needsModuleLoader()) {
+		// The files of a project share most of their modules. Linking those
+		// again for each file took twice the CPU time of loading them, on
+		// every measured project, and even with the scripts cached. Only a
+		// group that shares its modules (isolate: false) is one script.
+		return nil
 	}
 	var b *bundle
 	if v, ok := batch.cached.LoadAndDelete(path); ok {
