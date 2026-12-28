@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,17 +20,57 @@ import (
 // through vitest.Load(), and may compile in parallel within that project.
 var vitestProjects []*vitestConfig
 
+// The previous plan. The teardowns of its setups run after the next one is read.
+var earlierVitest struct {
+	config   *vitestConfig
+	projects []*vitestConfig
+}
+
+//export bt_swap_vitest
+func bt_swap_vitest() {
+	bt_flush()
+	batch = bundleBatch{}
+	bundles.Clear()
+	earlierVitest.projects, vitestProjects = vitestProjects, earlierVitest.projects
+	earlierVitest.config = vitest.Swap(earlierVitest.config)
+}
+
 //export bt_select_vitest
 func bt_select_vitest(id C.uint64_t) {
+	if id == 0 || int(id) > len(vitestProjects) {
+		return
+	}
 	c := vitestProjects[id-1]
-	if vitest.Load() != c {
+	if previous := vitest.Load(); previous != c {
 		// A path may be present in several projects with different loaders,
 		// aliases and environments. Join speculative work before switching.
-		bt_flush()
+		if compilesLike(previous, c) {
+			ahead.clear()
+		} else {
+			bt_flush()
+		}
 		batch = bundleBatch{}
 		bundles.Clear()
 		vitest.Store(c)
 	}
+}
+
+// compilesLike reports whether two projects compile and resolve every module in
+// the same way. Projects often only differ in their files or run-time options.
+// A field that is not listed here keeps them apart.
+func compilesLike(a, b *vitestConfig) bool {
+	if a == nil || b == nil || a.hooks != b.hooks {
+		return false
+	}
+	strip := func(c vitestConfig) vitestConfig {
+		c.hooks = nil
+		c.include, c.exclude, c.moduleEntries = nil, nil, nil
+		c.projectName, c.declaringProject, c.projects, c.notes = "", false, nil, nil
+		c.serial, c.shared, c.pool, c.isolate, c.passEmpty = false, false, "", nil, false
+		c.settings = vitestSettings{Globals: c.settings.Globals}
+		return c
+	}
+	return reflect.DeepEqual(strip(*a), strip(*b))
 }
 
 func withoutOptions(o *object, skip ...string) *object {

@@ -1790,6 +1790,7 @@ func bt_vitest_plan(input *C.char, n C.size_t) *C.char {
 	} else {
 		config, plan = planVitest(path, configTarget.root, configTarget.roots, o.Mode, o.Projects...)
 	}
+	earlierVitest.config, earlierVitest.projects = vitest.Load(), vitestProjects
 	vitestProjects = nil
 	if config != nil {
 		vitestProjects = config.projects

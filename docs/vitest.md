@@ -117,7 +117,7 @@ Use `vi.hoisted` for synchronous values, and `vi.mock` with a literal path or `i
 
 `vi.resetModules()` reloads project modules and packages that Vitest transforms: TypeScript, ES syntax without `"type": "module"`, and everything in `server.deps.inline`. All other packages keep their single instance and their state, because Vitest leaves them to Node. A package without `exports` loads its `main` file. Its `module` field is ignored.
 
-An import that cannot be resolved or compiled fails when the module that contains it is evaluated. A module behind an `import()` that never runs therefore does not fail the file. A static import from the test file still fails it before any test runs.
+An import that cannot be resolved or compiled fails when the module that contains it is evaluated. A module behind an `import()` that never runs therefore does not fail the file. It is not even compiled. The first `import()` links it while the test waits, and that time does not count against the timeout of the test. A static import from the test file still fails it before any test runs.
 
 ## SvelteKit projects
 

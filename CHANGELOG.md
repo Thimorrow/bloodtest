@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Configured Vitest files only load what they use. Modules behind an `import()` or an optional `require()` are compiled when a test runs it, so a setup file that can import the whole application no longer slows down every test. Files of a single run share linked modules, projects that compile alike share them too, and async code is lowered in parallel. In a generated monorepo whose setup file can import 2,000 modules, one small file took 0.13 s instead of 4.4 s, and 64 files in 10 projects 4.2 s instead of 40 s (Linux x64, isolated JavaScriptCore, 4 cores).
+- With `test.isolate: false`, a setup file or test that needs its own module graph is recognized before any group is built. Bloodtest used to build and reject up to 60 large scripts in such a project first.
+- Large suites need less memory. A reused VM is replaced after 16 MB of loaded source, and the compiler no longer prefetches hundreds of modules at once.
+- Functions of a configured Vitest file with an `import()` that has not run are prepared for `node:async_hooks`, because the imported module may use it. Their `async` functions therefore compile to generators, as in every file that imports `node:async_hooks`.
 - Configured Vitest runs are much faster in large monorepos. Test files share resolved imports and compiled modules instead of linking a script each, which halved the CPU time of every measured project (macOS ARM64, isolated JavaScriptCore).
 - happy-dom and jsdom are also found next to Vitest, as pnpm installs them for workspace members.
 - Added the Vitest environment `happy-dom` to configured native runs, using the project's installed package. It works through `test.environment`, projects, file comments and `environmentOptions.happyDOM`.

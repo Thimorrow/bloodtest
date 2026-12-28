@@ -13,6 +13,7 @@ __attribute__((weak)) uintptr_t bt_share_source(const char *code) {
 	return 1;
 }
 __attribute__((weak)) void bt_drop_source(uintptr_t source) {}
+__attribute__((weak)) void bt_forget(void) {}
 */
 import "C"
 
@@ -68,4 +69,5 @@ func dropModuleSources() {
 		C.bt_drop_source(C.uintptr_t(host))
 	}
 	moduleSources.hosts = nil
+	C.bt_forget() // Linked modules refer to these sources.
 }

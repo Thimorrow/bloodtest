@@ -197,6 +197,10 @@ class SharedFiles(Project):
                 test("one instance", () => { expect(globalThis.id === id).toBe(true); expect(count).toBe(1) });
             """)
         self.assertIn("does not apply to 2 of 2", self.cli(passed=2)["stderr"])
+        # A setup file with an import() of its own rules out every group.
+        self.write("lazy.ts", "export {}")
+        self.write("setup.ts", "globalThis.count = 1; export const id = {}; globalThis.id = id; import('./lazy');")
+        self.assertIn("does not apply to 2 of 2", self.cli(passed=2)["stderr"])
 
     def test_dom_is_shared_within_a_worker(self):
         self.write("node_modules/jsdom/package.json", '{"main":"index.js"}')
