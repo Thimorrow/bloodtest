@@ -1,5 +1,5 @@
-// Optional adapter for the Node-API calls used by sharp 0.35.5. Only the
-// operator-selected binary is loaded. Each call owns its handles and work
+// Optional adapter for the Node-API calls used by sharp. Only the
+// platform binaries of the releases in versions.json are loaded. Each call owns its handles and work
 // until the addon's completion callback returns on the same VM thread.
 #include <JavaScriptCore/JavaScript.h>
 #include <node_api.h>
@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -147,6 +148,11 @@ napi_status napi_make_callback(napi_env e, napi_async_context, napi_value self,
                                napi_value *out) {
   return napi_call_function(e, self, fn, n, args, out);
 }
+
+// The Linux binary keeps these destructors of node-addon-api wrappers it never
+// constructs. The matching init and open calls are deliberately not exported.
+napi_status napi_async_destroy(napi_env, napi_async_context) { return napi_ok; }
+napi_status napi_close_callback_scope(napi_env, napi_callback_scope) { return napi_ok; }
 
 // The root set spans the entire native operation, including all nested
 // handle scopes and the worker's persistent references.
@@ -476,21 +482,32 @@ void napi_fatal_error(const char *, size_t, const char *, size_t) {
 
 extern "C" JSValueRef bt_sharp_init(JSContextRef ctx, const char *path, JSValueRef *error) {
   using Init = napi_value (*)(napi_env, napi_value);
-  static std::once_flag once;
-  static Init init;
-  static std::string failure;
-  std::call_once(once, [path] {
-    auto library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (library) init = reinterpret_cast<Init>(dlsym(library, "napi_register_module_v1"));
+  // Two installs in one process each get their own binary. Keep the handles
+  // open, and retry a failed path because a watched project can be repaired.
+  static std::mutex mutex;
+  static std::map<std::string, Init> loaded;
+  Init init;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    init = loaded[path];
     if (!init) {
-      auto reason = dlerror();
-      failure = reason ? reason : "Invalid sharp binary";
+      std::string failure = "Invalid sharp binary";
+      int mode = RTLD_NOW | RTLD_LOCAL;
+#ifdef RTLD_DEEPBIND
+      // JavaScriptCoreGTK brings the system GLib into this process. Bind libvips
+      // to the GLib in its own binary, so the two type systems never mix.
+      mode |= RTLD_DEEPBIND;
+#endif
+      if (auto library = dlopen(path, mode))
+        init = reinterpret_cast<Init>(dlsym(library, "napi_register_module_v1"));
+      if (!init) {
+        if (auto reason = dlerror()) failure = reason;
+        auto msg = JSValueMakeString(ctx, Key(failure.c_str()).value);
+        *error = JSObjectMakeError(ctx, 1, &msg, nullptr);
+        return JSValueMakeUndefined(ctx);
+      }
+      loaded[path] = init;
     }
-  });
-  if (!init) {
-    auto msg = JSValueMakeString(ctx, Key(failure.c_str()).value);
-    *error = JSObjectMakeError(ctx, 1, &msg, nullptr);
-    return JSValueMakeUndefined(ctx);
   }
   napi_env__ env(ctx);
   napi_value exports;

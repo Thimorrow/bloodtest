@@ -2,7 +2,7 @@
 // Capture these before tests can spy on them. An assertion must never add
 // calls to the spy that it checks.
 const {
-  is, hasOwn, keys: keysOf, getPrototypeOf: prototypeOf,
+  is, hasOwn, defineProperty, keys: keysOf, getPrototypeOf: prototypeOf,
   getOwnPropertyNames: namesOf, getOwnPropertySymbols: symbolsOf,
 } = Object;
 const { ownKeys } = Reflect;
@@ -11,7 +11,7 @@ const RealError = Error;
 globalThis.global = globalThis;
 installEncoding();
 let abortTimer;
-const { threadModule, getBlobs, eventTargetListeners } = installWeb((fn, delay) => abortTimer(fn, delay));
+const { threadModule, getBlobs, getWeb, getForms, eventTargetListeners, loadedWeb } = installWeb((fn, delay) => abortTimer(fn, delay));
 globalThis.queueMicrotask ??= function queueMicrotask(fn) {
   if (typeof fn !== "function") throw TypeError("Expected a callback");
   Promise.resolve().then(() => {
@@ -30,6 +30,20 @@ if (typeof WebAssembly !== "undefined") {
   };
 }
 const compileLibrary = Function; // Capture before tests can replace it.
+// Source that only exists at run time still needs the compiler, see
+// runtimeSource. It runs outside the VM, on bytes, like compression.
+function compileSource(kind, source) {
+  const buffer = getBuffer();
+  const output = binaryCall("source:" + kind + (asyncHooks ? ":async" : ""), buffer.from(source), 0);
+  return buffer.from(output).toString();
+}
+function lazyValue(load) {
+  let value, loaded = false;
+  return () => {
+    if (!loaded) { value = load(); loaded = true; }
+    return value;
+  };
+}
 let types, streams, urls, buffer, asyncHooks, perfHooks, system;
 const systemModules = () => (system ??= createSystem(systemCall));
 function lazyGlobal(name, load) {
@@ -78,78 +92,232 @@ function urlModule() {
 }
 for (const name of ["URL", "URLSearchParams"])
   lazyGlobal(name, () => urlModule()[name]);
-lazyGlobal("Buffer", () => (buffer ??= createBuffer()));
-let nodeCrypto;
+let utilities, inspector, bufferExports;
+const nodePrimordials = lazyValue(() => createPrimordials());
+const utilModule = () => (utilities ??= createUtil(nodeEvents, (...args) => console.warn(...args), {
+  isProxy,
+  isInstance(kind, value) {
+    const Class = kind === "KeyObject" ? cryptoModule().KeyObject : cryptoModule().webcrypto?.CryptoKey;
+    return typeof Class === "function" && value instanceof Class;
+  },
+}));
+// The formatter is large. Load it for the first value that a file displays.
+const inspectModule = () => (inspector ??= createInspect(nodePrimordials(), nodeInternals(), {
+  types: utilModule().types, isProxy, proxyTarget: (value) => systemCall("proxyTarget", value),
+  getURL: urlModule, getBuffer,
+  createWebInspect: (inspect) => createWebInspect(inspect, () => ({ ...urls, ...loadedWeb(), ...streams, ...encodings() })),
+}));
+// Never load a class only to compare a value with it.
+function encodings() {
+  const found = {};
+  for (const name of ["TextEncoder", "TextDecoder"])
+    found[name] = Object.getOwnPropertyDescriptor(globalThis, name)?.value;
+  return found;
+}
+const inspectValue = (...args) => inspectModule().inspect(...args);
+const bufferModule = () => (bufferExports ??= createBuffer(nodePrimordials(), nodeInternals(), {
+  types: utilModule().types, deprecate: utilModule().deprecate, inspect: inspectValue, untransferable,
+  getOwnNonIndexProperties: (...args) => inspectModule().getOwnNonIndexProperties(...args),
+}));
+// The bundled polyfill has minified class names.
+function getStreams() {
+  if (streams) return streams;
+  streams = loadStreams();
+  for (const [name, value] of Object.entries(streams))
+    if (typeof value === "function") Object.defineProperty(value, "name", { value: name, configurable: true });
+  return streams;
+}
+const getBuffer = () => (buffer ??= bufferModule().Buffer);
+lazyGlobal("Buffer", getBuffer);
+let disposables;
+for (const key of ["DisposableStack", "AsyncDisposableStack", "SuppressedError"])
+  lazyGlobal(key, () => (disposables ??= createDisposables())[key]);
+lazyGlobal("navigator", () => {
+  let locks;
+  class Navigator {
+    get locks() { return locks ??= createLocks(nodeInternals().codes); }
+    get hardwareConcurrency() { return systemModules().os.availableParallelism(); }
+    get language() { return "en-US"; }
+    get languages() { return Object.freeze(["en-US"]); }
+    get platform() { return process.platform === "darwin" ? "MacIntel" : process.platform; }
+    get userAgent() { return "Node.js/" + process.versions.node.split(".")[0]; }
+  }
+  return new Navigator();
+});
+let baseCrypto, nodeCrypto;
+// Random values need neither digests nor keys. Load those on first use.
 function cryptoModule() {
-  return (nodeCrypto ??= createCrypto(
-    (a, b) => cryptoCall(false, a, b),
+  return (baseCrypto ??= createCrypto(
     (a, b) => cryptoCall(true, a, b),
     binaryCall,
+    (...args) => realImmediate(...args), nodeEvents,
+    () => nodeCryptoModule().subtle,
   ));
 }
+function nodeCryptoModule() {
+  return (nodeCrypto ??= createNodeCrypto(cryptoModule(), {
+    binary: binaryCall,
+    hmac: (a, b) => cryptoCall(false, a, b),
+    events: nodeEvents,
+    stream: () => (stream ??= createStream(nodeEvents(), getBuffer(), nodeDecoders())),
+    decoder: () => nodeDecoders().StringDecoder,
+    constants: () => loadConstants(),
+    createKeys: createCryptoKeys, createSubtle,
+  }));
+}
 lazyGlobal("crypto", () => cryptoModule().webcrypto);
-lazyGlobal(
-  "performance",
-  () => (perfHooks ??= createPerfHooks(hostTime)).performance,
-);
+lazyGlobal("CryptoKey", () => nodeCryptoModule().CryptoKey);
+const perfModule = () => (perfHooks ??= completePerfHooks(createPerfHooks(hostTime), nodeInternals(), {
+  now: () => hostTime(false), every: (...args) => realInterval(...args), getClone: () => structuredClone, providers: nodeMetadata().performance,
+}));
+lazyGlobal("performance", () => perfModule().performance);
+for (const key of ["Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
+  "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming"])
+  lazyGlobal(key, () => perfModule()[key]);
 // Keep output in the reporter, including writes through a retained stream
 // in hot mode. The host stdout can carry machine-readable reports.
 let outputStream, writeOutput, outputs, events, stream;
 // A retained stream must enqueue callbacks on the current run's timer queue.
 const nodeEvents = () => (events ??= createEvents(
-  (...args) => writeOutput(...args), (...args) => realNextTick(...args), eventTargetListeners,
+  (...args) => writeOutput(...args), (...args) => realNextTick(...args), eventTargetListeners, inspectValue,
 ));
 let decoders;
 const nodeDecoders = () => (decoders ??= createStringDecoder(
-  nodeEvents(), (buffer ??= createBuffer()),
+  nodeEvents(), getBuffer(),
 ));
 // A test VM has its own environment. Never inherit secrets from the host.
+// v8.setFlagsFromString("--expose-gc") gives contexts created later a gc().
+const engineFlags = { gc: false };
+function gc(options) {
+  // Only the synchronous collector finishes a full collection before it returns.
+  if (!heapCall(true)) heapCall(false);
+  return options?.execution === "async" ? Promise.resolve() : undefined;
+}
 function cwd() {
   const dir = fsCall();
   if (dir === undefined) throw Error("Cannot determine working directory");
   return dir;
 }
-lazyGlobal("process", () => ({
-  cwd,
-  argv: ["bloodtest"],
-  version: "v" + bloodtestVersion,
-  versions: { bloodtest: bloodtestVersion, node: "24.22.2" },
-  execArgv: [],
-  get stdout() { return outputStream(1); },
-  get stderr() { return outputStream(2); },
-  // These listeners belong to this VM. Do not bind to host process events.
-  get on() { return nodeEvents().EventEmitter.prototype.on; },
-  get once() { return nodeEvents().EventEmitter.prototype.once; },
-  get off() { return nodeEvents().EventEmitter.prototype.off; },
-  get addListener() { return nodeEvents().EventEmitter.prototype.addListener; },
-  get removeListener() { return nodeEvents().EventEmitter.prototype.removeListener; },
-  get listeners() { return nodeEvents().EventEmitter.prototype.listeners; },
-  get rawListeners() { return nodeEvents().EventEmitter.prototype.rawListeners; },
-  get removeAllListeners() { return nodeEvents().EventEmitter.prototype.removeAllListeners; },
-  get eventNames() { return nodeEvents().EventEmitter.prototype.eventNames; },
-  get prependListener() { return nodeEvents().EventEmitter.prototype.prependListener; },
-  get prependOnceListener() { return nodeEvents().EventEmitter.prototype.prependOnceListener; },
-  get listenerCount() { return nodeEvents().EventEmitter.prototype.listenerCount; },
-  get emit() { return nodeEvents().EventEmitter.prototype.emit; },
-  emitWarning(warning, type, code) {
-    nodeEvents().emitWarning(globalThis.process, warning, type, code);
-  },
-  nextTick(fn, ...args) {
-    realNextTick(fn, ...args);
-  },
-  get platform() { return systemModules().os.platform(); },
-  get arch() { return systemModules().os.arch(); },
-  env: Object.assign(Object.create(null), { NODE_ENV: "test" }),
+let internals, metadata, loadBuiltin, nodeExtras;
+const nodeInternals = () => (internals ??= createNodeInternals({
+  AbortError: nodeEvents().AbortError, inspect: inspectValue,
 }));
+const nodeMetadata = () => (metadata ??= loadNodeMetadata());
+let processMembers;
+const memberOf = () => (processMembers ??= completeProcess(globalThis.process, {
+  host: systemCall, hostTime, heapCall, internals: nodeInternals, metadata: nodeMetadata,
+  load: (id) => loadBuiltin(id), readable: () => loadBuiltin("node:stream").Readable,
+}));
+lazyGlobal("process", () => {
+  const process = {
+    cwd,
+    // Two entries precede the arguments, and there are none.
+    get argv() { return (this.argv = Array(2).fill(memberOf().execPath)); },
+    set argv(value) {
+      Object.defineProperty(this, "argv", { value, writable: true, enumerable: true, configurable: true });
+    },
+    version: "v" + bloodtestVersion,
+    versions: { bloodtest: bloodtestVersion, node: "24.22.2" },
+    execArgv: [],
+    get stdout() { return outputStream(1); },
+    get stderr() { return outputStream(2); },
+    // These listeners belong to this VM. Do not bind to host process events.
+    get on() { return nodeEvents().EventEmitter.prototype.on; },
+    get once() { return nodeEvents().EventEmitter.prototype.once; },
+    get off() { return nodeEvents().EventEmitter.prototype.off; },
+    get addListener() { return nodeEvents().EventEmitter.prototype.addListener; },
+    get removeListener() { return nodeEvents().EventEmitter.prototype.removeListener; },
+    get listeners() { return nodeEvents().EventEmitter.prototype.listeners; },
+    get rawListeners() { return nodeEvents().EventEmitter.prototype.rawListeners; },
+    get removeAllListeners() { return nodeEvents().EventEmitter.prototype.removeAllListeners; },
+    get eventNames() { return nodeEvents().EventEmitter.prototype.eventNames; },
+    get prependListener() { return nodeEvents().EventEmitter.prototype.prependListener; },
+    get prependOnceListener() { return nodeEvents().EventEmitter.prototype.prependOnceListener; },
+    get listenerCount() { return nodeEvents().EventEmitter.prototype.listenerCount; },
+    get emit() { return nodeEvents().EventEmitter.prototype.emit; },
+    emitWarning(warning, type, code) {
+      nodeEvents().emitWarning(globalThis.process, warning, type, code);
+    },
+    nextTick(fn, ...args) {
+      realNextTick(fn, ...args);
+    },
+    get platform() { return systemModules().os.platform(); },
+    get arch() { return systemModules().os.arch(); },
+    env: Object.assign(Object.create(null), { NODE_ENV: "test" }),
+    // Projects use these without importing anything. Load the implementation on
+    // first use. Methods are plain properties, so a spy can replace them.
+    chdir(...args) { return memberOf().chdir(...args); },
+    umask(...args) { return memberOf().umask(...args); },
+    uptime(...args) { return memberOf().uptime(...args); },
+    cpuUsage(...args) { return memberOf().cpuUsage(...args); },
+    threadCpuUsage(...args) { return memberOf().threadCpuUsage(...args); },
+    resourceUsage(...args) { return memberOf().resourceUsage(...args); },
+    getuid(...args) { return memberOf().getuid(...args); },
+    geteuid(...args) { return memberOf().geteuid(...args); },
+    getgid(...args) { return memberOf().getgid(...args); },
+    getegid(...args) { return memberOf().getegid(...args); },
+    getgroups(...args) { return memberOf().getgroups(...args); },
+    availableMemory(...args) { return memberOf().availableMemory(...args); },
+    constrainedMemory(...args) { return memberOf().constrainedMemory(...args); },
+    getActiveResourcesInfo(...args) { return memberOf().getActiveResourcesInfo(...args); },
+    getBuiltinModule(...args) { return memberOf().getBuiltinModule(...args); },
+    loadEnvFile(...args) { return memberOf().loadEnvFile(...args); },
+    ref(...args) { return memberOf().ref(...args); },
+    unref(...args) { return memberOf().unref(...args); },
+    openStdin(...args) { return memberOf().openStdin(...args); },
+    hasUncaughtExceptionCaptureCallback(...args) { return memberOf().hasUncaughtExceptionCaptureCallback(...args); },
+    setSourceMapsEnabled(...args) { return memberOf().setSourceMapsEnabled(...args); },
+    reallyExit(...args) { return memberOf().reallyExit(...args); },
+    exit(...args) { return memberOf().exit(...args); },
+    kill(...args) { return memberOf().kill(...args); },
+    abort(...args) { return memberOf().abort(...args); },
+    dlopen(...args) { return memberOf().dlopen(...args); },
+    execve(...args) { return memberOf().execve(...args); },
+    initgroups(...args) { return memberOf().initgroups(...args); },
+    setgroups(...args) { return memberOf().setgroups(...args); },
+    setegid(...args) { return memberOf().setegid(...args); },
+    seteuid(...args) { return memberOf().seteuid(...args); },
+    setgid(...args) { return memberOf().setgid(...args); },
+    setuid(...args) { return memberOf().setuid(...args); },
+    setUncaughtExceptionCaptureCallback(...args) { return memberOf().setUncaughtExceptionCaptureCallback(...args); },
+    hrtime(...args) { return memberOf().hrtime(...args); },
+    memoryUsage(...args) { return memberOf().memoryUsage(...args); },
+    get release() { return memberOf().release; },
+    get features() { return memberOf().features; },
+    get config() { return memberOf().config; },
+    get pid() { return memberOf().pid; },
+    get ppid() { return memberOf().ppid; },
+    get stdin() { return memberOf().stdin; },
+    get report() { return memberOf().report; },
+    get sourceMapsEnabled() { return memberOf().sourceMapsEnabled; },
+    get allowedNodeEnvironmentFlags() { return memberOf().allowedNodeEnvironmentFlags; },
+    get execPath() { return memberOf().execPath; }, set execPath(value) { memberOf().execPath = value; },
+    get title() { return memberOf().title; }, set title(value) { memberOf().title = value; },
+    get exitCode() { return memberOf().exitCode; }, set exitCode(value) { memberOf().exitCode = value; },
+    get argv0() { return memberOf().argv0; }, set argv0(value) { memberOf().argv0 = value; },
+    get debugPort() { return memberOf().debugPort; }, set debugPort(value) { memberOf().debugPort = value; },
+  };
+  process.hrtime.bigint = () => memberOf().hrtime.bigint();
+  process.memoryUsage.rss = () => memberOf().memoryUsage.rss();
+  // Libraries such as axios recognize Node by this tag.
+  Object.defineProperty(process, Symbol.toStringTag, { value: "process" });
+  return process;
+});
 for (const key of [
   "TransformStream",
   "ReadableStream",
   "WritableStream",
   "ByteLengthQueuingStrategy",
   "CountQueuingStrategy",
+  "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+  "ReadableStreamDefaultController", "ReadableByteStreamController", "WritableStreamDefaultWriter",
+  "WritableStreamDefaultController", "TransformStreamDefaultController",
 ]) {
-  lazyGlobal(key, () => (streams ??= loadStreams())[key]);
+  lazyGlobal(key, () => getStreams()[key]);
 }
+for (const key of ["TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream"])
+  lazyGlobal(key, () => loadBuiltin("node:stream/web")[key]);
+lazyGlobal("BroadcastChannel", () => loadBuiltin("node:worker_threads").BroadcastChannel);
 function show(x) {
   if (typeof x === "bigint") return x + "n";
   if (typeof x === "number" && !Number.isFinite(x)) return String(x);
@@ -281,13 +449,31 @@ function sameCycle(a, b, stack) {
 // Compare plain data with matching keys directly and leave everything else to
 // equalAny before reading any value. A getter may answer differently the next
 // time, so no part of a comparison may be repeated by another path.
+let equalityTesters; // From expect.addEqualityTesters, which few files use.
+function equalWith(testers, a, b, mode) {
+  const previous = equalityTesters;
+  if (testers?.length) equalityTesters = [...new Set([...(previous ?? []), ...testers])];
+  try {
+    return equal(a, b, mode);
+  } finally {
+    equalityTesters = previous;
+  }
+}
+// Every matcher of a Vitest file compares like toEqual, not only toEqual.
+let defaultMode;
 function equal(a, b, mode, stack) {
+  mode ??= defaultMode;
   // Avoid prototype walks until a matcher has actually been constructed.
   // Keep the flag for the lifetime of the VM, including hot reruns.
   if (hasAsymmetric && mode !== "node" && mode !== "nodeSkipPrototype") {
     const asymmetric = matchAsymmetric(a, b);
     if (asymmetric !== undefined) return asymmetric;
   }
+  if (equalityTesters && mode !== "node" && mode !== "nodeSkipPrototype")
+    for (const tester of equalityTesters) {
+      const result = tester.call({ equals: (a, b) => equal(a, b, mode) }, a, b, equalityTesters);
+      if (result !== undefined) return result;
+    }
   if (!a || !b || typeof a !== "object" || typeof b !== "object")
     return is(a, b);
   stack ??= [];
@@ -365,6 +551,14 @@ function equalObjects(a, b, mode, stack) {
   return true;
 }
 class UnsupportedComparison extends Error {}
+// Neither check below runs a trap. A revoked proxy has lost its target, but
+// Array.isArray still refuses it, as the specification requires.
+function isProxy(value) {
+  if (systemCall("proxy", value)) return true;
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
+  try { isArray(value); return false; } catch { return true; }
+}
+const lazyMethods = new WeakSet();
 const boxedTags = new Set(["[object Number]", "[object String]", "[object Boolean]"]);
 const blobTags = new Set(["[object Blob]", "[object File]"]);
 // Node keeps the bytes of a Blob out of reach of toEqual, so Vitest matches
@@ -387,7 +581,7 @@ function sameBlob(a, b, bun) {
 // enumerable symbols. Comparing only their visible keys could pass falsely.
 const opaqueHosts = new Set([
   "AsyncResource", "AsyncLocalStorage", "BlockList", "Channel", "Console",
-  "FileType", "MockTimers", "MockTracker", "StringDecoder", "Timeout",
+  "FileType", "MockTimers", "MockTracker", "Timeout",
 ]);
 // Vitest compares ordinary instances by their enumerable own keys alone.
 function ordinary(value) {
@@ -403,13 +597,18 @@ function ordinary(value) {
   ) {
     const type = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
     if (
-      typeof type === "function" &&
-      opaqueHosts.has(type.name) &&
-      Function.prototype.toString.call(type).includes("#")
+      typeof type === "function" && (type === decoders?.StringDecoder ||
+        (opaqueHosts.has(type.name) && Function.prototype.toString.call(type).includes("#")))
     )
       return false;
   }
   return true;
+}
+// Iterating these host classes shows their whole state.
+const entryTags = new Set(["[object Headers]", "[object URLSearchParams]", "[object FormData]"]);
+function isDOMNode(value) {
+  return typeof value.nodeType === "number" && typeof value.nodeName === "string" &&
+    typeof value.isEqualNode === "function";
 }
 function equalAny(a, b, mode, stack) {
   const node = mode === "node" || mode === "nodeSkipPrototype";
@@ -440,6 +639,11 @@ function equalAny(a, b, mode, stack) {
         return false;
     return true;
   }
+  const dom = !node && !bun && globalThis.__bloodtest_dom__;
+  if (dom && isDOMNode(a) && isDOMNode(b)) return a.isEqualNode(b);
+  // The package's own classes run here as they do in Vitest, so their visible
+  // state is the same. Compare it the same way.
+  const window = dom && dom.owns(a) && dom.owns(b);
   if (isArray(a)) {
     if (!isArray(b) || (mode !== "bun" && a.length !== b.length)) return false;
   } else if (isArray(b)) return false;
@@ -462,12 +666,13 @@ function equalAny(a, b, mode, stack) {
   ) {
     const tag = Object.prototype.toString.call(a),
       otherTag = Object.prototype.toString.call(b);
-    if (a instanceof Date || b instanceof Date)
-      return a instanceof Date && b instanceof Date && (bun ? +a === +b : is(+a, +b));
-    if (a instanceof RegExp || b instanceof RegExp)
-      return (
-        a instanceof RegExp && b instanceof RegExp && String(a) === String(b)
-      );
+    // Another realm has its own Date and RegExp. Vitest only looks at the tag.
+    const date = (value, tag) => value instanceof Date || (vitest && tag === "[object Date]");
+    const regexp = (value, tag) => value instanceof RegExp || (vitest && tag === "[object RegExp]");
+    if (date(a, tag) || date(b, otherTag))
+      return date(a, tag) && date(b, otherTag) && (bun ? +a === +b : is(+a, +b));
+    if (regexp(a, tag) || regexp(b, otherTag))
+      return regexp(a, tag) && regexp(b, otherTag) && String(a) === String(b);
     if (
       a instanceof Set ||
       b instanceof Set ||
@@ -485,13 +690,19 @@ function equalAny(a, b, mode, stack) {
       if (tag !== otherTag || !is(a.valueOf(), b.valueOf())) return false;
       // Only Bun continues with any properties added to the wrapper.
       if (!bun) return true;
+    } else if (window || (vitest && entryTags.has(tag))) {
+      if (tag !== otherTag) return false;
+      if (tag === "[object URL]") return a.href === b.href;
+      if (Symbol.iterator in a && Symbol.iterator in b &&
+          (a.constructor !== b.constructor || !equal([...a], [...b], mode, stack)))
+        return false;
     } else if (blobTags.has(tag) && tag === otherTag) {
       if (!sameBlob(a, b, bun)) return false;
     } else if (!bun && (blobTags.has(tag) || blobTags.has(otherTag))) {
       return false;
     } else {
       // Both the host URL and jsdom's URL keep their state off enumerable keys.
-      const domURL = globalThis.__bloodtest_jsdom__ && globalThis.jsdom?.window?.URL;
+      const domURL = globalThis.__bloodtest_dom__ && globalThis.jsdom?.window?.URL;
       const isURL = (value) => (urls && value instanceof urls.URL) ||
         (typeof domURL === "function" && value instanceof domURL);
       const left = isURL(a), right = isURL(b);
@@ -600,13 +811,14 @@ function closeTo(value, expected, precision = 2) {
   );
 }
 class Match {
-  constructor(x, neg, track) {
+  constructor(x, neg, track, message) {
     this.track = track;
     this.x = x;
     this.neg = neg;
+    this.message = message;
   }
   get not() {
-    return new Match(this.x, !this.neg, this.track);
+    return new Match(this.x, !this.neg, this.track, this.message);
   }
   get resolves() {
     return new PromiseMatch(this, false);
@@ -616,14 +828,14 @@ class Match {
     // Invoke once, even when multiple assertions share this rejects chain.
     const match =
       typeof input === "function"
-        ? new Match(input(), this.neg, this.track)
+        ? new Match(input(), this.neg, this.track, this.message)
         : this;
     return new PromiseMatch(match, true);
   }
   check(ok, method, expected) {
     if (Boolean(ok) === this.neg) {
       const error = Error(
-        "expected " +
+        (this.message ? this.message + ": " : "") + "expected " +
           show(this.x) +
           (this.neg ? " not " : " ") +
           method +
@@ -789,7 +1001,7 @@ class Match {
     try {
       fn();
     } catch (error) {
-      return new Match(error, this.neg, this.track).toMatchInlineSnapshot(
+      return new Match(error, this.neg, this.track, this.message).toMatchInlineSnapshot(
         ...args,
       );
     }
@@ -834,6 +1046,7 @@ class PromiseMatch {
     return new PromiseMatch(this.match.not, this.rejectsExpected);
   }
 }
+const matchers = () => namesOf(Match.prototype).filter((name) => name.startsWith("to"));
 // Await and Promise.resolve observe a subclass through its then method.
 // Derived promises are ordinary promises with normal rejection handling.
 class AssertionPromise extends Promise {
@@ -849,9 +1062,7 @@ const mocks = createMockApi(Match, equal, UnsupportedComparison);
 // Snapshot the built-in matcher names before tests can change the prototype.
 // Install their promise wrappers once per VM, on the first resolves or rejects.
 const defineMatcher = Object.defineProperty;
-let matcherNames = namesOf(Match.prototype).filter((name) =>
-  name.startsWith("to"),
-);
+let matcherNames = matchers();
 function installPromiseMatchers() {
   for (let i = 0; i < matcherNames.length; i++) {
     const name = matcherNames[i];
@@ -864,7 +1075,7 @@ function installPromiseMatchers() {
   }
   matcherNames = undefined;
 }
-function promiseMatcher(name, custom) {
+function promiseMatcher(name, custom, word = name) {
   return function (...args) {
     const { match, rejectsExpected } = this;
     const then = match.x?.then;
@@ -889,27 +1100,39 @@ function promiseMatcher(name, custom) {
           };
         } else if (typeof value !== "function") value = () => {};
       }
-      const settled = new Match(value, match.neg, match.track);
+      const settled = new Match(value, match.neg, match.track, match.message);
       return custom ? custom(settled, ...args) : settled[name](...args);
     }
     function wrong(value) {
       const message = rejectsExpected
         ? "expected promise to reject, but it resolved with "
         : "expected promise to resolve, but it rejected with ";
-      throw Error(message + show(value));
+      throw Error((match.message ? match.message + ": " : "") + message + show(value));
     }
     return match.track(
       rejectsExpected ? input.then(wrong, check) : input.then(check, wrong),
+      "expect(actual)." + (rejectsExpected ? "rejects." : "resolves.") + (match.neg ? "not." : "") +
+        word + (args.length ? "(expected)" : "()"),
     );
   };
 }
-function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths, resolveModule) {
-  if (trackContext) asyncHooks ??= createAsyncHooks();
+// The session of a global setup outlives the execution that started it. Its
+// functions still use the console of that execution.
+let runHostPhase, hostReport;
+function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths, resolveModule, configRequest, expandGraph) {
+  equalityTesters = undefined;
+  if (trackContext)
+    asyncHooks ??= createAsyncHooks((source) => {
+      const module = {};
+      compileLibrary("module", compileSource("function", "module.exports = " + source))(module);
+      return module.exports;
+    });
   const selectedFramework = links.framework;
   const jestSettings = links.jest;
   const rstestSettings = links.rstest;
   const settings = links.vitest;
   const testIds = links.testIds;
+  const host = links.host;
   if (settings || selectedFramework || testIds) links = links.links;
   // Only the module loader prefixes the entry with a virtual setup module.
   const setupPrefix = "bloodtest:setup:";
@@ -918,7 +1141,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     : entryPath;
   const state = Object.create(null);
   mocks.beginTimers(state);
+  const realSleep = setTimeout;
   abortTimer = state.abortTimer;
+  state.workerAlive = Boolean(settings);
   const emptyReport = () => ({
     passed: 0,
     failed: 0,
@@ -933,7 +1158,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   function expect(x) {
     return new Match(x, false, track);
   }
-  function track(assertion) {
+  // Vitest 5 fails a test that drops the promise of an assertion.
+  let droppedAssertions = false;
+  const dropped = (label) => Error("Promise returned by `" + label + "` was not awaited. This assertion is " +
+    "asynchronous and must be awaited; otherwise, it is not guaranteed to complete before the test finishes:\n\nawait " + label);
+  function unawaited(label) {
+    if (!acceptingAssertions)
+      throw Error("Promise assertions require a running test or hook");
+    const promise = { observed: false };
+    (pending ??= []).push({ promise, outcome: { error: dropped(label) } });
+    return () => { promise.observed = true; };
+  }
+  function track(assertion, label) {
     // Observe rejection immediately, even while the callback awaits other work.
     const promise = new AssertionPromise((ok, fail) =>
       assertion.then(ok, fail),
@@ -947,7 +1183,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     );
     if (!acceptingAssertions)
       throw Error("Promise assertions require a running test or hook");
-    (pending ??= []).push({ promise, outcome });
+    (pending ??= []).push({ promise, outcome, label });
     return promise;
   }
   async function finish(value) {
@@ -962,9 +1198,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       // Assertions can enqueue further assertions while settling. Drain them
       // even if the callback threw, without masking its original error.
       if (pending) {
-        for (const { promise, outcome } of pending) {
+        for (const { promise, outcome, label } of pending) {
           const settled = await outcome;
-          if (!promise.observed) failure ??= settled;
+          if (!promise.observed)
+            failure ??= settled ?? (droppedAssertions && label && activeName !== undefined
+              ? { error: dropped(label) } : undefined);
         }
         pending = undefined;
       }
@@ -1001,8 +1239,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (!settings && !limit) return invoke(fn);
     const start = settings ? beginCallback(limit) : hostTime();
     if (!limit) return invoke(fn);
+    const linked = linkTime;
     const check = (value) => {
-      if (hostTime() - start >= limit)
+      if (hostTime() - start - (linkTime - linked) >= limit)
         throw Error(kind + " timed out in " + limit + "ms.");
       return value;
     };
@@ -1010,18 +1249,24 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     return work ? work.then(check) : check();
   }
   const invokeTest = (fn) => timed(fn, vitest?.timeout(fn) ?? settings?.testTimeout, "Test");
-  const invokeHook = (fn) => timed(fn, vitest?.timeout(fn) ?? settings?.hookTimeout, "Hook");
+  const invokeHook = (fn) =>
+    timed(fn, vitest?.timeout(fn) ?? mocks.config?.hookTimeout ?? settings?.hookTimeout, "Hook");
   // Vitest unwinds the hooks of a suite in reverse unless told otherwise.
   const unwind = (hooks) =>
     settings?.hooks === "stack" ? hooks.slice().reverse() : hooks;
   const unwindCleanups = (list) =>
     settings?.hooks === "list" ? list : list.reverse();
   function log(...args) {
-    report.logs.push(
+    (hostReport ?? report).logs.push(
       args.map((x) => (typeof x === "string" ? x : show(x))).join(" "),
     );
   }
   const console = { log, error: log, warn: log, info: log, debug: log };
+  // Build the other methods when a test first calls one of them.
+  for (const key of ["assert", "clear", "count", "countReset", "dir", "dirxml", "group",
+    "groupCollapsed", "groupEnd", "table", "time", "timeEnd", "timeLog", "trace"])
+    console[key] = (...args) => framework("node:console")[key](...args);
+  for (const key of keysOf(console).slice(5)) lazyMethods.add(console[key]);
   writeOutput = log;
   outputStream = (fd) => {
     outputs ??= [];
@@ -1202,7 +1447,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return show(value);
     const array = isArray(value);
     if (!array && prototypeOf(value) !== Object.prototype && prototypeOf(value) !== null)
-      return nodeEvents().inspect(value);
+      return inspectValue(value, { compact: true, breakLength: Infinity });
     if (parents.includes(value)) return "[Circular]";
     const keys = keysOf(value);
     if (!keys.length) return array ? "[]" : "{}";
@@ -1277,8 +1522,21 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     return formatted + args.slice(pos, count).map(value =>
       " " + (typeof value === "object" ? eachDisplay(value) : String(value))).join("");
   }
+  // The callback of a test.for row, for its fixtures.
+  const eachSources = new WeakMap();
   function each(register, withContext = false, vitestRows = false) {
-    return (rows, ...values) => (template, fn) => {
+    return (rows, ...values) => (template, fn, options) => {
+      if (vitestRows) {
+        if (typeof template === "function") template = template.name || "<anonymous>";
+        if (typeof fn !== "function") [fn, options] = [options, fn];
+        if (fn === undefined) {
+          fn = () => {};
+          options = { ...options, todo: true };
+        }
+      }
+      // Keep the argument order, which decides how options are read.
+      const add = (name, run) => vitestRows && typeof options === "object"
+        ? register(name, options, run) : register(name, run, options);
       if (vitestRows && isArray(rows) && hasOwn(rows, "raw")) {
         const keys = rows[0].trim().split("|").map(key => key.trim());
         if (!values.length || values.length % keys.length || keys.some(k => !k || /[\r\n]/.test(k)) ||
@@ -1299,7 +1557,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         // Validate the callback before the wrapper hides its arity.
         checkCallback(
           fn,
-          withContext ? 2 : spread ? args.length : 1,
+          vitestRows ? Infinity : withContext ? 2 : spread ? args.length : 1,
           register === test.skip,
         );
         let pos = 0;
@@ -1315,14 +1573,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           },
         );
         const isAsync = Object.prototype.toString.call(fn) === "[object AsyncFunction]";
-        register(
-          name,
-          withContext
-            ? (isAsync ? async (ctx) => fn(row, ctx) : (ctx) => fn(row, ctx))
-            : spread
-              ? (isAsync ? async () => fn(...args) : () => fn(...args))
-              : (isAsync ? async () => fn(row) : () => fn(row)),
-        );
+        const run = withContext === "test"
+          ? (isAsync ? async (ctx) => fn(row, ctx) : (ctx) => fn(row, ctx))
+          : spread && !withContext
+            ? (isAsync ? async () => fn(...args) : () => fn(...args))
+            : (isAsync ? async () => fn(row) : () => fn(row));
+        if (withContext === "test") eachSources.set(run, fn);
+        add(name, run);
       }
     };
   }
@@ -1365,16 +1622,98 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   let node, ava, mocha, paths, fs, vitest, activeName, activeChain;
   const modules = Object.create(null);
+  // The runtime loads some modules for itself at startup. Finish a module
+  // only when a project asks for it, so that a small file never pays for it.
+  const finished = new Set();
+  function nodeModule(name) {
+    const value = (modules[name] ??= framework(name));
+    if (value && !finished.has(name) && /^node:(?!test$|assert|fs|crypto$)/.test(name)) {
+      finished.add(name);
+      getExtras().complete(name, value);
+    }
+    return value;
+  }
+  loadBuiltin = (id) => {
+    if (typeof id !== "string" || !framework("node:module").isBuiltin(id)) return undefined;
+    return nodeModule(id.startsWith("node:") ? id : "node:" + id);
+  };
+  const getExtras = () => (nodeExtras ??= createNodeModules({
+    internals: nodeInternals(), metadata: nodeMetadata(), load: (id) => loadBuiltin(id), defer: (fn) => realNextTick(fn),
+    info: (operation) => systemCall(operation, null),
+    canonicalAddress: (address) => systemCall(address)[0],
+    addressBits: (address) => systemCall(address)[1],
+    globMatcher: () => createGlobMatcher(),
+    win32: (matchGlob) => createWin32Path(nodeInternals(), cwd, matchGlob),
+    legacyURL: (url) => createLegacyURL(nodeInternals(), {
+      URL: url.URL, toASCII: url.domainToASCII, formatURL: url.format,
+      querystring: loadBuiltin("node:querystring"),
+    }),
+    readline: (tools) => createReadline(tools, {
+      EventEmitter: nodeEvents().EventEmitter, StringDecoder: nodeDecoders().StringDecoder,
+      inspect: loadBuiltin("node:util").inspect, promisify: loadBuiltin("node:util").promisify,
+    }),
+    v8: (tools) => createV8(tools, {
+      Buffer: getBuffer(), heapCall, flags: engineFlags, totalMemory: () => systemCall("machine", null)[2],
+    }),
+    util: (util) => completeUtil(util, nodeInternals(), {
+      systemErrors: nodeMetadata().errors, signals: nodeMetadata().os.signals,
+      isNodeStream: (stream) => stream != null && typeof stream === "object" &&
+        ["write", "pipe", "getReader", "getWriter"].some((key) => typeof stream[key] === "function"),
+      parseArgs: (tools) => createParseArgs(tools), mime: (tools) => createMIME(tools),
+    }),
+    lazy(object, key, read) {
+      const define = (value) => Object.defineProperty(object, key, {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+      Object.defineProperty(object, key, {
+        enumerable: true, configurable: true, set: define,
+        get() { const value = read(); define(value); return value; },
+      });
+    },
+  }));
   let jestAdapter, bun;
   let rstest;
   let nodeTimers;
-  let http, home, loopback;
+  let http, home, loopback, nodeHTTP;
+  const capture = (fn) => asyncHooks ? asyncHooks.capture(fn) : fn;
+  function systemError(code, syscall, address, port) {
+    const [errno, , text] = nodeMetadata().errors.find((entry) => entry[1] === code) ?? [];
+    const at = address === undefined ? "" : " " + address + (port ? ":" + port : "");
+    const message = syscall + " " + code + (syscall === "listen" ? ": " + text : "") + at;
+    return Object.assign(Error(message), { errno, code, syscall }, address === undefined ? {} : { address, port });
+  }
   function localNetwork() {
     return loopback ??= createLoopback(
-      systemModules().net, framework("node:stream"), nodeEvents().EventEmitter,
-      realNextTick, buffer ??= createBuffer(),
+      systemModules().net, framework("node:stream"), nodeEvents().EventEmitter, getBuffer(), {
+        internals: nodeInternals(), capture, systemError, nextTick: realNextTick, turn: realImmediate, now: clock,
+        timer: state.hostTimer, clear: state.clearHostTimer,
+        offline: () => Object.assign(Error("Native network is offline outside the VM loopback"), { code: "ENETUNREACH" }),
+      },
     );
   }
+  function localHTTP() {
+    if (nodeHTTP) return nodeHTTP;
+    const { METHODS, STATUS_CODES, maxHeaderSize } = loadHTTP(framework("node:events")).http;
+    const network = localNetwork();
+    // Share the module that tests see, so that a spy on it takes effect.
+    const net = nodeModule("node:net");
+    const dc = nodeModule("node:diagnostics_channel");
+    return nodeHTTP = createNodeHTTP({
+      ...createHTTPParser(METHODS, buffer, { capture, now: clock }), METHODS, STATUS_CODES, maxHeaderSize,
+      net, dc, stream: framework("node:stream"), events: nodeEvents(), Buffer: buffer, internals: nodeInternals(),
+      nextTick: realNextTick, capture, now: clock, timer: state.hostTimer, clear: state.clearHostTimer,
+      AbortController: getWeb().AbortController, urlToHttpOptions: urlModule().urlToHttpOptions,
+      isStale: network.isStale, resetContext: network.resetContext,
+    });
+  }
+  // Built on the first call. A test that stubs fetch never pays for it.
+  let localFetch;
+  networkFetch = settings && ((...args) => (localFetch ??= createFetch({
+    ...localHTTP(), https: () => nodeModule("node:https"), zlib: nodeModule("node:zlib"),
+    Readable: framework("node:stream").Readable, Buffer: buffer, web: getWeb(), NodeFormData: getForms().FormData,
+    isLocalHost: localNetwork().isLocalHost, isIntercepted: localNetwork().isIntercepted, offline: offlineFetch,
+    channel: (name) => nodeModule("node:diagnostics_channel").channel(name),
+  }))(...args));
   function framework(name) {
     if (name === "node:test" || name === "node:timers" || name === "node:timers/promises") {
       if (!nodeTimers) {
@@ -1424,11 +1763,23 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           const name = path.resolve(path.dirname(testPath), file);
           return framework("node:fs").readFileSync(name, "utf8");
         }, equal, {
+          cwd, Match, matcherNames: matchers, track, unawaited, diagnostic, equalWith,
+          loadChai, createVitestChai, createVitestPoll, createVitestFixtures,
+          equalityTesters: () => equalityTesters ?? [],
+          addEqualityTesters(testers) { equalityTesters = [...(equalityTesters ?? []), ...testers]; },
+          realTimers: () => mocks.timers().host,
+          eachSource: (fn) => eachSources.get(fn),
+          around(key, fn) {
+            checkCallback(fn, 1);
+            (current[key] ??= []).push(fn);
+          },
           Asymmetric, matcherUtils, checkSerializer, createJestSnapshots, RealError,
           getFS: () => framework("node:fs"), getPath: () => testPath,
         });
+      defaultMode = "vitest";
       // A CommonJS helper may first require Vitest inside a test.
       if (activeName !== undefined) vitest.begin(activeName, activeChain);
+      droppedAssertions = !!settings && !settings.quoteEachStrings;
       return vitest.api;
     }
     if (name === "@rstest/core")
@@ -1473,11 +1824,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return asyncHooks.module;
     }
     if (name === "node:perf_hooks")
-      return (perfHooks ??= createPerfHooks(hostTime));
+      return perfModule();
     if (name === "node:net") return settings ? localNetwork().net : systemModules().net;
     if (name === "node:tls") {
-      const tls = loadTLS(buffer ??= createBuffer());
-      if (settings) tls.connect = localNetwork().tlsConnect;
+      const tls = loadTLS(getBuffer());
+      if (settings) Object.assign(tls, localNetwork().tls);
       return tls;
     }
     if (name === "node:tty") {
@@ -1520,15 +1871,14 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:diagnostics_channel")
       return createDiagnostics(realNextTick, nodeEvents);
     if (name === "node:querystring")
-      return createQueryString(() => (buffer ??= createBuffer()));
+      return createQueryString(getBuffer);
     if (name === "node:buffer")
-      return {
-        Buffer: (buffer ??= createBuffer()), kMaxLength: 0xffffffff,
+      return Object.defineProperties(bufferModule(), {
         // jsdom replaces the window constructors, but node:buffer retains its own.
-        get Blob() { return getBlobs().Blob; },
-        get File() { return getBlobs().File; },
-        resolveObjectURL,
-      };
+        Blob: { configurable: true, enumerable: true, get: () => getBlobs().Blob },
+        File: { configurable: true, enumerable: true, get: () => getBlobs().File },
+        resolveObjectURL: { configurable: true, enumerable: true, writable: true, value: resolveObjectURL },
+      });
     if (name === "node:zlib")
       return createZlib(binaryCall, framework("node:stream"), buffer);
     if (name === "node:fs" || name === "node:fs/promises") {
@@ -1536,14 +1886,20 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         fsCall,
         () => report.reads,
         (path) => urlModule().fileURLToPath(path),
-        () => (buffer ??= createBuffer()),
+        getBuffer,
         () => framework("node:stream").Readable,
         settings || jestSettings || selectedFramework === "bun" ? (helpers) =>
           createTempFS({
-            ...helpers, path: framework("node:path"),
+            ...helpers, path: framework("node:path"), constants: () => nodeMetadata().fs,
             getWritable: () => framework("node:stream").Writable,
             tmpdir: systemModules().os.tmpdir, random: cryptoModule().randomUUID,
           }) : undefined,
+        () => nodeMetadata().fs,
+        (core) => completeFS(core, {
+          internals: nodeInternals(), getEvents: nodeEvents, getBlob: () => getBlobs().Blob,
+          readable: () => framework("node:stream").Readable, lazyStreams: () => framework("node:stream"),
+          output: (fd) => outputStream(fd),
+        }),
       );
       return name === "node:fs" ? fs : fs.promises;
     }
@@ -1553,29 +1909,44 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return loadModule(
         (id) => {
           if (!id.startsWith("node:")) id = "node:" + id;
-          const value = (modules[id] ??= framework(id));
+          const value = nodeModule(id);
           if (!value) throw Error("Unsupported import " + id);
           return value;
         },
         (url) => urlModule().fileURLToPath(url),
-        sharpBinding,
+        {
+          bind: sharpBinding,
+          // Tests can replace methods of node:fs. Locate the addon on the real
+          // disk and keep each probe as a watch input.
+          disk(operation, path) {
+            report.reads.push(path);
+            return fsCall(operation, path);
+          },
+        },
+        {
+          resolve: (origin, name) => resolveModule(origin, name),
+          slot: (path) => resolveModule(path) ?? extend(path)?.slot,
+          // Node knows nothing about the mocks of a test.
+          load: (slot) => (vitestModules?.original(slot) ?? { exports: load(slot) }).exports,
+        },
       );
     if (name === "node:http" || name === "node:https" || name === "node:http2") {
       if (!http) {
-        http = loadHTTP(framework("node:events"));
-        if (settings) Object.assign(http.http, localNetwork().http(http.http));
+        http = loadHTTP(framework("node:events"),
+          settings && { ...localNetwork(), ...localHTTP(), tls: nodeModule("node:tls") });
       }
       return http[name.slice(5)];
     }
+    if (name === "node:_http_common" && settings) return localHTTP().common;
     if (name === "node:events")
       return nodeEvents().EventEmitter;
-    if (name === "node:stream/web") return (streams ??= loadStreams());
+    if (name === "node:stream/web") return getStreams();
     if (name === "node:string_decoder")
       return { StringDecoder: nodeDecoders().StringDecoder };
     if (name === "node:stream" || name === "node:stream/promises") {
       stream ??= createStream(
         nodeEvents(),
-        (buffer ??= createBuffer()),
+        getBuffer(),
         nodeDecoders(),
       );
       return name === "node:stream" ? stream : stream.promises;
@@ -1583,16 +1954,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (name === "node:path" || name === "node:path/posix")
       return (paths ??= createPath(cwd));
     if (name === "node:worker_threads") return threadModule();
-    if (name === "node:vm") return createVM(realmCall);
+    if (name === "node:vm") return createVM(realmCall, () => engineFlags.gc ? gc : undefined);
     if (name === "node:console")
-      return createConsole(console, (modules["node:util"] ??= framework("node:util")));
+      return createConsole(console, (modules["node:util"] ??= framework("node:util")), hostTime,
+        (method) => lazyMethods.has(method));
     if (name === "node:util/types")
-      return (modules["node:util"] ??= framework("node:util")).types;
+      return nodeModule("node:util").types;
     if (name === "node:util") {
-      const helpers = createUtil(nodeEvents, console.warn);
-      const { debuglog, format } = createDebugLog(settings?.env?.NODE_DEBUG, log, () => helpers.inspect);
-      return {
-        ...helpers, format, TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
+      const format = (...args) => inspectModule().format(...args);
+      const debuglog = createDebugLog(settings?.env?.NODE_DEBUG, log, format);
+      const util = {
+        ...utilModule(), format, formatWithOptions: (...args) => inspectModule().formatWithOptions(...args),
+        TextEncoder, TextDecoder, isDeepStrictEqual, debuglog, debug: debuglog,
         inherits(child, parent) {
           if (typeof child !== "function" || typeof parent !== "function" ||
               !child.prototype || !parent.prototype)
@@ -1603,8 +1976,16 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           Object.setPrototypeOf(child.prototype, parent.prototype);
         },
       };
+      const define = (value) => Object.defineProperty(util, "inspect", {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+      return Object.defineProperty(util, "inspect", {
+        enumerable: true, configurable: true, set: define,
+        get() { const { inspect } = inspectModule(); define(inspect); return inspect; },
+      });
     }
-    if (name === "node:crypto") return cryptoModule();
+    if (name === "node:crypto") return nodeCryptoModule().api;
+    if (/^node:(?!test$|assert)/.test(name)) return getExtras().create(name);
     if (name.startsWith("node:") || name === "assert/strict")
       return (node ??= createNodeTest(equal, {
         runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic,
@@ -1677,7 +2058,28 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     for (const key of keysOf(settings.defines))
       globalThis[key] = settings.defines[key];
     const { env } = globalThis.process;
+    Object.assign(env, settings.processEnv);
+    applyContexts(env);
     Object.assign(env, settings.env);
+    exposeEnv(env);
+    exposeGlobals();
+  }
+  // Global setups can change process.env and provide values. A project's own
+  // values take precedence over those of the root.
+  function applyContexts(env) {
+    if (!settings.context) return;
+    const { decode } = createTransfer();
+    for (const { env: changed } of settings.context)
+      for (const key of keysOf(changed)) if (changed[key] === null) delete env[key]; else env[key] = changed[key];
+    const values = { ...settings.provide };
+    // The root runs last, but its values are only defaults.
+    for (const { provide, root } of settings.context)
+      for (const key of keysOf(provide))
+        if (!root || !settings.ownProvide?.includes(key) && !settings.context.some((c) => !c.root && hasOwn(c.provide, key)))
+          values[key] = decode(provide[key]);
+    settings.provide = values;
+  }
+  function exposeEnv(env) {
     // The compiler replaces import.meta.env. Three flags are booleans there.
     const flag = (key) => key === "DEV" || key === "PROD" || key === "SSR";
     Object.defineProperty(globalThis, "__vitest_env__", {
@@ -1689,7 +2091,6 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         },
       }),
     });
-    exposeGlobals();
   }
   function exposeGlobals() {
     if (!settings.globals) return;
@@ -1723,11 +2124,32 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (!("suite" in globalThis)) globalThis.suite = describe;
   }
   function resetMocks() {
-    if (settings.restoreMocks) mocks.vi.restoreAllMocks();
-    if (settings.mockReset) mocks.vi.resetAllMocks();
-    if (settings.clearMocks) mocks.vi.clearAllMocks();
-    if (settings.unstubEnvs) mocks.vi.unstubAllEnvs();
-    if (settings.unstubGlobals) mocks.vi.unstubAllGlobals();
+    const changed = mocks.config; // From vi.setConfig.
+    const enabled = (key) => changed?.[key] ?? settings?.[key];
+    if (enabled("restoreMocks")) mocks.vi.restoreAllMocks();
+    if (enabled("mockReset")) mocks.vi.resetAllMocks();
+    if (enabled("clearMocks")) mocks.vi.clearAllMocks();
+    if (enabled("unstubEnvs")) mocks.vi.unstubAllEnvs();
+    if (enabled("unstubGlobals")) mocks.vi.unstubAllGlobals();
+  }
+  // Only what a file loads at once is linked before it runs. The slot of any
+  // other module has no row until something needs it, for example an import().
+  let linkTime = 0;
+  function extend(request) {
+    const start = hostTime();
+    const added = expandGraph(request);
+    linkTime += hostTime() - start;
+    if (!added) return;
+    if (added.error) throw Error(added.error);
+    for (const slot of keysOf(added.rows))
+      defineProperty(links, slot, { __proto__: null, value: added.rows[slot], writable: true, enumerable: true, configurable: true });
+    return added;
+  }
+  function linksOf(index) {
+    if (!links[index]) extend(`${index}`);
+    // The factory of a mock stands in for a module that isn't installed.
+    if (!links[index]) throw Error("Cannot load an original module before its vi.mock registration");
+    return links[index];
   }
   // A fresh CommonJS module table on every run, even in --hot mode.
   let cache = [];
@@ -1742,13 +2164,22 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     },
   });
   let importModule;
+  const importer = () => (importModule ??= createImporter(
+    (target) => evaluations?.get(target), (value) => namespaces.has(value),
+  ));
+  let dataModules;
+  const data = () => (dataModules ??= createDataModules({
+    compileSource, compileLibrary, importer, URL: urlModule().URL, Buffer: framework("node:buffer").Buffer,
+    builtin: (name) => framework("node:module").isBuiltin(name),
+    host: (id) => modules[id] ??= framework(id),
+  }));
   let rstestModules;
   let vitestModules;
   let jestModules;
   function jestRegistry() {
     return jestModules ??= createJestModules(framework("@jest/globals").jest, {
       links, load, automock: jestSettings?.automock,
-      builtin: (name) => modules[name] ??= framework(name),
+      builtin: nodeModule,
       swap() {
         const previous = cache, importer = importModule, pending = evaluations;
         cache = [];
@@ -1772,7 +2203,28 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   // Static importers can also suspend after the graph has been linked.
   // Never treat arbitrary CommonJS exports (including thenables) as jobs.
-  let evaluations, linking, failedEvaluations;
+  let evaluations, linking, failedEvaluations, environment;
+  // Load the entry again after its DOM environment is ready. See bootstrap()
+  // in vite_dom.go.
+  function enter(use) {
+    const entry = load(0, true);
+    const ready = environment?.ready;
+    if (!ready) return use(entry);
+    environment.ready = undefined;
+    delete cache[0];
+    const again = () => enter(use);
+    return ready.then(() => asyncHooks ? asyncHooks.invoke(again) : again());
+  }
+  mocks.whenImportsSettle(async () => {
+    const { turn } = mocks.timers().host;
+    await turn();
+    while (evaluations?.size) {
+      const jobs = [...evaluations.values()].filter((job) => !failedEvaluations?.has(job));
+      if (!jobs.length) return;
+      await Promise.allSettled(jobs);
+      await turn();
+    }
+  });
   function trackModule(index, promise) {
     const jobs = (evaluations ??= new Map());
     const job = promise.then(() => { jobs.delete(index); }, (error) => {
@@ -1783,13 +2235,53 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     });
     jobs.set(index, job);
   }
+  // Vitest shares one extensible namespace between all importers of a module,
+  // so a spy on an export reaches each of them. See viteNamespaces.
+  const namespaces = new WeakSet();
+  function moduleNamespace(exports) {
+    Object.defineProperties(exports, {
+      __esModule: { value: true }, [Symbol.toStringTag]: { value: "Module" },
+    });
+    namespaces.add(exports);
+    return Object.setPrototypeOf(exports, null);
+  }
+  // import.meta of a configured Vitest file.
+  function moduleMeta(filename) {
+    const { href } = urlModule().pathToFileURL(filename);
+    return {
+      __proto__: null, url: href, dirname: framework("node:path").dirname(filename), filename,
+      env: globalThis.__vitest_env__, main: false,
+      resolve(name) {
+        name = `${name}`;
+        if (framework("node:module").isBuiltin(name)) return name.startsWith("node:") ? name : "node:" + name;
+        if (/^(?:\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(name)) return new (urlModule().URL)(name, href).href;
+        const path = resolveModule(filename, name, true);
+        if (path) return urlModule().pathToFileURL(path).href;
+        throw Object.assign(Error(`Cannot find package '${name}' imported from ${filename}`), { code: "ERR_MODULE_NOT_FOUND" });
+      },
+    };
+  }
+  // CommonJS files can read more of their module than its exports.
+  class LoadedModule {
+    #index;
+    exports = {};
+    children = [];
+    constructor(index) { this.#index = index; }
+    get filename() { return resolveModule(this.#index); }
+    get id() { return this.filename; }
+    get path() { return framework("node:path").dirname(this.filename); }
+    get paths() { return nodeModule("node:module")._nodeModulePaths(this.path); }
+    get loaded() { return "require" in this; }
+  }
   function load(index, canAwait = false) {
     if (cache[index]) {
+      const original = !canAwait && vitestModules?.resolving(index);
+      if (original) return original.exports;
       if (!canAwait && evaluations?.has(index))
         throw Error("Cannot synchronously load a module with pending top-level await");
       return cache[index].exports;
     }
-    const module = (cache[index] = { exports: {} });
+    const module = (cache[index] = new LoadedModule(index));
     try {
       if (rstestModules) return rstestModules.initialize(index, module, canAwait);
       if (vitestModules) return vitestModules.instantiate(index, module, canAwait);
@@ -1801,10 +2293,8 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     }
   }
   function initialize(index, module, canAwait, original = false) {
-    // IDs beyond the physical graph are owned by complete Vitest factories.
-    // Never return empty exports if one is reached before registration.
-    if (index >= links.length)
-      throw Error("Cannot load an original module before its vi.mock registration");
+    const external = hasOwn(linksOf(index), "\0\0X");
+    let cyclic;
     function require(name, dynamic = false) {
       const replacement = bunModules?.find(index, name);
       if (replacement) return bunModules.read(replacement, false);
@@ -1814,7 +2304,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         const target = links[index][name];
         if (jestModules && (!jestSettings || index !== 0) && jestModules.wants(target))
           return jestModules.get(target);
-        if (target !== null) return load(target, dynamic);
+        if (target !== null) {
+          const real = external && vitestModules?.original(target);
+          return real ? real.exports : load(target, dynamic || cyclic?.has(target));
+        }
         const path = name.replace(/ \((?:require|import)\)$/, "");
         const error = Error("Cannot resolve " + path);
         error.code = dynamic ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
@@ -1845,6 +2338,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           "http",
           "https",
           "http2",
+          "_http_common",
           "timers",
           "timers/promises",
           "process",
@@ -1861,17 +2355,32 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           "worker_threads",
           "vm",
           "assert",
+          "cluster", "dgram", "domain", "inspector", "inspector/promises", "path/win32",
+          "readline", "readline/promises", "repl", "stream/consumers", "sys", "trace_events",
+          "v8", "wasi",
         ].includes(name)
       )
         name = "node:" + name;
+      if (typeof name === "string" && name.startsWith("data:")) {
+        const entry = data().load(name, "json");
+        if (entry.pending) throw Error("Cannot synchronously load a data: module with top-level await");
+        return entry.exports;
+      }
       if (jestModules?.wants(name)) return jestModules.get(name);
       if (typeof name === "string" && name.startsWith("bloodtest:jest:virtual:")) {
         const error = Error("Cannot resolve " + name.slice("bloodtest:jest:virtual:".length));
         error.code = dynamic ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
         throw error;
       }
-      const value = (modules[name] ??= framework(name));
-      if (!value) throw Error("Unsupported import " + name);
+      // A computed path to data, such as a package reading its own version.
+      if (typeof name === "string" && /^\/.*\.json$/.test(name)) {
+        const fs = framework("node:fs");
+        if (fs.existsSync(name)) return JSON.parse(fs.readFileSync(name, "utf8"));
+      }
+      const value = nodeModule(name);
+      if (!value)
+        throw Error("Unsupported import " + name +
+          (/^@img\/sharp-.*\.node$/.test(name) ? ". The native engine only supports sharp " + sharpVersions.join(" or ") : ""));
       if (bunModules && name.startsWith("node:")) bunModules.loaded(name, value);
       return value;
     }
@@ -1894,6 +2403,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         throw Object.assign(Error("Cannot resolve " + name), { code: "MODULE_NOT_FOUND" });
       };
     }
+    // A DOM finishes loading in later turns. Report whether the caller has to
+    // return and wait for that. See enter().
+    require.environment = (install) => {
+      if (environment) return false;
+      environment = { ready: install() };
+      return !!environment.ready;
+    };
     let bunMeta;
     Object.defineProperty(require, "bunMeta", {
       get() {
@@ -1902,6 +2418,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         return (bunMeta ??= bun.moduleMeta(require.resolve));
       },
     });
+    require.namespace = moduleNamespace;
+    require.isNamespace = (value) => namespaces.has(value);
+    let meta;
+    Object.defineProperty(require, "meta", { get: () => (meta ??= moduleMeta(resolveModule(index))) });
     require.hoisted = hoisted;
     Object.defineProperty(require, "jest", { get: () => framework("@jest/globals").jest });
     require.jestModule = (...args) => jestRegistry().invoke(index, ...args);
@@ -1922,20 +2442,24 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       return (
         rstestModules?.find(index, name)?.dynamic() ??
         jestModules?.dynamic(index, name) ??
-        (importModule ??= createImporter((target) => evaluations?.get(target)))(
+        importer()(
           links[index], require, name, !!jestSettings && typeof name === "string" && name.endsWith(".cjs"),
         )
       );
     }
-    require.dynamic = (name) => {
+    require.dynamic = (name, options) => {
+      if (name !== null && typeof name === "object") name = String(name);
+      if (typeof name === "string" && name.startsWith("data:")) return data().import(name, options);
       if (bunModules) {
         const replacement = bunModules.find(index, name);
         if (replacement) return bunModules.dynamic(replacement);
         return importDependency(name).then((value) => bunModules.alias(index, name, value, true));
       }
-      if (vitestModules)
-        return Promise.resolve().then(() => vitestModules.prepare(links[index][name]))
+      if (vitestModules) {
+        const inside = vitestModules.insideFactory(index);
+        return Promise.resolve().then(() => vitestModules.prepare(links[index][name], false, inside))
           .then(() => importDependency(name));
+      }
       return importDependency(name);
     };
     require.staticImports = (names) => {
@@ -1945,8 +2469,18 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       try {
         for (const name of names) {
           const slot = links[index][name];
-          if (linking.has(slot))
-            throw Error("Cyclic static import with top-level await: " + name);
+          // Inside a mock factory, the original graph sees the original.
+          const original = vitestModules?.resolving(slot);
+          if (original) {
+            if (original.pending && !linking.has(slot)) pending.push(original.pending);
+            continue;
+          }
+          // A cycle cannot wait for itself. As in Vitest, the module that
+          // closes it reads the live exports of the one still loading.
+          if (linking.has(slot)) {
+            (cyclic ??= new Set()).add(slot);
+            continue;
+          }
           // Start siblings in source order. Only evaluation jobs are awaited,
           // never a value exported by a CommonJS thenable.
           require(name, true);
@@ -1987,7 +2521,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     };
     function vitestRegistry() {
       return vitestModules ??= createVitestModules({
-        links, load, cache, initialize, vi: mocks.vi, trackModule,
+        links, linksOf, load, cache, initialize, vi: mocks.vi, trackModule,
+        mockObject: mocks.mockObject,
+        markNamespace: (value) => namespaces.add(value),
         evaluation: (id) => evaluations?.get(id),
         pending(id) {
           if (!evaluations?.size) return false;
@@ -2007,13 +2543,16 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (!collecting) throw Error("vi.mock must be registered before tests run");
       vitestRegistry().register(index, name, factory, delayed);
     };
+    require.unmock = (name) => vitestRegistry().unregister(index, name);
     require.prepareMocks = () => vitestModules.prepare(index);
     const factory = typeof factories === "function" ? factories(index) : factories[index];
     factory(rstestSettings ? globalThis : globals, console)(module, module.exports, require);
     if (bunModules) bunModules.loaded(index, module.exports);
     return module.exports;
   }
+  let lastFailure;
   function diagnostic(name, error) {
+    lastFailure = error;
     vitest?.failed(error);
     let text = "Unprintable thrown value";
     try {
@@ -2026,8 +2565,134 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     }
     report.errors.push(name + ": " + text);
   }
+  // Each hook receives a function that runs everything inside it. Failures in
+  // there are already recorded, so only the hook itself can reject.
+  async function wrap(hooks, name, inner) {
+    async function next(i) {
+      if (i === hooks.length) return inner();
+      let calls = 0;
+      await invoke(() => hooks[i](async () => {
+        if (calls++) throw Error("The `" + name[1] + "` callback was called multiple times in the `" + name[0] + "` hook.");
+        await next(i + 1);
+        acceptingAssertions = true;
+      }));
+      if (!calls)
+        throw Error("The `" + name[1] + "` callback was not called in the `" + name[0] + "` hook. " +
+          "Make sure to call `" + name[1] + "` to run the " + (name[0] === "aroundEach" ? "test" : "suite") + ".");
+    }
+    await next(0);
+  }
   async function run(s, parents) {
     if (!s.runnable) return;
+    if (!s.aroundAll) return runSuite(s, parents);
+    const failedBefore = report.failed;
+    let started = false;
+    try {
+      await wrap(s.aroundAll, ["aroundAll", "runSuite()"], () => {
+        started = true;
+        return runSuite(s, parents);
+      });
+    } catch (e) {
+      diagnostic(s.name + "aroundAll", e);
+      if (!started) report.failed += s.runnable;
+      else if (report.failed === failedBefore) report.failed++;
+    }
+  }
+  // Run one attempt of a test with its hooks. Returns whether it was skipped.
+  function attempt(item, chain, before, after, around) {
+    vitest?.begin(activeName, chain, item.fn);
+    return around ? runAround(item, before, after, around) : runHooksAndTest(item, before, after);
+  }
+  async function runHooksAndTest(item, before, after, inside = false) {
+    let skipped = false;
+    let setup = true;
+    let cleanups;
+    try {
+      if (settings || mocks.config) resetMocks();
+      jestAdapter?.beforeEach();
+      if (before.length)
+        for (const f of before) {
+          const cleanup = await invokeHook(f);
+          if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
+        }
+      setup = false;
+      const work = invokeTest(item.fn);
+      if (work) await work;
+      vitest?.complete();
+    } catch (e) {
+      if (vitest?.isSkip(e)) skipped = true;
+      else diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
+    }
+    if (after.length || cleanups)
+      for (const f of cleanups ? after.concat(unwindCleanups(cleanups)) : after) {
+        try {
+          await invokeHook(f);
+        } catch (e) {
+          diagnostic(item.name + " (afterEach)", e);
+        }
+      }
+    if (vitest && !inside) {
+      const ending = finishAttempt(item);
+      if (ending) await ending;
+    }
+    return skipped;
+  }
+  const releaseFixtures = (item, from) =>
+    vitest.release((error) => diagnostic(item.name + " (fixture)", error), from);
+  function finishAttempt(item) {
+    const end = () => vitest.end(invoke, (key, error) => diagnostic(item.name + " (" + key + ")", error));
+    const releasing = releaseFixtures(item);
+    return releasing ? releasing.then(end) : end();
+  }
+  async function runAround(item, before, after, around) {
+    let skipped = false;
+    try {
+      await wrap(around, ["aroundEach", "runTest()"], async () => {
+        // Fixtures of the outer hooks outlive the ones that start in here.
+        const started = vitest.startedFixtures();
+        skipped = await runHooksAndTest(item, before, after, true);
+        await releaseFixtures(item, started);
+      });
+    } catch (e) {
+      if (vitest.isSkip(e)) skipped = true;
+      else diagnostic(item.name + " (aroundEach)", e);
+    }
+    const ending = finishAttempt(item);
+    if (ending) await ending;
+    return skipped;
+  }
+  // Only a Vitest test with options can take more than one attempt. The errors
+  // of a failed attempt disappear once a later one passes.
+  async function attemptAll(plan, item, chain, before, after, around) {
+    const { errors } = report;
+    for (let repeat = 0; repeat <= plan.repeats; repeat++) {
+      const start = errors.length;
+      for (let retry = 0; ; retry++) {
+        const previous = errors.length;
+        if (await attempt(item, chain, before, after, around)) return true;
+        if (plan.fails) {
+          if (errors.length === previous) diagnostic(item.name, Error("Expect test to fail"));
+          else errors.length = previous;
+        }
+        if (errors.length === previous) {
+          errors.length = start;
+          break;
+        }
+        const { condition } = plan;
+        if (retry >= plan.retry || (condition && !(typeof condition === "function"
+          ? condition(lastFailure) : matches(String(lastFailure?.message ?? lastFailure), condition)))) break;
+        // Only the errors of the last attempt are of interest.
+        vitest.retry(item.name);
+        errors.length = previous;
+        if (plan.delay) {
+          beginCallback(plan.delay);
+          await new Promise((done) => mocks.timers().host.setTimeout(done, plan.delay));
+        }
+      }
+    }
+    return false;
+  }
+  async function runSuite(s, parents) {
     const failedBefore = report.failed;
     const suiteCleanups = [];
     const chain = parents.concat(s);
@@ -2036,6 +2701,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       .slice()
       .reverse()
       .flatMap((g) => unwind(g.afterEach));
+    const around = chain.some((g) => g.aroundEach) && chain.flatMap((g) => g.aroundEach ?? []);
     try {
       for (const f of s.beforeAll) {
         try {
@@ -2057,40 +2723,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         activeName = item.name.slice(s.name.length);
         activeChain = chain;
         jestAdapter?.begin(item.name, item.fn);
-        vitest?.begin(activeName, chain);
-        let setup = true;
-        let skipped = false;
-        let cleanups;
-        try {
-          if (settings) resetMocks();
-          jestAdapter?.beforeEach();
-          if (before.length)
-            for (const f of before) {
-              const cleanup = await invokeHook(f);
-              if (typeof cleanup === "function") (cleanups ??= []).push(cleanup);
-            }
-          setup = false;
-          const work = invokeTest(item.fn);
-          if (work) await work;
-          vitest?.complete();
-        } catch (e) {
-          if (vitest?.isSkip(e)) skipped = true;
-          else diagnostic(setup ? item.name + " (beforeEach)" : item.name, e);
-        }
-        if (after.length || cleanups)
-          for (const f of cleanups ? after.concat(unwindCleanups(cleanups)) : after) {
-            try {
-              await invokeHook(f);
-            } catch (e) {
-              diagnostic(item.name + " (afterEach)", e);
-            }
-          }
-        if (vitest) {
-          const ending = vitest.end(invoke, (key, error) =>
-            diagnostic(item.name + " (" + key + ")", error),
-          );
-          if (ending) await ending;
-        }
+        const plan = vitest?.plan(item.fn);
+        const skipped = plan && (plan.retry || plan.repeats || plan.fails)
+          ? await attemptAll(plan, item, chain, before, after, around)
+          : await attempt(item, chain, before, after, around);
         if (jestAdapter) {
           try { jestAdapter.end(); }
           catch (e) { diagnostic(item.name, e); }
@@ -2126,7 +2762,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       deno?.reset();
       if (selectedFramework === "deno") void globals.Deno;
       const ready = asyncHooks ? asyncHooks.invoke(load) : load();
-      if (jestSettings && ready) await ready;
+      if ((jestSettings || environment) && ready) await ready;
       const startup = evaluations?.get(0);
       if (startup) await startup;
       deno?.load();
@@ -2149,6 +2785,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         if (testIds) cases = [];
         await mocha.run(current, report, recordCase);
       } else await run(current, []);
+      const teardown = vitest?.teardown((error) => {
+        report.failed++;
+        diagnostic("Fixture cleanup", error);
+      });
+      if (teardown) await teardown;
       if (ava?.hasTests) await ava.run(report, filter, diagnostic, recordCase);
       if (deno?.size) await deno.run(report, recordCase);
       if (node?.runner) await node.runner.run(report, recordCase);
@@ -2217,13 +2858,21 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     return /"failed":[1-9]/.test(text) ? text.replaceAll('"failed":0', '"failed": 0') : text;
   }
   // Configured files also need their own results, failures and adapter state.
+  async function closeDOM() {
+    try {
+      await globalThis.__bloodtest_dom__?.close?.();
+    } catch (error) {
+      report.failed++;
+      diagnostic("DOM teardown", error);
+    }
+  }
   async function runShared(reports) {
     const paths = links[0]["*"];
     let entries;
     Object.defineProperty(state, "report", { get: () => groupReport("[" + reports.join() + "]") });
     try {
       configure();
-      entries = load(0);
+      await enter((value) => { entries = value; });
     } catch (error) {
       entries = paths.map(() => () => { throw error; });
     }
@@ -2257,13 +2906,49 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (reports.length === paths.length - 1) {
         // A leaked interval must not keep the finished group alive.
         beginCallback(0);
+        await closeDOM();
         state.finishTimers();
         execute.fileRejection = state.onTimerError = undefined;
       }
       reports.push(testIds ? reportWithIds() : JSON.stringify(report));
     }
   }
+  async function runHost() {
+    // Vitest sets no limit here. This one only ends a run that hangs.
+    beginCallback(300000);
+    hostReport = report;
+    try {
+      globalThis.console = modules["node:console"] ??= framework("node:console");
+      framework("node:timers");
+      if (host.phase === "setup") {
+        for (const key of keysOf(settings.defines)) globalThis[key] = settings.defines[key];
+        exposeEnv({ ...settings.env });
+      }
+      runHostPhase ??= createHost({
+        builtin: nodeModule,
+        request: configRequest, clone: structuredClone,
+        fileURLToPath: (url) => urlModule().fileURLToPath(url),
+        pathToFileURL: (path) => urlModule().pathToFileURL(path),
+        transfer: createTransfer(),
+        invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
+      });
+      const entry = async () => {
+        const value = load(0, true);
+        await evaluations?.get(0);
+        return value;
+      };
+      report.host = await runHostPhase(host, entry);
+    } catch (error) {
+      report.failed++;
+      report.errors.push(String(error));
+    }
+    // Timers of a finished phase must not keep the run waiting.
+    beginCallback(0);
+    state.finishTimers();
+    state.report = JSON.stringify(report);
+  }
   async function start() {
+    if (host) return runHost();
     if (!links[0]["*"]) {
       await runFile(() => {
         if (settings) configure();
@@ -2298,11 +2983,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           // silently call the built-in expect with a different signature.
           Object.defineProperty(globals, "expect", { get: () => globalThis.expect });
         }
-        const entry = load(0, true);
-        if (selector) entry[selector - 1]();
+        return enter((entry) => { if (selector) entry[selector - 1](); });
       });
       if (settings) {
         beginCallback(0);
+        await closeDOM();
         state.finishTimers();
       } else if (jestSettings?.dom) {
         beginCallback(0);

@@ -71,3 +71,30 @@ func TestViteBundleGlobsAndDiscardedDynamicImports(t *testing.T) {
 		t.Fatal("bundled an active dynamic import")
 	}
 }
+
+// Every Resolve call of esbuild reads all enclosing directories again.
+func TestBundlesShareAliasedImports(t *testing.T) {
+	dir := bundleTestDir(t)
+	target := writeProjectFile(t, dir, "src/index.ts", "export const n = 1")
+	c, _, err := readVitest(writeProjectFile(t, dir, "vite.config.ts", `export default {resolve:{alias:{"@":"`+filepath.Join(dir, "src")+`"}}}`), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vitest.Store(c)
+	resolved.clear()
+	defer func() { vitest.Store(nil); resolved.clear() }()
+	for _, name := range []string{"a.test.ts", "b.test.ts"} {
+		entry := writeProjectFile(t, dir, name, `import {n} from "@"; test("n", () => expect(n).toBe(1))`)
+		if buildBundles([]string{entry})[entry] == nil {
+			t.Fatalf("%s was not bundled", name)
+		}
+	}
+	if len(resolved.values) != 1 {
+		t.Fatalf("%d lookups for one import", len(resolved.values))
+	}
+	for _, get := range resolved.values {
+		if get() != target {
+			t.Fatalf("resolved %q, want %q", get(), target)
+		}
+	}
+}

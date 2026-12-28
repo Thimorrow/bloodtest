@@ -1,6 +1,7 @@
 """Pack the CLI from the checked release archive and exercise an offline install."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -45,6 +46,18 @@ def smoke(directory, packages, version):
             ):
                 sys.exit(f"Unexpected {flag} exit {result.returncode}: {data}")
             print(flag, "exit", result.returncode, data["passed"], "passed", failed, "failed")
+    # The installed CLI has to find its own sharp bridge and the project's addon.
+    project = directory / "sharp project"
+    project.mkdir()
+    (project / "node_modules").symlink_to(ROOT / "node_modules")
+    (project / "image.test.ts").write_text(
+        'import { test, expect } from "bun:test";\nimport sharp from "sharp";\n'
+        'test("png", async () => {\n'
+        '  const image = sharp({create: {width: 2, height: 1, channels: 3, background: "red"}});\n'
+        '  expect([...await sharp(await image.png().toBuffer()).raw().toBuffer()]).toEqual([255, 0, 0, 255, 0, 0]);\n'
+        '});\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLOODTEST_SHARP_")}
+    subprocess.run([cli, "--native", "image.test.ts"], cwd=project, env=env, check=True)
 
 
 def main(archive):
@@ -76,8 +89,8 @@ def main(archive):
                 path = Path(entry.name).relative_to(archive)
                 if not entry.isfile() or ".." in path.parts:
                     continue
-                if path == Path("bloodtest"):
-                    path = Path("bin/bloodtest")
+                if str(path) in ("bloodtest", "bloodtest-sharp.so"):
+                    path = "bin" / path
                 elif str(path) not in ("LICENSE", "THIRD_PARTY.md") and path.parent != Path("licenses"):
                     continue
                 dest = platform / path

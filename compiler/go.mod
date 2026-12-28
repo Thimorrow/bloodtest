@@ -9,5 +9,6 @@ require (
 	github.com/klauspost/compress v1.21.0
 	github.com/tdewolff/parse/v2 v2.8.20
 	github.com/titanous/json5 v1.0.0
-	golang.org/x/sys v0.0.0-20220715151400-c0bba94af5f8
+	golang.org/x/crypto v0.62.0
+	golang.org/x/sys v0.51.0
 )

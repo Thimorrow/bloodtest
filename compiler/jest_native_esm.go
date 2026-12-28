@@ -133,7 +133,8 @@ func (v *jestCalls) interopCall(n js.INode) {
 	}
 	original := jestString(args[0].Value)
 	spec := v.config.alias(original)
-	if isFramework(spec) {
+	// The runtime loads the addon of the sharp package itself.
+	if isFramework(spec) || isSharpLoader(v.importer) && strings.HasSuffix(spec, "/sharp.node") {
 		return
 	}
 	if virtual := v.config.virtualID(v.importer, spec); virtual != "" {

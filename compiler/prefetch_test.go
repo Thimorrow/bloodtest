@@ -39,3 +39,32 @@ func TestPrefetchCompilesGraphAndSeesEdits(t *testing.T) {
 	writeFixture(t, b, `export const n: number = 2`)
 	check()
 }
+
+// Configured Vitest files load import() targets when a test runs them.
+func TestPrefetchLeavesUnusedImportsAlone(t *testing.T) {
+	dir := realPath(t.TempDir())
+	eager, late := filepath.Join(dir, "eager.ts"), filepath.Join(dir, "late.ts")
+	writeFixture(t, eager, "export const eager = 1")
+	writeFixture(t, late, "export const late = 1")
+	previous := vitest.Load()
+	bt_flush()
+	vitest.Store(&vitestConfig{root: dir})
+	t.Cleanup(func() {
+		bt_flush()
+		vitest.Store(previous)
+	})
+	entry := filepath.Join(dir, "app.test.ts")
+	out := transform(entry, `import {eager} from "./eager"; export const load = () => import("./late"); eager`)
+	if !out.ok {
+		t.Fatal(out.info)
+	}
+	ahead.imports(entry, out.info)
+	ahead.jobs.Wait()
+	seen := map[string]bool{}
+	for key := range compiled.values {
+		seen[key.path] = true
+	}
+	if !seen[eager] || seen[late] {
+		t.Fatalf("compiled ahead: %v", seen)
+	}
+}

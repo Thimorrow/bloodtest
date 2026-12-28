@@ -203,7 +203,8 @@ class FakeTimers(unittest.TestCase):
     def test_errors_are_not_silently_ignored(self):
         for body, message in [
             ("vi.runAllTimers()", "vi.useFakeTimers"),
-            ("vi.useFakeTimers({ shouldAdvanceTime: true })", "unsupported"),
+            ("vi.useFakeTimers({ shouldAdvance: true })", "unsupported"),
+            ('vi.useFakeTimers({ toFake: ["Date"], toNotFake: ["Date"] })', "cannot be used together"),
             ('vi.useFakeTimers({ toFake: ["nextTick"] })', "Unsupported"),
             ("vi.useFakeTimers().advanceTimersByTime(-1)", "non-negative"),
             ('await vi.waitFor(() => { throw Error("still waiting") }, 3)', "still waiting"),

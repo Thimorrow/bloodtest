@@ -1,6 +1,6 @@
 // EventEmitter and the helpers it shares with node:stream. Listeners run
 // synchronously. The runtime supplies nextTick for deferred work.
-function createEvents(warn, nextTick, eventTargetListeners) {
+function createEvents(warn, nextTick, eventTargetListeners, inspect) {
   const resolved = Promise.resolve();
   const then = Promise.prototype.then;
   function microtask(fn) {
@@ -9,32 +9,6 @@ function createEvents(warn, nextTick, eventTargetListeners) {
     });
   }
 
-  function inspect(value, depth = 0) {
-    if (typeof value === "string")
-      return (
-        "'" + value.replace(/[\\']/g, "\\$&").replaceAll("\n", "\\n") + "'"
-      );
-    if (typeof value === "bigint") return value + "n";
-    if (Object.is(value, -0)) return "-0";
-    if (typeof value === "function")
-      return `[Function${value.name ? ": " + value.name : " (anonymous)"}]`;
-    if (value === null || typeof value !== "object") return String(value);
-    if (value instanceof Error) return String(value);
-    const array = Array.isArray(value);
-    if (depth > 2) return array ? "[Array]" : "[Object]";
-    const items = Object.keys(value).map((key) => {
-      const text = inspect(value[key], depth + 1);
-      if (array) return text;
-      return (
-        (/^[A-Za-z_$][\w$]*$/.test(key) ? key : inspect(key)) + ": " + text
-      );
-    });
-    const name = value.constructor?.name;
-    const prefix = array || !name || name === "Object" ? "" : name + " ";
-    if (!items.length) return prefix + (array ? "[]" : "{}");
-    const body = items.join(", ");
-    return prefix + (array ? `[ ${body} ]` : `{ ${body} }`);
-  }
   function received(value) {
     if (value == null) return "Received " + value;
     if (typeof value === "function") return "Received function " + value.name;

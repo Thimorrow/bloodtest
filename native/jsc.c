@@ -5,6 +5,10 @@
 #include "../build/runtime.h"
 #include <JavaScriptCore/JavaScript.h>
 #include <dlfcn.h>
+#include <limits.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,43 +28,14 @@ extern void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef,
                                                          JSObjectRef,
                                                          JSValueRef *);
 
-typedef struct {
-  pthread_t thread;
-  void (*fn)(void *);
-  void *arg;
-} *OsThread;
-static void *enter_os_thread(void *opaque) {
-  OsThread t = opaque;
-  t->fn(t->arg);
-  return NULL;
-}
-static OsThread start_os_thread(void (*fn)(void *), void *arg) {
-  OsThread t = malloc(sizeof *t);
-  if (!t)
-    abort();
-  t->fn = fn;
-  t->arg = arg;
-  pthread_attr_t attr;
-  if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, 8 << 20))
-    abort();
-#ifdef __APPLE__
-  pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
-#endif
-  if (pthread_create(&t->thread, &attr, enter_os_thread, t))
-    abort();
-  pthread_attr_destroy(&attr);
-  return t;
-}
-static void wait_os_thread(OsThread t) {
-  if (pthread_join(t->thread, NULL))
-    abort();
-  free(t);
-}
-
 // Persistent C-only thread pool for JavaScriptCore. JSC can suspend and scan
 // VM threads between runs, while Blood workers enter Go and switch stacks.
 // Keeping these threads alive avoids per-file pthread_create and 8 MiB stack
 // allocation overhead while guaranteeing they never enter Go.
+//
+// Go calls made by a running test use a second pool. A VM can boot on one
+// thread and run on another, and stays registered with both. If its collector
+// scanned a thread that is on a goroutine stack, JSC would abort the process.
 typedef struct TaskNode {
   void (*fn)(void *);
   void *arg;
@@ -70,24 +45,29 @@ typedef struct TaskNode {
   struct TaskNode *next;
 } *Task;
 
-static pthread_mutex_t vm_pool_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t vm_pool_cv = PTHREAD_COND_INITIALIZER;
-static Task vm_pool_head, vm_pool_tail;
-static size_t vm_pool_idle;
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  Task head, tail;
+  size_t idle;
+} Pool;
 
-static void *vm_pool_worker(void *opaque) {
-  (void)opaque;
+static Pool vm_pool = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0};
+static Pool go_pool = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0};
+
+static void *pool_worker(void *opaque) {
+  Pool *pool = opaque;
   for (;;) {
-    pthread_mutex_lock(&vm_pool_mu);
-    vm_pool_idle++;
-    while (!vm_pool_head)
-      pthread_cond_wait(&vm_pool_cv, &vm_pool_mu);
-    vm_pool_idle--;
-    Task task = vm_pool_head;
-    vm_pool_head = task->next;
-    if (!vm_pool_head)
-      vm_pool_tail = NULL;
-    pthread_mutex_unlock(&vm_pool_mu);
+    pthread_mutex_lock(&pool->mu);
+    pool->idle++;
+    while (!pool->head)
+      pthread_cond_wait(&pool->cv, &pool->mu);
+    pool->idle--;
+    Task task = pool->head;
+    pool->head = task->next;
+    if (!pool->head)
+      pool->tail = NULL;
+    pthread_mutex_unlock(&pool->mu);
 
     task->fn(task->arg);
 
@@ -99,19 +79,19 @@ static void *vm_pool_worker(void *opaque) {
   return NULL;
 }
 
-static void submit_vm_task(Task task) {
+static void submit_task(Pool *pool, Task task) {
   task->done = false;
   task->next = NULL;
-  pthread_mutex_lock(&vm_pool_mu);
-  if (vm_pool_tail)
-    vm_pool_tail->next = task;
+  pthread_mutex_lock(&pool->mu);
+  if (pool->tail)
+    pool->tail->next = task;
   else
-    vm_pool_head = task;
-  vm_pool_tail = task;
-  bool need_thread = (vm_pool_idle == 0);
+    pool->head = task;
+  pool->tail = task;
+  bool need_thread = (pool->idle == 0);
   if (!need_thread)
-    pthread_cond_signal(&vm_pool_cv);
-  pthread_mutex_unlock(&vm_pool_mu);
+    pthread_cond_signal(&pool->cv);
+  pthread_mutex_unlock(&pool->mu);
 
   if (need_thread) {
     // The macOS default of 512 KB is too small for deeply recursive tests.
@@ -123,13 +103,13 @@ static void submit_vm_task(Task task) {
 #ifdef __APPLE__
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
 #endif
-    if (pthread_create(&thread, &attr, vm_pool_worker, NULL))
+    if (pthread_create(&thread, &attr, pool_worker, pool))
       abort();
     pthread_attr_destroy(&attr);
   }
 }
 
-static Task start_task(void (*fn)(void *), void *arg) {
+static Task start_on(Pool *pool, void (*fn)(void *), void *arg) {
   Task task = malloc(sizeof *task);
   if (!task)
     abort();
@@ -137,9 +117,11 @@ static Task start_task(void (*fn)(void *), void *arg) {
   task->arg = arg;
   pthread_mutex_init(&task->mu, NULL);
   pthread_cond_init(&task->cv, NULL);
-  submit_vm_task(task);
+  submit_task(pool, task);
   return task;
 }
+
+static Task start_task(void (*fn)(void *), void *arg) { return start_on(&vm_pool, fn, arg); }
 
 static void wait_task(Task task) {
   pthread_mutex_lock(&task->mu);
@@ -151,13 +133,13 @@ static void wait_task(Task task) {
   free(task);
 }
 
-static void on_vm_thread(void (*fn)(void *), void *arg) {
+static void on_pool(Pool *pool, void (*fn)(void *), void *arg) {
   struct TaskNode task;
   task.fn = fn;
   task.arg = arg;
   pthread_mutex_init(&task.mu, NULL);
   pthread_cond_init(&task.cv, NULL);
-  submit_vm_task(&task);
+  submit_task(pool, &task);
   pthread_mutex_lock(&task.mu);
   while (!task.done)
     pthread_cond_wait(&task.cv, &task.mu);
@@ -166,38 +148,46 @@ static void on_vm_thread(void (*fn)(void *), void *arg) {
   pthread_mutex_destroy(&task.mu);
 }
 
+static void on_vm_thread(void (*fn)(void *), void *arg) { on_pool(&vm_pool, fn, arg); }
+static void on_go_thread(void (*fn)(void *), void *arg) { on_pool(&go_pool, fn, arg); }
+
 #include "node.h"
 #include "fs.h"
 #include "binary.h"
 
+// Compiled text is immutable. Every file that imports a module refers to one
+// host string, while its factory and its instances belong to a single context.
 typedef struct {
-  char *path, *source, *error;
-  size_t len;
-  bool track, bun;
-} Deferred;
+  size_t refs;
+  pthread_mutex_t mu; // Guards lowered.
+  JSStringRef source, lowered;
+} SharedSource;
 
 typedef struct {
+  SharedSource *shared; // Owner of source, or NULL after a private rewrite.
   JSStringRef source, url, lowered, bun_linked;
   JSObjectRef factory;
   int async_hooks;
   bool has_async, bun_modules, has_exports;
-  Deferred *pending;
 } Module;
 
 // A Blood job exclusively owns one VM for the duration of a batch.
 typedef struct {
   Task starting;
+  struct Run *active; // Between bt_run and the end of the script.
   JSGlobalContextRef ctx;
   JSObjectRef run, factories;
   JSValueRef links;
-  Module *modules;
-  size_t count, capacity, deferred;
+  Module *modules, *previous; // The previous graph lends its unchanged modules.
+  size_t count, capacity, previous_count;
+  bool open; // import() can still load modules that nobody has looked at.
   int async_hooks;
   bool bun_modules;
   int bundled;
   int selector;
   int pooled;
   double callback_deadline;
+  size_t loaded; // Characters of separate modules in this realm.
   JSObjectRef *rejections;
   size_t rejection_count, rejection_capacity;
   bool judging;
@@ -404,6 +394,8 @@ static void set_options(void) {
   // Strict code would otherwise drop the caller of every returned call from
   // stack traces, and endless recursion would never overflow. Node keeps both.
   setenv("JSC_useTailCalls", "0", 1);
+  // Node exposes it. The heap still reserves nothing until a buffer is made.
+  setenv("JSC_useSharedArrayBuffer", "1", 0);
   // The default for embedders collects garbage from the first megabyte on.
   setenv("JSC_smallHeapSize", "67108864", 0);
   long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -481,16 +473,36 @@ uintptr_t bt_create(void) {
   return (uintptr_t)new_file();
 }
 
-static void discard_pending(Deferred *p) {
-  free(p->source);
-  free(p->path);
-  free(p->error);
-  free(p);
+uintptr_t bt_prepare_source(const char *code);
+uintptr_t bt_share_source(const char *code) {
+  SharedSource *s = calloc(1, sizeof *s);
+  if (!s)
+    abort();
+  s->refs = 1;
+  pthread_mutex_init(&s->mu, NULL);
+  s->source = (JSStringRef)bt_prepare_source(code);
+  return (uintptr_t)s;
+}
+
+void bt_drop_source(uintptr_t shared) {
+  SharedSource *s = (SharedSource *)shared;
+  if (!s || __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL))
+    return;
+  JSStringRelease(s->source);
+  if (s->lowered)
+    JSStringRelease(s->lowered);
+  pthread_mutex_destroy(&s->mu);
+  free(s);
+}
+
+static void share_module(Module *m, uintptr_t shared) {
+  m->shared = (SharedSource *)shared;
+  __atomic_add_fetch(&m->shared->refs, 1, __ATOMIC_RELAXED);
+  m->source = JSStringRetain(m->shared->source);
 }
 
 static void discard(Module *m) {
-  if (m->pending)
-    discard_pending(m->pending);
+  bt_drop_source((uintptr_t)m->shared);
   if (m->source)
     JSStringRelease(m->source);
   if (m->lowered)
@@ -502,7 +514,17 @@ static void discard(Module *m) {
   *m = (Module){0};
 }
 
+static void drop_previous(File *f) {
+  for (size_t i = 0; i < f->previous_count; i++)
+    discard(&f->previous[i]);
+  free(f->previous);
+  f->previous = NULL;
+  f->previous_count = 0;
+}
+
 void bt_trim(File *f, size_t count) {
+  if (!count)
+    drop_previous(f);
   if (count >= f->count) {
     if (!count)
       reset(f);
@@ -569,6 +591,120 @@ static void install(File *f, size_t slot, const char *path, JSStringRef source) 
       (Module){.source = source, .url = JSStringCreateWithUTF8CString(path)};
 }
 
+// Start a new graph. bt_reuse takes over what has not changed.
+void bt_renew(File *f) {
+  drop_previous(f);
+  f->previous = f->modules;
+  f->previous_count = f->count;
+  f->modules = NULL;
+  f->count = f->capacity = 0;
+  f->open = false;
+}
+
+// A slot without a source. Its module is compiled when something needs it.
+void bt_reserve(File *f, size_t slot, const char *path, size_t n) {
+  if (slot != f->count)
+    abort();
+  char *s = strndup(path, n);
+  if (!s)
+    abort();
+  install(f, slot, s, NULL);
+  free(s);
+}
+
+void bt_reuse(File *f, size_t slot, size_t old) {
+  if (slot >= f->count || old >= f->previous_count)
+    abort();
+  discard(&f->modules[slot]);
+  f->modules[slot] = f->previous[old];
+  f->previous[old] = (Module){0};
+  // The table of factories protects each function under its own slot.
+  if (slot != old)
+    f->modules[slot].factory = NULL;
+}
+
+void bt_open(File *f) { f->open = true; }
+
+// The files of a single run load many of the same modules. Remember each one
+// with its links, so that only the first file has to read and resolve them.
+typedef struct Known {
+  struct Known *next;
+  char *path, *links;
+  Module module;
+} Known;
+static Known *known_modules[4096];
+static pthread_rwlock_t known_mu = PTHREAD_RWLOCK_INITIALIZER;
+
+static Known **find_known(const char *path, size_t n) {
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < n; i++)
+    hash = (hash ^ (unsigned char)path[i]) * 16777619u;
+  Known **at = &known_modules[(hash ^ hash >> 16) % 4096];
+  while (*at && (strlen((*at)->path) != n || memcmp((*at)->path, path, n)))
+    at = &(*at)->next;
+  return at;
+}
+
+static Module share_known(const Module *m) {
+  Module copy = {.async_hooks = m->async_hooks, .has_async = m->has_async,
+                 .bun_modules = m->bun_modules, .has_exports = m->has_exports};
+  share_module(&copy, (uintptr_t)m->shared);
+  copy.url = JSStringRetain(m->url);
+  return copy;
+}
+
+void bt_remember(File *f, size_t slot, const char *path, size_t n,
+                 const char *links, size_t len) {
+  if (slot >= f->count || !f->modules[slot].shared || !len || memchr(links, 0, len))
+    return;
+  pthread_rwlock_wrlock(&known_mu);
+  Known **at = find_known(path, n);
+  if (!*at) {
+    Known *k = calloc(1, sizeof *k);
+    if (!k || !(k->path = strndup(path, n)) || !(k->links = strndup(links, len)))
+      abort();
+    k->module = share_known(&f->modules[slot]);
+    *at = k;
+  }
+  pthread_rwlock_unlock(&known_mu);
+}
+
+// Load a remembered module and return its links, or 0.
+int64_t bt_recall(File *f, size_t slot, const char *path, size_t n) {
+  if (slot >= f->count)
+    return 0;
+  int64_t length = 0;
+  pthread_rwlock_rdlock(&known_mu);
+  Known *k = *find_known(path, n);
+  if (k) {
+    discard(&f->modules[slot]);
+    f->modules[slot] = share_known(&k->module);
+    free(f->text);
+    f->text = strdup(k->links);
+    if (!f->text)
+      abort();
+    length = (int64_t)strlen(f->text);
+  }
+  pthread_rwlock_unlock(&known_mu);
+  return length;
+}
+
+// The compiler calls this whenever it drops its own results.
+void bt_forget(void) {
+  pthread_rwlock_wrlock(&known_mu);
+  for (size_t i = 0; i < 4096; i++) {
+    for (Known *k = known_modules[i], *next; k; k = next) {
+      next = k->next;
+      discard(&k->module);
+      free(k->path);
+      free(k->links);
+      free(k);
+    }
+    known_modules[i] = NULL;
+  }
+  pthread_rwlock_unlock(&known_mu);
+}
+
 void bt_begin(File *f) {
   if (!f->starting && !f->ctx)
     f->starting = start_task(boot, f);
@@ -615,83 +751,65 @@ int64_t bt_bundle(File *f, const char *path, size_t n) {
   return f->bundled ? compiled : -1;
 }
 
-// Only delay leaf modules. Nested imports must be discovered by Blood, and
-// any computed compiler inputs must be tracked by the normal graph walker.
-// A conservative false positive here costs just the usual eager transform.
-static bool defer_leaf(File *f, size_t slot, char *path, char *src, size_t len) {
-  const char *ext = strrchr(path, '.');
-  if (slot != f->count || !ext || !len || strstr(path, ".svelte.") ||
-      (strcmp(ext, ".js") && strcmp(ext, ".ts") && strcmp(ext, ".mjs") &&
-       strcmp(ext, ".mts") && strcmp(ext, ".cjs") && strcmp(ext, ".cts")) ||
-      memchr(src, 0, len))
-    return false;
-  char *copy = strndup(src, len);
-  if (!copy)
+// Whether a module certainly has no imports or other compiler inputs, so its
+// compilation can wait. A wrong "no" costs just the usual eager transform.
+int32_t bt_leaf(const char *path, size_t n, const char *src, size_t len) {
+  char *name = strndup(path, n), *copy = strndup(src, len);
+  if (!name || !copy)
     abort();
+  const char *ext = strrchr(name, '.');
   // An escaped identifier could be require. Skip JSX entirely, since its
   // runtime imports may not occur in the spelling of the source.
-  if (strstr(copy, "import") || strstr(copy, "require") ||
-      strstr(copy, "from") || strchr(copy, '\\')) {
-    free(copy);
-    return false;
-  }
-  Deferred *p = calloc(1, sizeof *p);
-  if (!p)
-    abort();
-  p->path = path;
-  p->source = copy;
-  p->len = len;
-  install(f, slot, path, NULL);
-  f->modules[slot].pending = p;
-  ++f->deferred;
-  return true;
+  bool leaf = ext && len && !strstr(name, ".svelte.") &&
+              (!strcmp(ext, ".js") || !strcmp(ext, ".ts") || !strcmp(ext, ".mjs") ||
+               !strcmp(ext, ".mts") || !strcmp(ext, ".cjs") || !strcmp(ext, ".cts")) &&
+              strlen(copy) == len && !strstr(copy, "import") &&
+              !strstr(copy, "require") && !strstr(copy, "from") && !strchr(copy, '\\');
+  free(name);
+  free(copy);
+  return leaf;
 }
 
-uint64_t bt_deferred(File *f) { return f->deferred; }
-
 // Positive byte count for the JSON import list, negative for diagnostics.
+// The kind is 0 for an edited module, 1 for a new one and 2 for finished code.
 int64_t bt_build(File *f, size_t slot, const char *path, size_t n, char *src,
-                 size_t len, uint32_t lazy) {
-  if (len > INT32_MAX || slot > f->count)
+                 size_t len, uint32_t kind) {
+  if (len > INT32_MAX || slot >= f->count)
     return error(f, "Invalid module size or slot");
   free(f->text);
   f->text = NULL;
   char *s = strndup(path, n);
-  if (lazy && defer_leaf(f, slot, s, src, len)) {
-    f->text = strdup("[]");
-    if (!f->text)
+  // Blood supplies the code of a module that cannot be linked. It only throws.
+  if (kind == 2) {
+    char *code = strndup(src, len);
+    if (!code)
       abort();
+    install(f, slot, s, (JSStringRef)bt_prepare_source(code));
+    free(code);
+    free(s);
+    f->text = strdup("[]");
     return 2;
   }
-  int async_hooks = 0, bun_modules = 0;
-  char *code = bt_compile(s, len ? src : "", (int)len, slot == f->count,
-                          &f->text, &async_hooks, &bun_modules);
-  if (!code) {
+  int async_hooks = 0, bun_modules = 0, has_async = 0, has_exports = 0;
+  uintptr_t shared = bt_compile(s, len ? src : "", (int)len, kind == 1,
+                                &f->text, &async_hooks, &bun_modules,
+                                &has_async, &has_exports);
+  if (!shared) {
     free(s);
     return -(int64_t)strlen(f->text);
   }
-  install(f, slot, s, (JSStringRef)bt_prepare_source(code));
-  f->modules[slot].async_hooks = async_hooks;
-  f->modules[slot].has_async = strstr(code, "async") != NULL;
-  f->modules[slot].bun_modules = bun_modules;
-  f->modules[slot].has_exports = strstr(code, "__export") || strstr(code, "__toESM");
-  free(code);
+  install(f, slot, s, NULL);
+  Module *m = &f->modules[slot];
+  share_module(m, shared);
+  m->async_hooks = async_hooks;
+  m->has_async = has_async;
+  m->bun_modules = bun_modules;
+  m->has_exports = has_exports;
   free(s);
   return (int64_t)strlen(f->text);
 }
 
-// When a later static edge also names a deferred leaf, inspect it before
-// linking. bt_build copies both inputs before replacing the old slot.
-int64_t bt_materialize(File *f, size_t slot) {
-  if (slot >= f->count || !f->modules[slot].pending)
-    return 0;
-  Deferred *p = f->modules[slot].pending;
-  --f->deferred;
-  return bt_build(f, slot, p->path, strlen(p->path), p->source, p->len, 0);
-}
-
 // Blood calls this only for parents of a statically imported async module.
-// A deferred source is a leaf and has no import list to link.
 int64_t bt_await_imports(File *f, size_t slot, const char *names, size_t n) {
   if (slot >= f->count || n > INT32_MAX)
     return error(f, "Invalid async module slot");
@@ -709,6 +827,8 @@ int64_t bt_await_imports(File *f, size_t slot, const char *names, size_t n) {
   if (!code)
     return -(int64_t)strlen(f->text);
   JSStringRelease(m->source);
+  bt_drop_source((uintptr_t)m->shared);
+  m->shared = NULL;
   m->source = (JSStringRef)bt_prepare_source(code);
   if (m->lowered)
     JSStringRelease(m->lowered);
@@ -851,47 +971,107 @@ char *bt_svelte(const char *script, size_t *length, int *failed) {
   return call.text;
 }
 
-// The optional bridge exports the Node-API symbols used by one trusted
-// addon. Both paths come only from the launching host, never from JS or
-// project configuration. Keep both libraries resident for JSC finalizers.
+// The bridge ships next to the executable and exports the Node-API symbols
+// used by one trusted addon. Load it when a test first imports sharp, so
+// Bloodtest starts without it. Only the launching host can override the paths
+// (the VM has its own process.env). Libraries stay loaded for JSC finalizers.
 typedef JSValueRef (*SharpInit)(JSContextRef, const char *, JSValueRef *);
 static pthread_once_t sharp_once = PTHREAD_ONCE_INIT;
 static SharpInit sharp_init;
-static const char *sharp_addon;
 static char *sharp_failure;
 
-static void load_sharp_bridge(void) {
-  const char *bridge = getenv("BLOODTEST_SHARP_BRIDGE");
-  const char *addon = getenv("BLOODTEST_SHARP_ADDON");
-  if (!bridge || !addon || bridge[0] != '/' || addon[0] != '/') {
-    sharp_failure = strdup("Both sharp paths must be absolute");
-    return;
-  }
+static char *sharp_bridge_path(void) {
+  const char *override = getenv("BLOODTEST_SHARP_BRIDGE");
+  if (override && *override)
+    return strdup(override);
 #ifdef __APPLE__
-  const char *filename = "sharp-darwin-arm64-0.35.5.node";
+  char name[PATH_MAX];
+  uint32_t size = sizeof name;
+  char *exe = _NSGetExecutablePath(name, &size) ? NULL : realpath(name, NULL);
 #else
-  const char *filename = "sharp-linux-x64-0.35.5.node";
+  char *exe = realpath("/proc/self/exe", NULL);
 #endif
-  if (strcmp(strrchr(addon, '/') + 1, filename)) {
-    sharp_failure = strdup("Expected the platform binary for sharp 0.35.5");
-    return;
-  }
-  void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
-  if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
-  if (sharp_init) {
-    sharp_addon = strdup(addon);
-  } else {
-    const char *reason = dlerror();
-    sharp_failure = strdup(reason ? reason : "Invalid sharp bridge");
-  }
+  if (!exe)
+    return NULL;
+  static const char file[] = "bloodtest-sharp.so";
+  size_t dir = (size_t)(strrchr(exe, '/') + 1 - exe);
+  char *path = malloc(dir + sizeof file);
+  if (!path)
+    abort();
+  memcpy(path, exe, dir);
+  memcpy(path + dir, file, sizeof file);
+  free(exe);
+  return path;
 }
 
+static void load_sharp_bridge(void) {
+  char *bridge = sharp_bridge_path();
+  const char *reason = NULL;
+  if (!bridge) {
+    reason = "The running executable was moved or replaced";
+  } else if (bridge[0] != '/') {
+    reason = "The sharp bridge path must be absolute";
+  } else {
+    void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
+    if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
+    if (!sharp_init) reason = dlerror();
+  }
+  if (!sharp_init) {
+    static const char format[] = "Cannot load Bloodtest's sharp bridge. Reinstall "
+                                 "bloodtest, or run make in a source checkout: %s";
+    if (!reason) reason = "Invalid sharp bridge";
+    size_t size = sizeof format + strlen(reason);
+    sharp_failure = malloc(size);
+    if (!sharp_failure)
+      abort();
+    snprintf(sharp_failure, size, format, reason);
+  }
+  free(bridge);
+}
+
+static bool sharp_file(const char *name, const char *platform) {
+  size_t prefix = strlen(platform);
+  if (strncmp(name, platform, prefix))
+    return false;
+  for (size_t i = 0; i < sizeof bt_sharp_versions / sizeof *bt_sharp_versions; i++) {
+    size_t length = strlen(bt_sharp_versions[i]);
+    if (!strncmp(name + prefix, bt_sharp_versions[i], length) &&
+        !strcmp(name + prefix + length, ".node"))
+      return true;
+  }
+  return false;
+}
+
+// Returns undefined without a path, unless the host selected an addon.
 static JSValueRef sharp_binding(JSContextRef ctx, JSObjectRef fn,
                                 JSObjectRef self, size_t argc,
                                 const JSValueRef args[], JSValueRef *error) {
-  pthread_once(&sharp_once, load_sharp_bridge);
-  if (sharp_init) return sharp_init(ctx, sharp_addon, error);
-  JSValueRef message = text_value(ctx, sharp_failure);
+#ifdef __APPLE__
+  static const char platform[] = "/sharp-darwin-arm64-";
+#else
+  static const char platform[] = "/sharp-linux-x64-";
+#endif
+  const char *override = getenv("BLOODTEST_SHARP_ADDON");
+  if (!argc && !(override && *override))
+    return JSValueMakeUndefined(ctx);
+  char *addon = argc ? argument(ctx, args[0]) : strdup(override);
+  const char *failure = NULL, *name = addon ? strrchr(addon, '/') : NULL;
+  JSValueRef binding = NULL;
+  if (!addon || addon[0] != '/')
+    failure = "The sharp addon path must be absolute";
+  else if (!sharp_file(name, platform))
+    failure = bt_sharp_expected;
+  else {
+    pthread_once(&sharp_once, load_sharp_bridge);
+    if (sharp_init)
+      binding = sharp_init(ctx, addon, error);
+    else
+      failure = sharp_failure;
+  }
+  free(addon);
+  if (!failure)
+    return binding;
+  JSValueRef message = text_value(ctx, failure);
   *error = JSObjectMakeError(ctx, 1, &message, NULL);
   return JSValueMakeUndefined(ctx);
 }
@@ -916,9 +1096,7 @@ static void bootstrap(File *f, JSContextGroupRef group) {
           JSObjectMakeFunctionWithCallback(ctx, NULL, binary_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, heap_call),
           JSObjectMakeFunctionWithCallback(ctx, NULL, begin_callback),
-          getenv("BLOODTEST_SHARP_BRIDGE")
-              ? JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding)
-              : JSValueMakeUndefined(ctx),
+          JSObjectMakeFunctionWithCallback(ctx, NULL, sharp_binding),
           JSObjectMakeFunctionWithCallback(ctx, NULL, realm_call)};
       _Static_assert(sizeof host / sizeof *host == sizeof s_host_args / sizeof *s_host_args,
                      "Host argument count must match the runtime bootstrap");
@@ -983,23 +1161,6 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
   }
 }
 
-static bool lower_module(Module *m, bool track, bool bun, char **error);
-
-// Run Go on its own stack. This worker never enters a JS context, and
-// the caller joins it before using the newly installed source.
-static void compile_deferred(void *opaque) {
-  Module *m = opaque;
-  Deferred *p = m->pending;
-  char *code = bt_compile_leaf(p->path, p->source, (int)p->len, &p->error);
-  if (!code)
-    return;
-  m->source = (JSStringRef)bt_prepare_source(code);
-  m->has_async = strstr(code, "async") != NULL;
-  m->has_exports = strstr(code, "__export") || strstr(code, "__toESM");
-  lower_module(m, p->track, p->bun, &p->error);
-  free(code);
-}
-
 // Factories live only in their file's realm. A module that is never imported
 // at run time (a lazy import or a mock) needs no JavaScriptCore compilation.
 // The compiler thread still validates source and owns all Go calls.
@@ -1007,21 +1168,10 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
   Module *m = &f->modules[index];
   if (m->factory)
     return m->factory;
-  if (m->pending) {
-    Deferred *p = m->pending;
-    if (!p->error) {
-      p->track = f->async_hooks;
-      p->bun = f->bun_modules;
-      wait_os_thread(start_os_thread(compile_deferred, m));
-      --f->deferred;
-    }
-    if (p->error) {
-      JSValueRef reason = text_value(f->ctx, p->error);
-      *err = JSObjectMakeError(f->ctx, 1, &reason, NULL);
-      return NULL;
-    }
-    discard_pending(p);
-    m->pending = NULL;
+  if (!m->source) {
+    JSValueRef reason = text_value(f->ctx, "The module has not been compiled");
+    *err = JSObjectMakeError(f->ctx, 1, &reason, NULL);
+    return NULL;
   }
   JSStringRef code = f->bun_modules && m->bun_linked ? m->bun_linked : m->source;
   if (f->async_hooks && m->lowered)
@@ -1036,6 +1186,8 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
   if (*err)
     return NULL;
   m->factory = fn;
+  if (!f->bundled) // A VM shares the code of a bundle between its realms.
+    f->loaded += JSStringGetLength(code);
   return fn;
 }
 
@@ -1055,33 +1207,126 @@ static JSValueRef requested_factory(JSContextRef ctx, JSObjectRef fn,
 
 typedef struct {
   char *importer, *name, *path;
+  int esm;
 } ResolveCall;
 
 static void resolve_worker(void *arg) {
   ResolveCall *call = arg;
-  call->path = bt_require_resolve(call->importer, call->name);
+  call->path = bt_require_resolve(call->importer, call->name, call->esm);
 }
 
+// (importer, name, esm) resolves a require() or import request. The importer is
+// a slot or a path.
+// (slot) returns its path and (path) returns its slot.
 static JSValueRef resolve_module(JSContextRef ctx, JSObjectRef fn,
                                  JSObjectRef self, size_t argc,
                                  const JSValueRef args[], JSValueRef *err) {
   File *f = running_file;
-  if (!f || argc != 2 || !JSValueIsNumber(ctx, args[0]))
+  if (!f || !argc || argc > 3)
     return JSValueMakeUndefined(ctx);
-  double index = JSValueToNumber(ctx, args[0], err);
-  if (!(index >= 0 && index < f->count && index <= UINT32_MAX) ||
-      index != (unsigned)index)
+  JSValueRef importer = args[0];
+  if (JSValueIsNumber(ctx, args[0])) {
+    double index = JSValueToNumber(ctx, args[0], err);
+    if (!(index >= 0 && index < f->count && index <= UINT32_MAX) ||
+        index != (unsigned)index)
+      return JSValueMakeUndefined(ctx);
+    importer = JSValueMakeString(ctx, f->modules[(size_t)index].url);
+    if (argc == 1)
+      return importer;
+  } else if (!JSValueIsString(ctx, args[0]))
     return JSValueMakeUndefined(ctx);
-  JSStringRef url = f->modules[(size_t)index].url;
-  ResolveCall call = {.importer = argument(ctx, JSValueMakeString(ctx, url)),
-                      .name = argument(ctx, args[1])};
+  if (argc == 1) {
+    JSStringRef path = JSValueToStringCopy(ctx, args[0], err);
+    size_t slot = 0;
+    while (path && slot < f->count && !JSStringIsEqual(path, f->modules[slot].url))
+      slot++;
+    if (path)
+      JSStringRelease(path);
+    return slot < f->count ? JSValueMakeNumber(ctx, (double)slot)
+                           : JSValueMakeUndefined(ctx);
+  }
+  ResolveCall call = {.importer = argument(ctx, importer),
+                      .name = argument(ctx, args[1]),
+                      .esm = argc == 3 && JSValueToBoolean(ctx, args[2])};
   if (call.importer && call.name)
-    on_vm_thread(resolve_worker, &call);
+    on_go_thread(resolve_worker, &call);
   JSValueRef result = call.path ? text_value(ctx, call.path) : JSValueMakeUndefined(ctx);
   free(call.importer);
   free(call.name);
   free(call.path);
   return result;
+}
+
+// A running configuration asks the compiler for environment files and the
+// location of packages. Go must not run on a thread that JSC scans.
+typedef struct {
+  char *request, *reply;
+} ConfigCall;
+
+static void config_worker(void *arg) {
+  ConfigCall *call = arg;
+  call->reply = bt_config_request(call->request);
+}
+
+static JSValueRef config_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                              size_t argc, const JSValueRef args[], JSValueRef *err) {
+  ConfigCall call = {.request = argc == 1 ? argument(ctx, args[0]) : NULL};
+  if (call.request)
+    on_go_thread(config_worker, &call);
+  JSValueRef result = call.reply ? text_value(ctx, call.reply) : JSValueMakeUndefined(ctx);
+  free(call.request);
+  free(call.reply);
+  return result;
+}
+
+// KEEP leaves teardown to the caller, either a standby refill or process exit.
+enum { FRESH, HOT, BATCH, KEEP };
+
+// The tests of a file run on a VM thread. import() can need modules that are
+// not linked yet. The VM thread then waits here while the Blood worker that
+// started it continues the graph, so it never enters Go itself.
+typedef struct Run {
+  File *file;
+  uint32_t mode;
+  const char *filter, *links;
+  size_t filter_len, links_len;
+  int64_t result;
+  Task task;
+  pthread_mutex_t mu; // Guards the fields below.
+  pthread_cond_t cv;
+  char *request;
+  const char *reply;
+  size_t reply_len;
+  bool linker; // Somebody can answer a request.
+  bool finished;
+} Run;
+
+// (slot) loads the module behind a reserved slot and (path) finds the slot of a
+// file. The result has the new rows of the dependency table.
+static JSValueRef expand_graph(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
+                               size_t argc, const JSValueRef args[], JSValueRef *err) {
+  File *f = running_file;
+  Run *run = f ? f->active : NULL;
+  char *request = argc == 1 ? argument(ctx, args[0]) : NULL;
+  if (!run || !run->linker || !request) {
+    free(request);
+    return JSValueMakeUndefined(ctx);
+  }
+  double start = elapsed_ms();
+  pthread_mutex_lock(&run->mu);
+  run->reply = NULL;
+  run->request = request;
+  pthread_cond_broadcast(&run->cv);
+  while (!run->reply)
+    pthread_cond_wait(&run->cv, &run->mu);
+  JSStringRef text = string(run->reply, run->reply_len);
+  pthread_mutex_unlock(&run->mu);
+  // The compiler has never counted against the limit of a test.
+  if (f->callback_deadline)
+    f->callback_deadline += elapsed_ms() - start;
+  JSValueRef rows = JSValueMakeFromJSONString(ctx, text);
+  JSStringRelease(text);
+  return rows ? rows : JSValueMakeUndefined(ctx);
 }
 
 static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
@@ -1090,7 +1335,9 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   JSGlobalContextRef ctx = f->ctx;
   if (!f->run)
     return error(f, "Could not initialize JavaScriptCore");
-  bool lazy = f->deferred || f->count >= 16;
+  bool lazy = f->count >= 16;
+  for (size_t i = 0; i < f->count && !lazy; i++)
+    lazy = !f->modules[i].source;
   if (!lazy)
     for (size_t i = 0; i < f->count; ++i)
       if (!make_factory(f, i, &err))
@@ -1127,7 +1374,9 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
                        JSValueMakeNumber(ctx, f->selector),
                        JSValueMakeBoolean(ctx, f->async_hooks),
                        JSValueMakeString(ctx, f->modules[0].url), paths,
-                       JSObjectMakeFunctionWithCallback(ctx, NULL, resolve_module)};
+                       JSObjectMakeFunctionWithCallback(ctx, NULL, resolve_module),
+                       JSObjectMakeFunctionWithCallback(ctx, NULL, config_call),
+                       JSObjectMakeFunctionWithCallback(ctx, NULL, expand_graph)};
   JSStringRelease(name);
   rejected = 0;
   JSValueRef state = JSObjectCallAsFunction(ctx, f->run, NULL,
@@ -1150,16 +1399,6 @@ static int64_t invoke(File *f, const char *filter, size_t n, const char *links,
   return result(f, report, 0);
 }
 
-// KEEP leaves teardown to the caller, either a standby refill or process exit.
-enum { FRESH, HOT, BATCH, KEEP };
-typedef struct {
-  File *file;
-  uint32_t mode;
-  const char *filter, *links;
-  size_t filter_len, links_len;
-  int64_t result;
-} Run;
-
 // Isolated scripts can reuse a VM, but must have fresh globals,
 // prototypes, module tables and test APIs. Only one context
 // may use a group at a time: its watchdog and promise queue are VM-wide.
@@ -1167,7 +1406,10 @@ typedef struct {
   bool busy;
   JSContextGroupRef group;
   unsigned uses;
+  size_t loaded;
 } Worker;
+// Enough for many small files, but only a few with a large application.
+#define MAX_LOADED (16u << 20)
 static Worker workers[MAX_WORKERS];
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
@@ -1194,7 +1436,8 @@ static void run_js(void *opaque) {
   Run *run = opaque;
   File *f = run->file;
   Worker *worker = NULL;
-  if (!f->ctx && f->pooled && run->mode == BATCH) {
+  // bun:jsc can inspect the heap, which a pooled VM shares with earlier files.
+  if (!f->ctx && f->pooled && !f->bun_modules && run->mode == BATCH) {
     worker = acquire_worker(f->selector != 0);
     if (!worker->group)
       worker->group = JSContextGroupCreate();
@@ -1214,10 +1457,12 @@ static void run_js(void *opaque) {
     release(f);
     // Released realms can stay alive until the VM's next collection.
     // Bound retention and immediately retire any interrupted VM.
-    if (run->result <= 0 || ++worker->uses == 16) {
+    worker->loaded += f->loaded;
+    if (run->result <= 0 || ++worker->uses == 16 || worker->loaded >= MAX_LOADED) {
       JSContextGroupRelease(worker->group);
       worker->group = NULL;
       worker->uses = 0;
+      worker->loaded = 0;
     }
     pthread_mutex_lock(&pool_lock);
     worker->busy = false;
@@ -1225,6 +1470,10 @@ static void run_js(void *opaque) {
     pthread_mutex_unlock(&pool_lock);
   } else if (run->mode == FRESH || (run->mode == HOT && run->result <= 0))
     release(f);
+  pthread_mutex_lock(&run->mu);
+  run->finished = true;
+  pthread_cond_broadcast(&run->cv);
+  pthread_mutex_unlock(&run->mu);
 }
 
 static char *path_of(File *f) {
@@ -1245,7 +1494,7 @@ static void renew(void *opaque) {
 }
 
 // Link Bun export cells before lowering async functions. Both transforms
-// happen on the compiler thread, including for deferred leaf modules.
+// happen on the compiler thread, including for modules added to a running file.
 static JSStringRef transform_factory(JSStringRef original, char **error,
                                      char *(*transform)(char *, char **)) {
   size_t cap = JSStringGetMaximumUTF8CStringSize(original);
@@ -1264,7 +1513,7 @@ static JSStringRef transform_factory(JSStringRef original, char **error,
 
 static bool lower_module(Module *m, bool track, bool bun, char **error) {
   if (!m->source)
-    return true; // Deferred until compile_deferred installs the source.
+    return true; // Reserved. bt_lower follows once it is compiled.
   if (bun && m->has_exports && !m->bun_linked) {
     m->bun_linked = transform_factory(m->source, error, bt_link_bun);
     if (!m->bun_linked)
@@ -1273,14 +1522,66 @@ static bool lower_module(Module *m, bool track, bool bun, char **error) {
   if (!track || !m->has_async || m->lowered)
     return true;
   JSStringRef source = bun && m->bun_linked ? m->bun_linked : m->source;
+  if (m->shared && source == m->source) {
+    pthread_mutex_lock(&m->shared->mu);
+    if (!m->shared->lowered)
+      m->shared->lowered = transform_factory(source, error, bt_lower_async);
+    if (m->shared->lowered)
+      m->lowered = JSStringRetain(m->shared->lowered);
+    pthread_mutex_unlock(&m->shared->mu);
+    return m->lowered != NULL;
+  }
   m->lowered = transform_factory(source, error, bt_lower_async);
   return m->lowered != NULL;
+}
+
+typedef struct {
+  File *file;
+  size_t next;
+  char *error;
+} Lowering;
+
+static void lower_worker(void *opaque) {
+  Lowering *job = opaque;
+  size_t i;
+  while ((i = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED)) < job->file->count) {
+    char *error = NULL;
+    if (lower_module(&job->file->modules[i], job->file->async_hooks, job->file->bun_modules, &error))
+      continue;
+    char *none = NULL;
+    if (!__atomic_compare_exchange_n(&job->error, &none, error, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      free(error);
+  }
+}
+
+// Every file shares the results, so only the first ones have much to do.
+static bool lower_modules(File *f) {
+  size_t todo = 0;
+  for (size_t i = 0; i < f->count; i++) {
+    Module *m = &f->modules[i];
+    todo += m->source && ((f->async_hooks && m->has_async && !m->lowered) ||
+                          (f->bun_modules && m->has_exports && !m->bun_linked));
+  }
+  if (!todo)
+    return true;
+  Lowering job = {.file = f};
+  Task helpers[3];
+  size_t count = todo / 8 < 3 ? todo / 8 : 3;
+  for (size_t i = 0; i < count; i++)
+    helpers[i] = start_on(&go_pool, lower_worker, &job);
+  lower_worker(&job);
+  for (size_t i = 0; i < count; i++)
+    wait_task(helpers[i]);
+  f->text = job.error;
+  return !job.error;
 }
 
 // Switching modes in a hot VM invalidates its factories and any derived
 // async source, since the original and the linked source may differ.
 static bool prepare_context(File *f) {
-  int track = 0;
+  // A module that nobody has looked at may use async_hooks. The functions it
+  // calls are already running then, so they have to be ready for that.
+  int track = f->open;
   bool bun = false;
   for (size_t i = 0; i < f->count; i++) {
     track |= f->modules[i].async_hooks;
@@ -1300,33 +1601,31 @@ static bool prepare_context(File *f) {
       }
     }
   }
-  if (!track && !bun)
-    return true;
-  for (size_t i = 0; i < f->count; i++)
-    if (!lower_module(&f->modules[i], track, bun, &f->text))
-      return false;
-  return true;
+  return lower_modules(f);
 }
 
-int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
-               const char *links, size_t len, File *standby) {
-  free(f->text);
-  f->text = NULL;
-  if (!f->bundled && !prepare_context(f))
-    return -(int64_t)strlen(f->text);
-  File *vm = standby ? standby : f;
-  join_boot(vm);
-  if (standby) {
-    // Lend only the compiled source. The file retains ownership and can
-    // disappear or change as soon as the report has been returned.
-    vm->async_hooks = f->async_hooks;
-    vm->bun_modules = f->bun_modules;
-    vm->modules = f->modules;
-    vm->count = f->count;
-  }
-  Run run = {vm, standby ? KEEP : mode, filter, links, n, len, 0};
-  on_vm_thread(run_js, &run);
-  if (standby) {
+// The result of bt_run and bt_resume while the VM waits for bt_resume. Keep
+// it in sync with main.blood.
+#define EXPAND ((int64_t)1 << 62)
+
+static int64_t settle(File *f) {
+  Run *run = f->active;
+  pthread_mutex_lock(&run->mu);
+  while (!run->request && !run->finished)
+    pthread_cond_wait(&run->cv, &run->mu);
+  bool finished = run->finished;
+  pthread_mutex_unlock(&run->mu);
+  if (!finished)
+    return EXPAND;
+  wait_task(run->task);
+  File *vm = run->file;
+  uint32_t mode = run->mode;
+  int64_t result = run->result;
+  f->active = vm->active = NULL;
+  pthread_cond_destroy(&run->cv);
+  pthread_mutex_destroy(&run->mu);
+  free(run);
+  if (vm != f) {
     f->text = vm->text;
     vm->text = NULL;
     for (size_t i = 0; i < f->count; i++)
@@ -1338,15 +1637,95 @@ int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
     // Bound memory in large batches. A single final VM exits with the CLI.
     f->starting = start_task(release, f);
   }
-  if (f->bundled && run.result && f->text && !strstr(f->text, "\"failed\":0")) {
+  if (f->bundled && result && f->text && !strstr(f->text, "\"failed\":0")) {
     char *url = path_of(f), *text = bt_locate(url, f->text);
     free(url);
     free(f->text);
     f->text = text;
     int64_t len = (int64_t)strlen(text);
-    return run.result < 0 ? -len : len;
+    return result < 0 ? -len : len;
   }
-  return run.result;
+  return result;
+}
+
+// Lend only the compiled source. The file retains ownership and can
+// disappear or change as soon as the report has been returned.
+static void lend(File *vm, File *f) {
+  vm->async_hooks = f->async_hooks;
+  vm->bun_modules = f->bun_modules;
+  vm->modules = f->modules;
+  vm->count = f->count;
+}
+
+static int64_t start_run(File *f, uint32_t mode, const char *filter, size_t n,
+                         const char *links, size_t len, File *standby, bool linker) {
+  free(f->text);
+  f->text = NULL;
+  if (!f->bundled && !prepare_context(f))
+    return -(int64_t)strlen(f->text);
+  File *vm = standby ? standby : f;
+  join_boot(vm);
+  if (standby)
+    lend(vm, f);
+  Run *run = calloc(1, sizeof *run);
+  if (!run)
+    abort();
+  *run = (Run){.file = vm, .mode = standby ? KEEP : mode, .filter = filter, .links = links,
+               .filter_len = n, .links_len = len, .linker = linker};
+  pthread_mutex_init(&run->mu, NULL);
+  pthread_cond_init(&run->cv, NULL);
+  f->active = vm->active = run;
+  run->task = start_task(run_js, run);
+  return settle(f);
+}
+
+int64_t bt_run(File *f, uint32_t mode, const char *filter, size_t n,
+               const char *links, size_t len, File *standby) {
+  return start_run(f, mode, filter, n, links, len, standby, true);
+}
+
+// What the waiting VM needs, see expand_graph.
+int64_t bt_request(File *f) {
+  free(f->text);
+  f->text = f->active->request;
+  f->active->request = NULL;
+  return (int64_t)strlen(f->text);
+}
+
+// Finish the modules that a waiting VM is about to load.
+int64_t bt_lower(File *f) {
+  free(f->text);
+  f->text = NULL;
+  return lower_modules(f) ? 0 : -(int64_t)strlen(f->text);
+}
+
+int64_t bt_resume(File *f, const char *reply, size_t n) {
+  Run *run = f->active;
+  free(f->text);
+  f->text = NULL;
+  if (run->file != f)
+    lend(run->file, f);
+  pthread_mutex_lock(&run->mu);
+  run->reply = reply;
+  run->reply_len = n;
+  pthread_cond_broadcast(&run->cv);
+  pthread_mutex_unlock(&run->mu);
+  return settle(f);
+}
+
+// Run one generated script in a VM of its own and return its report. The
+// compiler calls this for a configuration that it cannot read statically.
+char *bt_script(const char *path, const char *code, const char *links,
+                size_t *length, int *failed) {
+  File *f = new_file();
+  install(f, 0, path, JSStringCreateWithUTF8CString(code));
+  int64_t n = start_run(f, FRESH, "", 0, links, strlen(links), NULL, false);
+  char *text = f->text;
+  f->text = NULL;
+  *failed = n <= 0;
+  *length = text ? strlen(text) : 0;
+  bt_destroy(f);
+  return text;
 }
 
 // Evaluate the configuration for the next batch. A clean VM can start meanwhile.

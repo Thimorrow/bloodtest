@@ -64,12 +64,28 @@ func TestTransformDiagnostics(t *testing.T) {
 		{`require.resolve("pkg\u0000other")`, "NUL"},
 		{`require("pkg\u0000other")`, "NUL"},
 		{"const re = /\x00/; throw Error('missed')", "NUL"},
-		{`const obj = {x: 1, x: 2}`, "Duplicate key"},
 		{`import "./dep"; const broken =`, "unit.js"},
 	} {
 		if got := transform("unit.js", tc.src); got.ok || got.code != "" || !strings.Contains(got.info, tc.want) {
 			t.Errorf("transform(%q) = %+v, want failure containing %q", tc.src, got, tc.want)
 		}
+	}
+}
+
+// Vitest and Node run all of these. Only a lost import.meta stays an error.
+func TestTransformIgnoresWarnings(t *testing.T) {
+	for _, src := range []string{
+		`export const obj = {x: 1, x: 2}`,
+		`switch (globalThis.x) { case 1: break; case 1: break }`,
+		`import "./dep"; if (typeof globalThis.x === "undefned") throw 1`,
+		`import x from "./dep"; if (x === NaN || x == -0) await x`,
+	} {
+		if got := transform("unit.js", src); !got.ok {
+			t.Errorf("transform(%q) fails: %s", src, got.info)
+		}
+	}
+	if got := transform("unit.js", `const meta = import.meta; console.log(meta.other)`); got.ok {
+		t.Errorf("an empty import.meta went unnoticed: %s", got.code)
 	}
 }
 

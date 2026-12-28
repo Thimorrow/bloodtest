@@ -119,11 +119,12 @@ class HonoBlockers(unittest.TestCase):
         for invalid, message in [
             ("const broken = ;", "Unexpected"),
             ('import "./missing-module";', "Cannot resolve ./missing-module"),
-            ("const x = {a:1, a:2};", "duplicate-object-key"),
         ]:
             with self.subTest(invalid=invalid):
                 errors = self.check('test("eval", () => eval("1"));' + invalid, failed=1)
                 self.assertIn(message, errors[0])
+        # Only a warning. The last key wins, as in every engine.
+        self.check('const x = {a:1, a:2}; test("eval", () => { if (eval("x.a") !== 2) throw 1 });', passed=1)
 
     def test_sync_describe_executes_immediately_before_following_module_code(self):
         self.check("""

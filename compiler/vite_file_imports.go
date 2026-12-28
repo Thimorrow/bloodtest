@@ -34,6 +34,21 @@ func (v *fileImports) value(expr js.IExpr) any {
 		return text
 	}
 	switch x := expr.(type) {
+	case *js.GroupExpr:
+		return v.value(x.X)
+	case *js.CommaExpr: // esbuild calls an import as (0, module.name)().
+		return v.value(x.List[len(x.List)-1])
+	case *js.NewExpr:
+		if _, ok := v.value(x.X).(urlClass); !ok || x.Args == nil {
+			return nil
+		}
+		args := make([]any, len(x.Args.List))
+		for i, arg := range x.Args.List {
+			if args[i] = v.value(arg.Value); args[i] == nil || arg.Rest {
+				return nil
+			}
+		}
+		return newURL(args, unknown{})
 	case *js.Var:
 		id := jsBinding(x)
 		if id.Decl == js.NoDecl {
@@ -53,11 +68,15 @@ func (v *fileImports) value(expr js.IExpr) any {
 		}
 		args := make([]any, len(x.Args.List))
 		for i, arg := range x.Args.List {
-			text, ok := v.value(arg.Value).(string)
-			if !ok || arg.Rest {
+			args[i] = v.value(arg.Value)
+			switch args[i].(type) {
+			case string, fileURL:
+			default:
 				return nil
 			}
-			args[i] = text
+			if arg.Rest {
+				return nil
+			}
 		}
 		return fn(args)
 	}
@@ -71,6 +90,7 @@ func (v *fileImports) bind(tree *js.AST, cwd string) {
 	fs.set("globSync", globSyncMethod{})
 	path := e.pathModule()
 	modules := map[string]*object{"fs": fs, "path": path, "path/posix": path, "url": e.urlModule()}
+	v.hosts["URL"] = urlClass{}
 	for _, stmt := range tree.List {
 		switch s := stmt.(type) {
 		case *js.ImportStmt:
@@ -93,11 +113,19 @@ func (v *fileImports) bind(tree *js.AST, cwd string) {
 				}
 			}
 		case *js.VarDecl:
-			if s.TokenType != js.ConstToken {
-				continue
-			}
 			for _, item := range s.List {
-				if id := jsBinding(item.Binding); id != nil {
+				id := jsBinding(item.Binding)
+				if id == nil {
+					continue
+				}
+				// esbuild's CommonJS output: var import_path = __toESM(require("path"));
+				name := requireName(item.Default)
+				if call, ok := item.Default.(*js.CallExpr); ok && name == "" && len(call.Args.List) > 0 {
+					name = requireName(call.Args.List[0].Value)
+				}
+				if module := modules[strings.TrimPrefix(name, "node:")]; module != nil {
+					v.constants[id] = func() any { return module }
+				} else if s.TokenType == js.ConstToken {
 					v.constants[id] = lazy(func() any { return v.value(item.Default) })
 				}
 			}
@@ -180,7 +208,7 @@ func expandFileImports(file, src string, loader api.Loader, config *vitestConfig
 			"import.meta.filename": quoteJS(file), "__dirname": quoteJS(dir), "__filename": quoteJS(file),
 		},
 	})
-	if len(out.Errors)+len(out.Warnings) > 0 {
+	if len(failures(out.Errors, out.Warnings)) > 0 {
 		return src, nil, nil
 	}
 	tree, err := js.Parse(parse.NewInputBytes(out.Code), js.Options{})

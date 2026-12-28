@@ -110,7 +110,7 @@ class JestESM(unittest.TestCase):
                 expect(local('./value.cjs')).toBe(7);
                 function shadow(local) { return local('./value.cjs'); }
                 expect(shadow(x => x)).toBe('./value.cjs');
-                expect(() => other('./value.cjs')).toThrow(/only supports builtins/);
+                expect(() => other('./value.cjs')).toThrow(/Cannot find module '.\/value.cjs'/);
             });
         """)
         self.check(1)

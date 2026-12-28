@@ -74,7 +74,7 @@ make install
 
 The default destination is `~/.local/bin/bloodtest`. Add that directory to your `PATH` or set `PREFIX` when installing. From a trusted package directory, try `bloodtest --json` to see which runner was selected.
 
-`make install` installs all four programs. On Linux the full `bloodtest` binary requires `libjavascriptcoregtk-4.1-0` at runtime. The three standalone tools have no JavaScriptCore dependency. `make package` builds the platform archive with all four commands and verifies its SHA-256 checksum under `build/`.
+`make install` installs all four programs and `bloodtest-sharp.so`, which has to stay next to `bloodtest` for tests that import sharp. On Linux the full `bloodtest` binary requires `libjavascriptcoregtk-4.1-0` at runtime. The three standalone tools have no JavaScriptCore dependency. `make package` builds the platform archive with all four commands and the sharp library, and verifies its SHA-256 checksum under `build/`.
 
 ## Which engine runs my tests?
 
@@ -86,7 +86,7 @@ Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood
 
 The native module loader supports literal `import("./file")` calls and CommonJS `require`. Dynamic imports share a live namespace for each resolved module. A missing optional dependency raises an error when the call executes. Static imports still fail during linking. The loader can compile dependencies ahead of time. It can also expand some relative CommonJS patterns such as `require("./versions/" + version + "/index.js")`. Watch mode tracks matching files and package manifests. Arbitrary computed paths remain unsupported.
 
-The native Node APIs run offline. Local message ports, binary streams, Brotli and Zstandard decoding, TLS defaults and ALPN encoding work in process. Attempts to create a TLS connection, start a child process or launch a worker thread fail explicitly. Writes to `process.stdout` and `process.stderr` appear in the report's logs so that `--json` stays readable. `process.version` reports the Bloodtest release with a leading `v`. The unprefixed version is available as `process.versions.bloodtest`, and `process.versions.node` reports the native runner's Node compatibility version (`24.22.2`).
+The native Node APIs run offline. Local message ports, binary streams, Brotli and Zstandard compression, TLS defaults and ALPN encoding work in process. Attempts to create a TLS connection, start a child process or launch a worker thread fail explicitly. Writes to `process.stdout` and `process.stderr` appear in the report's logs so that `--json` stays readable. `process.version` reports the Bloodtest release with a leading `v`. The unprefixed version is available as `process.versions.bloodtest`, and `process.versions.node` reports the native runner's Node compatibility version (`24.22.2`).
 
 Automatic mode reads the nearest package's test command. Simple unit tests can run natively. Projects that need framework setup can use their installed Bun, Vitest, Jest, Node, Deno, Rstest, Mocha or AVA runner. The output names the engine. A failed assertion never triggers a retry on another engine.
 
@@ -128,13 +128,13 @@ Every file runs if a configuration file, package manifest or lockfile changed, i
 
 ### Diagnose a project
 
-Run `bloodtest doctor [path]` (or add `--json` for `"schema_version": 1` output) to inspect a project's configuration, discovered test files and predicted engine selection without running any tests. Output separates observed facts (config files, syntax errors, test commands) from predictions (supported options, incompatible setup, unknowns and recommended command). Malformed configurations exit nonzero.
+Run `bloodtest doctor [path]` (or add `--json` for `"schema_version": 1` output) to inspect a project's configuration, discovered test files and predicted engine selection without running any tests. As in a real run, a Vitest configuration is executed if it cannot be read statically. Global setups are not. Output separates observed facts (config files, syntax errors, test commands) from predictions (supported options, incompatible setup, unknowns and recommended command). Malformed configurations exit nonzero.
 
 ### Vitest configuration in the native runner
 
-Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment unless the configuration sets [`test.isolate: false`](docs/vitest.md#configuration-and-discovery). The report shows `"engine":"blood"`. No Node or Vitest process is started.
+Run `bloodtest --framework vitest --json` from the project directory. Bloodtest uses a local Vitest or Vite configuration when present and Vitest defaults otherwise. To require a configuration, use `bloodtest --config .` or `bloodtest --config vitest.config.ts src`. The native runner compiles modules in process and runs each file in an isolated JavaScriptCore environment unless the configuration sets [`test.isolate: false`](docs/vitest.md#configuration-and-discovery). The report shows `"engine":"blood"`. No Node or Vitest process is started. A configuration that computes its values runs in JavaScriptCore.
 
-The configured loader supports multiple test projects, setup files, aliases, environment files, assets, CSS module class names and `import.meta.glob`. It can render Svelte 5 components with the project's installed compiler and jsdom. See [Native Vitest](docs/vitest.md) for a runnable example, file-level environments, module mocks, watch behavior and limits.
+The configured loader supports multiple test projects, setup files, aliases, environment files, assets, CSS module class names and `import.meta.glob`. It runs DOM tests with the project's installed jsdom or happy-dom and can render Svelte 5 components with the installed compiler. See [Native Vitest](docs/vitest.md) for a runnable example, file-level environments, module mocks, watch behavior and limits.
 
 | Option | Behavior |
 | --- | --- |
@@ -154,11 +154,11 @@ The configured loader supports multiple test projects, setup files, aliases, env
 | `--serial` | Run test files one at a time. |
 | `--parallel` | Request three Bun workers for a one-shot project run. This changes isolation. |
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
-| `--config PATH` | Apply a static Vitest configuration in `--native`, `--blood` or `--hybrid`. |
+| `--config PATH` | Apply a Vitest configuration in the isolated native runner. With `--blood` or `--hybrid`, BloodJS applies a static one. |
 
 In native `--watch` and `--stdin` sessions, Bloodtest prepares up to four clean JavaScriptCore environments while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for them to be ready. Only `--hot` keeps a file's globals between runs.
 
-Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates, coverage and global setup.
+Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates and coverage.
 
 Relative Vite asset imports work with `--native`, `--blood` and `--hybrid`. Use `import text from "./message.po?raw"` for UTF-8 data and `import url from "./image.png?url"` for a URL rooted at the working directory. URL imports must stay under that root. Assets are tracked separately from ordinary imports of the same file.
 
@@ -172,25 +172,30 @@ With `bun:test` imports or the Bun globals preset, both engines treat two distin
 
 | Test source | Native support |
 | --- | --- |
-| Bun, Vitest, Jest globals and Rstest | Registration, hooks, parameterized tests, common matchers and promise assertions. Includes Bun mocks, Jest spies, Vitest environment and global stubs, synchronous `vi.hoisted` values and synchronous or asynchronous `vi.mock` factories for resolvable modules. |
+| Bun, Vitest, Jest globals and Rstest | Registration, hooks, parameterized tests, common matchers and promise assertions. Includes Bun mocks, Jest spies, Vitest environment and global stubs, synchronous `vi.hoisted` values, automatic mocks and synchronous or asynchronous `vi.mock` factories for resolvable modules. |
 | Node | `node:test` registration, contexts, nested tests, plans, common mocks and hooks, plus a subset of `node:assert` and `node:assert/strict`. |
 | Mocha | BDD and TDD imports and globals, `done`, suite and test hooks, context, timeouts, retries and pending tests. |
 | AVA and Deno | AVA assertions, plans, macros and teardown. `Deno.test` registration, steps, hooks, timeouts and pending timer checks. Deno permission changes, AVA workers and remote imports are unsupported. |
 
-Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with per-test queue deadlines for framework adapters (and a five-second default guard), text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers, `EventTarget`, custom and message events, and abort signals. Mock `fetch` for HTTP tests. The Node crypto adapter includes MD5 and SHA digests, HMAC-SHA256, byte comparisons, random bytes and UUIDs. The Web Crypto subset includes `getRandomValues`, `randomUUID` and `subtle.digest`.
+Use explicit paths with `--native`. Bloodtest supplies an isolated `process.env` with `NODE_ENV=test`, timers with per-test queue deadlines for framework adapters (and a five-second default guard), text codecs, buffers and POSIX paths. Web support includes Blob and File, request and response streams, multipart and URL-encoded forms, base64, structured cloning, URL helpers, `EventTarget`, custom and message events, and abort signals. In Vitest runs `fetch` and `node:http` reach [servers of the same test file](docs/node.md#servers-in-vitest-runs) in memory. Mock requests to any other host. The Node crypto adapter covers MD5, SHA-1, SHA-2, SHA-3 and SHAKE digests, HMAC, scrypt, PBKDF2, HKDF, AES in GCM, CBC and CTR mode, key objects in PEM, DER and JWK form, RSA, ECDSA and Ed25519 signatures, RSA-OAEP, ECDH and X25519, and random values. Web Crypto offers the same algorithms through `crypto.subtle`. Asynchronous calls compute on the thread of their own test file. Argon2, finite-field Diffie-Hellman, prime generation, X.509 objects, PKCS #1 v1.5 encryption, secp256k1 and the 448-bit curves are unsupported.
 
 The native Node adapter supports the legacy punycode codec and a subset of
-`node:vm`. Use `createContext`, `isContext`, `runInContext` and
-`runInNewContext` for values from a separate JavaScriptCore global context.
-Use trusted code only. Contexts share the file's VM. Script objects,
-per-call timeouts and top-level `var` or function declarations in evaluated
+`node:vm`. Use `createContext`, `isContext`, `runInContext`,
+`runInNewContext` and `Script` for values from a separate JavaScriptCore
+global context, and `runInThisContext` for the file's own.
+Use trusted code only. Contexts share the file's VM. Per-call timeouts and,
+in a separate context, top-level `var` or function declarations in evaluated
 code are unsupported. Use `let`, `const` or assignments.
+
+Tests can import [sharp](https://sharp.pixelplumbing.com) 0.35.5 or 0.35.6 with its installed prebuilt addon, for in-memory images only. This runs the addon with the privileges of the Bloodtest process, as in Node. Other versions of sharp and all other `.node` addons are unsupported. See [the sharp adapter](native/sharp/README.md) for its limits.
+
+Every public Node module can be imported. Functions without an offline equivalent throw `… is unsupported in Bloodtest` when a test calls them. `process.exit()` fails the test, as in Vitest. [Node built-in modules](docs/node.md) lists the limits, every unsupported name and the differences between JavaScriptCore and V8, such as `Intl.DateTimeFormat` separators.
 
 The Node adapter also handles `EventEmitter`, `process.nextTick`, in-memory readable and writable streams, transforms, pipes, async iteration and the promise versions of `pipeline` and `finished`. It can convert between Node and web readable streams. Web writers, stream composition, `Readable.map` and `Readable.filter` are unsupported. Buffer operations include concatenation, comparison, UTF-8, UTF-16LE, Latin-1, ASCII, hex and base64. `node:string_decoder` and `Readable.setEncoding()` share an incremental decoder that preserves partial characters across chunks.
 
-The Vitest adapter supports a test context with a local `expect`, assertion counts, conditional registration, `test.for`, completion and failure callbacks, predicate and spy matchers and comparison of simple inline snapshots. Use `vi.useFakeTimers()`, `vi.advanceTimersByTimeAsync(ms)`, `vi.runAllTimers()` and `vi.useRealTimers()` to control a virtual clock. Automatic clock advancement and mocked `nextTick` are unsupported.
+The Vitest adapter covers the API that unit tests use in Vitest 4.1 and 5.1. That includes `expect.poll`, `expect.soft`, chai's `assert` and assertion chains, `test.extend` fixtures, retries, `aroundEach`, automatic module mocks, `vi.when` and spies on the exports of project modules. `vi.useFakeTimers()` replaces the same functions as Vitest by default, among them `performance` and `process.hrtime`, and accepts `toFake`, `toNotFake` and `shouldAdvanceTime`. Concurrent tests run one at a time. Benchmarks, `TestRunner` and a mocked `nextTick` are unsupported. See [the API notes](docs/vitest.md#api-coverage) for the remaining differences.
 
-Both `node:fs` and `node:fs/promises` can read files and list directories, query metadata, resolve paths and match simple POSIX globs. Promise methods perform the read synchronously on the VM thread. Graphs importing `node:async_hooks` use a transform that carries `AsyncLocalStorage` through supported promise reactions, awaits and timers. `Promise.resolve` also captures the current context for ordinary objects with a `then` method. Accessor-based thenables and dynamically generated async code can bypass that transform and fail if they access the store in an untracked job.
+Both `node:fs` and `node:fs/promises` can read files and list directories, query metadata, resolve paths and match simple POSIX globs. Vitest, Jest and Bun runs can also write below a directory created with `fs.mkdtemp()`, which exists only in memory. All other paths are read-only. Callback and promise methods perform the operation synchronously on the VM thread. Graphs importing `node:async_hooks` use a transform that carries `AsyncLocalStorage` through supported promise reactions, awaits and timers. `Promise.resolve` also captures the current context for ordinary objects with a `then` method. Functions built with the constructor behind `Object.getPrototypeOf(async function () {})` take part in it. Accessor-based thenables and async code passed to `eval` or `Function` can bypass that transform and fail if they access the store in an untracked job.
 
 For server rendering, install Svelte 5 or React in the project. Bloodtest runs the project's Svelte compiler in JavaScriptCore and prefers React DOM's web-streams server entry when available. JSX uses the automatic transform. Use the project runner for custom preprocessors and real browser tests.
 
@@ -200,7 +205,7 @@ The project adapters use each framework's own discovery and configuration. With 
 
 ## Compile cache
 
-A single native run stores compiled scripts in the user cache directory, such as `~/Library/Caches/bloodtest`. Related tests can share a compiled script. Each file still runs in a fresh JavaScript environment by default. Editing one input can recompile the group. Before every use Bloodtest checks the source files, directories and package manifests the script depends on. Passing results are never stored. For `--last-failed` the directory also holds the paths of failed test files, and their test names with `--test-ids`, until they pass. Set `BLOODTEST_NO_CACHE=1` to turn both off. You can delete the directory at any time.
+A single native run stores compiled scripts in the user cache directory, such as `~/Library/Caches/bloodtest`. Related tests can share a compiled script. Each file still runs in a fresh JavaScript environment by default. Editing one input can recompile the group. Before every use Bloodtest checks the source files, directories and package manifests the script depends on. Passing results are never stored. Projects with a Vitest configuration compile their modules in memory for each run instead, which is faster there. For `--last-failed` the directory also holds the paths of failed test files, and their test names with `--test-ids`, until they pass. Set `BLOODTEST_NO_CACHE=1` to turn both off. You can delete the directory at any time.
 
 ## Development
 

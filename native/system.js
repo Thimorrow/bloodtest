@@ -116,12 +116,18 @@ function createSystem(host) {
     if (typeof options === "number") options = { family: options };
     if (options != null && typeof options !== "object")
       argument("Expected lookup options");
-    if (options && Object.keys(options).some((k) => !["family", "all"].includes(k)))
+    if (options && Object.keys(options).some((k) => !["family", "all", "hints", "order", "verbatim"].includes(k)))
       argument("Unsupported lookup options", "ERR_INVALID_ARG_VALUE");
     if (![undefined, 0, 4, 6].includes(options?.family))
       argument("Invalid address family", "ERR_INVALID_ARG_VALUE");
     if (options?.all !== undefined && typeof options.all !== "boolean")
       argument("Expected a boolean all option");
+    // The name of the loopback interface needs no resolver.
+    if (typeof address === "string" && address.toLowerCase() === "localhost") {
+      const entries = [{ address: "127.0.0.1", family: 4 }, { address: "::1", family: 6 }]
+        .filter((entry) => !options?.family || entry.family === options.family);
+      return options?.all ? entries : entries[0];
+    }
     const family = isIP(address);
     if (!family)
       throw Error("DNS lookup is unavailable offline. Mock it or pass a numeric address.");

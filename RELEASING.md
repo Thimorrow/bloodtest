@@ -12,11 +12,12 @@ stage="$(mktemp -d)"
 tar -xzf build/bloodtest-macos-arm64.tar.gz -C "$stage"
 bin="$stage/bloodtest-macos-arm64"
 codesign --verify "$bin/bloodtest"
+codesign --verify "$bin/bloodtest-sharp.so"
 "$bin/bloodtest" --native --json examples
 "$bin/bloodtest" --blood --json examples
 ```
 
-On Linux x86-64 use `sha256sum`, the `bloodtest-linux-x86_64` archive and its matching directory. Skip the macOS signature check. Inspect all four programs and the license files. The local macOS signature is ad hoc.
+On Linux x86-64 use `sha256sum`, the `bloodtest-linux-x86_64` archive and its matching directory. Skip the macOS signature check. Inspect all four programs, `bloodtest-sharp.so` and the license files. The local macOS signature is ad hoc.
 
 Record the checksum and tested commit together. Hold distribution on unexpected failures, mismatched contents or unresolved rights. Tagging, publishing and signing for distribution require separate maintainer decisions.
 
@@ -25,7 +26,8 @@ Record the checksum and tested commit together. Hold distribution on unexpected 
 Run `make npm-package` on both release hosts from the same commit. It verifies
 the platform archive, packs the runner and launcher under `build/`, then installs
 both tarballs offline in a temporary project. Both engines must report a failed
-assertion and pass after repair. This check does not publish anything.
+assertion and pass after repair. The installed CLI must also process an image
+with the sharp package from the root `node_modules`. This check does not publish anything.
 
 Keep the root build package private. Match the version in
 [npm/package.json](npm/package.json), including both optional dependencies,

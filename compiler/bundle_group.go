@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -115,9 +116,9 @@ func (b *bundleBatch) link(paths []string, first string, related bool) map[strin
 				return grouped
 			}
 		}
-		if grouped := isolatedEntries(missing); grouped != nil {
-			return grouped
-		}
+		built, rest := isolatedEntries(missing)
+		maps.Copy(built, buildBundleBatch(rest))
+		return built
 	}
 	return buildBundleBatch(missing)
 }
@@ -262,38 +263,137 @@ func relatedEntries(entries []groupEntry) bool {
 // finishes. Avoid repeatedly scanning them at Go's small startup threshold.
 // Chunks can overlap, so the last one to finish restores the normal target.
 // Respect explicit runtime tuning.
+//
+// The trees are garbage from then on. The runtime would only return the pages
+// of a large graph slowly, while the VMs that start next need the memory.
 var linkGC struct {
 	sync.Mutex
-	active, previous int
+	active, previous, modules int
 }
 
-func linkGroup(key string) *bundle {
-	if _, configured := os.LookupEnv("GOGC"); !configured {
-		linkGC.Lock()
-		if linkGC.active++; linkGC.active == 1 {
-			linkGC.previous = debug.SetGCPercent(400)
-		}
-		linkGC.Unlock()
-		defer func() {
-			linkGC.Lock()
-			if linkGC.active--; linkGC.active == 0 {
-				debug.SetGCPercent(linkGC.previous)
-			}
-			linkGC.Unlock()
-		}()
+const largeGraph = 512
+
+func linkGroup(key string, supported map[string]bool, links *groupLinks) *bundle {
+	_, configured := os.LookupEnv("GOGC")
+	linkGC.Lock()
+	if linkGC.active++; linkGC.active == 1 && !configured {
+		linkGC.previous = debug.SetGCPercent(400)
 	}
-	// Name the default features, so a graph using async_hooks is reported
-	// without a second pass. isolatedEntries would only discard that one.
-	return buildWithFeatures([]string{key}, jscFeatures)[key]
+	linkGC.Unlock()
+	defer func() {
+		linkGC.Lock()
+		defer linkGC.Unlock()
+		linkGC.modules = max(linkGC.modules, len(links.inputs))
+		if linkGC.active--; linkGC.active > 0 {
+			return
+		}
+		if !configured {
+			debug.SetGCPercent(linkGC.previous)
+		}
+		if linkGC.modules >= largeGraph {
+			go debug.FreeOSMemory()
+		}
+		linkGC.modules = 0
+	}()
+	return linkBundles([]string{key}, supported, links)[key]
 }
 
 func groupKey(paths []string) string { return strings.Join(paths, "\n") + "\n" }
 
-// Neither Deno globals nor async lowering in one isolated entry may
-// change the behavior of another entry in the group. A DOM that uses
-// async_hooks already requires the same lowering in every entry.
+// Deno globals in one isolated entry may not change the behavior of another
+// entry in the group. isolatedEntries ensures the same for async lowering.
 func (b *bundle) isolatable() bool {
-	return b != nil && (!b.asyncHooks || vitest.Load().domAsyncHooks()) && !bytes.Contains(b.code, []byte("Deno.test"))
+	return b != nil && !bytes.Contains(b.code, []byte("Deno.test"))
+}
+
+// groupLinks describes the module graph of a linked group, to decide what its
+// files need without linking each of them again.
+type groupLinks struct {
+	inputs map[string]bundledFile
+	blamed map[string]bool // Modules that only the module loader supports.
+	hooked map[string]bool // Modules that load async_hooks wherever they are linked.
+}
+
+func (l *groupLinks) record(inputs map[string]bundledFile) {
+	if l != nil {
+		l.inputs, l.blamed, l.hooked = inputs, map[string]bool{}, map[string]bool{}
+	}
+}
+
+func (l *groupLinks) blame(name string) {
+	if l != nil {
+		l.blamed[name] = true
+	}
+}
+
+// The statement that esbuild generates for an import or a star export.
+var hooksImport = regexp.MustCompile(`(?m)^\s*(?:(?:var )?import_[\w$]+ = |__reExport\([\w$]+, )?(?:__toESM\()?require\("(?:node:)?async_hooks"\)`)
+
+// findHooks reads the output, because the input graph also lists imports that
+// TypeScript drops. Tree shaking keeps the statement of an import, but not a
+// require() call in an unused function, so a module with both stays uncertain.
+func (l *groupLinks) findHooks(code []byte, output bundledFile) {
+	if l == nil {
+		return
+	}
+	_, segments := splitBundle(code, output)
+	for _, s := range segments {
+		name := setupSource(s.name)
+		input := l.inputs[name]
+		var imported, required bool
+		for _, imp := range input.Imports {
+			if asyncHooksModule(imp.Path) {
+				imported = imported || imp.Kind == "import-statement"
+				required = required || imp.Kind == "require-call"
+			}
+		}
+		if input.Format == "cjs" && required || imported && !required && hooksImport.Match(s.code) {
+			l.hooked[name] = true
+		}
+	}
+}
+
+func (l *groupLinks) blameDynamic(path string) {
+	if l == nil {
+		return
+	}
+	for name, input := range l.inputs {
+		for _, imp := range input.Imports {
+			if imp.Kind == "dynamic-import" && imp.Path == path {
+				l.blamed[name] = true
+			}
+		}
+	}
+}
+
+// reaches reports whether a test file or its setup files import one of the
+// modules. With certain set, it leaves out calls that tree shaking could remove
+// from a smaller bundle. An import that esbuild resolved always survives, and
+// so does the body of a CommonJS module.
+func (l *groupLinks) reaches(file string, certain bool, modules map[string]bool) bool {
+	queue := []string{}
+	seen := map[string]bool{}
+	add := func(name string) {
+		if _, known := l.inputs[name]; known && !seen[name] {
+			seen[name] = true
+			queue = append(queue, name)
+		}
+	}
+	for _, source := range vitest.Load().sources([]string{file}) {
+		add(strings.TrimPrefix(source, "/"))
+	}
+	for i := 0; i < len(queue); i++ {
+		if modules[queue[i]] {
+			return true
+		}
+		input := l.inputs[queue[i]]
+		for _, imp := range input.Imports {
+			if !imp.External && (!certain || imp.Kind == "import-statement" || input.Format == "cjs") {
+				add(imp.Path)
+			}
+		}
+	}
+	return false
 }
 
 func cachedEntries(paths []string) map[string]*bundle {
@@ -308,14 +408,50 @@ func cachedEntries(paths []string) map[string]*bundle {
 // A group is a script exporting lazy entry functions. The compiler and
 // disk cache see a single script, but each context loads just its own entry.
 // No live module instance or global is shared between the files.
-func isolatedEntries(paths []string) map[string]*bundle {
-	key := groupKey(paths)
-	group := linkGroup(key)
-	if !group.isolatable() {
-		return nil
+//
+// Files outside the group are returned as well. One with a nil bundle needs the
+// module loader, because it imports a module that ruled out the group. Linking
+// that graph once more for every file would only find the same module again.
+// The others could still have a script of their own.
+func isolatedEntries(paths []string) (built map[string]*bundle, rest []string) {
+	built = map[string]*bundle{}
+	links := &groupLinks{}
+	// Name the default features, so a graph using async_hooks is reported
+	// without a second pass over files that would not need it on their own.
+	group := linkGroup(groupKey(paths), jscFeatures, links)
+	if group == nil {
+		for _, path := range paths {
+			if links.reaches(path, false, links.blamed) {
+				built[path] = nil
+			} else {
+				rest = append(rest, path)
+			}
+		}
+		return built, rest
 	}
-	group.queueStore(key)
-	return group.entries(paths)
+	if group.asyncHooks && !vitest.Load().domAsyncHooks() {
+		// Lowering replaces native async functions. Limit it to files that
+		// are certain to be lowered in a script of their own as well.
+		var tracked []string
+		for _, path := range paths {
+			if links.reaches(path, true, links.hooked) {
+				tracked = append(tracked, path)
+			} else {
+				rest = append(rest, path)
+			}
+		}
+		if len(tracked) < minGroupEntries {
+			return built, paths
+		}
+		paths = tracked
+		group = linkGroup(groupKey(paths), asyncFeatures, &groupLinks{})
+	}
+	if !group.isolatable() {
+		return built, append(rest, paths...)
+	}
+	group.queueStore(groupKey(paths))
+	maps.Copy(built, group.entries(paths))
+	return built, rest
 }
 
 // The first file reports the modules compiled for the whole group.

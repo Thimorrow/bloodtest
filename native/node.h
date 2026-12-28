@@ -32,6 +32,8 @@ static JSValueRef text_value(JSContextRef ctx, const char *text) {
   return value;
 }
 
+#include "node-host.h"
+
 // Only numeric address parsing, never DNS resolution or socket creation.
 static JSValueRef system_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                               size_t argc, const JSValueRef args[], JSValueRef *error) {
@@ -47,6 +49,7 @@ static JSValueRef system_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self
         JSValueMakeNumber(ctx, sysconf(_SC_NPROCESSORS_ONLN))};
     return JSObjectMakeArray(ctx, sizeof data / sizeof *data, data, error);
   }
+  if (argc == 2) return node_host(ctx, args, error);
   char *input = argument(ctx, args[0]);
   if (!input) return JSValueMakeNull(ctx);
   unsigned char bytes[16];
@@ -90,7 +93,7 @@ static JSValueRef crypto_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self
                      .left = argument(ctx, args[1]),
                      .right = argument(ctx, args[2])};
   if (call.left && call.right)
-    on_vm_thread(crypto_worker, &call);
+    on_go_thread(crypto_worker, &call);
   else
     call.failure = strdup("Invalid binary data");
   free(call.left);

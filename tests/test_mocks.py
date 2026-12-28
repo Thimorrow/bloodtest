@@ -316,7 +316,7 @@ class NativeMocks(unittest.TestCase):
             "expect(f).toHaveBeenNthCalledWith(1, 'x')",
             "expect(f).toHaveBeenCalledExactlyOnceWith('x')",
             "expect(vi.fn()).toHaveBeenCalled()",
-            "expect(vi.fn()).toHaveBeenLastCalledWith()",
+            "expect(vi.fn()).toHaveBeenLastCalledWith()",            "k(new K(1)); expect(k).not.toHaveBeenCalledWith(new K(1))",
         ]
         invalid = [
             "expect(() => {}).not.toHaveBeenCalled()",
@@ -325,7 +325,7 @@ class NativeMocks(unittest.TestCase):
             "expect(f).not.toHaveBeenCalledTimes()",
             "expect(f).not.toHaveBeenNthCalledWith(0, 'x')",
             # Native equality cannot compare these. Negation must not hide it.
-            "k(new K(1)); expect(k).not.toHaveBeenCalledWith(new K(1))",
+            "k(new WeakMap()); expect(k).not.toHaveBeenCalledWith(new WeakMap())",
         ]
         source = """
             import { expect, test, vi } from "vitest";
@@ -478,7 +478,8 @@ class NativeMocks(unittest.TestCase):
             "vi.stubGlobal('Infinity', 0)",
             "vi.fn = () => {}",
             "vi.fn().mock = { calls: [] }",
-            "vi.spyOn({ get a() { return () => 1; } }, 'a')",
+            "vi.spyOn({ get a() { return 1; } }, 'a')",
+            "vi.spyOn({ set a(value) {} }, 'a')",
             "vi.spyOn({ a() {} }, 'a', 'get')",
             "vi.spyOn({}, 'missing')",
             "vi.spyOn({ a: 1 }, 'a')",

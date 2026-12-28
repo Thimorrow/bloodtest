@@ -1,4 +1,6 @@
-"""bloodtest doctor through the compiled CLI. No test, runner or config is executed."""
+"""bloodtest doctor through the compiled CLI. No test or runner is executed.
+
+A Vitest configuration runs only if it cannot be read statically, as in a real run."""
 
 import json
 import os
@@ -108,7 +110,7 @@ class Doctor(unittest.TestCase):
             "vitest.config.ts",
             """import { defineConfig } from "vitest/config";
             export default defineConfig({ test: {
-              globals: true, setupFiles: ["./setup.ts"], retry: 1 } });""",
+              globals: true, setupFiles: ["./setup.ts"], retry: 1, bail: 1 } });""",
         )
         report = self.doctor()
         config = report["observed"]["config_files"]
@@ -123,11 +125,11 @@ class Doctor(unittest.TestCase):
         self.assertEqual(report["observed"]["test_files"]["count"], 1)
         self.assertEqual(report["predicted"]["native"][0]["status"], "supported")
         self.assertLessEqual(
-            {"test.globals", "test.setupFiles"},
+            {"test.globals", "test.setupFiles", "test.retry"},
             self.options(report, "supported_options", "vitest"),
         )
         self.assertEqual(
-            self.options(report, "not_applied_options", "vitest"), {"test.retry"}
+            self.options(report, "not_applied_options", "vitest"), {"test.bail"}
         )
         self.assertEqual(self.command(report), "bloodtest --framework vitest")
 

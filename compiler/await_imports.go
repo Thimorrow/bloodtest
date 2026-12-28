@@ -108,6 +108,11 @@ func linkAwaitImports(code string, names []string) (string, error) {
 		}
 		call := topCall(stmt)
 		if expr, ok := stmt.(*js.ExprStmt); ok {
+			// A module in a static cycle holds on to these exports while
+			// this one is still waiting for its other imports.
+			if op, ok := expr.Value.(*js.BinaryExpr); ok && op.Op == js.EqToken && op.X.String() == "(module.exports)" && jestHelper == nil && rstestHelper == nil {
+				at = i + 1
+			}
 			if op, ok := expr.Value.(*js.UnaryExpr); ok && op.Op == js.AwaitToken {
 				call, _ = op.X.(*js.CallExpr)
 			}

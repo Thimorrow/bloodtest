@@ -294,6 +294,8 @@ function createBunMocks(mocks, guard, setDefaultTimeout, modules) {
   const { NativeDate, date, setClockDate } = modules.clock;
   function changeClock(key, args) {
     const old = globalThis.Date;
+    // Bun only replaces Date and the timer functions.
+    if (key === "useFakeTimers") args = [{ ...args[0], basic: true }];
     const result = mocks.vi[key](...args);
     if (globalThis.Date !== date && globalThis.Date !== old) {
       setClockDate(globalThis.Date);

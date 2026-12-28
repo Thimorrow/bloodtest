@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -38,6 +38,7 @@ func bt_keep_packages() {
 func bt_flush_sources() {
 	ahead.clear()
 	compiled.clear()
+	dropModuleSources()
 	asyncFactories.clear()
 	bunFactories.clear()
 	svelteOutputs.clear()
@@ -47,8 +48,9 @@ type result struct {
 	code, info string
 	asyncHooks bool
 	bunModules bool
-	esModule   bool // The source has ES module syntax.
-	ok         bool // A type-only module can succeed with empty code.
+	esModule   bool          // The source has ES module syntax.
+	ok         bool          // A type-only module can succeed with empty code.
+	source     *moduleSource // Set by the batch cache only.
 }
 
 type Import struct {
@@ -68,50 +70,29 @@ func bt_glob_changed(data *C.char, length C.size_t) C.int {
 	return 0
 }
 
+func setFlag(flag *C.int, set bool) {
+	if set {
+		*flag = 1
+	}
+}
+
 //export bt_compile
-func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char, asyncHooks, bunModules *C.int) *C.char {
+func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, message **C.char, asyncHooks, bunModules, hasAsync, hasExports *C.int) C.uintptr_t {
 	path := C.GoString(filename)
 	src := C.GoStringN(source, length)
 	out := compiled.get(path, src)
 	*message = C.CString(out.info)
 	if !out.ok {
-		return nil
+		return 0
 	}
-	if out.asyncHooks {
-		*asyncHooks = 1
-	}
-	if out.bunModules {
-		*bunModules = 1
-	}
+	setFlag(asyncHooks, out.asyncHooks)
+	setFlag(bunModules, out.bunModules)
+	setFlag(hasAsync, out.source.hasAsync)
+	setFlag(hasExports, out.source.hasExports)
 	if added != 0 {
 		ahead.imports(path, out.info)
 	}
-	return C.CString(out.code)
-}
-
-// A deferred leaf can suspend its own evaluation but cannot change the
-// already resolved graph. Verify that invariant again at compilation time.
-//
-//export bt_compile_leaf
-func bt_compile_leaf(filename *C.char, source *C.char, length C.int, message **C.char) *C.char {
-	out := compiled.get(C.GoString(filename), C.GoStringN(source, length))
-	if !out.ok {
-		*message = C.CString(out.info)
-		return nil
-	}
-	if out.asyncHooks || out.bunModules || !leafImports(out.info) {
-		*message = C.CString("Unexpected dependency in a deferred leaf module")
-		return nil
-	}
-	return C.CString(out.code)
-}
-
-// Nothing watches the compiler's own probes in a one-shot run.
-func leafImports(info string) bool {
-	var imports []string
-	return json.Unmarshal([]byte(info), &imports) == nil && !slices.ContainsFunc(imports, func(edge string) bool {
-		return edge != asyncModuleEdge && !strings.HasPrefix(edge, compilerProbe+"P")
-	})
+	return C.uintptr_t(out.source.host())
 }
 
 func module(code []byte, imports string) result {
@@ -134,6 +115,17 @@ func prepareModule(code []byte) bool {
 		copy(code, "//")
 	}
 	return true
+}
+
+// A warning points out suspicious source, such as a duplicate case, that runs
+// all the same. Only an empty import.meta changes the value a test would see.
+func failures(out, warnings []api.Message) []api.Message {
+	for _, w := range warnings {
+		if w.ID == "empty-import-meta" {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func diagnostics(messages []api.Message) result {
@@ -160,7 +152,7 @@ func transform(path, src string) (transformed result) {
 		return dom
 	}
 	if c := vitest.Load(); c != nil && c.dom != nil && c.dom.entry == path {
-		return module([]byte("module.exports = globalThis.__bloodtest_jsdom__;"), "[]")
+		return module([]byte("module.exports = globalThis.__bloodtest_dom__.exports;"), "[]")
 	}
 	if c := vitest.Load(); c != nil && len(path) >= 4 && path[len(path)-4] == '?' {
 		switch suffix := path[len(path)-4:]; suffix {
@@ -220,6 +212,9 @@ func transform(path, src string) (transformed result) {
 			return result{info: err.Error()}
 		}
 	}
+	if isSharpLoader(path) {
+		src = sharpRequire.ReplaceAllString(src, `require("node:module").createRequire(__filename)($1)`)
+	}
 	loader := sourceLoader(virtualID(path))
 	if c := nativeJest.Load(); c != nil && c.environment.clientJS(path) {
 		loader = api.LoaderJSX
@@ -269,6 +264,8 @@ func transform(path, src string) (transformed result) {
 			c.meta(path, define)
 		} else if vitest.Load() != nil {
 			define["import.meta.vitest"] = "globalThis." + sourceGlobal(path)
+			// Everything else, including import.meta itself and unknown properties.
+			define["import.meta"] = "require.meta"
 		} else {
 			// Resolve Bun's aliases in the requesting VM, not in the shared
 			// compile cache. Non-Bun modules see no Bun-only values.
@@ -301,22 +298,26 @@ func transform(path, src string) (transformed result) {
 		// Compiled packages can contain the helper that identifies an ES
 		// module below. The dependency pass knows the original syntax.
 		!strings.Contains(src, "__toCommonJS")
+	// Vite does not keep names either. The helper that restores them would end
+	// up in the text of a function that a project sends to another realm.
+	keepNames := config == nil || !strings.Contains(src, ".toString()") || config.externalDependency(path)
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
-			Sourcefile: path, Loader: loader, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
+			Sourcefile: path, Loader: loader, KeepNames: keepNames, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
 			Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
 			LogOverride: map[string]api.LogLevel{"direct-eval": api.LogLevelSilent},
 		})
-		if messages := append(r.Errors, r.Warnings...); len(messages) != 0 {
+		if messages := failures(r.Errors, r.Warnings); len(messages) != 0 {
 			if !needsTopLevelAwait(messages) {
 				return diagnostics(messages)
 			}
 			// Check emitted code too, e.g. for an escaped require identifier.
 		} else if loader == api.LoaderJSON || !bytes.Contains(r.Code, []byte("require")) && !bytes.Contains(r.Code, []byte("import(")) {
-			out := module(r.Code, "[]")
+			out := module(viteNamespaces(path, r.Code), "[]")
 			if loader != api.LoaderJSON {
 				out.esModule = bytes.Contains(r.Code, []byte("module.exports = __toCommonJS("))
+				out, probes = markExternal(path, out, probes, config.externalDependency(path))
 				out, probes = out.strict(path, probes)
 			}
 			return withProbes(out, probes)
@@ -325,7 +326,7 @@ func transform(path, src string) (transformed result) {
 	options := api.BuildOptions{
 		Stdin: &api.StdinOptions{Contents: src, Sourcefile: path, Loader: loader},
 		JSX:   api.JSXAutomatic,
-		Write: false, Metafile: true, KeepNames: true, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
+		Write: false, Metafile: true, KeepNames: keepNames, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
 		Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig,
 		Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 		LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
@@ -347,8 +348,28 @@ func transform(path, src string) (transformed result) {
 	if out.ok && strings.Contains(out.code, "__toESM") {
 		out, probes = externalDefaults(path, out, probes, external)
 	}
+	out, probes = markExternal(path, out, probes, external)
 	out, probes = out.strict(path, probes)
 	return withProbes(out, probes)
+}
+
+func markExternal(path string, out result, probes map[string]bool, external bool) (result, map[string]bool) {
+	if external && out.ok && nodeLoads(path, out.esModule, &probes) {
+		separator := ","
+		if out.info == "[]" {
+			separator = ""
+		}
+		out.info = out.info[:len(out.info)-1] + separator + quoteJS(externalModule) + "]"
+	}
+	return out, probes
+}
+
+// The CommonJS entry of sharp requires its addon directly. Route these calls
+// to the same runtime loader as the createRequire calls of the ESM entry.
+var sharpRequire = regexp.MustCompile("\\brequire\\(([\"'`][^()]*\\.node[\"'`])\\)")
+
+func isSharpLoader(path string) bool {
+	return strings.HasSuffix(path, "/sharp/dist/sharp.cjs") || strings.HasSuffix(path, "/sharp/dist/sharp.mjs")
 }
 
 func buildModule(options api.BuildOptions) result {
@@ -370,7 +391,7 @@ func buildModule(options api.BuildOptions) result {
 			return result{info: err.Error()}
 		}
 	}
-	if messages := append(built.Errors, built.Warnings...); len(messages) != 0 {
+	if messages := failures(built.Errors, built.Warnings); len(messages) != 0 {
 		return diagnostics(messages)
 	}
 	var meta struct{ Inputs, Outputs map[string]Output }
@@ -453,13 +474,22 @@ func buildModule(options api.BuildOptions) result {
 		}
 	}
 	code := built.OutputFiles[0].Contents
-	if bytes.Contains(code, []byte(".require")) {
-		importer := ""
-		if options.Stdin != nil {
-			importer = options.Stdin.Sourcefile
+	if vitest.Load() != nil {
+		if certain := certainRequires(code, imports); len(certain) > 0 {
+			imports = append(certain, imports...)
 		}
+	}
+	if options.Stdin != nil {
+		code = viteNamespaces(options.Stdin.Sourcefile, code)
+	}
+	importer := ""
+	if options.Stdin != nil {
+		importer = options.Stdin.Sourcefile
+	}
+	if bytes.Contains(code, []byte(".require")) {
 		code, imports = appendModuleRequireEdges(code, imports, importer)
 	}
+	imports = appendCreatedRequires(code, imports, importer)
 	if nativeJest.Load() != nil || mayUseJestModules(code) {
 		var err error
 		code, imports, err = lowerJestModules(code, imports, options.Stdin.Sourcefile)
@@ -612,9 +642,14 @@ func bt_package(base, name *C.char) *C.char {
 }
 
 //export bt_require_resolve
-func bt_require_resolve(importer, name *C.char) *C.char {
-	dir := filepath.Dir(C.GoString(importer))
-	return C.CString(resolved.get(dir, C.GoString(name)+requireSuffix))
+func bt_require_resolve(importer, name *C.char, esm C.int) *C.char {
+	dir, spec := filepath.Dir(C.GoString(importer)), C.GoString(name)
+	if esm == 0 {
+		spec += requireSuffix
+	} else if strings.HasSuffix(spec, requireSuffix) || strings.HasSuffix(spec, importSuffix) {
+		spec += importSuffix
+	}
+	return C.CString(resolved.get(dir, spec))
 }
 
 type packageResolver struct {
@@ -633,7 +668,7 @@ func newPackageResolverFor(config *vitestConfig) packageResolver {
 	var resolve func(string, api.ResolveOptions) api.ResolveResult
 	ctx, err := api.Context(api.BuildOptions{
 		Bundle: true, TsconfigRaw: config.tsconfig(), Conditions: config.conditions(), ResolveExtensions: config.extensions(),
-		Platform: api.PlatformNeutral, MainFields: []string{"module", "main"}, LogLevel: api.LogLevelSilent,
+		Platform: api.PlatformNeutral, MainFields: config.mainFields(), LogLevel: api.LogLevelSilent,
 		Plugins: []api.Plugin{{Name: "resolve", Setup: func(build api.PluginBuild) { resolve = build.Resolve }}},
 	})
 	if err != nil {

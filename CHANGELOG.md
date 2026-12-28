@@ -4,6 +4,54 @@
 
 - Added native `eval()`, `Function`/`AsyncFunction`/`GeneratorFunction`/`AsyncGeneratorFunction` (`engine/dynamic_eval.blood`), `node:vm` (`engine/node_vm.blood`), and destructuring `catch` bindings to BloodJS, bringing the offline Test262 sample to 655/655 active passes (0 fail, 0 unsupported).
 - Added read-only `.snap` snapshot matchers (`engine/snapshots.blood`), custom properties on `Request`/`Response`/`Headers` (`engine/web_props.blood`), `CompressionStream`/`DecompressionStream`, streaming `Request.clone()`/`Response.clone()` via `ReadableStream.tee()`, `BigInt.prototype.toString(radix)`, `EvalError`/`URIError`, `EventEmitter` mixins on functions and `process`, `events.getEventListeners`, non-strict `node:assert` for Mocha, and CommonJS test-mode export scanning to BloodJS.
+- Configured Vitest files only load what they use. Modules behind an `import()` or an optional `require()` are compiled when a test runs it, so a setup file that can import the whole application no longer slows down every test. Files of a single run share linked modules, projects that compile alike share them too, and async code is lowered in parallel. In a generated monorepo whose setup file can import 2,000 modules, one small file took 0.13 s instead of 4.4 s, and 64 files in 10 projects 4.2 s instead of 40 s (Linux x64, isolated JavaScriptCore, 4 cores).
+- With `test.isolate: false`, a setup file or test that needs its own module graph is recognized before any group is built. Bloodtest used to build and reject up to 60 large scripts in such a project first.
+- Large suites need less memory. A reused VM is replaced after 16 MB of loaded source, and the compiler no longer prefetches hundreds of modules at once.
+- Functions of a configured Vitest file with an `import()` that has not run are prepared for `node:async_hooks`, because the imported module may use it. Their `async` functions therefore compile to generators, as in every file that imports `node:async_hooks`.
+- Configured Vitest runs are much faster in large monorepos. Test files share resolved imports and compiled modules instead of linking a script each, which halved the CPU time of every measured project (macOS ARM64, isolated JavaScriptCore).
+- happy-dom and jsdom are also found next to Vitest, as pnpm installs them for workspace members.
+- Added the Vitest environment `happy-dom` to configured native runs, using the project's installed package. It works through `test.environment`, projects, file comments and `environmentOptions.happyDOM`.
+- DOM tests start after the document has loaded. DOM nodes compare with `isEqualNode`, inline snapshots print elements and shadow roots, and `vi.spyOn` and `vi.useFakeTimers` cover window functions and animation frames. Assigning a window property such as `innerWidth` also updates the DOM's own window.
+- Extended the native Vitest API with `expect.poll`, `expect.soft`, `expect.schemaMatching`, `expect.addEqualityTesters`, custom assertion messages, the complete chai `assert` and assertion chains, `test.extend`, retries, repeats, `test.fails`, `aroundEach`, `aroundAll`, `vi.waitUntil`, `vi.when`, `vi.mockObject` and settled mock results.
+- `vi.mock` without a factory mocks a module automatically or uses its `__mocks__` file. Added `vi.unmock` and `vi.importMock`, and factories that return a promise without being async functions.
+- `vi.useFakeTimers` also controls `performance`, `process.hrtime`, `Intl`, animation frames and, on request, `queueMicrotask`. It accepts `toNotFake` and `shouldAdvanceTime` and returns timer objects. An error in one timer no longer stops a bounded advance.
+- Tests and hooks can return `vi` in files that use `node:async_hooks`. Names that Vitest does not define are undefined instead of an error.
+- Partial mocks of modules in an import cycle and static cycles through top-level await load as in Vitest instead of failing with "Cannot synchronously load a module with pending top-level await".
+- A promise assertion that is not awaited fails its test with Vitest 5, like in Vitest.
+- Source that only causes a compiler warning, such as a duplicate case or key, no longer fails the file.
+- Added imports of `data:` URLs with JavaScript, JSON or WebAssembly.
+- `AsyncFunction` and `AsyncGeneratorFunction` constructors work in files that use `node:async_hooks`.
+- Added `console.trace` and `process.hrtime`.
+- Tests that import sharp 0.35.5 or 0.35.6 run in the native engine without setup. The bridge ships with Bloodtest and finds the installed addon in npm, hoisted and pnpm layouts.
+- `vi.mock` accepts a module that is not installed, as long as nothing imports it for real. Mocks no longer reach the imports of packages that Vitest leaves to Node.
+- Fixed `for await` loops that rethrew an earlier error when a function ran a second time.
+- `--framework vitest` exits 0 when every test is skipped, like Vitest.
+- Vitest configurations that need to run, with loops, computed lists, async functions or imported packages, are executed in JavaScriptCore when the static reader cannot resolve them. `bloodtest doctor` follows the same path.
+- Added `test.globalSetup` for the root and for projects, including `provide` with structured values, changes to `process.env`, teardown after failed tests and `onTestsRerun` in watch mode.
+- Applied `test.retry` with `count` and `delay`, `test.passWithNoTests`, and the Vitest 5 default of `test.clearMocks`. Custom sequencers, `test.sequence.shuffle` and memory flags in `test.execArgv` no longer stop a run. Vitest 4 and later ignore `vitest.workspace` files.
+- Extended `node:crypto` in the native engine with key derivation (`scrypt`, `pbkdf2`, `hkdf`), AES ciphers, key objects, signatures, key agreement and the matching `crypto.subtle` methods.
+- Completed the public API of Node's built-in modules in the native runtime. Added `readline`, `v8`, `stream/consumers`, `path/win32`, legacy `url` functions, `util.types.isProxy`, `util.parseArgs`, `perf_hooks` marks, measures and observers, file handles and the missing `fs` variants. The remaining modules can be imported and throw when an unsupported function is called. [docs/node.md](docs/node.md) lists every gap.
+- Vitest tests can start a server and call it in the same file with `fetch`, `node:http`, `node:net` or libraries such as Express, Fastify, Hono, supertest, axios, undici, msw, ws and the MCP SDK. `node:http` is now a port of Node's implementation, with streaming, keep-alive, upgrades, trailers and informational responses. Nothing leaves the process. Requests to other hosts still fail.
+- `server.listen()` accepts all loopback and wildcard addresses and every form of arguments. A refused connection fails with Node's `ECONNREFUSED` error.
+- A running Vitest test can wait for unreferenced timers. This failed with "Promise did not settle. No pending timers."
+- Raised the limit of one compression or hashing operation from 64 MiB to 512 MiB. gzip and deflate streams pass on data as it arrives, compression streams have `flush()`, and unknown zlib options are ignored like in Node.
+- Added `Response.error()`, `Response.redirect()`, `crypto.pseudoRandomBytes()` and the `process` string tag. `StringDecoder` can be called without `new` by older libraries. `dns.lookup("localhost")` returns the loopback address.
+- Fixed a rare crash of the whole run when a test compressed, hashed or resolved a path while another file collected garbage.
+- Large native suites whose dependencies cannot be bundled reuse VMs, compiled sources and the result of a failed group link. Files using `async_hooks` can share a script.
+- `vi.resetModules()` keeps packages that Vitest leaves to Node, so a second import of a project module no longer registers their state twice. Packages without `exports` load their `main` file, as in Vitest.
+- An import that cannot be resolved or compiled only fails when its module is evaluated, not when it sits behind an `import()` that never runs.
+- `vi.spyOn` can replace exports of modules that Vitest transforms, for every importer, and functions behind getters. Packages that Node loads and Node builtins still refuse it. Reading an export that a `vi.mock` factory forgot throws.
+- `createRequire` loads project files, packages and JSON. Added `import.meta.resolve`, `import.meta.main`, dynamic imports with `{with: {type: "json"}}` and `module.id`, `filename` and `paths` in CommonJS files.
+- Replaced `Buffer`, `util.inspect`, `util.format` and `console` formatting with ports of Node's own implementation. This adds the missing `Buffer` methods, inspect options and formats for web classes.
+- `using` and `await using` work with mocks and servers. Added `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`, `navigator`, `SharedArrayBuffer` and the stream reader and controller globals.
+- Opening a symbolic link with `O_NOFOLLOW` fails with `ELOOP`. Read streams open at once and report a missing file without a reader.
+- `v8.setFlagsFromString("--expose-gc")` with `vm.runInNewContext("gc")` returns a working collector. Added `perf_hooks.monitorEventLoopDelay`.
+- Added `vm.Script`, `vm.createScript`, `vm.runInThisContext` and `navigator.locks`. A happy-dom window created inside a test can evaluate scripts.
+- Mock call, `toContainEqual`, `toHaveProperty` and asymmetric matchers compare class instances and values of another realm like `toEqual` does in Vitest.
+- The text of a function no longer contains the `__name` helper in Vitest projects that call `toString()`.
+- `AsyncLocalStorage` works in `test.globalSetup` and its teardown.
+- In-memory temporary files belong to the current user instead of root.
+- `require` with a computed absolute path loads JSON files.
 - Made BloodJS-first hybrid routing the default for built-in isolated `bloodtest` runs (with automatic per-file JavaScriptCore fallback only for unsupported APIs; `--native`, `--blood`, `--hybrid`, and `--project` remain explicit). Modernized hybrid preflight for real timers, `Proxy.revocable`, `Intl.Segmenter`, async AVA, UTC `Date` setters, `Date.now()`, and `process.hrtime`/`nextTick`.
 - Added a mark-and-sweep arena garbage collector to BloodJS (`engine/gc.blood`). Long loops and files with many tests that write to shared state now reuse the memory of unreachable objects, closures, scopes, and strings instead of hitting the allocation limit.
 - Added real call-stack frames, lazy `Error.stack`, `Error.captureStackTrace`, `Error.prepareStackTrace`, `Error.stackTraceLimit`, and the V8 `CallSite` API to BloodJS (`engine/stack_frames.blood`).

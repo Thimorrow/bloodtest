@@ -1,6 +1,6 @@
 // Node utility helpers for the single JavaScriptCore realm. Built-in
 // accessors check internal slots rather than trusting Symbol.toStringTag.
-function createUtil(getEvents, warn) {
+function createUtil(getEvents, warn, host) {
   function accepts(method, value) {
     if (!method || value === null || typeof value !== "object") return false;
     try {
@@ -92,6 +92,52 @@ function createUtil(getEvents, warn) {
   });
   types.isBoxedPrimitive = (value) => boxes.some((check) => check(value));
 
+  // Function.prototype.toString cannot be spoofed and keeps the modifiers of
+  // every form. Only "async (" is ambiguous: a method of that name, or an
+  // async arrow function. The prototype settles that case.
+  const sourceOf = Function.prototype.toString;
+  const AsyncFunction = Object.getPrototypeOf(async () => {});
+  const comments = "(?:\\s|/\\*[^]*?\\*/|//[^\\n]*\\n)*";
+  const generator = new RegExp(`^(?:async${comments})?(?:function${comments})?\\*`);
+  const asynchronous = new RegExp(`^async(?:${comments}\\*|(?=[\\s/])${comments}[^\\s/(=,;])`);
+  function source(value) {
+    return typeof value === "function" && !host.isProxy(value) ? sourceOf.call(value) : "";
+  }
+  // These objects have no side-effect-free brand check in JavaScriptCore.
+  // Compare the prototype and the built-in tag instead.
+  const tagOf = (value) => value !== null && typeof value === "object" && !host.isProxy(value)
+    ? Object.prototype.toString.call(value) : "";
+  const MapIterator = Object.getPrototypeOf(new Map().entries());
+  const SetIterator = Object.getPrototypeOf(new Set().values());
+  const generators = [function* () {}, async function* () {}]
+    .map((fn) => Object.getPrototypeOf(fn.prototype));
+  const inherits = (proto, value) => Object.prototype.isPrototypeOf.call(proto, value);
+  Object.assign(types, {
+    isProxy: host.isProxy,
+    isExternal: () => false,
+    isAsyncFunction(value) {
+      const text = source(value);
+      return asynchronous.test(text) ||
+        (text.startsWith("async") && inherits(AsyncFunction, value));
+    },
+    isGeneratorFunction: (value) => generator.test(source(value)),
+    isGeneratorObject: (value) => /^\[object (?:Async)?Generator\]$/.test(tagOf(value)) &&
+      generators.some((proto) => inherits(proto, value)) && !Object.hasOwn(value, Symbol.toStringTag),
+    isArgumentsObject: (value) => tagOf(value) === "[object Arguments]" && !(Symbol.toStringTag in value),
+    isMapIterator: (value) => tagOf(value) === "[object Map Iterator]" && inherits(MapIterator, value),
+    isSetIterator: (value) => tagOf(value) === "[object Set Iterator]" && inherits(SetIterator, value),
+    isModuleNamespaceObject(value) {
+      if (tagOf(value) !== "[object Module]" || Object.getPrototypeOf(value) !== null ||
+          Object.isExtensible(value))
+        return false;
+      const tag = Object.getOwnPropertyDescriptor(value, Symbol.toStringTag);
+      return tag?.value === "Module" && !tag.writable && !tag.configurable &&
+        Object.keys(value).every((key) => Object.getOwnPropertyDescriptor(value, key).writable);
+    },
+    isKeyObject: (value) => host.isInstance("KeyObject", value),
+    isCryptoKey: (value) => host.isInstance("CryptoKey", value),
+  });
+
   const customPromise = Symbol.for("nodejs.util.promisify.custom");
   function promisify(fn) {
     if (typeof fn !== "function")
@@ -125,29 +171,6 @@ function createUtil(getEvents, warn) {
   }
   promisify.custom = customPromise;
 
-  const customInspect = Symbol.for("nodejs.util.inspect.custom");
-  function inspect(value, options, depth, colors) {
-    const opts =
-      typeof options === "object" && options !== null
-        ? options
-        : { showHidden: !!options, depth, colors: !!colors };
-    if (opts.customInspect !== false && value != null) {
-      const custom = value[customInspect];
-      if (typeof custom === "function" && custom !== inspect) {
-        const level = opts.depth === undefined ? 2 : opts.depth;
-        const output = custom.call(
-          value,
-          level,
-          { ...opts, depth: level },
-          inspect,
-        );
-        if (typeof output === "string") return output;
-        value = output;
-      }
-    }
-    return getEvents().inspect(value);
-  }
-  inspect.custom = customInspect;
   const warnedCodes = new Set();
   function deprecate(fn, message, code) {
     if (typeof fn !== "function" || (code !== undefined && typeof code !== "string"))
@@ -172,5 +195,5 @@ function createUtil(getEvents, warn) {
     Object.defineProperty(deprecated, "length", { value: fn.length, configurable: true });
     return deprecated;
   }
-  return { types, inspect, promisify, deprecate };
+  return { types, promisify, deprecate };
 }

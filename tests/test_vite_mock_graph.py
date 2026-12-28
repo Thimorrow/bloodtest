@@ -246,4 +246,7 @@ class CompleteMocks(ViteProject, unittest.TestCase):
           test('never',()=>{})
         """,
         )
+        # Vitest accepts a mock for a module that isn't installed.
+        self.cli()
+        self.write("app.test.ts", "import 'missing-target'; import {test} from 'vitest'; test('never',()=>{})")
         self.assertIn("missing-target", self.cli(passed=0, failed=1)["errors"][0])

@@ -30,7 +30,7 @@ func (c *vitestConfig) testEnvironments(files []string, inputs *[]string) ([]env
 	indexes := map[environmentRequest]int{}
 	base := "node"
 	if c.Client {
-		base = "jsdom"
+		base = c.environment
 	}
 	c.moduleEntries = map[string]bool{}
 	for _, file := range files {
@@ -73,7 +73,7 @@ func (c *vitestConfig) withEnvironment(request environmentRequest) *vitestConfig
 	sub.projects = nil
 	sub.settings.Env = maps.Clone(c.settings.Env)
 	sub.dom, sub.domOptions, sub.DOMAsyncHooks = nil, "", false
-	sub.Client = request.name == "jsdom"
+	sub.environment, sub.Client = request.name, domPackages[request.name] != ""
 	test := newObject()
 	test.set("environmentOptions", c.environmentOptions)
 	if request.options != "" {
@@ -91,20 +91,22 @@ func (c *vitestConfig) withEnvironment(request environmentRequest) *vitestConfig
 				}
 				inner.set(key, value)
 			}
-			outer.set(request.name, inner)
+			key := request.name
+			if sub.Client {
+				key = domPackages[key]
+			}
+			outer.set(key, inner)
 			test.set("environmentOptions", outer)
 		}
 	}
 	switch request.name {
 	case "node":
 		sub.settings.Env["SSR"] = "1"
-	case "jsdom":
+	case "jsdom", "happy-dom":
 		sub.settings.Env["SSR"] = ""
 		if err := sub.prepareDOM(test); err != nil {
 			sub.environmentError = "DOM test environment is unsupported: " + err.Error()
 		}
-	case "happy-dom":
-		sub.environmentError = "DOM test environment is unsupported: happy-dom"
 	default:
 		sub.environmentError = fmt.Sprintf("The test environment %s is unsupported", request.name)
 	}

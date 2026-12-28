@@ -382,16 +382,23 @@ class VitestConfig(unittest.TestCase):
         for config, *messages in (
             ('export default { test: { environment: "jsdom" } }', "jsdom", "Vitest itself"),
             ('import vue from "@vitejs/plugin-vue"; export default { plugins: [vue()] }', "@vitejs/plugin-vue"),
-            ("export default { test: { globalSetup: './setup.ts' } }", "test.globalSetup"),
+            ("export default { test: { globalSetup: './absent.ts' } }", "global setup file", "./absent.ts"),
             ("export default { test: { setupFiles: ['./setup.ts', './absent.ts'] } }", "./absent.ts"),
             ("export default { test: { projects: ['a'] } }", "test.projects"),
             ("export default { test: { isolate: process.argv.length } }", "test.isolate"),
             ("export default { test: ", "vitest.config.ts:1:"),
-            ("console.log('config ran'); export default {}", "runs code"),
-            ("", "no default export"),
+            ("console.log('config ran'); export default { test: { css: true } }", "test.css"),
+            ("if (true) throw Error('config broke'); export default {}", "runs code", "Error: config broke"),
+            ("export default undefined", "must export or return an object"),
+            ("export const config = {}", "no default export"),
         ):
             with self.subTest(config):
                 self.refuse(config, *messages)
+        # An empty file is an empty configuration, without the globals of this test.
+        self.write("vitest.config.ts", "")
+        self.assertIn("globalThis.test", self.check(failed=1)["errors"][0])
+        # Vitest 4 removed workspace files.
+        self.write("node_modules/vitest/package.json", '{"version": "3.2.4"}')
         self.write("vitest.workspace.ts", "export default ['a']")
         self.refuse("export default {}", "vitest.workspace.ts")
 
@@ -421,14 +428,14 @@ class VitestConfig(unittest.TestCase):
     def test_settings_left_out_are_reported(self):
         self.write("a.test.ts", 'import { test } from "vitest"; test("a", () => {})')
         self.write(".env", "VITE_KEY=1\n")
-        self.write("vitest.config.ts", "export default { test: { retry: 2, reporters: ['junit'], coverage: { provider: 'v8' } } }")
+        self.write("vitest.config.ts", "export default { test: { bail: 2, reporters: ['junit'], coverage: { provider: 'v8' } } }")
         report = self.check(passed=1)
         self.assertNotIn(".env", report["stderr"])
-        for name in ("test.retry", "test.reporters"):
+        for name in ("test.bail", "test.reporters"):
             self.assertIn(name, report["stderr"])
         self.assertNotIn("coverage", report["stderr"])
 
-    def test_compile_cache_follows_the_configuration(self):
+    def test_repeated_runs_follow_the_configuration(self):
         def config(alias, setup, extra=""):
             self.write("vitest.config.ts", f'export default {{ resolve: {{ alias: {{ lib: import.meta.dirname + "/{alias}" }} }}, test: {{ setupFiles: "./{setup}"{extra} }} }}')
 
@@ -437,30 +444,29 @@ class VitestConfig(unittest.TestCase):
             self.write(f"setup{n}.ts", f"(globalThis as any).setup = {n};")
         self.write("a.test.ts", 'import { test } from "vitest"; import { lib } from "lib"; test("a", () => console.log([lib, setup, process.env.X].join()));')
 
-        def run(compiled, log, **options):
+        def run(log, **options):
             report = self.check(passed=1, **options)
-            self.assertEqual((report["compiled"], self.logs(report)), (compiled, [log]), report)
+            self.assertEqual(self.logs(report), [log], report)
 
         config("lib1.ts", "setup1.ts")
-        run(3, "1,1,")
-        run(0, "1,1,")
+        run("1,1,")
+        run("1,1,")
         config("lib2.ts", "setup1.ts")
-        run(3, "2,1,")
+        run("2,1,")
         config("lib2.ts", "setup2.ts")
-        run(3, "2,2,")
-        # Values for the test do not affect, or enter, the compiled script.
+        run("2,2,")
+        # Values for the test never reach the disk.
         config("lib2.ts", "setup2.ts", ', env: { X: process.env.SECRET }')
-        run(0, "2,2,hidden-value", SECRET="hidden-value")
+        run("2,2,hidden-value", SECRET="hidden-value")
         for path in self.home.rglob("*"):
             if path.is_file():
                 self.assertNotIn(b"hidden-value", path.read_bytes())
         config("lib2.ts", "setup2.ts")
-        run(0, "2,2,")
+        run("2,2,")
         self.write("setup2.ts", "(globalThis as any).setup = 3;")
-        run(3, "2,3,")
+        run("2,3,")
         config("lib1.ts", "setup1.ts")
-        run(0, "1,1,")
-        # A run without the configuration has its own entries.
+        run("1,1,")
         proc = subprocess.run([BIN, "--native", "--json"], cwd=self.root, env=self.env(), capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(json.loads(proc.stdout)["failed"], 1, proc)
 

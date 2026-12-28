@@ -116,7 +116,7 @@ func (c *jestConfig) prepareEnvironment(plan *vitestPlan) error {
 	if entry == "" {
 		return fmt.Errorf("Jest testEnvironment jsdom requires a locally installed jsdom package")
 	}
-	program, err := loadDOM(entry)
+	program, err := loadDOM("jsdom", entry)
 	if err != nil {
 		return err
 	}
@@ -133,9 +133,8 @@ func (c *jestConfig) domModule(path string) (result, bool) {
 	if c == nil || c.environment.program == nil || c.environment.program.entry != path {
 		return result{}, false
 	}
-	adapter := vitestConfig{dom: c.environment.program, domOptions: "options"}
-	body := adapter.bootstrap("module.exports = globalThis.__bloodtest_jsdom__;")
-	out := module([]byte("module.exports = globalThis.__bloodtest_jsdom__ ?? function(options) {"+body+"\n};"), "[]")
+	out := module([]byte("module.exports = globalThis.__bloodtest_dom__?.exports ?? function(options) {(()=>"+
+		c.environment.program.install("options")+")();\nmodule.exports = globalThis.__bloodtest_dom__.exports;\n};"), "[]")
 	out.asyncHooks = c.environment.program.asyncHooks
 	return out, true
 }

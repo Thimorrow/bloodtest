@@ -1,4 +1,4 @@
-function createCrypto(hmac, timingSafe, binary) {
+function createCrypto(timingSafe, binary, later, events, getSubtle) {
   function bytes(data) {
     if (ArrayBuffer.isView(data))
       return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -8,31 +8,68 @@ function createCrypto(hmac, timingSafe, binary) {
     throw TypeError("Expected binary data");
   }
 
-  function count(n) {
-    if (typeof n !== "number") throw TypeError("Expected a numeric byte count");
-    if (!Number.isSafeInteger(n) || n < 0 || n > 67108864)
-      throw RangeError("Invalid byte count (64 MiB limit)");
-    return n;
+  // Shared by the node:crypto module. Load the event helpers on failure only.
+  const failure = (...args) => events().failure(...args);
+  const invalidType = (...args) => events().invalidType(...args);
+  function outOfRange(name, range, value) {
+    let text = events().inspect(value);
+    if (Number.isInteger(value) && Math.abs(value) > 2 ** 32)
+      text = text.replace(/\B(?=(\d{3})+$)/g, "_");
+    return failure(RangeError, "ERR_OUT_OF_RANGE",
+      `The value of "${name}" is out of range. It must be ${range}. Received ${text}`);
+  }
+  function invalidValue(name, value, reason = "is invalid") {
+    const kind = name.includes(".") ? "property" : "argument";
+    return failure(TypeError, "ERR_INVALID_ARG_VALUE",
+      `The ${kind} '${name}' ${reason}. Received ${events().inspect(value)}`);
+  }
+  function checkFunction(value) {
+    if (typeof value !== "function") throw invalidType("callback", "of type function", value);
+  }
+  function checkInteger(value, name, min, max) {
+    if (typeof value !== "number") throw invalidType(name, "of type number", value);
+    if (!Number.isInteger(value)) throw outOfRange(name, "an integer", value);
+    if (value < min || value > max) throw outOfRange(name, `>= ${min} && <= ${max}`, value);
   }
 
+  // Match Node's checks first, then the limit of one native transfer.
+  function elements(n, name, unit, max, limit = max) {
+    if (typeof n !== "number") throw invalidType(name, "of type number", n);
+    n *= unit;
+    if (!(n >= 0 && n <= max)) throw outOfRange(name, `>= 0 && <= ${max}`, n);
+    if (n > limit) throw RangeError("Invalid byte count (64 MiB limit)");
+    return Math.trunc(n);
+  }
+  const maxInt = 2 ** 31 - 1;
+  const maxBytes = 67108864;
+
   function randomBytes(n, callback) {
-    if (callback !== undefined && typeof callback !== "function")
-      throw TypeError("Expected a callback");
-    const data = binary("random", null, count(n));
-    const result = Buffer.from(data.buffer);
-    if (callback) return process.nextTick(callback, null, result);
+    const size = elements(n, "size", 1, maxInt, maxBytes);
+    if (callback !== undefined) checkFunction(callback);
+    const result = Buffer.from(binary("random", null, size).buffer);
+    if (callback) return later(callback, null, result);
     return result;
   }
 
-  function randomFillSync(view, offset = 0, size) {
+  function randomRange(view, offset, size) {
+    if (!ArrayBuffer.isView(view) && !(view instanceof ArrayBuffer) &&
+        !(typeof SharedArrayBuffer !== "undefined" && view instanceof SharedArrayBuffer))
+      throw invalidType("buf", "an instance of ArrayBuffer or ArrayBufferView", view);
     const out = bytes(view);
     const unit = view.BYTES_PER_ELEMENT || 1;
-    const at = count(offset) * unit;
-    const length = size === undefined ? out.byteLength - at : count(size) * unit;
-    if (at > out.byteLength || length > out.byteLength - at)
-      throw RangeError("Random fill is outside the buffer");
-    if (length) out.set(binary("random", null, count(length)), at);
-    return view;
+    const at = elements(offset, "offset", unit, out.byteLength);
+    const length = size === undefined ? out.byteLength - at : elements(size, "size", unit, maxInt);
+    if (at + length > out.byteLength)
+      throw outOfRange("size + offset", "<= " + out.byteLength, at + length);
+    if (length > maxBytes) throw RangeError("Invalid byte count (64 MiB limit)");
+    return () => {
+      if (length) out.set(binary("random", null, length), at);
+      return view;
+    };
+  }
+
+  function randomFillSync(view, offset = 0, size) {
+    return randomRange(view, offset, size)();
   }
 
   function getRandomValues(view) {
@@ -70,118 +107,30 @@ function createCrypto(hmac, timingSafe, binary) {
       "-" + s.slice(16, 20) + "-" + s.slice(20);
   }
 
-  // Advertise only digests implemented by this native bridge. Callers may
-  // freely modify the array returned by getHashes without changing support.
-  const hashNames = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"];
-  function getHashes() { return hashNames.slice(); }
-
-  function hashName(name) {
-    if (typeof name !== "string") throw TypeError("Expected a digest name");
-    name = name.toLowerCase().replace(/^sha-/, "sha");
-    if (!hashNames.includes(name))
-      throw Error("Unsupported digest: " + name);
-    return name;
-  }
-
-  function createHash(name, options) {
-    const algorithm = hashName(name);
-    if (options !== undefined) throw TypeError("Unsupported hash options");
-    function state(chunks, size) {
-      function active() {
-        if (!chunks)
-          throw Object.assign(Error("Digest already called"), {
-            code: "ERR_CRYPTO_HASH_FINALIZED",
-          });
-      }
-      return {
-        update(value, encoding) {
-          active();
-          if (typeof value !== "string" && !ArrayBuffer.isView(value))
-            throw TypeError("Expected a string or binary view");
-          const item = typeof value === "string" ? Buffer.from(value, encoding) : Buffer.from(bytes(value));
-          size = count(size + item.length);
-          chunks.push(item);
-          return this;
-        },
-        copy() {
-          active();
-          return state(chunks.slice(), size);
-        },
-        digest(encoding) {
-          active();
-          const source = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
-          chunks = null;
-          const out = Buffer.from(binary(algorithm, source, 0).buffer);
-          return encoding && encoding !== "buffer" ? out.toString(encoding) : out;
-        },
-      };
-    }
-    return state([], 0);
-  }
-
   const subtle = {
     async digest(algorithm, input) {
       const id = typeof algorithm === "string" ? algorithm : algorithm?.name;
       if (!/^SHA-(1|256|384|512)$/i.test(id))
         throw new DOMException("Unknown digest", "NotSupportedError");
-      return binary(hashName(id), bytes(input), 0).buffer;
+      return binary(id.toLowerCase().replace("-", ""), bytes(input), 0).buffer;
     },
   };
+  // The remaining methods share their implementation with node:crypto.
+  for (const name of ["generateKey", "importKey", "exportKey", "sign", "verify", "encrypt",
+                      "decrypt", "deriveBits", "deriveKey", "wrapKey", "unwrapKey"])
+    subtle[name] = async (...args) => getSubtle()[name](...args);
   const webcrypto = { getRandomValues, randomUUID, subtle };
-  function binaryHex(value, allowBuffer = true) {
-    if (ArrayBuffer.isView(value))
-      return Buffer.from(
-        value.buffer,
-        value.byteOffset,
-        value.byteLength,
-      ).toString("hex");
-    if (
-      allowBuffer &&
-      (value instanceof ArrayBuffer ||
-        (typeof SharedArrayBuffer !== "undefined" &&
-          value instanceof SharedArrayBuffer))
-    )
-      return Buffer.from(value).toString("hex");
-    throw TypeError("Expected binary data");
-  }
-
-  function createHmac(algorithm, key) {
-    if (typeof algorithm !== "string")
-      throw TypeError("Expected a digest name");
-    if (algorithm.toLowerCase() !== "sha256")
-      throw Error("Unsupported digest: " + algorithm);
-    // Snapshot input bytes at each call, including mutable Buffer slices.
-    let keyHex =
-      typeof key === "string"
-        ? Buffer.from(key).toString("hex")
-        : binaryHex(key);
-    let chunks = [];
-    return {
-      update(data, encoding) {
-        if (!chunks)
-          throw Object.assign(Error("Digest already called"), {
-            code: "ERR_CRYPTO_HASH_FINALIZED",
-          });
-        chunks.push(
-          typeof data === "string"
-            ? Buffer.from(data, encoding).toString("hex")
-            : binaryHex(data, false),
-        );
-        return this;
-      },
-      digest(encoding) {
-        const hex = chunks ? hmac(keyHex, chunks.join("")) : "";
-        chunks = null;
-        keyHex = null;
-        const result = Buffer.from(hex, "hex");
-        return encoding ? result.toString(encoding) : result;
-      },
-    };
+  function binaryHex(value, name) {
+    try {
+      return Buffer.from(bytes(value)).toString("hex");
+    } catch {
+      throw invalidType(name, "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", value);
+    }
   }
 
   function timingSafeEqual(a, b) {
-    const left = binaryHex(a);
-    const right = binaryHex(b);
+    const left = binaryHex(a, "buf1");
+    const right = binaryHex(b, "buf2");
     if (left.length !== right.length)
       throw Object.assign(
         RangeError("Input buffers must have the same byte length"),
@@ -193,7 +142,10 @@ function createCrypto(hmac, timingSafe, binary) {
   }
 
   return {
-    getHashes, createHash, createHmac, timingSafeEqual, getRandomValues, randomBytes,
-    randomFillSync, randomUUID, subtle, webcrypto,
+    timingSafeEqual, getRandomValues, randomBytes, randomFillSync, randomUUID, subtle, webcrypto,
+    // Internal to native/node-crypto.js.
+    tools: {
+      bytes, failure, invalidType, outOfRange, invalidValue, checkFunction, checkInteger, randomRange, later,
+    },
   };
 }

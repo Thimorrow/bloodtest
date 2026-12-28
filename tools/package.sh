@@ -25,15 +25,15 @@ home = Path.home()
 if home.is_absolute() and home != Path("/"):
     local_paths.append(os.fsencode(home) + b"/")
 licenses = (
-    "blood-notices.md blood.txt brotli.txt doublestar.txt esbuild.txt expect-type.txt "
-    "go-sys.txt go.txt json5.txt klauspost-compress.txt node.txt parse.txt unicode.txt "
+    "blood-notices.md blood.txt brotli.txt doublestar.txt esbuild.txt chai.txt expect-type.txt "
+    "go-crypto.txt go-sys.txt go.txt json5.txt klauspost-compress.txt node.txt parse.txt unicode.txt "
     "web-streams-polyfill.txt xxhash.txt"
 ).split()
 
 
-def macos_arm64(data):
-    # A thin 64-bit ARM executable. LC_BUILD_VERSION distinguishes macOS from iOS.
-    if len(data) < 32 or struct.unpack_from("<4I", data) != (0xFEEDFACF, 0x0100000C, 0, 2):
+def macos_arm64(data, library=False):
+    # A thin 64-bit ARM executable or dynamic library. LC_BUILD_VERSION distinguishes macOS from iOS.
+    if len(data) < 32 or struct.unpack_from("<4I", data) != (0xFEEDFACF, 0x0100000C, 0, 6 if library else 2):
         return False
     count, size = struct.unpack_from("<II", data, 16)
     offset, end = 32, 32 + size
@@ -52,15 +52,16 @@ def macos_arm64(data):
     return macos and offset == end
 
 
-def linux_x86_64(data):
-    # A complete, dynamically linked 64-bit little-endian executable, PIE or not.
+def linux_x86_64(data, library=False):
+    # A complete, dynamically linked 64-bit little-endian executable, PIE or not,
+    # or a shared library.
     if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01" or data[7] not in (0, 3):
         return False
     kind, machine, version, entry, segments, sections, _, *sizes = struct.unpack_from(
         "<HHIQQQI6H", data, 16
     )
     header, segment_size, segment_count, section_size, section_count, _ = sizes
-    if kind not in (2, 3) or (machine, version, header, segment_size) != (62, 1, 64, 56):
+    if kind not in ((3,) if library else (2, 3)) or (machine, version, header, segment_size) != (62, 1, 64, 56):
         return False
     if segments < 64 or segments + segment_count * 56 > len(data):
         return False
@@ -88,18 +89,21 @@ def linux_x86_64(data):
             )
             if kind != 8 and offset + length > len(data):  # SHT_NOBITS has no file data
                 return False
+    if library:
+        return interpreter is None
     return runnable and interpreter == b"/lib64/ld-linux-x86-64.so.2\0"
 
 
-def package_name(data):
-    if macos_arm64(data):
+def package_name(data, library=False):
+    if macos_arm64(data, library):
         return "bloodtest-macos-arm64"
-    if linux_x86_64(data):
+    if linux_x86_64(data, library):
         return "bloodtest-linux-x86_64"
     return None
 
 
 executables = ("bloodtest", "bloodjs", "bloodrun", "bloodpack")
+bridge = "bloodtest-sharp.so"  # The CLI looks for it in its own directory.
 
 
 def read(path):
@@ -117,12 +121,14 @@ if Path("licenses").is_symlink() or Path("build").is_symlink():
     sys.exit("Expected local licenses/ and build/ directories")
 
 # Set metadata explicitly. Never recurse into a checkout or copy host attributes.
-paths = [*executables, "LICENSE", "README.md", "BLOODJS.md", "THIRD_PARTY.md"]
+paths = [*executables, bridge, "LICENSE", "README.md", "BLOODJS.md", "THIRD_PARTY.md"]
 paths.extend("licenses/" + filename for filename in licenses)
 contents = {filename: read(Path(filename)) for filename in paths}
 name = package_name(contents["bloodtest"])
 if any(package_name(contents[exe]) != name for exe in executables):
     sys.exit("All four executables must target the same platform.")
+if package_name(contents[bridge], library=True) != name:
+    sys.exit("The sharp bridge must be a shared library for the same platform.")
 
 # Pin writes to the local build directory, even if its name is replaced.
 build = Path("build")
@@ -146,7 +152,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
                 tar.addfile(entry)
             for filename, data in contents.items():
                 entry = tarfile.TarInfo(name + "/" + filename)
-                entry.mode = 0o755 if filename in executables else 0o644
+                entry.mode = 0o755 if filename in (*executables, bridge) else 0o644
                 entry.size = len(data)
                 tar.addfile(entry, io.BytesIO(data))
 

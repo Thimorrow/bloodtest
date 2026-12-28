@@ -35,6 +35,23 @@ func packageESM(file string, probes map[string]bool) bool {
 	return false
 }
 
+var esmPath = regexp.MustCompile(`\.(?:\w+-)?esm?(?:-\w+)?\.js$|/esm?/`)
+
+// Vitest externalizes an installed file only if Node can import it as it is.
+// It inlines TypeScript and ES modules without "type": "module".
+func nodeLoads(file string, esModule bool, probes *map[string]bool) bool {
+	switch filepath.Ext(file) {
+	case ".mjs", ".cjs":
+		return true
+	case ".js":
+		if *probes == nil {
+			*probes = map[string]bool{}
+		}
+		return packageESM(file, *probes) || !esModule && !esmPath.MatchString(file)
+	}
+	return false
+}
+
 // A package can ship both ESM and transpiled CommonJS as .js files.
 // esbuild already handles unmarked CommonJS. Only a marked CommonJS file
 // needs the extra default binding, and a real ESM default must stay intact.

@@ -9,6 +9,7 @@ shareable extern service Engine {
     fn glob_changed(query: [u8]) -> i32 = "bt_glob_changed"
     fn await_imports(id: u64, slot: u64, imports: [u8]) -> i64 = "bt_await_imports"
     fn select_vitest(id: u64) = "bt_select_vitest"
+    fn swap_vitest() = "bt_swap_vitest"
     fn watch() -> u64 = "bt_watch"
     fn watch_begin(w: u64) = "bt_watch_begin"
     fn watch_sweep(w: u64) = "bt_watch_sweep"
@@ -19,6 +20,7 @@ shareable extern service Engine {
     fn done(w: u64) = "bt_done"
     fn package_path(id: u64, parent: [u8], name: [u8]) -> i64 = "bt_resolve"
     fn vitest(id: u64, options: [u8]) -> i64 = "bt_vitest"
+    fn interrupted() -> i32 = "bt_interrupted"
     fn rstest(id: u64, options: [u8]) -> i64 = "bt_rstest"
     fn rstest_globals() = "bt_rstest_globals"
     fn jest(id: u64, options: [u8]) -> i64 = "bt_jest"
@@ -27,10 +29,18 @@ shareable extern service Engine {
     fn begin(id: u64) = "bt_begin"
     fn destroy(id: u64) = "bt_destroy"
     fn trim(id: u64, count: u64) = "bt_trim"
-    fn build(id: u64, slot: u64, path: [u8], src: [u8], lazy: u32) -> i64 = "bt_build"
-    fn deferred(id: u64) -> u64 = "bt_deferred"
-    fn materialize(id: u64, slot: u64) -> i64 = "bt_materialize"
+    fn renew(id: u64) = "bt_renew"
+    fn reserve(id: u64, slot: u64, path: [u8]) = "bt_reserve"
+    fn reuse(id: u64, slot: u64, old: u64) = "bt_reuse"
+    fn leaf(path: [u8], src: [u8]) -> i32 = "bt_leaf"
+    fn build(id: u64, slot: u64, path: [u8], src: [u8], kind: u32) -> i64 = "bt_build"
+    fn open(id: u64) = "bt_open"
+    fn remember(id: u64, slot: u64, path: [u8], links: [u8]) = "bt_remember"
+    fn recall(id: u64, slot: u64, path: [u8]) -> i64 = "bt_recall"
     fn run(id: u64, mode: u32, filter: [u8], links: [u8], standby: u64) -> i64 = "bt_run"
+    fn request(id: u64) -> i64 = "bt_request"
+    fn lower(id: u64) -> i64 = "bt_lower"
+    fn resume(id: u64, reply: [u8]) -> i64 = "bt_resume"
     fn copy(id: u64, mut out: [u8]) = "bt_copy"
     fn expect(path: [u8]) = "bt_expect"
     fn finish_cache() = "bt_finish_cache"
@@ -333,6 +343,19 @@ struct ConfigProject {
     // The effective test.isolate is false. Some files stay separate anyway.
     shared: bool = false,
     separate: Vec<str> = [],
+    // The ID of its own global setup, or zero.
+    setup: u64 = 0,
+}
+
+// See globalSetupPlan in compiler/vitest_setup.go.
+@derive(std.Json)
+struct GlobalSetup {
+    id: u64,
+    name: str,
+    path: str,
+    settings: str,
+    host: str,
+    root: bool,
 }
 
 @derive(std.Json)
@@ -349,6 +372,10 @@ struct Plan {
     key: str = "",
     inputs: Vec<str> = [],
     notes: str = "",
+    setups: Vec<GlobalSetup> = [],
+    setup_key: str = "",
+    // There are no test files, and the configuration accepts that.
+    empty: bool = false,
 }
 
 priv fn Plan.shares_files(plan: Plan) -> bool {
@@ -365,6 +392,13 @@ priv fn read_config(o: Options, id: u64) -> Plan needs { Engine } {
     }
 }
 
+// What a global setup leaves for the tests, as JSON for native/runtime.js.
+@derive(std.Json)
+struct HostReport {
+    env: str = "{}",
+    provide: str = "{}",
+}
+
 @derive(std.Json)
 struct Report {
     passed: u64 = 0,
@@ -378,6 +412,7 @@ struct Report {
     // Parallel lists in registration order, only sent for --test-ids.
     titles: Vec<Vec<str>> = [],
     statuses: Vec<str> = [],
+    host: HostReport = HostReport {},
 }
 
 // Source contents, file eligibility and package resolutions have different
@@ -405,6 +440,53 @@ struct Module {
     linked: bool = false,
     // Its inputs end here in the list of the file, after those of the slot before.
     inputs_end: u64 = 0,
+    // Loaded, or about to be. Any other module only has a slot, which import()
+    // and mocks can refer to.
+    queued: bool = false,
+}
+
+// How the imports of a file become a graph.
+@derive(Copy)
+struct Linking {
+    // A generated entry loads the setup files and then the test.
+    generated: bool,
+    vite: bool,
+    watch: bool,
+    // The process ends after this run, so nothing checks the inputs again and
+    // all files can share what the first one finds.
+    once: bool,
+    // Modules behind import() and optional require() calls wait for expand().
+    lazy: bool,
+    // Only modules without imports do, if they belong to a wide list. It is
+    // frequently a registry of optional dependencies.
+    leaves: bool,
+}
+
+// The state of a graph. It stays with the file, because a running test can
+// reach modules that nothing has loaded before.
+struct Linker {
+    slots: Map<str, u64> = Map.new(),
+    // The links of each slot, once it is loaded.
+    table: Vec<Option<Map<str, Option<u64>>>> = [],
+    // Who imports each slot statically.
+    parents: Vec<Vec<u64>> = [],
+    queue: Vec<u64> = [],
+    next: u64 = 0,
+    // Loaded by expand(), unless they turn out to have imports.
+    leaves: Set<u64> = Set.new(),
+    // Full Vitest replacement factories own a slot, but static imports don't
+    // load the module behind it. A later spy or partial mock still can.
+    factories: Set<str> = Set.new(),
+    originals: Set<str> = Set.new(),
+    sequence: Vec<SetupEntry> = [],
+    sequence_links: Map<str, Option<u64>> = Map.new(),
+    next_entry: u64 = 0,
+    entry_slot: u64 = 0,
+    failures: Map<u64, str> = Map.new(),
+    // Modules that settle later, and those whose importers don't know yet.
+    waits: Set<u64> = Set.new(),
+    jobs: Vec<u64> = [],
+    compiled: u64 = 0,
 }
 
 struct File {
@@ -412,9 +494,17 @@ struct File {
     inputs: Vec<Input> = [],
     resources: Vec<Input> = [],
     modules: Vec<Module> = [],
-    links: str = "",
+    linker: Linker = Linker {},
+    // The modules of the graph before this one, and their old slots.
+    previous: Vec<Module> = [],
+    known: Map<str, u64> = Map.new(),
     valid: bool = false,
     failed: bool = false,
+}
+
+priv fn File.links(file: File) -> str {
+    // A script that contains all of its modules has no graph.
+    if file.modules.is_empty() { "[{}]" } else { std.json.encode(file.linker.table) }
 }
 
 priv fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -487,15 +577,6 @@ priv fn RunMode.code(mode: RunMode) -> u32 {
     }
 }
 
-// Full Vitest replacement factories own an ID but no disk module. Assign
-// those IDs after the last physical slot so aliases share one factory.
-struct FactoryLink {
-    importer: u64,
-    name: str,
-    target: str,
-    factory: u64,
-}
-
 struct SetupEntry {
     name: str,
     target: str,
@@ -519,6 +600,8 @@ struct Work {
     filter: str,
     // JSON for native/runtime.js, or empty without a Vitest configuration.
     settings: str = "",
+    // Set for a global setup, which registers no tests.
+    host: str = "",
     framework: str = "",
     test_ids: bool = false,
     // Only link the module graph. Nothing runs and no VM starts.
@@ -531,9 +614,10 @@ struct Work {
     done: bool = false,
 }
 
-priv fn problem(mut work: Work, text: str, move inputs: Vec<Input>) needs { Engine } {
+priv fn problem(mut work: Work, text: str) needs { Engine } {
     // Drop partial builds so a repaired graph never sees stale native slots.
     let id = work.file.id
+    let inputs = std.mem.take(mut work.file.inputs)
     Engine.trim(id, 0)
     work.file = File { id, inputs }
     work.report = Report { failed: 1, errors: [text.clone()] }
@@ -573,6 +657,11 @@ priv fn resolve(id: u64, parent: str, name: str, configured: bool, mut inputs: V
         }
     }
     .None
+}
+
+// NUL keeps the key of a module without a file apart from every real path.
+priv fn unresolved(parent: str, name: str) -> str {
+    if name.starts_with("./") || name.starts_with("../") { "\0${std.path.normalize(std.path.join(parent, name))}" } else { "\0$name" }
 }
 
 priv fn interpret(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
@@ -658,36 +747,420 @@ priv fn interpret_chunk(_: u64, mut chunk: [Work]) needs { Engine, std.sys.Fs, s
     }
 }
 
+// Walk only the static imports from the entry. A require() or import() can sit
+// in a branch that never runs, and throws the same reason if it does.
+priv fn certain_failure(linker: Linker) -> Option<str> {
+    let seen = Set.new<u64>()
+    let slots: Vec<u64> = [0]
+    let at = 0u64
+    while at < slots.len() {
+        let slot = slots[at]
+        at += 1
+        if !seen.insert(slot) { continue }
+        if linker.failures.lookup(slot) is .Some(reason) { return .Some(reason.clone()) }
+        let .Some(links) = linker.table[slot] else { continue }
+        for (name, link) in links.entries() {
+            if name.starts_with("\0") || links.contains("\0$name") { continue }
+            if link is .Some(target) { slots.push(target) }
+        }
+    }
+    .None
+}
+
 // Only ESM import statements make a parent asynchronous. CommonJS calls,
 // dynamic imports and the generated setup sequence retain their own timing.
-priv fn link_async(id: u64, generated: bool, table: Vec<Map<str, Option<u64>>>, mut modules: Vec<Module>, mut jobs: Vec<u64>) -> Option<str> needs { Engine } {
-    let parents: Vec<Vec<u64>> = []
-    for _ in modules { parents.push([]) }
-    for i in 0..modules.len() {
-        if i == 0 && generated { continue }
-        for name in modules[i].imports {
-            if name.starts_with("\0") { continue }
-            if table[i].lookup(name) is .Some(slot) && slot is .Some(target) && target < modules.len() {
-                parents[target].push(i)
-            }
-        }
-    }
-    let at = 0u64
-    while at < jobs.len() {
-        let target = jobs[at]
-        at += 1
-        for parent in parents[target] {
-            if modules[parent].linked { continue }
+priv fn link_async(mut file: File) -> Option<str> needs { Engine } {
+    while !file.linker.jobs.is_empty() {
+        let target = file.linker.jobs.pop() ?? 0
+        let _ = file.linker.waits.insert(target)
+        for parent in file.linker.parents[target].clone() {
+            if file.modules[parent].linked { continue }
             let names: Vec<str> = []
-            for name in modules[parent].imports {
+            for name in file.modules[parent].imports {
                 if !name.starts_with("\0") { names.push(name.clone()) }
             }
-            let n = Engine.await_imports(id, parent, std.json.encode(names))
-            if n < 0 { return .Some(message(id, n)) }
-            modules[parent].linked = true
-            jobs.push(parent)
+            let n = Engine.await_imports(file.id, parent, std.json.encode(names))
+            if n < 0 { return .Some(message(file.id, n)) }
+            file.modules[parent].linked = true
+            file.linker.jobs.push(parent)
         }
     }
+    .None
+}
+
+// Assign each dependency a stable index on first encounter, including cycles.
+priv fn slot_of(mut file: File, target: str) -> u64 needs { Engine } {
+    if file.linker.slots.lookup(target) is .Some(slot) { return slot }
+    let slot = file.modules.len()
+    Engine.reserve(file.id, slot, target)
+    file.linker.slots.insert(target.clone(), slot)
+    file.linker.table.push(.None)
+    file.linker.parents.push([])
+    file.modules.push(Module { path: target.clone(), stat: .None, imports: [] })
+    slot
+}
+
+priv fn enqueue(mut file: File, slot: u64) {
+    if file.modules[slot].queued { return }
+    file.modules[slot].queued = true
+    file.linker.queue.push(slot)
+}
+
+// Load the queued modules and everything they need at once. The result is a
+// reason why the graph as a whole is unusable.
+priv fn walk(how: Linking, mut file: File) -> Option<str> needs { Engine, std.sys.Fs } {
+    while true {
+        if file.linker.next < file.linker.queue.len() {
+            let slot = file.linker.queue[file.linker.next]
+            file.linker.next += 1
+            if load(how, slot, mut file) is .Some(reason) { return .Some(reason) }
+            continue
+        }
+        // Finish the previous file's transitive imports before the
+        // next setup (or the test) is allowed to replace a dependency.
+        if file.linker.next_entry == file.linker.sequence.len() { break }
+        let name = file.linker.sequence[file.linker.next_entry].name.clone()
+        let target = file.linker.sequence[file.linker.next_entry].target.clone()
+        file.linker.next_entry += 1
+        let slot = slot_of(mut file, target)
+        file.linker.sequence_links.insert(name, .Some(slot))
+        if !file.modules[slot].queued {
+            file.linker.entry_slot = slot
+            enqueue(mut file, slot)
+        }
+    }
+    .None
+}
+
+// The graph of a file before it runs. Slot 0 is the entry.
+priv fn link(how: Linking, entry: str, mut file: File) -> Option<str> needs { Engine, std.sys.Fs } {
+    let first = slot_of(mut file, entry)
+    enqueue(mut file, first)
+    if walk(how, mut file) is .Some(reason) { return .Some(reason) }
+    if !file.linker.sequence.is_empty() { file.linker.table[0] = .Some(file.linker.sequence_links.clone()) }
+    // A static import is certain to run, so report it before any test does.
+    if !file.linker.failures.is_empty() && certain_failure(file.linker) is .Some(reason) { return .Some(reason) }
+    if link_async(mut file) is .Some(reason) { return .Some(reason) }
+    if how.lazy {
+        for m in file.modules {
+            if !m.queued && !file.linker.factories.contains(m.path) { Engine.open(file.id); break }
+        }
+    }
+    .None
+}
+
+// The result of Engine.run while the VM waits for an answer. See native/jsc.c.
+const EXPAND: i64 = 4611686018427387904
+
+// Run a file to its end. Its tests can load modules that are not linked yet.
+priv fn answer(how: Linking, mut file: File, result: i64) -> i64 needs { Engine, std.sys.Fs } {
+    let n = result
+    while n == EXPAND {
+        let reply = expand(how, mut file, message(file.id, Engine.request(file.id)))
+        n = Engine.resume(file.id, reply)
+    }
+    n
+}
+
+priv fn unusable(mut file: File, reason: str) -> str {
+    // Start over with the next run instead of continuing from here.
+    file.valid = false
+    "{\"error\":${std.json.encode(reason)}}"
+}
+
+// Continue the graph from the module that a test loads now. The request is its
+// slot, or a path that createRequire() has found without a literal import.
+priv fn expand(how: Linking, mut file: File, request: str) -> str needs { Engine, std.sys.Fs } {
+    let from = file.linker.queue.len()
+    let slot = ""
+    if request.starts_with("/") {
+        // Such a file can only load if the graph reaches it anywhere.
+        let at = 0u64
+        while !file.linker.slots.contains(request) && at < file.modules.len() {
+            if !file.modules[at].queued && !file.linker.factories.contains(file.modules[at].path) {
+                enqueue(mut file, at)
+                if walk(how, mut file) is .Some(reason) { return unusable(mut file, reason) }
+            }
+            at += 1
+        }
+        if file.linker.slots.lookup(request) is .Some(found) { slot = "\"slot\":$found," }
+    } else {
+        let at = try { std.num.parse_u64(request)? } catch {
+            std.Malformed { .. } => return "{\"rows\":{}}",
+            std.Overflow { .. } => return "{\"rows\":{}}",
+        }
+        if at >= file.modules.len() || file.modules[at].path.starts_with("\0") { return "{\"rows\":{}}" }
+        let _ = file.linker.leaves.remove(at)
+        enqueue(mut file, at)
+        if walk(how, mut file) is .Some(reason) { return unusable(mut file, reason) }
+    }
+    if link_async(mut file) is .Some(reason) { return unusable(mut file, reason) }
+    let n = Engine.lower(file.id)
+    if n < 0 { return unusable(mut file, message(file.id, n)) }
+    let rows: Vec<str> = []
+    for i in from..file.linker.queue.len() {
+        let added = file.linker.queue[i]
+        rows.push("\"$added\":${std.json.encode(file.linker.table[added])}")
+    }
+    "{$slot\"rows\":{${std.text.join(rows, ",")}}}"
+}
+
+// Stands for NUL in remembered links, which pass through C strings.
+const MARK: str = "\u{1}"
+
+// Compile one module, or take it over from the previous graph, and link its
+// imports. A module that cannot load only throws once something evaluates it.
+priv fn load(how: Linking, i: u64, mut file: File) -> Option<str> needs { Engine, std.sys.Fs } {
+    let id = file.id
+    let path = file.modules[i].path.clone()
+    // The links of a module that another file has loaded: each import, and the
+    // file it resolves to.
+    let recalled = if how.once && i > 0 && !file.linker.leaves.contains(i) { Engine.recall(id, i, path) } else { 0i64 }
+    if recalled > 0 {
+        let imports: Vec<str> = []
+        let targets: Vec<str> = []
+        let known = message(id, recalled)
+        // A module without imports.
+        if known != "\n" {
+            for part in known.split("\n") {
+                if imports.len() == targets.len() { imports.push(part.replace(MARK, "\0")) } else { targets.push(part.clone()) }
+            }
+        }
+        file.linker.compiled += 1
+        return connect(how, i, mut file, .None, imports, targets, [])
+    }
+    let virtual = how.vite && path.starts_with("bloodtest:vite:")
+    let extra = how.vite && (path.ends_with("?css") || path.ends_with("?str") || path.ends_with("?inl") || path.ends_with("?ext"))
+    let asset = i > 0 && (extra || path.ends_with("?raw") || path.ends_with("?url"))
+    let source = if asset { path[0..path.len() - 4].clone() } else { path.clone() }
+    let on_disk = !virtual && (!how.generated || i > 0)
+    let stat: Option<std.sys.Stat> = if virtual { .None } else { metadata(source) }
+    let source_input = file.inputs.len()
+    if on_disk && !how.once { file.inputs.push(Input { path: source.clone(), stat }) }
+    // Why this module cannot run. It only matters once something loads it.
+    let failure = ""
+    if stat is .Some(info) && info.kind != .File { failure = "Not a regular source file: $path" }
+    let imports: Vec<str> = []
+    let old = file.known.lookup(path)
+    let reusable = if old is .Some(at) { file.previous[at].stat == stat && !file.previous[at].linked } else { false }
+    let compiler: Vec<Input> = []
+    // Compiler inputs include package scopes and import.meta.glob matches.
+    if reusable && old is .Some(at) {
+        for probe in file.previous[at].compiler {
+            if probe.glob {
+                if !probe.resolved.is_empty() && Engine.glob_changed(probe.resolved) != 0 { reusable = false; break }
+                continue
+            }
+            if metadata(probe.path) != probe.stat { reusable = false; break }
+        }
+    }
+    if reusable && old is .Some(at) {
+        compiler = file.previous[at].compiler.clone()
+    } else if path.ends_with(".svelte") || (path.contains(".svelte.") && (path.ends_with(".js") || path.ends_with(".ts"))) {
+        let details = message(id, Engine.compiler_inputs(id, path))
+        let probes = try { std.json.decode<Vec<str>>(details)? } catch { std.json.Bad { .. } => return .Some("Invalid compiler inputs") }
+        for probe in probes { compiler.push(Input { path: probe.clone(), stat: metadata(probe) }) }
+    }
+    for probe in compiler { file.inputs.push(probe.clone()) }
+    if reusable && old is .Some(at) {
+        imports = file.previous[at].imports.clone()
+        Engine.reuse(id, i, at)
+        // Its native module has moved.
+        let _ = file.known.remove(path)
+    } else if failure.is_empty() {
+        let src = ""
+        let retried = false
+        let waited = false
+        while on_disk {
+            // The configured compiler computes URLs relative to Vite root and reads binary data directly.
+            if how.vite && asset && !path.ends_with("?raw") { break }
+            if asset && path.ends_with("?url") {
+                let .Some(url) = bloodjs.asset_url(source) else {
+                    return .Some("Asset outside working directory: $source")
+                }
+                src = url
+                break
+            }
+            src = try { std.sys.Fs.read_text(source)? } catch {
+                std.sys.IoError { .. } => { failure = "Cannot read $path"; "" },
+                std.Malformed { .. } => { failure = "Invalid UTF-8 in $path"; "" },
+            }
+            if !failure.is_empty() { break }
+            if !how.watch || file.previous.is_empty() || waited { break }
+            // A save can truncate the file before writing its new text.
+            // Recheck before compilation, never after executing a test.
+            if src.is_empty() {
+                Engine.settle_write(source)
+                waited = true
+            } else if retried { break }
+            let observed = metadata(source)
+            if observed == stat && !waited { break }
+            retried = true
+            stat = observed
+            if !how.once { file.inputs[source_input].stat = stat }
+            if !eligible(stat) { failure = "Cannot read $path"; break }
+        }
+        if !how.generated && !asset && (src.contains("@vitest-environment happy-dom") || src.contains("@vitest-environment jsdom")) {
+            return .Some("DOM test environment is unsupported: $path")
+        }
+        if file.linker.leaves.contains(i) && failure.is_empty() && Engine.leaf(path, src) != 0 {
+            file.modules[i].queued = false
+            return .None
+        }
+        let kind = if old.is_none() { 1u32 } else { 0u32 }
+        let n = if failure.is_empty() { Engine.build(id, i, path, src, kind) } else { 0i64 }
+        let text = if failure.is_empty() { message(id, n) } else { "[]" }
+        if n <= 0 && failure.is_empty() {
+            // A missing file read by a load hook can be repaired
+            // without touching the importing source.
+            if how.vite && i > 0 {
+                let details = message(id, Engine.compiler_inputs(id, path))
+                let probes = try { std.json.decode<Vec<str>>(details)? } catch { std.json.Bad { .. } => [] }
+                for probe in probes { file.inputs.push(Input { path: probe.clone(), stat: metadata(probe) }) }
+            }
+            failure = text
+            text = "[]"
+        }
+        imports = try { std.json.decode<Vec<str>>(text)? } catch { std.json.Bad { .. } => return .Some("Invalid import list") }
+        file.linker.compiled += 1
+    }
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    let targets: Vec<str> = []
+    for edge in imports {
+        let hint = if edge.starts_with("\0\0") && edge.len() > 2 { edge[2..3].clone() } else { "" }
+        let name = if !hint.is_empty() {
+            // Only a setup or test can replace a module for all others.
+            if hint != "-" && ((hint != "+" && hint != "?") || (!how.once && i != file.linker.entry_slot)) { targets.push(""); continue }
+            edge[3..edge.len()].clone()
+        } else if edge.starts_with("\0") { edge[1..edge.len()].clone() } else { edge.clone() }
+        targets.push(resolve(id, parent, name, how.vite, mut file.inputs) ?? "")
+    }
+    if failure.is_empty() {
+        for edge in imports {
+            if edge.starts_with("\0\0R") {
+                let name = "${edge[3..edge.len()]} (require)"
+                let target = package_target(id, parent, name)
+                file.inputs.push(Input { path: parent.clone(), stat: .None, package_name: name, resolved: target })
+            } else if !reusable && edge.starts_with("\0\0") && (edge.starts_with("\0\0G{") || edge.starts_with("\0\0P/") || edge.starts_with("\0\0/")) {
+                let probe = edge[2..edge.len()].clone()
+                let input = if probe.starts_with("G{") {
+                    Input { path: path.clone(), stat, glob: true, resolved: probe[1..probe.len()].clone() }
+                } else if probe.starts_with("P/") {
+                    let name = probe[1..probe.len()].clone()
+                    Input { path: name.clone(), stat: metadata(name) }
+                } else { Input { path: probe.clone(), stat: metadata(probe), glob: true } }
+                compiler.push(input.clone())
+                file.inputs.push(input)
+            }
+        }
+        let reason = connect(how, i, mut file, stat, imports, targets, compiler)
+        if how.once && i > 0 && reason.is_none() && !file.linker.failures.contains(i) {
+            let links: Vec<str> = []
+            let plain = true
+            for at in 0..imports.len() {
+                if imports[at].contains("\n") || imports[at].contains(MARK) || targets[at].contains("\n") { plain = false }
+                links.push(imports[at].replace("\0", MARK))
+                links.push(targets[at].clone())
+            }
+            if plain { Engine.remember(id, i, path, if links.is_empty() { "\n" } else { std.text.join(links, "\n") }) }
+        }
+        return reason
+    }
+    fail_module(i, mut file, stat, failure, compiler)
+}
+
+// Like Vitest, fail the import that evaluates this module. Its other imports
+// stay unreachable through it.
+priv fn fail_module(i: u64, mut file: File, stat: Option<std.sys.Stat>, failure: str, compiler: Vec<Input>) -> Option<str> needs { Engine } {
+    if i == 0 { return .Some(failure.clone()) }
+    let path = file.modules[i].path.clone()
+    let code = if failure.starts_with("Cannot resolve ") { "{code: \"ERR_MODULE_NOT_FOUND\"}" } else { "{}" }
+    let n = Engine.build(file.id, i, path, "throw Object.assign(Error(${std.json.encode(failure)}), $code);", 2)
+    if n <= 0 { return .Some(message(file.id, n)) }
+    file.linker.failures.insert(i, failure.clone())
+    file.linker.table[i] = .Some(Map.new())
+    // A stub is never reused, even if the source has not changed.
+    file.modules[i] = Module { path, stat, imports: [], compiler: compiler.clone(), inputs_end: file.inputs.len(), linked: true, queued: true }
+    .None
+}
+
+// Link a compiled module to the targets of its imports, and queue those that
+// have to load with it.
+priv fn connect(how: Linking, i: u64, mut file: File, stat: Option<std.sys.Stat>, imports: Vec<str>, targets: Vec<str>, compiler: Vec<Input>) -> Option<str> needs { Engine } {
+    let path = file.modules[i].path.clone()
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    let links = Map.new<str, Option<u64>>()
+    let statics: Vec<u64> = []
+    let waits = false
+    // Node loads this package, so it sees the original of a mock.
+    let external = imports.contains("\0\0X")
+    // The require() calls that run whenever this module does.
+    let certain = Set.new<str>()
+    for at in 0..imports.len() {
+        let edge = imports[at].clone()
+        let target = targets[at].clone()
+        if edge.starts_with("\0\0") {
+            let name = if edge.len() > 3 { edge[3..edge.len()].clone() } else { "" }
+            if edge == "\0\0A" { waits = true }
+            else if edge == "\0\0M" || edge == "\0\0X" { links.insert(edge, .None) }
+            else if edge.starts_with("\0\0!") { let _ = certain.insert(name) }
+            else if edge.starts_with("\0\0?") {
+                if i == file.linker.entry_slot && target.is_empty() { let _ = file.linker.factories.insert(unresolved(parent, name)) }
+            } else if edge.starts_with("\0\0+") || edge.starts_with("\0\0-") {
+                // A hoisted replacement in a setup or test precedes its
+                // entire subtree. Never hide a prior import or a partial
+                // mock that can explicitly ask for the original.
+                let original = edge.starts_with("\0\0-")
+                if target.is_empty() || (!original && i != file.linker.entry_slot) { continue }
+                let loaded = if file.linker.slots.lookup(target) is .Some(slot) { file.modules[slot].queued } else { false }
+                if loaded { continue }
+                if original { let _ = file.linker.originals.insert(target) }
+                else if !file.linker.originals.contains(target) { let _ = file.linker.factories.insert(target) }
+            }
+            continue
+        }
+        let deferred = edge.starts_with("\0")
+        let name = if deferred { edge[1..edge.len()].clone() } else { edge.clone() }
+        if target.is_empty() && !external && file.linker.factories.contains(unresolved(parent, name)) { target = unresolved(parent, name) }
+        if target.is_empty() {
+            // A require() or import() can be in an unused branch.
+            // Its failed probes let watch mode see a later install.
+            if !deferred { return fail_module(i, mut file, stat, "Cannot resolve $name from $path", compiler) }
+            links.insert(name, .None)
+            continue
+        }
+        if how.vite && i == 0 {
+            file.linker.sequence.push(SetupEntry { name, target })
+            continue
+        }
+        let postponed = deferred && how.lazy && !certain.contains(name)
+        let seen = file.linker.slots.contains(target)
+        let slot = slot_of(mut file, target)
+        links.insert(name, .Some(slot))
+        // Preserve the difference between eager and lazy dependencies
+        // for asynchronous mock factories. NUL is never a valid import.
+        if deferred { links.insert(edge, .None) } else { statics.push(slot) }
+        if !external && !file.linker.originals.contains(target) && file.linker.factories.contains(target) { continue }
+        if !deferred {
+            // A static importer must see a top-level await before any module
+            // is evaluated, even if a list of lazy imports came first.
+            let _ = file.linker.leaves.remove(slot)
+        } else if postponed || file.linker.leaves.contains(slot) {
+            continue
+        } else if how.leaves && imports.len() >= 8 && !seen {
+            let _ = file.linker.leaves.insert(slot)
+        }
+        enqueue(mut file, slot)
+    }
+    if waits { file.linker.jobs.push(i) }
+    if i > 0 || !how.generated {
+        for slot in statics {
+            file.linker.parents[slot].push(i)
+            if file.linker.waits.contains(slot) { file.linker.jobs.push(slot) }
+        }
+    }
+    file.linker.table[i] = .Some(links)
+    file.modules[i] = Module { path, stat, imports: imports.clone(), compiler: compiler.clone(), inputs_end: file.inputs.len(), queued: true }
     .None
 }
 
@@ -696,266 +1169,62 @@ priv fn execute(mut work: Work) needs { Engine, std.sys.Fs, std.sys.Clock } {
         interpret(mut work)
         if work.done || work.blood { return }
     }
-    // Slot 0 is the entry. Assign each dependency a stable index on first
-    // encounter, including cycles. Recompile a slot if its path or stat changed.
     let id = work.file.id
     if !work.graph_only && work.standby == 0 && (!work.mode.once() || work.hybrid) && work.rebuild { Engine.begin(id) }
     let rstest_config = work.framework == "rstest" && !work.settings.is_empty()
+    let generated = !work.settings.is_empty()
+    let vite = generated && work.framework.is_empty()
+    let how = Linking {
+        generated, vite, watch: work.watch, once: work.mode.once(),
+        // Test selection needs to know everything that a file could load.
+        lazy: vite && !work.graph_only,
+        leaves: work.mode.once() && !generated && work.framework.is_empty(),
+    }
     let bundled = if work.mode.once() && !rstest_config { Engine.bundle(id, work.path) } else { -1 }
     if bundled >= 0 {
         work.compiled = bundled.to_u64()
-        work.file = File { id, links: "[{}]", valid: true }
+        work.file = File { id, valid: true }
     } else if work.rebuild {
-        let inputs: Vec<Input> = []
-        let modules: Vec<Module> = []
-        let async_modules: Vec<u64> = []
-        // A generated entry loads the setup files and then the test.
-        let generated = !work.settings.is_empty()
-        let vite = generated && work.framework.is_empty()
+        let previous = std.mem.take(mut work.file.modules)
+        let known = Map.new<str, u64>()
+        for i in 0..previous.len() { if previous[i].queued { known.insert(previous[i].path.clone(), i) } }
+        Engine.renew(id)
+        work.file = File { id, previous, known }
         let entry = if generated { "bloodtest:setup:${work.path}" } else { work.path.clone() }
-        let paths: Vec<str> = [entry.clone()]
-        // A wide list of optional dependencies is frequently a registry.
-        // A module may still be requested eagerly via another path. The
-        // loader compiles it on the first actual request of either kind.
-        let lazy_slots = Set.new<u64>()
-        let can_defer = work.mode.once() && !generated && work.framework.is_empty()
-        let slots = Map.new<str, u64>()
-        slots.insert(entry, 0)
-        let table: Vec<Map<str, Option<u64>>> = []
-        let factories = Map.new<str, u64>()
-        let originals = Set.new<str>()
-        let factory_links: Vec<FactoryLink> = []
-        let sequence: Vec<SetupEntry> = []
-        let next_entry = 0u64
-        let entry_slot = 0u64
-        let i: u64 = 0
-        while i < paths.len() {
-            let path = paths[i].clone()
-            let virtual = vite && path.starts_with("bloodtest:vite:")
-            let extra = vite && (path.ends_with("?css") || path.ends_with("?str") || path.ends_with("?inl") || path.ends_with("?ext"))
-            let asset = i > 0 && (extra || path.ends_with("?raw") || path.ends_with("?url"))
-            let source = if asset { path[0..path.len() - 4].clone() } else { path.clone() }
-            let stat: Option<std.sys.Stat> = if virtual { .None } else { metadata(source) }
-            let source_input = inputs.len()
-            if !virtual && (!generated || i > 0) { inputs.push(Input { path: source.clone(), stat }) }
-            if stat is .Some(info) && info.kind != .File {
-                return problem(mut work, "Not a regular source file: $path", inputs)
-            }
-            let imports: Vec<str> = []
-            let reusable = i < work.file.modules.len() && work.file.modules[i].path == path && work.file.modules[i].stat == stat && !work.file.modules[i].linked
-            let compiler: Vec<Input> = []
-            // Compiler inputs include package scopes and import.meta.glob matches.
-            if reusable {
-                for probe in work.file.modules[i].compiler {
-                    if probe.glob {
-                        if !probe.resolved.is_empty() && Engine.glob_changed(probe.resolved) != 0 { reusable = false; break }
-                        continue
-                    }
-                    if metadata(probe.path) != probe.stat { reusable = false; break }
-                }
-            }
-            if reusable {
-                compiler = work.file.modules[i].compiler.clone()
-            } else if path.ends_with(".svelte") || (path.contains(".svelte.") && (path.ends_with(".js") || path.ends_with(".ts"))) {
-                let details = message(id, Engine.compiler_inputs(id, path))
-                let probes = try { std.json.decode<Vec<str>>(details)? } catch { std.json.Bad { .. } => return problem(mut work, "Invalid compiler inputs", inputs) }
-                for probe in probes { compiler.push(Input { path: probe.clone(), stat: metadata(probe) }) }
-            }
-            for probe in compiler { inputs.push(probe.clone()) }
-            if reusable {
-                imports = work.file.modules[i].imports.clone()
-            } else {
-                let src = ""
-                let retried = false
-                let waited = false
-                while !virtual && (!generated || i > 0) {
-                    // The configured compiler computes URLs relative to Vite root and reads binary data directly.
-                    if vite && asset && !path.ends_with("?raw") { break }
-                    if asset && path.ends_with("?url") {
-                        let .Some(url) = bloodjs.asset_url(source) else {
-                            return problem(mut work, "Asset outside working directory: $source", inputs)
-                        }
-                        src = url
-                        break
-                    }
-                    src = try { std.sys.Fs.read_text(source)? } catch {
-                        std.sys.IoError { .. } => return problem(mut work, "Cannot read $path", inputs),
-                        std.Malformed { .. } => return problem(mut work, "Invalid UTF-8 in $path", inputs),
-                    }
-                    if !work.watch || work.file.modules.is_empty() || waited { break }
-                    // A save can truncate the file before writing its new text.
-                    // Recheck before compilation, never after executing a test.
-                    if src.is_empty() {
-                        Engine.settle_write(source)
-                        waited = true
-                    } else if retried { break }
-                    let observed = metadata(source)
-                    if observed == stat && !waited { break }
-                    retried = true
-                    stat = observed
-                    inputs[source_input].stat = stat
-                    if !eligible(stat) { return problem(mut work, "Cannot read $path", inputs) }
-                }
-                if !generated && !asset && (src.contains("@vitest-environment happy-dom") || src.contains("@vitest-environment jsdom")) {
-                    return problem(mut work, "DOM test environment is unsupported: $path", inputs)
-                }
-                let lazy = if can_defer && lazy_slots.contains(i) { 1u32 } else { 0u32 }
-                let n = Engine.build(id, i, path, src, lazy)
-                let text = message(id, n)
-                if n <= 0 {
-                    // A missing file read by a load hook can be repaired
-                    // without touching the importing source.
-                    if vite && i > 0 {
-                        let details = message(id, Engine.compiler_inputs(id, path))
-                        let probes = try { std.json.decode<Vec<str>>(details)? } catch { std.json.Bad { .. } => [] }
-                        for probe in probes { inputs.push(Input { path: probe.clone(), stat: metadata(probe) }) }
-                    }
-                    return problem(mut work, text, inputs)
-                }
-                imports = try { std.json.decode<Vec<str>>(text)? } catch { std.json.Bad { .. } => return problem(mut work, "Invalid import list", inputs) }
-                work.compiled += 1
-            }
-            let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
-            let links = Map.new<str, Option<u64>>()
-            for edge in imports {
-                if edge == "\0\0A" { async_modules.push(i); continue }
-                if edge == "\0\0M" { links.insert(edge.clone(), .None); continue }
-                if edge.starts_with("\0\0R") {
-                    let name = "${edge[3..edge.len()]} (require)"
-                    let target = package_target(id, parent, name)
-                    inputs.push(Input { path: parent.clone(), stat: .None, package_name: name, resolved: target })
-                    continue
-                }
-                if edge.starts_with("\0\0+") || edge.starts_with("\0\0-") {
-                    // A hoisted replacement in a setup or test precedes its
-                    // entire subtree. Never hide a prior import or a partial
-                    // mock that can explicitly ask for the original.
-                    let original = edge.starts_with("\0\0-")
-                    if original || i == entry_slot {
-                        let name = edge[3..edge.len()].clone()
-                        if resolve(id, parent, name, vite, mut inputs) is .Some(target) && !slots.contains(target) {
-                            if original { let _ = originals.insert(target) }
-                            else if !originals.contains(target) && !factories.contains(target) {
-                                let key = factories.len()
-                                factories.insert(target, key)
-                            }
-                        }
-                    }
-                    continue
-                }
-                if edge.starts_with("\0\0") {
-                    if !reusable {
-                        let probe = edge[2..edge.len()].clone()
-                        let input = if probe.starts_with("G{") {
-                            Input { path: path.clone(), stat, glob: true, resolved: probe[1..probe.len()].clone() }
-                        } else if probe.starts_with("P/") {
-                            let file = probe[1..probe.len()].clone()
-                            Input { path: file.clone(), stat: metadata(file) }
-                        } else { Input { path: probe.clone(), stat: metadata(probe), glob: true } }
-                        compiler.push(input.clone())
-                        inputs.push(input)
-                    }
-                    continue
-                }
-                let deferred = edge.starts_with("\0")
-                let name = if deferred { edge[1..edge.len()].clone() } else { edge.clone() }
-                let .Some(target) = resolve(id, parent, name, vite, mut inputs) else {
-                    // A require() or import() can be in an unused branch.
-                    // Keep the failed probes so watch can see a later install.
-                    if deferred {
-                        links.insert(name, .None)
-                        continue
-                    }
-                    return problem(mut work, "Cannot resolve $name from $path", inputs)
-                }
-                if vite && i == 0 {
-                    sequence.push(SetupEntry { name, target })
-                    continue
-                }
-                if !originals.contains(target) && factories.lookup(target) is .Some(factory) {
-                    factory_links.push(FactoryLink { importer: i, name, target, factory })
-                    if deferred { links.insert(edge.clone(), .None) }
-                    continue
-                }
-                let slot = slots.lookup(target) ?? paths.len()
-                if slot == paths.len() {
-                    if can_defer && deferred && imports.len() >= 8 { let _ = lazy_slots.insert(slot) }
-                    slots.insert(target.clone(), slot)
-                    paths.push(target.clone())
-                } else if !deferred && !lazy_slots.is_empty() && lazy_slots.remove(slot) && slot < i {
-                    // This target was first encountered through a lazy path.
-                    // A static importer must see its top-level await before
-                    // any module is evaluated, even through a second alias.
-                    let n = Engine.materialize(id, slot)
-                    if n < 0 { return problem(mut work, message(id, n), inputs) }
-                    if n > 0 {
-                        let extra = try { std.json.decode<Vec<str>>(message(id, n))? } catch { std.json.Bad { .. } => return problem(mut work, "Invalid deferred import list", inputs) }
-                        for hint in extra {
-                            if hint != "\0\0A" { return problem(mut work, "Unexpected deferred import", inputs) }
-                            async_modules.push(slot)
-                        }
-                    }
-                }
-                links.insert(name, .Some(slot))
-                // Preserve the difference between eager and lazy dependencies
-                // for asynchronous mock factories. NUL is never a valid import.
-                if deferred { links.insert(edge.clone(), .None) }
-            }
-            table.push(links)
-            modules.push(Module { path, stat, imports, compiler, inputs_end: inputs.len() })
-            i += 1
-            // Finish the previous file's transitive imports before the
-            // next setup (or the test) is allowed to replace a dependency.
-            while i == paths.len() && next_entry < sequence.len() {
-                let item = sequence[next_entry].clone()
-                next_entry += 1
-                let slot = slots.lookup(item.target) ?? paths.len()
-                table[0].insert(item.name, .Some(slot))
-                if slot == paths.len() {
-                    entry_slot = slot
-                    slots.insert(item.target.clone(), slot)
-                    paths.push(item.target)
-                }
-            }
-        }
-        for link in move factory_links {
-            // A later spy or partial override may have restored this file.
-            let slot = slots.lookup(link.target) ?? (modules.len() + link.factory)
-            table[link.importer].insert(link.name, .Some(slot))
-        }
-        Engine.trim(id, modules.len())
-        if !async_modules.is_empty() && link_async(id, generated, table, mut modules, mut async_modules) is .Some(reason) {
-            return problem(mut work, reason, inputs)
-        }
-        work.file = File { id, inputs, modules, links: std.json.encode(table), valid: true }
+        let failure = link(how, entry, mut work.file)
+        work.compiled += std.mem.replace(mut work.file.linker.compiled, 0)
+        if failure is .Some(reason) { return problem(mut work, reason) }
+        work.file.valid = true
     }
     if work.graph_only { return }
     let ids = if work.test_ids { "\"testIds\":true," } else { "" }
     let n = if rstest_config {
-        let wrapped = "{$ids\"framework\":\"rstest\",\"rstest\":${work.settings},\"links\":${work.file.links}}"
+        let wrapped = "{$ids\"framework\":\"rstest\",\"rstest\":${work.settings},\"links\":${work.file.links()}}"
         Engine.run(id, work.mode.code(), work.filter, wrapped, work.standby)
     } else if work.framework == "jest" {
-        let wrapped = "{$ids\"framework\":\"jest\",\"jest\":${work.settings},\"links\":${work.file.links}}"
+        let wrapped = "{$ids\"framework\":\"jest\",\"jest\":${work.settings},\"links\":${work.file.links()}}"
         Engine.run(id, work.mode.code(), work.filter, wrapped, work.standby)
     } else if !work.framework.is_empty() {
-        let wrapped = "{$ids\"framework\":${std.json.encode(work.framework)},\"links\":${work.file.links}}"
+        let wrapped = "{$ids\"framework\":${std.json.encode(work.framework)},\"links\":${work.file.links()}}"
         Engine.run(id, work.mode.code(), work.filter, wrapped, work.standby)
     } else if work.settings.is_empty() && work.test_ids {
-        Engine.run(id, work.mode.code(), work.filter, "{$ids\"links\":${work.file.links}}", work.standby)
+        Engine.run(id, work.mode.code(), work.filter, "{$ids\"links\":${work.file.links()}}", work.standby)
     } else if work.settings.is_empty() {
-        Engine.run(id, work.mode.code(), work.filter, work.file.links, work.standby)
+        Engine.run(id, work.mode.code(), work.filter, work.file.links(), work.standby)
     } else {
-        let wrapped = "{$ids\"vitest\":${work.settings},\"links\":${work.file.links}}"
+        let host = if work.host.is_empty() { "" } else { "\"host\":${work.host}," }
+        let wrapped = "{$ids$host\"vitest\":${work.settings},\"links\":${work.file.links()}}"
         Engine.run(id, work.mode.code(), work.filter, wrapped, work.standby)
     }
-    if work.mode.once() && bundled < 0 { work.compiled -= Engine.deferred(id) }
+    n = answer(how, mut work.file, n)
+    work.compiled += std.mem.replace(mut work.file.linker.compiled, 0)
     let text = message(id, n)
     if n <= 0 {
         work.report = Report { failed: 1, errors: [text.clone()] }
         return
     }
     work.report = try { std.json.decode<Report>(text)? } catch {
-        std.json.Bad { .. } => return problem(mut work, "Invalid JavaScript report", work.file.inputs.clone()),
+        std.json.Bad { .. } => return problem(mut work, "Invalid JavaScript report"),
     }
     if !work.mode.once() {
         work.file.resources = []
@@ -970,6 +1239,9 @@ priv fn execute_chunk(_: u64, mut chunk: [Work]) needs { Engine, std.sys.Fs, std
         if job.done { continue }
         if job.fail_fast && Engine.stopped() != 0 { job.skipped = true; continue }
         execute(mut job)
+        // Nothing reads the graph of a finished file again in a one-shot run.
+        // A large suite would otherwise keep one for every file.
+        if job.mode is .Batch { job.file = File { id: job.file.id } }
         if job.fail_fast && job.report.failed > 0 { Engine.stop() }
     }
 }
@@ -1058,6 +1330,7 @@ priv fn share(mut jobs: Vec<Work>, serial: bool, separate: Vec<str>) needs { Eng
         if groups.len() > 1 { std.tasks.par_for_chunks_mut(mut groups, 1, execute_groups) }
         else { execute_groups(0, mut groups) }
         let smaller: Vec<Group> = []
+        let any = false
         for group in groups {
             if group.skipped {
                 for i in group.jobs { jobs[i].skipped = true; jobs[i].done = true }
@@ -1067,6 +1340,7 @@ priv fn share(mut jobs: Vec<Work>, serial: bool, separate: Vec<str>) needs { Eng
                 if round < 3 && group.jobs.len() > 1 { group_jobs(jobs, group.jobs, 2, mut smaller) }
                 continue
             }
+            any = true
             for at in 0..group.jobs.len() {
                 let i = group.jobs[at]
                 jobs[i].report = group.reports[at].clone()
@@ -1074,6 +1348,8 @@ priv fn share(mut jobs: Vec<Work>, serial: bool, separate: Vec<str>) needs { Eng
                 jobs[i].done = true
             }
         }
+        // Then the cause is most likely a module that all files import.
+        if !any && round > 0 { break }
         groups = smaller
         round += 1
     }
@@ -1202,6 +1478,15 @@ struct Session {
     scanned: u64 = 0,
     // What the files of a single run have shown, for --last-failed.
     outcomes: Vec<Outcome> = [],
+    // Global setups wait here for their teardown, in the order they started.
+    setups: Vec<ActiveSetup> = [],
+    setup_key: str = "",
+}
+
+struct ActiveSetup {
+    plan: GlobalSetup,
+    file: File,
+    result: HostReport,
 }
 
 @derive(std.Json)
@@ -1258,7 +1543,7 @@ priv fn module_graph(work: Work, index: u64, missing: bool) -> str {
     let graph = Graph { index }
     let links = "[]"
     if work.file.valid {
-        links = work.file.links.clone()
+        links = work.file.links()
         let at = 0u64
         for m in work.file.modules {
             let node = GraphModule { path: m.path.clone() }
@@ -1522,6 +1807,13 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         if !once && plan.shares_files() && !session.config.shares_files() {
             std.sys.Stdio.eprintln("test.isolate: false applies to single runs. This session runs each file in a fresh environment")
         }
+        if plan.setup_key != session.setup_key && !session.setups.is_empty() {
+            // What a teardown still imports belongs to the earlier configuration.
+            Engine.swap_vitest()
+            finish_setups(mut session, mut total)
+            Engine.swap_vitest()
+        }
+        session.setup_key = plan.setup_key.clone()
         let was_bloodjs = session.allow_bloodjs
         session.config = plan
         session.blood_config = bloodjs.ViteConfig {}
@@ -1531,7 +1823,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             if leaf.starts_with(".env") && eligible(metadata(inp)) { break true }
         } else { false }
         if use_hybrid && !o.rstest_config && o.framework.is_empty() && o.mode.is_empty() &&
-            session.config.projects.is_empty() && !session.config.volatile && !session.config.shared && !has_dotenv {
+            session.config.projects.is_empty() && session.config.setups.is_empty() && !session.config.volatile && !session.config.shared && !has_dotenv {
             let bc = bloodjs.load_blood_config(o.config, o.implicit_config)
             let same_root = bc.inputs.is_empty() || (std.path.parent(bc.inputs[0]) ?? ".") == bc.config.root
             if bc.error.is_empty() && same_root {
@@ -1543,7 +1835,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         if !session.config.error.is_empty() {
             if first != 0 { Engine.destroy(first) }
             if repeated { return 2 }
-            total.failed = 1
+            total.failed += 1
             total.errors.push(session.config.error.clone())
             return finish(mut total, o.json, start)?
         }
@@ -1590,6 +1882,11 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         total.logs.push("No test files are affected")
         return report(mut total, o.json, start)?
     }
+    if configured && scan && session.config.empty {
+        clear_files(mut session.files)
+        total.logs.push("No test files found (test.passWithNoTests)")
+        return report(mut total, o.json, start)?
+    }
     let mode = if once {
         if count == 1 { RunMode.Single } else { RunMode.Batch }
     } else if o.hot { RunMode.Hot } else { RunMode.Fresh }
@@ -1627,7 +1924,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             if rebuild { total.rebuilt += 1 }
             jobs.push(Work { path: path.clone(), watch: o.watch, blood: o.blood, hybrid: use_hybrid, allow_bloodjs: session.allow_bloodjs, large: o.large, pngjs: o.pngjs, cpu_count: std.tasks.Tasks.width(), vite_config: session.blood_config.clone(), file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
         }
-        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, jobs })
+        selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, setup: project.setup, jobs })
     }
     clear_files(mut session.files)
     session.files = next
@@ -1638,6 +1935,23 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         }
         return 2
     }
+    if !session.config.setups.is_empty() {
+        start_setups(mut session, mut total, selections)
+        if total.failed > 0 {
+            // No test runs. Try again with the next edit.
+            finish_setups(mut session, mut total)
+            for selection in move selections {
+                let id = selection.id
+                for job in move selection.jobs {
+                    let file = job.file
+                    file.failed = true
+                    session.files.insert(project_key(id, job.path), file)
+                }
+            }
+            return report(mut total, o.json, start)?
+        }
+        apply_setups(session, mut selections)
+    }
     let pending_only = false
     for selection in move selections {
         if selection.jobs.is_empty() { continue }
@@ -1646,6 +1960,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     if !tests.is_empty() {
         Engine.record_failures("{\"options\":${std.json.encode(o)},\"tests\":${std.json.encode(tests)},\"results\":${std.json.encode(session.outcomes)},\"shared\":${session.config.shares_files()}}")
     }
+    if once { finish_setups(mut session, mut total) }
     finish(mut total, o.json, start, pending_only, compact_blood)?
 }
 
@@ -1661,7 +1976,101 @@ struct Selection {
     shared: bool,
     separate: Vec<str>,
     first: u64,
+    setup: u64,
     jobs: Vec<Work>,
+}
+
+priv fn setup_context(active: ActiveSetup, own: bool) -> str {
+    let provide = if own || active.plan.root { active.result.provide.clone() } else { "{}" }
+    "{\"root\":${active.plan.root},\"env\":${active.result.env},\"provide\":$provide}"
+}
+
+priv fn setup_messages(plan: GlobalSetup, r: Report, mut total: Summary) {
+    let prefix = if plan.name.is_empty() { "" } else { "[${plan.name}] " }
+    for line in r.errors { total.errors.push("${prefix}test.globalSetup > $line") }
+    for line in r.logs { total.logs.push("${prefix}test.globalSetup > $line") }
+    total.failed += r.failed
+}
+
+// Continue in the VM that ran the setup.
+priv fn setup_phase(mut active: ActiveSetup, phase: str, mut total: Summary) -> bool needs { Engine, std.sys.Fs } {
+    let id = active.file.id
+    let links = "{\"host\":{\"phase\":\"$phase\"},\"vitest\":${active.plan.settings},\"links\":[{}]}"
+    // A teardown can still import something, with the settings of its setup.
+    let n = Engine.run(id, RunMode.Hot.code(), "", links, 0)
+    if n == EXPAND {
+        Engine.select_vitest(active.plan.id)
+        n = answer(Linking { generated: true, vite: true, watch: false, once: false, lazy: true, leaves: false }, mut active.file, n)
+    }
+    let text = message(id, n)
+    let r = if n <= 0 { Report { failed: 1, errors: [text.clone()] } } else {
+        try { std.json.decode<Report>(text)? } catch { std.json.Bad { .. } => Report { failed: 1, errors: ["Invalid JavaScript report"] } }
+    }
+    setup_messages(active.plan, r, mut total)
+    if r.failed > 0 { return false }
+    if phase == "rerun" { active.result = r.host }
+    true
+}
+
+// Run the teardowns in reverse. One that fails does not stop the others.
+priv fn finish_setups(mut session: Session, mut total: Summary) needs { Engine, std.sys.Fs } {
+    let setups = std.mem.take(mut session.setups)
+    let count = setups.len()
+    for i in 1..count + 1 {
+        if setups[count - i].file.valid { let _ = setup_phase(mut setups[count - i], "teardown", mut total) }
+        Engine.destroy(setups[count - i].file.id)
+    }
+}
+
+// The end of a session has no report left for a failed teardown.
+priv fn end_setups(mut session: Session, status: u8) -> u8 needs { Engine, std.sys.Fs, std.sys.Stdio } {
+    let total = Summary {}
+    finish_setups(mut session, mut total)
+    for line in total.logs { std.sys.Stdio.eprintln(line) }
+    for line in total.errors { std.sys.Stdio.eprintln("FAIL $line") }
+    if total.failed > 0 { 1 } else { status }
+}
+
+// Like Vitest, only prepare projects with a selected file, and the root last.
+priv fn start_setups(mut session: Session, mut total: Summary, selections: Vec<Selection>) needs { Engine, std.sys.Fs, std.sys.Clock } {
+    let wanted: Vec<u64> = []
+    for selection in selections {
+        if !selection.jobs.is_empty() && selection.setup != 0 && !wanted.contains(selection.setup) { wanted.push(selection.setup) }
+    }
+    for plan in session.config.setups { if plan.root && !wanted.contains(plan.id) { wanted.push(plan.id) } }
+    for i in 0..session.setups.len() {
+        if !setup_phase(mut session.setups[i], "rerun", mut total) { return }
+    }
+    for id in wanted {
+        let active = for item in session.setups { if item.plan.id == id { break true } } else { false }
+        if active { continue }
+        for plan in session.config.setups {
+            if plan.id != id { continue }
+            let contexts: Vec<str> = []
+            for item in session.setups { contexts.push(setup_context(item, false)) }
+            let host = "{\"context\":[${std.text.join(contexts, ",")}],${plan.host[1..plan.host.len()]}"
+            Engine.select_vitest(id)
+            // Hot keeps the VM, and compiles the modules one by one.
+            let work = Work { path: plan.path.clone(), file: File { id: Engine.create() }, rebuild: true, mode: RunMode.Hot, filter: "", settings: plan.settings.clone(), host }
+            execute(mut work)
+            setup_messages(plan, work.report, mut total)
+            session.setups.push(ActiveSetup { plan: plan.clone(), file: work.file, result: work.report.host.clone() })
+            if work.report.failed > 0 { return }
+        }
+    }
+}
+
+priv fn apply_setups(session: Session, mut selections: Vec<Selection>) {
+    if session.setups.is_empty() { return }
+    for i in 0..selections.len() {
+        let contexts: Vec<str> = []
+        for item in session.setups { contexts.push(setup_context(item, item.plan.id == selections[i].setup)) }
+        let text = std.text.join(contexts, ",")
+        for j in 0..selections[i].jobs.len() {
+            let settings = selections[i].jobs[j].settings.clone()
+            selections[i].jobs[j].settings = "{\"context\":[$text],${settings[1..settings.len()]}"
+        }
+    }
 }
 
 priv fn add_test_ids(mut total: Summary, mut r: Report, path: str, project: str) {
@@ -1728,7 +2137,8 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
     // Every selected file must confirm an actual pending declaration.
     // Filter misses, empty files and mixed adapters keep the zero-test guard.
     let node_run = (o.native_only || o.hybrid) && o.framework.is_empty() && o.config.is_empty()
-    let pending_only = (o.blood || o.hybrid || o.framework == "mocha" || node_run) && o.filter.is_empty() && !jobs.is_empty()
+    let vitest_run = o.framework == "vitest" || !o.config.is_empty()
+    let pending_only = (o.blood || o.hybrid || o.framework == "mocha" || node_run || vitest_run) && o.filter.is_empty() && !jobs.is_empty()
     // Each job owns its file graph. Split the jobs into disjoint mutable
     // chunks so a warm run never clones all modules and watch inputs.
     if parallel && pending > 1 {
@@ -1752,7 +2162,7 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
         }
         let r = move job.report
         if o.test_ids { add_test_ids(mut total, mut r, path, selection.name) }
-        let file_pending = if job.interpreted { r.mocha_pending } else if node_run { r.node_pending } else { r.mocha_pending }
+        let file_pending = if job.interpreted { r.mocha_pending } else if node_run { r.node_pending } else if vitest_run { r.skipped > 0 } else { r.mocha_pending }
         pending_only = pending_only && file_pending
         total.passed += r.passed
         total.failed += r.failed
@@ -1934,7 +2344,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
             }
             buf.clear()
         }
-        return status
+        return end_setups(mut session, status)
     }
     let wake = Wake {}
     status = batch(o, mut session, true, wake)?
@@ -1942,7 +2352,14 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
     let configured = !o.config.is_empty() || o.framework == "jest"
     let watcher = Engine.watch()
     defer Engine.done(watcher)
+    // Once caught, interrupts have to be answered here.
+    let guarded = false
     while o.watch {
+        guarded = guarded || !session.setups.is_empty()
+        if guarded {
+            let code = Engine.interrupted()
+            if code != 0 { let _ = end_setups(mut session, 0); return code.to_u8() }
+        }
         // The suite size is known now, and the first run is over.
         if warm { prepare_standby(mut session, session.files.len()) }
         if wake.scope is .All { session.scanned = std.perf.now_ns() }
@@ -2082,7 +2499,7 @@ test "module graphs keep the inputs of each module apart" {
         Module { path: "/t.test.ts", stat: used, imports: ["./lib"], inputs_end: 3 },
         Module { path: "/lib.ts", stat: used, imports: ["pkg"], inputs_end: 8 },
     ]
-    let work = Work { path: "/t.test.ts", file: File { id: 0, inputs, modules, links: "[{\"./lib\":1},{}]", valid: true }, rebuild: true, mode: RunMode.Fresh, filter: "" }
+    let work = Work { path: "/t.test.ts", file: File { id: 0, inputs, modules, linker: Linker { table: std.json.decode<Vec<Option<Map<str, Option<u64>>>>>("[{\"./lib\":1},{}]")? }, valid: true }, rebuild: true, mode: RunMode.Fresh, filter: "" }
     let graph = std.json.decode<Graph>(module_graph(work, 4, false))?
     assert graph.index == 4 && graph.error.is_empty() && graph.modules.len() == 2
     assert graph.modules[0].inputs == ["/lib.ts"]

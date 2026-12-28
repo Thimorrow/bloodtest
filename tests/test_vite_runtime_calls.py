@@ -35,7 +35,7 @@ class RuntimeCalls(ViteProject, unittest.TestCase):
         errors = self.cli(passed=2, failed=3)["errors"]
         for error, message in zip(errors, ["Test timed out in 3ms", "Test timed out in 2ms", "Hook timed out in 3ms"]):
             self.assertIn(message, error)
-        for option in ("{retry:2}", "{timeout:10,retry:1}", "-1", "{timeout:NaN}"):
+        for option in ("-1", "{timeout:NaN}"):
             self.write("time.test.ts", f'test("bad options", {option}, () => {{}})')
             self.assertIn("timeout", self.cli(passed=0, failed=1)["errors"][0])
 
@@ -80,21 +80,23 @@ class RuntimeCalls(ViteProject, unittest.TestCase):
             expect({x:{y:4}}).toHaveProperty("x.y",4)
           })
           test("text", async () => { await expect("first\\nsecond").toMatchFileSnapshot("./value.txt") })
+          test("returned", () => expect("first\\nsecond").toMatchFileSnapshot("./value.txt"))
           test("unawaited", () => { expect("first\\nsecond").toMatchFileSnapshot("./value.txt") })
           test("fail", () => assert.fail("forced failure"))
           test("falsy", () => assert.ok(false, "not true"))
         """)
         self.write("src/value.txt", b"first\r\nsecond")
         report = self.session()
-        errors = report(3, 2)["errors"]
-        self.assertIn("forced failure", errors[0])
-        self.assertIn("not true", errors[1])
+        errors = report(3, 3)["errors"]
+        self.assertIn("was not awaited", errors[0])
+        self.assertIn("forced failure", errors[1])
+        self.assertIn("not true", errors[2])
         self.write("src/value.txt", "first\nsecond\n")
-        self.assertIn("snapshot mismatch", report(1, 4)["errors"][0])
+        self.assertIn("snapshot mismatch", report(1, 5)["errors"][0])
         self.write("src/value.txt", "first\nsecond")
-        report(3, 2)
+        report(3, 3)
         (self.root / "src/value.txt").unlink()
-        self.assertIn("ENOENT", self.cli(passed=1, failed=4)["errors"][0])
+        self.assertIn("ENOENT", self.cli(passed=1, failed=5)["errors"][0])
 
     def test_file_snapshots_through_promise_matchers(self):
         self.write("src/value.txt", "expected")

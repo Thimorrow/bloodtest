@@ -11,7 +11,8 @@ else:
 class Factories(ViteProject, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        self.write("vite.config.ts", "export default {test:{globals:true}}")
+        # Vitest 5 would otherwise forget the calls made while importing.
+        self.write("vite.config.ts", "export default {test:{globals:true,clearMocks:false}}")
         self.write("source.ts", """
           globalThis.evaluations = (globalThis.evaluations ?? 0) + 1
           export let n = 2

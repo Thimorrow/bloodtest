@@ -144,6 +144,10 @@ SERIALIZED = """exports[`order and shapes 1`] = `
 RAW = "expect.addSnapshotSerializer({ test: v => typeof v === 'string', print: v => v });\n"
 
 
+# Vitest reports an unknown matcher through chai.
+UNKNOWN = {name: "Invalid Chai property" if name == "vitest" else "nsupported" for name in IMPORTS}
+
+
 class SnapshotsAndMatchers(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory(prefix="snapshots extend ")
@@ -294,7 +298,7 @@ class SnapshotsAndMatchers(unittest.TestCase):
             ("expect.extend({ toBreak() {} }); expect(1).toBreak()", "toBreak must return"),
             ("expect.extend({ toBreak() {} }); expect(1).not.toBreak()", "toBreak must return"),
             ("expect.extend({ toBreak() { throw Error('inside') } }); expect(1).not.toBreak()", "inside"),
-            ("expect(1).toBeMissing()", "nsupported"),
+            ("expect(1).toBeMissing()", UNKNOWN),
             ("expect.extend({ not() {} })", "Invalid matcher"),
         ]
         source = MATCHERS + "".join(
@@ -306,7 +310,7 @@ class SnapshotsAndMatchers(unittest.TestCase):
                 errors = self.check(framework, 0, len(bodies))
                 self.assertEqual(len(errors), len(bodies), errors)
                 for error, (_, text) in zip(errors, bodies):
-                    self.assertIn(text, error)
+                    self.assertIn(text[framework] if text is UNKNOWN else text, error)
 
     def test_vitest_context_expect(self):
         self.case("vitest", MATCHERS + """
@@ -413,7 +417,7 @@ class SnapshotsAndMatchers(unittest.TestCase):
             with self.subTest(framework=framework):
                 self.case(framework, first, name="a.test.js")
                 self.case(framework, second, name="b.test.js")
-                self.assertIn("nsupported", self.check(framework, 2, 1, args=("--serial",))[0])
+                self.assertIn(UNKNOWN[framework], self.check(framework, 2, 1, args=("--serial",))[0])
 
     def test_shared_and_reused_vms_reread_their_baselines(self):
         source = """
