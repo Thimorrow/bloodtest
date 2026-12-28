@@ -195,6 +195,42 @@ class Wave7QuickWins(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
 
+    def test_class_protocol_iterator_proxy_string_and_to_match_object(self):
+        case = self.write("immer_compat.test.js", """
+            import { test, expect } from "vitest";
+            class Box {
+                constructor(items) { this.items = items; }
+                [Symbol.iterator]() {
+                    let i = 0;
+                    const items = this.items;
+                    return {
+                        next() {
+                            return i < items.length ? { value: items[i++], done: false } : { value: undefined, done: true };
+                        },
+                    };
+                }
+            }
+            test("class protocol iterator, String(Proxy/Map/Set), and Proxy toMatchObject", () => {
+                expect([...new Box([10, 20, 30])]).toEqual([10, 20, 30]);
+                const p = new Proxy({ a: 1, b: 2, toString() { return "proxied"; } }, {});
+                expect(String(p)).toBe("proxied");
+                expect(String(new Map())).toBe("[object Map]");
+                expect(String(new Set())).toBe("[object Set]");
+                expect(p).toMatchObject({ a: 1 });
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
 
 if __name__ == "__main__":
     unittest.main()
