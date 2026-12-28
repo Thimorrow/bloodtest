@@ -35,7 +35,7 @@ func (c *vitestConfig) sharedPlan(files []string) (bool, []string) {
 	}
 	// Every group contains the setup files, so one of them can rule out all groups.
 	if slices.Contains(needModuleGraph(c, c.Setup), true) {
-		return false, separate
+		return true, slices.Clone(files)
 	}
 	for i, alone := range needModuleGraph(c, files) {
 		if alone || c.moduleEntries[files[i]] {
@@ -60,10 +60,12 @@ func needModuleGraph(c *vitestConfig, files []string) []bool {
 				if err != nil || !mayNeedModuleGraph.Match(src) {
 					continue
 				}
-				// This removes types and comments, and rejects a top-level await.
+				// Like the bundle, this removes types, comments and dead code, and
+				// rejects a top-level await.
 				out := api.Transform(string(src), api.TransformOptions{
 					Loader: sourceLoader(files[i]), Format: api.FormatCommonJS, Target: api.ESNext,
 					JSX: api.JSXAutomatic, LogLevel: api.LogLevelSilent,
+					Define: c.scope(nil), TreeShaking: api.TreeShakingTrue,
 				})
 				found[i] = len(out.Errors) > 0 || needsOwnLocation(out.Code, c)
 			}

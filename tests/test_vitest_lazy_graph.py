@@ -366,6 +366,29 @@ class LazyGraph(ViteProject, unittest.TestCase):
         self.write("app.test.ts", "import {test} from 'vitest'; test('app', () => {})")
         self.assertIn("bye late", json.dumps(self.cli()["logs"]))
 
+    def test_global_teardown_keeps_its_configuration(self):
+        def config(name):
+            self.config("globalSetup: './global.ts', alias: {'@name': import.meta.dirname + '/%s.ts'}" % name)
+        self.write("global.ts", "export default () => async () => { console.log((await import('./bye')).text) }")
+        self.write("bye.ts", "import {name} from '@name'; export const text = 'bye ' + name")
+        for name in ("one", "two"):
+            self.write(f"{name}.ts", f"export const name = '{name}'")
+        self.write("app.test.ts", """
+          import {test, expect} from 'vitest'
+          import {text} from './bye'
+          test('app', () => { console.log('test ' + text) })
+        """)
+        config("one")
+        run = self.session()
+        self.assertIn("test bye one", json.dumps(run()["logs"]))
+        config("two")
+        logs = json.dumps(run()["logs"])
+        self.assertIn("> bye one", logs)
+        self.assertIn("test bye two", logs)
+        # So does the teardown before a configuration that is not valid.
+        self.write("vitest.config.ts", "export default {test: {globalSetup: 1}}")
+        self.assertIn("> bye two", json.dumps(run(0, 1)["logs"]))
+
     def test_sessions_track_late_modules(self):
         self.write("deep.ts", "export const value = 1")
         self.write("late.ts", "export {value} from './deep'")

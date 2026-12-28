@@ -84,8 +84,14 @@ func TestSharedPlanChecksSources(t *testing.T) {
 	if plan.Error != "" || !plan.Shared || !slices.Contains(plan.Separate, lazy) || !slices.Contains(plan.Separate, waits) {
 		t.Errorf("unexpected plan %+v", plan)
 	}
+	// The bundle has the same constants, and drops the same code.
+	defined := writeProjectFile(t, dir, "defined.config.ts", `export default { define: { "globalThis.OPTIONAL": false }, test: { isolate: false, setupFiles: "./setup.ts" } }`)
+	writeProjectFile(t, dir, "setup.ts", `const unused = () => import("./x"); if (globalThis.OPTIONAL) import("./x")`)
+	if _, plan = planVitest(defined, dir, nil, "test"); plan.Error != "" || !plan.Shared || slices.Contains(plan.Separate, plan.Files[0]) {
+		t.Errorf("unexpected plan %+v", plan)
+	}
 	writeProjectFile(t, dir, "setup.ts", `beforeAll(async () => { await import("./x") })`)
-	if _, plan = planVitest(path, dir, nil, "test"); plan.Error != "" || plan.Shared {
+	if _, plan = planVitest(path, dir, nil, "test"); plan.Error != "" || !slices.Equal(plan.Separate, plan.Files) {
 		t.Errorf("unexpected plan %+v", plan)
 	}
 }

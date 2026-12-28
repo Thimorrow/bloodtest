@@ -20,10 +20,25 @@ import (
 // through vitest.Load(), and may compile in parallel within that project.
 var vitestProjects []*vitestConfig
 
+// The previous plan. The teardowns of its setups run after the next one is read.
+var earlierVitest struct {
+	config   *vitestConfig
+	projects []*vitestConfig
+}
+
+//export bt_swap_vitest
+func bt_swap_vitest() {
+	bt_flush()
+	batch = bundleBatch{}
+	bundles.Clear()
+	earlierVitest.projects, vitestProjects = vitestProjects, earlierVitest.projects
+	earlierVitest.config = vitest.Swap(earlierVitest.config)
+}
+
 //export bt_select_vitest
 func bt_select_vitest(id C.uint64_t) {
 	if id == 0 || int(id) > len(vitestProjects) {
-		return // The teardown of a setup from an earlier configuration.
+		return
 	}
 	c := vitestProjects[id-1]
 	if previous := vitest.Load(); previous != c {
