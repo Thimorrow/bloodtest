@@ -484,6 +484,10 @@ class Wave7QuickWins(unittest.TestCase):
                 expect((123456789012345678901234567890n).toString(36)).toBe("byw97um9s91dlz68tsi");
                 expect([127n, 0n, 0n, 1n].join(".")).toBe("127.0.0.1");
                 expect(() => (1n).toString(37)).toThrow(RangeError);
+                let caught = "";
+                try { throw { msg: "ok" }; } catch ({ msg }) { caught = msg; }
+                expect(caught).toBe("ok");
+                expect(typeof WeakRef.prototype.deref).toBe("function");
             });
         """)
         proc = subprocess.run(
