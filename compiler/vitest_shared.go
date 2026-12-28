@@ -1,9 +1,14 @@
 package main
 
 import (
+	"os"
+	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/evanw/esbuild/pkg/api"
 )
@@ -28,12 +33,44 @@ func (c *vitestConfig) sharedPlan(files []string) (bool, []string) {
 	if !c.shared || c.needsModuleLoader() {
 		return false, separate
 	}
-	for _, file := range files {
-		if c.moduleEntries[file] {
-			separate = append(separate, file)
+	// Every group contains the setup files, so one of them can rule out all groups.
+	if slices.Contains(needModuleGraph(c, c.Setup), true) {
+		return false, separate
+	}
+	for i, alone := range needModuleGraph(c, files) {
+		if alone || c.moduleEntries[files[i]] {
+			separate = append(separate, files[i])
 		}
 	}
 	return true, separate
+}
+
+var mayNeedModuleGraph = regexp.MustCompile(`import\s*\(|(?m:^\S.*\bawait\b)`)
+
+// needModuleGraph finds files whose own code already keeps them out of a
+// bundle. Building one just to reject it takes minutes in a large project.
+func needModuleGraph(c *vitestConfig, files []string) []bool {
+	found := make([]bool, len(files))
+	var next atomic.Int64
+	var workers sync.WaitGroup
+	for range min(len(files), runtime.GOMAXPROCS(0)) {
+		workers.Go(func() {
+			for i := int(next.Add(1)) - 1; i < len(files); i = int(next.Add(1)) - 1 {
+				src, err := os.ReadFile(files[i])
+				if err != nil || !mayNeedModuleGraph.Match(src) {
+					continue
+				}
+				// This removes types and comments, and rejects a top-level await.
+				out := api.Transform(string(src), api.TransformOptions{
+					Loader: sourceLoader(files[i]), Format: api.FormatCommonJS, Target: api.ESNext,
+					JSX: api.JSXAutomatic, LogLevel: api.LogLevelSilent,
+				})
+				found[i] = len(out.Errors) > 0 || needsOwnLocation(out.Code, c)
+			}
+		})
+	}
+	workers.Wait()
+	return found
 }
 
 func (c *vitestConfig) unapplied() []string {

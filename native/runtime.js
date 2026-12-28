@@ -2,7 +2,7 @@
 // Capture these before tests can spy on them. An assertion must never add
 // calls to the spy that it checks.
 const {
-  is, hasOwn, keys: keysOf, getPrototypeOf: prototypeOf,
+  is, hasOwn, defineProperty, keys: keysOf, getPrototypeOf: prototypeOf,
   getOwnPropertyNames: namesOf, getOwnPropertySymbols: symbolsOf,
 } = Object;
 const { ownKeys } = Reflect;
@@ -1119,7 +1119,7 @@ function promiseMatcher(name, custom, word = name) {
 // The session of a global setup outlives the execution that started it. Its
 // functions still use the console of that execution.
 let runHostPhase, hostReport;
-function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths, resolveModule, configRequest) {
+function execute(filter, factories, links, selector, trackContext, entryPath, bunPaths, resolveModule, configRequest, expandGraph) {
   equalityTesters = undefined;
   if (trackContext)
     asyncHooks ??= createAsyncHooks((source) => {
@@ -1239,8 +1239,9 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (!settings && !limit) return invoke(fn);
     const start = settings ? beginCallback(limit) : hostTime();
     if (!limit) return invoke(fn);
+    const linked = linkTime;
     const check = (value) => {
-      if (hostTime() - start >= limit)
+      if (hostTime() - start - (linkTime - linked) >= limit)
         throw Error(kind + " timed out in " + limit + "ms.");
       return value;
     };
@@ -1924,7 +1925,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         },
         {
           resolve: (origin, name) => resolveModule(origin, name),
-          slot: (path) => resolveModule(path),
+          slot: (path) => resolveModule(path) ?? extend(path)?.slot,
           // Node knows nothing about the mocks of a test.
           load: (slot) => (vitestModules?.original(slot) ?? { exports: load(slot) }).exports,
         },
@@ -2131,6 +2132,25 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (enabled("unstubEnvs")) mocks.vi.unstubAllEnvs();
     if (enabled("unstubGlobals")) mocks.vi.unstubAllGlobals();
   }
+  // Only what a file loads at once is linked before it runs. The slot of any
+  // other module has no row until something needs it, for example an import().
+  let linkTime = 0;
+  function extend(request) {
+    const start = hostTime();
+    const added = expandGraph(request);
+    linkTime += hostTime() - start;
+    if (!added) return;
+    if (added.error) throw Error(added.error);
+    for (const slot of keysOf(added.rows))
+      defineProperty(links, slot, { __proto__: null, value: added.rows[slot], writable: true, enumerable: true, configurable: true });
+    return added;
+  }
+  function linksOf(index) {
+    if (!links[index]) extend(`${index}`);
+    // The factory of a mock stands in for a module that isn't installed.
+    if (!links[index]) throw Error("Cannot load an original module before its vi.mock registration");
+    return links[index];
+  }
   // A fresh CommonJS module table on every run, even in --hot mode.
   let cache = [];
   const bunModules = bunPaths && createBunModules({
@@ -2273,11 +2293,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     }
   }
   function initialize(index, module, canAwait, original = false) {
-    // IDs beyond the physical graph are owned by complete Vitest factories.
-    // Never return empty exports if one is reached before registration.
-    if (index >= links.length)
-      throw Error("Cannot load an original module before its vi.mock registration");
-    const external = hasOwn(links[index], "\0\0X");
+    const external = hasOwn(linksOf(index), "\0\0X");
     let cyclic;
     function require(name, dynamic = false) {
       const replacement = bunModules?.find(index, name);
@@ -2505,7 +2521,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     };
     function vitestRegistry() {
       return vitestModules ??= createVitestModules({
-        links, load, cache, initialize, vi: mocks.vi, trackModule,
+        links, linksOf, load, cache, initialize, vi: mocks.vi, trackModule,
         mockObject: mocks.mockObject,
         markNamespace: (value) => namespaces.add(value),
         evaluation: (id) => evaluations?.get(id),

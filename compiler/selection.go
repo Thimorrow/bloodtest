@@ -323,7 +323,7 @@ func (g *selectionGraph) routes(file string) (order []int, routes map[int]select
 		}
 		var next []int
 		for _, target := range g.Links[slot] {
-			if target != nil && *target >= 0 && *target < len(g.Modules) {
+			if target != nil && *target >= 0 && *target < len(g.Modules) && g.linked(*target) {
 				next = append(next, *target)
 			}
 		}
@@ -357,9 +357,16 @@ func (g *selectionGraph) routes(file string) (order []int, routes map[int]select
 	}
 	// A mocked or otherwise unlinked module still counts.
 	for slot := range g.Modules {
-		walk(slot, false)
+		if g.linked(slot) {
+			walk(slot, false)
+		}
 	}
 	return order, routes
+}
+
+// A module that the factory of a mock replaces has a slot, but no links.
+func (g *selectionGraph) linked(slot int) bool {
+	return slot >= len(g.Links) || g.Links[slot] != nil
 }
 
 func (g *selectionGraph) chain(file string, slot int, routes map[int]selectionRoute) []string {

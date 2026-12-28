@@ -72,6 +72,24 @@ func TestVitestPlansSharedProjects(t *testing.T) {
 	}
 }
 
+// A group that cannot become one script is recognized without building it.
+func TestSharedPlanChecksSources(t *testing.T) {
+	dir := realPath(t.TempDir())
+	path := writeProjectFile(t, dir, "vitest.config.ts", `export default { test: { isolate: false, setupFiles: "./setup.ts" } }`)
+	writeProjectFile(t, dir, "setup.ts", `type T = typeof import("./x"); // await import("./x")`)
+	writeProjectFile(t, dir, "a.test.ts", `test("a", async () => { await 1 }); const text = "import(x)"`)
+	lazy := writeProjectFile(t, dir, "b.test.ts", `test("b", async () => { await import("./x") })`)
+	waits := writeProjectFile(t, dir, "c.test.ts", `const x = await 1; test("c", () => x)`)
+	_, plan := planVitest(path, dir, nil, "test")
+	if plan.Error != "" || !plan.Shared || !slices.Contains(plan.Separate, lazy) || !slices.Contains(plan.Separate, waits) {
+		t.Errorf("unexpected plan %+v", plan)
+	}
+	writeProjectFile(t, dir, "setup.ts", `beforeAll(async () => { await import("./x") })`)
+	if _, plan = planVitest(path, dir, nil, "test"); plan.Error != "" || plan.Shared {
+		t.Errorf("unexpected plan %+v", plan)
+	}
+}
+
 // Every file has its own setup instances, and they share the dependencies.
 func TestSharedBundleRepeatsSetupFiles(t *testing.T) {
 	previous := vitest.Load()

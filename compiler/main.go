@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -94,31 +93,6 @@ func bt_compile(filename *C.char, source *C.char, length C.int, added C.int, mes
 		ahead.imports(path, out.info)
 	}
 	return C.uintptr_t(out.source.host())
-}
-
-// A deferred leaf can suspend its own evaluation but cannot change the
-// already resolved graph. Verify that invariant again at compilation time.
-//
-//export bt_compile_leaf
-func bt_compile_leaf(filename *C.char, source *C.char, length C.int, message **C.char) *C.char {
-	out := compiled.get(C.GoString(filename), C.GoStringN(source, length))
-	if !out.ok {
-		*message = C.CString(out.info)
-		return nil
-	}
-	if out.asyncHooks || out.bunModules || !leafImports(out.info) {
-		*message = C.CString("Unexpected dependency in a deferred leaf module")
-		return nil
-	}
-	return C.CString(out.code)
-}
-
-// Nothing watches the compiler's own probes in a one-shot run.
-func leafImports(info string) bool {
-	var imports []string
-	return json.Unmarshal([]byte(info), &imports) == nil && !slices.ContainsFunc(imports, func(edge string) bool {
-		return edge != asyncModuleEdge && edge != externalModule && !strings.HasPrefix(edge, compilerProbe+"P")
-	})
 }
 
 func module(code []byte, imports string) result {
@@ -500,6 +474,11 @@ func buildModule(options api.BuildOptions) result {
 		}
 	}
 	code := built.OutputFiles[0].Contents
+	if vitest.Load() != nil {
+		if certain := certainRequires(code, imports); len(certain) > 0 {
+			imports = append(certain, imports...)
+		}
+	}
 	if options.Stdin != nil {
 		code = viteNamespaces(options.Stdin.Sourcefile, code)
 	}

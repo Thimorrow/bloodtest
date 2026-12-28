@@ -1,7 +1,7 @@
 // A file has a fresh registry even when --hot reuses its global object.
 // The graph is resolved by Blood; neither mock factories nor importOriginal
 // translate names or use a second filesystem resolver.
-function createVitestModules({ links, load, cache, initialize, vi, evaluation, trackModule, forget, pending, mockObject, markNamespace }) {
+function createVitestModules({ links, linksOf, load, cache, initialize, vi, evaluation, trackModule, forget, pending, mockObject, markNamespace }) {
   const registry = new Map();
   const functions = new WeakMap();
   let async = false;
@@ -114,7 +114,7 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
       // their factory results survive a reset, ordinary modules do not.
       for (let id = 1; id < links.length; id++) {
         // Vitest leaves this package to Node, whose module cache stays as it is.
-        const kept = Object.hasOwn(links[id], "\0\0X"), item = registry.get(id);
+        const kept = links[id] && Object.hasOwn(links[id], "\0\0X"), item = registry.get(id);
         if (item) {
           if (item.failed) delete cache[id];
           delete item.failed;
@@ -122,7 +122,7 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
         } else if (!kept) delete cache[id];
         if (!kept || item) forget(id);
       }
-      // Complete replacements have no module on disk.
+      // Slots added by a later import() may exceed the table.
       for (const [id, item] of registry) if (id >= links.length && item.failed) {
         delete cache[id];
         delete item.failed;
@@ -258,10 +258,10 @@ function createVitestModules({ links, load, cache, initialize, vi, evaluation, t
         // participate only if the factory explicitly asks for the original.
         if (item && !item.spy && !item.automock && !item.resolving) continue;
         // A setup may start preparing an entry before the entry's own
-        // full replacements are registered. Such IDs have no disk edges.
+        // full replacements are registered. Such modules are not linked.
         // The entry prepares them again after hoisting its declarations.
-        if (id >= links.length) continue;
-        const row = links[id];
+        if (id !== root && !links[id]) continue;
+        const row = linksOf(id);
         const names = Object.keys(row);
         for (let i = names.length - 1; i >= 0; --i) {
           const key = names[i];

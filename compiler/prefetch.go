@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -17,6 +18,10 @@ type prefetcher struct {
 }
 
 var ahead prefetcher
+
+// Each running build holds on to its syntax tree. A package can import hundreds
+// of modules at once, so only start as many as there are processors.
+var prefetching = make(chan struct{}, runtime.GOMAXPROCS(0))
 
 func (p *prefetcher) imports(path, info string) {
 	var specs []string
@@ -34,8 +39,13 @@ func (p *prefetcher) imports(path, info string) {
 			}
 		}
 	}
+	certain := map[string]bool{}
 	for _, spec := range specs {
-		if strings.HasPrefix(spec, compilerProbe) || (len(specs) >= 8 && strings.HasPrefix(spec, deferredEdge)) {
+		if name, ok := strings.CutPrefix(spec, certainRequire); ok {
+			certain[deferredEdge+name] = true
+		}
+		// A configured Vitest file only loads what is behind an import() when it runs.
+		if strings.HasPrefix(spec, compilerProbe) || (strings.HasPrefix(spec, deferredEdge) && !certain[spec] && (len(specs) >= 8 || vitest.Load() != nil)) {
 			continue
 		}
 		spec = strings.TrimPrefix(spec, deferredEdge)
@@ -49,11 +59,14 @@ func (p *prefetcher) imports(path, info string) {
 			if _, seen := p.seen.LoadOrStore(target, true); target == "" || seen {
 				return
 			}
+			prefetching <- struct{}{}
 			src, err := os.ReadFile(target)
-			if err != nil {
-				return
+			var out result
+			if err == nil {
+				out = compiled.get(target, string(src))
 			}
-			if out := compiled.get(target, string(src)); out.ok {
+			<-prefetching
+			if out.ok {
 				p.imports(target, out.info)
 			}
 		}()
