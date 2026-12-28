@@ -263,6 +263,40 @@ class Wave7QuickWins(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
 
+    def test_events_get_event_listeners(self):
+        script = self.write("events_get.mjs", """
+            import EventEmitter, { getEventListeners } from "node:events";
+            const ee = new EventEmitter();
+            const f1 = () => {};
+            const f2 = () => {};
+            ee.on("a", f1);
+            ee.once("a", f2);
+            const ac = new AbortController();
+            const f3 = () => {};
+            ac.signal.addEventListener("abort", f3);
+            const res = {
+                eeCount: getEventListeners(ee, "a").length,
+                eeSame: getEventListeners(ee, "a")[0] === f1 && getEventListeners(ee, "a")[1] === f2,
+                eeEmpty: getEventListeners(ee, "none").length,
+                sigCount: getEventListeners(ac.signal, "abort").length,
+                sigSame: getEventListeners(ac.signal, "abort")[0] === f3,
+            };
+            ac.signal.removeEventListener("abort", f3);
+            res.sigAfter = getEventListeners(ac.signal, "abort").length;
+            console.log(JSON.stringify(res));
+        """)
+        out = json.loads(self.run_js(BLOODJS, script))
+        self.assertEqual(out, {
+            "eeCount": 2,
+            "eeSame": True,
+            "eeEmpty": 0,
+            "sigCount": 1,
+            "sigSame": True,
+            "sigAfter": 0,
+        })
+        if NODE:
+            self.assertEqual(json.loads(self.run_js(NODE, script)), out)
+
 
 if __name__ == "__main__":
     unittest.main()
