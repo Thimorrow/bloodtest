@@ -176,6 +176,8 @@ class TSNamespacesAndEnums(unittest.TestCase):
         self.write("types.ts", """
             export type Draft<T> = { value: T }
             export interface PatchPath { segments: string[] }
+            type LocalOnly = string
+            export type { LocalOnly as PublicAlias }
             export const tag = "v1"
         """)
         self.write("internal.ts", """
@@ -191,7 +193,7 @@ class TSNamespacesAndEnums(unittest.TestCase):
             import { tag } from "./types"
         """)
         self.write("barrel.ts", """
-            export { Draft, PatchPath, unwrap, fetchTag } from "./internal"
+            export { Draft, PatchPath, PublicAlias, unwrap, fetchTag } from "./internal"
         """)
         test_file = self.write("ts_ergonomics.test.ts", """
             import { test, expect } from "vitest";
