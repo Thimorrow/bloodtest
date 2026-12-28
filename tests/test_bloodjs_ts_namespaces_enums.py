@@ -225,6 +225,22 @@ class TSNamespacesAndEnums(unittest.TestCase):
         br = self.run_blood(bad, status=1)
         self.assertIn("does not export 'NotDeclaredAnywhere'", br["errors"][0])
 
+        # Ambient module type exports must not leak into the containing file's exports.
+        self.write("ambient.ts", """
+            declare module "virtual" {
+                type T = string;
+                export type { T as Hidden };
+            }
+            export const ok = 1;
+        """)
+        bad_ambient = self.write("bad_ambient.test.ts", """
+            import { test } from "vitest";
+            export { Hidden } from "./ambient";
+            test("nope", () => {});
+        """)
+        ar = self.run_blood(bad_ambient, status=1)
+        self.assertIn("does not export 'Hidden'", ar["errors"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
