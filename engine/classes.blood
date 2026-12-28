@@ -14,7 +14,7 @@ fn Value.event_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Ev
 fn Value.dom_exception_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "DOMException" }
 fn Value.web_stream_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "ReadableStream" | "WritableStream") }
 fn Value.wrapper_base(v: Value) -> bool {
-    v.kind == Kind.Builtin && (v.text is "String" | "Number" | "Boolean" | "RegExp" | "Date" | "Blob" | "URLSearchParams")
+    v.kind == Kind.Builtin && (v.text is "String" | "Number" | "Boolean" | "RegExp" | "Date" | "Blob" | "URL" | "URLSearchParams")
 }
 fn Value.promise_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Promise" }
 fn Value.promise_instance(v: Value) -> bool { v.kind == Kind.BunPromise && v.scope != 0 }
@@ -320,6 +320,7 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
     if base.kind == Kind.Builtin && base.text == "Error" && key == "prototype" { vm.link_error_proto(line)? }
     if base.kind == Kind.Builtin && base.text == "node.fs" && key == "ReadStream" { return vm.read_stream_class(line)? }
     if base.kind == Kind.Builtin && base.text == "node.fs" && key == "WriteStream" { return vm.write_stream_class(line)? }
+    if base.is_mock() && key == "prototype" { return vm.mock_prototype(p, base.index, line)? }
     if base.is_mock() && key == "mock" && vm.large {
         vm.expand_calls(base.index, line)?
         vm.mocks[base.index].exposed = true
@@ -546,7 +547,17 @@ fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Val
         }
         return boolean(true)
     }
+    if base.web_host() {
+        if vm.web_own(base) is .Some(own) && !vm.delete_own(own, target.name, line)? {
+            fail vm.node_error(line, "", "Cannot delete non-configurable property")?
+        }
+        return boolean(true)
+    }
     if base.kind != Kind.Object { fail Issue { line, message: "Only object property deletion is supported" } }
+    if base.text == "globalThis" {
+        if !vm.delete_global(target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        return boolean(true)
+    }
     if vm.collection_storage(base) is .Some(data) && data.kind == Kind.Array {
         if target.name == "length" { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
         if property_index(target.name) is .Some(i) {
@@ -581,6 +592,8 @@ fn Machine.delete_own(mut vm: Machine, object: u64, key: str, line: u64) -> bool
 // A super lookup starts at the declaring class's base. Both a getter and a
 // method still receive the actual instance, even on an indirect subclass.
 fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: str, line: u64, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if parent.kind == Kind.Builtin && receiver.kind == Kind.Class && symbol_key(key) &&
+        key == has_instance_symbol().property_key(line)? { return builtin("Function.prototype.hasInstance") }
     if parent.kind == Kind.Builtin && parent.text == "ReadableStream" && vm.web_stream_handle(receiver) is .Some(stream) {
         return vm.web_readable_member(stream, key, line)?
     }
@@ -650,6 +663,10 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
             } else { vm.member(parent_proto, key, line)? }
         }
     } else { vm.class_property(parent, key, receiver.kind == Kind.Class, line)? }
+    // URL attributes are read from the instance, not found on a prototype.
+    if member.kind == Kind.Undefined && wrapped_url(vm.heap, receiver) is .Some(index) {
+        return vm.wrapper_member(receiver, Value { kind: Kind.Url, index }, key, line)? ?? Value {}
+    }
     if member.is_getter() { return vm.call(p, member, [], line, false, receiver)? }
     member
 }
@@ -671,7 +688,7 @@ fn Machine.object_primitive(mut vm: Machine, p: Program, value: Value, as_string
             continue
         }
         let fn_value = if method.is_getter() { vm.call(p, method, [], line, false, value)? } else { method }
-        if fn_value.callable() || (fn_value.kind == Kind.Builtin && (fn_value.text is "blob.toString" | "RegExp.toString" | "Object.prototype.toString" | "Object.prototype.valueOf" | "String.prototype.toString" | "String.prototype.valueOf" | "Number.prototype.toString" | "Number.prototype.valueOf" | "Boolean.prototype.toString" | "Boolean.prototype.valueOf" | "Date.prototype.toString" | "Date.prototype.valueOf" | "URLSearchParams.prototype.toString" || fn_value.text.starts_with("offline.timers.handle."))) {
+        if fn_value.callable() || (fn_value.kind == Kind.Builtin && (fn_value.text is "blob.toString" | "RegExp.toString" | "Object.prototype.toString" | "Object.prototype.valueOf" | "String.prototype.toString" | "String.prototype.valueOf" | "Number.prototype.toString" | "Number.prototype.valueOf" | "Boolean.prototype.toString" | "Boolean.prototype.valueOf" | "Date.prototype.toString" | "Date.prototype.valueOf" | "URL.prototype.toString" | "URLSearchParams.prototype.toString" || fn_value.text.starts_with("offline.timers.handle."))) {
             let item = vm.call(p, fn_value, [], line, false, value)?
             if item.primitive() { return item }
         } else if fn_value.kind == Kind.Builtin { fail Issue { line, message: "Unsupported host conversion method" } }
@@ -956,6 +973,13 @@ fn boxed_primitive(heap: Vec<Record>, v: Value) -> Option<Value> {
     let item = heap[store].properties[at].value.clone()
     if item.kind is .Number | .String | .Boolean | .BigInt | .Symbol { .Some(item) } else { .None }
 }
+fn wrapped_url(heap: Vec<Record>, v: Value) -> Option<u64> {
+    if !v.instance() || heap[v.index].private_store == std.u64.MAX { return .None }
+    let store = heap[v.index].private_store
+    let .Some(at) = heap[store].property("wrapper") else { return .None }
+    let item = heap[store].properties[at].value
+    if item.kind == Kind.Url { .Some(item.index) } else { .None }
+}
 fn Machine.boxed_primitive(vm: Machine, v: Value) -> Option<Value> { boxed_primitive(vm.heap, v) }
 
 fn Machine.wrapper_storage(vm: Machine, receiver: Value) -> Option<Value> {
@@ -1040,7 +1064,8 @@ fn Machine.init_wrapper_class(mut vm: Machine, p: Program, parent: Value, receiv
         },
         "Boolean" => boolean(!args.is_empty() && args[0].truth()),
         "RegExp" => vm.new_pattern(args, true, line)?,
-        "Date" => vm.new_date(args, line)?,
+        "Date" => vm.new_date(vm.date_arguments(p, args, line)?, line)?,
+        "URL" => vm.url_parse("URL", args, line)?,
         "Blob" => vm.new_blob(p, false, args, line)?,
         _ => vm.new_params(args, line)?,
     }
@@ -1113,6 +1138,12 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
         if key == tag_symbol().property_key(line)? { return .Some(string("Blob")) }
         if key is "text" | "arrayBuffer" | "bytes" | "slice" | "toString" {
             return .Some(builtin("blob.$key"))
+        }
+        return .None
+    }
+    if data.kind == Kind.Url {
+        if (key is "toString" | "toJSON" | "searchParams") || vm.heap[data.index].property(key).is_some() {
+            return .Some(vm.member(data, key, line)?)
         }
         return .None
     }

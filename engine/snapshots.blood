@@ -1,0 +1,429 @@
+namespace bloodjs
+
+// Compare Vitest and Jest snapshots that already exist. A .snap file is data:
+// accept only the literal assignments the runners write, never evaluate it,
+// and never write one. Unsupported values fail instead of printing a guess.
+struct SnapshotState {
+    // The running test, with its suites joined by " > ".
+    title: str = "",
+    file: str = "",
+    jest: bool = false,
+    entries: Map<str, str> = Map.new(),
+    counts: Map<str, u64> = Map.new(),
+}
+
+fn snapshot_matcher(name: str) -> bool {
+    name is "toMatchSnapshot" | "toMatchInlineSnapshot" | "toThrowErrorMatchingSnapshot" | "toThrowErrorMatchingInlineSnapshot"
+}
+
+@derive(Copy)
+priv struct SnapScan { text: view str, at: u64 = 0 }
+
+priv fn SnapScan.space(mut s: SnapScan) {
+    while s.at < s.text.len() && (s.text.byte(s.at) is ' ' | '\t' | '\n') { s.at += 1 }
+}
+priv fn SnapScan.token(mut s: SnapScan, word: str) -> bool {
+    s.space()
+    if s.at + word.len() > s.text.len() || s.text[s.at..s.at + word.len()] != word { return false }
+    s.at += word.len()
+    true
+}
+priv fn SnapScan.literal(mut s: SnapScan) -> Option<str> {
+    if !s.token("`") { return .None }
+    let out = ""
+    let start = s.at
+    while s.at < s.text.len() {
+        let c = s.text.byte(s.at)
+        let next = if s.at + 1 < s.text.len() { s.text.byte(s.at + 1) } else { 0u8 }
+        if c == '`' {
+            out.push(s.text[start..s.at])
+            s.at += 1
+            return .Some(out)
+        }
+        if c == '$' && next == '{' { return .None }
+        if c == '\\' {
+            let opens = next == '$' && s.at + 2 < s.text.len() && s.text.byte(s.at + 2) == '{'
+            if !(next is '\\' | '`') && !opens { return .None }
+            out.push(s.text[start..s.at])
+            // Keep the escaped character, which can never end the literal.
+            out.push(s.text[s.at + 1..s.at + 2])
+            s.at += 2
+            start = s.at
+        } else { s.at += 1 }
+    }
+    .None
+}
+
+priv fn counted_key(key: str) -> bool {
+    let at = key.rfind(" ") ?? return false
+    if at + 1 == key.len() || key.byte(at + 1) == '0' { return false }
+    for i in at + 1..key.len() { if !std.text.is_ascii_digit(key.byte(i)) { return false } }
+    true
+}
+
+priv fn parse_snapshots(text: str, file: str) -> SnapshotState fails { Issue } {
+    let end = text.find("\n") ?? text.len()
+    let header = text[0..end]
+    let jest = header is "// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing" | "// Jest Snapshot v1, https://goo.gl/fbAQLP"
+    if !jest && header != "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html" {
+        fail Issue { line: 0, message: "Invalid snapshot header in $file" }
+    }
+    let state = SnapshotState { file: file.clone(), jest }
+    let s = SnapScan { text, at: end }
+    s.space()
+    while s.at < text.len() {
+        let bad = Issue { line: 0, message: "Invalid snapshot data at offset ${s.at} in $file" }
+        if !s.token("exports[") { fail bad }
+        let key = s.literal() ?? fail bad
+        if !counted_key(key) || state.entries.contains(key) || !s.token("]") || !s.token("=") { fail bad }
+        let value = s.literal() ?? fail bad
+        if !s.token(";") { fail bad }
+        state.entries.insert(key, value)
+        s.space()
+    }
+    state
+}
+
+priv fn Machine.load_snapshots(mut vm: Machine, p: Program, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if !vm.snapshots.file.is_empty() { return }
+    if p.entry_path.is_empty() { fail Issue { line, message: "Snapshots require a test file" } }
+    let end = p.entry_path.rfind("/") ?? std.u64.MAX
+    let start = if end == std.u64.MAX { 0u64 } else { end + 1 }
+    let file = "${p.entry_path[0..start]}__snapshots__/${p.entry_path[start..p.entry_path.len()]}.snap"
+    let missing = try { let _ = std.sys.Fs.stat(file)?; false } catch { std.sys.IoError { .. } => true }
+    if missing { fail Issue { line, message: "Missing snapshot file $file. BloodJS compares snapshots and never writes them", thrown: true } }
+    let text = try { std.sys.Fs.read_regular_bounded(file, 8388608)?.to_str()? } catch {
+        _ => fail Issue { line, message: "Cannot read snapshot file $file" },
+    }
+    vm.charge(2 * text.len(), line)?
+    vm.spend_steps(text.len(), line)?
+    let state = parse_snapshots(text.replace("\r\n", "\n").replace("\r", "\n"), file)?
+    state.title = vm.snapshots.title.clone()
+    state.counts = std.mem.take(mut vm.snapshots.counts)
+    vm.snapshots = state
+}
+
+priv fn unsupported_snapshot(what: str, line: u64) -> Issue {
+    Issue { line, message: "Unsupported snapshot value: $what" }
+}
+
+priv fn escape_snapshot_pattern(text: str) -> str {
+    let out = ""
+    let start = 0u64
+    for i in 0..text.len() {
+        if !(text.byte(i) is '$' | '(' | ')' | '*' | '+' | '.' | '?' | '[' | '\\' | ']' | '^' | '{' | '|' | '}') { continue }
+        out.push(text[start..i])
+        out.push("\\")
+        start = i
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+// pretty-format as Vitest and Jest configure it for snapshots. Before version
+// 29 Jest also printed Object and Array prefixes and escaped quotes.
+priv struct SnapshotPrinter { legacy: bool = false, parents: Vec<(Kind, u64)> = [] }
+
+priv fn Machine.snapshot_block(mut vm: Machine, open: str, close: str, rows: Vec<str>, indent: str, line: u64) -> str fails { Issue } {
+    if rows.is_empty() { return "$open$close" }
+    let out = "$open\n"
+    for row in rows {
+        vm.charge(row.len() + indent.len() + 4, line)?
+        out.push(indent)
+        out.push("  ")
+        out.push(row)
+        out.push(",\n")
+    }
+    out.push(indent)
+    out.push(close)
+    out
+}
+
+priv fn Machine.snapshot_sample(mut vm: Machine, p: Program, mut w: SnapshotPrinter, value: Value, indent: str, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let inverted = value.number != 0.0
+    let items = vm.heap[value.index].items.clone()
+    let key = value.text["jest.".len()..value.text.len()].clone()
+    if key == "anything" { return "Anything" }
+    if key == "any" { return "Any<${if items[0].kind == Kind.Class { vm.heap[items[0].index].items[2].text.clone() } else { items[0].text.clone() }}>" }
+    if key == "closeTo" {
+        let digits = if items.len() > 1 && items[1].kind == Kind.Number { items[1].number } else { 2.0 }
+        let unit = if digits == 1.0 { "digit" } else { "digits" }
+        return "${if inverted { "NumberNotCloseTo" } else { "NumberCloseTo" }} ${number_text(items[0].number)} (${number_text(digits)} $unit)"
+    }
+    let label = match key {
+        "arrayOf" => if inverted { "NotArrayOf" } else { "ArrayOf" },
+        "arrayContaining" => if inverted { "ArrayNotContaining" } else { "ArrayContaining" },
+        "objectContaining" => if inverted { "ObjectNotContaining" } else { "ObjectContaining" },
+        "stringContaining" => if inverted { "StringNotContaining" } else { "StringContaining" },
+        "stringMatching" => if inverted { "StringNotMatching" } else { "StringMatching" },
+        _ => fail unsupported_snapshot("asymmetric matcher '$key'", line),
+    }
+    "$label ${vm.snapshot_text(p, mut w, items[0], indent, line)?}"
+}
+
+priv fn Machine.snapshot_error(mut vm: Machine, p: Program, value: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.Error { return true }
+    if value.kind != Kind.Object || !(value.text.is_empty() || value.instance() || value.text == "accessor") { return false }
+    vm.instance_of(value, builtin("Error"), line)?.truth() || vm.object_to_string(p, value, line)?.text == "[object Error]"
+}
+
+priv fn Machine.snapshot_object(mut vm: Machine, p: Program, mut w: SnapshotPrinter, value: Value, indent: str, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.text.starts_with("jest.") { return vm.snapshot_sample(p, mut w, value, indent, line)? }
+    if !(value.text.is_empty() || value.instance() || value.text == "accessor") || vm.wrapper_storage(value).is_some() || vm.collection_storage(value).is_some() {
+        fail unsupported_snapshot("host object ${value.text}", line)
+    }
+    // Plugins print React elements and Immutable collections differently.
+    for flag in ["$$$$typeof", "@@__IMMUTABLE_ITERABLE__@@", "@@__IMMUTABLE_RECORD__@@"] {
+        if vm.lookup_property(value.index, flag, line)?.is_some() { fail unsupported_snapshot("object with $flag", line) }
+    }
+    let constructor = vm.read_member(p, value, "constructor", line)?
+    let label = if constructor.host_callable() || constructor.kind == Kind.Class { vm.read_member(p, constructor, "name", line)? } else { Value {} }
+    let name = if label.kind == Kind.String && !label.text.is_empty() { label.text } else { "Object" }
+    let open = if name == "Object" && !w.legacy { "{" } else { "$name {" }
+    let names: Vec<(str, str)> = []
+    let symbols: Vec<str> = []
+    for prop in vm.heap[value.index].properties {
+        if !prop.enumerable { continue }
+        if symbol_key(prop.name) { symbols.push(prop.name.clone()) }
+        else { names.push((key_string(prop.name), prop.name.clone())) }
+    }
+    names.sort_by { a, b => js_string_cmp(a.0, b.0).cmp(0) }
+    let rows: Vec<str> = []
+    let next = "$indent  "
+    for entry in names {
+        let item = vm.read_member(p, value, entry.1, line)?
+        let label = vm.snapshot_text(p, mut w, string(entry.0), next, line)?
+        rows.push("$label: ${vm.snapshot_text(p, mut w, item, next, line)?}")
+    }
+    for key in symbols {
+        let .Some(symbol) = vm.symbol_values.get_cloned(key) else { fail unsupported_snapshot("symbol key", line) }
+        let item = vm.read_member(p, value, key, line)?
+        rows.push("${symbol.display()}: ${vm.snapshot_text(p, mut w, item, next, line)?}")
+    }
+    vm.snapshot_block(open, "}", rows, indent, line)?
+}
+
+priv fn Machine.snapshot_text(mut vm: Machine, p: Program, mut w: SnapshotPrinter, input: Value, indent: str, line: u64, plain: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.tick(line)?
+    let value = settled(vm.locals, input)
+    if value.kind == Kind.String {
+        if value.text.contains(UNIT_PREFIX) { fail unsupported_snapshot("string with a lone surrogate", line) }
+        vm.charge(2 * value.text.len() + 2, line)?
+        let text = if w.legacy { value.text.replace("\\", "\\\\").replace("\"", "\\\"") } else { value.text }
+        return "\"$text\""
+    }
+    if value.kind == Kind.BigInt { return "${value.text}n" }
+    if value.kind == Kind.Number && value.number == 0.0 && std.f64.copysign(1.0, value.number) < 0.0 { return "-0" }
+    if value.primitive() || value.kind == Kind.Symbol { return value.display() }
+    if value.kind == Kind.Date {
+        let time = vm.date_now(value)
+        return if time.is_nan() { "Date { NaN }" } else { date_iso(time) }
+    }
+    if value.kind == Kind.Pattern { return escape_snapshot_pattern("/${value.text}/${value.flags.names()}") }
+    if (value.kind is .Function | .Class) || (value.kind == Kind.Builtin && !host_object(value.text) && !host_module_object(value.text)) { return "[Function]" }
+    if vm.snapshot_error(p, value, line)? {
+        return "[${vm.host_call(p, builtin("Error.prototype.toString"), [], line, value)?.text}]"
+    }
+    if value.kind == Kind.Url {
+        let href = vm.url_member(value, "href", line)?
+        return vm.snapshot_text(p, mut w, href, indent, line)?
+    }
+    if (value.kind is .Params | .BunPromise) || value.web_host() || ((value.kind is .Map | .Set) && !value.text.is_empty()) {
+        if value.web_host() && vm.web_own(value).is_some() { fail unsupported_snapshot("${value.kind.name()} with own properties", line) }
+        return "${if value.kind is .Map | .Set { value.text.clone() } else { value.kind.name() }} {}"
+    }
+    if !(value.kind is .Array | .Map | .Set | .Object) && !value.typed_array() { fail unsupported_snapshot(value.kind.name(), line) }
+    for parent in w.parents { if parent.0 == value.kind && parent.1 == value.index { return "[Circular]" } }
+    if w.parents.len() >= 48 || vm.depth >= vm.depth_limit(150) { fail Issue { line, message: "Snapshot nesting limit exceeded" } }
+    w.parents.push((value.kind, value.index))
+    vm.depth += 2
+    defer {
+        vm.depth -= 2
+        w.parents.truncate(w.parents.len() - 1)
+    }
+    if value.kind == Kind.Object {
+        if !plain && !value.text.starts_with("jest.") {
+            let convert = vm.read_member(p, value, "toJSON", line)?
+            if convert.host_callable() {
+                let result = vm.call(p, convert, [], line, false, value)?
+                return vm.snapshot_text(p, mut w, result, indent, line, true)?
+            }
+        }
+        return vm.snapshot_object(p, mut w, value, indent, line)?
+    }
+    let next = "$indent  "
+    let rows: Vec<str> = []
+    if value.typed_array() {
+        let count = vm.typed_length(value)
+        for i in 0..count {
+            vm.tick(line)?
+            let item = vm.typed_value(value, i)
+            rows.push(vm.snapshot_text(p, mut w, item, next, line)?)
+        }
+        return vm.snapshot_block("${if value.is_buffer() { "Buffer" } else { value.kind.name() }} [", "]", rows, indent, line)?
+    }
+    let count = vm.heap[value.index].items.len()
+    vm.charge(64 * count, line)?
+    // Printing can run getters and toJSON, so never iterate the live record.
+    let items = vm.heap[value.index].items.clone()
+    if value.kind == Kind.Array {
+        for i in 0..count {
+            if items[i].hole() { rows.push(""); continue }
+            let item = if items[i].is_getter() { vm.read_member(p, value, "$i", line)? } else { items[i].element() }
+            rows.push(vm.snapshot_text(p, mut w, item, next, line)?)
+        }
+        return vm.snapshot_block(if w.legacy { "Array [" } else { "[" }, "]", rows, indent, line)?
+    }
+    let keys = if value.kind == Kind.Map { vm.heap[value.index].keys.clone() } else { [] }
+    for i in 0..count {
+        let item = vm.snapshot_text(p, mut w, items[i], next, line)?
+        rows.push(if value.kind == Kind.Map { "${vm.snapshot_text(p, mut w, keys[i], next, line)?} => $item" } else { item })
+    }
+    vm.snapshot_block(if value.kind == Kind.Map { "Map {" } else { "Set {" }, "}", rows, indent, line)?
+}
+
+// A template literal is indented with the code around it. Remove the first
+// line's indentation when every line shares it.
+priv fn unindent_snapshot(text: str) -> str {
+    let lines = text.split("\n")
+    let last = lines.len() - 1
+    if lines.len() < 3 || !lines[0].trim().is_empty() || !lines[last].trim().is_empty() { return text.clone() }
+    let size = 0u64
+    while size < lines[1].len() && (lines[1].byte(size) is ' ' | '\t') { size += 1 }
+    let indent = lines[1][0..size]
+    let body: Vec<str> = []
+    for i in 1..last {
+        if !lines[i].is_empty() && !lines[i].starts_with(indent) { return text.clone() }
+        body.push(if lines[i].is_empty() { "" } else { lines[i][size..lines[i].len()].clone() })
+    }
+    std.text.join(body, "\n")
+}
+
+priv fn Machine.snapshot_plain(vm: Machine, value: Value) -> bool {
+    value.kind == Kind.Array || (value.kind == Kind.Object && (value.text.is_empty() || value.text == "accessor"))
+}
+
+// Print the property matchers in place of the values they accepted.
+priv fn Machine.merge_snapshot(mut vm: Machine, value: Value, props: Value, depth: u64, line: u64) -> Value fails { Issue } {
+    if depth > 48 { fail Issue { line, message: "Snapshot nesting limit exceeded" } }
+    if !vm.snapshot_plain(props) { return props.clone() }
+    if !vm.snapshot_plain(value) || value.kind != props.kind { fail unsupported_snapshot("property matcher on ${value.kind.name()}", line) }
+    let copy = vm.heap[value.index].clone()
+    vm.charge(64 * copy.items.len() + 96 * copy.properties.len(), line)?
+    for i in 0..vm.heap[props.index].items.len() {
+        if i >= copy.items.len() { break }
+        let item = vm.heap[props.index].items[i].clone()
+        copy.items[i] = vm.merge_snapshot(copy.items[i].clone(), item, depth + 1, line)?
+    }
+    for i in 0..vm.heap[props.index].properties.len() {
+        let prop = vm.heap[props.index].properties[i].clone()
+        let .Some(at) = copy.property(prop.name) else { continue }
+        if prop.accessor || copy.properties[at].accessor { fail unsupported_snapshot("accessor under a property matcher", line) }
+        copy.properties[at].value = vm.merge_snapshot(copy.properties[at].value.clone(), prop.value, depth + 1, line)?
+    }
+    let result = vm.record(value.kind, move copy, line)?
+    result.text = value.text.clone()
+    result.null_prototype = value.null_prototype
+    result
+}
+
+priv fn Machine.snapshot_thrown(mut vm: Machine, p: Program, target: Value, actual: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // rejects has already unwrapped the reason.
+    if target.scope == 3 { return actual.clone() }
+    if !actual.host_callable() { fail Issue { line, message: "${target.text} expects a function" } }
+    try { let _ = vm.call(p, actual, [], line)? } catch {
+        Issue { thrown: true, value, message, .. } => return value ?? string(message),
+        _ => ?,
+    }
+    fail Issue { line, message: "Expected function to throw for ${target.text}", thrown: true }
+}
+
+// Inline and file snapshots of one title share a counter, as in the runners.
+priv fn Machine.next_snapshot(mut vm: Machine, name: str, line: u64) -> u64 fails { Issue } {
+    if vm.snapshots.title.is_empty() { fail Issue { line, message: "Snapshots require a running test" } }
+    let count = (vm.snapshots.counts.lookup(name) ?? 0) + 1
+    vm.charge(48 + name.len(), line)?
+    vm.snapshots.counts.insert(name.clone(), count)
+    count
+}
+
+// Vitest prints the thrown value itself, Jest only an error's message.
+priv fn Machine.render_snapshot(mut vm: Machine, p: Program, value: Value, message: bool, legacy: bool, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let subject = value.clone()
+    if message {
+        let text = if vm.snapshot_error(p, value, line)? { vm.read_member(p, value, "message", line)? } else { Value {} }
+        if text.kind != Kind.String { fail Issue { line, message: "Expected an error for a Jest snapshot", thrown: true } }
+        subject = text
+    }
+    let writer = SnapshotPrinter { legacy }
+    let text = vm.snapshot_text(p, mut writer, subject, "", line)?
+    text.replace("\r\n", "\n").replace("\r", "\n").trim().clone()
+}
+
+fn Machine.snapshot_assertion(mut vm: Machine, p: Program, target: Value, actual: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let name = target.text
+    let inline = name.ends_with("InlineSnapshot")
+    let throwing = name.starts_with("toThrow")
+    let negated = target.number == 1.0
+    // The runners reject every negation. Only the inline error form has an
+    // expected value here that a different error can contradict.
+    if negated && !(inline && throwing) { fail Issue { line, message: "$name cannot be used with not" } }
+    let props = !throwing && !args.is_empty() && args[0].object_like()
+    let at = if props { 1u64 } else { 0u64 }
+    let text = args.get_cloned(at) ?? Value {}
+    if args.len() > at + 1 || !(text.kind is .String | .Undefined) || (inline && text.kind != Kind.String) {
+        fail Issue { line, message: if inline { "$name expects an existing inline snapshot string" } else { "$name expects an optional string hint" } }
+    }
+    let value = if throwing { vm.snapshot_thrown(p, target, actual, line)? } else { actual.clone() }
+    let hint = if inline { "" } else { text.text.clone() }
+    if !inline { vm.load_snapshots(p, line)? }
+    // Jest joins titles with spaces. Vitest keeps the separator shown here.
+    let jest = !inline && vm.snapshots.jest
+    let title = vm.snapshots.title.clone()
+    let count = vm.next_snapshot(if hint.is_empty() { title } else { "$title > $hint" }, line)?
+    if jest { title = title.replace(" > ", " ") }
+    let key = if hint.is_empty() { "$title $count" } else if jest { "$title: $hint $count" } else { "$title > $hint $count" }
+    if props {
+        if !vm.jest_subset(value, args[0], line)? {
+            fail Issue { line, message: "Snapshot properties do not match: $key\nExpected: ${vm.render(args[0])}\nReceived: ${vm.render(value)}", thrown: true }
+        }
+        value = vm.merge_snapshot(value, args[0], 0, line)?
+    }
+    let expected = if inline { unindent_snapshot(text.text.replace("\r\n", "\n").replace("\r", "\n")) }
+        else if vm.snapshots.entries.get_cloned(key) is .Some(found) { found }
+        else { vm.spaced_snapshot(key, line)? }
+    vm.charge(expected.len(), line)?
+    expected = expected.trim().clone()
+    let received = vm.render_snapshot(p, value, throwing && (jest || (inline && !vm.vitest)), false, line)?
+    let same = received == expected
+    // Plain globals do not say which runner wrote an inline error snapshot.
+    if !same && inline && throwing && !vm.vitest { same = vm.render_snapshot(p, value, false, false, line)? == expected }
+    if !same && jest { same = vm.render_snapshot(p, value, throwing, true, line)? == expected }
+    if same != negated { return }
+    let label = if inline { "Inline snapshot" } else { "Snapshot" }
+    if negated { fail Issue { line, message: "$label unexpectedly matched: $key\nReceived: $received", thrown: true } }
+    fail Issue { line, message: "$label mismatch: $key\nExpected: $expected\nReceived: $received", thrown: true }
+}
+
+// A Jest title can itself contain " > ", which its key keeps.
+priv fn Machine.spaced_snapshot(mut vm: Machine, key: str, line: u64) -> str fails { Issue } {
+    if vm.snapshots.jest {
+        vm.spend_steps(vm.snapshots.entries.len() * 4, line)?
+        for name in vm.snapshots.entries.keys_view() {
+            if name.contains(" > ") && name.replace(" > ", " ") == key && vm.snapshots.entries.get_cloned(name) is .Some(found) { return found }
+        }
+    }
+    fail Issue { line, message: "Missing snapshot: $key in ${vm.snapshots.file}", thrown: true }
+}
+
+test "snapshot files accept only the literals the runners write" {
+    let head = "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n\n"
+    let state = parse_snapshots("${head}exports[`a \\`b\\` > c 1`] = `\n\"\\\\ \\$${x}\"\n`;\n", "f")?
+    assert !state.jest && state.entries.len() == 1
+    assert state.entries.get_cloned("a `b` > c 1") is .Some(text) && text == "\n\"\\ $${x}\"\n"
+    for bad in ["exports[`a`] = `1`;", "exports[`a 1`] = `$${x}`;", "exports[`a 1`] = `1`;\nrun();", "exports[`a 1`] = `1", "exports[`a 1`] = `\\n`;"] {
+        assert try { let _ = parse_snapshots("$head$bad", "f")?; false } catch { Issue { .. } => true }
+    }
+    assert unindent_snapshot("\n    {\n      a\n\n    }\n  ") == "{\n  a\n\n}"
+    assert unindent_snapshot("\"a\"") == "\"a\""
+}

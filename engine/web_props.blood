@@ -1,0 +1,117 @@
+namespace bloodjs
+
+// Request, Response and Headers keep their internal slots in a heap record.
+// Properties defined by a script live in a second record hanging off it.
+// Shadowing status therefore cannot change what clone() copies, and a copy
+// of the slots never carries a script's own properties along.
+fn Value.web_host(v: Value) -> bool { v.kind is .Headers | .Request | .Response }
+
+fn Machine.web_own(vm: Machine, base: Value) -> Option<u64> {
+    if !base.web_host() { return .None }
+    let own = vm.heap[base.index].private_store
+    if own == std.u64.MAX { .None } else { .Some(own) }
+}
+
+fn Machine.ensure_web_own(mut vm: Machine, base: Value, line: u64) -> u64 fails { Issue } {
+    if vm.web_own(base) is .Some(own) { return own }
+    if base.index < vm.prior_heap { vm.escaped = true }
+    let own = vm.record(Kind.Object, Record {}, line)?.index
+    vm.heap[base.index].private_store = own
+    own
+}
+
+fn Machine.web_host_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if vm.web_own(base) is .Some(own) && vm.heap[own].property(key) is .Some(i) {
+        return vm.heap[own].properties[i].read_value()
+    }
+    let value = if base.kind == Kind.Headers { headers_member(key, line)? } else { vm.response_member(base, key, line)? }
+    if value.kind != Kind.Undefined { return value }
+    object_proto_method_value(key) ?? Value {}
+}
+
+// These are accessors without a setter on the interface's prototype.
+fn Machine.web_readonly(vm: Machine, base: Value, key: str) -> bool {
+    if !(base.kind is .Request | .Response) { return false }
+    (key is "body" | "bodyUsed") || vm.heap[base.index].property(key).is_some()
+}
+
+fn Machine.write_web_host(mut vm: Machine, p: Program, base: Value, key: str, value: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let own = vm.web_own(base)
+    let at: Option<u64> = if own is .Some(index) { vm.heap[index].property(key) } else { .None }
+    if own is .Some(index) && at is .Some(i) {
+        let prop = vm.heap[index].properties[i]
+        if prop.accessor {
+            let setter = prop.setter()
+            if setter.nullish() { fail vm.node_error(line, "", "Cannot write to a getter without a setter")? }
+            return vm.invoke_setter(p, setter, base, value, line)?
+        }
+        if !prop.writable { fail vm.node_error(line, "", "Cannot write to read-only property '$key'")? }
+    } else {
+        if vm.web_readonly(base, key) { fail vm.node_error(line, "", "Cannot write to a read-only ${base.kind.name()} property")? }
+        if key == "__proto__" { fail Issue { line, message: "Unsupported write to ${base.kind.name()}.__proto__" } }
+    }
+    let index = vm.ensure_web_own(base, line)?
+    if at.is_none() {
+        if !vm.heap[index].extensible { fail vm.node_error(line, "", "Object is not extensible")? }
+        vm.charge(96 + key.len(), line)?
+        if index < vm.prior_heap { vm.retained += 96 + key.len() }
+    }
+    if index < vm.prior_heap && !value.primitive() { vm.escaped = true }
+    vm.heap[index].set_field(key, value.clone())
+}
+
+// The names and arities follow Web IDL, as Node reports them.
+priv fn web_method_arity(owner: str, name: str) -> Option<f64> {
+    match owner {
+        "Response" | "Request" => match name {
+            "text" | "json" | "bytes" | "arrayBuffer" | "formData" | "clone" => .Some(0.0),
+            _ => .None,
+        },
+        "Headers" => match name {
+            "append" | "set" => .Some(2.0),
+            "delete" | "get" | "has" | "forEach" => .Some(1.0),
+            "getSetCookie" | "keys" | "values" | "entries" => .Some(0.0),
+            _ => .None,
+        },
+        "FormData" => match name {
+            "append" | "set" => .Some(2.0),
+            "delete" | "get" | "getAll" | "has" | "forEach" => .Some(1.0),
+            "keys" | "values" | "entries" => .Some(0.0),
+            _ => .None,
+        },
+        "URLSearchParams" => match name {
+            "append" | "set" => .Some(2.0),
+            "delete" | "get" | "getAll" | "has" | "forEach" => .Some(1.0),
+            "sort" | "keys" | "values" | "entries" | "toString" => .Some(0.0),
+            _ => .None,
+        },
+        "URL" => if name is "toString" | "toJSON" { .Some(0.0) } else { .None },
+        "EventTarget" => match name {
+            "addEventListener" | "removeEventListener" => .Some(2.0),
+            "dispatchEvent" => .Some(1.0),
+            _ => .None,
+        },
+        "Event" => if name is "preventDefault" | "stopPropagation" | "stopImmediatePropagation" | "composedPath" { .Some(0.0) } else { .None },
+        "AbortController" => if name == "abort" { .Some(0.0) } else { .None },
+        "AbortSignal" => if name == "throwIfAborted" { .Some(0.0) } else { .None },
+        _ => .None,
+    }
+}
+
+fn web_prototype_member(base: str, key: str, line: u64) -> Option<Value> fails { Issue } {
+    if !base.ends_with(".prototype") { return .None }
+    let owner = base[0..base.len() - ".prototype".len()].clone()
+    if web_method_arity(owner, key).is_some() { return .Some(builtin("$base.$key")) }
+    if !symbol_key(key) || !(owner is "Response" | "Request" | "Headers" | "URL") { return .None }
+    if key == tag_symbol().property_key(line)? { return .Some(string(owner)) }
+    if owner == "Headers" && key == iterator_symbol().property_key(line)? { return .Some(builtin("Headers.prototype.entries")) }
+    .None
+}
+
+fn web_method_meta(text: str, key: str) -> Option<Value> {
+    if !(key is "name" | "length") { return .None }
+    let at = text.find(".prototype.") ?? return .None
+    let name = text[at + ".prototype.".len()..text.len()].clone()
+    let .Some(arity) = web_method_arity(text[0..at], name) else { return .None }
+    .Some(if key == "name" { string(name) } else { number(arity) })
+}

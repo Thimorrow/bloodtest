@@ -248,33 +248,6 @@ fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Val
     builtin("vi")
 }
 
-// Compare an existing string snapshot. Preserve payload whitespace and
-// remove only the indentation shared by every nonempty snapshot line.
-fn Machine.inline_snapshot(mut vm: Machine, actual: Value, expected: Value, negated: bool, line: u64) -> bool fails { Issue } {
-    if actual.kind != Kind.String || expected.kind != Kind.String || negated {
-        fail Issue { line, message: "Expected a positive inline string snapshot" }
-    }
-    let size = expected.text.len() + actual.text.len()
-    vm.charge(size * 3, line)?
-    vm.spend_steps(size, line)?
-    let rendered = actual.text.replace("\r\n", "\n").replace("\r", "\n")
-    let quoted = "\"$rendered\""
-    if !expected.text.starts_with("\n") { return expected.text == quoted }
-    if expected.text.len() > 65536 { fail Issue { line, message: "Inline snapshot limit exceeded" } }
-    let lines = expected.text.split("\n")
-    if lines.len() < 3 || !lines[lines.len() - 1].trim().is_empty() { return false }
-    let indent = lines[1].len() - lines[1].trim_start().len()
-    let prefix = lines[1][0..indent]
-    let text = ""
-    for i in 1..lines.len() - 1 {
-        if i > 1 { text.push("\n") }
-        if lines[i].is_empty() { continue }
-        if !lines[i].starts_with(prefix) { return false }
-        text.push(lines[i][indent..lines[i].len()])
-    }
-    text == quoted
-}
-
 // Vitest evaluates suite factories after module initialization, including
 // skipped suites. Preserve their positions among sibling tests until then.
 struct VitestEntry { item: Case, group: bool, skip: bool, line: u64 }
@@ -378,7 +351,7 @@ fn Machine.vitest_register(mut vm: Machine, p: Program, target: Value, args: Vec
     let options = timed && args[1].kind == Kind.Object
     let at = if options { 2u64 } else { 1u64 }
     if (!timed && args.len() != 2) || args[at].kind != Kind.Function || (!table && (group || (!skip && !vm.suite.skip)) &&
-        p.nodes[args[at].index].children.len() > (if group { 1u64 } else { 2u64 })) {
+        vm.source_node(p, args[at]).children.len() > (if group { 1u64 } else { 2u64 })) {
         fail Issue { line, message: "$name needs a name and a callback" }
     }
     let callback = args[at].clone()
@@ -548,16 +521,44 @@ fn vitest_typeof(x: Value) -> str {
     "object"
 }
 
+// Web API globals that a test can replace to emulate another environment.
+// Language intrinsics are resolved by the engine itself and stay fixed.
+fn replaceable_global(name: str) -> bool {
+    name is "URL" | "URLSearchParams" | "Headers" | "Request" | "Response" | "FormData" | "Blob" | "File" |
+        "Event" | "CustomEvent" | "EventTarget" | "AbortSignal" | "AbortController" | "DOMException" |
+        "TextEncoder" | "TextDecoder" | "ReadableStream" | "WritableStream" | "TransformStream" |
+        "structuredClone" | "atob" | "btoa"
+}
+
 // Vitest-specific matchers dispatched from Machine.assertion in builtins.blood.
 // Own global properties precede the host stub table on member reads.
 // Save their original values alongside the stubs until unstubAllGlobals.
 fn Machine.vitest_global_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.text == "vi.unstubAllGlobals" && args.is_empty() && !vm.stubbed.keys.is_empty() {
-        let root = vm.find_slot(0, "globalThis")
-        let index = vm.locals[root].slot.value.index
+        let index = vm.global_root
         for i in 0..vm.stubbed.keys.len() {
-            vm.heap[index].set_field(vm.stubbed.keys[i].text, vm.stubbed.items[i].clone())
+            let key = vm.stubbed.keys[i].text.clone()
+            // A hole marks a builtin global that had no own property yet.
+            if vm.stubbed.items[i].hole() {
+                let _ = vm.delete_own(index, key, line)?
+                // A test deleted the builtin while it was stubbed.
+                if vm.local_slot(0, key) == std.u64.MAX { vm.heap[index].set_field(key, builtin(key)) }
+            }
+            else { vm.heap[index].set_field(key, vm.stubbed.items[i].clone()) }
         }
+    }
+    if target.text == "vi.stubGlobal" && args.len() == 2 && args[0].kind == Kind.String && replaceable_global(args[0].text) &&
+        vm.local_slot(0, args[0].text) != std.u64.MAX {
+        // Shadow the builtin on globalThis. Its slot keeps the original.
+        vm.charge(240 + 2 * args[0].text.len() + args[1].text.len(), line)?
+        vm.escaped = true
+        let saved = for item in vm.stubbed.keys { if item.text == args[0].text { break true } } else { false }
+        if !saved {
+            vm.stubbed.keys.push(args[0].clone())
+            vm.stubbed.items.push(vm.global_value(args[0].text) ?? array_hole())
+        }
+        vm.heap[vm.global_root].set_field(args[0].text, args[1].clone())
+        return builtin("vi")
     }
     let result = vm.host_call(p, target, args, line, receiver)?
     if target.text == "vi.stubGlobal" && vm.global_owner(args[0].text) is .Some(index) {
@@ -595,7 +596,7 @@ fn Machine.vitest_check(mut vm: Machine, p: Program, actual: Value, name: str, a
     if name == "toSatisfy" {
         if args.is_empty() || args.len() > 2 || (args.len() == 2 && !(args[1].kind is .String | .Undefined)) ||
             !args[0].callable() ||
-            (args[0].kind == Kind.Function && (p.nodes[args[0].index].asynchronous() || p.nodes[args[0].index].generator())) {
+            (args[0].kind == Kind.Function && (vm.source_node(p, args[0]).asynchronous() || vm.source_node(p, args[0]).generator())) {
             fail Issue { line, message: "toSatisfy expects a synchronous predicate function" }
         }
         let result = vm.call(p, args[0], [actual.clone()], line)?
@@ -630,8 +631,6 @@ fn Machine.vitest_instance(mut vm: Machine, p: Program, actual: Value, expected:
             "Float32Array" => return actual.kind == Kind.Float32,
             "Uint32Array" => return actual.kind == Kind.Uint32,
             "DataView" => return actual.kind == Kind.DataView,
-            "URL" => return actual.kind == Kind.Url,
-            "URLSearchParams" => return actual.kind == Kind.Params,
             "Number" | "String" | "Boolean" if actual.primitive() => return false,
             _ => {},
         }

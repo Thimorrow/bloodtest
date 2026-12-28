@@ -18,6 +18,8 @@ struct Mock {
     empty_count: u64 = 0,
     exposed: bool = false,
     contexts: u64 = 0,
+    // Created when a mock without a constructor of its own needs one.
+    prototype: Value = Value {},
     spy: Option<MockSpy> = .None,
     accessor: bool = false,
     name: str = "vi.fn()",
@@ -68,13 +70,16 @@ fn Machine.mock_member(vm: Machine, base: Value, key: str, line: u64) -> Value f
             if key is "withImplementation" | "mockReturnThis" { return Value { kind: Kind.Mock, index: base.index, text: key.clone() } }
         }
         if key == "mock" || mock_method_name(key) { return Value { kind: Kind.Mock, index: base.index, text: key.clone() } }
+        // Libraries tag functions with their own symbols. A mock has none.
+        if user_symbol_key(key) { return Value {} }
         fail Issue { line, message: "Unsupported mock property '$key'" }
     }
     if base.text != "mock" { fail Issue { line, message: "Unsupported property '$key' of ${base.text}" } }
     let state = vm.mocks[base.index]
     match key {
         "calls" => state.calls.clone(),
-        "contexts" if state.accessor => Value { kind: Kind.Array, index: state.contexts },
+        "contexts" if state.history != 0 => Value { kind: Kind.Array, index: state.contexts },
+        "instances" if state.history != 0 && !state.accessor => Value { kind: Kind.Array, index: state.instances },
         "results" => state.results.clone(),
         "invocationCallOrder" => state.order.clone(),
         "lastCall" => {
@@ -100,11 +105,11 @@ fn Machine.release_mocks(mut vm: Machine) {
 
 priv fn Machine.implementation(mut vm: Machine, p: Program, value: Value, line: u64, owner: MockOwner = MockOwner.Vitest) -> Behavior fails { Issue } {
     if value.kind == Kind.Undefined { return Behavior {} }
-    if value.kind == Kind.Function && p.nodes[value.index].asynchronous() {
+    if value.kind == Kind.Function && vm.source_node(p, value).asynchronous() {
         return Behavior { effect: Effect.BunAsync, value: value.clone() }
     }
     let host = value.kind == Kind.Builtin && !host_object(value.text)
-    if !host && !value.callable() {
+    if !host && !value.callable() && value.kind != Kind.Class {
         fail Issue { line, message: "Expected a function as mock implementation, got ${vm.render(value)}" }
     }
     Behavior { effect: Effect.Call, value: value.clone() }
@@ -143,7 +148,7 @@ priv fn Machine.clear_mock(mut vm: Machine, at: u64, line: u64) fails { Issue } 
     vm.mocks[at].calls = calls
     vm.mocks[at].results = results
     vm.mocks[at].order = order
-    if vm.mocks[at].owner != MockOwner.Vitest || vm.mocks[at].accessor { vm.mock_history(at, line)? }
+    if vm.mocks[at].history != 0 { vm.mock_history(at, line)? }
 }
 
 // The initial implementation is as old as the mock itself.
@@ -197,7 +202,7 @@ priv fn Machine.vitest_accessor(mut vm: Machine, p: Program, args: Vec<Value>, l
     spy
 }
 
-priv fn remove_stub_field(mut rec: Record, key: str) {
+fn remove_stub_field(mut rec: Record, key: str) {
     if rec.property(key).is_none() { return }
     let kept: Vec<Property> = []
     for prop in rec.properties {
@@ -626,7 +631,64 @@ priv fn Machine.temporary_mock(mut vm: Machine, p: Program, at: u64, args: Vec<V
     let _ = vm.call(p, args[1], [], line)?
 }
 
-fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+// Reflect.construct accepts only a class or an ordinary function.
+priv fn Machine.mock_constructor(vm: Machine, p: Program, behavior: Behavior) -> bool {
+    if behavior.effect != Effect.Call { return false }
+    let value = behavior.value
+    value.kind == Kind.Class || (value.kind == Kind.Function && vm.source_node(p, value).constructible()) ||
+        (value.kind == Kind.Builtin && builtin_ctor_length(value.text).is_some())
+}
+
+// Instances link to the prototype of the function or class that builds them,
+// so that both it and the mock recognize them.
+fn Machine.mock_prototype(mut vm: Machine, p: Program, at: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    for behavior in [vm.mocks[at].initial.clone(), vm.mocks[at].current.clone()] {
+        if vm.mock_constructor(p, behavior) { return vm.read_member(p, behavior.value, "prototype", line)? }
+    }
+    if vm.mocks[at].prototype.kind == Kind.Undefined {
+        let data = Record { ordinary: true }
+        data.append_field("constructor", Value { kind: Kind.Mock, index: at })
+        data.properties[0].enumerable = false
+        let proto = vm.record(Kind.Object, move data, line)?
+        vm.touch_mock(at)
+        vm.mocks[at].prototype = proto
+    }
+    vm.mocks[at].prototype.clone()
+}
+
+fn Machine.mock_instance(mut vm: Machine, p: Program, value: Value, mock: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !value.object_like() { return false }
+    let proto = vm.mock_prototype(p, mock.index, line)?
+    if value.kind == Kind.Proxy { return vm.proxy_inherits(p, value, proto, line)? }
+    vm.inherits(value, proto, line)?
+}
+
+fn Machine.construct_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !target.is_mock() { fail vm.node_error(line, "", "Value is not a constructor")? }
+    let at = target.index
+    // Earlier calls were not logged with their receivers. Leave the instance
+    // list unavailable then, rather than report a shifted one.
+    if vm.mocks[at].history == 0 && vm.heap[vm.mocks[at].calls.index].items.is_empty() {
+        vm.touch_mock(at)
+        vm.mock_history(at, line)?
+    }
+    let proto = vm.mock_prototype(p, at, line)?
+    let receiver = if proto.kind is .Object | .Function { vm.with_prototype(p, proto, line)? }
+        else { vm.record(Kind.Object, Record { ordinary: true }, line)? }
+    let result = vm.call_mock(p, target, args, line, receiver, true)?
+    if result.object_like() { result } else { receiver }
+}
+
+priv fn Machine.perform_new(mut vm: Machine, p: Program, owner: MockOwner, behavior: Behavior, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.mock_constructor(p, behavior) { return vm.construct_value(p, behavior.value, args, line)? }
+    // Jest and Bun apply any other implementation to the new object.
+    if owner == MockOwner.Vitest && !(behavior.effect is .Default | .Throw) {
+        fail vm.node_error(line, "", "The mock implementation is not a constructor. Use a function or class with new")?
+    }
+    vm.perform(p, behavior, args, line, receiver)?
+}
+
+fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value = Value {}, construct: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.text == "mock" { fail Issue { line, message: "Mock state is not callable" } }
     if target.text == "jest.fixed" { return vm.heap[target.scope].items[0].clone() }
     if target.text == "jest.receiver" { return receiver.clone() }
@@ -643,7 +705,8 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
 
     let at = target.index
     vm.touch_mock(at)
-    if vm.large && vm.mocks[at].owner == MockOwner.Jest && !vm.mocks[at].exposed {
+    if vm.large && vm.mocks[at].owner == MockOwner.Jest && !vm.mocks[at].exposed && construct { vm.expand_calls(at, line)? }
+    else if vm.large && vm.mocks[at].owner == MockOwner.Jest && !vm.mocks[at].exposed {
         let state = vm.mocks[at]
         let contiguous = state.empty_count == 0 || state.empty_start + state.empty_count == vm.invocations + 1
         let idle = state.current.effect == Effect.Default ||
@@ -669,15 +732,17 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     let results = vm.mocks[at].results.index
     let order = vm.mocks[at].order.index
     vm.invocations += 1
-    if vm.mocks[at].owner != MockOwner.Vitest || vm.mocks[at].accessor {
+    let entries = vm.heap[calls].items.len()
+    let owner = vm.mocks[at].owner
+    let contexts = vm.mocks[at].contexts
+    let instances = vm.mocks[at].instances
+    if vm.mocks[at].history != 0 {
         vm.charge(64 + receiver.text.len(), line)?
         let log = vm.mocks[at].history
-        let contexts = vm.mocks[at].contexts
         vm.heap[log].set_field("lastCall", call.clone())
         vm.heap[contexts].items.push(receiver.clone())
-        if vm.mocks[at].owner == MockOwner.Jest {
+        if owner != MockOwner.Bun && !vm.mocks[at].accessor {
             vm.charge(64 + receiver.text.len(), line)?
-            let instances = vm.mocks[at].instances
             vm.heap[instances].items.push(receiver.clone())
         }
     }
@@ -686,7 +751,10 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     vm.heap[order].items.push(number(vm.invocations.to_f64()))
 
     let behavior = vm.next_behavior(at)
-    let done = try { vm.perform(p, behavior, args, line, receiver)? }
+    let done = try {
+        if construct { vm.perform_new(p, owner, behavior, args, line, receiver)? }
+        else { vm.perform(p, behavior, args, line, receiver)? }
+    }
     if done is .Err(e) {
         // An unsupported operation or exhausted budget is not a JS throw.
         if e.thrown {
@@ -701,6 +769,12 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     vm.charge(value.text.len(), line)?
     vm.heap[record].set_field("type", string("return"))
     vm.heap[record].set_field("value", value.clone())
+    // A constructor can build its own object instead of using the receiver.
+    if construct && value.object_like() {
+        for log in [contexts, instances] {
+            if log != 0 && entries < vm.heap[log].items.len() { vm.heap[log].items[entries] = value.clone() }
+        }
+    }
     value
 }
 

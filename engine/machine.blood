@@ -89,6 +89,49 @@ fn Machine.read(vm: Machine, scope: u64, name: str, line: u64) -> Value fails { 
     vm.read_slot(vm.find_slot(scope, name), name, line)?
 }
 
+fn fixed_global(name: str) -> bool { name is "NaN" | "Infinity" | "undefined" }
+
+// A builtin global starts as a slot of the root scope. Rename the slot of a
+// deleted one: cached offsets stay valid, and every lookup compares names.
+fn Machine.delete_global(mut vm: Machine, name: str, line: u64) -> bool fails { Issue } {
+    let replaced = vm.heap[vm.global_root].property(name).is_some() || vm.stubbed.property(name).is_some()
+    if fixed_global(name) || !vm.delete_own(vm.global_root, name, line)? { return false }
+    let slot = vm.local_slot(0, name)
+    if slot == std.u64.MAX {
+        remove_stub_field(mut vm.stubbed, name)
+        return true
+    }
+    // Tests clean up an override of process or fetch by deleting it. That
+    // uncovers the builtin. Web constructors really go away.
+    if replaced && !replaceable_global(name) { return true }
+    vm.locals[slot].name = "\0deleted\0$name"
+    vm.locals[slot].slot = Slot { value: Value {} }
+    if !vm.scopes[0].index.is_empty() { let _ = vm.scopes[0].index.tables[0].remove(name) }
+    true
+}
+
+// Move a builtin global onto globalThis before a script redefines or assigns
+// it. The change then keeps every attribute that it does not mention.
+fn Machine.seed_global(mut vm: Machine, name: str, line: u64) fails { Issue } {
+    let .Some(prop) = vm.global_descriptor(name, line)? else { return }
+    vm.charge(96 + name.len(), line)?
+    let root = vm.global_root
+    if root < vm.prior_heap && !prop.value.primitive() { vm.escaped = true }
+    let at = vm.heap[root].properties.len()
+    vm.heap[root].append_field(name, Value {})
+    vm.heap[root].properties[at] = prop
+}
+
+// The descriptor of a builtin global that no script has redefined yet.
+fn Machine.global_descriptor(vm: Machine, name: str, line: u64) -> Option<Property> fails { Issue } {
+    if vm.heap[vm.global_root].property(name).is_some() { return .None }
+    let stubbed = vm.stubbed.property(name).is_some()
+    if !stubbed && vm.local_slot(0, name) == std.u64.MAX { return .None }
+    let value = vm.member(Value { kind: Kind.Object, text: "globalThis", index: vm.global_root }, name, line)?
+    let fixed = fixed_global(name)
+    .Some(Property { name: name.clone(), value, writable: !fixed, enumerable: stubbed, configurable: !fixed })
+}
+
 // Dynamic global properties live on the object itself. Adding or deleting
 // one must never shift the offsets of cached lexical bindings.
 @inline(always)
@@ -759,7 +802,7 @@ priv fn Machine.literal_expression(mut vm: Machine, p: Program, n: Node, scope: 
         if p.nodes[child].op == "spread" {
             let input = vm.eval_node(p, p.nodes[child].children[0], scope)?
             let source = if n.op == "array" { vm.sync_iterator(p, input, line)? ?? input } else { input }
-            if n.op == "object" && (source.kind is .Object | .Proxy | .Array) {
+            if n.op == "object" && ((source.kind is .Object | .Proxy | .Array) || source.web_host()) {
                 vm.copy_fields(p, mut data, source, [], line)?
             } else if n.op == "array" && (source.closable_iterator() || vm.live_source(source)) {
                 let cursor = 0u64
@@ -801,33 +844,10 @@ priv fn Machine.literal_expression(mut vm: Machine, p: Program, n: Node, scope: 
     return result
 }
 
-priv fn Machine.array_assign_expression(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    // Evaluate the source first. Resolve each target just before reading
-    // its element, so earlier writes can affect later keys and values.
+priv fn Machine.array_assign_expression(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let input = vm.eval_node(p, n.children[1], scope)?
-    let source = vm.sync_iterator(p, input, line)? ?? input.clone()
-    if !source.closable_iterator() && !(source.kind is .Array | .Bytes | .Float32 | .Uint32 | .String | .Map | .Set | .Params | .Headers | .Iterator) {
-        fail Issue { line, message: "Unsupported destructuring source" }
-    }
-    let cursor = 0u64
-    try {
-        for child in p.nodes[n.children[0]].children {
-            if p.nodes[child].op == "elision" {
-                let _ = vm.iterator_item(p, source, mut cursor, line)?
-                continue
-            }
-            let target = vm.reference(p, child, scope)?
-            let item = vm.iterator_item(p, source, mut cursor, line)? ?? Value {}
-            vm.assign_ref(p, target, item, scope, line)?
-        }
-    } catch {
-        e => {
-            if source.closable_iterator() && e.thrown { vm.close_after_throw(p, source, line)? }
-            fail e
-        },
-    }
-    if source.closable_iterator() { vm.close_iterator(p, source, line)? }
-    return input
+    vm.assign_array_pattern(p, n.children[0], input, scope)?
+    input
 }
 
 priv fn Machine.assign_expression(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -1002,11 +1022,11 @@ priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, 
     if n.op is "prefix_update" | "postfix_update" { return vm.update_index_or_ref(p, n, scope)? }
     if n.op == "object_assign" {
         let source = vm.eval_node(p, n.children[1], scope)?
-        vm.assign_object_pattern(p, n.children[0], source, scope)?
+        vm.assign_pattern(p, n.children[0], source, scope)?
         return source
     }
     if n.op == "assign" && p.nodes[n.children[0]].op == "array" {
-        return vm.array_assign_expression(p, n, scope, line)?
+        return vm.array_assign_expression(p, n, scope)?
     }
     if n.op == "assign" { return vm.assign_expression(p, n, scope, line)? }
     if n.op == "computed_import" {
@@ -1098,7 +1118,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
             return vm.eval_node(p, n.children[at], scope)?
         },
         .Assign => {
-            if p.nodes[n.children[0]].op == "array" { return vm.array_assign_expression(p, n, scope, line)? }
+            if p.nodes[n.children[0]].op == "array" { return vm.array_assign_expression(p, n, scope)? }
             return vm.assign_expression(p, n, scope, line)?
         },
         .PrefixUpdate | .PostfixUpdate => return vm.update_index_or_ref(p, n, scope)?,
@@ -1122,7 +1142,7 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     }
     if target.kind == Kind.Function { return vm.construct_function(p, target, args, line)? }
     if target.kind == Kind.Class { return vm.construct_class(p, target, args, line)? }
-    if target.kind == Kind.Mock { fail Issue { line, message: "Unsupported mock constructor" } }
+    if target.kind == Kind.Mock { return vm.construct_mock(p, target, args, line)? }
     if target.kind != Kind.Builtin { fail vm.node_error(line, "", "Value is not a constructor")? }
     if target.text == "CustomEvent" { return vm.new_custom_event(p, args, line)? }
     if target.text is "ByteLengthQueuingStrategy" | "CountQueuingStrategy" { return vm.new_queuing_strategy(p, target.text, args, line)? }
@@ -1143,6 +1163,7 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
         return encoder
     }
     if target.text == "Object" { return vm.object_construct(p, args, line)? }
+    if target.text == "Date" { return vm.new_date(vm.date_arguments(p, args, line)?, line)? }
     if target.text is "Number" | "String" | "Boolean" {
         let result = vm.box_record(target.text, line)?
         vm.init_wrapper_class(p, target, result, args, line)?
@@ -1560,6 +1581,9 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     } else if vm.testing && vm.vite_globals {
         for name in ["test", "it", "expect", "describe", "beforeAll", "afterAll", "beforeEach", "afterEach"] {
             vm.define(global, name, Slot { value: builtin(name) })?
+        }
+        if vm.vitest {
+            for name in ["expectTypeOf", "assertType"] { vm.define(global, name, Slot { value: builtin(name) })? }
         }
         vm.define(global, "vi", Slot { value: builtin("vi") })?
         vm.define(global, "jest", Slot { value: builtin("jest") })?
