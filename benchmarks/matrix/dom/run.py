@@ -367,12 +367,13 @@ def main():
             return compare(*item, str(binary), work, env)
 
         with ThreadPoolExecutor(len(PROJECTS)) as pool:
-            rows = [row for group in pool.map(one, PROJECTS.items()) for row in group]
+            groups = list(pool.map(one, PROJECTS.items()))
+    rows = [row for group in groups for row in group]
     args.output.write_text(json.dumps(rows, indent=2) + "\n")
     for row in rows:
         print(f"{row['status']:8} {row['tests']:4} {row['project']}: {row['detail']}")
-    # Blockers are recorded, not fatal. The middle row of each project must hold.
-    return int(any(row["status"] != "match" for row in rows[1::3]))
+    # Single-row upstream groups must match; three-row fallback groups validate the adapted middle row.
+    return int(any((group[0] if len(group) == 1 else group[1])["status"] != "match" for group in groups))
 
 
 if __name__ == "__main__":

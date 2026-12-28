@@ -306,6 +306,43 @@ class NativeIds(unittest.TestCase):
         self.assertEqual(self.cases(result, path), [(["cfg pass"], "passed"), (["cfg fail"], "failed")])
         self.assert_totals(result)
 
+    def test_mocha_late_duplicate_done_reports_failed(self):
+        path = self.write("late.test.js", """
+            import {it} from "mocha";
+            it("late", (done) => {
+                done();
+                setTimeout(done, 2);
+            });
+        """)
+        result = self.run_ids(1, path)
+        self.assertEqual(self.cases(result, path), [(["late"], "failed")])
+
+    def test_deno_concurrent_steps_keep_registration_order(self):
+        path = self.write("concurrent.test.js", """
+            Deno.test({ name: "parent", sanitizeOps: false, sanitizeResources: false }, async (t) => {
+                const first = t.step({
+                    name: "dup",
+                    sanitizeOps: false,
+                    sanitizeResources: false,
+                    fn: async () => { await new Promise((r) => setTimeout(r, 25)); },
+                });
+                const second = t.step({
+                    name: "dup",
+                    sanitizeOps: false,
+                    sanitizeResources: false,
+                    fn: () => { throw Error("fast fail"); },
+                });
+                await Promise.all([first, second]);
+            });
+        """)
+        result = self.run_ids(1, path, flags=["--json", "--test-ids", "--framework", "deno"])
+        self.assertEqual(self.cases(result, path), [
+            (["parent", "dup"], "passed"),
+            (["parent", "dup"], "failed"),
+            (["parent"], "failed"),
+        ])
+        self.assert_totals(result)
+
     def test_unsupported_modes_never_run_tests(self):
         path = self.write("marker.test.js", """
             import {test} from "vitest"; import {writeFileSync} from "node:fs";

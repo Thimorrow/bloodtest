@@ -251,6 +251,8 @@ function createDeno({
             }
           }
         }
+        child.entry = [child.titles, "failed"];
+        results.cases.push(child.entry);
         node.pending.add(child);
         const error = await body(child, results);
         if (!node.pending.has(child)) return false; // Parent already reported it.
@@ -258,10 +260,10 @@ function createDeno({
         if (error) {
           node.failed++;
           results.errors.push([child.label, error.value]);
-          results.cases.push([child.titles, "failed"]);
+          child.entry[1] = "failed";
         } else {
           results.passed++;
-          results.cases.push([child.titles, "passed"]);
+          child.entry[1] = "passed";
         }
         // Reporting the body and settling step() are distinct promise jobs.
         // A parent can finish in between, leaving a completed body unawaited.
@@ -281,7 +283,8 @@ function createDeno({
         child.label,
         Error("Didn't complete before parent"),
       ]);
-      results.cases.push([child.titles, "failed"]);
+      if (child.entry) child.entry[1] = "failed";
+      else results.cases.push([child.titles, "failed"]);
     }
     node.pending.clear();
   }

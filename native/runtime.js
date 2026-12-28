@@ -1137,7 +1137,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   // source order, including repeated titles and tests that never run.
   let cases, outcomes, recordedCases;
   const recordCase = testIds
-    ? (titles, status) => recordedCases.push({ titles: titles.map(title), status })
+    ? (titles, status) => {
+        const entry = { titles: titles.map(title), status };
+        recordedCases.push(entry);
+        return entry;
+      }
     : undefined;
   if (testIds) {
     cases = [];

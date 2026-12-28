@@ -354,6 +354,7 @@ function createMocha({
     registered = false;
     const suite = gather(root);
     const recorded = recordCase ? new Map() : undefined;
+    const entries = recordCase ? new Map() : undefined;
     const allTests = recordCase ? [] : undefined;
     if (allTests) collectLeaves(suite, allTests);
     const count = select(suite, report, recorded);
@@ -367,8 +368,12 @@ function createMocha({
       item.state = "failed";
       item.err = error;
       report.failed++;
-      if (!phase && item.type === "test")
-        recorded?.set(item.retriedTest() || item, "failed");
+      if (!phase && item.type === "test") {
+        const origin = item.retriedTest() || item;
+        recorded?.set(origin, "failed");
+        const entry = entries?.get(origin);
+        if (entry) entry.status = "failed";
+      }
       const name = (test || item).titlePath().join(" > ");
       diagnostic(phase ? name + " (" + phase + ")" : name, error);
     }
@@ -595,7 +600,7 @@ function createMocha({
     if (recordCase) {
       for (const test of allTests) {
         const status = recorded.get(test);
-        if (status) recordCase(test.titlePath(), status);
+        if (status) entries.set(test, recordCase(test.titlePath(), status));
       }
     }
     if (
