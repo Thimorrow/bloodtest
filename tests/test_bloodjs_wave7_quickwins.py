@@ -341,6 +341,41 @@ class Wave7QuickWins(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
 
+    def test_cjs_test_mode_exports_and_nested_proxy_equality(self):
+        self.write("prop_expr.cjs", """
+            module.exports = {
+                setter: function(x) { return x + 1; },
+                getter: function(x) { return x * 2; },
+            };
+        """)
+        self.write("fn_pkg.cjs", """
+            function lib(x) { return x; }
+            lib.set = function(a, b) { return a + b; };
+            module.exports = lib;
+        """)
+        case = self.write("cjs_test_mode.test.js", """
+            import { test, expect } from "vitest";
+            import { getter } from "./prop_expr.cjs";
+            import * as lib from "./fn_pkg.cjs";
+            test("test-mode CJS named/namespace imports and nested Proxy toEqual", () => {
+                expect(getter(21)).toBe(42);
+                expect(lib.set(10, 5)).toBe(15);
+                const inner = new Proxy({ a: 1 }, {});
+                expect([inner]).toEqual([{ a: 1 }]);
+            });
+        """)
+        proc = subprocess.run(
+            [BLOODTEST, "--blood", "--json", str(case)],
+            cwd=self.root,
+            env={"PATH": "", "HOME": str(self.root), "BLOODTEST_NO_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
 
 if __name__ == "__main__":
     unittest.main()
