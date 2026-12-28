@@ -169,10 +169,23 @@ func (c *vitestConfig) localFile(dir, name string) string {
 	return ""
 }
 
+func sharedTarget(dir, target string, kind api.ResolveKind) string {
+	if target == "react-dom/server" {
+		return "" // The module loader prefers another entry of this package.
+	}
+	if kind == api.ResolveJSRequireCall {
+		target += requireSuffix
+	}
+	if path := resolved.get(dir, target); filepath.IsAbs(path) {
+		return path
+	}
+	return ""
+}
+
 // Dedupe and aliases need the same resolution logic in a one-shot bundle
 // and in the per-module loader used for watch and stdin.
 func (c *vitestConfig) resolvePlugin(sources *viteBundleSources) api.Plugin {
-	type resolved struct{}
+	type again struct{}
 	return api.Plugin{Name: "vite-resolve", Setup: func(build api.PluginBuild) {
 		if c.dom != nil {
 			build.OnLoad(api.OnLoadOptions{Filter: "^" + regexp.QuoteMeta(c.dom.entry) + "$", Namespace: "file"}, func(a api.OnLoadArgs) (api.OnLoadResult, error) {
@@ -182,7 +195,7 @@ func (c *vitestConfig) resolvePlugin(sources *viteBundleSources) api.Plugin {
 		}
 		build.OnLoad(api.OnLoadOptions{Filter: ".*", Namespace: viteAssetNamespace}, c.loadAsset)
 		build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(a api.OnResolveArgs) (api.OnResolveResult, error) {
-			if _, again := a.PluginData.(resolved); again || a.Namespace != "file" ||
+			if _, nested := a.PluginData.(again); nested || a.Namespace != "file" ||
 				a.Kind != api.ResolveJSImportStatement && a.Kind != api.ResolveJSDynamicImport && a.Kind != api.ResolveJSRequireCall {
 				return api.OnResolveResult{}, nil
 			}
@@ -207,8 +220,16 @@ func (c *vitestConfig) resolvePlugin(sources *viteBundleSources) api.Plugin {
 			if isFramework(target) {
 				return api.OnResolveResult{Path: target, External: true}, nil
 			}
+			// Each Resolve call of esbuild reads every enclosing directory
+			// again. All bundles of a batch share the answers instead, and
+			// only a request without one asks for esbuild's own diagnostics.
+			if suffix == "" {
+				if path := sharedTarget(dir, target, a.Kind); path != "" {
+					return api.OnResolveResult{Path: path}, nil
+				}
+			}
 			r := build.Resolve(target, api.ResolveOptions{ResolveDir: dir, Importer: a.Importer,
-				Namespace: a.Namespace, Kind: a.Kind, PluginData: resolved{}})
+				Namespace: a.Namespace, Kind: a.Kind, PluginData: again{}})
 			if suffix != "" && len(r.Errors) == 0 && !r.External && r.Namespace == "file" {
 				return api.OnResolveResult{Path: r.Path + suffix, Namespace: viteAssetNamespace}, nil
 			}
