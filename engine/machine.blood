@@ -1,12 +1,17 @@
 namespace bloodjs
 
 // The scope index is also the arena length before entering the scope.
+// A recycled one instead pins every open frame until the next collection.
 fn Machine.enter(mut vm: Machine, parent: u64, line: u64) -> u64 fails { Issue } {
-    vm.charge(96, line)?
-    let scope = vm.scopes.len()
     let prog = if parent != std.u64.MAX { vm.scopes[parent].prog } else { 0 }
     let strict = if parent != std.u64.MAX { vm.scopes[parent].strict } else { false }
-    vm.scopes.push(Scope { parent, prog, strict })
+    if vm.gc_scope_slot() is .Some(scope) {
+        vm.scopes[scope] = Scope { parent, prog, strict, born: vm.gc.epoch }
+        return scope
+    }
+    vm.charge(96, line)?
+    let scope = vm.scopes.len()
+    vm.scopes.push(Scope { parent, prog, strict, born: vm.gc.epoch })
     scope
 }
 
@@ -221,7 +226,10 @@ fn Machine.block(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<Val
 }
 
 fn Machine.block_body(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // No statement leaves a value behind on the native stack.
+    let span = vm.gc_span()
     for i in p.nodes[id].children {
+        vm.gc_poll(mut span, scope)
         if vm.execute(p, i, scope)? is .Some(value) { return .Some(value) }
     }
     .None
@@ -281,7 +289,10 @@ priv fn Machine.execute_iteration(mut vm: Machine, p: Program, n: Node, scope: u
     else if original.kind == Kind.Set || original.kind.big_elements() { vm.collection_method(original, "values", [], line)? }
     else { vm.sync_iterator(p, original, line)? ?? original.clone() }
     let cursor = 0u64
+    // The source and its iterator are older than the span.
+    let span = vm.gc_span()
     while true {
+        vm.gc_poll(mut span, scope)
         let .Some(item) = vm.iterator_item(p, source, mut cursor, line)? else { break }
         let result = try { vm.iteration_body(p, n, scope, original, move item)? } catch {
             e => {
@@ -344,7 +355,9 @@ priv fn Machine.execute_for(mut vm: Machine, p: Program, n: Node, scope: u64, li
     let _ = vm.execute(p, n.children[0], local)?
     if vm.captured > local { local = vm.next_iteration(p, init, local, line)? }
     if vm.numeric_loop(p, n, local) { return .None }
+    let span = vm.gc_span()
     while vm.eval_node(p, n.children[1], local)?.truth() {
+        vm.gc_poll(mut span, local)
         if vm.execute(p, n.children[3], local)? is .Some(result) {
             if result.index != 0 && result.index != n.label { return .Some(result) }
             if result.kind == Kind.Break { break }
@@ -352,6 +365,22 @@ priv fn Machine.execute_for(mut vm: Machine, p: Program, n: Node, scope: u64, li
         }
         if vm.captured > local { local = vm.next_iteration(p, init, local, line)? }
         let _ = vm.execute(p, n.children[2], local)?
+    }
+    .None
+}
+
+priv fn Machine.execute_while(mut vm: Machine, p: Program, n: Node, scope: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let first = n.form == Form.Do
+    if !first && vm.numeric_loop(p, n, scope) { return .None }
+    let span = vm.gc_span()
+    while first || vm.eval_node(p, n.children[0], scope)?.truth() {
+        first = false
+        vm.gc_poll(mut span, scope)
+        if vm.execute(p, n.children[1], scope)? is .Some(result) {
+            if result.index != 0 && result.index != n.label { return .Some(result) }
+            if result.kind == Kind.Break { break }
+            if result.kind != Kind.Continue { return .Some(result) }
+        }
     }
     .None
 }
@@ -488,19 +517,7 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
         },
         .For => return vm.execute_for(p, n, scope, line)?,
         .ForOf | .ForIn => return vm.execute_iteration(p, n, scope)?,
-        .While | .Do => {
-            let first = n.form == Form.Do
-            if !first && vm.numeric_loop(p, n, scope) { return .None }
-            while first || vm.eval_node(p, n.children[0], scope)?.truth() {
-                first = false
-                if vm.execute(p, n.children[1], scope)? is .Some(result) {
-                    if result.index != 0 && result.index != n.label { return .Some(result) }
-                    if result.kind == Kind.Break { break }
-                    if result.kind != Kind.Continue { return .Some(result) }
-                }
-            }
-            return .None
-        },
+        .While | .Do => return vm.execute_while(p, n, scope)?,
         .Update => {
             let _ = vm.update_index_or_ref(p, n, scope)?
             return .None
@@ -808,6 +825,7 @@ priv fn Machine.assign_expression(mut vm: Machine, p: Program, n: Node, scope: u
         rhs = if op == "+" { vm.add_values(p, old, rhs, line)? } else { vm.operation(p, op, old, rhs, line)? }
     }
     if target.receiver is .Some(base) && base.kind == Kind.Builtin && base.text == "Error" && target.name == "stackTraceLimit" {
+        if !rhs.primitive() { vm.escaped = true }
         vm.error_stack_trace_limit = rhs.clone()
     } else if target.receiver is .Some(base) && base.kind.big_elements() && typed_index(target.name) is .Some(i) {
         vm.write_element(p, base, i, rhs, line)?

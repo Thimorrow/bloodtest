@@ -195,8 +195,8 @@ class BloodHooks(unittest.TestCase):
                 n++;
                 if (n === 1) { while (true) continue; }
                 if (n === 2) {
-                    Array.from({length: 140000});
-                    Array.from({length: 140000});
+                    const kept = Array.from({length: 140000});
+                    kept.push(Array.from({length: 140000}));
                 }
             });
             afterEach(() => console.log(n));

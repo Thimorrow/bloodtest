@@ -102,8 +102,8 @@ class NumberFormat(unittest.TestCase):
             with self.subTest(expr=expr):
                 code = "try { const value = " + expr + "; } catch(e) {}"
                 self.assertIn("Intl.NumberFormat", self.cli("bloodjs", "-e", code, status=1).stderr)
-        for body in ('for (let i=0; i<30000; ++i) { new Intl.NumberFormat("en"); }',
-                     'const n = Intl.NumberFormat("en"); for (let i=0; i<8000; ++i) { n.formatToParts(1234567890.5); }'):
+        for body in ('const keep = []; for (let i=0; i<30000; ++i) { keep.push(new Intl.NumberFormat("en")); }',
+                     'const keep = [], n = Intl.NumberFormat("en"); for (let i=0; i<8000; ++i) { keep.push(n.formatToParts(1234567890.5)); }'):
             with self.subTest(body=body):
                 code = "try { " + body + " } catch(e) {}"
                 self.assertIn("allocation limit exceeded", self.cli("bloodjs", "-e", code, status=1).stderr)

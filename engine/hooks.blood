@@ -103,6 +103,7 @@ priv fn TestRun.replenish_bytes(mut run: TestRun) {
     if !run.vm.large || run.file_bytes_reserve == 0 || run.vm.bytes >= LARGE_TEST_BYTES { return }
     let grant = std.num.min(run.file_bytes_reserve, LARGE_TEST_BYTES - run.vm.bytes)
     run.vm.bytes += grant
+    run.vm.gc.granted += grant
     run.file_bytes_reserve -= grant
 }
 
@@ -130,14 +131,16 @@ fn TestRun.execute(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys
 
 // A setup callback can return a closure. Keep its region until teardown,
 // then reclaim it unless a write to shared state kept the graph alive.
-struct Mark { decoders: u64, targets: u64, web_readables: u64, writables: u64, codecs: u64, ciphers: u64, number_formats: u64, buffers: u64, views: u64, scopes: u64, locals: u64, heap: u64, bytes: u64, escaped: bool, retained: u64 }
+struct Mark { decoders: u64, targets: u64, web_readables: u64, writables: u64, codecs: u64, ciphers: u64, number_formats: u64, buffers: u64, views: u64, scopes: u64, locals: u64, heap: u64, bytes: u64, escaped: bool, retained: u64, callback: u64, recycle: bool, reused: bool }
 
 fn Machine.begin_callbacks(mut vm: Machine) -> Mark {
     let saved = Mark {
         decoders: vm.decoders.len(), targets: vm.targets.len(), web_readables: vm.web_readables.len(), writables: vm.writables.len(), codecs: vm.codecs.len(), ciphers: vm.ciphers.len(), number_formats: vm.number_formats.len(), buffers: vm.buffers.len(), views: vm.views.len(),
         scopes: vm.prior_scopes, locals: vm.prior_locals, heap: vm.prior_heap,
         bytes: vm.bytes, escaped: vm.escaped, retained: vm.retained,
+        callback: vm.gc.callback, recycle: vm.gc.recycle, reused: vm.gc.reused,
     }
+    vm.gc_callback()
     vm.prior_scopes = vm.scopes.len()
     vm.prior_locals = vm.locals.len()
     vm.prior_heap = vm.heap.len()
@@ -147,7 +150,7 @@ fn Machine.begin_callbacks(mut vm: Machine) -> Mark {
 }
 
 fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
-    if !keep && !vm.escaped {
+    if !keep && !vm.escaped && !vm.gc.reused {
         if vm.captured > vm.prior_scopes { vm.captured = vm.prior_scopes }
         vm.scopes.truncate(vm.prior_scopes)
         vm.locals.truncate(vm.prior_locals)
@@ -183,6 +186,23 @@ fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
         vm.decoders.truncate(saved.decoders)
         vm.buffers.truncate(saved.buffers)
         vm.heap.truncate(vm.prior_heap)
+        let stale: Vec<u64> = []
+        for id in vm.functions.keys_view() {
+            if vm.functions.lookup(id) is .Some(index) && index >= vm.prior_heap { stale.push(id) }
+        }
+        for id in stale { let _ = vm.functions.remove(id) }
+        stale.clear()
+        for id in vm.error_fields.keys_view() {
+            if vm.error_fields.lookup(id) is .Some(index) && index >= vm.prior_heap { stale.push(id) }
+        }
+        for id in stale { let _ = vm.error_fields.remove(id) }
+        stale.clear()
+        for owner in vm.suspended_frames.keys_view() {
+            if owner >= vm.prior_heap { stale.push(owner) }
+        }
+        for owner in stale { let _ = vm.suspended_frames.remove(owner) }
+        if vm.error_stacks.held_end > vm.prior_heap { vm.error_stacks.held_end = vm.prior_heap }
+        vm.gc_truncated()
         vm.release_mocks()
         if vm.retained <= saved.bytes { vm.bytes = saved.bytes - vm.retained }
     }
@@ -191,6 +211,9 @@ fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
     vm.prior_heap = saved.heap
     vm.escaped = vm.escaped || saved.escaped
     vm.retained += saved.retained
+    vm.gc.callback = saved.callback
+    vm.gc.recycle = saved.recycle
+    vm.gc.reused = vm.gc.reused || saved.reused
 }
 
 priv fn heap_index_kind(kind: Kind) -> bool {
@@ -575,6 +598,18 @@ fn Machine.try_reclaim_weak_entries(mut vm: Machine, saved: Mark) -> bool {
     true
 }
 
+// Between two callbacks only registrations older than the span are held
+// outside the VM. The work counts against the file rather than a test.
+@inline(always)
+fn TestRun.gc_poll(mut run: TestRun, mut span: GcSpan) {
+    if run.vm.bytes >= span.threshold { return }
+    let steps = std.mem.replace(mut run.vm.steps, run.remaining)
+    run.vm.gc.reclaimed = 0
+    run.vm.gc_poll(mut span, std.u64.MAX)
+    run.remaining = run.vm.steps
+    run.vm.steps = steps
+}
+
 fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool = false, receiver: Value = Value {}) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let timed = handle.kind == Kind.Builtin && handle.text == "vitest.timedCallback"
     let callback = if timed { run.vm.heap[handle.index].items[0].clone() } else { handle.clone() }
@@ -585,8 +620,10 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
     let saved = run.vm.begin_callbacks()
     let keep = false
     run.vm.steps = allowance
+    run.vm.gc.reclaimed = 0
     defer {
-        if !keep && run.vm.escaped && run.vm.try_reclaim_weak_entries(saved) {
+        // A recycled slot of an older region is not part of this one's tail.
+        if !keep && run.vm.escaped && !run.vm.gc.reused && run.vm.try_reclaim_weak_entries(saved) {
             run.vm.escaped = false
         }
         run.vm.end_callbacks(saved, keep)
@@ -638,6 +675,7 @@ priv fn TestRun.setup(mut run: TestRun, hooks: Vec<Value>, mut cleanups: Vec<Val
 fn TestRun.diagnostic(mut run: TestRun, mut r: Results, move message: str) {
     let cost = message.len() + 24
     run.vm.retained += cost
+    run.vm.gc.pinned += cost
     try {
         run.vm.charge(cost, 0)?
         r.errors.push(message)
@@ -653,6 +691,7 @@ priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str
             let _ = run.invoke(hooks[index], args)?
         } catch {
             e => {
+                if !e.thrown && e.message == "__bloodjs_context_skip__" { continue }
                 run.diagnostic(mut r, "${run.prefix}$name$phase: ${e.description()}")
                 if run.remaining == 0 || run.vm.bytes == 0 { break }
             },
@@ -795,7 +834,9 @@ priv fn TestRun.group(mut run: TestRun, mut r: Results, cases: Vec<Case>, suite:
     }
     let i = suite.start
     let child = 0u64
+    let span = run.vm.gc_span()
     while i < suite.end && !run.stopped {
+        run.gc_poll(mut span)
         if run.remaining == 0 || run.vm.bytes == 0 {
             r.failure("${run.prefix}File resource limit exceeded")
             r.skipped += cases.len() - i

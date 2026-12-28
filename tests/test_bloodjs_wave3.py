@@ -98,16 +98,51 @@ class BloodJSWave3Tests(unittest.TestCase):
         const bi = BigInt(new Date(1670139203496));
         let errBig = "";
         let errSym = "";
+        let errMulti = "";
+        let errFreeze = "";
         try { new Date(1n); } catch (e) { errBig = e.name; }
         try { new Date(Symbol("x")); } catch (e) { errSym = e.name; }
-        console.log(JSON.stringify([Object.isFrozen(p), bi.toString(), errBig, errSym]));
+        try { new Date(2020, 1n); } catch (e) { errMulti = e.name; }
+        try { p.extra = 123; } catch (e) { errFreeze = e.name; }
+        console.log(JSON.stringify([Object.isFrozen(p), bi.toString(), errBig, errSym, errMulti, errFreeze]));
         """
         r = run_js(code)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(
             json.loads(r.stdout.strip()),
-            [True, "1670139203496", "TypeError", "TypeError"],
+            [True, "1670139203496", "TypeError", "TypeError", "TypeError", "TypeError"],
         )
+
+    def test_prepare_stack_trace_escapes_across_tests_and_mutated_error_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "review_fixes.test.js"
+            f.write_text(
+                """
+                it("installs prepareStackTrace closure", () => {
+                  const tag = { prefix: "CUSTOM:" };
+                  Error.prepareStackTrace = (err, frames) => `${tag.prefix}${err.message}:${frames.length}`;
+                  expect(new Error("one").stack.startsWith("CUSTOM:one:")).toBe(true);
+                });
+
+                it("reuses escaped prepareStackTrace safely in next test", () => {
+                  const s = new Error("two").stack;
+                  expect(s.startsWith("CUSTOM:two:")).toBe(true);
+                  Error.prepareStackTrace = undefined;
+                });
+
+                it("matches overridden native Error message in toThrow", () => {
+                  expect(() => {
+                    const e = new Error("initial");
+                    Object.defineProperty(e, "message", { value: "updated-msg", configurable: true });
+                    throw e;
+                  }).toThrow("updated-msg");
+                });
+                """
+            )
+            r = run_blood(["--json", str(f)])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            report = json.loads(r.stdout)
+            self.assertEqual((report["passed"], report["failed"]), (3, 0), report)
 
     def test_replace_builtin_callback_and_each_labels_and_context_skip(self):
         with tempfile.TemporaryDirectory() as tmp:

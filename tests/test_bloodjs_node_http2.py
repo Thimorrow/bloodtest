@@ -193,7 +193,7 @@ class Http2Settings(unittest.TestCase):
         for body, error in (
             ("h.getUnpackedSettings(new Uint8Array(2100000));", "execution limit"),
             ("const s={get maxFrameSize(){return h.getPackedSettings(s);}}; h.getPackedSettings(s);", "recursion limit"),
-            ("for (let i=0;i<30000;i++) h.getDefaultSettings();", "allocation limit"),
+            ("const keep=[]; for (let i=0;i<30000;i++) keep.push(h.getDefaultSettings());", "allocation limit"),
         ):
             entry = self.write("limits.mjs", 'import h from "http2"; try {' + body + '} catch(e) {}')
             for tool in TOOLS:
