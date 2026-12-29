@@ -178,10 +178,12 @@ class Dates(unittest.TestCase):
             "ok",
         ])
         for code in ("Date.parse(new Date(0))",
-                     "new Date([])", "new Date({})", "const d = new Date(0); d.x = 1",
+                     "const d = new Date(0); d.x = 1",
                      "try { new Date(0).getYear() } catch { console.log('hidden') }"):
             with self.subTest(code=code):
                 self.rejects(code, "Unsupported")
+        self.compare('console.log(String(new Date([])), String(new Date({})), new Date({ valueOf: () => 5 }).getTime())',
+                     ["Invalid Date Invalid Date 5"])
         self.rejects("[new Date(0)].join()", "Expected primitive values")
         self.rejects("try { Date.now() } catch { console.log('hidden') }", "no clock")
 

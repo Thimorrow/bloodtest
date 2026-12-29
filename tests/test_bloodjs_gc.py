@@ -339,6 +339,30 @@ test("forgotten", () => { new Promise(() => {}).then(() => {}); });
         self.assertEqual((code, report["passed"], report["failed"]), (1, 30, 1), report)
         self.assertIn("Unsettled promise", report["errors"][0])
 
+    def test_leave_trims_stale_free_scopes_after_collection(self):
+        code, report = self.run_js("""
+function churn() {
+    let acc = 0;
+    for (let i = 0; i < 12000; i++) {
+        {
+            const box = { i, text: "x".repeat(40) };
+            acc += box.i;
+        }
+    }
+    return acc;
+}
+test("leave after gc", () => {
+    let total = 0;
+    for (let r = 0; r < 4; r++) {
+        total += churn();
+        const after = { ok: r };
+        expect(after.ok).toBe(r);
+    }
+    expect(total).toBeGreaterThan(0);
+});
+""", framework="bun:test")
+        self.assertEqual((code, report["passed"], report["failed"]), (0, 1, 0), report)
+
     # Root completeness
 
     def test_every_reference_in_the_machine_is_traced(self):

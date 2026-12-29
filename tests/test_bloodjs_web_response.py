@@ -226,11 +226,17 @@ class WebResponse(unittest.TestCase):
             result = self.execute(BIN, code, status=1)
             self.assertIn("BloodJS recursion limit exceeded", result.stderr)
 
-    def test_unhandled_rejection_and_unsupported_stream_fail(self):
+    def test_unhandled_rejection_and_streaming_clone(self):
         result = self.execute(BIN, 'new Response("{").json();', status=1)
         self.assertIn("SyntaxError", result.stderr)
-        result = self.execute(BIN, 'try { new Response(new ReadableStream()).clone(); } catch (e) {}', status=1)
-        self.assertIn("Cloning a streaming Response body is unsupported", result.stderr)
+        result = self.execute(BIN, """
+            const r = new Response(new ReadableStream({
+                start(c) { c.enqueue(new TextEncoder().encode("hi")); c.close(); }
+            }));
+            const c = r.clone();
+            Promise.all([r.text(), c.text()]).then(([a, b]) => console.log(a + ":" + b));
+        """)
+        self.assertEqual(result.stdout.strip(), "hi:hi")
 
 
 if __name__ == "__main__":

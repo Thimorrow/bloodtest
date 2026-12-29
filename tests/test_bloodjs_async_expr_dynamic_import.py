@@ -429,13 +429,13 @@ class AsyncExpressionsAndDynamicImport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Unsupported Node host builtin must stay fatal (not swallowed).
-            (root / "vm_import.test.ts").write_text(
+            (root / "cluster_import.test.ts").write_text(
                 'import { test } from "vitest";\n'
-                'test("vm", async () => {\n'
-                '  try { await import("node:vm"); } catch {}\n'
+                'test("cluster", async () => {\n'
+                '  try { await import("node:cluster"); } catch {}\n'
                 "});\n"
             )
-            p, data = run_bloodjs_test(root, "vm_import.test.ts")
+            p, data = run_bloodjs_test(root, "cluster_import.test.ts")
             self.assertNotEqual(p.returncode, 0, data)
             self.assertEqual(data["failed"], 1, data)
 

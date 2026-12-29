@@ -210,8 +210,7 @@ class Test262Fixes(unittest.TestCase):
     def test_parser_limits_do_not_claim_syntax_error(self):
         # Valid JavaScript that this parser does not accept yet.
         for code in ("function f() { function g() {} function g() {} }", "let o = {}; for (o.x of []);",
-                     "let o = {}; for ([o.x] of []);", "let o = {}; for ([...o.x] of []);", "for ([this.x] of []);",
-                     "try {} catch ({message}) {}"):
+                     "let o = {}; for ([o.x] of []);", "let o = {}; for ([...o.x] of []);", "for ([this.x] of []);"):
             with self.subTest(code=code):
                 self.assertNotIn("SyntaxError", self.rejects(code, "case.mjs:1: "))
                 if NODE:

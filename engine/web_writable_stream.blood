@@ -15,12 +15,12 @@ struct WritableState {
 
 fn writable_constructor(name: str) -> bool {
     name is "WritableStream" | "WritableStreamDefaultWriter" | "WritableStreamDefaultController" |
-        "TransformStream" | "TransformStreamDefaultController"
+        "TransformStream" | "TransformStreamDefaultController" | "CompressionStream" | "DecompressionStream"
 }
 
 priv fn Machine.sink_call(mut vm: Machine, p: Program, id: u64, op: str, f: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let source = vm.writables[id].sink.clone()
-    let asynchronous = f.kind == Kind.Function && p.nodes[f.index].asynchronous()
+    let asynchronous = f.kind == Kind.Function && vm.function_node(p, f).asynchronous()
     let result = try {
         if f.kind == Kind.Undefined {
             if op == "write" && vm.writables[id].readable.kind == Kind.Object {
@@ -42,6 +42,26 @@ priv fn Machine.sink_call(mut vm: Machine, p: Program, id: u64, op: str, f: Valu
 }
 
 fn Machine.new_writable(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64, receiver: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name is "CompressionStream" | "DecompressionStream" {
+        if args.is_empty() {
+            fail vm.node_error(line, "ERR_MISSING_ARGS", "The \"format\" argument must be specified")?
+        }
+        let format = vm.string_value(p, args[0], line)?.text
+        let decompress = name == "DecompressionStream"
+        let op = match format {
+            "gzip" => if decompress { "gunzipSync" } else { "gzipSync" },
+            "deflate" => if decompress { "inflateSync" } else { "deflateSync" },
+            "deflate-raw" => if decompress { "inflateRawSync" } else { "deflateRawSync" },
+            _ => fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Unsupported compression format '$format'")?,
+        }
+        let sink = vm.record(Kind.Object, Record {}, line)?
+        sink.text = op
+        vm.heap[sink.index].append_field("transform", builtin("compression.transform"))
+        vm.heap[sink.index].append_field("flush", builtin("compression.flush"))
+        let stream = vm.new_writable(p, "TransformStream", [sink], line, receiver)?
+        if receiver.kind == Kind.Undefined { stream.text = name.clone() }
+        return stream
+    }
     let sink = args.get_cloned(0) ?? Value {}
     if name == "WritableStreamDefaultWriter" {
         return vm.writable_method(p, sink, "WritableStream.prototype.getWriter", [], line)?
@@ -106,7 +126,7 @@ fn Machine.writable_member(vm: Machine, base: Value, key: str, line: u64) -> Val
     let state = vm.writables[base.scope]
     let name = base.text
     if key == "constructor" { return builtin(name) }
-    if name == "TransformStream" {
+    if name is "TransformStream" | "CompressionStream" | "DecompressionStream" {
         if key == "readable" { return vm.heap[base.index].items[0].clone() }
         if key == "writable" { return vm.heap[base.index].items[1].clone() }
     } else if name == "WritableStream" {
@@ -238,6 +258,57 @@ fn Machine.writable_job(mut vm: Machine, p: Program, job: Value, line: u64) need
 }
 
 fn Machine.writable_method(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if method == "compression.transform" {
+        let chunk = args.get_cloned(0) ?? Value {}
+        if !chunk.byte_view() && chunk.kind != Kind.Buffer {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"chunk\" argument must be an instance of ArrayBuffer or ArrayBufferView")?
+        }
+        let max_chunks = if vm.large { 65536u64 } else { 4096u64 }
+        if vm.heap[base.index].items.len() >= max_chunks {
+            fail Issue { line, message: "CompressionStream chunk limit exceeded" }
+        }
+        let view = node_byte_view(chunk, vm.buffers, vm.views)
+        let copy = vm.new_bytes("Uint8Array", [number(view.size.to_f64())], line)?
+        let dest = vm.views[copy.index].buffer
+        vm.spend_steps(view.size / 64 + 1, line)?
+        for i in 0..view.size {
+            vm.buffers[dest][i] = vm.buffers[view.buffer][view.start + i]
+        }
+        vm.heap[base.index].items.push(copy)
+        return Value {}
+    }
+    if method == "compression.flush" {
+        let controller = args.get_cloned(0) ?? Value {}
+        let total = 0u64
+        for item in vm.heap[base.index].items {
+            let v = node_byte_view(item, vm.buffers, vm.views)
+            total += v.size
+        }
+        let combined = vm.new_bytes("Uint8Array", [number(total.to_f64())], line)?
+        let dest_buf = vm.views[combined.index].buffer
+        let pos = 0u64
+        for item in vm.heap[base.index].items {
+            let v = node_byte_view(item, vm.buffers, vm.views)
+            vm.spend_steps(v.size / 64 + 1, line)?
+            for i in 0..v.size {
+                vm.buffers[dest_buf][pos + i] = vm.buffers[v.buffer][v.start + i]
+            }
+            pos += v.size
+        }
+        vm.heap[base.index].items.clear()
+        let out = vm.codec_call(p, base.text.clone(), [combined], line)?
+        let out_view = node_byte_view(out, vm.buffers, vm.views)
+        if out_view.size > 0 {
+            let plain = vm.new_bytes("Uint8Array", [number(out_view.size.to_f64())], line)?
+            let pbuf = vm.views[plain.index].buffer
+            vm.spend_steps(out_view.size / 64 + 1, line)?
+            for i in 0..out_view.size {
+                vm.buffers[pbuf][i] = vm.buffers[out_view.buffer][out_view.start + i]
+            }
+            let _ = vm.writable_method(p, controller, "TransformStreamDefaultController.prototype.enqueue", [plain], line)?
+        }
+        return Value {}
+    }
     let split = method.find(".prototype.") ?? fail Issue { line, message: "Invalid stream method" }
     let owner = method[0..split].clone()
     let key = method[split + 11..method.len()].clone()

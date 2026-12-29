@@ -255,7 +255,6 @@ class WebRequest(unittest.TestCase):
             ('fetch("data:,x",{integrity:"sha256-bad"})', 'integrity verification is unsupported'),
             ('fetch("data:" + "a".repeat(8193) + ",x")', 'metadata limit exceeded'),
             ('fetch("data:," + "a".repeat(1048576))', 'data URL limit exceeded'),
-            ('new Request("data:,x", {method:"POST",body:new ReadableStream()}).clone()', 'Cloning a streaming Request body is unsupported'),
         ]:
             self.suite('test("fatal", async () => { try { await ' + call + '; } catch (e) {} });',
                        error, node=False)

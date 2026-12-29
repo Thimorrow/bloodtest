@@ -168,7 +168,7 @@ class InterpretedMocha(unittest.TestCase):
             self.assertIn(part, error)
         self.case = self.root / "unsupported.test.cjs"
         for code, expected in [
-            ('require("assert").equal(1, "1")', "unsupported"),
+            ('require("assert").equal(1, "2")', "assertionerror"),
             ('require("./subtotal.js")', "unsupported"),
             ('const p = "assert"; require(p)', "literal"),
             ('it("bad", async done => done())', "promise"),

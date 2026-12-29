@@ -221,7 +221,7 @@ class CreateRequire(unittest.TestCase):
         """)
         for name in ["./missing.cjs", "./esm.js", "./explicit.cjs", "./typed.ts",
                      "./typed.js", "./pkg", "./node_modules/private/index.cjs",
-                     "private", "node:child_process", "node:vm", "https://example.invalid/code",
+                     "private", "node:child_process", "node:cluster", "https://example.invalid/code",
                      "./pkg/local.js?x", "./pkg/local.js#x", "./pkg/local.js\0"]:
             with self.subTest(name=name):
                 self.check("""

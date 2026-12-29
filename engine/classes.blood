@@ -9,12 +9,12 @@ fn Value.is_getter(v: Value) -> bool {
     (v.kind == Kind.Builtin && v.text == "node.httpMessage.socket") ||
         (v.kind == Kind.Function && (v.text is "getter" | "bound_getter" | "deprecated_getter")) || (v.kind == Kind.Mock && v.text == "getter")
 }
-fn Value.error_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Error" | "RangeError" | "TypeError" | "SyntaxError" | "ReferenceError") }
+fn Value.error_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Error" | "RangeError" | "TypeError" | "SyntaxError" | "ReferenceError" | "URIError" | "EvalError") }
 fn Value.event_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Event" | "EventTarget" | "CustomEvent" | "AbortSignal") }
 fn Value.dom_exception_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "DOMException" }
 fn Value.web_stream_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "ReadableStream" | "WritableStream") }
 fn Value.wrapper_base(v: Value) -> bool {
-    v.kind == Kind.Builtin && (v.text is "String" | "Number" | "Boolean" | "RegExp" | "Date" | "Blob" | "URLSearchParams")
+    v.kind == Kind.Builtin && (v.text is "String" | "Number" | "Boolean" | "RegExp" | "Date" | "Blob" | "URL" | "URLSearchParams")
 }
 fn Value.promise_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Promise" }
 fn Value.promise_instance(v: Value) -> bool { v.kind == Kind.BunPromise && v.scope != 0 }
@@ -57,7 +57,7 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
         vm.heap[result.index].prototype = ancestor.index
         vm.heap[proto.index].prototype = vm.heap[ancestor.index].items[3].index
     } else if ancestor.kind == Kind.Function {
-        if !p.nodes[ancestor.index].constructible() { fail vm.node_error(n.line, "", "Base function is not a constructor")? }
+        if !vm.function_node(p, ancestor).constructible() { fail vm.node_error(n.line, "", "Base function is not a constructor")? }
         let index = vm.function_object(p, ancestor, n.line)?
         let parent_proto = vm.member(ancestor, "prototype", n.line)?
         if !parent_proto.object_like() && parent_proto.kind != Kind.Null {
@@ -181,6 +181,12 @@ fn Machine.define_data(mut vm: Machine, receiver: Value, key: str, value: Value,
 }
 
 priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, receiver: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let prog = vm.scopes[field.scope].prog
+    if prog != vm.dyn_active {
+        let (owner, previous) = vm.enter_program(prog, line)?
+        defer vm.exit_program(prog, previous, move owner)
+        return vm.initialize_field(owner, field, receiver, line)?
+    }
     let init = p.nodes[field.index]
     let id = if init.op == "private_init" { init.children[0] } else { field.index }
     let n = p.nodes[id]
@@ -207,6 +213,8 @@ priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, rece
 // A derived constructor may mutate a parameter before calling super().
 fn Machine.parameter_properties(mut vm: Machine, p: Program, ctor: Value, receiver: Value, scope: u64 = std.u64.MAX) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if ctor.kind != Kind.Function { return }
+    let prog = vm.function_program(ctor)
+    if prog != vm.dyn_active { return vm.parameters_in_program(prog, ctor, receiver, scope)? }
     let fn_node = p.nodes[ctor.index]
     for i in 0..(fn_node.children.len() - 1) {
         let param = p.nodes[fn_node.children[i]]
@@ -221,6 +229,8 @@ fn Machine.parameter_properties(mut vm: Machine, p: Program, ctor: Value, receiv
 }
 
 fn Machine.instance_fields(mut vm: Machine, p: Program, class: Value, receiver: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let prog = vm.class_program(class)
+    if prog != vm.dyn_active { return vm.fields_in_program(prog, class, receiver, line)? }
     let ctor = vm.heap[class.index].items[1].clone()
     vm.install_private_methods(class, receiver, line)?
     vm.parameter_properties(p, ctor, receiver)?
@@ -306,6 +316,7 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
     if base.kind == Kind.Builtin && base.text == "Error" && key == "prototype" { vm.link_error_proto(line)? }
     if base.kind == Kind.Builtin && base.text == "node.fs" && key == "ReadStream" { return vm.read_stream_class(line)? }
     if base.kind == Kind.Builtin && base.text == "node.fs" && key == "WriteStream" { return vm.write_stream_class(line)? }
+    if base.is_mock() && key == "prototype" { return vm.mock_prototype(p, base.index, line)? }
     if base.is_mock() && key == "mock" && vm.large {
         vm.expand_calls(base.index, line)?
         vm.mocks[base.index].exposed = true
@@ -317,6 +328,9 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
     if key == "stack" && (base.kind == Kind.Error || base.instance()) { vm.settle_stack(p, base, line)? }
     let value = vm.member(base, key, line)?
     if value.is_getter() { return vm.call_accessor(p, value, [], line, base)? }
+    if key == "constructor" && base.kind == Kind.Function && value.kind == Kind.Builtin && value.text == "Function" {
+        return builtin(vm.function_kind(p, base))
+    }
     value
 }
 
@@ -532,7 +546,17 @@ fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Val
         }
         return boolean(true)
     }
+    if base.web_host() {
+        if vm.web_own(base) is .Some(own) && !vm.delete_own(own, target.name, line)? {
+            fail vm.node_error(line, "", "Cannot delete non-configurable property")?
+        }
+        return boolean(true)
+    }
     if base.kind != Kind.Object { fail Issue { line, message: "Only object property deletion is supported" } }
+    if base.text == "globalThis" {
+        if !vm.delete_global(target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        return boolean(true)
+    }
     if vm.collection_storage(base) is .Some(data) && data.kind == Kind.Array {
         if target.name == "length" { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
         if property_index(target.name) is .Some(i) {
@@ -567,6 +591,8 @@ fn Machine.delete_own(mut vm: Machine, object: u64, key: str, line: u64) -> bool
 // A super lookup starts at the declaring class's base. Both a getter and a
 // method still receive the actual instance, even on an indirect subclass.
 fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: str, line: u64, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if parent.kind == Kind.Builtin && receiver.kind == Kind.Class && symbol_key(key) &&
+        key == has_instance_symbol().property_key(line)? { return builtin("Function.prototype.hasInstance") }
     if parent.kind == Kind.Builtin && parent.text == "ReadableStream" && vm.web_stream_handle(receiver) is .Some(stream) {
         return vm.web_readable_member(stream, key, line)?
     }
@@ -636,6 +662,10 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
             } else { vm.member(parent_proto, key, line)? }
         }
     } else { vm.class_property(parent, key, receiver.kind == Kind.Class, line)? }
+    // URL attributes are read from the instance, not found on a prototype.
+    if member.kind == Kind.Undefined && wrapped_url(vm.heap, receiver) is .Some(index) {
+        return vm.wrapper_member(receiver, Value { kind: Kind.Url, index }, key, line)? ?? Value {}
+    }
     if member.is_getter() { return vm.call(p, member, [], line, false, receiver)? }
     member
 }
@@ -643,20 +673,21 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
 // Relational operators prefer valueOf, while String and join prefer toString.
 // Do not hold a borrowed property across a call into user code.
 fn Machine.object_primitive(mut vm: Machine, p: Program, value: Value, as_string: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if value.kind != Kind.Object { return value.clone() }
+    if !(value.kind is .Object | .Proxy) { return value.clone() }
     // Account for reentry through the native operation and its callback.
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 2
     defer { vm.depth -= 2 }
     for i in 0..2 {
         let key = if (i == 0) == as_string { "toString" } else { "valueOf" }
-        let method = vm.member(value, key, line)?
-        if method.kind == Kind.Undefined && vm.has_object_parent(value, line)? && vm.lookup_property(value.index, key, line)?.is_none() {
+        let method = if value.kind == Kind.Proxy { vm.proxy_operation(p, "get", value, key, Value {}, value, line)? }
+            else { vm.member(value, key, line)? }
+        if value.kind == Kind.Object && method.kind == Kind.Undefined && vm.has_object_parent(value, line)? && vm.lookup_property(value.index, key, line)?.is_none() {
             if key == "toString" { return string("[object Object]") }
             continue
         }
         let fn_value = if method.is_getter() { vm.call(p, method, [], line, false, value)? } else { method }
-        if fn_value.callable() || (fn_value.kind == Kind.Builtin && (fn_value.text is "blob.toString" | "RegExp.toString" | "Object.prototype.toString" | "Object.prototype.valueOf" | "String.prototype.toString" | "String.prototype.valueOf" | "Number.prototype.toString" | "Number.prototype.valueOf" | "Boolean.prototype.toString" | "Boolean.prototype.valueOf" | "Date.prototype.toString" | "Date.prototype.valueOf" | "URLSearchParams.prototype.toString" || fn_value.text.starts_with("offline.timers.handle."))) {
+        if fn_value.callable() || (fn_value.kind == Kind.Builtin && (fn_value.text is "blob.toString" | "RegExp.toString" | "Object.prototype.toString" | "Object.prototype.valueOf" | "String.prototype.toString" | "String.prototype.valueOf" | "Number.prototype.toString" | "Number.prototype.valueOf" | "Boolean.prototype.toString" | "Boolean.prototype.valueOf" | "Date.prototype.toString" | "Date.prototype.valueOf" | "URL.prototype.toString" | "URLSearchParams.prototype.toString" || fn_value.text.starts_with("offline.timers.handle."))) {
             let item = vm.call(p, fn_value, [], line, false, value)?
             if item.primitive() { return item }
         } else if fn_value.kind == Kind.Builtin { fail Issue { line, message: "Unsupported host conversion method" } }
@@ -741,6 +772,42 @@ fn Machine.new_custom_event(mut vm: Machine, p: Program, args: Vec<Value>, line:
         vm.heap[ev.index].properties[at].enumerable = false
         vm.heap[ev.index].properties[at].writable = false
         vm.heap[ev.index].properties[at].configurable = true
+    }
+    ev
+}
+
+fn Machine.new_message_event(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let ev = vm.event_construct(p, "Event", args, line)?
+    let opts = args.get_cloned(1) ?? Value {}
+    let data_val = if opts.kind == Kind.Object {
+        let v = vm.read_member(p, opts, "data", line)?
+        if v.kind == Kind.Undefined { Value { kind: Kind.Null } } else { v }
+    } else { Value { kind: Kind.Null } }
+    let origin = if opts.kind == Kind.Object {
+        let v = vm.read_member(p, opts, "origin", line)?
+        if v.kind == Kind.Undefined { string("") } else { vm.string_value(p, v, line)? }
+    } else { string("") }
+    let last_id = if opts.kind == Kind.Object {
+        let v = vm.read_member(p, opts, "lastEventId", line)?
+        if v.kind == Kind.Undefined { string("") } else { vm.string_value(p, v, line)? }
+    } else { string("") }
+    let source = if opts.kind == Kind.Object {
+        let v = vm.read_member(p, opts, "source", line)?
+        if v.kind == Kind.Undefined { Value { kind: Kind.Null } } else { v }
+    } else { Value { kind: Kind.Null } }
+    let ports = if opts.kind == Kind.Object {
+        let v = vm.read_member(p, opts, "ports", line)?
+        if v.kind == Kind.Array { v } else { vm.data_array(0, line)? }
+    } else { vm.data_array(0, line)? }
+    vm.charge(384, line)?
+    vm.heap[ev.index].keys = [builtin("MessageEvent.prototype")]
+    for pair in [("data", data_val), ("origin", origin), ("lastEventId", last_id), ("source", source), ("ports", ports)] {
+        vm.heap[ev.index].set_field(pair.0, pair.1.clone())
+        if vm.heap[ev.index].property(pair.0) is .Some(at) {
+            vm.heap[ev.index].properties[at].enumerable = false
+            vm.heap[ev.index].properties[at].writable = false
+            vm.heap[ev.index].properties[at].configurable = true
+        }
     }
     ev
 }
@@ -939,7 +1006,14 @@ fn boxed_primitive(heap: Vec<Record>, v: Value) -> Option<Value> {
     if store == std.u64.MAX { return .None }
     let .Some(at) = heap[store].property("wrapper") else { return .None }
     let item = heap[store].properties[at].value.clone()
-    if item.kind is .Number | .String | .Boolean | .BigInt { .Some(item) } else { .None }
+    if item.kind is .Number | .String | .Boolean | .BigInt | .Symbol { .Some(item) } else { .None }
+}
+fn wrapped_url(heap: Vec<Record>, v: Value) -> Option<u64> {
+    if !v.instance() || heap[v.index].private_store == std.u64.MAX { return .None }
+    let store = heap[v.index].private_store
+    let .Some(at) = heap[store].property("wrapper") else { return .None }
+    let item = heap[store].properties[at].value
+    if item.kind == Kind.Url { .Some(item.index) } else { .None }
 }
 fn Machine.boxed_primitive(vm: Machine, v: Value) -> Option<Value> { boxed_primitive(vm.heap, v) }
 
@@ -1025,7 +1099,8 @@ fn Machine.init_wrapper_class(mut vm: Machine, p: Program, parent: Value, receiv
         },
         "Boolean" => boolean(!args.is_empty() && args[0].truth()),
         "RegExp" => vm.new_pattern(args, true, line)?,
-        "Date" => vm.new_date(args, line)?,
+        "Date" => vm.new_date(vm.date_arguments(p, args, line)?, line)?,
+        "URL" => vm.url_parse("URL", args, line)?,
         "Blob" => vm.new_blob(p, false, args, line)?,
         _ => vm.new_params(args, line)?,
     }
@@ -1048,6 +1123,11 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
     }
     if data.kind == Kind.BigInt {
         if key is "toString" | "valueOf" { return .Some(builtin("BigInt.prototype.$key")) }
+        return .None
+    }
+    if data.kind == Kind.Symbol {
+        if key == "description" { return .Some(if data.scope == 0 { Value {} } else { string(data.text) }) }
+        if key is "toString" | "valueOf" { return .Some(builtin("Symbol.prototype.$key")) }
         return .None
     }
     if data.kind == Kind.String {
@@ -1093,6 +1173,12 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
         if key == tag_symbol().property_key(line)? { return .Some(string("Blob")) }
         if key is "text" | "arrayBuffer" | "bytes" | "slice" | "toString" {
             return .Some(builtin("blob.$key"))
+        }
+        return .None
+    }
+    if data.kind == Kind.Url {
+        if (key is "toString" | "toJSON" | "searchParams") || vm.heap[data.index].property(key).is_some() {
+            return .Some(vm.member(data, key, line)?)
         }
         return .None
     }

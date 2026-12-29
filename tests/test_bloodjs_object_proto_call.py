@@ -303,8 +303,17 @@ class ObjectProtoCallTests(unittest.TestCase):
                 console.log("id", Object(item) === item, new Object(item) === item);
             }
         """)
-        self.assert_rejected("Object(1)", "Unsupported Object conversion")
-        self.assert_rejected('new Object("x")', "Unsupported Object conversion")
+        self.assert_matches_node("""
+            const n = Object(1);
+            const s = new Object("x");
+            const b = Object(true);
+            const sym = Symbol("k");
+            const bs = Object(sym);
+            console.log(typeof n, n instanceof Number, n.valueOf());
+            console.log(typeof s, s instanceof String, s.valueOf(), s.length, s[0]);
+            console.log(typeof b, b instanceof Boolean, b.valueOf());
+            console.log(typeof bs, bs instanceof Symbol, bs.valueOf() === sym);
+        """)
 
     def test_host_module_default_and_es_module_reads(self):
         self.assert_cjs_matches_node("""

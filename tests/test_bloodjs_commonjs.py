@@ -310,7 +310,7 @@ class CommonJS(unittest.TestCase):
         self.check('import "./dep.cjs"; test("not reached", () => {});', passed=0, error="EACCES")
         self.assertFalse((self.root / "not-allowed").exists())
 
-    def test_optional_eval_path_never_executes_strings(self):
+    def test_optional_eval_path_executes_strings_in_its_own_scope(self):
         self.write("dep.cjs", """
             module.exports = function(value) {
                 try { return eval(value); } catch { return "hidden"; }
@@ -326,8 +326,14 @@ class CommonJS(unittest.TestCase):
             });
         """
         self.check(source.replace("ACTION", ""), passed=1)
-        self.check(source.replace("ACTION", "invoke('1 + 1');"), passed=0,
-                   error="Dynamic evaluation of strings is unsupported")
+        self.check(source.replace("ACTION", """
+            expect(invoke("1 + 1")).toBe(2);
+            expect(invoke("value.length")).toBe(12);
+            expect(invoke("typeof obj")).toBe("undefined");
+            expect(invoke("1 +")).toBe("hidden");
+        """), passed=1)
+        # A resource limit is not an exception that a handler can hide.
+        self.check(source.replace("ACTION", "invoke('for (;;);');"), passed=0, error="execution limit exceeded")
         self.check(source.replace("ACTION", "expect(invoke(12)).toBe(12);"), passed=1)
 
     def test_json_identity_with_esm_in_both_orders(self):

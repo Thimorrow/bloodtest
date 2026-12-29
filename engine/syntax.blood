@@ -38,6 +38,8 @@ struct Node {
     uses_new_target: bool = false,
     parameter_property: bool = false,
     uses_arguments: bool = false,
+    // Stands for a declaration, so it has no completion value of its own.
+    lowered: bool = false,
     suspends: bool = false,
     optional: bool = false,
     grouped: bool = false,
@@ -55,7 +57,7 @@ fn Node.asynchronous(n: Node) -> bool { n.async_decl || n.op is "async_arrow" | 
 // An export names a module binding. A side effect import has empty names. The
 // name '*' imports the module namespace. Without a local it is a star export,
 // which the loader replaces with one re-export for each name it provides.
-struct Binding { source: str, index: u64, name: str, local: str }
+struct Binding { source: str, index: u64, name: str, local: str, unused: bool = false }
 struct Export { name: str, local: str, line: u64 = 0 }
 // Track only the fields needed by this module so URL-only bundles do not
 // gain Node imports. An alias or computed access needs all supported fields.
@@ -118,6 +120,8 @@ struct Parser {
     can_yield: bool = false,
     can_infer: bool = false,
     strict: bool = false,
+    // A node:vm script can delete a global by its bare name.
+    vm_script: bool = false,
     in_static_block: bool = false,
     // A loop pattern without a declaration also permits property targets,
     // which this parser does not accept yet.
@@ -307,13 +311,20 @@ fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: 
         },
         _ => Form.Other,
     }
+    // A direct eval can name anything its function binds implicitly. Note
+    // here whether the call site is strict, since a class body always is.
+    let evaluates = form == Form.Call && op == "call" && p.nodes[children[0]].op == "id" && p.nodes[children[0]].text == "eval"
+    if evaluates { uses_arguments = true; p.uses_new_target = true }
     p.nodes.push(Node { form, binop, simple_params, suspends, uses_arguments, op: op.clone(), text: text.clone(), numeric, line, children })
+    if evaluates && p.strict { p.nodes[id].text = "strict" }
     id
 }
 fn Parser.end(mut p: Parser) fails { Issue } {
     if p.eat(";") || p.at("}") || p.tokens[p.pos].kind == "eof" { return }
     if p.pos > 0 && p.line() > p.tokens[p.pos - 1].line { return }
-    fail p.error("Expected end of statement near '${p.tokens[p.pos].text}'")
+    let message = "Expected end of statement near '${p.tokens[p.pos].text}'"
+    if p.tokens[p.pos].kind is "num" | "str" | "bool" | "null" { fail p.early(message) }
+    fail p.error(message)
 }
 
 priv fn precedence(op: str) -> u64 {
@@ -424,7 +435,7 @@ fn binding_names(nodes: Vec<Node>, id: u64) -> Vec<str> {
 @derive(Copy)
 priv struct ParameterArity { required: u64 = 0, first_optional: u64 = std.u64.MAX }
 
-priv fn Parser.params(mut p: Parser, allow_this: bool = true) -> Vec<u64> fails { Issue } {
+fn Parser.params(mut p: Parser, allow_this: bool = true) -> Vec<u64> fails { Issue } {
     let arity = ParameterArity {}
     p.parameter_list(allow_this, false, mut arity)?
 }
@@ -642,6 +653,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     if p.eat("super") {
         if p.method == "derived" && p.at("(") { return p.put("id", line, "*super*")? }
         if (p.method is "derived" | "method" | "static") && (p.at(".") || p.at("[")) { return p.put("id", line, "*super*")? }
+        if p.functions == 0 && p.method.is_empty() { fail p.early("'super' keyword unexpected here") }
         fail p.error("Unsupported super reference")
     }
     if p.at("class") { return p.class_value(true)? }
@@ -821,7 +833,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     }
     if p.eat("delete") {
         let target = p.expr(14)?
-        if !(p.nodes[target].op is "get" | "index" | "sequence") { fail p.error("Expected a property after delete") }
+        if !(p.nodes[target].op is "get" | "index" | "sequence") && !(p.vm_script && !p.strict && p.nodes[target].op == "id") { fail p.error("Expected a property after delete") }
         return p.put("unary", line, "delete", [target])?
     }
     if p.eat("++") || p.eat("--") {
@@ -932,6 +944,80 @@ priv fn Parser.object_assignment_ahead(p: Parser) -> bool {
     false
 }
 
+// Plain [a, b.c, , d] targets keep the array node of a literal. Defaults,
+// rest targets and nested patterns need their own grammar, since a literal
+// has no equivalent of [{a = 1}] and would read [a = 1] as an assignment.
+priv fn Parser.array_assignment_ahead(p: Parser) -> bool {
+    let depth = 0u64
+    let pattern = false
+    for i in p.pos..p.tokens.len() {
+        let t = p.tokens[i]
+        if t.kind != "op" { continue }
+        if depth == 1 {
+            let previous = p.tokens[i - 1]
+            let first = previous.kind == "op" && (previous.text is "[" | ",")
+            if (t.text is "=" | "...") || (first && (t.text is "[" | "{")) { pattern = true }
+        }
+        if t.text is "[" | "{" | "(" { depth += 1 }
+        else if t.text is "]" | "}" | ")" {
+            depth -= 1
+            if depth == 0 { return pattern && p.tokens[i + 1].kind == "op" && p.tokens[i + 1].text == "=" }
+        }
+    }
+    false
+}
+
+// A bracket can open a nested pattern, or a literal that is the base of a
+// member target as in [{}.x] = y. Only the token after it can tell.
+priv fn Parser.assignment_target(mut p: Parser) -> u64 fails { Issue } {
+    if p.at("{") || p.at("[") {
+        let depth = 0u64
+        for i in p.pos..p.tokens.len() {
+            let t = p.tokens[i]
+            if t.kind != "op" { continue }
+            if t.text is "[" | "{" | "(" { depth += 1 }
+            else if t.text is "]" | "}" | ")" {
+                depth -= 1
+                if depth > 0 { continue }
+                let next = p.tokens[i + 1]
+                if next.kind != "op" || !(next.text is "," | "=" | "]" | "}") { break }
+                return if p.at("{") { p.object_targets()? } else { p.array_targets()? }
+            }
+        }
+    }
+    let target = p.expr(2)?
+    if !assignable(p.nodes[target]) { fail p.error("Invalid destructuring target") }
+    target
+}
+
+priv fn Parser.array_targets(mut p: Parser) -> u64 fails { Issue } {
+    if p.depth >= 96 { fail p.error("Assignment nesting limit reached") }
+    p.depth += 1
+    defer { p.depth -= 1 }
+    let line = p.line()
+    p.need("[")?
+    let items: Vec<u64> = []
+    while !p.eat("]") {
+        let at = p.line()
+        if p.eat(",") {
+            items.push(p.put("elision", at)?)
+            continue
+        }
+        if p.eat("...") {
+            let target = p.assignment_target()?
+            items.push(p.put("assign_rest", at, "", [target])?)
+            p.need("]")?
+            break
+        }
+        let parts: Vec<u64> = [p.assignment_target()?]
+        if p.eat("=") { parts.push(p.expr(1)?) }
+        items.push(p.put("assign_field", at, "", move parts)?)
+        if p.eat("]") { break }
+        p.need(",")?
+    }
+    p.put("array_targets", line, "", move items)?
+}
+
 // Unlike declarations, assignments can write the same destination repeatedly
 // and can target existing properties. No names are reserved by this pattern.
 priv fn Parser.object_targets(mut p: Parser) -> u64 fails { Issue } {
@@ -963,14 +1049,8 @@ priv fn Parser.object_targets(mut p: Parser) -> u64 fails { Issue } {
             } else if key.kind != "id" && key.kind != "str" { fail p.error("Expected property name") }
             p.pos += 1
         }
-        if p.eat(":") {
-            if p.at("{") { parts.push(p.object_targets()?) }
-            else {
-                let target = p.expr(2)?
-                if !assignable(p.nodes[target]) { fail p.error("Invalid destructuring target") }
-                parts.push(target)
-            }
-        } else {
+        if p.eat(":") { parts.push(p.assignment_target()?) }
+        else {
             if computed || key.kind != "id" || reserved(key.text) { fail p.early("Expected assignment target after property name") }
             parts.push(p.put("id", at, key.text)?)
         }
@@ -1029,8 +1109,8 @@ fn Parser.expr(mut p: Parser, min: u64, pending: u64 = 0) -> u64 fails { Issue }
         return p.arrow(false, pending)?
     }
     if min == 1 && p.arrow_start(pending) { return p.arrow(false, pending)? }
-    if min == 1 && p.at("{") && p.object_assignment_ahead() {
-        let pattern = p.object_targets()?
+    if min == 1 && ((p.at("{") && p.object_assignment_ahead()) || (p.at("[") && p.array_assignment_ahead())) {
+        let pattern = if p.at("{") { p.object_targets()? } else { p.array_targets()? }
         let line = p.line()
         p.need("=")?
         let source = p.expr(1, pending)?
@@ -1187,6 +1267,13 @@ priv fn Parser.function_block(mut p: Parser, asynchronous: bool = false, method:
     p.nodes[body].uses_new_target = p.uses_new_target
     body
 }
+// The body given to a constructor of the Function family.
+fn Parser.constructed_body(mut p: Parser, kind: str) -> u64 fails { Issue } {
+    let asynchronous = kind is "AsyncFunction" | "AsyncGeneratorFunction"
+    if kind is "GeneratorFunction" | "AsyncGeneratorFunction" { return p.function_block(asynchronous, "", true)? }
+    p.function_block(asynchronous)?
+}
+
 // Keep abstract contextual. It can still be an identifier or a member name.
 priv fn Parser.class_start(p: Parser) -> bool {
     p.at("class") || (p.typed && p.at("abstract") && p.tokens[p.pos + 1].kind == "id" &&
@@ -1519,6 +1606,7 @@ priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, bounda
                 let lhs = p.put("id", line, p.nodes[id].text.clone())?
                 let assign = p.put("assign", line, "=", [lhs, rhs])?
                 body[i] = p.put("stmt", line, "", [assign])?
+                p.nodes[body[i]].lowered = true
             }
         }
     }
@@ -1563,7 +1651,9 @@ priv fn Parser.var_initializers(mut p: Parser, mut body: Vec<u64>) fails { Issue
             let target = p.put("id", line, name)?
             let value = p.expr(1)?
             let assign = p.put("assign", line, "=", [target, value])?
-            body.push(p.put("stmt", line, "", [assign])?)
+            let stmt = p.put("stmt", line, "", [assign])?
+            p.nodes[stmt].lowered = true
+            body.push(stmt)
         }
         if !p.eat(",") { break }
     }
@@ -1746,14 +1836,28 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         let body = p.block()?
         let name = ""
         let handler = if p.eat("catch") {
+            let pattern: Option<u64> = .None
             if p.eat("(") {
-                name = p.name()?
+                if p.at("{") || p.at("[") {
+                    name = "*catch*"
+                    pattern = .Some(p.binding()?)
+                } else {
+                    name = p.name()?
+                }
                 if p.typed && p.eat(":") {
                     if !p.eat("unknown") && !p.eat("any") { fail p.error("Expected unknown or any on catch binding") }
                 }
                 p.need(")")?
             }
-            p.block()?
+            let block = p.block()?
+            if pattern is .Some(pat) {
+                let err_id = p.put("id", line, name)?
+                let unpack = p.put("unpack", line, "let", [pat, err_id])?
+                let stmts: Vec<u64> = [unpack]
+                for child in p.nodes[block].children { stmts.push(child) }
+                p.nodes[block].children = stmts
+            }
+            block
         } else { p.put("noop", line)? }
         let cleanup = if p.eat("finally") { p.block()? } else { p.put("noop", line)? }
         if p.nodes[handler].op == "noop" && p.nodes[cleanup].op == "noop" { fail p.early("Missing catch or finally") }
@@ -2283,6 +2387,50 @@ priv fn Parser.export_list(mut p: Parser, publish: bool = true) fails { Issue } 
 // Any other default is a constant evaluated in place, hence a snapshot.
 priv fn Parser.export_default(mut p: Parser, mut body: Vec<u64>) fails { Issue } {
     let line = p.line()
+    // A default interface only describes a type. It can merge with a class
+    // that already holds the module's one default value.
+    if p.typed && p.at("interface") && p.tokens[p.pos + 1].kind == "id" && p.tokens[p.pos + 1].line == line {
+        p.pos += 1
+        let name = p.name()?
+        p.bind_type(name)
+        let _ = p.types.insert(name)
+        let _ = p.type_exports.insert("default")
+        let outer_types = p.type_stack.len()
+        defer p.restore_types(outer_types)
+        return p.interface_body()?
+    }
+    // TypeScript repeats the whole prefix on each overload signature. Erase
+    // them like named overloads and publish the implementation once.
+    if p.typed && p.at("function") && p.tokens[p.pos + 1].text != "*" {
+        let name = ""
+        let async_impl = false
+        while true {
+            let member_types = p.type_stack.len()
+            defer p.restore_types(member_types)
+            p.need("function")?
+            let label = if p.tokens[p.pos].kind == "id" { p.name()? } else { default_local() }
+            if !name.is_empty() && label != name { fail p.error("Expected implementation for '$name'") }
+            name = label
+            p.type_parameters()?
+            let args = p.params()?
+            if p.at("{") {
+                args.push(p.function_block(async_impl)?)
+                let id = p.put("fn", line, name, move args)?
+                p.nodes[id].async_decl = async_impl
+                p.publish("default", name, line)?
+                body.push(id)
+                return
+            }
+            if async_impl { fail p.error("Async modifier is not allowed on an overload signature") }
+            p.end()?
+            for arg in args {
+                if initialized_binding(p.nodes, arg) { fail p.error("Initializer in overload signature") }
+            }
+            p.need("export")?
+            p.need("default")?
+            async_impl = p.at("async") && p.tokens[p.pos + 1].text == "function" && p.eat("async")
+        }
+    }
     if p.class_start() {
         let decl = p.class_declaration(true)?
         let local = p.nodes[decl].text.clone()
@@ -2525,7 +2673,38 @@ priv fn Parser.ambient_block(mut p: Parser, kind: str) fails { Issue } {
     }
 }
 
-priv fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
+// Parameters, function bodies and blocks each allow a lexical name once.
+fn Parser.check_scopes(p: Parser) fails { Issue } {
+    for node in p.nodes {
+        if node.function_node() && node.children.len() > 1 {
+            let last = node.children.len() - 1
+            let params = Set.new<str>()
+            for i in 0..last {
+                for name in move binding_names(p.nodes, node.children[i]) { let _ = params.insert(name) }
+            }
+            for i in p.nodes[node.children[last]].children {
+                let decl = p.nodes[i]
+                for name in declared_names(p.nodes, i) {
+                    if params.contains(name) {
+                        // Repeating a parameter as a var or function is legal.
+                        let syntax = decl.op is "let" | "const" | "unpack"
+                        fail Issue { line: decl.line, message: "Duplicate declaration '$name'", syntax }
+                    }
+                }
+            }
+        }
+        if node.op != "block" && node.op != "for_list" { continue }
+        let local = Set.new<str>()
+        for i in node.children {
+            let item = p.nodes[i]
+            for name in declared_names(p.nodes, i) {
+                if !local.insert(name.clone()) { fail duplicate_declaration(p.nodes, node.children, name, item.line) }
+            }
+        }
+    }
+}
+
+fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
     let body: Vec<u64> = []
     if p.has_strict_directive(p.pos) { p.strict = true }
     while p.tokens[p.pos].kind != "eof" {
@@ -2577,29 +2756,7 @@ priv fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
     for imp in p.imports {
         if !imp.local.is_empty() && !names.insert(imp.local.clone()) { fail p.error("Duplicate import '${imp.local}'") }
     }
-    for node in p.nodes {
-        if node.function_node() && node.children.len() > 1 {
-            let last = node.children.len() - 1
-            let params = Set.new<str>()
-            for i in 0..last {
-                for name in move binding_names(p.nodes, node.children[i]) { let _ = params.insert(name) }
-            }
-            for i in p.nodes[node.children[last]].children {
-                let decl = p.nodes[i]
-                for name in declared_names(p.nodes, i) {
-                    if params.contains(name) { fail Issue { line: decl.line, message: "Duplicate declaration '$name'" } }
-                }
-            }
-        }
-        if node.op != "block" && node.op != "for_list" { continue }
-        let local = Set.new<str>()
-        for i in node.children {
-            let item = p.nodes[i]
-            for name in declared_names(p.nodes, i) {
-                if !local.insert(name.clone()) { fail duplicate_declaration(p.nodes, node.children, name, item.line) }
-            }
-        }
-    }
+    p.check_scopes()?
     for i in body {
         let item = p.nodes[i]
         for name in declared_names(p.nodes, i) {
