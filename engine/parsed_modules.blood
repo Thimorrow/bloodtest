@@ -1,0 +1,72 @@
+namespace bloodjs
+
+// Test files of one run usually import the same sources. Parsing depends only
+// on the text and the options in the key, so the files can share its result.
+// Resolution, linking and evaluation still happen for each file on its own.
+struct ParsedModule { source: str, program: Program, empty_export: bool }
+
+pub linear struct ParsedModules {
+    slots: Map<str, u64>,
+    entries: Vec<std.sync.Shared<ParsedModule>>,
+    nodes: u64,
+}
+
+// Bounds the retained syntax trees. Later modules are parsed every time.
+priv const PARSED_NODES: u64 = 400000
+
+pub fn ParsedModules.new() -> ParsedModules {
+    ParsedModules { slots: Map.new<str, u64>(), entries: Vec.new_linear<std.sync.Shared<ParsedModule>>(), nodes: 0 }
+}
+
+pub fn ParsedModules.release(move parsed: ParsedModules) {
+    let ParsedModules { entries, .. } = move parsed
+    Vec.drain_with(move entries) { move entry => std.sync.Shared.release(move entry) }
+}
+
+priv fn ParsedModules.find(parsed: ParsedModules, key: str) -> Option<std.sync.Shared<ParsedModule>> {
+    let slot = parsed.slots.lookup(key) ?? return .None
+    .Some(parsed.entries[slot].share())
+}
+
+priv fn ParsedModules.add(mut parsed: ParsedModules, key: str, source: str, program: Program, empty_export: bool) {
+    if parsed.slots.contains(key) || parsed.nodes + program.nodes.len() > PARSED_NODES { return }
+    parsed.nodes += program.nodes.len()
+    parsed.slots.insert(key.clone(), parsed.entries.len())
+    parsed.entries.push_linear(std.sync.Shared.new(ParsedModule { source: source.clone(), program: program.clone(), empty_export }))
+}
+
+priv fn Loader.parse_source(loader: Loader, path: str, source: str, typed: bool, candidate: bool) -> (Program, bool) fails { Issue } {
+    let vite = !loader.config.root.is_empty()
+    let jsx = jsx_source(path)
+    let strict = typed || jsx || path.ends_with(".mjs") || path.ends_with(".mts") || path == "<eval>"
+    if !candidate && !vite && !jsx && !loader.large && path != loader.test_entry && strict == typed { return (parse_file(source, typed)?, false) }
+    let jsx_config = loader.config.jsx.clone()
+    let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
+        else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
+    let parser = Parser { tokens, typed, strict, vite, jsx, jsx_config, large: loader.large, can_await: path == loader.test_entry }
+    let empty_export = candidate && parser.empty_export()
+    (parser.program()?, empty_export)
+}
+
+// The second result says whether a CommonJS candidate has an empty export.
+fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool, candidate: bool) -> (Program, bool) fails { Issue } {
+    let .Some(shared) = loader.parsed else { return loader.parse_source(path, source, typed, candidate)? }
+    // Other files never import a test entry.
+    if path == loader.test_entry { return loader.parse_source(path, source, typed, candidate)? }
+    let jsx = loader.config.jsx
+    let key = "$path\0$typed$candidate${loader.large}${loader.config.root.is_empty()}\0${jsx.factory}\0${jsx.fragment}\0${jsx.source}"
+    // Hold the lock only to find the entry. Copy the tree without it.
+    let hit: Option<(Program, bool)> = match shared.with({ parsed => parsed.find(key) }) {
+        .Some(entry) => {
+            defer { std.sync.Shared.release(move entry) }
+            entry.with { module =>
+                if module.source == source { .Some((module.program.clone(), module.empty_export)) } else { .None }
+            }
+        },
+        .None => .None,
+    }
+    if hit is .Some(found) { return found }
+    let result = loader.parse_source(path, source, typed, candidate)?
+    shared.with { mut parsed => parsed.add(key, source, result.0, result.1) }
+    result
+}
