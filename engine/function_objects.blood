@@ -4,6 +4,38 @@ fn Node.constructible(n: Node) -> bool {
     (n.op is "fn" | "function") && !n.asynchronous() && !n.concise_method
 }
 
+// Both accessors on Function.prototype share the same %ThrowTypeError%.
+// Keep them off the individual functions so own descriptors can shadow them.
+fn restricted_accessor(key: str) -> Property {
+    let thrower = builtin("Function.throwTypeError")
+    Property { name: key.clone(), value: thrower.clone(), setters: [thrower], accessor: true, enumerable: false, writable: false }
+}
+
+fn Machine.function_restriction(vm: Machine, base: Value, key: str, line: u64) -> Option<Property> fails { Issue } {
+    let index: Option<u64> = match base.kind {
+        .Function => vm.functions.lookup(base.number.to_u64()),
+        .Object | .Class => .Some(base.index),
+        .Builtin => vm.builtin_record(base.text),
+        .Mock => .None,
+        _ => return .None,
+    }
+    if index is .Some(id) && vm.lookup_property(id, key, line)? is .Some(at) {
+        return .Some(vm.heap[at.0].properties[at.1].clone())
+    }
+    if base.kind == Kind.Builtin && base.text != "Function.prototype" {
+        if host_object(base.text) || base.text.ends_with(".prototype") { return .None }
+        if builtin_enumerability(base.text, key, line)?.is_some() {
+            return .Some(Property { name: key.clone(), value: Value { kind: Kind.Null }, writable: false, enumerable: false, configurable: false })
+        }
+    }
+    if !vm.has_intrinsic(base, true, line)? { return .None }
+    if vm.builtin_record("Function.prototype") is .Some(id) {
+        let .Some(at) = vm.heap[id].property(key) else { return .None }
+        return .Some(vm.heap[id].properties[at].clone())
+    }
+    .Some(restricted_accessor(key))
+}
+
 // Computed method keys are known at evaluation time. Keep their display
 // names on the function value without creating a lexical self binding.
 fn Machine.named_function(mut vm: Machine, id: u64, scope: u64, key: str, line: u64) -> Value fails { Issue } {
@@ -92,15 +124,6 @@ fn Machine.builtin_instance(mut vm: Machine, value: Value, class: Value, line: u
     if multibyte_array_kind(class.text) is .Some(kind) { return boolean(value.kind == kind) }
     if class.text.starts_with("offline.") { return boolean(value.kind == Kind.Object && value.text == class.text) }
     match class.text {
-        "Function.prototype" => {
-            if !value.object_like() { return boolean(false) }
-            if vm.builtin_record("Function.prototype") is .Some(rec) && vm.heap[rec].property("prototype") is .Some(at) {
-                let proto = vm.heap[rec].properties[at].value.clone()
-                if proto.object_like() { return boolean(vm.inherits(value, proto, line)?) }
-                fail vm.node_error(line, "", "Invalid function prototype")?
-            }
-            fail vm.node_error(line, "", "Invalid function prototype")?
-        },
         "TextEncoder" | "TransformStream" => boolean(value.kind == Kind.Object && value.text == class.text),
         "node.http.Server" | "node.https.Server" => boolean(value.kind == Kind.Object && value.text == class.text),
         "node.net.Server" => boolean(value.kind == Kind.Object && (value.text is "node.net.Server" | "node.http.Server" | "node.https.Server")),
@@ -151,7 +174,7 @@ fn Machine.builtin_instance(mut vm: Machine, value: Value, class: Value, line: u
             boolean(vm.inherits(value, proto, line)?)
         },
         "TextDecoder" => boolean(value.text_decoder()),
-        "Intl.NumberFormat" | "Intl.Collator" | "Intl.Segmenter" => boolean(value.kind == Kind.Object && value.text == class.text),
+        "Intl.NumberFormat" | "Intl.Collator" | "Intl.Locale" | "Intl.Segmenter" => boolean(value.kind == Kind.Object && value.text == class.text),
         "node.url.Url" => boolean(value.kind == Kind.Object && value.text == "node.url.Url"),
         "Object" if value.kind is .Object | .Proxy | .Function | .Class => {
             let proto = vm.object_proto.clone()
@@ -273,6 +296,60 @@ priv fn Machine.check_apply(mut vm: Machine, target: Value, line: u64) fails { I
     if !target.callable() && !(target.kind == Kind.Builtin && !host_object(target.text)) {
         fail vm.node_error(line, "", "Value is not callable")?
     }
+}
+
+// IsConstructor must not run a constructor, read its prototype or trigger a
+// proxy trap. Bound functions and proxies inherit the target's capability.
+priv fn Machine.is_constructor(mut vm: Machine, p: Program, value: Value, line: u64) -> bool fails { Issue } {
+    let target = value.clone()
+    while true {
+        vm.tick(line)?
+        if target.kind == Kind.Proxy || (target.kind == Kind.Builtin && target.text == "Function.bound") {
+            target = vm.heap[target.index].items[0].clone()
+        } else if target.kind == Kind.Function && (target.text is "bound" | "bound_getter") {
+            target = vm.heap[target.scope].items[0].clone()
+        } else { break }
+    }
+    if target.kind == Kind.Function { return vm.function_node(p, target).constructible() }
+    if target.kind == Kind.Class || target.is_mock() { return true }
+    if target.kind != Kind.Builtin { return false }
+    let name = target.text
+    // The intrinsic table includes Symbol and BigInt. Their [[Construct]]
+    // throws, but both are valid as newTarget.
+    builtin_ctor_length(name).is_some() || web_constructor(name) ||
+        (name is "Intl.NumberFormat" | "Intl.DateTimeFormat" | "Intl.Collator" | "Intl.Locale" | "Intl.Segmenter" |
+            "offline.WeakRef" | "offline.FinalizationRegistry" | "MessageEvent")
+}
+
+fn Machine.reflect_construct(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(if vm.large { 158 } else { 144 }) { fail Issue { line, message: "Reflect.construct recursion limit exceeded" } }
+    let step = if vm.large { 1u64 } else { 8u64 }
+    vm.depth += step
+    defer { vm.depth -= step }
+    if args.is_empty() || !vm.is_constructor(p, args[0], line)? {
+        fail vm.node_error(line, "", "Target is not a constructor")?
+    }
+    let target = args[0]
+    let ctor = if args.len() > 2 { args[2] } else { target }
+    if args.len() > 2 && !vm.is_constructor(p, ctor, line)? {
+        fail vm.node_error(line, "", "newTarget is not a constructor")?
+    }
+    // The list can have observable getters. Read it only after both checks.
+    let params = vm.apply_list(p, args.get_cloned(1) ?? Value {}, line)?
+    if target.kind == Kind.Proxy { fail Issue { line, message: "Unsupported construction through a callable Proxy" } }
+    if target.same(ctor, true) || (target.kind == Kind.Builtin && (target.text is "Symbol" | "BigInt")) {
+        return vm.construct_value(p, target, params, line)?
+    }
+    let object = target.same(builtin("Object"), true)
+    if !object && (target.kind != Kind.Function || (target.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter")) {
+        fail Issue { line, message: "Unsupported Reflect.construct target with distinct newTarget" }
+    }
+    let proto = if ctor.kind == Kind.Builtin && (ctor.text is "Function.bound" | "Proxy") { Value {} }
+        else { vm.read_member(p, ctor, "prototype", line)? }
+    let receiver = if proto.object_like() { vm.with_prototype(p, proto, line)? }
+        else { vm.record(Kind.Object, Record { ordinary: true }, line)? }
+    if object { return receiver }
+    vm.call(p, target, params, line, false, receiver, .Some(ctor.clone()), .Construct)?
 }
 
 fn Machine.reflect_apply(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {

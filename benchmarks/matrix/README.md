@@ -15,6 +15,19 @@ V8-specific `at async` stack-trace regex assertions failing. A selection may
 be a single test file. These figures describe the sampled files and
 configurations, not the percentage of compatible JavaScript projects.
 
+## Check pure BloodJS
+
+After [preparing the pinned projects](../public/real/README.md), use the local build and the repository’s Node version.
+
+```sh
+python3.13 benchmarks/matrix/verify_ids.py --blood
+python3.13 benchmarks/matrix/controls.py --blood
+```
+
+The first command compares every file, full title, occurrence, outcome and exit against the frozen Jest inventories. The second uses temporary copies, changes one implementation per project, checks the failing IDs against Jest, and restores the original code. BloodJS runs in a fresh process for each stage with default limits. The default controls without `--blood` still cover JavaScriptCore and its watcher. Both commands accept `--build-root PATH` for another prepared fixture directory.
+
+See the separate [React and jsdom](bloodjs_dom/README.md) and [Svelte SSR](bloodjs_svelte/README.md) probes for rendering tests and explicit limits. These checks do not change the historical captures below.
+
 ## Second compatibility pass
 
 The [follow-up capture](followup/RESULTS.md) covers five groups on macOS

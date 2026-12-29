@@ -387,15 +387,6 @@ fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, 
         vm.charge(vm.heap[base.index].items[index].text.len(), line)?
         return vm.heap[base.index].items[index].element()
     }
-    if name == "slice" {
-        let start = if args.is_empty() { 0u64 } else { clamped_offset(vm.array_offset(args[0], line)?, count) }
-        let end = if args.len() < 2 || args[1].kind == Kind.Undefined { count }
-            else { clamped_offset(vm.array_offset(args[1], line)?, count) }
-        let stop = if end < start { start } else { end }
-        let result = vm.data_array(stop - start, line)?
-        vm.copy_array_range(result, base, start, stop, line)?
-        return result
-    }
     if count == 0 { return number(-1.0) }
     let backwards = name == "lastIndexOf"
     let start = 0u64
@@ -832,35 +823,65 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
             else { clamped_offset(vm.to_int_or_inf(p, args[1], line)?, count) }
         let stop = if end < start { start } else { end }
         let len = stop - start
-        if plain && vm.heap[receiver.index].items.len() == count &&
-            vm.heap[receiver.index].prototype == std.u64.MAX && vm.heap[receiver.index].property("constructor").is_none() {
-            let result = vm.data_array(len, line)?
+        let target = vm.array_species_target(p, receiver, len, line)?
+        let result = if target is .Some(value) { value.clone() } else { vm.data_array(len, line)? }
+        // Bounds and species getters can change the source before copying.
+        if target.is_none() && receiver.kind == Kind.Array && !vm.slow_array(receiver) &&
+            vm.heap[vm.object_proto.index].properties.is_empty() &&
+            vm.heap[receiver.index].items.len() >= stop && vm.heap[receiver.index].prototype == std.u64.MAX {
             vm.copy_array_range(result, receiver, start, stop, line)?
             return result
         }
-        let result = vm.array_species_create(p, receiver, len, line)?
-        if result.kind == Kind.Array && vm.heap[result.index].prototype == std.u64.MAX && vm.heap[result.index].items.is_empty() {
-            for i in start..stop {
-                vm.tick(line)?
-                if vm.elem_has(p, receiver, i, line)? {
-                    let item = vm.elem_get(p, receiver, i, line)?.element()
-                    vm.charge(item.text.len(), line)?
-                    vm.heap[result.index].items.push(item)
-                } else {
-                    vm.heap[result.index].items.push(array_hole())
-                }
-            }
-            return result
-        }
+        let storage = vm.collection_storage(receiver)
+        let output = if vm.collection_storage(result) is .Some(data) && data.kind == Kind.Array { data } else { result.clone() }
         for i in start..stop {
             vm.tick(line)?
-            if vm.elem_has(p, receiver, i, line)? {
-                let item = vm.elem_get(p, receiver, i, line)?.element()
-                vm.charge(item.text.len(), line)?
-                vm.elem_set(p, result, i - start, item, line)?
+            // Subclass data elements shadow inherited indices. Holes and
+            // instance descriptors must use the original getter receiver.
+            let item = if storage is .Some(data) && data.kind == Kind.Array &&
+                i < vm.heap[data.index].items.len() && !vm.heap[data.index].items[i].hole() &&
+                vm.heap[receiver.index].property("$i").is_none() {
+                vm.elem_get(p, data, i, line)?.element()
+            } else if vm.elem_has(p, receiver, i, line)? {
+                vm.elem_get(p, receiver, i, line)?.element()
+            } else if storage is .Some(data) && data.kind == Kind.Array && vm.array_indices &&
+                vm.prototype_element("$i").is_some() && vm.inherits(receiver, builtin("Array.prototype"), line)? {
+                // An inherited undefined is a present property, not a hole.
+                vm.read_member(p, receiver, "$i", line)?
+            } else if (receiver.kind is .Array | .Object) && vm.heap[vm.object_proto.index].property("$i").is_some() &&
+                vm.has_object_parent(receiver, line)? {
+                // The implicit Object.prototype is outside the indexed storage.
+                // Recheck each index because a getter may change the next one.
+                let inherited = vm.member(vm.object_proto, "$i", line)?
+                if inherited.is_getter() { vm.call_accessor(p, inherited, [], line, receiver)? } else { inherited }
+            } else {
+                if target.is_none() { vm.heap[result.index].items.push(array_hole()) }
+                continue
+            }
+            vm.charge(item.text.len(), line)?
+            if target.is_none() {
+                vm.heap[result.index].items.push(item)
+            } else if output.typed_array() {
+                if i - start >= vm.typed_length(output) { fail vm.node_error(line, "", "Invalid typed array index")? }
+                vm.write_element(p, output, i - start, item, line)?
+            } else {
+                // CreateDataPropertyOrThrow bypasses setters, even on an empty array.
+                let key = "${i - start}"
+                let desc = vm.property_descriptor(Property { name: key.clone(), value: item }, line)?
+                // Array subclasses keep integrity flags on the instance and indices in storage.
+                let locked = result.instance() && output.kind == Kind.Array && !vm.heap[result.index].extensible &&
+                    (vm.heap[result.index].sealed || vm.array_property(output, key).is_none())
+                if locked || !vm.define_own(p, output, key, desc, line)? {
+                    fail vm.node_error(line, "", "Cannot define property '$key'")?
+                }
             }
         }
-        vm.set_like_length(p, result, len, line)?
+        if target.is_some() {
+            if result.instance() && output.kind == Kind.Array && vm.heap[result.index].frozen {
+                fail vm.node_error(line, "", "Cannot assign to read only property 'length'")?
+            }
+            vm.set_like_length(p, output, len, line)?
+        }
         return result
     }
     if name == "push" {
@@ -1304,17 +1325,26 @@ test "array_from_with handles generators, custom iterables, mapFn, IteratorClose
     }
 }
 
-priv fn Machine.array_species_create(mut vm: Machine, p: Program, receiver: Value, len: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if !vm.is_array_value(receiver, line)? { return vm.data_array(len, line)? }
+// None means slice can allocate and fill a private Array. A constructor
+// can return any existing object, including the source or a frozen array.
+priv fn Machine.array_species_target(mut vm: Machine, p: Program, receiver: Value, len: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if receiver.kind == Kind.Array && vm.heap[receiver.index].property("constructor").is_none() &&
+        vm.heap[receiver.index].prototype == std.u64.MAX && vm.builtin_record("Array.prototype").is_none() &&
+        vm.builtin_record("Array").is_none() { return .None }
+    if !vm.is_array_value(receiver, line)? { return .None }
     let ctor = vm.read_member(p, receiver, "constructor", line)?
-    if ctor.kind == Kind.Undefined { return vm.data_array(len, line)? }
-    if ctor.kind == Kind.Builtin && ctor.text == "Array" { return vm.data_array(len, line)? }
-    if !ctor.object_like() && !(ctor.kind is Kind.Function | Kind.Class | Kind.Builtin) {
+    if ctor.kind == Kind.Undefined { return .None }
+    if !ctor.object_like() {
         fail vm.node_error(line, "", "Array species constructor must be an object or undefined")?
     }
     let species = vm.read_member(p, ctor, byte_species_key(line)?, line)?
-    if species.nullish() || (species.kind == Kind.Builtin && species.text == "Array") {
-        return vm.data_array(len, line)?
+    if species.nullish() || (species.kind == Kind.Builtin && species.text == "Array") { return .None }
+    // Builtin also represents ordinary methods. Host constructors have
+    // separate dispatch and are not all in the intrinsic constructor table.
+    if species.kind == Kind.Builtin && (species.text == "Symbol" ||
+        (builtin_ctor_length(species.text).is_none() && !web_constructor(species.text) &&
+            !species.text.starts_with("node.") && !species.text.starts_with("offline.") && !species.text.starts_with("Intl."))) {
+        fail vm.node_error(line, "", "Array species is not a constructor")?
     }
-    vm.construct_value(p, species, [number(len.to_f64())], line)?
+    .Some(vm.construct_value(p, species, [number(len.to_f64())], line)?)
 }

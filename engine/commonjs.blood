@@ -1,10 +1,11 @@
 namespace bloodjs
 
-// Only an ESM import creates an ordinary module. A require edge points at
-// a parsed block, never an eager module initializer. Cache results per VM.
+// Require edges evaluate CommonJS bodies or linked ES modules on first use.
+// Cache results per VM.
 struct CommonJSGraph {
     json_sources: Map<str, u64> = Map.new(),
     bodies: Map<str, u64> = Map.new(),
+    es_modules: Vec<u64> = [],
     calls: Map<u64, CommonJSCall> = Map.new(),
     invalid: Map<str, u64> = Map.new(),
     diagnostics: Vec<str> = [],
@@ -13,7 +14,7 @@ struct CommonJSGraph {
 }
 struct CreatedTarget { path: str, body: u64 = std.u64.MAX }
 @derive(Copy)
-enum CommonJSTarget { Body(u64), Json(u64), Invalid(u64), Missing }
+enum CommonJSTarget { Body(u64), EsModule(u64), Json(u64), Invalid(u64), Missing }
 @derive(Copy)
 struct CommonJSCall { owner: u64, target: CommonJSTarget }
 
@@ -199,7 +200,7 @@ fn require_relative(dir: str, spec: str, root: str = "") -> Option<str> needs { 
     .None
 }
 
-fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = "") -> Option<CommonJSTarget> needs { std.sys.Fs } fails { Issue } {
+fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = "", packaged: bool = false) -> Option<CommonJSTarget> needs { std.sys.Fs } fails { Issue } {
     if path.ends_with(".json") && root.is_empty() {
         if loader.program.commonjs.json_sources.lookup(path) is .Some(id) { return .Some(.Json(id)) }
         if depth > 64 { fail graph_limit(path, "depth", 64) }
@@ -216,8 +217,13 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
     }
     if loader.program.commonjs.bodies.lookup(path) is .Some(id) { return .Some(.Body(id)) }
     if loader.program.commonjs.invalid.lookup(path) is .Some(id) { return .Some(.Invalid(id)) }
+    if path.ends_with(".js") && (js_package_type(path) ?? "module") == "module" {
+        if packaged && !loader.test_entry.is_empty() && js_package_type(path)? == "module" {
+            return .Some(.EsModule(loader.link_required_module(path, depth)?))
+        }
+        return .None
+    }
     if loader.done.contains(path) || loader.active.contains(path) { return .None }
-    if path.ends_with(".js") && (js_package_type(path) ?? "module") == "module" { return .None }
     let source = loader.read_source(path)?
     loader.bytes += source.len()
     // Cache a bad source once, but only report it if its require is reached.
@@ -237,6 +243,53 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
     if !commonjs_script(file) { return .None }
     loader.require_only += 1
     .Some(.Body(loader.link_commonjs(path, move file, depth, root)?))
+}
+
+priv fn has_top_level_await(loader: Loader, path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let source = loader.read_source(path)?
+        let tokens = tokenize(source, LexMode.JavaScript)?
+        let parser = Parser { tokens, typed: false, strict: true, large: loader.large, can_await: true }
+        let file = parser.program()?
+        !file.modules.is_empty() && module_suspends(file.nodes, file.modules[0].body)
+    } catch {
+        // Keep the original loader diagnostic if parsing still fails with
+        // top-level await enabled.
+        Issue { .. } => false,
+    }
+}
+
+// Bare require already selected the package target. Its static imports
+// still use ordinary ESM resolution. Check active cycles before cached ids
+// and reserve the slot before descending so nested require(esm) calls keep
+// their own indices.
+priv fn Loader.link_required_module(mut loader: Loader, path: str, depth: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    if loader.active.contains(path) {
+        fail Issue { line: 0, message: "Cyclic require of ES module $path" }
+    }
+    if loader.required_modules.lookup(path) is .Some(id) { return id }
+    let id = loader.program.commonjs.es_modules.len()
+    loader.program.commonjs.es_modules.push(std.u64.MAX)
+    loader.required_modules.insert(path.clone(), id)
+    if loader.done.lookup(path) is .Some(existing) {
+        loader.program.commonjs.es_modules[id] = existing
+        return id
+    }
+    let next_depth = if depth > loader.active.len() { depth - loader.active.len() } else { 0 }
+    let outer = std.mem.replace(mut loader.require_depth, next_depth)
+    loader.in_dynamic += 1
+    defer { loader.require_depth = outer; loader.in_dynamic -= 1 }
+    let index = try { loader.load(path)? } catch {
+        e => {
+            if !e.message.contains("Cyclic require") && !e.message.contains("Top-level await") &&
+                has_top_level_await(loader, path) {
+                fail Issue { line: 0, message: "Top-level await is not supported in require() of ES module $path" }
+            }
+            fail e
+        },
+    }
+    loader.program.commonjs.es_modules[id] = index
+    id
 }
 
 fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth: u64, root: str = "") -> u64 needs { std.sys.Fs } fails { Issue } {
@@ -279,13 +332,14 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
             Issue { .. } => continue,
         }
         let .Some(target) = resolved else { continue }
-        if root.is_empty() && !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec) {
+        let packaged = root.is_empty() && !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec)
+        if packaged {
             loader.program.watch_packages.push(PackageProbe { parent: path.clone(), spec, resolved: target.clone(), commonjs: true })
             loader.note_manifest(dir)
             let tdir = std.path.parent(target) ?? ""
             if !tdir.is_empty() { loader.note_manifest(tdir) }
         }
-        let .Some(child) = loader.require_body(target, depth + 1, root)? else { continue }
+        let .Some(child) = loader.require_body(target, depth + 1, root, packaged)? else { continue }
         loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: child })
     }
     body
@@ -342,6 +396,38 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Va
         match edge.target {
             .Json(source_id) => return vm.json_export(p, source_id, line)?,
             .Body(body) => return vm.run_commonjs(p, body, line)?,
+            .EsModule(slot_id) => {
+                let index = p.commonjs.es_modules[slot_id]
+                if vm.vitest_reset_gen > 0 {
+                    let ns = vm.reset_require(p, index, line)?
+                    if p.modules[index].exported("module.exports").is_some() {
+                        return vm.namespace_member(ns, "module.exports", line)?
+                    }
+                    return ns
+                }
+                if vm.required_errors.get_cloned(index) is .Some(err) {
+                    fail Issue { line, message: err.text.clone(), thrown: true, value: .Some(err) }
+                }
+                if index < vm.vitest_scopes.len() && vm.vitest_scopes[index] == std.u64.MAX {
+                    fail vm.node_error(line, "ERR_REQUIRE_CYCLE_MODULE", "Cannot require() ES module '${p.modules[index].path}' while evaluating it", "Error")?
+                }
+                try {
+                    vm.evaluate_lazy(p, index, line)?
+                } catch {
+                    Issue { thrown: true, value, message, .. } => {
+                        let err = value ?? string(message)
+                        vm.escaped = true
+                        vm.required_errors.insert(index, err.clone())
+                        fail Issue { line, message, thrown: true, value: .Some(err) }
+                    },
+                    _ => ?,
+                }
+                let ns = vm.required_namespaces.get_cloned(index) ?? fail Issue { line, message: "Missing linked ES module namespace" }
+                if p.modules[index].exported("module.exports").is_some() {
+                    return vm.namespace_member(ns, "module.exports", line)?
+                }
+                return ns
+            },
             .Missing => {
                 let spec = p.nodes[call.children[1]].text
                 fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec' in require('$spec')", "Error")?

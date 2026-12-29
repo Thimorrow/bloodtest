@@ -39,9 +39,9 @@ def bun_ids(output):
     return {path: sorted(names) for path, names in ids.items()}
 
 
-def load(project):
+def load(project, build_root=BUILD):
     ids = json.loads((HERE / (project + ".json")).read_text())
-    require(sorted(ids) == files(project), "selection differs from pinned manifest")
+    require(sorted(ids) == files(project, build_root), "selection differs from pinned manifest")
     return ids
 
 

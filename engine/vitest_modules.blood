@@ -796,6 +796,14 @@ fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 ne
     index
 }
 
+@derive(Copy)
+struct ResetModule {
+    scope: u64 = 0,
+    ns: u64 = 0,
+    // 0 = pending, 1 = evaluating, 2 = evaluated, 3 = failed
+    state: u64 = 0,
+}
+
 // A mock's newly linked dependencies immediately precede its synthetic
 // module. Walk backwards to skip these ranges, then evaluate the remaining
 // modules in normal order. Nested mocks can own ranges of their own.
@@ -814,6 +822,9 @@ fn Machine.vitest_evaluate(mut vm: Machine, p: Program, start: u64, end: u64, ch
         if scope == 0 { continue }
         if scope == std.u64.MAX { fail vite_error("Failed or cyclic Vitest original module") }
         vm.vitest_scopes[index] = std.u64.MAX
+        let is_dep = index + 1 < p.modules.len()
+        if is_dep { vm.vitest_evaluating += 1 }
+        defer { if is_dep { vm.vitest_evaluating -= 1 } }
         vm.evaluate_module(p, index, scope)?
         vm.vitest_scopes[index] = 0
         if checkpoint { vm.import_checkpoint(p, p.nodes[p.modules[index].body].line)? }
@@ -833,11 +844,13 @@ priv fn Machine.collect_lazy_deps(vm: Machine, p: Program, index: u64, mut seen:
     order.push(index)
 }
 
-priv fn Machine.evaluate_lazy(mut vm: Machine, p: Program, index: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.evaluate_lazy(mut vm: Machine, p: Program, index: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.vitest_scopes[index] == 0 { return }
     if vm.vitest_scopes[index] == std.u64.MAX { fail vite_error("Failed or cyclic lazy module") }
     // Lazy module initialization persists in module scope across subsequent tests.
     vm.escaped = true
+    vm.vitest_evaluating += 1
+    defer { vm.vitest_evaluating -= 1 }
     let order: Vec<u64> = []
     let seen = Set.new<u64>()
     vm.collect_lazy_deps(p, index, mut seen, mut order)
@@ -854,6 +867,7 @@ priv fn Machine.evaluate_lazy(mut vm: Machine, p: Program, index: u64, line: u64
 
 priv fn Machine.dynamic_load(mut vm: Machine, p: Program, lazy_idx: u64, ns_idx: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.start_host_jobs()
+    if vm.vitest_reset_gen > 0 { return vm.reset_dynamic_load(p, lazy_idx, line)? }
     // Return cached rejection if a prior dynamic import of this module failed.
     if vm.vitest_scopes[lazy_idx] == std.u64.MAX && !vm.heap[ns_idx].keys.is_empty() {
         return vm.bun_promise(vm.heap[ns_idx].keys[0].clone(), true, line)?
@@ -885,10 +899,340 @@ priv fn Machine.dynamic_load(mut vm: Machine, p: Program, lazy_idx: u64, ns_idx:
     vm.bun_promise(Value { kind: Kind.Namespace, index: ns_idx }, false, line)?
 }
 
+fn Machine.vitest_reset_modules_call(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if !args.is_empty() { fail Issue { line, message: "vi.resetModules expects no arguments" } }
+    if vm.vitest_awaiting || vm.vitest_evaluating > 0 || !vm.dyn_loading.is_empty() {
+        fail Issue { line, message: "Cannot reset modules during module evaluation" }
+    }
+    vm.escaped = true
+    vm.vitest_reset_gen += 1
+    // Preserve evaluated mocked module results across resets. Ordinary
+    // modules, failed modules, CJS caches, and computed disk imports clear.
+    let preserved = Map.new<u64, ResetModule>()
+    for idx in vm.vitest_reset_modules.keys_view() {
+        if idx < p.modules.len() && p.modules[idx].mocked {
+            if vm.vitest_reset_modules.lookup(idx) is .Some(entry) && (entry.state == 2 || vm.vitest_scopes[idx] == 0) {
+                preserved.insert(idx, ResetModule { scope: entry.scope, ns: entry.ns, state: 2 })
+            }
+        }
+    }
+    vm.vitest_reset_modules = preserved
+    vm.dyn_modules = Map.new()
+    vm.dyn_errors = Map.new()
+    vm.commonjs = Map.new()
+    // From here on require(esm) resolves through vitest_reset_modules.
+    vm.required_namespaces = Map.new()
+    vm.required_errors = Map.new()
+    builtin("vi")
+}
+
+priv fn reset_dependency(m: Module, imp: Binding) -> bool {
+    if imp.index == std.u64.MAX || imp.source == "*dyn_import*" || imp.source == "*prelude*" { return false }
+    // A spy always reads the original. A partial mock loads it from its factory.
+    imp.local != "*original" || m.imports[0].name == "*vitest.spy"
+}
+
+// A synchronous require can reach modules that an outer load has linked but
+// not run yet. It needs them now, so they join its evaluation order.
+priv fn Machine.reset_collect_deps(vm: Machine, p: Program, index: u64, sync: bool, mut seen: Set<u64>, mut order: Vec<u64>) -> Option<Value> {
+    if !seen.insert(index) || index >= p.modules.len() { return .None }
+    if vm.vitest_reset_modules.lookup(index) is .Some(entry) {
+        if entry.state == 3 { return .Some(vm.heap[entry.ns].keys[0].clone()) }
+        if !sync || entry.state == 2 { return .None }
+        if entry.state == 1 { order.push(index); return .None }
+    }
+    let m = p.modules[index]
+    if p.nodes[m.body].text == "*dyn_import*" { return .None }
+    if m.mocked && index < vm.vitest_scopes.len() && vm.vitest_scopes[index] == 0 { return .None }
+    if index + 1 == p.modules.len() && !p.entry_path.is_empty() && m.path == p.entry_path { return .None }
+    for imp in m.imports {
+        if !reset_dependency(m, imp) { continue }
+        if vm.reset_collect_deps(p, imp.index, sync, mut seen, mut order) is .Some(reason) { return .Some(reason) }
+    }
+    order.push(index)
+    .None
+}
+
+priv fn Machine.reset_bind_host_import(mut vm: Machine, p: Program, imp: Binding, line: u64) -> Option<Value> fails { Issue } {
+    if node_module(imp.source) {
+        if imp.source == "node:test" && !vm.testing { fail Issue { line, message: "Run test imports in test mode" } }
+        if imp.name.is_empty() { return .None }
+        let .Some(api) = node_binding(imp.source, imp.name) else { fail Issue { line, message: "Unsupported host import" } }
+        let value = if !offline_module(imp.source).is_empty() { vm.offline_import(imp.source, imp.name, 0)? }
+            else if query_source(imp.source) && imp.name == "*" { vm.query_module(true, 0)? }
+            else if api.starts_with("node.process.") {
+                if vm.process.kind != Kind.Object { fail Issue { line, message: "process is unavailable" } }
+                if imp.name == "default" { vm.process.clone() } else { vm.member(vm.process, imp.name, 0)? }
+            } else { vm.require_builtin(api, 0)? }
+        return .Some(value)
+    }
+    if !vm.testing { fail Issue { line, message: "Run test imports with bloodtest --blood" } }
+    if imp.name.is_empty() { return .None }
+    let value = if imp.source == "mocha" { builtin(mocha_binding(imp.name)) }
+        else if imp.source == "ava" {
+            vm.ava.file = p.modules[p.modules.len() - 1].path.clone()
+            builtin(if imp.name == "default" { "ava.test" } else { "ava.complete" })
+        } else if imp.source == "bun:test" { bun_binding(imp.name) } else { builtin(imp.name) }
+    .Some(value)
+}
+
+// A namespace can be requested while wiring a cycle, before the final
+// export pass. All import paths must share that exact live object.
+priv fn Machine.reset_namespace(mut vm: Machine, p: Program, index: u64, scope: u64) -> Value fails { Issue } {
+    if vm.vitest_reset_modules.lookup(index) is .Some(entry) {
+        if entry.ns != 0 { return Value { kind: Kind.Namespace, index: entry.ns } }
+        let ns = vm.namespace(p.modules[index], scope)?
+        vm.vitest_reset_modules.insert(index, ResetModule { scope, ns: ns.index, state: entry.state })
+        return ns
+    }
+    vm.namespace(p.modules[index], scope)?
+}
+
+// A cycle member can finish its body before another member throws. Reject
+// exactly the static importers of the failed module, including those cycles.
+// Unvisited siblings must remain loadable on their first independent import.
+// Only drop those this load linked. An outer load still needs its own.
+priv fn Machine.reset_failed(mut vm: Machine, p: Program, order: Vec<u64>, fresh: Vec<u64>, failed: u64, reason: Value) {
+    let users = Map.new<u64, Vec<u64>>()
+    for idx in order {
+        let m = p.modules[idx]
+        for imp in m.imports {
+            if !reset_dependency(m, imp) { continue }
+            let parents = users.remove(imp.index) ?? []
+            parents.push(idx)
+            users.insert(imp.index, move parents)
+        }
+    }
+    let pending: Vec<u64> = [failed]
+    while !pending.is_empty() {
+        let idx = pending.pop() ?? break
+        let entry = vm.vitest_reset_modules.lookup(idx) ?? continue
+        // A nested require may already have failed the first module.
+        if entry.state == 3 && idx != failed { continue }
+        vm.heap[entry.ns].keys = [reason.clone()]
+        vm.vitest_reset_modules.insert(idx, ResetModule { scope: entry.scope, ns: entry.ns, state: 3 })
+        if users.remove(idx) is .Some(parents) {
+            for parent in parents { pending.push(parent) }
+        }
+    }
+    for idx in fresh {
+        if vm.vitest_reset_modules.lookup(idx) is .Some(entry) && entry.state == 0 {
+            let _ = vm.vitest_reset_modules.remove(idx)
+        }
+    }
+}
+
+fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.start_host_jobs()
+    if root_idx >= p.modules.len() { fail Issue { line, message: "Invalid module index" } }
+    if vm.vitest_reset_modules.lookup(root_idx) is .Some(existing) {
+        if existing.state == 2 {
+            if vm.heap[existing.ns].property("then").is_some() {
+                fail Issue { line, message: "Unsupported dynamic namespace" }
+            }
+            return vm.bun_promise(Value { kind: Kind.Namespace, index: existing.ns }, false, line)?
+        }
+        if existing.state == 3 && !vm.heap[existing.ns].keys.is_empty() {
+            return vm.bun_promise(vm.heap[existing.ns].keys[0].clone(), true, line)?
+        }
+        if existing.state == 1 {
+            fail vite_error("Failed or cyclic lazy module")
+        }
+    }
+    if vm.reset_load(p, root_idx, false, line)? is .Some(reason) { return vm.bun_promise(reason, true, line)? }
+    let ns = vm.reset_loaded(p, root_idx, line)?
+    if vm.heap[ns.index].property("then").is_some() {
+        fail Issue { line, message: "Unsupported dynamic namespace" }
+    }
+    vm.bun_promise(ns, false, line)?
+}
+
+// require(esm) shares instances and failures with import(), but returns the
+// namespace itself and leaves queued jobs alone.
+fn Machine.reset_require(mut vm: Machine, p: Program, index: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.vitest_reset_modules.lookup(index) is .Some(entry) {
+        if entry.state == 1 {
+            fail vm.node_error(line, "ERR_REQUIRE_CYCLE_MODULE", "Cannot require() ES module '${p.modules[index].path}' while evaluating it", "Error")?
+        }
+        if entry.state == 2 { return vm.reset_namespace(p, index, entry.scope)? }
+    }
+    if vm.reset_load(p, index, true, line)? is .Some(reason) {
+        fail Issue { line, message: reason.text.clone(), thrown: true, value: .Some(reason) }
+    }
+    vm.reset_loaded(p, index, line)?
+}
+
+priv fn Machine.reset_loaded(mut vm: Machine, p: Program, index: u64, line: u64) -> Value fails { Issue } {
+    let scope = if vm.vitest_reset_modules.lookup(index) is .Some(entry) { entry.scope }
+        else if index < vm.vitest_orig_scopes.len() { vm.vitest_orig_scopes[index] }
+        else { fail Issue { line, message: "Missing module scope" } }
+    vm.reset_namespace(p, index, scope)?
+}
+
+// Link and evaluate what the registry lacks. Returns the reason if the
+// module or one of its static dependencies failed.
+priv fn Machine.reset_load(mut vm: Machine, p: Program, root_idx: u64, sync: bool, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.escaped = true
+    let order: Vec<u64> = []
+    let seen = Set.new<u64>()
+    let prior_failure = vm.reset_collect_deps(p, root_idx, sync, mut seen, mut order)
+    if !order.is_empty() {
+        let global = 0u64
+        let paths = vm.testing && test_path_globals(p)
+        let computed = vm.vitest && p.computed_imports
+        let metadata = Map.new<str, Value>()
+        let fresh: Vec<u64> = []
+        for idx in order { if !vm.vitest_reset_modules.contains(idx) { fresh.push(idx) } }
+        for idx in fresh {
+            let m = p.modules[idx]
+            let parent = global
+            if paths && m.path_globals {
+                parent = vm.enter(global, 0)?
+                let dir = std.path.parent(m.path) ?? "."
+                vm.define(parent, "__filename", Slot { value: string(m.path) })?
+                vm.define(parent, "__dirname", Slot { value: string(dir) })?
+            }
+            if vm.testing && !vm.mocha.enabled { parent = vm.bun_environment(m, parent)? }
+            let local = vm.enter(parent, 0)?
+            if computed { vm.define(local, "*importer*", Slot { value: number(idx.to_f64()) })? }
+            if m.meta.used() {
+                let value = if metadata.get_cloned(m.path) is .Some(cached) { cached.clone() } else {
+                    let info = vm.module_meta(p, idx)?
+                    metadata.insert(m.path.clone(), info.clone())
+                    info
+                }
+                vm.define(local, module_meta_name(), Slot { value })?
+            }
+            vm.declare_block(p, m.body, local)?
+            vm.vitest_reset_modules.insert(idx, ResetModule { scope: local, ns: 0, state: 0 })
+        }
+        let cyclic = false
+        for idx in fresh {
+            let m = p.modules[idx]
+            let local = (vm.vitest_reset_modules.lookup(idx) ?? fail Issue { line, message: "Missing reset module scope" }).scope
+            for imp in m.imports {
+                let value = if imp.index == std.u64.MAX {
+                    let .Some(v) = vm.reset_bind_host_import(p, imp, line)? else { continue }
+                    v
+                } else {
+                    if imp.name.is_empty() { continue }
+                    let target_scope = if vm.vitest_reset_modules.lookup(imp.index) is .Some(entry) {
+                        if entry.state == 0 { cyclic = true }
+                        entry.scope
+                    } else if imp.index < vm.vitest_orig_scopes.len() {
+                        vm.vitest_orig_scopes[imp.index]
+                    } else {
+                        fail Issue { line, message: "Missing module scope for '${imp.source}'" }
+                    }
+                    if imp.name == "*" {
+                        vm.reset_namespace(p, imp.index, target_scope)?
+                    } else if p.modules[imp.index].exported(imp.name) is .Some(exported_name) {
+                        vm.module_link(target_scope, exported_name)?
+                    } else if p.modules[imp.index].mocked {
+                        let missing = Value { kind: Kind.Import, index: std.u64.MAX, scope: imp.index, text: "${p.modules[imp.index].path} does not export '${imp.name}'" }
+                        if imp.name == "default" && vm.local_slot(target_scope, "*fn") != std.u64.MAX {
+                            let existing_slot = vm.local_slot(target_scope, "*mockDefault")
+                            let slot_idx = if existing_slot != std.u64.MAX { existing_slot } else {
+                                vm.define(target_scope, "*mockDefault", Slot { value: missing })?
+                                vm.local_slot(target_scope, "*mockDefault")
+                            }
+                            Value { kind: Kind.Import, index: slot_idx, scope: target_scope, text: "default" }
+                        } else { missing }
+                    } else {
+                        fail Issue { line, message: "Missing export '${imp.name}'" }
+                    }
+                }
+                vm.define(local, imp.local, Slot { value })?
+            }
+        }
+        if cyclic { vm.finish_imports()? }
+        for idx in fresh {
+            let entry = vm.vitest_reset_modules.lookup(idx) ?? fail Issue { line, message: "Missing reset module entry" }
+            let _ = vm.reset_namespace(p, idx, entry.scope)?
+        }
+        // Even data-only modules outlive the function that called import().
+        vm.captured = vm.scopes.len()
+        vm.vitest_evaluating += 1
+        defer { vm.vitest_evaluating -= 1 }
+        if !sync { vm.bun_checkpoint(p, line)? }
+        let failed: Option<Value> = .None
+        let outcome = {
+            // Resetting the module registry leaves the caller's job queue
+            // and unhandled rejection tracking in place.
+            for idx in order {
+                let entry = vm.vitest_reset_modules.lookup(idx) ?? fail Issue { line, message: "Missing reset module entry" }
+                if entry.state == 2 { continue }
+                if entry.state == 1 { fail vite_error("Failed or cyclic lazy module") }
+                if entry.state == 3 {
+                    let reason = vm.heap[entry.ns].keys[0].clone()
+                    vm.reset_failed(p, order, fresh, idx, reason)
+                    failed = .Some(reason)
+                    break false
+                }
+                vm.vitest_reset_modules.insert(idx, ResetModule { scope: entry.scope, ns: entry.ns, state: 1 })
+                let step = try { vm.evaluate_module(p, idx, entry.scope)?; true } catch {
+                    Issue { thrown: true, value, message, .. } => {
+                        let reason = value ?? string(message)
+                        vm.reset_failed(p, order, fresh, idx, reason)
+                        failed = .Some(reason)
+                        false
+                    },
+                    _ => ?,
+                }
+                if !step { break false }
+                vm.vitest_reset_modules.insert(idx, ResetModule { scope: entry.scope, ns: entry.ns, state: 2 })
+            } else { true }
+        }
+        if !outcome { return .Some(failed ?? string("Module evaluation failed")) }
+    }
+    prior_failure
+}
+
+fn Machine.resolve_linked_import(mut vm: Machine, p: Program, scope: u64, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let at = scope
+    while at != std.u64.MAX && vm.local_slot(at, name) == std.u64.MAX {
+        at = vm.scopes[at].parent
+    }
+    let target_idx = std.u64.MAX
+    for i in 0..p.modules.len() {
+        if i >= vm.vitest_orig_scopes.len() || vm.vitest_orig_scopes[i] != at { continue }
+        for imp in p.modules[i].imports {
+            if imp.local == name && imp.index != std.u64.MAX {
+                target_idx = imp.index
+                break
+            }
+        }
+        if target_idx == std.u64.MAX {
+            for plan in p.modules[i].awaits {
+                if plan.local == name && plan.module != std.u64.MAX {
+                    target_idx = plan.module
+                    break
+                }
+            }
+        }
+        break
+    }
+    if target_idx != std.u64.MAX {
+        return vm.reset_dynamic_load(p, target_idx, line)?
+    }
+    let ns = vm.read(scope, name, line)?
+    if ns.kind != Kind.Namespace || vm.heap[ns.index].property("then").is_some() {
+        fail Issue { line, message: "Unsupported dynamic namespace" }
+    }
+    vm.bun_promise(ns, false, line)?
+}
+
 fn Machine.vitest_original(mut vm: Machine, p: Program, target: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let end = target.scope
     if end < p.modules.len() && p.nodes[p.modules[end].body].text == "*dyn_import*" {
         return vm.dynamic_load(p, p.modules[end].imports[1].index, target.index, line)?
+    }
+    if vm.vitest_reset_gen > 0 && end < p.modules.len() {
+        for imp in p.modules[end].imports {
+            if imp.local == "*original" && imp.index != std.u64.MAX {
+                return vm.reset_dynamic_load(p, imp.index, line)?
+            }
+        }
     }
     if vm.vitest_scopes[end - 1] != 0 {
         vm.escaped = true
@@ -902,7 +1246,7 @@ fn Machine.vitest_original(mut vm: Machine, p: Program, target: Value, line: u64
 
 fn Machine.vitest_spy_module(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let end = args[0].number.to_u64()
-    if vm.vitest_scopes[end - 1] != 0 {
+    if vm.vitest_reset_gen == 0 && vm.vitest_scopes[end - 1] != 0 {
         vm.vitest_evaluate(p, p.modules[end].vitest_start, end)?
     }
     let ns = args[1]
@@ -943,8 +1287,11 @@ fn Machine.vitest_factory(mut vm: Machine, p: Program, args: Vec<Value>, line: u
     vm.bun_drain(p, line)?
     vm.bun_check_rejections(line)?
     if vm.bun.outstanding > outstanding { fail Issue { line, message: "Unsettled promise in vi.mock factory" } }
-    if args.len() == 3 && vm.vitest_scopes[args[1].number.to_u64() - 1] != 0 {
-        fail Issue { line, message: "Conditional vi.mock original import is unsupported" }
+    if args.len() == 3 {
+        let original = args[1].number.to_u64() - 1
+        let loaded = if vm.vitest_reset_gen == 0 { vm.vitest_scopes[original] == 0 }
+            else { vm.vitest_reset_modules.lookup(original) is .Some(entry) && entry.state == 2 }
+        if !loaded { fail Issue { line, message: "Conditional vi.mock original import is unsupported" } }
     }
     if result.kind != Kind.Object || vm.heap[result.index].property("then").is_some() {
         fail Issue { line, message: "vi.mock factory must return an exports object" }

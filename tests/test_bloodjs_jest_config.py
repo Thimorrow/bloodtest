@@ -1,0 +1,184 @@
+"""Static Jest JSON configuration with the pure --blood runner."""
+import json
+import os
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("BLOODTEST_BIN") or ROOT / "bloodtest").resolve()
+MATCH = {"testMatch": ["**/*.test.js"]}
+
+
+class BloodjsJestConfig(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def write(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if isinstance(text, str) else json.dumps(text))
+
+    def command(self, *args, config="jest.config.json"):
+        return [str(BIN), "--blood", "--framework", "jest", "--config", config, "--json", *args]
+
+    def options(self):
+        # An empty PATH proves that no Node, Jest or Bun process can start.
+        return {"cwd": self.root, "env": {"PATH": "", "HOME": str(self.root)}, "text": True}
+
+    def run_jest(self, *args, status=0, config="jest.config.json"):
+        proc = subprocess.run(self.command(*args, config=config), capture_output=True, timeout=15, **self.options())
+        self.assertEqual(proc.returncode, status, proc)
+        return json.loads(proc.stdout)
+
+    def assert_counts(self, data, files, passed, failed):
+        self.assertEqual(data["engine"], "bloodjs", data)
+        self.assertEqual((data["files"], data["passed"], data["failed"]), (files, passed, failed), data)
+
+    def test_discovery_globals_and_mocks(self):
+        self.write("jest.config.json", {
+            "testEnvironment": "node",
+            "testMatch": ["<rootDir>/unit/**/*.{test,spec}.js", "<rootDir>/top.js"],
+        })
+        self.write("sum.js", "module.exports = (a, b) => a + b;")
+        self.write("unit/deep/sum.test.js", """
+            const sum = require('../../sum');
+            describe('sum', () => {
+                test('adds', () => {
+                    const seen = jest.fn();
+                    seen(sum(2, 3));
+                    expect(seen).toHaveBeenCalledWith(5);
+                });
+            });
+        """)
+        self.write("unit/import.spec.js", """
+            import { expect, test } from '@jest/globals';
+            test('imported API', () => expect(1).toBe(1));
+        """)
+        self.write("top.js", "test('top', () => expect(typeof document).toBe('undefined'));")
+        for skipped in ("other/a.test.js", "unit/helper.js", "unit/top.js", "unit/node_modules/x/a.test.js"):
+            self.write(skipped, "throw new Error('must not run');")
+        self.assert_counts(self.run_jest(), 3, 3, 0)
+
+    def test_vite_environment_stays_unavailable(self):
+        self.write("jest.config.json", MATCH)
+        self.write("vitest.config.js", "export default { test: { globals: true } };")
+        self.write("env.test.js", "test('env', () => expect(import.meta.env.MODE).toBe('test'));")
+
+        def run(*args, status):
+            proc = subprocess.run([str(BIN), "--blood", "--json", *args], capture_output=True, timeout=15, **self.options())
+            self.assertEqual(proc.returncode, status, proc)
+            return json.loads(proc.stdout)
+
+        # The same file works with Vitest, so only a leak could make Jest pass.
+        self.assert_counts(run("--config", "vitest.config.js", status=0), 1, 1, 0)
+        plain = run("--framework", "jest", "env.test.js", status=1)
+        configured = self.run_jest(status=1)
+        for data in (plain, configured):
+            self.assert_counts(data, 1, 0, 1)
+            self.assertIn("Unsupported import.meta.env", data["errors"][0])
+
+    def test_root_is_the_configuration_directory(self):
+        self.write("pkg/jest.config.json", MATCH)
+        self.write("pkg/a.test.js", "test('inside', () => {});")
+        self.write("outside.test.js", "throw new Error('must not run');")
+        self.assert_counts(self.run_jest(config="pkg/jest.config.json"), 1, 1, 0)
+
+    def test_failure_and_repair(self):
+        self.write("jest.config.json", MATCH)
+        self.write("value.js", "module.exports = 41;")
+        self.write("a.test.js", "test('value', () => expect(require('./value')).toBe(42));")
+        self.write("b.test.js", "test('other', () => {});")
+        data = self.run_jest(status=1)
+        self.assert_counts(data, 2, 1, 1)
+        self.assertIn("value", data["errors"][0])
+        self.write("value.js", "module.exports = 42;")
+        self.assert_counts(self.run_jest(), 2, 2, 0)
+
+    def test_filter_test_ids_and_selection(self):
+        self.write("jest.config.json", MATCH)
+        self.write("value.js", "module.exports = 1;")
+        self.write("a.test.js", "const v = require('./value'); test('one', () => expect(v).toBe(1)); test('two', () => {});")
+        self.write("b.test.js", "test('three', () => {});")
+        self.assertEqual(self.run_jest("-t", "one")["passed"], 1)
+        self.assertEqual(len(self.run_jest("--test-ids")["tests"]), 3)
+        self.assertEqual(self.run_jest("--related", "value.js")["passed"], 2)
+        cases = self.run_jest("--vitest-cases")
+        self.assertEqual(cases["summary"]["passed"], 3, cases)
+
+    def test_session_rereads_configuration(self):
+        self.write("jest.config.json", MATCH)
+        self.write("a.test.js", "test('a', () => {});")
+        self.write("b.check.js", "test('b', () => {});")
+        proc = subprocess.Popen(self.command("--stdin"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, **self.options())
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.kill)
+
+        def step():
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+            return json.loads(proc.stdout.readline())
+
+        self.assert_counts(step(), 1, 1, 0)
+        self.write("jest.config.json", {"testMatch": ["**/*.{test,check}.js"]})
+        self.assert_counts(step(), 2, 2, 0)
+        self.write("jest.config.json", {**MATCH, "bail": 1})
+        data = step()
+        self.assertEqual(data["failed"], 1, data)
+        self.assertIn("'bail'", data["errors"][0])
+        self.write("jest.config.json", MATCH)
+        self.assert_counts(step(), 1, 1, 0)
+        proc.stdin.close()
+        self.assertEqual(proc.wait(10), 0)
+
+    def test_rejects_everything_else(self):
+        self.write("a.test.js", "throw new Error('must not run');")
+        for config, message in [
+            ({**MATCH, "preset": "ts-jest"}, "'preset'"),
+            ({**MATCH, "transform": {}}, "'transform'"),
+            ({**MATCH, "setupFilesAfterEnv": ["./setup.js"]}, "'setupFilesAfterEnv'"),
+            ({**MATCH, "verbose": True}, "'verbose'"),
+            ({**MATCH, "testEnvironment": "jsdom"}, "testEnvironment"),
+            ({**MATCH, "testEnvironment": None}, "testEnvironment"),
+            ({"testEnvironment": "node"}, "explicit testMatch"),
+            ({"testMatch": []}, "testMatch"),
+            ({"testMatch": "**/*.test.js"}, "testMatch"),
+            ({"testMatch": [1]}, "testMatch"),
+            # Jest matches these against absolute paths, so they select nothing.
+            ({"testMatch": ["*.test.js"]}, "'*.test.js'"),
+            ({"testMatch": ["./*.test.js"]}, "'./*.test.js'"),
+            ({"testMatch": ["<rootDir>/../*.test.js"]}, "testMatch pattern"),
+            ({"testMatch": ["**/*.test.js", "!**/a.test.js"]}, "'!**/a.test.js'"),
+            ({"testMatch": ["**/__tests__/**/*.js"]}, "glob"),
+            ({"testMatch": ["**/?(*.)+(spec|test).js"]}, "glob"),
+            ('{"testMatch":["**/a.js"],"testMatch":["**/*.test.js"]}', "Duplicate key"),
+            ("[]", "Expected an object"),
+            ("{", "Invalid JSON"),
+            ("module.exports = {}", "Invalid JSON"),
+        ]:
+            with self.subTest(config=config):
+                self.write("jest.config.json", config)
+                data = self.run_jest(status=1)
+                self.assertEqual((data["passed"], data["failed"]), (0, 1), data)
+                self.assertTrue(data["errors"][0].startswith("Jest configuration: "), data)
+                self.assertIn(message, data["errors"][0])
+
+        self.write("jest.config.js", "module.exports = {};")
+        self.assertIn("static .json", self.run_jest(status=1, config="jest.config.js")["errors"][0])
+        self.assertIn("Cannot read", self.run_jest(status=1, config="missing.json")["errors"][0])
+        self.write("jest.config.json", {"testMatch": ["**/*.none.js"]})
+        self.assertEqual(self.run_jest(status=1)["passed"], 0)
+
+    def test_rejects_explicit_paths(self):
+        self.write("jest.config.json", MATCH)
+        self.write("a.test.js", "test('a', () => {});")
+        proc = subprocess.run(self.command("a.test.js"), capture_output=True, timeout=15, **self.options())
+        self.assertNotEqual(proc.returncode, 0, proc)
+        self.assertIn("accepts no paths", proc.stdout + proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

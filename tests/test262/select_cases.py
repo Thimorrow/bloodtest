@@ -25,6 +25,7 @@ AREAS = {
         Number/isNaN JSON/parse JSON/stringify Map/prototype/get Set/prototype/has""",
 }
 ROOT = Path(__file__).parent
+INCLUDES = ("compareArray.js", "isConstructor.js", "doneprintHandle.js", "asyncHelpers.js", "propertyHelper.js")
 
 
 def select(files):
@@ -62,15 +63,19 @@ def main(archive):
     if hashlib.sha256(archive.read_bytes()).hexdigest() != DIGEST:
         raise SystemExit("Unexpected Test262 archive SHA-256")
     files = {}
+    helpers = {"harness/" + name for name in INCLUDES}
     with tarfile.open(archive) as tar:
         for member in tar:
             path = member.name.removeprefix("test262-" + REVISION + "/")
             if member.isfile() and (path in ("LICENSE", "harness/sta.js", "harness/assert.js")
+                                    or path in helpers
                                     or (path.startswith("test/") and path.endswith(".js")
                                         and not path.endswith("_FIXTURE.js") and member.size <= 2048)):
                 files[path] = tar.extractfile(member).read()
     data = dict(revision=REVISION, harness=[files["harness/" + f + ".js"].decode()
-                                           for f in ("sta", "assert")], cases=select(files))
+                                           for f in ("sta", "assert")],
+                includes={name: files["harness/" + name].decode() for name in INCLUDES},
+                cases=select(files))
     (ROOT / "corpus.json").write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
     license_text = "\n".join(line.rstrip() for line in files["LICENSE"].decode().splitlines())
     (ROOT / "LICENSE").write_text(license_text + "\n", encoding="utf8")

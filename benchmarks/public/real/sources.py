@@ -30,17 +30,17 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def files(project):
+def files(project, build_root=BUILD):
     if project == JS:
-        base = BUILD / JS
+        base = build_root / JS
         return sorted(str(p.relative_to(base)) for p in (base / "src/data-structures").rglob("*.test.js"))
     return sorted(f"src/__tests__/{name}.test.ts" for name in ZOD)
 
 
-def verify(project):
-    archive = BUILD / (project + ".tar.gz")
+def verify(project, build_root=BUILD):
+    archive = build_root / (project + ".tar.gz")
     require(hashlib.sha256(archive.read_bytes()).hexdigest() == PINS[project][2], "archive digest")
-    directory = BUILD / project
+    directory = build_root / project
     expected = set()
     with tarfile.open(archive) as src:
         for member in src:

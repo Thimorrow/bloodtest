@@ -1,4 +1,5 @@
 """Verify reference failures, exit status, native watch recovery and repair."""
+import argparse
 import json
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ from edits import TARGETS
 from identity import load
 from verify_ids import check_ids
 from measure import receive, stop
-from sources import BUILD, JS, require, verify
+from sources import BUILD, JS, ROOT, require, verify
 
 CHANGES = {
     JS: ("src/data-structures/graph/Graph.js", "return this.vertices[vertexKey];",
@@ -36,15 +37,15 @@ def native(data, names, failures):
     require(not errors, errors)
 
 
-def control(project):
-    verify(project)
+def control(project, *, blood=False, build_root=BUILD):
+    verify(project, build_root)
     target = TARGETS[project]
-    names = load(project)[target]
+    names = load(project, build_root)[target]
     source, before, after, required = CHANGES[project]
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         cwd = base / project
-        original = BUILD / project
+        original = build_root / project
         shutil.copytree(original, cwd, ignore=shutil.ignore_patterns("node_modules"))
         (cwd / "node_modules").symlink_to(original / "node_modules", target_is_directory=True)
         path = cwd / source
@@ -53,22 +54,27 @@ def control(project):
         env = setup(base / "home")
 
         def args(name, watch=False):
+            if name == "bloodjs":
+                return [ROOT / "bloodtest", "--blood", "--json", "--test-ids", target]
             args = command(project, name, base, [target], watch)
             if name == "jsc" and not watch:
                 args.insert(1, "--test-ids")
             return args
 
-        watcher = subprocess.Popen(args("jsc", True), cwd=cwd, env=env, stdout=subprocess.PIPE,
-                                   start_new_session=True)
+        candidate = "bloodjs" if blood else "jsc"
+        watcher = None if blood else subprocess.Popen(
+            args("jsc", True), cwd=cwd, env=env, stdout=subprocess.PIPE, start_new_session=True)
         try:
             for stage in ("baseline", "failure", "repair"):
                 if stage != "baseline":
-                    time.sleep(0.35)
+                    if watcher:
+                        time.sleep(0.35)
                     path.write_bytes(body.replace(before.encode(), after.encode())
                                      if stage == "failure" else body)
-                watched = json.loads(receive("jsc", watcher.stdout))
+                if watcher:
+                    watched = json.loads(receive("jsc", watcher.stdout))
                 code = int(stage == "failure")
-                for runner in ("jest", "jsc"):
+                for runner in ("jest", candidate):
                     result = subprocess.run(args(runner), cwd=cwd, env=env, capture_output=True,
                                             timeout=90)
                     require(result.returncode == code, (runner, stage, result.stderr[-500:]))
@@ -84,18 +90,25 @@ def control(project):
                         require(required in failures if code else not failures, failures)
                     else:
                         report = json.loads(result.stdout)
-                        check_ids(cwd, {target: names}, report, [(target, t) for t in failures])
-                        native(report, names, failures)
-                        native(watched, names, failures)
-                print(json.dumps(dict(project=project, file=target, stage=stage,
+                        check_ids(cwd, {target: names}, report, [(target, t) for t in failures],
+                                  engine="bloodjs" if blood else "blood", returncode=result.returncode)
+                        if watcher:
+                            native(report, names, failures)
+                            native(watched, names, failures)
+                print(json.dumps(dict(project=project, file=target, stage=stage, runner=candidate,
                                       tests=len(names), failures=failures, exit=code)), flush=True)
         finally:
-            stop(watcher)
-            watcher.stdout.close()
+            if watcher:
+                stop(watcher)
+                watcher.stdout.close()
         require(path.read_bytes() == body, "repair incomplete")
-    verify(project)
+    verify(project, build_root)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--blood", action="store_true", help="compare fresh pure BloodJS runs with Jest")
+    parser.add_argument("--build-root", type=Path, default=BUILD)
+    options = parser.parse_args()
     for name in CHANGES:
-        control(name)
+        control(name, blood=options.blood, build_root=options.build_root.resolve())
