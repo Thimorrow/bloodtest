@@ -1,5 +1,10 @@
 namespace bloodjs
 
+fn promise_callback(name: str) -> bool {
+    name is "bun.fulfill" | "bun.reject" | "bun.resolveThenable" | "bun.rejectThenable" |
+        "promise.thunk" | "promise.thrower" | "promise.finallyFulfilled" | "promise.finallyRejected"
+}
+
 fn bun_promise_method(name: str) -> bool {
     name is "mockResolvedValue" | "mockResolvedValueOnce" | "mockRejectedValue" | "mockRejectedValueOnce"
 }
@@ -9,6 +14,7 @@ fn bun_promise_method(name: str) -> bool {
 // Walk the prototype chain so class instances (e.g. Drizzle query builders)
 // with a prototype .then method are recognized as thenables.
 fn Machine.may_be_thenable(vm: Machine, value: Value) -> bool {
+    if value.kind == Kind.Array && vm.changed_prototype(value, "then").is_some() { return true }
     if value.kind == Kind.Proxy { return vm.may_have_protocol(value, "then") }
     let cur = if value.kind == Kind.Function { vm.functions.lookup(value.number.to_u64()) ?? return false }
         else if value.kind == Kind.Error { vm.application_index(value) ?? return false }
@@ -42,15 +48,27 @@ priv fn Machine.bun_queue_thenable(mut vm: Machine, index: u64, value: Value, li
 // ECMAScript reads then synchronously, but invokes the captured function
 // in a job. Spend the resolver before reentrant getters can call it again.
 fn Machine.resolve_input(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.BunPromise {
+        return vm.promise_static(p, builtin("Promise"), "bun.Promise.resolve", [value.clone()], line)?
+    }
     if !vm.may_be_thenable(value) { return vm.bun_promise(value, false, line)? }
     let output = vm.bun_pending(line)?
     vm.settle_js(p, output.index, value, false, line)?
     output
 }
 
+// Only plain intrinsic promises can forward their payload without a user-visible
+// lookup of then or the species constructor.
+fn Machine.observable_promise(vm: Machine, value: Value) -> bool {
+    value.kind == Kind.BunPromise && (value.promise_instance() ||
+        vm.heap[value.index].property("then").is_some() || vm.heap[value.index].property("constructor").is_some() ||
+        vm.builtin_record("Promise.prototype").is_some() || vm.builtin_record("Promise").is_some())
+}
+
 fn Machine.settle_js(mut vm: Machine, p: Program, index: u64, value: Value, rejected: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.heap[index].items[0].kind != Kind.Pending || vm.heap[index].items[0].index != 0 { return }
-    if rejected || !vm.may_be_thenable(value) { return vm.bun_settle(p, index, value, rejected, line)? }
+    if rejected || (value.kind == Kind.BunPromise && index == value.index) ||
+        (value.kind != Kind.BunPromise && !vm.may_be_thenable(value)) { return vm.bun_settle(p, index, value, rejected, line)? }
     if !vm.gc_recent(index) { vm.escaped = true }
     vm.heap[index].items[0].index = index + 1
     let method = try { vm.read_member(p, value, "then", line)? } catch {
@@ -176,6 +194,7 @@ fn Machine.bun_settle(mut vm: Machine, p: Program, index: u64, value: Value, rej
             let error = vm.node_error(line, "", "Chaining cycle detected for promise")?
             return vm.bun_fulfill_direct(p, index, error.value ?? string(error.message), true, line)?
         }
+        if vm.observable_promise(value) { return vm.bun_queue_thenable(index, value, line)? }
         vm.heap[index].items[0].index = value.index + 1
         let job = Value { kind: Kind.Builtin, text: "promise.adopt", index, scope: value.index }
         let _ = vm.bun_timer("bun.queueMicrotask", [job], line)?
@@ -273,17 +292,32 @@ fn Machine.promise_helper(mut vm: Machine, p: Program, target: Value, args: Vec<
         vm.heap[target.index].items = [value, reject]
         return Value {}
     }
-    // A generic then can invoke either wrapper synchronously, repeatedly,
-    // or later. Each invocation needs its own original completion.
-    vm.start_host_jobs()
+    if target.text == "promise.thunk" { return vm.heap[target.index].items[0].clone() }
+    if target.text == "promise.thrower" {
+        let reason = vm.heap[target.index].items[0].clone()
+        fail Issue { line, message: vm.render(reason), thrown: true, value: .Some(reason) }
+    }
+    // A generic then can invoke either wrapper repeatedly. Capture each
+    // completion independently and invoke the cleanup promise's public then.
     let callback = vm.heap[target.index].items[0].clone()
+    let ctor = vm.heap[target.index].items[1].clone()
     let result = vm.call(p, callback, [], line)?
-    let done = vm.resolve_input(p, result, line)?
-    let source = vm.record(Kind.Object, Record { items: [value, boolean(true), boolean(target.text == "promise.finallyRejected")] }, line)?
-    let child = vm.bun_pending(line)?
-    let job = Value { kind: Kind.Builtin, text: "promise.cleanup", index: child.index, scope: source.index, number: done.index.to_f64() }
-    vm.bun_subscribe(p, done.index, move job, line)?
-    child
+    let done = vm.promise_static(p, ctor, "bun.Promise.resolve", [result], line)?
+    let state = vm.record(Kind.Object, Record { items: [value] }, line)?
+    let action = if target.text == "promise.finallyRejected" { "promise.thrower" } else { "promise.thunk" }
+    let then_fn = vm.read_member(p, done, "then", line)?
+    if !then_fn.host_callable() { fail vm.node_error(line, "", "Promise then is not callable")? }
+    vm.call(p, then_fn, [Value { kind: Kind.Builtin, text: action, index: state.index }], line, false, done)?
+}
+
+priv fn Machine.promise_species(mut vm: Machine, p: Program, base: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let owner = vm.read_member(p, base, "constructor", line)?
+    if owner.kind == Kind.Undefined { return builtin("Promise") }
+    if !owner.object_like() { fail vm.node_error(line, "", "Invalid promise constructor")? }
+    let ctor = vm.read_member(p, owner, byte_species_key(line)?, line)?
+    if ctor.nullish() { return builtin("Promise") }
+    if !vm.is_constructor(p, ctor, line)? { fail vm.node_error(line, "", "Invalid promise species")? }
+    ctor
 }
 
 fn Machine.generic_promise_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -294,13 +328,14 @@ fn Machine.generic_promise_method(mut vm: Machine, p: Program, base: Value, name
             else { base.display() }
         fail vm.node_error(line, "", "Method Promise.prototype.then called on incompatible receiver $label")?
     }
-    if !base.object_like() { fail vm.node_error(line, "", "Invalid Promise receiver")? }
+    if base.nullish() || (name == "finally" && !base.object_like()) { fail vm.node_error(line, "", "Invalid Promise receiver")? }
     let callback = args.get_cloned(0) ?? Value {}
     let ok = Value {}
     let bad = callback.clone()
     if name == "finally" {
+        let ctor = vm.promise_species(p, base, line)?
         if callback.host_callable() {
-            let state = vm.record(Kind.Object, Record { items: [callback] }, line)?
+            let state = vm.record(Kind.Object, Record { items: [callback, ctor] }, line)?
             ok = Value { kind: Kind.Builtin, text: "promise.finallyFulfilled", index: state.index }
             bad = Value { kind: Kind.Builtin, text: "promise.finallyRejected", index: state.index }
         } else { ok = callback.clone() }
@@ -326,27 +361,35 @@ fn Machine.bun_executor(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
     promise
 }
 
-fn Machine.bun_then(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.promise_then(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if base.kind != Kind.BunPromise { fail vm.node_error(line, "", "Invalid Promise receiver")? }
     let name = method["Promise.prototype.".len()..method.len()]
-    let cleanup = name == "finally"
-    if !cleanup && !(name is "then" | "catch") { fail Issue { line, message: "Unsupported promise method '$name'" } }
+    if name != "then" { return vm.generic_promise_method(p, base, name, args, line)? }
+    let ctor = vm.promise_species(p, base, line)?
+    if ctor.promise_base() { return vm.bun_then(p, base, method, args, line)? }
+    // A species constructor can return any object, so store its resolving
+    // functions and handlers separately from the returned value.
+    let cap = vm.new_capability(p, ctor, line)?
+    let state = vm.record(Kind.Object, Record { items: [cap.resolve, cap.reject] }, line)?
+    vm.subscribe_handlers(p, base, state.index, args, line, true)?
+    cap.promise
+}
+
+fn Machine.bun_then(mut vm: Machine, p: Program, base: Value, method: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let child = if base.text == "host.promise" { vm.host_pending(line)? } else { vm.bun_pending(line)? }
-    if base.scope != 0 {
-        let src = vm.heap[base.scope - 1]
-        let meta = vm.record(Kind.Object, Record { ordinary: true, prototype: src.prototype, keys: src.keys.clone() }, line)?
-        child.scope = meta.index + 1
-    }
-    let offset = if name == "catch" { 1u64 } else { 0u64 }
+    vm.subscribe_handlers(p, base, child.index, args, line)?
+    child
+}
+
+priv fn Machine.subscribe_handlers(mut vm: Machine, p: Program, base: Value, state: u64, args: Vec<Value>, line: u64, custom: bool = false) fails { Issue } {
     vm.charge(144, line)?
     for i in 0..2 {
-        let handler = if i >= offset && i - offset < args.len() { args[i - offset].clone() } else { Value {} }
+        let handler = args.get_cloned(i) ?? Value {}
         if !handler.host_callable() { handler = Value {} }
-        vm.heap[child.index].keys.push(handler)
+        vm.heap[state].keys.push(handler)
     }
-    let job = Value { kind: Kind.Builtin, text: if cleanup { "promise.finally" } else { "bun.react" }, scope: base.index, index: child.index, number: vm.async_context.to_f64() }
+    let job = Value { kind: Kind.Builtin, text: if custom { "promise.reactCapability" } else { "bun.react" }, scope: base.index, index: state, number: vm.async_context.to_f64() }
     vm.bun_subscribe(p, base.index, move job, line)?
-    child
 }
 
 fn Machine.bun_promise_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -360,32 +403,25 @@ fn Machine.bun_promise_call(mut vm: Machine, p: Program, target: Value, args: Ve
         let _ = vm.bun_timer("bun.setTimeout", [resolve, value], line)?
         return promise
     }
-    if target.text is "bun.react" | "promise.finally" {
-        let cleanup = target.text == "promise.finally"
+    if target.text is "bun.react" | "promise.reactCapability" {
         let rejected = vm.heap[target.scope].items[2].truth()
-        let payload = vm.heap[target.scope].items[0].clone()
-        let handler = vm.heap[target.index].keys[if rejected && !cleanup { 1u64 } else { 0u64 }].clone()
+        let result = vm.heap[target.scope].items[0].clone()
+        let handler = vm.heap[target.index].keys[if rejected { 1u64 } else { 0u64 }].clone()
         vm.heap[target.index].keys.clear()
-        if handler.kind == Kind.Undefined { vm.settle_js(p, target.index, payload, rejected, line)? }
-        else {
-            let params: Vec<Value> = if cleanup { [] } else { [payload] }
-            let result = try { vm.in_context(p, target.number.to_u64(), handler, params, line)? } catch {
+        if handler.kind != Kind.Undefined {
+            rejected = false
+            result = try { vm.in_context(p, target.number.to_u64(), handler, [result.clone()], line)? } catch {
                 Issue { thrown: true, value: reason, message, .. } => {
-                    vm.settle_js(p, target.index, reason ?? string(message), true, line)?
-                    return Value {}
+                    rejected = true
+                    reason ?? string(message)
                 },
                 _ => ?,
             }
-            if cleanup {
-                // Finally adopts the promise returned by the cleanup's then.
-                // A failed cleanup replaces the original completion.
-                let done = vm.resolve_input(p, result, line)?
-                result = vm.bun_pending(line)?
-                let job = Value { kind: Kind.Builtin, text: "promise.cleanup", index: result.index, scope: target.scope, number: done.index.to_f64() }
-                vm.bun_subscribe(p, done.index, move job, line)?
-            }
-            vm.settle_js(p, target.index, result, false, line)?
         }
+        if target.text == "promise.reactCapability" {
+            let finish = vm.heap[target.index].items[if rejected { 1u64 } else { 0u64 }].clone()
+            let _ = vm.call(p, finish, [result], line)?
+        } else { vm.settle_js(p, target.index, result, rejected, line)? }
     } else if target.text is "bun.resolveThenable" | "bun.rejectThenable" {
         if vm.heap[target.scope].items[0].truth() { return Value {} }
         vm.heap[target.scope].items[0] = boolean(true)

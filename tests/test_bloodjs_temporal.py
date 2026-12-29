@@ -171,3 +171,59 @@ class TemporalTests(unittest.TestCase):
           console.log(T.PlainDateTime.from("-271821-04-19T00:00:00.000000001").toString());
         """, "true true +03:00", "-271821-04-19 +275760-09-13", "RangeError RangeError",
                    "-271821-04-19T00:00:00.000000001")
+
+    def test_subclass_construction_and_intrinsic_results(self):
+        self.check("""
+          for (const [Base, args] of [
+            [T.PlainDate, [2024, 2, 29]], [T.PlainDateTime, [2024, 2, 29]],
+            [T.PlainMonthDay, [2, 29]], [T.PlainYearMonth, [2024, 2]],
+            [T.PlainTime, [12]], [T.Instant, [123n]], [T.Duration, [1]],
+            [T.ZonedDateTime, [123n, "UTC"]]
+          ]) {
+            class Derived extends Base {}
+            const value = new Derived(...args);
+            const copy = Derived.from(value);
+            if (Object.getPrototypeOf(Derived) !== Base ||
+                Object.getPrototypeOf(Derived.prototype) !== Base.prototype ||
+                Object.getPrototypeOf(value) !== Derived.prototype ||
+                !(value instanceof Base) || !(value instanceof Derived) ||
+                Object.getPrototypeOf(copy) !== Base.prototype ||
+                copy.toString() !== value.toString()) throw Error(Base.name);
+          }
+          class LeapDay extends T.PlainDate {
+            #day = this.day;
+            constructor(year) { super(year, 2, 29); }
+            describe() { return super.year + ":" + this.#day; }
+          }
+          class Special extends LeapDay {}
+          const day = new Special(2024);
+          console.log(day.describe(), day.constructor === Special);
+          Object.defineProperty(day, "constructor", {get() { throw Error("constructor read"); }});
+          const next = day.add({days: 1});
+          console.log(next.toString(), Object.getPrototypeOf(next) === T.PlainDate.prototype);
+          const year = Object.getOwnPropertyDescriptor(T.PlainDate.prototype, "year").get;
+          console.log(caught(() => new Special(2023)),
+                      caught(() => year.call(Object.create(Special.prototype))),
+                      caught(() => year.call(new Proxy(day, {}))),
+                      caught(() => T.PlainTime.prototype.toString.call(day)));
+        """, "2024:29 true", "2024-03-01 true", "RangeError TypeError TypeError TypeError")
+
+    def test_month_day_reference_year(self):
+        self.check("""
+          const md = T.PlainMonthDay.from("-999999-10-01");
+          console.log(md.toString(), md.equals("+999999-10-01"));
+          const leap = T.PlainMonthDay.from({year: -1000000, month: 2, day: 29});
+          console.log(leap.toString(), leap.with({year: 1000000000000005}).toString());
+          console.log(caught(() => leap.with({year: -999999}, {overflow: "reject"})),
+                      caught(() => T.PlainMonthDay.from("-999999-02-29")),
+                      caught(() => new T.PlainMonthDay(2, 29, "iso8601", -1000000)));
+        """, "10-01 true", "02-29 02-28", "RangeError RangeError RangeError")
+
+    def test_zone_annotation_validation(self):
+        self.check("""
+          const instant = new T.Instant(0n);
+          console.log(caught(() => instant.toZonedDateTimeISO("2000-01-01T00:00Z[Mars/Test]")),
+                      caught(() => T.PlainDate.from("2020-01-01[Zone/123]")),
+                      caught(() => T.PlainTime.from("12:00[Zone//Name]")));
+          console.log(T.PlainDate.from("2020-01-01[Zone/Name2]").day);
+        """, "RangeError RangeError RangeError", "1")

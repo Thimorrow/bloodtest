@@ -122,3 +122,92 @@ class GenericArrays(unittest.TestCase):
             return [mapped instanceof Result, mapped.total, mapped[0], 1 in mapped, mapped[2],
                     filtered instanceof Result, filtered.total, filtered[0], log];
         """)
+
+    def test_array_function_descriptors(self):
+        self.compare("""
+            function describe(fn) {
+                return ["name", "length"].map(key => {
+                    const d = Object.getOwnPropertyDescriptor(fn, key);
+                    return [d.value, d.writable, d.enumerable, d.configurable];
+                });
+            }
+            const getter = Object.getOwnPropertyDescriptor(Array, Symbol.species).get;
+            const receiver = {};
+            const methods = ["concat", "copyWithin", "entries", "fill", "flat", "join",
+                "keys", "pop", "push", "reverse", "shift", "slice", "sort", "splice",
+                "toLocaleString", "toReversed", "toSorted", "toSpliced", "toString",
+                "unshift", "values", "with"];
+            return [describe(getter), getter.call(receiver) === receiver,
+                    methods.map(key => describe(Array.prototype[key]))];
+        """)
+
+    def test_concat_species_and_spread_order(self):
+        self.compare("""
+            const log = [];
+            function Result(n) { log.push(n); }
+            const a = [1];
+            a.constructor = { get [Symbol.species]() { log.push("species"); return Result; } };
+            a[Symbol.isConcatSpreadable] = false;
+            const part = {
+                get [Symbol.isConcatSpreadable]() { log.push("spread"); return true; },
+                get length() { log.push("length"); return 3; },
+                get 0() { log.push("first"); this[2] = 9; return 7; }
+            };
+            const out = a.concat(part);
+            return [log, out instanceof Result, out.length, out[0] === a, out[1], 2 in out, out[3]];
+        """)
+
+    def test_splice_species_before_source_changes(self):
+        self.compare("""
+            const a = [1, , 3, 4];
+            function Result(n) { this.size = n; a[2] = 8; }
+            a.constructor = { [Symbol.species]: Result };
+            const out = a.splice(1, 2, 5);
+            return [out instanceof Result, out.size, out.length, 0 in out, out[1], a];
+        """)
+
+    def test_species_and_spread_errors_propagate(self):
+        self.compare("""
+            const log = [];
+            const a = [1, 2];
+            const marker = {};
+            const bad = { get [Symbol.isConcatSpreadable]() { throw marker; } };
+            try { a.concat(bad); } catch (e) { log.push(e === marker); }
+            a.constructor = { [Symbol.species]: () => ({}) };
+            try { a.splice(0, 1); } catch (e) { log.push(e instanceof TypeError); }
+            a.constructor = { [Symbol.species]: function () { return Object.freeze({}); } };
+            try { a.concat(3); } catch (e) { log.push(e instanceof TypeError); }
+            try { a.splice(0, 1); } catch (e) { log.push(e instanceof TypeError); }
+            return [log, a];
+        """)
+
+    def test_array_like_lengths_and_boxed_receivers(self):
+        self.compare("""
+            const bytes = new Uint8Array([5]);
+            Object.defineProperty(bytes, "length", {value: 3});
+            bytes[Symbol.isConcatSpreadable] = true;
+            const text = new String("a😀");
+            text[Symbol.isConcatSpreadable] = true;
+            const out = [].concat(bytes, text);
+            const huge = {length: Infinity};
+            Array.prototype.splice.call(huge);
+            let range = false;
+            try { Array.prototype.splice.call(huge, 0); }
+            catch (e) { range = e instanceof RangeError; }
+            return [out.length, out[0], 1 in out, out.slice(3).join(""), huge.length,
+                    range, Array.prototype.splice.call(false)];
+        """)
+
+    def test_locale_conversion_uses_live_elements(self):
+        self.compare("""
+            const log = [];
+            const a = [{toLocaleString(locale) {
+                log.push(locale);
+                a.length = 1;
+                return "first";
+            }}, 2, 3];
+            const text = a.toLocaleString("en");
+            try { Array.prototype.toLocaleString.call([{toLocaleString: 1}]); }
+            catch (e) { log.push(e instanceof TypeError); }
+            return [text, log];
+        """)

@@ -171,8 +171,12 @@ class AssignedFields(unittest.TestCase):
 
     def test_reserved_fields_do_not_bypass_settlement_or_error_diagnostics(self):
         self.suite("""
-            test("promise protocol",()=>{
-                try { Object.assign(Promise.resolve(1),{then(){return 2;}}); } catch {}
+            test("promise protocol", async () => {
+                const p = Promise.resolve(1);
+                const alias = Object.assign(p, {then() {return 2;}});
+                expect(alias).toBe(p);
+                expect(p.then()).toBe(2);
+                expect(await Promise.prototype.then.call(p, v => v)).toBe(1);
             });
             test("error message",()=>{
                 const error = new TypeError("first");
@@ -188,7 +192,7 @@ class AssignedFields(unittest.TestCase):
                 error.message = "replacement";
                 throw error;
             });
-        """, 1, ("Unsupported write to Promise.then", "TypeError: replacement"))
+        """, 2, ("TypeError: replacement",))
 
     def test_failure_and_repair(self):
         source = """

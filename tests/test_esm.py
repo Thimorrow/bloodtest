@@ -303,12 +303,32 @@ class Modules(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertEqual(self.bundle.read_text(encoding="utf-8"), "old")
 
+    def test_quoted_module_names_and_live_reexports(self):
+        self.write(
+            dep_mjs='let a = 7; export {a as "a", a as "not-an-id"}; export function inc() { a++; }',
+            middle_mjs='export {"not-an-id" as "☿"} from "./dep.mjs";',
+            entry_mjs=r"""
+                import {"a" as b, inc} from "./dep.mjs";
+                import {"☿" as x} from "./middle.mjs";
+                const a = 1;
+                export {a as "b", x as "punctuation;\""};
+                console.log(a, b, x);
+                inc();
+                console.log(b, x);
+            """,
+        )
+        self.output("1 7 7\n8 8\n")
+        if NODE:
+            result = self.cli(NODE, "--input-type=module", "-e",
+                              'import * as ns from "./out/bundle.mjs"; console.log(ns.b, ns[\'punctuation;"\']);')
+            self.assertEqual(result.stdout, "1 7 7\n8 8\n1 8\n")
+
     def test_unsupported_forms_fail_before_execution(self):
         self.write(dep_mjs="export const a = 1; export default 1;", dep_ts="export const a = 1;")
         for source, message in (
             ("import.meta.env;", "import.meta"),
-            ('import {"a" as b} from "./dep.mjs";', "String import"),
-            ('const a = 1; export {a as "b"};', "String import"),
+            ('import {"a"} from "./dep.mjs";', "Expected 'as'"),
+            ('const a = 1; export {"a" as b};', "Expected 'from'"),
             ("export default class { constructor() {} constructor() {} }", "duplicate class member"),
             ("export default function* 4() {}", "Expected '('"),
             ('import "package";', "unsupported import 'package'"),

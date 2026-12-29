@@ -253,7 +253,7 @@ class JSONAPI(unittest.TestCase):
             ('JSON.stringify({get x(){return new Uint8Array([3])}}, ["x"])', "Unsupported Uint8Array"),
             ('JSON.stringify({toJSON(){return new Uint8Array([1])}})', "Unsupported Uint8Array"),
             ('JSON.stringify(new Uint8Array([3]), ["0"])', "Unsupported Uint8Array"),
-            ('JSON.rawJSON("1")', "Unsupported builtin property 'rawJSON'"),
+            ('JSON.unknownMethod("1")', "Unsupported builtin property 'unknownMethod'"),
         ]:
             with self.subTest(expression=expression):
                 self.rejects(expression, message)

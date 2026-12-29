@@ -27,6 +27,144 @@ class PromisePrototypeLookupTest(unittest.TestCase):
         self.assertEqual(blood_proc.returncode, 0, blood_proc.stderr)
         self.assertEqual(blood_proc.stdout, node_proc.stdout)
 
+    def test_adoption_captures_then_and_spends_resolvers_before_get(self):
+        self.assert_matches_node("""
+            const input = Promise.resolve(0);
+            const { promise, resolve, reject } = Promise.withResolvers();
+            Object.defineProperty(input, "then", {
+                configurable: true,
+                get() {
+                    console.log("get", this === input);
+                    reject("reentrant");
+                    return function (ok, bad) {
+                        console.log("job", this === input, ok.name, bad.length);
+                        ok({ then(next) { next(42); } });
+                        bad("late");
+                        throw new Error("ignored");
+                    };
+                }
+            });
+            resolve(input);
+            Object.defineProperty(input, "then", {value: null});
+            console.log("sync", Promise.resolve(input) === input);
+            promise.then(console.log, console.log);
+            new Promise(ok => ok(input)).then(x => console.log(x === input));
+        """)
+
+    def test_catch_finally_and_combinators_observe_then(self):
+        self.assert_matches_node("""
+            const p = Promise.resolve(1);
+            const original = Promise.prototype.then;
+            p.then = function (ok, bad) {
+                console.log("own", this === p, typeof ok, typeof bad);
+                return original.call(this, ok, bad);
+            };
+            p.catch(() => 0);
+            Promise.all([p]).then(x => console.log(x[0]));
+            const cleanup = Promise.resolve(2);
+            cleanup.then = function (thunk) {
+                console.log("cleanup", arguments.length, thunk.length, thunk());
+                return original.call(this, thunk);
+            };
+            p.finally(() => cleanup).then(console.log);
+        """)
+
+    def test_prototype_override_and_poisoned_getter(self):
+        self.assert_matches_node("""
+            const original = Promise.prototype.then;
+            const input = Promise.resolve(5);
+            Promise.prototype.then = function (ok, bad) {
+                console.log("captured", this === input);
+                return original.call(this, ok, bad);
+            };
+            const adopted = new Promise(ok => ok(input));
+            Promise.prototype.then = original;
+            const reason = {};
+            Object.defineProperty(input, "then", { get() { throw reason; } });
+            new Promise(ok => ok(input)).catch(e => console.log(e === reason));
+            adopted.then(console.log);
+        """)
+
+    def test_species_reaction_uses_returned_capability(self):
+        self.assert_matches_node("""
+            const p = Promise.resolve(3);
+            const result = {};
+            function C(executor) {
+                executor(x => console.log("ok", x), e => console.log("bad", e));
+                return result;
+            }
+            p.constructor = { [Symbol.species]: C };
+            console.log(p.then(x => x + 1) === result);
+            p.then(() => { throw "failure"; });
+        """)
+
+    def test_late_constructor_change_rejects_adoption(self):
+        self.assert_matches_node("""
+            const p = new Promise(() => {});
+            const adopted = new Promise(ok => ok(p));
+            p.constructor = null;
+            adopted.catch(e => console.log(e instanceof TypeError));
+        """)
+        source = """
+            const p = new Promise(() => {});
+            p.constructor = null;
+            Promise.resolve(p);
+        """
+        for binary in (NODE, BLOODJS):
+            with self.subTest(binary=binary):
+                proc = run_js(binary, source)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("TypeError", proc.stderr)
+
+    def test_setter_deletion_and_proxy_receiver(self):
+        self.assert_matches_node("""
+            const p = Promise.resolve(1);
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                set(v) { console.log(this === p, v); }
+            });
+            p.then = 3;
+            delete p.then;
+            console.log(p.then === Promise.prototype.then);
+            const proxy = new Proxy(p, {});
+            Promise.prototype.then = function () { console.log(this === proxy); };
+            Promise.prototype.finally.call(proxy, null);
+        """)
+
+    def test_combinator_captures_inherited_then_on_result(self):
+        self.assert_matches_node("""
+            Array.prototype.then = function (ok) { ok(this.length + 1); };
+            const result = Promise.all([]);
+            delete Array.prototype.then;
+            result.then(console.log);
+        """)
+
+    def test_null_constructor_during_adoption(self):
+        source = """
+            const p = new Promise(() => {});
+            p.constructor = null;
+            const q = Promise.resolve(p);
+            console.log(p === q);
+        """
+        for binary in (NODE, BLOODJS):
+            with self.subTest(binary=binary):
+                proc = run_js(binary, source)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("TypeError", proc.stderr)
+        self.assert_matches_node(source + "q.catch(e => console.log(e.name));")
+
+    def test_unhandled_override_rejection_fails(self):
+        source = """
+            const p = Promise.resolve(1);
+            p.then = () => { throw new Error("adoption failed"); };
+            new Promise(ok => ok(p));
+        """
+        for binary in (NODE, BLOODJS):
+            with self.subTest(binary=binary):
+                proc = run_js(binary, source)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("adoption failed", proc.stderr)
+
     def test_data_property_and_optional_chaining(self):
         self.assert_matches_node("""
             Promise.prototype.x = 42;

@@ -66,7 +66,7 @@ fn Node.asynchronous(n: Node) -> bool { n.async_decl || n.op is "async_arrow" | 
 // An export names a module binding. A side effect import has empty names. The
 // name '*' imports the module namespace. Without a local it is a star export,
 // which the loader replaces with one re-export for each name it provides.
-struct Binding { source: str, index: u64, name: str, local: str, unused: bool = false, deferred: bool = false }
+struct Binding { source: str, index: u64, name: str, local: str, unused: bool = false, deferred: bool = false, source_phase: bool = false }
 struct Export { name: str, local: str, line: u64 = 0 }
 // Track only the fields needed by this module so URL-only bundles do not
 // gain Node imports. An alias or computed access needs all supported fields.
@@ -193,7 +193,7 @@ fn Parser.need(mut p: Parser, text: str) fails { Issue } {
     if !p.eat(text) { fail p.error("Expected '$text', got '${p.tokens[p.pos].text}'") }
 }
 // For punctuation that has no alternative in any JavaScript grammar.
-priv fn Parser.need_early(mut p: Parser, text: str) fails { Issue } {
+fn Parser.need_early(mut p: Parser, text: str) fails { Issue } {
     if !p.eat(text) { fail p.early("Expected '$text', got '${p.tokens[p.pos].text}'") }
 }
 priv fn reserved(name: str) -> bool {
@@ -381,11 +381,11 @@ fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: 
     if evaluates && p.strict { p.nodes[id].text = "strict" }
     id
 }
-fn Parser.end(mut p: Parser) fails { Issue } {
+fn Parser.end(mut p: Parser, module_declaration: bool = false) fails { Issue } {
     if p.eat(";") || p.at("}") || p.tokens[p.pos].kind == "eof" { return }
     if p.pos > 0 && p.line() > p.tokens[p.pos - 1].line { return }
     let message = "Expected end of statement near '${p.tokens[p.pos].text}'"
-    if p.tokens[p.pos].kind is "num" | "str" | "bool" | "null" { fail p.early(message) }
+    if module_declaration || (p.tokens[p.pos].kind is "num" | "str" | "bool" | "null") { fail p.early(message) }
     fail p.error(message)
 }
 
@@ -441,8 +441,9 @@ priv fn Parser.binding(mut p: Parser, unique: bool = true) -> u64 fails { Issue 
             break
         }
         let literal = !array && (p.tokens[p.pos].kind is "str" | "num" | "bigint")
-        let computed = !array && p.eat("[")
-        let expression = if computed {
+        let bigint_key = !array && p.tokens[p.pos].kind == "bigint"
+        let computed = bigint_key || (!array && p.eat("["))
+        let expression = if bigint_key { p.atom()? } else if computed {
             let id = p.expr(1)?
             p.need("]")?
             id
@@ -781,7 +782,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     if p.eat("new") {
         if p.eat(".") {
             if p.method.is_empty() { fail p.early("new.target requires a constructor") }
-            p.need("target")?
+            p.need_early("target")?
             return p.put("new_target", line)?
         }
         // Only a MetaProperty, never a bare ImportCall, can be a
@@ -789,9 +790,21 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
         if p.at("import") && (!p.meta_start() || p.tokens[p.pos + 2].text != "meta") {
             fail p.early("Invalid import constructor")
         }
-        let primary = p.at("(") || p.at("class") || p.at("this") || p.meta_start() || (p.at("super") && (p.tokens[p.pos + 1].text is "." | "["))
+        // A constructor target is a MemberExpression or another new
+        // expression. Parse just the atom here so its argument list remains
+        // attached to the right constructor, even for new new F()().
+        let primary = p.at("(") || p.at("[") || p.at("{") || p.at("class") || p.at("this") ||
+            p.at("function") || p.at("new") || p.at("true") || p.at("false") || p.at("null") ||
+            (p.tokens[p.pos].kind is "str" | "num" | "bigint" | "pattern") || p.meta_start() ||
+            (p.at("async") && p.tokens[p.pos + 1].text == "function" && p.tokens[p.pos + 1].line == p.line()) ||
+            (p.at("super") && (p.tokens[p.pos + 1].text is "." | "["))
         let name = if primary { "" } else { p.name()? }
-        let callee = if primary { p.atom()? } else { p.put("id", line, name)? }
+        let callee = if primary {
+            if p.depth >= 96 { fail p.error("Expression nesting limit reached") }
+            p.depth += 1
+            defer { p.depth -= 1 }
+            p.atom()?
+        } else { p.put("id", line, name)? }
         let custom = false
         let url = name is "URL" | "URLSearchParams"
         if !url && !(name is "Promise" | "Array" | "Error" | "Set" | "Map" | "Date" | "RegExp") {
@@ -897,9 +910,13 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
             } else { "" }
             let async_computed = !generator && accessor.is_empty() && p.at("async") && p.tokens[p.pos + 1].line == at && p.tokens[p.pos + 1].kind == "op" && p.tokens[p.pos + 1].text == "["
             if async_computed { p.pos += 1 }
-            if p.eat("[") {
-                let key = p.expr(1)?
-                p.need("]")?
+            let bigint_key = p.tokens[p.pos].kind == "bigint"
+            if bigint_key || p.eat("[") {
+                let key = if bigint_key { p.atom()? } else {
+                    let expression = p.expr(1)?
+                    p.need("]")?
+                    expression
+                }
                 let value = if generator { p.generator_method(at, "method", "", async_gen)? } else if async_computed || !accessor.is_empty() || p.at("(") {
                     if p.typed && p.at("<") {
                         p.type_parameters()?
@@ -966,7 +983,6 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
         if p.nodes[target].op == "chain" { target = p.nodes[target].children[0] }
         if p.nodes[target].op == "private_get" { fail p.early("Expected a property after delete, cannot delete a private field") }
         if p.strict && p.nodes[target].op == "id" { fail p.early("Delete of an unqualified identifier in strict mode") }
-        if !(p.nodes[target].op is "get" | "index" | "sequence" | "id") { fail p.error("Expected a property after delete") }
         return p.put("unary", line, "delete", [target])?
     }
     if p.eat("++") || p.eat("--") {
@@ -1188,8 +1204,9 @@ priv fn Parser.object_targets(mut p: Parser) -> u64 fails { Issue } {
         }
         let parts: Vec<u64> = []
         let key = p.tokens[p.pos].clone()
-        let computed = p.eat("[")
-        if computed {
+        let bigint_key = key.kind == "bigint"
+        let computed = bigint_key || p.eat("[")
+        if bigint_key { parts.push(p.atom()?) } else if computed {
             parts.push(p.expr(1)?)
             p.need("]")?
         } else {
@@ -1569,7 +1586,8 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
         if getter || setter || asynchronous { p.pos += 1 }
         let generator = p.eat("*")
         if generator && (getter || setter) { fail p.early("An accessor cannot be a generator") }
-        let computed = p.eat("[")
+        let bigint_key = p.tokens[p.pos].kind == "bigint"
+        let computed = bigint_key || p.eat("[")
         let op = if setter { if shared { "static_set" } else { "setter" } } else if shared { if getter { "static_get" } else { "static_method" } }
             else if getter { "getter" } else { "method" }
         let private_name = !computed && p.tokens[p.pos].kind == "private"
@@ -1578,6 +1596,9 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
             let name = p.tokens[p.pos].text.clone()
             p.pos += 1
             name
+        } else if bigint_key {
+            parts.push(p.atom()?)
+            ""
         } else if computed {
             parts.push(p.expr(1)?)
             p.need("]")?
@@ -2246,17 +2267,28 @@ priv fn Parser.specifier(mut p: Parser) -> str fails { Issue } {
     if p.tokens[p.pos].kind != "str" { fail p.error("Expected module specifier") }
     let source = p.tokens[p.pos].text.clone()
     p.pos += 1
-    if source.ends_with(".json") && p.eat("with") { p.json_attribute()? }
-    p.end()?
+    if p.eat("with") { p.import_attributes(source)? }
+    p.end(!p.typed)?
     source
 }
-// String names are representable only for erased specifiers. A local
-// import binding always goes through name(), even after a quoted name.
+// ModuleExportName strings must be well-formed UTF-16. The lexer
+// already combines paired escapes, leaving only isolated units encoded.
 priv fn Parser.module_name(mut p: Parser, erased: bool = false) -> str fails { Issue } {
     if p.tokens[p.pos].kind != "str" { return p.name(true)? }
-    if !erased { fail p.error("String import and export names are unsupported") }
+    let name = p.tokens[p.pos].text.clone()
+    if name.contains(UNIT_PREFIX) {
+        let at = 0u64
+        while at < name.len() {
+            let (c, width) = js_character(name, at)
+            if c >= 0xd800 && c <= 0xdfff { fail p.early("Invalid surrogate in module name") }
+            at += width
+        }
+    }
+    // The linker reserves these two spellings for import side effects and
+    // namespace bindings. Never conflate them with user-defined exports.
+    if !erased && (name.is_empty() || name == "*") { fail p.error("Unsupported empty or star module name") }
     p.pos += 1
-    p.tokens[p.pos - 1].text.clone()
+    name
 }
 // Consume an inline 'type' modifier in a named import or export list.
 priv fn Parser.erased_name(mut p: Parser, types_only: bool) -> bool fails { Issue } {
@@ -2276,6 +2308,17 @@ priv fn Parser.import_binding(mut p: Parser, name: str, local: str, erased: bool
 
 priv fn Parser.imports_from(mut p: Parser) fails { Issue } {
     if p.at("(") { fail p.error("Dynamic import is unsupported") }
+    // In 'import source from "x"', source remains a default binding.
+    // The source phase instead has a binding followed by its own from.
+    if p.at("source") && p.tokens[p.pos + 1].kind == "id" &&
+        p.tokens[p.pos + 2].kind == "id" && p.tokens[p.pos + 2].text == "from" {
+        p.pos += 1
+        let local = p.name()?
+        p.need_early("from")?
+        let source = p.specifier()?
+        p.imports.push(Binding { source, index: std.u64.MAX, local, name: "default", source_phase: true })
+        return
+    }
     if p.at("defer") && p.tokens[p.pos + 1].text == "*" {
         p.pos += 2
         p.need_early("as")?
@@ -2300,7 +2343,7 @@ priv fn Parser.imports_from(mut p: Parser) fails { Issue } {
             if named && types_only { fail p.error("A type import cannot mix default and named bindings") }
         }
         if named && p.eat("*") {
-            p.need("as")?
+            p.need_early("as")?
             let local = p.name()?
             p.import_binding("*", local, types_only)
         } else if named {
@@ -2314,21 +2357,21 @@ priv fn Parser.imports_from(mut p: Parser) fails { Issue } {
                 let erased = p.erased_name(types_only)?
                 let quoted = p.tokens[p.pos].kind == "str"
                 let name = p.module_name(erased)?
-                if !p.at("as") && (quoted || reserved(name)) { fail p.error("Expected 'as' after '$name'") }
+                if !p.at("as") && (quoted || reserved(name)) { fail p.early("Expected 'as' after '$name'") }
                 let local = if p.eat("as") { p.name()? } else { name.clone() }
                 p.import_binding(name, local, erased)
                 if p.eat("}") { break }
-                p.need(",")?
+                p.need_early(",")?
             }
         }
-        p.need("from")?
+        p.need_early("from")?
     }
     let source = p.specifier()?
     for i in start..p.imports.len() { p.imports[i].source = source.clone() }
 }
 
 priv fn Parser.publish(mut p: Parser, name: str, local: str, line: u64) fails { Issue } {
-    if !p.published.insert(name.clone()) { fail Issue { line, message: "Duplicate export '$name'" } }
+    if !p.published.insert(name.clone()) { fail Issue { line, syntax: true, message: "Duplicate export '$name'" } }
     p.exports.push(Export { name: name.clone(), local: local.clone(), line })
 }
 
@@ -2619,7 +2662,7 @@ priv fn Parser.export_list(mut p: Parser, publish: bool = true) fails { Issue } 
             local = "*$name"
             if !types_only { p.publish(name, local, line)? }
         }
-        p.need("from")?
+        p.need_early("from")?
         let source = p.specifier()?
         if !types_only { p.imports.push(Binding { source, index: std.u64.MAX, name: "*", local }) }
         return
@@ -2633,17 +2676,17 @@ priv fn Parser.export_list(mut p: Parser, publish: bool = true) fails { Issue } 
         let line = p.line()
         let erased = p.erased_name(types_only)?
         let quoted = p.tokens[p.pos].kind == "str"
-        let local = p.module_name(types_only)?
-        if erased && (quoted || reserved(local)) { needs_source = true }
+        let local = p.module_name(erased)?
+        if quoted || (erased && reserved(local)) { needs_source = true }
         let name = if p.eat("as") { p.module_name(erased)? } else { local.clone() }
         if erased { erased_exports.push((local, name)) }
         else { items.push(Export { name, local, line }) }
         if p.eat("}") { break }
-        p.need(",")?
+        p.need_early(",")?
     }
     if !p.eat("from") {
-        if needs_source { fail p.error("Expected 'from' after type re-export") }
-        p.end()?
+        if needs_source { fail p.early("Expected 'from' after type re-export or quoted module name") }
+        p.end(!p.typed)?
         // In a re-export with 'from', the names belong to another module.
         for entry in move erased_exports {
             let (local, name) = entry
@@ -2748,7 +2791,7 @@ priv fn Parser.export_default(mut p: Parser, mut body: Vec<u64>) fails { Issue }
     }
     p.publish("default", default_local(), line)?
     let value = p.expr(1)?
-    p.end()?
+    p.end(!p.typed)?
     body.push(p.put("const", line, default_local(), [value])?)
 }
 
@@ -2762,7 +2805,7 @@ priv fn Parser.link_exports(mut p: Parser, names: Set<str>, body: Vec<u64>) fail
                 let _ = p.type_exports.insert(item.name.clone())
                 continue
             }
-            fail Issue { line: item.line, message: "Exported name '${item.local}' is not declared" }
+            fail Issue { line: item.line, syntax: true, message: "Exported name '${item.local}' is not declared" }
         }
         kept.push(item.clone())
     }
@@ -2921,7 +2964,10 @@ priv fn Parser.body_item(mut p: Parser, mut body: Vec<u64>, exported: bool, var_
             if p.name()? != name { fail p.error("Expected implementation for '$name'") }
         }
     }
-    if exported && !p.at("function") { fail p.error("Expected a named export declaration") }
+    if exported && !p.at("function") {
+        if p.tokens[p.pos].escaped || p.tokens[p.pos].kind == "str" { fail p.early("Expected a named export declaration") }
+        fail p.error("Expected a named export declaration")
+    }
     let stmt = p.statement()?
     if mod_export {
         let name = p.nodes[stmt].text.clone()
@@ -3056,7 +3102,7 @@ fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
     p.link_jsx(mut body)?
     let names = Set.new<str>()
     for imp in p.imports {
-        if !imp.local.is_empty() && !names.insert(imp.local.clone()) { fail p.error("Duplicate import '${imp.local}'") }
+        if !imp.local.is_empty() && !names.insert(imp.local.clone()) { fail p.early("Duplicate import '${imp.local}'") }
     }
     if p.legacy_number_line != 0 && (!p.imports.is_empty() || !p.exports.is_empty() || p.meta.used() || p.empty_export()) {
         fail legacy_number_error(p.legacy_number_line)

@@ -27,6 +27,18 @@ class ByteParity(unittest.TestCase):
             with self.subTest(binary=binary):
                 self.assertEqual(self.execute(binary, source), expected)
 
+    def test_typed_copy_uses_internal_length_but_generic_slice_reads_length(self):
+        self.compare("""
+            let reads = 0;
+            const source = new Uint16Array([21, 22]);
+            Object.defineProperty(source, "length", {get() { reads++; return 1; }});
+            const copy = new Uint16Array(source);
+            const other = new Float32Array(2);
+            other.set(source);
+            console.log(copy.length, copy[1], other[1], reads);
+            console.log(Array.prototype.slice.call(source).length, reads);
+        """, "2 22 22 0\n1 1\n")
+
     def test_float16_rounding_and_endianness(self):
         self.compare("""
             const d = new DataView(new ArrayBuffer(4));

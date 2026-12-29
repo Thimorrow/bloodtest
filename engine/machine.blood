@@ -235,7 +235,16 @@ priv fn Machine.uninitialized(mut vm: Machine, name: str, line: u64) -> Issue {
 // A lexical read from JavaScript can throw into a surrounding catch.
 @inline(always)
 fn Machine.read_lexical(mut vm: Machine, i: u64, name: str, line: u64) -> Value fails { Issue } {
-    if i != std.u64.MAX && vm.locals[i].slot.value.kind == Kind.Pending { fail vm.uninitialized(name, line) }
+    if i != std.u64.MAX {
+        let value = vm.locals[i].slot.value
+        if value.kind == Kind.Pending { fail vm.uninitialized(name, line) }
+        // A linked import is initialized, but its target may still be in the TDZ.
+        if value.kind == Kind.Import && value.index != std.u64.MAX {
+            let target = settled(vm.locals, value)
+            if target.kind == Kind.Pending { fail vm.uninitialized(value.text, line) }
+            if target.kind != Kind.Import { return target }
+        }
+    }
     vm.read_slot(i, name, line)?
 }
 
@@ -314,8 +323,10 @@ fn Machine.declare_block(mut vm: Machine, p: Program, id: u64, scope: u64, scrip
         if n.op is "fn" | "generator_decl" | "let" | "const" | "var" {
             if vm.local_slot(scope, n.text) != std.u64.MAX { fail Issue { line: n.line, message: "Duplicate declaration '${n.text}'" } }
             // A var binding is already writable and undefined on entry.
-            let v = if n.op is "fn" | "generator_decl" { vm.function_value(i, scope) }
-                else if n.op == "var" { Value {} } else { Value { kind: Kind.Pending } }
+            let v = if n.op is "fn" | "generator_decl" {
+                if n.text == default_local() { vm.named_function(i, scope, "default", n.line)? }
+                else { vm.function_value(i, scope) }
+            } else if n.op == "var" { Value {} } else { Value { kind: Kind.Pending } }
             // A classic script's var declarations share storage with the
             // object environment seen by with (globalThis). Lexicals do not.
             if script && n.op == "var" {
@@ -1051,16 +1062,20 @@ priv fn Machine.unary_expression(mut vm: Machine, p: Program, n: Node, scope: u6
     if n.text == "delete" {
         let member = p.nodes[n.children[0]]
         if member.op is "get" | "index" {
+            let object = p.nodes[member.children[0]]
+            if object.op == "id" && object.text == "*super*" {
+                // A super reference first resolves this and evaluates the
+                // computed key. Delete throws before ToPropertyKey.
+                let _ = vm.this_binding(scope, line)?
+                if member.op == "index" { let _ = vm.eval_node(p, member.children[1], scope)? }
+                fail vm.node_error(line, "", "Cannot delete a super property", "ReferenceError")?
+            }
             let base = vm.eval_node(p, member.children[0], scope)?
             if member.skip_delete(base) { return boolean(true) }
             let key = if member.op == "index" { vm.eval_node(p, member.children[1], scope)? } else { Value {} }
             return vm.delete_member(p, member, base, key, line, scope)?
         }
-        if member.op == "sequence" {
-            let _ = vm.eval_node(p, n.children[0], scope)?
-            return boolean(true)
-        }
-        if p.nodes[n.children[0]].op == "id" {
+        if member.op == "id" {
             let name = p.nodes[n.children[0]].text
             if vm.with_receiver(p, scope, name, line)? is .Some(base) {
                 return vm.proxy_operation(p, "deleteProperty", base, name, Value {}, base, line)?
@@ -1070,9 +1085,9 @@ priv fn Machine.unary_expression(mut vm: Machine, p: Program, n: Node, scope: u6
             if slot != std.u64.MAX && slot != vm.local_slot(0, name) { return boolean(false) }
             return boolean(vm.delete_global(name, line)?)
         }
-        let target = vm.reference(p, n.children[0], scope)?
-        if vm.node_vm.active && target.receiver.is_none() { return vm.vm_delete(p, scope, target.name, line)? }
-        return vm.delete_ref(p, target, line)?
+        // A non-reference operand is still evaluated for side effects.
+        let _ = vm.eval_node(p, n.children[0], scope)?
+        return boolean(true)
     }
     if n.text == "await" { return vm.await_expression(p, n, scope, line)? }
     let receiver: Option<Value> = .None
@@ -1132,6 +1147,7 @@ priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, 
     }
     if n.op == "bool" { return boolean(n.text == "true") }
     if n.op == "bigint" {
+        if n.text.len() > 2 && n.text.byte(0) == '0' { return vm.decimal_integer(string(n.text), line)? }
         vm.charge(n.text.len(), line)?
         return Value { kind: Kind.BigInt, text: n.text.clone() }
     }
@@ -1334,6 +1350,7 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
         encoder.text = "TextEncoder"
         return encoder
     }
+    if target.text == "RegExp" { return vm.regexp_constructor(p, args, true, line)? }
     if target.text == "Object" { return vm.object_construct(p, args, line)? }
     if target.text == "Date" { return vm.new_date(vm.date_arguments(p, args, line)?, line)? }
     if target.text is "Number" | "String" | "Boolean" {
@@ -1361,9 +1378,8 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     if target.text is "Map" | "Set" | "WeakMap" | "WeakSet" {
         return vm.new_collection_with(p, target.text, args, line)?
     }
-    let created = vm.construct(target, args, line)?
-    if target.error_base() && created.kind == Kind.Error { vm.capture_error_stack(created, line)? }
-    created
+    if target.error_base() { return vm.new_error_value(p, target, args, line)? }
+    vm.construct(target, args, line)?
 }
 
 // Keep method dispatch off the recursive expression frame. Even a getter
@@ -1539,7 +1555,7 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
         return vm.proxy_own_method(p, receiver, target.text, args, line)?
     }
     if target.kind == Kind.Builtin && target.text.starts_with("Promise.prototype.") {
-        return vm.bun_then(p, receiver, target.text, args, line)?
+        return vm.promise_then(p, receiver, target.text, args, line)?
     }
     if target.kind == Kind.Builtin && target.text.starts_with("Temporal.") {
         return vm.temporal_call(p, target.text, receiver, args, line)?
