@@ -69,7 +69,6 @@ fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line
         return vm.new_bytes(constructor.text, args, line)?
     }
     if constructor.kind == Kind.Builtin && constructor.text == "RegExp" { return vm.new_pattern(args, true, line)? }
-    if constructor.kind == Kind.Builtin && constructor.text == "Intl.NumberFormat" { return vm.new_number_format(args, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "Intl.Collator" { return vm.new_collator(args, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "node.url.Url" { return vm.legacy_url_new(line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "URL" { return vm.url_parse("URL", args, line)? }
@@ -135,6 +134,93 @@ priv fn js_trim(text: str, trim_left: bool, trim_right: bool) -> str {
         }
     }
     text[start..end].clone()
+}
+
+// Protocol methods observe the original receiver before ToString.
+fn Machine.string_dispatch(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "split" && !args.is_empty() && (args[0].kind is .Object | .Proxy | .Array) {
+        return vm.split_object(p, receiver, args, line)?
+    }
+    if !args.is_empty() && ((name == "split" && args[0].kind == Kind.Pattern) ||
+        ((name is "match" | "search" | "matchAll" | "replace" | "replaceAll") && (args[0].kind is .Pattern | .Object | .Proxy | .Array | .Function))) {
+        let re = args[0]
+        if (name is "matchAll" | "replaceAll") && protocol_symbol("match") is .Some(match_symbol) {
+            let marker = vm.read_member(p, re, match_symbol.property_key(line)?, line)?
+            if marker.truth() || (marker.kind == Kind.Undefined && re.kind == Kind.Pattern) {
+                let flags = vm.read_member(p, re, "flags", line)?
+                if flags.nullish() || !vm.regexp_text(p, flags, line)?.contains("g") {
+                    fail vm.node_error(line, "", "$name requires a global RegExp")?
+                }
+            }
+        }
+        let op = if name == "replaceAll" { "replace" } else { name.clone() }
+        if protocol_symbol(op) is .Some(symbol) {
+            let method = vm.read_member(p, re, symbol.property_key(line)?, line)?
+            if !method.nullish() {
+                if !method.host_callable() { fail vm.node_error(line, "", "Symbol.$op must be callable")? }
+                let values: Vec<Value> = [receiver.clone()]
+                if op is "replace" | "split" { values.push(offline_arg(args, 1)) }
+                return vm.call(p, method, values, line, false, re)?
+            }
+        }
+    }
+    let base = vm.string_operand(p, receiver, line)?
+    if name == "concat" {
+        let parts: Vec<Value> = []
+        for arg in args { parts.push(vm.string_operand(p, arg, line)?) }
+        return vm.string_method(base.text, name, parts, line)?
+    }
+    if name is "replace" | "replaceAll" {
+        // A custom @@replace gets the original arguments above.
+        // Otherwise coerce search before replacement, even on a miss.
+        let search = offline_arg(args, 0)
+        let replacement = offline_arg(args, 1)
+        let needle = if search.kind == Kind.String { search } else { string(vm.regexp_text(p, search, line)?) }
+        if replacement.callable() || (replacement.kind == Kind.Builtin && !host_object(replacement.text)) {
+            if name == "replace" { return vm.replace_callback(p, base, needle, replacement, line)? }
+            return vm.replace_all_callback(p, base, needle, replacement, line)?
+        }
+        let text = if replacement.kind == Kind.String { replacement } else { string(vm.regexp_text(p, replacement, line)?) }
+        return vm.string_method(base.text, name, [needle, text], line)?
+    }
+    if name is "includes" | "startsWith" | "endsWith" {
+        return vm.string_search(p, base.text, name, args, line)?
+    }
+    if name is "indexOf" | "lastIndexOf" {
+        let needle = vm.string_operand(p, offline_arg(args, 0), line)?
+        let pos = vm.string_position(p, offline_arg(args, 1), line)?
+        return vm.string_method(base.text, name, [needle, pos], line)?
+    }
+    if name is "slice" | "substring" | "substr" | "charAt" | "charCodeAt" | "codePointAt" | "at" | "repeat" {
+        let bounds: Vec<Value> = []
+        if !args.is_empty() { bounds.push(vm.string_position(p, args[0], line)?) }
+        if args.len() > 1 && (name is "slice" | "substring" | "substr") {
+            bounds.push(vm.string_position(p, args[1], line)?)
+        }
+        if name != "repeat" && name != "substr" && vm.utf16_has_unit_prefix(base.text) {
+            return vm.unit_method(base.text, name, bounds, line)?
+        }
+        return vm.string_method(base.text, name, bounds, line)?
+    }
+    if (name is "match" | "search" | "matchAll") && !args.is_empty() && args[0].kind != Kind.Undefined {
+        return vm.string_method(base.text, name, [vm.string_operand(p, args[0], line)?], line)?
+    }
+    if name == "normalize" { return vm.normalize_text(p, base.text, args, line)? }
+    if vm.string_html(p, base.text, name, args, line)? is .Some(html) { return html }
+    return vm.string_method(base.text, name, args, line)?
+}
+
+priv fn Machine.string_position(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind is .Number | .Undefined { return value.clone() }
+    number(vm.typed_number(vm.numeric_primitive(p, value, line)?, line)?)
+}
+
+fn Machine.string_operand(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.String { return value.clone() }
+    if value.kind == Kind.Builtin && value.text == "String.prototype" { return string("") }
+    let primitive = if value.coercible() { vm.to_primitive_default(p, value, line, "string")? } else { value.clone() }
+    if primitive.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+    vm.string_value(p, primitive, line)?
 }
 
 priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
@@ -235,6 +321,9 @@ fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, s
     if base.kind == Kind.Iterator && !base.async_generator() && !base.generator_iterator() && (name != "next" || base.text == "wrapped") {
         return vm.read_member(p, base, name, line)?
     }
+    if base.kind == Kind.DataView && (vm.views[base.index].fields != 0 || data_view_kind(name).is_none()) {
+        return vm.read_member(p, base, name, line)?
+    }
     if base.kind == Kind.DataView || base.is_buffer() || base.generator_iterator() || (base.kind is .Url | .Params) ||
         (!computed && ((base.kind == Kind.Object && (base.text is "node.hash" | "node.keyObject" | "node.sign" | "node.verify" | "node.x509" | "node.storage")) ||
             (base.kind is .Array | .String | .Map | .Set | .Iterator | .Date))) {
@@ -273,71 +362,7 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
                 return vm.call(p, target, args, line, false, base)?
             }
             if name == "valueOf" { return base.clone() }
-            if !args.is_empty() && ((name == "split" && args[0].kind == Kind.Pattern) ||
-                ((name is "match" | "search" | "matchAll" | "replace" | "replaceAll") && (args[0].kind is .Pattern | .Object | .Proxy))) {
-                let re = args[0]
-                if (name is "matchAll" | "replaceAll") && protocol_symbol("match") is .Some(match_symbol) {
-                    let marker = vm.read_member(p, re, match_symbol.property_key(line)?, line)?
-                    if marker.truth() || (marker.kind == Kind.Undefined && re.kind == Kind.Pattern) {
-                        let flags = vm.read_member(p, re, "flags", line)?
-                        if flags.nullish() || !vm.regexp_text(p, flags, line)?.contains("g") {
-                            fail vm.node_error(line, "", "$name requires a global RegExp")?
-                        }
-                    }
-                }
-                let op = if name == "replaceAll" { "replace" } else { name.clone() }
-                if protocol_symbol(op) is .Some(symbol) {
-                    let method = vm.read_member(p, re, symbol.property_key(line)?, line)?
-                    if !method.nullish() {
-                        if !method.host_callable() { fail vm.node_error(line, "", "Symbol.$op must be callable")? }
-                        let values: Vec<Value> = [base.clone()]
-                        if op is "replace" | "split" { values.push(offline_arg(args, 1)) }
-                        return vm.call(p, method, values, line, false, re)?
-                    }
-                }
-            }
-            if name == "concat" && (for arg in args { if arg.boxed() { break true } } else { false }) {
-                let parts: Vec<Value> = []
-                for arg in args { parts.push(if arg.boxed() { string(vm.to_primitive_default(p, arg, line, "string")?.display()) } else { arg.clone() }) }
-                return vm.string_method(base.text, name, parts, line)?
-            }
-            if name is "replace" | "replaceAll" {
-                // A custom @@replace gets the original arguments above.
-                // Otherwise coerce search before replacement, even on a miss.
-                let search = offline_arg(args, 0)
-                let replacement = offline_arg(args, 1)
-                let needle = if search.kind == Kind.String { search } else { string(vm.regexp_text(p, search, line)?) }
-                if replacement.callable() || (replacement.kind == Kind.Builtin && !host_object(replacement.text)) {
-                    if name == "replace" { return vm.replace_callback(p, base, needle, replacement, line)? }
-                    return vm.replace_all_callback(p, base, needle, replacement, line)?
-                }
-                let text = if replacement.kind == Kind.String { replacement } else { string(vm.regexp_text(p, replacement, line)?) }
-                return vm.string_method(base.text, name, [needle, text], line)?
-            }
-            if name == "slice" && args.len() <= 2 &&
-                (for arg in args { if arg.kind == Kind.Object { break true } } else { false }) {
-                let bounds = args.clone()
-                for value in mut bounds {
-                    if value.kind == Kind.Object {
-                        let method = vm.read_member(p, value, "valueOf", line)?
-                        if !method.callable() { fail Issue { line, message: "Unsupported object slice bound" } }
-                        let primitive = vm.call(p, method, [], line, false, value)?
-                        value = number(vm.array_number(primitive, line)?)
-                    } else if !(value.kind is .Number | .Undefined) {
-                        fail Issue { line, message: "Expected a number argument for 'slice'" }
-                    }
-                }
-                return vm.string_method(base.text, name, bounds, line)?
-            }
-            if name is "includes" | "startsWith" | "endsWith" {
-                return vm.string_search(p, base.text, name, args, line)?
-            }
-            if name == "split" && !args.is_empty() && (args[0].kind is .Object | .Proxy | .Array) {
-                return vm.split_object(p, base, args, line)?
-            }
-            if name == "normalize" { return vm.normalize_text(p, base.text, args, line)? }
-            if vm.string_html(p, base.text, name, args, line)? is .Some(html) { return html }
-            return vm.string_method(base.text, name, args, line)?
+            return vm.string_dispatch(p, base, name, args, line)?
         },
         .Array => {
             if base.text == "template" && (name is "sort" | "push" | "pop" | "shift" | "unshift" | "splice" | "fill" | "reverse") {

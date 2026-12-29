@@ -172,18 +172,101 @@ priv fn Machine.number_to_radix(mut vm: Machine, x: f64, radix: u64, line: u64) 
     out
 }
 
-fn Machine.number_method(mut vm: Machine, x: f64, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+// Return the significant digits and the position of the decimal point.
+// For negative binary exponents, m / 2^k = (m * 5^k) / 10^k. Keep the
+// exact digits until rounding, including for subnormals (k <= 1074).
+priv fn Machine.decimal_method_digits(mut vm: Machine, x: f64, shortest: bool, line: u64) -> (str, i64) fails { Issue } {
+    if x == 0.0 { return ("0", 1) }
+    if shortest {
+        let raw = number_text(x)
+        let end = raw.find("e") ?? raw.len()
+        let power = 0i64
+        if end < raw.len() {
+            let start = if raw.matches_at(end + 1, "+") { end + 2 } else { end + 1 }
+            power = std.num.parse_i64(raw[start..raw.len()]) ?? fail Issue { line, message: "Invalid number exponent" }
+        }
+        let base = raw[0..end].clone()
+        let digits = base.replace(".", "")
+        let first = 0u64
+        let last = digits.len()
+        while digits.byte(first) == '0' { first += 1 }
+        while digits.byte(last - 1) == '0' { last -= 1 }
+        return (digits[first..last].clone(), (base.find(".") ?? base.len()).to_i64() + power - first.to_i64())
+    }
+    let bits = x.to_bits()
+    let exp = bits >> 52
+    let mantissa = bits & 0xfffffffffffff
+    if exp != 0 { mantissa |= 1u64 << 52 }
+    let shift = if exp == 0 { -1074i64 } else { exp.to_i64() - 1075 }
+    while shift < 0 && (mantissa & 1) == 0 { mantissa >>= 1; shift += 1 }
+    let scale = if shift < 0 { (-shift).to_u64() } else { 0u64 }
+    let width = 53 + scale * 3 + (shift + scale.to_i64()).to_u64()
+    let limbs = (width + 63) / 64
+    vm.spend_steps(limbs * (width / 3 + 1 + limbs), line)?
+    vm.charge(64 + limbs * 32 + width, line)?
+    let m = bigint_from_int_f64(mantissa.to_f64())
+    let digits = if shift >= 0 { m.shl(shift.to_u64()).to_str() }
+        else { m.mul(bigint_from_int_f64(5.0).pow(scale.to_u32())).to_str() }
+    (digits.clone(), digits.len().to_i64() - scale.to_i64())
+}
+
+priv fn Machine.format_number_method(mut vm: Machine, x: f64, name: str, count: u64, absent: bool, line: u64) -> str fails { Issue } {
+    let shortest = name == "toExponential" && absent
+    vm.charge(128 + count * 4, line)?
+    let (digits, point) = vm.decimal_method_digits(x.abs(), shortest, line)?
+    let sign = if x < 0.0 { "-" } else { "" }
+    if name == "toFixed" && point <= 0 {
+        let zeros = std.text.repeat("0", (1 - point).to_u64())
+        digits = "$zeros$digits"
+        point = 1
+    }
+    let cut = if shortest { digits.len() } else if name == "toFixed" { point.to_u64() + count }
+        else if name == "toPrecision" { count } else { count + 1 }
+    if cut < digits.len() && digits.byte(cut) >= '5' {
+        let i = cut
+        while i > 0 && digits.byte(i - 1) == '9' { i -= 1 }
+        if i == 0 {
+            digits = "1"
+            point += 1
+            if name == "toFixed" { cut += 1 }
+        } else {
+            let prefix = digits[0..i - 1].clone()
+            prefix.push_char(std.text.Char(digits.byte(i - 1).to_u32() + 1))
+            digits = prefix
+        }
+    }
+    if digits.len() > cut { digits = digits[0..cut].clone() }
+    if digits.len() < cut { digits.push(std.text.repeat("0", cut - digits.len())) }
+    let suffix = ""
+    if name == "toExponential" || (name == "toPrecision" && (point < -5 || point > cut.to_i64())) {
+        suffix = if point > 0 { "e+${point - 1}" } else { "e${point - 1}" }
+        point = 1
+    }
+    if point <= 0 { return "${sign}0.${std.text.repeat("0", (-point).to_u64())}$digits" }
+    let split = point.to_u64()
+    if split == cut { return "$sign$digits$suffix" }
+    "$sign${digits[0..split]}.${digits[split..cut]}$suffix"
+}
+
+fn Machine.number_method(mut vm: Machine, p: Program, x: f64, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let absent = args.is_empty() || args[0].kind == Kind.Undefined
-    let arg = if absent { 0.0 } else { vm.array_number(args[0], line)?.trunc() }
-    if name == "toFixed" {
-        if arg < 0.0 || arg > 100.0 { fail vm.node_error(line, "", "Invalid fraction digits", "RangeError")? }
-        if arg > 18.0 { fail Issue { line, message: "toFixed supports up to 18 digits" } }
-        if !x.is_finite() || x.abs() >= 1e21 { return string(number_text(x)) }
-        let digits = if arg.is_nan() { 0u64 } else { arg.to_u64() }
-        return string(std.text.fmt_f64_fixed(if x == 0.0 { 0.0 } else { x }, digits))
+    let arg = 0.0
+    if !absent {
+        let value = if args[0].object_like() { vm.to_primitive_default(p, args[0], line, "number")? } else { args[0].clone() }
+        let n = vm.array_number(value, line)?
+        if !n.is_nan() { arg = n.trunc() }
+    }
+    if name != "toString" {
+        if name == "toPrecision" && absent { return string(number_text(x)) }
+        if name != "toFixed" && !x.is_finite() { return string(number_text(x)) }
+        if arg < 0.0 || arg > 100.0 || (name == "toPrecision" && arg == 0.0) {
+            fail vm.node_error(line, "", "Invalid number of digits", "RangeError")?
+        }
+        if name == "toFixed" && (!x.is_finite() || x.abs() >= 1e21) { return string(number_text(x)) }
+        return string(vm.format_number_method(x, name, arg.to_u64(), absent, line)?)
     }
     if absent || arg == 10.0 { return string(number_text(x)) }
-    if !(arg >= 2.0 && arg <= 36.0) { fail vm.node_error(line, "", "Invalid radix", "RangeError")? }
+    if arg < 2.0 || arg > 36.0 { fail vm.node_error(line, "", "Invalid radix", "RangeError")? }
     if !x.is_finite() || x == 0.0 { return string(number_text(x)) }
     string(vm.number_to_radix(x, arg.to_u64(), line)?)
 }

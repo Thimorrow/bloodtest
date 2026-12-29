@@ -59,7 +59,10 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
     if !n.text.is_empty() { vm.append_local(names, n.text, Slot { value: Value { kind: Kind.Pending } })? }
     let parent = p.nodes[n.children[0]]
     let base = if parent.op == "noop" { Value {} } else { vm.eval_node(p, n.children[0], names)? }
-    if parent.op != "noop" && !(base.kind is .Class | .Function) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.disposal_base() && !base.iterator_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
+    if parent.op != "noop" && !(base.kind is .Class | .Function | .Null) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.disposal_base() && !base.iterator_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
+        if !vm.is_constructor(p, base, n.line)? {
+            fail vm.node_error(n.line, "", "Expected a supported base class: value is not a constructor or null")?
+        }
         let kind = if base.kind == Kind.Builtin { base.text.clone() } else { base.kind.name() }
         fail Issue { line: n.line, message: "Expected a supported base class, got $kind" }
     }
@@ -74,13 +77,19 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
     vm.append_local(inner, "*super*", Slot { value: base })?
     let proto = vm.record(Kind.Object, Record {}, n.line)?
     let ancestor = vm.heap[result.index].items[0].clone()
-    if ancestor.kind == Kind.Class {
+    if ancestor.kind == Kind.Null {
+        // The constructor inherits Function.prototype even for extends null.
+        // Leave the lexical super binding and instance prototype null.
+        vm.heap[result.index].items[0] = builtin("Function.prototype")
+        vm.heap[proto.index].ordinary = true
+        vm.heap[proto.index].keys.push(ancestor.clone())
+    } else if ancestor.kind == Kind.Class {
         vm.heap[result.index].prototype = ancestor.index
         vm.heap[proto.index].prototype = vm.heap[ancestor.index].items[3].index
     } else if ancestor.kind == Kind.Function {
-        if !vm.function_node(p, ancestor).constructible() { fail vm.node_error(n.line, "", "Base function is not a constructor")? }
+        if !vm.is_constructor(p, ancestor, n.line)? { fail vm.node_error(n.line, "", "Base function is not a constructor")? }
         let index = vm.function_object(p, ancestor, n.line)?
-        let parent_proto = vm.member(ancestor, "prototype", n.line)?
+        let parent_proto = vm.read_member(p, ancestor, "prototype", n.line)?
         if !parent_proto.object_like() && parent_proto.kind != Kind.Null {
             fail vm.node_error(n.line, "", "Class extends value does not have valid prototype property ${parent_proto.display()}")?
         }
@@ -155,7 +164,12 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
             if inner >= vm.captured { vm.captured = inner + 1 }
             continue
         }
-        let method = vm.named_function(id, inner, key, member.line)?
+        let prefix = match member.op {
+            "getter" | "static_get" => "get ",
+            "setter" | "static_set" => "set ",
+            _ => "",
+        }
+        let method = vm.named_function(id, inner, key, member.line, prefix)?
         if p.nodes[id].private_method() {
             let name = vm.read(keys, key, member.line)?
             if shared { static_methods.private_method(member, name.text, move method) }
@@ -290,9 +304,14 @@ fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, lin
         let data = vm.heap[current.index]
         let index = if shared { current.index } else { data.items[3].index }
         if vm.heap[index].property(key) is .Some(i) { return vm.heap[index].properties[i].read_value() }
-        if shared && (key is "name" | "length") {
-            if data.items[0].kind == Kind.Undefined { return vm.member(builtin("Function.prototype"), key, line)? }
-            if data.items[0].kind == Kind.Builtin { return vm.member(data.items[0], key, line)? }
+        if shared && (data.items[0].kind == Kind.Undefined || (data.items[0].kind == Kind.Builtin && data.items[0].text == "Function.prototype")) {
+            if key is "name" | "length" | "call" | "apply" | "bind" | "constructor" | "toString" {
+                return vm.member(builtin("Function.prototype"), key, line)?
+            }
+            if object_proto_method_value(key) is .Some(method) { return method }
+        }
+        if shared && (key is "name" | "length") && data.items[0].kind == Kind.Builtin {
+            return vm.member(data.items[0], key, line)?
         }
         if data.items[0].kind == Kind.Function {
             if shared { return vm.member(data.items[0], key, line)? }
@@ -351,6 +370,10 @@ fn Machine.call_accessor(mut vm: Machine, p: Program, method: Value, args: Vec<V
 }
 
 fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if key == "format" && ((base.kind == Kind.Builtin && base.text == "Intl.DateTimeFormat.prototype") ||
+        (base.kind == Kind.Object && base.text.is_empty() && vm.heap[base.index].property(key).is_none() && vm.date_prototype_parent(base, line)?)) {
+        return vm.intl_call(p, builtin("Intl.DateTimeFormat.getFormat"), base, [], line)?
+    }
     if base.kind == Kind.Object && vm.heap[base.index].ordinary && !vm.heap[base.index].keys.is_empty() &&
         vm.heap[base.index].keys[0].kind == Kind.Namespace && vm.heap[base.index].property(key).is_none() {
         let parent = vm.heap[base.index].keys[0].clone()
@@ -409,11 +432,16 @@ fn Machine.construct_class(mut vm: Machine, p: Program, class: Value, args: Vec<
     if vm.depth >= vm.depth_limit(158) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 2
     defer { vm.depth -= 2 }
+    let instance = vm.class_receiver(class.index, line)?
+    vm.initialize(p, class, instance, args, line, new_target)?
+}
+
+fn Machine.class_receiver(mut vm: Machine, class_id: u64, line: u64) -> Value fails { Issue } {
     let instance = vm.record(Kind.Object, Record {}, line)?
     instance.text = "instance"
-    instance.scope = class.index
-    vm.heap[instance.index].prototype = vm.heap[class.index].items[3].index
-    vm.initialize(p, class, instance, args, line, new_target)?
+    instance.scope = class_id
+    vm.heap[instance.index].prototype = vm.heap[class_id].items[3].index
+    instance
 }
 
 fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value, args: Vec<Value>, line: u64, new_target: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -460,7 +488,12 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
         pending.push(current)
         current = parent
     }
-    if current.kind == Kind.Function {
+    if current.kind == Kind.Null || (current.kind == Kind.Builtin && current.text == "Function.prototype") {
+        fail vm.node_error(line, "", "Super constructor is not a constructor")?
+    }
+    if current.kind == Kind.Function && (current.text is "bound" | "bound_getter") {
+        value = vm.construct_distinct(p, current, args, actual, line)?
+    } else if current.kind == Kind.Function {
         vm.reflect_class_prototype(p, receiver, new_target, line)?
         value = vm.call(p, current, args, line, false, receiver, .Some(actual.clone()), .Construct)?
     } else if current.kind == Kind.Builtin && new_target.kind != Kind.Undefined &&
@@ -665,7 +698,8 @@ fn Machine.delete_own(mut vm: Machine, object: u64, key: str, line: u64) -> bool
 fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: str, line: u64, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     // An object literal holds its home object, so replacing its prototype
     // also affects methods already extracted from the object.
-    if parent.kind == Kind.Object || parent.kind == Kind.Undefined {
+    if parent.kind == Kind.Null && receiver.kind != Kind.Class { fail vm.nullish_error(parent, key, line) }
+    if parent.kind == Kind.Object || parent.nullish() {
         let proto = if parent.kind == Kind.Object { vm.prototype(parent, line)? }
             else if receiver.kind == Kind.Class { builtin("Function.prototype") } else { vm.object_proto.clone() }
         if proto.nullish() { fail vm.nullish_error(proto, key, line) }
@@ -1212,8 +1246,7 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
     if receiver.boxed() {
         if key == "constructor" { return .Some(builtin(builtin_to_string_tag(data, false))) }
         // Missing methods must not look like absent properties.
-        if (data.kind == Kind.Number && (key is "toExponential" | "toPrecision")) ||
-            (data.kind == Kind.String && string_prototype_key(key) && string_proto_arity(key).is_none() &&
+        if (data.kind == Kind.String && string_prototype_key(key) && string_proto_arity(key).is_none() &&
                 object_proto_method_value(key).is_none() && key != "__proto__") {
             fail Issue { line, message: "Unsupported ${data.kind.name()} property '$key'" }
         }

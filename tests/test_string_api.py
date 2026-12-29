@@ -50,9 +50,11 @@ class StringAPI(unittest.TestCase):
         """)
         self.assertEqual(out.splitlines()[0], "6 8 5 3")
         self.assertEqual(out.splitlines()[-1], "1 -1")
-        self.assert_rejected('"x".lastIndexOf({})')
+        self.assertEqual(self.assert_matches_node('console.log("x".lastIndexOf({}))'), "-1\n")
+        self.assert_rejected('"x".lastIndexOf(Symbol())')
 
     def test_slice_calls_value_of_left_to_right(self):
+        self.assertEqual(self.assert_matches_node('console.log("abc".slice(0, {}).length)'), "0\n")
         out = self.assert_matches_node("""
             const log = [];
             const start = { n: 1, valueOf() { log.push("start"); return this.n; } };
@@ -464,7 +466,7 @@ class StringAPI(unittest.TestCase):
             '"a b".split(/[é-à]/i)',
             '"abc".split({[Symbol.split]: 42}, 1)',
             '"abc".replaceAll(/a/, "b")',
-            '"abc".slice(0, {})',
+            '"abc".slice(0, Symbol())',
             '"abc".repeat(-1)',
             '"abc".repeat(-Infinity)',
             '"abc".repeat(Infinity)',

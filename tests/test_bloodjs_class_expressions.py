@@ -50,6 +50,109 @@ class ClassExpressions(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc)
             self.assertEqual(proc.stdout, expected)
 
+    def test_derived_this_and_super_evaluation_order(self):
+        self.compare("""
+            let keys = 0, fields = 0;
+            const receivers = [];
+            class Base {
+                constructor(n) {
+                    receivers.push(this);
+                    this.n = n;
+                    if (n === 0) throw new RangeError();
+                }
+            }
+            class Derived extends Base {
+                field = ++fields;
+                constructor() {
+                    const read = () => this;
+                    try { super[++keys]; } catch (e) { console.log(e.name, keys); }
+                    try { super(0); } catch (e) { console.log(e.name); }
+                    try { read(); } catch (e) { console.log(e.name); }
+                    super(1);
+                    try { super(2); } catch (e) { console.log(e.name, read() === this); }
+                }
+            }
+            const instance = new Derived();
+            console.log(instance.n, fields, receivers.length, new Set(receivers).size);
+            class Missing extends Base { constructor() {} }
+            try { new Missing(); } catch (e) { console.log(e.name); }
+        """, "ReferenceError 0\nRangeError\nReferenceError\nReferenceError true\n"
+             "1 1 3 3\nReferenceError\n")
+
+    def test_reentrant_super_binds_first_completed_construction(self):
+        self.compare("""
+            let again, count = 0;
+            class Base {
+                constructor() {
+                    this.id = ++count;
+                    if (count === 1) again();
+                }
+            }
+            class Child extends Base {
+                constructor() {
+                    again = () => super();
+                    try { super(); } catch (e) { console.log(e.name, this.id); }
+                }
+            }
+            console.log(new Child().id, count);
+        """, "ReferenceError 2\n2 2\n")
+
+    def test_null_heritage_and_invalid_superclass(self):
+        self.compare("""
+            class Empty extends null {}
+            console.log(Object.getPrototypeOf(Empty) === Function.prototype,
+                        Object.getPrototypeOf(Empty.prototype) === null);
+            class Explicit extends null { constructor() { super(); } }
+            class Override extends null { constructor() { return { ok: true }; } }
+            for (const C of [Empty, Explicit]) {
+                try { new C(); } catch (e) { console.log(e.name); }
+            }
+            console.log(new Override().ok);
+            const bad = new Proxy(() => {}, { get() { throw new RangeError(); } });
+            for (const value of [undefined, 1, bad]) {
+                try { class Invalid extends value {} } catch (e) { console.log(e.name); }
+            }
+        """, "true true\nTypeError\nTypeError\ntrue\nTypeError\nTypeError\nTypeError\n")
+
+    def test_class_keys_and_inherited_constructor_methods(self):
+        self.compare("""
+            class Base {
+                constructor(x) { this.x = x; }
+                get 1e3() { return this.x; }
+                static .5() { return 5; }
+                static '1e3'() { return 6; }
+            }
+            class Child extends Base {}
+            const C = Child.bind({}, 7);
+            const c = new C();
+            console.log(c[1000], Child[0.5](), Base['1e3'](), c instanceof Child);
+            console.log(Child.hasOwnProperty('prototype'), Child.hasOwnProperty('0.5'));
+            try { Child.call(c); } catch (e) { console.log(e.name); }
+            class Shadow extends Child { static bind() { return 42; } }
+            console.log(Shadow.bind());
+        """, "7 5 6 true\ntrue false\nTypeError\n42\n")
+
+    def test_bound_heritage_and_accessor_names(self):
+        self.compare("""
+            let reads = 0;
+            function Parent(x) { this.x = x; this.target = new.target; }
+            const Base = Parent.bind(null, 9);
+            Object.defineProperty(Base, 'prototype', {
+                get() { ++reads; return Parent.prototype; }
+            });
+            class Child extends Base {
+                get
+                *items() { yield this.x; }
+                get value() { return this.x; }
+                set value(v) { this.x = v; }
+            }
+            const child = new Child();
+            console.log(reads, child.items().next().value, child.target === Child,
+                        child instanceof Child, child.hasOwnProperty('get'));
+            const desc = Object.getOwnPropertyDescriptor(Child.prototype, 'value');
+            console.log(desc.get.name, desc.set.name);
+        """, "1 9 true true true\nget value set value\n")
+
     def test_function_base_inheritance_and_replacement(self):
         self.compare("""
             function Base(n) { this.n = n; this.target = new.target; return 3; }

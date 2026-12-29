@@ -166,7 +166,8 @@ class Dates(unittest.TestCase):
             with self.subTest(text=text):
                 self.rejects(f"new Date({json.dumps(text)})", "Unsupported date string")
         self.compare('console.log(new Date(0).toLocaleDateString("en-US", {timeZone:"UTC"}))', ["1/1/1970"])
-        self.rejects('new Date(0).toLocaleDateString("en-US", {timeZone:"Europe/London"})', "Unsupported Intl timeZone")
+        self.compare('console.log(new Date(0).toLocaleDateString("en-US", {timeZone:"Europe/London"}))', ["1/1/1970"])
+        self.rejects('new Date(0).toLocaleDateString("en-US", {timeZone:"Unknown/City"})', "RangeError")
         for name in ("getYear", "setYear", "toTemporalInstant"):
             with self.subTest(name=name):
                 self.rejects(f"new Date(0).{name}()", f"Unsupported date method '{name}'")

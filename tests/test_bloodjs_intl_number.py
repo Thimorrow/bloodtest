@@ -85,6 +85,112 @@ class NumberFormat(unittest.TestCase):
                 (123456.5)["toLocaleString"]("en-CA"), (1.25).toLocaleString()];
         """)
 
+    def test_notation_precision_and_locale_parts(self):
+        self.compare("""
+            const values = [-0, 0.000099999, 1.005, -9.9999, 999.99999, 12345678, 999999.9];
+            const options = [{notation:"engineering"}, {notation:"scientific"},
+                {notation:"compact"}, {notation:"compact",compactDisplay:"long"},
+                {minimumSignificantDigits:3, maximumSignificantDigits:4},
+                {roundingPriority:"lessPrecision", maximumSignificantDigits:3, maximumFractionDigits:2},
+                {roundingPriority:"morePrecision", maximumSignificantDigits:3, maximumFractionDigits:2}];
+            return ["en-US", "de-DE", "ja-JP", "ko-KR", "zh-TW"].map(locale =>
+                options.map(opt => {
+                    const f = new Intl.NumberFormat(locale, opt);
+                    return [f.resolvedOptions(), values.map(f.format), f.formatToParts(-0.012345),
+                        (12345678).toLocaleString(locale, opt)];
+                }));
+        """)
+
+    def test_increment_ties_and_carry(self):
+        self.compare("""
+            const values = ["-999.975", "-0.125", "0.025", "0.125", "0.375", "9.999",
+                "123456789012345678901.375", "0.1250000000000000001", -0];
+            return ["halfEven","halfCeil","halfFloor","halfTrunc","halfExpand",
+                "ceil","floor","trunc","expand"].map(roundingMode =>
+                [2,5,25,50,250,5000].map(roundingIncrement => {
+                    const f = new Intl.NumberFormat("en", {roundingMode, roundingIncrement,
+                        minimumFractionDigits:2, maximumFractionDigits:2});
+                    return [f.resolvedOptions(), values.map(f.format), f.formatToParts(99.975)];
+                }));
+        """)
+
+    def test_observable_options_and_locale_list(self):
+        self.compare("""
+            const seen = [];
+            const opts = Object.create({maximumFractionDigits:2});
+            Object.defineProperty(opts, "minimumFractionDigits", {get() {seen.push("min"); return 2;}});
+            Object.defineProperty(opts, "roundingIncrement", {get() {
+                seen.push("increment"); return {valueOf() {seen.push("value"); return 5;}};
+            }});
+            const locales = {length:3, 0:"zz", 2:"en-in"};
+            const f = new Intl.NumberFormat(locales, opts);
+            return [seen, f.resolvedOptions(), f.format(12345678.975),
+                Intl.NumberFormat.supportedLocalesOf(["fr-fr","zz","fr-FR","en-IN"]),
+                Number.prototype.toLocaleString.call(new Number(1234567.25), "en-IN"),
+                (1234.5).toLocaleString("en-u-nu-mathbold"),
+                [{roundingIncrement:3}, {roundingIncrement:2, maximumFractionDigits:2},
+                 {roundingIncrement:5, minimumSignificantDigits:1}, {notation:"invalid"},
+                 {minimumSignificantDigits:5, maximumSignificantDigits:4}].map(opt => {
+                    try { return new Intl.NumberFormat("en", opt).format(1); }
+                    catch (e) { return e.name; }
+                 })];
+        """)
+
+    def test_ranges_and_units(self):
+        self.compare("""
+            const formats = [
+                new Intl.NumberFormat("en-US"),
+                new Intl.NumberFormat("en-US", {style:"currency", currency:"USD", signDisplay:"always"}),
+                new Intl.NumberFormat("pt-PT", {style:"currency", currency:"EUR"}),
+                new Intl.NumberFormat("de-DE", {maximumFractionDigits:0}),
+            ];
+            const ranges = formats.map(f => [[1,2], [3,3], [3.1,2.9], [-1,2],
+                ["12345678901234567","12345678901234568"]].map(([a,b]) =>
+                    [f.formatRange(a,b), f.formatRangeToParts(a,b)]));
+            const units = ["en-US", "de-DE", "ja-JP", "ko-KR", "zh-TW"].map(locale =>
+                ["short","long","narrow"].map(unitDisplay =>
+                    new Intl.NumberFormat(locale, {style:"unit", unit:"kilometer-per-hour",
+                        unitDisplay}).formatToParts(-1234.5)));
+            return [ranges, units];
+        """)
+
+    def test_localized_affixes_and_digits(self):
+        self.compare("""
+            return ["ar", "ar-EG", "fr-FR", "pl", "hi", "en-IN", "bn", "es", "it", "pt-PT",
+                    "en-u-nu-arab", "en-u-nu-arabext"].map(locale =>
+                ["decimal", "currency", "percent"].map(style => {
+                    const options = {style, currency:"USD"};
+                    const f = new Intl.NumberFormat(locale, options);
+                    return [f.resolvedOptions(), f.formatToParts(-1234567.89),
+                        (1234.5).toLocaleString(locale, options)];
+                }));
+        """)
+
+    def test_chained_formatter_receiver(self):
+        self.compare("""
+            const owner = Object.create(Intl.NumberFormat.prototype);
+            const f = Intl.NumberFormat.call(owner, "de-DE", {maximumFractionDigits:1});
+            const getter = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, "format").get;
+            const result = [owner === f, f.format(1234.56), getter.call(owner)(1234.56),
+                f.resolvedOptions(), Object.prototype.toString.call(f)];
+            try { f.formatToParts(1); } catch (e) { result.push(e.name); }
+            try { Intl.NumberFormat.call(owner); } catch (e) { result.push(e.name); }
+            return result;
+        """)
+
+    def test_unsupported_numbering_option_preserves_extension(self):
+        # ResolveLocale retains a supported extension when an unsupported
+        # option is ignored. Node 24.22.2 differs from ECMA-402 here.
+        for tool in ("bloodjs", "bloodrun"):
+            with self.subTest(tool=tool):
+                self.entry.write_text("""
+                    const f = new Intl.NumberFormat("de-u-nu-thai", {numberingSystem:"unknown"});
+                    const opts = f.resolvedOptions();
+                    console.log(JSON.stringify([opts.locale, opts.numberingSystem, f.format(12)]));
+                """)
+                self.assertEqual(json.loads(self.cli(tool, self.entry).stdout),
+                                 ["de-u-nu-thai", "thai", "๑๒"])
+
     def test_errors_and_limits(self):
         self.compare(r"""
             return [{style:"currency"}, {style:"currency", currency:"US"},
@@ -95,9 +201,16 @@ class NumberFormat(unittest.TestCase):
                     catch(e) { return e.name; }
                 });
         """)
-        for expr in ('Intl.NumberFormat("fr-FR")', 'Intl.NumberFormat("en",{notation:"compact"})',
-                     'Intl.NumberFormat("en",{maximumSignificantDigits:2})',
-                     'Intl.NumberFormat("en",{style:"currency",currency:"XYZ"})',
+        self.compare("""
+            return [Intl.NumberFormat("fr-FR").format(12345.6),
+                    Intl.NumberFormat("en",{notation:"compact"}).format(9876543),
+                    Intl.NumberFormat("en",{maximumSignificantDigits:2}).format(123.4),
+                    Intl.NumberFormat("en",{style:"currency",currency:"XYZ"}).format(12)];
+        """)
+        for expr in ('Intl.NumberFormat(Array(17).fill("en"))',
+                     'Intl.NumberFormat("en",{numberingSystem:"a".repeat(65)})',
+                     'Intl.NumberFormat("en",{style:"currency",currency:"XYZ",currencyDisplay:"name"})',
+                     'Intl.NumberFormat().format("0e-401")',
                      'Intl.NumberFormat().format("1".repeat(513))'):
             with self.subTest(expr=expr):
                 code = "try { const value = " + expr + "; } catch(e) {}"

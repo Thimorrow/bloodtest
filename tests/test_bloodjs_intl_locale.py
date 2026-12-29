@@ -128,13 +128,25 @@ class IntlLocale(unittest.TestCase):
             });
         """)
 
-    def test_unsupported_features_are_not_silently_dropped(self):
-        for expression in ['new Intl.Locale("de-u-ca-gregory")', 'new Intl.Locale("de-1901")',
-                           'new Intl.Locale("en", {region: "GB"})', 'new Intl.Locale("en-UK")',
-                           'new Intl.Locale("en").maximize()']:
-            with self.subTest(expression=expression):
-                self.check('test("subset", () => { ' + expression + '; });',
-                           status=1, unsupported="Unsupported Intl.Locale")
+    def test_locale_extensions_and_likely_subtags(self):
+        self.check("""
+            test("locale overrides, aliases and copies", () => {
+                const de = new Intl.Locale("de-u-ca-gregory");
+                assert.equal(de.calendar, "gregory");
+                assert.equal(String(de.maximize()), "de-Latn-DE-u-ca-gregory");
+                assert.equal(String(de), "de-u-ca-gregory");
+                assert.equal(new Intl.Locale("de-1901").baseName, "de-1901");
+                assert.equal(String(new Intl.Locale("en", {region: "GB"})), "en-GB");
+                assert.equal(String(new Intl.Locale("en-UK")), "en-GB");
+                assert.equal(String(new Intl.Locale("en").maximize()), "en-Latn-US");
+                assert.equal(String(new Intl.Locale("zh-Hant-TW").minimize()), "zh-TW");
+                assert.throws(() => Intl.Locale.prototype.minimize.call({}), TypeError);
+            });
+        """)
+
+    def test_unimplemented_tags_are_not_silently_dropped(self):
+        self.check('test("subset", () => { new Intl.Locale("en-t-de"); });',
+                   status=1, unsupported="Unsupported Intl.Locale extension")
 
 
 if __name__ == "__main__":

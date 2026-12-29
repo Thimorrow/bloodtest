@@ -74,6 +74,7 @@ fn Machine.validate_view(mut vm: Machine, base: Value, line: u64) fails { Issue 
 
 fn Machine.byte_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
     let v = vm.views[base.index]
+    if base.kind == Kind.DataView && symbol_key(key) && key == tag_symbol().property_key(line)? { return string("DataView") }
     if base.kind == Kind.DataView && key == "constructor" { return builtin("DataView") }
     if (base.kind == Kind.DataView && data_view_kind(key).is_some()) || (base.typed_array() && typed_view_method(key)) {
         return builtin("ByteView.$key")
@@ -92,6 +93,7 @@ fn Machine.byte_member(vm: Machine, base: Value, key: str, line: u64) -> Value f
         if i >= vm.typed_length(base) { return Value {} }
         return vm.typed_value(base, i)
     }
+    if base.kind == Kind.DataView { return object_proto_method_value(key) ?? Value {} }
     fail Issue { line, message: "Unsupported byte view property '$key'" }
 }
 
@@ -103,6 +105,7 @@ fn Machine.view_bound(mut vm: Machine, p: Program, input: Value, count: u64, lin
 fn Machine.byte_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let v = vm.views[base.index]
     if base.typed_array() && name != "subarray" { vm.validate_view(base, line)? }
+    if base.typed_array() && (name is "fill" | "sort" | "reverse" | "copyWithin") { vm.require_mutable(v.buffer, line)? }
     if base.is_buffer() && buffer_instance_method(name) { return vm.buffer_method(base, name, args, line)? }
     if base.is_buffer() && name == "toString" { return vm.buffer_string(v, args, line)? }
     if base.is_buffer() && name == "write" { return vm.buffer_write(v, args, line)? }
@@ -185,14 +188,17 @@ fn Machine.byte_method(mut vm: Machine, p: Program, base: Value, name: str, args
     if base.typed_array() { fail Issue { line, message: "Unsupported ${base.kind.name()} method '$name'" } }
     let .Some(kind) = data_view_kind(name) else { fail Issue { line, message: "Unsupported DataView method '$name'" } }
     let width = kind.element_width()
-    let at = if args.is_empty() { 0u64 } else { vm.byte_offset([vm.numeric_primitive(p, args[0], line)?], 0, 0, line)? }
     let write = name.starts_with("set")
+    if write { vm.require_mutable(v.buffer, line)? }
+    let at = vm.binary_index(p, offline_arg(args, 0), line)?
     // SetViewValue converts the value even if the subsequent bounds check fails.
     let bits = if write {
         vm.element_bits(p, kind, if args.len() < 2 { Value {} } else { args[1].clone() }, line)?
     } else { 0u64 }
     vm.validate_view(base, line)?
-    let available = vm.views[base.index].size
+    // Coercion can restore an out-of-bounds view with a nonzero offset.
+    v = vm.views[base.index]
+    let available = v.size
     if at > available || width > available - at { fail vm.node_error(line, "", "Offset outside DataView", "RangeError")? }
     let order = if write { 2u64 } else { 1u64 }
     let little = args.len() > order && args[order].truth()
@@ -238,6 +244,7 @@ fn data_view_kind(name: str) -> Option<Kind> {
         "getUint16" | "setUint16" => .Some(Kind.Uint16),
         "getInt32" | "setInt32" => .Some(Kind.Int32),
         "getUint32" | "setUint32" => .Some(Kind.Uint32),
+        "getFloat16" | "setFloat16" => .Some(Kind.Float16),
         "getFloat32" | "setFloat32" => .Some(Kind.Float32),
         "getFloat64" | "setFloat64" => .Some(Kind.Float64),
         "getBigInt64" | "setBigInt64" => .Some(Kind.BigInt64),
@@ -291,10 +298,10 @@ fn Machine.make_array_buffer_prototype(mut vm: Machine) -> Value fails { Issue }
         configurable: true,
         accessor: true,
     })
-    for name in ["slice", "resize", "transfer", "transferToFixedLength"] {
+    for name in ["slice", "sliceToImmutable", "resize", "transfer", "transferToFixedLength", "transferToImmutable"] {
         data.properties.push(Property { name: name.clone(), value: builtin("ArrayBuffer.prototype.$name"), enumerable: false })
     }
-    for name in ["maxByteLength", "resizable"] {
+    for name in ["maxByteLength", "resizable", "immutable"] {
         data.properties.push(Property { name: name.clone(), value: builtin("ArrayBuffer.get.$name"),
             enumerable: false, writable: false, configurable: true, accessor: true })
     }
@@ -308,24 +315,56 @@ fn Machine.make_array_buffer_prototype(mut vm: Machine) -> Value fails { Issue }
     vm.record(Kind.Object, move data, 0)?
 }
 
-fn Machine.array_buffer_slice(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if receiver.kind != Kind.Buffer || receiver.scope != 0 {
-        fail vm.node_error(line, "", "Method ArrayBuffer.prototype.slice called on incompatible receiver")?
+priv fn Machine.buffer_species(mut vm: Machine, p: Program, receiver: Value, count: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let owner = vm.read_member(p, receiver, "constructor", line)?
+    let species = Value {}
+    if owner.kind != Kind.Undefined {
+        if !owner.object_like() { fail vm.node_error(line, "", "Invalid buffer constructor")? }
+        species = vm.read_member(p, owner, byte_species_key(line)?, line)?
+    }
+    let length = number(count.to_f64())
+    if species.nullish() { return vm.new_array_buffer(p, [length], line, receiver.shared_buffer())? }
+    if !vm.is_constructor(p, species, line)? { fail vm.node_error(line, "", "Invalid buffer species")? }
+    let result = vm.construct_value(p, species, [length], line)?
+    if result.kind != Kind.Buffer || result.shared_buffer() != receiver.shared_buffer() || result.index == receiver.index {
+        fail vm.node_error(line, "", "Incompatible buffer species result")?
+    }
+    vm.require_attached(result.index, line)?
+    vm.require_mutable(result.index, line)?
+    if vm.buffers[result.index].len() < count { fail vm.node_error(line, "", "Buffer species result too small")? }
+    result
+}
+
+@derive(Copy)
+enum BufferSlice { Ordinary, Shared, Immutable }
+
+fn Machine.array_buffer_slice(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64, mode: BufferSlice) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let immutable = mode is .Immutable
+    if receiver.kind != Kind.Buffer || receiver.shared_buffer() != (mode is .Shared) {
+        fail vm.node_error(line, "", "Incompatible buffer receiver")?
     }
     vm.require_attached(receiver.index, line)?
     let len = vm.buffers[receiver.index].len()
-    let first = if args.is_empty() || args[0].kind == Kind.Undefined { 0u64 } else { vm.view_bound(p, args[0], len, line)? }
+    let first = vm.view_bound(p, offline_arg(args, 0), len, line)?
     let final_pos = if args.len() < 2 || args[1].kind == Kind.Undefined { len } else { vm.view_bound(p, args[1], len, line)? }
     let count = if final_pos > first { final_pos - first } else { 0u64 }
-    vm.spend_steps(count, line)?
-    vm.charge(32 + count, line)?
+    // Ordinary slice runs species construction before rechecking the source.
+    // Immutable slice ignores species and requires the entire original range.
+    let result = if immutable { Value {} } else { vm.buffer_species(p, receiver, count, line)? }
     vm.require_attached(receiver.index, line)?
     let current = vm.buffers[receiver.index].len()
-    let bytes = vm.buffers[receiver.index].slice(std.num.min(first, current), std.num.min(first + count, current))
-    if bytes.len() < count { bytes.resize_u8(count, 0) }
-    let buffer = vm.buffers.len()
-    vm.buffers.push(move bytes)
-    Value { kind: Kind.Buffer, index: buffer }
+    if immutable {
+        if current < final_pos { fail vm.node_error(line, "", "Buffer shrank during slice", "RangeError")? }
+        result = vm.new_bytes("ArrayBuffer", [number(count.to_f64())], line)?
+    }
+    let copied = if current > first { std.num.min(current - first, count) } else { 0u64 }
+    vm.spend_steps(copied, line)?
+    for i in 0..copied {
+        let byte = vm.buffers[receiver.index][first + i]
+        vm.buffers[result.index][i] = byte
+    }
+    if immutable { vm.finish_buffer(result.index, true, line)? }
+    result
 }
 
 fn view_method_arity(name: str) -> Option<f64> {

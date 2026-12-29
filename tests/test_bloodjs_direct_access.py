@@ -31,8 +31,20 @@ class DirectAccess(unittest.TestCase):
             console.log(String(b[2]), b.length, a.length);
         """, ["10,10,20,undefined,40" + ",undefined" * 7] * 2 + ["inherited true false", "undefined 4 4"])
 
+    def test_sloppy_read_only_index_retains_value(self):
+        self.check("""
+            const one = [4];
+            Object.defineProperty(one, 0, {writable: false});
+            one[0] = 5;
+            console.log(one[0]++, one[0]);
+            const b = [1, 2];
+            b[0] = (Object.freeze(b), 5);
+            console.log(b[0]);
+        """, ["4 4", "1"])
+
     def test_accessors_and_stored_functions(self):
         self.check("""
+            "use strict";
             const log = [];
             const a = [1, 2, 3];
             Object.defineProperty(a, 1, { get() { return this.length * 100; }, set(v) { log.push(v); }, configurable: true });
@@ -49,6 +61,7 @@ class DirectAccess(unittest.TestCase):
 
     def test_the_right_side_can_change_the_array(self):
         self.check("""
+            "use strict";
             const a = [1, 2, 3];
             a[2] = (a.length = 1, 9);
             console.log(a.length, 1 in a, a[2]);

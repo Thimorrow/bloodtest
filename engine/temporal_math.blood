@@ -33,11 +33,16 @@ fn temp_balance(seconds: i64, nanos: i64, largest: u64) -> Option<TemporalParts>
         t.f[i] = rest / scale
         rest %= scale
     }
-    if rest.abs() > 9000000000 { return .None }
-    rest = rest * TEMP_SEC + n
-    for i in std.num.max(7u64, largest)..10 {
-        t.f[i] = rest / temporal_scale(i)
-        rest %= temporal_scale(i)
+    let first = std.num.max(7u64, largest)
+    let scale = temporal_scale(first)
+    let units = TEMP_SEC / scale
+    if rest.abs() > (9223372036854775807 - n.abs() / scale) / units { return .None }
+    t.f[first] = rest * units + n / scale
+    rest = n % scale
+    for i in first + 1..10 {
+        let divisor = temporal_scale(i)
+        t.f[i] = rest / divisor
+        rest %= divisor
     }
     .Some(t)
 }
@@ -87,10 +92,11 @@ fn Machine.temp_round_value(mut vm: Machine, p: Program, name: str, move t: Temp
     let opts = if arg.kind == Kind.String { Value {} } else { arg.clone() }
     let largest = if name == "Duration" { vm.temp_option(p, opts, "largestUnit", "auto", line)? } else { "auto" }
     let relative = if name == "Duration" && opts.object_like() { vm.read_member(p, opts, "relativeTo", line)? } else { Value {} }
+    let date = if relative.kind == Kind.Undefined { TemporalParts {} } else { vm.temp_relative(p, relative, line)? }
     let inc = vm.temp_increment(p, opts, line)?
     let mode = vm.temp_mode(p, opts, "halfExpand", line)?
     let unit = if arg.kind == Kind.String { arg.text.clone() } else { vm.temp_option(p, opts, "smallestUnit", "missing", line)? }
-    if name == "Duration" && opts.object_like() && unit == "missing" && largest == "auto" { fail vm.temporal_range(line)? }
+    if opts.object_like() && unit == "missing" && largest == "auto" { fail vm.temporal_range(line)? }
     if unit == "missing" && largest == "auto" { fail vm.node_error(line, "", "Missing rounding unit")? }
     let i = if unit == "missing" { 9u64 } else { temp_unit(unit) }
     if (i < 3 && name != "Duration") || i > 9 || (i == 3 && (name is "PlainTime" | "Instant")) { fail vm.temporal_range(line)? }
@@ -102,7 +108,6 @@ fn Machine.temp_round_value(mut vm: Machine, p: Program, name: str, move t: Temp
             if inc >= limit || limit % inc != 0 { fail vm.temporal_range(line)? }
         }
         if relative.kind != Kind.Undefined {
-            let date = vm.temp_relative(p, relative, line)?
             let end = vm.temp_add("PlainDateTime", date.clone(), t, 1, true, line)?
             return vm.temp_difference("PlainDateTime", move date, end, big, i, inc, mode, 1, line)?
         }
@@ -118,9 +123,27 @@ fn Machine.temp_round_value(mut vm: Machine, p: Program, name: str, move t: Temp
     }
     let max_inc = if name == "Instant" { TEMP_DAY / temporal_scale(i) } else if i == 3 { 1i64 } else { temporal_scale(i - 1) / temporal_scale(i) }
     if inc > max_inc || max_inc % inc != 0 || (name != "Instant" && i > 3 && inc == max_inc) { fail vm.temporal_range(line)? }
+    if name == "ZonedDateTime" && i == 3 {
+        let (start, end) = t.day_bounds()
+        if !start.regulate(name, false) || !end.regulate(name, false) { fail vm.temporal_range(line)? }
+        let (a, _) = start.epoch()
+        let (b, _) = end.epoch()
+        let (s, n) = t.epoch()
+        let elapsed = (s - a) * TEMP_SEC + n
+        let span = (b - a) * TEMP_SEC
+        // A backward transition can return to yesterday after midnight.
+        if temp_round(std.num.min(elapsed, span - 1), span, mode) == 0 {
+            return vm.temporal_new(name, move start, line)?
+        }
+        return vm.temporal_new(name, move end, line)?
+    }
     let rounded = temp_round(t.clock(), inc * temporal_scale(i), mode, name == "Instant")
     if name == "PlainTime" { t.set_clock(rounded % TEMP_DAY) }
     else { let delta = rounded - t.clock(); t.shift(delta) }
+    if name == "ZonedDateTime" {
+        let original = t.offset
+        let _ = t.resolve_zone("compatible", "prefer", original)
+    }
     vm.temporal_new(name, move t, line)?
 }
 
@@ -143,6 +166,23 @@ fn Machine.temp_add(mut vm: Machine, name: str, move t: TemporalParts, d: Tempor
     if name == "PlainDate" { days = sign * (d.f[2] * 7 + d.f[3] + s / 86400) }
     if name == "PlainYearMonth" || d.f[0] != 0 || d.f[1] != 0 {
         if !t.add_calendar(sign * d.f[0], sign * d.f[1], name, constrain) { fail vm.temporal_range(line)? }
+    }
+    if !t.zone.is_empty() {
+        // Calendar components move the wall date. Time components then
+        // advance by elapsed seconds, even across a skipped or repeated hour.
+        if d.largest() <= 3 {
+            let date = t.days() + sign * (d.f[2] * 7 + d.f[3])
+            if date.abs() > 100000001 { fail vm.temporal_range(line)? }
+            t.set_day(date)
+            let _ = t.resolve_zone()
+        }
+        let date = t.days() + sign * (s / 86400)
+        if date.abs() > 100000001 { fail vm.temporal_range(line)? }
+        t.set_day(date)
+        t.shift(sign * (s % 86400 * TEMP_SEC + n))
+        t.refresh()
+        if !t.regulate("ZonedDateTime", false) { fail vm.temporal_range(line)? }
+        return t
     }
     let result = t.days() + days
     if result.abs() > 100000031 { fail vm.temporal_range(line)? }
@@ -178,8 +218,9 @@ fn Machine.temp_diff(mut vm: Machine, p: Program, name: str, move a: TemporalPar
 }
 
 priv fn Machine.temp_difference(mut vm: Machine, name: str, move a: TemporalParts, b: TemporalParts, first: u64, last: u64, inc: i64, mode: str, sign: i64, line: u64) -> Value fails { Issue } {
-    if name == "ZonedDateTime" && first <= 3 && a.zone != b.zone { fail vm.temporal_range(line)? }
+    if name == "ZonedDateTime" && first <= 3 && !tz_equal(a.zone, b.zone) { fail vm.temporal_range(line)? }
     let result = TemporalParts {}
+    let origin = a.clone()
     if name == "PlainYearMonth" && !a.reference_date(name) { fail vm.temporal_range(line)? }
     if first <= 1 {
         let start = a.clone()
@@ -229,9 +270,38 @@ priv fn Machine.temp_difference(mut vm: Machine, name: str, move a: TemporalPart
             result.f[0] = years
             result.f[1] = rest
         } else if first == 1 { result.f[1] = months }
-        if last >= 2 { a = vm.temp_add(name, move a, result, 1, true, line)? }
+        if last >= 2 {
+            // Resolve the wall time only after adding both months and days.
+            if !a.zone.is_empty() {
+                if !a.add_calendar(result.f[0], result.f[1], name, true) { fail vm.temporal_range(line)? }
+            } else { a = vm.temp_add(name, move a, result, 1, true, line)? }
+        }
     }
-    if last >= 2 {
+    let zoned_days = first <= 3 && !a.zone.is_empty() && last >= 2
+    let day_span = 0i64
+    let carried_day = false
+    if zoned_days {
+        let step = if last == 2 { inc * 7 } else if last == 3 { inc } else { 1i64 }
+        if step > 200000001 { fail vm.temporal_range(line)? }
+        let (days, anchor, span) = a.zoned_days(b, step, result.f[0] != 0 || result.f[1] != 0)
+        if (last != 9 || inc != 1) && temp_compare(origin, b, name) != 0 {
+            let (s, n) = anchor.epoch()
+            let bound = s + temp_compare(b, origin, name) * span
+            if bound.abs() > 8640000000000 || (bound == 8640000000000 && n > 0) { fail vm.temporal_range(line)? }
+        }
+        result.f[3] = days
+        day_span = span
+        a = anchor
+        if last <= 3 {
+            let (s, n) = a.epoch()
+            let (r, m) = b.epoch()
+            let (seconds, nanos) = temp_normalize(r - s, m - n)
+            let tie = seconds.abs() * 2 == span && nanos == 0
+            let up = if mode == "halfEven" && tie { days / step % 2 != 0 } else { temp_round_seconds(seconds, nanos, span, mode) != 0 }
+            if up { result.f[3] += temp_compare(b, a, name) * step; carried_day = true }
+        }
+    }
+    if last >= 2 && !(zoned_days && last <= 3) {
         let (s, n) = if name == "PlainTime" { (0i64, a.clock()) } else { a.epoch() }
         let (r, m) = if name == "PlainTime" { (0i64, b.clock()) } else { b.epoch() }
         let (seconds, nanos) = temp_normalize(r - s, m - n)
@@ -242,10 +312,40 @@ priv fn Machine.temp_difference(mut vm: Machine, name: str, move a: TemporalPart
             whole = temp_round_seconds(seconds, nanos, step * inc, mode)
             rest = 0
         } else { rest = temp_round(nanos, temporal_scale(last) * inc, mode) }
-        let tail = temp_balance(whole, rest, std.num.max(first, 3u64)) ?? fail vm.temporal_range(line)?
-        for i in 3..10 { result.f[i] = tail.f[i] }
-        if first == 2 || last == 2 { result.f[2] = result.f[3] / 7; result.f[3] %= 7 }
+        let (balanced_s, balanced_n) = temp_normalize(whole, rest)
+        whole = balanced_s
+        rest = balanced_n
+        if zoned_days && whole.abs() >= day_span && (whole != seconds || rest != nanos) {
+            let dir = if whole < 0 { -1i64 } else { 1i64 }
+            result.f[3] += dir
+            carried_day = true
+            whole -= dir * day_span
+            if last <= 6 { whole = temp_round_seconds(whole, 0, inc * (temporal_scale(last) / TEMP_SEC), mode) }
+        }
+        if !zoned_days && whole / 86400 != seconds / 86400 { carried_day = true }
+        let tail = temp_balance(whole, rest, std.num.max(first, if zoned_days { 4u64 } else { 3u64 })) ?? fail vm.temporal_range(line)?
+        for i in 3..10 { result.f[i] += tail.f[i] }
     }
+    // A rounded day can finish the next month or year. Rebalance only
+    // when the rounded endpoint reaches that calendar boundary.
+    if carried_day && first <= 1 && last >= 3 && result.f[3] != 0 {
+        let dir = result.sign()
+        let base = origin.clone()
+        let date = origin.clone()
+        if base.add_calendar(result.f[0], result.f[1], name, true) && date.add_calendar(result.f[0], result.f[1] + dir, name, true) &&
+            date.days() == base.days() + result.f[3] {
+            result.f[1] += dir
+            result.f[3] = 0
+            if first == 0 {
+                let year = origin.clone()
+                if year.add_calendar(result.f[0] + dir, 0, name, true) && year.days() == date.days() {
+                    result.f[0] += dir
+                    result.f[1] = 0
+                }
+            }
+        }
+    }
+    if first == 2 || last == 2 { result.f[2] = result.f[3] / 7; result.f[3] %= 7 }
     for i in 0..10 { result.f[i] *= sign }
     vm.temporal_new("Duration", move result, line)?
 }

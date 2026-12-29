@@ -140,6 +140,42 @@ class ProtoBuiltinsOps(unittest.TestCase):
             console.log(bound.name, bound.length, bound(4));
         """)
 
+    def test_number_decimal_rounding(self):
+        self.assert_matches_node("""
+            for (const n of [0, -0, -0.0001, 0.1, 1.005, -1.25, 9.99, 99.5, 1e-6,
+                             1e-7, 1000000000000000128, 1e21, Number.MIN_VALUE, Number.MAX_VALUE]) {
+                console.log(n.toExponential(), n.toExponential(undefined), n.toPrecision());
+                for (const p of [1, 2, 17, 100]) {
+                    console.log(n.toPrecision(p), n.toExponential(p), n.toFixed(p));
+                }
+                console.log(n.toFixed(), n.toExponential(0));
+            }
+        """)
+
+    def test_number_format_receivers_and_errors(self):
+        self.assert_matches_node("""
+            const proto = Number.prototype;
+            console.log(proto.valueOf(), proto.toString(), Object.prototype.toString.call(proto));
+            for (const key of ["toPrecision", "toExponential", "toFixed", "toString"]) {
+                const f = proto[key];
+                const d = Object.getOwnPropertyDescriptor(proto, key);
+                console.log(f.name, f.length, d.value === f, d.enumerable, d.writable, d.configurable);
+                console.log(f.call(proto, 2), f.call(new Number(1.25), 2));
+                const arg = {valueOf() { console.log("coerced"); return 2.9; }};
+                console.log(f.call(12.5, arg));
+                try { f.call({}, arg); } catch (e) { console.log(e.name); }
+                for (const n of [Infinity, NaN, 1]) {
+                    for (const a of [-1, 0, NaN, 101, Symbol(), 1n]) {
+                        try { console.log(f.call(n, a)); } catch (e) { console.log(e.name); }
+                    }
+                }
+                try { f.call(1, {valueOf() { throw "sentinel"; }}); } catch (e) { console.log(e); }
+            }
+        """)
+        for code in ["(1).toPrecision(0)", "(1).toExponential(101)"]:
+            self.assertIn("RangeError", self.cli(NODE, "-e", code, status=1).stderr)
+            self.assert_rejected(code, "RangeError")
+
     def test_number_and_boolean_prototype_methods_and_borrow(self):
         self.assert_matches_node("""
             console.log(Number.prototype.constructor === Number, Boolean.prototype.constructor === Boolean);

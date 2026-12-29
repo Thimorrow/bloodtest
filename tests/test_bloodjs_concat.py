@@ -22,9 +22,9 @@ class StringConcat(unittest.TestCase):
             "🎯\nab3nullfalseundefined0\n",
         )
 
-    def test_unsupported_conversions_and_large_output(self):
-        for arg in ("{}", 'Symbol("id")'):
-            self.assertIn("Unsupported", self.run_js(f'"a".concat({arg})', False))
+    def test_object_symbol_conversions_and_large_output(self):
+        self.assertEqual(self.run_js('console.log("a".concat({}))'), "a[object Object]\n")
+        self.assertIn("TypeError", self.run_js('"a".concat(Symbol("id"))', False))
         self.assertIn("allocation limit", self.run_js(
             'let s = "x"; for (let i = 0; i < 30; i++) s = s.concat(s);', False,
         ))

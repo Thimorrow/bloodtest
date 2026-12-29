@@ -69,6 +69,27 @@ class IntlParity(unittest.TestCase):
           error(() => new Intl.Locale("en", {numberingSystem:"ab"}));
         """)
 
+    def test_locale_information(self):
+        self.compare("""
+          for (const tag of ["de-u-ca-gregory", "ar-SA", "th-TH", "fr-CA", "zh-Hant-TW",
+                             "en-GB-u-fw-wed-hc-h24", "en-UK", "de-1901", "fr-FR"]) {
+            const l = new Intl.Locale(tag);
+            show(String(l), String(l.maximize()), String(l.minimize()), l.calendar, l.region,
+                 l.getCalendars(), l.getNumberingSystems(), l.getTextInfo(), l.getHourCycles(),
+                 l.getTimeZones(), l.getWeekInfo(), l.getCollations());
+            const week = l.getWeekInfo();
+            week.weekend[0] = 999;
+            show(l.getWeekInfo());
+          }
+          show(new Intl.Locale("und-Armn-SU", {language:"ru"}).toString());
+          show(Intl.getCanonicalLocales(["art-lojban", "cel-gaulish", "el-polytoni", "hy-SU"]));
+          const descriptor = Object.getOwnPropertyDescriptor(Intl.Locale.prototype, "calendar");
+          show(descriptor.get.name, descriptor.get.length, descriptor.configurable,
+               descriptor.enumerable, descriptor.set);
+          error(() => descriptor.get.call({}));
+          error(() => Intl.Locale.prototype.getWeekInfo.call(Object.create(null)));
+        """)
+
     def test_list_patterns_and_parts(self):
         self.compare("""
           for (const locale of ["en", "en-GB", "de-DE", "fr", "ja", "ru", "pl", "ar", "zh-CN"]) {
@@ -147,7 +168,7 @@ class IntlParity(unittest.TestCase):
 
     def test_explicit_limits_and_failure_propagation(self):
         for expression in ['new Intl.ListFormat("it")', 'new Intl.PluralRules("tr")',
-                           'new Intl.Locale("de-u-ca-gregory")']:
+                           'new Intl.Locale("en-t-de")']:
             result = run(JS, expression)
             self.assertEqual(result.returncode, 1, result)
             self.assertIn("Unsupported Intl", result.stderr)
