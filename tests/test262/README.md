@@ -50,10 +50,10 @@ representations for scalar numbers.
 - **Fail** includes wrong output, assertion failures, unexpected diagnostics,
   accepted invalid syntax and wrong or missing exceptions.
 - **Unsupported** covers explicit BloodJS limitations and untyped parse
-  rejections. `--check` also links, so a nonzero status alone cannot establish
-  SyntaxError. BloodJS names that class only for definite early errors in
-  module code, never for syntax its parser may simply lack. Parse negatives
-  never execute. Runtime negatives must first pass `--check`, then produce the
+  rejections. Parse negatives use `--check-script` without linking or
+  executing the file. Only a named SyntaxError counts as a rejection of
+  invalid syntax. Unknown grammar stays unsupported.
+  Runtime negatives must first pass `--check`, then produce the
   expected named error in the CLI diagnostic. The CLI exposes text rather than
   structured exception identity.
 - **Skip** covers ten proper-tail-call tests requiring `tcoHelper.js` and
@@ -116,10 +116,66 @@ baseline. Its counts are diagnostic, not an ECMAScript conformance score.
 Each result is keyed by path and mode from the offline runner. Unsupported
 flags (including module and raw), host requirements and unsupported phases
 are reported as skips. A skipped file may have both mode labels. A pass
-requires the expected completion or negative diagnostic. Parsing and linking
-share a command, and the CLI reports exceptions as text. The initial scan
+requires the expected completion or negative diagnostic. The CLI reports exceptions as text. The initial scan
 uses Test262 expectations alone. With `--compare`, the report also lists
 lost passes and checks each newly passing case with the Node oracle and a
 second BloodJS run. Only `verification.pass` counts those confirmations.
 Node can disagree with the pinned suite or lack features. Check the per-ID
 verification reasons for those cases.
+
+## Survey modules
+
+The separate executable `modules.py` selects the 832 non-fixture files
+flagged `module` in the same four areas of the pinned archive. It verifies
+the same SHA-256 and copies regular test files byte for byte into a fresh
+tree, including fixtures, assets and dependencies outside an area filter.
+Use PyYAML and a disposable machine without credentials. A fresh process
+and working directory per entry isolate VM state, but provide no sandbox.
+The processes share the extracted source tree and have a five-second timeout.
+
+From the repository root, run the offline controls and the first measurement.
+
+```sh
+make bloodjs
+python3 -m unittest discover -s tests -p test_test262_modules.py -v
+python3 tests/test262/modules.py build/test262.tgz --report build/modules-before.json
+```
+
+After an engine change, rebuild and compare against that report.
+
+```sh
+make bloodjs
+python3 tests/test262/modules.py build/test262.tgz --compare build/modules-before.json --report build/modules-after.json
+```
+
+Both binaries must implement `--test262-module`. Use `--bloodjs PATH` for
+a saved build, `--jobs N` to change the two-worker default and the same
+optional `--area language` filter on both runs. Exit 1 means some results
+remain open. Check the report for the binary hashes, counts, new passes,
+lost passes and per-path outcomes. A comparison requires matching archive,
+areas and module IDs and never reruns an entry. The original survey keeps
+its strict and sloppy skip IDs. Each module here has one ID, its upstream
+path. Do not add these counts to the script survey or treat previously
+skipped variants as failed tests.
+
+BloodJS parses each entry as a strict module. Parse negatives stop before
+linking. Resolution negatives link without running any body. Only a
+parser-tagged early error or a proven missing or ambiguous static export
+can satisfy the corresponding SyntaxError expectation. Other loader
+rejections remain unclassified. Runtime negatives require an actual thrown
+built-in error of the expected class. A harness failure, thrown string,
+detached job failure or log line cannot supply that class. Async positives
+require exactly one successful `$DONE` through the upstream completion
+handler and a clean job drain. There is no oracle or fallback runtime.
+
+The harness loads separately before dependency bodies and publishes its
+top-level bindings to the shared global object. This approximates global
+scripts by copying bindings after setup. It does not reproduce every global
+declaration descriptor or later rebinding. The host provides `$262.global`
+and `$262.evalScript` through BloodJS's main script context. Other realms,
+agents and buffer detachment are unavailable. Exact relative static imports
+use the original file tree. Literal dynamic imports can reuse earlier linked
+modules. New lazy graphs, general asynchronous cycle scheduling, import
+attributes and all proposal syntax are not fully supported. These results
+measure the interpreter against Test262 expectations without establishing
+full conformance.

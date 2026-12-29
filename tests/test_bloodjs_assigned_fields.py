@@ -175,9 +175,20 @@ class AssignedFields(unittest.TestCase):
                 try { Object.assign(Promise.resolve(1),{then(){return 2;}}); } catch {}
             });
             test("error message",()=>{
-                try { Object.assign(new Error("first"),{message:"replacement"}); } catch {}
+                const error = new TypeError("first");
+                const alias = Object.assign(error, {message:"replacement"});
+                expect(alias).toBe(error);
+                expect(error.message).toBe("replacement");
+                expect(String(error)).toBe("TypeError: replacement");
+                expect(error.stack.split("\\n")[0]).toBe("TypeError: replacement");
+                expect(Object.keys(error)).toEqual([]);
             });
-        """, 0, ("Unsupported write to Promise.then", "Unsupported write to error.message"))
+            test("updated uncaught error",()=>{
+                const error = new TypeError("first");
+                error.message = "replacement";
+                throw error;
+            });
+        """, 1, ("Unsupported write to Promise.then", "TypeError: replacement"))
 
     def test_failure_and_repair(self):
         source = """

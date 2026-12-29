@@ -84,7 +84,7 @@ def classify(proc, negative, checking, expected, *, is_async=False):
                      r"|^Invalid or unsupported | is only supported ", reason):
             return "unsupported", reason
         if checking and negative and negative["phase"] == "parse":
-            # --check combines parsing and linking and usually emits no error class.
+            # Unsupported grammar alone does not establish a SyntaxError.
             if not reason.startswith("SyntaxError:"):
                 return "unsupported", "untyped rejection: " + reason
             if negative["type"] == "SyntaxError":
@@ -120,7 +120,8 @@ def classify(proc, negative, checking, expected, *, is_async=False):
 def candidate(binary, directory, source, negative, expected, *, is_async=False):
     (directory / "case.js").write_text(source, encoding="utf8")
     if negative:
-        result = classify(command([binary, "--check", "case.js"], cwd=directory),
+        check = "--check-script" if negative["phase"] == "parse" else "--check"
+        result = classify(command([binary, check, "case.js"], cwd=directory),
                           negative, True, expected)
         if result:
             return result

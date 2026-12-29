@@ -237,11 +237,16 @@ class UnicodeRanges(unittest.TestCase):
                 bad = self.cli(BLOODJS, "--check", self.entry, status=1)
                 self.assertEqual(bad.stdout, "")
                 self.assertIn(":2:", bad.stderr)
-                runtime = f'try {{ new RegExp({json.dumps(pattern)}, "u"); }} catch (e) {{}}'
-                bad = self.cli(BLOODJS, "-e", runtime, status=1)
-                self.assertRegex(bad.stderr, "pattern escape|regular expression")
+                self.check_constructor_syntax(pattern, "u")
                 if NODE:
                     self.assertIn("SyntaxError", self.cli(NODE, "--check", self.entry, status=1).stderr)
+
+    def check_constructor_syntax(self, pattern, flags):
+        runtime = (f'try {{ new RegExp({json.dumps(pattern)}, "{flags}"); }} '
+                   'catch (e) { console.log(e instanceof SyntaxError, e.name); }')
+        self.assertEqual(self.cli(BLOODJS, "-e", runtime).stdout, "true SyntaxError\n")
+        if NODE:
+            self.assertEqual(self.cli(NODE, "-e", runtime).stdout, "true SyntaxError\n")
 
     def test_invalid_tail_and_unsupported_ranges_still_fail(self):
         self.compare(r"""
@@ -262,8 +267,11 @@ class UnicodeRanges(unittest.TestCase):
                 self.entry.write_text(f'console.log("wrong");\nconst re = /{pattern}/{flags};')
                 bad = self.cli(BLOODJS, "--check", self.entry, status=1)
                 self.assertIn(error, bad.stderr)
-                runtime = f'try {{ new RegExp({json.dumps(pattern)}, "{flags}"); }} catch (e) {{}}'
-                self.assertIn(error, self.cli(BLOODJS, "-e", runtime, status=1).stderr)
+                if flags or suffix == r"\u1100-\u10ff":
+                    self.check_constructor_syntax(pattern, flags)
+                else:
+                    runtime = f'try {{ new RegExp({json.dumps(pattern)}, "{flags}"); }} catch (e) {{}}'
+                    self.assertIn(error, self.cli(BLOODJS, "-e", runtime, status=1).stderr)
 
     def test_limits_and_failure_propagation(self):
         exact = "[" + "Ā" * 2047 + "]"

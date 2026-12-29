@@ -56,20 +56,14 @@ class PropertyEscapes(unittest.TestCase):
         """
         self.assertEqual(self.compare(source), str(len(cases)))
 
-    def test_valid_but_unsupported(self):
-        for pattern, flags in [(r"\P{sc=Grek}", "u"), (r"\p{Script_Extensions=Qaai}", "u"),
-                               (r"\p{scx=Tolong_Siki}", "u"), (r"\p{CWKCF}", "u"),
-                               (r"\p{RGI_Emoji}", "v")]:
-            source = 'try { new RegExp(%s, "%s"); } catch (e) { console.log(e.name); }' % (
-                json.dumps(pattern), flags)
-            for tool in ("node", *TOOLS):
-                with self.subTest(tool=tool, pattern=pattern):
-                    result = run(tool, source)
-                    self.assertEqual(result.stdout, "")
-                    self.assertEqual(result.returncode, 0 if tool == "node" else 1, result)
-                    if tool != "node":
-                        self.assertIn("Unsupported", result.stderr)
-                        self.assertNotIn("SyntaxError", result.stderr)
+    def test_scripts_binary_aliases_and_emoji_strings(self):
+        self.compare(r"""
+            const samples = ["A", "α", "\u0300", "\u200d", "\u{11db0}", "👩‍💻", "🇩🇪", "1️⃣"];
+            const patterns = [/\P{sc=Grek}/u, /\p{Script_Extensions=Qaai}/u,
+                              /\p{scx=Tolong_Siki}/u, /\p{CWKCF}/u, /\p{RGI_Emoji}/v];
+            console.log(JSON.stringify(patterns.map(r => [r.source, r.flags,
+                samples.map(c => new RegExp(r.source, r.flags).exec(c)?.[0])])));
+        """)
 
     def test_limits_and_uncaught_errors_propagate(self):
         for tool in TOOLS:

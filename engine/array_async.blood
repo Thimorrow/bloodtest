@@ -1,0 +1,134 @@
+namespace bloodjs
+
+fn Machine.factory_custom(mut vm: Machine, p: Program, receiver: Value, line: u64) -> bool fails { Issue } {
+    !(receiver.kind == Kind.Builtin && receiver.text == "Array") && vm.is_constructor(p, receiver, line)?
+}
+
+fn Machine.factory_element(mut vm: Machine, p: Program, target: Value, i: u64, value: Value, custom: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !custom {
+        vm.charge(72 + value.text.len(), line)?
+        vm.heap[target.index].items.push(value.clone())
+        return
+    }
+    let desc = vm.property_descriptor(Property { name: "$i", value: value.clone() }, line)?
+    if !vm.define_own(p, target, "$i", desc, line)? { fail vm.node_error(line, "", "Cannot define property $i")? }
+}
+
+fn Machine.array_of(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.factory_custom(p, receiver, line)? { return vm.record(Kind.Array, Record { items: args.clone() }, line)? }
+    let result = vm.construct_value(p, receiver, [number(args.len().to_f64())], line)?
+    for i in 0..args.len() {
+        vm.tick(line)?
+        vm.factory_element(p, result, i, args[i], true, line)?
+    }
+    vm.set_like_length(p, result, args.len(), line)?
+    result
+}
+
+// Run through the normal await machinery. The state record keeps the
+// source, callback, thisArg, result, length, constructor flag and index
+// alive across turns. The iterator cursor is independent of the index.
+fn Machine.array_from_async(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let output = vm.bun_pending(line)?
+    let state = vm.record(Kind.Object, Record { items: [
+        offline_arg(args, 0), offline_arg(args, 1), offline_arg(args, 2), receiver.clone()
+    ] }, line)?
+    let task = AsyncTask { stack: [state] }
+    let scope = vm.enter(std.u64.MAX, line)?
+    vm.scopes[scope].prog = vm.dyn_active
+    task.push("from_async_start", line, scope)
+    vm.bun.suspended += 1
+    vm.async_run(p, output.index, move task, line)?
+    output
+}
+
+fn Machine.from_async_step(mut vm: Machine, p: Program, mut task: AsyncTask, step: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = step.index
+    let op = step.text
+    if op == "from_async_closed" {
+        task.value = task.pop(line)?
+        task.signal = "throw"
+        return
+    }
+    let state = task.pop(line)?
+    let id = state.index
+    let source = vm.heap[id].items[0].clone()
+    let mapper = vm.heap[id].items[1].clone()
+    let result = vm.heap[id].items[3].clone()
+    let cursor = step.number.to_u64()
+    if op == "from_async_start" {
+        if mapper.kind != Kind.Undefined && !mapper.host_callable() {
+            fail vm.node_error(line, "", "Array.fromAsync mapper is not callable")?
+        }
+        let count = Value {}
+        if vm.open_async_source(p, source, line)? is .Some(iter) {
+            source = iter
+            vm.heap[id].items[0] = source.clone()
+        } else {
+            let size = vm.array_like_length(p, source, line)?
+            if size > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
+            if size > vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
+            count = number(size.to_f64())
+        }
+        let custom = vm.factory_custom(p, result, line)?
+        result = if custom {
+            let params: Vec<Value> = if count.nullish() { [] } else { [count.clone()] }
+            vm.construct_value(p, result, params, line)?
+        } else { vm.record(Kind.Array, Record {}, line)? }
+        vm.heap[id].items[3] = result.clone()
+        vm.charge(216, line)?
+        vm.heap[id].items.push(count)
+        vm.heap[id].items.push(boolean(custom))
+        vm.heap[id].items.push(number(0.0))
+        task.stack.push(state.clone())
+        task.push("from_async_close", line, step.scope)
+    } else if op == "from_async_close" {
+        if task.signal == "throw" && vm.heap[id].items[4].nullish() {
+            task.stack.push(task.value.clone())
+            task.push("from_async_closed", line, step.scope)
+            task.signal = ""
+            let request = vm.async_iterator_request(p, source, mut cursor, "return", Value {}, line)?
+            if !request.nullish() { task.waiting = .Some(request) }
+        }
+        return
+    } else if !task.signal.is_empty() { return }
+    let count = vm.heap[id].items[4].clone()
+    let custom = vm.heap[id].items[5].truth()
+    let i = vm.heap[id].items[6].number.to_u64()
+    let done = false
+    if op == "from_async_item" {
+        vm.check_async_result(task.value, line)?
+        done = vm.read_member(p, task.value, "done", line)?.truth()
+        if !done { task.value = vm.read_member(p, task.value, "value", line)? }
+    }
+    if !done && op != "from_async_start" {
+        if op != "from_async_mapped" && mapper.kind != Kind.Undefined {
+            let receiver = vm.heap[id].items[2].clone()
+            let mapped = vm.call(p, mapper, [task.value.clone(), number(i.to_f64())], line, false, receiver)?
+            task.waiting = .Some(vm.resolve_input(p, mapped, line)?)
+            task.stack.push(state)
+            task.push("from_async_mapped", line, step.scope, cursor)
+            return
+        }
+        vm.factory_element(p, result, i, task.value, custom, line)?
+        i += 1
+        vm.heap[id].items[6].number = i.to_f64()
+    }
+    if done || (!count.nullish() && i == count.number.to_u64()) {
+        // Exhaustion ends the close boundary before setting length.
+        let _ = task.pop(line)?
+        let _ = task.pop(line)?
+        if custom { vm.set_like_length(p, result, i, line)? }
+        task.value = result
+        task.signal = "return"
+        return
+    }
+    if count.nullish() {
+        task.waiting = .Some(vm.async_iterator_request(p, source, mut cursor, "next", Value {}, line)?)
+    } else {
+        let value = vm.read_member(p, source, "$i", line)?
+        task.waiting = .Some(vm.resolve_input(p, value, line)?)
+    }
+    task.stack.push(state)
+    task.push(if count.nullish() { "from_async_item" } else { "from_async_value" }, line, step.scope, cursor)
+}

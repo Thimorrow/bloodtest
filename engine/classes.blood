@@ -16,6 +16,7 @@ fn Value.web_stream_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text i
 fn Value.wrapper_base(v: Value) -> bool {
     v.kind == Kind.Builtin && (v.text is "String" | "Number" | "Boolean" | "RegExp" | "Date" | "Blob" | "URL" | "URLSearchParams")
 }
+fn Value.iterator_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Iterator" }
 fn Value.promise_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Promise" }
 fn Value.promise_instance(v: Value) -> bool { v.kind == Kind.BunPromise && v.scope != 0 }
 fn Value.promise_object(v: Value) -> Value { Value { kind: Kind.Object, index: v.scope - 1 } }
@@ -41,7 +42,7 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
     if !n.text.is_empty() { vm.append_local(names, n.text, Slot { value: Value { kind: Kind.Pending } })? }
     let parent = p.nodes[n.children[0]]
     let base = if parent.op == "noop" { Value {} } else { vm.eval_node(p, n.children[0], names)? }
-    if parent.op != "noop" && !(base.kind is .Class | .Function) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
+    if parent.op != "noop" && !(base.kind is .Class | .Function) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.iterator_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
         let kind = if base.kind == Kind.Builtin { base.text.clone() } else { base.kind.name() }
         fail Issue { line: n.line, message: "Expected a supported base class, got $kind" }
     }
@@ -76,7 +77,7 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
         vm.heap[proto.index].keys.push(parent_proto)
     } else if ancestor.error_base() { vm.heap[proto.index].prototype = vm.error_proto.index }
     else if ancestor.promise_base() { vm.heap[proto.index].keys.push(builtin("Promise.prototype")) }
-    else if ancestor.event_base() || ancestor.dom_exception_base() || ancestor.web_stream_base() {
+    else if ancestor.iterator_base() || ancestor.event_base() || ancestor.dom_exception_base() || ancestor.web_stream_base() {
         vm.heap[proto.index].ordinary = true
         vm.heap[proto.index].keys = [builtin("${ancestor.text}.prototype")]
     } else if ancestor.wrapper_base() {
@@ -199,6 +200,10 @@ priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, rece
         vm.push_initializer(id, local, line, receiver.kind == Kind.Class)
         defer { vm.pop_frame(); vm.leave(local, first) }
         vm.append_local(local, "this", Slot { value: receiver.clone() })?
+        if n.uses_new_target {
+            vm.scopes[local].initializer = true
+            vm.append_local(local, "*new.target*", Slot { value: Value {} })?
+        }
         if n.op == "block" {
             let _ = vm.block(p, field.index, local)?
             return
@@ -269,17 +274,17 @@ fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, lin
         }
         if data.items[0].byte_base() {
             if shared && symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
-            return byte_intrinsic(key, shared)
+            return byte_intrinsic(key, shared, data.items[0].text)
         }
         if data.items[0].collection_base() && shared && data.items[0].text == "Array" {
-            if key is "isArray" | "from" { return builtin("Array.$key") }
+            if key is "isArray" | "from" | "fromAsync" | "of" { return builtin("Array.$key") }
             if symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
         }
         if data.items[0].promise_base() && shared {
-            if key is "resolve" | "reject" | "all" | "allSettled" | "race" { return vm.member(data.items[0], key, line)? }
+            if key is "resolve" | "reject" | "all" | "allSettled" | "any" | "race" | "withResolvers" | "try" { return vm.member(data.items[0], key, line)? }
             if symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
         }
-        if data.items[0].wrapper_base() {
+        if data.items[0].iterator_base() || data.items[0].wrapper_base() {
             let target = if shared { data.items[0].clone() } else { vm.heap[index].keys[0].clone() }
             return try { vm.member(target, key, line)? } catch {
                 Issue { thrown: false, message, .. } => {
@@ -435,7 +440,7 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
         vm.define_data(receiver, "code", number(dom_exception_code(name)), line, false)?
         vm.capture_instance_stack(receiver, title, line)?
     } else if current.byte_base() {
-        value = vm.init_byte_class(p, receiver, args, line)?
+        value = vm.init_byte_class(p, receiver, current, args, line)?
     } else if current.collection_base() {
         vm.init_collection_class(p, current, receiver, args, line)?
     } else if current.wrapper_base() {
@@ -597,6 +602,16 @@ fn Machine.delete_own(mut vm: Machine, object: u64, key: str, line: u64) -> bool
 // A super lookup starts at the declaring class's base. Both a getter and a
 // method still receive the actual instance, even on an indirect subclass.
 fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: str, line: u64, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // An object literal holds its home object, so replacing its prototype
+    // also affects methods already extracted from the object.
+    if parent.kind == Kind.Object || parent.kind == Kind.Undefined {
+        let proto = if parent.kind == Kind.Object { vm.prototype(parent, line)? }
+            else if receiver.kind == Kind.Class { builtin("Function.prototype") } else { vm.object_proto.clone() }
+        if proto.nullish() { fail vm.nullish_error(proto, key, line) }
+        let member = vm.member(proto, key, line)?
+        if member.is_getter() { return vm.call(p, member, [], line, false, receiver)? }
+        return member
+    }
     if parent.kind == Kind.Builtin && receiver.kind == Kind.Class && symbol_key(key) &&
         key == has_instance_symbol().property_key(line)? { return builtin("Function.prototype.hasInstance") }
     if parent.kind == Kind.Builtin && parent.text == "ReadableStream" && vm.web_stream_handle(receiver) is .Some(stream) {
@@ -636,6 +651,12 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
         }
         return Value {}
     }
+    if parent.iterator_base() {
+        let start = if receiver.kind == Kind.Class { parent.clone() } else { builtin("Iterator.prototype") }
+        let member = vm.member(start, key, line)?
+        if member.is_getter() { return vm.call_accessor(p, member, [], line, receiver)? }
+        return member
+    }
     if parent.promise_base() {
         if key == "constructor" { return builtin("Promise") }
         if key is "then" | "catch" | "finally" { return builtin("Promise.prototype.$key") }
@@ -644,8 +665,8 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
     if parent.error_base() { return error_member(parent.text, key) }
     if parent.byte_base() {
         if receiver.kind == Kind.Class && symbol_key(key) && key == byte_species_key(line)? { return receiver.clone() }
-        if receiver.kind == Kind.Bytes && byte_accessor(key) { return vm.byte_member(receiver, key, line)? }
-        return byte_intrinsic(key, receiver.kind == Kind.Class)
+        if receiver.typed_array() && byte_accessor(key) { return vm.byte_member(receiver, key, line)? }
+        return byte_intrinsic(key, receiver.kind == Kind.Class, parent.text)
     }
     if receiver.byte_instance() && parent.kind == Kind.Class && byte_accessor(key) &&
         vm.lookup_property(vm.heap[parent.index].items[3].index, key, line)?.is_none() {
@@ -693,7 +714,7 @@ fn Machine.object_primitive(mut vm: Machine, p: Program, value: Value, as_string
             continue
         }
         let fn_value = if method.is_getter() { vm.call(p, method, [], line, false, value)? } else { method }
-        if fn_value.callable() || (fn_value.kind == Kind.Builtin && (fn_value.text is "Intl.Locale.toString" | "blob.toString" | "RegExp.toString" | "Object.prototype.toString" | "Object.prototype.valueOf" | "String.prototype.toString" | "String.prototype.valueOf" | "Number.prototype.toString" | "Number.prototype.valueOf" | "Boolean.prototype.toString" | "Boolean.prototype.valueOf" | "Date.prototype.toString" | "Date.prototype.valueOf" | "URL.prototype.toString" | "URLSearchParams.prototype.toString" || fn_value.text.starts_with("offline.timers.handle."))) {
+        if fn_value.callable() || (fn_value.kind == Kind.Builtin && (fn_value.text is "Intl.Locale.toString" | "blob.toString" | "RegExp.toString" | "Object.prototype.toString" | "Object.prototype.valueOf" | "String.prototype.toString" | "String.prototype.valueOf" | "Number.prototype.toString" | "Number.prototype.valueOf" | "Boolean.prototype.toString" | "Boolean.prototype.valueOf" | "Date.prototype.toString" | "Date.prototype.valueOf" | "URL.prototype.toString" | "URLSearchParams.prototype.toString" || fn_value.text.starts_with("Temporal.") || fn_value.text.starts_with("offline.timers.handle."))) {
             let item = vm.call(p, fn_value, [], line, false, value)?
             if item.primitive() { return item }
         } else if fn_value.kind == Kind.Builtin { fail Issue { line, message: "Unsupported host conversion method" } }

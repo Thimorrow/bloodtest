@@ -208,10 +208,13 @@ fn Machine.application_index(vm: Machine, base: Value) -> Option<u64> {
 }
 
 fn Machine.application_has(vm: Machine, base: Value, key: str) -> bool {
+    if vm.application_index(base) is .Some(id) {
+        if vm.heap[id].property(key).is_some() { return true }
+        if vm.heap[id].removed.contains(key) { return false }
+    }
     if base.kind == Kind.Error && key == "stack" { return true }
     if base.kind == Kind.Error && key == "message" { return !base.message_omitted }
-    let .Some(index) = vm.application_index(base) else { return false }
-    vm.heap[index].property(key).is_some()
+    false
 }
 
 fn Machine.define_error_cause(mut vm: Machine, base: Value, value: Value, line: u64) fails { Issue } {
@@ -233,7 +236,7 @@ fn Machine.define_error_cause(mut vm: Machine, base: Value, value: Value, line: 
 }
 
 fn Machine.write_application(mut vm: Machine, base: Value, key: str, value: Value, line: u64) fails { Issue } {
-    if key is "__proto__" | "then" || (base.kind == Kind.Error && (key is "message" | "stack")) {
+    if key is "__proto__" | "then" || (base.kind == Kind.Error && key == "stack") {
         fail Issue { line, message: "Unsupported write to ${base.kind.name()}.$key" }
     }
     let index = if vm.application_index(base) is .Some(i) { i } else {
@@ -243,6 +246,7 @@ fn Machine.write_application(mut vm: Machine, base: Value, key: str, value: Valu
         vm.escaped = true
         obj.index
     }
+    if base.kind == Kind.Error && key == "message" { vm.seed_error_property(base, index, key, line)? }
     if vm.heap[index].property(key) is .Some(at) {
         if vm.heap[index].frozen || !vm.heap[index].properties[at].writable {
             fail vm.node_error(line, "", "Cannot assign to read only property '$key'")?
@@ -267,16 +271,35 @@ fn Machine.object_api(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -
     if base.kind == Kind.Builtin {
         if name == "Object.hasOwn" {
             let key = if args.len() > 1 { vm.object_key(args[1], line)? } else { "undefined" }
+            if vm.builtin_record(base.text) is .Some(id) {
+                if vm.heap[id].property(key).is_some() { return boolean(true) }
+                if vm.heap[id].removed.contains(key) { return boolean(false) }
+            }
             return boolean(builtin_enumerability(base.text, key, line)?.is_some())
         }
         let keys = builtin_keys(base.text)
         let result = vm.data_array(keys.len(), line)?
         for spec in keys {
             vm.tick(line)?
-            if name != "Object.getOwnPropertyNames" && !spec.starts_with("+") { continue }
             let key = builtin_key_name(spec)
+            if vm.builtin_record(base.text) is .Some(id) {
+                if vm.heap[id].removed.contains(key) { continue }
+                if vm.heap[id].property(key) is .Some(at) {
+                    vm.enumerate_field(result, name, Value { kind: Kind.Object, index: id }, at, line)?
+                    continue
+                }
+            }
+            if name != "Object.getOwnPropertyNames" && !spec.starts_with("+") { continue }
             let value = if name is "Object.values" | "Object.entries" { vm.builtin_own_value(base, key, line)? } else { Value {} }
             vm.add_enumerated(result, name, move key, move value, line)?
+        }
+        if vm.builtin_record(base.text) is .Some(id) {
+            for i in 0..vm.heap[id].properties.len() {
+                let key = vm.heap[id].properties[i].name.clone()
+                if vm.heap[id].removed.contains(key) || builtin_enumerability(base.text, key, line)?.is_none() {
+                    vm.enumerate_field(result, name, Value { kind: Kind.Object, index: id }, i, line)?
+                }
+            }
         }
         return result
     }
@@ -364,12 +387,15 @@ fn Machine.assign_object(mut vm: Machine, p: Program, args: Vec<Value>, line: u6
             continue
         }
         if orig_source.kind == Kind.Builtin {
-            let specs = builtin_keys(orig_source.text)
-            for spec in specs {
+            let names = vm.descriptor_api(p, "Reflect.ownKeys", [orig_source.clone()], line)?
+            let keys = std.mem.take(mut vm.heap[names.index].items)
+            for item in keys {
                 vm.tick(line)?
-                if !spec.starts_with("+") { continue }
-                let key = builtin_key_name(spec)
-                let value = vm.builtin_own_value(orig_source, key, line)?
+                if !vm.object_property_enumerable(orig_source, [item.clone()], line)?.truth() { continue }
+                let key = item.property_key(line)?
+                let value = if vm.builtin_record(orig_source.text) is .Some(id) && vm.heap[id].property(key).is_some() {
+                    vm.read_member(p, orig_source, key, line)?
+                } else { vm.builtin_own_value(orig_source, key, line)? }
                 vm.charge(value.text.len(), line)?
                 vm.assign_ref(p, Reference { receiver: .Some(result.clone()), name: key }, value, 0, line)?
             }
@@ -461,6 +487,7 @@ priv fn Machine.own_names(mut vm: Machine, base: Value, line: u64) -> Value fail
     else { "" }
     let result = vm.data_array(0, line)?
     for name in names.split(" ") {
+        if base.kind == Kind.Error && vm.application_index(base) is .Some(id) && vm.heap[id].removed.contains(name) { continue }
         vm.charge(64 + name.len(), line)?
         vm.heap[result.index].items.push(string(name))
     }
@@ -471,6 +498,8 @@ priv fn Machine.own_names(mut vm: Machine, base: Value, line: u64) -> Value fail
     for i in 0..vm.heap[id].properties.len() {
         vm.tick(line)?
         let key = vm.heap[id].properties[i].name.clone()
+        if base.kind == Kind.Error && !vm.heap[id].removed.contains(key) &&
+            (key == "stack" || (key == "message" && !base.message_omitted)) { continue }
         if symbol_key(key) || (base.kind == Kind.Class && (key is "length" | "name" | "prototype")) { continue }
         vm.charge(64 + key.len(), line)?
         vm.heap[result.index].items.push(string(key_string(key)))
@@ -539,7 +568,7 @@ fn builtin_to_string_tag(value: Value, is_array: bool) -> str {
         .String => "String",
         .Date => "Date",
         .Pattern => "RegExp",
-        .Buffer => "ArrayBuffer",
+        .Buffer => if value.shared_buffer() { "SharedArrayBuffer" } else { "ArrayBuffer" },
         .DataView => "DataView",
         .Bytes => "Uint8Array",
         .Int8 | .Clamped | .Int16 | .Uint16 | .Int32 | .Uint32 |
@@ -553,7 +582,7 @@ fn builtin_to_string_tag(value: Value, is_array: bool) -> str {
         .Headers | .Request | .Response | .Url | .Params |
             .Event | .EventTarget | .AbortSignal | .AbortController => value.kind.name(),
         .Builtin => {
-            if value.text is "Math" | "JSON" | "Reflect" | "Intl" { return value.text.clone() }
+            if value.text is "Math" | "Atomics" | "JSON" | "Reflect" | "Intl" { return value.text.clone() }
             if host_object(value.text) { "Object" } else { "Function" }
         },
         .Proxy => if value.callable_proxy() { "Function" } else { "Object" },
@@ -593,6 +622,14 @@ priv fn Machine.lookup_to_string_tag(mut vm: Machine, p: Program, value: Value, 
         return vm.lookup_to_string_tag(p, target, line)?
     }
     if value.kind == Kind.Namespace { return .Some("Module") }
+    if value.kind == Kind.Iterator || (value.kind == Kind.Builtin && value.text == "Iterator.prototype") {
+        let tag = vm.read_member(p, value, tag_key, line)?
+        return if tag.kind == Kind.String { .Some(tag.text) } else { .None }
+    }
+    if value.kind == Kind.Builtin && vm.builtin_record(value.text) is .Some(id) {
+        if vm.heap[id].property(tag_key).is_some() { return vm.read_tag_from_record(p, id, value, tag_key, line)? }
+        if vm.heap[id].removed.contains(tag_key) { return .Some("Object") }
+    }
     if value.kind == Kind.Object {
         if value.text is "ReadableStream" | "WritableStream" | "TransformStream" | "FormData" |
             "ReadableStreamDefaultReader" | "ReadableStreamDefaultController" |
@@ -668,6 +705,7 @@ fn Machine.object_property_enumerable(mut vm: Machine, base: Value, args: Vec<Va
         if vm.builtin_record(base.text) is .Some(id) && vm.heap[id].property(key) is .Some(i) {
             return boolean(vm.heap[id].properties[i].enumerable)
         }
+        if vm.builtin_record(base.text) is .Some(id) && vm.heap[id].removed.contains(key) { return boolean(false) }
         return boolean(builtin_enumerability(base.text, key, line)? ?? false)
     }
     if base.web_host() {

@@ -21,7 +21,7 @@ fn Value.array_callback(v: Value) -> bool {
     v.error_base() || dynamic_constructor(v.text) || v.text == "eval" || v.array_method() || v.typed_array_factory() || v.text.starts_with("RegExp.") ||
         (v.text is "collection.iterator" | "Number" | "Boolean" | "String" | "Array" | "BigInt" | "Symbol" | "Symbol.for" | "Symbol.keyFor" |
             "parseInt" | "parseFloat" |
-            "Array.isArray" | "Array.from" | "ArrayBuffer.isView" | "Buffer.isBuffer" | "Buffer.isEncoding" |
+            "Array.isArray" | "Array.from" | "Array.fromAsync" | "Array.of" | "ArrayBuffer.isView" | "Buffer.isBuffer" | "Buffer.isEncoding" |
             "Number.isInteger" | "Number.isFinite" | "Number.isNaN" | "Number.isSafeInteger" |
             "Number.prototype.toLocaleString" | "Intl.format" | "Intl.NumberFormat.formatToParts" | "Intl.NumberFormat.resolvedOptions" |
             "Intl.Collator.compare" | "Intl.Collator.resolvedOptions" | "Intl.Collator.supportedLocalesOf" |
@@ -64,7 +64,7 @@ fn Machine.array_like_length(mut vm: Machine, p: Program, source: Value, line: u
     if source.kind == Kind.Builtin && source.text == "Array.prototype" { return vm.array_prototype_length().to_u64() }
     if source.kind is .Number | .Boolean | .Symbol | .BigInt | .DataView | .Buffer | .Iterator |
         .Set | .Map | .Params | .Date | .Pattern { return 0 }
-    if !(source.kind is .Object | .Function | .Proxy) { fail Issue { line, message: "Unsupported array-like source" } }
+    if !(source.kind is .Object | .Function | .Proxy | .Class | .Error | .BunPromise | .Namespace) { fail Issue { line, message: "Unsupported array-like source" } }
     let length = vm.read_member(p, source, "length", line)?
     let n = vm.typed_number(vm.numeric_primitive(p, length, line)?, line)?
     if n.is_nan() || n <= 0.0 { return 0 }
@@ -74,7 +74,7 @@ fn Machine.array_like_length(mut vm: Machine, p: Program, source: Value, line: u
 
 // Snapshot length before checking the callback, then look up each index
 // at the time it is visited. Inherited indices and holes are observable.
-fn Machine.array_iteration(mut vm: Machine, p: Program, source: Value, name: str, args: Vec<Value>, line: u64, borrowed: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.array_iteration(mut vm: Machine, p: Program, source: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     // Account for reentry through the native operation and its callback.
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     let step = if vm.large { 1u64 } else { 2u64 }
@@ -106,7 +106,6 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, source: Value, name: str
             if find || vm.elem_has(p, source, i, line)? { vm.elem_get(p, source, i, line)? } else { array_hole() }
         } else if source.kind == Kind.Array {
             if i < vm.heap[source.index].items.len() { vm.heap[source.index].items[i].clone() }
-            else if !borrowed && name == "map" { fail Issue { line, message: "Sparse map results are unsupported" } }
             else { array_hole() }
         } else if source.kind == Kind.String {
             // A string index lookup walks UTF-8 up to this UTF-16 offset.
@@ -681,7 +680,7 @@ priv fn Machine.elem_delete(mut vm: Machine, p: Program, target: Value, index: u
     }
 }
 
-priv fn Machine.set_like_length(mut vm: Machine, p: Program, target: Value, new_len: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.set_like_length(mut vm: Machine, p: Program, target: Value, new_len: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.kind == Kind.String {
         fail vm.node_error(line, "", "Cannot assign to read only property 'length' of string")?
     }
@@ -802,7 +801,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
     }
     let plain = receiver.kind == Kind.Array && !vm.slow_array(receiver)
     if array_callback_method(name) {
-        return vm.array_iteration(p, receiver, name, args, line, true)?
+        return vm.array_iteration(p, receiver, name, args, line)?
     }
     if name is "indexOf" | "lastIndexOf" | "includes" {
         return vm.index_array_like(p, receiver, name, args, line)?
@@ -1244,7 +1243,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
 
 // Iterable- and generator-aware Array.from supporting custom Symbol.iterator,
 // mapFn/thisArg, IteratorClose on throw, and array-like fallback.
-fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: u64, ctor: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
@@ -1253,44 +1252,58 @@ fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: 
     if mapped && !args[1].array_callback() { fail vm.node_error(line, "", "Expected a callable Array.from callback")? }
     if args.is_empty() || args[0].nullish() { fail vm.node_error(line, "", "Expected an Array.from source")? }
     let receiver = if args.len() > 2 { args[2].clone() } else { Value {} }
-    let rec = Record {}
+    let custom = vm.factory_custom(p, ctor, line)?
     let params: Vec<Value> = if mapped { [Value {}, Value {}] } else { [] }
-    if vm.open_iterable(p, args[0], line)? is .Some(iter) {
-        while true {
-            let i = rec.items.len()
-            let .Some(next) = vm.step_iterable(p, mut iter, line)? else { break }
-            if i >= vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
-            if mapped {
-                params[0] = next
-                params[1] = number(i.to_f64())
-                let value = try { vm.call(p, args[1], params, line, false, receiver)? } catch {
-                    e => {
-                        if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
-                        fail e
-                    },
-                }
-                rec.items.push(value)
-            } else { rec.items.push(next) }
+    // Array.from constructs after GetMethod but before calling the
+    // iterator method. Only a user constructor can observe this boundary.
+    let target = Value {}
+    let opened: Option<IterableSource> = if custom {
+        let method = vm.read_member(p, args[0], iterator_symbol().property_key(line)?, line)?
+        if method.nullish() { .None } else {
+            if !method.host_callable() { fail vm.node_error(line, "", "Array.from iterator is not callable")? }
+            target = vm.construct_value(p, ctor, [], line)?
+            .Some(vm.invoke_iterator_method(p, args[0], method, line)?)
         }
-        return vm.record(Kind.Array, move rec, line)?
+    } else { vm.open_iterable(p, args[0], line)? }
+    if (move opened) is .Some(iter) {
+        let result = if custom { target } else { vm.record(Kind.Array, Record {}, line)? }
+        let i = 0u64
+        while vm.step_iterable(p, mut iter, line)? is .Some(next) {
+            try {
+                let item = if mapped {
+                    params[0] = next
+                    params[1] = number(i.to_f64())
+                    vm.call(p, args[1], params, line, false, receiver)?
+                } else { next }
+                vm.factory_element(p, result, i, item, custom, line)?
+            } catch {
+                e => {
+                    if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
+                    fail e
+                },
+            }
+            i += 1
+        }
+        if custom { vm.set_like_length(p, result, i, line)? }
+        return result
     }
     let source = args[0].clone()
-    let count = if source.kind is .Object | .Function | .Proxy | .Array {
-        let n = vm.array_number(vm.read_member(p, source, "length", line)?, line)?
-        if n > 250000.0 { fail Issue { line, message: "Array length limit exceeded" } }
-        if n > 0.0 { n.trunc().to_u64() } else { 0u64 }
-    } else { 0u64 }
+    let count = vm.array_like_length(p, source, line)?
+    if !custom && count > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
+    if count > 250000 || count > vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
+    let result = if custom { vm.construct_value(p, ctor, [number(count.to_f64())], line)? } else { vm.record(Kind.Array, Record {}, line)? }
     for i in 0..count {
         vm.tick(line)?
-        if i >= vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
         let next = vm.read_member(p, source, "$i", line)?
-        if mapped {
+        let item = if mapped {
             params[0] = next
             params[1] = number(i.to_f64())
-            rec.items.push(vm.call(p, args[1], params, line, false, receiver)?)
-        } else { rec.items.push(next) }
+            vm.call(p, args[1], params, line, false, receiver)?
+        } else { next }
+        vm.factory_element(p, result, i, item, custom, line)?
     }
-    vm.record(Kind.Array, move rec, line)?
+    if custom { vm.set_like_length(p, result, count, line)? }
+    result
 }
 
 test "array_from_with handles generators, custom iterables, mapFn, IteratorClose, and array-likes" {

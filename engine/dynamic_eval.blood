@@ -461,15 +461,22 @@ priv fn Parser.record_handler(mut p: Parser, id: u64, final: bool, mut saved: Ve
 priv struct EvalUnit { program: Program, body: u64, height: u64, strict: bool, saved: Vec<str>, cost: u64 }
 
 // What the calling code can name besides its variables.
-priv struct EvalContext { method: str = "", target: bool = false, instance: bool = false, private: Vec<PrivateNames> = [] }
+priv struct EvalContext { method: str = "", initializer: bool = false, private: Vec<PrivateNames> = [] }
 
 priv fn Machine.eval_context(mut vm: Machine, scope: u64, line: u64) -> EvalContext fails { Issue } {
-    let context = EvalContext {
-        target: vm.find_slot(scope, "*new.target*") != std.u64.MAX,
-        instance: vm.find_slot(scope, "*instance*") != std.u64.MAX,
+    // Arrows share the nearest this environment. A nested function can
+    // have its own arguments even when called inside a field initializer.
+    let context = EvalContext {}
+    let owner = scope
+    while owner != std.u64.MAX && vm.local_slot(owner, "this") == std.u64.MAX {
+        owner = vm.scopes[owner].parent
     }
-    if context.target { context.method = "function" }
-    if vm.find_slot(scope, "*super*") != std.u64.MAX { context.method = "derived" }
+    if owner != std.u64.MAX {
+        context.initializer = vm.scopes[owner].initializer
+        if vm.local_slot(owner, "*new.target*") != std.u64.MAX { context.method = "function" }
+        if vm.local_slot(owner, "*instance*") != std.u64.MAX { context.method = "derived" }
+        else if context.initializer || vm.scopes[owner].method { context.method = "method" }
+    }
     if vm.find_slot(scope, "*class*") == std.u64.MAX { return context }
     let names = PrivateNames {}
     let at = scope
@@ -498,11 +505,8 @@ priv fn eval_unit(text: str, move context: EvalContext, strict: bool, large: boo
     }
     if private { p.finish_private_names()? }
     reject_imports(p.nodes)?
-    for n in p.nodes {
-        if n.op == "new_target" && !context.target { fail Issue { line: n.line, message: "new.target outside a function", syntax: true } }
-        if n.op == "call" && p.nodes[n.children[0]].op == "id" && p.nodes[n.children[0]].text == "*super*" && !context.instance {
-            fail Issue { line: n.line, message: "'super' keyword unexpected here", syntax: true }
-        }
+    if context.initializer && p.nodes[body].contains_arguments {
+        fail Issue { line: 1, message: "Cannot use arguments in a class initializer", syntax: true }
     }
     let height = p.heights[body]
     let saved: Vec<str> = []
@@ -573,7 +577,7 @@ priv fn Machine.variable_scope(vm: Machine, p: Program, scope: u64) -> VariableS
 }
 
 // A var or function cannot cross a let, const or class of the same name.
-priv fn Machine.check_hoisting(mut vm: Machine, p: Program, name: str, from: u64, vars: VariableScope, line: u64) fails { Issue } {
+priv fn Machine.hoist_conflict(mut vm: Machine, p: Program, name: str, from: u64, vars: VariableScope, line: u64) -> bool fails { Issue } {
     let conflict = false
     let at = from
     while !conflict && at != vars.scope && at != 0 && at != std.u64.MAX {
@@ -592,7 +596,7 @@ priv fn Machine.check_hoisting(mut vm: Machine, p: Program, name: str, from: u64
             }
         }
     }
-    if conflict { fail vm.syntax_error("Identifier '$name' has already been declared", line) }
+    conflict
 }
 
 // A var keeps the value of an existing binding, a function replaces it.
@@ -692,10 +696,14 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
     unit.cost = vm.settle_source(reserved, text.len(), unit.program.nodes.len(), line)?
     let vars = if unit.strict { VariableScope {} } else if caller.is_some() { vm.variable_scope(p, outer) } else { VariableScope { scope: ctx_root } }
     if !unit.strict {
+        let blocked = Set.new<str>()
         for id in unit.program.nodes[unit.body].children {
             let n = unit.program.nodes[id]
-            if n.op is "var" | "fn" | "generator_decl" { vm.check_hoisting(p, n.text, outer, vars, line)? }
+            if !(n.op is "var" | "fn" | "generator_decl") || !vm.hoist_conflict(p, n.text, outer, vars, line)? { continue }
+            if !n.annex { fail vm.syntax_error("Identifier '${n.text}' has already been declared", line) }
+            let _ = blocked.insert(n.text.clone())
         }
+        if !blocked.is_empty() { suppress_eval_annex(mut unit.program.nodes, unit.body, blocked) }
     }
     let vm_context = (caller.is_some() && vm.node_vm.active) || ctx_root != 0
     let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, unit.cost, line, vm_context)?
@@ -776,7 +784,7 @@ priv fn function_unit(kind: str, params: str, body: str, large: bool) -> Functio
     let asynchronous = kind is "AsyncFunction" | "AsyncGeneratorFunction"
     let generator = kind is "GeneratorFunction" | "AsyncGeneratorFunction"
     let p = Parser { tokens, typed: false, large }
-    let children = p.params()?
+    let children = p.params(ParameterContext { asynchronous, generator })?
     if p.pos != size { fail p.early("Unexpected token in function parameters") }
     let block = p.constructed_body(kind)?
     if p.tokens[p.pos].kind != "eof" { fail p.early("Unexpected token '${p.tokens[p.pos].text}'") }
@@ -787,10 +795,7 @@ priv fn function_unit(kind: str, params: str, body: str, large: bool) -> Functio
     p.check_scopes()?
     if p.meta.used() { fail Issue { line: 1, message: "Cannot use 'import.meta' outside a module", syntax: true } }
     reject_imports(p.nodes)?
-    let strict = strict_directive(p.nodes, block)
-    if strict && separate_params(p.nodes, node) {
-        fail Issue { line: 1, message: "Illegal 'use strict' directive in function with non-simple parameter list", syntax: true }
-    }
+    let strict = p.nodes[block].strict_prologue
     FunctionUnit { node, height: p.heights[node], strict, program: Program { nodes: move p.nodes } }
 }
 

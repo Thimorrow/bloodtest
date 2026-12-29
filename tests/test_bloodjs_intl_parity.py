@@ -1,0 +1,160 @@
+"""Differential checks against Node 24, running the standalone BloodJS executable."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+
+JS = Path(__file__).resolve().parents[1] / "bloodjs"
+NODE = shutil.which("node")
+
+
+def run(binary, source):
+    return subprocess.run(
+        [binary, "-e", source], capture_output=True, text=True, timeout=20,
+        env={**os.environ, "PATH": "", "TZ": "UTC", "LC_ALL": "en_US.UTF-8"},
+    )
+
+
+class IntlParity(unittest.TestCase):
+    def compare(self, body):
+        source = """
+          function show(...values) { console.log(JSON.stringify(values)); }
+          function error(fn) {
+            try { fn(); } catch (e) { show(e.name); return; }
+            throw new Error("expected exception");
+          }
+        """ + body
+        oracle = run(NODE, source)
+        self.assertEqual(oracle.returncode, 0, oracle)
+        actual = run(JS, source)
+        self.assertEqual(actual.returncode, 0, actual)
+        self.assertTrue(oracle.stdout)
+        self.assertEqual(actual.stdout.splitlines(), oracle.stdout.splitlines())
+
+    def test_canonical(self):
+        self.compare("""
+          show(Intl.getCanonicalLocales(), Intl.getCanonicalLocales.length);
+          show(Intl.getCanonicalLocales(["EN-us", "iw-il", "en-US", "sh", "de-1901",
+            "es-419", "ja-JP-u-kn-true-kf-upper", "en-UK", "de-u-ca-gregory", "en-x-FOO"]));
+          const log = [];
+          const tags = {length: 3, get 0() {log.push("get0"); return {
+            toString(){log.push("str"); return "FR";}}}, get 2(){log.push("get2"); return "de";}};
+          show(Intl.getCanonicalLocales(tags), log);
+          for (const tag of ["", "en_US", "a", "en-u", "en-u-k1", "de-1901-1901", "en-x"])
+            error(() => Intl.getCanonicalLocales(tag));
+          error(() => Intl.getCanonicalLocales(null));
+          error(() => Intl.getCanonicalLocales([1]));
+        """)
+
+    def test_locale_slots(self):
+        self.compare("""
+          const loc = new Intl.Locale("en-us-u-kn-false-co-emoji", {
+            numeric:true, caseFirst:"upper", hourCycle:"h23", numberingSystem:"LATN"
+          });
+          show(String(loc), loc.baseName, loc.language, loc.region, loc.numeric,
+               loc.caseFirst, loc.hourCycle, loc.numberingSystem, loc.collation);
+          const copy = new Intl.Locale(loc, {language:"iw", script:"latn", firstDayOfWeek:7, numeric:false});
+          show(String(copy), copy.language, copy.script, copy.firstDayOfWeek, copy.numeric);
+          error(() => new Intl.Locale("en",{region:"USA"}));
+          loc.toString = () => "ja";
+          show(String(new Intl.Locale(loc)), Intl.getCanonicalLocales(loc));
+          const de = new Intl.Locale("de-DE");
+          de.toString = () => "fr";
+          show(new Intl.NumberFormat(de).format(12345),
+               new Intl.DateTimeFormat(de,{timeZone:"UTC"}).resolvedOptions().locale);
+          error(() => new Intl.Locale("en", {hourCycle:"bad"}));
+          error(() => new Intl.Locale("en", {numberingSystem:"ab"}));
+        """)
+
+    def test_list_patterns_and_parts(self):
+        self.compare("""
+          for (const locale of ["en", "en-GB", "de-DE", "fr", "ja", "ru", "pl", "ar", "zh-CN"]) {
+            for (const type of ["unit", "conjunction", "disjunction"]) {
+              for (const style of ["long", "short", "narrow"]) {
+                const f = new Intl.ListFormat(locale, {type, style});
+                show(f.resolvedOptions(), f.format(), f.format(["a"]), f.format(["a","b"]),
+                     f.format(["a","b","c","d"]), f.formatToParts(["a","","c"]));
+              }
+            }
+          }
+          const f = new Intl.ListFormat("en");
+          show(f.format(new Set(["x","y"])), f.format("a😄"), f instanceof Intl.ListFormat,
+               Intl.ListFormat.supportedLocalesOf(["en-US","de","zz","EN-us"]));
+          let closed = false;
+          function* values() { try { yield "x"; yield 2; } finally { closed = true; } }
+          error(() => f.format(values()));
+          show(closed);
+          error(() => f.format(null));
+          error(() => new Intl.ListFormat("en", {style:"wide"}));
+          error(() => Intl.ListFormat.prototype.format.call({}));
+          error(() => Intl.ListFormat());
+        """)
+
+    def test_plural_rules(self):
+        self.compare("""
+          for (const locale of ["en-US", "de", "fr-FR", "ja", "ru-RU", "pl-PL", "ar-EG", "zh"]) {
+            for (const type of ["cardinal", "ordinal"]) {
+              for (const options of [{}, {minimumFractionDigits:1},
+                   {maximumFractionDigits:0,roundingMode:"halfEven"}]) {
+                options.type = type;
+                const f = new Intl.PluralRules(locale,options);
+                show(f.resolvedOptions(), [-1,0,1,1.0001,1.5,2,3,4,10,11,12,13,21,32,100,101,103,112,1e6,
+                  Infinity,NaN].map(x => f.select(x)), f.selectRange(0,1), f.selectRange(1,1), f.selectRange(2,3), f.selectRange(3,11));
+              }
+            }
+          }
+          const f = new Intl.PluralRules("en");
+          error(() => f.select(1n));
+          error(() => f.selectRange(1));
+          error(() => f.selectRange(NaN,1));
+          error(() => new Intl.PluralRules("en",{minimumFractionDigits:4,maximumFractionDigits:2}));
+          error(() => Intl.PluralRules.prototype.select.call({},1));
+        """)
+
+    def test_html_and_legacy_escape(self):
+        self.compare(r"""
+          for (const key of ["anchor","big","blink","bold","fixed","fontcolor","fontsize",
+                             "italics","link","small","strike","sub","sup"]) {
+            const fn = String.prototype[key];
+            show(fn.name, fn.length, fn.call("<&>", '"a"&'), fn.call(123));
+          }
+          error(() => String.prototype.link.call(null));
+          error(() => "a".anchor(Symbol()));
+          show(escape.name, escape.length, unescape.name, unescape.length);
+          for (const s of ["@*_+-./~!%","\x00éĀ😄","\ud800a\udfff","\ufdd0"]) {
+            show(escape(s), unescape(escape(s)) === s);
+          }
+          show(unescape("%4a%u0061%UABCD%%%u12%20%xx"), escape(), unescape());
+          error(() => escape(Symbol()));
+        """)
+
+    def test_date_coercion(self):
+        self.compare("""
+          const log = [];
+          const year = {valueOf(){log.push("y"); return 99.9;}};
+          const month = {valueOf(){log.push("m"); return -1;}};
+          const ignored = {valueOf(){throw new Error("eighth argument");}};
+          show(Date.UTC.length, Date.UTC.name, Date.UTC(year,month,1,0,0,0,0,ignored),
+               new Date(year,month,1,0,0,0,0,ignored).getTime(), log);
+          error(() => Date.UTC(Symbol(),month));
+          error(() => new Date(1n,month));
+          error(() => Date.parse(Symbol()));
+          show(log);
+        """)
+
+    def test_explicit_limits_and_failure_propagation(self):
+        for expression in ['new Intl.ListFormat("it")', 'new Intl.PluralRules("tr")',
+                           'new Intl.Locale("de-u-ca-gregory")']:
+            result = run(JS, expression)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("Unsupported Intl", result.stderr)
+        result = run(JS, 'if (new Intl.PluralRules("en").select(1) === "one") throw Error("sentinel")')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("sentinel", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

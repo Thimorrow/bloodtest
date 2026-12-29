@@ -448,6 +448,10 @@ class StringAPI(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(json.loads(self.assert_matches_node(f"console.log(JSON.stringify({code}))")), expected)
 
+    def test_object_separator_and_limit(self):
+        self.assertEqual(self.assert_matches_node('console.log(JSON.stringify("abc".split({}, 1)))'),
+                         '["abc"]\n')
+
     def test_unsupported_arguments_and_regexes_fail_closed(self):
         for code in (
             '"abc".split(/a|b)/)',
@@ -458,7 +462,7 @@ class StringAPI(unittest.TestCase):
             '"abc".split(/[a-\\s]/u)',
             '"abc".split(/a+/, 0); "é".split(/\\s+/gg, 0)',
             '"a b".split(/[é-à]/i)',
-            '"abc".split({}, 1)',
+            '"abc".split({[Symbol.split]: 42}, 1)',
             '"abc".replaceAll(/a/, "b")',
             '"abc".slice(0, {})',
             '"abc".repeat(-1)',

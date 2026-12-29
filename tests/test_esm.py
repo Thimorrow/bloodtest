@@ -275,6 +275,22 @@ class Modules(unittest.TestCase):
         )
         self.output("function\n")
 
+    def test_anonymous_default_generator_is_interpreter_only(self):
+        for body in ("", "yield 11;"):
+            with self.subTest(body=body):
+                self.write(dep_mjs="export default function* () {" + body + "}",
+                           entry_mjs='import f from "./dep.mjs"; console.log(f().next().value);')
+                expected = "11\n" if body else "undefined\n"
+                self.assertEqual(self.cli("bloodjs", "--check", "entry.mjs").stdout, "")
+                self.assertEqual(self.cli("bloodrun", "entry.mjs").stdout, expected)
+                if NODE:
+                    self.assertEqual(self.cli(NODE, "entry.mjs").stdout, expected)
+                self.bundle.write_text("old", encoding="utf-8")
+                result = self.cli("bloodpack", "entry.mjs", "-o", self.bundle, fails=True)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Generator functions are interpreter-only", result.stderr)
+                self.assertEqual(self.bundle.read_text(encoding="utf-8"), "old")
+
     def test_unsupported_forms_fail_before_execution(self):
         self.write(dep_mjs="export const a = 1; export default 1;", dep_ts="export const a = 1;")
         for source, message in (
@@ -283,7 +299,7 @@ class Modules(unittest.TestCase):
             ('import {"a" as b} from "./dep.mjs";', "String import"),
             ('const a = 1; export {a as "b"};', "String import"),
             ("export default class { constructor() {} constructor() {} }", "duplicate class member"),
-            ("export default function* () {}", "Expected identifier"),
+            ("export default function* 4() {}", "Expected '('"),
             ('import "package";', "unsupported import 'package'"),
             ('import {a} from "./dep.mjs" with {type: "json"};', "Expected end"),
             ('{ import "./dep.mjs"; }', "Expected identifier"),

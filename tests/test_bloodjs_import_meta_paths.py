@@ -44,6 +44,30 @@ class ImportMetaPaths(unittest.TestCase):
                 if failed:
                     self.assertIn("wrong fixture", report["errors"][0])
 
+    def test_hashbang_and_mutable_module_metadata(self):
+        self.write("entry.mjs", """#!/usr/bin/env node
+            const m = import.meta;
+            console.log(Object.getPrototypeOf(m) === null);
+            import.meta.extra = 17;
+            console.log(m.extra, delete import.meta.extra, "extra" in m);
+            const parent = {};
+            Object.setPrototypeOf(m, parent);
+            console.log(Object.getPrototypeOf(import.meta) === parent);
+            try { new import.meta(); } catch (e) { console.log(e.name); }
+        """)
+        for tool in (("bloodjs", "node") if NODE else ("bloodjs",)):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.cli(tool, "entry.mjs").stdout,
+                                 "true\n17 true false\ntrue\nTypeError\n")
+        for source in (" #!node\n", "\n#!node\n", r"import.m\u0065ta;",
+                       "for (import.meta of []) {}", "for (import.meta in {}) {}",
+                       "[import.meta] = [];", "({...import.meta} = {});"):
+            with self.subTest(source=source):
+                self.write("invalid.mjs", source)
+                for tool in (("bloodjs", "node") if NODE else ("bloodjs",)):
+                    result = self.cli(tool, "--check", "invalid.mjs", status=1)
+                    self.assertIn("SyntaxError", result.stderr)
+
     def graph(self):
         helper = self.write("lib #?% ü/actual.mjs", """
             export const ownURL = import.meta.url;
