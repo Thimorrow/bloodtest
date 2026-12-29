@@ -261,6 +261,42 @@ class BloodjsJestConfig(unittest.TestCase):
         self.write("test/a.test.cjs", "test('typed', () => expect(require('lib').who).toBe('typed'));")
         self.assert_counts(self.run_jest(), 1, 1, 0)
 
+    def test_scripts_require_jsx_mocks(self):
+        self.write("jest.config.json", {"testMatch": ["**/*.test.cjs"]})
+        self.write("package.json", {})
+        for name in ("script", "typed", "esm", "forward", "auto", "broken"):
+            self.write(f"node_modules/{name}/index.js", "module.exports = {view: 'installed'};")
+        self.write("node_modules/react/index.js", "exports.createElement = (type, props, ...rest) => [type, ...rest];")
+        self.write("node_modules/ui/package.json", {"name": "ui", "exports": {"./jsx-runtime": "./runtime.js"}})
+        self.write("node_modules/ui/runtime.js", "exports.jsx = (type, props) => ['auto', type, props.children];")
+        self.write("__mocks__/script.jsx", "const React = require('react'); module.exports = {view: <p>it's a script</p>};")
+        self.write("__mocks__/typed.tsx", "const React = require('react'); const text: string = 'typed'; exports.view = <p>{text}</p>;")
+        self.write("__mocks__/esm.jsx", "import React from 'react'; export const view = <p>module</p>;")
+        self.write("__mocks__/forward.js", "module.exports = require('../src/view');")
+        self.write("src/view.jsx", "const React = require('react'); exports.view = <p>forwarded</p>;")
+        self.write("__mocks__/auto.jsx", "'use strict'; /** @jsxImportSource ui */ exports.view = <p>auto</p>;"
+                                         " exports.strict = (function () { return this === undefined; })();")
+        self.write("__mocks__/broken.jsx", "exports.view = <p>;")
+        self.write("a.test.cjs", """
+            test.each([
+                ['script', ['p', "it's a script"]], ['typed', ['p', 'typed']],
+                ['esm', ['p', 'module']], ['forward', ['p', 'forwarded']], ['auto', ['auto', 'p', 'auto']],
+            ])('%s', (name, expected) => {
+                const views = {
+                    script: () => require('script').view, typed: () => require('typed').view,
+                    esm: () => require('esm').view, forward: () => require('forward').view,
+                    auto: () => require('auto').view,
+                };
+                expect(views[name]()).toEqual(expected);
+            });
+            test('directive', () => expect(require('auto').strict).toBe(true));
+            test('control', () => require('broken'));
+        """)
+        data = self.run_jest(status=1)
+        self.assert_counts(data, 1, 6, 1)
+        self.assertIn("control", data["errors"][0])
+        self.assertIn("broken.jsx", data["errors"][0])
+
     def test_watch_only_reruns_users_of_a_changed_mock(self):
         self.write("jest.config.json", {"testMatch": ["**/*.test.cjs"]})
         self.write("package.json", {})

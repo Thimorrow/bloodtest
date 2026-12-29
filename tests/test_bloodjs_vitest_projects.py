@@ -156,6 +156,73 @@ class BloodjsVitestProjects(unittest.TestCase):
                 for name, error in zip(failing, data["errors"]):
                     self.assertTrue(error.startswith(f"[{name}] ") and "Undefined name 'test'" in error, data)
 
+    def test_independent_projects_keep_the_root_env(self):
+        self.write("n.test.ts", """
+            import { expect, test } from "vitest";
+            test("env", () => expect([import.meta.env.VITE_ROOT, import.meta.env.VITE_MODE]).toEqual(["root", "own"]));
+        """)
+        for version, extends in [("4.1.0", ""), ("4.1.0", "extends: false,"), ("5.0.0", "extends: false,"), ("5.0.0", "extends: true,")]:
+            with self.subTest(version=version, extends=extends):
+                self.write("node_modules/vitest/package.json", json.dumps({"version": version}))
+                self.config("""{ test: { env: { VITE_ROOT: 'root', VITE_MODE: 'root' }, projects: [
+                    { %s test: { name: 'own', env: { VITE_MODE: 'own' } } },
+                    { %s test: { name: 'control' } } ] } }""" % (extends, extends))
+                self.assertEqual(self.rows(self.run_bt(status=1)), Counter({
+                    ("n.test.ts", "own", "env", "passed"): 1, ("n.test.ts", "control", "env", "failed"): 1}))
+
+    def test_related_uses_the_graph_of_each_project(self):
+        self.config("""{ test: { projects: [
+            { test: { name: 'direct', include: ['direct.test.ts', 'other.test.ts'] } },
+            { test: { name: 'setup', include: ['setup.test.ts'], setupFiles: ['./setup.ts'] } },
+            { test: { name: 'alias', include: ['alias.test.ts'] }, resolve: { alias: { '@lib': '%s' } } },
+        ] } }""" % (self.root / "lib"))
+        self.write("shared.ts", "export const n = 1;")
+        self.write("setup.ts", 'import { n } from "./shared"; globalThis.fromSetup = n;')
+        self.write("lib/index.ts", 'export { n } from "../shared";')
+        self.write("lib/only.ts", "export const only = 1;")
+        self.write("parts/a.ts", "export const a = 1;")
+        self.write("direct.test.ts", 'import { expect, test } from "vitest"; import { n } from "./shared"; test("n", () => expect(n).toBe(1));')
+        self.write("setup.test.ts", 'import { expect, test } from "vitest"; test("n", () => expect(globalThis.fromSetup).toBe(1));')
+        self.write("alias.test.ts", """
+            import { expect, test } from "vitest";
+            import { n } from "@lib/index";
+            import { only } from "@lib/only";
+            test("n", () => expect(n).toBe(only));
+        """)
+        self.write("other.test.ts", """
+            import { expect, test } from "vitest";
+            const parts = import.meta.glob("./parts/*.ts", { eager: true });
+            test("glob", () => expect(typeof parts).toBe("object"));
+        """)
+        data = self.run_bt("--related", "shared.ts", "--why")
+        self.assertEqual({(row[0], row[1]) for row in self.rows(data)},
+                         {("direct.test.ts", "direct"), ("setup.test.ts", "setup"), ("alias.test.ts", "alias")}, data)
+        self.assertEqual((data["files"], data["unchanged_files"]), (3, 1), data)
+        reasons = {r["project"]: (r["kind"], [str(Path(p).relative_to(self.root)) for p in r["chain"]])
+                   for r in data["selection_reasons"]}
+        self.assertEqual(reasons, {
+            "direct": ("import", ["direct.test.ts", "shared.ts"]),
+            "setup": ("setup", ["setup.test.ts", "setup.ts", "shared.ts"]),
+            "alias": ("import", ["alias.test.ts", "lib/index.ts", "shared.ts"]),
+        })
+        for path, expected in [("setup.ts", ["setup.test.ts"]), ("lib/only.ts", ["alias.test.ts"]), ("parts/a.ts", ["other.test.ts"])]:
+            with self.subTest(path=path):
+                self.assertEqual(self.files("--related", path), expected)
+        (self.root / "parts/a.ts").unlink()
+        self.assertEqual(self.files("--related", "parts/a.ts"), ["other.test.ts"])
+
+    def test_related_uses_the_root_configuration(self):
+        self.config("{ test: { setupFiles: ['./setup.ts'] }, resolve: { alias: { '@lib': '%s' } } }" % (self.root / "lib"))
+        self.write("setup.ts", "globalThis.ready = true;")
+        self.write("lib/n.ts", "export const n = 1;")
+        self.write("lib/data.json", "{}")
+        self.write("lib/script.cjs", "module.exports = require('./data.json');")
+        self.write("a.test.ts", 'import { expect, test } from "vitest"; import { n } from "@lib/n"; test("n", () => expect(n).toBe(1));')
+        self.write("b.test.ts", 'import { test } from "vitest"; import data from "./lib/script.cjs"; test("b", () => { data; });')
+        for path, expected in [("lib/n.ts", ["a.test.ts"]), ("lib/data.json", ["b.test.ts"]), ("setup.ts", ["a.test.ts", "b.test.ts"])]:
+            with self.subTest(path=path):
+                self.assertEqual(self.files("--related", path), expected)
+
     def test_rejects_unsupported_projects_and_defines(self):
         self.write("a.test.ts", BAD)
         for projects, message in [
