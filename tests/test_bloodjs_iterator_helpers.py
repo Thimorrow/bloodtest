@@ -58,6 +58,48 @@ test("closing and errors", () => {
   const again = count().map(() => again.next());
   assert.throws(() => again.next(), {name: "TypeError", message: "Generator is already running"});
 });
+
+test("helpers are ordinary properties", () => {
+  const names = ["map", "filter", "take", "drop", "flatMap", "reduce", "toArray", "forEach", "some", "every", "find"];
+  for (const it of [count(), count().map(x => x)]) {
+    for (const name of names) {
+      assert.equal(typeof it[name], "function", name);
+      assert.equal(it[name].name, name);
+      assert.equal(it[name].length, name === "toArray" ? 0 : 1);
+    }
+    assert.equal(it.missing, undefined);
+  }
+  const it = count();
+  const {map, toArray, reduce, find, take} = it;
+  assert.equal(map, count().map);
+  assert.deepEqual([...map.call(it, x => x + 1)], [1, 2, 3]);
+  assert.deepEqual(toArray.call(count().filter(x => x)), [1, 2]);
+  assert.equal(reduce.apply(count(4), [(a, b) => a + b, 10]), 16);
+  assert.equal(find.bind(count())(x => x > 0), 1);
+  assert.deepEqual(take.call(map.call(count(Infinity), x => x * 2), 2).toArray(), [0, 2]);
+  assert.throws(() => map.call(count(), 1), TypeError);
+});
+
+test("borrowing for other iterators", () => {
+  const {map, toArray, reduce, some, take} = count();
+  assert.deepEqual(toArray.call([1, 2].values()), [1, 2]);
+  assert.deepEqual([...map.call(new Set(["a", "b"]).values(), (x, i) => x + i)], ["a0", "b1"]);
+  let returned = 0;
+  const custom = () => ({n: 0, next() { return {value: this.n++, done: this.n > 3}; }, return() { returned++; return {}; }});
+  assert.deepEqual(toArray.call(custom()), [0, 1, 2]);
+  assert.equal(reduce.call(custom(), (a, b) => a + b), 3);
+  assert.equal(returned, 0);
+  assert.equal(some.call(custom(), x => x === 1), true);
+  assert.equal(returned, 1);
+  assert.deepEqual([...take.call(custom(), 1)], [0]);
+  assert.equal(returned, 2);
+  const stop = map.call(custom(), () => { throw new RangeError("stop"); });
+  assert.throws(() => stop.next(), RangeError);
+  assert.equal(returned, 3);
+  assert.throws(() => map.call(undefined, x => x), TypeError);
+  assert.throws(() => map.call(1, x => x), TypeError);
+  assert.throws(() => map.call({}, x => x).next(), TypeError);
+});
 """
 
 
@@ -71,13 +113,17 @@ class IteratorHelpers(unittest.TestCase):
 
     def test_matches_node(self):
         proc, report = self.run_source(SOURCE)
-        self.assertEqual((proc.returncode, report["engine"], report["passed"]), (0, "bloodjs", 3), report)
+        self.assertEqual((proc.returncode, report["engine"], report["passed"]), (0, "bloodjs", 5), report)
 
     def test_wrong_expectation_fails(self):
-        source = SOURCE.replace('[0, 3, 6]', '[0, 3, 7]')
-        self.assertNotEqual(source, SOURCE)
-        proc, report = self.run_source(source)
-        self.assertEqual((proc.returncode, report["passed"], report["failed"]), (1, 2, 1), report)
+        for old, new in (('[0, 3, 6]', '[0, 3, 7]'),
+                         ('x => x + 1)], [1, 2, 3]', 'x => x + 1)], [1, 2, 4]'),
+                         ('["a0", "b1"]', '["a0", "b2"]')):
+            with self.subTest(old=old):
+                source = SOURCE.replace(old, new)
+                self.assertNotEqual(source, SOURCE)
+                proc, report = self.run_source(source)
+                self.assertEqual((proc.returncode, report["passed"], report["failed"]), (1, 4, 1), report)
 
 
 if __name__ == "__main__":
