@@ -1,4 +1,5 @@
 PREFIX ?= $(HOME)/.local
+TEST_JOBS ?= 4
 PLATFORM := $(shell uname -s)
 ifeq ($(PLATFORM),Linux)
 CGO_ENV = CGO_CFLAGS='-O2'
@@ -75,7 +76,9 @@ test: check
 	python3 benchmarks/numeric.py --self-test
 	./bloodtest --blood examples
 	cd compiler && go test ./...
-	python3 -m unittest discover -s tests -p "*.py" -v
+	# One process per test file. Exit status 5 means a file without tests.
+	ls tests/*.py | xargs -n 1 basename | xargs -P $(TEST_JOBS) -I{} sh -c \
+		'out=$$(python3 -m unittest discover -s tests -p {} -v 2>&1); s=$$?; printf "%s\n" "$$out"; [ $$s -eq 0 ] || [ $$s -eq 5 ]'
 
 .PHONY: bench
 bench: bloodtest

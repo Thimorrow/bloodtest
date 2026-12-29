@@ -40,7 +40,7 @@ class ModuleLimits(unittest.TestCase):
                 flags = ["--large"] if large else []
                 proc = subprocess.run([ROOT / "bloodjs", "--test", "--json", *flags, path.name],
                                       cwd=root, env={"PATH": "", "HOME": tmp},
-                                      text=True, capture_output=True, timeout=30)
+                                      text=True, capture_output=True, timeout=60)
                 data = json.loads(proc.stdout)
                 self.assertEqual((proc.returncode, data["passed"], data["failed"]), (fail, 1-fail, fail), data)
                 if fail:
