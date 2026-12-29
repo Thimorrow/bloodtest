@@ -47,6 +47,39 @@ class BloodjsResetModulesTests(unittest.TestCase):
         )
         return report
 
+    def test_reset_keeps_evaluation_jobs(self):
+        self.assert_passes({
+            "async.ts": """
+                export const answer = new Promise(resolve => queueMicrotask(() => resolve(42)));
+            """,
+            "case.test.ts": """
+                import { expect, test, vi } from "vitest";
+                test("preserve module and caller jobs", async () => {
+                    vi.resetModules();
+                    const events = [];
+                    queueMicrotask(() => events.push("outer"));
+                    const mod = await import("./async");
+                    expect(await mod.answer).toBe(42);
+                    expect(events).toEqual(["outer"]);
+                });
+            """,
+        }, 1)
+
+    def test_reset_preserves_unhandled_rejection(self):
+        code, report = self.run_project({
+            "reject.ts": 'Promise.reject("module rejection"); export const value = 5;',
+            "case.test.ts": """
+                import { expect, test, vi } from "vitest";
+                test("rejects", async () => {
+                    vi.resetModules();
+                    const mod = await import("./reject");
+                    expect(mod.value).toBe(5);
+                });
+            """,
+        })
+        self.assertEqual((code, report["failed"]), (1, 1), report)
+        self.assertIn("module rejection", " ".join(report["errors"]))
+
     def test_reexecutes_lazy_dynamic_imports_and_caches_within_generation(self):
         self.assert_passes(
             {

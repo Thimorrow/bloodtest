@@ -87,6 +87,24 @@ class CommonJSRequireEsm(unittest.TestCase):
             """,
         )
 
+    def test_static_namespace_is_shared_with_require(self):
+        self.write_esm_pkg()
+        self.write("bridge.cjs", 'exports.load = () => require("@demo/esm-pkg/lite.js");')
+        entry = self.write("case.test.mjs", """
+            import assert from "node:assert/strict";
+            import test from "node:test";
+            import * as ns from "@demo/esm-pkg/lite.js";
+            import bridge from "./bridge.cjs";
+            test("same module, same namespace", () => {
+                const cache = new Map([[ns, 7]]);
+                assert.equal(bridge.load(), ns);
+                assert.equal(cache.get(bridge.load()), 7);
+                assert.equal(ns.readLoadCount(), 1);
+            });
+        """)
+        self.run_node(entry)
+        self.assertEqual(self.run_blood(entry)["passed"], 1)
+
     def test_bare_packaged_esm_via_cjs_require_node_test(self):
         self.write_esm_pkg()
         self.write(

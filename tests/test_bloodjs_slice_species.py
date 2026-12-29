@@ -26,6 +26,26 @@ class SliceSpecies(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result)
                     self.assertEqual(result.stdout, expected)
 
+    def test_subclass_slice_reads_live_instance_and_prototype(self):
+        self.compare("""
+            class Sub extends Array { static get [Symbol.species]() { return Array; } }
+            const a = new Sub(5);
+            a[2] = undefined;
+            a[3] = 4;
+            Object.defineProperty(a, "0", { get() {
+                console.log("own", this === a);
+                return 7;
+            }});
+            Object.defineProperty(Sub.prototype, "1", { get() {
+                console.log("inherited", this === a);
+                return 8;
+            }});
+            Object.defineProperty(Sub.prototype, "3", { value: 9 });
+            for (const copy of [a.slice(), Array.prototype.slice.call(a)]) {
+                console.log(copy[0], copy[1], 2 in copy, copy[3], 4 in copy);
+            }
+        """, "own true\ninherited true\n" * 2 + "7 8 true 4 false\n" * 2)
+
     def test_object_bounds_are_coerced_in_order_without_mutation(self):
         self.compare("""
             console.log(JSON.stringify([1].slice({})));

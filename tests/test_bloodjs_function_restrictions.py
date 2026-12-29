@@ -26,6 +26,22 @@ class FunctionRestrictions(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result)
                     self.assertEqual(result.stdout, expected)
 
+    def test_deleted_accessors_stay_absent(self):
+        self.compare("""
+            const f = () => {};
+            for (const key of ["caller", "arguments"]) {
+                const proto = Function.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, key);
+                console.log(delete proto[key], Object.hasOwn(proto, key), key in proto);
+                console.log(f[key], key in f, proto[key]);
+                f[key] = 42;
+                console.log(f[key], Object.hasOwn(f, key));
+                delete f[key];
+                Object.defineProperty(proto, key, desc);
+                try { f[key]; } catch (e) { console.log(e.name); }
+            }
+        """, "true false false\nundefined false undefined\n42 true\nTypeError\n" * 2)
+
     def test_inherited_thrower_and_own_descriptors(self):
         self.compare("""
             function throwsTypeError(fn) {

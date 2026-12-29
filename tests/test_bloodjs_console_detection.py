@@ -51,6 +51,30 @@ class ConsoleDetection(unittest.TestCase):
             if failure:
                 self.assertIn(failure, " ".join(report["errors"]))
 
+    def test_shared_console_formats_imported_methods(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "formats.test.mjs"
+            path.write_text("""
+                import api, { log, warn, error, info, debug } from "node:console";
+                import test from "node:test";
+                test("formats", () => {
+                    if (api !== console || log !== console.log) throw new Error("identity");
+                    log("%s", "hello");
+                    warn("n=%d", 3);
+                    error("error %s", "message");
+                    info("value %i", 5);
+                    debug("%s %%", "debug");
+                    console.log("literal %%");
+                });
+            """, encoding="utf-8")
+            result = subprocess.run([BINARY, "--blood", "--json", path], cwd=tmp,
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["engine"], "bloodjs")
+            self.assertEqual([line.split(" > ", 1)[-1] for line in report["logs"]],
+                             ["hello", "n=3", "error message", "value 5", "debug %", "literal %%"])
+
     def test_feature_detection_and_mutation(self):
         self.check("""
             assert.equal(api, console);
