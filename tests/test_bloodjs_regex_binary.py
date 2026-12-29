@@ -108,7 +108,12 @@ class BinaryProperties(unittest.TestCase):
         """)
 
     def test_invalid_names_ranges_and_budgets(self):
-        for expr in (r"/\p{Extended_Pictographic}/", r"/\P{default_ignorable_code_point}/u",
+        self.compare(r"""
+            const legacy = /\p{Extended_Pictographic}/;
+            console.log(JSON.stringify([legacy.test("p{Extended_Pictographic}"),
+                legacy.test("🐘"), /\p{Extended_Pictographic}/u.test("🐘")]));
+        """)
+        for expr in (r"/\p{extended_pictographic}/u", r"/\P{default_ignorable_code_point}/u",
                      r"/\p{Extended Pictographic}/u", r"/\p{DI=Yes}/u", r"/[\p{DI}-z]/u",
                      r"/[a-\P{ExtPict}]/u", r'new RegExp("\\p{ExtPict", "u")'):
             with self.subTest(expr=expr):

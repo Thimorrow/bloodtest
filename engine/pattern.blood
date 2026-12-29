@@ -72,6 +72,7 @@ struct PatternAtom {
 
 struct PatternCursor {
     at: u64 = 0, line: u64, flags: RegexFlags,
+    named_references: bool = false, low_surrogate: bool = false,
     words: Vec<u32> = [],
     ranges: Vec<u64> = [], range_work: u64 = 0,
 }
@@ -463,17 +464,34 @@ fn PatternCursor.unicode_escape(mut pos: PatternCursor, s: str) -> u32 fails { I
     first
 }
 
+// Keep the cursor on the scalar until both legacy atoms have been read.
+// A following quantifier or class range binds only to the low surrogate.
+priv fn PatternCursor.scalar(mut pos: PatternCursor, s: str) -> u32 {
+    let (c, width) = js_character(s, pos.at)
+    if !pos.flags.unicode && c > 0xffff {
+        if !pos.low_surrogate {
+            pos.low_surrogate = true
+            return 0xd800 + ((c - 0x10000) >> 10)
+        }
+        pos.low_surrogate = false
+        pos.at += width
+        return 0xdc00 + ((c - 0x10000) & 1023)
+    }
+    pos.at += width
+    c
+}
+
 fn PatternCursor.literal(mut pos: PatternCursor, s: str, in_class: bool = false) -> u32 fails { Issue } {
     let b = s.byte(pos.at)
-    if b >= 128 {
-        let ch = js_character(s, pos.at)
-        pos.at += ch.1
-        return ch.0
-    }
+    if b >= 128 { return pos.scalar(s) }
     pos.at += 1
     if b != '\\' { return b.to_u32() }
     if pos.at == s.len() { fail Issue { line: pos.line, syntax: true, message: "Trailing backslash in regular expression" } }
     let esc = s.byte(pos.at)
+    if esc >= 128 {
+        if !pos.flags.unicode { return pos.scalar(s) }
+        fail Issue { line: pos.line, syntax: true, message: "Invalid non-ASCII pattern escape" }
+    }
     pos.at += 1
     if esc == 'c' {
         if pos.at < s.len() {
@@ -491,31 +509,41 @@ fn PatternCursor.literal(mut pos: PatternCursor, s: str, in_class: bool = false)
             return '\\'
         }
     }
-    if esc == 'u' { return pos.unicode_escape(s)? }
-    if esc == 'x' { return pos.hex_digits(s, 2)? }
-    if esc >= 128 { fail Issue { line: pos.line, syntax: pos.flags.unicode, message: "Unsupported non-ASCII pattern escape" } }
-    // Non-Unicode identity escapes include punctuation such as quotes.
-    // Leave decimal escapes and unsupported letter escapes to validation.
-    if !pos.flags.unicode && !std.text.is_ascii_digit(esc) &&
-        !(esc >= 'a' && esc <= 'z') && !(esc >= 'A' && esc <= 'Z') { return esc.to_u32() }
+    if esc == 'u' || esc == 'x' {
+        // An incomplete legacy escape is an identity escape. Do not
+        // consume any of the digits that follow it.
+        if !pos.flags.unicode {
+            let width = if esc == 'u' { 4u64 } else { 2u64 }
+            for i in pos.at..pos.at + width {
+                if i >= s.len() || !std.text.is_ascii_hexdigit(s.byte(i)) { return esc.to_u32() }
+            }
+        }
+        if esc == 'u' { return pos.unicode_escape(s)? }
+        return pos.hex_digits(s, 2)?
+    }
+    if esc == 'k' && pos.named_references {
+        fail Issue { line: pos.line, syntax: true, message: "Invalid regular expression named reference" }
+    }
+    // Valid decimal references were consumed by the ordered parser.
+    // In a class digits always denote characters. Octal escapes stop
+    // before exceeding one byte, so \\400 leaves the final zero unconsumed.
+    if !pos.flags.unicode && esc >= '0' && esc <= '7' {
+        let value = esc - '0'
+        for _ in 0..2 {
+            if value > 31 || pos.at == s.len() { break }
+            let digit = s.byte(pos.at)
+            if digit < '0' || digit > '7' { break }
+            value = value * 8 + (digit - '0')
+            pos.at += 1
+        }
+        return value.to_u32()
+    }
     let byte: u8 = match esc {
         '0' if pos.at == s.len() || !std.text.is_ascii_digit(s.byte(pos.at)) => 0u8,
-        '0' if !pos.flags.unicode => {
-            // Annex B permits up to two more octal digits after the zero.
-            // Leave 8, 9 and any fourth digit for the next atom.
-            let value = 0u8
-            for i in 0..2 {
-                if pos.at == s.len() { break }
-                let digit = s.byte(pos.at)
-                if digit < '0' || digit > '7' { break }
-                value = value * 8 + (digit - '0')
-                pos.at += 1
-            }
-            value
-        },
         'n' => '\n', 'r' => '\r', 't' => '\t', 'f' => 12u8, 'v' => 11u8, 'b' => 8u8,
         '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' | '-' => esc,
-        _ => fail Issue { line: pos.line, syntax: pos.flags.unicode, message: "Unsupported regular expression escape '\\${s[pos.at - 1..pos.at]}'" },
+        _ if !pos.flags.unicode => esc,
+        _ => fail Issue { line: pos.line, syntax: true, message: "Unsupported regular expression escape '\\${s[pos.at - 1..pos.at]}'" },
     }
     byte.to_u32()
 }
@@ -587,9 +615,6 @@ priv fn PatternCursor.read_unit(mut pos: PatternCursor, s: str) -> PatternAtom f
     }
     if pos.property_class(s, mut atom)? {
         // Finish the ranges and ASCII case closure below.
-    } else if !pos.flags.unicode && s.matches_at(pos.at, "\\k<") {
-        pos.at += 2
-        atom.add('k')
     } else if b == '[' { atom = pos.charset(s)? }
     else if b == '.' {
         pos.at += 1
@@ -921,11 +946,10 @@ fn Machine.replace_pattern(mut vm: Machine, input: str, re: Value, replacement: 
     let copied = 0u64
     if !re.flags.global {
         let .Some(hit) = vm.search_document(re, doc, line)? else { return string(input) }
-        let start = doc.offset(hit.0, line)?
-        vm.charge(start + replacement.len(), line)?
-        result.push(input[0..start])
+        vm.push_regex_slice(mut result, doc, 0, hit.0, line)?
+        vm.charge(replacement.len(), line)?
         result.push(replacement)
-        copied = doc.offset(hit.1, line)?
+        copied = hit.1
     } else {
         vm.regexp_update(re, 0.0, line)?
         if input.len() + 1 > vm.bytes / 4 {
@@ -943,18 +967,18 @@ fn Machine.replace_pattern(mut vm: Machine, input: str, re: Value, replacement: 
                 at += 1
                 continue
             }
-            let start = doc.offset(at, line)?
-            vm.charge(start - copied + replacement.len(), line)?
-            result.push(input[copied..start])
+            vm.push_regex_slice(mut result, doc, copied, at, line)?
+            vm.charge(replacement.len(), line)?
             result.push(replacement)
-            copied = doc.offset(end, line)?
+            copied = end
             last = .Some((at, end))
             at = if end > at { end } else { at + 1 }
         }
         if last is .Some(range) { vm.save_regexp(doc, [range.0, range.1], line)? }
     }
-    vm.charge(input.len() - copied + 1, line)?
-    result.push(input[copied..input.len()])
+    vm.charge(1, line)?
+    vm.push_regex_slice(mut result, doc, copied, doc.len(), line)?
+    if result.contains(UNIT_PREFIX) { result = join_units(result) }
     Value { kind: Kind.String, text: result }
 }
 
@@ -1013,7 +1037,7 @@ test "legacy class escape endpoints require non-Unicode mode" {
 }
 
 test "regular expressions reject unsupported or malformed patterns at the source line" {
-    for bad in ["[", "(", "a|b)", "a{2,1}", "*", "^?", "a+??", "a**", "[a", "[z-a]", "[a--\\s]", "[\\s-az-a]", "\\", "\\k", "[\\p]", "😀"] {
+    for bad in ["[", "(", "a|b)", "a{2,1}", "*", "^?", "a+??", "a**", "[a", "[z-a]", "[a--\\s]", "[\\s-az-a]", "\\", "(?<x>a)\\k", "[\\p", "[😀-a]"] {
         let line = try { let _ = pattern_find(bad, "", 42)?; 0u64 } catch {
             Issue { line, message } => {
                 assert !message.is_empty()

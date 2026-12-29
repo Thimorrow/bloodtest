@@ -41,6 +41,71 @@ class JSONReviverTests(unittest.TestCase):
             self.assertEqual(output, self.cli(NODE, script).stdout)
         return output
 
+    def test_reviver_proxy_operations(self):
+        self.parity(r"""
+            const log = [];
+            const proxy = new Proxy({keep: 1, drop: 2}, {
+                ownKeys() { log.push("keys"); return ["drop", "keep"]; },
+                get(t, k) { log.push("get " + k); return t[k]; },
+                deleteProperty(t, k) { log.push("delete " + k); return false; },
+                defineProperty(t, k, d) {
+                    log.push([k, d.value, d.writable, d.enumerable, d.configurable].join("/"));
+                    return false;
+                }
+            });
+            const result = JSON.parse('[0,1]', function(k, v, context) {
+                if (k === "0") this[1] = proxy;
+                if (this === proxy) {
+                    log.push(typeof context.source);
+                    return k === "drop" ? undefined : v + 1;
+                }
+                return v;
+            });
+            console.log(result[1] === proxy, log.join(","));
+        """, ["true keys,get drop,undefined,delete drop,get keep,undefined,keep/2/true/true/true"])
+
+    def test_stringify_proxy_reads_and_replacer_keys(self):
+        self.parity(r"""
+            const log = [];
+            const key = new Number(1);
+            key.toString = () => "b";
+            key.valueOf = () => { throw Error("wrong hint"); };
+            const list = new Proxy([key, "b", "a"], {
+                get(t, k) { log.push(k); return t[k]; }
+            });
+            const value = new Proxy({a: 1, b: 2}, {
+                ownKeys() { throw Error("unexpected enumeration"); },
+                get(t, k) { log.push(k); return t[k]; }
+            });
+            console.log(JSON.stringify(value, list), log.join(","));
+            const array = new Proxy([], {
+                get(t, k) { return k === "length" ? 2 : k; }
+            });
+            console.log(JSON.stringify(array, function(k, v) {
+                return this === array ? "index " + v : v;
+            }));
+        """, ['{"b":2,"a":1} length,0,1,2,toJSON,b,a', '["index 0","index 1"]'])
+
+    def test_proxy_abrupt_completions(self):
+        self.parity(r"""
+            const marker = {};
+            const fail = () => { throw marker; };
+            const revoked = Proxy.revocable([], {});
+            revoked.revoke();
+            const broken = new Proxy([], {get: fail});
+            const injected = new Proxy([1], {defineProperty: fail});
+            try {
+                JSON.parse("[0,1]", function(k, v) {
+                    if (k === "0" && this !== injected) this[1] = injected;
+                    return v;
+                });
+            } catch (e) { console.log(e === marker); }
+            try { JSON.stringify({}, broken); } catch (e) { console.log(e === marker); }
+            try { JSON.stringify(broken); } catch (e) { console.log(e === marker); }
+            try { JSON.stringify(null, revoked.proxy); } catch (e) { console.log(e instanceof TypeError); }
+            try { JSON(); } catch (e) { console.log(e instanceof TypeError); }
+        """, ["true"] * 5)
+
     def test_raw_json_brand_and_serialization(self):
         self.parity(r"""
             const raw = JSON.rawJSON("90071992547409931234");

@@ -2,9 +2,9 @@ namespace bloodjs
 
 // A RegExp constructor stores the escaped source exposed by .source. The
 // literal parser already supplies this form for regexes written between '/'.
-priv fn constructor_pattern(raw: str, line: u64, large: bool) -> str fails { Issue } {
+priv fn Machine.constructor_pattern(mut vm: Machine, raw: str, line: u64, unicode: bool) -> str fails { Issue } {
     if raw.is_empty() { return "(?:)" }
-    check_pattern_size(raw, line, large)?
+    check_pattern_size(raw, line, vm.large)?
 
     let out = ""
     let bracket = false
@@ -14,6 +14,11 @@ priv fn constructor_pattern(raw: str, line: u64, large: bool) -> str fails { Iss
         let ch = std.text.decode_char(raw, i)
         let c = raw.byte(i)
         i += ch.len
+        // Validate before .source turns a raw line terminator into a valid
+        // escape. An escaped backslash does not escape the terminator.
+        if unicode && escaped && (c == '\n' || c == '\r' || ch.c == 0x2028 || ch.c == 0x2029) {
+            fail vm.node_error(line, "", "Invalid regular expression escape", "SyntaxError")?
+        }
         if c >= 128 {
             if ch.c == 0x2028 || ch.c == 0x2029 {
                 if !escaped { out.push("\\") }
@@ -72,10 +77,6 @@ fn Machine.new_pattern(mut vm: Machine, args: Vec<Value>, construct: bool, line:
     let source = if args.is_empty() { Value {} } else { args[0].clone() }
     let explicit = args.len() > 1 && args[1].kind != Kind.Undefined
     if source.kind == Kind.Pattern && !explicit && !construct { return source }
-    let text = if source.kind == Kind.Pattern { source.text.clone() }
-        else if source.kind == Kind.Undefined { "(?:)" }
-        else if source.primitive() { constructor_pattern(source.display(), line, vm.large)? }
-        else { fail Issue { line, message: "Unsupported RegExp source" } }
     let flags = if explicit {
         if !args[1].primitive() { fail Issue { line, message: "Expected RegExp flags" } }
         let shown = args[1].display()
@@ -90,6 +91,10 @@ fn Machine.new_pattern(mut vm: Machine, args: Vec<Value>, construct: bool, line:
         }
         regex_flags(shown, line)?
     } else { source.flags }
+    let text = if source.kind == Kind.Pattern { source.text.clone() }
+        else if source.kind == Kind.Undefined { "(?:)" }
+        else if source.primitive() { vm.constructor_pattern(source.display(), line, flags.unicode)? }
+        else { fail Issue { line, message: "Unsupported RegExp source" } }
     vm.charge(text.len(), line)?
     vm.spend_steps(text.len(), line)?
     // Escaping slashes and newlines can grow the exposed source.
@@ -111,15 +116,27 @@ fn Machine.pattern_code(mut vm: Machine, re: Value, line: u64) -> RegexCode fail
     code
 }
 
-// Offsets inside a match are document positions. Translate only at the API
-// boundary: UTF-16 for indices, UTF-8 bytes for materializing string slices.
+// Keep positions in matcher units until materializing a string. Only the
+// two edges can split a scalar, so copy the middle directly as UTF-8.
+fn Machine.push_regex_slice(mut vm: Machine, mut out: str, doc: RegexText, start: u64, end: u64, line: u64) fails { Issue } {
+    if start == end { return }
+    let low = !doc.offsets.is_empty() && doc.offsets[start] == std.u32.MAX
+    let high = !doc.offsets.is_empty() && doc.offsets[end] == std.u32.MAX
+    let from = doc.offset(if low { start + 1 } else { start }, line)?
+    let to = doc.offset(if high { end - 1 } else { end }, line)?
+    // append_unit encodes each isolated surrogate as two three-byte scalars.
+    vm.charge(to - from + (if low { 6u64 } else { 0u64 }) + (if high { 6u64 } else { 0u64 }), line)?
+    if low { append_unit(mut out, doc.reference_unit(start, false)) }
+    out.push(doc.text[from..to])
+    if high { append_unit(mut out, doc.reference_unit(end - 1, false)) }
+}
+
 fn Machine.capture(mut vm: Machine, doc: RegexText, slots: Vec<u64>, group: u64, line: u64) -> Value fails { Issue } {
     let start = slots[2 * group]
     if start == std.u64.MAX { return Value {} }
-    let a = doc.offset(start, line)?
-    let b = doc.offset(slots[2 * group + 1], line)?
-    vm.charge(b - a, line)?
-    Value { kind: Kind.String, text: doc.text[a..b].clone() }
+    let text = ""
+    vm.push_regex_slice(mut text, doc, start, slots[2 * group + 1], line)?
+    Value { kind: Kind.String, text }
 }
 
 // Create the key at its first declaration, even if a later alternative
@@ -238,6 +255,17 @@ fn Machine.match_text(mut vm: Machine, text: str, re: Value, method: str, line: 
     vm.match_array(doc, hit, code, line, Value {}, re.flags.has_indices)?
 }
 
+fn Machine.split_regex_slice(mut vm: Machine, mut items: Vec<Value>, doc: RegexText, start: u64, end: u64, line: u64) fails { Issue } {
+    let part = ""
+    vm.push_regex_slice(mut part, doc, start, end, line)?
+    vm.charge(1, line)?
+    if (items.len() + 1) * 64 + 96 > vm.bytes {
+        vm.bytes = 0
+        fail Issue { line, message: "BloodJS allocation limit exceeded" }
+    }
+    items.push(Value { kind: Kind.String, text: part })
+}
+
 fn Machine.split_groups(mut vm: Machine, text: str, re: Value, limit: u64, line: u64) -> Value fails { Issue } {
     let doc = RegexText { text }
     doc.prepare(re.flags, mut vm, line)?
@@ -256,7 +284,7 @@ fn Machine.split_groups(mut vm: Machine, text: str, re: Value, limit: u64, line:
         if hit[0] == doc.len() { break }
         last = move hit
         if last[1] == previous { from = last[0] + 1; continue }
-        vm.push_split_slice(mut items, text, doc.offset(previous, line)?, doc.offset(last[0], line)?, line)?
+        vm.split_regex_slice(mut items, doc, previous, last[0], line)?
         if items.len() == limit { break }
         for i in 1..code.names.len() {
             if items.len() >= vm.bytes / 64 { fail Issue { line, message: "BloodJS allocation limit exceeded" } }
@@ -268,6 +296,6 @@ fn Machine.split_groups(mut vm: Machine, text: str, re: Value, limit: u64, line:
         from = previous
     }
     vm.save_regexp(doc, last, line)?
-    if items.len() < limit { vm.push_split_slice(mut items, text, doc.offset(previous, line)?, text.len(), line)? }
+    if items.len() < limit { vm.split_regex_slice(mut items, doc, previous, doc.len(), line)? }
     vm.record(Kind.Array, Record { items }, line)?
 }

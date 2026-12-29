@@ -139,10 +139,12 @@ class LargeRegExp(unittest.TestCase):
             (pad + "(" * 49 + ")" * 49, "nesting limit exceeded"),
             (pad + "(?:(?:){4096}){65}", "expansion limit exceeded"),
             (pad + "[" + "".join("\\u%04x" % (0x100 + 2*i) for i in range(9)) + "]{4097}", "repetition limit exceeded"),
-            (pad + r"(\w)\2", "invalid capture reference"),
         ):
             with self.subTest(message=message):
                 self.suite("try { new RegExp(" + json.dumps(pattern) + "); } catch(e) {}", error=message)
+        legacy = json.dumps(pad + r"(\w)\2")
+        self.suite("expect(new RegExp(" + legacy + r").test('Āa\x02')).toBe(true);")
+        self.suite('new RegExp(' + legacy + ', "u");', error="invalid capture reference")
         unclosed = json.dumps(pad + "(?<unclosed>")
         self.suite("let caught = false; try { new RegExp(" + unclosed +
                    "); } catch(e) { caught = e instanceof SyntaxError; } expect(caught).toBe(true);")

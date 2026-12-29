@@ -20,6 +20,21 @@ class RegExpConstructor(unittest.TestCase):
         self.assertEqual(actual.returncode, 0, actual)
         self.assertEqual(actual.stdout, node.stdout)
 
+    def test_escaped_line_terminators_before_source_serialization(self):
+        self.compare(r"""
+            for (const c of ["\n", "\r", "\u2028", "\u2029"]) {
+                for (const flag of ["u", "v"]) {
+                    for (const pattern of ["\\" + c, "[\\" + c + "]"]) {
+                        try { new RegExp(pattern, flag); console.log("accepted"); }
+                        catch (e) { console.log(e instanceof SyntaxError); }
+                    }
+                    console.log(new RegExp(c, flag).test(c),
+                                new RegExp("\\\\" + c, flag).test("\\" + c));
+                }
+                console.log(new RegExp("\\" + c).test(c));
+            }
+        """)
+
     def test_gets_before_coercion_and_override(self):
         self.compare(r"""
             const log = [];

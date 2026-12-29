@@ -75,12 +75,20 @@ class NullPrototype(unittest.TestCase):
         if node := shutil.which("node"):
             self.assertEqual(self.cli(node, path).stdout, expected)
 
-    def test_duplicate_and_unsupported_prototype(self):
+    def test_duplicate_prototype(self):
         for literal, reason in [('__proto__:null, "__proto__":null', "Duplicate"),
-                                ('__proto__:{x:1}, __proto__:null', "Duplicate"),
-                                ('__proto__:new Map()', "Unsupported")]:
+                                ('__proto__:{x:1}, __proto__:null', "Duplicate")]:
             result = self.cli("bloodjs", "-e", "const obj = {" + literal + "};", status=1)
             self.assertIn(reason + " __proto__", result.stderr)
+
+    def test_map_prototype_literal(self):
+        source = """
+          const map = new Map([["x", 1]]);
+          const child = {__proto__: map};
+          console.log(Object.getPrototypeOf(child) === map, child.__proto__ === map,
+                      Object.hasOwn(child, "__proto__"), map.get("x"));
+        """
+        self.assertEqual(self.cli("bloodjs", "-e", source).stdout, "true true false 1\n")
 
     def test_legacy_accessors_respect_prototypes(self):
         source = """

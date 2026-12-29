@@ -72,6 +72,57 @@ class StackFrames(unittest.TestCase):
         if NODE and node:
             self.assertEqual(self.normalize(self.execute(NODE, path)), expected)
 
+    def test_own_stack_and_reassignment(self):
+        # The Node host profile keeps an own stack on a fresh error.
+        self.check("""
+            console.log(Object.hasOwn(Error.prototype, "stack"));
+            class Child extends TypeError {}
+            for (const err of [Error("a"), new TypeError("b"), new Child("c")]) {
+                console.log(Object.hasOwn(err, "stack"), typeof err.stack, Object.keys(err).length);
+                err.stack = 17;
+                console.log(err.stack, delete err.stack, "stack" in err);
+            }
+        """, "false\n" + "true string 0\n17 true false\n" * 3)
+
+    def test_native_error_prototypes_and_subclasses(self):
+        self.check("""
+            for (const C of [TypeError, RangeError, URIError, SyntaxError, ReferenceError, EvalError, AggregateError]) {
+                console.log(Object.prototype.toString.call(C.prototype), C.prototype.hasOwnProperty("errors"));
+            }
+            class Combined extends AggregateError {}
+            class Suppressed extends SuppressedError {}
+            const err = new Combined([2, 3], "bad", {cause: 42});
+            const other = new Suppressed(1, 2, "fail");
+            console.log(err.name, err.message, err.errors.join(), err.cause, Object.keys(err).length);
+            console.log(err instanceof AggregateError, err instanceof Error, Error.isError(err), err.stack.startsWith("AggregateError: bad"));
+            console.log(other.name, other.error, other.suppressed, other.message, Error.isError(other));
+            console.log(Combined.length, AggregateError.length, SuppressedError.length);
+        """, "[object Object] false\n" * 7 +
+             "AggregateError bad 2,3 42 0\ntrue true true true\nSuppressedError 1 2 fail true\n0 2 3")
+
+    def test_aggregate_conversion_order_and_abrupt_completion(self):
+        self.check("""
+            const log = [];
+            const source = { *[Symbol.iterator]() { log.push("iterate"); yield 9; } };
+            const msg = { [Symbol.toPrimitive](hint) { log.push(hint); return ""; } };
+            const opts = { get cause() { log.push("cause"); return 0; } };
+            class Combined extends AggregateError {}
+            for (const make of [
+                (s,m,o) => new AggregateError(s,m,o),
+                (s,m,o) => AggregateError(s,m,o),
+                (s,m,o) => new Combined(s,m,o)
+            ]) {
+                log.length = 0;
+                const e = make(source, msg, opts);
+                console.log(log.join(), Object.getOwnPropertyNames(e).join(), e.cause, e.errors[0]);
+                const stop = {};
+                log.length = 0;
+                try { make(source, msg, {get cause(){ throw stop; }}); }
+                catch (err) { console.log(err === stop, log.join()); }
+                try { make(source, Symbol(), opts); } catch (err) { console.log(err.name); }
+            }
+        """, "string,cause,iterate stack,message,cause,errors 0 9\ntrue string\nTypeError\n" * 3)
+
     def test_nested_functions_and_arrows(self):
         self.check("""function outer() {
     return inner();

@@ -170,7 +170,11 @@ class UnicodeProperties(unittest.TestCase):
                     self.assertEqual(self.cli(NODE, "-e", caught).stdout, "SyntaxError\n")
         self.compare(r"""console.log(JSON.stringify(["Δ","A"].map(c => /\p{Script=Greek}/u.test(c))));""",
                      [True, False])
-        for pattern, flags in [(r"\p{L}", ""), (r"\p{Script=NotAScript}", "u"), (r"\p{gc=ExtPict}", "u")]:
+        self.compare(r"""
+            console.log(JSON.stringify([/\p{L}/.test("p{L}"), /\p{L}/.test("Á"),
+                new RegExp("\\p{L}").test("p{L}"), /\p{L}/u.test("Á")]));
+        """, [True, False, True, True])
+        for pattern, flags in [(r"\p{Unknown}", "u"), (r"\p{Script=NotAScript}", "u"), (r"\p{gc=ExtPict}", "u")]:
             self.cli(BLOODJS, "-e", f"const re = /{pattern}/{flags};", status=1)
 
     def test_standalone_assertions_propagate(self):

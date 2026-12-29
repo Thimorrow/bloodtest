@@ -196,9 +196,10 @@ fn Machine.object_from_entries(mut vm: Machine, p: Program, source: Value, line:
 }
 
 // Promise state lives in items and keys. Only named properties are public.
-// Error.index is an identity, not a heap offset. Reuse an existing host
-// details record, or lazily allocate fields shared by all aliases.
+// Dates and errors use identities. Their lazily allocated fields are
+// shared by aliases. Errors can also carry a host details record.
 fn Machine.application_index(vm: Machine, base: Value) -> Option<u64> {
+    if base.kind == Kind.Date { return vm.date_fields.lookup(base.index) }
     if base.kind == Kind.BunPromise { return .Some(base.index) }
     if base.kind != Kind.Error { return .None }
     if base.scope != 0 { return .Some(base.scope - 1) }
@@ -309,7 +310,7 @@ fn Machine.object_api(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -
         }
         base = Value { kind: Kind.Object, index: own }
     }
-    if base.kind is .Error | .BunPromise {
+    if base.kind is .Date | .Error | .BunPromise {
         if name == "Object.hasOwn" {
             let key = if args.len() > 1 { vm.object_key(args[1], line)? } else { "undefined" }
             return boolean(vm.application_has(base, key))
@@ -327,7 +328,7 @@ fn Machine.object_api(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -
         }
         base = Value { kind: Kind.Object, index }
     }
-    if name == "Object.hasOwn" && (base.kind is .Date | .Buffer | .DataView | .Symbol | .BigInt) {
+    if name == "Object.hasOwn" && (base.kind is .Buffer | .DataView | .Symbol | .BigInt) {
         let input = if args.len() < 2 { Value {} } else { args[1].clone() }
         let _ = vm.object_key(input, line)?
         return boolean(false)
@@ -396,7 +397,7 @@ fn Machine.assign_object(mut vm: Machine, p: Program, args: Vec<Value>, line: u6
         let source = orig_source.clone()
         if source.typed_array() {
             source = Value { kind: Kind.Object, index: vm.byte_fields(source) }
-        } else if source.kind is .Error | .BunPromise {
+        } else if source.kind is .Date | .Error | .BunPromise {
             let .Some(index) = vm.application_index(source) else { continue }
             source = Value { kind: Kind.Object, index }
         } else if source.web_host() {
@@ -446,10 +447,12 @@ fn Machine.accessor_entries(mut vm: Machine, p: Program, base: Value, name: str,
     let result = vm.data_array(vm.heap[keys.index].items.len(), line)?
     for i in 0..vm.heap[keys.index].items.len() {
         let key = vm.heap[keys.index].items[i].text.clone()
-        let id = if base.typed_array() { vm.byte_fields(base) } else { base.index }
+        let id = if base.typed_array() { vm.byte_fields(base) }
+            else if base.kind == Kind.Date { vm.date_fields.lookup(base.index) ?? continue }
+            else { base.index }
         if vm.heap[id].own_property(base.kind is .Map | .Set, string_key(key)) is .Some(at) {
             if !vm.heap[id].properties[at].enumerable { continue }
-        } else if !vm.object_has_own(base, [base.clone(), string(key)], line)?.truth() { continue }
+        } else if base.kind == Kind.Date || !vm.object_has_own(base, [base.clone(), string(key)], line)?.truth() { continue }
         let value = vm.read_member(p, base, string_key(key), line)?
         vm.add_enumerated(result, name, move key, move value, line)?
     }
@@ -572,9 +575,13 @@ fn builtin_to_string_tag(value: Value, is_array: bool) -> str {
         .Headers | .Request | .Response | .Url | .Params |
             .Event | .EventTarget | .AbortSignal | .AbortController => value.kind.name(),
         .Builtin => {
+            if value.text == "Array.prototype" { return "Array" }
+            if value.text == "String.prototype" { return "String" }
+            if value.text == "Boolean.prototype" { return "Boolean" }
             if value.text == "Number.prototype" { return "Number" }
+            if value.text.ends_with(".prototype") && value.text != "Function.prototype" { return "Object" }
             if value.text is "Math" | "Atomics" | "JSON" | "Reflect" | "Intl" { return value.text.clone() }
-            if host_object(value.text) || (value.text is "Intl.DateTimeFormat.prototype" | "Intl.Collator.prototype") { "Object" } else { "Function" }
+            if host_object(value.text) || (value.text is "Intl.DateTimeFormat.prototype" | "Intl.Collator.prototype" | "Intl.PluralRules.prototype") { "Object" } else { "Function" }
         },
         .Proxy => if value.callable_proxy() { "Function" } else { "Object" },
         _ => "Object",
@@ -588,32 +595,40 @@ priv fn Machine.read_tag_from_record(mut vm: Machine, p: Program, index: u64, re
     if val.kind == Kind.String { .Some(val.text) } else { .None }
 }
 
+// Get the tag through the live chain. Keep the receiver separate for
+// inherited accessors and for transparent proxies. A non-string property
+// still shadows the intrinsic tag.
+fn Machine.intrinsic_tag(mut vm: Machine, p: Program, value: Value, receiver: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = tag_symbol().property_key(line)?
+    let holder = if primitive_prototype(value.kind) is .Some(name) { builtin(name) } else { value.clone() }
+    for _ in 0..128 {
+        if holder.kind == Kind.Null { return Value {} }
+        if holder.kind == Kind.Proxy { return vm.proxy_operation(p, "get", holder, key, Value {}, receiver, line)? }
+        if vm.stored_property(holder, key) is .Some(prop) {
+            if prop.accessor && !prop.value.nullish() { return vm.call_accessor(p, prop.value, [], line, receiver)? }
+            return prop.value.clone()
+        }
+        if holder.kind == Kind.Builtin && builtin_enumerability(holder.text, key, line)?.is_some() {
+            let removed = if vm.builtin_record(holder.text) is .Some(id) { vm.heap[id].removed.contains(key) } else { false }
+            if !removed { return vm.builtin_own_value(holder, key, line)? }
+        }
+        holder = if holder.kind == Kind.Function { vm.prototype_api(p, "Object.getPrototypeOf", [holder.clone()], line)? }
+            else { vm.prototype(holder, line)? }
+    }
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
 priv fn Machine.lookup_to_string_tag(mut vm: Machine, p: Program, value: Value, line: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let tag_key = tag_symbol().property_key(line)?
-    if value.kind == Kind.Proxy {
-        if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "Proxy recursion limit exceeded" } }
-        let step = if vm.large { 2u64 } else { 8u64 }
-        vm.depth += step
-        defer { vm.depth -= step }
-        vm.tick(line)?
-        let (target, handler) = vm.proxy_slots(value, "get", line)?
-        if handler.kind != Kind.Object || vm.lookup_property(handler.index, "get", line)?.is_some() {
-            let trap = vm.proxy_trap(p, handler, "get", line)?
-            if !trap.nullish() {
-                let result = vm.proxy_operation(p, "get", value, tag_key, Value {}, value, line)?
-                return if result.kind == Kind.String { .Some(result.text) } else { .None }
-            }
-        }
-        if target.kind is .Map | .Set | .Buffer | .DataView | .BunPromise | .Url | .Params |
-            .Headers | .Request | .Response | .Event | .EventTarget | .AbortSignal |
-            .AbortController | .Namespace {
-            return .Some(builtin_to_string_tag(target, false))
-        }
-        if target.is_blob() { return .Some(target.text.clone()) }
-        return vm.lookup_to_string_tag(p, target, line)?
-    }
     if value.kind == Kind.Namespace { return .Some(vm.namespace_tag(value)) }
-    if value.kind == Kind.Iterator || (value.kind == Kind.Function && (vm.function_kind(p, value) is "GeneratorFunction" | "AsyncGeneratorFunction")) || (value.kind == Kind.Builtin && (value.text is "Iterator.prototype" | "RegExpStringIterator.prototype" | "Intl.DurationFormat.prototype" | "Intl.DateTimeFormat.prototype" | "Intl.Collator.prototype")) {
+    if value.kind is .Proxy | .Map | .Set | .BunPromise | .Symbol | .BigInt | .Boolean | .String | .Number | .Function ||
+        (value.kind == Kind.Builtin && (iterator_prototype(value.text) || value.text is "Map.prototype" | "Set.prototype" |
+            "WeakMap.prototype" | "WeakSet.prototype" | "Promise.prototype" | "Symbol.prototype" | "BigInt.prototype" |
+            "DataView.prototype" | "AsyncFunction.prototype" | "Math" | "Reflect" | "Intl" | "Atomics" | "JSON")) {
+        let tag = vm.intrinsic_tag(p, value, value, line)?
+        return if tag.kind == Kind.String { .Some(tag.text) } else { .None }
+    }
+    if value.kind == Kind.Iterator || (value.kind == Kind.Builtin && (value.text is "Iterator.prototype" | "Intl.DurationFormat.prototype" | "Intl.DateTimeFormat.prototype" | "Intl.Collator.prototype" | "Intl.PluralRules.prototype")) {
         let tag = vm.read_member(p, value, tag_key, line)?
         return if tag.kind == Kind.String { .Some(tag.text) } else { .None }
     }
@@ -633,18 +648,8 @@ priv fn Machine.lookup_to_string_tag(mut vm: Machine, p: Program, value: Value, 
     }
     if value.kind is .Array | .Pattern | .Class {
         if vm.read_tag_from_record(p, value.index, value, tag_key, line)? is .Some(tag) { return .Some(tag) }
-    } else if value.kind is .Map | .Set {
-        if vm.heap[value.index].own_property(true, tag_key) is .Some(i) {
-            let raw = vm.heap[value.index].properties[i].read_value()
-            let val = if raw.is_getter() { vm.call_accessor(p, raw, [], line, value)? } else { raw }
-            if val.kind == Kind.String { return .Some(val.text) }
-        }
-    } else if value.kind is .Error | .BunPromise {
+    } else if value.kind is .Error | .Date {
         if vm.application_index(value) is .Some(id) {
-            if vm.read_tag_from_record(p, id, value, tag_key, line)? is .Some(tag) { return .Some(tag) }
-        }
-    } else if value.kind == Kind.Function {
-        if vm.functions.lookup(value.number.to_u64()) is .Some(id) {
             if vm.read_tag_from_record(p, id, value, tag_key, line)? is .Some(tag) { return .Some(tag) }
         }
     } else if value.typed_array() && vm.byte_fields(value) != std.u64.MAX {
@@ -662,8 +667,13 @@ fn Machine.object_to_string(mut vm: Machine, p: Program, receiver: Value, line: 
     if receiver.kind == Kind.Undefined { return string("[object Undefined]") }
     if receiver.kind == Kind.Null { return string("[object Null]") }
     let is_array = vm.is_array_value(receiver, line)?
-    let tag = vm.lookup_to_string_tag(p, receiver, line)? ??
-        builtin_to_string_tag(vm.boxed_primitive(receiver) ?? receiver.clone(), is_array)
+    let brand = vm.boxed_primitive(receiver) ?? receiver.clone()
+    let fallback = if (brand.kind is .Symbol | .BigInt | .Map | .Set | .BunPromise) ||
+        (brand.kind == Kind.Builtin && (brand.text is "Math" | "JSON" | "Reflect" | "Intl" | "Atomics")) {
+        "Object"
+    } else if receiver.kind == Kind.Object && vm.heap[receiver.index].error_data { "Error" }
+    else { builtin_to_string_tag(brand, is_array) }
+    let tag = vm.lookup_to_string_tag(p, receiver, line)? ?? fallback
     string("[object $tag]")
 }
 
@@ -741,7 +751,7 @@ fn Machine.object_property_enumerable(mut vm: Machine, base: Value, args: Vec<Va
         let .Some(i) = vm.heap[base.index].property(key) else { return boolean(false) }
         return boolean(vm.heap[base.index].properties[i].enumerable)
     }
-    if base.kind is .Error | .BunPromise {
+    if base.kind is .Date | .Error | .BunPromise {
         let .Some(id) = vm.application_index(base) else { return boolean(false) }
         let .Some(i) = vm.heap[id].property(key) else { return boolean(false) }
         return boolean(vm.heap[id].properties[i].enumerable)

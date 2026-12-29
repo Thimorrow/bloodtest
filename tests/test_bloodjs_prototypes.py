@@ -213,10 +213,18 @@ class Prototypes(unittest.TestCase):
             console.log(a[0], a.flag, other.flag, other.length, ArrayBuffer.isView(a));
         """, "true true undefined\n1 42 undefined 1 true\n")
 
-    def test_unsupported_targets_and_parents_do_not_succeed(self):
+    def test_array_and_host_parents_preserve_identity(self):
+        self.compare("""
+            for (const parent of [[], globalThis, process]) {
+                const child = {};
+                console.log(Object.setPrototypeOf(child, parent) === child,
+                            Object.getPrototypeOf(child) === parent, child.__proto__ === parent);
+            }
+        """, "true true true\n" * 3)
+
+    def test_unsupported_targets_do_not_succeed(self):
         for args in ("globalThis,{}", "process,{}", "process.env,{}", "process.versions,{}",
-                     "Math,{}", "Array,{}", "Function.prototype,{}",
-                     "{},globalThis", "{},process", "{},[]"):
+                     "Math,{}", "Array,{}", "Function.prototype,{}"):
             self.case.write_text('try { Object.setPrototypeOf(' + args + '); } catch(e) {} console.log("ran")')
             for tool in TOOLS:
                 with self.subTest(tool=tool, args=args):

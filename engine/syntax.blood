@@ -446,6 +446,9 @@ priv fn Parser.binding(mut p: Parser, unique: bool = true) -> u64 fails { Issue 
             p.need_early(end)?
             break
         }
+        if !array && p.tokens[p.pos].kind == "private" {
+            fail p.early("Private names cannot be binding property names")
+        }
         let literal = !array && (p.tokens[p.pos].kind is "str" | "num" | "bigint")
         let bigint_key = !array && p.tokens[p.pos].kind == "bigint"
         let computed = bigint_key || (!array && p.eat("["))
@@ -1501,6 +1504,25 @@ priv fn Parser.class_modifier(p: Parser) -> bool {
     !(next.text is "(" | "=" | ";" | "}") && !(p.typed && (next.text is "<" | "?" | ":" | "!"))
 }
 
+// Lower an auto-accessor to ordinary concise methods closing over an
+// unspellable private name. The field still owns the single computed key.
+priv fn Parser.auto_initializer(mut p: Parser, line: u64, init: u64, private_name: bool) -> u64 fails { Issue } {
+    let backing = "*accessor:${p.nodes.len()}*"
+    let receiver = p.put("this", line)?
+    let slot = p.put("private_get", line, backing, [receiver])?
+    let read = p.put("return", line, "", [slot])?
+    let body = p.put("block", line, "", [read])?
+    let getter = p.put("function", line, "", [body])?
+    p.nodes[getter].concise_method = true
+    let param = p.put("id", line, "value")?
+    let write = p.put("assign", line, "=", [slot, param])?
+    let stmt = p.put("stmt", line, "", [write])?
+    let block = p.put("block", line, "", [stmt])?
+    let setter = p.put("function", line, "", [param, block])?
+    p.nodes[setter].concise_method = true
+    p.put(if private_name { "private_auto_init" } else { "auto_init" }, line, backing, [init, getter, setter])?
+}
+
 priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool = false) -> u64 fails { Issue } {
     let outer_types = p.type_stack.len()
     defer p.restore_types(outer_types)
@@ -1518,6 +1540,7 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
     let derived = p.eat("extends")
     let parent = if derived {
         let base = p.expr(15)?
+        if p.at("=>") { fail p.early("Arrow function in class heritage must be parenthesized") }
         if p.typed && p.at("<") { p.type_arguments()? }
         base
     } else { p.put("noop", line)? }
@@ -1597,7 +1620,9 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
         let setter = p.at("set") && !generator_line && p.class_modifier()
         let getter = p.at("get") && !generator_line && p.class_modifier()
         let asynchronous = p.at("async") && p.class_modifier() && p.tokens[p.pos + 1].line == p.line()
-        if getter || setter || asynchronous { p.pos += 1 }
+        let auto = p.at("accessor") && (p.member_follows() ||
+            (p.tokens[p.pos + 1].line == p.line() && (p.tokens[p.pos + 1].kind is "private" | "bigint")))
+        if getter || setter || asynchronous || auto { p.pos += 1 }
         let generator = p.eat("*")
         if generator && (getter || setter) { fail p.early("An accessor cannot be a generator") }
         let bigint_key = p.tokens[p.pos].kind == "bigint"
@@ -1631,6 +1656,7 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
         if (ctor && (getter || setter || asynchronous || generator || has_constructor)) || (shared && key == "prototype") {
             fail p.early("Invalid or duplicate class member '$key'")
         }
+        if auto && p.at("(") { fail p.early("An auto-accessor cannot be a method") }
         let optional = p.typed && p.at("?") && (p.tokens[p.pos + 1].text is "(" | "<")
         if optional { p.pos += 1 }
         if p.typed && p.at("<") {
@@ -1661,8 +1687,15 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
             }
             p.can_await = enclosing
             p.method = outer
-            if private_name { parts.push(p.put("private_init", at, key, [init])?) }
+            if auto { parts.push(p.auto_initializer(at, init, private_name)?) }
+            else if private_name { parts.push(p.put("private_init", at, key, [init])?) }
             else { parts.push(init) }
+            // ASI cannot separate adjacent class elements on the same line.
+            // Leave unsupported extensions (including decorators) unclassified.
+            if !p.typed && p.line() == p.tokens[p.pos - 1].line &&
+                ((p.tokens[p.pos].kind is "id" | "private") || p.at("{") || (p.tokens[p.pos].kind == "op" && precedence(p.tokens[p.pos].text) > 0)) {
+                fail p.early("Expected end of statement near '${p.tokens[p.pos].text}'")
+            }
             p.end()?
             children.push(p.put(if shared { "static_field" } else { "field" }, at, key, move parts)?)
             continue
@@ -1673,6 +1706,7 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
         let kind = if ctor { if derived { "derived" } else { "constructor" } }
             else if shared { "static" } else { "method" }
         let context = ParameterContext { asynchronous, generator, method: kind.clone(), allow_this: !ctor && !getter && !setter }
+        if !p.typed && p.tokens[p.pos].kind == "id" { fail p.early("Expected class method parameters") }
         let args = p.parameter_list(context, ctor, mut arity)?
         let signature = p.typed && !getter && !setter && !generator && !p.at("{")
         if (signature || overload.is_some()) && arity.required > arity.first_optional {
@@ -2028,7 +2062,7 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         let ats: Vec<u64> = []
         while p.tokens[p.pos].kind == "id" && p.tokens[p.pos + 1].text == ":" && p.tokens[p.pos + 1].kind == "op" {
             let at = p.pos
-            let name = p.name()?
+            let name = p.name(p.tokens[p.pos].text is "arguments" | "eval")?
             p.need(":")?
             for outer in p.labels {
                 if p.tokens[outer.at].text == name { fail p.early("Duplicate label") }
@@ -2061,7 +2095,7 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         p.pos += 1
         let id = p.put(op, line)?
         if p.line() == line && p.tokens[p.pos].kind == "id" {
-            let name = p.name()?
+            let name = p.name(p.tokens[p.pos].text is "arguments" | "eval")?
             let found: Option<Label> = for entry in p.labels {
                 if p.tokens[entry.at].text == name { break .Some(entry) }
             } else { .None }

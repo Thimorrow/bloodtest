@@ -136,7 +136,12 @@ class StringAPI(unittest.TestCase):
         """)
         self.assertIn("xxx éand🧪\n", actual)
         self.assertIn("_a_😄_b_ a/😄/b\n", actual)
-        self.assert_rejected('"😄".split(/x*/)', "surrogate")
+        units = self.assert_matches_node(r"""
+            console.log("😄".split(/x*/).map(s => s.charCodeAt(0)).join(","));
+            console.log("abc".split(/\p+/).join(), "abc".split(/[\k]+/).join());
+            console.log("apple".split(/\p+/).join(), "bookkeeper".split(/[\k]+/).join());
+        """)
+        self.assertEqual(units.splitlines(), ["55357,56836", "abc abc", "a,le boo,eeper"])
         for invalid in ["/a/gig", "/a/q", "/a/1", r"/\-/u", r"/[\w-z]/u", r"/[a-\d]/u"]:
             self.assert_rejected(invalid)
 
@@ -464,8 +469,8 @@ class StringAPI(unittest.TestCase):
         for code in (
             '"abc".split(/a|b)/)',
             '"abc".split(/(a/)',
-            '"abc".split(/\\p+/)',
-            '"abc".split(/[\\k]+/)',
+            '"abc".split(/\\p+/u)',
+            '"abc".split(/[\\k]+/u)',
             '"abc".split(/[\\s-a]/u)',
             '"abc".split(/[a-\\s]/u)',
             '"abc".split(/a+/, 0); "é".split(/\\s+/gg, 0)',

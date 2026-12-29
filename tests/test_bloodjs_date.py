@@ -194,8 +194,8 @@ class Dates(unittest.TestCase):
             "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)",
             "ok",
         ])
+        self.compare("const d = new Date(0); d.x = 1; console.log(d.x, d.getTime())", ["1 0"])
         for code in ("Date.parse(new Date(0))",
-                     "const d = new Date(0); d.x = 1",
                      "try { new Date(0).unknownDateMethod() } catch { console.log('hidden') }"):
             with self.subTest(code=code):
                 self.rejects(code, "Unsupported")

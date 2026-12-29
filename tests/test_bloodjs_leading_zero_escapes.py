@@ -113,7 +113,7 @@ class LeadingZeroEscapes(unittest.TestCase):
         """, [True, False])
         for expr, diagnostic in (
             (r'/(a)\2/u.test("aa")', "invalid capture reference"),
-            (r'/[\1]/', r"escape '\1'"),
+            (r'/[\1]/u', r"escape '\1'"),
             (r'"\07"', "numeric escape"),
             (r'/[\077-\000]/', "Reversed regular expression range"),
             (r'new RegExp("\\007".repeat(1024)+"a")', "too long"),

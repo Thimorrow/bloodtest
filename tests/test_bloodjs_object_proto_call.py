@@ -56,6 +56,91 @@ class ObjectProtoCallTests(unittest.TestCase):
         if fragment:
             self.assertIn(fragment, proc.stderr)
 
+    def test_proxy_parent_preserves_receiver_and_shadowing(self):
+        self.assert_matches_node("""
+            const events = [];
+            const parent = new Proxy({}, {
+                get(t, k, r) { events.push("get:" + k); return r; },
+                has(t, k) { events.push("has:" + k); return true; },
+                set(t, k, v, r) { events.push("set:" + k); return r === child; },
+                getPrototypeOf() { throw new Error("observable traversal"); }
+            });
+            const child = Object.create(Object.create(parent), {own: {value: 7}});
+            console.log(child.own, child.missing === child, "missing" in child);
+            child.__proto__ = {};
+            console.log(Reflect.set(child, "x", 2), Reflect.get(child, "y") === child);
+            const other = {};
+            console.log(Reflect.setPrototypeOf(other, child), events.join(","));
+            try { Object.prototype.isPrototypeOf.call(other, child); }
+            catch (e) { console.log(e.message); }
+        """)
+
+    def test_reflect_proto_accessor_and_null_chain(self):
+        self.assert_matches_node("""
+            const parent = [], receiver = {}, child = {};
+            console.log(Reflect.set(child, "__proto__", parent, receiver),
+                        Reflect.get(child, "__proto__", receiver) === parent);
+            Object.setPrototypeOf(child, null);
+            child.__proto__ = 42;
+            console.log(child.__proto__, Object.getPrototypeOf(child) === null);
+            const obj = Object.create({get __proto__() {return this.x}});
+            obj.x = 5;
+            console.log(obj.__proto__, Reflect.get(obj, "__proto__", {x: 8}));
+        """)
+
+    def test_mutable_intrinsic_tags(self):
+        self.assert_matches_node("""
+            const tag = Symbol.toStringTag, show = x => Object.prototype.toString.call(x);
+            for (const v of [Array.prototype, Boolean.prototype, String.prototype,
+                             Map.prototype, Symbol.prototype, BigInt.prototype,
+                             Promise.prototype, WeakMap.prototype, DataView.prototype]) {
+                console.log(show(v), show(Object.create(v)));
+            }
+            const m = new Map();
+            Object.defineProperty(Map.prototype, tag, {get() { return this === m ? "seen" : 0; }});
+            console.log(show(m), show(Object.create(m)));
+            for (const iter of [[][Symbol.iterator](), ""[Symbol.iterator](),
+                                m.keys(), new Set().values()]) {
+                const proto = Object.getPrototypeOf(iter);
+                console.log(show(iter), show(proto));
+                Object.defineProperty(proto, tag, {value: 0, configurable: true});
+                console.log(show(iter), delete proto[tag], show(iter));
+            }
+            const fn = new Proxy(async function () {}, {});
+            console.log(show(fn));
+            Object.defineProperty(fn.constructor.prototype, tag, {value: undefined});
+            console.log(show(fn));
+        """)
+
+    def test_tag_get_uses_proxy_receiver_once(self):
+        self.assert_matches_node("""
+            let reads = 0;
+            const proxy = new Proxy({
+                get [Symbol.toStringTag]() { return this === proxy ? "proxy" : "target"; }
+            }, {
+                get get() { ++reads; return undefined; }
+            });
+            console.log(Object.prototype.toString.call(proxy), reads);
+            const array = new Proxy(Array.prototype, {});
+            console.log(Array.isArray(array), Object.prototype.toString.call(array));
+            const child = Object.create(new Proxy({}, {
+                getOwnPropertyDescriptor() { return {configurable: true, enumerable: true}; }
+            }));
+            console.log(Object.prototype.propertyIsEnumerable.call(Object.getPrototypeOf(child), "x"));
+        """)
+
+    def test_typed_array_parent_receiver(self):
+        self.assert_matches_node("""
+            const values = new Int32Array([3]);
+            const obj = Object.create(values);
+            console.log(obj[0], Object.hasOwn(obj, 0));
+            obj[0] = 9;
+            console.log(obj[0], values[0]);
+            let conversions = 0;
+            console.log(Reflect.set(obj, 10, {valueOf(){ conversions++; return 0; }}, values),
+                        conversions, Object.hasOwn(obj, 10));
+        """)
+
     def test_object_prototype_to_string_all_builtin_tags(self):
         self.assert_matches_node("""
             const ts = Object.prototype.toString;

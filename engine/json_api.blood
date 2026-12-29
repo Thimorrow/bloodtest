@@ -238,6 +238,11 @@ priv fn json_callable(value: Value) -> bool {
     value.callable() || (value.kind == Kind.Builtin && !host_object(value.text))
 }
 
+priv fn Machine.json_keys(mut vm: Machine, p: Program, item: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if item.kind == Kind.Proxy { return vm.proxy_enumerate(p, "Object.keys", item, line)? }
+    vm.object_api("Object.keys", [item.clone()], line)?
+}
+
 // ECMA-262 25.5.1.1 InternalizeJSONProperty. Walks post-order (children
 // before parent), passing each key and value with `this === holder`.
 priv fn Machine.json_internalize(mut vm: Machine, p: Program, holder: Value, name: str, reviver: Value, sources: JsonSources, id: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -253,31 +258,35 @@ priv fn Machine.json_internalize(mut vm: Machine, p: Program, holder: Value, nam
         unchanged = true
         if val.primitive() { context.append_field("source", string(entry.token)) }
     }
-    if val.kind == Kind.Array {
-        let len = vm.heap[val.index].items.len()
-        for i in 0..len {
-            let prop = "$i"
-            let child = if unchanged { "${val.index}:$prop" } else { "-" }
-            let next = vm.json_internalize(p, val, prop, reviver, sources, child, line)?
-            if next.kind == Kind.Undefined {
-                let _ = vm.delete_element(val, i, line)?
-            } else if vm.element_rules(val.index).is_some() || !vm.heap[val.index].extensible || i >= vm.heap[val.index].items.len() {
-                // Earlier callbacks may have locked, shortened or redefined this array.
-                let desc = vm.property_descriptor(Property { name: prop.clone(), value: next }, line)?
-                let _ = vm.define_array_property(p, val, prop, desc, line)?
-            } else {
-                vm.heap[val.index].items[i] = next
-            }
-        }
-    } else if val.kind == Kind.Object {
-        let keys_arr = vm.object_api("Object.keys", [val.clone()], line)?
-        let count = vm.heap[keys_arr.index].items.len()
+    if val.kind is .Array | .Object | .Proxy {
+        let array = vm.is_array_value(val, line)?
+        let keys = if array { Value {} } else { vm.json_keys(p, val, line)? }
+        let target = vm.collection_storage(val) ?? val.clone()
+        let count = if array { vm.array_like_length(p, target, line)? } else { vm.heap[keys.index].items.len() }
         for i in 0..count {
-            let prop = vm.heap[keys_arr.index].items[i].text.clone()
+            let prop = if array { "$i" } else { vm.heap[keys.index].items[i].text.clone() }
             let child = if unchanged { "${val.index}:$prop" } else { "-" }
             let next = vm.json_internalize(p, val, prop, reviver, sources, child, line)?
             let key = string_key(prop)
-            if next.kind == Kind.Undefined {
+            // Ignore false results from [[Delete]] and [[DefineOwnProperty]],
+            // but propagate exceptions from either operation.
+            if val.kind == Kind.Proxy {
+                if next.kind == Kind.Undefined {
+                    let _ = vm.proxy_operation(p, "deleteProperty", val, key, Value {}, Value {}, line)?
+                } else {
+                    let desc = vm.property_descriptor(Property { name: key.clone(), value: next }, line)?
+                    let _ = vm.proxy_define(p, val, key, desc, line)?
+                }
+            } else if array {
+                if next.kind == Kind.Undefined {
+                    let _ = vm.delete_element(target, i, line)?
+                } else if vm.element_rules(target.index).is_some() || !vm.heap[target.index].extensible || i >= vm.heap[target.index].items.len() {
+                    let desc = vm.property_descriptor(Property { name: key.clone(), value: next }, line)?
+                    let _ = vm.define_array_property(p, target, key, desc, line)?
+                } else {
+                    vm.heap[target.index].items[i] = next
+                }
+            } else if next.kind == Kind.Undefined {
                 let _ = vm.delete_own(val.index, key, line)?
             } else if vm.heap[val.index].property(key) is .Some(at) {
                 if vm.heap[val.index].properties[at].configurable {
@@ -671,7 +680,7 @@ priv fn Machine.json_prepare(mut vm: Machine, p: Program, holder: Value, key: st
     if input.kind == Kind.Date {
         item = if input.number.is_nan() { Value { kind: Kind.Null } } else { string(date_iso(input.number)) }
     } else if input.kind == Kind.Url { item = Value { kind: Kind.String, text: vm.heap[input.index].href().to_owned() } }
-    else if input.kind is .Object | .Array | .BigInt | .Function | .Class | .Namespace {
+    else if input.kind is .Object | .Array | .Proxy | .BigInt | .Function | .Class | .Namespace {
         let method = vm.read_member(p, input, "toJSON", line)?
         if method.callable() || (method.kind == Kind.Builtin && (method.text is "Date.prototype.toJSON" | "URL.prototype.toJSON" || method.text.starts_with("Temporal."))) {
             item = vm.call(p, method, [string(key)], line, false, input)?
@@ -708,7 +717,7 @@ priv fn Machine.json_emit(mut vm: Machine, mut w: JsonWriter, item: Value, key: 
         }
     }
     if vm.is_raw_json(item) { w.emit(vm.heap[item.index].properties[0].value.text)?; return }
-    if item.kind is .Object | .Array | .Namespace {
+    if item.kind is .Object | .Array | .Proxy | .Namespace {
         w.spend(1 + w.open.len() / 32)?
         for i in 0..w.open.len() {
             if w.open[i].index == item.index {
@@ -720,7 +729,7 @@ priv fn Machine.json_emit(mut vm: Machine, mut w: JsonWriter, item: Value, key: 
             }
         }
         w.emit(if array { "[" } else { "{" })?
-        w.open.push(JsonFrame { index: item.index, kind: item.kind, live: true })
+        w.open.push(JsonFrame { index: item.index, kind: if array { Kind.Array } else { item.kind }, live: true })
     } else if item.kind is .Date | .Url { w.emit("{}")? }
     else {
         try { w.value(vm, item)? } catch {
@@ -734,14 +743,13 @@ priv fn Machine.json_emit(mut vm: Machine, mut w: JsonWriter, item: Value, key: 
 priv fn Machine.js_json_names(mut vm: Machine, p: Program, list: Value, line: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let names: Vec<str> = []
     let seen = Set.new<str>()
-    for i in 0..vm.heap[list.index].items.len() {
+    let count = vm.array_like_length(p, list, line)?
+    for i in 0..count {
         vm.tick(line)?
-        let raw = vm.heap[list.index].items[i].clone()
-        let item = if vm.boxed_primitive(raw) is .Some(data) && (data.kind == Kind.String || data.kind == Kind.Number) {
-            vm.json_unbox(p, raw, line)?
-        } else { raw }
+        let raw = vm.read_member(p, list, "$i", line)?
+        let item = vm.boxed_primitive(raw) ?? raw.clone()
         if item.kind != Kind.String && item.kind != Kind.Number { continue }
-        let name = item.display()
+        let name = vm.json_input(p, [raw], line)?
         vm.charge(48 + 2 * name.len(), line)?
         if seen.insert(name.clone()) { names.push(name) }
     }
@@ -755,8 +763,8 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
     vm.depth += step
     defer { vm.depth -= step }
     let callback = if args.len() > 1 { args[1].clone() } else { Value {} }
-    let filter = vm.collection_storage(callback) ?? callback.clone()
-    let names = if filter.kind == Kind.Array { vm.js_json_names(p, filter, line)? } else { Vec.new<str>() }
+    let filter = !json_callable(callback) && vm.is_array_value(callback, line)?
+    let names = if filter { vm.js_json_names(p, callback, line)? } else { Vec.new<str>() }
     let gap = if args.len() >= 3 { json_gap(vm.json_unbox(p, args[2], line)?) } else { "" }
     let w = JsonWriter { gap, line, bytes: 0, steps: 0 }
     let root = Value {}
@@ -771,7 +779,7 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
     let high = 0u64
     let key = ""
     while true {
-        if filter.kind == Kind.Array && (item.kind is .Error | .Map | .Set) {
+        if filter && (item.kind is .Error | .Map | .Set) {
             // These have no enumerable own data by default. A property list
             // can still select their non-enumerable or inherited properties.
             let fields = Record {}
@@ -786,16 +794,16 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
             item = vm.record(Kind.Object, move fields, line)?
         }
         let data = vm.collection_storage(item) ?? item.clone()
-        let array = data.kind == Kind.Array
+        let array = vm.is_array_value(item, line)?
         let source = if array { data } else { item.clone() }
         vm.json_emit(mut w, source, key, array, false)?
-        if (source.kind is .Object | .Array | .Namespace) && !vm.is_raw_json(source) {
+        if (source.kind is .Object | .Array | .Proxy | .Namespace) && !vm.is_raw_json(source) {
             if visits.len() == high { vm.charge(384, line)?; high += 1 }
             let visit = JsonVisit { holder: item.clone(), source: source.clone() }
-            if array { visit.count = vm.heap[source.index].items.len() }
-            else if filter.kind == Kind.Array { visit.count = names.len() }
+            if array { visit.count = vm.array_like_length(p, source, line)? }
+            else if filter { visit.count = names.len() }
             else {
-                visit.keys = vm.object_api("Object.keys", [item.clone()], line)?
+                visit.keys = vm.json_keys(p, item, line)?
                 visit.count = vm.heap[visit.keys.index].items.len()
             }
             visits.push(visit)
@@ -804,14 +812,14 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
             if visits.is_empty() { return Value { kind: Kind.String, text: std.mem.take(mut w.out) } }
             let at = visits.len() - 1
             let i = w.open[at].next
-            let is_array = visits[at].source.kind == Kind.Array
+            let is_array = w.open[at].kind == Kind.Array
             if i == visits[at].count {
                 vm.json_emit(mut w, Value {}, "", is_array, true)?
                 visits.truncate(at)
                 continue
             }
             w.open[at].next += 1
-            key = if is_array { "$i" } else if filter.kind == Kind.Array { names[i].clone() }
+            key = if is_array { "$i" } else if filter { names[i].clone() }
                 else { vm.heap[visits[at].keys.index].items[i].text.clone() }
             let raw = vm.read_member(p, visits[at].source, string_key(key), line)?
             item = vm.json_prepare(p, visits[at].holder, key, raw, callback, line)?

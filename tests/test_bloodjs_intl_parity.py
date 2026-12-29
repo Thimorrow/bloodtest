@@ -34,6 +34,28 @@ class IntlParity(unittest.TestCase):
         self.assertTrue(oracle.stdout)
         self.assertEqual(actual.stdout.splitlines(), oracle.stdout.splitlines())
 
+    def test_localized_weekday_month_and_clock(self):
+        self.compare("""
+          for (const locale of ["it-IT", "fr-FR", "pt-BR"]) {
+            for (const dateStyle of ["short", "medium", "long", "full"]) {
+              const f = new Intl.DateTimeFormat(locale, {dateStyle, timeZone:"UTC"});
+              const dates = [];
+              for (let m = 0; m < 12; m++) dates.push(f.format(Date.UTC(2026, m, m + 1)));
+              show(locale, dateStyle, dates);
+            }
+            for (const width of ["narrow", "short", "long"]) {
+              const f = new Intl.DateTimeFormat(locale, {weekday:width, day:"numeric",
+                  month:width, year:"numeric", timeZone:"UTC"});
+              for (let day = 1; day <= 7; day++) show(f.format(Date.UTC(2026, 1, day)));
+            }
+            for (const timeZone of ["UTC", "Europe/Rome"]) {
+              const f = new Intl.DateTimeFormat(locale, {dateStyle:"full", timeStyle:"full", timeZone});
+              for (const m of [1,6]) show(f.formatToParts(Date.UTC(2026, m, 3, 7, 5, 8)));
+            }
+            show(new Intl.DateTimeFormat(locale, {timeZone:"UTC"}).format(Date.UTC(2001, 0, 3)));
+          }
+        """)
+
     def test_canonical(self):
         self.compare("""
           show(Intl.getCanonicalLocales(), Intl.getCanonicalLocales.length);
@@ -155,17 +177,83 @@ class IntlParity(unittest.TestCase):
                    {maximumFractionDigits:0,roundingMode:"halfEven"}]) {
                 options.type = type;
                 const f = new Intl.PluralRules(locale,options);
-                show(f.resolvedOptions(), [-1,0,1,1.0001,1.5,2,3,4,10,11,12,13,21,32,100,101,103,112,1e6,
+                // Node 24 predates notation. Check the new fields separately below.
+                const {notation, ...common} = f.resolvedOptions();
+                show(common, [-1,0,1,1.0001,1.5,2,3,4,10,11,12,13,21,32,100,101,103,112,1e6,
                   Infinity,NaN].map(x => f.select(x)), f.selectRange(0,1), f.selectRange(1,1), f.selectRange(2,3), f.selectRange(3,11));
               }
             }
           }
           const f = new Intl.PluralRules("en");
-          error(() => f.select(1n));
+          error(() => f.select(Symbol()));
           error(() => f.selectRange(1));
           error(() => f.selectRange(NaN,1));
           error(() => new Intl.PluralRules("en",{minimumFractionDigits:4,maximumFractionDigits:2}));
           error(() => Intl.PluralRules.prototype.select.call({},1));
+        """)
+
+    def test_plural_rules_notation_and_precision(self):
+        # Node 24 still uses ToNumber. Keep its rejection check separate from
+        # BloodJS's ToIntlMathematicalValue assertions for the newer API.
+        legacy = run(NODE, """
+          const f = new Intl.PluralRules("en");
+          try { f.select(1n); } catch (e) { console.log(e.name); }
+        """)
+        self.assertEqual(legacy.returncode, 0, legacy)
+        self.assertEqual(legacy.stdout, "TypeError\n")
+        result = run(JS, """
+          const reads = [];
+          const options = new Proxy({notation:"compact", compactDisplay:"long"}, {
+            get(t, k) { reads.push(k); return t[k]; }
+          });
+          const fr = new Intl.PluralRules("fr", options);
+          console.log(reads.join(","));
+          const r = fr.resolvedOptions();
+          console.log(r.notation, r.compactDisplay, r.roundingPriority, fr.select(1500000));
+          const en = new Intl.PluralRules("en", {maximumFractionDigits:0, roundingMode:"ceil"});
+          console.log(en.resolvedOptions().notation, "compactDisplay" in en.resolvedOptions(),
+                      en.select("1.0000000000000001"), en.select(1n), en.selectRange(1n, 2));
+          const ru = new Intl.PluralRules("ru");
+          console.log(ru.select(9007199254741001n), ru.select("9007199254741002"));
+          const sig = new Intl.PluralRules("en", {maximumSignificantDigits:1,
+            minimumFractionDigits:{valueOf(){ throw Error("unused"); }}});
+          console.log(sig.select(1.2), "minimumFractionDigits" in sig.resolvedOptions());
+          const scaled = new Intl.PluralRules("en", {
+            notation:"scientific", roundingMode:"expand", roundingIncrement:5000
+          });
+          console.log(scaled.select(0.01));
+        """)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.splitlines(), [
+            "localeMatcher,type,notation,compactDisplay,minimumIntegerDigits,minimumFractionDigits,"
+            "maximumFractionDigits,minimumSignificantDigits,maximumSignificantDigits,roundingIncrement,"
+            "roundingMode,roundingPriority,trailingZeroDisplay",
+            "compact long morePrecision many", "standard false other one other", "one few", "one false", "other",
+        ])
+
+    def test_plural_rules_prototypes_and_categories(self):
+        self.compare("""
+          class Rules extends Intl.PluralRules { first() { return super.select(1); } }
+          const pr = new Rules(["tlh", "en"]);
+          show(pr instanceof Rules, pr instanceof Intl.PluralRules, pr.first(),
+               [1,2].map(pr.select.bind(pr)), [1,2].map(pr.select, pr));
+          const proto = Intl.PluralRules.prototype;
+          show(Object.getOwnPropertyDescriptor(proto, "select"), Object.isExtensible(pr));
+          proto.extra = 123;
+          show(new Intl.PluralRules().extra, pr.extra);
+          Object.defineProperty(proto, Symbol.toStringTag, {value:"custom"});
+          show(Object.prototype.toString.call(pr));
+          delete proto[Symbol.toStringTag];
+          show(Object.prototype.toString.call(pr));
+          for (const locale of ["fa","gv","ko","sl","id"]) {
+            const rules = new Intl.PluralRules(locale);
+            show(rules.resolvedOptions().pluralCategories,
+                 [0,0.5,1,1.1,2,3,4,10,11,20,101].map(n => rules.select(n)));
+          }
+          for (const opts of [{roundingIncrement:3}, {roundingIncrement:5,maximumSignificantDigits:2},
+                              {minimumSignificantDigits:4,maximumSignificantDigits:3}]) {
+            error(() => new Intl.PluralRules("en", opts));
+          }
         """)
 
     def test_html_and_legacy_escape(self):

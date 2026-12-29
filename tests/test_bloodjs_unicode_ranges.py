@@ -248,7 +248,47 @@ class UnicodeRanges(unittest.TestCase):
         if NODE:
             self.assertEqual(self.cli(NODE, "-e", runtime).stdout, "true SyntaxError\n")
 
-    def test_invalid_tail_and_unsupported_ranges_still_fail(self):
+    def test_legacy_astral_atoms_and_capture_boundaries(self):
+        self.compare(r"""
+            const r = /([😀])([😀])/d;
+            const m = r.exec("a😀");
+            const re = new RegExp("[ĀĂĄĆĈĊČĎĐ😀]", "g");
+            console.log(JSON.stringify([
+                m[0], m[1].charCodeAt(0), m[2].charCodeAt(0), m.indices,
+                re.exec("😀")[0].charCodeAt(0), re.lastIndex,
+                re.exec("😀")[0].charCodeAt(0), re.lastIndex,
+                /^😀+$/.test("😀😀"), /^😀+$/.test("😀\ude00"),
+                /^😀+$/u.test("😀😀"), /^\😀$/.test("😀"),
+                /[ĀĂĄĆĈĊČĎĐ\u{10000}]/.test("u")
+            ]));
+        """, ["😀", 0xd83d, 0xde00, [[1, 3], [1, 2], [2, 3]],
+              0xd83d, 1, 0xde00, 2, False, True, True, True, True])
+
+    def test_simple_split_at_utf16_boundaries(self):
+        self.compare(r"""
+            const s = "𝌆";
+            const units = parts => parts.map(p => p === "" ? -1 : p.charCodeAt(0));
+            console.log(JSON.stringify([
+                units(s.split(/(?:)/)), s.split(/(?:)/u), units(s.split(/./)),
+                units(s.split(/\ud834/)), units(s.split(/\udf06/)), units(s.split(/\udf06/, 1)),
+                units(("x" + s + "z").split(/\ud834/)), units(s.split(/.?/))
+            ]));
+        """, [[0xd834, 0xdf06], ["𝌆"], [-1,-1,-1],
+              [-1,0xdf06], [0xd834,-1], [0xd834], [120,0xdf06], [-1,-1,-1]])
+
+    def test_legacy_replacement_and_group_split_edges(self):
+        self.compare(r"""
+            const s = "😀";
+            console.log(JSON.stringify([
+                s.replace(/[😀]/g, "x"),
+                s.replace(/\ude00/, "x").charCodeAt(0),
+                s.replace(/(\ud83d)/, "$1") === s,
+                s.replace(/([😀])/g, c => String(c.charCodeAt(0))),
+                s.split(/(\ud83d)/).map(c => c.length ? c.charCodeAt(0) : null)
+            ]));
+        """, ["xx", 0xd83d, True, "5535756832", [None, 0xd83d, 0xde00]])
+
+    def test_invalid_tail_and_reversed_ranges_still_fail(self):
         self.compare(r"""
             const re = /[ĀĂĄĆĈĊČĎĐ\s-a]/;
             console.log(JSON.stringify(["Đ", " ", "-", "a", "b"].map(x => re.test(x))));
@@ -259,19 +299,15 @@ class UnicodeRanges(unittest.TestCase):
             (r"\u00gg", "u", "Invalid hexadecimal pattern escape"),
             (r"\s-a", "u", "Invalid Unicode regular expression range"),
             (r"a-\D", "u", "Invalid Unicode regular expression range"),
-            (r"\u{10000}", "", "Invalid hexadecimal pattern escape"),
-            ("😀", "", "Unsupported non-BMP"),
+            (r"\u{110000}", "u", "Unicode pattern escape out of range"),
+            ("😀-a", "", "Reversed regular expression range"),
         ]:
             with self.subTest(suffix=suffix, flags=flags):
                 pattern = "[ĀĂĄĆĈĊČĎĐ" + suffix + "]"
                 self.entry.write_text(f'console.log("wrong");\nconst re = /{pattern}/{flags};')
                 bad = self.cli(BLOODJS, "--check", self.entry, status=1)
                 self.assertIn(error, bad.stderr)
-                if flags or suffix == r"\u1100-\u10ff":
-                    self.check_constructor_syntax(pattern, flags)
-                else:
-                    runtime = f'try {{ new RegExp({json.dumps(pattern)}, "{flags}"); }} catch (e) {{}}'
-                    self.assertIn(error, self.cli(BLOODJS, "-e", runtime, status=1).stderr)
+                self.check_constructor_syntax(pattern, flags)
 
     def test_limits_and_failure_propagation(self):
         exact = "[" + "Ā" * 2047 + "]"

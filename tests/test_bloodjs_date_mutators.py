@@ -47,6 +47,86 @@ class DateMutators(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (1, ""), (code, p))
         self.assertIn(message, p.stderr, code)
 
+    def test_own_fields_share_identity_and_shadow_methods(self):
+        self.compare("""
+            const date = new Date(7), alias = date, other = new Date(7);
+            const key = Symbol("key");
+            alias[key] = "symbol";
+            date.note = { value: 3 };
+            alias.getTime = function () { return this.note.value; };
+            console.log(date.getTime(), Date.prototype.getTime.call(alias), other.getTime());
+            delete date.getTime;
+            alias.setTime(11);
+            console.log(date.getTime(), key in alias, Object.hasOwn(other, key),
+                        date.hasOwnProperty("note"), alias.propertyIsEnumerable(key));
+            console.log(Reflect.ownKeys(date)[1] === key, Object.assign({}, alias)[key],
+                        {...date}.note.value, Object.keys(new Date(date)).length);
+        """, ["3 7 7", "11 true false true true", "true symbol 3 0"])
+
+    def test_date_generic_array_methods(self):
+        self.compare("""
+            const date = new Date(42);
+            date.length = 3;
+            date[2] = 8;
+            date[0] = 4;
+            const seen = [];
+            Array.prototype.forEach.call(date, (item, i, self) => {
+                seen.push([item, i, self === date]);
+                if (!i) self[1] = 6;
+            });
+            console.log(JSON.stringify(seen));
+            console.log(Array.prototype.shift.call(date), date.length, 2 in date);
+            console.log(Array.prototype.push.call(date, 10), Array.prototype.join.call(date), date.getTime());
+            console.log(Object.keys(date).join(","));
+        """, ["[[4,0,true],[6,1,true],[8,2,true]]", "4 2 false", "3 6,8,10 42", "0,1,2,length"])
+
+    def test_date_length_accessor_and_proxy_share_fields(self):
+        self.compare("""
+            const date = new Date(3), proxy = new Proxy(date, {});
+            let reads = 0;
+            Object.defineProperty(date, "length", {
+                get() { ++reads; return this.getTime(); }
+            });
+            proxy[1] = 7;
+            console.log(Array.prototype.indexOf.call(date, 7), reads);
+            console.log(delete proxy[1], 1 in date, Object.getOwnPropertyNames(date).join(","));
+            Object.seal(date);
+            console.log(Object.isSealed(date), Reflect.isExtensible(date), Reflect.set(date, "x", 1));
+        """, ["1 1", "true false length", "true false false"])
+
+    def test_date_inherited_setter_and_own_override(self):
+        self.compare("""
+            Object.defineProperty(Date.prototype, "stamp", {
+                get() { return this.getTime(); },
+                set(v) { this.setTime(v); }
+            });
+            const date = new Date(3);
+            date.stamp = 8;
+            console.log(date.hasOwnProperty("stamp"), date.stamp);
+            Object.defineProperty(date, "stamp", { value: 9 });
+            console.log(date.hasOwnProperty("stamp"), date.stamp, date.getTime());
+        """, ["false 8", "true 9 8"])
+
+    def test_date_descriptors_and_integrity(self):
+        self.compare("""
+            const date = new Date(1), desc = new Date(2);
+            desc.value = 12;
+            Object.defineProperties(date, {
+                hidden: desc,
+                current: { enumerable: true, get() { return this.getTime(); },
+                           set(v) { this.setTime(v); } }
+            });
+            date.current = 9;
+            console.log(JSON.stringify(Object.entries(date)), date.hidden,
+                        Object.getOwnPropertyDescriptor(date, "hidden").writable);
+            console.log(Reflect.get(date, "current", new Date(4)), Reflect.deleteProperty(date, "hidden"));
+            console.log(Object.freeze(date) === date, Object.isFrozen(date), Object.isExtensible(date));
+            console.log(Reflect.defineProperty(date, "new", desc), Reflect.set(date, "hidden", 2));
+            date.current = 5;
+            console.log(date.getTime());
+            try { date.hidden = 1; } catch (e) { console.log(e instanceof TypeError); }
+        """, ['[["current",9]] 12 false', "4 false", "true true false", "false false", "5", "true"])
+
     def test_legacy_year_and_gmt_methods(self):
         self.compare("""
           const d = new Date(NaN);

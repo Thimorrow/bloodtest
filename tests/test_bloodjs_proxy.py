@@ -664,6 +664,15 @@ class Proxies(unittest.TestCase):
             console.log(Derived.name, Object.hasOwn(Derived, "name"), Reflect.deleteProperty(Derived, "name"));
         """, "true\ntrue Base false false\ntrue false\nfixed true false\n")
 
+    def test_json_forwards_properties_and_propagates_trap_errors(self):
+        self.compare("""
+            const p = new Proxy({x:1}, {});
+            console.log(JSON.stringify(p));
+            const stop = {};
+            try { JSON.stringify(new Proxy(p, {ownKeys() {throw stop;}})); }
+            catch (e) { console.log(e === stop); }
+        """, '{"x":1}\ntrue\n')
+
     def test_unsupported_features_cannot_be_caught(self):
         for expr, message in (
             ("const f=new Proxy(()=>0,{apply(){return f();}});f()", "recursion limit"),
@@ -682,7 +691,7 @@ class Proxies(unittest.TestCase):
             ("const q=new Proxy({},{deleteProperty(){return delete q.x;}});delete q.x", "Proxy recursion limit"),
             ("const q=new Proxy({},{deleteProperty(){return unknown();}});delete q.x", "Undefined name"),
             ("({...new Proxy({},{ownKeys(){return missingName();}})})", "Undefined name"),
-            ("JSON.stringify(p)", "proxy"),
+            ("JSON.stringify(new Proxy(p, {ownKeys(){return missingName();}}))", "Undefined name"),
             ("new Proxy({}, {get(t,k,r){return r[k];}}).x", "Proxy recursion limit"),
             ("new Proxy({}, {set(t,k,v,r){r[k]=v; return true;}}).x=3", "Proxy recursion limit"),
             ("({set x(v){this.x=v;}}).x=3", "recursion limit"),
