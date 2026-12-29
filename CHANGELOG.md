@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- Added native `eval()`, `Function`/`AsyncFunction`/`GeneratorFunction`/`AsyncGeneratorFunction` (`engine/dynamic_eval.blood`), `node:vm` (`engine/node_vm.blood`), and destructuring `catch` bindings to BloodJS, bringing the offline Test262 sample to 655/655 active passes (0 fail, 0 unsupported).
+- Added static Jest JSON discovery via `--blood --framework jest --config`, Vitest `test.dir` and `vi.resetModules()` in BloodJS.
+- Added asynchronous iteration over ReadableStream, fixed-width BigInt conversions, typed array and DataView getters, and a subset of `Intl.Locale` and `Reflect.construct`.
+- Enabled 104 previously skipped checks using the original Test262 assertion library and additional harness files. The [offline sample](tests/test262/README.md) now records 600 passing Test262 variants, 13 skips and 159 passing differential checks.
+
+- Added native `eval()`, `Function`/`AsyncFunction`/`GeneratorFunction`/`AsyncGeneratorFunction` (`engine/dynamic_eval.blood`), `node:vm` (`engine/node_vm.blood`), and destructuring `catch` bindings to BloodJS.
 - Added read-only `.snap` snapshot matchers (`engine/snapshots.blood`), custom properties on `Request`/`Response`/`Headers` (`engine/web_props.blood`), `CompressionStream`/`DecompressionStream`, streaming `Request.clone()`/`Response.clone()` via `ReadableStream.tee()`, `BigInt.prototype.toString(radix)`, `EvalError`/`URIError`, `EventEmitter` mixins on functions and `process`, `events.getEventListeners`, non-strict `node:assert` for Mocha, and CommonJS test-mode export scanning to BloodJS.
 - Configured Vitest files only load what they use. Modules behind an `import()` or an optional `require()` are compiled when a test runs it, so a setup file that can import the whole application no longer slows down every test. Files of a single run share linked modules, projects that compile alike share them too, and async code is lowered in parallel. In a generated monorepo whose setup file can import 2,000 modules, one small file took 0.13 s instead of 4.4 s, and 64 files in 10 projects 4.2 s instead of 40 s (Linux x64, isolated JavaScriptCore, 4 cores).
 - With `test.isolate: false`, a setup file or test that needs its own module graph is recognized before any group is built. Bloodtest used to build and reject up to 60 large scripts in such a project first.

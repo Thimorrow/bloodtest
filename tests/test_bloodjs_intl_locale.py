@@ -1,0 +1,141 @@
+"""Run the same Intl.Locale assertions under Node and pure BloodJS."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("BLOODTEST_BIN", ROOT / "bloodtest")).resolve()
+NODE = shutil.which("node")
+IMPORTS = """
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+"""
+
+
+class IntlLocale(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.entry = Path(tmp.name) / "locale.test.mjs"
+
+    def check(self, source, status=0, unsupported=None):
+        self.entry.write_text(IMPORTS + source, encoding="utf-8")
+
+        def run(*args):
+            result = subprocess.run(
+                [*args, self.entry], cwd=self.entry.parent, timeout=20,
+                env={"PATH": "", "HOME": str(self.entry.parent), "LC_ALL": "en_US.UTF-8"},
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, status, result)
+            return result.stdout
+
+        if NODE and not unsupported:
+            run(NODE, "--test")
+        report = json.loads(run(BINARY, "--blood", "--large", "--json", "--test-ids"))
+        self.assertEqual(report["engine"], "bloodjs")
+        self.assertEqual((report["passed"], report["failed"], report["skipped"]),
+                         (1 - status, status, 0), report)
+        self.assertEqual([case["status"] for case in report["tests"]],
+                         ["failed" if status else "passed"], report)
+        if unsupported:
+            self.assertIn(unsupported, " ".join(report["errors"]))
+        elif status:
+            self.assertIn("AssertionError: node.assert.strictEqual failed: 4, 1",
+                          " ".join(report["errors"]))
+
+    def test_base_tags(self):
+        self.check("""
+            test("canonical tags and prototype", () => {
+                for (const [input, tag, language, script, region] of [
+                    ["JA-jp", "ja-JP", "ja", undefined, "JP"],
+                    ["sr-lATn-rS", "sr-Latn-RS", "sr", "Latn", "RS"],
+                    ["iw-il", "he-IL", "he", undefined, "IL"],
+                    ["de", "de", "de", undefined, undefined],
+                    ["und", "und", undefined, undefined, undefined],
+                ]) {
+                    const loc = new Intl.Locale(input);
+                    assert.equal(String(loc), tag);
+                    assert.equal(loc.toString(), tag);
+                    assert.equal(loc.baseName, tag);
+                    assert.equal(loc.language, language);
+                    assert.equal(loc.script, script);
+                    assert.equal(loc.region, region);
+                    assert.equal(loc instanceof Intl.Locale, true);
+                    assert.equal(Object.getPrototypeOf(loc), Intl.Locale.prototype);
+                    assert.equal(loc.constructor, Intl.Locale);
+                    assert.equal(Object.prototype.toString.call(loc), "[object Intl.Locale]");
+                    assert.deepEqual(Object.keys(loc), []);
+                }
+            });
+        """)
+
+    def test_segmenter_uses_internal_locale(self):
+        self.check("""
+            test("direct argument, list, clone and override", () => {
+                const loc = new Intl.Locale("fr-ca");
+                loc.toString = () => "de-DE";
+                assert.equal(String(loc), "de-DE");
+                const copy = new Intl.Locale(loc);
+                assert.notEqual(copy, loc);
+                assert.equal(String(copy), "fr-CA");
+                for (const input of [loc, [loc], copy]) {
+                    assert.equal(new Intl.Segmenter(input).resolvedOptions().locale, "fr-CA");
+                    assert.deepEqual(Intl.Segmenter.supportedLocalesOf(input), ["fr-CA"]);
+                }
+                assert.deepEqual(Intl.Segmenter.supportedLocalesOf([loc, "fr-ca", "it"]),
+                                 ["fr-CA", "it"]);
+            });
+        """)
+
+    def test_cache_failure_and_repair(self):
+        source = """
+            test("stable locale keys", () => {
+                const cache = new Map();
+                for (const locales of [["ja-JP"], ["ja-JP"], new Intl.Locale("ja-JP"),
+                                       new Intl.Locale("JA-jp")]) {
+                    const key = String(locales);
+                    if (!cache.has(key)) {
+                        cache.set(key, new Intl.Segmenter(locales, {granularity: "word"}));
+                    }
+                }
+                assert.equal(cache.size, 1);
+                const words = [...cache.get("ja-JP").segment("one two")];
+                assert.equal(words.filter(word => word.isWordLike).length, 2);
+            });
+        """
+        self.check(source)
+        self.check(source.replace("String(locales)", "locales"), status=1)
+        self.check(source)
+
+    def test_invalid_inputs(self):
+        self.check("""
+            test("errors", () => {
+                assert.throws(() => Intl.Locale("en"), TypeError);
+                assert.throws(() => new Intl.Locale(), TypeError);
+                assert.throws(() => new Intl.Locale(null), TypeError);
+                assert.throws(() => new Intl.Locale(42), TypeError);
+                assert.throws(() => new Intl.Locale("en", null), TypeError);
+                assert.throws(() => Intl.Locale.prototype.toString.call({}), TypeError);
+                for (const input of ["", "a", "de_DE", "en--US", "en-u", "en-12"]) {
+                    assert.throws(() => new Intl.Locale(input), RangeError);
+                }
+            });
+        """)
+
+    def test_unsupported_features_are_not_silently_dropped(self):
+        for expression in ['new Intl.Locale("de-u-ca-gregory")', 'new Intl.Locale("de-1901")',
+                           'new Intl.Locale("en", {region: "GB"})', 'new Intl.Locale("en-UK")',
+                           'new Intl.Locale("en").maximize()']:
+            with self.subTest(expression=expression):
+                self.check('test("subset", () => { ' + expression + '; });',
+                           status=1, unsupported="Unsupported Intl.Locale")
+
+
+if __name__ == "__main__":
+    unittest.main()

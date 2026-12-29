@@ -32,14 +32,14 @@ from ECMAScript Script semantics, including how it treats strict mode.
 
 | Group with Node 24.22.2 | Pass | Fail | Unsupported | Skip |
 | --- | ---: | ---: | ---: | ---: |
-| Test262 positive | 424 | 0 | 0 | 117 |
+| Test262 positive | 528 | 0 | 0 | 13 |
 | Parse negative | 66 | 0 | 0 | 0 |
 | Runtime negative | 6 | 0 | 0 | 0 |
 | Differential | 159 | 0 | 0 | 0 |
 
-The sample cannot estimate suite-wide conformance. All 655 active cases in
-this sample currently pass (0 fail, 0 unsupported), with 117 skipped cases
-requiring unsupported Test262 harness features. The generated matrix covers 16 operators
+The sample cannot estimate suite-wide conformance. The 759 passes include
+600 Test262 variants from the pinned sample and 159 differential checks.
+The generated matrix covers 16 operators
 and nine operand pairs each. Another 15 scripts exercise closures, control
 flow, receivers, strings, arrays, collections and other semantics. Node
 supplies typed result strings, including distinct NaN and signed zero
@@ -56,19 +56,23 @@ representations for scalar numbers.
   never execute. Runtime negatives must first pass `--check`, then produce the
   expected named error in the CLI diagnostic. The CLI exposes text rather than
   structured exception identity.
-- **Skip** covers unsupported harness requirements, including extra includes,
-  async flags and mixed assertion APIs. Node 24 and 26 throw Test262Error on
-  the sloppy `compound-assignment/S11.13.2_A5.10_T1.js` with-binding test.
-  Only that precise disagreement is quarantined and rechecked each run.
+- **Skip** covers ten proper-tail-call tests requiring `tcoHelper.js` and
+  three specific reference disagreements. Node throws a Test262Error on the
+  sloppy `compound-assignment/S11.13.2_A5.10_T1.js` with-binding test. Both
+  variants of `optional-chaining/member-expression-async-identifier.js`
+  read a property on a rejected promise. Node reports successful completion
+  followed by an unhandled rejection. These results are checked on each run
+  and excluded from the pass count.
 - **Error** covers unexpected reference disagreements, process crashes,
   malformed oracle JSON and timeouts. These always break the gate.
 
-Node compiles and evaluates scripts separately with upstream `sta.js` and
-`assert.js`. BloodJS cannot load the upstream assertion library. Positive
-scripts keep the complete original body between a small adapter and a
-completion marker. The adapter supports callable assert or SameValue methods
-via Object.is. Controls check false assertions, NaN, signed zero and missing
-output. Negative bodies run without adapter declarations.
+Node compiles and evaluates scripts separately in a fresh VM context. Both
+engines use the original `sta.js`, `assert.js` and the selected upstream
+helpers. BloodJS runs each positive test body unchanged. Synchronous cases
+must reach a completion marker. Asynchronous cases must call `$DONE` once,
+with no error. The controls exercise missing and duplicate completion,
+late assertion failures, rejected promises, signed zero, NaN and mismatched
+exception types. Negative bodies run without helper declarations.
 
 ## Reproduce the sample
 

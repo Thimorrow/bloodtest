@@ -109,9 +109,7 @@ fn Machine.web_readable_member(vm: Machine, base: Value, key: str, line: u64) ->
     if name == "ReadableStream" {
         if key == "locked" { return boolean(state.reader.kind != Kind.Undefined) }
         if key is "cancel" | "getReader" | "pipeTo" | "pipeThrough" | "tee" { return builtin("$name.prototype.$key") }
-        if key == "values" || symbol_key(key) {
-            fail Issue { line, message: "Unsupported ReadableStream operation" }
-        }
+        return web_prototype_member("ReadableStream.prototype", key, line)? ?? Value {}
     } else if name == "ReadableStreamDefaultReader" {
         if key == "closed" { return vm.heap[base.index].items[0].clone() }
         if key is "cancel" | "read" | "releaseLock" { return builtin("$name.prototype.$key") }
@@ -133,13 +131,23 @@ priv fn Machine.read_result(mut vm: Machine, value: Value, done: bool, line: u64
     vm.record(Kind.Object, move data, line)?
 }
 
+priv fn Machine.finish_read_request(mut vm: Machine, p: Program, index: u64, value: Value, done: bool, rejected: bool, line: u64) fails { Issue } {
+    // An iterator read uses the same queue and promise as a reader, with
+    // the iterator attached so close/error releases its lock immediately.
+    let iterator = vm.heap[index].keys.pop() ?? Value {}
+    if iterator.kind != Kind.Undefined {
+        if done || rejected { vm.release_readable_iterator(p, iterator, line)? }
+        if vm.heap[iterator.index].items[2].kind == Kind.BunPromise && vm.heap[iterator.index].items[2].index == index {
+            vm.heap[iterator.index].items[2] = Value {}
+        }
+    }
+    let result = if rejected { value.clone() } else { vm.read_result(value, done, line)? }
+    vm.bun_settle(p, index, result, rejected, line)?
+}
+
 priv fn Machine.settle_reads(mut vm: Machine, p: Program, id: u64, reason: Value, rejected: bool, line: u64) fails { Issue } {
     while vm.web_readables[id].reads.pop_front() is .Some(index) {
-        if rejected { vm.bun_settle(p, index, reason, true, line)? }
-        else {
-            let end = vm.read_result(Value {}, true, line)?
-            vm.bun_settle(p, index, end, false, line)?
-        }
+        vm.finish_read_request(p, index, reason, true, rejected, line)?
     }
 }
 
@@ -182,8 +190,7 @@ priv fn Machine.tee_pull(mut vm: Machine, p: Program, parent_id: u64, line: u64)
 priv fn Machine.tee_enqueue(mut vm: Machine, p: Program, branch_id: u64, chunk: Value, line: u64) fails { Issue } {
     if vm.web_readables[branch_id].phase != .Open { return }
     if vm.web_readables[branch_id].reads.pop_front() is .Some(index) {
-        let data = vm.read_result(chunk, false, line)?
-        vm.bun_settle(p, index, data, false, line)?
+        vm.finish_read_request(p, index, chunk, false, false, line)?
     } else {
         if vm.web_readables[branch_id].chunks.len() >= 4096 { fail Issue { line, message: "ReadableStream queue limit exceeded" } }
         vm.charge(96 + chunk.text.len(), line)?
@@ -251,6 +258,7 @@ fn Machine.web_readable_stream_tee(mut vm: Machine, p: Program, args: Vec<Value>
 
 fn Machine.readable_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if job.text == "promise.stream.tee" { return vm.tee_job(p, job.index, job.scope, line)? }
+    if job.text.starts_with("promise.stream.iterator.") { return vm.readable_iterator_job(p, job, line)? }
     let rejected = vm.heap[job.scope].items[2].truth()
     let reason = if rejected { vm.heap[job.scope].items[0].clone() } else { Value {} }
     let id = job.index
@@ -285,6 +293,13 @@ priv fn Machine.reader_closed(mut vm: Machine, p: Program, reader: Value, line: 
     }
 }
 
+priv fn Machine.acquire_readable_reader(mut vm: Machine, p: Program, id: u64, line: u64) -> Value fails { Issue } {
+    let reader = vm.readable_handle("ReadableStreamDefaultReader", id, line)?
+    vm.reader_closed(p, reader, line)?
+    vm.web_readables[id].reader = reader.clone()
+    reader
+}
+
 priv fn Machine.release_reader(mut vm: Machine, p: Program, reader: Value, line: u64) fails { Issue } {
     let issue = vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: Reader released")?
     let error = issue.value ?? string(issue.message)
@@ -303,26 +318,101 @@ priv fn Machine.release_reader(mut vm: Machine, p: Program, reader: Value, line:
     }
 }
 
-priv fn Machine.read_chunk(mut vm: Machine, p: Program, id: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.new_readable_iterator(mut vm: Machine, p: Program, id: u64, prevent_cancel: bool, line: u64) -> Value fails { Issue } {
+    vm.charge(320, line)?
+    let iterator = vm.record(Kind.Object, Record {
+        ordinary: true, keys: [builtin("ReadableStreamIterator.prototype")],
+        // Reader, preventCancel, last requested promise, started.
+        items: [Value {}, boolean(prevent_cancel), Value {}, boolean(false)],
+    }, line)?
+    iterator.text = "webReadableIterator"
+    vm.heap[iterator.index].items[0] = vm.acquire_readable_reader(p, id, line)?
+    iterator
+}
+
+priv fn Machine.release_readable_iterator(mut vm: Machine, p: Program, iterator: Value, line: u64) fails { Issue } {
+    let reader = vm.heap[iterator.index].items[0].clone()
+    if reader.kind == Kind.Undefined { return }
+    vm.heap[iterator.index].items[0] = Value {}
+    vm.release_reader(p, reader, line)?
+}
+
+priv fn Machine.web_readable_iterator_request(mut vm: Machine, p: Program, iterator: Value, key: str, arg: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if iterator.kind != Kind.Object || iterator.text != "webReadableIterator" {
+        let error = vm.node_error(line, "ERR_INVALID_THIS", "Expected a ReadableStream async iterator")?
+        return vm.bun_promise(error.value ?? string(error.message), true, line)?
+    }
+    if iterator.index < vm.prior_heap { vm.escaped = true }
+    let previous = vm.heap[iterator.index].items[2].clone()
+    let first = !vm.heap[iterator.index].items[3].truth()
+    let output = vm.bun_pending(line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.stream.iterator.$key", index: output.index, number: vm.async_context.to_f64() }
+    vm.charge(144, line)?
+    vm.heap[output.index].keys = [iterator.clone(), arg.clone()]
+    vm.heap[iterator.index].items[2] = output.clone()
+    vm.heap[iterator.index].items[3] = boolean(true)
+    if previous.kind == Kind.BunPromise {
+        // A later request starts after the previous output settles, even
+        // if it rejects. There can only be one read waiting on the stream.
+        vm.bun_subscribe(p, previous.index, move job, line)?
+    } else if key == "next" && first {
+        vm.bun_enqueue_microtask(move job, line)?
+    } else { vm.readable_iterator_job(p, job, line)? }
+    output
+}
+
+priv fn Machine.readable_iterator_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let index = job.index
+    if job.text == "promise.stream.iterator.cancel" {
+        let arg = vm.heap[index].keys.pop() ?? Value {}
+        let rejected = vm.heap[job.scope].items[2].truth()
+        let value = if rejected { vm.heap[job.scope].items[0].clone() } else { arg }
+        return vm.finish_read_request(p, index, value, true, rejected, line)?
+    }
+    let saved = std.mem.replace(mut vm.async_context, job.number.to_u64())
+    defer { vm.async_context = saved }
+    let arg = vm.heap[index].keys.pop() ?? Value {}
+    let iterator = vm.heap[index].keys[0].clone()
+    let reader = vm.heap[iterator.index].items[0].clone()
+    let returning = job.text == "promise.stream.iterator.return"
+    if reader.kind == Kind.Undefined {
+        return vm.finish_read_request(p, index, if returning { arg } else { Value {} }, true, false, line)?
+    }
+    if !returning {
+        let _ = vm.read_chunk(p, reader.scope, line, .Some(Value { kind: Kind.BunPromise, index }))?
+        return
+    }
+    if vm.heap[iterator.index].items[1].truth() {
+        return vm.finish_read_request(p, index, arg, true, false, line)?
+    }
+    let cancel = vm.cancel_readable(p, reader.scope, arg, line)?
+    vm.release_readable_iterator(p, iterator, line)?
+    vm.heap[index].keys.push(arg)
+    let complete = Value { kind: Kind.Builtin, text: "promise.stream.iterator.cancel", index, scope: cancel.index }
+    vm.bun_subscribe(p, cancel.index, move complete, line)?
+}
+
+priv fn Machine.read_chunk(mut vm: Machine, p: Program, id: u64, line: u64, output: Option<Value> = .None) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.web_readables[id].disturbed = true
+    let pending = if output is .Some(request) { request.clone() } else { vm.bun_pending(line)? }
     if vm.web_readables[id].phase == .Errored {
         let error = vm.web_readables[id].reason.clone()
-        return vm.bun_promise(error, true, line)?
+        vm.finish_read_request(p, pending.index, error, true, true, line)?
+        return pending
     }
     if vm.web_readables[id].phase == .Closed {
-        let end = vm.read_result(Value {}, true, line)?
-        return vm.bun_promise(end, false, line)?
+        vm.finish_read_request(p, pending.index, Value {}, true, false, line)?
+        return pending
     }
     if vm.web_readables[id].chunks.pop_front() is .Some(chunk) {
         if vm.web_readables[id].chunks.is_empty() && vm.web_readables[id].phase == .Closing {
             vm.finish_readable(p, id, Value {}, false, line)?
         } else { vm.pull_readable(p, id, line)? }
         if vm.web_readables[id].transform is .Some(sink) { vm.sink_advance(p, sink, line)? }
-        let result = vm.read_result(chunk, false, line)?
-        return vm.bun_promise(result, false, line)?
+        vm.finish_read_request(p, pending.index, chunk, false, false, line)?
+        return pending
     }
     if vm.web_readables[id].reads.len() >= 4096 { fail Issue { line, message: "ReadableStream pending read limit exceeded" } }
-    let pending = vm.bun_pending(line)?
     vm.web_readables[id].reads.push_back(pending.index)
     if vm.web_readables[id].tee_parent is .Some(parent_id) {
         vm.tee_pull(p, parent_id, line)?
@@ -389,6 +479,10 @@ fn Machine.web_readable_method(mut vm: Machine, p: Program, base: Value, method:
     let split = method.find(".prototype.") ?? fail Issue { line, message: "Invalid stream method" }
     let owner = method[0..split].clone()
     let key = method[split + 11..method.len()].clone()
+    if owner == "ReadableStreamIterator" {
+        if key == "iterator" { return base.clone() }
+        return vm.web_readable_iterator_request(p, base, key, args.get_cloned(0) ?? Value {}, line)?
+    }
     let promise = key is "cancel" | "read" | "pipeTo"
     let handle = if owner == "ReadableStream" { vm.web_stream_handle(base) ?? base.clone() } else { base.clone() }
     if handle.kind != Kind.Object || handle.text != owner {
@@ -409,6 +503,11 @@ fn Machine.web_readable_method(mut vm: Machine, p: Program, base: Value, method:
                 fail Issue { line, message: "Unsupported ReadableStream reader mode (BYOB)" }
             }
         }
+        let prevent_cancel = false
+        if key == "values" && !arg.nullish() {
+            if !arg.object_like() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected iterator options")? }
+            prevent_cancel = vm.read_member(p, arg, "preventCancel", line)?.truth()
+        }
         if vm.web_readables[id].reader.kind != Kind.Undefined {
             let locked = vm.node_error(line, "ERR_INVALID_STATE", "Invalid state: ReadableStream is locked")?
             if promise { return vm.bun_promise(locked.value ?? string(locked.message), true, line)? }
@@ -416,10 +515,8 @@ fn Machine.web_readable_method(mut vm: Machine, p: Program, base: Value, method:
         }
         if key == "cancel" { return vm.cancel_readable(p, id, arg, line)? }
         if key == "tee" { return vm.tee_readable(p, id, line)? }
-        let reader = vm.readable_handle("ReadableStreamDefaultReader", id, line)?
-        vm.reader_closed(p, reader, line)?
-        vm.web_readables[id].reader = reader.clone()
-        return reader
+        if key == "values" { return vm.new_readable_iterator(p, id, prevent_cancel, line)? }
+        return vm.acquire_readable_reader(p, id, line)?
     }
     if owner == "ReadableStreamDefaultReader" {
         if !vm.web_readables[id].reader.same(base, false) {
@@ -439,8 +536,7 @@ fn Machine.web_readable_method(mut vm: Machine, p: Program, base: Value, method:
         else { vm.web_readables[id].phase = .Closing }
     } else {
         if vm.web_readables[id].reads.pop_front() is .Some(index) {
-            let data = vm.read_result(arg, false, line)?
-            vm.bun_settle(p, index, data, false, line)?
+            vm.finish_read_request(p, index, arg, false, false, line)?
         } else {
             if vm.web_readables[id].chunks.len() >= 4096 { fail Issue { line, message: "ReadableStream queue limit exceeded" } }
             vm.charge(96 + arg.text.len(), line)?

@@ -262,7 +262,9 @@ class DateMutators(unittest.TestCase):
             with self.subTest(text=text):
                 self.rejects(f"new Date({json.dumps(text)})", "Engines disagree")
                 self.rejects(f"Date.parse({json.dumps(text)})", "Engines disagree")
-        for text in ("2020-01-", "2020-", "2020-01-01-", "Thu, 01 Jan 1970 00:00:00", "Thu Jan 01 1970", "Jan 1 2024",
+        self.compare('console.log(Date.parse("Thu Jan 01 1970"), Date.parse("Jan 1 2024"));',
+                     ["0 1704067200000"])
+        for text in ("2020-01-", "2020-", "2020-01-01-", "Thu, 01 Jan 1970 00:00:00",
                      "Foo, 01 Jan 1970 00:00:00 GMT", "Janxx 1, 1970 00:00:00 GMT", "Thu, 01 Jan 0050 00:00:00 GMT",
                      "Tue Jun 01 -0001 00:00:00 GMT+0000", "Thu, 01 Jan 1970 00:00:60 GMT", "Thu, 01 Jan 1970 00:00:00 GMT x",
                      "Thu, 01 Jan 1970 00:00:00 GMT+2500", "Thu, 01 Jan 1970 00:00:00 XYZ", "Jan 1, 1970 00:00:00 GMT (UTC",

@@ -73,9 +73,14 @@ fn Property.setter(prop: Property) -> Value {
     if prop.setters.is_empty() { Value {} } else { prop.setters[0].clone() }
 }
 
+fn Value.builtin_getter(v: Value) -> bool {
+    v.kind == Kind.Builtin && (v.text.starts_with("RegExp.get.") || v.text.starts_with("TypedArray.get.") || v.text.starts_with("DataView.get.") ||
+        v.text is "ArrayBuffer.get.byteLength" | "ArrayBuffer.get.detached" | "Function.throwTypeError")
+}
+
 fn Property.read_value(prop: Property) -> Value {
     let value = prop.value.clone()
-    if prop.accessor && value.kind == Kind.Builtin && (value.text.starts_with("RegExp.get.") || value.text is "ArrayBuffer.get.byteLength" | "ArrayBuffer.get.detached") { value.scope = 1 }
+    if prop.accessor && value.builtin_getter() { value.scope = 1 }
     if prop.accessor && (value.kind == Kind.Function || value.is_mock()) {
         value.text = if value.text == "bound" { "bound_getter" } else if value.text == "node.deprecated" { "deprecated_getter" } else { "getter" }
     }
@@ -188,7 +193,7 @@ fn Machine.try_define_property(mut vm: Machine, index: u64, key: str, desc: Valu
             "value" => prop.value = field.value.clone(),
             "get" | "set" => {
                 if field.value.kind != Kind.Function && field.value.kind != Kind.Undefined && !field.value.is_mock() &&
-                   !(field.value.kind == Kind.Builtin && (field.value.text.starts_with("RegExp.get.") || field.value.text is "ArrayBuffer.get.byteLength" | "ArrayBuffer.get.detached")) {
+                   !field.value.builtin_getter() {
                     fail vm.node_error(line, "", "Expected an accessor function")?
                 }
                 if field.name == "get" { prop.value = field.value.clone() }
@@ -266,9 +271,43 @@ fn Machine.builtin_record(vm: Machine, name: str) -> Option<u64> {
     if v.kind == Kind.Object { .Some(v.index) } else { .None }
 }
 
+fn view_prototype(name: str) -> bool { name is "TypedArray.prototype" | "DataView.prototype" }
+
+fn view_getter(name: str, key: str) -> Property {
+    let owner = if name == "TypedArray.prototype" { "TypedArray" } else { "DataView" }
+    Property { name: key.clone(), value: builtin("$owner.get.$key"), accessor: true, enumerable: false }
+}
+
+// These builtins keep all their reflected keys in the record once materialized.
+fn recorded_builtin(name: str) -> bool { view_prototype(name) || proto_method_meta(name, "length").is_some() }
+
 fn Machine.ensure_builtin_record(mut vm: Machine, name: str, line: u64) -> u64 fails { Issue } {
     if vm.builtin_record(name) is .Some(i) { return i }
-    let obj = vm.record(Kind.Object, Record {}, line)?
+    // Once a method is mutated its record owns both metadata properties.
+    // Materialize them together so a subsequent deletion stays observable.
+    let data = Record {}
+    if view_prototype(name) {
+        for key in builtin_keys(name) { data.properties.push(view_getter(name, key)) }
+    } else if proto_method_meta(name, "length") is .Some(length) && proto_method_meta(name, "name") is .Some(label) {
+        data.properties.push(Property { name: "length", value: length, writable: false, enumerable: false })
+        data.properties.push(Property { name: "name", value: label, writable: false, enumerable: false })
+        // Function.prototype is callable, but its own properties extend
+        // beyond method metadata. Keep the entire set after the first write.
+        if name == "Function.prototype" {
+            for key in builtin_keys(name) {
+                if key is "name" | "length" { continue }
+                if key is "caller" | "arguments" {
+                    data.properties.push(restricted_accessor(key))
+                } else {
+                    let value = vm.builtin_own_value(builtin(name), key, line)?
+                    data.properties.push(Property { name: key.clone(), value, enumerable: false })
+                }
+            }
+            let symbol = vm.remember_symbol(has_instance_symbol(), line)?
+            data.properties.push(Property { name: symbol.property_key(line)?, value: builtin("Function.prototype.hasInstance"), writable: false, enumerable: false, configurable: false })
+        }
+    }
+    let obj = vm.record(Kind.Object, move data, line)?
     vm.charge(name.len() + 48, line)?
     vm.builtin_spies.insert(builtin_record_key(name), obj.clone())
     if vm.prior_heap > 0 { vm.escaped = true }
@@ -276,7 +315,7 @@ fn Machine.ensure_builtin_record(mut vm: Machine, name: str, line: u64) -> u64 f
 }
 
 priv fn Machine.seed_builtin_property(mut vm: Machine, base: Value, index: u64, key: str, line: u64) fails { Issue } {
-    if vm.heap[index].property(key).is_some() { return }
+    if vm.heap[index].property(key).is_some() || recorded_builtin(base.text) { return }
     let .Some(enumerable) = builtin_enumerability(base.text, key, line)? else { return }
     let desc = vm.builtin_descriptor(base, key, enumerable, line)?
     let fields = vm.heap[desc.index]
@@ -326,7 +365,7 @@ fn Machine.reflect_define(mut vm: Machine, p: Program, args: Vec<Value>, line: u
     for name in ["enumerable", "configurable", "value", "writable", "get", "set"] {
         if vm.lookup_property(input.index, name, line)?.is_none() { continue }
         let value = vm.read_member(p, input, name, line)?
-        if (name is "get" | "set") && !value.callable() && value.kind != Kind.Undefined {
+        if (name is "get" | "set") && !value.callable() && !value.builtin_getter() && value.kind != Kind.Undefined {
             fail vm.node_error(line, "", "Expected an accessor function")?
         }
         fields.append_field(name, value)
@@ -418,9 +457,11 @@ fn builtin_keys(name: str) -> Vec<str> {
         "node.Writable" => "length name prototype +WritableState +fromWeb +toWeb",
         "node.Duplex" => "length name prototype +fromWeb +toWeb +from",
         "TypeError.prototype" | "SyntaxError.prototype" | "RangeError.prototype" | "ReferenceError.prototype" => "constructor name message",
-        "Function.prototype" => "constructor call apply bind",
+        "Function.prototype" => "length name arguments caller constructor apply bind call toString",
         "Array.prototype" => "length constructor indexOf lastIndexOf includes map filter forEach reduce reduceRight some every find findIndex findLast findLastIndex",
         "String.prototype" => "constructor normalize",
+        "DataView.prototype" => "buffer byteLength byteOffset",
+        "TypedArray.prototype" => "buffer byteLength byteOffset length",
         "Uint8Array.prototype" => "constructor BYTES_PER_ELEMENT",
         "Buffer.prototype" => "constructor",
         "Map.prototype" => "constructor size get set has delete clear entries forEach keys values",
@@ -504,11 +545,17 @@ fn Machine.builtin_own_value(vm: Machine, base: Value, key: str, line: u64) -> V
 
 priv fn Machine.builtin_descriptor(mut vm: Machine, base: Value, key: str, enumerable: bool, line: u64) -> Value fails { Issue } {
     let target = base.text
+    if target == "Function.prototype" && (key is "caller" | "arguments") {
+        return vm.property_descriptor(restricted_accessor(key), line)?
+    }
     if symbol_key(key) && key == byte_species_key(line)? {
         return vm.property_descriptor(Property { name: key.clone(), value: builtin("$target.get.species"), accessor: true, enumerable: false }, line)?
     }
     if target == "RegExp" && !(key is "length" | "name" | "prototype" | "escape") {
         return vm.property_descriptor(Property { name: key.clone(), value: builtin("RegExp.get.$key"), setters: [builtin("RegExp.set.$key")], accessor: true, enumerable: false }, line)?
+    }
+    if view_prototype(target) && byte_accessor(key) {
+        return vm.property_descriptor(view_getter(target, key), line)?
     }
     if (target is "Map.prototype" | "Set.prototype") && key == "size" {
         return vm.property_descriptor(Property { name: key.clone(), value: builtin("$target.get.size"), accessor: true, enumerable: false }, line)?
@@ -530,7 +577,7 @@ priv fn Machine.builtin_descriptor(mut vm: Machine, base: Value, key: str, enume
         (target == "Symbol" && (key is "asyncIterator" | "hasInstance" | "isConcatSpreadable" | "iterator" | "match" | "matchAll" | "replace" | "search" | "species" | "split" | "toPrimitive" | "toStringTag" | "unscopables" | "dispose" | "asyncDispose")) ||
         key == "BYTES_PER_ELEMENT"
     let writable = !readonly_fixed && !(key is "name" | "length") && key != tag_symbol().property_key(line)? ||
-        (target.ends_with(".prototype") && (key is "name" | "message")) || (target == "Array.prototype" && key == "length")
+        (target != "Function.prototype" && target.ends_with(".prototype") && (key is "name" | "message")) || (target == "Array.prototype" && key == "length")
     let configurable = !readonly_fixed && !(target == "Array.prototype" && key == "length")
     let prop = Property { name: key.clone(), value, writable, enumerable, configurable }
     vm.property_descriptor(prop, line)?
@@ -678,6 +725,10 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
         }
         fail Issue { line, message: "Unsupported array target for $name" }
     }
+    if base.kind == Kind.Builtin && (name is "Object.getOwnPropertyDescriptor" | "Object.getOwnPropertyDescriptors" | "Reflect.ownKeys") &&
+        vm.builtin_record(base.text) is .Some(id) && recorded_builtin(base.text) {
+        base = Value { kind: Kind.Object, index: id }
+    }
     if base.kind == Kind.Builtin && !base.promisified() {
         let rec_opt = vm.builtin_record(base.text)
         if name == "Object.getOwnPropertyDescriptor" {
@@ -687,6 +738,7 @@ fn Machine.descriptor_api(mut vm: Machine, p: Program, name: str, args: Vec<Valu
                 return vm.property_descriptor(prop, line)?
             }
             let .Some(enumerable) = builtin_enumerability(base.text, key, line)? else {
+                if byte_accessor(key) && is_typed_array_proto(base.text) { return Value {} }
                 // Some prototype members are resolved lazily by the host.
                 if !base.text.ends_with(".prototype") { return Value {} }
                 let value = try { vm.member(base, key, line)? } catch {
@@ -898,6 +950,22 @@ fn Machine.assign_ref(mut vm: Machine, p: Program, target: Reference, value: Val
         if vm.node_vm.active && vm.vm_assign(p, scope, target.name, value, line)? { return }
         return vm.store(scope, target.name, value, line)?
     }
+    if base.kind == Kind.Builtin && ((byte_accessor(target.name) && view_prototype(base.text)) ||
+        ((target.name is "name" | "length") && proto_method_meta(base.text, target.name).is_some())) {
+        if vm.proxy_operation(p, "set", base, target.name, value, base, line)?.truth() { return }
+        let prog = vm.scopes[scope].prog
+        let strict = scope == 0 || vm.scopes[scope].strict
+        if !strict && !vm.frames.is_empty() {
+            let node = vm.frames[vm.frames.len() - 1].node
+            if vm.stack_file(prog, node) is .Some(at) {
+                let body = vm.stack_files[prog][at].body
+                strict = if body >= p.nodes.len() { vm.stack_files[prog][at].strict }
+                    else { strict_directive(p.nodes, body) || vm.strict_file(p, node, prog)? }
+            }
+        }
+        if strict { fail vm.node_error(line, "", "Cannot assign to read only property '${target.name}'")? }
+        return
+    }
     if base.kind == Kind.Builtin && base.text == "Array.prototype" && (target.name == "length" || property_index(target.name).is_some()) {
         return vm.write_array_prototype(p, target.name, value, line)?
     }
@@ -935,6 +1003,14 @@ fn Machine.assign_ref(mut vm: Machine, p: Program, target: Reference, value: Val
             fail vm.node_error(line, "", "Proxy set returned false for '${target.name}'")?
         }
         return
+    }
+    if (target.name is "caller" | "arguments") && vm.function_restriction(base, target.name, line)? is .Some(prop) {
+        if prop.accessor {
+            let setter = prop.setter()
+            if setter.nullish() { fail vm.node_error(line, "", "Cannot set property ${target.name} which has only a getter")? }
+            return vm.invoke_setter(p, setter, base, value, line)?
+        }
+        if !prop.writable { fail vm.node_error(line, "", "Cannot assign to read only property '${target.name}'")? }
     }
     if base.promise_instance() {
         let proto = vm.heap[base.promise_object().index].prototype
@@ -1012,13 +1088,28 @@ fn Record.has_accessors(data: Record) -> bool {
     false
 }
 
+// Snapshot the keys, including non-enumerable keys. A getter can change
+// another property's enumerability before we reach it.
+priv fn Machine.copy_keys(mut vm: Machine, slot: u64, line: u64) -> Vec<str> fails { Issue } {
+    let indexed = vm.indexed_properties(slot, line)?
+    let names = Vec.with_capacity<str>(vm.heap[slot].properties.len())
+    for pair in indexed { names.push(vm.heap[slot].properties[pair & 4294967295].name.clone()) }
+    for prop in vm.heap[slot].properties {
+        if !symbol_key(prop.name) && property_index(prop.name).is_none() { names.push(prop.name.clone()) }
+    }
+    for prop in vm.heap[slot].properties {
+        if symbol_key(prop.name) { names.push(prop.name.clone()) }
+    }
+    names
+}
+
 fn Machine.copy_fields(mut vm: Machine, p: Program, mut data: Record, source: Value, excluded: Vec<str>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if source.kind is .Boolean | .Number | .Symbol | .BigInt { return }
     if source.kind == Kind.Proxy { return vm.copy_proxy_fields(p, source, mut data, .None, excluded, line)? }
     if source.kind == Kind.Array { return vm.copy_array_fields(p, mut data, source, excluded, line)? }
     if source.web_host() {
         let .Some(own) = vm.web_own(source) else { return }
-        let names: Vec<str> = []
-        for prop in vm.heap[own].properties { names.push(prop.name.clone()) }
+        let names = vm.copy_keys(own, line)?
         for key in names {
             if excluded.contains(key) { continue }
             let .Some(at) = vm.heap[own].property(key) else { continue }
@@ -1031,8 +1122,7 @@ fn Machine.copy_fields(mut vm: Machine, p: Program, mut data: Record, source: Va
     vm.spend_steps(vm.heap[source.index].properties.len(), line)?
     // Snapshot keys before invoking getters. A getter may mutate the object.
     if vm.heap[source.index].has_accessors() {
-        let names: Vec<str> = []
-        for prop in vm.heap[source.index].properties { names.push(prop.name.clone()) }
+        let names = vm.copy_keys(source.index, line)?
         for key in names {
             if excluded.contains(key) { continue }
             let .Some(at) = vm.heap[source.index].own_property(is_coll, key) else { continue }

@@ -17,34 +17,28 @@ ROOT = Path(__file__).resolve().parent
 BASELINE = ROOT / "baseline.json"
 CORPUS = ROOT / "corpus.json"
 DONE = 'console.log("completed");'
-COMMON = """
-class Test262Error { constructor(message) { this.message = message; } }
-function $DONOTEVALUATE() { throw new Test262Error("unexpected evaluation"); }
-"""
-METHODS = """
-const assert = {
-  sameValue(a,b,message) { if (!Object.is(a,b)) throw new Test262Error(message); },
-  notSameValue(a,b,message) { if (Object.is(a,b)) throw new Test262Error(message); }
-};
-"""
-CALL = """
-function assert(value,message) { if (value !== true) throw new Test262Error(message); }
-"""
+ASYNC_COMPLETE = "Test262:AsyncTestComplete"
+ASYNC_FAILURE = "Test262:AsyncTestFailure:"
+ASYNC_OUTPUT = "Test262 print: "
+REJECTED_RECEIVER = ("test/language/expressions/optional-chaining/"
+                     "member-expression-async-identifier.js")
+ASYNC_PRINT = (
+    'Object.defineProperty(globalThis, "print", {configurable: true, writable: true, '
+    f'value: function(value) {{ console.log("{ASYNC_OUTPUT}" + JSON.stringify(String(value))); }}}});'
+)
 
 
-def adapter(case):
-    source = case["source"]
-    if set(case["flags"]) - {"onlyStrict", "noStrict", "generated"}:
-        return None, "flags"
-    if case["includes"]:
-        return None, "includes"
-    if "$262" in source:
-        return None, "host API"
-    if re.search(r"\bassert\.(?!sameValue\b|notSameValue\b)", source):
-        return None, "assertion API"
-    if "assert." in source and re.search(r"\bassert\s*\(", source):
-        return None, "mixed assertions"
-    return COMMON + (METHODS if "assert." in source else CALL), None
+def skip_reason(case, includes=()):
+    flags = set(case["flags"])
+    if flags - {"onlyStrict", "noStrict", "generated", "async"}:
+        return "flags"
+    if "async" in flags and (case.get("negative") or "doneprintHandle.js" not in includes):
+        return "flags"
+    if any(name not in includes for name in case["includes"]):
+        return "includes"
+    if "$262" in case["source"]:
+        return "host API"
+    return None
 
 
 def variants(case):
@@ -59,14 +53,26 @@ def command(args, **kwargs):
                           timeout=5, **kwargs)
 
 
-def oracle(source, harness):
+def oracle(source, harness, *, is_async=False):
     proc = command(["node", ROOT / "oracle.cjs"],
-                   input=json.dumps(dict(source=source, harness=harness)))
+                   input=json.dumps(dict(source=source, harness=harness, isAsync=is_async)))
     proc.check_returncode()
     return json.loads(proc.stdout)
 
 
-def classify(proc, negative, checking, expected):
+def async_failure(signals):
+    if not signals:
+        return "missing $DONE"
+    if len(signals) != 1:
+        return f"expected one $DONE, got {len(signals)}"
+    if signals[0] == ASYNC_COMPLETE:
+        return None
+    if signals[0].startswith(ASYNC_FAILURE):
+        return signals[0][len(ASYNC_FAILURE):]
+    return f"invalid async completion {signals[0]!r}"
+
+
+def classify(proc, negative, checking, expected, *, is_async=False):
     error = proc.stderr.strip()
     if proc.returncode not in (0, 1):
         return "error", f"exit {proc.returncode}"
@@ -93,52 +99,90 @@ def classify(proc, negative, checking, expected):
         return None
     if negative:
         return "fail", "missing " + negative["type"]
+    if is_async:
+        signals = []
+        for line in proc.stdout.split("\n"):
+            if line.startswith(ASYNC_OUTPUT):
+                try:
+                    value = json.loads(line[len(ASYNC_OUTPUT):])
+                except json.JSONDecodeError:
+                    return "fail", f"invalid async output {line!r}"
+                if not isinstance(value, str):
+                    return "fail", f"invalid async output {line!r}"
+                signals.append(value)
+        failure = async_failure(signals)
+        return ("fail", failure) if failure is not None else ("pass", "")
     if proc.stdout != expected:
         return "fail", f"expected {expected!r}, got {proc.stdout!r}"
     return "pass", ""
 
 
-def candidate(binary, directory, source, negative, expected):
+def candidate(binary, directory, source, negative, expected, *, is_async=False):
     (directory / "case.js").write_text(source, encoding="utf8")
     if negative:
         result = classify(command([binary, "--check", "case.js"], cwd=directory),
                           negative, True, expected)
         if result:
             return result
-    return classify(command([binary, "case.js"], cwd=directory), negative, False, expected)
+    return classify(command([binary, "case.js"], cwd=directory), negative, False, expected,
+                    is_async=is_async)
 
 
 def cases(data):
+    includes = data["includes"]
     for path, case in data["cases"].items():
-        helper, skip = adapter(case)
+        skip = skip_reason(case, includes)
+        is_async = "async" in case["flags"]
+        harness = list(data["harness"])
+        if not skip:
+            if is_async and "doneprintHandle.js" not in case["includes"]:
+                harness.append(includes["doneprintHandle.js"])
+            harness.extend(includes[name] for name in case["includes"])
+        helper = "\n".join(harness) + "\n"
+        if is_async:
+            helper = ASYNC_PRINT + "\n" + helper
         for mode, directive in variants(case):
             negative = case["negative"]
             body = case["source"]
-            target = directive + ("" if negative else helper or "") + body
-            if not negative:
+            target = directive + ("" if negative else helper) + body
+            if not negative and not is_async:
                 target += "\n;" + DONE
             yield (path + "#" + mode, case["area"], skip, directive + body,
-                   data["harness"], target, negative)
+                   harness, target, is_async, negative)
     for name, area, script in scripts():
-        yield name, area, None, script, [], script, None
+        yield name, area, None, script, [], script, False, None
 
 
 def evaluate(binary, directory, item):
-    name, area, skip, source, harness, target, negative = item
+    name, area, skip, source, harness, target, is_async, negative = item
     if skip:
         return "skip", skip
-    ref = oracle(source, harness)
+    try:
+        ref = oracle(source, harness, is_async=is_async)
+    except subprocess.CalledProcessError as exc:
+        # This specific test reads a property on Promise.reject(undefined)
+        # without handling the rejection. Node exits 1 after successful $DONE.
+        if (is_async and name.rsplit("#", 1)[0] == REJECTED_RECEIVER
+                and exc.returncode == 1 and "ERR_UNHANDLED_REJECTION" in exc.stderr
+                and 'reason "undefined"' in exc.stderr
+                and json.loads(exc.stdout) == dict(negative=None, logs=[], signals=[ASYNC_COMPLETE])):
+            return "skip", "Node rejects the unhandled promise after successful $DONE"
+        raise
     if (name == "test/language/expressions/compound-assignment/S11.13.2_A5.10_T1.js#sloppy"
             and ref["negative"] == {"phase": "runtime", "type": "Test262Error"}):
         return "skip", "Node disagrees with Test262 on with binding"
     if ref["negative"] != negative:
         return "error", f"oracle expected {negative}, observed {ref['negative']}"
+    if is_async:
+        failure = async_failure(ref["signals"])
+        if failure is not None:
+            return "error", f"oracle: {failure}"
     expected = "completed\n"
     if name.startswith("diff/"):
         if len(ref["logs"]) != 1:
             return "error", "missing oracle output"
         expected = ref["logs"][0] + "\n"
-    return candidate(binary, directory, target, negative, expected)
+    return candidate(binary, directory, target, negative, expected, is_async=is_async)
 
 
 def regressions(old, new):

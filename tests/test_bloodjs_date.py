@@ -143,7 +143,11 @@ class Dates(unittest.TestCase):
         self.assertEqual(execute(JS, "-p", "new Date(99, 11, 31, 23, 59, 59, 500).toISOString()").stdout.strip(), "1999-12-31T23:59:59.500Z")
         self.rejects('new Date("2024-02-30")', "Engines disagree")
         self.rejects('Date.parse("2023-02-29T00:00Z")', "Engines disagree")
-        for text in ("1", "Jan 1 2024", "2024-1-1", "2024/01/01", "20240101", " 2024-01-01", "2024-01-01 ",
+        for text, iso in (("1", "2001-01-01"), ("Jan 1 2024", "2024-01-01")):
+            with self.subTest(text=text):
+                result = execute(JS, "-p", f"new Date({json.dumps(text)}).toISOString()")
+                self.assertEqual((result.returncode, result.stdout.strip()), (0, iso + "T00:00:00.000Z"))
+        for text in ("2024-1-1", "2024/01/01", "20240101", " 2024-01-01", "2024-01-01 ",
                      "2024-01-01Z", "2024-01-01 10:00Z", "2024-01-01t10:00z", "2024-01-01T10Z", "2024-01-01T10:00+0530",
                      "2024-01-01T10:00:00.Z", "2024-01-01T10:00:00.0542228069Z", "+2024-01-01", "2024-", "2024-01-01T", "2024-01-01T10:00ZZ",
                      "Thu, 01 Jan 1970 00:00:00"):

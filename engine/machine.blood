@@ -203,18 +203,16 @@ priv fn Machine.read_name(mut vm: Machine, scope: u64, id: u64, name: str, line:
     if vm.stubbed.property(name) is .Some(i) { return vm.stubbed.properties[i].value.clone() }
     if vm.clock.active && (name is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval") { return builtin("timer.$name") }
     if host_timer(name) { return builtin("bun.$name") }
-    // Missing host calls must still escape assertion handlers.
-    if operand != Operand.Callee { fail vm.undefined_name(name, line) }
-    fail Issue { line, message: "Undefined name '$name'" }
+    fail vm.undefined_name(name, line, operand == Operand.Callee)
 }
 
-fn Machine.undefined_name(mut vm: Machine, name: str, line: u64) -> Issue {
+fn Machine.undefined_name(mut vm: Machine, name: str, line: u64, missing_call: bool = false) -> Issue {
     let message = "Undefined name '$name'"
-    if vm.testing && !vm.vitest { return Issue { line, message } }
+    if vm.testing && (missing_call || !vm.vitest) { return Issue { line, message } }
     vm.identity += 1
     let error = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Reference, text: "$name is not defined" }
     vm.trace_error(error, line)
-    Issue { line, message, thrown: true, value: .Some(error) }
+    Issue { line, message, thrown: true, value: .Some(error), missing_call }
 }
 
 priv fn Machine.uninitialized(mut vm: Machine, name: str, line: u64) -> Issue {
@@ -879,6 +877,10 @@ priv fn Machine.await_expression(mut vm: Machine, p: Program, n: Node, scope: u6
     let call = p.nodes[n.children[0]]
     if call.op == "linked_import" {
         vm.tick(line)?
+        if vm.vitest_reset_gen > 0 && (call.text.starts_with("*await") || call.text.starts_with("*entry")) {
+            let promise = vm.resolve_linked_import(p, scope, call.text, line)?
+            return vm.bun_wait(p, promise, line)?
+        }
         let ns = vm.read(scope, call.text, line)?
         if ns.kind != Kind.Namespace || vm.heap[ns.index].property("then").is_some() {
             fail Issue { line, message: "Unsupported dynamic namespace" }
@@ -934,9 +936,28 @@ priv fn Machine.call_expression(mut vm: Machine, p: Program, n: Node, id: u64, s
     return vm.call(p, left, args, line)?
 }
 
+fn Node.skip_delete(n: Node, base: Value) -> bool {
+    base.kind == Kind.Short || (n.optional && base.nullish())
+}
+
+fn Machine.delete_member(mut vm: Machine, p: Program, member: Node, base: Value, key: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // A non-optional access evaluates the key before throwing, but does
+    // not coerce it to a property name on a nullish receiver.
+    if base.nullish() { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
+    let name = if member.op == "index" { vm.to_property_key(p, key, line)? } else { member.text.clone() }
+    vm.delete_ref(p, Reference { name, receiver: .Some(base.clone()) }, line)?
+}
+
 priv fn Machine.unary_expression(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if n.text == "delete" {
-        if p.nodes[n.children[0]].op == "sequence" {
+        let member = p.nodes[n.children[0]]
+        if member.op is "get" | "index" {
+            let base = vm.eval_node(p, member.children[0], scope)?
+            if member.skip_delete(base) { return boolean(true) }
+            let key = if member.op == "index" { vm.eval_node(p, member.children[1], scope)? } else { Value {} }
+            return vm.delete_member(p, member, base, key, line)?
+        }
+        if member.op == "sequence" {
             let _ = vm.eval_node(p, n.children[0], scope)?
             return boolean(true)
         }
@@ -1042,6 +1063,9 @@ priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, 
         return vm.computed_import(p, scope, input, line)?
     }
     if n.op == "linked_import" {
+        if vm.vitest_reset_gen > 0 && (n.text.starts_with("*await") || n.text.starts_with("*entry")) {
+            return vm.resolve_linked_import(p, scope, n.text, line)?
+        }
         let ns = vm.read(scope, n.text, line)?
         if ns.kind != Kind.Namespace { fail Issue { line, message: "Unsupported dynamic namespace" } }
         return vm.bun_promise(ns, false, line)?
@@ -1151,6 +1175,10 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     if target.kind == Kind.Class { return vm.construct_class(p, target, args, line)? }
     if target.kind == Kind.Mock { return vm.construct_mock(p, target, args, line)? }
     if target.kind != Kind.Builtin { fail vm.node_error(line, "", "Value is not a constructor")? }
+    if target.text == "Function.bound" { return vm.call(p, target, args, line, false, Value {}, .None, .Construct)? }
+    if target.text.starts_with("Math.") || target.text.starts_with("JSON.") || target.text.starts_with("Reflect.") || target.text == "Symbol" {
+        fail vm.node_error(line, "", "Value is not a constructor")?
+    }
     if target.text == "CustomEvent" { return vm.new_custom_event(p, args, line)? }
     if target.text == "MessageEvent" { return vm.new_message_event(p, args, line)? }
     if target.text is "ByteLengthQueuingStrategy" | "CountQueuingStrategy" { return vm.new_queuing_strategy(p, target.text, args, line)? }
@@ -1185,6 +1213,7 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     if target.text == "Promise" { return vm.bun_executor(p, args, line)? }
     if target.text == "AggregateError" { return vm.new_aggregate_error(p, args, line)? }
     if target.text == "Intl.DateTimeFormat" { return vm.new_date_formatter(p, args, line)? }
+    if target.text == "Intl.Locale" { return vm.new_intl_locale(p, args, line)? }
     if target.text == "Intl.Segmenter" { return vm.new_segmenter(p, args, line)? }
     if dynamic_constructor(target.text) { return vm.dynamic_function(p, target.text, args, line)? }
     if target.text is "Map" | "Set" | "WeakMap" | "WeakSet" {
@@ -1260,7 +1289,7 @@ priv fn Machine.super_call(mut vm: Machine, p: Program, left: Value, args: Vec<V
 
 // Keep builtin, proxy, class and bound-function dispatch off the recursive JS
 // call frame so deep user recursion keeps a compact native stack footprint.
-priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, test_body: bool, receiver: Value, new_target: Option<u64>, operand: Operand) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, test_body: bool, receiver: Value, new_target: Option<Value>, operand: Operand) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.kind == Kind.Builtin && vm.foreign_program(args) is .Some(prog) {
         vm.snapshot_root(p, line)?
         return vm.call_in_prog(prog, target, args, line, test_body, receiver, new_target, operand)?
@@ -1395,7 +1424,16 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
     fail vm.node_error(line, "", "${target.display()} is not callable")?
 }
 
-fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, test_body: bool = false, receiver: Value = Value {}, new_target: Option<u64> = .None, operand: Operand = .Ordinary) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+// A missing host call escaping a Proxy trap or Node assertion callback
+// must fail the run, even when the caller expects an exception.
+fn Machine.guarded_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try { vm.call(p, target, args, line, false, receiver)? } catch {
+        Issue { missing_call: true, line: at, message, .. } => fail Issue { line: at, message },
+        _ => ?,
+    }
+}
+
+fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, test_body: bool = false, receiver: Value = Value {}, new_target: Option<Value> = .None, operand: Operand = .Ordinary) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.kind != Kind.Function || (!target.text.is_empty() && (target.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter")) {
         return vm.call_other(p, target, args, line, test_body, receiver, new_target, operand)?
     }
@@ -1423,8 +1461,8 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
     defer { vm.pop_frame(); vm.leave(scope, first) }
     // Bind before evaluating parameter defaults. Arrows retain their
     // enclosing receiver, even when called later as another object's method.
-    if new_target is .Some(class_id) {
-        vm.append_local(scope, "*new.target*", Slot { value: Value { kind: Kind.Class, index: class_id } })?
+    if new_target is .Some(ctor) {
+        vm.append_local(scope, "*new.target*", Slot { value: ctor.clone() })?
         let derived = operand != Operand.Construct && vm.read(target.scope, "*super*", line)?.kind != Kind.Undefined
         if derived { vm.append_local(scope, "*instance*", Slot { value: receiver.clone() })? }
         // A nested block or arrow around super() may shadow a parameter.
@@ -1542,13 +1580,8 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
             for imp in m.imports { if imp.source == "vitest" { vm.vitest = true } }
         }
     }
-    let console = builtin("console")
-    if vm.vitest {
-        let data = Record {}
-        for method in ["log", "warn", "error", "info", "debug"] { data.append_field(method, builtin("console.$method")) }
-        for method in ["group", "groupCollapsed", "groupEnd"] { data.append_field(method, builtin("offline.console.$method")) }
-        console = vm.record(Kind.Object, move data, 0)?
-    }
+    // Use real own properties for feature detection, replacement and deletion.
+    let console = vm.offline_import("node:console", "default", 0)?
     vm.define(global, "console", Slot { value: console, writable: true })?
     for name in ["Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError", "Set", "Map", "WeakMap", "WeakSet", "BigInt", "Proxy", "Reflect", "Object", "Array",
         "ArrayBuffer", "DataView", "Uint8Array", "Int8Array", "Uint8ClampedArray", "Uint16Array", "Int16Array", "Int32Array", "Float32Array", "Uint32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
@@ -1699,11 +1732,21 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     let awaits = !p.modules.is_empty() && !p.modules[p.modules.len() - 1].awaits.is_empty() && p.refused_await().is_none()
     if awaits {
         // Keep a separate scope index for namespace creation after evaluation.
+        vm.vitest_orig_scopes = scopes.clone()
         vm.vitest_scopes = scopes.clone()
         vm.await_entry(p, scopes, mut namespaces)?
     } else if vm.vitest {
+        vm.vitest_orig_scopes = scopes.clone()
         vm.vitest_scopes = move scopes
         vm.vitest_evaluate(p, 0, p.modules.len())?
+    } else if !p.commonjs.es_modules.is_empty() {
+        vm.vitest_orig_scopes = scopes.clone()
+        vm.vitest_scopes = move scopes
+        for i in 0..p.modules.len() {
+            if p.nodes[p.modules[i].body].text == "*lazy*" { continue }
+            vm.evaluate_module(p, i, vm.vitest_orig_scopes[i])?
+            vm.vitest_scopes[i] = 0
+        }
     } else {
         for i in 0..p.modules.len() { vm.evaluate_module(p, i, scopes[i])? }
     }
