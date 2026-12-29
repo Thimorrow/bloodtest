@@ -920,6 +920,9 @@ fn Machine.vitest_reset_modules_call(mut vm: Machine, p: Program, args: Vec<Valu
     vm.dyn_modules = Map.new()
     vm.dyn_errors = Map.new()
     vm.commonjs = Map.new()
+    // From here on require(esm) resolves through vitest_reset_modules.
+    vm.required_namespaces = Map.new()
+    vm.required_errors = Map.new()
     builtin("vi")
 }
 
@@ -929,11 +932,14 @@ priv fn reset_dependency(m: Module, imp: Binding) -> bool {
     imp.local != "*original" || m.imports[0].name == "*vitest.spy"
 }
 
-priv fn Machine.reset_collect_deps(vm: Machine, p: Program, index: u64, mut seen: Set<u64>, mut order: Vec<u64>) -> Option<Value> {
+// A synchronous require can reach modules that an outer load has linked but
+// not run yet. It needs them now, so they join its evaluation order.
+priv fn Machine.reset_collect_deps(vm: Machine, p: Program, index: u64, sync: bool, mut seen: Set<u64>, mut order: Vec<u64>) -> Option<Value> {
     if !seen.insert(index) || index >= p.modules.len() { return .None }
     if vm.vitest_reset_modules.lookup(index) is .Some(entry) {
         if entry.state == 3 { return .Some(vm.heap[entry.ns].keys[0].clone()) }
-        return .None
+        if !sync || entry.state == 2 { return .None }
+        if entry.state == 1 { order.push(index); return .None }
     }
     let m = p.modules[index]
     if p.nodes[m.body].text == "*dyn_import*" { return .None }
@@ -941,7 +947,7 @@ priv fn Machine.reset_collect_deps(vm: Machine, p: Program, index: u64, mut seen
     if index + 1 == p.modules.len() && !p.entry_path.is_empty() && m.path == p.entry_path { return .None }
     for imp in m.imports {
         if !reset_dependency(m, imp) { continue }
-        if vm.reset_collect_deps(p, imp.index, mut seen, mut order) is .Some(reason) { return .Some(reason) }
+        if vm.reset_collect_deps(p, imp.index, sync, mut seen, mut order) is .Some(reason) { return .Some(reason) }
     }
     order.push(index)
     .None
@@ -985,7 +991,8 @@ priv fn Machine.reset_namespace(mut vm: Machine, p: Program, index: u64, scope: 
 // A cycle member can finish its body before another member throws. Reject
 // exactly the static importers of the failed module, including those cycles.
 // Unvisited siblings must remain loadable on their first independent import.
-priv fn Machine.reset_failed(mut vm: Machine, p: Program, order: Vec<u64>, failed: u64, reason: Value) {
+// Only drop those this load linked. An outer load still needs its own.
+priv fn Machine.reset_failed(mut vm: Machine, p: Program, order: Vec<u64>, fresh: Vec<u64>, failed: u64, reason: Value) {
     let users = Map.new<u64, Vec<u64>>()
     for idx in order {
         let m = p.modules[idx]
@@ -1000,14 +1007,15 @@ priv fn Machine.reset_failed(mut vm: Machine, p: Program, order: Vec<u64>, faile
     while !pending.is_empty() {
         let idx = pending.pop() ?? break
         let entry = vm.vitest_reset_modules.lookup(idx) ?? continue
-        if entry.state == 3 { continue }
+        // A nested require may already have failed the first module.
+        if entry.state == 3 && idx != failed { continue }
         vm.heap[entry.ns].keys = [reason.clone()]
         vm.vitest_reset_modules.insert(idx, ResetModule { scope: entry.scope, ns: entry.ns, state: 3 })
         if users.remove(idx) is .Some(parents) {
             for parent in parents { pending.push(parent) }
         }
     }
-    for idx in order {
+    for idx in fresh {
         if vm.vitest_reset_modules.lookup(idx) is .Some(entry) && entry.state == 0 {
             let _ = vm.vitest_reset_modules.remove(idx)
         }
@@ -1031,16 +1039,51 @@ fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: 
             fail vite_error("Failed or cyclic lazy module")
         }
     }
+    if vm.reset_load(p, root_idx, false, line)? is .Some(reason) { return vm.bun_promise(reason, true, line)? }
+    let ns = vm.reset_loaded(p, root_idx, line)?
+    if vm.heap[ns.index].property("then").is_some() {
+        fail Issue { line, message: "Unsupported dynamic namespace" }
+    }
+    vm.bun_promise(ns, false, line)?
+}
+
+// require(esm) shares instances and failures with import(), but returns the
+// namespace itself and leaves queued jobs alone.
+fn Machine.reset_require(mut vm: Machine, p: Program, index: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.vitest_reset_modules.lookup(index) is .Some(entry) {
+        if entry.state == 1 {
+            fail vm.node_error(line, "ERR_REQUIRE_CYCLE_MODULE", "Cannot require() ES module '${p.modules[index].path}' while evaluating it", "Error")?
+        }
+        if entry.state == 2 { return vm.reset_namespace(p, index, entry.scope)? }
+    }
+    if vm.reset_load(p, index, true, line)? is .Some(reason) {
+        fail Issue { line, message: reason.text.clone(), thrown: true, value: .Some(reason) }
+    }
+    vm.reset_loaded(p, index, line)?
+}
+
+priv fn Machine.reset_loaded(mut vm: Machine, p: Program, index: u64, line: u64) -> Value fails { Issue } {
+    let scope = if vm.vitest_reset_modules.lookup(index) is .Some(entry) { entry.scope }
+        else if index < vm.vitest_orig_scopes.len() { vm.vitest_orig_scopes[index] }
+        else { fail Issue { line, message: "Missing module scope" } }
+    vm.reset_namespace(p, index, scope)?
+}
+
+// Link and evaluate what the registry lacks. Returns the reason if the
+// module or one of its static dependencies failed.
+priv fn Machine.reset_load(mut vm: Machine, p: Program, root_idx: u64, sync: bool, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.escaped = true
     let order: Vec<u64> = []
     let seen = Set.new<u64>()
-    let prior_failure = vm.reset_collect_deps(p, root_idx, mut seen, mut order)
+    let prior_failure = vm.reset_collect_deps(p, root_idx, sync, mut seen, mut order)
     if !order.is_empty() {
         let global = 0u64
         let paths = vm.testing && test_path_globals(p)
         let computed = vm.vitest && p.computed_imports
         let metadata = Map.new<str, Value>()
-        for idx in order {
+        let fresh: Vec<u64> = []
+        for idx in order { if !vm.vitest_reset_modules.contains(idx) { fresh.push(idx) } }
+        for idx in fresh {
             let m = p.modules[idx]
             let parent = global
             if paths && m.path_globals {
@@ -1064,7 +1107,7 @@ fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: 
             vm.vitest_reset_modules.insert(idx, ResetModule { scope: local, ns: 0, state: 0 })
         }
         let cyclic = false
-        for idx in order {
+        for idx in fresh {
             let m = p.modules[idx]
             let local = (vm.vitest_reset_modules.lookup(idx) ?? fail Issue { line, message: "Missing reset module scope" }).scope
             for imp in m.imports {
@@ -1103,7 +1146,7 @@ fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: 
             }
         }
         if cyclic { vm.finish_imports()? }
-        for idx in order {
+        for idx in fresh {
             let entry = vm.vitest_reset_modules.lookup(idx) ?? fail Issue { line, message: "Missing reset module entry" }
             let _ = vm.reset_namespace(p, idx, entry.scope)?
         }
@@ -1111,7 +1154,7 @@ fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: 
         vm.captured = vm.scopes.len()
         vm.vitest_evaluating += 1
         defer { vm.vitest_evaluating -= 1 }
-        vm.bun_checkpoint(p, line)?
+        if !sync { vm.bun_checkpoint(p, line)? }
         let failed: Option<Value> = .None
         let outcome = {
             // Resetting the module registry leaves the caller's job queue
@@ -1120,11 +1163,17 @@ fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: 
                 let entry = vm.vitest_reset_modules.lookup(idx) ?? fail Issue { line, message: "Missing reset module entry" }
                 if entry.state == 2 { continue }
                 if entry.state == 1 { fail vite_error("Failed or cyclic lazy module") }
+                if entry.state == 3 {
+                    let reason = vm.heap[entry.ns].keys[0].clone()
+                    vm.reset_failed(p, order, fresh, idx, reason)
+                    failed = .Some(reason)
+                    break false
+                }
                 vm.vitest_reset_modules.insert(idx, ResetModule { scope: entry.scope, ns: entry.ns, state: 1 })
                 let step = try { vm.evaluate_module(p, idx, entry.scope)?; true } catch {
                     Issue { thrown: true, value, message, .. } => {
                         let reason = value ?? string(message)
-                        vm.reset_failed(p, order, idx, reason)
+                        vm.reset_failed(p, order, fresh, idx, reason)
                         failed = .Some(reason)
                         false
                     },
@@ -1134,25 +1183,9 @@ fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: 
                 vm.vitest_reset_modules.insert(idx, ResetModule { scope: entry.scope, ns: entry.ns, state: 2 })
             } else { true }
         }
-        if !outcome {
-            let reason = failed ?? string("Module evaluation failed")
-            return vm.bun_promise(reason, true, line)?
-        }
+        if !outcome { return .Some(failed ?? string("Module evaluation failed")) }
     }
-    if prior_failure is .Some(reason) { return vm.bun_promise(reason, true, line)? }
-    if vm.vitest_reset_modules.lookup(root_idx) is .Some(entry) {
-        if vm.heap[entry.ns].property("then").is_some() {
-            fail Issue { line, message: "Unsupported dynamic namespace" }
-        }
-        return vm.bun_promise(Value { kind: Kind.Namespace, index: entry.ns }, false, line)?
-    }
-    let scope = if root_idx < vm.vitest_orig_scopes.len() { vm.vitest_orig_scopes[root_idx] }
-        else { fail Issue { line, message: "Missing module scope" } }
-    let ns = vm.reset_namespace(p, root_idx, scope)?
-    if vm.heap[ns.index].property("then").is_some() {
-        fail Issue { line, message: "Unsupported dynamic namespace" }
-    }
-    vm.bun_promise(ns, false, line)?
+    prior_failure
 }
 
 fn Machine.resolve_linked_import(mut vm: Machine, p: Program, scope: u64, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
