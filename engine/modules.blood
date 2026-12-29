@@ -11,6 +11,7 @@ struct Loader {
     large: bool = false,
     factories: Map<str, Factory> = Map.new(),
     pngjs: bool = false,
+    jest: bool = false,
     config: ViteConfig = ViteConfig {},
     program: Program = Program {},
     linked: Vec<Linked> = [],
@@ -211,7 +212,12 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     }
     let m = try { file.modules.pop()? } catch { std.NotFound { .. } => fail Issue { line: 0, message: "Missing module" } }
     m.path = path.clone()
-    if !loader.config.root.is_empty() { loader.config.expand_globs(mut file.nodes, mut m)? }
+    if !loader.config.root.is_empty() {
+        for node in file.nodes {
+            if node.op == "vite_glob" { loader.program.globs.push((std.path.parent(path) ?? "", node.text.clone())) }
+        }
+        loader.config.expand_globs(mut file.nodes, mut m)?
+    }
     if path == loader.test_entry { m.link_awaits(mut file.nodes, !loader.config.root.is_empty()) }
     let offset = loader.program.nodes.len()
     let budget = loader.node_budget()
@@ -607,6 +613,55 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
     loader.add(path, source, typed)?
 }
 
+// A script that only re-exports a local file is that file. Importers then
+// share its bindings, also when it is an ES module.
+priv fn Loader.forwarded(loader: Loader, path: str) -> str needs { std.sys.Fs } {
+    let tokens = try { tokenize(loader.read_source(path)?, LexMode.JavaScript)? } catch { Issue { .. } => return "" }
+    if tokens.len() > 20 { return "" }
+    let text = ""
+    let spec = ""
+    for token in tokens {
+        if token.kind == "str" { spec = token.text.clone(); text = "$text<str> " }
+        else if token.kind != "eof" && token.text != ";" { text = "$text${token.text} " }
+    }
+    if !spec.starts_with("./") && !spec.starts_with("../") { return "" }
+    if text == "module . exports = require ( <str> ) " { return spec }
+    if tokens.len() < 2 || !(tokens[0].text is "const" | "let" | "var") { return "" }
+    let name = tokens[1].text
+    if text == "${tokens[0].text} $name = require ( <str> ) module . exports = $name " { spec } else { "" }
+}
+
+// Jest replaces an installed package by its manual mock without a call to
+// jest.mock. The mock itself still reaches the real package. Core modules
+// need the explicit call.
+// shortcut: only the directories from the test up to its package.json are
+// searched, not all roots. Read roots when a project keeps mocks elsewhere.
+fn Loader.package_mock(mut loader: Loader, parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if !loader.jest || spec.starts_with(".") || spec.starts_with("/") || spec.starts_with("#") || spec.contains("\0") ||
+        core_require(spec) { return .None }
+    let dir = std.path.parent(loader.program.entry_path) ?? return .None
+    while true {
+        for ext in [".js", ".jsx", ".ts", ".tsx", ".cjs", ".mjs"] {
+            let path = std.path.join(dir, "__mocks__/$spec$ext")
+            loader.program.watch_candidates.push(path.clone())
+            let found = source_file(path) ?? .None
+            if found is .Some(target) {
+                if target == parent { return .None }
+                let next = loader.forwarded(target)
+                if next.is_empty() { return .Some(target.clone()) }
+                // A forwarding mock never becomes a module of its own.
+                loader.program.watch_manifests.push(target.clone())
+                return .Some(loader.find_module(target, next)?)
+            }
+        }
+        let manifest = std.path.join(dir, "package.json")
+        loader.program.watch_candidates.push(manifest.clone())
+        if try { let _ = std.sys.Fs.stat(manifest)?; true } catch { std.sys.IoError { .. } => false } { break }
+        dir = std.path.parent(dir) ?? break
+    }
+    .None
+}
+
 fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
     let virtual = "*virtual_mock*:$spec"
     if loader.factories.contains(virtual) || loader.done.contains(virtual) { return virtual }
@@ -616,6 +671,7 @@ fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str need
             return loader.find_module("/entry", ".$path")?
         }
     }
+    if loader.package_mock(parent, spec)? is .Some(mock) { return mock }
     // Parent paths are already canonical. An exact module already in
     // this graph needs no more stat/realpath calls. Only strip *leading*
     // dot components, since an internal directory can be a symlink.
@@ -637,7 +693,7 @@ fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str need
     loader.find_module(parent, spec)?
 }
 
-struct LoadOptions { test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, pngjs: bool = false, large: bool = false, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None }
+struct LoadOptions { test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, jest: bool = false, pngjs: bool = false, large: bool = false, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None }
 
 fn Loader.configure_limits(mut loader: Loader, large: bool) {
     loader.large = large
@@ -663,6 +719,7 @@ struct LoadInputs {
 
 fn Loader.failed(mut loader: Loader, mut inputs: LoadInputs) {
     loader.done.for_each { path, _ => inputs.files.push(path.clone()) }
+    loader.program.commonjs.bodies.for_each { path, _ => inputs.files.push(path.clone()) }
     for path in loader.active.items_view() { inputs.files.push(path.clone()) }
     inputs.candidates = std.mem.take(mut loader.program.watch_candidates)
     inputs.manifests = std.mem.take(mut loader.program.watch_manifests)
@@ -670,7 +727,7 @@ fn Loader.failed(mut loader: Loader, mut inputs: LoadInputs) {
 }
 
 fn load_tracked(path: str, options: LoadOptions, mut inputs: LoadInputs) -> Program needs { std.sys.Fs } fails { Issue } {
-    let loader = Loader { pngjs: options.pngjs, config: options.config.clone(), parsed: options.parsed }
+    let loader = Loader { pngjs: options.pngjs, jest: options.jest, config: options.config.clone(), parsed: options.parsed }
     try { loader.load_entry_file(path, options)? } catch {
         e => {
             loader.failed(mut inputs)
@@ -693,6 +750,10 @@ priv fn Loader.load_entry_file(mut loader: Loader, path: str, options: LoadOptio
     }
     if options.test_entry { loader.test_entry = resolved.clone() }
     let _ = loader.load(resolved, options.mocha_entry)?
+    loader.finish_entry()?
+}
+
+fn Loader.finish_entry(mut loader: Loader) needs { std.sys.Fs } fails { Issue } {
     for idx in loader.lazy_modules.items_view().to_vec() {
         let body = loader.program.modules[idx].body
         loader.program.nodes[body].text = "*lazy*"

@@ -61,6 +61,7 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, pre
     if !config.root.is_empty() {
         vm.vite_env = vm.record(Kind.Object, config.environment(), 0)?
         vm.vite_globals = config.globals
+        vm.vite_defines = config.defines.clone()
     }
     if large {
         vm.bytes = LARGE_TEST_BYTES
@@ -124,6 +125,8 @@ priv fn program_files(program: Program) -> Vec<str> {
 
 pub struct BloodConfig {
     config: ViteConfig = ViteConfig {},
+    // The files of each entry in config.projects. They replace files.
+    projects: Vec<Vec<str>> = [],
     files: Vec<str> = [],
     inputs: Vec<str> = [],
     error: str = "",
@@ -160,14 +163,22 @@ pub fn load_blood_config(path: str, implicit: bool) -> BloodConfig needs { std.s
             let root = try { std.sys.Fs.resolve(".")? } catch {
                 std.sys.IoError { .. } => return BloodConfig { error: "Vitest configuration: Cannot resolve working directory" },
             }
-            let cfg = ViteConfig { root, conditions: ["module", "node", "development"] }
+            let cfg = implicit_config(root)
             let files = try { cfg.discover()? } catch { e => return BloodConfig { error: e.description() } }
             return BloodConfig { files: absolutize_files(cfg.root, move files), config: cfg }
         }
     }
     let cfg = try { vite_config(target, root_dir)? } catch { e => return BloodConfig { error: e.description() } }
-    let files = try { cfg.discover()? } catch { e => return BloodConfig { error: e.description() } }
     let resolved = try { std.sys.Fs.resolve(target)? } catch { std.sys.IoError { .. } => target }
+    if !cfg.projects.is_empty() {
+        let projects: Vec<Vec<str>> = []
+        for project in cfg.projects {
+            let files = try { project.discover()? } catch { e => return BloodConfig { error: "[${project.name}] ${e.description()}" } }
+            projects.push(absolutize_files(cfg.root, move files))
+        }
+        return BloodConfig { projects, config: cfg, inputs: [resolved] }
+    }
+    let files = try { cfg.discover()? } catch { e => return BloodConfig { error: e.description() } }
     BloodConfig { files: absolutize_files(cfg.root, move files), config: cfg, inputs: [resolved] }
 }
 
@@ -175,8 +186,105 @@ pub fn try_vite_config(path: str) -> Option<ViteConfig> needs { std.sys.Fs } {
     try { .Some(vite_config(path)?) } catch { Issue { .. } => .None }
 }
 
+// Everything that a test file loads with its configuration, for test
+// selection. Slot 0 is no file. It leads to the setup files and the test.
+pub struct FileGraph {
+    paths: Vec<str> = [],
+    links: Vec<Vec<u64>> = [],
+    // The slot of the test.
+    entry: u64 = 0,
+    manifests: Vec<str> = [],
+    candidates: Vec<str> = [],
+    packages: Vec<PackageProbe> = [],
+    globs: Vec<(str, str)> = [],
+    error: str = "",
+}
+
+priv fn FileGraph.slot(mut graph: FileGraph, mut slots: Map<str, u64>, path: str) -> u64 {
+    if slots.lookup(path) is .Some(known) { return known }
+    let slot = graph.paths.len()
+    slots.insert(path.clone(), slot)
+    graph.paths.push(path.clone())
+    graph.links.push([])
+    slot
+}
+
+priv fn FileGraph.join(mut graph: FileGraph, from: u64, to: u64) {
+    if from != to && !graph.links[from].contains(to) { graph.links[from].push(to) }
+}
+
+// Link a file exactly like run_file, but never run it.
+pub fn file_graph(path: str, options: TestOptions) -> FileGraph needs { std.sys.Fs } {
+    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: options.jest,
+        pngjs: options.pngjs, large: options.large }
+    let inputs = LoadInputs {}
+    let program = try { load_entry_tracked(path, loader, mut inputs)? } catch { e => return FileGraph { error: e.description() } }
+    let graph = FileGraph {
+        manifests: program.watch_manifests.clone(), candidates: program.watch_candidates.clone(),
+        packages: program.watch_packages.clone(), globs: program.globs.clone(),
+    }
+    let slots = Map.new<str, u64>()
+    let start = graph.slot(mut slots, "bloodtest:setup:$path")
+    for file in options.config.setup {
+        let setup = graph.slot(mut slots, std.sys.Fs.resolve(file) ?? file.clone())
+        graph.join(start, setup)
+    }
+    let entry = graph.slot(mut slots, program.entry_path)
+    graph.entry = entry
+    graph.join(start, entry)
+    let count = program.modules.len()
+    for m in program.modules {
+        // An import() goes through a helper module, which is no file.
+        if m.path.starts_with("*dyn_import*") { continue }
+        let from = graph.slot(mut slots, m.path)
+        for imp in m.imports {
+            let index = imp.index
+            if imp.source == "*dyn_import*" && index < count { index = program.modules[index].imports[1].index }
+            if index >= count { continue }
+            let to = graph.slot(mut slots, program.modules[index].path)
+            graph.join(from, to)
+        }
+    }
+    // Sources that only a require() reaches are no modules. Some have no
+    // edge here, and the selection then treats them as used by the test.
+    let sources = Map.new<u64, str>()
+    let invalid = Map.new<u64, str>()
+    let rest: Vec<str> = []
+    program.commonjs.json_sources.for_each { file, id =>
+        sources.insert(id, file.clone())
+        rest.push(file.clone())
+    }
+    program.commonjs.invalid.for_each { file, id =>
+        invalid.insert(id, file.clone())
+        rest.push(file.clone())
+    }
+    program.commonjs.bodies.for_each { file, _ => rest.push(file.clone()) }
+    program.commonjs.created.for_each { _, target => rest.push(target.path.clone()) }
+    rest.sort()
+    for file in rest { let _ = graph.slot(mut slots, file) }
+    if program.commonjs.calls.is_empty() { return graph }
+    for id in 0..program.nodes.len() {
+        let .Some(call) = program.commonjs.calls.lookup(id) else { continue }
+        let target = match call.target {
+            .Body(body) => program.nodes[body].text.clone(),
+            .Json(source) => sources.get_cloned(source) ?? "",
+            .Invalid(index) => invalid.get_cloned(index) ?? "",
+            .EsModule(slot) => {
+                let index = program.commonjs.es_modules[slot]
+                if index < count { program.modules[index].path.clone() } else { "" }
+            },
+            .Missing => "",
+        }
+        if target.is_empty() { continue }
+        let from = graph.slot(mut slots, program.nodes[call.owner].text)
+        let to = graph.slot(mut slots, target)
+        graph.join(from, to)
+    }
+    graph
+}
+
 pub fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None) -> FileReport needs { std.sys.Fs, std.sys.Clock } {
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha,
+    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: options.jest,
         pngjs: options.pngjs, large: options.large, parsed }
     let report = CaseFile {}
     if options.report_cases { report.file = path.clone() }
@@ -235,7 +343,7 @@ priv fn safe_process_access(nodes: Vec<Node>) -> bool {
 // Only decline before running module initializers. Once evaluation starts,
 // every error is final, even an unsupported operation in a callback.
 pub fn try_file(path: str, filter: str, options: TestOptions = TestOptions {}, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None) -> Option<FileReport> needs { std.sys.Fs, std.sys.Clock } {
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha,
+    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: options.jest,
         pngjs: options.pngjs, large: options.large, parsed }
     let program = try { load_entry(path, loader)? } catch { Issue { .. } => return .None }
     if !ava_supported(program) || !mocks_supported(program) { return .None }
@@ -295,7 +403,7 @@ pub fn try_file(path: str, filter: str, options: TestOptions = TestOptions {}, p
 }
 
 priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, options: TestOptions, parsed: Option<view std.sync.Mutex<ParsedModules>>) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha,
+    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: options.jest,
         pngjs: options.pngjs, large: options.large, parsed }
     if options.report_cases { report.file = path.clone() }
     try { r.file(mut report, load_entry(path, loader)?, "$path > ", options.filter, options.cpu_count, options.mocha, options.bun, options.large, options.config)? } catch {
@@ -303,7 +411,7 @@ priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, option
     }
 }
 
-pub struct TestOptions { cpu_count: u64 = 0, report_cases: bool = false, config: ViteConfig = ViteConfig {}, pngjs: bool = false, large: bool = false, filter: str = "", json: bool = false, serial: bool = false, mocha: bool = false, bun: bool = false }
+pub struct TestOptions { cpu_count: u64 = 0, report_cases: bool = false, config: ViteConfig = ViteConfig {}, pngjs: bool = false, large: bool = false, filter: str = "", json: bool = false, serial: bool = false, mocha: bool = false, bun: bool = false, jest: bool = false }
 
 pub fn run_tests(files: Vec<str>, options: TestOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let r = Results { files: files.len() }
@@ -410,7 +518,12 @@ priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64) -> u8 needs { std.sy
         }
         if !config_path.is_empty() {
             if bun || start != args.len() { fail vite_error("Use --config without a framework preset or explicit files") }
-            let config = try { vite_config(config_path)? } catch {
+            let config = try {
+                let config = vite_config(config_path)?
+                // This report cannot tell two runs of one file apart.
+                if !config.projects.is_empty() { fail vite_error("test.projects requires bloodtest --blood") }
+                config
+            } catch {
                 e => {
                     let result = Results {}
                     result.failure(e.description())

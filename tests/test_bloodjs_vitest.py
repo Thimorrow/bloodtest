@@ -202,7 +202,7 @@ class StandaloneVitest(unittest.TestCase):
 
     def test_reject_unsupported_configuration_and_missing_globals(self):
         for config in ("{plugins: []}", "{test:{environment:'jsdom'}}", "() => ({})",
-                       "{test:{include:['src/[ab]*.test.ts']}}", "{test:{globals:true,globals:false}}"):
+                       "{test:{include:['src/[a-z]*.test.ts']}}", "{test:{globals:true,globals:false}}"):
             self.write("vitest.config.ts", "export default " + config)
             self.check(["--config", "vitest.config.ts"], (0, 1, 0), 0)
         self.write("vitest.config.ts", "export default {test:{include:['**/*.test.ts']}}")
