@@ -33,6 +33,10 @@ test("matching rejections", async () => {
   await assert.rejects({then(ok, no) { no(new Error("t")); }, catch() {}}, /t/);
   await assert.doesNotReject(async () => 1);
   await assert.doesNotReject(Promise.resolve());
+  const coded = Object.assign(new Error("e"), {code: "A"});
+  await assert.rejects(fail(new Error("e")), new Error("e"));
+  await assert.rejects(fail(Object.assign(new Error("e"), {code: "A"})), coded);
+  await assert.rejects(fail({name: "Error", message: "e"}), new Error("e"));
   let settled = false;
   const pending = assert.rejects(fail(new Error("d"))).then(() => { settled = true; });
   assert.equal(settled, false);
@@ -49,6 +53,9 @@ test("failed assertions", async () => {
   await check(() => assert.rejects(fail(new Error("a")), /b/), A, C, undefined, true);
   await check(() => assert.rejects(fail(new Error("a")), () => false), A, C, undefined, true);
   await check(() => assert.rejects(fail(new Error("a")), {message: "b"}, "note"), A, C, "note", false);
+  await check(() => assert.rejects(fail(new Error("a")), new Error("b")), A, C, undefined, true);
+  await check(() => assert.rejects(fail(new TypeError("a")), new Error("a")), A, C, undefined, true);
+  await check(() => assert.rejects(fail(new Error("a")), Object.assign(new Error("a"), {code: "A"})), A, C, undefined, true);
   await check(() => assert.rejects(fail(new Error("a")), {missing: undefined}), A, C, undefined, true);
   await check(() => assert.rejects(fail({a: 1}), {a: 1, missing: undefined}), A, C, undefined, true);
   await assert.rejects(fail(Object.assign(new Error("a"), {present: undefined})), {present: undefined});
