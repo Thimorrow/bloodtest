@@ -31,6 +31,42 @@ class VitestTitles(unittest.TestCase):
                 "v Invalid Date", "trail % x",
             )])
 
+    def test_names_from_functions_classes_and_values(self):
+        with TemporaryDirectory() as tmp:
+            Path(tmp, "names.test.ts").write_text("""
+                import {describe, test} from "vitest";
+                const noop = () => {};
+                class Shape {}
+                function area() {}
+                describe(Shape, () => {
+                    test(area, noop); test(() => {}, noop); test(42 as any, noop); test([1, 2] as any, noop);
+                });
+                describe.each([1])(area, () => { test.skip(Shape as any) });
+                test(null as any, noop); test({} as any, noop);
+            """)
+            proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", "--test-ids", "names.test.ts"],
+                                  cwd=tmp, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc)
+            self.assertEqual([test["titles"] for test in json.loads(proc.stdout)["tests"]], [
+                ["Shape", "area"], ["Shape", "<anonymous>"], ["Shape", "42"], ["Shape", "1,2"],
+                ["area", "Shape"], ["null"], ["[object Object]"],
+            ])
+
+    def test_injected_globals_include_module_paths(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name, body, status in [
+                ("globals.test.js", 'test("paths", () => { expect([__dirname, __filename]).toEqual(PATHS) });', 0),
+                ("globals.test.js", 'test("paths", () => { expect(__dirname).toBe("elsewhere") });', 1),
+                ("node.test.mjs", 'import test from "node:test"; test("paths", () => { __dirname });', 1),
+            ]:
+                path = root / name
+                path.write_text(body.replace("PATHS", json.dumps([str(root), str(path)])))
+                flags = ["--framework", "jest"] if status == 0 or "expect" in body else []
+                proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", *flags, name],
+                                      cwd=root, capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, status, proc)
+
     def test_setup_file_links_every_static_commonjs_key(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
