@@ -34,9 +34,121 @@ fn Machine.assert_reaction(mut vm: Machine, p: Program, job: Value) needs { std.
     let saved = vm.async_context
     vm.async_context = job.number.to_u64()
     defer { vm.async_context = saved }
-    try { vm.assertion(p, target, args, line, true)? } catch {
+    try {
+        if target.kind == Kind.Builtin { vm.finish_node_rejection(p, target.text, args, line)? }
+        else { vm.assertion(p, target, args, line, true)? }
+    } catch {
         Issue { thrown: true, value, message, .. } => return vm.bun_settle(p, job.index, value ?? string(message), true, line)?,
         _ => ?,
     }
     vm.bun_settle(p, job.index, Value {}, false, line)?
+}
+
+// Node's rejects and doesNotReject are async functions. Every failure,
+// including an invalid argument, settles the returned promise.
+fn Machine.node_assert_promise(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try { vm.start_node_rejection(p, name, args, line)? } catch {
+        Issue { thrown: true, value, message, .. } => vm.bun_promise(value ?? string(message), true, line)?,
+        _ => ?,
+    }
+}
+
+priv fn Machine.start_node_rejection(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let source = if args.is_empty() { Value {} } else { args[0].clone() }
+    let called = source.host_callable()
+    if called { source = vm.call(p, source, [], line)? }
+    if source.kind != Kind.BunPromise {
+        let thenable = vm.may_be_thenable(source) && vm.read_member(p, source, "then", line)?.host_callable() &&
+            vm.read_member(p, source, "catch", line)?.host_callable()
+        if !thenable {
+            if called { fail vm.node_error(line, "ERR_INVALID_RETURN_VALUE", "Expected instance of Promise to be returned from the \"promiseFn\" function")? }
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"promiseFn\" argument must be of type function or an instance of Promise.")?
+        }
+        source = vm.bun_promise(source, false, line)?
+    }
+    let expected = if args.len() < 2 { Value {} } else { args[1].clone() }
+    let message = if args.len() < 3 { Value {} } else { args[2].clone() }
+    if expected.kind == Kind.String {
+        if args.len() > 2 { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"error\" argument must be of type function or an instance of Error, RegExp, or Object.")? }
+        message = expected
+        expected = Value {}
+    }
+    if !expected.nullish() && !expected.host_callable() && !(expected.kind is .Class | .Pattern | .Object | .Error) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"error\" argument must be of type function or an instance of Error, RegExp, or Object.")?
+    }
+    if !(message.kind is .Undefined | .String) { fail Issue { line, message: "Unsupported arguments for $name" } }
+    let child = vm.bun_pending(line)?
+    vm.charge(72 * 4, line)?
+    vm.heap[child.index].keys = [source.clone(), expected, message, builtin(name)]
+    let job = Value { kind: Kind.Builtin, text: "promise.assert", index: child.index, scope: line, number: vm.async_context.to_f64() }
+    vm.bun_subscribe(p, source.index, move job, line)?
+    child
+}
+
+priv fn Machine.finish_node_rejection(mut vm: Machine, p: Program, name: str, state: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let actual = vm.heap[state[0].index].items[0].clone()
+    let rejected = vm.heap[state[0].index].items[2].truth()
+    let expected = state[1].clone()
+    let message = state[2].clone()
+    let op = name["node.assert.".len()..name.len()].clone()
+    let suffix = if message.kind == Kind.String { ": ${message.text}" } else { "." }
+    if op == "doesNotReject" {
+        if !rejected { return }
+        if !vm.rejection_matches(p, actual, expected, line)? { fail Issue { line, message: vm.render(actual), thrown: true, value: .Some(actual) } }
+        let shown = if actual.object_like() { vm.read_member(p, actual, "message", line)?.display() } else { "undefined" }
+        fail vm.rejection_failure(p, op, actual, expected, string("Got unwanted rejection$suffix\nActual message: \"$shown\""), line)?
+    }
+    if !rejected {
+        let wanted = if expected.object_like() || expected.kind == Kind.Builtin { vm.read_member(p, expected, "name", line)? } else { Value {} }
+        let label = if wanted.kind == Kind.String && !wanted.text.is_empty() { " (${wanted.text})" } else { "" }
+        fail vm.rejection_failure(p, op, Value {}, expected, string("Missing expected rejection$label$suffix"), line)?
+    }
+    if message.kind == Kind.String && expected.nullish() &&
+        (actual.kind is .Error | .String) && message.text == actual.text {
+        fail vm.node_error(line, "ERR_AMBIGUOUS_ARGUMENT", "The \"error/message\" argument is ambiguous. The error message \"${message.text}\" is identical to the message.")?
+    }
+    if !vm.rejection_matches(p, actual, expected, line)? { fail vm.rejection_failure(p, op, actual, expected, message, line)? }
+}
+
+// shortcut: repeats the private matcher of node_assert.blood, share it once both files can change.
+priv fn Machine.rejection_matches(mut vm: Machine, p: Program, actual: Value, expected: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if expected.nullish() { return true }
+    if expected.kind == Kind.Pattern { return vm.search_pattern(expected, vm.string_value(p, actual, line)?.text, line)?.is_some() }
+    if expected.error_base() || expected.kind == Kind.Class || (expected.kind == Kind.Builtin && expected.text == "AssertionError") {
+        return vm.instance_of(actual, expected, line)?.truth()
+    }
+    if expected.host_callable() {
+        let result = vm.call(p, expected, [actual.clone()], line)?
+        return result.kind == Kind.Boolean && result.truth()
+    }
+    if expected.kind != Kind.Object { fail Issue { line, message: "Unsupported exception matcher" } }
+    if !actual.object_like() { return false }
+    let checked = false
+    for field in vm.heap[expected.index].properties.clone() {
+        if !field.enumerable || symbol_key(field.name) { continue }
+        if field.accessor { fail Issue { line, message: "Unsupported getter in exception matcher" } }
+        vm.tick(line)?
+        checked = true
+        let value = vm.read_member(p, actual, field.name, line)?
+        if field.value.kind == Kind.Pattern && value.kind == Kind.String {
+            if !vm.search_pattern(field.value, value.text, line)?.is_some() { return false }
+        } else if !vm.node_compare(value, field.value, .Strict, line)? { return false }
+    }
+    if !checked { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Empty error matcher")? }
+    true
+}
+
+priv fn Machine.rejection_failure(mut vm: Machine, p: Program, op: str, actual: Value, expected: Value, message: Value, line: u64) -> Issue needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let generated = message.kind != Kind.String
+    let text = if !generated { message } else { string("The rejection did not match the expected error: ${vm.render(actual)}, ${vm.render(expected)}") }
+    let failed = try { vm.node_assert(p, "node.assert.fail", [text], line)? }
+    let issue = if failed is .Err(e) { e.clone() } else { fail Issue { line, message: "Missing assertion failure" } }
+    if issue.value is .Some(error) && error.scope > 0 {
+        let details = error.scope - 1
+        vm.heap[details].set_field("operator", string(op))
+        vm.heap[details].set_field("actual", actual.clone())
+        vm.heap[details].set_field("expected", expected.clone())
+        vm.heap[details].set_field("generatedMessage", boolean(generated))
+    }
+    issue
 }
