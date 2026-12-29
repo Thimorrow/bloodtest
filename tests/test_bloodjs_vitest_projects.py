@@ -113,6 +113,29 @@ class BloodjsVitestProjects(unittest.TestCase):
         proc.stdin.close()
         self.assertEqual(proc.wait(10), 0)
 
+    def test_negative_numbers(self):
+        self.config("""{ define: { 'global.ROOT': -1, 'global.TEXT': '-1' }, test: {
+            coverage: { thresholds: { lines: -10 } },
+            projects: [
+              { extends: true, test: { name: 'number' }, define: { 'global.N': -1.5 } },
+              { extends: true, test: { name: 'string' }, define: { 'global.N': '-1.5', 'global.ROOT': '-0' } },
+              { extends: true, test: { name: 'other' }, define: { 'global.N': '"-1.5"' } },
+            ] } }""")
+        self.write("n.test.ts", """
+            import { expect, test } from "vitest";
+            test("n", () => expect(global.N).toBe(-1.5));
+            test("text", () => expect(global.TEXT).toBe(-1));
+            test("root", () => expect(global.ROOT).toBe(-1));
+        """)
+        data = self.run_bt(status=1)
+        failed = {(row[1], row[2]) for row in self.rows(data) if row[-1] == "failed"}
+        self.assertEqual((data["passed"], failed), (7, {("string", "root"), ("other", "n")}), data)
+        for value in ("-", "-'1'", "- -1", "'--1'", "'-'", "-true", "'-1 2'", "'1 -2'"):
+            for body in ("{ define: { 'global.N': %s } }", "{ test: { projects: [{ define: { 'global.N': %s } }] } }"):
+                with self.subTest(value=value, body=body):
+                    self.config(body % value)
+                    self.assertEqual(self.run_bt(status=1)["passed"], 0)
+
     def test_inheritance_without_extends_follows_the_installed_version(self):
         self.config("""{ test: { globals: true, include: ['nothing'], projects: [
             { test: { globals: true, include: ['a.ts'] } }, { test: { name: 'b', include: ['b.ts'] } },

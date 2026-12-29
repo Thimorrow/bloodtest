@@ -200,7 +200,11 @@ fn require_relative(dir: str, spec: str, root: str = "") -> Option<str> needs { 
     .None
 }
 
-fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = "", packaged: bool = false) -> Option<CommonJSTarget> needs { std.sys.Fs } fails { Issue } {
+// Only packages and manual mocks can lead from require to an ES module.
+@derive(Copy)
+enum RequireOrigin { Local, Package, Mock }
+
+fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = "", origin: RequireOrigin = .Local) -> Option<CommonJSTarget> needs { std.sys.Fs } fails { Issue } {
     if path.ends_with(".json") && root.is_empty() {
         if loader.program.commonjs.json_sources.lookup(path) is .Some(id) { return .Some(.Json(id)) }
         if depth > 64 { fail graph_limit(path, "depth", 64) }
@@ -218,19 +222,28 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
     if loader.program.commonjs.bodies.lookup(path) is .Some(id) { return .Some(.Body(id)) }
     if loader.program.commonjs.invalid.lookup(path) is .Some(id) { return .Some(.Invalid(id)) }
     if path.ends_with(".js") && (js_package_type(path) ?? "module") == "module" {
-        if packaged && !loader.test_entry.is_empty() && js_package_type(path)? == "module" {
+        if !(origin is .Local) && !loader.test_entry.is_empty() && js_package_type(path)? == "module" {
             return .Some(.EsModule(loader.link_required_module(path, depth)?))
         }
         return .None
     }
-    if loader.done.contains(path) || loader.active.contains(path) { return .None }
+    if loader.active.contains(path) { return .None }
+    // Jest transforms manual mocks and the sources they forward to, so these
+    // can be ES modules or TypeScript without a package type.
+    if origin is .Mock && (loader.done.contains(path) || path.ends_with(".mjs") || path.ends_with(".mts")) {
+        return .Some(.EsModule(loader.link_required_module(path, depth)?))
+    }
+    if loader.done.contains(path) { return .None }
+    let typed = origin is .Mock && ts_extension(path)
     let source = loader.read_source(path)?
     loader.bytes += source.len()
     // Cache a bad source once, but only report it if its require is reached.
     // Resource limits and failures while linking children still stop the load.
+    let empty_export = false
     let file = try {
-        let parser = Parser { tokens: tokenize(source, LexMode.JavaScript)?, typed: false, large: loader.large }
-        if parser.empty_export() { return .None }
+        let parser = Parser { tokens: tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })?, typed, large: loader.large }
+        empty_export = parser.empty_export()
+        if empty_export && !(origin is .Mock) { return .None }
         parser.program()?
     } catch {
         Issue { line, message, .. } => {
@@ -240,7 +253,11 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
             return .Some(.Invalid(id))
         },
     }
-    if !commonjs_script(file) { return .None }
+    if empty_export || !commonjs_script(file) {
+        if !(origin is .Mock) { return .None }
+        loader.bytes -= source.len()
+        return .Some(.EsModule(loader.link_required_module(path, depth)?))
+    }
     loader.require_only += 1
     .Some(.Body(loader.link_commonjs(path, move file, depth, root)?))
 }
@@ -319,9 +336,10 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
                 loader.program.watch_candidates.push("$base$ext")
             }
         }
+        let mocked = false
         let resolved = try {
             if root.is_empty() {
-                if loader.package_mock(path, spec)? is .Some(mock) { Option.Some(mock.clone()) } else { require_path(path, spec)? }
+                if loader.package_mock(path, spec)? is .Some(mock) { mocked = true; Option.Some(mock.clone()) } else { require_path(path, spec)? }
             } else { require_relative(dir, spec, root) }
         } catch {
             Issue { missing_package: true, .. } => {
@@ -336,12 +354,15 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
         let .Some(target) = resolved else { continue }
         let packaged = root.is_empty() && !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec)
         if packaged {
-            loader.program.watch_packages.push(PackageProbe { parent: path.clone(), spec, resolved: target.clone(), commonjs: true })
+            // package_mock records what its choice depends on. A probe would
+            // compare the mock with the installed package.
+            if !mocked { loader.program.watch_packages.push(PackageProbe { parent: path.clone(), spec, resolved: target.clone(), commonjs: true }) }
             loader.note_manifest(dir)
             let tdir = std.path.parent(target) ?? ""
             if !tdir.is_empty() { loader.note_manifest(tdir) }
         }
-        let .Some(child) = loader.require_body(target, depth + 1, root, packaged)? else { continue }
+        let origin = if mocked { RequireOrigin.Mock } else if packaged { RequireOrigin.Package } else { RequireOrigin.Local }
+        let .Some(child) = loader.require_body(target, depth + 1, root, origin)? else { continue }
         loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: child })
     }
     body
@@ -569,7 +590,7 @@ fn Parser.script_require(p: Parser) -> bool {
     false
 }
 
-priv fn script_entry(move file: Program, large: bool = false, mocha: bool = false, jest: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
+priv fn script_entry(move file: Program, mut inputs: LoadInputs, large: bool = false, mocha: bool = false, jest: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
     if file.modules.len() != 1 || !file.modules[0].script_require || !commonjs_script(file) { return file }
     let path = file.modules[0].path.clone()
     if !mocha && path != "<eval>" && (!path.ends_with(".js") || js_package_type(path)? == "module") { return file }
@@ -579,11 +600,26 @@ priv fn script_entry(move file: Program, large: bool = false, mocha: bool = fals
         try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot stat $path" } }
     }
     let loader = Loader { bytes, jest }
-    if jest { loader.program.entry_path = path.clone() }
+    if jest { loader.jest_entry(path) }
     loader.configure_limits(large)
-    let _ = loader.link_commonjs(path, move file, 1)?
-    let _ = loader.add(path, "", false)?
+    try {
+        let _ = loader.link_commonjs(path, move file, 1)?
+        let _ = loader.add(path, "", false)?
+        loader.finish_entry()?
+    } catch {
+        e => {
+            loader.failed(mut inputs)
+            fail e
+        },
+    }
     loader.program
+}
+
+// Mocks are found from the entry, and can lead to ES modules, which link
+// with the rules for tests.
+priv fn Loader.jest_entry(mut loader: Loader, path: str) {
+    loader.program.entry_path = path.clone()
+    loader.test_entry = path.clone()
 }
 
 // An explicit .cjs entry uses exactly the dependency wrapper and resolver.
@@ -601,11 +637,11 @@ fn load_entry_tracked(path: str, options: LoadOptions, mut inputs: LoadInputs) -
 
 priv fn load_graph(path: str, options: LoadOptions, mut inputs: LoadInputs) -> Program needs { std.sys.Fs } fails { Issue } {
     if !options.config.root.is_empty() { return load_tracked(path, options, mut inputs)? }
-    if options.mocha_entry { return script_entry(load_tracked(path, options, mut inputs)?, options.large, true)? }
-    if !path.ends_with(".cjs") { return script_entry(load_tracked(path, options, mut inputs)?, options.large, false, options.jest)? }
+    if options.mocha_entry { return script_entry(load_tracked(path, options, mut inputs)?, mut inputs, options.large, true)? }
+    if !path.ends_with(".cjs") { return script_entry(load_tracked(path, options, mut inputs)?, mut inputs, options.large, false, options.jest)? }
     let resolved = std.sys.Fs.resolve(path) ?? fail Issue { line: 0, message: "Cannot read $path" }
     let loader = Loader { jest: options.jest }
-    if options.jest { loader.program.entry_path = resolved.clone() }
+    if options.jest { loader.jest_entry(resolved) }
     try { loader.load_commonjs_entry(resolved, options)? } catch {
         e => {
             loader.failed(mut inputs)
@@ -620,6 +656,7 @@ priv fn Loader.load_commonjs_entry(mut loader: Loader, resolved: str, options: L
     let .Some(target) = loader.require_body(resolved, 1)? else { fail Issue { line: 0, message: "Unsupported CommonJS entry $resolved" } }
     if target is .Invalid(index) { fail Issue { line: 0, message: loader.program.commonjs.diagnostics[index].clone() } }
     let _ = loader.load(resolved)?
+    loader.finish_entry()?
 }
 
 // In a classic script await is an ordinary identifier. Read an entry as an
@@ -654,5 +691,6 @@ priv fn eval_program(source: str, typed: bool, waiting: bool) -> Program needs {
     let _ = loader.add("<eval>", source, typed)?
     loader.link_created_requires()?
     if waiting { return loader.program }
-    script_entry(move loader.program)?
+    let inputs = LoadInputs {}
+    script_entry(move loader.program, mut inputs)?
 }

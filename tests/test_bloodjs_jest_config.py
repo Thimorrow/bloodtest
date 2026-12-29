@@ -1,7 +1,9 @@
 """Static Jest JSON configuration with the pure --blood runner."""
 import json
 import os
+import select
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -215,6 +217,103 @@ class BloodjsJestConfig(unittest.TestCase):
                 proc = subprocess.run([str(BIN), "--blood", "--framework", framework, "--json", path],
                                       capture_output=True, timeout=15, **self.options())
                 self.assertEqual(proc.returncode, status, proc)
+
+    def test_scripts_require_mocks_that_lead_to_es_modules(self):
+        self.write("jest.config.json", {"testMatch": ["**/*.test.js", "**/*.test.cjs"]})
+        self.write("node_modules/lib/index.js", "module.exports = {who: 'installed'};")
+        self.write("node_modules/direct/index.js", "module.exports = {who: 'installed'};")
+        self.write("__mocks__/lib.js", "module.exports = require('../src/index.js');")
+        self.write("__mocks__/direct.mjs", "export const who = 'direct mock';")
+        self.write("src/state.js", "globalThis.loads = (globalThis.loads ?? 0) + 1; export const who = 'local';")
+        self.write("src/user.cjs", "module.exports = require('lib');")
+        self.write("src/index.js", "export { who } from './state.js'; export default () => 'called';"
+                                   " export const later = () => import('./later.js');")
+        self.write("src/later.js", "export const n = 7;")
+        script = """
+            test('nothing ran yet', () => expect(globalThis.loads).toBe(undefined));
+            test('forwarded', () => {
+                const lib = require('lib');
+                expect([lib.who, lib.default()]).toEqual(['local', 'called']);
+                expect(require('../src/user.cjs')).toBe(lib);
+                expect(globalThis.loads).toBe(1);
+            });
+            test('dynamic import', async () => expect((await require('lib').later()).n).toBe(7));
+            test('module mock', () => expect(require('direct').who).toBe('direct mock'));
+            test('control', () => expect(require('lib').who).toBe('installed'));
+        """
+        self.write("test/a.test.cjs", script)
+        self.write("test/b.test.js", script)
+        for package in ({}, {"type": "commonjs"}):
+            with self.subTest(package=package):
+                self.write("package.json", package)
+                data = self.run_jest(status=1)
+                self.assert_counts(data, 2, 8, 2)
+                self.assertTrue(all("control" in error for error in data["errors"]), data)
+        # With this type only the .cjs test is still a script.
+        self.write("package.json", {"type": "module"})
+        self.write("__mocks__/lib.cjs", "module.exports = require('../src/index.js');")
+        (self.root / "__mocks__/lib.js").unlink()
+        (self.root / "test/b.test.js").unlink()
+        self.assert_counts(self.run_jest(status=1), 1, 4, 1)
+        # A TypeScript source is found before index.js and keeps its types.
+        self.write("__mocks__/lib.cjs", "module.exports = require('../src');")
+        self.write("src/index.ts", "export const who: string = 'typed';")
+        self.write("test/a.test.cjs", "test('typed', () => expect(require('lib').who).toBe('typed'));")
+        self.assert_counts(self.run_jest(), 1, 1, 0)
+
+    def test_watch_only_reruns_users_of_a_changed_mock(self):
+        self.write("jest.config.json", {"testMatch": ["**/*.test.cjs"]})
+        self.write("package.json", {})
+        self.write("node_modules/lib/index.js", "module.exports = 1;")
+        self.write("__mocks__/lib.js", "module.exports = 2;")
+        self.write("__mocks__/fwd.js", "module.exports = require('../one.js');")
+        self.write("node_modules/fwd/index.js", "module.exports = 0;")
+        self.write("one.js", "module.exports = 1;")
+        self.write("two.js", "module.exports = 2;")
+        self.write("value.js", "module.exports = 1;")
+        self.write("lib.test.cjs", "test('lib', () => expect(require('lib')).toBe(2));")
+        self.write("fwd.test.cjs", "test('fwd', () => expect(require('fwd')).toBe(1));")
+        self.write("other.test.cjs", "test('other', () => expect(require('./value.js')).toBe(1));")
+        proc = subprocess.Popen(self.command("--watch"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                **{**self.options(), "text": False})
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        pending = b""
+
+        def report(seconds):
+            nonlocal pending
+            end = time.monotonic() + seconds
+            while b"\n" not in pending:
+                left = end - time.monotonic()
+                if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                    return None
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                self.assertTrue(chunk, "watcher exited")
+                pending += chunk
+            line, _, pending = pending.partition(b"\n")
+            data = json.loads(line)
+            return data["files"], data["passed"], data["failed"]
+
+        def edit(path, text):
+            self.write(".next", text)
+            (self.root / ".next").replace(self.root / path)
+            return report(10)
+
+        self.assertEqual(report(10), (3, 3, 0))
+        # Several full scans pass without an edit.
+        self.assertIsNone(report(2))
+        self.assertEqual(edit("value.js", "module.exports = 1; //"), (1, 1, 0))
+        self.assertEqual(edit("__mocks__/lib.js", "module.exports = 3;"), (1, 0, 1))
+        self.assertEqual(edit("__mocks__/lib.js", "module.exports = 2;"), (1, 1, 0))
+        # The forwarding file is no module, but selects one.
+        self.assertEqual(edit("__mocks__/fwd.js", "module.exports = require('../two.js');"), (1, 0, 1))
+        self.assertEqual(edit("__mocks__/fwd.js", "module.exports = require('../one.js');"), (1, 1, 0))
+        # Without its mock a test gets the installed package, and back.
+        (self.root / "__mocks__/lib.js").unlink()
+        self.assertEqual(report(10), (1, 0, 1))
+        self.assertEqual(edit("__mocks__/lib.js", "module.exports = 2;"), (1, 1, 0))
+        self.assertIsNone(report(2))
 
     def test_rejects_explicit_paths(self):
         self.write("jest.config.json", MATCH)
