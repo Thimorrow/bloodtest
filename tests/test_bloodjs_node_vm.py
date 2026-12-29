@@ -467,7 +467,8 @@ class NodeVM(unittest.TestCase):
             const e = vm.runInNewContext('(() => { const inner = 1; return [Function("return x")(), Function("return typeof inner")(), Function("return this === globalThis")()]; })()', {x: 8});
             const fbox = {x: 11};
             const f = vm.runInNewContext('[(0, eval)("x"), (0, eval)("this === globalThis"), ((0, eval)("var y = 12"), y)]', fbox);
-            console.log(JSON.stringify([a, b, c, box.x, fn(), d, e, f, fbox.y]));
+            const g = vm.runInNewContext('(0, eval)("var Array"); [typeof Array, (0, eval)("var z"), "z" in this, delete z]');
+            console.log(JSON.stringify([a, b, c, box.x, fn(), d, e, f, fbox.y, g]));
         """)
 
     def test_finally_completion_and_deleted_globals_match_node(self):
