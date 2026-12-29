@@ -49,6 +49,10 @@ test("failed assertions", async () => {
   await check(() => assert.rejects(fail(new Error("a")), /b/), A, C, undefined, true);
   await check(() => assert.rejects(fail(new Error("a")), () => false), A, C, undefined, true);
   await check(() => assert.rejects(fail(new Error("a")), {message: "b"}, "note"), A, C, "note", false);
+  await check(() => assert.rejects(fail(new Error("a")), {missing: undefined}), A, C, undefined, true);
+  await check(() => assert.rejects(fail({a: 1}), {a: 1, missing: undefined}), A, C, undefined, true);
+  await assert.rejects(fail(Object.assign(new Error("a"), {present: undefined})), {present: undefined});
+  await assert.rejects(fail({present: undefined}), {present: undefined});
   const unwanted = await check(() => assert.doesNotReject(fail(new Error("a"))), A, C, "Got unwanted rejection.\nActual message: \"a\"", false);
   assert.equal(unwanted.operator, "doesNotReject");
   assert.equal(unwanted.actual.message, "a");
@@ -76,6 +80,25 @@ class AssertRejects(unittest.TestCase):
     def test_matches_node(self):
         proc, report = self.run_source(SOURCE)
         self.assertEqual((proc.returncode, report["engine"], report["passed"]), (0, "bloodjs", 3), report)
+
+    def test_module_bindings(self):
+        for module in ("node:assert", "node:assert/strict"):
+            with self.subTest(module=module), TemporaryDirectory() as tmp:
+                Path(tmp, "sample.test.mjs").write_text(f"""
+                    import test from "node:test";
+                    import {{rejects, doesNotReject}} from "{module}";
+                    import * as assert from "{module}";
+                    test("bindings", async () => {{
+                      await rejects(Promise.reject(new TypeError("a")), TypeError);
+                      await doesNotReject(Promise.resolve());
+                      assert.equal(assert.rejects, rejects);
+                      assert.equal(assert.doesNotReject, doesNotReject);
+                      await assert.rejects(rejects(Promise.resolve()), {{code: "ERR_ASSERTION"}});
+                    }});
+                """)
+                proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", "sample.test.mjs"],
+                                      cwd=tmp, capture_output=True, text=True, timeout=15)
+                self.assertEqual((proc.returncode, json.loads(proc.stdout)["passed"]), (0, 1), proc)
 
     def test_wrong_expectation_fails(self):
         source = SOURCE.replace('new TypeError("a")), TypeError), undefined', 'new Error("a")), TypeError), undefined')
