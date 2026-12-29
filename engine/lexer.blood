@@ -4,6 +4,7 @@ struct Token {
     kind: str, text: str, line: u64, flags: RegexFlags = RegexFlags {}, template_op: bool = false,
     // An escaped spelling never acts as a keyword.
     escaped: bool = false,
+    legacy_number: bool = false,
 }
 
 // Eval reads an already encoded JS string. Files contain raw UTF-8.
@@ -124,11 +125,36 @@ fn bigint_literal(name: str) -> bool {
     name.len() > 1 && std.text.is_ascii_digit(name.byte(0)) && name.ends_with("n")
 }
 
-// Convert a radix literal to decimal once, before the interpreter and
-// emitters parse it. Never silently wrap literals too wide for this path.
+// Keep the fast machine-word path for ordinary literals. For wider
+// Numbers, convert the exact magnitude once so parse_f64 rounds only once.
+priv fn radix_text(raw: str, radix: u64, word_only: bool, line: u64) -> str fails { Issue } {
+    let value = 0u64
+    for i in 0..raw.len() {
+        if raw.byte(i) == '_' { continue }
+        let .Some(d) = std.enc.hex_nibble(raw.byte(i)) else {
+            fail Issue { line, message: "Invalid radix literal", syntax: true }
+        }
+        if value > (std.u64.MAX - d.to_u64()) / radix {
+            if word_only { fail Issue { line, message: "Radix literal exceeds 64 bits" } }
+            let digits = raw.replace("_", "")
+            let first = 0u64
+            while digits.byte(first) == '0' { first += 1 }
+            // Even the smallest magnitude with this many significant digits
+            // overflows binary64. Bound the work before parsing the integer.
+            let width = if radix == 16 { 4u64 } else if radix == 8 { 3u64 } else { 1u64 }
+            if (digits.len() - first - 1) * width >= 1024 { return "1e309" }
+            let integer = std.bigint.BigInt.parse_radix(digits[first..].clone(), radix.to_u32()) ??
+                fail Issue { line, message: "Invalid radix literal", syntax: true }
+            return integer.to_str()
+        }
+        value = value * radix + d.to_u64()
+    }
+    "$value"
+}
+
 priv fn LexCursor.radix_number(mut pos: LexCursor, s: str, radix: u64) -> str fails { Issue } {
     pos.at += 2
-    let value = 0u64
+    let start = pos.at
     let digit = false
     while pos.at < s.len() {
         let b = s.byte(pos.at)
@@ -139,32 +165,43 @@ priv fn LexCursor.radix_number(mut pos: LexCursor, s: str, radix: u64) -> str fa
         }
         let .Some(d) = std.enc.hex_nibble(b) else { break }
         if d.to_u64() >= radix { fail Issue { line: pos.line, message: "Invalid digit in numeric literal", syntax: true } }
-        if value > (std.u64.MAX - d.to_u64()) / radix { fail Issue { line: pos.line, message: "Radix literal exceeds 64 bits" } }
-        value = value * radix + d.to_u64()
         digit = true
         pos.at += 1
     }
-    if !digit || (lex_id_start(lex_byte(s, pos.at)) && lex_byte(s, pos.at) != 'n') {
-        fail Issue { line: pos.line, message: "Invalid radix literal", syntax: true }
-    }
-    "$value"
+    if !digit { fail Issue { line: pos.line, message: "Invalid radix literal", syntax: true } }
+    // The static analyzer and BigInt literals still use machine words.
+    let word_only = (pos.mode is .Static) || lex_byte(s, pos.at) == 'n'
+    radix_text(s[start..pos.at], radix, word_only, pos.line)?
 }
 
-priv fn LexCursor.number(mut pos: LexCursor, s: str) -> str fails { Issue } {
+priv fn LexCursor.number(mut pos: LexCursor, s: str, legacy: bool) -> str fails { Issue } {
     let start = pos.at
     if s.byte(pos.at) == '0' {
         let prefix = lex_byte(s, pos.at + 1)
         if prefix == 'x' || prefix == 'X' { return pos.radix_number(s, 16)? }
         if prefix == 'b' || prefix == 'B' { return pos.radix_number(s, 2)? }
         if prefix == 'o' || prefix == 'O' { return pos.radix_number(s, 8)? }
-        if prefix == '_' || std.text.is_ascii_digit(prefix) {
-            fail Issue { line: pos.line, message: "Unsupported leading zero in number" }
-        }
+        if prefix == '_' { fail Issue { line: pos.line, message: "Invalid numeric separator", syntax: true } }
     }
-    pos.digits(s)?
-    if lex_byte(s, pos.at) == 'n' {
-        // Keep all decimal digits intact without a round trip through f64.
-        return s[start..pos.at].clone().replace("_", "")
+    if legacy {
+        // Only a digit 8 or 9 makes the whole run decimal. A dot after
+        // legacy octal belongs to member access, as in 010.toString().
+        let octal = true
+        while std.text.is_ascii_digit(lex_byte(s, pos.at)) {
+            if s.byte(pos.at) >= '8' { octal = false }
+            pos.at += 1
+        }
+        if octal {
+            if lex_byte(s, pos.at) == '.' && std.text.is_ascii_digit(lex_byte(s, pos.at + 1)) {
+                fail Issue { line: pos.line, message: "Invalid octal fraction", syntax: true }
+            }
+            return radix_text(s[start..pos.at], 8, false, pos.line)?
+        }
+    } else {
+        pos.digits(s)?
+        if lex_byte(s, pos.at) == 'n' {
+            return s[start..pos.at].clone().replace("_", "")
+        }
     }
     if lex_byte(s, pos.at) == '.' {
         pos.at += 1
@@ -181,7 +218,11 @@ priv fn LexCursor.number(mut pos: LexCursor, s: str) -> str fails { Issue } {
         pos.digits(s)?
     }
     if lex_id_start(lex_byte(s, pos.at)) {
-        fail Issue { line: pos.line, message: "Invalid or unsupported numeric literal" }
+        fail Issue { line: pos.line, message: "Invalid numeric literal", syntax: true }
+    }
+    // Emit ordinary decimal syntax even when the target is strict JS.
+    if legacy {
+        while s.byte(start) == '0' { start += 1 }
     }
     let token = s[start..pos.at].clone()
     if token.contains("_") { token.replace("_", "") } else { token }
@@ -709,16 +750,22 @@ fn LexCursor.token(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, dept
     }
     let kind = if private_name { fail Issue { line, message: "Expected a private identifier after '#'", syntax: true } }
     else if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(lex_byte(source, start + 1))) {
-        let text = pos.number(source)?
-        if lex_byte(source, pos.at) == 'n' {
+        let legacy = b == '0' && std.text.is_ascii_digit(lex_byte(source, start + 1))
+        if legacy && (pos.mode is .Static | .TypeScript) {
+            fail Issue { line, message: "Unexpected leading zero in number", syntax: true }
+        }
+        let text = pos.number(source, legacy)?
+        let bigint = lex_byte(source, pos.at) == 'n'
+        if bigint {
+            if legacy || pos.mode is .Static { fail Issue { line, message: "Invalid BigInt suffix", syntax: true } }
             pos.at += 1
-            let next = lex_byte(source, pos.at)
-            if pos.mode is .Static || lex_id_start(next) || std.text.is_ascii_digit(next) ||
-                (next >= 128 && lex_id_scalar(std.text.decode_char(source, pos.at).c, true)) {
-                fail Issue { line, message: "Invalid BigInt suffix" }
-            }
-            tokens.push(Token { kind: "bigint", text, line })
-        } else { tokens.push(Token { kind: "num", text, line }) }
+        }
+        let next = lex_byte(source, pos.at)
+        if lex_id_start(next) || next == '\\' || std.text.is_ascii_digit(next) ||
+            (next >= 128 && lex_id_scalar(std.text.decode_char(source, pos.at).c, true)) {
+            fail Issue { line, message: "Invalid numeric literal suffix", syntax: true }
+        }
+        tokens.push(Token { kind: if bigint { "bigint" } else { "num" }, text, line, legacy_number: legacy })
         return
     } else {
         let width = lex_operator(source, start)

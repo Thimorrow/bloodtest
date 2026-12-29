@@ -22,7 +22,13 @@ fn Value.promise_instance(v: Value) -> bool { v.kind == Kind.BunPromise && v.sco
 fn Value.promise_object(v: Value) -> Value { Value { kind: Kind.Object, index: v.scope - 1 } }
 
 fn Machine.promise_instance_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
-    let proto = vm.heap[base.promise_object().index].prototype
+    let holder = vm.heap[base.promise_object().index]
+    if !holder.keys.is_empty() && !holder.keys[0].same(builtin("Promise.prototype"), true) &&
+        holder.keys[0].text != "prototype" {
+        if holder.keys[0].kind == Kind.Null { return Value {} }
+        return vm.member(holder.keys[0], key, line)?
+    }
+    let proto = holder.prototype
     if proto != std.u64.MAX && vm.lookup_property(proto, key, line)? is .Some(at) {
         return vm.heap[at.0].properties[at.1].read_value()
     }
@@ -137,7 +143,7 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
     for i in 1..n.children.len() {
         let member = p.nodes[n.children[i]]
         let key = if member.children.len() == 2 {
-            vm.eval_node(p, member.children[0], keys)?.property_key(member.line)?
+            vm.to_property_key(p, vm.eval_node(p, member.children[0], keys)?, member.line)?
         } else { member.text.clone() }
         let shared = member.op.starts_with("static_")
         if shared && key == "prototype" { fail vm.node_error(member.line, "", "Invalid static property 'prototype'")? }
@@ -345,8 +351,18 @@ fn Machine.call_accessor(mut vm: Machine, p: Program, method: Value, args: Vec<V
 }
 
 fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if base.kind == Kind.Object && vm.heap[base.index].ordinary && !vm.heap[base.index].keys.is_empty() &&
+        vm.heap[base.index].keys[0].kind == Kind.Namespace && vm.heap[base.index].property(key).is_none() {
+        let parent = vm.heap[base.index].keys[0].clone()
+        if !symbol_key(key) && key != "then" { vm.evaluate_deferred(p, parent, line)? }
+        return vm.member(parent, key, line)?
+    }
     if base.kind == Kind.Namespace && !symbol_key(key) && key != "then" {
-        vm.evaluate_deferred(base, line)?
+        vm.evaluate_deferred(p, base, line)?
+    }
+    if symbol_key(key) && (base.kind == Kind.Array || (base.kind == Kind.Builtin && base.text == "Array.prototype")) &&
+        key == unscopables_key(line)? {
+        let _ = vm.ensure_builtin_record("Array.prototype", line)?
     }
     if base.kind == Kind.String && key == "length" {
         return number(vm.js_length_cached(base.text, line)?.to_f64())
@@ -388,7 +404,7 @@ fn Machine.invoke_setter(mut vm: Machine, p: Program, setter: Value, receiver: V
     let _ = vm.call(p, setter, [value.clone()], line, false, receiver)?
 }
 
-fn Machine.construct_class(mut vm: Machine, p: Program, class: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.construct_class(mut vm: Machine, p: Program, class: Value, args: Vec<Value>, line: u64, new_target: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     // The allocation and initialization frames survive nested new calls.
     if vm.depth >= vm.depth_limit(158) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 2
@@ -397,10 +413,11 @@ fn Machine.construct_class(mut vm: Machine, p: Program, class: Value, args: Vec<
     instance.text = "instance"
     instance.scope = class.index
     vm.heap[instance.index].prototype = vm.heap[class.index].items[3].index
-    vm.initialize(p, class, instance, args, line)?
+    vm.initialize(p, class, instance, args, line, new_target)?
 }
 
-fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value, args: Vec<Value>, line: u64, new_target: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let actual = if new_target.kind == Kind.Undefined { Value { kind: Kind.Class, index: receiver.scope } } else { new_target.clone() }
     let current = class.clone()
     let pending: Vec<Value> = []
     let value = receiver.clone()
@@ -430,9 +447,12 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
         }
         if current.text == "node.AsyncResource" { vm.init_resource(p, receiver, args, line)? }
         if current.text == "node.EventEmitter" { vm.init_emitter(receiver, args, line)? }
-        if parent.kind == Kind.Undefined { vm.instance_fields(p, current, receiver, line)? }
+        if parent.kind == Kind.Undefined {
+            vm.reflect_class_prototype(p, receiver, new_target, line)?
+            vm.instance_fields(p, current, receiver, line)?
+        }
         if ctor.kind == Kind.Function {
-            value = vm.call(p, ctor, args, line, false, receiver, .Some(Value { kind: Kind.Class, index: receiver.scope }))?
+            value = vm.call(p, ctor, args, line, false, receiver, .Some(actual.clone()))?
             break
         }
         if parent.kind == Kind.Undefined { break }
@@ -441,7 +461,12 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
         current = parent
     }
     if current.kind == Kind.Function {
-        value = vm.call(p, current, args, line, false, receiver, .Some(Value { kind: Kind.Class, index: receiver.scope }), .Construct)?
+        vm.reflect_class_prototype(p, receiver, new_target, line)?
+        value = vm.call(p, current, args, line, false, receiver, .Some(actual.clone()), .Construct)?
+    } else if current.kind == Kind.Builtin && new_target.kind != Kind.Undefined &&
+        !(new_target.kind == Kind.Class && new_target.index == receiver.scope) {
+        value = if current.same(new_target, true) { vm.construct_value(p, current, args, line)? }
+            else { vm.construct_distinct(p, current, args, new_target, line)? }
     } else if current.kind == Kind.Builtin && current.text == "TransformStream" {
         value = vm.new_writable(p, "TransformStream", args, line, receiver)?
     } else if current.kind == Kind.Builtin && current.text == "ReadableStream" {
@@ -762,7 +787,7 @@ fn Machine.object_primitive(mut vm: Machine, p: Program, value: Value, as_string
 // Flatten repeated bind calls so invoking them never recurses through a chain.
 fn Machine.bound_function(mut vm: Machine, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let data = Record {}
-    if target.text == "bound" { data.items = vm.heap[target.scope].items.clone() }
+    if target.text == "bound" { data.items = vm.heap[target.scope].items.clone(); data.keys.push(target.clone()) }
     else { data.items = [target.clone(), if args.is_empty() { Value {} } else { args[0].clone() }] }
     if args.len() > 1 { for i in 1..args.len() { data.items.push(args[i].clone()) } }
     let record = vm.record(Kind.Object, move data, line)?
@@ -1233,7 +1258,7 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
         return .None
     }
     if data.kind == Kind.Pattern {
-        if key == "lastIndex" { return .Some(vm.heap[data.index].items[0].clone()) }
+        if key == "lastIndex" { return .Some(vm.heap[data.index].properties[0].value.clone()) }
         if vm.lookup_property(vm.regexp_proto.index, key, line)? is .Some(at) {
             return .Some(vm.heap[at.0].properties[at.1].read_value())
         }

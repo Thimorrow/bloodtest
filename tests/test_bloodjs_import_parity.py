@@ -88,6 +88,63 @@ class ImportParity(unittest.TestCase):
             "true true", "evaluated", "count,increment", "true 1 1", "2",
         ], result)
 
+    def test_static_deferred_graph(self):
+        self.write("shared.mjs", 'console.log("shared"); export const base = 41;')
+        self.write("dep.mjs", """
+            import {base} from "./shared.mjs";
+            console.log("dep");
+            export let n = base;
+            export function next() { n++; }
+        """)
+        self.write("entry.mjs", """
+            import defer * as a from "./dep.mjs";
+            import {base} from "./shared.mjs";
+            import defer * as b from "./dep.mjs";
+            console.log("linked", base, a === b, a.then, a[Symbol.toStringTag]);
+            console.log(b.n);
+            a.next();
+            console.log(b.n, Object.keys(a).join());
+            import("./dep.mjs").then(ordinary => console.log(ordinary !== a, ordinary.n));
+        """)
+        result = self.execute(BLOODJS, "entry.mjs")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.splitlines(), [
+            "shared", "linked 41 true undefined Deferred Module", "dep", "41", "42 n,next", "true 42",
+        ], result)
+
+    def test_deferred_namespace_descriptor_and_inheritance(self):
+        self.write("value.mjs", 'console.log("once"); export const n = 7;')
+        self.write("entry.mjs", """
+            import defer * as ns from "./value.mjs";
+            const proto = Object.create(ns);
+            const tag = Object.getOwnPropertyDescriptor(ns, Symbol.toStringTag);
+            console.log(tag.value, tag.writable, Object.hasOwn(ns, Symbol.toStringTag));
+            console.log("then" in proto, Object.isExtensible(ns), Reflect.set(ns, "n", 4));
+            console.log("n" in proto, proto.n);
+            console.log(Reflect.defineProperty(ns, "n", {value: 7}),
+                        Reflect.defineProperty(ns, "n", {value: 5}));
+            console.log(Reflect.deleteProperty(ns, "n"), Reflect.deleteProperty(ns, "unknown"));
+        """)
+        result = self.execute(BLOODJS, "entry.mjs")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.splitlines(), [
+            "Deferred Module false true", "false false false", "once",
+            "true 7", "true false", "false true",
+        ], result)
+
+    def test_static_deferred_failure_and_namespace_delete(self):
+        self.write("throw.mjs", 'console.log("entered"); throw Error("seen"); export let value;')
+        self.write("entry.mjs", """
+            import defer * as ns from "./throw.mjs";
+            console.log("before");
+            let first;
+            try { delete ns.absent; } catch (e) { first = e; console.log(e.message); }
+            try { ns.value; } catch (e) { console.log(first === e); }
+        """)
+        result = self.execute(BLOODJS, "entry.mjs")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.splitlines(), ["before", "entered", "seen", "true"], result)
+
     def test_deferred_throw_is_cached(self):
         self.write("throws.mjs", 'console.log("once"); throw Error("failed"); export const a = 1;')
         self.write("entry.mjs", """

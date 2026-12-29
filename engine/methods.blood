@@ -219,7 +219,9 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
 // Only host methods dispatched by name need the pending marker.
 fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let computed = prop.form == Form.Index || prop.op == "index"
-    let name = if computed { vm.fresh_date(vm.eval_node(p, prop.children[1], scope)?).property_key(line)? } else { prop.text.clone() }
+    let name = if computed { vm.to_property_key(p, vm.fresh_date(vm.eval_node(p, prop.children[1], scope)?), line)? } else { prop.text.clone() }
+    if vm.compact_prototype(base).is_some() || (base.kind == Kind.Array && vm.heap[base.index].ordinary && !vm.heap[base.index].keys.is_empty() &&
+        !vm.heap[base.index].keys[0].same(builtin("Array.prototype"), true)) { return vm.read_member(p, base, name, line)? }
     if vm.changed_prototype(base, name).is_some() { return vm.read_member(p, base, name, line)? }
     if (base.kind is .Map | .Set) && !vm.heap[base.index].properties.is_empty() && vm.heap[base.index].own_property(true, name) is .Some(i) {
         let raw = vm.heap[base.index].properties[i].read_value()
@@ -271,16 +273,46 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
                 return vm.call(p, target, args, line, false, base)?
             }
             if name == "valueOf" { return base.clone() }
+            if !args.is_empty() && ((name == "split" && args[0].kind == Kind.Pattern) ||
+                ((name is "match" | "search" | "matchAll" | "replace" | "replaceAll") && (args[0].kind is .Pattern | .Object | .Proxy))) {
+                let re = args[0]
+                if (name is "matchAll" | "replaceAll") && protocol_symbol("match") is .Some(match_symbol) {
+                    let marker = vm.read_member(p, re, match_symbol.property_key(line)?, line)?
+                    if marker.truth() || (marker.kind == Kind.Undefined && re.kind == Kind.Pattern) {
+                        let flags = vm.read_member(p, re, "flags", line)?
+                        if flags.nullish() || !vm.regexp_text(p, flags, line)?.contains("g") {
+                            fail vm.node_error(line, "", "$name requires a global RegExp")?
+                        }
+                    }
+                }
+                let op = if name == "replaceAll" { "replace" } else { name.clone() }
+                if protocol_symbol(op) is .Some(symbol) {
+                    let method = vm.read_member(p, re, symbol.property_key(line)?, line)?
+                    if !method.nullish() {
+                        if !method.host_callable() { fail vm.node_error(line, "", "Symbol.$op must be callable")? }
+                        let values: Vec<Value> = [base.clone()]
+                        if op is "replace" | "split" { values.push(offline_arg(args, 1)) }
+                        return vm.call(p, method, values, line, false, re)?
+                    }
+                }
+            }
             if name == "concat" && (for arg in args { if arg.boxed() { break true } } else { false }) {
                 let parts: Vec<Value> = []
                 for arg in args { parts.push(if arg.boxed() { string(vm.to_primitive_default(p, arg, line, "string")?.display()) } else { arg.clone() }) }
                 return vm.string_method(base.text, name, parts, line)?
             }
-            if name == "replace" && args.len() == 2 && (args[1].callable() || (args[1].kind == Kind.Builtin && !host_object(args[1].text))) {
-                return vm.replace_callback(p, base, args[0], args[1], line)?
-            }
-            if name == "replaceAll" && args.len() == 2 && (args[1].callable() || (args[1].kind == Kind.Builtin && !host_object(args[1].text))) {
-                return vm.replace_all_callback(p, base, args[0], args[1], line)?
+            if name is "replace" | "replaceAll" {
+                // A custom @@replace gets the original arguments above.
+                // Otherwise coerce search before replacement, even on a miss.
+                let search = offline_arg(args, 0)
+                let replacement = offline_arg(args, 1)
+                let needle = if search.kind == Kind.String { search } else { string(vm.regexp_text(p, search, line)?) }
+                if replacement.callable() || (replacement.kind == Kind.Builtin && !host_object(replacement.text)) {
+                    if name == "replace" { return vm.replace_callback(p, base, needle, replacement, line)? }
+                    return vm.replace_all_callback(p, base, needle, replacement, line)?
+                }
+                let text = if replacement.kind == Kind.String { replacement } else { string(vm.regexp_text(p, replacement, line)?) }
+                return vm.string_method(base.text, name, [needle, text], line)?
             }
             if name == "slice" && args.len() <= 2 &&
                 (for arg in args { if arg.kind == Kind.Object { break true } } else { false }) {
@@ -342,7 +374,10 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
                     return item.element()
                 },
                 "includes" => {
-                    if args.len() != 1 { return vm.index_array_like(p, base, name, args, line)? }
+                    if args.len() != 1 || vm.heap[base.index].prototype != std.u64.MAX ||
+                        !vm.heap[vm.object_proto.index].properties.is_empty() {
+                        return vm.index_array_like(p, base, name, args, line)?
+                    }
                     vm.charge(1, line)?
                     for item in vm.heap[base.index].items {
                         if vm.steps == 0 { fail Issue { line, message: "Collection search limit exceeded" } }
@@ -351,12 +386,12 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
                     }
                     return boolean(false)
                 },
-                "splice" | "fill" | "at" | "concat" | "indexOf" | "lastIndexOf" => return vm.array_api(base, name, args, line)?,
+                "concat" => return vm.array_api(base, name, args, line)?,
                 "join" => return vm.join_js(p, base, args, line)?,
                 "sort" => return vm.sort_array(p, base, args, line)?,
                 "toString" | "toLocaleString" => return vm.join_js(p, base, [], line)?,
                 "keys" | "values" | "entries" => return vm.collection_method(base, name, args, line)?,
-                "slice" | "flat" | "toReversed" | "toSorted" | "toSpliced" | "with" | "copyWithin" => return vm.array_proto_call(p, base, name, args, line)?,
+                "indexOf" | "lastIndexOf" | "at" | "splice" | "fill" | "slice" | "flat" | "toReversed" | "toSorted" | "toSpliced" | "with" | "copyWithin" => return vm.array_proto_call(p, base, name, args, line)?,
                 "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf" => return vm.call(p, builtin("Object.$name"), args, line, false, base)?,
                 "valueOf" => return base.clone(),
                 "constructor" => return vm.call(p, builtin("Array"), args, line)?,

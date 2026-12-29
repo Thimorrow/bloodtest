@@ -1,0 +1,87 @@
+namespace bloodjs
+
+// Only postpone modules reachable exclusively through deferred edges.
+// A normal import anywhere in the eager graph takes precedence.
+fn Machine.prepare_deferred(mut vm: Machine, p: Program, scopes: Vec<u64>) fails { Issue } {
+    if vm.testing || !p.commonjs.es_modules.is_empty() { fail Issue { line: 0, message: "Unsupported deferred imports in this module mode" } }
+    vm.charge(scopes.len() * 48, 0)?
+    let seen = Vec.filled<bool>(scopes.len(), false)
+    let stack: Vec<u64> = []
+    for m in p.modules {
+        for imp in m.imports {
+            if imp.deferred {
+                if imp.index >= p.modules.len() { fail Issue { line: 0, message: "Unsupported deferred host module" } }
+                stack.push(imp.index)
+            }
+        }
+    }
+    // First mark each deferred dependency tree. Preserve unrelated roots
+    // inserted by the loader even if no user source imports them explicitly.
+    while !stack.is_empty() {
+        let i = stack.pop() ?? break
+        if seen[i] { continue }
+        seen[i] = true
+        for imp in p.modules[i].imports {
+            vm.tick(0)?
+            if imp.index < scopes.len() { stack.push(imp.index) }
+        }
+    }
+    for i in 0..scopes.len() {
+        if i + 1 == scopes.len() || !seen[i] { stack.push(i) }
+    }
+    let eager = Vec.filled<bool>(scopes.len(), false)
+    while !stack.is_empty() {
+        let i = stack.pop() ?? break
+        if eager[i] { continue }
+        eager[i] = true
+        for imp in p.modules[i].imports {
+            vm.tick(0)?
+            if !imp.deferred && imp.index < scopes.len() { stack.push(imp.index) }
+        }
+    }
+    for i in 0..scopes.len() {
+        if !eager[i] {
+            let m = p.modules[i]
+            if module_suspends(p.nodes, m.body) { fail Issue { line: 0, message: "Unsupported asynchronous deferred module" } }
+            vm.charge(m.path.len() + 64, 0)?
+            vm.deferred_paths.insert(m.path.clone(), i)
+        }
+        vm.deferred_scopes.push(if eager[i] { 0u64 } else { scopes[i] })
+    }
+}
+
+// Reuse the scopes and live bindings created at link time. A thrown
+// evaluation is cached just like a dynamic import failure.
+fn Machine.evaluate_linked(mut vm: Machine, p: Program, i: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.dyn_active != 0 {
+        let (root, previous) = vm.enter_program(0, line)?
+        defer vm.exit_program(0, previous, move root)
+        return vm.evaluate_linked(root, i, line)?
+    }
+    let scope = vm.deferred_scopes[i]
+    if scope == 0 { return }
+    let m = p.modules[i]
+    if vm.dyn_errors.get_cloned(m.path) is .Some(reason) {
+        fail Issue { line, thrown: true, message: vm.render(reason), value: .Some(reason) }
+    }
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    if vm.dyn_loading.contains(m.path) { fail vm.node_error(line, "", "Module is already evaluating")? }
+    vm.depth += 1
+    let _ = vm.dyn_loading.insert(m.path.clone())
+    defer { vm.depth -= 1; let _ = vm.dyn_loading.remove(m.path.clone()) }
+    try {
+        for imp in m.imports {
+            vm.tick(line)?
+            if !imp.deferred && imp.index < p.modules.len() && !vm.dyn_loading.contains(p.modules[imp.index].path) {
+                vm.evaluate_linked(p, imp.index, line)?
+            }
+        }
+        vm.evaluate_module(p, i, scope)?
+        vm.deferred_scopes[i] = 0
+    } catch {
+        issue => {
+            if issue.thrown { vm.dyn_errors.insert(m.path.clone(), issue.value.clone() ?? string(issue.message)) }
+            fail issue
+        },
+    }
+}

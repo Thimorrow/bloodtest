@@ -3,7 +3,7 @@ namespace bloodjs
 // The prototype itself has no matcher or cursor. Descriptors expose the
 // original getter function, while normal reads call it with the receiver.
 fn Machine.make_regexp_prototype(mut vm: Machine) -> Value fails { Issue } {
-    let data = Record {}
+    let data = Record { prototype: vm.object_proto.index, keys: [vm.object_proto.clone()] }
     for key in ["constructor", "exec", "dotAll", "flags", "global", "hasIndices", "ignoreCase", "multiline",
                 "source", "sticky", "unicode", "unicodeSets", "toString", "test"] {
         let getter = !(key is "constructor" | "exec" | "test" | "toString")
@@ -26,11 +26,24 @@ fn Machine.make_regexp_prototype(mut vm: Machine) -> Value fails { Issue } {
     proto
 }
 
-// lastIndex lives in the existing mutable cursor slot, never on the
-// shared prototype. Reflect its current value without duplicating state.
-fn Machine.regexp_cursor_descriptor(mut vm: Machine, re: Value, line: u64) -> Value fails { Issue } {
-    let cursor = vm.heap[re.index].items[0].clone()
-    vm.property_descriptor(Property { name: "lastIndex", value: cursor, enumerable: false, configurable: false }, line)?
+// lastIndex is the first own property and cannot be deleted or reconfigured.
+// Ordinary descriptor operations and matcher writes share this slot.
+fn Machine.regexp_record(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let cursor = Property { name: "lastIndex", value: number(0.0), enumerable: false, configurable: false }
+    vm.record(Kind.Pattern, Record { prototype: vm.regexp_proto.index, properties: [cursor] }, line)?
+}
+
+fn Machine.regexp_update(mut vm: Machine, re: Value, next: f64, line: u64) fails { Issue } {
+    if !vm.heap[re.index].properties[0].writable { fail vm.node_error(line, "", "Cannot assign to read only property 'lastIndex'")? }
+    vm.heap[re.index].properties[0].value = number(next)
+}
+
+fn Machine.regexp_length(mut vm: Machine, p: Program, value: Value, line: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let primitive = if value.object_like() && value.kind != Kind.Date {
+        vm.to_primitive_default(p, value, line, "number")?
+    } else { value.clone() }
+    let n = vm.numeric_unary(p, "+", primitive, line)?.number
+    if n > 0.0 { std.num.min(n.trunc(), 9007199254740991.0) } else { 0.0 }
 }
 
 fn Machine.regexp_function_member(vm: Machine, method: Value, key: str) -> Value {
@@ -52,7 +65,7 @@ fn Machine.regexp_function_member(vm: Machine, method: Value, key: str) -> Value
 
 // The generic operations read ordinary properties even on non-regex
 // receivers. Missing names on a boxed collection contribute undefined.
-priv fn Machine.regexp_read(mut vm: Machine, p: Program, receiver: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.regexp_read(mut vm: Machine, p: Program, receiver: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if receiver.kind == Kind.Array && vm.heap[receiver.index].property(key).is_none() { return Value {} }
     if receiver.kind is .Date | .Set | .Map | .Error { return Value {} }
     vm.read_member(p, receiver, key, line)?
@@ -168,27 +181,217 @@ fn Machine.regexp_call(mut vm: Machine, p: Program, target: Value, receiver: Val
     if name == "RegExp.exec" && receiver.kind != Kind.Pattern {
         fail vm.node_error(line, "", "Invalid RegExp.prototype.exec receiver")?
     }
-    let subject = if input.kind == Kind.String { input } else { string(vm.implicit_text(p, input, line)?) }
-    // RegExpExec calls a custom exec after coercing the subject. Keep
-    // the native fast path when only a boolean is observable.
+    let subject = if input.kind == Kind.String { input } else { string(vm.regexp_text(p, input, line)?) }
+    if name == "RegExp.exec" { return vm.regexp_builtin_exec(p, receiver, subject, line)? }
     if name == "RegExp.test" {
-        let exec = vm.regexp_read(p, receiver, "exec", line)?
-        if exec.callable() || (exec.kind == Kind.Builtin && exec.text != "RegExp.exec") {
-            let result = vm.call(p, exec, [subject], line, false, receiver)?
-            if result.kind == Kind.Null { return boolean(false) }
-            if !result.object_like() { fail vm.node_error(line, "", "RegExp exec must return an object or null")? }
-            return boolean(true)
+        let result = vm.regexp_exec(p, receiver, subject, line, true)?
+        return boolean(result.kind != Kind.Null)
+    }
+    if name == "RegExp.symbol.search" { return vm.regexp_search(p, receiver, subject, line)? }
+    if name == "RegExp.symbol.match" { return vm.regexp_match(p, receiver, subject, line)? }
+    if name == "RegExp.symbol.replace" { return vm.regexp_replace(p, receiver, subject, offline_arg(args, 1), line)? }
+    if name is "RegExp.symbol.split" | "RegExp.symbol.matchAll" {
+        return vm.regexp_species_operation(p, receiver, subject, name == "RegExp.symbol.split", offline_arg(args, 1), line)?
+    }
+    fail Issue { line, message: "Unsupported RegExp method '$name'" }
+}
+
+// Capture ToLength before searching. A conversion hook can itself change
+// lastIndex, and even non-stateful expressions must observe the conversion.
+priv fn Machine.regexp_builtin_exec(mut vm: Machine, p: Program, re: Value, subject: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = vm.heap[re.index].properties[0].value.clone()
+    let cursor = vm.regexp_length(p, value, line)?
+    vm.match_text(subject.text, re, "exec", line, .Some(cursor))?
+}
+
+fn Machine.regexp_exec(mut vm: Machine, p: Program, re: Value, subject: Value, line: u64, test_only: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let exec = vm.regexp_read(p, re, "exec", line)?
+    if exec.host_callable() && !(exec.kind == Kind.Builtin && exec.text == "RegExp.exec") {
+        let result = vm.call(p, exec, [subject.clone()], line, false, re)?
+        if result.kind != Kind.Null && !result.object_like() { fail vm.node_error(line, "", "RegExp exec must return an object or null")? }
+        return result
+    }
+    if re.kind != Kind.Pattern { fail vm.node_error(line, "", "Invalid RegExp method receiver")? }
+    if test_only && vm.heap[re.index].properties[0].value.kind == Kind.Number {
+        let found = vm.method(p, re, "test", [subject.clone()], line)?
+        return if found.truth() { found } else { Value { kind: Kind.Null } }
+    }
+    vm.regexp_builtin_exec(p, re, subject, line)?
+}
+
+fn Machine.regexp_set(mut vm: Machine, p: Program, re: Value, value: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.proxy_operation(p, "set", re, "lastIndex", value, re, line)?.truth() {
+        fail vm.node_error(line, "", "Cannot assign to read only property 'lastIndex'")?
+    }
+}
+
+priv fn Machine.regexp_search(mut vm: Machine, p: Program, re: Value, subject: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let previous = vm.regexp_read(p, re, "lastIndex", line)?
+    if !previous.same(number(0.0), true) { vm.regexp_set(p, re, number(0.0), line)? }
+    let result = vm.regexp_exec(p, re, subject, line)?
+    let current = vm.regexp_read(p, re, "lastIndex", line)?
+    if !current.same(previous, true) { vm.regexp_set(p, re, previous, line)? }
+    if result.kind == Kind.Null { return number(-1.0) }
+    vm.read_member(p, result, "index", line)?
+}
+
+fn Machine.regexp_advance(mut vm: Machine, p: Program, re: Value, text: str, unicode: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = vm.regexp_read(p, re, "lastIndex", line)?
+    let index = vm.regexp_length(p, value, line)?
+    let pair = unicode && vm.code_at(text, [number(index)], true, line)?.number > 65535.0
+    vm.regexp_set(p, re, number(index + if pair { 2.0 } else { 1.0 }), line)?
+}
+
+priv fn Machine.regexp_match(mut vm: Machine, p: Program, re: Value, subject: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let raw = vm.regexp_read(p, re, "flags", line)?
+    let flags = vm.regexp_text(p, raw, line)?
+    if !flags.contains("g") { return vm.regexp_exec(p, re, subject, line)? }
+    let unicode = flags.contains("u") || flags.contains("v")
+    if vm.regexp_native_scan(re, flags, line)? { return vm.match_text(subject.text, re, "match", line)? }
+    vm.regexp_set(p, re, number(0.0), line)?
+    let data = Record {}
+    loop {
+        vm.tick(line)?
+        let result = vm.regexp_exec(p, re, subject, line)?
+        if result.kind == Kind.Null { break }
+        let first = vm.read_member(p, result, "0", line)?
+        let matched = vm.regexp_text(p, first, line)?
+        if matched.is_empty() { vm.regexp_advance(p, re, subject.text, unicode, line)? }
+        if data.items.len() >= vm.bytes / 64 { fail Issue { line, message: "BloodJS allocation limit exceeded" } }
+        data.items.push(string(matched))
+    }
+    if data.items.is_empty() { return Value { kind: Kind.Null } }
+    vm.record(Kind.Array, move data, line)?
+}
+
+fn Machine.regexp_text(mut vm: Machine, p: Program, value: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind is .Object | .Proxy {
+        let primitive = vm.to_primitive_default(p, value, line, "string")?
+        return vm.implicit_text(p, primitive, line)?
+    }
+    vm.implicit_text(p, value, line)?
+}
+
+// A single compiled scan is equivalent only when no exec getter or user
+// callback can observe intermediate matches and flag semantics agree.
+fn Machine.regexp_native_scan(vm: Machine, re: Value, flags: str, line: u64) -> bool fails { Issue } {
+    if re.kind != Kind.Pattern || re.flags.global != flags.contains("g") ||
+        re.flags.unicode != (flags.contains("u") || flags.contains("v")) { return false }
+    let .Some(at) = vm.lookup_property(re.index, "exec", line)? else { return false }
+    let prop = vm.heap[at.0].properties[at.1]
+    !prop.accessor && prop.value.kind == Kind.Builtin && prop.value.text == "RegExp.exec"
+}
+
+// Both operations construct a separate matcher before reading the split
+// limit or the original lastIndex. A species may return any object.
+priv fn Machine.regexp_species_operation(mut vm: Machine, p: Program, re: Value, subject: Value, split: bool, bound: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let ctor = vm.regexp_read(p, re, "constructor", line)?
+    let species = Value {}
+    if ctor.kind != Kind.Undefined {
+        if !ctor.object_like() { fail vm.node_error(line, "", "Expected a constructor object")? }
+        species = vm.read_member(p, ctor, byte_species_key(line)?, line)?
+        if !species.nullish() && !vm.is_constructor(p, species, line)? {
+            fail vm.node_error(line, "", "RegExp species is not a constructor")?
         }
     }
-    if receiver.kind != Kind.Pattern { fail vm.node_error(line, "", "Invalid RegExp method receiver")? }
-    if name.starts_with("RegExp.symbol.") {
-        let op = name["RegExp.symbol.".len()..name.len()].clone()
-        if op is "match" | "matchAll" | "search" { return vm.match_text(subject.text, receiver, op, line)? }
-        let second = if args.len() > 1 { args[1].clone() } else { Value {} }
-        if op == "replace" && !second.callable() && second.kind != Kind.String {
-            second = string(vm.implicit_text(p, second, line)?)
+    let raw = vm.regexp_read(p, re, "flags", line)?
+    let flags = vm.regexp_text(p, raw, line)?
+    if split && !flags.contains("y") { flags.push("y") }
+    let intrinsic = species.nullish() || (species.kind == Kind.Builtin && species.text == "RegExp")
+    let matcher = if intrinsic {
+        let symbol = protocol_symbol("match") ?? fail Issue { line, message: "Missing match symbol" }
+        let marker = vm.regexp_read(p, re, symbol.property_key(line)?, line)?
+        let pattern = if re.kind == Kind.Pattern { re.clone() } else {
+            let source = if marker.truth() { vm.regexp_read(p, re, "source", line)? } else { re.clone() }
+            if source.kind == Kind.Undefined { source } else { string(vm.regexp_text(p, source, line)?) }
         }
-        return vm.method(p, subject, op, [receiver.clone(), second], line)?
+        vm.new_pattern([pattern, string(flags)], true, line)?
+    } else { vm.construct_value(p, species, [re.clone(), string(flags)], line)? }
+    let unicode = flags.contains("u") || flags.contains("v")
+    if split {
+        let limit = if bound.kind == Kind.Undefined { 4294967295u64 } else { js_bits(vm.numeric_unary(p, "+", bound, line)?.number) }
+        if intrinsic && vm.regexp_native_scan(matcher, flags, line)? {
+            return vm.string_extra(subject.text, "split", [matcher, number(limit.to_f64())], line)?
+        }
+        return vm.regexp_split(p, matcher, subject, unicode, limit, line)?
     }
-    vm.method(p, receiver, name["RegExp.".len()..name.len()].clone(), [subject], line)?
+    let previous = vm.regexp_read(p, re, "lastIndex", line)?
+    let cursor = vm.regexp_length(p, previous, line)?
+    vm.regexp_set(p, matcher, number(cursor), line)?
+    if intrinsic && vm.regexp_native_scan(matcher, flags, line)? {
+        return vm.match_text(subject.text, matcher, "matchAll", line)?
+    }
+    vm.charge(subject.text.len(), line)?
+    // Keep an observable matcher live so each next() performs its own Get(exec).
+    let state = Record { items: [matcher, subject.clone(), boolean(flags.contains("g")), boolean(unicode)] }
+    let iterator = vm.record(Kind.Iterator, move state, line)?
+    iterator.text = "matchAll"
+    iterator.scope = LIVE_REGEXP_ITERATOR
+    iterator
+}
+
+const LIVE_REGEXP_ITERATOR: u64 = 4
+
+fn Machine.regexp_next(mut vm: Machine, p: Program, iterator: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.tick(line)?
+    let state = vm.heap[iterator.index].items
+    if state.is_empty() { return .None }
+    let re = state[0].clone()
+    let subject = state[1].clone()
+    let global = state[2].truth()
+    let unicode = state[3].truth()
+    let result = vm.regexp_exec(p, re, subject, line)?
+    if !global || result.kind == Kind.Null { vm.heap[iterator.index].items.clear() }
+    if result.kind == Kind.Null { return .None }
+    if global {
+        let first = vm.read_member(p, result, "0", line)?
+        if vm.regexp_text(p, first, line)?.is_empty() { vm.regexp_advance(p, re, subject.text, unicode, line)? }
+    }
+    .Some(result)
+}
+
+priv fn Machine.regexp_split(mut vm: Machine, p: Program, re: Value, subject: Value, unicode: bool, limit: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let size = utf16_len(subject.text)
+    let items: Vec<Value> = []
+    let previous = 0u64
+    let at = 0u64
+    if limit == 0 || (size == 0 && vm.regexp_exec(p, re, subject, line)?.kind != Kind.Null) {
+        return vm.record(Kind.Array, Record {}, line)?
+    }
+    while at < size {
+        vm.tick(line)?
+        vm.regexp_set(p, re, number(at.to_f64()), line)?
+        let result = vm.regexp_exec(p, re, subject, line)?
+        let end = previous
+        if result.kind != Kind.Null {
+            let value = vm.regexp_read(p, re, "lastIndex", line)?
+            end = std.num.min(size, vm.regexp_length(p, value, line)?.to_u64())
+        }
+        if end == previous {
+            let pair = unicode && vm.code_at(subject.text, [number(at.to_f64())], true, line)?.number > 65535.0
+            at += if pair { 2u64 } else { 1u64 }
+            continue
+        }
+        let part = vm.slice_utf16_range_cached(subject.text, previous, at, line)?
+        vm.charge(part.len() + 64, line)?
+        items.push(string(part))
+        if items.len() == limit { break }
+        let length = vm.read_member(p, result, "length", line)?
+        let count = vm.regexp_length(p, length, line)?.to_u64()
+        for i in 1..count {
+            vm.tick(line)?
+            vm.charge(64, line)?
+            items.push(vm.read_member(p, result, "$i", line)?)
+            if items.len() == limit { break }
+        }
+        if items.len() == limit { break }
+        previous = end
+        at = end
+    }
+    if items.len() < limit {
+        let tail = vm.slice_utf16_range_cached(subject.text, previous, size, line)?
+        vm.charge(tail.len(), line)?
+        items.push(string(tail))
+    }
+    vm.record(Kind.Array, Record { items }, line)?
 }

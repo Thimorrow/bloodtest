@@ -5,13 +5,15 @@ namespace bloodjs
 fn Machine.enter(mut vm: Machine, parent: u64, line: u64) -> u64 fails { Issue } {
     let prog = if parent != std.u64.MAX { vm.scopes[parent].prog } else { 0 }
     let strict = if parent != std.u64.MAX { vm.scopes[parent].strict } else { false }
+    let with_scope = if parent != std.u64.MAX { vm.scopes[parent].with_scope } else { std.u64.MAX }
+    let sloppy_script = parent != std.u64.MAX && vm.scopes[parent].sloppy_script
     if vm.gc_scope_slot() is .Some(scope) {
-        vm.scopes[scope] = Scope { parent, prog, strict, born: vm.gc.epoch }
+        vm.scopes[scope] = Scope { parent, prog, strict, with_scope, sloppy_script, born: vm.gc.epoch }
         return scope
     }
     vm.charge(96, line)?
     let scope = vm.scopes.len()
-    vm.scopes.push(Scope { parent, prog, strict, born: vm.gc.epoch })
+    vm.scopes.push(Scope { parent, prog, strict, with_scope, sloppy_script, born: vm.gc.epoch })
     scope
 }
 
@@ -243,6 +245,10 @@ priv fn Machine.read_slot(vm: Machine, i: u64, name: str, line: u64) -> Value fa
 
 fn Machine.store(mut vm: Machine, scope: u64, name: str, value: Value, line: u64) fails { Issue } {
     let i = vm.find_slot(scope, name)
+    // Sloppy assignments cannot replace the three fixed global properties.
+    // A shadowing lexical or function-local binding still uses its own slot.
+    if vm.scopes[scope].sloppy_script && !vm.scopes[scope].strict && fixed_global(name) &&
+        i != std.u64.MAX && i == vm.local_slot(0, name) { return }
     if (i == std.u64.MAX || i == vm.local_slot(0, name)) && vm.global_owner(name) is .Some(index) {
         if index < vm.prior_heap { vm.escaped = true }
         vm.heap[index].set_field(name, value.clone())
@@ -294,7 +300,7 @@ fn Machine.run_statements(mut vm: Machine, p: Program, body: Node, scope: u64) -
     .None
 }
 
-fn Machine.declare_block(mut vm: Machine, p: Program, id: u64, scope: u64) fails { Issue } {
+fn Machine.declare_block(mut vm: Machine, p: Program, id: u64, scope: u64, script: bool = false) fails { Issue } {
     for i in p.nodes[id].children {
         let n = p.nodes[i]
         if n.op == "unpack" { vm.reserve_bindings(p, n.children[0], scope, false)? }
@@ -303,7 +309,16 @@ fn Machine.declare_block(mut vm: Machine, p: Program, id: u64, scope: u64) fails
             // A var binding is already writable and undefined on entry.
             let v = if n.op is "fn" | "generator_decl" { vm.function_value(i, scope) }
                 else if n.op == "var" { Value {} } else { Value { kind: Kind.Pending } }
-            vm.append_local(scope, n.text, Slot { value: v, writable: n.op != "const" })?
+            // A classic script's var declarations share storage with the
+            // object environment seen by with (globalThis). Lexicals do not.
+            if script && n.op == "var" {
+                if vm.local_slot(0, n.text) == std.u64.MAX && vm.global_owner(n.text).is_none() {
+                    vm.define_global(n.text, v, n.line)?
+                    if vm.heap[vm.global_root].property(n.text) is .Some(at) {
+                        vm.heap[vm.global_root].properties[at].configurable = false
+                    }
+                }
+            } else { vm.append_local(scope, n.text, Slot { value: v, writable: n.op != "const" })? }
         }
     }
 }
@@ -479,6 +494,7 @@ priv fn Machine.execute_unpack(mut vm: Machine, p: Program, n: Node, scope: u64,
 }
 
 priv fn Machine.execute_other(mut vm: Machine, p: Program, id: u64, n: Node, scope: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if n.op == "with" { return vm.execute_with(p, n, scope)? }
     if n.op == "fn" && n.annex { vm.copy_annex(p, scope, n.text, line)?; return .None }
     if n.op is "noop" | "fn" | "generator_decl" { return .None }
     if n.op == "for_list" { return vm.block(p, id, scope)? }
@@ -551,7 +567,7 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
             // A discarded assignment to a lexical name needs neither a reference
             // nor a second expression frame around the RHS. Keep the step charge.
             let expr = p.nodes[n.children[0]]
-            if expr.form == Form.Assign && expr.text == "=" && p.nodes[expr.children[0]].form == Form.Name &&
+            if vm.scopes[scope].with_scope == std.u64.MAX && expr.form == Form.Assign && expr.text == "=" && p.nodes[expr.children[0]].form == Form.Name &&
                 (!vm.node_vm.active || vm.vm_local(scope, p.nodes[expr.children[0]].text)) {
                 vm.tick(expr.line)?
                 let value = vm.eval_node(p, expr.children[1], scope, .Ordinary, p.nodes[expr.children[0]].text)?
@@ -679,19 +695,27 @@ fn Machine.visit(mut vm: Machine, line: u64) fails { Issue } {
 }
 
 @inline(always)
+priv fn Machine.lexical_name(mut vm: Machine, p: Program, scope: u64, id: u64, name: str, line: u64, operand: Operand) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.node_vm.active && vm.vm_name(p, scope, id, name, line)? is .Some(value) { return value }
+    if vm.global_accessor(name) is .Some(getter) && vm.find_slot(scope, name) == vm.local_slot(0, name) {
+        if getter.kind == Kind.Undefined { return Value {} }
+        let root = Value { kind: Kind.Object, index: vm.global_root, text: "globalThis" }
+        return vm.call(p, getter, [], line, false, root)?
+    }
+    return vm.read_name(scope, id, name, line, operand)?
+}
+
+@inline(always)
 fn Machine.eval_node(mut vm: Machine, p: Program, id: u64, scope: u64, operand: Operand = .Ordinary, inferred: str = "") -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let n = p.nodes[id]
     let line = n.line
     vm.visit(line)?
     match n.form {
         .Name => {
-            if vm.node_vm.active && vm.vm_name(p, scope, id, n.text, line)? is .Some(value) { return value }
-            if vm.global_accessor(n.text) is .Some(getter) && vm.find_slot(scope, n.text) == vm.local_slot(0, n.text) {
-                if getter.kind == Kind.Undefined { return Value {} }
-                let root = Value { kind: Kind.Object, index: vm.global_root, text: "globalThis" }
-                return vm.call(p, getter, [], line, false, root)?
+            if vm.scopes[scope].with_scope != std.u64.MAX && vm.with_receiver(p, scope, n.text, line)? is .Some(base) {
+                return vm.with_read(p, base, n.text, scope, line)?
             }
-            return vm.read_name(scope, id, n.text, line, operand)?
+            return vm.lexical_name(p, scope, id, n.text, line, operand)?
         },
         .String => return string(n.text),
         .Number => return number(n.numeric),
@@ -959,7 +983,7 @@ priv fn Machine.await_expression(mut vm: Machine, p: Program, n: Node, scope: u6
     vm.bun_wait(p, vm.resolve_input(p, value, line)?, line)?
 }
 
-priv fn Machine.call_expression(mut vm: Machine, p: Program, n: Node, id: u64, scope: u64, left: Value, operand: Operand, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.call_expression(mut vm: Machine, p: Program, n: Node, id: u64, scope: u64, left: Value, operand: Operand, line: u64, receiver: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if n.op == "call" && left.kind == Kind.Builtin && left.text == "offline.require" {
         if n.children.len() == 2 && p.nodes[n.children[1]].form == Form.String {
             let spec = p.nodes[n.children[1]].text
@@ -988,7 +1012,7 @@ priv fn Machine.call_expression(mut vm: Machine, p: Program, n: Node, id: u64, s
     }
     if left.kind == Kind.Builtin && left.text == "Array" { return vm.new_array(args, operand == Operand.Chained, line)? }
     if p.calls_eval(n, left) { return vm.direct_eval(p, id, args, scope, line)? }
-    return vm.call(p, left, args, line)?
+    return vm.call(p, left, args, line, false, receiver)?
 }
 
 fn Node.skip_delete(n: Node, base: Value) -> bool {
@@ -1000,7 +1024,7 @@ fn Machine.delete_member(mut vm: Machine, p: Program, member: Node, base: Value,
     // not coerce it to a property name on a nullish receiver.
     if base.nullish() { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
     let name = if member.op == "index" { vm.to_property_key(p, key, line)? } else { member.text.clone() }
-    let strict = true
+    let strict = !vm.scopes[scope].sloppy_script || vm.scopes[scope].strict
     if (base.kind is .Builtin | .Error) || base.typed_array() {
         let prog = vm.scopes[scope].prog
         let node = member.children[0]
@@ -1030,22 +1054,38 @@ priv fn Machine.unary_expression(mut vm: Machine, p: Program, n: Node, scope: u6
             let _ = vm.eval_node(p, n.children[0], scope)?
             return boolean(true)
         }
-        if vm.node_vm.active && p.nodes[n.children[0]].op == "id" {
-            return vm.vm_delete(p, scope, p.nodes[n.children[0]].text, line)?
+        if p.nodes[n.children[0]].op == "id" {
+            let name = p.nodes[n.children[0]].text
+            if vm.with_receiver(p, scope, name, line)? is .Some(base) {
+                return vm.proxy_operation(p, "deleteProperty", base, name, Value {}, base, line)?
+            }
+            if vm.node_vm.active { return vm.vm_delete(p, scope, name, line)? }
+            let slot = vm.find_slot(scope, name)
+            if slot != std.u64.MAX && slot != vm.local_slot(0, name) { return boolean(false) }
+            return boolean(vm.delete_global(name, line)?)
         }
         let target = vm.reference(p, n.children[0], scope)?
         if vm.node_vm.active && target.receiver.is_none() { return vm.vm_delete(p, scope, target.name, line)? }
         return vm.delete_ref(p, target, line)?
     }
     if n.text == "await" { return vm.await_expression(p, n, scope, line)? }
+    let receiver: Option<Value> = .None
     if n.text == "typeof" {
         let arg = p.nodes[n.children[0]]
-        if vm.node_vm.active && arg.op == "id" && vm.vm_unbound(p, scope, arg.text, line)? is .Some(unbound) {
+        if arg.form == Form.Name { receiver = vm.with_receiver(p, scope, arg.text, line)? }
+        if receiver.is_none() && vm.node_vm.active && arg.op == "id" && vm.vm_unbound(p, scope, arg.text, line)? is .Some(unbound) {
             if unbound { return string("undefined") }
-        } else if arg.op == "id" && !bigint_literal(arg.text) && vm.find_slot(scope, arg.text) == std.u64.MAX && vm.stubbed.property(arg.text).is_none() && vm.global_owner(arg.text).is_none() &&
+        } else if receiver.is_none() && arg.op == "id" && !bigint_literal(arg.text) && vm.find_slot(scope, arg.text) == std.u64.MAX && vm.stubbed.property(arg.text).is_none() && vm.global_owner(arg.text).is_none() &&
             !host_timer(arg.text) { return string("undefined") }
     }
-    let left = vm.eval_node(p, n.children[0], scope)?
+    let left = if receiver is .Some(base) {
+        vm.visit(line)?
+        vm.with_read(p, base, p.nodes[n.children[0]].text, scope, line)?
+    } else if n.text == "typeof" && p.nodes[n.children[0]].form == Form.Name {
+        let arg = p.nodes[n.children[0]]
+        vm.visit(arg.line)?
+        vm.lexical_name(p, scope, n.children[0], arg.text, arg.line, .Ordinary)?
+    } else { vm.eval_node(p, n.children[0], scope)? }
     if left.kind == Kind.Short { return left }
     if n.text == "void" { return Value {} }
     if n.text == "typeof" {
@@ -1079,7 +1119,7 @@ priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, 
     if n.op == "class" { return vm.make_class(p, n, scope, inferred)? }
     if n.op == "json" { return vm.json_export(p, if n.label == 0 { id } else { n.label - 1 }, line)? }
     if n.op == "pattern" {
-        let re = vm.record(Kind.Pattern, Record { prototype: vm.regexp_proto.index, items: [number(0.0)] }, line)?
+        let re = vm.regexp_record(line)?
         re.text = n.text.clone()
         re.flags = n.flags
         return re
@@ -1185,6 +1225,16 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
         .Method => return vm.method_expression(p, n, scope)?,
         .Fields => return vm.fields_expression(p, n, scope, line)?,
         .Call | .Construct => {
+            let callee = p.nodes[n.children[0]]
+            if callee.form == Form.Name && vm.scopes[scope].with_scope != std.u64.MAX {
+                vm.visit(callee.line)?
+                let receiver = vm.with_receiver(p, scope, callee.text, callee.line)?
+                let left = if receiver is .Some(base) {
+                    vm.with_read(p, base, callee.text, scope, callee.line)?
+                } else { vm.lexical_name(p, scope, n.children[0], callee.text, callee.line, .Callee)? }
+                if n.optional && left.nullish() { return Value { kind: Kind.Short } }
+                return vm.call_expression(p, n, id, scope, left, operand, line, receiver ?? Value {})?
+            }
             let left = vm.eval_node(p, n.children[0], scope, Operand.Callee)?
             if left.kind == Kind.Short || (n.optional && left.nullish()) { return Value { kind: Kind.Short } }
             return vm.call_expression(p, n, id, scope, left, operand, line)?
@@ -1294,6 +1344,8 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     if target.text == "SuppressedError" { return vm.new_suppressed_error(p, args, line)? }
     if target.text == "AggregateError" { return vm.new_aggregate_error(p, args, line)? }
     if target.text == "Intl.DateTimeFormat" { return vm.new_date_formatter(p, args, line)? }
+    if target.text == "Intl.DisplayNames" { return vm.new_display_names(p, args, line)? }
+    if target.text == "Intl.DurationFormat" { return vm.new_duration_format(p, args, line)? }
     if target.text is "Intl.RelativeTimeFormat" | "Intl.ListFormat" | "Intl.PluralRules" { return vm.new_intl_extra(p, target.text, args, line)? }
     if target.text.starts_with("Temporal.") { return vm.temporal_construct(p, target.text, args, line)? }
     if target.text == "Intl.Locale" { return vm.new_intl_locale(p, args, line)? }
@@ -1364,7 +1416,8 @@ priv fn Machine.super_call(mut vm: Machine, p: Program, left: Value, args: Vec<V
     let slot = vm.find_slot(scope, "this")
     if slot == std.u64.MAX || vm.locals[slot].slot.value.kind != Kind.Pending { fail Issue { line, message: "Invalid super call" } }
     let parameters = vm.locals[slot].slot.value.scope
-    let value = vm.initialize(p, left, receiver, args, line)?
+    let actual = vm.read(scope, "*new.target*", line)?
+    let value = vm.initialize(p, left, receiver, args, line, actual)?
     vm.locals[slot].slot.value = value.clone()
     let owner = vm.read(scope, "*class*", line)?
     vm.instance_fields(p, owner, value, line)?
@@ -1597,7 +1650,10 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
             let value = if operand == Operand.Construct { target.clone() } else { Value {} }
             vm.append_local(scope, "*new.target*", Slot { value })?
         }
-        let this_value = if vm.node_vm.active { vm.vm_this(scope, receiver) } else { vm.dynamic_receiver(scope, receiver) }
+        let this_value = if vm.node_vm.active { vm.vm_this(scope, receiver) }
+            else if receiver.nullish() && vm.scopes[scope].sloppy_script && !vm.scopes[scope].strict {
+                vm.global_object()
+            } else { vm.dynamic_receiver(scope, receiver) }
         vm.append_local(scope, "this", Slot { value: this_value })?
     }
     if f.uses_arguments && f.owns_this() {
@@ -1799,6 +1855,7 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
         let is_script = p.modules.len() == 1 && p.commonjs.bodies.is_empty() && m.imports.is_empty() && m.exports.is_empty() &&
             (m.path == "<eval>" || (m.path.ends_with(".js") && js_package_type(m.path)? != "module"))
         if is_script {
+            vm.scopes[local].sloppy_script = !vm.testing && !strict_directive(p.nodes, m.body)
             vm.define(local, "this", Slot { value: Value { kind: Kind.Object, index: vm.global_root, text: "globalThis" } })?
         }
         // Relative imports use the defining module, even if a caller has
@@ -1814,7 +1871,7 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
         }
         // Allocate lexical slots and hoist functions before resolving any
         // live imports, including references into a later module in a cycle.
-        vm.declare_block(p, m.body, local)?
+        vm.declare_block(p, m.body, local, is_script && !vm.testing)?
         scopes.push(local)
     }
     for i in 0..p.modules.len() {
@@ -1842,7 +1899,9 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
             } else {
                 if imp.name.is_empty() { continue }
                 if imp.index >= i { cyclic = true }
-                if imp.name == "*" {
+                if imp.deferred {
+                    vm.deferred_handle(p.modules[imp.index].path, 0, 0)?
+                } else if imp.name == "*" {
                     vm.import_namespace(p, scopes, mut namespaces, imp.index)?
                 } else {
                     if p.modules[imp.index].exported(imp.name) is .Some(name) {
@@ -1864,6 +1923,7 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     }
     if cyclic { vm.finish_imports()? }
     if computed { vm.index_imports(p, scopes, mut namespaces)? }
+    if p.deferred_imports { vm.prepare_deferred(p, scopes)? }
     // Both import and require use the linked namespace. Linking does not
     // evaluate the package, which remains lazy until its first use.
     for index in p.commonjs.es_modules {
@@ -1889,7 +1949,10 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
             vm.vitest_scopes[i] = 0
         }
     } else {
-        for i in 0..p.modules.len() { vm.evaluate_module(p, i, scopes[i])? }
+        for i in 0..p.modules.len() {
+            if !vm.deferred_scopes.is_empty() && vm.deferred_scopes[i] != 0 { continue }
+            vm.evaluate_module(p, i, scopes[i])?
+        }
     }
     // A module can start work before any test callback runs. Scripts keep
     // the same turn open until their caller drains the remaining jobs.

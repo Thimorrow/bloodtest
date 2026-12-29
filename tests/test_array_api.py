@@ -230,11 +230,15 @@ class ArrayAPI(unittest.TestCase):
                 expect(() => [2, 1].sort(() => { throw new Error("caught"); })).toThrow("caught");
             });
             test("uncaught comparator", () => [2, 1].sort(() => { throw new Error("uncaught"); }));
-            test("bad offset", () => expect(() => [1].at([])).toThrow());
+            test("bad radix", () => expect(() => parseInt("1", [])).toThrow());
             test("bad comparator", () => expect(() => [].sort(null)).toThrow());
             test("bad return", () => expect(() => [2, 1].sort(() => ({}))).toThrow());
             test("array key coerces", () => { expect(Object.hasOwn({ "": 1 }, [])).toBe(true); });
-            test("bad key", () => expect(() => Object.hasOwn({}, Object.create(null))).toThrow());
+            test("bad key", () => {
+                const bad = Object.create(null);
+                expect(() => Object.hasOwn({}, bad)).toThrow(TypeError);
+                Object.hasOwn({}, bad);
+            });
             test("bad entry", () => expect(() => Object.fromEntries([1])).toThrow());
             test("bad input", () => Object.keys(null));
             test("surrogate", () => {
@@ -249,7 +253,7 @@ class ArrayAPI(unittest.TestCase):
         self.assertEqual(len(report["errors"]), 7)
         for error, expected in zip(report["errors"], [
             "uncaught", "Unsupported conversion", "Expected a synchronous sort comparator",
-            "Unsupported conversion", "Unsupported property key",
+            "Unsupported conversion", "TypeError: Cannot convert object to primitive value",
             "Expected an Object.fromEntries entry object", "Unsupported null input",
         ]):
             self.assertIn(expected, error)

@@ -115,7 +115,7 @@ class Hybrid(unittest.TestCase):
     def test_interpreter_failure_is_final(self):
         self.js.write_text("""
             test("sentinel", () => { console.log("one"); expect(1).toBe(2); });
-            test("unsupported", () => expect([1].splice({})).toEqual([1]));
+            test("unsupported", () => expect([parseInt("1", {})]).toEqual([1]));
         """)
         r = self.report(0, 2)
         self.assertEqual(r["bloodjs_files"], [str(self.js)])

@@ -66,7 +66,7 @@ fn Node.asynchronous(n: Node) -> bool { n.async_decl || n.op is "async_arrow" | 
 // An export names a module binding. A side effect import has empty names. The
 // name '*' imports the module namespace. Without a local it is a star export,
 // which the loader replaces with one re-export for each name it provides.
-struct Binding { source: str, index: u64, name: str, local: str, unused: bool = false }
+struct Binding { source: str, index: u64, name: str, local: str, unused: bool = false, deferred: bool = false }
 struct Export { name: str, local: str, line: u64 = 0 }
 // Track only the fields needed by this module so URL-only bundles do not
 // gain Node imports. An alias or computed access needs all supported fields.
@@ -81,6 +81,7 @@ struct Module {
     meta: ModuleMeta = ModuleMeta {},
     path_globals: bool = false,
     script_require: bool = false,
+    sloppy_syntax: bool = false,
     mocked: bool = false,
     vitest_start: u64 = std.u64.MAX,
     // Classic JSX uses a factory that this module does not declare.
@@ -101,6 +102,7 @@ struct Program {
     modules: Vec<Module> = [],
     uses_deno: bool = false,
     computed_imports: bool = false,
+    deferred_imports: bool = false,
     commonjs: CommonJSGraph = CommonJSGraph {},
     watch_candidates: Vec<str> = [],
     watch_manifests: Vec<str> = [],
@@ -142,7 +144,10 @@ struct Parser {
     private_names: Vec<PrivateNames> = [],
     hoisted_vars: Vec<u64> = [],
     annex_functions: bool = false,
+    shared_script_names: bool = false,
     annex_branch: bool = false,
+    legacy_number_line: u64 = 0,
+    with_line: u64 = 0,
     meta: ModuleMeta = ModuleMeta {},
     loops: u64 = 0,
     labels: Vec<Label> = [],
@@ -156,6 +161,16 @@ struct Parser {
     type_locals: Set<str> = Set.new(),
     type_stack: Vec<str> = [],
     inferred: Vec<str> = [],
+}
+
+priv fn legacy_number_error(line: u64) -> Issue {
+    Issue { line, message: "Leading zeros are not allowed in strict mode", syntax: true }
+}
+
+priv fn Parser.check_number(mut p: Parser) fails { Issue } {
+    if !p.tokens[p.pos].legacy_number { return }
+    if p.strict { fail legacy_number_error(p.line()) }
+    if p.legacy_number_line == 0 { p.legacy_number_line = p.line() }
 }
 
 fn Parser.line(p: Parser) -> u64 { p.tokens[p.pos].line }
@@ -433,6 +448,7 @@ priv fn Parser.binding(mut p: Parser, unique: bool = true) -> u64 fails { Issue 
             id
         } else { 0u64 }
         let key = if computed { "" } else if array { "${fields.len()}" } else if literal {
+            p.check_number()?
             p.pos += 1
             let token = p.tokens[p.pos - 1]
             if token.kind == "num" {
@@ -694,6 +710,8 @@ priv fn Parser.import_call(mut p: Parser, line: u64, phase: str) -> u64 fails { 
 priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     let line = p.line()
     let token = p.tokens[p.pos].clone()
+    // A leading decimal point with digits is already a number token.
+    if p.at(".") { fail p.early("Unexpected dot at start of expression") }
     if token.kind == "pattern" {
         pattern_validate(token.text, line, token.flags, p.large)?
         p.pos += 1
@@ -820,6 +838,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
         return p.put("construct", line, if custom { "custom" } else { "" }, move args)?
     }
     if token.kind is "str" | "num" | "bigint" {
+        p.check_number()?
         p.pos += 1
         return p.put(token.kind, line, token.text)?
     }
@@ -901,6 +920,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
             if asynchronous { p.pos += 1 }
             let key = p.tokens[p.pos].clone()
             if key.kind == "num" {
+                p.check_number()?
                 let numeric = std.num.parse_f64(key.text) ?? fail p.error("Invalid numeric property")
                 key.text = number_text(numeric)
             } else if key.kind != "id" && key.kind != "str" { fail p.error("Expected property name") }
@@ -946,7 +966,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
         if p.nodes[target].op == "chain" { target = p.nodes[target].children[0] }
         if p.nodes[target].op == "private_get" { fail p.early("Expected a property after delete, cannot delete a private field") }
         if p.strict && p.nodes[target].op == "id" { fail p.early("Delete of an unqualified identifier in strict mode") }
-        if !(p.nodes[target].op is "get" | "index" | "sequence") && !(p.vm_script && !p.strict && p.nodes[target].op == "id") { fail p.error("Expected a property after delete") }
+        if !(p.nodes[target].op is "get" | "index" | "sequence" | "id") { fail p.error("Expected a property after delete") }
         return p.put("unary", line, "delete", [target])?
     }
     if p.eat("++") || p.eat("--") {
@@ -1174,6 +1194,7 @@ priv fn Parser.object_targets(mut p: Parser) -> u64 fails { Issue } {
             p.need("]")?
         } else {
             if key.kind == "num" {
+                p.check_number()?
                 let numeric = std.num.parse_f64(key.text) ?? fail p.error("Invalid numeric property")
                 key.text = number_text(numeric)
             } else if key.kind != "id" && key.kind != "str" { fail p.error("Expected property name") }
@@ -1559,6 +1580,7 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
             p.need("]")?
             ""
         } else if p.tokens[p.pos].kind is "str" | "num" {
+            p.check_number()?
             p.pos += 1
             string_key(p.tokens[p.pos - 1].text)
         } else { p.name(true)? }
@@ -1742,7 +1764,7 @@ priv fn duplicate_declaration(nodes: Vec<Node>, body: Vec<u64>, name: str, line:
 // Lower block and loop var declarations into a shared binding plus an
 // assignment at the original execution point. A skipped branch still
 // contributes its binding. Nested functions drain only their own suffix.
-priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, boundary: bool) fails { Issue } {
+priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, boundary: bool, script: bool = false) fails { Issue } {
     // A redeclaration shares the first var binding. Its initializer still
     // runs in source order, while a bare redeclaration does nothing.
     // Block and switch functions are lexical. Only ordinary, non-strict
@@ -1761,9 +1783,24 @@ priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, bounda
     }
     let vars = Set.new<str>()
     if boundary {
+        if script {
+            // Script functions share their variable environment with var.
+            // Instantiate only the last function. Keep each initializer at
+            // its original position, as for repeated var declarations below.
+            for j in 0..body.len() {
+                let i = body.len() - 1 - j
+                let id = body[i]
+                if !(p.nodes[id].op is "fn" | "generator_decl") { continue }
+                if !vars.insert(p.nodes[id].text.clone()) {
+                    p.shared_script_names = true
+                    body[i] = p.put("noop", p.nodes[id].line)?
+                }
+            }
+        }
         for i in 0..body.len() {
             let id = body[i]
             if p.nodes[id].op != "var" || vars.insert(p.nodes[id].text.clone()) { continue }
+            if script { p.shared_script_names = true }
             let line = p.nodes[id].line
             if p.nodes[id].children.is_empty() { body[i] = p.put("noop", line)? }
             else {
@@ -1786,6 +1823,7 @@ priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, bounda
         let id = p.hoisted_vars[i]
         let decl = p.nodes[id]
         if lexical.contains(decl.text) {
+            if script && vars.contains(decl.text) { p.shared_script_names = true; continue }
             if !boundary { fail Issue { line: decl.line, message: "Duplicate declaration '${decl.text}'", syntax: true } }
             fail duplicate_declaration(p.nodes, body, decl.text, decl.line)
         }
@@ -1921,6 +1959,15 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
     defer { p.depth -= 1 }
     let line = p.line()
     if p.eat(";") { return p.put("noop", line)? }
+    if p.eat("with") {
+        if p.strict { fail p.early("Strict mode code may not include a with statement") }
+        if p.with_line == 0 { p.with_line = line }
+        p.need_early("(")?
+        let object = p.sequence()?
+        p.need(")")?
+        let body = p.branch()?
+        return p.put("with", line, "", [object, body])?
+    }
     if p.eat("debugger") {
         p.end()?
         return p.put("noop", line)?
@@ -2223,6 +2270,17 @@ priv fn Parser.import_binding(mut p: Parser, name: str, local: str, erased: bool
 
 priv fn Parser.imports_from(mut p: Parser) fails { Issue } {
     if p.at("(") { fail p.error("Dynamic import is unsupported") }
+    if p.at("defer") && p.tokens[p.pos + 1].text == "*" {
+        p.pos += 2
+        p.need_early("as")?
+        let local = p.name()?
+        p.need_early("from")?
+        let source = p.specifier()?
+        p.import_binding("*", local, false)
+        p.imports[p.imports.len() - 1].source = source
+        p.imports[p.imports.len() - 1].deferred = true
+        return
+    }
     let start = p.imports.len()
     if p.tokens[p.pos].kind == "str" { p.import_binding("", "", false) }
     else {
@@ -2987,18 +3045,28 @@ fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
         }
         p.body_item(mut body, exported, true)?
     }
-    p.finish_vars(mut body, 0, true)?
+    let script = !p.module_goal && !p.typed && p.imports.is_empty() && p.exports.is_empty() && !p.meta.used() && !p.empty_export()
+    p.finish_vars(mut body, 0, true, script)?
     p.link_jsx(mut body)?
     let names = Set.new<str>()
     for imp in p.imports {
         if !imp.local.is_empty() && !names.insert(imp.local.clone()) { fail p.error("Duplicate import '${imp.local}'") }
+    }
+    if p.legacy_number_line != 0 && (!p.imports.is_empty() || !p.exports.is_empty() || p.meta.used() || p.empty_export()) {
+        fail legacy_number_error(p.legacy_number_line)
+    }
+    if p.with_line != 0 && (!p.imports.is_empty() || !p.exports.is_empty() || p.meta.used() || p.empty_export()) {
+        fail Issue { line: p.with_line, message: "Strict mode code may not include a with statement", syntax: true }
     }
     if p.annex_functions { p.annex_script(mut body)? }
     p.check_scopes()?
     for i in body {
         let item = p.nodes[i]
         for name in declared_names(p.nodes, i) {
-            if !names.insert(name.clone()) { fail duplicate_declaration(p.nodes, body, name, item.line) }
+            if !names.insert(name.clone()) {
+                if !script && !p.typed { fail Issue { line: item.line, message: "Duplicate declaration '$name'", syntax: true } }
+                fail duplicate_declaration(p.nodes, body, name, item.line)
+            }
         }
     }
     p.jsx_use.unbound = p.jsx_unbound(names)
@@ -3043,9 +3111,9 @@ fn parse_file(source: str, typed: bool) -> Program fails { Issue } {
 fn Parser.program(move p: Parser) -> Program fails { Issue } {
     let body = p.module_body()?
     // Package type is resolved by the loader, outside the shared parse cache.
-    p.nodes[body].annex = p.annex_functions
+    let sloppy_syntax = p.annex_functions || p.shared_script_names || p.with_line != 0 || p.legacy_number_line != 0
     let jsx_unbound = p.jsx_use.unbound
     let script_require = p.imports.is_empty() && p.exports.is_empty() && !p.meta.used() && p.script_require()
-    let m = Module { path: "", body, imports: move p.imports, exports: move p.exports, meta: p.meta, script_require, jsx_unbound, type_exports: move p.type_exports }
+    let m = Module { path: "", body, imports: move p.imports, exports: move p.exports, meta: p.meta, script_require, sloppy_syntax, jsx_unbound, type_exports: move p.type_exports }
     Program { nodes: move p.nodes, modules: [m] }
 }

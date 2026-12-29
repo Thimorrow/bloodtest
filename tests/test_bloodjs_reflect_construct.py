@@ -108,7 +108,132 @@ class ReflectConstruct(unittest.TestCase):
             catch (e) { console.log(log, e === token); }
         """, ["LprototypeF true"] * 2)
 
+    def test_array_uses_new_target_and_preserves_elements(self):
+        self.compare("""
+            function Other() { throw 1; }
+            Other.prototype = {get doubled() { return this[0] * 2; }};
+            const a = Reflect.construct(Array, [7, 8], Other);
+            console.log(Array.isArray(a), a instanceof Other, a instanceof Array,
+                        a.length, a[1], a.doubled, a.constructor === Object);
+            Other.prototype = 0;
+            const holes = Reflect.construct(Array, [3], Other);
+            console.log(holes.length, 0 in holes, Object.getPrototypeOf(holes) === Array.prototype);
+            try { Reflect.construct(Array, [-1], Other); }
+            catch (e) { console.log(e instanceof RangeError); }
+        """, ["true true false 2 8 14 true", "3 false true", "true"])
+
+    def test_get_prototype_timing_and_throw_identity(self):
+        self.compare("""
+            const token = {};
+            let log = "";
+            const C = Object.defineProperty(function(){}.bind(null), "prototype",
+                {get() { log += "P"; throw token; }});
+            const argument = {valueOf() { log += "V"; return 3; }};
+            function check(f, args) {
+                log = "";
+                try { Reflect.construct(f, args, C); }
+                catch (e) { console.log("[" + log + "]", e === token, e instanceof TypeError); }
+            }
+            check(Array, [-1]);
+            check(Date, [argument]);
+            check(Number, [argument]);
+            check(WeakRef, [1]);
+            check(FinalizationRegistry, [false]);
+            check(Promise, [null]);
+            check(Promise, [function() { log += "E"; }]);
+            check(AggregateError, [{get [Symbol.iterator]() { log += "I"; }}]);
+            check(ArrayBuffer, [argument, {get maxByteLength() { log += "M"; return 8; }}]);
+            check(DataView, [new ArrayBuffer(8), argument, argument]);
+        """, ["[P] true false"] + ["[VP] true false"] * 2 + ["[] false true"] * 3 +
+             ["[P] true false"] * 2 + ["[VMP] true false", "[VVP] true false"])
+
+    def test_bound_and_derived_constructor_forwarding(self):
+        self.compare("""
+            let log = "";
+            const proto = {};
+            const C = new Proxy(function(){}, {get(t, k) { log += k; return proto; }});
+            function Base(a, b) { log += "B"; this.value = a + b; this.target = new.target; }
+            const first = Base.bind(null, 3);
+            const second = first.bind(null, 4);
+            const x = Reflect.construct(second, [], C);
+            console.log(log, x.value, x.target === C, Object.getPrototypeOf(x) === proto);
+            const y = Reflect.construct(second, [], first);
+            console.log(y.value, y.target === Base, y instanceof Base);
+            class Derived extends Base {
+                constructor() { log += "D"; super(4, 5); }
+            }
+            log = "";
+            const z = Reflect.construct(Derived, [], C);
+            console.log(log, z.value, z.target === C, Object.getPrototypeOf(z) === proto);
+            class Early extends Base { constructor() { return proto; } }
+            log = "";
+            console.log(Reflect.construct(Early, [], C) === proto, log.length);
+        """, ["prototypeB 7 true true", "7 true true", "DprototypeB 9 true true", "true 0"])
+
+    def test_buffer_view_rechecks_and_identity(self):
+        self.compare("""
+            function Other() {}
+            Other.prototype = {tag: 17};
+            const b = Reflect.construct(ArrayBuffer, [4], Other);
+            const v = new DataView(b);
+            console.log(v.byteLength, v.buffer === b, v.buffer.tag, b instanceof Other);
+            let log = "";
+            const rab = new ArrayBuffer(8, {maxByteLength: 16});
+            const C = new Proxy(function(){}, {get() { log += "P"; rab.resize(4); return {}; }});
+            const size = {valueOf() { log += "S"; return 6; }};
+            try { Reflect.construct(DataView, [rab, 0, size], C); }
+            catch (e) { console.log(log, e instanceof RangeError); }
+            const view = Reflect.construct(DataView, [rab, 1, 2], Other);
+            DataView.prototype.setUint8.call(view, 1, 37);
+            console.log(view.tag, new Uint8Array(rab)[2], view.constructor === Object);
+        """, ["4 true 17 true", "SP true", "17 37 true"])
+
+    def test_intrinsic_slots_and_inherited_properties(self):
+        self.compare("""
+            function Other() {}
+            Other.prototype = {tag: 23};
+            const d = Reflect.construct(Date, [42], Other);
+            const n = Reflect.construct(Number, [12], Other);
+            const a = Reflect.construct(AggregateError, [[42], "message"], Other);
+            console.log(Date.prototype.getTime.call(d), Number.prototype.valueOf.call(n),
+                        a.errors[0], a.message, d.tag, n.tag, a.tag);
+            const marker = {};
+            const ref = Reflect.construct(WeakRef, [marker], Other);
+            console.log(WeakRef.prototype.deref.call(ref) === marker, ref.tag, typeof ref.deref);
+            let result = 0;
+            const p = Reflect.construct(Promise, [resolve => { result++; resolve(1); }], Other);
+            console.log(result, p.tag, Object.getPrototypeOf(p) === Other.prototype, typeof p.then);
+        """, ["42 12 42 message 23 23 23", "true 23 undefined", "1 23 true undefined"])
+
+    def test_error_initialization_and_abrupt_cause(self):
+        self.compare("""
+            let log = "";
+            const marker = {};
+            const C = new Proxy(function(){}, {get() { log += "P"; return {code: 19}; }});
+            const message = {toString() { log += "M"; return "reason"; }};
+            const options = {get cause() { log += "C"; return marker; }};
+            const err = Reflect.construct(TypeError, [message, options], C);
+            console.log(log, err.message, err.cause === marker, err.code, err instanceof TypeError);
+            log = "";
+            const input = {get [Symbol.iterator]() { log += "I"; throw 1; }};
+            const bad = {get cause() { log += "C"; throw marker; }};
+            try { Reflect.construct(AggregateError, [input, message, bad], C); }
+            catch (e) { console.log(log, e === marker); }
+        """, ["PMC reason true 19 false", "PMC true"])
+
+    def test_dynamic_function_and_builtin_base(self):
+        self.compare("""
+            function Other() {}
+            const f = Reflect.construct(Function, ["x", "return x + 1;"], Other);
+            console.log(f(8), Object.getPrototypeOf(f) === Other.prototype);
+            class List extends Array {}
+            const list = Reflect.construct(List, [1, 2], Other);
+            console.log(Array.isArray(list), list instanceof Other, list instanceof List, list[1]);
+            Object.setPrototypeOf(list, null);
+            console.log(list.constructor === undefined, list.length);
+        """, ["9 true", "true true false 2", "true 2"])
+
     def test_unsupported_new_target_cannot_silently_use_default(self):
-        result = self.execute(BLOODJS, "Reflect.construct(Array, [], function Other(){})")
+        result = self.execute(BLOODJS, "Reflect.construct(URL, [], function Other(){})")
         self.assertEqual(result.returncode, 1, result)
         self.assertIn("Unsupported Reflect.construct target with distinct newTarget", result.stderr)

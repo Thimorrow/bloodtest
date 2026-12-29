@@ -84,6 +84,31 @@ class Proxies(unittest.TestCase):
             console.log(Reflect.set(Map, "prototype", null), Array.prototype.length);
         """, "2 42 1 true,closed\nTypeError\nfalse 0\n")
 
+    def test_computed_class_and_reflect_keys_coerce_once(self):
+        self.compare("""
+            let calls = 0;
+            const sym = Symbol("method");
+            const key = {
+                [Symbol.toPrimitive](hint) {
+                    if (hint !== "string") throw Error("wrong coercion");
+                    calls++;
+                    return sym;
+                }
+            };
+            class C { [key]() { return 7; } }
+            const value = new C();
+            console.log(value[key](), key in value, calls);
+            console.log(Object.hasOwn(C.prototype, key), C.prototype.propertyIsEnumerable(key), calls);
+            const target = {};
+            const proxy = new Proxy(target, {});
+            console.log(Reflect.set(proxy, key, 5), Reflect.get(proxy, key), Reflect.has(proxy, key), calls);
+            console.log(Reflect.deleteProperty(proxy, key), sym in target, calls);
+            target["[object Object]"] = 1;
+            console.log(Reflect.deleteProperty(proxy, {}), "[object Object]" in target);
+            const bad = { toString() { throw new RangeError(); } };
+            try { class D { [bad]() {} } } catch (e) { console.log(e.name); }
+        """, "7 true 3\ntrue false 5\ntrue 5 true 8\ntrue false 9\ntrue false\nRangeError\n")
+
     def test_handler_and_receiver_identity_and_order(self):
         self.compare("""
             const events = [];
@@ -655,7 +680,6 @@ class Proxies(unittest.TestCase):
             ("const q=new Proxy({},{ownKeys(){return Reflect.ownKeys(q);}});Reflect.ownKeys(q)", "Proxy recursion limit"),
             ("Object.keys(new Proxy({},{ownKeys(){return {length:999999};}}))", "key limit"),
             ("const q=new Proxy({},{deleteProperty(){return delete (1).x;}});delete q.x", "deletion"),
-            ("Reflect.deleteProperty(p,{})", "Unsupported property key"),
             ("const q=new Proxy({},{deleteProperty(){return delete q.x;}});delete q.x", "Proxy recursion limit"),
             ("const q=new Proxy({},{deleteProperty(){return unknown();}});delete q.x", "Undefined name"),
             ("({...new Proxy({},{ownKeys(){return missingName();}})})", "Undefined name"),

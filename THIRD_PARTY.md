@@ -8,6 +8,7 @@ Bloodtest's original source is [MIT licensed](LICENSE). The following projects s
 | Go runtime and standard library | [Go 1.27.4](https://github.com/golang/go/tree/go1.27.4) | [BSD](licenses/go.txt) |
 | Node.js behavior, events, streams, `buffer`, `util.inspect`, Windows paths, legacy URLs, HTTP, `readline`, `util.parseArgs`, `util.MIMEType` and build-time API constants | [Node.js 24.22.2](https://github.com/nodejs/node/tree/v24.22.2) | [MIT](licenses/node.txt) |
 | Temporal calendar tables and mean solar terms | [ICU4X icu_calendar 2.2.1](https://crates.io/crates/icu_calendar/2.2.1) via [generate_temporal_calendars.py](tools/generate_temporal_calendars.py) | [Unicode-3.0](licenses/icu4x.txt) |
+| Intl.DisplayNames labels | ICU 78.3 (CLDR 48) via Node.js 24.22.2 and [generate_display_names.mjs](tools/generate_display_names.mjs) | [Unicode](licenses/unicode.txt) |
 | ICU decoding tables for Windows-1251, Windows-1252, Big5 and Shift JIS | Generated using the build host's Node.js TextDecoder | [Unicode](licenses/unicode.txt) |
 | Unicode host name mapping, bidirectional text and joiners | [Unicode 18 character database](https://www.unicode.org/Public/18.0.0/ucd/extracted/) and [IDNA mapping data](https://www.unicode.org/Public/18.0.0/idna/) via [generate_idna.py](tools/generate_idna.py) | [Unicode](licenses/unicode.txt) |
 | esbuild | [0.27.3](https://github.com/evanw/esbuild/tree/v0.27.3) | [MIT](licenses/esbuild.txt) |

@@ -1,0 +1,124 @@
+"""Compare generic Array operations in standalone BloodJS and Node."""
+
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class GenericArrays(unittest.TestCase):
+    def compare(self, body):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "array.mjs"
+            script.write_text("function run() {\n" + body + "\n}\nconsole.log(JSON.stringify(run()));\n")
+            def evaluate(engine):
+                result = subprocess.run([engine, script], cwd=directory, text=True,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)
+            self.assertEqual(evaluate(ROOT / "bloodjs"), evaluate("node"))
+
+    def test_inherited_methods_and_indices(self):
+        self.compare("""
+            function Borrower() {}
+            const proto = [2, , 5, 6];
+            Borrower.prototype = proto;
+            const obj = new Borrower();
+            obj.length = { valueOf() { return 3.8; } };
+            const other = Object.create(proto);
+            const out = obj.map((v, i, source) => {
+                if (i === 0) proto[1] = 4;
+                return [v, i, source === obj];
+            });
+            return [out, obj instanceof Borrower, Array.isArray(obj), other.length,
+                    other.indexOf(6), obj.lastIndexOf(6), obj.filter(x => x > 2),
+                    obj.reduce((a,b) => a-b), obj.reduceRight((a,b) => a-b)];
+        """)
+
+    def test_box_once_and_read_live_prototype(self):
+        self.compare("""
+            let first;
+            const mapped = Array.prototype.map.call("abc", (v, i, obj) => {
+                if (!i) first = obj;
+                return [v, typeof obj, obj === first, obj instanceof String];
+            });
+            Number.prototype.length = 1;
+            Number.prototype[0] = 12;
+            const result = Array.prototype.some.call(5, (v,i,o) => o instanceof Number && v === 12);
+            const src = {length: 2, get 0() {
+                Object.defineProperty(Object.prototype, "1", {
+                    configurable: true, get() { return this === src ? 9 : 0; }
+                });
+                return 3;
+            }};
+            const total = Array.prototype.reduce.call(src, (a,b) => a+b);
+            delete Object.prototype[1];
+            return [mapped, result, total, Array.prototype.indexOf.call(5, 12)];
+        """)
+
+    def test_search_conversion_and_snapshot(self):
+        self.compare("""
+            const log = [], a = [1, 2, 3];
+            const index = { [Symbol.toPrimitive](hint) {
+                log.push(hint); a.length = 1; a[1] = 4; return -2.8;
+            }};
+            const found = a.indexOf(4, index);
+            const start = {valueOf(){log.push("value"); return {};},
+                           toString(){log.push("text"); return "0x1";}};
+            const last = a.lastIndexOf(4, start);
+            const poison = {valueOf(){throw 42;}};
+            try { a.indexOf(1, poison); } catch (e) { log.push(e); }
+            return [found, last, [].indexOf(1, poison), a.at(start), log];
+        """)
+
+    def test_generic_length_and_order(self):
+        self.compare("""
+            const log = [], src = /r/;
+            src.length = {valueOf(){ log.push("convert"); return "2.9"; }};
+            src[1] = "x";
+            const pos = Array.prototype.indexOf.call(src, "x");
+            const obj = {get length(){log.push("get"); return src.length;}};
+            try { Array.prototype.map.call(obj, null); } catch(e) { log.push(e.name); }
+            const big = {length: Infinity, 9007199254740990: 1};
+            return [pos, log, Array.prototype.lastIndexOf.call(big, 1),
+                    Array.prototype.indexOf.call({length: /x/}, 1)];
+        """)
+
+    def test_bounds_with_side_effects(self):
+        self.compare("""
+            const a = [1,2,3], b = [4,5,6];
+            a.fill(7, {valueOf(){a.length = 0; return 1;}});
+            const removed = b.splice({valueOf(){b[1] = 8; return 1;}}, {valueOf(){return 1;}});
+            return [a, b, removed, [1].at([]), [1].splice({})];
+        """)
+
+    def test_namespace_and_borrowed_method_metadata(self):
+        self.compare("""
+            JSON.length = 3;
+            JSON[2] = "last";
+            const fn = Array.prototype.filter;
+            const source = {0: "a"};
+            Object.prototype.length = 1;
+            Object.prototype.search = Array.prototype.indexOf;
+            const found = source.search("a");
+            delete Object.prototype.length;
+            delete Object.prototype.search;
+            return [fn.call(JSON, Boolean), fn.name, fn.length, found];
+        """)
+
+    def test_map_and_filter_species(self):
+        self.compare("""
+            const log = [], source = [2, , 5];
+            function Result(length) {
+                log.push(length);
+                this.total = length;
+            }
+            source.constructor = {get [Symbol.species]() { log.push("construct"); return Result; }};
+            const mapped = source.map((v, i) => { log.push(i); return v * 3; });
+            const filtered = source.filter(v => v > 2);
+            return [mapped instanceof Result, mapped.total, mapped[0], 1 in mapped, mapped[2],
+                    filtered instanceof Result, filtered.total, filtered[0], log];
+        """)
