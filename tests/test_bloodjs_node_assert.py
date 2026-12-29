@@ -201,7 +201,7 @@ class NodeAssert(unittest.TestCase):
             ('function f(){a.doesNotThrow(f);} f()', "recursion limit"),
             ('const x={valueOf(){return a.equal(x,1);}}; a.equal(x,1)', "recursion limit"),
             ('a.throws(()=>a.deepEqual({get x(){return 1;}},{x:1}))', "Unsupported getter"),
-            ('a.throws(()=>a.rejects(()=>42))', "rejects"),
+            ('a.throws(()=>a.partialDeepStrictEqual({},{}))', "partialDeepStrictEqual"),
             ('a.throws(()=>a.equal(BigInt("16"),"0x10"))', "nondecimal BigInt"),
             ('a.throws(()=>require("node:not-a-real-module"))', "require('node:not-a-real-module')"),
             ('const spec="assert"; a.throws(()=>require(spec))', "local string literal"),
@@ -211,6 +211,11 @@ class NodeAssert(unittest.TestCase):
                 result = self.cli(ROOT / "bloodjs", path, status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)
+
+    def test_rejects_never_counts_as_a_synchronous_throw(self):
+        path = self.write("bad.cjs", 'const a=require("assert"); a.throws(()=>a.rejects(()=>42));')
+        result = self.cli(ROOT / "bloodjs", path, status=1)
+        self.assertIn("Missing expected exception", result.stderr)
 
     def test_fail_and_repair_in_both_module_formats(self):
         for name, header in (

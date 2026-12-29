@@ -75,12 +75,27 @@ test("other errors settle the returned promise", async () => {
 });
 """
 
+# The callable export of every assert entry carries the async assertions.
+CALLABLE = r"""
+test("callable export", async () => {
+  assert(true);
+  assert.equal(typeof assert.rejects, "function");
+  assert.equal(typeof assert.doesNotReject, "function");
+  assert.equal(assert.ok.rejects, assert.rejects);
+  assert.equal(assert.strict.doesNotReject, assert.doesNotReject);
+  await assert.rejects(Promise.reject(new TypeError("a")), TypeError);
+  await assert.doesNotReject(async () => 1);
+  await assert.rejects(assert.rejects(Promise.resolve()), {code: "ERR_ASSERTION"});
+  await assert.rejects(assert.doesNotReject(Promise.reject(new Error("b"))), {code: "ERR_ASSERTION"});
+});
+"""
+
 
 class AssertRejects(unittest.TestCase):
-    def run_source(self, source):
+    def run_source(self, source, name="sample.test.cjs"):
         with TemporaryDirectory() as tmp:
-            Path(tmp, "sample.test.cjs").write_text(source)
-            proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", "sample.test.cjs"],
+            Path(tmp, name).write_text(source)
+            proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", name],
                                   cwd=tmp, capture_output=True, text=True, timeout=15)
             return proc, json.loads(proc.stdout)
 
@@ -106,6 +121,22 @@ class AssertRejects(unittest.TestCase):
                 proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", "sample.test.mjs"],
                                       cwd=tmp, capture_output=True, text=True, timeout=15)
                 self.assertEqual((proc.returncode, json.loads(proc.stdout)["passed"]), (0, 1), proc)
+
+    def test_callable_exports(self):
+        for module in ("node:assert", "assert", "node:assert/strict", "assert/strict"):
+            for name, head in (
+                ("sample.test.cjs", f'const test = require("node:test");\nconst assert = require("{module}");'),
+                ("sample.test.mjs", f'import test from "node:test";\nimport assert from "{module}";'),
+            ):
+                with self.subTest(module=module, name=name):
+                    proc, report = self.run_source(head + CALLABLE, name)
+                    self.assertEqual((proc.returncode, report["engine"], report["passed"]), (0, "bloodjs", 1), report)
+                    for old, new in (('new TypeError("a")), TypeError', 'new Error("a")), TypeError'),
+                                     ("async () => 1", 'async () => { throw new Error("c"); }')):
+                        source = CALLABLE.replace(old, new)
+                        self.assertNotEqual(source, CALLABLE)
+                        proc, report = self.run_source(head + source, name)
+                        self.assertEqual((proc.returncode, report["passed"], report["failed"]), (1, 0, 1), report)
 
     def test_wrong_expectation_fails(self):
         source = SOURCE.replace('new TypeError("a")), TypeError), undefined', 'new Error("a")), TypeError), undefined')
