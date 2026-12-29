@@ -8,10 +8,15 @@ namespace bloodjs
 // The position of an existing plain element, or the maximum integer.
 @inline(always)
 fn Machine.element_slot(vm: Machine, base: Value, key: Value) -> u64 {
-    if base.kind != Kind.Array || key.kind != Kind.Number || !(key.number >= 0.0 && key.number < 4294967295.0) { return std.u64.MAX }
-    let i = key.number.to_u64()
+    if key.kind == Kind.Number { vm.number_element(base, key.number) } else { std.u64.MAX }
+}
+
+@inline(always)
+priv fn Machine.number_element(vm: Machine, base: Value, key: f64) -> u64 {
+    if base.kind != Kind.Array || !(key >= 0.0 && key < 4294967295.0) { return std.u64.MAX }
+    let i = key.to_u64()
     let record = vm.heap[base.index]
-    if i >= record.items.len() || i.to_f64() != key.number || record.keys.len() > 1 || !record.properties.is_empty() { return std.u64.MAX }
+    if i >= record.items.len() || i.to_f64() != key || record.keys.len() > 1 || !record.properties.is_empty() { return std.u64.MAX }
     // A stored function can be a getter of another object.
     if record.items[i].hole() || (record.items[i].kind is .Function | .Builtin | .Mock) { return std.u64.MAX }
     i
@@ -54,21 +59,104 @@ fn Machine.update_element(mut vm: Machine, p: Program, n: Node, base: Value, key
     .Some(if n.op == "postfix_update" { number(old) } else { next })
 }
 
-// A counter in a lexical slot below the global scope.
+// The slot of a number below the global scope, or the maximum integer.
+priv fn Machine.number_slot(vm: Machine, scope: u64, name: str) -> u64 {
+    let at = scope
+    while at != std.u64.MAX && at != 0 {
+        let i = vm.local_slot(at, name)
+        if i != std.u64.MAX { return if vm.locals[i].slot.value.kind == Kind.Number { i } else { std.u64.MAX } }
+        at = vm.scopes[at].parent
+    }
+    std.u64.MAX
+}
+
 fn Machine.update_local(mut vm: Machine, p: Program, n: Node, scope: u64) -> Option<Value> {
     let place = p.nodes[n.children[0]]
     if place.op != "id" || vm.node_vm.active { return .None }
-    let at = scope
-    while at != std.u64.MAX && at != 0 {
-        let i = vm.local_slot(at, place.text)
-        if i != std.u64.MAX {
-            if !vm.locals[i].slot.writable || vm.locals[i].slot.value.kind != Kind.Number { return .None }
-            let old = vm.locals[i].slot.value.number
-            let next = number(if n.text == "++" { old + 1.0 } else { old - 1.0 })
-            vm.locals[i].slot.value = next.clone()
-            return .Some(if n.op == "postfix_update" { number(old) } else { next })
-        }
-        at = vm.scopes[at].parent
+    let i = vm.number_slot(scope, place.text)
+    if i == std.u64.MAX || !vm.locals[i].slot.writable { return .None }
+    let old = vm.locals[i].slot.value.number
+    let next = number(if n.text == "++" { old + 1.0 } else { old - 1.0 })
+    vm.locals[i].slot.value = next.clone()
+    .Some(if n.op == "postfix_update" { number(old) } else { next })
+}
+
+// Read the old number without a reference. The right side can change the
+// variable, so the write looks the name up again and keeps its checks.
+fn Machine.assign_number(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let place = p.nodes[n.children[0]]
+    if place.op != "id" || vm.node_vm.active || (n.text is "=" | "??=" | "||=" | "&&=") { return .None }
+    let i = vm.number_slot(scope, place.text)
+    if i == std.u64.MAX { return .None }
+    let old = vm.locals[i].slot.value.number
+    let right = vm.eval_node(p, n.children[1], scope)?
+    let value = if n.text == "+=" && right.kind == Kind.Number { number(old + right.number) }
+        else { vm.compound_value(p, n.text, number(old), right, line)? }
+    vm.store(scope, place.text, value, line)?
+    .Some(value)
+}
+
+// The value of a number literal or a number in a lexical slot. Reading it has
+// no effect, so an operand needs neither an evaluation nor a value of its own.
+// The caller still pays for visiting the operand.
+@inline(always)
+fn Machine.plain_number(vm: Machine, p: Program, id: u64, scope: u64) -> Option<f64> {
+    if p.nodes[id].form == Form.Number { return .Some(p.nodes[id].numeric) }
+    let i = vm.cached_slot(p, id, scope)
+    if i == std.u64.MAX || vm.locals[i].slot.value.kind != Kind.Number { return .None }
+    .Some(vm.locals[i].slot.value.number)
+}
+
+@inline(always)
+fn BinOp.numeric(op: BinOp) -> bool { !(op is .None | .And | .Or | .Nullish | .InstanceOf) }
+
+// Two numbers never run user code. Only call this for a numeric operator.
+fn BinOp.apply(op: BinOp, a: f64, b: f64) -> Value {
+    match op {
+        .Add => number(a + b),
+        .Sub => number(a - b),
+        .Mul => number(a * b),
+        .Div => number(a / b),
+        .Mod => number(a % b),
+        .StrictEq | .Eq => boolean(a == b),
+        .StrictNe | .Ne => boolean(a != b),
+        .Lt => boolean(a < b),
+        .Le => boolean(a <= b),
+        .Gt => boolean(a > b),
+        .Ge => boolean(a >= b),
+        .BitAnd => signed_bits(js_bits(a) & js_bits(b)),
+        .BitOr => signed_bits(js_bits(a) | js_bits(b)),
+        .BitXor => signed_bits(js_bits(a) ^ js_bits(b)),
+        .Shl => signed_bits(js_bits(a) << (js_bits(b) & 31)),
+        _ => Value {},
     }
-    .None
+}
+
+@inline(always)
+fn BinOp.compares(op: BinOp) -> bool { op is .StrictEq | .StrictNe | .Eq | .Ne | .Lt | .Le | .Gt | .Ge }
+
+@inline(always)
+fn BinOp.compare(op: BinOp, a: f64, b: f64) -> bool {
+    match op {
+        .StrictEq | .Eq => a == b,
+        .StrictNe | .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        _ => a >= b,
+    }
+}
+
+// An element of an array in a lexical slot at a plain number. This copies
+// neither the array value nor the key.
+@inline(always)
+fn Machine.local_element(mut vm: Machine, p: Program, n: Node, scope: u64) -> Option<Value> fails { Issue } {
+    let slot = vm.cached_slot(p, n.children[0], scope)
+    if slot == std.u64.MAX || vm.locals[slot].slot.value.kind != Kind.Array { return .None }
+    let .Some(key) = vm.plain_number(p, n.children[1], scope) else { return .None }
+    let i = vm.number_element(vm.locals[slot].slot.value, key)
+    if i == std.u64.MAX || p.nodes[n.children[0]].text == "*super*" { return .None }
+    vm.visit(p.nodes[n.children[0]].line)?
+    vm.visit(p.nodes[n.children[1]].line)?
+    .Some(vm.heap[vm.locals[slot].slot.value.index].items[i].clone())
 }

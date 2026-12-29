@@ -100,6 +100,95 @@ class DirectAccess(unittest.TestCase):
             console.log(globalThis.shared, g);
         """, ["6 4 2 5 6 4 5 NaN 1 3", "TypeError 1", "ReferenceError", "ReferenceError", "2 3"])
 
+    def test_number_operands_keep_their_order(self):
+        self.check("""
+            function run() {
+                let a = 1, zero = 0, nan = NaN, text = "2", none, big = 3n;
+                const box = { valueOf() { a = 100; return 5; } };
+                console.log(a + (a = 7, a), a, a - box, a, box - a, a);
+                console.log(1 / (zero * -1), Object.is(-0 + -zero, 0), nan == nan, nan != nan, nan < 1, 1 >= nan, zero === -0);
+                console.log(a + text, a * text, text > 1, 1 < text, 2 == text, 2 === text, a + none, none == null);
+                console.log(a / 8, a % 7, Object.is(-5 % 5, -0), a & 6, a | 1, a ^ 1, 1 << 33, a > 5 && a, zero || a, zero ?? a, a ** 2, a >> 1, a >>> 1);
+                try { a + big; } catch (e) { console.log(e.name, big > 2, 4 > big, 3 == big); }
+                try { a + later; let later = 1; } catch (e) { console.log(e.name); }
+                try { a + missing; } catch (e) { console.log(e.name); }
+                try { a in 1; } catch (e) { console.log(e.name); }
+            }
+            run();
+        """, [
+            "8 7 2 100 -95 100", "-Infinity false false true false false true",
+            "1002 200 true true true false NaN true", "12.5 2 true 4 101 101 2 100 100 0 10000 50 50",
+            "TypeError true true true", "ReferenceError", "ReferenceError", "TypeError",
+        ])
+
+    def test_conditions(self):
+        self.check("""
+            function run() {
+                const seen = [], o = null;
+                const at = v => (seen.push(v), v);
+                for (let i = 0; i < "3"; i++) if (i != 1) at(i);
+                for (let i = 0, a = [1, 2]; i < a.length; i++) if (i === 0) a.push(3); else at("n" + a[i]);
+                let n = 3;
+                while (n > { valueOf: () => at(1) }) n--;
+                do { n++; } while (n <= 2);
+                if (o?.x.y > 1) at("bad"); else at("chain");
+                if (NaN <= NaN) at("bad");
+                if (at(5) > at(4)) at("order");
+                if ("b" > "a") at("text");
+                if (n) at(n);
+                if (2n > 1) at("big");
+                const calls = [];
+                for (let i = 0; i < 3; i++) calls.push(() => i);
+                try { if (n < later) at("bad"); let later; } catch (e) { at(e.name); }
+                console.log(seen.join(), calls.map(f => f()).join());
+            }
+            run();
+        """, ["0,2,n2,n3,1,1,1,chain,5,4,order,text,3,big,ReferenceError 0,1,2"])
+
+    def test_assignment_operators_on_variables(self):
+        self.check("""
+            let g = 1;
+            const fixed = 1, seen = [];
+            function run() {
+                let i = 10, text = "a", none, big = 2n;
+                i += (i = 50, 1); console.log(i);
+                i -= 1; i *= 3; i /= 4; i %= 5; i **= 3; i <<= 2; i |= 1; i &= 7; i ^= 2; i >>= 0; i >>>= 0;
+                console.log(i, i += 0.5, i += "x", i += 1, text += 1, none += 1, String(big += 1n), g += 2);
+                let k = 0;
+                k ??= 5; k ||= 6; k &&= 7; console.log(k);
+                k += { valueOf() { k = 1000; return 1; } }; console.log(k);
+                { let k = 1; k += 1; seen.push(k); }
+                const add = () => { k += 1; }; add(); add(); console.log(k, seen.join());
+                try { fixed += (seen.push("ran"), 1); } catch (e) { console.log(e.name, fixed, seen.join()); }
+                try { late += 1; let late = 1; } catch (e) { console.log(e.name); }
+                try { missing += 1; } catch (e) { console.log(e.name); }
+                try { k += 1n; } catch (e) { console.log(e.name, k); }
+            }
+            run();
+            globalThis.shared = 1;
+            shared += 4;
+            console.log(globalThis.shared, g);
+        """, ["11", "7 7.5 7.5x 7.5x1 a1 NaN 3 3", "7", "8", "10 2", "TypeError 1 2,ran",
+              "ReferenceError", "ReferenceError", "TypeError 10", "5 3"])
+
+    def test_reads_through_local_variables(self):
+        self.check("""
+            function run(...rest) {
+                const a = [10, , "x"], i = 0, minus = -0, half = 0.5;
+                a.extra = 1;
+                const plain = [10, , "x"], getter = Object.defineProperty([1], 0, { get: () => "got" });
+                console.log(plain[i], plain[minus], plain[half], plain[1], plain[2], plain[9], a[i], getter[i], rest[i], "abc"[i], plain?.[i]);
+                const read = () => plain[i];
+                plain[0] = { v: 1 };
+                console.log(read().v, read() === plain[0], plain[i].v += 1, plain[0].v);
+                let list = [1, 2];
+                console.log(list[i] + (list = [5])[i], list[i]);
+                try { late[0]; const late = [1]; } catch (e) { console.log(e.name); }
+                try { const none = null; none[i]; } catch (e) { console.log(e.name); }
+            }
+            run("first");
+        """, ["10 10 undefined undefined x undefined 10 got first a 10", "1 true 2 2", "6 5", "ReferenceError", "TypeError"])
+
     def test_bit_operators(self):
         self.check("""
             const v = [0, 1, -1, 5.9, -5.9, 2147483648, 4294967297, NaN, Infinity, 33];
