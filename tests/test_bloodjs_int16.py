@@ -155,7 +155,6 @@ class Int16Arrays(unittest.TestCase):
             ("new Uint16Array(1000001).slice()", "execution limit"),
             ("new Int16Array(2000001).fill(-1)", "execution limit"),
             ("const v={[Symbol.iterator]:()=>new Int16Array(v)};new Int16Array(v)", "recursion limit"),
-            ("new Uint16Array(2).toHex()", "Unsupported Uint16Array"),
         ):
             self.entry.write_text("try {" + code + ";} catch(e) {}")
             for tool in ("bloodjs", "bloodrun"):

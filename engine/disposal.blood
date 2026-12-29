@@ -1,0 +1,224 @@
+namespace bloodjs
+
+fn Machine.suppressed_error(mut vm: Machine, error: Value, suppressed: Value, line: u64, message: Option<str> = .None) -> Value fails { Issue } {
+    let details = Record {}
+    details.properties.push(Property { name: "error", value: error.clone(), enumerable: false })
+    details.properties.push(Property { name: "suppressed", value: suppressed.clone(), enumerable: false })
+    let info = vm.record(Kind.Object, move details, line)?
+    vm.identity += 1
+    let result = Value { kind: Kind.Error, error_type: ErrorKind.Suppressed, index: vm.identity,
+        scope: info.index + 1, message_omitted: message.is_none(), text: (message ?? "").clone() }
+    vm.capture_error_stack(result, line)?
+    result
+}
+
+fn Machine.new_suppressed_error(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let message = offline_arg(args, 2)
+    let text: Option<str> = .None
+    if message.kind != Kind.Undefined {
+        let msg = vm.to_primitive_default(p, message, line, "string")?
+        if msg.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+        text = .Some(vm.string_value(p, msg, line)?.text)
+    }
+    vm.suppressed_error(offline_arg(args, 0), offline_arg(args, 1), line, text)?
+}
+
+fn Machine.make_disposal_prototype(mut vm: Machine, name: str) -> Value fails { Issue } {
+    let data = Record { ordinary: true }
+    let asynchronous = name == "AsyncDisposableStack"
+    let dispose = if asynchronous { "disposeAsync" } else { "dispose" }
+    for key in ["constructor", dispose.clone(), "disposed", "use", "adopt", "defer", "move"] {
+        let method = if key == "constructor" { builtin(name) } else { builtin("$name.$key") }
+        data.properties.push(Property { name: key.clone(), value: method, enumerable: false, accessor: key == "disposed", writable: key != "disposed" })
+    }
+    let symbol = protocol_symbol(if asynchronous { "asyncDispose" } else { "dispose" }) ?? fail Issue { line: 0, message: "Missing disposal symbol" }
+    data.properties.push(Property { name: symbol.property_key(0)?, value: builtin("$name.$dispose"), enumerable: false })
+    data.properties.push(Property { name: tag_symbol().property_key(0)?, value: string(name), enumerable: false, writable: false })
+    vm.record(Kind.Object, move data, 0)?
+}
+
+fn disposal_method(text: str) -> bool {
+    text.starts_with("DisposableStack.") || text.starts_with("AsyncDisposableStack.")
+}
+
+fn Machine.new_disposal_stack(mut vm: Machine, p: Program, name: str, line: u64) -> Value fails { Issue } {
+    let proto = if name == "DisposableStack" { vm.disposal_proto.clone() } else { vm.async_disposal_proto.clone() }
+    let stack = vm.with_prototype(p, proto, line)?
+    vm.init_disposal_stack(stack, name, line)?
+    stack
+}
+
+fn Value.disposal_base(v: Value) -> bool {
+    v.kind == Kind.Builtin && (v.text is "DisposableStack" | "AsyncDisposableStack")
+}
+
+fn Machine.init_disposal_stack(mut vm: Machine, stack: Value, name: str, line: u64) fails { Issue } {
+    let list = vm.record(Kind.Object, Record {}, line)?
+    vm.add_private(stack, name, list, line)?
+}
+
+// Each entry holds the captured method, its receiver (or adopted argument)
+// and call convention. Never consult a resource's properties again on exit.
+fn Machine.add_resource(mut vm: Machine, p: Program, list: Value, value: Value, asynchronous: bool, line: u64, action: str = "use", callback: Value = Value {}) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let method = callback.clone()
+    let mode = action.clone()
+    if action == "use" {
+        if value.nullish() {
+            if !asynchronous { return }
+            mode = "empty"
+        } else {
+            if !value.object_like() { fail vm.node_error(line, "", "Expected a disposable object")? }
+            if asynchronous {
+                let key = protocol_symbol("asyncDispose") ?? fail Issue { line, message: "Missing Symbol.asyncDispose" }
+                method = vm.read_member(p, value, key.property_key(line)?, line)?
+            }
+            if method.nullish() {
+                let key = protocol_symbol("dispose") ?? fail Issue { line, message: "Missing Symbol.dispose" }
+                method = vm.read_member(p, value, key.property_key(line)?, line)?
+                if asynchronous { mode = "wrapped" }
+            }
+        }
+    }
+    if mode != "empty" && !method.host_callable() { fail vm.node_error(line, "", "Disposer must be callable")? }
+    vm.charge(216 + value.text.len() + method.text.len(), line)?
+    if !vm.gc_recent(list.index) { vm.escaped = true }
+    vm.heap[list.index].items.push(value.clone())
+    vm.heap[list.index].items.push(method)
+    vm.heap[list.index].items.push(string(if asynchronous { mode } else { "sync.$mode" }))
+}
+
+priv fn Machine.disposal_failure(mut vm: Machine, mut task: AsyncTask, reason: Value, line: u64) fails { Issue } {
+    task.value = if task.signal == "throw" { vm.suppressed_error(reason, task.value, line, .Some("An error was suppressed during disposal"))? } else { reason.clone() }
+    task.signal = "throw"
+}
+
+fn AsyncTask.cleanup(mut task: AsyncTask, list: Value, line: u64) {
+    task.stack.push(list.clone())
+    task.push("dispose", 0, 0, line)
+}
+
+// Preserve the completion across each await, including break/continue
+// targets and thrown undefined. A synchronous fallback ignores its result.
+fn Machine.dispose_resources(mut vm: Machine, p: Program, mut task: AsyncTask, resume: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if resume {
+        let rejected = task.signal == "throw"
+        let reason = task.value.clone()
+        task.signal = task.pop(line)?.text
+        task.value = task.pop(line)?
+        if rejected { vm.disposal_failure(mut task, reason, line)? }
+    }
+    let list = task.pop(line)?
+    let empty = false
+    while !vm.heap[list.index].items.is_empty() || empty {
+        vm.tick(line)?
+        let end = vm.heap[list.index].items.len()
+        let pause = empty && (end == 0 || vm.heap[list.index].items[end - 1].text.starts_with("sync."))
+        let input = Value {}
+        if !pause {
+            let mode = vm.heap[list.index].items.pop() ?? break
+            let method = vm.heap[list.index].items.pop() ?? break
+            let value = vm.heap[list.index].items.pop() ?? break
+            if mode.text == "empty" { empty = !resume; continue }
+            let args: Vec<Value> = if mode.text.ends_with("adopt") { [value.clone()] } else { [] }
+            let receiver = if mode.text.ends_with("use") || mode.text == "wrapped" { value.clone() } else { Value {} }
+            let called = try { vm.call(p, method, args, line, false, receiver)? }
+            if called is .Err(e) {
+                if !e.thrown { fail e.clone() }
+                let reason = e.value ?? string(e.message)
+                if mode.text != "wrapped" { vm.disposal_failure(mut task, reason, line)?; continue }
+                input = vm.bun_promise(reason, true, line)?
+            } else {
+                if mode.text.starts_with("sync.") { continue }
+                if mode.text != "wrapped" { input = called? }
+            }
+        }
+        task.stack.push(list)
+        task.stack.push(task.value.clone())
+        task.stack.push(string(task.signal))
+        task.push("dispose_resume", 0, 0, line)
+        task.signal = ""
+        task.waiting = .Some(vm.resolve_input(p, input, line)?)
+        return
+    }
+}
+
+fn Machine.dispose_sync(mut vm: Machine, p: Program, list: Value, line: u64, prior: Option<Value> = .None) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let task = AsyncTask {}
+    if prior is .Some(reason) { task.signal = "throw"; task.value = reason.clone() }
+    task.stack.push(list.clone())
+    vm.dispose_resources(p, mut task, false, line)?
+    while task.waiting.clone() is .Some(input) {
+        let _ = task.pop(line)?
+        task.waiting = .None
+        task.value = try { vm.bun_wait(p, input, line)? } catch {
+            Issue { thrown: true, value, message, .. } => { task.signal = "throw"; value ?? string(message) },
+            _ => ?,
+        }
+        vm.dispose_resources(p, mut task, true, line)?
+    }
+    if task.signal == "throw" { fail Issue { line, message: vm.render(task.value), thrown: true, value: .Some(task.value) } }
+}
+
+fn Machine.disposal_call(mut vm: Machine, p: Program, name: str, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let asynchronous = name.starts_with("Async")
+    let owner = if asynchronous { "AsyncDisposableStack" } else { "DisposableStack" }
+    let action = name[owner.len() + 1..].clone()
+    let .Some(slot) = vm.private_slot(receiver, owner) else {
+        let e = vm.node_error(line, "", "Invalid $owner receiver")?
+        if action == "disposeAsync" { return vm.bun_promise(e.value ?? string(e.message), true, line)? }
+        fail e
+    }
+    let list = vm.heap[slot.0].properties[slot.1].value.clone()
+    let disposed = list.kind == Kind.Undefined
+    if action is "dispose" | "disposeAsync" { vm.heap[slot.0].properties[slot.1].value = Value {} }
+    if action == "disposed" { return boolean(disposed) }
+    if action == "disposeAsync" {
+        let output = vm.bun_pending(line)?
+        let task = AsyncTask {}
+        if !disposed { task.cleanup(list, line) }
+        vm.bun.suspended += 1
+        vm.async_run(p, output.index, move task, line)?
+        return output
+    }
+    if action == "dispose" {
+        if !disposed { vm.dispose_sync(p, list, line)? }
+        return Value {}
+    }
+    if disposed { fail vm.node_error(line, "", "Stack already disposed", "ReferenceError")? }
+    if action == "move" {
+        let proto = if asynchronous { vm.async_disposal_proto.clone() } else { vm.disposal_proto.clone() }
+        let result = vm.with_prototype(p, proto, line)?
+        vm.add_private(result, owner, list, line)?
+        vm.heap[slot.0].properties[slot.1].value = Value {}
+        return result
+    }
+    let value = if action == "defer" { Value {} } else { offline_arg(args, 0) }
+    let callback = if action == "defer" { offline_arg(args, 0) } else if action == "adopt" { offline_arg(args, 1) } else { Value {} }
+    vm.add_resource(p, list, value, asynchronous, line, action, callback)?
+    value
+}
+
+// %AsyncIteratorPrototype% delegates to return without arguments. Its
+// promise forwards rejections but discards a successful iterator result.
+fn Machine.make_async_generator_proto(mut vm: Machine, p: Program) -> Value fails { Issue } {
+    let symbol = protocol_symbol("asyncDispose") ?? fail Issue { line: 0, message: "Missing Symbol.asyncDispose" }
+    let data = Record { ordinary: true }
+    data.properties.push(Property { name: symbol.property_key(0)?, value: builtin("iterator.asyncDispose"), enumerable: false })
+    data.properties.push(Property { name: async_iterator_key(0)?, value: builtin("asyncGenerator.iterator"), enumerable: false })
+    let iterator = vm.record(Kind.Object, move data, 0)?
+    vm.with_prototype(p, iterator, 0)?
+}
+
+fn Machine.dispose_iterator(mut vm: Machine, p: Program, receiver: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try {
+        let method = vm.read_member(p, receiver, "return", line)?
+        if method.nullish() { return vm.bun_promise(Value {}, false, line)? }
+        if !method.host_callable() { fail vm.node_error(line, "", "Iterator return must be callable")? }
+        let result = vm.call(p, method, [], line, false, receiver)?
+        let promise = vm.resolve_input(p, result, line)?
+        vm.bun_then(p, promise, "Promise.prototype.then", [builtin("iterator.discard")], line)?
+    } catch {
+        Issue { thrown: true, value, message, .. } => vm.bun_promise(value ?? string(message), true, line)?,
+        _ => ?,
+    }
+}

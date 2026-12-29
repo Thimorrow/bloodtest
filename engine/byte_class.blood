@@ -6,7 +6,28 @@ namespace bloodjs
 fn Value.byte_base(v: Value) -> bool { v.kind == Kind.Builtin && multibyte_array_kind(v.text).is_some() }
 fn Value.byte_instance(v: Value) -> bool { v.scope != 0 && v.typed_array() }
 fn Value.byte_object(v: Value) -> Value { Value { kind: Kind.Object, index: v.scope - 1 } }
-fn Value.direct_byte_method(v: Value) -> bool { v.byte_view() && !v.byte_instance() && (v.kind != Kind.Bytes || v.is_buffer()) }
+
+// Named properties belong to the view, even when its backing store is
+// shared. Subclasses already have a record for their fields and prototype.
+fn Machine.byte_fields(vm: Machine, base: Value) -> u64 {
+    if base.byte_instance() { return base.byte_object().index }
+    let slot = vm.views[base.index].fields
+    if slot == 0 { std.u64.MAX } else { slot.to_u64() - 1 }
+}
+
+fn Machine.ensure_byte_fields(mut vm: Machine, base: Value, line: u64) -> u64 fails { Issue } {
+    let id = vm.byte_fields(base)
+    if id != std.u64.MAX { return id }
+    let obj = vm.record(Kind.Object, Record { ordinary: true }, line)?
+    if obj.index >= std.u32.MAX.to_u64() { fail Issue { line, message: "BloodJS allocation limit exceeded" } }
+    vm.views[base.index].fields = (obj.index + 1).to_u32()
+    vm.escaped = true
+    obj.index
+}
+
+fn Machine.custom_typed_species(vm: Machine, base: Value) -> bool {
+    !base.is_buffer() && (vm.byte_fields(base) != std.u64.MAX || !vm.builtin_spies.is_empty())
+}
 
 fn Machine.init_byte_class(mut vm: Machine, p: Program, receiver: Value, parent: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let kind = multibyte_array_kind(parent.text) ?? fail Issue { line, message: "Invalid typed array base" }
@@ -63,23 +84,44 @@ fn byte_intrinsic(key: str, shared: bool, name: str = "Uint8Array") -> Value {
 }
 
 fn Machine.typed_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
-    if property_index(key).is_some() { return vm.byte_member(base, key, line)? }
-    if invalid_byte_index(key) { return Value {} }
-    if base.byte_instance() {
-        if vm.lookup_property(base.byte_object().index, key, line)? is .Some(at) {
+    if typed_index(key) is .Some(i) { return vm.typed_value(base, i) }
+    let id = vm.byte_fields(base)
+    if id != std.u64.MAX {
+        if vm.lookup_property(id, key, line)? is .Some(at) {
             return vm.heap[at.0].properties[at.1].read_value()
         }
+        if !base.byte_instance() && !vm.heap[id].keys.is_empty() {
+            let proto = vm.heap[id].keys[0]
+            if proto.kind == Kind.Null { return Value {} }
+            if proto.kind != Kind.Builtin || !is_typed_array_proto(proto.text) {
+                return vm.member(proto, key, line)?
+            }
+        }
     }
-    if symbol_key(key) && key == iterator_symbol().property_key(line)? { return builtin("collection.iterator") }
+    if !vm.builtin_spies.is_empty() {
+        for proto in ["${base.kind.name()}.prototype", "TypedArray.prototype"] {
+            if proto == "TypedArray.prototype" && key == "constructor" { break }
+            if vm.builtin_record(proto) is .Some(slot) {
+                if vm.heap[slot].property(key) is .Some(at) { return vm.heap[slot].properties[at].read_value() }
+                if proto == "TypedArray.prototype" && (byte_accessor(key) || typed_view_method(key) || vm.heap[slot].removed.contains(key)) {
+                    return object_proto_method_value(key) ?? Value {}
+                }
+            }
+        }
+    }
     if byte_accessor(key) { return vm.byte_member(base, key, line)? }
-    byte_intrinsic(key, false, base.kind.name())
+    if symbol_key(key) && key == iterator_symbol().property_key(line)? { return builtin("ByteView.values") }
+    if symbol_key(key) && key == tag_symbol().property_key(line)? { return string(base.kind.name()) }
+    let intrinsic = byte_intrinsic(key, false, base.kind.name())
+    if intrinsic.kind == Kind.Undefined && object_proto_method_value(key) is .Some(method) { return method }
+    intrinsic
 }
 
 // TypedArraySpeciesCreate uses a count for copies and a buffer plus
 // byte offset for subarrays. A tracking subarray omits the length.
 fn Machine.typed_species(mut vm: Machine, p: Program, receiver: Value, count: u64, line: u64, part: Option<ByteView> = .None) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let length = number(count.to_f64())
-    if !receiver.byte_instance() { return vm.new_bytes(receiver.kind.name(), [length], line)? }
+    if !vm.custom_typed_species(receiver) { return vm.new_bytes(receiver.kind.name(), [length], line)? }
     let step = if vm.large { 2u64 } else { 12u64 }
     if vm.depth >= vm.depth_limit(148) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += step
@@ -91,12 +133,53 @@ fn Machine.typed_species(mut vm: Machine, p: Program, receiver: Value, count: u6
     if ctor.nullish() { ctor = builtin(receiver.kind.name()) }
     if !ctor.byte_base() && !(ctor.kind is .Function | .Class) { fail vm.node_error(line, "", "Invalid typed array species")? }
     let params: Vec<Value> = if part is .Some(view) {
-        [view.store(), number(view.start.to_f64()), if view.tracking_width != 0 { Value {} } else { length }]
+        let buffer_args = [view.store(), number(view.start.to_f64())]
+        if view.tracking_width == 0 { buffer_args.push(length) }
+        buffer_args
     } else { [length] }
     let result = vm.construct_value(p, ctor, params, line)?
     if !result.typed_array() || result.kind.big_elements() != receiver.kind.big_elements() ||
         (part.is_none() && vm.typed_length(result) < count) {
         fail vm.node_error(line, "", "Invalid typed array constructor result")?
     }
+    vm.validate_view(result, line)?
+    result
+}
+
+fn Machine.typed_descriptor(mut vm: Machine, base: Value, i: u64, line: u64) -> Value fails { Issue } {
+    if i >= vm.typed_length(base) { return Value {} }
+    vm.property_descriptor(Property { name: "$i", value: vm.typed_value(base, i),
+        writable: true, enumerable: true, configurable: true }, line)?
+}
+
+// Validate the index before converting the value. Conversion can resize
+// or detach the store, so write_element checks the live bounds again.
+fn Machine.define_typed_property(mut vm: Machine, p: Program, base: Value, key: str, desc: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let .Some(i) = typed_index(key) else {
+        let id = vm.ensure_byte_fields(base, line)?
+        return vm.try_define_property(id, key, desc, line)?
+    }
+    if i >= vm.typed_length(base) { return false }
+    for field in vm.heap[desc.index].properties {
+        if field.name is "get" | "set" { return false }
+        if field.name != "value" && !field.value.truth() { return false }
+    }
+    if vm.heap[desc.index].property("value") is .Some(at) {
+        let item = vm.heap[desc.index].properties[at].value.clone()
+        vm.write_element(p, base, i, item, line)?
+    }
+    true
+}
+
+// For a primitive length, ToIndex precedes GetPrototypeFromConstructor.
+// Object sources are inspected only after the newTarget prototype getter.
+fn Machine.reflect_typed(mut vm: Machine, p: Program, target: Value, ctor: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let kind = multibyte_array_kind(target.text) ?? fail Issue { line, message: "Invalid typed array constructor" }
+    let length = if !args.is_empty() && !args[0].object_like() { vm.byte_offset(args, 0, 0, line)? } else { 0u64 }
+    let proto = vm.read_member(p, ctor, "prototype", line)?
+    let result = if args.is_empty() || !args[0].object_like() {
+        vm.new_bytes(target.text, [number(length.to_f64())], line)?
+    } else { vm.new_multibyte_array(p, kind, args, line)? }
+    if proto.object_like() { let _ = vm.prototype_api(p, "Object.setPrototypeOf", [result.clone(), proto], line)? }
     result
 }

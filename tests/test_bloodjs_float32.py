@@ -237,7 +237,6 @@ class Float32Arrays(unittest.TestCase):
             ("const a=new Float32Array(1);const b={get length(){a.set(b);return 1}};a.set(b)", "recursion limit"),
             ("const a=new Uint8Array(1);const v={valueOf(){a.set([v]);return 0}};a.set([v])", "recursion limit"),
             ("const v={valueOf(){return new Float32Array([v])}};new Float32Array([v])", "recursion limit"),
-            ("new Float32Array(4).toHex()", "Unsupported Float32Array"),
         ):
             with self.subTest(code=code):
                 self.entry.write_text("try {" + code + ";} catch(e) {}")

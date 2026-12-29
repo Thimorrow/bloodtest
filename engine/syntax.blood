@@ -25,7 +25,7 @@ enum Form {
 enum BinOp {
     None, Add, Sub, Mul, Div, Mod, StrictEq, StrictNe, Eq, Ne,
     Lt, Le, Gt, Ge, And, Or, Nullish, InstanceOf,
-    BitAnd, BitOr, BitXor, Shl,
+    BitAnd, BitOr, BitXor, Shl, Template,
 }
 
 struct Node {
@@ -48,6 +48,8 @@ struct Node {
     lowered: bool = false,
     annex: bool = false,
     suspends: bool = false,
+    resource: ResourceMode = ResourceMode.None,
+    owns_resources: bool = false,
     optional: bool = false,
     grouped: bool = false,
     flags: RegexFlags = RegexFlags {},
@@ -233,12 +235,14 @@ fn Parser.name(mut p: Parser, property: bool = false) -> str fails { Issue } {
 
 fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: Vec<u64> = []) -> u64 fails { Issue } {
     let height = 1u64
+    let owns_resources = false
     let suspends = op == "yield"
     let contains_arguments = op == "id" && text == "arguments"
     let uses_arguments = contains_arguments
     let uses_new_target = op == "new_target"
     let uses_super = op == "id" && text == "*super*"
     for child in children {
+        if op == "block" && p.nodes[child].form == Form.Const && p.nodes[child].resource != ResourceMode.None { owns_resources = true }
         // Arrows capture the surrounding arguments binding, ordinary
         // functions and methods supply their own.
         if !p.nodes[child].owns_this() {
@@ -358,7 +362,7 @@ fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: 
     // here whether the call site is strict, since a class body always is.
     let evaluates = form == Form.Call && op == "call" && p.nodes[children[0]].op == "id" && p.nodes[children[0]].text == "eval"
     if evaluates { uses_arguments = true; uses_new_target = true; uses_super = true }
-    p.nodes.push(Node { form, binop, simple_params, suspends, uses_arguments, contains_arguments, uses_new_target, uses_super, op: op.clone(), text: text.clone(), numeric, line, children })
+    p.nodes.push(Node { form, binop, simple_params, suspends, owns_resources, uses_arguments, contains_arguments, uses_new_target, uses_super, op: op.clone(), text: text.clone(), numeric, line, children })
     if evaluates && p.strict { p.nodes[id].text = "strict" }
     id
 }
@@ -670,6 +674,23 @@ priv fn Parser.meta_start(p: Parser) -> bool {
     p.at("import") && p.tokens[p.pos + 1].kind == "op" && p.tokens[p.pos + 1].text == "."
 }
 
+priv fn Parser.import_call(mut p: Parser, line: u64, phase: str) -> u64 fails { Issue } {
+    if p.at(")") || p.at("...") || p.at(",") { fail p.early("Expected an import specifier") }
+    let spec = p.tokens[p.pos]
+    if phase.is_empty() && spec.kind == "str" && p.tokens[p.pos + 1].kind == "op" && p.tokens[p.pos + 1].text == ")" {
+        p.pos += 2
+        return p.put("dynamic_import", line, spec.text)?
+    }
+    let operands: Vec<u64> = [p.expr(1)?]
+    if p.eat(",") && !p.at(")") {
+        if p.at("...") || p.at(",") { fail p.early("Invalid import options") }
+        operands.push(p.expr(1)?)
+        if p.eat(",") && !p.at(")") { fail p.early("Too many import arguments") }
+    }
+    p.need(")")?
+    return p.put("computed_import", line, phase, operands)?
+}
+
 priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     let line = p.line()
     let token = p.tokens[p.pos].clone()
@@ -685,28 +706,15 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     // of whether the host has a module loader for that script.
     if p.at("import") && p.tokens[p.pos + 1].kind == "op" && p.tokens[p.pos + 1].text == "(" {
         p.pos += 2
-        if p.at(")") || p.at("...") || p.at(",") { fail p.early("Expected an import specifier") }
-        let spec = p.tokens[p.pos]
-        if spec.kind == "str" && p.tokens[p.pos + 1].kind == "op" && p.tokens[p.pos + 1].text == ")" {
-            p.pos += 2
-            return p.put("dynamic_import", line, spec.text)?
-        }
-        let operands: Vec<u64> = [p.expr(1)?]
-        if p.eat(",") && !p.at(")") {
-            if p.at("...") || p.at(",") { fail p.early("Invalid import options") }
-            operands.push(p.expr(1)?)
-            if p.eat(",") && !p.at(")") { fail p.early("Too many import arguments") }
-        }
-        p.need(")")?
-        return p.put("computed_import", line, "", operands)?
+        return p.import_call(line, "")?
     }
     if p.meta_start() {
         p.pos += 2
-        // Source and deferred imports use other grammar productions.
-        if p.eat("source") || p.eat("defer") {
+        if p.at("source") || p.at("defer") {
+            let phase = p.tokens[p.pos].text.clone()
+            p.pos += 1
             p.need_early("(")?
-            if p.at(")") || p.at("...") || p.at(",") { fail p.early("Expected an import specifier") }
-            fail p.error("Unsupported import phase")
+            return p.import_call(line, phase)?
         }
         p.need_early("meta")?
         if !p.eat(".") {
@@ -1321,6 +1329,7 @@ fn Parser.expr(mut p: Parser, min: u64, pending: u64 = 0) -> u64 fails { Issue }
             }
             let rhs = p.expr(if t.text == "**" { power } else { power + 1 })?
             lhs = p.put("binary", t.line, t.text, [lhs, rhs])?
+            if t.template_op { p.nodes[lhs].binop = BinOp.Template }
         }
     }
     lhs
@@ -1687,7 +1696,7 @@ priv fn Parser.declarator(mut p: Parser, t: Token) -> u64 fails { Issue } {
         }
         return p.put("unpack", t.line, t.text, [pattern, rhs])?
     }
-    let name = p.name()?
+    let name = p.name(t.text == "var" && !p.strict && p.at("let"))?
     if t.text == "function" {
         let outer_types = p.type_stack.len()
         defer p.restore_types(outer_types)
@@ -1803,7 +1812,7 @@ priv fn Parser.var_initializers(mut p: Parser, mut body: Vec<u64>) fails { Issue
             if !p.eat(",") { break }
             continue
         }
-        let name = p.name()?
+        let name = p.name(!p.strict && p.at("let"))?
         p.annotation()?
         let decl = p.put("var", line, name)?
         p.hoisted_vars.push(decl)
@@ -1896,7 +1905,7 @@ priv fn Parser.if_branch(mut p: Parser) -> u64 fails { Issue } {
 priv fn Parser.branch(mut p: Parser) -> u64 fails { Issue } {
     let async_declaration = p.at("async") && p.tokens[p.pos + 1].kind == "id" &&
         p.tokens[p.pos + 1].text == "function" && p.tokens[p.pos + 1].line == p.line()
-    if async_declaration || p.at("function") || p.let_declaration(true) || p.at("const") || p.at("class") {
+    if p.resource_start()? != ResourceMode.None || async_declaration || p.at("function") || p.let_declaration(true) || p.at("const") || p.at("class") {
         fail p.early("Expected a block around this declaration")
     }
     p.statement()?
@@ -1997,6 +2006,7 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
             p.need(":")?
             body.push(p.put("case", at, "", move key)?)
             while !p.at("case") && !p.at("default") && !p.at("}") {
+                if p.resource_start()? != ResourceMode.None { fail p.early("Resource declaration directly inside switch") }
                 p.body_item(mut body, false, false)?
             }
         }
@@ -2093,6 +2103,27 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
             (p.tokens[p.pos + 3].text is "in" | "of") {
             fail p.early("Invalid assignment target in for loop")
         }
+        let resource = p.resource_start(true)?
+        let prefix: Vec<u64> = []
+        if resource != ResourceMode.None {
+            let at = p.pos + if resource == ResourceMode.Async { 2u64 } else { 1u64 }
+            if p.tokens[at + 1].text is "of" | "in" {
+                p.pos = at
+                let target = p.binding()?
+                p.need_early("of")?
+                let iterable = p.expr(1)?
+                p.need_early(")")?
+                let first = p.hoisted_vars.len()
+                let body = p.loop_body()?
+                p.check_loop_vars(first, binding_names(p.nodes, target))?
+                let loop_id = p.put(if awaited { "for_await" } else { "for_of" }, line, "const", [target, iterable, body])?
+                p.nodes[loop_id].resource = resource
+                return loop_id
+            }
+            if awaited { fail p.early("Expected for await of") }
+            p.resource_bindings(mut prefix, resource)?
+            if !p.at(";") { fail p.early("Expected semicolon after resource declaration") }
+        }
         let declares = p.at("let") || p.at("const") || p.at("var")
         let at = if declares { p.pos + 1 } else { p.pos }
         if p.is_for_iteration(at) {
@@ -2121,7 +2152,6 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
             return p.put(if awaited { "for_await" } else if keys { "for_in" } else { "for_of" }, line, kind, [target, iterable, body])?
         }
         if awaited { fail p.early("Expected for await of") }
-        let prefix: Vec<u64> = []
         if p.at("var") {
             p.var_initializers(mut prefix)?
             if p.at("of") { fail p.early("Invalid initializer in for-of") }
@@ -2138,6 +2168,9 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         let first = p.hoisted_vars.len()
         let body = p.loop_body()?
         p.check_loop_vars(first, declared_names(p.nodes, init))?
+        if resource != ResourceMode.None {
+            for decl in prefix { p.check_loop_vars(first, declared_names(p.nodes, decl))? }
+        }
         let statement = p.put("for", line, "", [init, cond, step, body])?
         if prefix.is_empty() { return statement }
         prefix.push(statement)
@@ -2731,6 +2764,13 @@ priv fn Parser.body_item(mut p: Parser, mut body: Vec<u64>, exported: bool, var_
     if p.typed && (p.at("enum") || (p.at("const") && p.tokens[p.pos + 1].text == "enum" && p.tokens[p.pos + 1].kind == "id" && p.tokens[p.pos + 1].line == p.line())) {
         return p.ts_enum(mod_export, "", mut body)?
     }
+    let resource = p.resource_start()?
+    if resource != ResourceMode.None {
+        if exported || (var_scope && p.functions == 0 && !p.module_goal) { fail p.early("Invalid resource declaration here") }
+        p.resource_bindings(mut body, resource)?
+        p.end()?
+        return
+    }
     if p.at("const") || p.let_declaration() || (var_scope && p.at("var")) {
         let keyword = p.tokens[p.pos].clone()
         p.pos += 1
@@ -2764,6 +2804,7 @@ priv fn Parser.body_item(mut p: Parser, mut body: Vec<u64>, exported: bool, var_
             body.push(id)
             return
         }
+        if p.at("(") { fail p.early("Expected an async function name") }
         let name = p.name()?
         if p.typed { p.type_parameters()? }
         let args = p.params(ParameterContext { asynchronous: true })?

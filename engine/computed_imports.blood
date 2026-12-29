@@ -62,7 +62,7 @@ priv fn import_path(parent: str, spec: str) -> Option<str> {
 
 // Evaluate both argument expressions before entering this operation. Only
 // abrupt completions from ToString and attribute processing reject the promise.
-fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value, line: u64, options: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value, line: u64, options: Value = Value {}, phase: str = "") -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let spec = try {
         let primitive = vm.to_primitive_default(p, input, line, "string")?
         let text = vm.implicit_text(p, primitive, line)?
@@ -84,6 +84,13 @@ fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value
         if vm.testing { fail unsupported }
         let err = vm.dyn_import_error("Cannot find module '$spec'", "ERR_MODULE_NOT_FOUND", line)?
         return vm.schedule_import_reject(p, err, line)?
+    }
+    if !phase.is_empty() {
+        if vm.testing { fail Issue { line, message: "Unsupported phased import in test mode" } }
+        let promise = vm.bun_pending(line)?
+        let job = Value { kind: Kind.Builtin, text: "promise.import", index: promise.index, scope: if phase == "source" { 1 } else { 2 } }
+        let _ = vm.bun_timer("vitest.import", [job, string(path)], line)?
+        return promise
     }
     // A linked namespace needs no file access, even if the source moved.
     if vm.computed_targets.lookup(path) is .Some((index, id)) {
@@ -115,7 +122,7 @@ priv fn Machine.import_options(mut vm: Machine, p: Program, options: Value, spec
 }
 
 fn Machine.import_job(mut vm: Machine, p: Program, job: Value, path: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let result = vm.dyn_import_disk(p, path.text, line)?
+    let result = vm.dyn_import_disk(p, path.text, line, job.scope)?
     vm.bun_settle(p, job.index, result, false, line)?
 }
 
@@ -261,7 +268,7 @@ fn Machine.task_prog(vm: Machine, stack: Vec<Value>) -> u64 {
     while i > 0 {
         i -= 1
         let frame = stack[i]
-        if frame.kind == Kind.Pending && !(frame.text is "" | "yield" | "return") && frame.scope < vm.scopes.len() {
+        if frame.kind == Kind.Pending && !(frame.text is "" | "yield" | "return" | "dispose" | "dispose_resume") && frame.scope < vm.scopes.len() {
             return vm.scopes[frame.scope].prog
         }
     }
@@ -274,7 +281,7 @@ fn Machine.async_resume_in_prog(mut vm: Machine, prog: u64, job: Value, line: u6
     vm.async_resume(dp, job, line)?
 }
 
-priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u64, phase: u64 = 0) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let project_root = posix_absolute(".", line)?
     let norm = std.path.normalize(path)
     if !within_project_root(project_root, norm) { fail Issue { line, message: "Computed import path outside project root" } }
@@ -292,6 +299,22 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
             let err = vm.dyn_import_error("Cannot find module '$norm'", "ERR_MODULE_NOT_FOUND", line)?
             return vm.schedule_import_reject(p, err, line)?
         },
+    }
+    // Source text modules have no ModuleSource object. Reject without
+    // evaluating the module, including when its ordinary namespace is cached.
+    if phase == 1 && dyn_module_extension(resolved) {
+        if !(try { std.sys.Fs.stat(resolved)?.kind == .File } catch { std.sys.IoError { .. } => false }) {
+            let err = vm.dyn_import_error("Cannot find module '$resolved'", "ERR_MODULE_NOT_FOUND", line)?
+            return vm.schedule_import_reject(p, err, line)?
+        }
+        let issue = vm.node_error(line, "", "Source phase import requires a module source object", "SyntaxError")?
+        return vm.schedule_import_reject(p, issue.value ?? string(issue.message), line)?
+    }
+    if phase == 2 {
+        if vm.deferred_modules.lookup(resolved) is .Some(id) { return vm.schedule_import_resolve(p, id, line)? }
+        if vm.computed_targets.contains(resolved) || vm.dyn_modules.contains(resolved) {
+            return vm.deferred_namespace(p, resolved, 0, line)?
+        }
     }
     // Check statically linked modules again after canonical/symlink resolution.
     if vm.computed_targets.lookup(resolved) is .Some((index, id)) {
@@ -311,7 +334,7 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
         let err = vm.dyn_import_error("Unsupported dynamic import extension for '$resolved'", "ERR_UNKNOWN_FILE_EXTENSION", line)?
         return vm.schedule_import_reject(p, err, line)?
     }
-    if vm.dyn_modules.len() + vm.dyn_errors.len() >= 1024 {
+    if vm.dyn_modules.len() + vm.dyn_errors.len() + vm.deferred_modules.len() >= 1024 {
         fail Issue { line, message: "Dynamic import limit exceeded" }
     }
     // Dynamic modules persist across tests inside this VM instance.
@@ -334,6 +357,13 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
     defer { let _ = vm.dyn_loading.remove(resolved.clone()) }
     // A dynamically loaded file is never the main script.
     if !vm.testing { dp.entry_path = p.entry_path.clone() }
+    if phase == 2 {
+        for m in dp.modules {
+            if !m.awaits.is_empty() { fail Issue { line, message: "Unsupported asynchronous deferred module" } }
+        }
+        let prog = vm.add_program(p, move dp)
+        return vm.deferred_namespace(p, resolved, prog, line)?
+    }
     let prog_id = vm.add_program(p, dp.clone())
     let prev_prog = vm.dyn_active
     vm.save_prog_cache(prev_prog)
@@ -365,6 +395,46 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
     }
     if vm.testing { vm.dyn_modules.insert(resolved.clone(), (prog_id, ns_id)) }
     vm.schedule_import_resolve(p, ns_id, line)?
+}
+
+// A deferred namespace has its own identity but uses the same live links
+// and evaluation result as import(). Until first access, its sole item
+// holds the canonical file name and the already linked program number.
+priv fn Machine.deferred_namespace(mut vm: Machine, p: Program, path: str, prog: u64, line: u64) -> Value fails { Issue } {
+    vm.charge(96 + 2 * path.len(), line)?
+    let pending = string(path)
+    pending.scope = prog
+    let ns = vm.record(Kind.Namespace, Record { items: [pending] }, line)?
+    vm.deferred_modules.insert(path.clone(), ns.index)
+    vm.escaped = true
+    vm.schedule_import_resolve(p, ns.index, line)?
+}
+
+fn Machine.evaluate_deferred(mut vm: Machine, base: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[base.index].items.is_empty() { return }
+    let pending = vm.heap[base.index].items[0].clone()
+    let path = pending.text
+    if vm.dyn_errors.get_cloned(path) is .Some(reason) {
+        fail Issue { line, thrown: true, message: vm.render(reason), value: .Some(reason) }
+    }
+    let id = if vm.computed_targets.lookup(path) is .Some((_, ns)) { ns }
+        else if vm.dyn_modules.lookup(path) is .Some((_, ns)) { ns }
+        else {
+            if pending.scope == 0 || vm.dyn_loading.contains(path) { fail Issue { line, message: "Unsupported cyclic deferred import" } }
+            let _ = vm.dyn_loading.insert(path.clone())
+            defer { let _ = vm.dyn_loading.remove(path) }
+            let (dp, previous) = vm.enter_program(pending.scope, line)?
+            defer vm.exit_program(pending.scope, previous, move dp)
+            try { vm.dyn_init_program(dp, pending.scope, line)? } catch {
+                issue => {
+                    if issue.thrown { vm.dyn_errors.insert(path.clone(), issue.value.clone() ?? string(issue.message)) }
+                    fail issue
+                },
+            }
+        }
+    vm.charge(vm.heap[id].properties.len() * 96, line)?
+    vm.escaped = true
+    vm.heap[base.index] = vm.heap[id].clone()
 }
 
 priv fn Machine.dyn_init_program(mut vm: Machine, dp: Program, prog_id: u64, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {

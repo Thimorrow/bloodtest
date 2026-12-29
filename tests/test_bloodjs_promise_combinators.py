@@ -53,6 +53,73 @@ class PromiseCombinators(unittest.TestCase):
             )
         return data["errors"]
 
+    def test_keyed_combinators(self):
+        self.check("""
+            test("snapshot keys but recheck descriptors after each getter", async () => {
+                const sym = Symbol("last");
+                const input = {
+                    get first() {
+                        delete this.second;
+                        this.late = 4;
+                        return Promise.resolve(1);
+                    },
+                    second: 2,
+                    [sym]: 3,
+                };
+                Object.defineProperty(input, "__proto__", {value: 5, enumerable: true});
+                const out = await Promise.allKeyed(input);
+                expect(Object.getPrototypeOf(out)).toBe(null);
+                expect(Reflect.ownKeys(out)).toEqual(["first", "__proto__", sym]);
+                expect(out.first).toBe(1);
+                expect(out.__proto__).toBe(5);
+                expect(out[sym]).toBe(3);
+            });
+            test("subclass and mixed results in input order", async () => {
+                class Sub extends Promise {}
+                const pair = Promise.withResolvers();
+                const promise = Sub.allSettledKeyed({
+                    a: pair.promise, b: Promise.reject("bad"), c: undefined
+                });
+                expect(promise instanceof Sub).toBe(true);
+                pair.resolve(7);
+                const result = await promise;
+                expect(Object.keys(result)).toEqual(["a", "b", "c"]);
+                expect(result.a).toEqual({status: "fulfilled", value: 7});
+                expect(result.b).toEqual({status: "rejected", reason: "bad"});
+                expect(Object.hasOwn(result.c, "value")).toBe(true);
+            });
+            test("shared once guard per key and completion after traversal", () => {
+                let result;
+                function C(executor) {
+                    expect(executor.length).toBe(2);
+                    executor(undefined, undefined);
+                    executor(x => { result = x }, e => { throw e });
+                    expect(() => executor()).toThrow(TypeError);
+                }
+                C.resolve = x => x;
+                const both = { then(ok, bad) { ok(1); bad(2); ok(3); } };
+                Promise.allSettledKeyed.call(C, {
+                    first: both,
+                    get second() { expect(result).toBe(undefined); return both; },
+                });
+                expect(result.first.value).toBe(1);
+                expect(result.second.value).toBe(1);
+            });
+            test("abrupt descriptor lookup rejects with the original error", async () => {
+                const reason = new Error("descriptor");
+                const input = new Proxy({x: 1}, {
+                    getOwnPropertyDescriptor() { throw reason; }
+                });
+                await expect(Promise.allKeyed(input)).rejects.toBe(reason);
+            });
+        """, 4, compare=False)
+
+    def test_keyed_rejection_fails_the_test(self):
+        errors = self.check("""
+            test("failure", () => Promise.allKeyed({x: Promise.reject("key failed")}));
+        """, 0, 1, compare=False)
+        self.assertIn("key failed", str(errors))
+
     def test_private_references_survive_suspension(self):
         self.check("""
             class Box {

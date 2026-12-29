@@ -106,7 +106,7 @@ fn Machine.delete_global(mut vm: Machine, name: str, line: u64) -> bool fails { 
     }
     // Tests clean up an override of process or fetch by deleting it. That
     // uncovers the builtin. Web constructors really go away.
-    if replaced && !replaceable_global(name) { return true }
+    if replaced && !replaceable_global(name) && !(name is "SuppressedError" | "DisposableStack" | "AsyncDisposableStack") { return true }
     vm.locals[slot].name = "\0deleted\0$name"
     vm.locals[slot].slot = Slot { value: Value {} }
     if !vm.scopes[0].index.is_empty() { let _ = vm.scopes[0].index.tables[0].remove(name) }
@@ -280,9 +280,14 @@ fn Machine.block(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<Val
 }
 
 fn Machine.block_body(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if p.nodes[id].owns_resources { return vm.resource_body(p, p.nodes[id], scope)? }
+    vm.run_statements(p, p.nodes[id], scope)?
+}
+
+fn Machine.run_statements(mut vm: Machine, p: Program, body: Node, scope: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     // No statement leaves a value behind on the native stack.
     let span = vm.gc_span()
-    for i in p.nodes[id].children {
+    for i in body.children {
         vm.gc_poll(mut span, scope)
         if vm.execute(p, i, scope)? is .Some(value) { return .Some(value) }
     }
@@ -401,6 +406,7 @@ priv fn Machine.iteration_body(mut vm: Machine, p: Program, n: Node, scope: u64,
         vm.reserve_bindings(p, n.children[0], local)?
         vm.bind(p, n.children[0], item, local, n.text == "let", first)?
     }
+    if n.resource != ResourceMode.None { return vm.resource_body(p, n, local)? }
     vm.execute(p, n.children[2], local)?
 }
 
@@ -562,6 +568,7 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
             let value = if n.children.is_empty() { Value {} }
                 else if n.text == default_local() { vm.eval_node(p, n.children[0], scope, .Ordinary, "default")? }
                 else { vm.eval_node(p, n.children[0], scope, .Ordinary, n.text)? }
+            if n.resource != ResourceMode.None { vm.register_binding(p, n, scope, value)? }
             if n.text == "*result" && vm.local_slot(scope, "*mockDefault") != std.u64.MAX {
                 let marker = vm.member(value, "__esModule", line)?
                 if marker.kind != Kind.Boolean || !marker.truth() {
@@ -783,6 +790,8 @@ priv fn Machine.binary_expression(mut vm: Machine, p: Program, n: Node, scope: u
         }
     }
     match n.binop {
+        // Template substitutions use ToString even when lowered to +.
+        .Template => return vm.add_values(p, left, vm.to_primitive_default(p, right, line, "string")?, line)?,
         .Add => return vm.add_values(p, left, right, line)?,
         .StrictEq => {
             if left.kind == Kind.String && right.kind == Kind.String { return boolean(left.text == right.text) }
@@ -829,7 +838,7 @@ priv fn Machine.literal_expression(mut vm: Machine, p: Program, n: Node, scope: 
         if p.nodes[child].op == "spread" {
             let input = vm.eval_node(p, p.nodes[child].children[0], scope)?
             let source = if n.op == "array" { vm.sync_iterator(p, input, line)? ?? input } else { input }
-            if n.op == "object" && ((source.kind is .Object | .Proxy | .Array) || source.web_host()) {
+            if n.op == "object" && ((source.kind is .Object | .Proxy | .Array | .Namespace) || source.web_host()) {
                 vm.copy_fields(p, mut data, source, [], line)?
             } else if n.op == "array" && (source.closable_iterator() || vm.live_source(source)) {
                 let cursor = 0u64
@@ -992,7 +1001,7 @@ fn Machine.delete_member(mut vm: Machine, p: Program, member: Node, base: Value,
     if base.nullish() { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
     let name = if member.op == "index" { vm.to_property_key(p, key, line)? } else { member.text.clone() }
     let strict = true
-    if base.kind is .Builtin | .Error {
+    if (base.kind is .Builtin | .Error) || base.typed_array() {
         let prog = vm.scopes[scope].prog
         let node = member.children[0]
         strict = vm.scopes[scope].strict || vm.strict_file(p, node, prog)?
@@ -1120,7 +1129,7 @@ priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, 
     if n.op == "computed_import" {
         let input = vm.eval_node(p, n.children[0], scope)?
         let options = if n.children.len() == 2 { vm.eval_node(p, n.children[1], scope)? } else { Value {} }
-        return vm.computed_import(p, scope, input, line, options)?
+        return vm.computed_import(p, scope, input, line, options, n.text)?
     }
     if n.op == "linked_import" {
         if vm.vitest_reset_gen > 0 && (n.text.starts_with("*await") || n.text.starts_with("*entry")) {
@@ -1281,9 +1290,11 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     if multibyte_array_kind(target.text) is .Some(kind) { return vm.new_multibyte_array(p, kind, args, line)? }
     if target.text == "Proxy" { return vm.new_proxy(p, args, line)? }
     if target.text == "Promise" { return vm.bun_executor(p, args, line)? }
+    if target.text is "DisposableStack" | "AsyncDisposableStack" { return vm.new_disposal_stack(p, target.text, line)? }
+    if target.text == "SuppressedError" { return vm.new_suppressed_error(p, args, line)? }
     if target.text == "AggregateError" { return vm.new_aggregate_error(p, args, line)? }
     if target.text == "Intl.DateTimeFormat" { return vm.new_date_formatter(p, args, line)? }
-    if target.text is "Intl.ListFormat" | "Intl.PluralRules" { return vm.new_intl_extra(p, target.text, args, line)? }
+    if target.text is "Intl.RelativeTimeFormat" | "Intl.ListFormat" | "Intl.PluralRules" { return vm.new_intl_extra(p, target.text, args, line)? }
     if target.text.starts_with("Temporal.") { return vm.temporal_construct(p, target.text, args, line)? }
     if target.text == "Intl.Locale" { return vm.new_intl_locale(p, args, line)? }
     if target.text == "Intl.Segmenter" { return vm.new_segmenter(p, args, line)? }
@@ -1383,6 +1394,11 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
     if target.kind == Kind.Builtin && target.text == "Iterator.concat" { return vm.iterator_concat(p, args, line)? }
     if target.kind == Kind.Builtin && (target.text is "Iterator.zip" | "Iterator.zipKeyed") { return vm.iterator_zip(p, args, target.text == "Iterator.zipKeyed", line)? }
     if target.kind == Kind.Builtin && target.text == "Iterator.from" { return vm.iterator_from(p, offline_arg(args, 0), line)? }
+    if target.kind == Kind.Builtin && (target.text is "DisposableStack" | "AsyncDisposableStack") { fail vm.node_error(line, "", "Stack requires new")? }
+    if target.kind == Kind.Builtin && target.text == "SuppressedError" { return vm.new_suppressed_error(p, args, line)? }
+    if target.kind == Kind.Builtin && disposal_method(target.text) { return vm.disposal_call(p, target.text, receiver, args, line)? }
+    if target.kind == Kind.Builtin && target.text == "iterator.asyncDispose" { return vm.dispose_iterator(p, receiver, line)? }
+    if target.kind == Kind.Builtin && target.text == "iterator.discard" { return Value {} }
     if target.kind == Kind.Builtin && target.text == "iterator.dispose" {
         let method = vm.read_member(p, receiver, "return", line)?
         if !method.nullish() { let _ = vm.call(p, method, [], line, false, receiver)? }
@@ -1637,7 +1653,12 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
     }
     // Closures created by a default parameter cannot see body declarations.
     let body_scope = if separate { vm.enter(scope, line)? } else { scope }
-    if f.generator() && f.asynchronous() { return vm.start_async_generator(f.children[count], body_scope, line)? }
+    if f.generator() && f.asynchronous() {
+        let proto = vm.read_member(p, target, "prototype", line)?
+        let iterator = vm.start_async_generator(f.children[count], body_scope, line)?
+        vm.heap[iterator.index].prototype = if proto.kind == Kind.Object { proto.index } else { vm.async_generator_proto.index }
+        return iterator
+    }
     if f.generator() { return vm.start_generator(p, f.children[count], body_scope, line)? }
     if operand == Operand.AsyncHelper {
         return vm.async_start(p, f.children[count], body_scope, line)?
@@ -1691,7 +1712,7 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     // Use real own properties for feature detection, replacement and deletion.
     let console = vm.offline_import("node:console", "default", 0)?
     vm.define(global, "console", Slot { value: console, writable: true })?
-    for name in ["Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError", "Iterator", "Set", "Map", "WeakMap", "WeakSet", "BigInt", "Proxy", "Reflect", "Object", "Array",
+    for name in ["Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError", "SuppressedError", "DisposableStack", "AsyncDisposableStack", "Iterator", "Set", "Map", "WeakMap", "WeakSet", "BigInt", "Proxy", "Reflect", "Object", "Array",
         "ArrayBuffer", "SharedArrayBuffer", "Atomics", "DataView", "Uint8Array", "Int8Array", "Uint8ClampedArray", "Uint16Array", "Int16Array", "Int32Array", "Float32Array", "Uint32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
         "Blob", "File", "Promise", "Date", "Intl", "JSON", "URL", "URLSearchParams", "RegExp", "Symbol", "Function", "eval",
         "Headers", "Request", "Response", "FormData", "fetch", "Event", "CustomEvent", "MessageEvent", "EventTarget", "AbortSignal", "AbortController", "DOMException", "TextEncoder", "TextDecoder",
@@ -1713,6 +1734,9 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     vm.error_proto = vm.record(Kind.Object, Record {}, 0)?
     vm.temporal = vm.make_temporal()?
     vm.define(global, "Temporal", Slot { value: vm.temporal.clone(), writable: true })?
+    vm.async_generator_proto = vm.make_async_generator_proto(p)?
+    vm.disposal_proto = vm.make_disposal_prototype("DisposableStack")?
+    vm.async_disposal_proto = vm.make_disposal_prototype("AsyncDisposableStack")?
     vm.regexp_proto = vm.make_regexp_prototype()?
     vm.array_buffer_proto = vm.make_array_buffer_prototype()?
     vm.shared_buffer_proto = vm.make_shared_buffer_prototype()?

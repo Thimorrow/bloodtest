@@ -35,6 +35,73 @@ class ImportParity(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result)
                 self.assertEqual(result.stdout.splitlines(), expected, result)
 
+    def test_source_phase_rejects_without_evaluating_javascript(self):
+        self.write("source.mjs", 'console.log("unexpected"); export const n = 1;')
+        self.write("entry.mjs", """
+            async function load() {
+                const marker = {};
+                const events = [];
+                const specifier = {toString() { events.push("string"); throw marker; }};
+                function options() { events.push("options"); return {}; }
+                try { await import.source(await specifier, options()); }
+                catch (e) { console.log(e === marker, events.join()); }
+                try { await import.source("./source.mjs"); }
+                catch (e) { console.log(e instanceof SyntaxError); }
+                try { await import.source("./missing.mjs"); }
+                catch (e) { console.log(e.code); }
+            }
+            load();
+        """)
+        binaries = [BLOODJS]
+        if NODE and not self.execute(NODE, "--check", "entry.mjs").returncode:
+            binaries.append(NODE)
+        for binary in binaries:
+            with self.subTest(binary=binary):
+                result = self.execute(binary, "entry.mjs")
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(result.stdout.splitlines(),
+                                 ["true options,string", "true", "ERR_MODULE_NOT_FOUND"], result)
+
+    def test_deferred_evaluation_and_live_bindings(self):
+        self.write("state.mjs", """
+            console.log("evaluated");
+            export let count = 0;
+            export function increment() { ++count; }
+        """)
+        self.write("entry.mjs", """
+            async function load() {
+                const first = await import.defer("./state.mjs");
+                const second = await import.defer("./state.mjs");
+                console.log(first === second, first.then === undefined);
+                console.log(Object.keys(first).join());
+                first.increment();
+                const normal = await import("./state.mjs");
+                console.log(first !== normal, normal.count, second.count);
+                normal.increment();
+                console.log(first.count);
+            }
+            load();
+        """)
+        result = self.execute(BLOODJS, "entry.mjs")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.splitlines(), [
+            "true true", "evaluated", "count,increment", "true 1 1", "2",
+        ], result)
+
+    def test_deferred_throw_is_cached(self):
+        self.write("throws.mjs", 'console.log("once"); throw Error("failed"); export const a = 1;')
+        self.write("entry.mjs", """
+            import.defer("./throws.mjs").then(ns => {
+                console.log("linked");
+                let first;
+                try { ns.a; } catch (e) { first = e; console.log(e.message); }
+                try { ns.a; } catch (e) { console.log(e === first); }
+            });
+        """)
+        result = self.execute(BLOODJS, "entry.mjs")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.splitlines(), ["linked", "once", "failed", "true"], result)
+
     def test_lazy_nested_and_shared(self):
         self.write("sub/state.mjs", """
             console.log("loaded");

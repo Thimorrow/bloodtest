@@ -115,6 +115,12 @@ class BuiltinKeys(unittest.TestCase):
         }
         """, encoding="utf-8")
         expected = self.cli(NODE, path)
+        # Node 24 predates the keyed combinators in the pinned Test262 suite.
+        # Require both own keys in both reflection views, in the same order.
+        node_promise = "length,name,prototype,all,allSettled,any,race,resolve,reject,withResolvers,try"
+        self.assertEqual(expected.count(node_promise), 2)
+        expected = expected.replace(node_promise, node_promise.replace(
+            ",any,", ",allKeyed,allSettledKeyed,any,"))
         self.assertEqual(self.cli(ROOT / "bloodjs", path), expected)
 
     def test_property_keys(self):

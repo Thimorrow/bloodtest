@@ -203,9 +203,19 @@ class Prototypes(unittest.TestCase):
             console.log(Legacy.call===Function.prototype.call,Derived.apply===Function.prototype.apply);
         """, "x3 true true 1 true\ntrue true\n")
 
+    def test_typed_array_changes_prototype_without_losing_storage(self):
+        self.compare("""
+            const a = new Uint8Array(1), other = new Uint8Array(1), proto = {};
+            console.log(Object.setPrototypeOf(a, proto) === a,
+                        Object.getPrototypeOf(a) === proto, a.length);
+            proto.flag = 42;
+            a[0] = 257;
+            console.log(a[0], a.flag, other.flag, other.length, ArrayBuffer.isView(a));
+        """, "true true undefined\n1 42 undefined 1 true\n")
+
     def test_unsupported_targets_and_parents_do_not_succeed(self):
         for args in ("globalThis,{}", "process,{}", "process.env,{}", "process.versions,{}",
-                     "Math,{}", "Array,{}", "Function.prototype,{}", "new Uint8Array(1),{}",
+                     "Math,{}", "Array,{}", "Function.prototype,{}",
                      "{},globalThis", "{},process", "{},[]"):
             self.case.write_text('try { Object.setPrototypeOf(' + args + '); } catch(e) {} console.log("ran")')
             for tool in TOOLS:

@@ -179,7 +179,6 @@ class Uint32Arrays(unittest.TestCase):
             ("new Uint32Array(2000001).fill(-1)", "execution limit"),
             ("const a=new Uint32Array(1);const v={valueOf(){a[0]=v;return 0}};a[0]=v", "recursion limit"),
             ("const v={get length(){return new Uint32Array(v)}};new Uint32Array(v)", "recursion limit"),
-            ("new Uint32Array(4).toHex()", "Unsupported Uint32Array"),
         ):
             self.entry.write_text("try {" + code + ";} catch(e) {}")
             for tool in ("bloodjs", "bloodrun"):
