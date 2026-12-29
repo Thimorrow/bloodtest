@@ -152,7 +152,7 @@ class BloodjsJestConfig(unittest.TestCase):
             ({"testMatch": ["./*.test.js"]}, "'./*.test.js'"),
             ({"testMatch": ["<rootDir>/../*.test.js"]}, "testMatch pattern"),
             ({"testMatch": ["**/*.test.js", "!**/a.test.js"]}, "'!**/a.test.js'"),
-            ({"testMatch": ["**/__tests__/**/*.js"]}, "glob"),
+            ({"testMatch": ["**/__tests__/**/[a-z]*.js"]}, "glob"),
             ({"testMatch": ["**/?(*.)+(spec|test).js"]}, "glob"),
             ('{"testMatch":["**/a.js"],"testMatch":["**/*.test.js"]}', "Duplicate key"),
             ("[]", "Expected an object"),

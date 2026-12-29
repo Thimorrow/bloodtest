@@ -156,6 +156,8 @@ The configured loader supports multiple test projects, setup files, aliases, env
 | `--project` | Run the project's test command. For a custom script this explicitly invokes the package manager and can run lifecycle hooks. |
 | `--config PATH` | Apply a Vitest configuration in the isolated native runner. With `--blood` or `--hybrid`, BloodJS applies a static one. |
 
+With `--blood`, a static configuration can also use inline `test.projects`, `define` for primitive properties of `global` or `globalThis`, `...configDefaults.exclude` and `test.coverage` settings while coverage is off. Project files and paths, enabled coverage and every unknown option are errors.
+
 In native `--watch` and `--stdin` sessions, Bloodtest prepares up to four clean JavaScriptCore environments while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for them to be ready. Only `--hot` keeps a file's globals between runs.
 
 Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates and coverage.
