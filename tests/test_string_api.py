@@ -85,9 +85,15 @@ class StringAPI(unittest.TestCase):
             console.log("2".localeCompare("10000000000000000000000", "en", options));
         """)
         self.assertEqual(out.splitlines(), ["-,a,A,aA,Aa,B,Z,zz", "1 0 -1 -1", "-1"])
-        for expr in ['"f".localeCompare("g", "fr")', '"a".localeCompare("à")',
-                     '"a".localeCompare("A", "en", {caseFirst:"upper"})']:
-            self.assert_rejected(expr, "localeCompare")
+        out = self.assert_matches_node("""
+            console.log("f".localeCompare("g", "fr"), "a".localeCompare("à"),
+                        "a".localeCompare("A", "en", {caseFirst:"upper"}));
+            console.log("café".localeCompare("cafe\\u0301"), "ä".localeCompare("z", "sv"));
+        """)
+        self.assertEqual(out.splitlines(), ["-1 -1 1", "0 1"])
+        for expr in ['"f".localeCompare("g", "_")',
+                     '"a".localeCompare("A", "en", {caseFirst:"invalid"})']:
+            self.assert_rejected(expr, "RangeError")
 
     def test_regexp_flags_cursor_and_replacements(self):
         actual = self.assert_matches_node(r"""

@@ -76,6 +76,33 @@ class DynamicCode(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual((report["passed"], report["failed"]), (count, 0), report["errors"][:3])
 
+    def test_html_comments_are_script_trivia(self):
+        cases = [
+            ("--> not code\r\nconsole.log(1)", "1"),
+            ("/* prefix */ --> ignored\nconsole.log(2)", "2"),
+            ("'use strict'; <!-- ignored\u2028console.log(3)", "3"),
+            ("let n=4; /*\n*/ --> ignored\u2029console.log(n)", "4"),
+            ("let n=2;console.log(n-->0,n)", "true 1"),
+            ("console.log('<!--', /-->/.test('-->'))", "<!-- true"),
+            (r"console.log(eval('--> ignored\n5'), Function('<!-- skip\nreturn 6')())", "5 6"),
+        ]
+        for engine in filter(None, (BLOODJS, NODE)):
+            for source, expected in cases:
+                with self.subTest(engine=engine, source=source):
+                    result = run_script(engine, source)
+                    self.assertEqual((result.returncode, result.stdout.strip()), (0, expected), result.stderr)
+            for name, source in [
+                ("case.js", "let x=2; /**/ --> ignored\nconsole.log(x)"),
+                ("case.mjs", "<!-- ignored\nconsole.log(1)"),
+                ("case.mjs", "export {};\n --> ignored\nconsole.log(1)"),
+            ]:
+                with self.subTest(engine=engine, source=source):
+                    result = run_script(engine, source, name)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    message = ">" if name == "case.js" else "HTML comments"
+                    self.assertIn("SyntaxError" if engine == NODE else message, result.stderr)
+
     # Completion values
 
     def test_arguments_and_completion_values(self):
@@ -148,6 +175,72 @@ class DynamicCode(unittest.TestCase):
             'try { throw 1 } catch (e) { let c; eval("var c = 2") }': "throws SyntaxError",
             'eval("implicit = 21"); return [implicit, globalThis.implicit]': "[21,21]",
         })
+
+    def test_eval_in_parameter_initializers(self):
+        self.compare({
+            'function f(a = eval("var a")) {} return f()': "throws SyntaxError",
+            'function f(arguments, b = eval("var arguments")) {} return f(1)': "throws SyntaxError",
+            'function f(a = eval("var arguments"), arguments) {} return f()': "throws SyntaxError",
+            'const f = (a = eval("function x() {}"), {x} = {}) => a; return f()': "throws SyntaxError",
+            'let ran = false; function f(a = eval("ran = true; var b"), b) {} '
+            'try { f() } catch (e) { return [e.name, ran] }': '["SyntaxError",false]',
+            'function f(a = eval("var x = 1; x")) { let x = 2; return [a,x] } return f()': "[1,2]",
+            'function f(a = eval("var x = 1"), b = eval("var x; x")) { return b } return f()': "1",
+            'function f(a = eval(\'"use strict"; var a = 3; a\')) { return a } return f()': "3",
+            'function f(a = 1) { eval("var a = 2"); return a } return f()': "2",
+        })
+
+    def test_global_eval_function_descriptors(self):
+        self.compare({
+            '(0, eval)("function NaN() {}")': "throws TypeError",
+            'Object.defineProperty(globalThis, "fixed", {value: 2}); '
+            '(0, eval)("function fixed() {}")': "throws TypeError",
+            'Object.defineProperty(globalThis, "replaceMe", {value: 2, configurable: true}); '
+            '(0, eval)("function replaceMe() { return 4 }"); '
+            'return [replaceMe(), Object.getOwnPropertyDescriptor(globalThis, "replaceMe").writable]': "[4,true]",
+        })
+
+    def test_eval_declaration_instantiation(self):
+        # Node 24 diverges from Test262 on implicit arguments and on partial
+        # global installation. Check those expectations independently.
+        result = run_script(BLOODJS, """
+            function f(p = eval("var arguments")) {}
+            try { f() } catch (e) { console.log(e.name) }
+            const arrow = (p = eval("var arguments = 5")) => arguments;
+            console.log(arrow());
+            try { eval("var first; function second() {} function Infinity() {}") }
+            catch (e) { console.log(e.name, "first" in globalThis, "second" in globalThis) }
+        """)
+        self.assertEqual((result.returncode, result.stdout.strip()),
+                         (0, "SyntaxError\n5\nTypeError false false"), result.stderr[-600:])
+
+    def test_eval_in_classic_script(self):
+        # Node's file loader wraps CommonJS in a function. Use Script semantics
+        # for the reference so top-level lexical declarations are global.
+        source = """
+        let outer = 7;
+        function readOuter() { return outer }
+        function probe() {
+            let outer = 8, hidden = 1;
+            console.log(eval("outer"), (0, eval)("outer"), (0, eval)("readOuter()"),
+                        (0, eval)("typeof hidden"));
+        }
+        probe();
+        globalThis.ran = false;
+        try { (0, eval)("ran = true; var outer") } catch (e) { console.log(e.name, ran) }
+        console.log((0, eval)("let outer = 6; { function outer() {} } outer"));
+        console.log(outer, (0, eval)("'use strict'; var outer = 9; outer"));
+        eval("var added = 3");
+        (0, eval)("var added; { function copied() { return added } }");
+        console.log(globalThis.added, globalThis.copied());
+        """
+        results = [run_script(BLOODJS, source)]
+        if NODE:
+            results.append(subprocess.run([NODE, "-e", source], capture_output=True, text=True, timeout=60))
+        for result in results:
+            with self.subTest(engine=result.args[0]):
+                self.assertEqual((result.returncode, result.stdout.strip()),
+                                 (0, "8 7 7 undefined\nSyntaxError false\n6\n7 9\n3 3"), result.stderr[-600:])
 
     def test_a_new_variable_shadows_one_that_was_read_before(self):
         # The same syntax tree sees a different binding on every call.

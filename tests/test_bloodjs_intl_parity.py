@@ -90,6 +90,39 @@ class IntlParity(unittest.TestCase):
           error(() => Intl.Locale.prototype.getWeekInfo.call(Object.create(null)));
         """)
 
+    def test_collator_resolves_options_and_compares(self):
+        self.compare("""
+          for (const [locale, options] of [
+              ["de-DE", {}], ["de-u-co-phonebk", {}], ["de", {usage:"search"}],
+              ["fr-FR", {sensitivity:"base"}], ["sv", {}], ["en-u-kn-kf-upper", {}],
+              ["th", {}], ["en", {numeric:true, ignorePunctuation:true}]]) {
+            const c = new Intl.Collator(locale, options);
+            show(c.resolvedOptions(), c.compare === c.compare, c.compare.length, c.compare.name);
+            show(c.compare("é", "e\\u0301"), c.compare("Ä", "AE"), c.compare("a", "A"),
+                 c.compare("file2", "file10"), c.compare("x-y", "xy"));
+          }
+          show(Intl.Collator.supportedLocalesOf(["de-DE", "fr", "xx-ZZ", "de-de"]));
+          error(() => new Intl.Collator("en", {collation:"bad_value"}));
+          error(() => new Intl.Collator("en").compare(Symbol(), "a"));
+        """)
+
+    def test_collator_observable_options_and_receivers(self):
+        self.compare("""
+          const log = [];
+          const options = new Proxy({}, {get(t, k) { log.push(k); return undefined; }});
+          const c = Intl.Collator("en", options);
+          const val = { [Symbol.toPrimitive](hint) { log.push(hint); return "a"; } };
+          show(c.compare(val, "b"), log);
+          const desc = Object.getOwnPropertyDescriptor(Intl.Collator.prototype, "compare");
+          show(desc.get.length, desc.get.name, desc.set, desc.get.call(c) === c.compare);
+          error(() => desc.get.call({}));
+          error(() => Intl.Collator.prototype.resolvedOptions.call({}));
+          error(() => new Intl.Collator("en",{get numeric(){throw new SyntaxError()}}));
+          class Custom extends Intl.Collator { cmp(x, y) { return super.compare(x, y); } }
+          const sub = new Custom("de", {sensitivity:"base"});
+          show(sub instanceof Custom, sub instanceof Intl.Collator, sub.cmp("s", "S"));
+        """)
+
     def test_list_patterns_and_parts(self):
         self.compare("""
           for (const locale of ["en", "en-GB", "de-DE", "fr", "ja", "ru", "pl", "ar", "zh-CN"]) {

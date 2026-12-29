@@ -28,6 +28,66 @@ class ReflectConstruct(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result)
                     self.assertEqual(result.stdout.splitlines(), expected)
 
+    def test_proxy_construct_forwarding_and_trap_identity(self):
+        self.compare("""
+            function F(x) { this.x = x; this.ctor = new.target; }
+            function Other() {}
+            const P = new Proxy(F, {});
+            const x = new P(5);
+            console.log(x.x, x.ctor === P, Object.getPrototypeOf(x) === F.prototype);
+            const handler = { construct(t, args, ctor) {
+                console.log(this === handler, t === F, Array.isArray(args), ctor === Other);
+                args[0]++;
+                return Reflect.construct(t, args, ctor);
+            }};
+            const Q = new Proxy(new Proxy(F, handler), {construct: null});
+            const args = [7], y = Reflect.construct(Q, args, Other);
+            console.log(args[0], y.x, y.ctor === Other, Object.getPrototypeOf(y) === Other.prototype);
+            const R = new Proxy(F, {construct: Reflect.construct});
+            console.log(new R(9).ctor === R);
+        """, ["5 true true", "true true true true", "7 8 true true", "true"])
+
+    def test_bound_proxy_with_builtin_and_class_targets(self):
+        self.compare("""
+            const P = new Proxy(Array, {});
+            const Bound = P.bind(null, 3);
+            const arr = new Bound(4);
+            console.log(Array.isArray(arr), arr.length, arr[0], arr[1]);
+            class Base { constructor() { this.ctor = new.target; } }
+            const Q = new Proxy(Base, {});
+            const obj = new Q();
+            console.log(obj.ctor === Q, Object.getPrototypeOf(obj) === Base.prototype);
+            const bad = new Proxy(() => {}, {}).bind(null);
+            try { new bad(); } catch(e) { console.log(e instanceof TypeError); }
+        """, ["true 2 3 4", "true true", "true"])
+
+    def test_proxy_construct_errors_and_non_constructor(self):
+        self.compare("""
+            const token = {};
+            let reads = 0;
+            const bad = new Proxy(() => {}, {get construct(){ reads++; return () => ({}); }});
+            try { new bad(); } catch(e) { console.log(e instanceof TypeError, reads); }
+            for (const handler of [{construct: 1}, {construct(){return null;}},
+                    {construct(){return 1;}}, {get construct(){throw token;}},
+                    {construct(){throw token;}}]) {
+                const P = new Proxy(function(){}, handler);
+                try { new P(); } catch(e) { console.log(e === token, e instanceof TypeError); }
+            }
+        """, ["true 0", "false true", "false true", "false true", "true false", "true false"])
+
+    def test_inherited_receiver_and_reflect_metadata(self):
+        self.compare("""
+            const target = Object.create({get x(){return this.y;}, set x(v){this.y = v;}});
+            const p = new Proxy(target, {}), receiver = {y: 2};
+            console.log(Reflect.get(p, "x", receiver), Reflect.set(p, "x", 4, receiver), receiver.y);
+            console.log(Reflect.set(target, "y", 7, 0), Reflect.has(target, "y"));
+            for (const f of [Reflect.set, Reflect.construct, Reflect.ownKeys]) {
+                const d = Object.getOwnPropertyDescriptor(f, "length");
+                console.log(f.name, d.value, d.writable, d.enumerable, d.configurable, f.prototype);
+            }
+        """, ["2 true 4", "false false", "set 3 false false true undefined",
+              "construct 2 false false true undefined", "ownKeys 1 false false true undefined"])
+
     def test_callable_is_not_constructible(self):
         self.compare("""
             function check(f) {

@@ -7,7 +7,7 @@ priv fn Machine.proxy_object(vm: Machine, obj: Value) -> bool {
     if obj.kind != Kind.Object || !(obj.text.is_empty() || obj.text == "accessor") ||
         obj.index == vm.object_proto.index || obj.index == vm.error_proto.index { return false }
     let proto = vm.heap[obj.index].prototype
-    if proto == std.u64.MAX { return true }
+    if proto == std.u64.MAX || vm.heap[obj.index].ordinary { return true }
     // Ordinary constructor functions install their own prototype record.
     let .Some(at) = vm.heap[proto].property("constructor") else { return false }
     let ctor = vm.heap[proto].properties[at].value
@@ -114,15 +114,9 @@ fn Machine.new_proxy(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -
     if !vm.proxy_object(args[1]) && args[1].kind != Kind.Proxy {
         fail Issue { line, message: "Proxy requires a plain object or class instance handler" }
     }
-    let handler_index = if args[1].kind == Kind.Proxy { args[1].scope } else { args[1].index }
-    // A non-callable target has no [[Construct]], even when the handler
-    // provides a construct trap alongside its iteration-related traps.
-    if (args[0].kind == Kind.Function || args[0].callable_proxy()) && vm.lookup_property(handler_index, "construct", line)?.is_some() {
-        fail Issue { line, message: "Unsupported Proxy trap 'construct'" }
-    }
     let proxy = vm.record(Kind.Proxy, Record { items: [args[0].clone(), args[1].clone()] }, line)?
     proxy.scope = index
-    if args[0].kind == Kind.Function || args[0].callable_proxy() { proxy.text = "callable" }
+    if args[0].host_callable() || args[0].kind == Kind.Class { proxy.text = "callable" }
     proxy.null_prototype = args[0].null_prototype
     proxy
 }
@@ -328,7 +322,7 @@ priv fn proxy_date_method(key: str) -> bool {
         "getDate" | "getUTCDate" | "getDay" | "getUTCDay" | "getHours" | "getUTCHours" |
         "getMinutes" | "getUTCMinutes" | "getSeconds" | "getUTCSeconds" | "getMilliseconds" |
         "getUTCMilliseconds" | "getTimezoneOffset" | "setTime" | "toLocaleString" |
-        "toLocaleDateString" | "toLocaleTimeString" | "toGMTString" || date_setter(key).is_some()
+        "toLocaleDateString" | "toLocaleTimeString" | "toGMTString" | "getYear" | "toTemporalInstant" || date_setter(key).is_some()
 }
 
 priv fn proxy_collection_method(kind: Kind, key: str) -> bool {
@@ -393,6 +387,7 @@ priv fn Machine.forward_property(mut vm: Machine, p: Program, op: str, target: V
     }
     if target.kind == Kind.Date {
         if key == "constructor" { return builtin("Date") }
+        if date_primitive_key(key, line)? { return builtin("Date.prototype.[Symbol.toPrimitive]") }
         if proxy_date_method(key) {
             return vm.proxy_method_handle(key, target, proxy_id, line)?
         }
@@ -591,6 +586,7 @@ fn Machine.proxy_trap(mut vm: Machine, p: Program, handler: Value, op: str, line
     let trap = vm.read_member(p, handler, op, line)?
     if trap.nullish() { return trap }
     if trap.kind == Kind.Builtin && host_object(trap.text) { fail vm.node_error(line, "", "Proxy $op trap is not callable")? }
+    if op == "construct" && trap.host_callable() { return trap }
     if trap.kind == Kind.Builtin && op == "ownKeys" &&
         (trap.text is "Reflect.ownKeys" | "Object.keys" | "Object.getOwnPropertyNames" | "Object.getOwnPropertySymbols") { return trap }
     if trap.kind == Kind.Builtin && op == "getOwnPropertyDescriptor" &&
@@ -601,6 +597,26 @@ fn Machine.proxy_trap(mut vm: Machine, p: Program, handler: Value, op: str, line
     }
     if !trap.callable() && trap.kind != Kind.Builtin { fail vm.node_error(line, "", "Proxy $op trap is not callable")? }
     trap
+}
+
+// [[Construct]] snapshots both slots before GetMethod, which can revoke
+// the proxy. Forwarding preserves the original newTarget across every hop.
+fn Machine.proxy_construct(mut vm: Machine, p: Program, proxy: Value, args: Vec<Value>, ctor: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let step = if vm.large { 2u64 } else { 8u64 }
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "Proxy recursion limit exceeded" } }
+    vm.depth += step
+    defer { vm.depth -= step }
+    vm.tick(line)?
+    let (target, handler) = vm.proxy_slots(proxy, "construct", line)?
+    let trap = vm.proxy_trap(p, handler, "construct", line)?
+    if trap.nullish() {
+        if target.same(ctor, true) { return vm.construct_value(p, target, args, line)? }
+        return vm.construct_distinct(p, target, args, ctor, line)?
+    }
+    let list = vm.record(Kind.Array, Record { items: args.clone() }, line)?
+    let result = vm.guarded_call(p, trap, [target, list, ctor.clone()], line, handler)?
+    if !result.object_like() { fail vm.node_error(line, "", "Proxy construct trap must return an object")? }
+    result
 }
 
 fn Machine.proxy_call(mut vm: Machine, p: Program, proxy: Value, args: Vec<Value>, receiver: Value, line: u64, test_body: bool) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {

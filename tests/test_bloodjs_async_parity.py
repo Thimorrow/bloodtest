@@ -37,6 +37,88 @@ class AsyncParity(unittest.TestCase):
                         self.assertEqual(proc.returncode, 0, proc)
                         self.assertEqual(proc.stdout, "checked\n")
 
+    def test_suspended_destructuring_order_and_result(self):
+        self.compare("""
+async function exercise() {
+  const events = [], target = {};
+  const key = { toString() { events.push("convert"); return "out"; } };
+  function mark(label, value) { events.push(label); return value; }
+  const source = { get x() { events.push("get"); return undefined; }, y: 7 };
+  let rest;
+  const result = ({
+    [await mark("source key", "x")]:
+      (await mark("base", target))[await mark("target key", key)] = await mark("default", 42),
+    ...rest
+  } = await mark("rhs", source));
+  check(result === source && target.out === 42, "assignment value");
+  check(rest.y === 7 && !("x" in rest), "rest");
+  check(events.join() === "rhs,source key,base,target key,get,default,convert", events.join());
+  let x;
+  const nested = { list: [9] };
+  check(({list: [x = await mark("unused", 1)]} = nested) === nested, "nested result");
+  check(x === 9 && events.length === 7, "unused default");
+}
+await exercise();
+""")
+
+    def test_suspended_destructuring_close_and_rejection(self):
+        self.compare("""
+const events = [], error = new Error("default");
+const source = {
+  [Symbol.iterator]() { return this; },
+  next() { events.push("next"); return { done: false, value: undefined }; },
+  return() { events.push("close"); return {}; }
+};
+let x = 1, y = 2;
+await rejects(async () => {
+  ({a: [x = await Promise.reject(error)], b: y} = {a: source, b: 3});
+}, error);
+check(x === 1 && y === 2 && events.join() === "next,close", "abrupt completion");
+""")
+        self.compare("""
+let x;
+({ x = await Promise.reject(new Error("assignment rejected")) } = {});
+""", failure="assignment rejected")
+
+    def test_yield_in_assignment_targets(self):
+        self.compare("""
+const target = {}, values = [5], source = {};
+function* write() {
+  check(([target[yield "key"]] = values) === values, "array result");
+  return ({x: target.next = yield "default"} = source);
+}
+const it = write();
+check(it.next().value === "key" && !("first" in target), "suspended target");
+check(it.next("first").value === "default" && target.first === 5, "first write");
+const result = it.next(8);
+check(result.done && result.value === source && target.next === 8, "resumed default");
+""")
+
+    def test_assignment_key_coercion_and_failures(self):
+        self.compare("""
+async function exercise() {
+  const events = [], target = {};
+  const key = { toString() { events.push("key"); return "x"; } };
+  function rhs() { events.push("rhs"); return 3; }
+  target[key] = rhs();
+  ({value: target[key] = rhs()} = {});
+  target[key] = await rhs();
+  check(events.join() === "rhs,key,rhs,key,rhs,key", events.join());
+  events.length = 0;
+  const error = new Error("rhs");
+  function fail() { throw error; }
+  try { target[key] = fail(); throw new Error("expected RHS failure"); } catch (e) { check(e === error, "RHS error"); }
+  try { null[key] *= rhs(); throw new Error("expected null read failure"); } catch (e) { check(e instanceof TypeError, "null read"); }
+  await rejects(async () => { target[key] = await Promise.reject(error); }, error);
+  await rejects(async () => { null[key] += rhs(); }, TypeError);
+  await rejects(async () => { (await null)[key] += await rhs(); }, TypeError);
+  check(events.length === 0, "unexpected coercion or RHS");
+  target[await "x"] += await rhs();
+  check(target.x === 6 && events.join() === "rhs", "compound write");
+}
+await exercise();
+""")
+
     def test_next_cache_getters_and_late_close(self):
         self.compare("""
 const events = [], payload = Promise.resolve(7);

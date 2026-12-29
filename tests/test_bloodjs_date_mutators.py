@@ -47,6 +47,77 @@ class DateMutators(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (1, ""), (code, p))
         self.assertIn(message, p.stderr, code)
 
+    def test_legacy_year_and_gmt_methods(self):
+        self.compare("""
+          const d = new Date(NaN);
+          console.log(d.getYear(), d.setYear(0), d.getYear());
+          for (const year of [-1, -0.5, 99.9, 100, 2000, Infinity]) {
+            console.log(d.setYear(year), d.getYear(), d.getFullYear());
+          }
+          d.setTime(123);
+          d.setYear({valueOf() { return 42; }});
+          console.log(d.toISOString(), d.toGMTString(), d.toGMTString === d.toUTCString);
+          try { d.setYear(Symbol()); } catch (e) { console.log(e.name, d.getYear()); }
+          console.log(d.setYear(), d.getYear(), d.toGMTString());
+        """)
+
+    def test_set_year_reads_time_before_coercion(self):
+        # Node 24 reads the modified time here. Test262 requires the earlier time.
+        result = execute(JS, "-e", """
+          const d = new Date(123);
+          d.setYear({valueOf() { d.setTime(NaN); return 42; }});
+          console.log(d.toISOString());
+        """, zone="Asia/Kolkata")
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result)
+        self.assertEqual(result.stdout.strip(), "1942-01-01T00:00:00.123Z")
+
+    def test_date_primitive_and_json(self):
+        self.compare("""
+          const d = new Date(123);
+          const f = Date.prototype[Symbol.toPrimitive];
+          console.log(f.name, f.length, d[Symbol.toPrimitive]("number"));
+          const obj = {
+            [Symbol.toPrimitive](hint) { console.log(hint); return Infinity; },
+            toString() { console.log("string"); return {}; },
+            valueOf() { console.log("number"); return 8; }
+          };
+          console.log(f.call(obj, "default"), f.call(obj, "number"), Date.prototype.toJSON.call(obj));
+          for (const hint of [undefined, "bad", {toString() { return "number"; }}]) {
+            try { f.call(d, hint); } catch (e) { console.log(e.name); }
+          }
+        """, ["[Symbol.toPrimitive] 1 123", "string", "number", "number", "number",
+              "8 8 null", "TypeError", "TypeError", "TypeError"])
+        self.compare("""
+          Number.prototype.toISOString = function() { return typeof this; };
+          Symbol.prototype.toISOString = function() { return typeof this; };
+          const json = Date.prototype.toJSON;
+          console.log(json.call(1), json.call(Symbol()), json.call(Infinity));
+        """, ["object object null"])
+        self.rejects('Date.prototype[Symbol.toPrimitive].call(1, "string")', "TypeError")
+        self.rejects('new Date(0).setYear({valueOf() { throw new Error("year"); }})', "year")
+
+    def test_date_to_temporal_instant(self):
+        path = self.root / "instant.mjs"
+        path.write_text("""
+          const d = new Date(0);
+          for (const t of [-8640000000000000, -1, 0, 123, 8640000000000000]) {
+            d.setTime(t);
+            const instant = d.toTemporalInstant();
+            console.log(instant instanceof Temporal.Instant, String(instant.epochNanoseconds));
+          }
+          try { new Date(NaN).toTemporalInstant(); } catch (e) { console.log(e.name); }
+        """)
+        result = execute(JS, path, zone="Asia/Kolkata")
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"true {t * 1000000}" for t in (-LIMIT, -1, 0, 123, LIMIT)
+        ] + ["RangeError"])
+        if NODE:
+            node = execute(NODE, "--harmony-temporal", path, zone="UTC")
+            self.assertEqual(node.returncode, 0, node)
+            self.assertEqual(result.stdout, node.stdout)
+        self.rejects("new Date(NaN).toTemporalInstant()", "RangeError")
+
     def test_setters_mutate_and_return_the_time(self):
         self.compare("""
           const d = new Date(0);

@@ -170,7 +170,7 @@ class Dates(unittest.TestCase):
         self.rejects('new Date(0).toLocaleDateString("en-US", {timeZone:"Unknown/City"})', "RangeError")
         for name in ("getYear", "setYear", "toTemporalInstant"):
             with self.subTest(name=name):
-                self.rejects(f"new Date(0).{name}()", f"Unsupported date method '{name}'")
+                self.rejects(f"Date.prototype.{name}.call({{}})", "TypeError")
 
     def test_no_silent_conversion_or_catch(self):
         # Adding/coercing a date via ToPrimitive uses its deterministic UTC string in BloodJS.
@@ -196,7 +196,7 @@ class Dates(unittest.TestCase):
         ])
         for code in ("Date.parse(new Date(0))",
                      "const d = new Date(0); d.x = 1",
-                     "try { new Date(0).getYear() } catch { console.log('hidden') }"):
+                     "try { new Date(0).unknownDateMethod() } catch { console.log('hidden') }"):
             with self.subTest(code=code):
                 self.rejects(code, "Unsupported")
         self.compare('console.log(String(new Date([])), String(new Date({})), new Date({ valueOf: () => 5 }).getTime())',

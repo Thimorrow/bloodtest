@@ -115,7 +115,7 @@ fn Machine.delete_global(mut vm: Machine, name: str, line: u64) -> bool fails { 
     }
     // Tests clean up an override of process or fetch by deleting it. That
     // uncovers the builtin. Web constructors really go away.
-    if replaced && !replaceable_global(name) && !(name is "SuppressedError" | "DisposableStack" | "AsyncDisposableStack") { return true }
+    if replaced && !replaceable_global(name) && !(name is "Proxy" | "Reflect" | "SuppressedError" | "DisposableStack" | "AsyncDisposableStack") { return true }
     vm.locals[slot].name = "\0deleted\0$name"
     vm.locals[slot].slot = Slot { value: Value {} }
     if !vm.scopes[0].index.is_empty() { let _ = vm.scopes[0].index.tables[0].remove(name) }
@@ -960,13 +960,17 @@ fn Machine.assign_target(mut vm: Machine, p: Program, n: Node, target: Reference
     if !(n.text is "=" | "??=" | "||=" | "&&=") {
         rhs = vm.compound_value(p, n.text, old, rhs, line)?
     }
+    vm.put_assignment(p, target, rhs, scope, line)?
+}
+
+fn Machine.put_assignment(mut vm: Machine, p: Program, target: Reference, rhs: Value, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.receiver is .Some(base) && base.kind == Kind.Builtin && base.text == "Error" && target.name == "stackTraceLimit" {
         if !rhs.primitive() { vm.escaped = true }
         vm.error_stack_trace_limit = rhs.clone()
     } else if target.receiver is .Some(base) && base.kind.big_elements() && typed_index(target.name) is .Some(i) {
         vm.write_element(p, base, i, rhs, line)?
     } else { vm.assign_ref(p, target, rhs, scope, line)? }
-    return rhs
+    return rhs.clone()
 }
 
 priv fn Machine.await_expression(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -1313,11 +1317,9 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
         let original = vm.deprecated_native(target, true, line)?
         return vm.construct_value(p, original, args, line, operand)?
     }
-    if target.callable_proxy() {
-        if vm.function_node(p, vm.heap[target.index].items[0]).constructible() {
-            fail Issue { line, message: "Unsupported construction through a callable Proxy" }
-        }
-        fail vm.node_error(line, "", "Value is not a constructor")?
+    if target.kind == Kind.Proxy {
+        if !vm.is_constructor(p, target, line)? { fail vm.node_error(line, "", "Value is not a constructor")? }
+        return vm.proxy_construct(p, target, args, target, line)?
     }
     if target.kind == Kind.Function { return vm.construct_function(p, target, args, line)? }
     if target.kind == Kind.Class { return vm.construct_class(p, target, args, line)? }
@@ -1328,6 +1330,7 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
         fail vm.node_error(line, "", "Value is not a constructor")?
     }
     if target.text is "Iterator" | "Iterator.from" | "Iterator.concat" | "Iterator.zip" | "Iterator.zipKeyed" { fail vm.node_error(line, "", "Iterator is not directly constructible")? }
+    if target.text == "Intl.Collator" { return vm.new_collator(p, args, line)? }
     if target.text == "Intl.NumberFormat" { return vm.new_number_format(p, args, line)? }
     if target.text == "CustomEvent" { return vm.new_custom_event(p, args, line)? }
     if target.text == "MessageEvent" { return vm.new_message_event(p, args, line)? }
@@ -1528,11 +1531,14 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
         return vm.intl_number_call(p, target, receiver, args, line)?
     }
     if target.kind == Kind.Builtin && target.text.starts_with("Intl.Collator") {
-        return vm.intl_collator_call(target, receiver, args, line)?
+        return vm.intl_collator_call(p, target, receiver, args, line)?
     }
     if target.kind == Kind.Builtin && target.text.starts_with("asyncGenerator.") {
-        if !receiver.async_generator() { fail vm.node_error(line, "", "Invalid async generator receiver")? }
         if target.text == "asyncGenerator.iterator" { return receiver.clone() }
+        if !receiver.async_generator() {
+            let error = vm.node_error(line, "", "Invalid async generator receiver")?
+            return vm.bun_promise(error.value ?? Value {}, true, line)?
+        }
         return vm.generator_request(p, receiver, target.text["asyncGenerator.".len()..].clone(), args, line)?
     }
     if target.kind == Kind.Builtin && (target.text is "helper.next" | "helper.return") {
@@ -1740,13 +1746,14 @@ fn Machine.call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, li
     }
     // Closures created by a default parameter cannot see body declarations.
     let body_scope = if separate { vm.enter(scope, line)? } else { scope }
-    if f.generator() && f.asynchronous() {
+    if f.generator() {
         let proto = vm.read_member(p, target, "prototype", line)?
-        let iterator = vm.start_async_generator(f.children[count], body_scope, line)?
-        vm.heap[iterator.index].prototype = if proto.kind == Kind.Object { proto.index } else { vm.async_generator_proto.index }
+        let iterator = if f.asynchronous() { vm.start_async_generator(f.children[count], body_scope, line)? }
+            else { vm.start_generator(p, f.children[count], body_scope, line)? }
+        vm.heap[iterator.index].prototype = if proto.kind == Kind.Object { proto.index }
+            else if f.asynchronous() { vm.async_generator_proto.index } else { vm.generator_proto.index }
         return iterator
     }
-    if f.generator() { return vm.start_generator(p, f.children[count], body_scope, line)? }
     if operand == Operand.AsyncHelper {
         return vm.async_start(p, f.children[count], body_scope, line)?
     }
@@ -1821,7 +1828,12 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     vm.error_proto = vm.record(Kind.Object, Record {}, 0)?
     vm.temporal = vm.make_temporal()?
     vm.define(global, "Temporal", Slot { value: vm.temporal.clone(), writable: true })?
-    vm.async_generator_proto = vm.make_async_generator_proto(p)?
+    let (sync_proto, sync_function) = vm.make_generator_prototypes(p, false)?
+    vm.generator_proto = sync_proto
+    vm.generator_function_proto = sync_function
+    let (async_proto, async_function) = vm.make_generator_prototypes(p, true)?
+    vm.async_generator_proto = async_proto
+    vm.async_generator_function_proto = async_function
     vm.disposal_proto = vm.make_disposal_prototype("DisposableStack")?
     vm.async_disposal_proto = vm.make_disposal_prototype("AsyncDisposableStack")?
     vm.regexp_proto = vm.make_regexp_prototype()?
@@ -1903,6 +1915,14 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
         // Allocate lexical slots and hoist functions before resolving any
         // live imports, including references into a later module in a cycle.
         vm.declare_block(p, m.body, local, is_script && !vm.testing)?
+        if is_script && !vm.testing && parent == 0 {
+            vm.dynamic.script_scope = local
+            for id in p.nodes[m.body].children {
+                if p.nodes[id].op is "fn" | "generator_decl" {
+                    let _ = vm.dynamic.script_functions.insert(p.nodes[id].text.clone())
+                }
+            }
+        }
         scopes.push(local)
     }
     for i in 0..p.modules.len() {
