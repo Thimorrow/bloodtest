@@ -200,11 +200,22 @@ class ComputedImports(unittest.TestCase):
         self.assertIn("Cannot read", errors[0])
         self.assertIn("specifier too long", errors[1])
 
-    def test_top_level_and_thenable_remain_unsupported(self):
+    def test_top_level_computed_and_thenable_guard(self):
+        self.write("value.ts", "export const answer = 42;")
+        self.write("entry.test.ts", vitest.HEADER + """
+            const spec = "./value.ts";
+            const a = await import(spec);
+            const b = await import("./" + "value.ts");
+            test("top-level", () => {
+                expect(a).toBe(b);
+                expect(a.answer).toBe(42);
+            });
+        """)
+        self.check(["entry.test.ts"], (1, 0, 0))
         self.write("then.ts", "export function then() { throw Error('ran then'); }")
         for body, expected in [
-            ('const spec = "./then.ts"; await import(spec);', "literal"),
-            ('await import("./" + "then.ts");', "literal"),
+            ('const spec = "./then.ts"; await import(spec);', "Unsupported dynamic namespace"),
+            ('await import("./" + "then.ts");', "Unsupported dynamic namespace"),
             ('''import "./then.ts";
                 test("thenable", async () => {
                     const spec = "./then.ts";

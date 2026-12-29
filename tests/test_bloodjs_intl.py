@@ -226,13 +226,20 @@ class IntlDates(unittest.TestCase):
             ('Intl.DateTimeFormat("en-US",{era:"short"})', "era"),
             ('Intl.DateTimeFormat("en-US",{hour:"bad"})', "hour"),
             ('Intl.DateTimeFormat("en-US",{hour:"numeric",second:"numeric"})', "field combination"),
-            ('Intl.DateTimeFormat().format()', "no clock"),
         ):
             with self.subTest(expr=expr):
                 source = 'try {' + expr + '} catch {console.log("hidden");}'
                 p = self.cli(ROOT / "bloodjs", "-e", source, status=1)
                 self.assertIn(message, p.stderr)
                 self.assertNotIn("hidden", p.stdout)
+
+    def test_default_format_uses_current_date(self):
+        result = self.cli(ROOT / "bloodjs", "-e", """
+            const f = new Intl.DateTimeFormat("en-US", {timeZone:"UTC"});
+            const before = f.format(Date.now()), current = f.format(), after = f.format(Date.now());
+            console.log(current === before || current === after);
+        """)
+        self.assertEqual(result.stdout.strip(), "true")
 
     def test_clock_failure_and_repair_in_blood(self):
         source = """

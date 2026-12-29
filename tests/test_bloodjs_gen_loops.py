@@ -386,12 +386,19 @@ class GeneratorForListLoops(unittest.TestCase):
             try { destrConstTdz().next(); console.log("NO_ERR"); } catch (e) { console.log(e.name); }
         """)
 
-        # Destructuring `let` in classic for headers is explicitly rejected
-        # until Machine.next_iteration supports `unpack` nodes.
-        bad = self.root / "bad_let_destr.mjs"
-        bad.write_text("function* g() { for (let [a, b] = [1, 2], c = 3; false;) { yield a; } }", encoding="utf-8")
-        proc = self.cli(BLOODJS, bad, status=1)
-        self.assertIn("Destructuring 'let' in a classic for header is unsupported", proc.stderr)
+    def test_destructured_let_closures_across_yields(self):
+        self.compare("""
+            function* g() {
+                const reads = [];
+                for (let [a, b] = [1, 2], {c} = {c: 3}; a <= 3; a++, b += 2) {
+                    reads.push(() => [a, b, c]);
+                    c += yield [a, b, c];
+                }
+                return reads.map(read => read());
+            }
+            const it = g();
+            console.log(JSON.stringify([it.next(), it.next(1), it.next(2), it.next(3)]));
+        """)
 
     def test_sync_extra_edge_cases(self):
         self.compare("""

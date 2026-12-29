@@ -11,9 +11,6 @@ priv struct BadJson { at: u64, reason: str }
 priv struct JsonReader {
     text: view str,
     at: u64 = 0,
-    // An escaped surrogate without its pair is valid JSON but has no UTF-8
-    // form. Finish parsing first, since a syntax error takes precedence.
-    isolated: bool = false,
 }
 
 priv fn JsonReader.bad(r: JsonReader, reason: str = "") -> BadJson { BadJson { at: r.at, reason: reason.clone() } }
@@ -76,7 +73,7 @@ priv fn JsonReader.string(mut r: JsonReader) -> str fails { BadJson } {
         if b != '"' && b != '\\' { r.at += 1; continue }
         out.push(r.text[start..r.at])
         r.at += 1
-        if b == '"' { return out }
+        if b == '"' { return if out.contains(UNIT_PREFIX) { join_units(out) } else { out } }
         let value: u32 = match r.peek() {
             '"' => 34, '\\' => 92, '/' => 47, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9,
             'u' => 0,
@@ -84,18 +81,8 @@ priv fn JsonReader.string(mut r: JsonReader) -> str fails { BadJson } {
             c => fail r.bad(if r.at == r.text.len() || c >= 0xc4 { "" } else { "Bad escaped character in JSON" }),
         }
         r.at += 1
-        if value == 0 {
-            value = r.code_unit()?
-            // Several high surrogates can precede the one that is paired.
-            while value >= 0xd800 && value <= 0xdbff && r.text.matches_at(r.at, "\\u") {
-                r.at += 2
-                let low = r.code_unit()?
-                if low >= 0xdc00 && low <= 0xdfff { value = 0x10000 + (value - 0xd800) * 1024 + (low - 0xdc00) }
-                else { r.isolated = true; value = low }
-            }
-            if value >= 0xd800 && value <= 0xdfff { r.isolated = true; value = 0xfffd }
-        }
-        out.push_scalar(value)
+        if value == 0 { value = r.code_unit()? }
+        append_unit(mut out, value)
         start = r.at
     }
     fail r.bad("Unterminated string in JSON")
@@ -120,7 +107,7 @@ priv fn JsonReader.describe(r: JsonReader, e: BadJson) -> str {
         if b == '"' { reason = "Unexpected string in JSON" }
         else if b == '-' || std.text.is_ascii_digit(b) { reason = "Unexpected number in JSON" }
     }
-    let pos = utf16_len(text[0..e.at])
+    let pos = js_length(text[0..e.at])
     if !reason.is_empty() {
         let line = 1u64
         let start = 0u64
@@ -134,10 +121,10 @@ priv fn JsonReader.describe(r: JsonReader, e: BadJson) -> str {
                 start = at
             }
         }
-        return "$reason at position $pos (line $line column ${utf16_len(text[start..e.at]) + 1})"
+        return "$reason at position $pos (line $line column ${js_length(text[start..e.at]) + 1})"
     }
     if text is "undefined" | "NaN" | "Infinity" | "[object Object]" { return "\"$text\" is not valid JSON" }
-    let size = utf16_len(text)
+    let size = js_length(text)
     // Quote ten units on either side in longer inputs.
     let head = size > 20 && pos >= 10
     let tail = size > 20 && pos + 10 < size
@@ -313,7 +300,6 @@ priv fn Machine.json_parse(mut vm: Machine, args: Vec<Value>, line: u64) -> Valu
         },
         _ => ?,
     }
-    if r.isolated { fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" } }
     value
 }
 
@@ -358,7 +344,21 @@ priv fn JsonWriter.quote(mut w: JsonWriter, text: str) fails { Issue } {
     w.emit("\"")?
     let start = 0u64
     for i in 0..text.len() {
+        if i < start { continue }
         let b = text.byte(i)
+        if b == 0xef && text.matches_at(i, UNIT_PREFIX) {
+            let (c, width) = js_character(text, i)
+            if c >= 0xd800 && c <= 0xdfff {
+                w.emit(text[start..i])?
+                w.emit("\\u")?
+                for j in 0..4 {
+                    let k = ((c >> (12 - 4 * j).to_u32()) & 15).to_u64()
+                    w.emit("0123456789abcdef"[k..k + 1])?
+                }
+            } else { w.emit(text[start..i + width])? }
+            start = i + width
+            continue
+        }
         if b >= 32 && b != '"' && b != '\\' { continue }
         w.emit(text[start..i])?
         start = i + 1
@@ -557,15 +557,21 @@ priv fn Machine.json_names(mut vm: Machine, list: Value, line: u64) -> Vec<str> 
     names
 }
 
-priv fn json_gap(value: Value, line: u64) -> str fails { Issue } {
+priv fn json_gap(value: Value) -> str {
     if value.kind == Kind.Number {
         if !(value.number >= 1.0) { return "" }
         return std.text.repeat(" ", if value.number >= 10.0 { 10u64 } else { value.number.to_u64() })
     }
     if value.kind != Kind.String { return "" }
-    let end = utf16_ceil_byte(value.text, 10)
-    if end.1 > 10 { fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" } }
-    value.text[0..std.num.min(end.0, value.text.len())].clone()
+    // Whitespace is copied literally, even if the tenth code unit is
+    // the first half of a pair. Only quoted JSON strings escape lone units.
+    let cursor = UnitCursor {}
+    let gap = ""
+    for _ in 0..10 {
+        let .Some(unit) = cursor.next(value.text) else { break }
+        append_unit(mut gap, unit)
+    }
+    join_units(gap)
 }
 
 priv fn Machine.json_stringify(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
@@ -577,7 +583,7 @@ priv fn Machine.json_stringify(mut vm: Machine, args: Vec<Value>, line: u64) -> 
         }
     }
     if args.is_empty() || json_absent(args[0]) { return Value {} }
-    let gap = if args.len() > 2 { json_gap(args[2], line)? } else { "" }
+    let gap = if args.len() > 2 { json_gap(args[2]) } else { "" }
     let w = JsonWriter { gap, names, line, bytes: vm.bytes, steps: vm.steps }
     let type_error = try { w.write(vm, args[0])?; "" } catch {
         Circular { start } => w.describe_cycle(vm, start),
@@ -706,7 +712,7 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
     let callback = if args.len() > 1 { args[1].clone() } else { Value {} }
     let filter = vm.collection_storage(callback) ?? callback.clone()
     let names = if filter.kind == Kind.Array { vm.js_json_names(p, filter, line)? } else { Vec.new<str>() }
-    let gap = if args.len() >= 3 { json_gap(vm.json_unbox(p, args[2], line)?, line)? } else { "" }
+    let gap = if args.len() >= 3 { json_gap(vm.json_unbox(p, args[2], line)?) } else { "" }
     let w = JsonWriter { gap, line, bytes: 0, steps: 0 }
     let root = Value {}
     if json_callable(callback) {

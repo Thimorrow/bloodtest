@@ -143,7 +143,7 @@ def measure(binary, root, helpers, path, meta):
                 return dict(status="unsupported", reason=f"missing include {exc}")
             setup.write_text(HOST + source + ("\n" + ASYNC if mode == "async" else ""), encoding="utf8")
         try:
-            proc = run.command([binary, "--test262-module", mode, root / path, setup], cwd=tmp)
+            proc = run.command([binary, "--test262-module", mode, root / path, setup], cwd=root)
             row = classify(proc, mode, negative)
             if "reason" in row:
                 row["reason"] = row["reason"].replace(str(root) + "/", "").replace(tmp, "<tmp>")

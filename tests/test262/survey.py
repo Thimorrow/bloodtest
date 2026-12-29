@@ -25,7 +25,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def read_archive(archive, areas):
+def read_archive(archive, areas, fixtures=None):
     if digest(archive) != select_cases.DIGEST:
         raise ValueError("Unexpected Test262 archive SHA-256")
     prefix = "test262-" + select_cases.REVISION + "/"
@@ -33,9 +33,14 @@ def read_archive(archive, areas):
     helpers, files = {}, {}
     with tarfile.open(archive) as tar:
         for entry in tar:
-            if not entry.isfile() or not entry.name.startswith(prefix) or not entry.name.endswith(".js"):
+            if not entry.isfile() or not entry.name.startswith(prefix):
                 continue
             path = entry.name[len(prefix):]
+            if fixtures is not None and path.startswith(roots) and path.endswith(("_FIXTURE.js", "_FIXTURE.json")):
+                folder, _, name = path.rpartition("/")
+                fixtures.setdefault(folder, {})[name] = tar.extractfile(entry).read()
+            if not entry.name.endswith(".js"):
+                continue
             if path.startswith("harness/"):
                 helpers[path[len("harness/"):]] = tar.extractfile(entry).read().decode()
             elif path.startswith(roots) and not path.endswith("_FIXTURE.js"):
@@ -45,7 +50,7 @@ def read_archive(archive, areas):
     return helpers, files
 
 
-def measure(binary, helpers, path, source, previous):
+def measure(binary, helpers, path, source, previous, fixtures=None):
     block = re.search(r"/\*---(.*?)---\*/", source, re.S)
     if not block:
         raise ValueError(f"{path}: missing Test262 metadata")
@@ -55,15 +60,18 @@ def measure(binary, helpers, path, source, previous):
     data = dict(harness=[helpers["sta.js"], helpers["assert.js"]],
                 includes=helpers, cases={path: case})
     rows = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        for item in run.script_cases(data):
+    for item in run.script_cases(data):
+        with tempfile.TemporaryDirectory() as tmp:
             name, _, skip, _, _, target, is_async, negative = item
             if skip:
                 status, reason = "skip", skip
             elif negative and negative["phase"] not in ("parse", "runtime"):
                 status, reason = "skip", "phase"
             else:
+                modules = {}
                 try:
+                    if fixtures and "import" in source and not (negative and negative["phase"] == "parse"):
+                        modules = run.stage_fixtures(Path(tmp), path, fixtures)
                     status, reason = run.candidate(binary, Path(tmp), target, negative,
                                                    "completed\n", is_async=is_async)
                 except subprocess.TimeoutExpired:
@@ -77,7 +85,7 @@ def measure(binary, helpers, path, source, previous):
                 # Keep the independent reference outcome separate. A disagreement
                 # is never counted as a Node-confirmed improvement.
                 try:
-                    ref, detail = run.evaluate(binary, Path(tmp), item)
+                    ref, detail = run.evaluate(binary, Path(tmp), item, fixtures=modules)
                 except (subprocess.SubprocessError, ValueError, UnicodeError) as exc:
                     ref, detail = "error", type(exc).__name__
                 row["verification"] = ref
@@ -103,7 +111,8 @@ def main():
     binary = args.bloodjs.resolve(strict=True)
     binary_hash = digest(binary)
     areas = sorted(set(args.area or AREAS))
-    helpers, files = read_archive(args.archive, areas)
+    fixtures = {}
+    helpers, files = read_archive(args.archive, areas, fixtures)
     previous = None
     if args.compare:
         baseline = json.loads(args.compare.read_bytes())
@@ -112,7 +121,7 @@ def main():
         previous = baseline["results"]
 
     def check(path):
-        return measure(binary, helpers, path, files[path], previous)
+        return measure(binary, helpers, path, files[path], previous, fixtures)
 
     results = {}
     paths = sorted(files)

@@ -53,9 +53,13 @@ def command(args, **kwargs):
                           timeout=5, **kwargs)
 
 
-def oracle(source, harness, *, is_async=False):
-    proc = command(["node", ROOT / "oracle.cjs"],
-                   input=json.dumps(dict(source=source, harness=harness, isAsync=is_async)))
+def oracle(source, harness, *, is_async=False, fixtures=None):
+    args = ["node"]
+    if fixtures:
+        args.append("--experimental-vm-modules")
+    proc = command([*args, ROOT / "oracle.cjs"],
+                   input=json.dumps(dict(source=source, harness=harness, isAsync=is_async,
+                                         fixtures=fixtures)))
     proc.check_returncode()
     return json.loads(proc.stdout)
 
@@ -117,6 +121,17 @@ def classify(proc, negative, checking, expected, *, is_async=False):
     return "pass", ""
 
 
+def stage_fixtures(directory, path, fixtures):
+    siblings = fixtures.get(path.rpartition("/")[0], {})
+    for filename, raw in siblings.items():
+        if (not filename.endswith(("_FIXTURE.js", "_FIXTURE.json"))
+                or "/" in filename or "\\" in filename):
+            raise ValueError(f"Invalid sibling fixture name: {filename}")
+        with (directory / filename).open("xb") as out:
+            out.write(raw)
+    return {name: raw.decode() for name, raw in siblings.items() if name.endswith(".js")}
+
+
 def candidate(binary, directory, source, negative, expected, *, is_async=False):
     (directory / "case.js").write_text(source, encoding="utf8")
     if negative:
@@ -129,6 +144,26 @@ def candidate(binary, directory, source, negative, expected, *, is_async=False):
                     is_async=is_async)
 
 
+# Capture the intrinsic before the test can replace it. Transferring to an
+# empty buffer detaches the original, including every existing view of it.
+DETACH_HOST = """
+var $262 = (function (proto) {
+    if (typeof proto.transfer !== "function") throw new Error("Missing host buffer transfer");
+    const transfer = Function.prototype.call.bind(proto.transfer);
+    const detached = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(proto, "detached").get);
+    // Check the host before an assertion can mistake a missing operation
+    // for the TypeError expected from using a genuinely detached buffer.
+    const probe = new ArrayBuffer(1);
+    transfer(probe, 0);
+    if (!detached(probe)) throw new Error("Host buffer transfer did not detach");
+    return { detachArrayBuffer(buffer) {
+        if (!detached(buffer)) transfer(buffer, 0);
+        return null;
+    } };
+})(ArrayBuffer.prototype);
+"""
+
+
 def script_cases(data):
     includes = data["includes"]
     for path, case in data["cases"].items():
@@ -138,6 +173,8 @@ def script_cases(data):
         if not skip:
             if is_async and "doneprintHandle.js" not in case["includes"]:
                 harness.append(includes["doneprintHandle.js"])
+            if "detachArrayBuffer.js" in case["includes"]:
+                harness.append(DETACH_HOST)
             harness.extend(includes[name] for name in case["includes"])
         helper = "\n".join(harness) + "\n"
         if is_async:
@@ -158,12 +195,12 @@ def cases(data):
         yield name, area, None, script, [], script, False, None
 
 
-def evaluate(binary, directory, item):
+def evaluate(binary, directory, item, *, fixtures=None):
     name, area, skip, source, harness, target, is_async, negative = item
     if skip:
         return "skip", skip
     try:
-        ref = oracle(source, harness, is_async=is_async)
+        ref = oracle(source, harness, is_async=is_async, fixtures=fixtures)
     except subprocess.CalledProcessError as exc:
         # This specific test reads a property on Promise.reject(undefined)
         # without handling the rejection. Node exits 1 after successful $DONE.

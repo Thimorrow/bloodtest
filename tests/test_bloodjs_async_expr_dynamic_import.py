@@ -408,7 +408,6 @@ class AsyncExpressionsAndDynamicImport(unittest.TestCase):
             pc, dc = run_bloodjs_test(root, "opt_catch.test.ts")
             self.assertEqual(pc.returncode, 0, dc)
             self.assertEqual((dc["passed"], dc["failed"], dc["skipped"]), (1, 0, 0), dc)
-            # Standalone bloodjs rejects async functions at top level; test Promise.catch in script mode.
             pb = run_bloodjs(
                 'import("@opentelemetry/api").then(\n'
                 '  () => { console.log("unexpected"); },\n'
@@ -417,13 +416,12 @@ class AsyncExpressionsAndDynamicImport(unittest.TestCase):
                 root,
                 "standalone.mjs",
             )
-            # Note: standalone bloodjs rejects top-level dynamic import unless in test mode; verify if supported or skip.
-            if pb.returncode == 0:
-                self.assertEqual(json.loads(pb.stdout.strip()), {
-                    "isError": True,
-                    "code": "ERR_MODULE_NOT_FOUND",
-                    "hasPkg": True,
-                })
+            self.assertEqual(pb.returncode, 0, pb)
+            self.assertEqual(json.loads(pb.stdout.strip()), {
+                "isError": True,
+                "code": "ERR_MODULE_NOT_FOUND",
+                "hasPkg": True,
+            })
 
     def test_unsupported_node_builtin_and_uncaught_missing_package_fail(self):
         with tempfile.TemporaryDirectory() as tmp:

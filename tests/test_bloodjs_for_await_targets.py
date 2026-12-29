@@ -73,8 +73,6 @@ class ForAwaitTargets(unittest.TestCase):
                 """.replace("DEFAULT", default)
                 result = subprocess.run([BLOODJS, "-e", script], text=True,
                                         capture_output=True, timeout=10)
-                if result.returncode == 0:
-                    self.assertEqual(result.stdout, "4\n")
-                else:
-                    self.assertEqual(result.returncode, 1, result)
-                    self.assertIn("Unsupported yield in synchronous expression", result.stderr)
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(result.stdout, "4\n")

@@ -291,10 +291,21 @@ class Modules(unittest.TestCase):
                 self.assertIn("Generator functions are interpreter-only", result.stderr)
                 self.assertEqual(self.bundle.read_text(encoding="utf-8"), "old")
 
+    def test_standalone_dynamic_import_and_pack_rejection(self):
+        self.write(dep_mjs="export const a = 1;",
+                   entry_mjs='console.log("start"); import("./dep.mjs").then(ns => console.log(ns.a));')
+        self.assertEqual(self.cli("bloodjs", "--check", "entry.mjs").stdout, "")
+        for tool in (("bloodrun", "bloodjs", NODE) if NODE else ("bloodrun", "bloodjs")):
+            self.assertEqual(self.cli(tool, "entry.mjs").stdout, "start\n1\n")
+        self.bundle.write_text("old", encoding="utf-8")
+        result = self.cli("bloodpack", "entry.mjs", "-o", self.bundle, fails=True)
+        self.assertIn("cannot emit dynamic import", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.bundle.read_text(encoding="utf-8"), "old")
+
     def test_unsupported_forms_fail_before_execution(self):
         self.write(dep_mjs="export const a = 1; export default 1;", dep_ts="export const a = 1;")
         for source, message in (
-            ('import("./dep.mjs");', "Dynamic import"),
             ("import.meta.env;", "import.meta"),
             ('import {"a" as b} from "./dep.mjs";', "String import"),
             ('const a = 1; export {a as "b"};', "String import"),

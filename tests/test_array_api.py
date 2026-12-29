@@ -237,16 +237,20 @@ class ArrayAPI(unittest.TestCase):
             test("bad key", () => expect(() => Object.hasOwn({}, Object.create(null))).toThrow());
             test("bad entry", () => expect(() => Object.fromEntries([1])).toThrow());
             test("bad input", () => Object.keys(null));
-            test("surrogate", () => Object.values("😀"));
+            test("surrogate", () => {
+                const units = Object.values("😀");
+                expect(units.length).toBe(2);
+                expect(units[0].charCodeAt(0)).toBe(0xd83d);
+                expect(units[1].charCodeAt(0)).toBe(0xde00);
+            });
         """, encoding="utf-8")
         report = json.loads(self.cli("bloodjs", "--test", "--json", case, status=1).stdout)
-        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 2, 8))
-        self.assertEqual(len(report["errors"]), 8)
+        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 3, 7))
+        self.assertEqual(len(report["errors"]), 7)
         for error, expected in zip(report["errors"], [
             "uncaught", "Unsupported conversion", "Expected a synchronous sort comparator",
             "Unsupported conversion", "Unsupported property key",
             "Expected an Object.fromEntries entry object", "Unsupported null input",
-            "isolated UTF-16 surrogate",
         ]):
             self.assertIn(expected, error)
 

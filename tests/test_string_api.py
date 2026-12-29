@@ -409,16 +409,16 @@ class StringAPI(unittest.TestCase):
             );
         """)
 
-    def test_isolated_surrogates_are_rejected(self):
-        # slice/substring/charAt/at now preserve lone UTF-16 surrogates via UNIT_PREFIX;
-        # split("") and replaceAll("") still reject isolated surrogate splits.
-        for code in (
-            '"a😄b".split("")',
-            '"a😄b".split("", 2)',
-            '"😄".replaceAll("", "-")',
+    def test_isolated_surrogate_boundaries(self):
+        for code, expected in (
+            ('"a😄b".split("")', ["a", "\ud83d", "\ude04", "b"]),
+            ('"a😄b".split("", 2)', ["a", "\ud83d"]),
+            ('"😄".replaceAll("", "-")', "-\ud83d-\ude04-"),
+            ('"😄".replaceAll("", "$&")', "😄"),
         ):
             with self.subTest(code=code):
-                self.assert_rejected(code, "surrogate")
+                self.assertEqual(json.loads(self.assert_matches_node(f"console.log(JSON.stringify({code}))")),
+                                 expected)
 
     def test_arguments_convert_like_node(self):
         for code, expected in (
@@ -510,8 +510,8 @@ class StringAPI(unittest.TestCase):
                 test("assertion failure propagates", () => {
                     expect("a,b,c".split(",", 2)).toEqual(["a", "b", "c"]);
                 });
-                test("surrogate rejection cannot be swallowed by catch", () => {
-                    try { "a😄b".split(""); } catch { }
+                test("surrogate mismatch propagates", () => {
+                    expect("a😄b".split("").length).toBe(3);
                 });
             """, encoding="utf-8")
             proc = self.cli("bloodtest", "--blood", "--json", case, status=1)

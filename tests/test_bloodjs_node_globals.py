@@ -391,9 +391,18 @@ class NodeGlobals(unittest.TestCase):
         entry = self.write("limits.test.ts", """
             import test from "node:test";
             import assert from "node:assert/strict";
-            test("unsupported transfer", () => {
+            test("transfer detaches only after successful serialization", () => {
                 const bytes = new ArrayBuffer(16);
-                assert.throws(() => structuredClone(bytes, {transfer: [bytes]}));
+                const view = new Uint8Array(bytes);
+                view[0] = 42;
+                assert.throws(() => structuredClone(bytes, {transfer: [bytes, bytes]}), /DataCloneError/);
+                assert.throws(() => structuredClone(Symbol(), {transfer: [bytes]}), /DataCloneError/);
+                assert.equal(bytes.detached, false);
+                const copy = structuredClone(bytes, {transfer: [bytes]});
+                assert.equal(bytes.detached, true);
+                assert.equal(view.length, 0);
+                assert.equal(copy.byteLength, 16);
+                assert.equal(new Uint8Array(copy)[0], 42);
             });
             test("depth", () => {
                 let x = {};
@@ -401,4 +410,4 @@ class NodeGlobals(unittest.TestCase):
                 assert.throws(() => structuredClone(x));
             });
         """)
-        self.check(entry, passed=0, errors=("transfer list", "recursion limit"))
+        self.check(entry, passed=1, errors=("recursion limit",))

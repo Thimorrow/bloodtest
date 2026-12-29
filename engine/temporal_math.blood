@@ -90,12 +90,13 @@ fn Machine.temp_round_value(mut vm: Machine, p: Program, name: str, move t: Temp
     let inc = vm.temp_increment(p, opts, line)?
     let mode = vm.temp_mode(p, opts, "halfExpand", line)?
     let unit = if arg.kind == Kind.String { arg.text.clone() } else { vm.temp_option(p, opts, "smallestUnit", "missing", line)? }
+    if name == "Duration" && opts.object_like() && unit == "missing" && largest == "auto" { fail vm.temporal_range(line)? }
     if unit == "missing" && largest == "auto" { fail vm.node_error(line, "", "Missing rounding unit")? }
     let i = if unit == "missing" { 9u64 } else { temp_unit(unit) }
     if (i < 3 && name != "Duration") || i > 9 || (i == 3 && (name is "PlainTime" | "Instant")) { fail vm.temporal_range(line)? }
     if name == "Duration" {
         let big = if largest == "auto" { std.num.min(t.largest(), i) } else { temp_unit(largest) }
-        if big > i { fail vm.temporal_range(line)? }
+        if big > i || (i <= 3 && big < i && inc > 1) { fail vm.temporal_range(line)? }
         if i >= 4 {
             let limit = temporal_scale(i - 1) / temporal_scale(i)
             if inc >= limit || limit % inc != 0 { fail vm.temporal_range(line)? }
@@ -140,20 +141,12 @@ fn Machine.temp_add(mut vm: Machine, name: str, move t: TemporalParts, d: Tempor
     if name == "PlainTime" { t.set_clock(std.i64.rem_floor(ns, TEMP_DAY)); return t }
     let days = sign * (d.f[2] * 7 + d.f[3] + s / 86400) + std.i64.div_floor(ns, TEMP_DAY)
     if name == "PlainDate" { days = sign * (d.f[2] * 7 + d.f[3] + s / 86400) }
-    if name == "PlainYearMonth" { t.f[3] = 1 }
-    let month = t.f[0] * 12 + t.f[1] - 1 + sign * (12 * d.f[0] + d.f[1])
-    t.f[0] = std.i64.div_floor(month, 12)
-    t.f[1] = std.i64.rem_floor(month, 12) + 1
-    if t.f[0].abs() > 1000000 { fail vm.temporal_range(line)? }
-    let max_day = t.month_length()
-    if t.f[3] > max_day {
-        if !constrain { fail vm.temporal_range(line)? }
-        t.f[3] = max_day
+    if name == "PlainYearMonth" || d.f[0] != 0 || d.f[1] != 0 {
+        if !t.add_calendar(sign * d.f[0], sign * d.f[1], name, constrain) { fail vm.temporal_range(line)? }
     }
     let result = t.days() + days
     if result.abs() > 100000031 { fail vm.temporal_range(line)? }
     t.set_day(result)
-    if name == "PlainYearMonth" { t.f[3] = 1 }
     if !(name is "PlainDate" | "PlainYearMonth") { t.set_clock(std.i64.rem_floor(ns, TEMP_DAY)) }
     t
 }
@@ -187,29 +180,35 @@ fn Machine.temp_diff(mut vm: Machine, p: Program, name: str, move a: TemporalPar
 priv fn Machine.temp_difference(mut vm: Machine, name: str, move a: TemporalParts, b: TemporalParts, first: u64, last: u64, inc: i64, mode: str, sign: i64, line: u64) -> Value fails { Issue } {
     if name == "ZonedDateTime" && first <= 3 && a.zone != b.zone { fail vm.temporal_range(line)? }
     let result = TemporalParts {}
-    if name == "PlainYearMonth" { a.f[3] = 1 }
+    if name == "PlainYearMonth" && !a.reference_date(name) { fail vm.temporal_range(line)? }
     if first <= 1 {
-        let months = (b.f[0] - a.f[0]) * 12 + b.f[1] - a.f[1]
+        let start = a.clone()
+        let end_date = b.clone()
+        start.project()
+        end_date.project()
+        let total = end_date.serial_month() - start.serial_month()
+        let months = total
         if name != "PlainYearMonth" {
-            let cmp = if b.f[3] != a.f[3] { b.f[3] - a.f[3] } else { b.clock() - a.clock() }
+            let cmp = if end_date.f[3] != start.f[3] { end_date.f[3] - start.f[3] } else { b.clock() - a.clock() }
             if months > 0 && cmp < 0 { months -= 1 }
             if months < 0 && cmp > 0 { months += 1 }
         }
         if last <= 1 {
-            let step = if last == 0 { inc * 12 } else { inc }
-            months = months / step * step
-            if name == "PlainYearMonth" {
-                let total = (b.f[0] - a.f[0]) * 12 + b.f[1] - a.f[1]
-                months = temp_round(total, step, mode)
+            let (years, _) = start.split_months(end_date, months)
+            let units = if last == 0 { years } else { months }
+            units = units / inc * inc
+            if name == "PlainYearMonth" && (last == 1 || a.calendar != "hebrew") {
+                let step = if last == 0 { inc * temp_month_count(a.calendar, start.f[0]) } else { inc }
+                units = temp_round(total, step, mode) / step * inc
             } else {
                 // A calendar unit has no fixed length. Compare the endpoint
                 // with the two adjacent calendar boundaries on this date.
                 let d = TemporalParts {}
-                d.f[1] = months
+                d.f[last] = units
                 let base = vm.temp_add(name, a.clone(), d, 1, true, line)?
                 let dir = temp_compare(b, base, name)
                 if dir != 0 {
-                    d.f[1] += dir * step
+                    d.f[last] += dir * inc
                     let next = vm.temp_add(name, a.clone(), d, 1, true, line)?
                     let (s, n) = base.epoch()
                     let (r, m) = b.epoch()
@@ -218,12 +217,18 @@ priv fn Machine.temp_difference(mut vm: Machine, name: str, move a: TemporalPart
                     let (seconds, nanos) = temp_normalize(r - s, m - n)
                     let tie = seconds.abs() * 2 == span && nanos == 0
                     if mode == "halfEven" && tie {
-                        if (months / step) % 2 != 0 { months += dir * step }
-                    } else if temp_round_seconds(seconds, nanos, span, mode) != 0 { months += dir * step }
+                        if (units / inc) % 2 != 0 { units += dir * inc }
+                    } else if temp_round_seconds(seconds, nanos, span, mode) != 0 { units += dir * inc }
                 }
             }
+            if last == 0 { result.f[0] = units }
+            else { months = units }
         }
-        if first == 0 { result.f[0] = months / 12; result.f[1] = months % 12 } else { result.f[1] = months }
+        if first == 0 && last != 0 {
+            let (years, rest) = start.split_months(end_date, months)
+            result.f[0] = years
+            result.f[1] = rest
+        } else if first == 1 { result.f[1] = months }
         if last >= 2 { a = vm.temp_add(name, move a, result, 1, true, line)? }
     }
     if last >= 2 {

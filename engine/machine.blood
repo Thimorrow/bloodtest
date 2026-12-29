@@ -359,6 +359,18 @@ priv fn Machine.execute_iteration(mut vm: Machine, p: Program, n: Node, scope: u
     .None
 }
 
+// Hoisted var patterns initialize existing bindings. Assignment patterns
+// additionally permit member references, evaluated afresh for every item.
+fn Machine.assign_iteration(mut vm: Machine, p: Program, id: u64, item: Value, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let target = p.nodes[id]
+    if target.op == "binding" { vm.bind(p, id, item, scope, true, std.u64.MAX, .Assign)? }
+    else if target.op is "array_targets" | "object_targets" { vm.assign_pattern(p, id, item, scope)? }
+    else {
+        let ref = vm.reference(p, id, scope)?
+        vm.assign_ref(p, ref, item, scope, target.line)?
+    }
+}
+
 priv fn Machine.iteration_body(mut vm: Machine, p: Program, n: Node, scope: u64, original: Value, move item: Value) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let line = n.line
     if n.op == "for_in" {
@@ -370,7 +382,7 @@ priv fn Machine.iteration_body(mut vm: Machine, p: Program, n: Node, scope: u64,
     let first = vm.locals.len()
     defer vm.leave(local, first)
     let target = p.nodes[n.children[0]]
-    if n.text.is_empty() { vm.bind(p, n.children[0], item, scope, true, std.u64.MAX, .Assign)? }
+    if n.text.is_empty() { vm.assign_iteration(p, n.children[0], item, scope)? }
     else if target.form == Form.Name {
         vm.append_local(local, target.text, Slot { value: item, writable: n.text == "let" })?
     } else if target.form == Form.FlatBinding && item.kind == Kind.Object && item.text.is_empty() && vm.heap[item.index].prototype == std.u64.MAX && !vm.heap[item.index].has_accessors() {
@@ -609,9 +621,10 @@ fn Machine.next_iteration(mut vm: Machine, p: Program, init: Node, previous: u64
     let local = vm.enter(parent, line)?
     // Cached identifier offsets depend on the original declaration order.
     for child in init.children {
-        let name = p.nodes[child].text
-        let value = vm.read(previous, name, line)?
-        vm.append_local(local, name, Slot { value, writable: true })?
+        for name in declared_names(p.nodes, child) {
+            let value = vm.read(previous, name, line)?
+            vm.append_local(local, name, Slot { value, writable: true })?
+        }
     }
     local
 }
@@ -921,7 +934,7 @@ priv fn Machine.await_expression(mut vm: Machine, p: Program, n: Node, scope: u6
         vm.bun_checkpoint(p, line)?
         return ns
     }
-    if call.op == "dynamic_import" {
+    if call.op == "dynamic_import" && vm.testing {
         if vm.vitest { fail Issue { line, message: "Dynamic import requires a static import of '${call.text}'" } }
         vm.tick(line)?
         return vm.bun_import(p, call.text, line)?
@@ -1106,7 +1119,8 @@ priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, 
     if n.op == "assign" { return vm.assign_expression(p, n, scope, line)? }
     if n.op == "computed_import" {
         let input = vm.eval_node(p, n.children[0], scope)?
-        return vm.computed_import(p, scope, input, line)?
+        let options = if n.children.len() == 2 { vm.eval_node(p, n.children[1], scope)? } else { Value {} }
+        return vm.computed_import(p, scope, input, line, options)?
     }
     if n.op == "linked_import" {
         if vm.vitest_reset_gen > 0 && (n.text.starts_with("*await") || n.text.starts_with("*entry")) {
@@ -1117,6 +1131,7 @@ priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, 
         return vm.bun_promise(ns, false, line)?
     }
     if n.op == "dynamic_import" {
+        if !vm.testing { return vm.computed_import(p, scope, string(n.text), line)? }
         if vm.vitest { fail Issue { line, message: "Dynamic import requires a static import of '${n.text}'" } }
         fail Issue { line, message: "Dynamic imports must be directly awaited" }
     }
@@ -1231,7 +1246,7 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     if target.non_constructor_intrinsic() {
         fail vm.node_error(line, "", "Value is not a constructor")?
     }
-    if target.text == "Iterator" || target.text == "Iterator.from" { fail vm.node_error(line, "", "Iterator is not directly constructible")? }
+    if target.text is "Iterator" | "Iterator.from" | "Iterator.concat" | "Iterator.zip" | "Iterator.zipKeyed" { fail vm.node_error(line, "", "Iterator is not directly constructible")? }
     if target.text == "CustomEvent" { return vm.new_custom_event(p, args, line)? }
     if target.text == "MessageEvent" { return vm.new_message_event(p, args, line)? }
     if target.text is "ByteLengthQueuingStrategy" | "CountQueuingStrategy" { return vm.new_queuing_strategy(p, target.text, args, line)? }
@@ -1365,6 +1380,8 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
         return vm.text_decode(p, args[0], args, 1, line)?
     }
     if target.kind == Kind.Builtin && target.text == "Iterator" { fail vm.node_error(line, "", "Iterator is not directly callable")? }
+    if target.kind == Kind.Builtin && target.text == "Iterator.concat" { return vm.iterator_concat(p, args, line)? }
+    if target.kind == Kind.Builtin && (target.text is "Iterator.zip" | "Iterator.zipKeyed") { return vm.iterator_zip(p, args, target.text == "Iterator.zipKeyed", line)? }
     if target.kind == Kind.Builtin && target.text == "Iterator.from" { return vm.iterator_from(p, offline_arg(args, 0), line)? }
     if target.kind == Kind.Builtin && target.text == "iterator.dispose" {
         let method = vm.read_member(p, receiver, "return", line)?
@@ -1733,7 +1750,7 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     let scopes: Vec<u64> = []
     let namespaces = Map.new<u64, u64>()
     let cyclic = false
-    let computed = vm.vitest && p.computed_imports
+    let computed = (vm.vitest || !vm.testing) && p.computed_imports
     let metadata = Map.new<str, Value>()
     let paths = vm.testing && test_path_globals(p)
     for m in p.modules {

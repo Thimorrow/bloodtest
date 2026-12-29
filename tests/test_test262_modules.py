@@ -70,6 +70,10 @@ class ModuleSurvey(unittest.TestCase):
         self.check("assert(false);", "fail")
         self.check('import "./dep_FIXTURE.js";', "fail")
 
+    def test_lazy_fixture_in_module_tree(self):
+        self.check('const ns = await import("./dep_FIXTURE.js"); assert(ns.value === 42);', "pass")
+        self.check('const ns = await import("./dep_FIXTURE.js"); assert(ns.value === 9);', "fail")
+
     def test_cycle_and_strict_scope(self):
         self.dep.write_text('import { get } from "./entry.js"; export const value = get();')
         self.check("""

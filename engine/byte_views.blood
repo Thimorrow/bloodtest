@@ -4,7 +4,8 @@ namespace bloodjs
 @derive(Copy)
 struct ByteView {
     buffer: u64, start: u64, size: u64,
-    shared_id: u64 = 0, maximum: f64 = 0.0, tracking_width: u64 = 0,
+    saved_start: u64 = 0, saved_size: u64 = 0, shared_id: u64 = 0, maximum: f64 = 0.0,
+    tracking_width: u8 = 0, invalid: bool = false,
 }
 
 fn ByteView.store(v: ByteView) -> Value {
@@ -14,7 +15,7 @@ fn ByteView.store(v: ByteView) -> Value {
 fn Value.byte_view(v: Value) -> bool { v.typed_array() || v.kind == Kind.DataView }
 
 fn Machine.byte_view(mut vm: Machine, kind: Kind, v: ByteView, line: u64) -> Value fails { Issue } {
-    vm.charge(56, line)?
+    vm.charge(64, line)?
     vm.views.push(v)
     Value { kind, index: vm.views.len() - 1 }
 }
@@ -38,6 +39,7 @@ fn Machine.new_bytes(mut vm: Machine, name: str, args: Vec<Value>, line: u64) ->
     }
     if name != "ArrayBuffer" && !args.is_empty() && args[0].kind == Kind.Buffer && args.len() <= 3 {
         let buffer = args[0].index
+        vm.require_attached(buffer, line)?
         let capacity = vm.buffers[buffer].len()
         let start = vm.byte_offset(args, 1, 0, line)?
         if start > capacity || start % width != 0 { fail vm.node_error(line, "", "Invalid byte offset", "RangeError")? }
@@ -50,7 +52,7 @@ fn Machine.new_bytes(mut vm: Machine, name: str, args: Vec<Value>, line: u64) ->
         let count = vm.byte_offset(args, 2, available, line)?
         if count > available { fail vm.node_error(line, "", "Invalid view length", "RangeError")? }
         return vm.byte_view(kind, ByteView { buffer, start, size: count * width,
-            shared_id: args[0].scope, maximum: args[0].number, tracking_width: if tracking { width } else { 0 } }, line)?
+            shared_id: args[0].scope, maximum: args[0].number, tracking_width: if tracking { width.to_u8() } else { 0 } }, line)?
     }
     if name == "DataView" || args.len() > 1 || (!args.is_empty() && !args[0].primitive()) {
         fail Issue { line, message: "Unsupported $name arguments" }
@@ -63,6 +65,10 @@ fn Machine.new_bytes(mut vm: Machine, name: str, args: Vec<Value>, line: u64) ->
     vm.byte_view(kind, ByteView { buffer, start: 0, size }, line)?
 }
 
+fn Machine.validate_view(mut vm: Machine, base: Value, line: u64) fails { Issue } {
+    if vm.views[base.index].invalid { fail vm.node_error(line, "", "Detached or out-of-bounds view")? }
+}
+
 fn Machine.byte_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
     let v = vm.views[base.index]
     if base.kind == Kind.DataView && key == "constructor" { return builtin("DataView") }
@@ -73,6 +79,9 @@ fn Machine.byte_member(vm: Machine, base: Value, key: str, line: u64) -> Value f
     if base.typed_array() && key == "BYTES_PER_ELEMENT" { return number(base.kind.element_width().to_f64()) }
     if base.kind == Kind.Bytes && byte_codec_method(key) { return builtin("Uint8Array.$key") }
     if key == "buffer" { return v.store() }
+    if base.kind == Kind.DataView && v.invalid && (key is "byteLength" | "byteOffset") {
+        return Value { kind: Kind.Builtin, text: "DataView.get.$key", scope: 1 }
+    }
     if key == "byteOffset" { return number(v.start.to_f64()) }
     if key == "byteLength" { return number(v.size.to_f64()) }
     if base.typed_array() && key == "length" { return number(vm.typed_length(base).to_f64()) }
@@ -90,6 +99,7 @@ fn Machine.view_bound(mut vm: Machine, p: Program, input: Value, count: u64, lin
 
 fn Machine.byte_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let v = vm.views[base.index]
+    if base.typed_array() && name != "subarray" { vm.validate_view(base, line)? }
     if base.is_buffer() && buffer_instance_method(name) { return vm.buffer_method(base, name, args, line)? }
     if base.is_buffer() && name == "toString" { return vm.buffer_string(v, args, line)? }
     if base.is_buffer() && name == "write" { return vm.buffer_write(v, args, line)? }
@@ -101,6 +111,8 @@ fn Machine.byte_method(mut vm: Machine, p: Program, base: Value, name: str, args
         let bits = vm.element_bits(p, base.kind, if args.is_empty() { Value {} } else { args[0].clone() }, line)?
         let lo = if args.len() < 2 { 0u64 } else { vm.view_bound(p, args[1], count, line)? }
         let hi = if args.len() < 3 || args[2].kind == Kind.Undefined { count } else { vm.view_bound(p, args[2], count, line)? }
+        vm.validate_view(base, line)?
+        hi = std.num.min(hi, vm.typed_length(base))
         if hi > lo {
             vm.spend_steps(hi - lo, line)?
             for i in lo..hi { vm.put_bits(base, i, bits) }
@@ -112,28 +124,41 @@ fn Machine.byte_method(mut vm: Machine, p: Program, base: Value, name: str, args
         let width = base.kind.element_width()
         let lo = if args.is_empty() { 0u64 } else { vm.view_bound(p, args[0], count, line)? }
         let hi = if args.len() < 2 || args[1].kind == Kind.Undefined { count } else { vm.view_bound(p, args[1], count, line)? }
-        let start = v.start + lo * width
+        let start = (if v.invalid { v.saved_start } else { v.start }) + lo * width
         let size = (std.num.max(hi, lo) - lo) * width
         if base.byte_instance() && name == "slice" {
             let copy = vm.typed_species(p, base, size / width, line)?
-            let source = vm.byte_view(base.kind, ByteView { buffer: v.buffer, start, size, shared_id: v.shared_id, maximum: v.maximum }, line)?
+            if size == 0 { return copy }
+            vm.validate_view(base, line)?
+            let end = std.num.min(start + size, v.start + vm.views[base.index].size)
+            if end <= start { return copy }
+            let source = vm.byte_view(base.kind, ByteView { buffer: v.buffer, start, size: end - start, shared_id: v.shared_id, maximum: v.maximum }, line)?
             let _ = vm.typed_set(p, copy, [source], line)?
             return copy
         }
         if name == "slice" && !base.is_buffer() {
             vm.spend_steps(size, line)?
             vm.charge(size + 32, line)?
-            let bytes = vm.buffers[v.buffer].slice(start, start + size)
+            if size != 0 { vm.validate_view(base, line)? }
+            let end = vm.views[base.index].start + vm.views[base.index].size
+            let bytes = vm.buffers[v.buffer].slice(std.num.min(start, end), std.num.min(start + size, end))
+            if bytes.len() < size { bytes.resize_u8(size, 0) }
             let buffer = vm.buffers.len()
             vm.buffers.push(move bytes)
             return vm.byte_view(base.kind, ByteView { buffer, start: 0, size }, line)?
         }
         let part = v
+        part.invalid = false
         part.start = start
         part.size = size
         if args.len() > 1 && args[1].kind != Kind.Undefined { part.tracking_width = 0 }
-        if part.tracking_width != 0 { part.size = (vm.buffers[v.buffer].len() - start) / width * width }
         if base.byte_instance() { return vm.typed_species(p, base, part.size / width, line, .Some(part))? }
+        vm.require_attached(v.buffer, line)?
+        let capacity = vm.buffers[v.buffer].len()
+        if start > capacity || (part.tracking_width == 0 && start + size > capacity) {
+            fail vm.node_error(line, "", "Invalid subarray range", "RangeError")?
+        }
+        if part.tracking_width != 0 { part.size = (capacity - start) / width * width }
         let result = vm.byte_view(base.kind, part, line)?
         result.text = base.text.clone()
         return result
@@ -150,6 +175,7 @@ fn Machine.byte_method(mut vm: Machine, p: Program, base: Value, name: str, args
     let bits = if write {
         vm.element_bits(p, kind, if args.len() < 2 { Value {} } else { args[1].clone() }, line)?
     } else { 0u64 }
+    vm.validate_view(base, line)?
     let available = vm.views[base.index].size
     if at > available || width > available - at { fail vm.node_error(line, "", "Offset outside DataView", "RangeError")? }
     let order = if write { 2u64 } else { 1u64 }
@@ -209,6 +235,7 @@ fn Machine.new_data_view(mut vm: Machine, p: Program, args: Vec<Value>, line: u6
     let view: Vec<Value> = [args[0].clone()]
     if args.len() > 1 {
         let start = vm.byte_offset([vm.numeric_primitive(p, args[1], line)?], 0, 0, line)?
+        vm.require_attached(args[0].index, line)?
         if start > vm.buffers[args[0].index].len() { fail vm.node_error(line, "", "Invalid DataView offset", "RangeError")? }
         view.push(number(start.to_f64()))
         if args.len() > 2 { view.push(vm.numeric_primitive(p, args[2], line)?) }
@@ -240,7 +267,9 @@ fn Machine.make_array_buffer_prototype(mut vm: Machine) -> Value fails { Issue }
         configurable: true,
         accessor: true,
     })
-    data.properties.push(Property { name: "slice", value: builtin("ArrayBuffer.prototype.slice"), enumerable: false })
+    for name in ["slice", "resize", "transfer", "transferToFixedLength"] {
+        data.properties.push(Property { name: name.clone(), value: builtin("ArrayBuffer.prototype.$name"), enumerable: false })
+    }
     for name in ["maxByteLength", "resizable"] {
         data.properties.push(Property { name: name.clone(), value: builtin("ArrayBuffer.get.$name"),
             enumerable: false, writable: false, configurable: true, accessor: true })
@@ -259,13 +288,17 @@ fn Machine.array_buffer_slice(mut vm: Machine, p: Program, receiver: Value, args
     if receiver.kind != Kind.Buffer || receiver.scope != 0 {
         fail vm.node_error(line, "", "Method ArrayBuffer.prototype.slice called on incompatible receiver")?
     }
+    vm.require_attached(receiver.index, line)?
     let len = vm.buffers[receiver.index].len()
     let first = if args.is_empty() || args[0].kind == Kind.Undefined { 0u64 } else { vm.view_bound(p, args[0], len, line)? }
     let final_pos = if args.len() < 2 || args[1].kind == Kind.Undefined { len } else { vm.view_bound(p, args[1], len, line)? }
     let count = if final_pos > first { final_pos - first } else { 0u64 }
     vm.spend_steps(count, line)?
     vm.charge(32 + count, line)?
-    let bytes = vm.buffers[receiver.index].slice(first, first + count)
+    vm.require_attached(receiver.index, line)?
+    let current = vm.buffers[receiver.index].len()
+    let bytes = vm.buffers[receiver.index].slice(std.num.min(first, current), std.num.min(first + count, current))
+    if bytes.len() < count { bytes.resize_u8(count, 0) }
     let buffer = vm.buffers.len()
     vm.buffers.push(move bytes)
     Value { kind: Kind.Buffer, index: buffer }

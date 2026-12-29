@@ -123,6 +123,14 @@ second BloodJS run. Only `verification.pass` counts those confirmations.
 Node can disagree with the pinned suite or lack features. Check the per-ID
 verification reasons for those cases.
 
+The script survey copies sibling `_FIXTURE.js` and `_FIXTURE.json` files from the
+verified archive into a fresh directory per variant for scripts containing
+imports. Tests that include `detachArrayBuffer.js` use the original helper
+with a host hook backed by the captured `ArrayBuffer.prototype.transfer`.
+The same hook runs in the Node control. Direct host API tests retain the
+existing skip policy. The Node oracle uses VM modules for sibling JavaScript fixtures in the
+same context. Other specifiers do not use Node's system loader.
+
 ## Survey modules
 
 The separate executable `modules.py` selects the 832 non-fixture files
@@ -130,8 +138,9 @@ flagged `module` in the same four areas of the pinned archive. It verifies
 the same SHA-256 and copies regular test files byte for byte into a fresh
 tree, including fixtures, assets and dependencies outside an area filter.
 Use PyYAML and a disposable machine without credentials. A fresh process
-and working directory per entry isolate VM state, but provide no sandbox.
-The processes share the extracted source tree and have a five-second timeout.
+per entry isolates VM state. The working directory is the shared extracted
+source tree so dynamic imports can resolve original dependencies. This is
+not a sandbox. Each process has a five-second timeout.
 
 From the repository root, run the offline controls and the first measurement.
 
@@ -174,8 +183,8 @@ scripts by copying bindings after setup. It does not reproduce every global
 declaration descriptor or later rebinding. The host provides `$262.global`
 and `$262.evalScript` through BloodJS's main script context. Other realms,
 agents and buffer detachment are unavailable. Exact relative static imports
-use the original file tree. Literal dynamic imports can reuse earlier linked
-modules. New lazy graphs, general asynchronous cycle scheduling, import
+use the original file tree. Dynamic imports can reuse linked namespaces
+or lazily load local modules. General asynchronous cycle scheduling, import
 attributes and all proposal syntax are not fully supported. These results
 measure the interpreter against Test262 expectations without establishing
 full conformance.

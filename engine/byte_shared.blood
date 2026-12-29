@@ -42,15 +42,14 @@ fn Machine.new_array_buffer(mut vm: Machine, p: Program, args: Vec<Value>, line:
         if option.kind != Kind.Undefined {
             let limit = vm.binary_index(p, option, line)?
             if limit < size { fail vm.node_error(line, "", "Invalid maximum buffer length", "RangeError")? }
-            if !shared { fail Issue { line, message: "Resizable ArrayBuffer is unsupported in BloodJS" } }
             maximum = limit.to_f64() + 1.0
         }
     }
     let store = vm.new_bytes("ArrayBuffer", [number(size.to_f64())], line)?
+    store.number = maximum
     if !shared { return store }
     vm.identity += 1
     store.scope = vm.identity
-    store.number = maximum
     store
 }
 
@@ -71,17 +70,87 @@ fn Machine.shared_call(mut vm: Machine, p: Program, name: str, base: Value, args
     if size < old || size.to_f64() >= base.number {
         fail vm.node_error(line, "", "Invalid grow length", "RangeError")?
     }
-    if size == old { return Value {} }
-    vm.charge(size - old, line)?
-    vm.spend_steps(size - old + vm.views.len(), line)?
-    for _ in old..size { vm.buffers[base.index].push(0) }
-    // Views belonging to cloned wrappers track the same physical store.
-    for i in 0..vm.views.len() {
-        let view = vm.views[i]
-        let width = view.tracking_width
-        if view.buffer == base.index && width != 0 {
-            vm.views[i].size = (size - view.start) / width * width
-        }
-    }
+    vm.resize_store(base.index, size, line)?
     Value {}
+}
+
+fn Machine.detached(vm: Machine, id: u64) -> bool {
+    id < vm.detached_buffers.len() && vm.detached_buffers[id] != 0
+}
+
+fn Machine.require_attached(mut vm: Machine, id: u64, line: u64) fails { Issue } {
+    if vm.detached(id) { fail vm.node_error(line, "", "Detached ArrayBuffer")? }
+}
+
+// Keep exposed offsets and sizes safe even for consumers that access the
+// byte ranges directly. A temporarily invalid view can recover on regrowth.
+fn Machine.resize_store(mut vm: Machine, id: u64, size: u64, line: u64, detach: bool = false) fails { Issue } {
+    let old = vm.buffers[id].len()
+    if size == old && !detach { return }
+    let growth = if size > old { size - old } else { 0u64 }
+    vm.charge(growth, line)?
+    vm.spend_steps(growth + vm.views.len(), line)?
+    if detach {
+        if id >= vm.detached_buffers.len() {
+            vm.charge(id + 1 - vm.detached_buffers.len(), line)?
+            vm.detached_buffers.resize_u8(id + 1, 0)
+        }
+        vm.detached_buffers[id] = 1
+    }
+    if size == 0 { vm.buffers[id] = [] }
+    else if size < old { vm.buffers[id].truncate(size) }
+    else { vm.buffers[id].resize_u8(size, 0) }
+    for i in 0..vm.views.len() {
+        let v = vm.views[i]
+        if v.buffer != id { continue }
+        if v.invalid {
+            v.start = v.saved_start
+            v.size = v.saved_size
+        }
+        let width = v.tracking_width.to_u64()
+        v.invalid = detach || v.start > size || (width == 0 && v.start + v.size > size)
+        if v.invalid {
+            v.saved_start = v.start
+            v.saved_size = v.size
+            v.start = 0
+            v.size = 0
+        } else if width != 0 { v.size = (size - v.start) / width * width }
+        vm.views[i] = v
+    }
+}
+
+fn Machine.buffer_slot(vm: Machine, base: Value, key: str) -> Value {
+    if key == "detached" { return boolean(vm.detached(base.index)) }
+    if key == "resizable" { return boolean(base.number != 0.0) }
+    if key == "maxByteLength" && base.number != 0.0 && !vm.detached(base.index) { return number(base.number - 1.0) }
+    number(vm.buffers[base.index].len().to_f64())
+}
+
+fn Machine.change_buffer(mut vm: Machine, p: Program, name: str, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let resize = name == "ArrayBuffer.prototype.resize"
+    if base.kind != Kind.Buffer || base.shared_buffer() || (resize && base.number == 0.0) {
+        fail vm.node_error(line, "", "Invalid ArrayBuffer receiver")?
+    }
+    let input = args.get_cloned(0) ?? Value {}
+    let size = if !resize && input.kind == Kind.Undefined { vm.buffers[base.index].len() }
+        else { vm.binary_index(p, input, line)? }
+    vm.require_attached(base.index, line)?
+    let maximum = if name == "ArrayBuffer.prototype.transferToFixedLength" { 0.0 } else { base.number }
+    if maximum != 0.0 && size.to_f64() >= maximum {
+        fail vm.node_error(line, "", "Invalid ArrayBuffer length", "RangeError")?
+    }
+    if resize {
+        vm.resize_store(base.index, size, line)?
+        return Value {}
+    }
+    let result = vm.new_bytes("ArrayBuffer", [number(size.to_f64())], line)?
+    result.number = maximum
+    let count = std.num.min(size, vm.buffers[base.index].len())
+    vm.spend_steps(count, line)?
+    for i in 0..count {
+        let byte = vm.buffers[base.index][i]
+        vm.buffers[result.index][i] = byte
+    }
+    vm.resize_store(base.index, 0, line, true)?
+    result
 }

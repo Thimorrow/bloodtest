@@ -1,8 +1,9 @@
-"""BloodJS dates agree with Node, or fail where they need a clock or a time zone."""
+"""BloodJS dates, clock access, conversion and UTC behavior."""
 
 import json
 import os
 import random
+import time
 import shutil
 import subprocess as sp
 import unittest
@@ -132,10 +133,21 @@ class Dates(unittest.TestCase):
           }}
         """)
 
-    def test_clock_zone_and_ambiguous_strings_fail(self):
-        for code in ("new Date()", "Date.now()", "Date()", "Date(0)"):
-            with self.subTest(code=code):
-                self.rejects(code, "no clock")
+    def test_standalone_clock(self):
+        for tool in (JS, ROOT / "bloodrun"):
+            before = time.time_ns() // 1_000_000
+            result = execute(tool, "-e", """
+                console.log(Date.now(), new Date().getTime());
+                console.log(typeof Date(), typeof Date({valueOf() {throw 1;}}));
+            """)
+            after = time.time_ns() // 1_000_000
+            self.assertEqual(result.returncode, 0, result)
+            times, kinds = result.stdout.splitlines()
+            first, second = map(int, times.split())
+            self.assertTrue(before <= first <= second <= after, result)
+            self.assertEqual(kinds, "string string")
+
+    def test_zone_and_ambiguous_strings_fail(self):
         for code in ('new Date("2024-01-01T10:00")', 'Date.parse("2024-01-01T10:00:00.5")'):
             with self.subTest(code=code):
                 self.rejects(code, "local date string")
@@ -189,7 +201,7 @@ class Dates(unittest.TestCase):
         self.compare('console.log(String(new Date([])), String(new Date({})), new Date({ valueOf: () => 5 }).getTime())',
                      ["Invalid Date Invalid Date 5"])
         self.rejects("[new Date(0)].join()", "Expected primitive values")
-        self.rejects("try { Date.now() } catch { console.log('hidden') }", "no clock")
+        self.compare("console.log(Number.isInteger(Date.now()))", ["true"])
 
     def run_tests(self, engine, files, status=0):
         for name, code in files.items():

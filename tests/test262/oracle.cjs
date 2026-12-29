@@ -1,7 +1,7 @@
 // Separate Script compilation from evaluation. Harness failures must escape both.
 const fs = require("node:fs");
 const vm = require("node:vm");
-const { source, harness, isAsync } = JSON.parse(fs.readFileSync(0, "utf8"));
+const { source, harness, isAsync, fixtures } = JSON.parse(fs.readFileSync(0, "utf8"));
 const logs = [];
 // A contextified sandbox intercepts global writes. In particular it can
 // recreate a binding deleted by its own getter during a strict update.
@@ -16,10 +16,37 @@ if (isAsync) {
   });
 }
 for (const helper of harness) new vm.Script(helper).runInContext(context);
+// Resolve only verified sibling fixtures in this realm. Never hand a
+// specifier from the script to the system module loader.
+const modules = new Map();
+const evaluations = new Map();
+function link(specifier) {
+  const name = specifier.slice(2);
+  if (!specifier.startsWith("./") || !Object.hasOwn(fixtures, name)) {
+    throw new Error("Missing module fixture: " + specifier);
+  }
+  if (!modules.has(name)) {
+    modules.set(name, new vm.SourceTextModule(fixtures[name], {
+      context, identifier: specifier, importModuleDynamically: load,
+    }));
+  }
+  return modules.get(name);
+}
+async function load(specifier) {
+  const module = link(specifier);
+  if (!evaluations.has(module)) {
+    evaluations.set(module, (async () => {
+      if (module.status === "unlinked") await module.link(link);
+      await module.evaluate();
+      return module;
+    })());
+  }
+  return evaluations.get(module);
+}
 let phase = "parse";
 let result;
 try {
-  const script = new vm.Script(source);
+  const script = new vm.Script(source, fixtures && Object.keys(fixtures).length ? { importModuleDynamically: load } : {});
   phase = "runtime";
   script.runInContext(context);
   result = { negative: null, logs };

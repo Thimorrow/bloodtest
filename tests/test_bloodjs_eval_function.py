@@ -226,7 +226,7 @@ class DynamicCode(unittest.TestCase):
             'function f() { eval("{".repeat(90) + "f()" + "}".repeat(90)) } f()': "recursion limit exceeded",
             'eval("(".repeat(500) + "1" + ")".repeat(500))': "nesting limit reached",
             'eval("1+".repeat(200000) + "1")': "Program too complex",
-            """eval("import('./x.js')")""": "Dynamic import is unsupported",
+            """eval("import('./x.js')")""": "Unsupported import() in dynamic code",
             """new Function("return import('./x.js')")""": "Unsupported import() in dynamic code",
         })
         # Test files run on worker threads, whose native stacks are smaller.
