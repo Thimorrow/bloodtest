@@ -291,7 +291,7 @@ class DomExceptionAndMapInsertTests(unittest.TestCase):
             console.log(rVal, wm.get(k4));
 
             // Primitive keys throw TypeError on both methods.
-            for (const badKey of [undefined, null, 1, "s", true, Symbol("x")]) {
+            for (const badKey of [undefined, null, 1, "s", true, Symbol.for("x")]) {
                 for (const fn of [
                     () => wm.getOrInsert(badKey, 1),
                     () => wm.getOrInsertComputed(badKey, () => 1),
