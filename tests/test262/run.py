@@ -128,7 +128,7 @@ def candidate(binary, directory, source, negative, expected, *, is_async=False):
                     is_async=is_async)
 
 
-def cases(data):
+def script_cases(data):
     includes = data["includes"]
     for path, case in data["cases"].items():
         skip = skip_reason(case, includes)
@@ -149,6 +149,10 @@ def cases(data):
                 target += "\n;" + DONE
             yield (path + "#" + mode, case["area"], skip, directive + body,
                    harness, target, is_async, negative)
+
+
+def cases(data):
+    yield from script_cases(data)
     for name, area, script in scripts():
         yield name, area, None, script, [], script, False, None
 

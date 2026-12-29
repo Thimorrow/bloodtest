@@ -93,3 +93,33 @@ bytes by SHA-256 of their upstream paths. Take up to three positives, one
 parse negative, one runtime negative and one excluded case per directory.
 Selection uses source metadata and harness requirements, independent of
 BloodJS results. JSON storage avoids accidental execution during discovery.
+
+## Survey the larger archive
+
+For engine development, use the same pinned tarball and PyYAML as above.
+The optional survey reads it directly. It runs the JavaScript files under
+`language`, `built-ins`, `annexB` and `intl402` except fixtures, without the
+sample's file size or per-directory quotas. Use a disposable environment.
+Keep a copy of the old executable before rebuilding.
+
+```sh
+python3 tests/test262/survey.py build/test262.tgz --bloodjs build/before --report build/before.json
+python3 tests/test262/survey.py build/test262.tgz --compare build/before.json --report build/after.json
+```
+
+Use the same optional `--area built-ins` filter on both runs to narrow the
+comparison. The default is two workers. Exit 1 is expected while cases
+remain open. Check that the report was written and that both binaries and
+the revision are the ones intended. The survey never changes the offline
+baseline. Its counts are diagnostic, not an ECMAScript conformance score.
+
+Each result is keyed by path and mode from the offline runner. Unsupported
+flags (including module and raw), host requirements and unsupported phases
+are reported as skips. A skipped file may have both mode labels. A pass
+requires the expected completion or negative diagnostic. Parsing and linking
+share a command, and the CLI reports exceptions as text. The initial scan
+uses Test262 expectations alone. With `--compare`, the report also lists
+lost passes and checks each newly passing case with the Node oracle and a
+second BloodJS run. Only `verification.pass` counts those confirmations.
+Node can disagree with the pinned suite or lack features. Check the per-ID
+verification reasons for those cases.

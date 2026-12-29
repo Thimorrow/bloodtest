@@ -16,7 +16,7 @@ priv fn iterator_key(line: u64) -> str fails { Issue } {
 fn Machine.class_iterator(mut vm: Machine, p: Program, source: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if source.kind == Kind.Object && source.text == "Intl.Segments" { return .Some(vm.segments_iterator(source, line)?) }
     if !source.instance() && !source.byte_instance() && source.kind != Kind.Class { return .None }
-    let method = vm.member(source, iterator_key(line)?, line)?
+    let method = vm.read_member(p, source, iterator_key(line)?, line)?
     if method.kind == Kind.Undefined || (method.kind == Kind.Builtin && method.text == "collection.iterator") { return .None }
     if method.kind == Kind.Builtin && method.text == "URLSearchParams.prototype.entries" &&
         vm.wrapper_storage(source) is .Some(data) && data.kind == Kind.Params {
@@ -42,15 +42,19 @@ fn Value.protocol_iterator(value: Value) -> bool { value.kind == Kind.Iterator &
 fn Value.closable_iterator(value: Value) -> bool { value.generator_iterator() || value.protocol_iterator() }
 
 fn Machine.sync_iterator(mut vm: Machine, p: Program, source: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if source.kind != Kind.Proxy && (source.kind != Kind.Object || !(source.text.is_empty() || source.text == "accessor" || source.boxed())) { return vm.class_iterator(p, source, line)? }
-    let method = vm.read_member(p, source, iterator_key(line)?, line)?
-    if method.nullish() {
-        if source.kind == Kind.Proxy { fail vm.node_error(line, "", "Value is not iterable")? }
-        return .None
+    if source.protocol_iterator() { return .None }
+    if source.instance() || source.byte_instance() || source.kind == Kind.Class || (source.kind == Kind.Object && source.text == "Intl.Segments") {
+        if vm.class_iterator(p, source, line)? is .Some(it) { return .Some(it) }
+        if source.typed_array() || vm.collection_storage(source).is_some() { return .None }
+        fail vm.node_error(line, "", "Value is not iterable")?
     }
-    let found = vm.invoke_iterator_method(p, source, method, line)?
-    if found.mode != 2 { return .Some(found.source) }
-    .Some(vm.protocol_source(found.source, found.next_fn, line)?)
+    let found = vm.open_iterable(p, source, line)? ?? fail vm.node_error(line, "", "Value is not iterable")?
+    if found.mode == 2 { return .Some(vm.protocol_source(found.source, found.next_fn, line)?) }
+    if found.source.kind is .Map | .Set || found.source.kind.big_elements() {
+        return .Some(vm.collection_iterator(found.source, line)?)
+    }
+    if found.source.same(source, true) { return .None }
+    .Some(found.source)
 }
 
 fn Machine.protocol_source(mut vm: Machine, iterator: Value, next_fn: Value, line: u64) -> Value fails { Issue } {
@@ -59,7 +63,7 @@ fn Machine.protocol_source(mut vm: Machine, iterator: Value, next_fn: Value, lin
     result
 }
 
-priv fn Machine.protocol_next(mut vm: Machine, p: Program, iterator: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.protocol_next(mut vm: Machine, p: Program, iterator: Value, line: u64, read_value: bool) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let at = iterator.index
     if vm.heap[at].items[2].truth() { return .None }
     let step = if vm.large { 2u64 } else { 8u64 }
@@ -69,7 +73,7 @@ priv fn Machine.protocol_next(mut vm: Machine, p: Program, iterator: Value, line
     // An iterator that throws has finished, so its consumer must not close it.
     vm.heap[at].items[2] = boolean(true)
     let source = IterableSource { mode: 2, source: vm.heap[at].items[0].clone(), next_fn: vm.heap[at].items[1].clone() }
-    let item = vm.step_iterable(p, mut source, line)?
+    let item = vm.step_iterable(p, mut source, line, read_value)?
     if item.is_some() { vm.heap[at].items[2] = boolean(false) }
     item
 }
@@ -113,8 +117,8 @@ fn Machine.close_iterator(mut vm: Machine, p: Program, iterator: Value, line: u6
     }
 }
 
-fn Machine.iterator_item(mut vm: Machine, p: Program, source: Value, mut cursor: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if source.protocol_iterator() { return vm.protocol_next(p, source, line)? }
+fn Machine.iterator_item(mut vm: Machine, p: Program, source: Value, mut cursor: u64, line: u64, read_value: bool = true) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if source.protocol_iterator() { return vm.protocol_next(p, source, line, read_value)? }
     if !source.generator_iterator() { return vm.live_item(p, source, mut cursor, line)? }
     let item = vm.resume_generator(p, source, line)?
     if item.done { return .None }
@@ -196,17 +200,13 @@ fn Machine.sync_delegate(mut vm: Machine, p: Program, mut task: AsyncTask, step:
     let source = if step.text == "sync_start" {
         let input = task.value.clone()
         task.value = Value {}
-        if input.kind is .Null | .Undefined | .Number | .Boolean | .Symbol | .BigInt {
-            fail vm.node_error(line, "", "Value is not iterable")?
-        }
-        if input.kind is .Map | .Set {
-            if !input.text.is_empty() { fail Issue { line, message: "Weak collections are not iterable" } }
-            vm.collection_method(input, if input.kind == Kind.Map { "entries" } else { "values" }, [], line)?
-        } else { vm.class_iterator(p, input, line)? ?? input.clone() }
+        vm.sync_iterator(p, input, line)? ?? input.clone()
     } else { task.pop(line)? }
-    if source.generator_iterator() {
+    if source.closable_iterator() {
         let request = if task.signal.is_empty() { "next" } else { task.signal.clone() }
-        let result = vm.sync_generator_request(p, source, request, task.value, line)?
+        let result = if source.protocol_iterator() {
+            vm.protocol_request(p, source, request, [task.value.clone()], line)?
+        } else { vm.sync_generator_request(p, source, request, task.value, line)? }
         task.value = result.value
         if result.done {
             if request != "return" { task.signal = "" }

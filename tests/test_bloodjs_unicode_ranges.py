@@ -207,12 +207,30 @@ class UnicodeRanges(unittest.TestCase):
         expensive = r'const re = /\u{1f600}{4096}/u; try { re.test("😀".repeat(4095) + "Ω"); } catch (e) {}'
         self.assertIn("execution limit exceeded", self.cli(BLOODJS, "-e", expensive, status=1).stderr)
 
+    def test_unmatched_delimiter_after_unicode_escape(self):
+        for pattern in [r"\u{10ffff}}", r"\u{41}]"]:
+            with self.subTest(pattern=pattern):
+                self.entry.write_text(f'console.log("wrong");\nconst re = /{pattern}/u;')
+                bad = self.cli(BLOODJS, "--check", self.entry, status=1)
+                self.assertEqual(bad.stdout, "")
+                self.assertIn(":2:", bad.stderr)
+                self.assertIn("SyntaxError", bad.stderr)
+                runtime = f'new RegExp({json.dumps(pattern)}, "u");'
+                bad = self.cli(BLOODJS, "-e", runtime, status=1)
+                self.assertRegex(bad.stderr, "pattern escape|regular expression")
+                self.assertIn("SyntaxError", bad.stderr)
+                caught = f'try {{ {runtime} }} catch (e) {{ console.log(e.name); }}'
+                self.assertEqual(self.cli(BLOODJS, "-e", caught).stdout, "SyntaxError\n")
+                if NODE:
+                    self.assertIn("SyntaxError", self.cli(NODE, "--check", self.entry, status=1).stderr)
+                    self.assertEqual(self.cli(NODE, "-e", caught).stdout, "SyntaxError\n")
+
     def test_invalid_unicode_escape_syntax_and_bounds(self):
         for pattern in [
             r"\u{}", r"\u{", r"\u{1", r"\u{110000}", r"\u{FFFFFFFFFFFFFFFF}",
             r"\u{00000110000}", r"\u{+1}", r"\u{0x41}", r"\u{ 41}", r"\u{4_1}",
             r"[\u{123x}]", r"[\u{10ffff}-\u{10000}]", r"[\u{10000}-\uffff]",
-            r"[\u{41}-\u{110000}]", r"\ud800\u00gg", r"\u{10ffff}}",
+            r"[\u{41}-\u{110000}]", r"\ud800\u00gg",
         ]:
             with self.subTest(pattern=pattern):
                 self.entry.write_text(f'console.log("wrong");\nconst re = /{pattern}/u;')

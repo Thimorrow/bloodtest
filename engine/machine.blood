@@ -336,12 +336,7 @@ priv fn Machine.execute_iteration(mut vm: Machine, p: Program, n: Node, scope: u
         if original.nullish() { return .None }
         if original.kind == Kind.Proxy { vm.proxy_for_names(p, original, line)? }
         else { vm.object_api("Object.keys", [original.clone()], line)? }
-    } else if (original.kind is .Map | .Set) && !original.text.is_empty() {
-        fail Issue { line, message: "Weak collections are not iterable" }
-    } else if original.kind == Kind.Map { vm.collection_method(original, "entries", [], line)? }
-    else if original.encoded_units() { vm.unit_items(original.text, line)? }
-    else if original.kind == Kind.Set || original.kind.big_elements() { vm.collection_method(original, "values", [], line)? }
-    else { vm.sync_iterator(p, original, line)? ?? original.clone() }
+    } else { vm.sync_iterator(p, original, line)? ?? original.clone() }
     let cursor = 0u64
     // The source and its iterator are older than the span.
     let span = vm.gc_span()
@@ -847,9 +842,13 @@ priv fn Machine.literal_expression(mut vm: Machine, p: Program, n: Node, scope: 
                 let key = string_key(prop.text)
                 data.set_field(key, vm.eval_node(p, prop.children[0], scope, .Ordinary, key)?)
             } else {
-                let method = vm.eval_node(p, prop.children[0], scope)?
+                let key = if prop.children.len() == 2 {
+                    vm.to_property_key(p, vm.eval_node(p, prop.children[0], scope)?, line)?
+                } else { string_key(prop.text) }
+                let getter = prop.op is "object_get" | "computed_get"
+                let method = vm.named_function(prop.children[prop.children.len() - 1], scope, key, line, if getter { "get " } else { "set " })?
                 accessor = true
-                data.accessor(string_key(prop.text), prop.op == "object_get", move method)
+                data.accessor(key, getter, move method)
             }
         }
     }
@@ -1100,6 +1099,9 @@ priv fn Machine.expression_other(mut vm: Machine, p: Program, n: Node, id: u64, 
         if vm.vitest { fail Issue { line, message: "Dynamic import requires a static import of '${n.text}'" } }
         fail Issue { line, message: "Dynamic imports must be directly awaited" }
     }
+    // A binding initializer may run outside the generator continuation.
+    // In particular, bare yield has no operand to evaluate synchronously.
+    if n.op is "yield" | "async_yield" { fail Issue { line, message: "Unsupported yield in synchronous expression" } }
     let callee = n.op is "call" | "construct"
     let left = vm.eval_node(p, n.children[0], scope, if callee { Operand.Callee } else { Operand.Ordinary })?
     if n.op == "chain" { return if left.kind == Kind.Short { Value {} } else { left } }
@@ -1205,9 +1207,10 @@ fn Machine.construct_value(mut vm: Machine, p: Program, target: Value, args: Vec
     if target.kind == Kind.Mock { return vm.construct_mock(p, target, args, line)? }
     if target.kind != Kind.Builtin { fail vm.node_error(line, "", "Value is not a constructor")? }
     if target.text == "Function.bound" { return vm.call(p, target, args, line, false, Value {}, .None, .Construct)? }
-    if target.text.starts_with("Math.") || target.text.starts_with("JSON.") || target.text.starts_with("Reflect.") || target.text == "Symbol" {
+    if target.non_constructor_intrinsic() {
         fail vm.node_error(line, "", "Value is not a constructor")?
     }
+    if target.text == "Iterator" || target.text == "Iterator.from" { fail vm.node_error(line, "", "Iterator is not directly constructible")? }
     if target.text == "CustomEvent" { return vm.new_custom_event(p, args, line)? }
     if target.text == "MessageEvent" { return vm.new_message_event(p, args, line)? }
     if target.text is "ByteLengthQueuingStrategy" | "CountQueuingStrategy" { return vm.new_queuing_strategy(p, target.text, args, line)? }
@@ -1335,6 +1338,12 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
         }
         return vm.text_decode(p, args[0], args, 1, line)?
     }
+    if target.kind == Kind.Builtin && target.text == "Iterator" { fail vm.node_error(line, "", "Iterator is not directly callable")? }
+    if target.kind == Kind.Builtin && target.text == "Iterator.from" { return vm.iterator_from(p, offline_arg(args, 0), line)? }
+    if target.kind == Kind.Builtin && target.text == "iterator.identity" { return receiver.clone() }
+    if target.kind == Kind.Builtin && (target.text is "wrapper.next" | "wrapper.return") {
+        return vm.wrapper_request(p, receiver, target.text == "wrapper.return", line)?
+    }
     if target.kind == Kind.Builtin && target.text == "collection.iterator" { return vm.collection_iterator(receiver, line)? }
     if target.kind == Kind.Builtin && target.text.starts_with("ByteView.") {
         return vm.call_view_method(p, target, receiver, args, line)?
@@ -1368,15 +1377,18 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
         if target.text == "asyncGenerator.iterator" { return receiver.clone() }
         return vm.generator_request(p, receiver, target.text["asyncGenerator.".len()..].clone(), args, line)?
     }
+    if target.kind == Kind.Builtin && (target.text is "helper.next" | "helper.return") {
+        if !receiver.iterator_helper() { fail vm.node_error(line, "", "Invalid iterator helper receiver")? }
+        return vm.generator_method(p, receiver, target.text["helper.".len()..].clone(), args, line)?
+    }
     if target.kind == Kind.Builtin && target.text.starts_with("generator.") {
-        if !receiver.generator_iterator() {
-            if iterator_helper_name(target.text["generator.".len()..]) { return vm.borrowed_helper(p, target, receiver, args, line)? }
-            fail vm.node_error(line, "", "Invalid generator receiver")?
-        }
+        let name = target.text["generator.".len()..]
+        if iterator_helper_name(name) { return vm.iterator_helper_method(p, receiver, name, args, line)? }
+        if !receiver.generator_iterator() || receiver.iterator_helper() { fail vm.node_error(line, "", "Invalid generator receiver")? }
         return vm.generator_method(p, receiver, target.text["generator.".len()..].clone(), args, line)?
     }
     if target.kind == Kind.Builtin && target.text == "iterator.next" {
-        if receiver.kind != Kind.Iterator { fail vm.node_error(line, "", "Invalid iterator receiver")? }
+        if !receiver.native_next(target) { fail vm.node_error(line, "", "Invalid iterator receiver")? }
         if vm.live_source(receiver) { return vm.live_next(p, receiver, line)? }
         return vm.collection_method(receiver, "next", args, line)?
     }
@@ -1617,7 +1629,7 @@ fn Machine.run(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } 
     // Use real own properties for feature detection, replacement and deletion.
     let console = vm.offline_import("node:console", "default", 0)?
     vm.define(global, "console", Slot { value: console, writable: true })?
-    for name in ["Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError", "Set", "Map", "WeakMap", "WeakSet", "BigInt", "Proxy", "Reflect", "Object", "Array",
+    for name in ["Math", "Number", "String", "Boolean", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError", "Iterator", "Set", "Map", "WeakMap", "WeakSet", "BigInt", "Proxy", "Reflect", "Object", "Array",
         "ArrayBuffer", "DataView", "Uint8Array", "Int8Array", "Uint8ClampedArray", "Uint16Array", "Int16Array", "Int32Array", "Float32Array", "Uint32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
         "Blob", "File", "Promise", "Date", "Intl", "JSON", "URL", "URLSearchParams", "RegExp", "Symbol", "Function", "eval",
         "Headers", "Request", "Response", "FormData", "fetch", "Event", "CustomEvent", "MessageEvent", "EventTarget", "AbortSignal", "AbortController", "DOMException", "TextEncoder", "TextDecoder",

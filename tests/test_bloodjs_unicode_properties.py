@@ -158,11 +158,16 @@ class UnicodeProperties(unittest.TestCase):
                 bad = self.cli(BLOODJS, "--check", self.entry, status=1)
                 self.assertEqual(bad.stdout, "")
                 self.assertIn(":2:", bad.stderr)
-                runtime = f'try {{ new RegExp({json.dumps(pattern)}, "u"); }} catch (e) {{}}'
+                self.assertIn("SyntaxError", bad.stderr)
+                runtime = f'new RegExp({json.dumps(pattern)}, "u");'
                 bad = self.cli(BLOODJS, "-e", runtime, status=1)
                 self.assertRegex(bad.stderr, "Unicode property|regular expression")
+                self.assertIn("SyntaxError", bad.stderr)
+                caught = f'try {{ {runtime} }} catch (e) {{ console.log(e.name); }}'
+                self.assertEqual(self.cli(BLOODJS, "-e", caught).stdout, "SyntaxError\n")
                 if NODE:
                     self.assertIn("SyntaxError", self.cli(NODE, "--check", self.entry, status=1).stderr)
+                    self.assertEqual(self.cli(NODE, "-e", caught).stdout, "SyntaxError\n")
         for pattern, flags in [(r"\p{L}", ""), (r"\p{Script=Greek}", "u"), (r"\p{gc=ExtPict}", "u")]:
             self.cli(BLOODJS, "-e", f"const re = /{pattern}/{flags};", status=1)
 

@@ -1,5 +1,31 @@
 namespace bloodjs
 
+// Iterator.from preserves native iterator identity. A wrapper forwards raw
+// results with no arguments, caching next but resolving return on every call.
+fn Machine.iterator_from(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !value.object_like() && value.kind != Kind.String { fail vm.node_error(line, "", "Expected an iterator or iterable")? }
+    let method = vm.read_member(p, value, iterator_symbol().property_key(line)?, line)?
+    let record = if method.nullish() {
+        IterableSource { mode: 2, source: value.clone(), next_fn: vm.read_member(p, value, "next", line)? }
+    } else { vm.invoke_iterator_method(p, value, method, line)? }
+    if vm.builtin_instance(record.source, builtin("Iterator"), line)?.truth() { return record.source }
+    let wrapper = vm.record(Kind.Iterator, Record { items: [record.source, record.next_fn] }, line)?
+    wrapper.text = "wrapped"
+    wrapper
+}
+
+fn Machine.wrapper_request(mut vm: Machine, p: Program, receiver: Value, returning: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if receiver.kind != Kind.Iterator || receiver.text != "wrapped" { fail vm.node_error(line, "", "Invalid iterator wrapper receiver")? }
+    if vm.depth >= vm.depth_limit(152) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 8
+    defer { vm.depth -= 8 }
+    let source = vm.heap[receiver.index].items[0].clone()
+    let method = if returning { vm.read_member(p, source, "return", line)? } else { vm.heap[receiver.index].items[1].clone() }
+    if returning && method.nullish() { return vm.generator_result(GeneratorResult {}, line)? }
+    if !method.host_callable() { fail vm.node_error(line, "", "Iterator method is not callable")? }
+    vm.call(p, method, [], line, false, source)?
+}
+
 // Lazy results share the iterator kind, so loops, spread and next() use the
 // generator paths. Items hold the state, source, callback or limit, index,
 // and the open inner iterator of flatMap with its cursor.
@@ -20,39 +46,32 @@ priv fn Machine.helper_limit(mut vm: Machine, p: Program, value: Value, line: u6
     number(n.trunc())
 }
 
-// Extracted helpers accept any object with a next method, not only generators.
-fn Machine.borrowed_helper(mut vm: Machine, p: Program, target: Value, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let name = target.text["generator.".len()..].clone()
-    if !receiver.object_like() { fail vm.node_error(line, "", "Iterator.prototype.$name called on non-object")? }
-    let next = vm.read_member(p, receiver, "next", line)?
-    let source = vm.protocol_source(receiver, next, line)?
-    vm.iterator_helper_method(p, source, name, args, line)?
-}
-
-priv fn Machine.helper_step(mut vm: Machine, p: Program, source: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if source.protocol_iterator() && !vm.heap[source.index].items[1].host_callable() {
-        fail vm.node_error(line, "", "Iterator next is not a function")?
-    }
+priv fn Machine.helper_step(mut vm: Machine, p: Program, source: Value, line: u64, read_value: bool = true) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let cursor = 0u64
-    vm.iterator_item(p, source, mut cursor, line)?
+    vm.iterator_item(p, source, mut cursor, line, read_value)?
 }
 
-fn Machine.iterator_helper_method(mut vm: Machine, p: Program, source: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if name == "toArray" { return vm.array_from(p, [source.clone()], line)? }
+fn Machine.iterator_helper_method(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !receiver.object_like() { fail vm.node_error(line, "", "Iterator.prototype.$name called on non-object")? }
+    // Validate before GetIteratorDirect. Even a failing callback check closes
+    // the receiver without observing a potentially throwing next accessor.
     let input = if args.is_empty() { Value {} } else { args[0].clone() }
     // Invalid arguments close the source without advancing it.
     try {
         if name is "take" | "drop" { input = vm.helper_limit(p, input, line)? }
-        else if !input.host_callable() {
+        else if name != "toArray" && !input.host_callable() {
             let shown = if input.primitive() { input.display() } else { "Iterator callback" }
             fail vm.node_error(line, "", "$shown is not a function")?
         }
     } catch {
         e => {
-            if e.thrown { vm.close_after_throw(p, source, line)? }
+            if e.thrown { vm.close_after_throw(p, vm.protocol_source(receiver, Value {}, line)?, line)? }
             fail e
         },
     }
+    let next = vm.read_member(p, receiver, "next", line)?
+    let source = vm.protocol_source(receiver, next, line)?
+    if name == "toArray" { return vm.array_from(p, [source.clone()], line)? }
     if name is "map" | "filter" | "take" | "drop" | "flatMap" {
         let helper = vm.record(Kind.Iterator, Record { items: [Value {}, source.clone(), input, number(0.0), Value {}, number(0.0)] }, line)?
         helper.text = "helper.$name"
@@ -155,7 +174,8 @@ priv fn Machine.helper_next(mut vm: Machine, p: Program, helper: Value, source: 
             if item.is_some() { return item }
             vm.heap[at].items[4] = Value {}
         }
-        let .Some(next) = vm.helper_step(p, source, line)? else { return .None }
+        let skip = helper.text == "helper.drop" && vm.heap[at].items[2].number != 0.0
+        let .Some(next) = vm.helper_step(p, source, line, !skip)? else { return .None }
         if helper.text == "helper.take" { return .Some(next) }
         if helper.text == "helper.drop" {
             let left = vm.heap[at].items[2].number

@@ -82,6 +82,13 @@ priv fn Machine.collection_put(mut vm: Machine, base: Value, key: Value, value: 
     } else { vm.heap[base.index].items.push(member) }
 }
 
+// Keep the Array, Map and Set next brands even after clearing an exhausted
+// cursor. A borrowed next must never inspect a helper or wrapper as a collection.
+fn Value.native_next(receiver: Value, method: Value) -> bool {
+    receiver.kind == Kind.Iterator && !receiver.generator_iterator() && !receiver.async_generator() &&
+        !(receiver.text is "wrapped" | "protocol") && receiver.scope == method.scope
+}
+
 // Uniform handle for synchronous iteration across native containers,
 // generators, and custom Symbol.iterator / { next(), return() } objects.
 struct IterableSource {
@@ -93,49 +100,53 @@ struct IterableSource {
 
 fn Machine.invoke_iterator_method(mut vm: Machine, p: Program, input: Value, method: Value, line: u64) -> IterableSource needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let text = method.kind == Kind.Builtin && method.text == "String.prototype.iterator"
-    if !text && !method.array_callback() { fail vm.node_error(line, "", "Value is not iterable", "TypeError")? }
+    if !text && !method.host_callable() { fail vm.node_error(line, "", "Value is not iterable", "TypeError")? }
     if vm.depth >= vm.depth_limit(158) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 2
     defer { vm.depth -= 2 }
     let iter = vm.call(p, method, [], line, false, input)?
     if iter.async_generator() { fail vm.node_error(line, "", "Async generators require for await or next()")? }
-    if iter.generator_iterator() { return IterableSource { mode: 1, source: iter } }
-    if iter.kind == Kind.Iterator { return IterableSource { mode: 0, source: iter } }
+    // Cache next once. Look up return only at close, even for an iterator
+    // that did not have an own return when it was acquired.
     if !iter.object_like() {
         fail vm.node_error(line, "", "Result of the Symbol.iterator method is not an object", "TypeError")?
     }
     let next_fn = vm.read_member(p, iter, "next", line)?
-    if !next_fn.array_callback() {
-        fail vm.node_error(line, "", "Iterator next is not a function", "TypeError")?
-    }
     IterableSource { mode: 2, source: iter, next_fn }
 }
 
 fn Machine.open_iterable(mut vm: Machine, p: Program, input: Value, line: u64) -> Option<IterableSource> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if input.nullish() { return .None }
     if input.async_generator() { fail vm.node_error(line, "", "Async generators require for await or next()")? }
-    if input.generator_iterator() { return .Some(IterableSource { mode: 1, source: input.clone() }) }
-    if input.kind == Kind.Iterator { return .Some(IterableSource { mode: 0, source: input.clone() }) }
+    if input.kind == Kind.Iterator {
+        let method = vm.read_member(p, input, iterator_symbol().property_key(line)?, line)?
+        if method.nullish() { return .None }
+        return .Some(vm.invoke_iterator_method(p, input, method, line)?)
+    }
     if (input.kind is .Map | .Set) && !input.text.is_empty() {
-        fail Issue { line, message: "Weak collections are not iterable" }
+        fail vm.node_error(line, "", "Weak collections are not iterable")?
     }
     let iter_key = iterator_symbol().property_key(line)?
     if input.typed_array() {
         if input.byte_instance() {
             if vm.class_iterator(p, input, line)? is .Some(iter) {
+                if iter.protocol_iterator() {
+                    return .Some(IterableSource { mode: 2, source: vm.heap[iter.index].items[0].clone(), next_fn: vm.heap[iter.index].items[1].clone() })
+                }
                 return .Some(IterableSource { mode: if iter.generator_iterator() { 1 } else { 0 }, source: iter })
             }
         }
         return .Some(IterableSource { mode: 0, source: input.clone() })
     }
     if input.kind is .Map | .Set | .Array | .Params | .Headers || input.is_form_data() {
-        if vm.lookup_property(input.index, iter_key, line)?.is_some() {
+        if vm.lookup_property_for(input, iter_key, line)?.is_some() {
             let method = vm.read_member(p, input, iter_key, line)?
             if method.nullish() { return .None }
             if !(method.kind == Kind.Builtin && method.text == "collection.iterator") {
                 return .Some(vm.invoke_iterator_method(p, input, method, line)?)
             }
         }
+        if input.kind is .Map | .Set { return .Some(IterableSource { source: vm.collection_iterator(input, line)? }) }
         return .Some(IterableSource { mode: 0, source: input.clone() })
     }
     if input.kind == Kind.String {
@@ -167,7 +178,7 @@ fn Machine.open_iterable(mut vm: Machine, p: Program, input: Value, line: u64) -
     .None
 }
 
-fn Machine.step_iterable(mut vm: Machine, p: Program, mut iter: IterableSource, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.step_iterable(mut vm: Machine, p: Program, mut iter: IterableSource, line: u64, read_value: bool = true) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.tick(line)?
     if iter.mode == 1 {
         let item = vm.resume_generator(p, iter.source, line)?
@@ -175,11 +186,22 @@ fn Machine.step_iterable(mut vm: Machine, p: Program, mut iter: IterableSource, 
         return .Some(item.value)
     }
     if iter.mode == 2 {
+        if !iter.next_fn.host_callable() { fail vm.node_error(line, "", "Iterator next is not a function")? }
+        if iter.next_fn.kind == Kind.Builtin && iter.source.kind == Kind.Iterator {
+            if iter.next_fn.text == "iterator.next" && iter.source.native_next(iter.next_fn) {
+                return vm.live_item(p, iter.source, mut iter.cursor, line)?
+            }
+            if (iter.next_fn.text == "generator.next" && iter.source.text == "generator") || (iter.next_fn.text == "helper.next" && iter.source.iterator_helper()) {
+                let item = vm.resume_generator(p, iter.source, line)?
+                return if item.done { .None } else { .Some(item.value) }
+            }
+        }
         let step = vm.call(p, iter.next_fn, [], line, false, iter.source)?
         if !step.object_like() {
             fail vm.node_error(line, "", "Iterator result is not an object", "TypeError")?
         }
         if vm.read_member(p, step, "done", line)?.truth() { return .None }
+        if !read_value { return .Some(Value {}) }
         return .Some(vm.read_member(p, step, "value", line)?)
     }
     vm.live_item(p, iter.source, mut iter.cursor, line)?
@@ -196,7 +218,7 @@ fn Machine.close_iterable_after_throw(mut vm: Machine, p: Program, iter: Iterabl
         try {
             let ret = vm.read_member(p, iter.source, "return", line)?
             if ret.nullish() { return }
-            if ret.array_callback() {
+            if ret.host_callable() {
                 let _ = vm.call(p, ret, [], line, false, iter.source)?
             }
         } catch {
@@ -299,7 +321,7 @@ fn Machine.collection_next(mut vm: Machine, iterator: Value, line: u64) -> Optio
     let index = iterator.index
     if iterator.async_generator() { fail vm.node_error(line, "", "Async generators require for await or next()")? }
     if vm.heap[index].items.is_empty() { return .None }
-    if iterator.text == "generator" { fail Issue { line, message: "Use next() on a generator" } }
+    if iterator.closable_iterator() || iterator.text == "wrapped" { fail vm.node_error(line, "", "Expected a collection iterator")? }
     if iterator.text == "Intl.SegmentIterator" { return vm.segments_next(index, line)? }
     let target = vm.heap[index].items[0].clone()
     if target.kind == Kind.Proxy { fail Issue { line, message: "Unsupported iteration over a Proxy" } }
@@ -364,7 +386,7 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
         }
     }
     if base.kind == Kind.Iterator {
-        if name != "next" || !args.is_empty() { fail Issue { line, message: "Unsupported iterator method or arguments for '$name'" } }
+        if name != "next" { fail Issue { line, message: "Unsupported iterator method or arguments for '$name'" } }
         let item = vm.collection_next(base, line)?
         let done = item.is_none()
         let rec = Record {}
@@ -374,7 +396,10 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
     }
     if (name == "values" || name == "keys" || name == "entries") && args.is_empty() {
         let iterator = vm.record(Kind.Iterator, Record { items: [base.clone(), number(0.0)] }, line)?
-        if base.kind is .Map | .Set { vm.map_cursors.push(iterator.index) }
+        if base.kind is .Map | .Set {
+            iterator.scope = if base.kind == Kind.Map { 1 } else { 2 }
+            vm.map_cursors.push(iterator.index)
+        }
         iterator.text = name.clone()
         return iterator
     }
@@ -487,7 +512,6 @@ priv fn Machine.get_set_record(mut vm: Machine, p: Program, arg: Value, line: u6
 // and closing it follow the same rules as in any other consumer.
 priv fn Machine.set_record_iterator(mut vm: Machine, p: Program, rec: SetRecord, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let iter = vm.call(p, rec.keys_fn, [], line, false, rec.other)?
-    if iter.kind == Kind.Iterator && !iter.async_generator() { return iter }
     if !iter.object_like() { fail vm.node_error(line, "", "Set-like keys did not return an iterator")? }
     let next_fn = vm.read_member(p, iter, "next", line)?
     if !next_fn.callable() && !(next_fn.kind == Kind.Builtin && !host_object(next_fn.text)) {
