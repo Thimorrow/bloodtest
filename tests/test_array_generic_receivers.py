@@ -21,6 +21,22 @@ class GenericArrays(unittest.TestCase):
                 return json.loads(result.stdout)
             self.assertEqual(evaluate(ROOT / "bloodjs"), evaluate("node"))
 
+    def test_array_with_typed_array_parent(self):
+        self.compare("""
+            const t = new Uint8Array([5]);
+            let calls = 0;
+            for (const i of [0, 1]) {
+                Object.defineProperty(Uint8Array.prototype, i, {
+                    get() { calls++; }, set() { calls++; }, configurable: true
+                });
+            }
+            const a = Object.setPrototypeOf([], t);
+            const first = a[0], missing = a[1];
+            a[0] = 23;
+            a[1] = 9;
+            return [first, missing, a[0], t[0], a.length, calls, Object.hasOwn(a, 0), Object.hasOwn(a, 1)];
+        """)
+
     def test_inherited_methods_and_indices(self):
         self.compare("""
             function Borrower() {}
@@ -210,4 +226,76 @@ class GenericArrays(unittest.TestCase):
             try { Array.prototype.toLocaleString.call([{toLocaleString: 1}]); }
             catch (e) { log.push(e instanceof TypeError); }
             return [text, log];
+        """)
+
+    def test_length_coercion_and_partial_deletion(self):
+        self.compare("""
+            const a = [0, 1, 2, 3];
+            const log = [];
+            Object.defineProperty(a, 1, {configurable: false});
+            try { a.length = {valueOf() { log.push("convert"); return 0; }}; }
+            catch (e) { log.push(e instanceof TypeError); }
+            const b = [1, 2];
+            try {
+                b.length = {valueOf() {
+                    log.push("lock");
+                    Object.defineProperty(b, "length", {writable: false});
+                    return 1;
+                }};
+            } catch (e) { log.push(e instanceof TypeError); }
+            return [log, a, b, 2 in a];
+        """)
+
+    def test_flatten_species_and_live_accessors(self):
+        self.compare("""
+            const log = [];
+            function Result(n) { log.push(n); }
+            const a = [1, , 2];
+            a.constructor = {[Symbol.species]: Result};
+            const b = a.flatMap(x => {
+                log.push(x);
+                return [, {get value() { return x; }}.value, x * 2];
+            });
+            const c = a.flat();
+            a.constructor = {[Symbol.species]: function() { return Object.freeze({}); }};
+            try { a.flatMap(x => [x]); } catch (e) { log.push(e instanceof TypeError); }
+            return [log, b instanceof Result, Object.keys(b), b[3], "length" in c, c[1]];
+        """)
+
+    def test_prototype_setter_and_sort_commit(self):
+        self.compare("""
+            const a = [];
+            let calls = 0;
+            const parent = [];
+            Object.defineProperty(parent, 0, {set(v) {
+                calls += v;
+                Object.defineProperty(this, "length", {writable: false});
+            }});
+            Object.setPrototypeOf(a, parent);
+            let pushError = false, sortError = false;
+            try { a.push(3); } catch (e) { pushError = e instanceof TypeError; }
+            const b = [2, 1, ,];
+            try {
+                b.sort((x, y) => {
+                    Object.defineProperty(b, 2, {value: 7, configurable: false});
+                    return x - y;
+                });
+            } catch (e) { sortError = e instanceof TypeError; }
+            return [calls, pushError, a.length, Object.hasOwn(a, 0), sortError, b];
+        """)
+
+    def test_borrowed_iterator_and_primitive_wrappers(self):
+        self.compare("""
+            const log = [];
+            const obj = {get length() { log.push("length"); return 2; }, 0: 1};
+            const it = Array.prototype.entries.call(obj);
+            log.push("created");
+            const first = it.next().value;
+            obj[1] = 9;
+            const second = it.next().value;
+            const a = [1, 2];
+            a.join = false;
+            return [log, first, second, Array.prototype.values === Array.prototype[Symbol.iterator],
+                    Array.prototype.reverse.call(true) instanceof Boolean,
+                    Array.prototype.push.call(false, 1), a.toString()];
         """)

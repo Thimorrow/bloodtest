@@ -20,6 +20,70 @@ class RegExpConstructor(unittest.TestCase):
         self.assertEqual(actual.returncode, 0, actual)
         self.assertEqual(actual.stdout, node.stdout)
 
+    def test_compile_updates_aliases_and_preserves_copies(self):
+        self.compare(r"""
+            const re = /old/y, alias = re;
+            re.lastIndex = 5;
+            console.log(re.compile("(b)", "ig") === alias, alias.lastIndex, alias.toString());
+            console.log(alias.test("aB"), re.lastIndex, re.exec("aBb")[1]);
+            console.log("bB".match(alias).join(","), "bB".replace(alias, "<$1>"),
+                        "bB".replace(alias, x => x + "!"), "aBb".split(alias).join(","));
+            const copy = new RegExp(alias);
+            const clone = structuredClone(alias);
+            const other = /x/;
+            Object.defineProperty(alias, "source", {get() { throw 1; }});
+            Object.defineProperty(alias, "flags", {get() { throw 2; }});
+            Object.defineProperty(alias, Symbol.match, {get() { throw 3; }});
+            other.compile(alias);
+            re.compile(re);
+            console.log(other.toString(), re.lastIndex, re.test("B"));
+            alias.compile();
+            console.log(re.test(""), copy.toString(), clone.toString(), other.test("B"));
+        """)
+
+    def test_compile_validation_and_last_index_failure(self):
+        self.compare(r"""
+            const re = /old/g;
+            for (const receiver of [undefined, {}, RegExp.prototype]) {
+                try { RegExp.prototype.compile.call(receiver, "x"); }
+                catch (e) { console.log(e.name); }
+            }
+            re.lastIndex = 4;
+            const log = [];
+            const pattern = {toString() { log.push("pattern"); return "("; }};
+            const flags = {toString() { log.push("flags"); return "i"; }};
+            for (const args of [[pattern, flags], ["x", "gg"], [/x/, flags], [Symbol()]]) {
+                try { re.compile(...args); }
+                catch (e) { console.log(e.name, re.toString(), re.lastIndex); }
+            }
+            console.log(log.join(","));
+            Object.defineProperty(re, "lastIndex", {writable: false});
+            try { re.compile(/fresh/i); }
+            catch (e) { console.log(e.name, re.toString(), re.lastIndex, re.test("FRESH")); }
+        """)
+
+    def test_regexp_function_and_builtin_conversion(self):
+        self.compare(r"""
+            function subject() {}
+            console.log(/^function/.test(subject), /subject/.exec(subject)[0]);
+            subject.toString = () => "custom";
+            console.log(/^custom$/.test(subject), new RegExp(Math).source);
+            const re = /old/;
+            re.compile("fresh");
+            console.log(/fresh/.test(re));
+        """)
+
+    def test_compile_during_split(self):
+        self.compare(r"""
+            const re = /a/;
+            Object.defineProperty(re, Symbol.match, {get() { re.compile("b"); }});
+            console.log(re[Symbol.split]("abba").join(","));
+            const limit = {valueOf() { re.compile("a"); return -1; }};
+            console.log(re[Symbol.split]("abba", limit).join(","), re.source);
+            const copy = new RegExp(re, {toString() { re.compile("c"); return "i"; }});
+            console.log(copy.toString(), re.toString());
+        """)
+
     def test_escaped_line_terminators_before_source_serialization(self):
         self.compare(r"""
             for (const c of ["\n", "\r", "\u2028", "\u2029"]) {

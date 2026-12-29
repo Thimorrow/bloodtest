@@ -169,6 +169,49 @@ class IntlParity(unittest.TestCase):
           error(() => Intl.ListFormat());
         """)
 
+    def test_locale_and_list_prototypes(self):
+        self.compare("""
+          class Local extends Intl.Locale { get language() { return super.language; } }
+          class List extends Intl.ListFormat { words() { return super.format(["a","b"]); } }
+          const l = new Local("it-IT");
+          const f = new List(l);
+          show(l.language, l instanceof Local, l instanceof Intl.Locale, f.words(),
+               f instanceof List, f instanceof Intl.ListFormat, List.supportedLocalesOf(l));
+          for (const C of [Intl.Locale, Intl.ListFormat]) {
+            function Other() {}
+            const log = [];
+            const target = new Proxy(Other, {get(t,k) { log.push(k); return t[k]; }});
+            const x = Reflect.construct(C, ["it"], target);
+            show(log, Object.getPrototypeOf(x) === Other.prototype, x instanceof C,
+                 typeof x.language, typeof x.format, Object.prototype.toString.call(x));
+            show(C === Intl.Locale ? Intl.Locale.prototype.toString.call(x)
+                                   : Intl.ListFormat.prototype.format.call(x, ["a", "b"]));
+            Other.prototype = 42;
+            show(Object.getPrototypeOf(Reflect.construct(C, ["en"], Other)) === C.prototype);
+            const bad = new Proxy(Other, {get() { throw new SyntaxError(); }});
+            error(() => Reflect.construct(C, ["invalid!"], bad));
+          }
+        """)
+
+    def test_extension_order_and_list_fallback(self):
+        self.compare("""
+          for (const tag of ["en-t-de", "en-u-co-emoji-a-abc-t-iw-m0-names-x-u-foo",
+                             "it-t-m0-din-k0-qwertz", "sgn-GR", "und-u-tz-cnckg"]) {
+            const l = new Intl.Locale(tag);
+            show(String(l), Intl.getCanonicalLocales([tag, l]));
+          }
+          for (const tag of ["en-t-en-1901-1901", "de-t-m0", "en-t-aa-d0-x-private"])
+            error(() => new Intl.Locale(tag));
+          for (const locale of ["it", "es-ES", "he", "mi", "fr-CA", ["zxx", "es-MX-u-nu-latn"]]) {
+            for (const type of ["conjunction", "disjunction", "unit"]) {
+              const f = new Intl.ListFormat(locale, {type});
+              show(f.resolvedOptions(), Intl.ListFormat.supportedLocalesOf(locale),
+                   f.format(["a","isla"]), f.format(["a","b","ocho"]),
+                   f.formatToParts(["a","b","c","שלום"]));
+            }
+          }
+        """)
+
     def test_plural_rules(self):
         self.compare("""
           for (const locale of ["en-US", "de", "fr-FR", "ja", "ru-RU", "pl-PL", "ar-EG", "zh"]) {
@@ -288,8 +331,17 @@ class IntlParity(unittest.TestCase):
         """)
 
     def test_explicit_limits_and_failure_propagation(self):
-        for expression in ['new Intl.ListFormat("it")', 'new Intl.PluralRules("tr")',
-                           'new Intl.Locale("en-t-de")']:
+        self.compare("""
+          for (const options of [{}, {type:"ordinal"}, {minimumFractionDigits:2}]) {
+            const rules = new Intl.PluralRules("tr", options);
+            show(rules.resolvedOptions().locale, rules.resolvedOptions().pluralCategories,
+                 [0, 1, 1.1, 2, -1, 1.0001].map(n => rules.select(n)),
+                 rules.selectRange(1, 1), rules.selectRange(2, 1));
+          }
+        """)
+        for expression in ['new Intl.ListFormat("a".repeat(257))',
+                           'new Intl.PluralRules("a".repeat(257))',
+                           'new Intl.Locale("a".repeat(257))']:
             result = run(JS, expression)
             self.assertEqual(result.returncode, 1, result)
             self.assertIn("Unsupported Intl", result.stderr)

@@ -4,9 +4,9 @@ namespace bloodjs
 // original getter function, while normal reads call it with the receiver.
 fn Machine.make_regexp_prototype(mut vm: Machine) -> Value fails { Issue } {
     let data = Record { prototype: vm.object_proto.index, keys: [vm.object_proto.clone()] }
-    for key in ["constructor", "exec", "dotAll", "flags", "global", "hasIndices", "ignoreCase", "multiline",
+    for key in ["constructor", "compile", "exec", "dotAll", "flags", "global", "hasIndices", "ignoreCase", "multiline",
                 "source", "sticky", "unicode", "unicodeSets", "toString", "test"] {
-        let getter = !(key is "constructor" | "exec" | "test" | "toString")
+        let getter = !(key is "constructor" | "compile" | "exec" | "test" | "toString")
         let name = if getter { "RegExp.get.$key" } else if key == "constructor" { "RegExp" } else { "RegExp.$key" }
         data.append_field(key, builtin(name))
         let i = data.properties.len() - 1
@@ -58,7 +58,7 @@ fn Machine.regexp_function_member(vm: Machine, method: Value, key: str) -> Value
     if key == "length" {
         if name == "RegExp.bound" { return number(method.number) }
         if name == "RegExp.toString" { return number(0.0) }
-        return number(if name is "RegExp.apply" | "RegExp.symbol.replace" | "RegExp.symbol.split" { 2.0 } else { 1.0 })
+        return number(if name is "RegExp.apply" | "RegExp.compile" | "RegExp.symbol.replace" | "RegExp.symbol.split" { 2.0 } else { 1.0 })
     }
     Value {}
 }
@@ -88,18 +88,21 @@ priv fn Machine.regexp_get(mut vm: Machine, p: Program, receiver: Value, key: st
         return if key == "source" { string("(?:)") } else { Value {} }
     }
     if receiver.kind != Kind.Pattern { fail vm.node_error(line, "", "Invalid RegExp.prototype.$key receiver")? }
+    let slots = vm.heap[receiver.index].keys
+    let flags = if slots.is_empty() { receiver.flags } else { slots[0].flags }
     match key {
-        "global" => boolean(receiver.flags.global),
-        "ignoreCase" => boolean(receiver.flags.ignore_case),
-        "multiline" => boolean(receiver.flags.multiline),
-        "dotAll" => boolean(receiver.flags.dot_all),
-        "sticky" => boolean(receiver.flags.sticky),
-        "unicode" => boolean(receiver.flags.unicode && !receiver.flags.sets),
-        "hasIndices" => boolean(receiver.flags.has_indices),
-        "unicodeSets" => boolean(receiver.flags.sets),
+        "global" => boolean(flags.global),
+        "ignoreCase" => boolean(flags.ignore_case),
+        "multiline" => boolean(flags.multiline),
+        "dotAll" => boolean(flags.dot_all),
+        "sticky" => boolean(flags.sticky),
+        "unicode" => boolean(flags.unicode && !flags.sets),
+        "hasIndices" => boolean(flags.has_indices),
+        "unicodeSets" => boolean(flags.sets),
         "source" => {
-            vm.charge(receiver.text.len(), line)?
-            string(receiver.text)
+            let text = if slots.is_empty() { receiver.text.clone() } else { slots[0].text.clone() }
+            vm.charge(text.len(), line)?
+            Value { kind: Kind.String, text }
         },
         _ => fail Issue { line, message: "Unsupported RegExp accessor '$key'" },
     }
@@ -146,6 +149,7 @@ fn Machine.regexp_call(mut vm: Machine, p: Program, target: Value, receiver: Val
     vm.depth += 1
     defer { vm.depth -= 1 }
     let name = target.text
+    if name == "RegExp.compile" { return vm.regexp_compile(p, receiver, args, line)? }
     if name == "RegExp.escape" { return vm.regexp_escape(offline_arg(args, 0), line)? }
     if name is "RegExp.call" | "RegExp.apply" | "RegExp.bind" { return vm.regexp_borrow(p, name, receiver, args, line)? }
     if name == "RegExp.bound" {
@@ -201,7 +205,8 @@ fn Machine.regexp_call(mut vm: Machine, p: Program, target: Value, receiver: Val
 priv fn Machine.regexp_builtin_exec(mut vm: Machine, p: Program, re: Value, subject: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let value = vm.heap[re.index].properties[0].value.clone()
     let cursor = vm.regexp_length(p, value, line)?
-    vm.match_text(subject.text, re, "exec", line, .Some(cursor))?
+    let matcher = vm.regexp_matcher(re)
+    vm.match_text(subject.text, matcher, "exec", line, .Some(cursor))?
 }
 
 fn Machine.regexp_exec(mut vm: Machine, p: Program, re: Value, subject: Value, line: u64, test_only: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -213,7 +218,8 @@ fn Machine.regexp_exec(mut vm: Machine, p: Program, re: Value, subject: Value, l
     }
     if re.kind != Kind.Pattern { fail vm.node_error(line, "", "Invalid RegExp method receiver")? }
     if test_only && vm.heap[re.index].properties[0].value.kind == Kind.Number {
-        let found = vm.method(p, re, "test", [subject.clone()], line)?
+        let matcher = vm.regexp_matcher(re)
+        let found = vm.method(p, matcher, "test", [subject.clone()], line)?
         return if found.truth() { found } else { Value { kind: Kind.Null } }
     }
     vm.regexp_builtin_exec(p, re, subject, line)?
@@ -247,7 +253,8 @@ priv fn Machine.regexp_match(mut vm: Machine, p: Program, re: Value, subject: Va
     let flags = vm.regexp_text(p, raw, line)?
     if !flags.contains("g") { return vm.regexp_exec(p, re, subject, line)? }
     let unicode = flags.contains("u") || flags.contains("v")
-    if vm.regexp_native_scan(re, flags, line)? { return vm.match_text(subject.text, re, "match", line)? }
+    let matcher = vm.regexp_matcher(re)
+    if vm.regexp_native_scan(matcher, flags, line)? { return vm.match_text(subject.text, matcher, "match", line)? }
     vm.regexp_set(p, re, number(0.0), line)?
     let data = Record {}
     loop {
@@ -265,7 +272,7 @@ priv fn Machine.regexp_match(mut vm: Machine, p: Program, re: Value, subject: Va
 }
 
 fn Machine.regexp_text(mut vm: Machine, p: Program, value: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if value.kind is .Object | .Proxy {
+    if value.kind is .Object | .Proxy | .Function | .Class | .Builtin | .Pattern {
         let primitive = vm.to_primitive_default(p, value, line, "string")?
         return vm.implicit_text(p, primitive, line)?
     }

@@ -57,7 +57,6 @@ class IntlLocale(unittest.TestCase):
                     ["sr-lATn-rS", "sr-Latn-RS", "sr", "Latn", "RS"],
                     ["iw-il", "he-IL", "he", undefined, "IL"],
                     ["de", "de", "de", undefined, undefined],
-                    ["und", "und", undefined, undefined, undefined],
                 ]) {
                     const loc = new Intl.Locale(input);
                     assert.equal(String(loc), tag);
@@ -74,6 +73,23 @@ class IntlLocale(unittest.TestCase):
                 }
             });
         """)
+
+    def test_undetermined_language(self):
+        # The pinned Node 24 predates the change adopted by Test262 and Node 26.
+        # Check identical input, with all other fields expected to agree.
+        source = """
+            const loc = new Intl.Locale('und');
+            console.log(String(loc), loc.toString(), loc.baseName, loc.language, loc.script, loc.region,
+                        loc instanceof Intl.Locale, Object.getPrototypeOf(loc) === Intl.Locale.prototype,
+                        loc.constructor === Intl.Locale, Object.prototype.toString.call(loc), Object.keys(loc).length);
+        """
+        def result(binary):
+            return subprocess.check_output([binary, "-e", source], text=True, timeout=10).strip()
+        expected = "und und und {} undefined undefined true true true [object Intl.Locale] 0"
+        self.assertEqual(result(ROOT / "bloodjs"), expected.format("und"))
+        if NODE:
+            major = int(subprocess.check_output([NODE, "-p", "process.versions.node.split('.')[0]"], text=True))
+            self.assertEqual(result(NODE), expected.format("undefined" if major == 24 else "und"))
 
     def test_segmenter_uses_internal_locale(self):
         self.check("""
@@ -145,8 +161,16 @@ class IntlLocale(unittest.TestCase):
         """)
 
     def test_unimplemented_tags_are_not_silently_dropped(self):
-        self.check('test("subset", () => { new Intl.Locale("en-t-de"); });',
-                   status=1, unsupported="Unsupported Intl.Locale extension")
+        self.check("""
+            test("transformed language survives locale operations", () => {
+                const loc = new Intl.Locale("en-t-de");
+                assert.equal(String(loc), "en-t-de");
+                assert.equal(String(loc.maximize()), "en-Latn-US-t-de");
+                assert.throws(() => new Intl.Locale("en-t-de-m0"), RangeError);
+            });
+        """)
+        self.check('test("limit", () => { new Intl.Locale("en-x-" + "abc-".repeat(70) + "abc"); });',
+                   status=1, unsupported="Unsupported Intl.Locale tag length")
 
 
 if __name__ == "__main__":

@@ -231,7 +231,10 @@ class ArrayAPI(unittest.TestCase):
             });
             test("uncaught comparator", () => [2, 1].sort(() => { throw new Error("uncaught"); }));
             test("bad radix", () => expect(() => parseInt("1", [])).toThrow());
-            test("bad comparator", () => expect(() => [].sort(null)).toThrow());
+            test("bad comparator", () => {
+                expect(() => [].sort(null)).toThrow(TypeError);
+                [].sort(null);
+            });
             test("bad return", () => expect(() => [2, 1].sort(() => ({}))).toThrow());
             test("array key coerces", () => { expect(Object.hasOwn({ "": 1 }, [])).toBe(true); });
             test("bad key", () => {
@@ -252,7 +255,7 @@ class ArrayAPI(unittest.TestCase):
         self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 3, 7))
         self.assertEqual(len(report["errors"]), 7)
         for error, expected in zip(report["errors"], [
-            "uncaught", "Unsupported conversion", "Expected a synchronous sort comparator",
+            "uncaught", "Unsupported conversion", "TypeError: Expected a synchronous sort comparator",
             "Unsupported conversion", "TypeError: Cannot convert object to primitive value",
             "Expected an Object.fromEntries entry object", "Unsupported null input",
         ]):

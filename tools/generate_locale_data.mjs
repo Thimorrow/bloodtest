@@ -1,4 +1,4 @@
-// Run with the repository's Node version and optionally a cldr-core tarball.
+// Run with the repository's Node version and optionally cldr-core and cldr-bcp47 tarballs.
 import { readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -11,8 +11,8 @@ if (createHash("sha256").update(data).digest("hex") !==
     "3b739a175e47e50905050a34612584fd5590c9352b11f36e3498eacff1c9aa94") {
   throw Error("Unexpected cldr-core archive");
 }
-const unpack = name => execFileSync("tar", ["-xOzf", "-", "package/" + name],
-  {input: data, encoding: "utf8", maxBuffer: 8 * 1024 * 1024});
+const unpack = (name, input = data) => execFileSync("tar", ["-xOzf", "-", "package/" + name],
+  {input, encoding: "utf8", maxBuffer: 8 * 1024 * 1024});
 const load = name => JSON.parse(unpack("supplemental/" + name + ".json")).supplemental;
 const subtags = load("likelySubtags").likelySubtags;
 const aliases = load("aliases").metadata.alias;
@@ -26,11 +26,10 @@ function table(name, entries) {
   if (values.some(v => /[^a-zA-Z0-9.,_+/:=-]/.test(v))) throw Error("Invalid table " + name);
   return 'const ' + name + ': str = "|' + values.join("|") + '|"\n';
 }
-const scripts = new Set(), langAlias = {}, regionAlias = {}, info = {}, regional = {};
+const langAlias = {}, regionAlias = {}, info = {}, regional = {};
 const byLetter = {};
 for (const [k,v] of Object.entries(subtags)) {
   (byLetter[k[0]] ??= {})[k] = v;
-  scripts.add(v.split("-")[1]);
 }
 for (const c of Object.keys(byLetter).sort()) output += table("LOCALE_LIKELY_" + c.toUpperCase(), byLetter[c]);
 output += '\nfn locale_likely_table(key: str) -> str {\n    match key.byte(0) {\n';
@@ -101,9 +100,65 @@ for (const key of regions) {
   regional[key] = [firstDay, weekend.join(","), loc.getHourCycles()[0],
     loc.getCalendars().join(","), loc.getTimeZones().join(",")].join(":");
 }
-const rtl = [...scripts].sort().filter(s => new Intl.Locale("und-" + s).getTextInfo().direction === "rtl");
+const bcpUrl = "https://registry.npmjs.org/cldr-bcp47/-/cldr-bcp47-48.0.0.tgz";
+const bcp = process.argv[3] ? readFileSync(process.argv[3]) : Buffer.from(await (await fetch(bcpUrl)).arrayBuffer());
+if (createHash("sha256").update(bcp).digest("hex") !==
+    "3ec2ddbb9eb91b011031de5aa21ccc59390b7b2ebca873d322ab0b35bdd26993") {
+  throw Error("Unexpected cldr-bcp47 archive");
+}
+const typeAliases = {}, signs = {};
+for (const [key, value] of Object.entries(aliases.languageAlias)) {
+  if (/^sgn-[A-Z]{2}$/.test(key)) signs[key] = value._replacement;
+}
+for (const file of ["timezone", "transform", "transform-destination", "collation", "calendar", "measure"]) {
+  const {keyword} = JSON.parse(unpack("bcp47/" + file + ".json", bcp));
+  for (const [k, types] of Object.entries(keyword.u ?? keyword.t)) {
+    for (const [type, props] of Object.entries(types)) {
+      if (type.startsWith("_")) continue;
+      const canonical = props._preferred ?? type;
+      for (const alias of [type, ...(props._alias ?? "").toLowerCase().split(" ")]) {
+        if (alias !== canonical && /^[a-z0-9]{3,8}(-[a-z0-9]{3,8})*$/.test(alias))
+          typeAliases[k + "-" + alias] = canonical;
+      }
+    }
+  }
+}
+output += table("LOCALE_TYPE_ALIAS", typeAliases) + table("LOCALE_SIGNS", signs);
+const metadata = JSON.parse(unpack("scriptMetadata.json")).scriptMetadata;
+const scripts = rtl => Object.keys(metadata).sort().filter(s => metadata[s].rtl === rtl).join(" ");
 output += table("LOCALE_LANG_ALIAS",langAlias) + table("LOCALE_REGION_ALIAS",regionAlias);
 output += table("LOCALE_LANG_INFO",info) + table("LOCALE_REGION_INFO",regional);
-output += 'const LOCALE_RTL: str = " ' + rtl.join(" ") + ' "\n';
+output += 'const LOCALE_RTL: str = " ' + scripts("YES") + ' "\n';
+output += 'const LOCALE_LTR: str = " ' + scripts("NO") + ' "\n';
+// Store the four CLDR pattern positions (pair, start, middle, end) once
+// per distinct pattern. Keep locale lookup separate from pattern sharing.
+const patterns = new Map(), lists = {};
+const defaults = JSON.parse(unpack("defaultContent.json")).defaultContent;
+const candidates = [...locales, ...defaults];
+for (const raw of [...candidates, ...candidates.map(tag => tag.replace(/-[A-Z][a-z]{3}-/, "-"))]) {
+  if (!Intl.ListFormat.supportedLocalesOf(raw, {localeMatcher:"lookup"}).length) continue;
+  const locale = new Intl.ListFormat(raw, {localeMatcher:"lookup"}).resolvedOptions().locale;
+  if (lists[locale]) continue;
+  const ids = [];
+  for (const type of ["conjunction", "disjunction", "unit"]) {
+    for (const style of ["long", "short", "narrow"]) {
+      const format = new Intl.ListFormat(locale, {type, style});
+      const pair = format.format(["A","B"]);
+      const many = format.format(["A","B","C","D"]);
+      const match = /^(.*?)A(.*?)B(.*?)C(.*?)D(.*?)$/u.exec(many);
+      const two = /^(.*?)A(.*?)B(.*?)$/u.exec(pair);
+      if (!match || !two) throw Error("Unexpected list pattern " + locale);
+      const pattern = [...two.slice(1), ...match.slice(1)].join("|");
+      if (pattern.split("|").length !== 8) throw Error("Unexpected list separator " + locale);
+      if (!patterns.has(pattern)) patterns.set(pattern, patterns.size);
+      ids.push(patterns.get(pattern));
+    }
+  }
+  lists[locale] = ids.join(",");
+}
+output += table("LOCALE_LISTS", lists);
+output += '\nfn locale_list_pattern(index: str) -> str {\n    match index {\n';
+for (const [pattern,id] of patterns) output += '        "' + id + '" => ' + JSON.stringify(pattern) + ',\n';
+output += '        _ => "",\n    }\n}\n';
 writeFileSync("engine/intl_locale_data.blood", output);
 writeFileSync("licenses/cldr.txt", unpack("LICENSE"));

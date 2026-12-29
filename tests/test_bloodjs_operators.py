@@ -82,10 +82,12 @@ class Operators(unittest.TestCase):
             console.log(0 in filled, 2 in filled, filled[2], 0 in mapped, mapped.length);
         """)
         self.assertEqual(sparse.strip(), "false true 1 false 4")
+        # A fill can legally stop between the two code units of an emoji.
+        self.assertEqual(self.run_js("-p", "'x'.padEnd(2, '🙂').charCodeAt(1)").strip(), "55357")
         for expr, reason in [
             ("Array(4294967295).fill(0)", "allocation limit"),
             ("'x'.padStart(1e9)", "allocation limit"),
-            ("'x'.padEnd(2, '🙂')", "surrogate"),
+            ("'x'.padEnd(1e9, '🙂')", "allocation limit"),
         ]:
             with self.subTest(expr=expr):
                 self.assertIn(reason, self.run_js("-p", expr, status=1))

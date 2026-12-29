@@ -101,3 +101,78 @@ class FunctionConstructor(unittest.TestCase):
             });
             show.apply(null, Array);
         """, "1 undefined\n2 3\n1 33\n")
+
+    def test_callable_subclasses(self):
+        self.compare("""
+            for (const Base of [Function, (function*() {}).constructor,
+                    (async () => {}).constructor, (async function*() {}).constructor]) {
+                class Mid extends Base {
+                    #value = 2;
+                    field = this.#value + 1;
+                    method() { return this.field; }
+                    constructor(...args) { super(...args); this.target = new.target; }
+                }
+                const Sub = class extends Mid {};
+                const f = new Sub("a", "return a");
+                console.log(Object.getPrototypeOf(Mid) === Base,
+                    Object.getPrototypeOf(Mid.prototype) === Base.prototype,
+                    Object.getPrototypeOf(f) === Sub.prototype, Mid instanceof Function,
+                    Mid.prototype instanceof Base, f instanceof Base, f instanceof Mid,
+                    f.constructor === Sub, f.target === Sub, f.method());
+            }
+        """, "true true true true true true true true true 3\n" * 4)
+
+    def test_subclass_invocation(self):
+        self.compare("""
+            class Add extends Function {}
+            class Gen extends (function*() {}).constructor {}
+            class Async extends (async () => {}).constructor {}
+            class AsyncGen extends (async function*() {}).constructor {}
+            const add = new Add("a", "return a + this.b");
+            const gen = new Gen("yield 7");
+            console.log(add.call({b: 4}, 2), gen().next().value,
+                Object.getPrototypeOf(gen()) === gen.prototype);
+            console.log(await new Async("return 8")(),
+                (await new AsyncGen("yield 9")().next()).value);
+            for (const f of [gen, new Async(), new AsyncGen()]) {
+                try { new f(); } catch (e) { console.log(e.name); }
+            }
+        """, "6 7 true\n8 9\nTypeError\nTypeError\nTypeError\n")
+
+    def test_subclass_distinct_new_target(self):
+        self.compare("""
+            class Derived extends Function {
+                constructor(body) { super(body); this.target = new.target; }
+            }
+            function Other() {}
+            const f = Reflect.construct(Derived, ["return new.target"], Other);
+            console.log(f.target === Other, f instanceof Other, f instanceof Derived,
+                f() === undefined, new f() === f);
+            const G = (function*() {}).constructor;
+            class Gen extends G { #x = 5; field = this.#x; }
+            Other.prototype = Function.prototype;
+            const g = Reflect.construct(Gen, ["yield 1"], Other);
+            console.log(Object.getPrototypeOf(g) === Function.prototype,
+                g instanceof G, g instanceof Gen, g.constructor === Function, g().next().value);
+            Other.prototype = 0;
+            const fallback = Reflect.construct(Gen, [], Other);
+            console.log(Object.getPrototypeOf(fallback) === G.prototype, fallback.field);
+        """, "true true false true true\ntrue false false true 1\ntrue 5\n")
+
+    def test_subclass_prototype_lookup_order(self):
+        self.compare("""
+            class Derived extends Function {}
+            const log = [];
+            const target = new Proxy(function() {}, {
+                get(obj, key) {
+                    log.push(key);
+                    throw new RangeError();
+                }
+            });
+            for (const body of ["return )", "return 1"]) {
+                const source = { toString() { log.push("convert"); return body; } };
+                try { Reflect.construct(Derived, [source], target); }
+                catch (e) { log.push(e.name); }
+            }
+            console.log(log.join(","));
+        """, "convert,SyntaxError,convert,prototype,RangeError\n")

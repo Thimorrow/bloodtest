@@ -45,6 +45,8 @@ struct StackTrace {
     held: u64 = 0,
     // The first read fixes the text, as in V8.
     settled: bool = false,
+    // Compilation diagnostics include the location and source excerpt.
+    diagnostic: bool = false,
 }
 struct StackTraces {
     sites: Vec<StackSite> = [],
@@ -377,12 +379,12 @@ fn Machine.stack_text(mut vm: Machine, header: str, line: u64) -> str {
     vm.error_stacks.text(header, sites)
 }
 
-priv fn Machine.store_trace(mut vm: Machine, id: u64, move header: str, line: u64, hidden: u64) {
+priv fn Machine.store_trace(mut vm: Machine, id: u64, move header: str, line: u64, hidden: u64, diagnostic: bool = false) {
     let hold = vm.error_prepare_stack_trace.host_callable() && !vm.preparing_stack
     let held: Vec<Value> = []
     let sites = vm.capture_sites(line, hidden, mut held, hold)
     vm.bytes -= std.num.min(vm.bytes, header.len() + 64)
-    let trace = StackTrace { header, sites }
+    let trace = StackTrace { header, sites, diagnostic }
     if !held.is_empty() {
         // Heap storage keeps these values visible to every arena check.
         vm.heap.push(Record { items: move held })
@@ -394,11 +396,11 @@ priv fn Machine.store_trace(mut vm: Machine, id: u64, move header: str, line: u6
     vm.error_stacks.traces.insert(id, trace)
 }
 
-fn Machine.trace_error(mut vm: Machine, error: Value, line: u64, header: str = "", hidden: u64 = 0) {
+fn Machine.trace_error(mut vm: Machine, error: Value, line: u64, header: str = "", hidden: u64 = 0, diagnostic: bool = false) {
     let title = if !header.is_empty() { header.clone() }
         else if error.text.is_empty() { error.error_type.name() }
         else { "${error.error_type.name()}: ${error.text}" }
-    vm.store_trace(error.index, title, line, hidden)
+    vm.store_trace(error.index, title, line, hidden, diagnostic)
 }
 
 fn Machine.capture_error_stack(mut vm: Machine, error: Value, line: u64) fails { Issue } {
@@ -416,15 +418,35 @@ fn Machine.nullish_error(mut vm: Machine, base: Value, key: str, line: u64) -> I
 
 priv fn pending_stack_key() -> str { "error.stack" }
 
-// Class instances keep the stack as an ordinary property. A private link to
-// the trace lets the first read apply a later name or prepareStackTrace.
-priv fn Machine.link_instance_stack(mut vm: Machine, receiver: Value, move header: str, line: u64, hidden: u64) fails { Issue } {
+// Node installs the same accessor pair on each receiver. The trace and
+// the optional user value live separately from the public descriptor.
+fn stack_accessor() -> Property {
+    Property { name: "stack", value: builtin("Error.get.stack"), setters: [builtin("Error.set.stack")],
+        accessor: true, writable: false, enumerable: false, configurable: true }
+}
+
+priv fn Machine.install_stack(mut vm: Machine, index: u64, line: u64, collection: bool = false) fails { Issue } {
+    if !vm.heap[index].extensible { fail vm.node_error(line, "", "Cannot define property stack, object is not extensible")? }
+    if vm.heap[index].own_property(collection, "stack") is .Some(at) {
+        if !vm.heap[index].properties[at].configurable { fail vm.node_error(line, "", "Cannot redefine property: stack")? }
+        vm.heap[index].properties[at] = stack_accessor()
+    } else {
+        vm.charge(165, line)?
+        vm.heap[index].append_own_field(collection, "stack", Value {})
+        let at = vm.heap[index].properties.len() - 1
+        vm.heap[index].properties[at] = stack_accessor()
+    }
+    let obj = Value { kind: Kind.Object, index }
+    if vm.private_slot(obj, "stack.result") is .Some(slot) {
+        let _ = vm.delete_own(slot.0, "stack.result", line)?
+    }
+}
+
+priv fn Machine.link_instance_stack(mut vm: Machine, receiver: Value, move header: str, line: u64, hidden: u64, collection: bool = false) fails { Issue } {
+    vm.install_stack(receiver.index, line, collection)?
     vm.identity += 1
     let id = vm.identity
     vm.store_trace(id, move header, line, hidden)
-    let text = vm.error_stacks.lookup(id) ?? ""
-    vm.charge(text.len(), line)?
-    vm.define_data(receiver, "stack", string(text), line, false)?
     if vm.private_slot(receiver, pending_stack_key()) is .Some(slot) {
         vm.heap[slot.0].properties[slot.1].value = number(id.to_f64())
     } else { vm.add_private(receiver, pending_stack_key(), number(id.to_f64()), line)? }
@@ -445,82 +467,94 @@ fn Machine.error_header(mut vm: Machine, p: Program, target: Value, line: u64) -
     if msg_text.is_empty() { name_text } else if name_text.is_empty() { msg_text } else { "$name_text: $msg_text" }
 }
 
-// Complete a trace on its first read. Later reads see the stored result,
-// even if the error or the hook has changed in between.
-fn Machine.settle_stack(mut vm: Machine, p: Program, base: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let id = base.index
-    if base.kind == Kind.Error {
-        if vm.application_index(base) is .Some(i) && (vm.heap[i].property("stack").is_some() || vm.heap[i].removed.contains("stack")) { return }
-    } else {
-        let .Some(slot) = vm.private_slot(base, pending_stack_key()) else { return }
-        id = vm.heap[slot.0].properties[slot.1].value.number.to_u64()
-        // An assignment or redefinition has replaced the captured text.
-        let .Some(at) = vm.heap[base.index].property("stack") else { return }
-        let current = vm.heap[base.index].properties[at]
-        if current.accessor || current.value.kind != Kind.String || !current.writable { return }
-        if (vm.error_stacks.lookup(id) ?? "") != current.value.text { return }
+// An inherited or borrowed getter uses the receiver's first captured
+// trace. A proxy does not expose the private state of its target.
+priv fn Machine.stack_holder(vm: Machine, receiver: Value, line: u64) -> Option<Value> fails { Issue } {
+    let base = receiver.clone()
+    for _ in 0..128 {
+        if base.kind == Kind.Error { return .Some(base) }
+        if !base.object_like() || base.kind == Kind.Proxy { return .None }
+        let index = vm.own_record_index(base)
+        if index != std.u64.MAX && vm.private_slot(Value { kind: Kind.Object, index }, pending_stack_key()).is_some() {
+            return .Some(base)
+        }
+        if base.kind == Kind.Object && base.index == vm.object_proto.index { return .None }
+        base = vm.prototype(base, line)?
     }
-    let .Some(trace) = vm.error_stacks.traces.get_cloned(id) else { return }
-    if trace.settled || vm.preparing_stack { return }
-    // Reading name or message can re-enter this property.
-    trace.settled = true
-    vm.error_stacks.traces.insert(id, trace.clone())
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
+// Storing even undefined is significant. The presence of the private slot
+// suppresses formatting, and GC traces object-valued results normally.
+priv fn Machine.cache_stack(mut vm: Machine, holder: Value, value: Value, line: u64) fails { Issue } {
+    let index = if holder.kind == Kind.Error { vm.ensure_error_record(holder, line)? } else { vm.own_record_index(holder) }
+    let obj = Value { kind: Kind.Object, index }
+    if obj.index < vm.prior_heap { vm.escaped = true }
+    if vm.private_slot(obj, "stack.result") is .Some(slot) {
+        vm.heap[slot.0].properties[slot.1].value = value.clone()
+    } else { vm.add_private(obj, "stack.result", value, line)? }
+}
+
+fn Machine.set_stack(mut vm: Machine, receiver: Value, value: Value, line: u64) fails { Issue } {
+    if vm.stack_holder(receiver, line)? is .Some(holder) { vm.cache_stack(holder, value, line)? }
+}
+
+fn Machine.get_stack(mut vm: Machine, p: Program, receiver: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let .Some(base) = vm.stack_holder(receiver, line)? else { return Value {} }
+    let id = base.index
+    let index = vm.own_record_index(base)
+    let obj = if index == std.u64.MAX { Value {} } else { Value { kind: Kind.Object, index } }
+    if base.kind != Kind.Error {
+        let .Some(slot) = vm.private_slot(obj, pending_stack_key()) else { return Value {} }
+        id = vm.heap[slot.0].properties[slot.1].value.number.to_u64()
+    }
+    if vm.private_slot(obj, "stack.result") is .Some(slot) { return vm.heap[slot.0].properties[slot.1].value.clone() }
+    let .Some(trace) = vm.error_stacks.traces.get_cloned(id) else {
+        return if base.kind == Kind.Error { vm.error_stack_value(base) } else { string("") }
+    }
+    if trace.settled || vm.preparing_stack { return string(vm.error_stacks.text(trace.header, trace.sites)) }
     if vm.error_prepare_stack_trace.host_callable() {
         let frames = vm.error_stacks.frames(trace.sites)
         let held = if trace.held == 0 { [] } else { vm.heap[trace.held - 1].items.clone() }
         if vm.format_prepared_stack(p, base, frames, line, held)? is .Some(prepared) {
-            if base.kind == Kind.Error {
-                return vm.write_ref(Reference { name: "stack", receiver: .Some(base.clone()) }, prepared, 0, line)?
-            }
-            return vm.define_data(base, "stack", prepared, line, false)?
+            vm.cache_stack(base, prepared, line)?
+            return prepared
         }
     }
-    if base.kind == Kind.Error && vm.application_index(base).is_none() { return }
-    trace.header = try { vm.error_header(p, base, line)? } catch {
-        Issue { thrown: true, .. } => return,
-        _ => ?,
+    // Reading the name or message can re-enter this getter.
+    trace.settled = true
+    vm.error_stacks.traces.insert(id, trace.clone())
+    if !trace.diagnostic {
+        trace.header = try { vm.error_header(p, base, line)? } catch {
+            Issue { thrown: true, .. } => trace.header.clone(),
+            _ => ?,
+        }
     }
     let text = vm.error_stacks.text(trace.header, trace.sites)
     vm.error_stacks.traces.insert(id, trace)
-    if base.kind != Kind.Error { vm.define_data(base, "stack", string(text), line, false)? }
+    string(text)
 }
 
-fn Machine.capture_stack_trace(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.capture_stack_trace(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if args.is_empty() || !args[0].object_like() { fail vm.node_error(line, "", "invalid_argument")? }
     let target = args[0].clone()
-    // A function that is not running hides every frame, as in V8.
     let hidden = if args.len() < 2 || !(args[1].kind == Kind.Class || args[1].host_callable()) { 0 }
         else { vm.frames_through(args[1]) ?? vm.frames.len() }
     if target.kind == Kind.Error {
-        vm.charge(32, line)?
-        let header = vm.error_header(p, target, line)?
-        vm.trace_error(target, line, header, hidden)
-        if vm.application_index(target) is .Some(i) && vm.heap[i].property("stack").is_some() {
-            let text = vm.error_stacks.lookup(target.index) ?? header
-            vm.write_ref(Reference { name: "stack", receiver: .Some(target.clone()) }, string(text), 0, line)?
-        }
-        return Value {}
+        let index = vm.ensure_error_record(target, line)?
+        vm.install_stack(index, line)?
+        vm.trace_error(target, line, "", hidden)
+    } else {
+        // Keep private state on the same record as the descriptor. The
+        // formatting hook still receives the original JavaScript value.
+        let index = if target.kind == Kind.Function { vm.function_object(p, target, line)? }
+            else if target.kind == Kind.Date { vm.ensure_date_record(target, line)? }
+            else if target.kind == Kind.Builtin && !target.promisified() { vm.ensure_builtin_record(target.text, line)? }
+            else { vm.own_record_index(target) }
+        if index == std.u64.MAX { fail vm.node_error(line, "", "invalid_argument")? }
+        let obj = Value { kind: Kind.Object, index }
+        vm.link_instance_stack(obj, "Error", line, hidden, target.kind is .Map | .Set)?
     }
-    if target.kind != Kind.Object { return Value {} }
-    let at = target.index
-    if vm.heap[at].frozen || (!vm.heap[at].extensible && vm.heap[at].property("stack").is_none()) { return Value {} }
-    if target.instance() {
-        let header = vm.error_header(p, target, line)?
-        vm.link_instance_stack(target, header, line, hidden)?
-        return Value {}
-    }
-    let held: Vec<Value> = []
-    let hold = vm.error_prepare_stack_trace.host_callable() && !vm.preparing_stack
-    let sites = vm.capture_sites(line, hidden, mut held, hold)
-    let frames: Vec<StackFrame> = if hold { vm.error_stacks.frames(sites) } else { [] }
-    let prepared: Option<Value> = if hold { vm.format_prepared_stack(p, target, frames, line, held)? } else { .None }
-    let value = if prepared is .Some(result) { result.clone() }
-        else {
-            let header = vm.error_header(p, target, line)?
-            string(vm.error_stacks.text(header, sites))
-        }
-    vm.charge(value.text.len(), line)?
-    vm.define_data(target, "stack", value, line, false)?
     Value {}
 }
 
