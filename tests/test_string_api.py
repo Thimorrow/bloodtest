@@ -420,6 +420,34 @@ class StringAPI(unittest.TestCase):
             with self.subTest(code=code):
                 self.assert_rejected(code, "surrogate")
 
+    def test_arguments_convert_like_node(self):
+        for code, expected in (
+            ('"abc".split(1)', ['abc']),
+            ('"abc".split(null)', ['abc']),
+            ('"abc".split(",", "2")', ['abc']),
+            ('"abc".split(",", 1, 2)', ['abc']),
+            ('"abc".replaceAll("a", "$&")', 'abc'),
+            ('"abc".replaceAll("a", "$$")', '$bc'),
+            ('"abc".replaceAll("a")', 'undefinedbc'),
+            ('"abc".replaceAll(1, "b")', 'abc'),
+            ('"abc".slice("1")', 'bc'),
+            ('"abc".slice(0, 1, 2)', 'a'),
+            ('"abc".substring("1")', 'bc'),
+            ('"abc".substring(0, 1, 2)', 'a'),
+            ('"abc".indexOf()', -1),
+            ('"abc".indexOf(1)', -1),
+            ('"abc".indexOf("a", "1")', -1),
+            ('"abc".indexOf("a", 0, 1)', 0),
+            ('"abc".at("0")', 'a'),
+            ('"abc".at(0, 1)', 'a'),
+            ('"abc".charAt("0")', 'a'),
+            ('"abc".charAt(0, 1)', 'a'),
+            ('"abc".repeat("2")', 'abcabc'),
+            ('"abc".repeat(1, 2)', 'abc'),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(json.loads(self.assert_matches_node(f"console.log(JSON.stringify({code}))")), expected)
+
     def test_unsupported_arguments_and_regexes_fail_closed(self):
         for code in (
             '"abc".split(/a|b)/)',
@@ -430,36 +458,14 @@ class StringAPI(unittest.TestCase):
             '"abc".split(/[a-\\s]/u)',
             '"abc".split(/a+/, 0); "é".split(/\\s+/gg, 0)',
             '"a b".split(/[é-à]/i)',
-            '"abc".split(1)',
-            '"abc".split(null)',
             '"abc".split({}, 1)',
-            '"abc".split(",", "2")',
-            '"abc".split(",", 1, 2)',
             '"abc".replaceAll(/a/, "b")',
-            '"abc".replaceAll("a", "$&")',
-            '"abc".replaceAll("a", "$$")',
-            '"abc".replaceAll("a")',
-            '"abc".replaceAll(1, "b")',
-            '"abc".slice("1")',
             '"abc".slice(0, {})',
-            '"abc".slice(0, 1, 2)',
-            '"abc".substring("1")',
-            '"abc".substring(0, 1, 2)',
-            '"abc".indexOf()',
-            '"abc".indexOf(1)',
-            '"abc".indexOf("a", "1")',
-            '"abc".indexOf("a", 0, 1)',
-            '"abc".at("0")',
-            '"abc".at(0, 1)',
-            '"abc".charAt("0")',
-            '"abc".charAt(0, 1)',
             '"abc".repeat(-1)',
             '"abc".repeat(-Infinity)',
             '"abc".repeat(Infinity)',
             '"".repeat(-1)',
             '"".repeat(Infinity)',
-            '"abc".repeat("2")',
-            '"abc".repeat(1, 2)',
         ):
             with self.subTest(code=code):
                 self.assert_rejected(code)
