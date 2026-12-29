@@ -34,9 +34,28 @@ Keep the root build package private. Match the version in
 to the CLI version. Review the tarball contents and compare the launcher
 tarballs from both hosts before publishing.
 
-After separate approval, publish the two scoped tarballs with public access
-first (`@thimorrow/bloodtest-darwin-arm64` and `@thimorrow/bloodtest-linux-x64`).
-Verify both versions on npm before publishing the single matching `bloodtest`
-launcher tarball. Use the tested tarballs from the two run artifacts, not the source directories.
+After separate approval, start [Publish to npm](.github/workflows/publish.yml)
+on the same commit, from `main` or the release tag:
+
+```sh
+gh workflow run publish.yml --ref main -f linux_run=CI_RUN_ID -f macos_run=PREFLIGHT_RUN_ID
+```
+
+It rejects runs that failed, were not started manually or tested another commit.
+It then publishes the tested tarballs from the two run artifacts, first
+`@thimorrow/bloodtest-darwin-arm64` and `@thimorrow/bloodtest-linux-x64`, then the
+`bloodtest` launcher. A rerun skips versions that are already on npm.
 In a fresh project on each host, install `bloodtest` alone by exact version
 and check `npx bloodtest --version` and both engines.
+
+npm accepts the workflow as a [trusted publisher](https://docs.npmjs.com/trusted-publishers),
+so there is no npm token. An npm owner sets this up once per package with npm 11.15 or later.
+The setup expires if nothing is published within two days. Renaming the workflow file breaks it.
+
+```sh
+npm login
+for name in @thimorrow/bloodtest-darwin-arm64 @thimorrow/bloodtest-linux-x64 bloodtest; do
+  npx npm@^11.15.0 trust github "$name" --file publish.yml --repo Thimorrow/bloodtest --allow-publish --yes
+  sleep 2
+done
+```
