@@ -19,6 +19,10 @@ var environmentOptionsComment = regexp.MustCompile(`@(?:vitest|jest)-environment
 // module loader. Only hoistVitest's parsed declarations can replace modules.
 var mayRegisterMock = regexp.MustCompile(`\.\s*(?:mock|hoisted)\s*\(`)
 
+// A dynamic import needs the module loader even when tree shaking would
+// remove it. Avoid a speculative bundle of the entire setup graph.
+var dynamicImportCall = regexp.MustCompile(`\bimport\s*\(`)
+
 type environmentRequest struct{ name, options string }
 type environmentGroup struct {
 	config *vitestConfig
@@ -33,12 +37,21 @@ func (c *vitestConfig) testEnvironments(files []string, inputs *[]string) ([]env
 		base = c.environment
 	}
 	c.moduleEntries = map[string]bool{}
+	lazySetup := false
+	if !c.shared {
+		for _, path := range c.Setup {
+			if data, err := os.ReadFile(path); err == nil && dynamicImportCall.Match(data) {
+				lazySetup = true
+				break
+			}
+		}
+	}
 	for _, file := range files {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, err
 		}
-		if mayRegisterMock.Match(data) {
+		if mayRegisterMock.Match(data) || lazySetup || (!c.shared && dynamicImportCall.Match(data)) {
 			c.moduleEntries[file] = true
 		}
 		request := environmentRequest{name: base}

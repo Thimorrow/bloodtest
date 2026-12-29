@@ -326,6 +326,11 @@ func buildWithFeatures(entries []string, supported map[string]bool) map[string]*
 // the graph that only the module loader keeps. CommonJS file paths, for
 // example, need an individual source location.
 func needsOwnLocation(code []byte, config *vitestConfig) bool {
+	// Keep the per-module transform for functions sent to another realm.
+	// A bundle's KeepNames helper would leak into their source text.
+	if config != nil && !config.shared && bytes.Contains(code, []byte(".toString()")) {
+		return true
+	}
 	// Computed import() calls are absent from esbuild's import list.
 	return config != nil && bytes.Contains(code, []byte("import(")) ||
 		bytes.Contains(code, []byte("require.resolve")) || len(createdRequireNames(code)) > 0 || mayUseBunModules(code) || mayUseJestModules(code) || usesRstestModules(code) || mayHoist(code) ||
@@ -852,12 +857,15 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	if nativeJest.Load().modules() {
 		return nil // Per-file setup phases and Jest moduleNameMapper use graph slots.
 	}
-	if config := vitest.Load(); config != nil && (!strings.Contains(path, "\n") || config.needsModuleLoader()) {
-		// The files of a project share most of their modules. Linking those
-		// again for each file took twice the CPU time of loading them, on
-		// every measured project, and even with the scripts cached. Only a
-		// group that shares its modules (isolate: false) is one script.
-		return nil
+	if config := vitest.Load(); config != nil {
+		// Large isolated runs share work through the module loader. Small
+		// static runs can reuse a validated script across CLI invocations.
+		if config.needsModuleLoader() || config.moduleEntries[path] || len(config.GlobalSetup) > 0 {
+			return nil
+		}
+		if !strings.Contains(path, "\n") && (batch.files > maxGroupEntries || cacheFolder() == nil) {
+			return nil
+		}
 	}
 	var b *bundle
 	if v, ok := batch.cached.LoadAndDelete(path); ok {
