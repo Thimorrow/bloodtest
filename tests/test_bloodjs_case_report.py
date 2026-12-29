@@ -63,6 +63,7 @@ class CaseReport(unittest.TestCase):
                 test.each([{x:"a'b"}, {x:"z".repeat(45)}])("value $x", () => {});
             """)
             for version, expected in [
+                ("3.2.4", ["value 'a\\'b'", "value '" + "z"*37 + "…'"]),
                 ("4.1.12", ["value 'a\\'b'", "value '" + "z"*37 + "…'"]),
                 ("5.1.2", ["value a'b", "value " + "z"*39 + "…"]),
             ]:
