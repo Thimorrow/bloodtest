@@ -28,6 +28,8 @@ struct Loader {
     dyn_back_edges: Vec<(str, u64)> = [],
     required_modules: Map<str, u64> = Map.new(),
     require_depth: u64 = 0,
+    parsed: Option<view std.sync.Mutex<ParsedModules>> = .None,
+    directories: Map<str, str> = Map.new(),
 }
 
 // Include in-progress ancestors so the cap does not depend on graph shape.
@@ -87,7 +89,7 @@ fn Loader.read_source(loader: Loader, path: str) -> str needs { std.sys.Fs } fai
     if loader.bytes > budget { fail graph_limit(path, "graph-bytes", budget) }
     let remaining = budget - loader.bytes
     let bound = if remaining < limit { remaining } else { limit }
-    let source = try { std.sys.Fs.read_regular_bounded(file, bound)?.to_str()? } catch {
+    let source = try { loader.read_shared(file, bound)? } catch {
         std.sys.IoError { kind, .. } => {
             // Invalid also covers special files. Metadata only refines the
             // diagnostic after a failed bounded read, never authorizes a read.
@@ -158,11 +160,14 @@ priv fn Loader.find_module(mut loader: Loader, parent: str, spec: str) -> str ne
         if target is .Some(path) && path.ends_with(".json") { return path.clone() }
         fail Issue { line: 0, message: "$parent: cannot resolve JSON module '$spec'" }
     }
+    let folded = foldable(dir, spec)
     for ext in ["", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mts", "/index.mjs"] {
         let path = "$base$ext"
-        loader.program.watch_candidates.push(std.path.normalize(path))
+        let normal = std.path.normalize(path)
+        loader.program.watch_candidates.push(normal.clone())
         try {
-            if source_file(path)? is .Some(target) { return target.clone() }
+            let found = if folded { loader.folded_file(normal)? } else { source_file(path)? }
+            if found is .Some(target) { return target.clone() }
         } catch { std.sys.IoError { .. } => continue }
     }
     // Only relative source imports use the TypeScript counterpart of
@@ -190,19 +195,9 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     } else if path.ends_with(".json") { json_module(path, source)? }
     else {
         try {
-            let candidate = loader.active.len() > 1 && (path.ends_with(".js") || path.ends_with(".cjs") || extensionless_dependency(path))
-            let vite = !loader.config.root.is_empty()
-            let jsx = jsx_source(path)
-            let strict = typed || jsx || path.ends_with(".mjs") || path.ends_with(".mts") || path == "<eval>"
-            if !candidate && !vite && !jsx && !loader.large && path != loader.test_entry && strict == typed { parse_file(source, typed)? }
-            else {
-                let jsx_config = loader.config.jsx.clone()
-                let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
-                    else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
-                let parser = Parser { tokens, typed, strict, vite, jsx, jsx_config, large: loader.large, can_await: path == loader.test_entry }
-                empty_export = candidate && parser.empty_export()
-                parser.program()?
-            }
+            let parsed = loader.parse_module(path, source, typed)?
+            empty_export = parsed.1
+            parsed.0
         } catch {
             Issue { line, message, syntax, .. } => {
                 let class = if syntax { "SyntaxError: " } else { "" }
@@ -332,12 +327,14 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     loader.done.insert(path.clone(), index)
     loader.link_dynamic_imports(index, path, offset, end)?
     if loader.active.is_empty() && !loader.back_edges.is_empty() {
-        for edge in loader.back_edges {
+        for at in 0..loader.back_edges.len() {
+            let edge = loader.back_edges[at].clone()
             let target = loader.done.lookup(edge.path) ?? fail Issue { line: 0, message: "Unresolved cyclic import" }
             loader.program.modules[edge.module].imports[edge.binding].index = target
         }
         if loader.deferred != std.u64.MAX { loader.link_cycles()? }
-        for edge in loader.back_edges {
+        for at in 0..loader.back_edges.len() {
+            let edge = loader.back_edges[at].clone()
             if edge.module >= loader.deferred { continue }
             let mod_path = loader.program.modules[edge.module].path.clone()
             let imp = loader.program.modules[edge.module].imports[edge.binding].clone()
@@ -367,10 +364,11 @@ priv fn Loader.mark_eager(mut loader: Loader, root: u64) {
     while !stack.is_empty() {
         let idx = stack.pop() ?? break
         if idx >= loader.program.modules.len() { continue }
-        let m = loader.program.modules[idx]
-        for imp in m.imports {
+        for at in 0..loader.program.modules[idx].imports.len() {
+            let imp = loader.program.modules[idx].imports[at]
             if imp.index == std.u64.MAX || imp.source == "*dyn_import*" || imp.local == "*original" { continue }
-            if loader.lazy_modules.remove(imp.index) { stack.push(imp.index) }
+            let index = imp.index
+            if loader.lazy_modules.remove(index) { stack.push(index) }
         }
     }
 }
@@ -639,7 +637,7 @@ fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str need
     loader.find_module(parent, spec)?
 }
 
-struct LoadOptions { test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, pngjs: bool = false, large: bool = false }
+struct LoadOptions { test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, pngjs: bool = false, large: bool = false, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None }
 
 fn Loader.configure_limits(mut loader: Loader, large: bool) {
     loader.large = large
@@ -672,7 +670,7 @@ fn Loader.failed(mut loader: Loader, mut inputs: LoadInputs) {
 }
 
 fn load_tracked(path: str, options: LoadOptions, mut inputs: LoadInputs) -> Program needs { std.sys.Fs } fails { Issue } {
-    let loader = Loader { pngjs: options.pngjs, config: options.config.clone() }
+    let loader = Loader { pngjs: options.pngjs, config: options.config.clone(), parsed: options.parsed }
     try { loader.load_entry_file(path, options)? } catch {
         e => {
             loader.failed(mut inputs)
@@ -695,7 +693,7 @@ priv fn Loader.load_entry_file(mut loader: Loader, path: str, options: LoadOptio
     }
     if options.test_entry { loader.test_entry = resolved.clone() }
     let _ = loader.load(resolved, options.mocha_entry)?
-    for idx in loader.lazy_modules.items_view() {
+    for idx in loader.lazy_modules.items_view().to_vec() {
         let body = loader.program.modules[idx].body
         loader.program.nodes[body].text = "*lazy*"
     }

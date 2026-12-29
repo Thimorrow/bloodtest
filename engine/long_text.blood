@@ -1,0 +1,67 @@
+namespace bloodjs
+
+// Strings own their bytes, so copying a long one out of its variable or
+// comparing it with the UTF-16 cache costs time in its length. A scan with
+// charCodeAt(i) or s[i] would then be quadratic. Mark the variable's value with
+// the cache entry made from it. Copies keep the mark together with the text.
+
+// The slot of a local variable, found through an address cached by an earlier
+// read. Globals can be accessors, and direct eval can shadow a cached address.
+@inline(always)
+priv fn Machine.cached_slot(vm: Machine, p: Program, id: u64, scope: u64) -> u64 {
+    let n = p.nodes[id]
+    if n.form != Form.Name || vm.dynamic.extended || vm.node_vm.active { return std.u64.MAX }
+    let addr = vm.addresses[id]
+    if addr.offset == std.u32.MAX { return std.u64.MAX }
+    let at = scope
+    for _ in 0..addr.hops.to_u64() { at = vm.scopes[at].parent }
+    let s = vm.scopes[at]
+    if at == 0 || !s.contiguous || s.first == std.u64.MAX { return std.u64.MAX }
+    let i = s.first + addr.offset.to_u64()
+    if i <= s.head && vm.locals[i].name == n.text { i } else { std.u64.MAX }
+}
+
+// Whether the node names a local with a long string. The UTF-16 cache then
+// describes exactly that string.
+fn Machine.cache_long_text(mut vm: Machine, p: Program, id: u64, scope: u64) -> bool {
+    let i = vm.cached_slot(p, id, scope)
+    if i == std.u64.MAX || vm.locals[i].slot.value.kind != Kind.String { return false }
+    let n = vm.locals[i].slot.value.text.len()
+    if n < 256 { return false }
+    let mark = vm.locals[i].slot.value.text_mark
+    if mark != 0 && mark == vm.utf16_cache.mark && n == vm.utf16_cache.text.len() { return true }
+    if !vm.utf16_cache_ensure(vm.locals[i].slot.value.text.clone()) { return false }
+    vm.locals[i].slot.value.text_mark = vm.utf16_cache.mark
+    true
+}
+
+// An index that cannot run user code or replace the cached string.
+priv fn Machine.plain_index(vm: Machine, p: Program, id: u64, scope: u64) -> bool {
+    let n = p.nodes[id]
+    if n.form == Form.Number { return true }
+    if n.form == Form.Binary {
+        return (n.binop is .Add | .Sub) && vm.plain_index(p, n.children[0], scope) && vm.plain_index(p, n.children[1], scope)
+    }
+    let i = vm.cached_slot(p, id, scope)
+    i != std.u64.MAX && vm.locals[i].slot.value.kind == Kind.Number
+}
+
+// Evaluate name.charCodeAt(index) or name[index] without copying the string.
+// Declining has no side effects. The budget matches the general path.
+fn Machine.long_text_unit(mut vm: Machine, p: Program, base: u64, index: u64, scope: u64, code: bool, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.cache_long_text(p, base, scope) || !vm.plain_index(p, index, scope) || vm.builtin_record("String.prototype").is_some() { return .None }
+    // All text before the first other character is ASCII.
+    let ascii = vm.utf16_cache.first_non_ascii
+    if !vm.utf16_cache.prefix_known || vm.utf16_cache.has_unit_prefix { return .None }
+    vm.visit(p.nodes[base].line)?
+    let key = vm.eval_node(p, index, scope)?
+    let at = if code { if key.number.is_nan() { 0.0 } else { key.number.trunc() } } else { key.number }
+    if at < 0.0 || at >= ascii.to_f64() || at != at.trunc() {
+        let text = vm.utf16_cache.text.clone()
+        return .Some(if code { vm.code_at(text, [key], false, line)? } else { vm.read_member(p, Value { kind: Kind.String, text }, key.property_key(line)?, line)? })
+    }
+    let i = at.to_u64()
+    if !code { return .Some(Value { kind: Kind.String, text: vm.utf16_cache.text[i..i + 1].clone() }) }
+    vm.tick(line)?
+    .Some(number(vm.utf16_cache.text.byte(i).to_f64()))
+}
