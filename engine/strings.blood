@@ -39,32 +39,7 @@ fn utf16_meta_scan(text: str) -> (bool, bool, u64, u64) {
     (false, false, count, first)
 }
 
-fn utf16_len(text: str) -> u64 {
-    let b: [u8] = text
-    let n = b.len
-    let first = std.bytes.find_non_ascii(b, 0, n)
-    if first == n { return n }
-    let i = first
-    let count = first
-    while i < n {
-        let byte = b[i]
-        if byte < 128 {
-            let start = i
-            i += 1
-            if i + 8 <= n && b[i] < 128 {
-                i = std.bytes.find_non_ascii(b, i, n)
-            } else {
-                while i < n && b[i] < 128 { i += 1 }
-            }
-            count += i - start
-            continue
-        }
-        if byte >= 192 { count += 1 }
-        if byte >= 240 { count += 1 }
-        i += 1
-    }
-    count
-}
+fn utf16_len(text: str) -> u64 { utf16_meta_scan(text).2 }
 
 // Seek forward from a valid JS code-unit boundary (start_byte, start_u16) to target.
 // If target lands on the low surrogate of an astral scalar, returns the start of that scalar.
@@ -106,6 +81,12 @@ fn utf16_seek_forward(text: str, start_byte: u64, start_u16: u64, target: u64) -
 
 const UTF16_CACHE_MAX_BYTES: u64 = 16777216
 
+// Both indexes identify immutable strings through the same Value field.
+// Allocate a fresh generation even when alternating between the two caches.
+fn Machine.next_text_mark(vm: Machine) -> u32 {
+    std.num.max(vm.utf16_cache.mark, vm.code_runs.serial) + 1
+}
+
 // Exact collision-free cache lookup using full length + SIMD byte equality.
 // Never evict a large cached string (or allocate a clone) for tiny <256B strings.
 fn Machine.utf16_cache_ensure(mut vm: Machine, text: str) -> bool {
@@ -119,7 +100,7 @@ fn Machine.utf16_cache_ensure(mut vm: Machine, text: str) -> bool {
     let is_ascii = first == n
     vm.utf16_cache = Utf16Cache {
         valid: true,
-        mark: vm.utf16_cache.mark + 1,
+        mark: vm.next_text_mark(),
         text: text.clone(),
         ascii: is_ascii,
         has_unit_prefix: false,
@@ -497,7 +478,7 @@ priv fn slice_utf16_range(text: str, from: u64, to: u64) -> str {
     out
 }
 
-priv fn Machine.utf16_unit_at_cached(mut vm: Machine, text: str, target: u64, line: u64) -> Option<str> fails { Issue } {
+fn Machine.utf16_unit_at_cached(mut vm: Machine, text: str, target: u64, line: u64) -> Option<str> fails { Issue } {
     let (byte_pos, u16_pos, _) = vm.utf16_seek_charged(text, target, line)?
     let n = text.len()
     if byte_pos >= n { return .None }
@@ -752,23 +733,23 @@ priv fn Machine.string_index_of(mut vm: Machine, text: str, name: str, args: Vec
     number((start.1 + prefix_units).to_f64())
 }
 
-priv fn Machine.string_pad(mut vm: Machine, text: str, args: Vec<Value>, start: bool, line: u64) -> Value fails { Issue } {
-    let length = if args.is_empty() { 0.0 } else { vm.array_number(args[0], line)?.trunc() }
+fn Machine.string_pad(mut vm: Machine, p: Program, text: str, args: Vec<Value>, start: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let length = if args.is_empty() { 0.0 } else { vm.typed_number(vm.numeric_primitive(p, args[0], line)?, line)?.trunc() }
     let size = vm.js_length_cached(text, line)?
     if length.is_nan() || length <= size.to_f64() { return string(text) }
-    if args.len() > 1 && !args[1].primitive() { fail Issue { line, message: "Expected primitive padding" } }
-    let fill = if args.len() < 2 || args[1].kind == Kind.Undefined { " " } else { args[1].display() }
+    let fill = if args.len() < 2 || args[1].kind == Kind.Undefined { " " } else { vm.string_operand(p, args[1], line)?.text }
     if fill.is_empty() { return string(text) }
     if length > 9007199254740991.0 { fail Issue { line, message: "Invalid string length" } }
     let units = length.to_u64() - size
     let width = utf16_len(fill)
     let count = units / width
-    let end = utf16_to_byte(fill, units % width, line)?
-    vm.charge(text.len() + count * fill.len() + end, line)?
+    let tail = vm.slice_utf16_range_cached(fill, 0, units % width, line)?
+    vm.charge(text.len() + count * fill.len() + tail.len(), line)?
     let result = if start { "" } else { text.clone() }
     result.push(std.text.repeat(fill, count))
-    result.push(fill[0..end])
+    result.push(tail)
     if start { result.push(text) }
+    if result.contains(UNIT_PREFIX) { return string(join_units(result)) }
     Value { kind: Kind.String, text: result }
 }
 
@@ -817,10 +798,19 @@ priv fn Machine.string_replace_all(mut vm: Machine, text: str, args: Vec<Value>,
             vm.charge(text.len() + 1, line)?
             return string(text)
         }
+        // A zero-length search visits every UTF-16 boundary, including the
+        // middle of a pair. Preserve byte offsets for prefix/suffix substitutions.
         if has_non_bmp(text) {
-            fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" }
+            let cursor = UnitCursor {}
+            let pieces = ""
+            while cursor.next(text) is .Some(unit) {
+                let before = pieces.len()
+                append_unit(mut pieces, unit)
+                vm.charge(pieces.len() - before, line)?
+            }
+            return vm.string_replace_all(pieces, args, line)?
         }
-        let units = utf16_len(text)
+        let units = js_length(text)
         let inserts = units + 1
         if inserts > vm.bytes / replacement.len() {
             vm.bytes = 0
@@ -835,12 +825,13 @@ priv fn Machine.string_replace_all(mut vm: Machine, text: str, args: Vec<Value>,
         let byte_pos = 0u64
         let ascii = text.is_ascii()
         while byte_pos < text.len() {
-            let width = if ascii { 1u64 } else { std.text.decode_char(text, byte_pos).len }
+            let width = if ascii { 1u64 } else { js_character(text, byte_pos).1 }
             result.push(text[byte_pos..byte_pos + width])
             byte_pos += width
             if expand { vm.expand_replacement(mut result, doc, [], [byte_pos, byte_pos], replacement, line)? }
             else { result.push(replacement) }
         }
+        if result.contains(UNIT_PREFIX) { result = join_units(result) }
         return Value { kind: Kind.String, text: result }
     }
     vm.spend_steps(text.len() / 64 + 1, line)?
@@ -875,8 +866,8 @@ priv fn Machine.string_split_pattern(mut vm: Machine, text: str, pattern: Value,
         return vm.record(Kind.Array, Record {}, line)?
     }
     if extended_pattern(pattern.text) { return vm.split_groups(text, pattern, limit, line)? }
-    let doc = RegexText { text }
-    doc.prepare(pattern.flags, mut vm, line)?
+    vm.check_regex_input(text, line)?
+    let doc = regex_input(text, pattern.flags)
     let count = doc.len() + 1
     if count > vm.bytes / 4 {
         vm.bytes = 0
@@ -885,7 +876,10 @@ priv fn Machine.string_split_pattern(mut vm: Machine, text: str, pattern: Value,
     let match_ends = pattern_match_ends(pattern.text, doc, line, mut vm.steps, pattern.flags)?
     let miss = count
     if text.is_empty() {
-        if match_ends[0].to_u64() != miss { return vm.record(Kind.Array, Record {}, line)? }
+        if match_ends[0].to_u64() != miss {
+            vm.save_regexp(doc, [0, 0], line)?
+            return vm.record(Kind.Array, Record {}, line)?
+        }
         let items: Vec<Value> = []
         vm.push_split_slice(mut items, text, 0, 0, line)?
         return vm.record(Kind.Array, Record { items }, line)?
@@ -893,23 +887,26 @@ priv fn Machine.string_split_pattern(mut vm: Machine, text: str, pattern: Value,
     let items: Vec<Value> = []
     let p = 0u64
     let q = 0u64
+    let last: Option<(u64, u64)> = .None
     while q < doc.len() {
         vm.tick(line)?
         let e = match_ends[q].to_u64()
+        if e != miss { last = .Some((q, e)) }
         if e == miss || e == p {
             q += 1
             continue
         }
-        vm.push_split_slice(mut items, text, doc.offset(p, line)?, doc.offset(q, line)?, line)?
-        if items.len() == limit { return vm.record(Kind.Array, Record { items }, line)? }
+        vm.split_regex_slice(mut items, doc, p, q, line)?
+        if items.len() == limit { break }
         p = e
         q = p
     }
-    vm.push_split_slice(mut items, text, doc.offset(p, line)?, text.len(), line)?
+    if last is .Some(range) { vm.save_regexp(doc, [range.0, range.1], line)? }
+    if items.len() < limit { vm.split_regex_slice(mut items, doc, p, doc.len(), line)? }
     vm.record(Kind.Array, Record { items }, line)?
 }
 
-priv fn Machine.string_split(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.string_split(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let limit = 4294967295u64
     if args.len() >= 2 {
         if vm.optional_number(args[1], "split", line)? is .Some(n) { limit = to_uint32(n) }
@@ -930,21 +927,12 @@ priv fn Machine.string_split(mut vm: Machine, text: str, args: Vec<Value>, line:
     let sep = args[0].text
     let items: Vec<Value> = []
     if sep.is_empty() {
-        let byte_pos = 0u64
-        let ascii = text.is_ascii()
-        while byte_pos < text.len() && items.len() < limit {
+        let cursor = UnitCursor {}
+        while items.len() < limit {
+            let .Some(unit) = cursor.next(text) else { break }
             vm.tick(line)?
-            let width = if ascii {
-                1u64
-            } else {
-                let ch = std.text.decode_char(text, byte_pos)
-                if ch.c > 65535 {
-                    fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" }
-                }
-                js_character(text, byte_pos).1
-            }
-            vm.push_split_slice(mut items, text, byte_pos, byte_pos + width, line)?
-            byte_pos += width
+            let part = unit_string(unit)
+            vm.push_split_slice(mut items, part.text, 0, part.text.len(), line)?
         }
         return vm.record(Kind.Array, Record { items }, line)?
     }
@@ -967,13 +955,13 @@ priv fn Machine.string_split(mut vm: Machine, text: str, args: Vec<Value>, line:
 
 fn Machine.string_search(mut vm: Machine, p: Program, text: str, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let search = if args.is_empty() { Value {} } else { args[0].clone() }
-    if search.kind == Kind.Pattern {
-        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "First argument to String.prototype.$name must not be a regular expression")?
+    if search.object_like() && protocol_symbol("match") is .Some(symbol) {
+        let marker = vm.read_member(p, search, symbol.property_key(line)?, line)?
+        if marker.truth() || (marker.kind == Kind.Undefined && search.kind == Kind.Pattern) {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "First argument to String.prototype.$name must not be a regular expression")?
+        }
     }
-    if search.kind == Kind.Symbol {
-        fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")?
-    }
-    let needle = if search.kind == Kind.String { search.text.clone() } else { vm.string_value(p, search, line)?.text }
+    let needle = vm.string_operand(p, search, line)?.text
     let ends = name == "endsWith"
     let len = vm.js_length_cached(text, line)?
     let default_pos = if ends { len } else { 0u64 }
@@ -1081,7 +1069,6 @@ fn Machine.string_extra(mut vm: Machine, text: str, name: str, args: Vec<Value>,
         "indexOf" | "lastIndexOf" => vm.string_index_of(text, name, args, line)?,
         "at" => vm.string_at(text, args, line)?,
         "charAt" => vm.string_char_at(text, args, line)?,
-        "padStart" | "padEnd" => vm.string_pad(text, args, name == "padStart", line)?,
         "repeat" => vm.string_repeat(text, args, line)?,
         "isWellFormed" => vm.string_is_well_formed(text, line)?,
         "toWellFormed" => vm.string_to_well_formed(text, line)?,
@@ -1164,37 +1151,15 @@ fn Machine.string_locale_case(mut vm: Machine, text: str, args: Vec<Value>, uppe
     }
     vm.charge(text.len() * 2 + 1, line)?
     vm.spend_steps(text.len() / 64 + 1, line)?
-    if !(lang is "tr" | "az") {
+    let turkic = lang is "tr" | "az"
+    let lithuanian = lang == "lt"
+    if !turkic && (text.is_ascii() || (!lithuanian && !upper && !text.contains("Σ") && !text.contains("İ"))) {
         return string(if upper { std.text.upper(text) } else { std.text.lower(text) })
     }
-    let out = ""
-    let i = 0u64
-    while i < text.len() {
-        let ch = js_character(text, i)
-        if upper {
-            if ch.0 == 0x69 { out.push("\u{0130}") }
-            else { out.push(std.text.upper(text[i..i + ch.1])) }
-            i += ch.1
-        } else {
-            if ch.0 == 0x49 {
-                if i + ch.1 < text.len() && js_character(text, i + ch.1).0 == 0x0307 {
-                    let next = js_character(text, i + ch.1)
-                    out.push("i")
-                    i += ch.1 + next.1
-                } else {
-                    out.push("\u{0131}")
-                    i += ch.1
-                }
-            } else if ch.0 == 0x0130 {
-                out.push("i")
-                i += ch.1
-            } else {
-                out.push(std.text.lower(text[i..i + ch.1]))
-                i += ch.1
-            }
-        }
-    }
-    string(out)
+    vm.spend_steps(text.len(), line)?
+    let result = full_case(text, upper, turkic, lithuanian)
+    if result.len() > text.len() * 2 { vm.charge(result.len() - text.len() * 2, line)? }
+    string(result)
 }
 
 test "string operations enforce allocation and step budgets" {
@@ -1231,4 +1196,26 @@ test "string operations enforce allocation and step budgets" {
         Issue { line, message, .. } => line == 5 && message.contains("execution limit"),
     }
     assert regex_steps
+}
+
+// Array and pattern default coercion has specialized numeric paths. String
+// conversion must observe @@toPrimitive and try toString before valueOf.
+fn Machine.string_exotic_primitive(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if protocol_symbol("toPrimitive") is .Some(symbol) {
+        let exotic = vm.read_member(p, value, symbol.property_key(line)?, line)?
+        if !exotic.nullish() {
+            if !exotic.host_callable() { fail vm.node_error(line, "", "Symbol.toPrimitive is not callable")? }
+            let result = vm.call(p, exotic, [string("string")], line, false, value)?
+            if !result.object_like() { return result }
+            fail vm.node_error(line, "", "Cannot convert object to primitive value")?
+        }
+    }
+    for key in ["toString", "valueOf"] {
+        let method = vm.read_member(p, value, key, line)?
+        if method.host_callable() {
+            let item = vm.call(p, method, [], line, false, value)?
+            if !item.object_like() { return item }
+        }
+    }
+    fail vm.node_error(line, "", "Cannot convert object to primitive value")?
 }

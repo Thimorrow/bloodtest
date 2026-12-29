@@ -21,7 +21,7 @@ priv fn Machine.property_value(vm: Machine, base: Value, key: str, line: u64) ->
         let value = vm.member(base, key, line)?
         return if value.kind == Kind.Undefined { .None } else { .Some(value) }
     }
-    if base.kind == Kind.Pattern && key != "lastIndex" && vm.lookup_property(base.index, key, line)?.is_none() { return .None }
+    if base.kind == Kind.Pattern && vm.lookup_property(base.index, key, line)?.is_none() { return .None }
     if base.blob_readonly(key) { return .Some(vm.member(base, key, line)?) }
     if base.kind == Kind.BunPromise && !vm.application_has(base, key) {
         if base.promise_instance() {
@@ -79,7 +79,7 @@ priv fn Machine.property_keys(mut vm: Machine, actual: Value, path: Value, line:
             if part.kind != Kind.String && part.kind != Kind.Number {
                 fail Issue { line, message: "toHaveProperty requires string or numeric keys" }
             }
-            vm.charge(32 + part.text.len(), line)?
+            charge_bytes(mut vm.bytes, 32 + part.text.len(), line)?
             keys.push(part.display())
         }
         if keys.is_empty() { fail Issue { line, message: "toHaveProperty requires a nonempty key list" } }
@@ -157,15 +157,18 @@ fn Machine.text_matches(mut vm: Machine, actual: Value, pattern: Value, line: u6
         return actual.text.contains(pattern.text)
     }
     // A global String.match starts and ends with lastIndex at zero.
-    if pattern.flags.global { vm.heap[pattern.index].items[0] = number(0.0) }
+    if pattern.flags.global { vm.regexp_update(pattern, 0.0, line)? }
     let found = vm.search_pattern(pattern, actual.text, line)?.is_some()
-    if pattern.flags.global { vm.heap[pattern.index].items[0] = number(0.0) }
+    if pattern.flags.global { vm.regexp_update(pattern, 0.0, line)? }
     found
 }
 
 // The right operand of 'in' must be an object. In particular a present
 // property containing undefined must not be mistaken for an absent one.
 fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> bool fails { Issue } {
+    let previous_realm = vm.realm
+    if base.object_like() && base.kind != Kind.Proxy && base.realm != vm.realm { vm.switch_realm(base.realm) }
+    defer { if vm.realm != previous_realm { vm.switch_realm(previous_realm) } }
     if base.primitive() { fail vm.node_error(line, "", "Cannot use 'in' operator on ${base.kind.name()}")? }
     let name = key.property_key(line)?
     vm.spend_steps(name.len(), line)?
@@ -173,8 +176,14 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
         if vm.function_restriction(base, name, line)?.is_some() { return true }
         if base.kind == Kind.Builtin && base.text == "Function.prototype" { return false }
     }
+    if base.kind == Kind.Date && vm.application_has(base, name) { return true }
+    if vm.changed_prototype(base, name) is .Some(proto) { return vm.property_in(key, realm_builtin(proto, vm.realm), line)? }
     if base.kind == Kind.Error {
-        return vm.application_has(base, name) || (name is "name" | "constructor") ||
+        if vm.experimental && name == "stack" && !vm.application_has(base, name) {
+            let parent = vm.prototype(base, line)?
+            return !parent.nullish() && vm.property_in(key, parent, line)?
+        }
+        return vm.application_has(base, name) || (name is "message" | "name" | "constructor" | "toString") ||
             (base.error_type == ErrorKind.Abort && name == "code")
     }
     if base.kind == Kind.Date {
@@ -194,7 +203,24 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
     if base.kind == Kind.Builtin && base.text == "node.promisify" && name == "custom" { return true }
     if base.text_decoder() && (name == "decode" || decoder_attribute(name)) { return true }
     if base.collection_iterable() && key.kind == Kind.Symbol && key.same(iterator_symbol(), false) { return true }
-    if base.kind == Kind.Builtin && symbol_key(name) { return false }
+    if base.kind == Kind.Builtin {
+        if vm.builtin_record(base.text) is .Some(id) {
+            if vm.heap[id].property(name).is_some() { return true }
+            if vm.heap[id].removed.contains(name) { return vm.member(base, name, line)?.kind != Kind.Undefined }
+        }
+        if vm.experimental && name == "stack" && base.text.ends_with("Error.prototype") {
+            return vm.property_in(key, vm.error_proto.clone(), line)?
+        }
+        if vm.inherited_function_key(base, name, line)? ||
+            (base.text == "Function" && builtin_enumerability(base.text, name, line)?.is_none()) {
+            return vm.property_in(key, realm_builtin("Function.prototype", vm.realm), line)?
+        }
+        if base.text == "Function.prototype" && vm.heap[vm.object_proto.index].property(name).is_some() { return true }
+        // Numeric holes in a boxed primitive fall through to its prototype.
+        // A missing index is not an unimplemented builtin API.
+        if property_index(name).is_some() && base.text.ends_with(".prototype") { return false }
+        if symbol_key(name) { return builtin_enumerability(base.text, name, line)?.is_some() }
+    }
     if base.kind == Kind.Builtin && base.text == "Symbol" &&
         ((name is "hasInstance" | "toStringTag") || protocol_symbol(name).is_some()) { return true }
     if base.kind == Kind.Class {
@@ -205,11 +231,13 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
             if vm.heap[current.index].property(name).is_some() { return true }
             current = vm.heap[current.index].items[0].clone()
         }
+        if current.same(builtin("RegExp"), true) { return vm.property_in(key, current, line)? }
         return !symbol_key(name) && (name is "constructor" | "call" | "apply" | "bind" | "toString")
     }
     if base.kind == Kind.Function {
         if vm.functions.lookup(base.number.to_u64()) is .Some(at) && vm.lookup_property(at, name, line)?.is_some() { return true }
         if name is "name" | "length" { return true }
+        if key.kind == Kind.Symbol && key.same(has_instance_symbol(), false) { return vm.has_intrinsic(base, true, line)? }
         if name is "call" | "apply" | "bind" { return vm.intrinsic_property(base, name, line)?.kind != Kind.Undefined }
         return name is "constructor" | "toString" | "valueOf" |
             "__proto__" | "hasOwnProperty" | "isPrototypeOf" | "toLocaleString" | "propertyIsEnumerable"
@@ -217,21 +245,25 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
     if base.kind == Kind.Builtin && (name is "default" | "__esModule") &&
         (is_host_module_object(base.text) || (base.text.starts_with("node.") && host_object(base.text))) { return false }
     if base.kind == Kind.Object && base.text == "node.zlib" && (name is "default" | "__esModule") { return false }
-    if base.kind == Kind.Builtin && base.text == "RegExp" && (name is "prototype" | "length" | "name") { return true }
+    if base.kind == Kind.Builtin && base.text == "RegExp" && name.starts_with("$$") { return regexp_static(name) }
     if base.kind == Kind.Builtin && base.text == "Error" && name == "captureStackTrace" { return true }
     if base.kind == Kind.Builtin && builtin_enumerability(base.text, name, line)?.is_some() { return true }
     if base.kind == Kind.Builtin && base.text.contains(".prototype.") && !(name is "call" | "apply" | "bind" | "name" | "length" | "toString" | "constructor" | "__proto__") { return false }
-    if base.kind == Kind.Object && legacy_accessor(name) {
-        return vm.lookup_property(base.index, name, line)?.is_some() || vm.has_object_prototype(base, line)?
+    if base.kind == Kind.Namespace { return name == tag_symbol().property_key(line)? || vm.heap[base.index].property(name).is_some() }
+    if base.kind == Kind.Object {
+        if vm.lookup_property(base.index, name, line)?.is_some() { return true }
+        if vm.heap[vm.object_proto.index].property(name).is_some() && vm.has_object_parent(base, line)? { return true }
+        if base.index == vm.object_proto.index { return false }
     }
-    if base.kind == Kind.Namespace { return vm.heap[base.index].property(name).is_some() }
-    if base.kind == Kind.Object && vm.lookup_property(base.index, name, line)?.is_some() { return true }
     if name is "constructor" | "__proto__" | "hasOwnProperty" | "isPrototypeOf" |
         "propertyIsEnumerable" | "toLocaleString" | "toString" | "valueOf" {
         if base.kind is .Function | .Object { return vm.has_object_parent(base, line)? }
         return true
     }
     if base.kind == Kind.Function { return false }
+    if base.kind == Kind.Builtin && base.text == "Array.prototype" {
+        return vm.heap[vm.object_proto.index].property(name).is_some()
+    }
     if base.kind == Kind.Object {
         if vm.lookup_property(base.index, name, line)?.is_some() { return true }
         if vm.heap[base.index].prototype != std.u64.MAX && !vm.heap[base.index].keys.is_empty() &&
@@ -239,12 +271,23 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
             let array = vm.heap[base.index].keys[0].clone()
             return vm.property_in(key, array, line)?
         }
+        if vm.heap[base.index].ordinary && !vm.heap[base.index].keys.is_empty() && vm.heap[base.index].keys[0].kind == Kind.Builtin {
+            let parent = vm.heap[base.index].keys[0].clone()
+            if base.boxed() {
+                if vm.builtin_record(parent.text) is .Some(i) {
+                    if vm.heap[i].property(name).is_some() { return true }
+                    if vm.heap[i].removed.contains(name) { return false }
+                }
+                return builtin_enumerability(parent.text, name, line)?.is_some()
+            }
+            return vm.property_in(key, parent, line)?
+        }
         return (base.instance() || base.is_blob()) && vm.member(base, name, line)?.kind != Kind.Undefined
     }
     if base.kind == Kind.Array {
         if vm.heap[base.index].property(name).is_some() { return true }
         if name == "length" || array_proto_method(name) { return true }
-        if property_index(name) is .Some(i) { return vm.array_has_index(base, i) }
+        if property_index(name) is .Some(i) { return vm.array_has_index(base, i, line)? }
         return vm.heap[base.index].property(name).is_some()
     }
     if base.kind is .Map | .Set {
@@ -257,8 +300,10 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
     }
     if base.kind == Kind.DataView { return (name is "buffer" | "byteOffset" | "byteLength") || data_view_kind(name).is_some() }
     if base.typed_array() {
-        if property_index(name) is .Some(i) { return i < vm.typed_length(base) }
-        if base.byte_instance() && vm.lookup_property(base.byte_object().index, name, line)?.is_some() { return true }
+        if typed_index(name) is .Some(i) { return i < vm.typed_length(base) }
+        let id = vm.byte_fields(base)
+        if id != std.u64.MAX && vm.lookup_property(id, name, line)?.is_some() { return true }
+        if !base.is_buffer() { return vm.typed_member(base, name, line)?.kind != Kind.Undefined }
         if base.kind == Kind.Bytes && byte_method_key(name) { return true }
         return typed_view_method(name) || (base.kind == Kind.Bytes && byte_codec_method(name)) ||
             (name is "buffer" | "byteOffset" | "byteLength" | "length" | "BYTES_PER_ELEMENT")

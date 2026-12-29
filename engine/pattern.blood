@@ -19,7 +19,8 @@ struct RegexFlags {
     ignore_case: bool = false,
     multiline: bool = false,
     dot_all: bool = false,
-    unicode: bool = false,
+    unicode: bool = false, // Full Unicode semantics for either u or v.
+    sets: bool = false,
     sticky: bool = false,
 }
 
@@ -30,7 +31,7 @@ fn RegexFlags.names(flags: RegexFlags) -> str {
     if flags.ignore_case { result.push("i") }
     if flags.multiline { result.push("m") }
     if flags.dot_all { result.push("s") }
-    if flags.unicode { result.push("u") }
+    if flags.sets { result.push("v") } else if flags.unicode { result.push("u") }
     if flags.sticky { result.push("y") }
     result
 }
@@ -45,8 +46,9 @@ fn regex_flags(text: str, line: u64) -> RegexFlags fails { Issue } {
             'm' if !flags.multiline => flags.multiline = true,
             's' if !flags.dot_all => flags.dot_all = true,
             'u' if !flags.unicode => flags.unicode = true,
+            'v' if !flags.unicode => { flags.unicode = true; flags.sets = true },
             'y' if !flags.sticky => flags.sticky = true,
-            _ => fail Issue { line, message: "Unsupported or repeated regular expression flags '$text'" },
+            _ => fail Issue { line, syntax: true, message: "Invalid or repeated regular expression flags '$text'" },
         }
     }
     flags
@@ -70,10 +72,12 @@ struct PatternAtom {
 
 struct PatternCursor {
     at: u64 = 0, line: u64, flags: RegexFlags,
+    named_references: bool = false, low_surrogate: bool = false,
+    words: Vec<u32> = [],
     ranges: Vec<u64> = [], range_work: u64 = 0,
 }
 
-priv fn PatternCursor.include(mut pos: PatternCursor, mut atom: PatternAtom, first: u32, last: u32) fails { Issue } {
+fn PatternCursor.include(mut pos: PatternCursor, mut atom: PatternAtom, first: u32, last: u32) fails { Issue } {
     if first < 128 {
         for b in first.to_u64()..std.num.min(128u64, last.to_u64() + 1) { atom.add(b.to_u8()) }
     }
@@ -95,7 +99,7 @@ priv fn PatternCursor.include(mut pos: PatternCursor, mut atom: PatternAtom, fir
 
 // Sort only this atom's suffix, then compact it in place. Earlier atoms
 // retain their offsets and counted repetitions can reuse the same slice.
-priv fn PatternCursor.finish_ranges(mut pos: PatternCursor, mut atom: PatternAtom, start: u64) {
+fn PatternCursor.finish_ranges(mut pos: PatternCursor, mut atom: PatternAtom, start: u64) {
     let count = pos.ranges.len() - start
     if count == 0 { return }
     if count > 1 {
@@ -158,7 +162,7 @@ priv fn PatternAtom.add_class(mut atom: PatternAtom, which: u8) {
     atom.extra |= group.extra
 }
 
-priv fn is_group(pattern: str, i: u64) -> bool {
+fn is_group(pattern: str, i: u64) -> bool {
     i + 1 < pattern.len() && pattern.byte(i) == '\\' && (pattern.byte(i + 1) is 's' | 'S' | 'd' | 'D' | 'w' | 'W')
 }
 
@@ -288,6 +292,9 @@ priv fn binary_matches(active: u32, c: u32, fold: bool) -> bool {
 @inline(always)
 fn PatternAtom.accepts(atom: PatternAtom, ranges: Vec<u64>, input: RegexText, i: u64) -> bool {
     let b = input.byte(i)
+    if b >= 131 {
+        b = if (atom.extra & 8) == 0 { 128u8 } else if b == 131 { 115u8 } else { 107u8 }
+    }
     if b >= 128 {
         if atom.range_end != 0 || atom.categories != 0 || atom.binary != 0 {
             // Without /u the second UTF-16 unit has no UTF-8 byte offset.
@@ -328,17 +335,27 @@ priv fn PatternCursor.property_class(mut pos: PatternCursor, s: str, mut atom: P
     let kind = s.byte(pos.at + 1)
     if kind != 'p' && kind != 'P' { return false }
     pos.at += 2
-    if !s.matches_at(pos.at, "{") { fail Issue { line: pos.line, message: "Invalid Unicode property escape" } }
+    if !s.matches_at(pos.at, "{") { fail Issue { line: pos.line, syntax: true, message: "Invalid Unicode property escape" } }
     pos.at += 1
     let property = pos.at
     if s.matches_at(pos.at, "General_Category=") { pos.at += 17 }
     else if s.matches_at(pos.at, "gc=") { pos.at += 3 }
     let start = pos.at
     while pos.at < s.len() && s.byte(pos.at) != '}' { pos.at += 1 }
-    if pos.at == s.len() || pos.at == start { fail Issue { line: pos.line, message: "Invalid Unicode property escape" } }
+    if pos.at == s.len() || pos.at == start { fail Issue { line: pos.line, syntax: true, message: "Invalid Unicode property escape" } }
     let name = s[start..pos.at]
     let mask = category_mask(name)
     pos.at += 1
+    if start == property && name == "Assigned" { mask = CATEGORY_ALL ^ CATEGORY_UNASSIGNED }
+    if mask == 0 && start == property {
+        let (begin, end) = regex_property_span(name)
+        if end > begin {
+            let set = pos.property_ranges(begin, end)?
+            if kind == 'P' { set = set.complement() }
+            pos.add_set(mut atom, set)?
+            return true
+        }
+    }
     if mask == 0 {
         if start == property {
             if name == "Any" {
@@ -383,7 +400,7 @@ priv fn PatternCursor.property_class(mut pos: PatternCursor, s: str, mut atom: P
             "Emoji_Modifier" | "EMod" if start == property => 262144,
             "Emoji_Modifier_Base" | "EBase" if start == property => 1048576,
             "Emoji_Component" | "EComp" if start == property => 4194304,
-            _ => fail Issue { line: pos.line, message: "Invalid or unsupported Unicode property escape" },
+            _ => fail Issue { line: pos.line, syntax: true, message: "Invalid Unicode property escape" },
         }
         let target = if kind == 'P' { bit << 1 } else { bit }
         if bit < 256 { atom.binary |= target.to_u8() }
@@ -410,7 +427,7 @@ priv fn PatternCursor.hex_digits(mut pos: PatternCursor, s: str, width: u64) -> 
     let value = 0u32
     for _ in 0..width {
         let digit: Option<u8> = if pos.at < s.len() { std.enc.hex_nibble(s.byte(pos.at)) } else { .None }
-        let .Some(n) = digit else { fail Issue { line: pos.line, message: "Invalid hexadecimal pattern escape" } }
+        let .Some(n) = digit else { fail Issue { line: pos.line, syntax: pos.flags.unicode, message: "Invalid hexadecimal pattern escape" } }
         value = value * 16 + n.to_u32()
         pos.at += 1
     }
@@ -426,10 +443,10 @@ fn PatternCursor.unicode_escape(mut pos: PatternCursor, s: str) -> u32 fails { I
         while pos.at < s.len() && s.byte(pos.at) != '}' {
             // Leading zeros are legal. Bound each step before the next shift.
             value = value * 16 + pos.hex_digits(s, 1)?
-            if value > 0x10ffff { fail Issue { line: pos.line, message: "Unicode pattern escape out of range" } }
+            if value > 0x10ffff { fail Issue { line: pos.line, syntax: true, message: "Unicode pattern escape out of range" } }
         }
         if pos.at == start || pos.at == s.len() {
-            fail Issue { line: pos.line, message: "Invalid Unicode pattern escape" }
+            fail Issue { line: pos.line, syntax: true, message: "Invalid Unicode pattern escape" }
         }
         pos.at += 1
         return value
@@ -447,43 +464,86 @@ fn PatternCursor.unicode_escape(mut pos: PatternCursor, s: str) -> u32 fails { I
     first
 }
 
-priv fn PatternCursor.literal(mut pos: PatternCursor, s: str) -> u32 fails { Issue } {
-    let b = s.byte(pos.at)
-    if b >= 128 {
-        let ch = js_character(s, pos.at)
-        pos.at += ch.1
-        return ch.0
+// Keep the cursor on the scalar until both legacy atoms have been read.
+// A following quantifier or class range binds only to the low surrogate.
+priv fn PatternCursor.scalar(mut pos: PatternCursor, s: str) -> u32 {
+    let (c, width) = js_character(s, pos.at)
+    if !pos.flags.unicode && c > 0xffff {
+        if !pos.low_surrogate {
+            pos.low_surrogate = true
+            return 0xd800 + ((c - 0x10000) >> 10)
+        }
+        pos.low_surrogate = false
+        pos.at += width
+        return 0xdc00 + ((c - 0x10000) & 1023)
     }
+    pos.at += width
+    c
+}
+
+fn PatternCursor.literal(mut pos: PatternCursor, s: str, in_class: bool = false) -> u32 fails { Issue } {
+    let b = s.byte(pos.at)
+    if b >= 128 { return pos.scalar(s) }
     pos.at += 1
     if b != '\\' { return b.to_u32() }
-    if pos.at == s.len() { fail Issue { line: pos.line, message: "Trailing backslash in regular expression" } }
+    if pos.at == s.len() { fail Issue { line: pos.line, syntax: true, message: "Trailing backslash in regular expression" } }
     let esc = s.byte(pos.at)
+    if esc >= 128 {
+        if !pos.flags.unicode { return pos.scalar(s) }
+        fail Issue { line: pos.line, syntax: true, message: "Invalid non-ASCII pattern escape" }
+    }
     pos.at += 1
-    if esc == 'u' { return pos.unicode_escape(s)? }
-    if esc == 'x' { return pos.hex_digits(s, 2)? }
-    if esc >= 128 { fail Issue { line: pos.line, message: "Unsupported non-ASCII pattern escape" } }
-    // Non-Unicode identity escapes include punctuation such as quotes.
-    // Leave decimal escapes and unsupported letter escapes to validation.
-    if !pos.flags.unicode && !std.text.is_ascii_digit(esc) &&
-        !(esc >= 'a' && esc <= 'z') && !(esc >= 'A' && esc <= 'Z') { return esc.to_u32() }
+    if esc == 'c' {
+        if pos.at < s.len() {
+            let next = s.byte(pos.at)
+            if std.text.is_ascii_alpha(next) ||
+                (in_class && !pos.flags.unicode && (std.text.is_ascii_digit(next) || next == '_')) {
+                pos.at += 1
+                return (next % 32).to_u32()
+            }
+        }
+        // Annex B leaves the c for the next atom, so a range or
+        // quantifier following an invalid control escape binds to it.
+        if !pos.flags.unicode {
+            pos.at -= 1
+            return '\\'
+        }
+    }
+    if esc == 'u' || esc == 'x' {
+        // An incomplete legacy escape is an identity escape. Do not
+        // consume any of the digits that follow it.
+        if !pos.flags.unicode {
+            let width = if esc == 'u' { 4u64 } else { 2u64 }
+            for i in pos.at..pos.at + width {
+                if i >= s.len() || !std.text.is_ascii_hexdigit(s.byte(i)) { return esc.to_u32() }
+            }
+        }
+        if esc == 'u' { return pos.unicode_escape(s)? }
+        return pos.hex_digits(s, 2)?
+    }
+    if esc == 'k' && pos.named_references {
+        fail Issue { line: pos.line, syntax: true, message: "Invalid regular expression named reference" }
+    }
+    // Valid decimal references were consumed by the ordered parser.
+    // In a class digits always denote characters. Octal escapes stop
+    // before exceeding one byte, so \\400 leaves the final zero unconsumed.
+    if !pos.flags.unicode && esc >= '0' && esc <= '7' {
+        let value = esc - '0'
+        for _ in 0..2 {
+            if value > 31 || pos.at == s.len() { break }
+            let digit = s.byte(pos.at)
+            if digit < '0' || digit > '7' { break }
+            value = value * 8 + (digit - '0')
+            pos.at += 1
+        }
+        return value.to_u32()
+    }
     let byte: u8 = match esc {
         '0' if pos.at == s.len() || !std.text.is_ascii_digit(s.byte(pos.at)) => 0u8,
-        '0' if !pos.flags.unicode => {
-            // Annex B permits up to two more octal digits after the zero.
-            // Leave 8, 9 and any fourth digit for the next atom.
-            let value = 0u8
-            for i in 0..2 {
-                if pos.at == s.len() { break }
-                let digit = s.byte(pos.at)
-                if digit < '0' || digit > '7' { break }
-                value = value * 8 + (digit - '0')
-                pos.at += 1
-            }
-            value
-        },
         'n' => '\n', 'r' => '\r', 't' => '\t', 'f' => 12u8, 'v' => 11u8, 'b' => 8u8,
         '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' | '-' => esc,
-        _ => fail Issue { line: pos.line, message: "Unsupported regular expression escape '\\${s[pos.at - 1..pos.at]}'" },
+        _ if !pos.flags.unicode => esc,
+        _ => fail Issue { line: pos.line, syntax: true, message: "Unsupported regular expression escape '\\${s[pos.at - 1..pos.at]}'" },
     }
     byte.to_u32()
 }
@@ -497,7 +557,7 @@ priv fn PatternCursor.class_atom(mut pos: PatternCursor, s: str, mut atom: Patte
         return .None
     }
     if pos.property_class(s, mut atom)? { return .None }
-    .Some(pos.literal(s)?)
+    .Some(pos.literal(s, true)?)
 }
 
 priv fn PatternCursor.charset(mut pos: PatternCursor, s: str) -> PatternAtom fails { Issue } {
@@ -514,11 +574,11 @@ priv fn PatternCursor.charset(mut pos: PatternCursor, s: str) -> PatternAtom fai
             pos.at += 1
             let last = pos.class_atom(s, mut atom)?
             if first is .Some(lo) && last is .Some(hi) {
-                if hi < lo { fail Issue { line: pos.line, message: "Reversed regular expression range" } }
+                if hi < lo { fail Issue { line: pos.line, syntax: true, message: "Reversed regular expression range" } }
                 pos.include(mut atom, lo, hi)?
                 continue
             }
-            if pos.flags.unicode { fail Issue { line: pos.line, message: "Invalid Unicode regular expression range" } }
+            if pos.flags.unicode { fail Issue { line: pos.line, syntax: true, message: "Invalid Unicode regular expression range" } }
             // Annex B keeps both endpoints and a literal hyphen. The right
             // endpoint has been consumed and cannot start another range.
             atom.add('-')
@@ -526,32 +586,36 @@ priv fn PatternCursor.charset(mut pos: PatternCursor, s: str) -> PatternAtom fai
         }
         if first is .Some(lo) { pos.include(mut atom, lo, lo)? }
     }
-    fail Issue { line: pos.line, message: "Unterminated regular expression character class" }
+    fail Issue { line: pos.line, syntax: true, message: "Unterminated regular expression character class" }
 }
 
 fn PatternCursor.unit(mut pos: PatternCursor, s: str) -> PatternAtom fails { Issue } {
+    let atom = pos.read_unit(s)?
+    if pos.flags.ignore_case { atom.extra |= 8 }
+    atom
+}
+
+priv fn PatternCursor.read_unit(mut pos: PatternCursor, s: str) -> PatternAtom fails { Issue } {
     let b = s.byte(pos.at)
     if b is '^' | '$' {
         pos.at += 1
         return PatternAtom { op: b }
     }
-    if s.matches_at(pos.at, "\\b") || s.matches_at(pos.at, "\\B") {
+    if b == '\\' && pos.at + 1 < s.len() && ((s.byte(pos.at + 1) is 'b' | 'B') ||
+        (pos.flags.unicode && (s.byte(pos.at + 1) is 'A' | 'z' | 'Z'))) {
         pos.at += 2
         return PatternAtom { op: s.byte(pos.at - 1) }
     }
     if pos.flags.unicode && s.matches_at(pos.at, "\\-") {
-        fail Issue { line: pos.line, message: "Invalid escape in Unicode pattern" }
+        fail Issue { line: pos.line, syntax: true, message: "Invalid escape in Unicode pattern" }
     }
     let atom = PatternAtom {}
     let start = pos.ranges.len()
-    if pos.property_class(s, mut atom)? {
-        pos.finish_ranges(mut atom, start)
-        return atom
+    if pos.flags.sets && (b == '[' || s.matches_at(pos.at, "\\p") || s.matches_at(pos.at, "\\P")) {
+        return pos.set_atom(s)?
     }
-    // The ordered parser consumes named references before reaching unit().
-    if !pos.flags.unicode && s.matches_at(pos.at, "\\k<") {
-        pos.at += 2
-        atom.add('k')
+    if pos.property_class(s, mut atom)? {
+        // Finish the ranges and ASCII case closure below.
     } else if b == '[' { atom = pos.charset(s)? }
     else if b == '.' {
         pos.at += 1
@@ -560,9 +624,11 @@ fn PatternCursor.unit(mut pos: PatternCursor, s: str) -> PatternAtom fails { Iss
     } else if is_group(s, pos.at) {
         atom.add_class(s.byte(pos.at + 1))
         pos.at += 2
-    } else if (b is '*' | '+' | '?' | '(' | ')' | '|') || (pos.flags.unicode && (b is ']' | '{' | '}')) ||
+    } else if pos.flags.unicode && (b is ']' | '{' | '}') {
+        fail Issue { line: pos.line, message: "Invalid Unicode regular expression operator '${s[pos.at..pos.at + 1]}'", syntax: true }
+    } else if (b is '*' | '+' | '?' | '(' | ')' | '|') ||
         (b == '{' && repetition_start(s, pos.at)) {
-        fail Issue { line: pos.line, message: "Invalid or unsupported regular expression operator '${s[pos.at..pos.at + 1]}'" }
+        fail Issue { line: pos.line, syntax: true, message: "Invalid or unsupported regular expression operator '${s[pos.at..pos.at + 1]}'" }
     } else {
         let value = pos.literal(s)?
         pos.include(mut atom, value, value)?
@@ -598,6 +664,12 @@ priv fn pattern_atoms(pattern: str, line: u64, flags: RegexFlags) -> PatternSequ
     PatternSequence { atoms, ranges: move pos.ranges, range_work: pos.range_work }
 }
 
+// Preserve long s and Kelvin sign until the active modifier scope is known.
+fn RegexText.word(input: RegexText, i: u64, fold: bool) -> bool {
+    let b = input.byte(i)
+    word_byte(b) || (fold && b >= 131)
+}
+
 fn word_byte(b: u8) -> bool {
     std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_'
 }
@@ -612,11 +684,17 @@ struct RegexText {
     units: Vec<u32> = [],
 }
 
-fn RegexText.prepare(mut input: RegexText, flags: RegexFlags, mut vm: Machine, line: u64) fails { Issue } {
-    if input.text.is_ascii() { return }
-    let size = input.text.len()
+fn Machine.check_regex_input(mut vm: Machine, text: str, line: u64) fails { Issue } {
+    if text.is_ascii() { return }
+    let size = text.len()
     if vm.bytes < 9 * (size + 1) { vm.bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
     vm.spend_steps(size, line)?
+}
+
+fn regex_input(text: str, flags: RegexFlags) -> RegexText {
+    let input = RegexText { text }
+    if text.is_ascii() { return input }
+    let size = text.len()
     input.symbols = Vec.with_capacity<u8>(size)
     input.offsets = Vec.with_capacity<u32>(size + 1)
     if flags.unicode { input.units = Vec.with_capacity<u32>(size + 1) }
@@ -635,8 +713,8 @@ fn RegexText.prepare(mut input: RegexText, flags: RegexFlags, mut vm: Machine, l
         let (c, width) = js_character(input.text, at)
         let symbol = if c == 0x2028 || c == 0x2029 { 130u8 }
             else if c == 0xfeff || (c != 0x85 && (c < 0xd800 || c > 0xdfff) && std.text.is_whitespace(std.text.Char(c))) { 129u8 }
-            else if flags.unicode && flags.ignore_case && c == 0x017f { 115u8 }
-            else if flags.unicode && flags.ignore_case && c == 0x212a { 107u8 }
+            else if flags.unicode && c == 0x017f { 131u8 }
+            else if flags.unicode && c == 0x212a { 132u8 }
             else { 128u8 }
         input.symbols.push(symbol)
         input.offsets.push(at.to_u32())
@@ -650,6 +728,7 @@ fn RegexText.prepare(mut input: RegexText, flags: RegexFlags, mut vm: Machine, l
     }
     input.offsets.push(size.to_u32())
     if flags.unicode { input.units.push(pos.to_u32()) }
+    input
 }
 
 @inline(always)
@@ -694,14 +773,8 @@ priv fn pattern_step(sequence: PatternSequence, input: RegexText, start: u64, mi
         let again = ends[j]
         let skip = ends[j + 1]
         let end = miss
-        if atom.op == '^' {
-            if start == 0 || (multiline && (input.byte(start - 1) is '\n' | '\r' | 130u8)) { end = skip }
-        } else if atom.op == '$' {
-            if start == input.len() || (multiline && (input.byte(start) is '\n' | '\r' | 130u8)) { end = skip }
-        } else if atom.op is 'b' | 'B' {
-            let before = start > 0 && word_byte(input.byte(start - 1))
-            let after_word = start < input.len() && word_byte(input.byte(start))
-            if (before != after_word) == (atom.op == 'b') { end = skip }
+        if atom.op is '^' | '$' | 'b' | 'B' | 'A' | 'z' | 'Z' {
+            if pattern_boundary(atom, input, start, multiline) { end = skip }
         } else {
             if start < input.len() && atom.accepts(sequence.ranges, input, start) {
                 // Greedy order: repeat, consume once, then try zero.
@@ -715,9 +788,19 @@ priv fn pattern_step(sequence: PatternSequence, input: RegexText, start: u64, mi
 }
 
 fn pattern_validate(pattern: str, line: u64, flags: RegexFlags, large: bool = false) fails { Issue } {
+    let _ = pattern_validation_work(pattern, line, flags, large)?
+}
+
+// A short dynamic pattern can expand to thousands of Unicode intervals
+// or strings. Charge validation even when the constructor is never matched.
+fn pattern_validation_work(pattern: str, line: u64, flags: RegexFlags, large: bool) -> u64 fails { Issue } {
     check_pattern_size(pattern, line, large)?
-    if extended_pattern(pattern) { let _ = compile_pattern(pattern, line, flags, large)? }
-    else { let _ = pattern_atoms(pattern, line, flags)? }
+    if extended_pattern(pattern) {
+        let code = compile_pattern(pattern, line, flags, large)?
+        return code.work
+    }
+    let sequence = pattern_atoms(pattern, line, flags)?
+    sequence.range_work
 }
 
 // A long character class can consume thousands of source bytes while
@@ -763,8 +846,8 @@ priv fn pattern_find(pattern: str, input: str, line: u64) -> Option<(u64, u64)> 
     check_pattern_size(pattern, line, false)?
     let budget = 16000000u64
     let vm = Machine {}
-    let doc = RegexText { text: input }
-    doc.prepare(RegexFlags {}, mut vm, line)?
+    vm.check_regex_input(input, line)?
+    let doc = regex_input(input, RegexFlags {})
     if extended_pattern(pattern) {
         let code = compile_pattern(pattern, line, RegexFlags {})?
         let .Some(hit) = code.search(doc, 0, false, mut vm)? else { return .None }
@@ -821,8 +904,8 @@ priv fn pattern_search(sequence: PatternSequence, input: RegexText, line: u64, f
 // on a zero-width match leaves the cursor still. String replacement moves
 // past it instead, so a global scan always terminates.
 fn Machine.search_pattern(mut vm: Machine, re: Value, text: str, line: u64) -> Option<(u64, u64)> fails { Issue } {
-    let input = RegexText { text }
-    input.prepare(re.flags, mut vm, line)?
+    vm.check_regex_input(text, line)?
+    let input = regex_input(text, re.flags)
     if extended_pattern(re.text) {
         let code = vm.pattern_code(re, line)?
         let .Some(hit) = vm.regex_find(input, code, re)? else { return .None }
@@ -833,7 +916,7 @@ fn Machine.search_pattern(mut vm: Machine, re: Value, text: str, line: u64) -> O
 
 priv fn Machine.search_document(mut vm: Machine, re: Value, input: RegexText, line: u64) -> Option<(u64, u64)> fails { Issue } {
     let update = re.flags.global || re.flags.sticky
-    let from = if update { input.start(vm.heap[re.index].items[0].number) } else { 0u64 }
+    let from = if update { input.start(vm.heap[re.index].properties[0].value.number) } else { 0u64 }
     spend_pattern_parse(re.text, line, mut vm.steps)?
     let sequence = pattern_atoms(re.text, line, re.flags)?
     let atoms = sequence.atoms
@@ -852,25 +935,25 @@ priv fn Machine.search_document(mut vm: Machine, re: Value, input: RegexText, li
     let range = pattern_search(sequence, input, line, re.flags, from, mut vm.steps)?
     if update {
         let next = if range is .Some(hit) { input.position(hit.1).to_f64() } else { 0.0 }
-        vm.heap[re.index].items[0] = number(next)
+        vm.regexp_update(re, next, line)?
     }
+    if range is .Some(hit) { vm.save_regexp(input, [hit.0, hit.1], line)? }
     range
 }
 
 fn Machine.replace_pattern(mut vm: Machine, input: str, re: Value, replacement: str, line: u64) -> Value fails { Issue } {
     let result = ""
-    let doc = RegexText { text: input }
-    doc.prepare(re.flags, mut vm, line)?
+    vm.check_regex_input(input, line)?
+    let doc = regex_input(input, re.flags)
     let copied = 0u64
     if !re.flags.global {
         let .Some(hit) = vm.search_document(re, doc, line)? else { return string(input) }
-        let start = doc.offset(hit.0, line)?
-        vm.charge(start + replacement.len(), line)?
-        result.push(input[0..start])
+        vm.push_regex_slice(mut result, doc, 0, hit.0, line)?
+        vm.charge(replacement.len(), line)?
         result.push(replacement)
-        copied = doc.offset(hit.1, line)?
+        copied = hit.1
     } else {
-        vm.heap[re.index].items[0] = number(0.0)
+        vm.regexp_update(re, 0.0, line)?
         if input.len() + 1 > vm.bytes / 4 {
             vm.bytes = 0
             fail Issue { line, message: "BloodJS allocation limit exceeded" }
@@ -878,6 +961,7 @@ fn Machine.replace_pattern(mut vm: Machine, input: str, re: Value, replacement: 
         // Compute all preferred end offsets once, even for empty matches.
         let ends = pattern_match_ends(re.text, doc, line, mut vm.steps, re.flags)?
         let at = 0u64
+        let last: Option<(u64, u64)> = .None
         while at <= doc.len() {
             let end = ends[at].to_u64()
             if end > doc.len() {
@@ -885,16 +969,18 @@ fn Machine.replace_pattern(mut vm: Machine, input: str, re: Value, replacement: 
                 at += 1
                 continue
             }
-            let start = doc.offset(at, line)?
-            vm.charge(start - copied + replacement.len(), line)?
-            result.push(input[copied..start])
+            vm.push_regex_slice(mut result, doc, copied, at, line)?
+            vm.charge(replacement.len(), line)?
             result.push(replacement)
-            copied = doc.offset(end, line)?
+            copied = end
+            last = .Some((at, end))
             at = if end > at { end } else { at + 1 }
         }
+        if last is .Some(range) { vm.save_regexp(doc, [range.0, range.1], line)? }
     }
-    vm.charge(input.len() - copied + 1, line)?
-    result.push(input[copied..input.len()])
+    vm.charge(1, line)?
+    vm.push_regex_slice(mut result, doc, copied, doc.len(), line)?
+    if result.contains(UNIT_PREFIX) { result = join_units(result) }
     Value { kind: Kind.String, text: result }
 }
 
@@ -953,7 +1039,7 @@ test "legacy class escape endpoints require non-Unicode mode" {
 }
 
 test "regular expressions reject unsupported or malformed patterns at the source line" {
-    for bad in ["[", "(", "a|b)", "a{2,1}", "*", "^?", "a+??", "a**", "[a", "[z-a]", "[a--\\s]", "[\\s-az-a]", "\\", "\\k", "[\\p]", "😀"] {
+    for bad in ["[", "(", "a|b)", "a{2,1}", "*", "^?", "a+??", "a**", "[a", "[z-a]", "[a--\\s]", "[\\s-az-a]", "\\", "(?<x>a)\\k", "[\\p", "[😀-a]"] {
         let line = try { let _ = pattern_find(bad, "", 42)?; 0u64 } catch {
             Issue { line, message } => {
                 assert !message.is_empty()

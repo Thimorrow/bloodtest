@@ -12,7 +12,7 @@ priv fn collection_key_token(key: Value) -> str {
         return "n:${key.number.to_bits()}"
     }
     if key.kind == Kind.Boolean || key.kind == Kind.Null || key.kind == Kind.Undefined { return key.display() }
-    if key.kind == Kind.Builtin { return "builtin:${key.text}" }
+    if key.kind == Kind.Builtin { return "builtin:${key.realm}:${key.text}" }
     // A function's node and scope can be shared by distinct closures.
     if key.kind == Kind.Function { return "function:${key.number.to_u64()}" }
     if key.kind == Kind.Expect || key.kind == Kind.Matcher || key.kind == Kind.Mock {
@@ -59,7 +59,7 @@ priv fn Machine.collection_put(mut vm: Machine, base: Value, key: Value, value: 
             let member = vm.heap[base.index].items[i].clone()
             fields.insert(vm.collection_key(member, line)?, i)
         }
-        vm.heap[base.index].fields = NameIndex { tables: [fields] }
+        vm.heap[base.index].fields = indexed_names(move fields)
         if base.index < vm.prior_heap { vm.retained += before - vm.bytes }
     }
     let token = vm.collection_key(key, line)?
@@ -82,6 +82,13 @@ priv fn Machine.collection_put(mut vm: Machine, base: Value, key: Value, value: 
     } else { vm.heap[base.index].items.push(member) }
 }
 
+// Keep the Array, Map and Set next brands even after clearing an exhausted
+// cursor. A borrowed next must never inspect a helper or wrapper as a collection.
+fn Value.native_next(receiver: Value, method: Value) -> bool {
+    receiver.kind == Kind.Iterator && !receiver.generator_iterator() && !receiver.async_generator() &&
+        !(receiver.text is "wrapped" | "protocol") && receiver.scope == method.scope
+}
+
 // Uniform handle for synchronous iteration across native containers,
 // generators, and custom Symbol.iterator / { next(), return() } objects.
 struct IterableSource {
@@ -93,49 +100,54 @@ struct IterableSource {
 
 fn Machine.invoke_iterator_method(mut vm: Machine, p: Program, input: Value, method: Value, line: u64) -> IterableSource needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let text = method.kind == Kind.Builtin && method.text == "String.prototype.iterator"
-    if !text && !method.array_callback() { fail vm.node_error(line, "", "Value is not iterable", "TypeError")? }
+    if !text && !method.host_callable() { fail vm.node_error(line, "", "Value is not iterable", "TypeError")? }
     if vm.depth >= vm.depth_limit(158) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 2
     defer { vm.depth -= 2 }
     let iter = vm.call(p, method, [], line, false, input)?
     if iter.async_generator() { fail vm.node_error(line, "", "Async generators require for await or next()")? }
-    if iter.generator_iterator() { return IterableSource { mode: 1, source: iter } }
-    if iter.kind == Kind.Iterator { return IterableSource { mode: 0, source: iter } }
+    // Cache next once. Look up return only at close, even for an iterator
+    // that did not have an own return when it was acquired.
     if !iter.object_like() {
         fail vm.node_error(line, "", "Result of the Symbol.iterator method is not an object", "TypeError")?
     }
     let next_fn = vm.read_member(p, iter, "next", line)?
-    if !next_fn.array_callback() {
-        fail vm.node_error(line, "", "Iterator next is not a function", "TypeError")?
-    }
     IterableSource { mode: 2, source: iter, next_fn }
 }
 
 fn Machine.open_iterable(mut vm: Machine, p: Program, input: Value, line: u64) -> Option<IterableSource> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if input.nullish() { return .None }
     if input.async_generator() { fail vm.node_error(line, "", "Async generators require for await or next()")? }
-    if input.generator_iterator() { return .Some(IterableSource { mode: 1, source: input.clone() }) }
-    if input.kind == Kind.Iterator { return .Some(IterableSource { mode: 0, source: input.clone() }) }
+    if input.kind == Kind.Iterator {
+        let method = vm.read_member(p, input, iterator_symbol().property_key(line)?, line)?
+        if method.nullish() { return .None }
+        return .Some(vm.invoke_iterator_method(p, input, method, line)?)
+    }
     if (input.kind is .Map | .Set) && !input.text.is_empty() {
-        fail Issue { line, message: "Weak collections are not iterable" }
+        fail vm.node_error(line, "", "Weak collections are not iterable")?
     }
     let iter_key = iterator_symbol().property_key(line)?
     if input.typed_array() {
         if input.byte_instance() {
             if vm.class_iterator(p, input, line)? is .Some(iter) {
+                if iter.protocol_iterator() {
+                    return .Some(IterableSource { mode: 2, source: vm.heap[iter.index].items[0].clone(), next_fn: vm.heap[iter.index].items[1].clone() })
+                }
                 return .Some(IterableSource { mode: if iter.generator_iterator() { 1 } else { 0 }, source: iter })
             }
         }
         return .Some(IterableSource { mode: 0, source: input.clone() })
     }
     if input.kind is .Map | .Set | .Array | .Params | .Headers || input.is_form_data() {
-        if vm.lookup_property(input.index, iter_key, line)?.is_some() {
+        if vm.changed_prototype(input, iter_key).is_some() || vm.lookup_property_for(input, iter_key, line)?.is_some() ||
+            (input.kind == Kind.Array && (!vm.heap[input.index].keys.is_empty() || vm.builtin_record("Array.prototype").is_some())) {
             let method = vm.read_member(p, input, iter_key, line)?
             if method.nullish() { return .None }
-            if !(method.kind == Kind.Builtin && method.text == "collection.iterator") {
+            if !(method.kind == Kind.Builtin && (method.text == "collection.iterator" || (input.kind == Kind.Array && method.text == "Array.prototype.values"))) {
                 return .Some(vm.invoke_iterator_method(p, input, method, line)?)
             }
         }
+        if input.kind is .Map | .Set { return .Some(IterableSource { source: vm.collection_iterator(input, line)? }) }
         return .Some(IterableSource { mode: 0, source: input.clone() })
     }
     if input.kind == Kind.String {
@@ -150,7 +162,7 @@ fn Machine.open_iterable(mut vm: Machine, p: Program, input: Value, line: u64) -
         }
         return .Some(IterableSource { mode: 0, source: input.clone() })
     }
-    if input.kind is .Object | .Function | .Class | .Proxy {
+    if input.kind is .Object | .Function | .Class | .Proxy | .Boolean | .Number | .BigInt | .Symbol {
         let method = vm.read_member(p, input, iter_key, line)?
         if method.nullish() {
             if vm.collection_storage(input) is .Some(data) {
@@ -167,19 +179,30 @@ fn Machine.open_iterable(mut vm: Machine, p: Program, input: Value, line: u64) -
     .None
 }
 
-fn Machine.step_iterable(mut vm: Machine, p: Program, mut iter: IterableSource, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.step_iterable(mut vm: Machine, p: Program, mut iter: IterableSource, line: u64, read_value: bool = true) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.tick(line)?
     if iter.mode == 1 {
-        let item = vm.resume_generator(p, iter.source, line)?
+        let item = vm.resume_generator(p, iter.source, line, read_value)?
         if item.done { return .None }
         return .Some(item.value)
     }
     if iter.mode == 2 {
+        if !iter.next_fn.host_callable() { fail vm.node_error(line, "", "Iterator next is not a function")? }
+        if iter.next_fn.kind == Kind.Builtin && iter.source.kind == Kind.Iterator {
+            if iter.next_fn.text == "iterator.next" && iter.source.native_next(iter.next_fn) {
+                return vm.live_item(p, iter.source, mut iter.cursor, line)?
+            }
+            if (iter.next_fn.text == "generator.next" && iter.source.text == "generator") || (iter.next_fn.text == "helper.next" && iter.source.iterator_helper()) {
+                let item = vm.resume_generator(p, iter.source, line, read_value)?
+                return if item.done { .None } else { .Some(item.value) }
+            }
+        }
         let step = vm.call(p, iter.next_fn, [], line, false, iter.source)?
         if !step.object_like() {
             fail vm.node_error(line, "", "Iterator result is not an object", "TypeError")?
         }
         if vm.read_member(p, step, "done", line)?.truth() { return .None }
+        if !read_value { return .Some(Value {}) }
         return .Some(vm.read_member(p, step, "value", line)?)
     }
     vm.live_item(p, iter.source, mut iter.cursor, line)?
@@ -196,7 +219,7 @@ fn Machine.close_iterable_after_throw(mut vm: Machine, p: Program, iter: Iterabl
         try {
             let ret = vm.read_member(p, iter.source, "return", line)?
             if ret.nullish() { return }
-            if ret.array_callback() {
+            if ret.host_callable() {
                 let _ = vm.call(p, ret, [], line, false, iter.source)?
             }
         } catch {
@@ -216,45 +239,42 @@ fn Machine.new_collection_with(mut vm: Machine, p: Program, name: str, args: Vec
         result.text = name.clone()
         vm.heap[result.index].weak = true
     }
-    if args.is_empty() || args[0].kind == Kind.Null || args[0].kind == Kind.Undefined { return result }
+    if !args.is_empty() && !args[0].nullish() {
+        vm.populate_collection(p, result, result, args[0], line)?
+    }
+    result
+}
+
+// Get the adder once, before opening the iterator. Only errors processing
+// a yielded item close the iterator, not errors stepping it.
+fn Machine.populate_collection(mut vm: Machine, p: Program, receiver: Value, data: Value, input: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.depth >= vm.depth_limit(158) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 2
     defer { vm.depth -= 2 }
-    let iter = vm.open_iterable(p, args[0], line)? ?? fail vm.node_error(line, "", "Value is not iterable", "TypeError")?
+    let map = data.kind == Kind.Map
+    let add = vm.read_member(p, receiver, if map { "set" } else { "add" }, line)?
+    if !add.host_callable() { fail vm.node_error(line, "", "Collection adder is not callable")? }
+    let intrinsic = add.kind == Kind.Builtin && data.text.is_empty() &&
+        add.text == (if map { "Map.prototype.set" } else { "Set.prototype.add" })
+    let iter = vm.open_iterable(p, input, line)? ?? fail vm.node_error(line, "", "Value is not iterable", "TypeError")?
     while true {
         let .Some(item) = vm.step_iterable(p, mut iter, line)? else { break }
-        if is_set {
-            if is_weak && !weak_target(item) {
-                vm.close_iterable_after_throw(p, iter, line)?
-                fail vm.node_error(line, "", "Invalid weak set value", "TypeError")?
+        try {
+            if map && !item.object_like() { fail vm.node_error(line, "", "Expected a Map entry object")? }
+            let key = if map { vm.read_member(p, item, "0", line)? } else { item }
+            let value = if map { vm.read_member(p, item, "1", line)? } else { Value {} }
+            if intrinsic { vm.collection_put(data, key, value, line)? }
+            else {
+                let values: Vec<Value> = if map { [key, value] } else { [key] }
+                let _ = vm.call(p, add, values, line, false, receiver)?
             }
-            try { vm.collection_put(result, item, Value {}, line)? } catch {
-                e => {
-                    if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
-                    fail e
-                },
-            }
-        } else {
-            if !item.object_like() {
-                vm.close_iterable_after_throw(p, iter, line)?
-                fail vm.node_error(line, "", "Expected a Map entry object", "TypeError")?
-            }
-            try {
-                let key = vm.read_member(p, item, "0", line)?
-                let value = vm.read_member(p, item, "1", line)?
-                if is_weak && !weak_target(key) {
-                    fail vm.node_error(line, "", "Invalid weak map key", "TypeError")?
-                }
-                vm.collection_put(result, key, value, line)?
-            } catch {
-                e => {
-                    if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
-                    fail e
-                },
-            }
+        } catch {
+            e => {
+                if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
+                fail e
+            },
         }
     }
-    result
 }
 
 fn Machine.new_collection(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
@@ -299,12 +319,19 @@ fn Machine.collection_next(mut vm: Machine, iterator: Value, line: u64) -> Optio
     let index = iterator.index
     if iterator.async_generator() { fail vm.node_error(line, "", "Async generators require for await or next()")? }
     if vm.heap[index].items.is_empty() { return .None }
-    if iterator.text == "generator" { fail Issue { line, message: "Use next() on a generator" } }
+    if iterator.closable_iterator() || iterator.text == "wrapped" { fail vm.node_error(line, "", "Expected a collection iterator")? }
+    if iterator.text == "matchAll" {
+        // Consumers without a Program must never interpret a matcher as
+        // collection storage or silently skip user-defined exec hooks.
+        if !vm.regexp_native_step(iterator, line)? { fail Issue { line, message: "Unsupported custom RegExp iterator in native collection" } }
+        return vm.regexp_native_next(iterator, line)?
+    }
     if iterator.text == "Intl.SegmentIterator" { return vm.segments_next(index, line)? }
     let target = vm.heap[index].items[0].clone()
     if target.kind == Kind.Proxy { fail Issue { line, message: "Unsupported iteration over a Proxy" } }
     let source = target.index
     let at = vm.heap[index].items[1].number.to_u64()
+    if target.typed_array() { vm.validate_view(target, line)? }
     let count = if target.typed_array() { vm.typed_length(target) } else { vm.heap[source].items.len() }
     if at >= count {
         // URLSearchParams, Headers, and FormData iterators stay attached after reporting done.
@@ -352,6 +379,7 @@ fn Machine.collection_get_or_insert_computed(mut vm: Machine, p: Program, base: 
 }
 
 fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if base.typed_array() { vm.validate_view(base, line)? }
     if base.text is "WeakSet" | "WeakMap" {
         let allowed = if base.text == "WeakMap" {
             name is "set" | "get" | "has" | "delete" | "getOrInsert"
@@ -364,7 +392,7 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
         }
     }
     if base.kind == Kind.Iterator {
-        if name != "next" || !args.is_empty() { fail Issue { line, message: "Unsupported iterator method or arguments for '$name'" } }
+        if name != "next" { fail Issue { line, message: "Unsupported iterator method or arguments for '$name'" } }
         let item = vm.collection_next(base, line)?
         let done = item.is_none()
         let rec = Record {}
@@ -374,7 +402,10 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
     }
     if (name == "values" || name == "keys" || name == "entries") && args.is_empty() {
         let iterator = vm.record(Kind.Iterator, Record { items: [base.clone(), number(0.0)] }, line)?
-        if base.kind is .Map | .Set { vm.map_cursors.push(iterator.index) }
+        if base.kind is .Map | .Set {
+            iterator.scope = if base.kind == Kind.Map { 1 } else { 2 }
+            vm.map_cursors.push(iterator.index)
+        }
         iterator.text = name.clone()
         return iterator
     }
@@ -384,7 +415,8 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
         vm.heap[base.index].keys.clear()
         vm.heap[base.index].fields = NameIndex {}
         // Live iterators must see later additions. Completed ones are detached.
-        for id in vm.map_cursors {
+        for cursor in 0..vm.map_cursors.len() {
+            let id = vm.map_cursors[cursor]
             if !vm.heap[id].items.is_empty() && vm.heap[id].items[0].index == base.index {
                 vm.heap[id].items[1] = number(0.0)
             }
@@ -413,16 +445,25 @@ fn Machine.collection_method(mut vm: Machine, base: Value, name: str, args: Vec<
             if vm.heap[base.index].items.is_empty() {
                 vm.heap[base.index].fields = NameIndex {}
             } else {
-                let _ = vm.heap[base.index].fields.tables[0].remove(deleted_token)
-                for i in slot..vm.heap[base.index].items.len() {
+                vm.heap[base.index].fields.remove(deleted_token)
+                // Positions in the hash table include a shared offset. After
+                // erasing a prefix entry, advance that offset to shift the
+                // suffix in one step. Re-index only the shorter side.
+                let size = vm.heap[base.index].items.len()
+                let prefix = slot < size - slot
+                if prefix { vm.heap[base.index].fields.tables[0].shift += 1 }
+                let first = if prefix { 0u64 } else { slot }
+                let end = if prefix { slot } else { size }
+                for i in first..end {
                     let member = if base.kind == Kind.Map { vm.heap[base.index].keys[i].clone() }
                         else { vm.heap[base.index].items[i].clone() }
-                    vm.heap[base.index].fields.tables[0].insert(collection_key_token(member), i)
+                    vm.heap[base.index].fields.insert(collection_key_token(member), i)
                 }
             }
         }
         // Removing a visited entry shifts the next unvisited one to the left.
-        for id in vm.map_cursors {
+        for cursor in 0..vm.map_cursors.len() {
+            let id = vm.map_cursors[cursor]
             if vm.heap[id].items.is_empty() || vm.heap[id].items[0].index != base.index { continue }
             if vm.heap[id].items[1].number > slot.to_f64() { vm.heap[id].items[1].number -= 1.0 }
         }
@@ -487,40 +528,12 @@ priv fn Machine.get_set_record(mut vm: Machine, p: Program, arg: Value, line: u6
 // and closing it follow the same rules as in any other consumer.
 priv fn Machine.set_record_iterator(mut vm: Machine, p: Program, rec: SetRecord, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let iter = vm.call(p, rec.keys_fn, [], line, false, rec.other)?
-    if iter.kind == Kind.Iterator && !iter.async_generator() { return iter }
     if !iter.object_like() { fail vm.node_error(line, "", "Set-like keys did not return an iterator")? }
     let next_fn = vm.read_member(p, iter, "next", line)?
     if !next_fn.callable() && !(next_fn.kind == Kind.Builtin && !host_object(next_fn.text)) {
         fail vm.node_error(line, "", "Set-like iterator next is not callable")?
     }
     vm.protocol_source(iter, next_fn, line)?
-}
-
-priv fn Machine.set_record_keys(mut vm: Machine, p: Program, rec: SetRecord, line: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let iter = vm.set_record_iterator(p, rec, line)?
-    let cursor = 0u64
-    let values: Vec<Value> = []
-    while true {
-        let .Some(value) = vm.iterator_item(p, iter, mut cursor, line)? else { break }
-        vm.charge(64, line)?
-        values.push(canonical_key(value))
-    }
-    values
-}
-
-// Whether every key of a set-like argument is (or is not) in this set. The
-// first exception decides, so the iterator must not advance beyond it.
-priv fn Machine.set_record_all(mut vm: Machine, p: Program, base: Value, rec: SetRecord, member: bool, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let iter = vm.set_record_iterator(p, rec, line)?
-    let cursor = 0u64
-    while true {
-        let .Some(value) = vm.iterator_item(p, iter, mut cursor, line)? else { break }
-        if vm.set_has_value(base, canonical_key(value), line)? != member {
-            if iter.closable_iterator() { vm.close_iterator(p, iter, line)? }
-            return false
-        }
-    }
-    true
 }
 
 priv fn Machine.set_has_value(mut vm: Machine, set: Value, key: Value, line: u64) -> bool fails { Issue } {
@@ -531,101 +544,52 @@ fn Machine.set_composition(mut vm: Machine, p: Program, base: Value, name: str, 
     let other_arg = if args.is_empty() { Value {} } else { args[0].clone() }
     let rec = vm.get_set_record(p, other_arg, line)?
     let this_size = vm.heap[base.index].items.len().to_f64()
-    let plain_other = rec.other.kind == Kind.Set && rec.other.text.is_empty() &&
-        rec.has_fn.kind == Kind.Builtin && rec.has_fn.text == "Set.prototype.has" &&
-        rec.keys_fn.kind == Kind.Builtin && rec.keys_fn.text == "Set.prototype.values"
-    if name == "union" {
-        let out = vm.new_collection("Set", [], line)?
-        let mine = vm.heap[base.index].items.clone()
-        for item in mine { vm.collection_put(out, item, Value {}, line)? }
-        let others = if plain_other { vm.heap[rec.other.index].items.clone() } else { vm.set_record_keys(p, rec, line)? }
-        for item in others { vm.collection_put(out, item, Value {}, line)? }
-        return out
+    if name == "isSubsetOf" && this_size > rec.size { return boolean(false) }
+    if name == "isSupersetOf" && this_size < rec.size { return boolean(false) }
+    let predicate = name is "isSubsetOf" | "isSupersetOf" | "isDisjointFrom"
+    let out = if predicate { Value {} } else { vm.new_collection("Set", [], line)? }
+    let visit_this = name == "isSubsetOf" ||
+        (this_size <= rec.size && (name is "intersection" | "difference" | "isDisjointFrom"))
+    // Union and symmetricDifference obtain the keys iterator before copying
+    // the receiver. Difference takes its snapshot before calling keys or has.
+    let iter = if name is "union" | "symmetricDifference" { vm.set_record_iterator(p, rec, line)? } else { Value {} }
+    if name is "difference" | "union" | "symmetricDifference" {
+        for item in vm.heap[base.index].items.clone() { vm.collection_put(out, item, Value {}, line)? }
     }
-    if name == "intersection" {
-        let out = vm.new_collection("Set", [], line)?
-        if this_size <= rec.size {
-            let mine = vm.heap[base.index].items.clone()
-            for item in mine {
-                let present = if plain_other { vm.set_has_value(rec.other, item, line)? }
-                    else { vm.call(p, rec.has_fn, [item.clone()], line, false, rec.other)?.truth() }
-                if present && vm.set_has_value(base, item, line)? {
-                    vm.collection_put(out, item, Value {}, line)?
+    if visit_this {
+        // Deletions and appends during has() affect the live cursor. Only
+        // difference iterates its copy, removing matching entries as it goes.
+        let source = if name == "difference" { out.clone() } else { base.clone() }
+        let cursor = vm.collection_method(source, "values", [], line)?
+        defer { vm.heap[cursor.index].items.clear() }
+        while true {
+            let .Some(item) = vm.collection_next(cursor, line)? else { break }
+            let present = vm.call(p, rec.has_fn, [item.clone()], line, false, rec.other)?.truth()
+            if predicate {
+                if present != (name == "isSubsetOf") { return boolean(false) }
+            } else if present {
+                if name == "difference" { let _ = vm.collection_method(out, "delete", [item], line)? }
+                else { vm.collection_put(out, item, Value {}, line)? }
+            }
+        }
+    } else {
+        if iter.kind == Kind.Undefined { iter = vm.set_record_iterator(p, rec, line)? }
+        let cursor = 0u64
+        while true {
+            let .Some(item) = vm.iterator_item(p, iter, mut cursor, line)? else { break }
+            if predicate {
+                if vm.set_has_value(base, item, line)? != (name == "isSupersetOf") {
+                    vm.close_iterator(p, iter, line)?
+                    return boolean(false)
                 }
-            }
-        } else {
-            let others = if plain_other { vm.heap[rec.other.index].items.clone() } else { vm.set_record_keys(p, rec, line)? }
-            for item in others {
-                if vm.set_has_value(base, item, line)? { vm.collection_put(out, item, Value {}, line)? }
-            }
-        }
-        return out
-    }
-    if name == "difference" {
-        let out = vm.new_collection("Set", [], line)?
-        let mine = vm.heap[base.index].items.clone()
-        for item in mine { vm.collection_put(out, item, Value {}, line)? }
-        if this_size <= rec.size {
-            for item in mine {
-                let present = if plain_other { vm.set_has_value(rec.other, item, line)? }
-                    else { vm.call(p, rec.has_fn, [item.clone()], line, false, rec.other)?.truth() }
-                if present { let _ = vm.collection_method(out, "delete", [item.clone()], line)? }
-            }
-        } else {
-            let others = if plain_other { vm.heap[rec.other.index].items.clone() } else { vm.set_record_keys(p, rec, line)? }
-            for item in others { let _ = vm.collection_method(out, "delete", [item.clone()], line)? }
-        }
-        return out
-    }
-    if name == "symmetricDifference" {
-        let out = vm.new_collection("Set", [], line)?
-        let mine = vm.heap[base.index].items.clone()
-        for item in mine { vm.collection_put(out, item, Value {}, line)? }
-        let others = if plain_other { vm.heap[rec.other.index].items.clone() } else { vm.set_record_keys(p, rec, line)? }
-        let seen = vm.new_collection("Set", [], line)?
-        for item in others {
-            if vm.set_has_value(seen, item, line)? { continue }
-            vm.collection_put(seen, item, Value {}, line)?
-            if vm.set_has_value(base, item, line)? { let _ = vm.collection_method(out, "delete", [item.clone()], line)? }
-            else { vm.collection_put(out, item, Value {}, line)? }
-        }
-        return out
-    }
-    if name == "isSubsetOf" {
-        if this_size > rec.size { return boolean(false) }
-        let mine = vm.heap[base.index].items.clone()
-        for item in mine {
-            let present = if plain_other { vm.set_has_value(rec.other, item, line)? }
-                else { vm.call(p, rec.has_fn, [item.clone()], line, false, rec.other)?.truth() }
-            if !present { return boolean(false) }
-        }
-        return boolean(true)
-    }
-    if name == "isSupersetOf" {
-        if this_size < rec.size { return boolean(false) }
-        if !plain_other { return boolean(vm.set_record_all(p, base, rec, true, line)?) }
-        for item in vm.heap[rec.other.index].items.clone() {
-            if !vm.set_has_value(base, item, line)? { return boolean(false) }
-        }
-        return boolean(true)
-    }
-    if name == "isDisjointFrom" {
-        if this_size <= rec.size {
-            let mine = vm.heap[base.index].items.clone()
-            for item in mine {
-                let present = if plain_other { vm.set_has_value(rec.other, item, line)? }
-                    else { vm.call(p, rec.has_fn, [item.clone()], line, false, rec.other)?.truth() }
-                if present { return boolean(false) }
-            }
-        } else {
-            if !plain_other { return boolean(vm.set_record_all(p, base, rec, false, line)?) }
-            for item in vm.heap[rec.other.index].items.clone() {
-                if vm.set_has_value(base, item, line)? { return boolean(false) }
+            } else if name == "difference" || (name == "symmetricDifference" && vm.set_has_value(base, item, line)?) {
+                let _ = vm.collection_method(out, "delete", [item], line)?
+            } else if name != "intersection" || vm.set_has_value(base, item, line)? {
+                vm.collection_put(out, item, Value {}, line)?
             }
         }
-        return boolean(true)
     }
-    fail Issue { line, message: "Unsupported Set method '$name'" }
+    if predicate { boolean(true) } else { out }
 }
 
 // Live-mutation semantics follow ECMA-262 Map/Set.prototype.forEach by
@@ -856,4 +820,56 @@ test "Map delete does not re-charge remaining keys" {
     assert vm.collection_method(map, "get", [string("key-1-padding-bytes")], 3)?.number == 1.0
     assert vm.collection_method(map, "get", [string("key-199-padding-bytes")], 4)?.number == 199.0
     assert !vm.collection_method(map, "has", [string("key-0-padding-bytes")], 5)?.truth()
+}
+
+// GroupBy shares iterator semantics between Object and Map. Groups are
+// private until the input is exhausted. A Map keeps the original keys.
+fn Machine.group_by(mut vm: Machine, p: Program, args: Vec<Value>, as_map: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(152) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 8
+    defer { vm.depth -= 8 }
+    let input = offline_arg(args, 0)
+    let callback = offline_arg(args, 1)
+    if input.nullish() { fail vm.node_error(line, "", "Cannot group null or undefined")? }
+    if !callback.host_callable() { fail vm.node_error(line, "", "Group callback must be callable")? }
+    let iter = vm.open_iterable(p, input, line)? ?? fail vm.node_error(line, "", "Value is not iterable")?
+    let groups = if as_map { vm.record(Kind.Map, Record {}, line)? } else { vm.dictionary(Record { ordinary: true }, line)? }
+    let i = 0u64
+    while true {
+        let .Some(value) = vm.step_iterable(p, mut iter, line)? else { break }
+        try {
+            let raw = vm.call(p, callback, [value.clone(), number(i.to_f64())], line)?
+            let list = if as_map {
+                let key = canonical_key(raw)
+                let token = vm.collection_key(key, line)?
+                if vm.heap[groups.index].fields.lookup(token) is .Some(at) {
+                    vm.heap[groups.index].items[at].index
+                } else {
+                    let array = vm.data_array(0, line)?
+                    vm.collection_put(groups, key, array, line)?
+                    array.index
+                }
+            } else {
+                let key = vm.to_property_key(p, raw, line)?
+                if vm.heap[groups.index].property(key) is .Some(at) {
+                    vm.heap[groups.index].properties[at].value.index
+                } else {
+                    let array = vm.data_array(0, line)?
+                    vm.charge(96 + 2 * key.len(), line)?
+                    let index = array.index
+                    vm.heap[groups.index].append_field(key, move array)
+                    index
+                }
+            }
+            vm.charge(64 + value.text.len(), line)?
+            vm.heap[list].items.push(value)
+        } catch {
+            e => {
+                if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
+                fail e
+            },
+        }
+        i += 1
+    }
+    groups
 }

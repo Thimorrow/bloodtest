@@ -114,6 +114,22 @@ class BuiltinClasses(unittest.TestCase):
              "constructor,name,message,toString\nconstructor,name,message\n" +
              "length,name,prototype\n"*3 + "length,name\nlength,name,prototype true true\n")
 
+    def test_error_prototype_descriptors_and_global_deletion(self):
+        self.compare("""
+            const p = Error.prototype;
+            for (const key of ["constructor", "name", "message", "toString"]) {
+                const d = Object.getOwnPropertyDescriptor(p, key);
+                console.log(d.value === p[key], d.writable, d.enumerable, d.configurable);
+            }
+            console.log(delete p.name, Object.hasOwn(p, "name"), p.name);
+            for (const key of ["encodeURI", "Symbol", "Error"]) {
+                const original = globalThis[key];
+                globalThis[key] = 123;
+                console.log(globalThis[key], delete globalThis[key], Object.hasOwn(globalThis, key));
+                globalThis[key] = original;
+            }
+        """, "true true false true\n" * 4 + "true false undefined\n" + "123 true false\n" * 3)
+
     def test_error_allowlist_and_ownership(self):
         self.compare("""
             const err=new TypeError("bad");

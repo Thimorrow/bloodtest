@@ -1,9 +1,21 @@
 namespace bloodjs
 
 struct Token {
+    start: u64 = 0, end: u64 = 0,
     kind: str, text: str, line: u64, flags: RegexFlags = RegexFlags {}, template_op: bool = false,
     // An escaped spelling never acts as a keyword.
     escaped: bool = false,
+    legacy_number: bool = false,
+    // A string may span lines without introducing a line break after it.
+    multiline_end: u64 = 0,
+    // First legacy escape in this string, or in the whole source on EOF.
+    legacy_escape_line: u64 = 0,
+    // Only the EOF token records this, since module detection can occur after lexing.
+    html_comment_line: u64 = 0,
+}
+
+fn Token.end_line(t: Token) -> u64 {
+    if t.multiline_end != 0 { t.multiline_end } else { t.line }
 }
 
 // Eval reads an already encoded JS string. Files contain raw UTF-8.
@@ -11,7 +23,7 @@ struct Token {
 @derive(Copy)
 enum LexMode { Static, JavaScript, TypeScript, Eval }
 
-struct LexCursor { mode: LexMode = .Static, at: u64 = 0, line: u64 = 1, jsx: bool = false, pragmas: JsxPragmas = JsxPragmas {} }
+struct LexCursor { mode: LexMode = .Static, at: u64 = 0, line: u64 = 1, jsx: bool = false, legacy_escape_line: u64 = 0, html_comment_line: u64 = 0, pragmas: JsxPragmas = JsxPragmas {} }
 
 priv fn lex_byte(s: str, at: u64) -> u8 {
     if at < s.len() { s.byte(at) } else { 0 }
@@ -78,6 +90,8 @@ fn LexCursor.newline(mut pos: LexCursor, s: str) -> bool {
 }
 
 fn LexCursor.skip_trivia(mut pos: LexCursor, s: str) fails { Issue } {
+    let first = pos.at == 0
+    let previous_line = pos.line
     while pos.at < s.len() {
         let b = s.byte(pos.at)
         if pos.newline(s) { continue }
@@ -87,11 +101,18 @@ fn LexCursor.skip_trivia(mut pos: LexCursor, s: str) fails { Issue } {
             let ch = std.text.decode_char(s, pos.at)
             if ch.c != 0xfeff && (!std.text.is_whitespace(ch.c) || ch.c == 0x85) { break }
             pos.at += ch.len
-        } else if s.matches_at(pos.at, "//") {
+        } else if !pos.jsx && (pos.mode is .JavaScript | .Eval) &&
+            (s.matches_at(pos.at, "<!--") || ((first || pos.line != previous_line) && s.matches_at(pos.at, "-->"))) {
+            // Annex B permits the closing form only before the first token
+            // on a line. A block comment can itself contain that line break.
+            if pos.html_comment_line == 0 { pos.html_comment_line = pos.line }
+            while pos.at < s.len() && !pos.newline(s) { pos.at += 1 }
+        } else if s.matches_at(pos.at, "//") || (pos.at == 0 && s.matches_at(0, "#!")) {
+            let hashbang = b == '#'
             pos.at += 2
             let start = pos.at
             while pos.at < s.len() && !pos.newline(s) { pos.at += 1 }
-            if pos.jsx { pos.pragma(s[start..pos.at].clone()) }
+            if pos.jsx && !hashbang { pos.pragma(s[start..pos.at].clone()) }
         } else if s.matches_at(pos.at, "/*") {
             let line = pos.line
             pos.at += 2
@@ -123,11 +144,36 @@ fn bigint_literal(name: str) -> bool {
     name.len() > 1 && std.text.is_ascii_digit(name.byte(0)) && name.ends_with("n")
 }
 
-// Convert a radix literal to decimal once, before the interpreter and
-// emitters parse it. Never silently wrap literals too wide for this path.
+// Keep the fast machine-word path for ordinary literals. For wider
+// Numbers, convert the exact magnitude once so parse_f64 rounds only once.
+priv fn radix_text(raw: str, radix: u64, word_only: bool, line: u64) -> str fails { Issue } {
+    let value = 0u64
+    for i in 0..raw.len() {
+        if raw.byte(i) == '_' { continue }
+        let .Some(d) = std.enc.hex_nibble(raw.byte(i)) else {
+            fail Issue { line, message: "Invalid radix literal", syntax: true }
+        }
+        if value > (std.u64.MAX - d.to_u64()) / radix {
+            if word_only { fail Issue { line, message: "Radix literal exceeds 64 bits" } }
+            let digits = raw.replace("_", "")
+            let first = 0u64
+            while digits.byte(first) == '0' { first += 1 }
+            // Even the smallest magnitude with this many significant digits
+            // overflows binary64. Bound the work before parsing the integer.
+            let width = if radix == 16 { 4u64 } else if radix == 8 { 3u64 } else { 1u64 }
+            if (digits.len() - first - 1) * width >= 1024 { return "1e309" }
+            let integer = std.bigint.BigInt.parse_radix(digits[first..].clone(), radix.to_u32()) ??
+                fail Issue { line, message: "Invalid radix literal", syntax: true }
+            return integer.to_str()
+        }
+        value = value * radix + d.to_u64()
+    }
+    "$value"
+}
+
 priv fn LexCursor.radix_number(mut pos: LexCursor, s: str, radix: u64) -> str fails { Issue } {
     pos.at += 2
-    let value = 0u64
+    let start = pos.at
     let digit = false
     while pos.at < s.len() {
         let b = s.byte(pos.at)
@@ -138,32 +184,47 @@ priv fn LexCursor.radix_number(mut pos: LexCursor, s: str, radix: u64) -> str fa
         }
         let .Some(d) = std.enc.hex_nibble(b) else { break }
         if d.to_u64() >= radix { fail Issue { line: pos.line, message: "Invalid digit in numeric literal", syntax: true } }
-        if value > (std.u64.MAX - d.to_u64()) / radix { fail Issue { line: pos.line, message: "Radix literal exceeds 64 bits" } }
-        value = value * radix + d.to_u64()
         digit = true
         pos.at += 1
     }
-    if !digit || (lex_id_start(lex_byte(s, pos.at)) && lex_byte(s, pos.at) != 'n') {
-        fail Issue { line: pos.line, message: "Invalid radix literal", syntax: true }
+    if !digit { fail Issue { line: pos.line, message: "Invalid radix literal", syntax: true } }
+    // A wide BigInt cannot go through binary64. Preserve its validated
+    // spelling and defer the exact conversion to the VM's metered path.
+    if lex_byte(s, pos.at) == 'n' && !(pos.mode is .Static) {
+        let width = if radix == 16 { 4u64 } else if radix == 8 { 3u64 } else { 1u64 }
+        if (pos.at - start) * width > 64 { return s[start - 2..pos.at].clone().replace("_", "") }
     }
-    "$value"
+    radix_text(s[start..pos.at], radix, pos.mode is .Static, pos.line)?
 }
 
-priv fn LexCursor.number(mut pos: LexCursor, s: str) -> str fails { Issue } {
+priv fn LexCursor.number(mut pos: LexCursor, s: str, legacy: bool) -> str fails { Issue } {
     let start = pos.at
     if s.byte(pos.at) == '0' {
         let prefix = lex_byte(s, pos.at + 1)
         if prefix == 'x' || prefix == 'X' { return pos.radix_number(s, 16)? }
         if prefix == 'b' || prefix == 'B' { return pos.radix_number(s, 2)? }
         if prefix == 'o' || prefix == 'O' { return pos.radix_number(s, 8)? }
-        if prefix == '_' || std.text.is_ascii_digit(prefix) {
-            fail Issue { line: pos.line, message: "Unsupported leading zero in number" }
-        }
+        if prefix == '_' { fail Issue { line: pos.line, message: "Invalid numeric separator", syntax: true } }
     }
-    pos.digits(s)?
-    if lex_byte(s, pos.at) == 'n' {
-        // Keep all decimal digits intact without a round trip through f64.
-        return s[start..pos.at].clone().replace("_", "")
+    if legacy {
+        // Only a digit 8 or 9 makes the whole run decimal. A dot after
+        // legacy octal belongs to member access, as in 010.toString().
+        let octal = true
+        while std.text.is_ascii_digit(lex_byte(s, pos.at)) {
+            if s.byte(pos.at) >= '8' { octal = false }
+            pos.at += 1
+        }
+        if octal {
+            if lex_byte(s, pos.at) == '.' && std.text.is_ascii_digit(lex_byte(s, pos.at + 1)) {
+                fail Issue { line: pos.line, message: "Invalid octal fraction", syntax: true }
+            }
+            return radix_text(s[start..pos.at], 8, false, pos.line)?
+        }
+    } else {
+        pos.digits(s)?
+        if lex_byte(s, pos.at) == 'n' {
+            return s[start..pos.at].clone().replace("_", "")
+        }
     }
     if lex_byte(s, pos.at) == '.' {
         pos.at += 1
@@ -180,7 +241,11 @@ priv fn LexCursor.number(mut pos: LexCursor, s: str) -> str fails { Issue } {
         pos.digits(s)?
     }
     if lex_id_start(lex_byte(s, pos.at)) {
-        fail Issue { line: pos.line, message: "Invalid or unsupported numeric literal" }
+        fail Issue { line: pos.line, message: "Invalid numeric literal", syntax: true }
+    }
+    // Emit ordinary decimal syntax even when the target is strict JS.
+    if legacy {
+        while s.byte(start) == '0' { start += 1 }
     }
     let token = s[start..pos.at].clone()
     if token.contains("_") { token.replace("_", "") } else { token }
@@ -233,7 +298,7 @@ fn js_character(s: str, at: u64) -> (u32, u64) {
     (value, ch.len)
 }
 
-priv fn append_unit(mut out: str, c: u32) {
+fn append_unit(mut out: str, c: u32) {
     if c >= 0xd800 && c <= 0xdfff {
         out.push(UNIT_PREFIX)
         out.push_scalar(c + 0x800)
@@ -381,40 +446,33 @@ fn Machine.unit_method(mut vm: Machine, s: str, name: str, args: Vec<Value>, lin
     Value {}
 }
 
-fn Machine.escape_json_units(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
-    vm.spend_steps(text.len(), line)?
-    vm.charge(text.len(), line)?
-    let out = ""
-    let i = 0u64
-    let start = 0u64
-    while i < text.len() {
-        let (c, width) = js_character(text, i)
-        if c >= 0xd800 && c <= 0xdfff {
-            out.push(text[start..i])
-            out.push("\\u")
-            for j in 0..4 {
-                let k = ((c >> (12 - 4 * j).to_u32()) & 15).to_u64()
-                out.push("0123456789abcdef"[k..k + 1])
-            }
-            start = i + width
-        }
-        i += width
-    }
-    out.push(text[start..text.len()])
-    string(out)
-}
-
 // Leave the closing quote or interpolation marker for the caller. Quoted
 // strings and untagged templates share the same cooked escape sequences.
-priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, tagged: bool = false) -> (str, bool) fails { Issue } {
+// Annex B allows three octal digits only when the first is 0..3.
+// A leading 8 or 9 is an identity escape and consumes no further digits.
+priv fn LexCursor.numeric_escape(mut pos: LexCursor, s: str, first: u32) -> u32 {
+    if first >= '8' { return first }
+    let value = first - '0'
+    let end = pos.at + if first <= '3' { 2u64 } else { 1u64 }
+    while pos.at < end {
+        let digit = lex_byte(s, pos.at)
+        if digit < '0' || digit > '7' { break }
+        value = value * 8 + (digit - '0').to_u32()
+        pos.at += 1
+    }
+    value
+}
+
+priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, tagged: bool = false) -> (str, bool, u64) fails { Issue } {
     let text = ""
     let invalid = false
+    let legacy = 0u64
     let start = pos.at
     while pos.at < s.len() {
         let b = s.byte(pos.at)
         if b == quote || (quote == '`' && b == '$' && lex_byte(s, pos.at + 1) == '{') {
             literal_segment(mut text, s[start..pos.at], pos.mode)
-            if !text.contains(UNIT_PREFIX) { return (text, invalid) }
+            if !text.contains(UNIT_PREFIX) { return (text, invalid, legacy) }
             let cooked = join_units(text)
             // The static config reader passes paths directly to UTF-8 APIs.
             // Its grammar cannot carry JS-only code units across that boundary.
@@ -425,9 +483,9 @@ priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, 
                     if c >= 0xd800 && c <= 0xdfff { fail Issue { line, message: "Unsupported unpaired surrogate in config" } }
                     i += width
                 }
-                return (console_text(cooked), invalid)
+                return (console_text(cooked), invalid, legacy)
             }
-            return (cooked, invalid)
+            return (cooked, invalid, legacy)
         }
         if b == '\r' || b == '\n' {
             if quote != '`' { break }
@@ -461,7 +519,11 @@ priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, 
                     'u' => pos.unicode_escape(s)?,
                     // Sloppy strings permit octal escapes, templates never do.
                     c if c >= '0' && c <= '9' && quote == '`' => fail Issue { line: pos.line, message: "Invalid numeric escape in template", syntax: true },
-                    c if c >= '0' && c <= '9' => fail Issue { line: pos.line, message: "Unsupported numeric escape" },
+                    c if c >= '0' && c <= '9' => {
+                        if pos.mode is .Static { fail Issue { line: pos.line, message: "Unsupported numeric escape" } }
+                        if legacy == 0 { legacy = pos.line }
+                        pos.numeric_escape(s, c)
+                    },
                     c => c,
                 }
             } catch {
@@ -507,6 +569,32 @@ priv fn export_default(tokens: Vec<Token>) -> bool {
     n == 2 || tokens[n - 3].kind != "op" || (tokens[n - 3].text != "." && tokens[n - 3].text != "?.")
 }
 
+// Walk back to the enclosing parenthesis, skipping nested pairs.
+priv fn enclosing_paren(tokens: Vec<Token>, end: u64) -> u64 {
+    let i = end
+    let depth = 0u64
+    while i > 0 {
+        i -= 1
+        if tokens[i].kind != "op" { continue }
+        if tokens[i].text == ";" && depth == 0 { break }
+        if tokens[i].text == ")" { depth += 1 }
+        if tokens[i].text != "(" { continue }
+        if depth == 0 { return i }
+        depth -= 1
+    }
+    0
+}
+
+// "of" outside a for header is an operand, as in return of / 2.
+priv fn for_of_separator(tokens: Vec<Token>) -> bool {
+    if tokens.len() < 4 { return false }
+    let target = tokens[tokens.len() - 2]
+    if target.kind != "id" && !(target.kind == "op" && (target.text is "]" | "}" | ")")) { return false }
+    let i = enclosing_paren(tokens, tokens.len() - 1)
+    if i > 0 && tokens[i - 1].text == "await" { i -= 1 }
+    i > 0 && tokens[i - 1].kind == "id" && tokens[i - 1].text == "for"
+}
+
 // A slash after an operand is division. Only accept literals where a new
 // expression starts. An ambiguous slash will be rejected by the parser.
 priv fn pattern_position(tokens: Vec<Token>) -> bool {
@@ -519,8 +607,9 @@ priv fn pattern_position(tokens: Vec<Token>) -> bool {
             let before = tokens[tokens.len() - 2]
             if before.kind == "op" && (before.text is "." | "?.") { return false }
         }
+        if prev.text == "of" { return for_of_separator(tokens) }
         return prev.text is "return" | "throw" | "typeof" | "void" | "await" | "else" |
-            "do" | "case" | "yield" | "delete" | "in" | "instanceof" | "of" | "debugger"
+            "do" | "new" | "case" | "yield" | "delete" | "in" | "instanceof" | "debugger"
     }
     if prev.kind != "op" { return false }
     // A regex can start the next statement after a control header or block without ';'.
@@ -554,7 +643,7 @@ priv fn LexCursor.pattern(mut pos: LexCursor, s: str) -> str fails { Issue } {
             return raw
         }
     }
-    fail Issue { line: pos.line, message: "Unterminated regular expression" }
+    fail Issue { line: pos.line, message: "Unterminated regular expression", syntax: true }
 }
 
 // A closing parenthesis or brace can also end a control header or a
@@ -576,6 +665,27 @@ priv fn after_statement(tokens: Vec<Token>, close: str) -> bool {
         if i == 0 { return open == "{" }
         let before = tokens[i - 1]
         if open == "{" {
+            // A declaration ends a statement, while a class expression
+            // can still be divided or used as a template tag.
+            let head = i
+            if head >= 2 && tokens[head - 1].kind == "id" && tokens[head - 2].text == "extends" { head -= 2 }
+            if head > 0 && tokens[head - 1].kind == "id" && tokens[head - 1].text != "class" { head -= 1 }
+            if head > 0 && tokens[head - 1].kind == "id" && tokens[head - 1].text == "class" {
+                return head == 1 || (tokens[head - 2].kind == "op" && (tokens[head - 2].text is ";" | "{" | "}")) ||
+                    (tokens[head - 2].kind == "id" && (tokens[head - 2].text is "export" | "default"))
+            }
+            // In an expression a function body ends an operand. Keep
+            // declaration boundaries (including export default) intact.
+            if before.kind == "op" && before.text == ")" {
+                let j = enclosing_paren(tokens, i - 1)
+                if j > 0 && tokens[j - 1].kind == "id" && tokens[j - 1].text != "function" { j -= 1 }
+                if j > 0 && tokens[j - 1].kind == "op" && tokens[j - 1].text == "*" { j -= 1 }
+                if j > 1 && tokens[j - 1].kind == "id" && tokens[j - 1].text == "function" {
+                    let prefix = tokens[j - 2]
+                    if prefix.kind == "op" && (prefix.text is "(" | "=" | "," | "[" | ":" | "/" | "?" | "=>") { return false }
+                    if prefix.kind == "id" && (prefix.text is "return" | "throw") && prefix.line == tokens[j - 1].line { return false }
+                }
+            }
             // A function's return annotation may intervene between ')' and '{'.
             while i >= 2 && tokens[i - 1].text == "]" && tokens[i - 2].text == "[" { i -= 2 }
             if i >= 3 && tokens[i - 1].kind == "id" && tokens[i - 2].text == ":" && tokens[i - 3].text == ")" { return true }
@@ -597,7 +707,8 @@ priv fn template_tag(tokens: Vec<Token>) -> bool {
     if prev.escaped { return true }
     if prev.kind == "id" {
         if i > 0 && tokens[i - 1].kind == "op" && (tokens[i - 1].text == "." || tokens[i - 1].text == "?.") { return true }
-        for word in ["return", "throw", "typeof", "void", "await", "else", "do", "case", "yield", "delete", "in", "instanceof", "debugger"] {
+        if prev.text == "of" && for_of_separator(tokens) { return false }
+        for word in ["return", "throw", "typeof", "void", "await", "else", "do", "case", "yield", "delete", "in", "instanceof", "debugger", "new", "extends"] {
             if prev.text == word { return false }
         }
         return true
@@ -648,9 +759,7 @@ priv fn LexCursor.template(mut pos: LexCursor, source: str, mut tokens: Vec<Toke
     let line = pos.line
     let generic = pos.mode is .TypeScript && typed_tag(tokens)
     let tagged = generic || template_tag(tokens)
-    // Let the parser distinguish a grouped function from a call ending in ')'.
-    if tagged && (pos.mode is .Static || (!generic && tokens[tokens.len() - 1].kind != "id" &&
-        tokens[tokens.len() - 1].text != ")")) {
+    if tagged && pos.mode is .Static {
         fail Issue { line, message: "Tagged templates require a named tag" }
     }
     if depth >= 96 { fail Issue { line, message: "Template nesting limit reached" } }
@@ -660,12 +769,12 @@ priv fn LexCursor.template(mut pos: LexCursor, source: str, mut tokens: Vec<Toke
     while true {
         let start = pos.line
         let begin = pos.at
-        let (text, invalid) = pos.string_part(source, '`', line, tagged)?
+        let (text, invalid, _) = pos.string_part(source, '`', line, tagged)?
         if tagged {
             let last = source.byte(pos.at) == '`'
             let raw = source[begin..pos.at].clone().replace("\r\n", "\n").replace("\r", "\n")
             tokens.push(Token { kind: if last { "tag_end" } else { "tag_part" }, text, line: start })
-            tokens.push(Token { kind: if invalid { "raw_invalid" } else { "raw" }, text: raw, line: start })
+            tokens.push(Token { kind: if invalid { "raw_invalid" } else { "raw" }, text: raw, line: start, multiline_end: pos.line })
             if last { pos.at += 1; return }
             tokens.push(Token { kind: "op", text: "(", line: pos.line })
             pos.at += 2
@@ -705,15 +814,21 @@ fn LexCursor.token(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, dept
         let text = pos.pattern(source)?
         let start = pos.at
         while lex_id_start(lex_byte(source, pos.at)) || std.text.is_ascii_digit(lex_byte(source, pos.at)) { pos.at += 1 }
-        let flags = regex_flags(source[start..pos.at], line)?
+        if source.matches_at(pos.at, "\\u") || (lex_byte(source, pos.at) >= 128 && lex_id_scalar(js_character(source, pos.at).0, false)) {
+            fail Issue { line, syntax: true, message: "Invalid regular expression flags" }
+        }
+        let raw_flags = source[start..pos.at]
+        let flags = regex_flags(raw_flags, line)?
         tokens.push(Token { kind: "pattern", text, line, flags })
         return
     }
     if b == '\'' || b == '"' {
         pos.at += 1
-        let text = pos.string_part(source, b, line)?.0
+        let (text, _, legacy_escape_line) = pos.string_part(source, b, line)?
+        if pos.legacy_escape_line == 0 { pos.legacy_escape_line = legacy_escape_line }
         pos.at += 1
-        tokens.push(Token { kind: "str", text, line })
+        let escaped = source[start..pos.at].contains("\\")
+        tokens.push(Token { kind: "str", text, line, escaped, legacy_escape_line, multiline_end: pos.line })
         return
     }
     if pos.mode is .Eval && source.matches_at(start, UNIT_PREFIX) {
@@ -729,19 +844,25 @@ fn LexCursor.token(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, dept
     }
     let kind = if private_name { fail Issue { line, message: "Expected a private identifier after '#'", syntax: true } }
     else if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(lex_byte(source, start + 1))) {
-        let text = pos.number(source)?
-        if lex_byte(source, pos.at) == 'n' {
+        let legacy = b == '0' && std.text.is_ascii_digit(lex_byte(source, start + 1))
+        if legacy && (pos.mode is .Static | .TypeScript) {
+            fail Issue { line, message: "Unexpected leading zero in number", syntax: true }
+        }
+        let text = pos.number(source, legacy)?
+        let bigint = lex_byte(source, pos.at) == 'n'
+        if bigint {
+            if legacy || pos.mode is .Static { fail Issue { line, message: "Invalid BigInt suffix", syntax: true } }
             pos.at += 1
-            let next = lex_byte(source, pos.at)
-            if pos.mode is .Static || lex_id_start(next) || std.text.is_ascii_digit(next) ||
-                (next >= 128 && lex_id_scalar(std.text.decode_char(source, pos.at).c, true)) {
-                fail Issue { line, message: "Invalid BigInt suffix" }
-            }
-            tokens.push(Token { kind: "bigint", text, line })
-        } else { tokens.push(Token { kind: "num", text, line }) }
+        }
+        let next = lex_byte(source, pos.at)
+        if lex_id_start(next) || next == '\\' || std.text.is_ascii_digit(next) ||
+            (next >= 128 && lex_id_scalar(std.text.decode_char(source, pos.at).c, true)) {
+            fail Issue { line, message: "Invalid numeric literal suffix", syntax: true }
+        }
+        tokens.push(Token { kind: if bigint { "bigint" } else { "num" }, text, line, legacy_number: legacy })
         return
     } else {
-        let width = lex_operator(source, start)
+        let width = if b == '@' && (pos.mode is .JavaScript | .Eval) { 1u64 } else { lex_operator(source, start) }
         if width == 0 {
             let ch = std.text.from_scalar(std.text.decode_char(source, start).c)
             fail Issue { line, message: "Unsupported character '$ch'" }
@@ -781,7 +902,15 @@ fn LexCursor.scan(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, depth
                 }
             }
         }
+        // Template and JSX expansions can emit several synthetic tokens.
+        // Nested expressions record their own boundaries during recursive scans.
+        let first_token = tokens.len()
+        let start = pos.at
         pos.token(source, mut tokens, depth)?
+        if tokens.len() > first_token {
+            tokens[first_token].start = start
+            tokens[tokens.len() - 1].end = pos.at
+        }
     }
     if depth > 0 { fail Issue { line: opening, message: "Unterminated $place" } }
 }
@@ -790,7 +919,7 @@ fn tokenize(source: str, mode: LexMode = .Static) -> Vec<Token> fails { Issue } 
     let tokens: Vec<Token> = []
     let pos = LexCursor { mode }
     pos.scan(source, mut tokens, 0)?
-    tokens.push(Token { kind: "eof", text: "", line: pos.line })
+    tokens.push(Token { kind: "eof", text: "", line: pos.line, legacy_escape_line: pos.legacy_escape_line, html_comment_line: pos.html_comment_line })
     tokens
 }
 
@@ -911,4 +1040,23 @@ test "lexer owns long token text after temporary source is released" {
     let tokens = tokenize("$name = '$word\\n$word'")?
     assert tokens[0].text == name
     assert tokens[2].text == "$word\n$word"
+}
+
+// String indexing, enumeration and String.raw operate on code units.
+// Keep the low half pending so callers never need to rescan a UTF-8 prefix.
+@derive(Copy)
+struct UnitCursor { at: u64 = 0, pending: u32 = 0 }
+
+fn UnitCursor.next(mut cursor: UnitCursor, text: str) -> Option<u32> {
+    if cursor.pending != 0 {
+        let c = cursor.pending
+        cursor.pending = 0
+        return .Some(c)
+    }
+    if cursor.at == text.len() { return .None }
+    let (c, width) = js_character(text, cursor.at)
+    cursor.at += width
+    if c < 65536 { return .Some(c) }
+    cursor.pending = 0xdc00 + ((c - 65536) & 1023)
+    .Some(0xd800 + ((c - 65536) >> 10))
 }

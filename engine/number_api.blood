@@ -172,36 +172,132 @@ priv fn Machine.number_to_radix(mut vm: Machine, x: f64, radix: u64, line: u64) 
     out
 }
 
-fn Machine.number_method(mut vm: Machine, x: f64, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+// Return the significant digits and the position of the decimal point.
+// For negative binary exponents, m / 2^k = (m * 5^k) / 10^k. Keep the
+// exact digits until rounding, including for subnormals (k <= 1074).
+priv fn Machine.decimal_method_digits(mut vm: Machine, x: f64, shortest: bool, line: u64) -> (str, i64) fails { Issue } {
+    if x == 0.0 { return ("0", 1) }
+    if shortest {
+        let raw = number_text(x)
+        let end = raw.find("e") ?? raw.len()
+        let power = 0i64
+        if end < raw.len() {
+            let start = if raw.matches_at(end + 1, "+") { end + 2 } else { end + 1 }
+            power = std.num.parse_i64(raw[start..raw.len()]) ?? fail Issue { line, message: "Invalid number exponent" }
+        }
+        let base = raw[0..end].clone()
+        let digits = base.replace(".", "")
+        let first = 0u64
+        let last = digits.len()
+        while digits.byte(first) == '0' { first += 1 }
+        while digits.byte(last - 1) == '0' { last -= 1 }
+        return (digits[first..last].clone(), (base.find(".") ?? base.len()).to_i64() + power - first.to_i64())
+    }
+    let bits = x.to_bits()
+    let exp = bits >> 52
+    let mantissa = bits & 0xfffffffffffff
+    if exp != 0 { mantissa |= 1u64 << 52 }
+    let shift = if exp == 0 { -1074i64 } else { exp.to_i64() - 1075 }
+    while shift < 0 && (mantissa & 1) == 0 { mantissa >>= 1; shift += 1 }
+    let scale = if shift < 0 { (-shift).to_u64() } else { 0u64 }
+    let width = 53 + scale * 3 + (shift + scale.to_i64()).to_u64()
+    let limbs = (width + 63) / 64
+    vm.spend_steps(limbs * (width / 3 + 1 + limbs), line)?
+    vm.charge(64 + limbs * 32 + width, line)?
+    let m = bigint_from_int_f64(mantissa.to_f64())
+    let digits = if shift >= 0 { m.shl(shift.to_u64()).to_str() }
+        else { m.mul(bigint_from_int_f64(5.0).pow(scale.to_u32())).to_str() }
+    (digits.clone(), digits.len().to_i64() - scale.to_i64())
+}
+
+priv fn Machine.format_number_method(mut vm: Machine, x: f64, name: str, count: u64, absent: bool, line: u64) -> str fails { Issue } {
+    let shortest = name == "toExponential" && absent
+    vm.charge(128 + count * 4, line)?
+    let (digits, point) = vm.decimal_method_digits(x.abs(), shortest, line)?
+    let sign = if x < 0.0 { "-" } else { "" }
+    if name == "toFixed" && point <= 0 {
+        let zeros = std.text.repeat("0", (1 - point).to_u64())
+        digits = "$zeros$digits"
+        point = 1
+    }
+    let cut = if shortest { digits.len() } else if name == "toFixed" { point.to_u64() + count }
+        else if name == "toPrecision" { count } else { count + 1 }
+    if cut < digits.len() && digits.byte(cut) >= '5' {
+        let i = cut
+        while i > 0 && digits.byte(i - 1) == '9' { i -= 1 }
+        if i == 0 {
+            digits = "1"
+            point += 1
+            if name == "toFixed" { cut += 1 }
+        } else {
+            let prefix = digits[0..i - 1].clone()
+            prefix.push_char(std.text.Char(digits.byte(i - 1).to_u32() + 1))
+            digits = prefix
+        }
+    }
+    if digits.len() > cut { digits = digits[0..cut].clone() }
+    if digits.len() < cut { digits.push(std.text.repeat("0", cut - digits.len())) }
+    let suffix = ""
+    if name == "toExponential" || (name == "toPrecision" && (point < -5 || point > cut.to_i64())) {
+        suffix = if point > 0 { "e+${point - 1}" } else { "e${point - 1}" }
+        point = 1
+    }
+    if point <= 0 { return "${sign}0.${std.text.repeat("0", (-point).to_u64())}$digits" }
+    let split = point.to_u64()
+    if split == cut { return "$sign$digits$suffix" }
+    "$sign${digits[0..split]}.${digits[split..cut]}$suffix"
+}
+
+fn Machine.number_method(mut vm: Machine, p: Program, x: f64, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let absent = args.is_empty() || args[0].kind == Kind.Undefined
-    let arg = if absent { 0.0 } else { vm.array_number(args[0], line)?.trunc() }
-    if name == "toFixed" {
-        if arg < 0.0 || arg > 100.0 { fail vm.node_error(line, "", "Invalid fraction digits", "RangeError")? }
-        if arg > 18.0 { fail Issue { line, message: "toFixed supports up to 18 digits" } }
-        if !x.is_finite() || x.abs() >= 1e21 { return string(number_text(x)) }
-        let digits = if arg.is_nan() { 0u64 } else { arg.to_u64() }
-        return string(std.text.fmt_f64_fixed(if x == 0.0 { 0.0 } else { x }, digits))
+    let arg = 0.0
+    if !absent {
+        let value = if args[0].object_like() { vm.to_primitive_default(p, args[0], line, "number")? } else { args[0].clone() }
+        let n = vm.array_number(value, line)?
+        if !n.is_nan() { arg = n.trunc() }
+    }
+    if name != "toString" {
+        if name == "toPrecision" && absent { return string(number_text(x)) }
+        if name != "toFixed" && !x.is_finite() { return string(number_text(x)) }
+        if arg < 0.0 || arg > 100.0 || (name == "toPrecision" && arg == 0.0) {
+            fail vm.node_error(line, "", "Invalid number of digits", "RangeError")?
+        }
+        if name == "toFixed" && (!x.is_finite() || x.abs() >= 1e21) { return string(number_text(x)) }
+        return string(vm.format_number_method(x, name, arg.to_u64(), absent, line)?)
     }
     if absent || arg == 10.0 { return string(number_text(x)) }
-    if !(arg >= 2.0 && arg <= 36.0) { fail vm.node_error(line, "", "Invalid radix", "RangeError")? }
+    if arg < 2.0 || arg > 36.0 { fail vm.node_error(line, "", "Invalid radix", "RangeError")? }
     if !x.is_finite() || x == 0.0 { return string(number_text(x)) }
     string(vm.number_to_radix(x, arg.to_u64(), line)?)
 }
 
 fn Machine.numeric_primitive(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if value.kind == Kind.Array { return vm.join_js(p, value, [], line)? }
-    if value.coercible() { return vm.to_primitive_default(p, value, line, "number")? }
+    if value.coercible() || (value.typed_array() && !value.is_buffer()) { return vm.to_primitive_default(p, value, line, "number")? }
     vm.object_primitive(p, value, false, line)?
 }
 
+fn Value.builtin_function(v: Value) -> bool {
+    if v.kind != Kind.Builtin || host_object(v.text) { return false }
+    if builtin_ctor_length(v.text).is_some() || proto_method_meta(v.text, "length").is_some() { return true }
+    // Some static methods expose their metadata through constructor dispatch.
+    let dot = v.text.find(".") ?? return false
+    builtin_ctor_length(v.text[0..dot]).is_some() && v.non_constructor_intrinsic()
+}
+
 // Objects whose operators run user code, or a builtin conversion method.
-fn Value.coercible(v: Value) -> bool { v.kind is .Object | .Array | .Function | .Class | .Proxy | .Error }
+fn Value.coercible(v: Value) -> bool {
+    (v.kind is .Object | .Array | .Function | .Class | .Proxy | .Error) ||
+        v.builtin_function() || array_namespace(v) ||
+        (v.kind == Kind.Builtin && (v.text is "Number.prototype" | "Boolean.prototype" | "String.prototype"))
+}
 
 // Convert the operand of ++ and -- once. The old value of a postfix update
 // is this number or BigInt, never the original object or string.
 fn Machine.update_operand(mut vm: Machine, p: Program, old: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if old.kind is .Number | .BigInt { return old.clone() }
-    let value = if old.coercible() { vm.numeric_primitive(p, old, line)? } else { vm.fresh_date(old.clone()) }
+    let value = if old.kind == Kind.Builtin { vm.to_primitive_default(p, old, line, "number")? }
+        else if old.coercible() { vm.numeric_primitive(p, old, line)? } else { vm.fresh_date(old.clone()) }
     if value.kind == Kind.BigInt { return value }
     number(vm.array_number(value, line)?)
 }
@@ -215,6 +311,7 @@ fn Machine.numeric_unary(mut vm: Machine, p: Program, op: str, input: Value, lin
 }
 
 fn Machine.string_value(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.Iterator && (value.text is "generator" | "asyncGenerator") { return vm.object_to_string(p, value, line)? }
     if value.kind is .Url | .Params { return string(vm.url_string(value, line)?) }
     if value.kind == Kind.Array { return vm.join_js(p, value, [], line)? }
     if value.kind is .Object | .Proxy { return string(vm.object_primitive(p, value, true, line)?.display()) }
@@ -228,7 +325,7 @@ fn Machine.string_value(mut vm: Machine, p: Program, value: Value, line: u64) ->
 
 // Builtin classes whose instances link to a prototype of the same name.
 priv fn proxied_class(right: Value) -> bool {
-    right.kind == Kind.Builtin && (right.text is "Object" | "Array" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "RegExp" |
+    right.kind == Kind.Builtin && (right.text is "Object" | "Array" | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "Date" | "RegExp" |
         "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "Promise")
 }
 
@@ -237,12 +334,41 @@ fn Machine.operation(mut vm: Machine, p: Program, op: str, left: Value, right: V
     if vm.old_date(left) || vm.old_date(right) {
         return vm.operation(p, op, vm.fresh_date(left.clone()), vm.fresh_date(right.clone()), line)?
     }
+    if op == "in" && !right.primitive() && left.object_like() {
+        let key = vm.to_property_key(p, left, line)?
+        return vm.operation(p, op, vm.trap_key(key, line)?, right, line)?
+    }
+    if op == "in" && ((right.kind is .Object | .Array) || right.typed_array()) && vm.exotic_parent(right, left.property_key(line)?) is .Some(parent) {
+        return vm.operation(p, op, left, parent, line)?
+    }
     if op == "in" && right.kind == Kind.Proxy {
         return vm.proxy_operation(p, "has", right, left.property_key(line)?, Value {}, right, line)?
     }
+    if op == "in" && right.kind == Kind.Object && vm.heap[right.index].ordinary &&
+        !vm.heap[right.index].keys.is_empty() && vm.heap[right.index].keys[0].kind == Kind.Namespace &&
+        vm.heap[right.index].property(left.property_key(line)?).is_none() {
+        let parent = vm.heap[right.index].keys[0].clone()
+        return vm.operation(p, op, left, parent, line)?
+    }
+    if op == "in" && right.kind == Kind.Namespace && left.kind != Kind.Symbol && left.text != "then" {
+        vm.evaluate_deferred(p, right, line)?
+    }
     if op == "in" && right.kind == Kind.Function { let _ = vm.function_object(p, right, line)? }
-    if op == "instanceof" && right.kind == Kind.Builtin && right.text != "Function" && dynamic_constructor(right.text) {
-        return boolean(left.kind == Kind.Function && vm.function_kind(p, left) == right.text)
+    if op == "instanceof" && !(right.kind is .Function | .Class | .Builtin) && !right.callable_proxy() && !right.is_mock() {
+        if !right.object_like() { fail vm.node_error(line, "", "Right-hand side of instanceof is not an object")? }
+        // GetMethod precedes the callability check on the right operand.
+        // Ordinary objects may supply the hook through an inherited getter.
+        let method = vm.read_member(p, right, has_instance_symbol().property_key(line)?, line)?
+        if method.nullish() { fail vm.node_error(line, "", "Right-hand side of instanceof is not callable")? }
+        return boolean(vm.call(p, method, [left.clone()], line, false, right)?.truth())
+    }
+    if op == "instanceof" && right.function_base() && right.text != "Function" {
+        let proto = vm.member(right, "prototype", line)?
+        if left.kind == Kind.Function {
+            let parent = vm.function_parent(p, left, line)?
+            return boolean(parent.same(proto, true) || vm.proxy_inherits(p, parent, proto, line)?)
+        }
+        return boolean(vm.proxy_inherits(p, left, proto, line)?)
     }
     if op == "instanceof" && (right.kind == Kind.Function || right.callable_proxy() ||
         (right.kind == Kind.Builtin && right.text == "Function.prototype")) { return vm.function_instance(p, left, right, line)? }
@@ -262,8 +388,15 @@ fn Machine.operation(mut vm: Machine, p: Program, op: str, left: Value, right: V
             return vm.binary(op, vm.to_primitive_default(p, object, line)?, other, line)?
         }
     }
-    if (left.coercible() || right.coercible()) &&
-        (op is "<" | ">" | "<=" | ">=" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" | ">>>") {
+    if op is "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" | ">>>" {
+        if left.coercible() || right.coercible() || left.kind == Kind.Symbol || right.kind == Kind.Symbol {
+            // Complete ToNumeric on the left before running right-hand hooks.
+            let a = vm.update_operand(p, left, line)?
+            let b = vm.update_operand(p, right, line)?
+            return vm.binary(op, a, b, line)?
+        }
+    }
+    if (left.coercible() || right.coercible()) && (op is "<" | ">" | "<=" | ">=") {
         let a = vm.numeric_primitive(p, left, line)?
         let b = vm.numeric_primitive(p, right, line)?
         return vm.binary(op, a, b, line)?

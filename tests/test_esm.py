@@ -275,15 +275,62 @@ class Modules(unittest.TestCase):
         )
         self.output("function\n")
 
+    def test_anonymous_default_generator_is_interpreter_only(self):
+        for body in ("", "yield 11;"):
+            with self.subTest(body=body):
+                self.write(dep_mjs="export default function* () {" + body + "}",
+                           entry_mjs='import f from "./dep.mjs"; console.log(f().next().value);')
+                expected = "11\n" if body else "undefined\n"
+                self.assertEqual(self.cli("bloodjs", "--check", "entry.mjs").stdout, "")
+                self.assertEqual(self.cli("bloodrun", "entry.mjs").stdout, expected)
+                if NODE:
+                    self.assertEqual(self.cli(NODE, "entry.mjs").stdout, expected)
+                self.bundle.write_text("old", encoding="utf-8")
+                result = self.cli("bloodpack", "entry.mjs", "-o", self.bundle, fails=True)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Generator functions are interpreter-only", result.stderr)
+                self.assertEqual(self.bundle.read_text(encoding="utf-8"), "old")
+
+    def test_standalone_dynamic_import_and_pack_rejection(self):
+        self.write(dep_mjs="export const a = 1;",
+                   entry_mjs='console.log("start"); import("./dep.mjs").then(ns => console.log(ns.a));')
+        self.assertEqual(self.cli("bloodjs", "--check", "entry.mjs").stdout, "")
+        for tool in (("bloodrun", "bloodjs", NODE) if NODE else ("bloodrun", "bloodjs")):
+            self.assertEqual(self.cli(tool, "entry.mjs").stdout, "start\n1\n")
+        self.bundle.write_text("old", encoding="utf-8")
+        result = self.cli("bloodpack", "entry.mjs", "-o", self.bundle, fails=True)
+        self.assertIn("cannot emit dynamic import", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.bundle.read_text(encoding="utf-8"), "old")
+
+    def test_quoted_module_names_and_live_reexports(self):
+        self.write(
+            dep_mjs='let a = 7; export {a as "a", a as "not-an-id"}; export function inc() { a++; }',
+            middle_mjs='export {"not-an-id" as "☿"} from "./dep.mjs";',
+            entry_mjs=r"""
+                import {"a" as b, inc} from "./dep.mjs";
+                import {"☿" as x} from "./middle.mjs";
+                const a = 1;
+                export {a as "b", x as "punctuation;\""};
+                console.log(a, b, x);
+                inc();
+                console.log(b, x);
+            """,
+        )
+        self.output("1 7 7\n8 8\n")
+        if NODE:
+            result = self.cli(NODE, "--input-type=module", "-e",
+                              'import * as ns from "./out/bundle.mjs"; console.log(ns.b, ns[\'punctuation;"\']);')
+            self.assertEqual(result.stdout, "1 7 7\n8 8\n1 8\n")
+
     def test_unsupported_forms_fail_before_execution(self):
         self.write(dep_mjs="export const a = 1; export default 1;", dep_ts="export const a = 1;")
         for source, message in (
-            ('import("./dep.mjs");', "Dynamic import"),
             ("import.meta.env;", "import.meta"),
-            ('import {"a" as b} from "./dep.mjs";', "String import"),
-            ('const a = 1; export {a as "b"};', "String import"),
+            ('import {"a"} from "./dep.mjs";', "Expected 'as'"),
+            ('const a = 1; export {"a" as b};', "Expected 'from'"),
             ("export default class { constructor() {} constructor() {} }", "duplicate class member"),
-            ("export default function* () {}", "Expected identifier"),
+            ("export default function* 4() {}", "Expected '('"),
             ('import "package";', "unsupported import 'package'"),
             ('import {a} from "./dep.mjs" with {type: "json"};', "Expected end"),
             ('{ import "./dep.mjs"; }', "Expected identifier"),

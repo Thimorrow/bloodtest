@@ -47,6 +47,157 @@ class DateMutators(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (1, ""), (code, p))
         self.assertIn(message, p.stderr, code)
 
+    def test_own_fields_share_identity_and_shadow_methods(self):
+        self.compare("""
+            const date = new Date(7), alias = date, other = new Date(7);
+            const key = Symbol("key");
+            alias[key] = "symbol";
+            date.note = { value: 3 };
+            alias.getTime = function () { return this.note.value; };
+            console.log(date.getTime(), Date.prototype.getTime.call(alias), other.getTime());
+            delete date.getTime;
+            alias.setTime(11);
+            console.log(date.getTime(), key in alias, Object.hasOwn(other, key),
+                        date.hasOwnProperty("note"), alias.propertyIsEnumerable(key));
+            console.log(Reflect.ownKeys(date)[1] === key, Object.assign({}, alias)[key],
+                        {...date}.note.value, Object.keys(new Date(date)).length);
+        """, ["3 7 7", "11 true false true true", "true symbol 3 0"])
+
+    def test_date_generic_array_methods(self):
+        self.compare("""
+            const date = new Date(42);
+            date.length = 3;
+            date[2] = 8;
+            date[0] = 4;
+            const seen = [];
+            Array.prototype.forEach.call(date, (item, i, self) => {
+                seen.push([item, i, self === date]);
+                if (!i) self[1] = 6;
+            });
+            console.log(JSON.stringify(seen));
+            console.log(Array.prototype.shift.call(date), date.length, 2 in date);
+            console.log(Array.prototype.push.call(date, 10), Array.prototype.join.call(date), date.getTime());
+            console.log(Object.keys(date).join(","));
+        """, ["[[4,0,true],[6,1,true],[8,2,true]]", "4 2 false", "3 6,8,10 42", "0,1,2,length"])
+
+    def test_date_length_accessor_and_proxy_share_fields(self):
+        self.compare("""
+            const date = new Date(3), proxy = new Proxy(date, {});
+            let reads = 0;
+            Object.defineProperty(date, "length", {
+                get() { ++reads; return this.getTime(); }
+            });
+            proxy[1] = 7;
+            console.log(Array.prototype.indexOf.call(date, 7), reads);
+            console.log(delete proxy[1], 1 in date, Object.getOwnPropertyNames(date).join(","));
+            Object.seal(date);
+            console.log(Object.isSealed(date), Reflect.isExtensible(date), Reflect.set(date, "x", 1));
+        """, ["1 1", "true false length", "true false false"])
+
+    def test_date_inherited_setter_and_own_override(self):
+        self.compare("""
+            Object.defineProperty(Date.prototype, "stamp", {
+                get() { return this.getTime(); },
+                set(v) { this.setTime(v); }
+            });
+            const date = new Date(3);
+            date.stamp = 8;
+            console.log(date.hasOwnProperty("stamp"), date.stamp);
+            Object.defineProperty(date, "stamp", { value: 9 });
+            console.log(date.hasOwnProperty("stamp"), date.stamp, date.getTime());
+        """, ["false 8", "true 9 8"])
+
+    def test_date_descriptors_and_integrity(self):
+        self.compare("""
+            const date = new Date(1), desc = new Date(2);
+            desc.value = 12;
+            Object.defineProperties(date, {
+                hidden: desc,
+                current: { enumerable: true, get() { return this.getTime(); },
+                           set(v) { this.setTime(v); } }
+            });
+            date.current = 9;
+            console.log(JSON.stringify(Object.entries(date)), date.hidden,
+                        Object.getOwnPropertyDescriptor(date, "hidden").writable);
+            console.log(Reflect.get(date, "current", new Date(4)), Reflect.deleteProperty(date, "hidden"));
+            console.log(Object.freeze(date) === date, Object.isFrozen(date), Object.isExtensible(date));
+            console.log(Reflect.defineProperty(date, "new", desc), Reflect.set(date, "hidden", 2));
+            date.current = 5;
+            console.log(date.getTime());
+            try { date.hidden = 1; } catch (e) { console.log(e instanceof TypeError); }
+        """, ['[["current",9]] 12 false', "4 false", "true true false", "false false", "5", "true"])
+
+    def test_legacy_year_and_gmt_methods(self):
+        self.compare("""
+          const d = new Date(NaN);
+          console.log(d.getYear(), d.setYear(0), d.getYear());
+          for (const year of [-1, -0.5, 99.9, 100, 2000, Infinity]) {
+            console.log(d.setYear(year), d.getYear(), d.getFullYear());
+          }
+          d.setTime(123);
+          d.setYear({valueOf() { return 42; }});
+          console.log(d.toISOString(), d.toGMTString(), d.toGMTString === d.toUTCString);
+          try { d.setYear(Symbol()); } catch (e) { console.log(e.name, d.getYear()); }
+          console.log(d.setYear(), d.getYear(), d.toGMTString());
+        """)
+
+    def test_set_year_reads_time_before_coercion(self):
+        # Node 24 reads the modified time here. Test262 requires the earlier time.
+        result = execute(JS, "-e", """
+          const d = new Date(123);
+          d.setYear({valueOf() { d.setTime(NaN); return 42; }});
+          console.log(d.toISOString());
+        """, zone="Asia/Kolkata")
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result)
+        self.assertEqual(result.stdout.strip(), "1942-01-01T00:00:00.123Z")
+
+    def test_date_primitive_and_json(self):
+        self.compare("""
+          const d = new Date(123);
+          const f = Date.prototype[Symbol.toPrimitive];
+          console.log(f.name, f.length, d[Symbol.toPrimitive]("number"));
+          const obj = {
+            [Symbol.toPrimitive](hint) { console.log(hint); return Infinity; },
+            toString() { console.log("string"); return {}; },
+            valueOf() { console.log("number"); return 8; }
+          };
+          console.log(f.call(obj, "default"), f.call(obj, "number"), Date.prototype.toJSON.call(obj));
+          for (const hint of [undefined, "bad", {toString() { return "number"; }}]) {
+            try { f.call(d, hint); } catch (e) { console.log(e.name); }
+          }
+        """, ["[Symbol.toPrimitive] 1 123", "string", "number", "number", "number",
+              "8 8 null", "TypeError", "TypeError", "TypeError"])
+        self.compare("""
+          Number.prototype.toISOString = function() { return typeof this; };
+          Symbol.prototype.toISOString = function() { return typeof this; };
+          const json = Date.prototype.toJSON;
+          console.log(json.call(1), json.call(Symbol()), json.call(Infinity));
+        """, ["object object null"])
+        self.rejects('Date.prototype[Symbol.toPrimitive].call(1, "string")', "TypeError")
+        self.rejects('new Date(0).setYear({valueOf() { throw new Error("year"); }})', "year")
+
+    def test_date_to_temporal_instant(self):
+        path = self.root / "instant.mjs"
+        path.write_text("""
+          const d = new Date(0);
+          for (const t of [-8640000000000000, -1, 0, 123, 8640000000000000]) {
+            d.setTime(t);
+            const instant = d.toTemporalInstant();
+            console.log(instant instanceof Temporal.Instant, String(instant.epochNanoseconds));
+          }
+          try { new Date(NaN).toTemporalInstant(); } catch (e) { console.log(e.name); }
+        """)
+        result = execute(JS, path, zone="Asia/Kolkata")
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"true {t * 1000000}" for t in (-LIMIT, -1, 0, 123, LIMIT)
+        ] + ["RangeError"])
+        if NODE:
+            node = execute(NODE, "--harmony-temporal", path, zone="UTC")
+            self.assertEqual(node.returncode, 0, node)
+            self.assertEqual(result.stdout, node.stdout)
+        self.rejects("new Date(NaN).toTemporalInstant()", "RangeError")
+
     def test_setters_mutate_and_return_the_time(self):
         self.compare("""
           const d = new Date(0);
@@ -255,6 +406,54 @@ class DateMutators(unittest.TestCase):
         texts += [f"15 {name} 2021 12:00:00 GMT" for name in (
             "Jan", "February", "Mar", "April", "May", "June", "Jul", "August", "Sep", "October", "Nov", "December")]
         self.compare(f"for (const text of {json.dumps(texts)}) console.log(text, Date.parse(text), new Date(text).getTime());")
+
+    def test_slash_date_times(self):
+        self.compare("""
+            for (const text of ["1/2/1970 3:04", "12/31/1999 24:00", "02/29/2000 23:59:59.1259",
+                                "4/5/2012 06:07:08.5", "10/9/2021 00:01:02"]) {
+                const d = new Date(text);
+                console.log(d.toISOString(), d.getTime() === Date.parse(text));
+            }
+        """, ["1970-01-02T03:04:00.000Z true", "2000-01-01T00:00:00.000Z true",
+              "2000-02-29T23:59:59.125Z true", "2012-04-05T06:07:08.500Z true",
+              "2021-10-09T00:01:02.000Z true"])
+        self.compare("""
+            for (const text of ["0/1/2024 00:00", "13/1/2024 00:00", "1/0/2024 00:00",
+                                "1/32/2024 00:00", "1/1/2024 25:00", "1/1/2024 24:00:00.001",
+                                "1/1/2024 01:60", "1/1/2024 01:01:60"]) {
+                console.log(Date.parse(text), new Date(text).getTime());
+            }
+        """, ["NaN NaN"] * 8)
+        for text in ("1/1/24 00:00", "1/1/2024 00", "2//2024 12:00", "1/1/2024 01:02:03.",
+                     "1/1/2024 00:00 junk", "1/1/2024 00:000"):
+            with self.subTest(text=text):
+                self.rejects(f"Date.parse({json.dumps(text)})", "Unsupported date string")
+        self.rejects('new Date("2/29/1900 00:00")', "Engines disagree")
+
+    def test_date_descriptor_failure_and_repair(self):
+        code = """
+            const d = new Date("8/7/2006 05:04");
+            Object.defineProperty(d, "stamp", { value: d.getTime() });
+            if (d.stamp !== Date.UTC(2006, 7, 7, 5, 3)) throw new Error("wrong timestamp");
+        """
+        self.rejects(code, "wrong timestamp")
+        self.compare(code.replace("5, 3", "5, 4"), [])
+
+    def test_locale_method_descriptors(self):
+        self.compare("""
+            const date = new Date(0);
+            for (const key of ["toLocaleDateString", "toLocaleString", "toLocaleTimeString"]) {
+                const proto = Date.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, key);
+                console.log(desc.value === date[key], desc.writable, desc.enumerable, desc.configurable);
+                proto[key] = function () { return this.getTime() + 42; };
+                console.log(proto[key] === date[key], date[key]());
+                delete proto[key];
+                console.log(Object.hasOwn(proto, key), date[key] === Object.prototype[key]);
+                Object.defineProperty(proto, key, desc);
+                console.log(date[key] === desc.value, desc.value.name === key, desc.value.length);
+            }
+        """, ["true true false true", "true 42", "false true", "true true 0"] * 3)
 
     def test_ambiguous_strings_fail(self):
         # Node rolls these over or guesses. Other engines call them invalid.

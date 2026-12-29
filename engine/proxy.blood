@@ -7,7 +7,7 @@ priv fn Machine.proxy_object(vm: Machine, obj: Value) -> bool {
     if obj.kind != Kind.Object || !(obj.text.is_empty() || obj.text == "accessor") ||
         obj.index == vm.object_proto.index || obj.index == vm.error_proto.index { return false }
     let proto = vm.heap[obj.index].prototype
-    if proto == std.u64.MAX { return true }
+    if proto == std.u64.MAX || vm.heap[obj.index].ordinary { return true }
     // Ordinary constructor functions install their own prototype record.
     let .Some(at) = vm.heap[proto].property("constructor") else { return false }
     let ctor = vm.heap[proto].properties[at].value
@@ -32,7 +32,7 @@ priv fn Machine.proxy_error_index(mut vm: Machine, obj: Value, line: u64) -> u64
 
 priv fn Machine.proxy_index(mut vm: Machine, p: Program, obj: Value, line: u64) -> u64 fails { Issue } {
     if obj.kind == Kind.Function { return vm.function_object(p, obj, line)? }
-    if obj.kind == Kind.Builtin && recorded_builtin(obj.text) {
+    if obj.kind == Kind.Builtin && !obj.promisified() {
         return vm.ensure_builtin_record(obj.text, line)?
     }
     if obj.kind == Kind.Proxy { return obj.scope }
@@ -41,15 +41,18 @@ priv fn Machine.proxy_index(mut vm: Machine, p: Program, obj: Value, line: u64) 
         .Url | .Params | .Event | .EventTarget |
         .AbortSignal | .AbortController | .Iterator | .Readable | .ReadableIterator |
         .Stream | .Png | .Ava { return obj.index }
-    if obj.byte_instance() { return obj.byte_object().index }
+    if obj.byte_view() { return vm.ensure_byte_fields(obj, line)? }
+    if obj.kind == Kind.Buffer { return vm.buffer_fields(obj, line)?.index }
     if obj.kind == Kind.Error { return vm.proxy_error_index(obj, line)? }
     if obj.kind == Kind.Object && !(obj.text.is_empty() || obj.text == "accessor") {
         return obj.index
     }
-    if obj.kind is .Date | .Buffer | .DataView | .Builtin | .Mock || obj.typed_array() {
+    if obj.kind == Kind.Date { return vm.ensure_date_record(obj, line)? }
+    if obj.kind is .Builtin | .Mock {
         let rec = vm.record(Kind.Object, Record {}, line)?
         return rec.index
     }
+    if obj.kind == Kind.Object && obj.index == vm.error_proto.index { return obj.index }
     if vm.proxy_object(obj) { return obj.index }
     fail Issue { line, message: "Expected a plain object, class instance or function target" }
 }
@@ -89,7 +92,8 @@ fn Machine.is_array_value(mut vm: Machine, value: Value, line: u64) -> bool fail
     let current = value.clone()
     for _ in 0..128 {
         if current.kind != Kind.Proxy {
-            return current.kind == Kind.Array || (vm.collection_storage(current) ?? Value {}).kind == Kind.Array
+            return current.kind == Kind.Array || (current.kind == Kind.Builtin && current.text == "Array.prototype") ||
+                (vm.collection_storage(current) ?? Value {}).kind == Kind.Array
         }
         current = vm.proxy_slots(current, "IsArray", line)?.0
     }
@@ -113,11 +117,9 @@ fn Machine.new_proxy(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -
     if !vm.proxy_object(args[1]) && args[1].kind != Kind.Proxy {
         fail Issue { line, message: "Proxy requires a plain object or class instance handler" }
     }
-    let handler_index = if args[1].kind == Kind.Proxy { args[1].scope } else { args[1].index }
-    if vm.lookup_property(handler_index, "construct", line)?.is_some() { fail Issue { line, message: "Unsupported Proxy trap 'construct'" } }
     let proxy = vm.record(Kind.Proxy, Record { items: [args[0].clone(), args[1].clone()] }, line)?
     proxy.scope = index
-    if args[0].kind == Kind.Function || args[0].callable_proxy() { proxy.text = "callable" }
+    if args[0].host_callable() || args[0].kind == Kind.Class { proxy.text = "callable" }
     proxy.null_prototype = args[0].null_prototype
     proxy
 }
@@ -198,10 +200,42 @@ fn Machine.trap_key(vm: Machine, key: str, line: u64) -> Value fails { Issue } {
 
 // OrdinarySetWithOwnDescriptor. A receiver can differ from the lookup target.
 // A forwarded data write defines on the receiver without invoking its set trap.
-priv fn Machine.reflect_set(mut vm: Machine, p: Program, target: Value, index: u64, key: str, value: Value, receiver: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.reflect_set(mut vm: Machine, p: Program, target: Value, index: u64, key: str, value: Value, receiver: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // A subclass stores its non-configurable cursor on the wrapped matcher.
+    if key == "lastIndex" && target.same(receiver, true) &&
+        vm.wrapper_storage(target) is .Some(data) && data.kind == Kind.Pattern {
+        return vm.proxy_operation(p, "set", data, key, value, data, line)?.truth()
+    }
+    if (target.kind is .Class | .Object) && regexp_static(key) && vm.regexp_static_owner(target, key, line)? {
+        return vm.proxy_operation(p, "set", builtin("RegExp"), key, value, receiver, line)?.truth()
+    }
+    if vm.exotic_parent(target, key) is .Some(parent) {
+        if parent.kind == Kind.Proxy || typed_index(key).is_some() {
+            return vm.proxy_operation(p, "set", parent, key, value, receiver, line)?.truth()
+        }
+    }
+    if target.kind == Kind.Builtin && !target.promisified() { vm.seed_builtin_property(target, index, key, line)? }
+    if target.kind == Kind.Error && (key is "message" | "stack") { vm.seed_error_property(target, index, key, line)? }
+    if vm.experimental && key == "stack" && (target.kind == Kind.Error ||
+        (target.kind == Kind.Builtin && target.text.ends_with("Error.prototype"))) && vm.heap[index].property(key).is_none() {
+        let parent = vm.prototype(target, line)?
+        if parent.kind != Kind.Null { return vm.proxy_operation(p, "set", parent, key, value, receiver, line)?.truth() }
+    }
+    if target.typed_array() && typed_index(key) is .Some(i) {
+        if vm.immutable_buffer(vm.views[target.index].buffer) { return false }
+        if target.same(receiver, true) {
+            vm.write_element(p, target, i, value, line)?
+            return true
+        }
+        if i >= vm.typed_length(target) { return true }
+    }
     let element: Option<Property> = if target.kind == Kind.Array && (key == "length" || property_index(key).is_some()) { vm.array_property(target, key) } else { .None }
-    let inherited: Option<Property> = if element.is_some() { element }
+    let inherited: Option<Property> = if key == "__proto__" { vm.proto_property(target, line)? }
+        else if element.is_some() { element }
         else if vm.lookup_property(index, key, line)? is .Some(found) { .Some(vm.heap[found.0].properties[found.1].clone()) }
+        else if (target.kind == Kind.Object || array_namespace(target)) && vm.heap[vm.object_proto.index].property(key) is .Some(at) && vm.has_object_parent(target, line)? {
+            .Some(vm.heap[vm.object_proto.index].properties[at].clone())
+        }
         else if key is "caller" | "arguments" { vm.function_restriction(target, key, line)? }
         else { .None }
     if inherited is .Some(prop) {
@@ -215,9 +249,14 @@ priv fn Machine.reflect_set(mut vm: Machine, p: Program, target: Value, index: u
     } else if target.kind == Kind.Builtin && proto_method_meta(target.text, key).is_some() {
         // Function.prototype.name and length are also non-writable.
         return false
-    } else if vm.web_readonly(target, key) { return false }
+    } else if target.typed_array() && (byte_accessor(key) || key == "BYTES_PER_ELEMENT") { return false }
+    else if vm.web_readonly(target, key) { return false }
     if !receiver.object_like() { return false }
-    if key == "__proto__" { fail Issue { line, message: "Unsupported Reflect.set receiver or key" } }
+    if receiver.kind == Kind.Namespace {
+        if !symbol_key(key) && key != "then" { vm.evaluate_deferred(p, receiver, line)? }
+        let current = vm.namespace_read(receiver, key, line)?
+        return vm.heap[receiver.index].property(key).is_some() && current.same(value, true)
+    }
     let dest_kind = if receiver.kind == Kind.Proxy { vm.proxy_target_kind(receiver) } else { receiver.kind }
     let dest = if receiver.kind == Kind.Proxy {
         let (inner, handler) = vm.proxy_slots(receiver, "getOwnPropertyDescriptor", line)?
@@ -238,7 +277,8 @@ priv fn Machine.reflect_set(mut vm: Machine, p: Program, target: Value, index: u
             return vm.proxy_define(p, receiver, key, desc, line)?
         }
         receiver.scope
-    } else { vm.proxy_index(p, receiver, line)? }
+    } else if receiver.kind == Kind.Object && receiver.same(target, true) { index }
+    else { vm.proxy_index(p, receiver, line)? }
     if dest_kind == Kind.Array {
         let array = Value { kind: Kind.Array, index: dest }
         if key == "length" {
@@ -255,10 +295,6 @@ priv fn Machine.reflect_set(mut vm: Machine, p: Program, target: Value, index: u
             Issue { thrown: true, .. } => false,
             issue => fail issue,
         }
-    }
-    if dest_kind == Kind.Pattern && key == "lastIndex" {
-        vm.write_ref(Reference { receiver: .Some(Value { kind: Kind.Pattern, index: dest }), name: key.clone() }, value, 0, line)?
-        return true
     }
     if dest_kind == Kind.Namespace { return false }
     if dest_kind is .Map | .Set {
@@ -280,8 +316,8 @@ priv fn Machine.reflect_set(mut vm: Machine, p: Program, target: Value, index: u
         let real = receiver.clone()
         while real.kind == Kind.Proxy { real = vm.heap[real.index].items[0].clone() }
         if real.typed_array() {
-            let n = vm.typed_number(vm.numeric_primitive(p, value, line)?, line)?
-            if i < vm.typed_length(real) { vm.typed_write(real, i, n) }
+            if i >= vm.typed_length(real) || vm.immutable_buffer(vm.views[real.index].buffer) { return false }
+            vm.write_element(p, real, i, value, line)?
             return true
         }
     }
@@ -312,7 +348,7 @@ priv fn proxy_date_method(key: str) -> bool {
         "getDate" | "getUTCDate" | "getDay" | "getUTCDay" | "getHours" | "getUTCHours" |
         "getMinutes" | "getUTCMinutes" | "getSeconds" | "getUTCSeconds" | "getMilliseconds" |
         "getUTCMilliseconds" | "getTimezoneOffset" | "setTime" | "toLocaleString" |
-        "toLocaleDateString" | "toLocaleTimeString" | "toGMTString" || date_setter(key).is_some()
+        "toLocaleDateString" | "toLocaleTimeString" | "toGMTString" | "getYear" | "toTemporalInstant" || date_setter(key).is_some()
 }
 
 priv fn proxy_collection_method(kind: Kind, key: str) -> bool {
@@ -332,9 +368,6 @@ fn Machine.proxy_method_call(mut vm: Machine, p: Program, target: Value, receive
         inner = vm.heap[inner.index].items[0].clone()
         depth += 1
     }
-    if inner.kind == Kind.BunPromise && (name is "then" | "catch" | "finally") {
-        return vm.bun_then(p, inner, "Promise.prototype.$name", args, line)?
-    }
     vm.method(p, inner, name, args, line)?
 }
 
@@ -350,6 +383,13 @@ priv fn Machine.forward_property(mut vm: Machine, p: Program, op: str, target: V
     if target.kind == Kind.Proxy {
         return vm.proxy_operation(p, op, target, key, value, receiver, line)?
     }
+    if target.kind == Kind.Namespace {
+        if op == "set" { return boolean(false) }
+        if op == "get" { return vm.read_member(p, target, key, line)? }
+        if !symbol_key(key) && key != "then" { vm.evaluate_deferred(p, target, line)? }
+        let present = key == tag_symbol().property_key(line)? || vm.heap[index].property(key).is_some()
+        return boolean(if op == "has" { present } else { !present })
+    }
     if op == "deleteProperty" {
         if target.kind == Kind.Array {
             if key == "length" { return boolean(false) }
@@ -357,19 +397,36 @@ priv fn Machine.forward_property(mut vm: Machine, p: Program, op: str, target: V
             return boolean(vm.delete_own(index, key, line)?)
         }
         if target.kind is .Map | .Set { return boolean(vm.delete_own_kind(target.kind, index, key, line)?) }
-        if target.kind == Kind.Namespace { return boolean(false) }
         if target.typed_array() && typed_index(key) is .Some(i) { return boolean(i >= vm.typed_length(target)) }
-        if target.kind == Kind.Pattern && key == "lastIndex" { return boolean(false) }
-        if target.kind == Kind.Error && (key is "message" | "stack") { return boolean(false) }
+        if (target.kind == Kind.Builtin && !target.promisified()) || target.kind == Kind.Error {
+            return boolean(vm.delete_lazy(target, index, key, line)?)
+        }
         return boolean(vm.delete_own(index, key, line)?)
     }
     if op == "set" { return boolean(vm.reflect_set(p, target, index, key, value, receiver, line)?) }
+    if vm.exotic_parent(target, key) is .Some(parent) && (parent.kind == Kind.Proxy || typed_index(key).is_some()) {
+        return vm.proxy_operation(p, op, parent, key, value, receiver, line)?
+    }
     if op == "has" {
         if target.kind is .Map | .Set && vm.heap[index].own_property(true, key).is_some() { return boolean(true) }
         return boolean(vm.property_in(vm.trap_key(key, line)?, target, line)?)
     }
-    if key == "__proto__" && !target.null_prototype && vm.lookup_property(index, key, line)?.is_none() {
-        return vm.prototype(receiver, line)?
+    if symbol_key(key) && key == tag_symbol().property_key(line)? {
+        if target.kind is .Map | .Set | .Function | .BunPromise {
+            return vm.intrinsic_tag(p, target, receiver, line)?
+        }
+        if target.kind is .Buffer | .DataView | .Url | .Params | .Headers | .Request | .Response |
+            .Event | .EventTarget | .AbortSignal | .AbortController || target.is_blob() {
+            return string(builtin_to_string_tag(target, false))
+        }
+        if target.typed_array() && vm.stored_property(target, key).is_none() && !receiver.typed_array() {
+            return Value {}
+        }
+    }
+    if key == "__proto__" {
+        let .Some(prop) = vm.proto_property(target, line)? else { return Value {} }
+        if prop.accessor && !prop.value.nullish() { return vm.call_accessor(p, prop.value, [], line, receiver)? }
+        return prop.value.clone()
     }
     if target.kind == Kind.Array {
         // Array methods are generic. Calling one on the proxy runs its traps.
@@ -378,12 +435,17 @@ priv fn Machine.forward_property(mut vm: Machine, p: Program, op: str, target: V
         return member
     }
     if target.kind == Kind.Date {
+        if vm.heap[index].property(key) is .Some(at) {
+            let raw = vm.heap[index].properties[at].read_value()
+            if raw.is_getter() { return vm.call_accessor(p, raw, [], line, receiver)? }
+            return raw
+        }
         if key == "constructor" { return builtin("Date") }
+        if primitive_symbol_key(key, line)? { return builtin("Date.prototype.[Symbol.toPrimitive]") }
         if proxy_date_method(key) {
             return vm.proxy_method_handle(key, target, proxy_id, line)?
         }
-        if vm.lookup_property(index, key, line)?.is_some() { return vm.member(Value { kind: Kind.Object, index }, key, line)? }
-        return Value {}
+        return vm.member(target, key, line)?
     }
     if target.kind is .Map | .Set {
         if vm.heap[index].own_property(true, key) is .Some(i) {
@@ -398,27 +460,18 @@ priv fn Machine.forward_property(mut vm: Machine, p: Program, op: str, target: V
         }
         return Value {}
     }
-    if target.kind == Kind.BunPromise && (key is "then" | "catch" | "finally") {
-        return vm.proxy_method_handle(key, target, proxy_id, line)?
-    }
     if target.kind is .Error | .Pattern | .BunPromise {
         let member = vm.member(target, key, line)?
         if member.is_getter() { return vm.call_accessor(p, member, [], line, receiver)? }
         return member
     }
-    if !(target.kind == Kind.Function || (target.kind == Kind.Object && target.text.is_empty())) {
-        let member = vm.member(target, key, line)?
-        if member.is_getter() { return vm.call_accessor(p, member, [], line, receiver)? }
-        return member
-    }
-    if !target.null_prototype && vm.lookup_property(index, key, line)?.is_none() {
-        if key == "constructor" { return builtin(if target.kind == Kind.Function { "Function" } else { "Object" }) }
-        if key is "hasOwnProperty" | "propertyIsEnumerable" { return builtin("Object.$key") }
-        if key is "isPrototypeOf" | "toLocaleString" | "toString" | "valueOf" {
-            fail Issue { line, message: "Unsupported inherited Reflect.get property '$key'" }
-        }
+    if target.kind == Kind.Function && key == "constructor" && vm.lookup_property(index, key, line)?.is_none() {
+        return builtin(vm.function_kind(p, target))
     }
     let member = vm.member(target, key, line)?
+    if member.kind == Kind.Builtin && target.realm != 0 && vm.stored_property(target, key).is_none() {
+        member.realm = target.realm
+    }
     if member.is_getter() { return vm.call_accessor(p, member, [], line, receiver)? }
     member
 }
@@ -427,6 +480,8 @@ priv fn Machine.forward_property(mut vm: Machine, p: Program, op: str, target: V
 fn Machine.target_property(mut vm: Machine, p: Program, target: Value, index: u64, key: str, line: u64) -> Option<Property> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.kind == Kind.Proxy { return vm.proxy_descriptor(p, target, key, line)? }
     if target.kind == Kind.Array { return vm.array_property(target, key) }
+    if target.kind == Kind.Builtin && !target.promisified() { vm.seed_builtin_property(target, index, key, line)? }
+    if target.kind == Kind.Error && (key is "message" | "stack") { vm.seed_error_property(target, index, key, line)? }
     let .Some(at) = vm.heap[index].own_property(target.kind is .Map | .Set, key) else { return .None }
     .Some(vm.heap[index].properties[at].clone())
 }
@@ -439,14 +494,15 @@ fn Machine.target_extensible(mut vm: Machine, p: Program, target: Value, index: 
 // Re-read the descriptor after user code runs. A trap can freeze or redefine
 // the target while computing its result. Frozen data requires SameValue.
 priv fn Machine.check_trap(mut vm: Machine, p: Program, op: str, target: Value, index: u64, key: str, value: Value, result: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // A nested target can observe every descriptor lookup.
+    if (op == "has" && result.truth()) || ((op is "deleteProperty" | "set") && !result.truth()) { return }
     let .Some(prop) = vm.target_property(p, target, index, key, line)? else { return }
     if op is "has" | "deleteProperty" {
         // A false has result hides the property. A true deleteProperty
         // result claims it was removed. Neither may hide a protected key.
-        let hidden = if op == "has" { !result.truth() } else { result.truth() }
-        if !hidden || (prop.configurable && vm.target_extensible(p, target, index, line)?) { return }
+        if prop.configurable && vm.target_extensible(p, target, index, line)? { return }
     } else {
-        if prop.configurable || (op == "set" && !result.truth()) { return }
+        if prop.configurable { return }
         if prop.accessor {
             if op == "get" && (!prop.value.nullish() || result.kind == Kind.Undefined) { return }
             if op == "set" && !prop.setter().nullish() { return }
@@ -463,6 +519,9 @@ fn Machine.proxy_operation(mut vm: Machine, p: Program, op: str, proxy: Value, k
     vm.depth += step
     defer { vm.depth -= step }
     vm.tick(line)?
+    let previous_realm = vm.realm
+    if proxy.realm != vm.realm && (proxy.kind == Kind.Builtin || proxy.text == "globalThis") { vm.switch_realm(proxy.realm) }
+    defer { if vm.realm != previous_realm { vm.switch_realm(previous_realm) } }
     if proxy.kind != Kind.Proxy {
         if op == "deleteProperty" {
             // Deleting an own key does not require the prototype lookup
@@ -476,21 +535,14 @@ fn Machine.proxy_operation(mut vm: Machine, p: Program, op: str, proxy: Value, k
                 return boolean(vm.delete_own(proxy.index, key, line)?)
             }
             if proxy.kind == Kind.Object && proxy.text == "globalThis" { return boolean(vm.delete_global(key, line)?) }
-            if proxy.kind == Kind.Class {
-                if key == "prototype" { return boolean(false) }
-                if key is "name" | "length" { fail Issue { line, message: "Unsupported class metadata deletion" } }
-                return boolean(vm.delete_own(proxy.index, key, line)?)
-            }
+            if proxy.kind == Kind.Class { return boolean(vm.delete_own(proxy.index, key, line)?) }
             if proxy.kind == Kind.Array {
                 if key == "length" { return boolean(false) }
                 if property_index(key) is .Some(i) { return boolean(vm.delete_element(proxy, i, line)?) }
                 return boolean(vm.delete_own(proxy.index, key, line)?)
             }
             if proxy.kind is .Map | .Set { return boolean(vm.delete_own_kind(proxy.kind, proxy.index, key, line)?) }
-            if proxy.kind == Kind.Namespace { return boolean(false) }
             if proxy.typed_array() && typed_index(key) is .Some(i) { return boolean(i >= vm.typed_length(proxy)) }
-            if proxy.kind == Kind.Pattern && key == "lastIndex" { return boolean(false) }
-            if proxy.kind == Kind.Error && (key is "message" | "stack") { return boolean(false) }
         }
         let index = vm.proxy_index(p, proxy, line)?
         return vm.forward_property(p, op, proxy, index, key, value, receiver, line)?
@@ -507,18 +559,55 @@ fn Machine.proxy_operation(mut vm: Machine, p: Program, op: str, proxy: Value, k
     if op == "get" { result } else { boolean(result.truth()) }
 }
 
+// Only materialize the requested intrinsic descriptor. Deletion never
+// evaluates an accessor, and a missing key on a non-extensible target is OK.
+priv fn Machine.delete_lazy(mut vm: Machine, base: Value, index: u64, key: str, line: u64) -> bool fails { Issue } {
+    if base.kind == Kind.Builtin {
+        vm.seed_builtin_property(base, index, key, line)?
+    } else if key == "message" {
+        vm.seed_error_property(base, index, key, line)?
+    }
+    let lazy_stack = base.kind == Kind.Error && key == "stack" && vm.application_has(base, key)
+    let present = vm.heap[index].property(key).is_some()
+    if !present && !lazy_stack { return true }
+    if vm.heap[index].sealed || !vm.delete_own(index, key, line)? { return false }
+    if !vm.heap[index].removed.contains(key) {
+        vm.charge(32 + key.len(), line)?
+        vm.heap[index].removed.insert(key.clone(), 0)
+    }
+    true
+}
+
 // Unlike Reflect.deleteProperty, strict delete throws on a false result.
-fn Machine.delete_ref(mut vm: Machine, p: Program, target: Reference, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.delete_ref(mut vm: Machine, p: Program, target: Reference, line: u64, strict: bool = true) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.receiver is .Some(base) && base.kind == Kind.Namespace {
+        if !symbol_key(target.name) && target.name != "then" { vm.evaluate_deferred(p, base, line)? }
+        let fixed = vm.heap[base.index].property(target.name).is_some() || target.name == tag_symbol().property_key(line)?
+        if strict && fixed { fail vm.node_error(line, "", "Cannot delete namespace export")? }
+        return boolean(!fixed)
+    }
+    if target.receiver is .Some(base) && base.kind == Kind.Pattern {
+        let deleted = vm.delete_own(base.index, target.name, line)?
+        if strict && !deleted { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
+        return boolean(deleted)
+    }
+    if !strict && target.receiver is .Some(base) {
+        if base.kind == Kind.Object && base.text == "globalThis" { return boolean(vm.delete_global(target.name, line)?) }
+        if base.kind == Kind.Object && vm.heap[base.index].ordinary { return boolean(vm.delete_own(base.index, target.name, line)?) }
+        if base.kind is .Array | .Map | .Set {
+            return vm.proxy_operation(p, "deleteProperty", base, target.name, Value {}, Value {}, line)?
+        }
+    }
     if target.receiver is .Some(base) && (base.kind is .Map | .Set) {
         if !vm.delete_own_kind(base.kind, base.index, target.name, line)? {
             fail vm.node_error(line, "", "Cannot delete non-configurable property")?
         }
         return boolean(true)
     }
-    if target.receiver is .Some(base) && ((base.kind is .Proxy | .Function | .Class) ||
-        (base.kind == Kind.Builtin && recorded_builtin(base.text))) {
+    if target.receiver is .Some(base) && ((base.kind is .Proxy | .Date | .Function | .Class) ||
+        (base.kind == Kind.Builtin && !base.promisified()) || base.kind == Kind.Error || base.byte_view() || base.kind == Kind.Buffer) {
         let deleted = vm.proxy_operation(p, "deleteProperty", base, target.name, Value {}, Value {}, line)?
-        if !deleted.truth() { fail vm.node_error(line, "", "Cannot delete property")? }
+        if strict && !deleted.truth() { fail vm.node_error(line, "", "Cannot delete property")? }
         return deleted
     }
     vm.delete_property(target, line)?
@@ -528,7 +617,8 @@ fn Machine.reflect_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>
     if args.is_empty() || !args[0].object_like() { fail vm.node_error(line, "", "$name called on non-object")? }
     let op = name[8..name.len()].clone()
     let target = args[0]
-    let key = if args.len() > 1 { args[1].property_key(line)? } else { "undefined" }
+    let key = if args.len() < 2 { "undefined" }
+        else { vm.to_property_key(p, args[1], line)? }
     let value = if op == "set" && args.len() > 2 { args[2].clone() } else { Value {} }
     let at = if op == "set" { 3u64 } else { 2u64 }
     let receiver = if args.len() > at { args[at].clone() } else { target.clone() }
@@ -539,6 +629,7 @@ fn Machine.proxy_trap(mut vm: Machine, p: Program, handler: Value, op: str, line
     let trap = vm.read_member(p, handler, op, line)?
     if trap.nullish() { return trap }
     if trap.kind == Kind.Builtin && host_object(trap.text) { fail vm.node_error(line, "", "Proxy $op trap is not callable")? }
+    if op == "construct" && trap.host_callable() { return trap }
     if trap.kind == Kind.Builtin && op == "ownKeys" &&
         (trap.text is "Reflect.ownKeys" | "Object.keys" | "Object.getOwnPropertyNames" | "Object.getOwnPropertySymbols") { return trap }
     if trap.kind == Kind.Builtin && op == "getOwnPropertyDescriptor" &&
@@ -549,6 +640,26 @@ fn Machine.proxy_trap(mut vm: Machine, p: Program, handler: Value, op: str, line
     }
     if !trap.callable() && trap.kind != Kind.Builtin { fail vm.node_error(line, "", "Proxy $op trap is not callable")? }
     trap
+}
+
+// [[Construct]] snapshots both slots before GetMethod, which can revoke
+// the proxy. Forwarding preserves the original newTarget across every hop.
+fn Machine.proxy_construct(mut vm: Machine, p: Program, proxy: Value, args: Vec<Value>, ctor: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let step = if vm.large { 2u64 } else { 8u64 }
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "Proxy recursion limit exceeded" } }
+    vm.depth += step
+    defer { vm.depth -= step }
+    vm.tick(line)?
+    let (target, handler) = vm.proxy_slots(proxy, "construct", line)?
+    let trap = vm.proxy_trap(p, handler, "construct", line)?
+    if trap.nullish() {
+        if target.same(ctor, true) { return vm.construct_value(p, target, args, line)? }
+        return vm.construct_distinct(p, target, args, ctor, line)?
+    }
+    let list = vm.record(Kind.Array, Record { items: args.clone() }, line)?
+    let result = vm.guarded_call(p, trap, [target, list, ctor.clone()], line, handler)?
+    if !result.object_like() { fail vm.node_error(line, "", "Proxy construct trap must return an object")? }
+    result
 }
 
 fn Machine.proxy_call(mut vm: Machine, p: Program, proxy: Value, args: Vec<Value>, receiver: Value, line: u64, test_body: bool) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -613,6 +724,8 @@ fn Machine.proxy_define(mut vm: Machine, p: Program, proxy: Value, key: str, des
     let trap = vm.proxy_trap(p, handler, "defineProperty", line)?
     if trap.nullish() {
         if target.kind is .Proxy | .Array { return vm.define_own(p, target, key, desc, line)? }
+        if target.kind == Kind.Builtin && !target.promisified() { vm.seed_builtin_property(target, proxy.scope, key, line)? }
+        if target.kind == Kind.Error { vm.seed_error_property(target, proxy.scope, key, line)? }
         return vm.try_define_property(proxy.scope, key, desc, line, target.kind is .Map | .Set)?
     }
     // The trap gets its own copy. Changing it cannot affect the checks.
@@ -622,6 +735,7 @@ fn Machine.proxy_define(mut vm: Machine, p: Program, proxy: Value, key: str, des
     if !vm.guarded_call(p, trap, [target.clone(), vm.trap_key(key, line)?, copy], line, handler)?.truth() { return false }
     let fixed = vm.heap[desc.index].flag("configurable") is .Some(false)
     let own = vm.target_property(p, target, proxy.scope, key, line)?
+    let extensible = vm.target_extensible(p, target, proxy.scope, line)?
     if own is .Some(prop) {
         if fixed && prop.configurable {
             fail vm.node_error(line, "", "'defineProperty' on proxy: trap returned truish for defining non-configurable property '$key' which is configurable in the proxy target")?
@@ -637,7 +751,7 @@ fn Machine.proxy_define(mut vm: Machine, p: Program, proxy: Value, key: str, des
         if !prop.accessor && !prop.configurable && prop.writable && vm.heap[desc.index].flag("writable") is .Some(false) {
             fail vm.node_error(line, "", "'defineProperty' on proxy: trap returned truish for defining non-configurable property '$key' which cannot be non-writable")?
         }
-    } else if fixed || !vm.target_extensible(p, target, proxy.scope, line)? {
+    } else if fixed || !extensible {
         fail vm.node_error(line, "", "'defineProperty' on proxy: trap returned truish for adding property '$key' that the proxy target cannot have")?
     }
     true
@@ -662,8 +776,10 @@ fn Machine.proxy_locked(mut vm: Machine, p: Program, proxy: Value, frozen: bool,
 fn Machine.proxy_inherits(mut vm: Machine, p: Program, value: Value, proto: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let current = value.clone()
     for _ in 0..128 {
-        if current.kind != Kind.Proxy { return vm.inherits(current, proto, line)? }
-        current = vm.proxy_get_prototype(p, current, line)?
+        if !current.object_like() { return false }
+        vm.tick(line)?
+        current = if current.kind == Kind.Proxy { vm.proxy_get_prototype(p, current, line)? }
+            else { vm.prototype(current, line)? }
         if current.same(proto, true) { return true }
     }
     fail Issue { line, message: "Prototype chain too deep" }

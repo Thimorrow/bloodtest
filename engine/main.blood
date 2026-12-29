@@ -54,6 +54,14 @@ fn Results.failure(mut r: Results, text: str) {
 
 const LARGE_INIT_STEPS: u64 = 600000000
 
+// A standalone file has only the initialization budget. Test callbacks
+// have a separate allowance once collection finishes.
+fn Machine.large_initialization(mut vm: Machine) {
+    vm.bytes = LARGE_TEST_BYTES
+    vm.steps = LARGE_INIT_STEPS
+    vm.large = true
+}
+
 priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, prefix: str, filter: str, cpu_count: u64 = 0, mocha: bool = false, bun: bool = false, large: bool = false, config: ViteConfig = ViteConfig {}) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let vm = Machine { cpu_count, testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
     vm.report_cases = !report.file.is_empty()
@@ -63,13 +71,7 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, pre
         vm.vite_globals = config.globals
         vm.vite_defines = config.defines.clone()
     }
-    if large {
-        vm.bytes = LARGE_TEST_BYTES
-        // Initialization and test collection run before the first callback.
-        // Keep the init budget bounded separately from large test callbacks.
-        vm.steps = LARGE_INIT_STEPS
-        vm.large = true
-    }
+    if large { vm.large_initialization() }
     if mocha || mocha_source(program) {
         if bun { fail Issue { line: 0, message: "Cannot mix --framework bun with Mocha" } }
         vm.mocha.enabled = true
@@ -107,7 +109,8 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, pre
     pending
 }
 
-priv fn record_disk_path(path: str, mut seen: Set<str>, mut out: Vec<str>) {
+priv fn record_disk_path(key: str, mut seen: Set<str>, mut out: Vec<str>) {
+    let path = module_file(key)
     let clean = if path.ends_with("?raw") || path.ends_with("?url") { path[0..path.len() - 4].clone() } else { path.clone() }
     if clean.is_empty() || clean.starts_with("<") || clean.starts_with("bloodjs:") { return }
     if seen.insert(clean.clone()) { out.push(clean) }
@@ -475,16 +478,27 @@ priv fn Results.print(r: Results, json: bool) -> u8 needs { std.sys.Stdio } fail
     if r.failed == 0 { 0 } else { 1 }
 }
 
-priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Issue, std.sys.IoError } {
+priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, experimental: bool = false) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Issue, std.sys.IoError } {
+    if tool == "bloodjs" && !args.is_empty() && args[0] == "--experimental" {
+        if experimental || args.len() == 1 || args[1] == "--test" {
+            fail Issue { line: 0, message: "Expected --experimental followed by a standalone script or expression" }
+        }
+        return evaluate(args.slice(1, args.len()), tool, cpu_count, true)?
+    }
     if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
         std.sys.Stdio.write_out("$tool $RUNTIME_VERSION\n")?
         return 0
     }
     if args.is_empty() || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
         if tool == "bloodrun" { std.sys.Stdio.write_out("bloodrun FILE [ARGS...]\nbloodrun -e CODE\n")? }
-        else { std.sys.Stdio.write_out("bloodjs FILE\nbloodjs -e CODE\nbloodjs -p EXPRESSION\nbloodjs --check FILE\n")? }
+        else { std.sys.Stdio.write_out("bloodjs FILE\nbloodjs --large FILE\nbloodjs --experimental [--large] FILE\nbloodjs -e CODE\nbloodjs -p EXPRESSION\nbloodjs --check FILE\nbloodjs --check-script FILE\n")? }
         std.sys.Stdio.write_out("$tool --test [--json | --vitest-cases] [--serial] [--large] [--pngjs] [--framework bun] [--] FILE...\n$tool --test [--json | --vitest-cases] [--serial] --config vitest.config.ts\n")?
         return 0
+    }
+    if tool == "bloodjs" && args.len() == 4 && args[0] == "--test262-module" {
+        let result = test262_module(args[1], args[2], args[3], experimental)?
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+        return if result.ok { 0 } else { 1 }
     }
     if args[0] == "--test" {
         let json = false
@@ -541,17 +555,48 @@ priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64) -> u8 needs { std.sy
         }
         return run_tests(args.slice(start, args.len()), TestOptions { cpu_count, report_cases, json, serial, bun, large, pngjs })?
     }
+    if tool == "bloodjs" && args.len() == 2 && args[0] == "--check-script" {
+        // A Script cannot contain module declarations. Parse without
+        // linking dependencies or retrying under a different parse goal.
+        let loader = Loader {}
+        let source = loader.read_source(args[1])?
+        try { let _ = parse_script(source, false)? } catch {
+            Issue { line, message, syntax: true, .. } => fail Issue { line, message: "SyntaxError: $message" },
+            issue => fail issue,
+        }
+        return 0
+    }
     if tool == "bloodjs" && args.len() == 2 && args[0] == "--check" {
         let _ = load_script(args[1])?
         return 0
     }
     let print = tool == "bloodjs" && args[0] == "-p"
-    let file = if args.len() == 2 && (args[0] == "-e" || print) {
+    let large_script = tool == "bloodjs" && args.len() == 2 && args[0] == "--large" && !args[1].starts_with("-")
+    // Keep host capabilities out of ordinary files and the test runner.
+    let script_flag = tool == "bloodjs" && (args[0] is "--test262-script" | "--test262-script-nonblocking")
+    let next = if script_flag && args.len() > 1 && args[1] == "--large" { 2u64 } else { 1u64 }
+    let negative = script_flag && args.len() == next + 3 && args[next] == "--runtime-error"
+    if script_flag && (args.len() == next + 1 || negative) && !args[args.len() - 1].starts_with("-") {
+        let loader = Loader {}
+        let source = loader.read_source(args[args.len() - 1])?
+        let setup: Option<str> = if negative { .Some(loader.read_source(args[next + 1])?) } else { .None }
+        let result = test262_script(source, cpu_count, next == 2, args[0], experimental, setup)?
+        if result.outcome is .Some(outcome) {
+            std.sys.Stdio.write_out("${std.json.encode(outcome)}\n")?
+            return if outcome.ok { 0 } else { 1 }
+        }
+        for log in result.logs { std.sys.Stdio.write_out("$log\n")? }
+        return 0
+    }
+    let file = if large_script {
+        load_script(args[1], true)?
+    } else if args.len() == 2 && (args[0] == "-e" || print) {
         eval_script(if print { "console.log((${args[1]}))" } else { args[1].clone() }, tool == "bloodrun")?
     } else if (tool == "bloodrun" || args.len() == 1) && !args[0].starts_with("-") {
         load_script(args[0])?
     } else { fail Issue { line: 0, message: "Expected a file or -e CODE" } }
-    let vm = Machine { cpu_count }
+    let vm = Machine { cpu_count, experimental }
+    if large_script { vm.large_initialization() }
     if args[0] != "-p" && !(tool == "bloodrun" && args[0] == "-e") { vm.implicit_globals = script_globals(file)? }
     if tool == "bloodrun" {
         let argv = Record { items: [string("bloodrun")] }

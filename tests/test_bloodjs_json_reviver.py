@@ -41,6 +41,143 @@ class JSONReviverTests(unittest.TestCase):
             self.assertEqual(output, self.cli(NODE, script).stdout)
         return output
 
+    def test_reviver_proxy_operations(self):
+        self.parity(r"""
+            const log = [];
+            const proxy = new Proxy({keep: 1, drop: 2}, {
+                ownKeys() { log.push("keys"); return ["drop", "keep"]; },
+                get(t, k) { log.push("get " + k); return t[k]; },
+                deleteProperty(t, k) { log.push("delete " + k); return false; },
+                defineProperty(t, k, d) {
+                    log.push([k, d.value, d.writable, d.enumerable, d.configurable].join("/"));
+                    return false;
+                }
+            });
+            const result = JSON.parse('[0,1]', function(k, v, context) {
+                if (k === "0") this[1] = proxy;
+                if (this === proxy) {
+                    log.push(typeof context.source);
+                    return k === "drop" ? undefined : v + 1;
+                }
+                return v;
+            });
+            console.log(result[1] === proxy, log.join(","));
+        """, ["true keys,get drop,undefined,delete drop,get keep,undefined,keep/2/true/true/true"])
+
+    def test_stringify_proxy_reads_and_replacer_keys(self):
+        self.parity(r"""
+            const log = [];
+            const key = new Number(1);
+            key.toString = () => "b";
+            key.valueOf = () => { throw Error("wrong hint"); };
+            const list = new Proxy([key, "b", "a"], {
+                get(t, k) { log.push(k); return t[k]; }
+            });
+            const value = new Proxy({a: 1, b: 2}, {
+                ownKeys() { throw Error("unexpected enumeration"); },
+                get(t, k) { log.push(k); return t[k]; }
+            });
+            console.log(JSON.stringify(value, list), log.join(","));
+            const array = new Proxy([], {
+                get(t, k) { return k === "length" ? 2 : k; }
+            });
+            console.log(JSON.stringify(array, function(k, v) {
+                return this === array ? "index " + v : v;
+            }));
+        """, ['{"b":2,"a":1} length,0,1,2,toJSON,b,a', '["index 0","index 1"]'])
+
+    def test_proxy_abrupt_completions(self):
+        self.parity(r"""
+            const marker = {};
+            const fail = () => { throw marker; };
+            const revoked = Proxy.revocable([], {});
+            revoked.revoke();
+            const broken = new Proxy([], {get: fail});
+            const injected = new Proxy([1], {defineProperty: fail});
+            try {
+                JSON.parse("[0,1]", function(k, v) {
+                    if (k === "0" && this !== injected) this[1] = injected;
+                    return v;
+                });
+            } catch (e) { console.log(e === marker); }
+            try { JSON.stringify({}, broken); } catch (e) { console.log(e === marker); }
+            try { JSON.stringify(broken); } catch (e) { console.log(e === marker); }
+            try { JSON.stringify(null, revoked.proxy); } catch (e) { console.log(e instanceof TypeError); }
+            try { JSON(); } catch (e) { console.log(e instanceof TypeError); }
+        """, ["true"] * 5)
+
+    def test_raw_json_brand_and_serialization(self):
+        self.parity(r"""
+            const raw = JSON.rawJSON("90071992547409931234");
+            const fake = {rawJSON: "7"};
+            console.log(JSON.isRawJSON(raw), JSON.isRawJSON(fake), JSON.isRawJSON(Object.create(raw)));
+            console.log(Object.getPrototypeOf(raw) === null, Object.isFrozen(raw), Object.keys(raw).join());
+            const d = Object.getOwnPropertyDescriptor(raw, "rawJSON");
+            console.log(d.writable, d.enumerable, d.configurable);
+            console.log(JSON.stringify([raw, fake, JSON.rawJSON('"\\u0061"')]));
+            console.log(JSON.stringify({n: 2}, (k, v) => k === "n" ? JSON.rawJSON("2.00e+0") : v));
+            console.log(JSON.stringify({toJSON() { return JSON.rawJSON(false); }}));
+            console.log([1, 2].map(JSON.rawJSON).every(JSON.isRawJSON));
+        """, ["true false false", "true true rawJSON", "false true false",
+              r'[90071992547409931234,{"rawJSON":"7"},"\u0061"]', '{"n":2.00e+0}', "false", "true"])
+
+    def test_raw_json_errors(self):
+        self.parity(r"""
+            for (const text of ["", " 1", "1\n", "{}", "[]", "01", "1 2", '"\\q"', undefined]) {
+                try { JSON.rawJSON(text); } catch (e) { console.log(e.name); }
+            }
+            for (const read of [JSON.rawJSON, JSON.parse]) {
+                try { read(Symbol()); } catch (e) { console.log(e.name); }
+                try { read({toString() { throw Error("coercion"); }}); } catch (e) { console.log(e.message); }
+            }
+        """, ["SyntaxError"] * 9 + ["TypeError", "coercion"] * 2)
+        for binary in [ROOT / "bloodjs", NODE]:
+            if binary:
+                failed = self.cli(binary, "-e", 'JSON.stringify([1], () => JSON.rawJSON("[]"))', status=1)
+                self.assertIn("SyntaxError", failed.stderr)
+
+    def test_source_tokens_and_forward_changes(self):
+        self.parity(r"""
+            let previous;
+            JSON.parse(' {"a":0,"a":1.00,"b":-0,"c":[1e+2,"\\u0061"],"d":true} ', function(k,v,c) {
+                if (k === "a") { this.b = 0; this.d = false; }
+                console.log(k || "root", JSON.stringify(c), c === previous);
+                previous = c;
+                return v;
+            });
+            console.log(JSON.parse(" 90071992547409931234 ", (k,v,c) => c.source));
+        """, ['a {"source":"1.00"} false', 'b {} false', '0 {"source":"1e+2"} false',
+              r'1 {"source":"\"\\u0061\""} false', 'c {} false', 'd {} false',
+              'root {} false', '90071992547409931234'])
+
+    def test_reviver_respects_redefined_elements(self):
+        self.parity(r"""
+            const result = JSON.parse('[1,2,3]', function(k, v) {
+                if (k === "0") {
+                    Object.defineProperty(this, "1", {configurable: false});
+                    Object.defineProperty(this, "2", {configurable: false});
+                }
+                if (k === "1") return 22;
+                if (k === "2") return undefined;
+                return v;
+            });
+            console.log(JSON.stringify(result));
+        """, ["[1,2,3]"])
+
+    def test_array_and_bigint_to_json_before_replacer(self):
+        self.parity(r"""
+            const items = [1];
+            items.toJSON = function(k) { return JSON.rawJSON("1.00"); };
+            BigInt.prototype.toJSON = function() { return JSON.rawJSON(this.toString()); };
+            console.log(JSON.stringify([items, 90071992547409931234n], (k,v) => {
+                if (k) console.log(k, JSON.isRawJSON(v));
+                return v;
+            }));
+            const parent = [items];
+            items.toJSON = function() { return parent; };
+            try { JSON.stringify(parent); } catch (e) { console.log(e.name); }
+        """, ["0 true", "1 true", "[1.00,90071992547409931234]", "TypeError"])
+
     def test_builtin_and_primitive_revivers(self):
         self.parity(r"""
             console.log(JSON.parse("42", (k, v) => k === "" ? v + 1 : v));

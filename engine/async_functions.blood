@@ -24,17 +24,20 @@ fn Machine.has_await(mut vm: Machine, p: Program, id: u64, depth: u64 = 0) -> bo
     vm.tick(n.line)?
     if depth >= vm.depth_limit(160) { fail Issue { line: n.line, message: "BloodJS recursion limit exceeded" } }
     if n.function_node() { return false }
-    if n.suspends { return true }
+    if n.suspends || n.resource == ResourceMode.Async { return true }
     if (n.op == "unary" && n.text == "await") || (n.op is "async_yield" | "for_await") { return true }
     for child in n.children { if vm.has_await(p, child, depth + 1)? { return true } }
     false
 }
 
-fn Machine.async_start(mut vm: Machine, p: Program, body: u64, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.async_start(mut vm: Machine, p: Program, body: u64, scope: u64, line: u64, linked: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let output = if vm.vitest { vm.bun_pending(line)? } else { vm.host_pending(line)? }
     vm.bun.suspended += 1
     let task = AsyncTask {}
-    task.push("body", body, scope)
+    if linked {
+        if p.nodes[body].owns_resources { task.cleanup(vm.resource_list(scope, line)?, line) }
+        task.push("block", body, scope)
+    } else { task.push("body", body, scope) }
     vm.async_run(p, output.index, move task, line)?
     output
 }
@@ -58,7 +61,7 @@ fn Machine.async_resume(mut vm: Machine, p: Program, job: Value, line: u64) need
     vm.async_run(p, job.index, move task, line)?
 }
 
-priv fn Machine.async_run(mut vm: Machine, p: Program, output: u64, move task: AsyncTask, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.async_run(mut vm: Machine, p: Program, output: u64, move task: AsyncTask, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.async_drive(p, mut task, line)?
     if task.waiting is .Some(input) {
         vm.suspend_frame(output)
@@ -67,7 +70,7 @@ priv fn Machine.async_run(mut vm: Machine, p: Program, output: u64, move task: A
     let _ = vm.suspended_frames.remove(output)
     if vm.bun.suspended != 0 { vm.bun.suspended -= 1 }
     if task.signal.is_empty() { task.value = Value {} }
-    vm.bun_settle(p, output, task.value, task.signal == "throw", line)?
+    vm.settle_js(p, output, task.value, task.signal == "throw", line)?
 }
 
 // An await always queues a reaction, even for an already settled input.
@@ -105,12 +108,15 @@ fn Machine.async_drive(mut vm: Machine, p: Program, mut task: AsyncTask, line: u
             },
             _ => ?,
         }
-        if task.waiting.is_some() || task.signal == "yield" { return }
+        if task.waiting.is_some() || (task.signal is "yield" | "yield_result") { return }
     }
 }
 
 priv fn Machine.async_step(mut vm: Machine, p: Program, mut task: AsyncTask, step: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let op = step.text
+    if op is "dispose" | "dispose_resume" { return vm.dispose_resources(p, mut task, op == "dispose_resume", step.number.to_u64())? }
+    if op.starts_with("pattern_") { return vm.loop_pattern_step(p, mut task, step)? }
+    if op.starts_with("from_async_") { return vm.from_async_step(p, mut task, step)? }
     if op is "yield" | "return" {
         if task.signal.is_empty() { task.signal = op.clone() }
         else if op == "return" && task.signal == "throw" && !task.stack.is_empty() {
@@ -163,6 +169,7 @@ priv fn Machine.async_step(mut vm: Machine, p: Program, mut task: AsyncTask, ste
         // A consumer throw takes precedence over a rejected iterator return.
         let signal = task.pop(line)?
         let value = task.pop(line)?
+        if task.signal.is_empty() && signal.text != "throw" { vm.check_async_result(task.value, line)? }
         if task.signal.is_empty() || signal.text == "throw" {
             task.signal = signal.text.clone()
             task.value = value
@@ -184,7 +191,9 @@ priv fn Machine.async_step(mut vm: Machine, p: Program, mut task: AsyncTask, ste
                     task.signal = ""
                     task.push("closed", id, scope)
                     let cursor = step.number.to_u64()
-                    task.waiting = .Some(vm.async_iterator_request(p, source, mut cursor, "return", Value {}, line)?)
+                    let request = vm.async_iterator_request(p, source, mut cursor, "return", Value {}, line)?
+                    if request.nullish() { task.value = source }
+                    else { task.waiting = .Some(request) }
                 } else if source.closable_iterator() {
                     if task.signal == "throw" { vm.close_after_throw(p, source, line)? }
                     else { vm.close_iterator(p, source, line)? }
@@ -201,6 +210,7 @@ priv fn Machine.async_step(mut vm: Machine, p: Program, mut task: AsyncTask, ste
         task.value = task.pop(line)?
     } else if op == "body" {
         if n.form != Form.PlainBlock { vm.declare_block(p, id, scope)? }
+        if n.owns_resources { task.cleanup(vm.resource_list(scope, line)?, line) }
         task.push("block", id, scope)
     } else if op == "select_switch" {
         let body = p.nodes[n.children[1]]
@@ -228,7 +238,7 @@ priv fn Machine.async_step(mut vm: Machine, p: Program, mut task: AsyncTask, ste
             task.push("execute", n.children[i], scope)
         }
     } else if op == "execute" {
-        if !vm.has_await(p, id)? {
+        if !vm.has_await(p, id)? || (n.form == Form.Const && n.resource == ResourceMode.Async && !vm.has_await(p, n.children[0])?) {
             if vm.execute(p, id, scope)? is .Some(result) {
                 task.signal = match result.kind {
                     .Break => "break", .Continue => "continue", _ => "return",
@@ -264,25 +274,37 @@ priv fn Machine.async_step(mut vm: Machine, p: Program, mut task: AsyncTask, ste
             if p.nodes[n.children[2]].op != "noop" { task.push("finally", id, scope) }
             if p.nodes[n.children[1]].op != "noop" { task.push("catch", id, scope) }
             task.push("execute", n.children[0], scope)
-        } else if n.op is "stmt" | "let" | "const" | "var" | "unpack" | "var_unpack" | "return" | "throw" | "if" {
+        } else if n.op is "stmt" | "let" | "const" | "var" | "unpack" | "var_unpack" | "return" | "throw" | "if" | "with" {
             if n.op != "stmt" { task.push("finish", id, scope) }
             let at = if n.op is "unpack" | "var_unpack" { 1u64 } else { 0u64 }
-            task.push("eval", n.children[at], scope)
+            if n.op is "let" | "const" | "var" {
+                task.eval_named(p, n.children[at], scope, if n.text == default_local() { "default" } else { n.text.clone() })
+            } else { task.push("eval", n.children[at], scope) }
         } else { fail Issue { line, message: "Unsupported async statement '${n.op}'" } }
     } else if op == "finish" {
-        if n.op == "if" {
+        if n.op == "with" {
+            let local = vm.enter_with(p, task.value, scope, line)?
+            task.push("execute", n.children[1], local)
+        } else if n.op == "if" {
             if task.value.truth() { task.push("execute", n.children[1], scope) }
             else if n.children.len() == 3 { task.push("execute", n.children[2], scope) }
         } else if n.op is "unpack" | "var_unpack" {
+            if vm.has_await(p, n.children[0])? {
+                let input = task.value.clone()
+                return vm.start_loop_pattern(p, mut task, n.children[0], scope, input, n.text)?
+            }
             vm.bind(p, n.children[0], task.value, scope, n.text == "let", std.u64.MAX,
                 if n.op == "var_unpack" { BindMode.Assign } else { BindMode.Declare })?
         }
         else if n.op == "var" { vm.store(scope, n.text, task.value, line)? }
-        else if n.op is "let" | "const" { vm.define(scope, n.text, Slot { value: task.value.clone(), writable: n.op == "let" })? }
+        else if n.op is "let" | "const" {
+            if n.resource != ResourceMode.None { vm.register_binding(p, n, scope, task.value)? }
+            vm.define(scope, n.text, Slot { value: task.value.clone(), writable: n.op == "let" })?
+        }
         else { task.signal = n.op.clone() }
     } else if op is "loop" | "condition" | "iterate" | "next" | "item" {
         vm.async_loop(p, mut task, step)?
-    } else if op is "delegate" | "delegate_result" | "delegate_return" {
+    } else if op is "delegate" | "delegate_result" | "delegate_return" | "delegate_close" {
         vm.delegate_step(p, mut task, step)?
     } else if op == "catch" { return }
     else { vm.async_expression(p, mut task, step)? }
@@ -346,6 +368,7 @@ priv fn Machine.async_loop(mut vm: Machine, p: Program, mut task: AsyncTask, ste
     let item = if n.op == "for_in" {
         if step.text == "iterate" {
             if original.nullish() { return }
+            if original.kind is .Buffer | .DataView { original = vm.binary_fields(original, line)? }
             source = vm.for_in_names(p, original, line)?
         }
         let found = Value {}
@@ -361,8 +384,9 @@ priv fn Machine.async_loop(mut vm: Machine, p: Program, mut task: AsyncTask, ste
         if !has_item { return }
         found
     } else if step.text == "item" {
-        if vm.member(task.value, "done", line)?.truth() { return }
-        vm.member(task.value, "value", line)?
+        vm.check_async_result(task.value, line)?
+        if vm.read_member(p, task.value, "done", line)?.truth() { return }
+        vm.read_member(p, task.value, "value", line)?
     } else if n.op == "for_await" {
         if step.text == "iterate" { source = vm.async_iterator(p, source, line)? }
         task.waiting = .Some(vm.async_iterator_request(p, source, mut cursor, "next", Value {}, line)?)
@@ -370,9 +394,6 @@ priv fn Machine.async_loop(mut vm: Machine, p: Program, mut task: AsyncTask, ste
         task.push("item", step.index, scope, cursor)
         return
     } else {
-        if step.text == "iterate" && (source.kind is .Map | .Set) {
-            source = vm.collection_method(source, if source.kind == Kind.Map { "entries" } else { "values" }, [], line)?
-        }
         if step.text == "iterate" && vm.sync_iterator(p, source, line)? is .Some(it) { source = it }
         vm.iterator_item(p, source, mut cursor, line)? ?? return
     }
@@ -382,26 +403,58 @@ priv fn Machine.async_loop(mut vm: Machine, p: Program, mut task: AsyncTask, ste
     task.stack.push(source)
     task.push("next", step.index, scope, cursor)
     let local = vm.enter(scope, line)?
-    if n.text.is_empty() { vm.bind(p, n.children[0], item, scope, true, std.u64.MAX, .Assign)? }
+    if n.resource != ResourceMode.None {
+        let list = vm.resource_list(local, line)?
+        vm.add_resource(p, list, item, n.resource == ResourceMode.Async, line)?
+        task.cleanup(list, line)
+    }
+    task.push("execute", n.children[2], local)
+    let target = n.children[0]
+    if vm.has_await(p, target)? {
+        if p.nodes[target].op is "get" | "index" | "private_get" {
+            task.stack.push(item)
+            task.push("pattern_receiver", target, scope)
+            task.push("eval", p.nodes[target].children[0], scope)
+            return
+        }
+        if !n.text.is_empty() { vm.reserve_bindings(p, target, local)? }
+        return vm.start_loop_pattern(p, mut task, target, if n.text.is_empty() { scope } else { local }, item, n.text)?
+    }
+    if n.text.is_empty() { vm.assign_iteration(p, n.children[0], item, scope)? }
     else {
         let first = vm.locals.len()
         vm.reserve_bindings(p, n.children[0], local)?
         vm.bind(p, n.children[0], item, local, n.text == "let", first)?
     }
-    task.push("execute", n.children[2], local)
+}
+
+// Boxed primitives and functions can inherit a lazily materialized
+// intrinsic without a direct heap link to its property record.
+priv fn Machine.for_in_parent(vm: Machine, original: Value, index: u64, line: u64) -> u64 fails { Issue } {
+    if original.boxed() || (original.kind is .Function | .Array) {
+        return vm.own_record_index(vm.prototype(original, line)?)
+    }
+    if vm.heap[index].prototype != std.u64.MAX { return vm.heap[index].prototype }
+    // Ordinary records omit the default parent link. Avoid collecting its
+    // intrinsic names unless a script has made a string property enumerable.
+    if original.kind == Kind.Object && !original.has_null_parent(vm.heap) && index != vm.object_proto.index {
+        for prop in vm.heap[vm.object_proto.index].properties {
+            if prop.enumerable && !symbol_key(prop.name) { return vm.object_proto.index }
+        }
+    }
+    std.u64.MAX
 }
 
 // Collect enumerable string keys across own properties and prototype chain,
 // matching Proxy enumeration for Proxy targets.
-priv fn Machine.for_in_names(mut vm: Machine, p: Program, original: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.for_in_names(mut vm: Machine, p: Program, original: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if original.kind == Kind.Namespace { vm.evaluate_deferred(p, original, line)? }
     if original.kind == Kind.Proxy { return vm.proxy_for_names(p, original, line)? }
+    if original.kind == Kind.Function { let _ = vm.function_object(p, original, line)? }
     let names = vm.object_api("Object.keys", [original.clone()], line)?
-    if !(original.kind is .Object | .Class | .Map | .Set | .Pattern | .Error | .Array) { return names }
-    let own_index = if original.kind == Kind.Error {
-        let .Some(i) = vm.application_index(original) else { return names }
-        i
-    } else { original.index }
-    let proto = vm.heap[own_index].prototype
+    let own_index = vm.own_record_index(original)
+    if own_index == std.u64.MAX { return names }
+    let proto = vm.for_in_parent(original, own_index, line)?
     if proto == std.u64.MAX { return names }
     let seen: Set<str> = Set.new()
     for item in vm.heap[names.index].items { let _ = seen.insert(item.text.clone()) }
@@ -427,32 +480,19 @@ priv fn Machine.for_in_names(mut vm: Machine, p: Program, original: Value, line:
 
 // Re-check enumerability before each iteration so deleted or non-enumerable
 // keys are skipped.
-priv fn Machine.for_in_live(mut vm: Machine, p: Program, original: Value, item: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.for_in_live(mut vm: Machine, p: Program, original: Value, item: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if original.kind == Kind.Proxy {
         return vm.proxy_for_enumerable(p, original, string_key(item.text), line)?
     }
     let key = string_key(item.text)
-    if original.kind is .Object | .Class | .Map | .Set | .Pattern | .Error | .Array {
-        let own_index = if original.kind == Kind.Error {
-            vm.application_index(original) ?? std.u64.MAX
-        } else { original.index }
-        if own_index != std.u64.MAX {
-            let is_coll = original.kind is .Map | .Set
-            if vm.heap[own_index].own_property(is_coll, key) is .Some(at) {
-                return vm.heap[own_index].properties[at].enumerable
-            }
-            if vm.object_api("Object.hasOwn", [original.clone(), item.clone()], line)?.truth() {
-                return true
-            }
-            let proto = vm.heap[own_index].prototype
-            if proto != std.u64.MAX {
-                let .Some(found) = vm.lookup_property(proto, key, line)? else { return false }
-                return vm.heap[found.0].properties[found.1].enumerable
-            }
-            return false
-        }
-    }
-    vm.object_api("Object.hasOwn", [original.clone(), item.clone()], line)?.truth()
+    if vm.stored_property(original, key) is .Some(prop) { return prop.enumerable }
+    if vm.object_api("Object.hasOwn", [original.clone(), item.clone()], line)?.truth() { return true }
+    let index = vm.own_record_index(original)
+    if index == std.u64.MAX { return false }
+    let proto = vm.for_in_parent(original, index, line)?
+    if proto == std.u64.MAX { return false }
+    let .Some(found) = vm.lookup_property(proto, key, line)? else { return false }
+    vm.heap[found.0].properties[found.1].enumerable
 }
 
 // Test callbacks run directly in the evaluator. Drive just this statement

@@ -207,14 +207,30 @@ class Test262Fixes(unittest.TestCase):
                 if NODE:
                     self.assertIn("SyntaxError", self.execute(NODE, code, "--check", status=1).stderr)
 
+    def test_repeated_function_declarations(self):
+        code = "function f() { function g() {} function g() {} }"
+        self.execute(BIN, code, "--check")
+        if NODE:
+            self.execute(NODE, code, "--check")
+        self.check("function f() { function g() { return 1 } function g() { return 2 } return g() } show(f());",
+                   ["number:2"])
+
     def test_parser_limits_do_not_claim_syntax_error(self):
-        # Valid JavaScript that this parser does not accept yet.
-        for code in ("function f() { function g() {} function g() {} }", "let o = {}; for (o.x of []);",
-                     "let o = {}; for ([o.x] of []);", "let o = {}; for ([...o.x] of []);", "for ([this.x] of []);"):
-            with self.subTest(code=code):
-                self.assertNotIn("SyntaxError", self.rejects(code, "case.mjs:1: "))
-                if NODE:
-                    self.execute(NODE, code, "--check")
+        # This expression is valid JavaScript but exceeds the parser depth budget.
+        code = "(" * 140 + "1" + ")" * 140
+        self.assertNotIn("SyntaxError", self.rejects(code, "case.mjs:1: "))
+        if NODE:
+            self.execute(NODE, code, "--check")
+
+    def test_loop_property_targets(self):
+        self.check("""
+            let o = {};
+            for (o.x of [1]) show(o.x);
+            for ([o.x] of [[2]]) show(o.x);
+            for ([...o.x] of [[3, 4]]) show(o.x);
+            function write() { for ([this.x] of [[5]]) show(this.x); }
+            write.call(o);
+        """, ["number:1", "number:2", "object:[3,4]", "number:5"])
 
     def test_bundles_preserve_the_new_syntax(self):
         # Both modules declare the same names, so the emitter has to rename.

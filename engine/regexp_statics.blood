@@ -1,0 +1,135 @@
+namespace bloodjs
+
+// The writable input is independent of the subject used for both contexts.
+// No heap references survive here, including when a callback arena is reset.
+struct RegExpStatics {
+    subject: str = "",
+    input: Option<str> = .None,
+    start: u64 = 0,
+    end: u64 = 0,
+    length: u64 = 0,
+    captures: Vec<str> = [],
+    iterator_id: u64 = 0,
+}
+
+fn regexp_static(key: str) -> bool {
+    key is "input" | "$$_" | "lastMatch" | "$$&" | "lastParen" | "$$+" | "leftContext" | "$$`" |
+        "rightContext" | "$$'" | "$$1" | "$$2" | "$$3" | "$$4" | "$$5" | "$$6" | "$$7" | "$$8" | "$$9"
+}
+
+// Intrinsic descriptors are lazy and have no ordinary heap prototype link.
+// Stop at any shadowing descriptor before forwarding a write to RegExp.
+fn Machine.regexp_static_owner(vm: Machine, base: Value, key: str, line: u64) -> bool fails { Issue } {
+    let current = base.clone()
+    for depth in 0..128 {
+        if !(current.kind is .Class | .Object) { return current.same(builtin("RegExp"), true) }
+        if vm.heap[current.index].property(key).is_some() { return false }
+        if current.kind == Kind.Object && (!vm.heap[current.index].ordinary || vm.heap[current.index].keys.is_empty()) { return false }
+        current = vm.prototype(current, line)?
+    }
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
+fn regexp_accessor_meta(text: str, key: str) -> Option<Value> {
+    let get = text.starts_with("RegExp.get.")
+    if key == "length" { return .Some(number(if get { 0.0 } else { 1.0 })) }
+    if key == "name" {
+        let action = if get { "get" } else { "set" }
+        let label = if text == "RegExp.get.species" { "[Symbol.species]" } else { text["RegExp.get.".len()..].clone() }
+        return .Some(string("$action $label"))
+    }
+    return .None
+}
+
+fn Machine.test_regexp_literal(mut vm: Machine, text: str, source: str, line: u64) -> bool fails { Issue } {
+    let at = text.find(source) ?? return false
+    charge_bytes(mut vm.bytes, text.len() + source.len() + 32, line)?
+    let start = utf16_len(text[0..at])
+    vm.regexp_statics = RegExpStatics { subject: text.clone(), start,
+        end: start + utf16_len(source), length: utf16_len(text), captures: [source.clone()] }
+    true
+}
+
+// Retain only the whole match, the first nine groups and the final group.
+// Global scans have no observable intermediate results before user callbacks.
+fn Machine.save_regexp(mut vm: Machine, doc: RegexText, hit: Vec<u64>, line: u64) fails { Issue } {
+    if hit.is_empty() { return }
+    let count = hit.len() / 2
+    let size = std.num.min(count, 11u64)
+    charge_bytes(mut vm.bytes, doc.text.len() + 32 * size, line)?
+    let saved = RegExpStatics { subject: doc.text.to_owned(), start: doc.position(hit[0]),
+        end: doc.position(hit[1]), length: doc.position(doc.len()) }
+    for i in 0..size {
+        let group = if i == 10 { count - 1 } else { i }
+        let a = hit[group * 2]
+        let b = hit[group * 2 + 1]
+        if a == std.u64.MAX || a == b { saved.captures.push(""); continue }
+        // The non-Unicode test fast path may stop inside a surrogate pair.
+        if !doc.offsets.is_empty() && (doc.offsets[a] == std.u32.MAX || doc.offsets[b] == std.u32.MAX) {
+            let part = vm.slice_utf16_range_cached(saved.subject, doc.position(a), doc.position(b), line)?
+            charge_bytes(mut vm.bytes, part.len(), line)?
+            saved.captures.push(part)
+        } else {
+            let from = doc.offset(a, line)?
+            let to = doc.offset(b, line)?
+            charge_bytes(mut vm.bytes, to - from, line)?
+            saved.captures.push(doc.text[from..to].clone())
+        }
+    }
+    vm.regexp_statics = saved
+}
+
+// Share the subject across successive yields until another match replaces it.
+fn Machine.yield_regexp(mut vm: Machine, iterator: Value, result: Value, line: u64) fails { Issue } {
+    let id = iterator.number.to_u64()
+    if vm.regexp_statics.iterator_id != id {
+        let data = vm.heap[result.index]
+        let link = data.properties[data.property("input") ?? fail Issue { line, message: "Missing match input" }].value
+        let text = vm.locals[link.index].slot.value.text
+        charge_bytes(mut vm.bytes, text.len(), line)?
+        spend_steps(mut vm.steps, text.len() / 64 + 1, line)?
+        vm.regexp_statics = RegExpStatics { subject: text.clone(), length: utf16_len(text), iterator_id: id }
+    }
+    vm.regexp_statics.input = .None
+    let data = vm.heap[result.index]
+    let index = data.property("index") ?? fail Issue { line, message: "Missing match index" }
+    vm.regexp_statics.start = data.properties[index].value.number.to_u64()
+    spend_steps(mut vm.steps, data.items[0].text.len() / 64 + 1, line)?
+    vm.regexp_statics.end = vm.regexp_statics.start + utf16_len(data.items[0].text)
+    vm.regexp_statics.captures.clear()
+    let count = vm.heap[result.index].items.len()
+    for i in 0..std.num.min(count, 11u64) {
+        let part = vm.heap[result.index].items[if i == 10 { count - 1 } else { i }].text
+        charge_bytes(mut vm.bytes, part.len() + 32, line)?
+        vm.regexp_statics.captures.push(part.clone())
+    }
+}
+
+fn Machine.regexp_static_get(mut vm: Machine, key: str, line: u64) -> Value fails { Issue } {
+    let saved = vm.regexp_statics
+    if key is "input" | "$$_" {
+        if saved.input is .Some(text) { charge_bytes(mut vm.bytes, text.len(), line)?; return string(text) }
+        charge_bytes(mut vm.bytes, saved.subject.len(), line)?
+        return string(saved.subject)
+    }
+    if saved.captures.is_empty() { return string("") }
+    if key is "leftContext" | "$$`" | "rightContext" | "$$'" {
+        let left = key is "leftContext" | "$$`"
+        let a = if left { 0u64 } else { saved.end }
+        let b = if left { saved.start } else { saved.length }
+        if a == b { return string("") }
+        let subject = std.mem.take(mut vm.regexp_statics.subject)
+        defer { vm.regexp_statics.subject = subject }
+        let text = vm.slice_utf16_range_cached(subject, a, b, line)?
+        charge_bytes(mut vm.bytes, text.len(), line)?
+        return Value { kind: Kind.String, text }
+    }
+    let i = match key {
+        "lastMatch" | "$$&" => 0u64,
+        "lastParen" | "$$+" => if saved.captures.len() == 1 { return string("") } else { saved.captures.len() - 1 },
+        _ => (key.byte(1) - '0').to_u64(),
+    }
+    if i >= saved.captures.len() { return string("") }
+    charge_bytes(mut vm.bytes, saved.captures[i].len(), line)?
+    string(saved.captures[i])
+}

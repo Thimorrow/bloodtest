@@ -1,0 +1,152 @@
+namespace bloodjs
+
+// Each column owns a protocol record. Its done bit also excludes exhausted
+// and throwing iterators from IteratorCloseAll.
+priv fn Machine.zip_source(mut vm: Machine, p: Program, value: Value, direct: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !value.object_like() { fail vm.node_error(line, "", "Expected an iterator object")? }
+    let method = vm.read_member(p, value, iterator_symbol().property_key(line)?, line)?
+    if direct && method.nullish() { return vm.protocol_source(value, vm.read_member(p, value, "next", line)?, line)? }
+    let iter = vm.invoke_iterator_method(p, value, method, line)?
+    vm.protocol_source(iter.source, iter.next_fn, line)?
+}
+
+// Slots 0..2 store helper state, mode and padding. Source slots follow
+// in acquisition order, with parallel property keys for zipKeyed.
+priv fn Machine.zip_close(mut vm: Machine, p: Program, at: u64, thrown: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let i = vm.heap[at].items.len()
+    while i > 3 {
+        i -= 1
+        let source = vm.heap[at].items[i].clone()
+        if thrown { vm.close_after_throw(p, source, line)? }
+        else { vm.close_iterator(p, source, line)? }
+    }
+}
+
+priv fn Machine.zip_collect(mut vm: Machine, p: Program, at: u64, input: Value, outer: Value, padding: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if outer.protocol_iterator() {
+        while true {
+            let .Some(item) = vm.helper_step(p, outer, line)? else { break }
+            let source = vm.zip_source(p, item, true, line)?
+            vm.charge(64, line)?
+            vm.heap[at].items.push(source)
+        }
+    } else {
+        let keys = if input.kind == Kind.Proxy { vm.proxy_keys(p, input, line)? } else {
+            let list = vm.descriptor_api(p, "Reflect.ownKeys", [input.clone()], line)?
+            std.mem.take(mut vm.heap[list.index].items)
+        }
+        for key in keys {
+            vm.tick(line)?
+            let name = key.property_key(line)?
+            if input.kind == Kind.Proxy {
+                let .Some(prop) = vm.proxy_descriptor(p, input, name, line)? else { continue }
+                if !prop.enumerable { continue }
+            } else if !vm.object_property_enumerable(input, [key.clone()], line)?.truth() { continue }
+            let item = vm.read_member(p, input, name, line)?
+            if item.kind == Kind.Undefined { continue }
+            let source = vm.zip_source(p, item, true, line)?
+            vm.charge(128, line)?
+            vm.heap[at].items.push(source)
+            vm.heap[at].keys.push(key.clone())
+        }
+    }
+    if padding.kind == Kind.Undefined { return }
+    let values = Record {}
+    let count = vm.heap[at].items.len() - 3
+    if outer.protocol_iterator() {
+        let iter = vm.zip_source(p, padding, false, line)?
+        for i in 0..count {
+            let .Some(v) = vm.helper_step(p, iter, line)? else { break }
+            values.items.push(v)
+        }
+        vm.close_iterator(p, iter, line)?
+    } else {
+        for i in 0..count {
+            let key = vm.heap[at].keys[i].property_key(line)?
+            values.items.push(vm.read_member(p, padding, key, line)?)
+        }
+    }
+    let array = vm.record(Kind.Array, move values, line)?
+    vm.heap[at].items[2] = array
+}
+
+fn Machine.iterator_zip(mut vm: Machine, p: Program, args: Vec<Value>, keyed: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let input = offline_arg(args, 0)
+    let options = offline_arg(args, 1)
+    if !input.object_like() { fail vm.node_error(line, "", "Expected an object of iterables")? }
+    let mode = string("shortest")
+    let padding = Value {}
+    if options.kind != Kind.Undefined {
+        if !options.object_like() { fail vm.node_error(line, "", "Expected an options object")? }
+        let choice = vm.read_member(p, options, "mode", line)?
+        if choice.kind != Kind.Undefined {
+            if choice.kind != Kind.String || !(choice.text is "shortest" | "longest" | "strict") {
+                fail vm.node_error(line, "", "Invalid zip mode")?
+            }
+            mode = choice
+        }
+        if mode.text == "longest" {
+            padding = vm.read_member(p, options, "padding", line)?
+            if padding.kind != Kind.Undefined && !padding.object_like() { fail vm.node_error(line, "", "Expected a padding object")? }
+        }
+    }
+    let outer = if keyed { Value {} } else { vm.zip_source(p, input, false, line)? }
+    let helper = vm.record(Kind.Iterator, Record { items: [Value {}, mode, Value {}] }, line)?
+    helper.text = if keyed { "helper.zipKeyed" } else { "helper.zip" }
+    try { vm.zip_collect(p, helper.index, input, outer, padding, line)? } catch {
+        e => {
+            if e.thrown {
+                vm.zip_close(p, helper.index, true, line)?
+                if !keyed { vm.close_after_throw(p, outer, line)? }
+            }
+            fail e
+        },
+    }
+    helper
+}
+
+priv fn Machine.zip_row(mut vm: Machine, p: Program, helper: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let at = helper.index
+    let mode = vm.heap[at].items[1].text.clone()
+    let padding = vm.heap[at].items[2].clone()
+    let keyed = helper.text == "helper.zipKeyed"
+    let row = Record {}
+    let any = false
+    for i in 0..(vm.heap[at].items.len() - 3) {
+        let source = vm.heap[at].items[i + 3].clone()
+        // Once column zero finishes in strict mode, probe only done.
+        let checking = mode == "strict" && i > 0 && !any
+        let step = vm.helper_step(p, source, line, !checking)?
+        let item = if step is .Some(value) {
+            if checking { fail vm.node_error(line, "", "Unequal iterator lengths")? }
+            any = true
+            value
+        } else {
+            if mode == "shortest" { return .None }
+            if mode == "strict" && any { fail vm.node_error(line, "", "Unequal iterator lengths")? }
+            if padding.kind == Kind.Array && i < vm.heap[padding.index].items.len() { vm.heap[padding.index].items[i].clone() } else { Value {} }
+        }
+        if keyed { row.set_field(vm.heap[at].keys[i].property_key(line)?, item) }
+        else { row.items.push(item) }
+    }
+    if !any { return .None }
+    .Some(if keyed { vm.dictionary(move row, line)? } else { vm.record(Kind.Array, move row, line)? })
+}
+
+fn Machine.zip_request(mut vm: Machine, p: Program, helper: Value, returning: bool, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try {
+        if !returning {
+            let row = vm.zip_row(p, helper, line)?
+            if row.is_some() { return row }
+        }
+        vm.zip_close(p, helper.index, false, line)?
+    } catch {
+        e => {
+            // A failed normal close marks its own record done first. Continue
+            // closing the remaining records with the original throw.
+            if e.thrown { vm.zip_close(p, helper.index, true, line)? }
+            fail e
+        },
+    }
+    .None
+}

@@ -1,9 +1,5 @@
 namespace bloodjs
 
-// Both directions keep their own stack, so the VM's budgets are the only
-// limit on nesting here. The optional callback pass for plain data runs
-// separately before serialization. Revivers and toJSON stay unsupported.
-
 // A syntax error in the input text. The reason is empty for an unexpected
 // token, whose message depends on what was found there.
 priv struct BadJson { at: u64, reason: str }
@@ -11,9 +7,6 @@ priv struct BadJson { at: u64, reason: str }
 priv struct JsonReader {
     text: view str,
     at: u64 = 0,
-    // An escaped surrogate without its pair is valid JSON but has no UTF-8
-    // form. Finish parsing first, since a syntax error takes precedence.
-    isolated: bool = false,
 }
 
 priv fn JsonReader.bad(r: JsonReader, reason: str = "") -> BadJson { BadJson { at: r.at, reason: reason.clone() } }
@@ -76,7 +69,7 @@ priv fn JsonReader.string(mut r: JsonReader) -> str fails { BadJson } {
         if b != '"' && b != '\\' { r.at += 1; continue }
         out.push(r.text[start..r.at])
         r.at += 1
-        if b == '"' { return out }
+        if b == '"' { return if out.contains(UNIT_PREFIX) { join_units(out) } else { out } }
         let value: u32 = match r.peek() {
             '"' => 34, '\\' => 92, '/' => 47, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9,
             'u' => 0,
@@ -84,18 +77,8 @@ priv fn JsonReader.string(mut r: JsonReader) -> str fails { BadJson } {
             c => fail r.bad(if r.at == r.text.len() || c >= 0xc4 { "" } else { "Bad escaped character in JSON" }),
         }
         r.at += 1
-        if value == 0 {
-            value = r.code_unit()?
-            // Several high surrogates can precede the one that is paired.
-            while value >= 0xd800 && value <= 0xdbff && r.text.matches_at(r.at, "\\u") {
-                r.at += 2
-                let low = r.code_unit()?
-                if low >= 0xdc00 && low <= 0xdfff { value = 0x10000 + (value - 0xd800) * 1024 + (low - 0xdc00) }
-                else { r.isolated = true; value = low }
-            }
-            if value >= 0xd800 && value <= 0xdfff { r.isolated = true; value = 0xfffd }
-        }
-        out.push_scalar(value)
+        if value == 0 { value = r.code_unit()? }
+        append_unit(mut out, value)
         start = r.at
     }
     fail r.bad("Unterminated string in JSON")
@@ -120,7 +103,7 @@ priv fn JsonReader.describe(r: JsonReader, e: BadJson) -> str {
         if b == '"' { reason = "Unexpected string in JSON" }
         else if b == '-' || std.text.is_ascii_digit(b) { reason = "Unexpected number in JSON" }
     }
-    let pos = utf16_len(text[0..e.at])
+    let pos = js_length(text[0..e.at])
     if !reason.is_empty() {
         let line = 1u64
         let start = 0u64
@@ -134,10 +117,10 @@ priv fn JsonReader.describe(r: JsonReader, e: BadJson) -> str {
                 start = at
             }
         }
-        return "$reason at position $pos (line $line column ${utf16_len(text[start..e.at]) + 1})"
+        return "$reason at position $pos (line $line column ${js_length(text[start..e.at]) + 1})"
     }
     if text is "undefined" | "NaN" | "Infinity" | "[object Object]" { return "\"$text\" is not valid JSON" }
-    let size = utf16_len(text)
+    let size = js_length(text)
     // Quote ten units on either side in longer inputs.
     let head = size > 20 && pos >= 10
     let tail = size > 20 && pos + 10 < size
@@ -157,13 +140,22 @@ priv fn Machine.json_error(mut vm: Machine, error_type: ErrorKind, move text: st
     fail Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
 }
 
+// Keep source records local to a single parse. A holder and key identify
+// the last occurrence, independent of subsequent edits or enumeration order.
+priv struct JsonSource { original: Value, token: str }
+priv struct JsonSources {
+    enabled: bool = false,
+    entries: Map<str, JsonSource> = Map.new(),
+}
+
 // Containers join the heap when they open and are charged as they grow.
-priv fn Machine.json_read(mut vm: Machine, mut r: JsonReader, line: u64) -> Value fails { BadJson, Issue } {
+priv fn Machine.json_read(mut vm: Machine, mut r: JsonReader, mut sources: JsonSources, line: u64) -> Value fails { BadJson, Issue } {
     let open: Vec<Value> = []
     let keys: Vec<str> = []
     while true {
         vm.tick(line)?
         r.space()
+        let start = r.at
         let value = match r.peek() {
             '{' => {
                 r.at += 1
@@ -199,6 +191,17 @@ priv fn Machine.json_read(mut vm: Machine, mut r: JsonReader, line: u64) -> Valu
         }
         // Attach a finished value, then every container it completes.
         while true {
+            if sources.enabled {
+                let id = ""
+                if !open.is_empty() {
+                    let parent = open[open.len() - 1]
+                    let key = if parent.kind == Kind.Array { "${vm.heap[parent.index].items.len()}" } else { keys[keys.len() - 1].clone() }
+                    id = "${parent.index}:$key"
+                }
+                let token = if value.primitive() { r.text[start..r.at].clone() } else { "" }
+                vm.charge(128 + id.len() + token.len() + value.text.len(), line)?
+                sources.entries.insert(id, JsonSource { original: value.clone(), token })
+            }
             r.space()
             if open.is_empty() {
                 if r.at != r.text.len() { fail r.bad("Unexpected non-whitespace character after JSON") }
@@ -235,85 +238,116 @@ priv fn json_callable(value: Value) -> bool {
     value.callable() || (value.kind == Kind.Builtin && !host_object(value.text))
 }
 
+priv fn Machine.json_keys(mut vm: Machine, p: Program, item: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if item.kind == Kind.Proxy { return vm.proxy_enumerate(p, "Object.keys", item, line)? }
+    vm.object_api("Object.keys", [item.clone()], line)?
+}
+
 // ECMA-262 25.5.1.1 InternalizeJSONProperty. Walks post-order (children
 // before parent), passing each key and value with `this === holder`.
-priv fn Machine.json_internalize(mut vm: Machine, p: Program, holder: Value, name: str, reviver: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.json_internalize(mut vm: Machine, p: Program, holder: Value, name: str, reviver: Value, sources: JsonSources, id: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.tick(line)?
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
     defer { vm.depth -= step }
     let val = vm.read_member(p, holder, string_key(name), line)?
-    if val.kind == Kind.Array {
-        let len = vm.heap[val.index].items.len()
-        for i in 0..len {
-            let prop = "$i"
-            let next = vm.json_internalize(p, val, prop, reviver, line)?
-            if next.kind == Kind.Undefined {
-                if i < vm.heap[val.index].items.len() {
-                    vm.heap[val.index].items[i] = array_hole()
-                }
-            } else {
-                while vm.heap[val.index].items.len() <= i {
-                    vm.charge(64, line)?
-                    vm.heap[val.index].items.push(array_hole())
-                }
-                vm.heap[val.index].items[i] = next
-            }
-        }
-    } else if val.kind == Kind.Object {
-        let keys_arr = vm.object_api("Object.keys", [val.clone()], line)?
-        let count = vm.heap[keys_arr.index].items.len()
+    let context = Record { ordinary: true }
+    let unchanged = false
+    if sources.entries.lookup(id) is .Some(entry) && val.same(entry.original, true) {
+        unchanged = true
+        if val.primitive() { context.append_field("source", string(entry.token)) }
+    }
+    if val.kind is .Array | .Object | .Proxy {
+        let array = vm.is_array_value(val, line)?
+        let keys = if array { Value {} } else { vm.json_keys(p, val, line)? }
+        let target = vm.collection_storage(val) ?? val.clone()
+        let count = if array { vm.array_like_length(p, target, line)? } else { vm.heap[keys.index].items.len() }
         for i in 0..count {
-            let prop = vm.heap[keys_arr.index].items[i].text.clone()
-            let next = vm.json_internalize(p, val, prop, reviver, line)?
+            let prop = if array { "$i" } else { vm.heap[keys.index].items[i].text.clone() }
+            let child = if unchanged { "${val.index}:$prop" } else { "-" }
+            let next = vm.json_internalize(p, val, prop, reviver, sources, child, line)?
             let key = string_key(prop)
-            if next.kind == Kind.Undefined {
+            // Ignore false results from [[Delete]] and [[DefineOwnProperty]],
+            // but propagate exceptions from either operation.
+            if val.kind == Kind.Proxy {
+                if next.kind == Kind.Undefined {
+                    let _ = vm.proxy_operation(p, "deleteProperty", val, key, Value {}, Value {}, line)?
+                } else {
+                    let desc = vm.property_descriptor(Property { name: key.clone(), value: next }, line)?
+                    let _ = vm.proxy_define(p, val, key, desc, line)?
+                }
+            } else if array {
+                if next.kind == Kind.Undefined {
+                    let _ = vm.delete_element(target, i, line)?
+                } else if vm.element_rules(target.index).is_some() || !vm.heap[target.index].extensible || i >= vm.heap[target.index].items.len() {
+                    let desc = vm.property_descriptor(Property { name: key.clone(), value: next }, line)?
+                    let _ = vm.define_array_property(p, target, key, desc, line)?
+                } else {
+                    vm.heap[target.index].items[i] = next
+                }
+            } else if next.kind == Kind.Undefined {
                 let _ = vm.delete_own(val.index, key, line)?
             } else if vm.heap[val.index].property(key) is .Some(at) {
                 if vm.heap[val.index].properties[at].configurable {
                     vm.heap[val.index].properties[at] = Property { name: key.clone(), value: next }
                 }
-            } else {
+            } else if vm.heap[val.index].extensible {
                 vm.charge(96 + 2 * key.len(), line)?
                 vm.heap[val.index].append_field(key, move next)
             }
         }
     }
     vm.charge(64 + name.len(), line)?
-    vm.call(p, reviver, [string(name), val], line, false, holder)?
+    let info = vm.record(Kind.Object, move context, line)?
+    vm.call(p, reviver, [string(name), val, info], line, false, holder)?
+}
+
+priv fn Machine.json_input(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.is_empty() { return "undefined" }
+    let input = vm.to_primitive_default(p, args[0], line, "string")?
+    if input.kind == Kind.Symbol { vm.json_error(ErrorKind.Type, "Cannot convert a Symbol value to a string", line)? }
+    input.display()
+}
+
+fn Machine.is_raw_json(vm: Machine, value: Value) -> bool {
+    value.kind == Kind.Object && vm.heap[value.index].raw_json
+}
+
+fn Machine.raw_json(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let text = vm.json_input(p, args, line)?
+    if text.is_empty() || (text.byte(0) is '{' | '[' | ' ' | '\t' | '\r' | '\n') || (text.byte(text.len() - 1) is ' ' | '\t' | '\r' | '\n') {
+        vm.json_error(ErrorKind.Syntax, "Invalid raw JSON", line)?
+    }
+    let sources = JsonSources {}
+    let _ = vm.json_decode(text, mut sources, line)?
+    vm.charge(text.len(), line)?
+    let field = Property { name: "rawJSON", value: string(text), writable: false, configurable: false }
+    vm.dictionary(Record { ordinary: true, raw_json: true, frozen: true, sealed: true, extensible: false, properties: [field] }, line)?
 }
 
 fn Machine.js_parse(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let parse_args: Vec<Value> = if args.is_empty() { [] }
-        else if args[0].kind == Kind.Object { [string(vm.to_primitive_default(p, args[0], line, "string")?.display())] }
-        else { [args[0].clone()] }
-    let value = vm.json_parse(parse_args, line)?
-    if args.len() <= 1 || !json_callable(args[1]) { return value }
+    if !args.is_empty() && args[0].kind == Kind.Array { fail Issue { line, message: "Unsupported array input to JSON.parse" } }
+    let text = vm.json_input(p, args, line)?
+    let sources = JsonSources { enabled: args.len() > 1 && json_callable(args[1]) }
+    let value = vm.json_decode(text, mut sources, line)?
+    if !sources.enabled { return value }
     let root_data = Record { ordinary: true }
     root_data.append_field("", value)
     let root = vm.record(Kind.Object, move root_data, line)?
-    vm.json_internalize(p, root, "", args[1], line)?
+    vm.json_internalize(p, root, "", args[1], sources, "", line)?
 }
 
-priv fn Machine.json_parse(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    // Any other second argument is ignored, as in map(JSON.parse).
-    if args.len() > 1 && !args[1].primitive() && args[1].kind != Kind.Object && args[1].kind != Kind.Array {
-        fail Issue { line, message: "Unsupported JSON.parse reviver" }
-    }
-    let input = if args.is_empty() { Value {} } else { args[0].clone() }
-    if !input.primitive() { fail Issue { line, message: "Unsupported ${input.kind.name()} input to JSON.parse" } }
-    let text = if input.kind == Kind.String { std.mem.take(mut input.text) } else { input.display() }
+priv fn Machine.json_decode(mut vm: Machine, text: str, mut sources: JsonSources, line: u64) -> Value fails { Issue } {
     vm.spend_steps(text.len() / 16, line)?
     let r = JsonReader { text }
-    let value = try { vm.json_read(mut r, line)? } catch {
+    let value = try { vm.json_read(mut r, mut sources, line)? } catch {
         BadJson { at, reason } => {
             vm.json_error(ErrorKind.Syntax, r.describe(BadJson { at, reason }), line)?
             Value {}
         },
         _ => ?,
     }
-    if r.isolated { fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" } }
     value
 }
 
@@ -358,7 +392,21 @@ priv fn JsonWriter.quote(mut w: JsonWriter, text: str) fails { Issue } {
     w.emit("\"")?
     let start = 0u64
     for i in 0..text.len() {
+        if i < start { continue }
         let b = text.byte(i)
+        if b == 0xef && text.matches_at(i, UNIT_PREFIX) {
+            let (c, width) = js_character(text, i)
+            if c >= 0xd800 && c <= 0xdfff {
+                w.emit(text[start..i])?
+                w.emit("\\u")?
+                for j in 0..4 {
+                    let k = ((c >> (12 - 4 * j).to_u32()) & 15).to_u64()
+                    w.emit("0123456789abcdef"[k..k + 1])?
+                }
+            } else { w.emit(text[start..i + width])? }
+            start = i + width
+            continue
+        }
         if b >= 32 && b != '"' && b != '\\' { continue }
         w.emit(text[start..i])?
         start = i + 1
@@ -387,10 +435,11 @@ priv fn json_absent(value: Value) -> bool {
     value.kind == Kind.Undefined || value.kind == Kind.Symbol || value.kind == Kind.Class || value.callable() || (value.kind == Kind.Builtin && !host_object(value.text))
 }
 
-fn host_object(name: str) -> bool { name is "Buffer.prototype" | "TextDecoder.prototype" | "node.streamWeb" | "node.string_decoder" | "String.prototype" | "Uint8Array.prototype" | "Intl" | "Date.prototype" | "Math" | "Reflect" | "JSON" | "console" | "vi" | "jest" | "expect.not" | "bun.jest" | "bun.Bun" | "node.path" | "node.url" | "commonjs.fs" | "commonjs.fsp" | "node.fs" | "node.fsp" | "node.os" | "node.streamPromises" | "node.tls" | "node.child_process" | "node.https" | "node.net" | "node.dns" | "node.dnsp" | "node.zlib" | "node.zlib.constants" | "node.crypto" | "node.webcrypto" | "node.subtle" | "node.util" | "node.util.types" | "node.buffer" }
+fn host_object(name: str) -> bool { iterator_prototype(name) || name is "Iterator.prototype" | "Buffer.prototype" | "TextDecoder.prototype" | "node.streamWeb" | "node.string_decoder" | "String.prototype" | "Uint8Array.prototype" | "Intl" | "Date.prototype" | "Math" | "Atomics" | "Reflect" | "JSON" | "console" | "vi" | "jest" | "expect.not" | "bun.jest" | "bun.Bun" | "node.path" | "node.url" | "commonjs.fs" | "commonjs.fsp" | "node.fs" | "node.fsp" | "node.os" | "node.streamPromises" | "node.tls" | "node.child_process" | "node.https" | "node.net" | "node.dns" | "node.dnsp" | "node.zlib" | "node.zlib.constants" | "node.crypto" | "node.webcrypto" | "node.subtle" | "node.util" | "node.util.types" | "node.buffer" }
 
 // Write a primitive, or open a container for the main loop to fill.
 priv fn JsonWriter.value(mut w: JsonWriter, vm: Machine, value: Value) fails { Issue, Circular, JsonBigInt } {
+    if vm.is_raw_json(value) { w.emit(vm.heap[value.index].properties[0].value.text)?; return }
     match value.kind {
         .BigInt => fail JsonBigInt {},
         .Null => w.emit("null")?,
@@ -557,15 +606,21 @@ priv fn Machine.json_names(mut vm: Machine, list: Value, line: u64) -> Vec<str> 
     names
 }
 
-priv fn json_gap(value: Value, line: u64) -> str fails { Issue } {
+priv fn json_gap(value: Value) -> str {
     if value.kind == Kind.Number {
         if !(value.number >= 1.0) { return "" }
         return std.text.repeat(" ", if value.number >= 10.0 { 10u64 } else { value.number.to_u64() })
     }
     if value.kind != Kind.String { return "" }
-    let end = utf16_ceil_byte(value.text, 10)
-    if end.1 > 10 { fail Issue { line, message: "Cannot represent an isolated UTF-16 surrogate" } }
-    value.text[0..std.num.min(end.0, value.text.len())].clone()
+    // Whitespace is copied literally, even if the tenth code unit is
+    // the first half of a pair. Only quoted JSON strings escape lone units.
+    let cursor = UnitCursor {}
+    let gap = ""
+    for _ in 0..10 {
+        let .Some(unit) = cursor.next(value.text) else { break }
+        append_unit(mut gap, unit)
+    }
+    join_units(gap)
 }
 
 priv fn Machine.json_stringify(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
@@ -577,7 +632,7 @@ priv fn Machine.json_stringify(mut vm: Machine, args: Vec<Value>, line: u64) -> 
         }
     }
     if args.is_empty() || json_absent(args[0]) { return Value {} }
-    let gap = if args.len() > 2 { json_gap(args[2], line)? } else { "" }
+    let gap = if args.len() > 2 { json_gap(args[2]) } else { "" }
     let w = JsonWriter { gap, names, line, bytes: vm.bytes, steps: vm.steps }
     let type_error = try { w.write(vm, args[0])?; "" } catch {
         Circular { start } => w.describe_cycle(vm, start),
@@ -595,7 +650,11 @@ priv fn Machine.json_stringify(mut vm: Machine, args: Vec<Value>, line: u64) -> 
 }
 
 fn Machine.json_api(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    if name == "JSON.parse" { return vm.json_parse(args, line)? }
+    if name == "JSON.parse" {
+        let sources = JsonSources {}
+        let text = if args.is_empty() { "undefined" } else { args[0].display() }
+        return vm.json_decode(text, mut sources, line)?
+    }
     vm.json_stringify(args, line)?
 }
 
@@ -621,9 +680,9 @@ priv fn Machine.json_prepare(mut vm: Machine, p: Program, holder: Value, key: st
     if input.kind == Kind.Date {
         item = if input.number.is_nan() { Value { kind: Kind.Null } } else { string(date_iso(input.number)) }
     } else if input.kind == Kind.Url { item = Value { kind: Kind.String, text: vm.heap[input.index].href().to_owned() } }
-    else if input.kind is .Object | .Function | .Class | .Namespace {
+    else if input.kind is .Object | .Array | .Proxy | .BigInt | .Function | .Class | .Namespace {
         let method = vm.read_member(p, input, "toJSON", line)?
-        if method.callable() || (method.kind == Kind.Builtin && (method.text is "Date.prototype.toJSON" | "URL.prototype.toJSON")) {
+        if method.callable() || (method.kind == Kind.Builtin && (method.text is "Date.prototype.toJSON" | "URL.prototype.toJSON" || method.text.starts_with("Temporal."))) {
             item = vm.call(p, method, [string(key)], line, false, input)?
         }
     }
@@ -657,7 +716,8 @@ priv fn Machine.json_emit(mut vm: Machine, mut w: JsonWriter, item: Value, key: 
             w.emit(if w.gap.is_empty() { ":" } else { ": " })?
         }
     }
-    if item.kind is .Object | .Array | .Namespace {
+    if vm.is_raw_json(item) { w.emit(vm.heap[item.index].properties[0].value.text)?; return }
+    if item.kind is .Object | .Array | .Proxy | .Namespace {
         w.spend(1 + w.open.len() / 32)?
         for i in 0..w.open.len() {
             if w.open[i].index == item.index {
@@ -669,7 +729,7 @@ priv fn Machine.json_emit(mut vm: Machine, mut w: JsonWriter, item: Value, key: 
             }
         }
         w.emit(if array { "[" } else { "{" })?
-        w.open.push(JsonFrame { index: item.index, kind: item.kind, live: true })
+        w.open.push(JsonFrame { index: item.index, kind: if array { Kind.Array } else { item.kind }, live: true })
     } else if item.kind is .Date | .Url { w.emit("{}")? }
     else {
         try { w.value(vm, item)? } catch {
@@ -683,14 +743,13 @@ priv fn Machine.json_emit(mut vm: Machine, mut w: JsonWriter, item: Value, key: 
 priv fn Machine.js_json_names(mut vm: Machine, p: Program, list: Value, line: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let names: Vec<str> = []
     let seen = Set.new<str>()
-    for i in 0..vm.heap[list.index].items.len() {
+    let count = vm.array_like_length(p, list, line)?
+    for i in 0..count {
         vm.tick(line)?
-        let raw = vm.heap[list.index].items[i].clone()
-        let item = if vm.boxed_primitive(raw) is .Some(data) && (data.kind == Kind.String || data.kind == Kind.Number) {
-            vm.json_unbox(p, raw, line)?
-        } else { raw }
+        let raw = vm.read_member(p, list, "$i", line)?
+        let item = vm.boxed_primitive(raw) ?? raw.clone()
         if item.kind != Kind.String && item.kind != Kind.Number { continue }
-        let name = item.display()
+        let name = vm.json_input(p, [raw], line)?
         vm.charge(48 + 2 * name.len(), line)?
         if seen.insert(name.clone()) { names.push(name) }
     }
@@ -704,9 +763,9 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
     vm.depth += step
     defer { vm.depth -= step }
     let callback = if args.len() > 1 { args[1].clone() } else { Value {} }
-    let filter = vm.collection_storage(callback) ?? callback.clone()
-    let names = if filter.kind == Kind.Array { vm.js_json_names(p, filter, line)? } else { Vec.new<str>() }
-    let gap = if args.len() >= 3 { json_gap(vm.json_unbox(p, args[2], line)?, line)? } else { "" }
+    let filter = !json_callable(callback) && vm.is_array_value(callback, line)?
+    let names = if filter { vm.js_json_names(p, callback, line)? } else { Vec.new<str>() }
+    let gap = if args.len() >= 3 { json_gap(vm.json_unbox(p, args[2], line)?) } else { "" }
     let w = JsonWriter { gap, line, bytes: 0, steps: 0 }
     let root = Value {}
     if json_callable(callback) {
@@ -720,7 +779,7 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
     let high = 0u64
     let key = ""
     while true {
-        if filter.kind == Kind.Array && (item.kind is .Error | .Map | .Set) {
+        if filter && (item.kind is .Error | .Map | .Set) {
             // These have no enumerable own data by default. A property list
             // can still select their non-enumerable or inherited properties.
             let fields = Record {}
@@ -735,16 +794,16 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
             item = vm.record(Kind.Object, move fields, line)?
         }
         let data = vm.collection_storage(item) ?? item.clone()
-        let array = data.kind == Kind.Array
+        let array = vm.is_array_value(item, line)?
         let source = if array { data } else { item.clone() }
         vm.json_emit(mut w, source, key, array, false)?
-        if source.kind is .Object | .Array | .Namespace {
+        if (source.kind is .Object | .Array | .Proxy | .Namespace) && !vm.is_raw_json(source) {
             if visits.len() == high { vm.charge(384, line)?; high += 1 }
             let visit = JsonVisit { holder: item.clone(), source: source.clone() }
-            if array { visit.count = vm.heap[source.index].items.len() }
-            else if filter.kind == Kind.Array { visit.count = names.len() }
+            if array { visit.count = vm.array_like_length(p, source, line)? }
+            else if filter { visit.count = names.len() }
             else {
-                visit.keys = vm.object_api("Object.keys", [item.clone()], line)?
+                visit.keys = vm.json_keys(p, item, line)?
                 visit.count = vm.heap[visit.keys.index].items.len()
             }
             visits.push(visit)
@@ -753,14 +812,14 @@ fn Machine.js_stringify(mut vm: Machine, p: Program, args: Vec<Value>, line: u64
             if visits.is_empty() { return Value { kind: Kind.String, text: std.mem.take(mut w.out) } }
             let at = visits.len() - 1
             let i = w.open[at].next
-            let is_array = visits[at].source.kind == Kind.Array
+            let is_array = w.open[at].kind == Kind.Array
             if i == visits[at].count {
                 vm.json_emit(mut w, Value {}, "", is_array, true)?
                 visits.truncate(at)
                 continue
             }
             w.open[at].next += 1
-            key = if is_array { "$i" } else if filter.kind == Kind.Array { names[i].clone() }
+            key = if is_array { "$i" } else if filter { names[i].clone() }
                 else { vm.heap[visits[at].keys.index].items[i].text.clone() }
             let raw = vm.read_member(p, visits[at].source, string_key(key), line)?
             item = vm.json_prepare(p, visits[at].holder, key, raw, callback, line)?

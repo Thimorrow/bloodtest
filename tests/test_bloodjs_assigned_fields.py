@@ -171,13 +171,28 @@ class AssignedFields(unittest.TestCase):
 
     def test_reserved_fields_do_not_bypass_settlement_or_error_diagnostics(self):
         self.suite("""
-            test("promise protocol",()=>{
-                try { Object.assign(Promise.resolve(1),{then(){return 2;}}); } catch {}
+            test("promise protocol", async () => {
+                const p = Promise.resolve(1);
+                const alias = Object.assign(p, {then() {return 2;}});
+                expect(alias).toBe(p);
+                expect(p.then()).toBe(2);
+                expect(await Promise.prototype.then.call(p, v => v)).toBe(1);
             });
             test("error message",()=>{
-                try { Object.assign(new Error("first"),{message:"replacement"}); } catch {}
+                const error = new TypeError("first");
+                const alias = Object.assign(error, {message:"replacement"});
+                expect(alias).toBe(error);
+                expect(error.message).toBe("replacement");
+                expect(String(error)).toBe("TypeError: replacement");
+                expect(error.stack.split("\\n")[0]).toBe("TypeError: replacement");
+                expect(Object.keys(error)).toEqual([]);
             });
-        """, 0, ("Unsupported write to Promise.then", "Unsupported write to error.message"))
+            test("updated uncaught error",()=>{
+                const error = new TypeError("first");
+                error.message = "replacement";
+                throw error;
+            });
+        """, 2, ("TypeError: replacement",))
 
     def test_failure_and_repair(self):
         source = """

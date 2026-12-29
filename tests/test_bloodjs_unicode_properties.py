@@ -158,12 +158,23 @@ class UnicodeProperties(unittest.TestCase):
                 bad = self.cli(BLOODJS, "--check", self.entry, status=1)
                 self.assertEqual(bad.stdout, "")
                 self.assertIn(":2:", bad.stderr)
-                runtime = f'try {{ new RegExp({json.dumps(pattern)}, "u"); }} catch (e) {{}}'
+                self.assertIn("SyntaxError", bad.stderr)
+                runtime = f'new RegExp({json.dumps(pattern)}, "u");'
                 bad = self.cli(BLOODJS, "-e", runtime, status=1)
                 self.assertRegex(bad.stderr, "Unicode property|regular expression")
+                self.assertIn("SyntaxError", bad.stderr)
+                caught = f'try {{ {runtime} }} catch (e) {{ console.log(e.name); }}'
+                self.assertEqual(self.cli(BLOODJS, "-e", caught).stdout, "SyntaxError\n")
                 if NODE:
                     self.assertIn("SyntaxError", self.cli(NODE, "--check", self.entry, status=1).stderr)
-        for pattern, flags in [(r"\p{L}", ""), (r"\p{Script=Greek}", "u"), (r"\p{gc=ExtPict}", "u")]:
+                    self.assertEqual(self.cli(NODE, "-e", caught).stdout, "SyntaxError\n")
+        self.compare(r"""console.log(JSON.stringify(["Δ","A"].map(c => /\p{Script=Greek}/u.test(c))));""",
+                     [True, False])
+        self.compare(r"""
+            console.log(JSON.stringify([/\p{L}/.test("p{L}"), /\p{L}/.test("Á"),
+                new RegExp("\\p{L}").test("p{L}"), /\p{L}/u.test("Á")]));
+        """, [True, False, True, True])
+        for pattern, flags in [(r"\p{Unknown}", "u"), (r"\p{Script=NotAScript}", "u"), (r"\p{gc=ExtPict}", "u")]:
             self.cli(BLOODJS, "-e", f"const re = /{pattern}/{flags};", status=1)
 
     def test_standalone_assertions_propagate(self):

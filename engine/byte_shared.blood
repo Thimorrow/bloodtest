@@ -1,0 +1,214 @@
+namespace bloodjs
+
+fn Value.binary_base(value: Value) -> bool {
+    value.kind == Kind.Builtin && (value.text is "ArrayBuffer" | "SharedArrayBuffer" | "DataView")
+}
+
+// A shared wrapper has its own identity in scope, independently of the
+// backing store index. A clone gets another identity for the same bytes.
+// Zero denotes fixed length, otherwise number is maxByteLength + 1.
+fn Value.shared_buffer(value: Value) -> bool { value.kind == Kind.Buffer && value.scope != 0 }
+
+// Shared clones alias the bytes but have independent ordinary properties.
+fn Value.buffer_key(base: Value) -> u64 {
+    if base.shared_buffer() { std.u64.MAX - base.scope } else { base.index }
+}
+
+fn Machine.buffer_fields(mut vm: Machine, base: Value, line: u64) -> Value fails { Issue } {
+    if vm.buffer_prototypes.lookup(base.buffer_key()) is .Some(holder) { return holder.clone() }
+    let holder = vm.record(Kind.Object, Record { ordinary: true }, line)?
+    vm.charge(96, line)?
+    vm.buffer_prototypes.insert(base.buffer_key(), holder.clone())
+    vm.escaped = true
+    holder
+}
+
+fn Machine.binary_fields(mut vm: Machine, base: Value, line: u64) -> Value fails { Issue } {
+    if base.kind == Kind.Buffer { return vm.buffer_fields(base, line)? }
+    Value { kind: Kind.Object, index: vm.ensure_byte_fields(base, line)? }
+}
+
+fn Value.binary_accessor(base: Value, key: str) -> bool {
+    if base.kind == Kind.DataView { return key is "byteLength" | "byteOffset" | "buffer" }
+    if base.kind != Kind.Buffer { return false }
+    if key is "byteLength" | "maxByteLength" { return true }
+    if base.shared_buffer() { key == "growable" } else { key is "detached" | "immutable" | "resizable" }
+}
+
+fn Machine.make_shared_buffer_prototype(mut vm: Machine) -> Value fails { Issue } {
+    let data = Record { ordinary: true }
+    data.properties.push(Property { name: "constructor", value: builtin("SharedArrayBuffer"), enumerable: false })
+    for name in ["byteLength", "slice", "maxByteLength", "growable", "grow"] {
+        let getter = !(name is "slice" | "grow")
+        let method = if getter { "SharedArrayBuffer.get.$name" } else { "SharedArrayBuffer.prototype.$name" }
+        data.properties.push(Property { name: name.clone(), value: builtin(method), enumerable: false, configurable: true,
+            writable: !getter, accessor: getter })
+    }
+    data.properties.push(Property { name: tag_symbol().property_key(0)?, value: string("SharedArrayBuffer"),
+        enumerable: false, writable: false, configurable: true })
+    vm.record(Kind.Object, move data, 0)?
+}
+
+fn Machine.shared_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if key == "growable" { return boolean(base.number != 0.0) }
+    if key == "maxByteLength" && base.number != 0.0 { return number(base.number - 1.0) }
+    if key is "byteLength" | "maxByteLength" { return number(vm.buffers[base.index].len().to_f64()) }
+    if key == "__proto__" { return vm.shared_buffer_proto.clone() }
+    if vm.lookup_property(vm.shared_buffer_proto.index, key, line)? is .Some(at) {
+        return vm.heap[at.0].properties[at.1].read_value()
+    }
+    object_proto_method_value(key) ?? Value {}
+}
+
+fn Machine.binary_index(mut vm: Machine, p: Program, input: Value, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.byte_offset([vm.numeric_primitive(p, input, line)?], 0, 0, line)?
+}
+
+fn Machine.new_array_buffer(mut vm: Machine, p: Program, args: Vec<Value>, line: u64, shared: bool, ctor: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let size = vm.binary_index(p, args.get_cloned(0) ?? Value {}, line)?
+    let maximum = 0.0
+    if args.len() > 1 && args[1].object_like() {
+        let option = vm.read_member(p, args[1], "maxByteLength", line)?
+        if option.kind != Kind.Undefined {
+            let limit = vm.binary_index(p, option, line)?
+            if limit < size { fail vm.node_error(line, "", "Invalid maximum buffer length", "RangeError")? }
+            maximum = limit.to_f64() + 1.0
+        }
+    }
+    // Resolve the prototype after validating both lengths, before allocating bytes.
+    let proto = vm.construction_prototype(p, ctor, line, if shared { "SharedArrayBuffer" } else { "ArrayBuffer" })?
+    if size > LARGE_TEST_BYTES || maximum > LARGE_TEST_BYTES.to_f64() + 1.0 {
+        fail vm.node_error(line, "", "Requested buffer length exceeds the BloodJS allocation limit", "RangeError")?
+    }
+    let store = vm.new_bytes("ArrayBuffer", [number(size.to_f64())], line)?
+    store.number = maximum
+    if shared {
+        vm.identity += 1
+        store.scope = vm.identity
+    }
+    if proto.object_like() {
+        // Views reconstruct the buffer from its store index and shared identity.
+        let holder = vm.with_prototype(p, proto, line)?
+        vm.charge(96, line)?
+        vm.buffer_prototypes.insert(store.buffer_key(), holder)
+        if vm.prior_heap > 0 { vm.escaped = true }
+    }
+    store
+}
+
+fn Machine.shared_call(mut vm: Machine, p: Program, name: str, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !base.shared_buffer() { fail vm.node_error(line, "", "Expected a SharedArrayBuffer")? }
+    if name.starts_with("SharedArrayBuffer.get.") {
+        return vm.shared_member(base, name["SharedArrayBuffer.get.".len()..], line)?
+    }
+    if name == "SharedArrayBuffer.prototype.slice" {
+        return vm.array_buffer_slice(p, base, args, line, .Shared)?
+    }
+    if base.number == 0.0 { fail vm.node_error(line, "", "SharedArrayBuffer is not growable")? }
+    let size = vm.binary_index(p, args.get_cloned(0) ?? Value {}, line)?
+    let old = vm.buffers[base.index].len()
+    if size < old || size.to_f64() >= base.number {
+        fail vm.node_error(line, "", "Invalid grow length", "RangeError")?
+    }
+    vm.resize_store(base.index, size, line)?
+    Value {}
+}
+
+fn Machine.detached(vm: Machine, id: u64) -> bool {
+    id < vm.buffer_states.len() && vm.buffer_states[id] == 1
+}
+
+fn Machine.immutable_buffer(vm: Machine, id: u64) -> bool {
+    id < vm.buffer_states.len() && vm.buffer_states[id] == 2
+}
+
+fn Machine.require_mutable(mut vm: Machine, id: u64, line: u64) fails { Issue } {
+    if vm.immutable_buffer(id) { fail vm.node_error(line, "", "Immutable ArrayBuffer")? }
+}
+
+// State belongs to the store, including when a view reconstructs its buffer.
+fn Machine.finish_buffer(mut vm: Machine, id: u64, immutable: bool, line: u64) fails { Issue } {
+    if id >= vm.buffer_states.len() {
+        vm.charge(id + 1 - vm.buffer_states.len(), line)?
+        vm.buffer_states.resize_u8(id + 1, 0)
+    }
+    vm.buffer_states[id] = if immutable { 2 } else { 1 }
+}
+
+fn Machine.require_attached(mut vm: Machine, id: u64, line: u64) fails { Issue } {
+    if vm.detached(id) { fail vm.node_error(line, "", "Detached ArrayBuffer")? }
+}
+
+// Keep exposed offsets and sizes safe even for consumers that access the
+// byte ranges directly. A temporarily invalid view can recover on regrowth.
+fn Machine.resize_store(mut vm: Machine, id: u64, size: u64, line: u64, detach: bool = false) fails { Issue } {
+    let old = vm.buffers[id].len()
+    if size == old && !detach { return }
+    let growth = if size > old { size - old } else { 0u64 }
+    vm.charge(growth, line)?
+    vm.spend_steps(growth + vm.views.len(), line)?
+    if detach {
+        vm.require_mutable(id, line)?
+        vm.finish_buffer(id, false, line)?
+    }
+    if size == 0 { vm.buffers[id] = [] }
+    else if size < old { vm.buffers[id].truncate(size) }
+    else { vm.buffers[id].resize_u8(size, 0) }
+    for i in 0..vm.views.len() {
+        let v = vm.views[i]
+        if v.buffer != id { continue }
+        if v.invalid {
+            v.start = v.saved_start
+            v.size = v.saved_size
+        }
+        let width = v.tracking_width.to_u64()
+        v.invalid = detach || v.start > size || (width == 0 && v.start + v.size > size)
+        if v.invalid {
+            v.saved_start = v.start
+            v.saved_size = v.size
+            v.start = 0
+            v.size = 0
+        } else if width != 0 { v.size = (size - v.start) / width * width }
+        vm.views[i] = v
+    }
+}
+
+fn Machine.buffer_slot(vm: Machine, base: Value, key: str) -> Value {
+    if key == "immutable" { return boolean(vm.immutable_buffer(base.index)) }
+    if key == "detached" { return boolean(vm.detached(base.index)) }
+    if key == "resizable" { return boolean(base.number != 0.0) }
+    if key == "maxByteLength" && base.number != 0.0 && !vm.detached(base.index) { return number(base.number - 1.0) }
+    number(vm.buffers[base.index].len().to_f64())
+}
+
+fn Machine.change_buffer(mut vm: Machine, p: Program, name: str, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let resize = name == "ArrayBuffer.prototype.resize"
+    if base.kind != Kind.Buffer || base.shared_buffer() || (resize && base.number == 0.0) {
+        fail vm.node_error(line, "", "Invalid ArrayBuffer receiver")?
+    }
+    let input = args.get_cloned(0) ?? Value {}
+    let size = if !resize && input.kind == Kind.Undefined { vm.buffers[base.index].len() }
+        else { vm.binary_index(p, input, line)? }
+    vm.require_attached(base.index, line)?
+    vm.require_mutable(base.index, line)?
+    let immutable = name == "ArrayBuffer.prototype.transferToImmutable"
+    let maximum = if immutable || name == "ArrayBuffer.prototype.transferToFixedLength" { 0.0 } else { base.number }
+    if size > LARGE_TEST_BYTES || (maximum != 0.0 && size.to_f64() >= maximum) {
+        fail vm.node_error(line, "", "Invalid ArrayBuffer length", "RangeError")?
+    }
+    if resize {
+        vm.resize_store(base.index, size, line)?
+        return Value {}
+    }
+    let result = vm.new_bytes("ArrayBuffer", [number(size.to_f64())], line)?
+    result.number = maximum
+    let count = std.num.min(size, vm.buffers[base.index].len())
+    vm.spend_steps(count, line)?
+    for i in 0..count {
+        let byte = vm.buffers[base.index][i]
+        vm.buffers[result.index][i] = byte
+    }
+    if immutable { vm.finish_buffer(result.index, true, line)? }
+    vm.resize_store(base.index, 0, line, true)?
+    result
+}

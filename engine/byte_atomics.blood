@@ -1,0 +1,221 @@
+namespace bloodjs
+
+fn atomic_arity(name: str) -> Option<f64> {
+    match name {
+        "pause" => .Some(0.0),
+        "isLockFree" => .Some(1.0),
+        "load" => .Some(2.0),
+        "store" | "exchange" | "add" | "sub" | "and" | "or" | "xor" | "notify" => .Some(3.0),
+        "compareExchange" | "wait" | "waitAsync" => .Some(4.0),
+        _ => .None,
+    }
+}
+
+fn binary_member(target: str, key: str, line: u64) -> Value fails { Issue } {
+    if target == "Atomics" {
+        if atomic_arity(key).is_some() { return builtin("Atomics.$key") }
+        if key == tag_symbol().property_key(line)? { return string("Atomics") }
+        return Value {}
+    }
+    if target.starts_with("SharedArrayBuffer.get.") {
+        if key == "name" { let getter = target["SharedArrayBuffer.get.".len()..]; return string("get $getter") }
+        if key == "length" { return number(0.0) }
+    } else if target.starts_with("SharedArrayBuffer.prototype.") {
+        if key == "name" { return string(target["SharedArrayBuffer.prototype.".len()..].clone()) }
+        if key == "length" { return number(if target.ends_with(".slice") { 2.0 } else { 1.0 }) }
+    }
+    Value {}
+}
+
+fn Machine.atomic_number(mut vm: Machine, p: Program, item: Value, line: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.typed_number(vm.numeric_primitive(p, item, line)?, line)?
+}
+
+priv fn Machine.atomic_operand(mut vm: Machine, p: Program, kind: Kind, item: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if kind.big_elements() {
+        let primitive = vm.numeric_primitive(p, item, line)?
+        if primitive.kind == Kind.Number { fail vm.node_error(line, "", "Expected a BigInt")? }
+        return vm.decimal_integer(primitive, line)?
+    }
+    let n = vm.atomic_number(p, item, line)?.trunc()
+    number(if n.is_nan() || n == 0.0 { 0.0 } else { n })
+}
+
+// No other agent runs in this VM. The read-modify-write section below
+// cannot call JS. All conversions, including reentrant ones, precede it.
+fn Machine.atomic_call(mut vm: Machine, p: Program, op: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let array = args.get_cloned(0) ?? Value {}
+    if op == "isLockFree" {
+        let n = vm.atomic_number(p, array, line)?
+        return boolean(n == 1.0 || n == 2.0 || n == 4.0 || n == 8.0)
+    }
+    if op == "pause" {
+        if array.kind != Kind.Undefined && (array.kind != Kind.Number || !array.number.is_finite() || array.number.trunc() != array.number) {
+            fail vm.node_error(line, "", "Expected an integer pause hint")?
+        }
+        return Value {}
+    }
+    let kind = array.kind
+    let wait = op is "wait" | "waitAsync"
+    if !array.typed_array() || (kind is .Clamped | .Float32 | .Float64) ||
+        ((wait || op == "notify") && !(kind is .Int32 | .BigInt64)) {
+        fail vm.node_error(line, "", "Expected an integer typed array")?
+    }
+    if wait && vm.views[array.index].shared_id == 0 { fail vm.node_error(line, "", "Expected a shared view")? }
+    vm.validate_view(array, line)?
+    if !wait && !(op is "load" | "notify") { vm.require_mutable(vm.views[array.index].buffer, line)? }
+    let length = vm.typed_length(array)
+    let index = vm.binary_index(p, args.get_cloned(1) ?? Value {}, line)?
+    if index >= length { fail vm.node_error(line, "", "Invalid atomic index", "RangeError")? }
+    // Keep the original index limit even if ToIndex grows the buffer.
+    // A tracking view can lose the index while the view itself stays valid.
+    // Delay the error until operand conversion, which can restore the range.
+    let outside = index >= vm.typed_length(array)
+    if vm.agents.is_some() && vm.agent_blocks.contains(vm.views[array.index].buffer) { vm.agent_turn(line)? }
+    let item = args.get_cloned(2) ?? Value {}
+    if op == "notify" {
+        let count = if item.kind == Kind.Undefined { std.f64.INFINITY } else { vm.atomic_number(p, item, line)?.trunc() }
+        if !(count > 0.0) || vm.views[array.index].shared_id == 0 { return number(0.0) }
+        let view = vm.views[array.index]
+        if vm.agents is .Some(host) && vm.agent_blocks.lookup(view.buffer) is .Some(block) {
+            return host.notify(block, view.start + index * kind.element_width(), count)
+        }
+        return vm.atomic_notify(array, index, count, line)?
+    }
+    let operand = if op == "load" { Value {} } else { vm.atomic_operand(p, kind, item, line)? }
+    let bits = if op == "load" { 0u64 } else { vm.element_bits(p, kind, operand, line)? }
+    let extra = args.get_cloned(3) ?? Value {}
+    let replacement = if op == "compareExchange" { vm.element_bits(p, kind, extra, line)? } else { 0u64 }
+    let timeout = if wait { vm.atomic_number(p, extra, line)? } else { 0.0 }
+    vm.validate_view(array, line)?
+    if index >= vm.typed_length(array) {
+        if outside { fail vm.node_error(line, "", "Invalid atomic index", "RangeError")? }
+        fail vm.node_error(line, "", "Invalidated atomic access")?
+    }
+    if op == "load" { return vm.typed_value(array, index) }
+    if op == "store" {
+        vm.put_bits(array, index, bits)
+        return operand
+    }
+    let view = vm.views[array.index]
+    let width = kind.element_width()
+    let offset = view.start + index * width
+    let mask = std.u64.MAX >> (64 - width * 8)
+    if vm.agents is .Some(host) && vm.agent_blocks.lookup(view.buffer) is .Some(block) {
+        host.check(line)?
+        if wait {
+            if op == "wait" && !vm.can_block { fail vm.node_error(line, "", "This agent cannot suspend")? }
+            let registration = host.group.with { mut g =>
+                let old = read_bits(g.blocks[block].view_of(), kind, offset)
+                let ticket = g.waits.len()
+                let status = if old != (bits & mask) { "not-equal" } else if timeout <= 0.0 { "timed-out" } else { "" }
+                let until = if !timeout.is_finite() || timeout > 9000000000000.0 { std.u64.MAX }
+                    else if timeout <= 0.0 { 0u64 } else { std.perf.now_ns() + (timeout * 1000000.0).ceil().to_u64() }
+                if status.is_empty() && ticket < 4096 { g.waits.push(AgentWait { block, offset, until }) }
+                (status, ticket, until)
+            }
+            let (status, ticket, until) = registration
+            if ticket >= 4096 && status.is_empty() { fail Issue { line, message: "Too many agent waits" } }
+            if op == "wait" {
+                if !status.is_empty() { return string(status) }
+                let deadline = if vm.node_vm.deadline == 0 { std.u64.MAX } else { vm.node_vm.deadline }
+                return host.wait_for(ticket, deadline, line)?
+            }
+            let result = if status.is_empty() {
+                let promise = vm.atomic_waiter(array, index, timeout, line)?
+                let i = vm.bun.events.timers.len() - 1
+                vm.bun.events.timers[i].callback.index = ticket + 1
+                vm.bun.events.timers[i].at = until
+                promise
+            } else { string(status) }
+            return vm.record(Kind.Object, Record { ordinary: true, properties: [
+                Property { name: "async", value: boolean(status.is_empty()) }, Property { name: "value", value: result },
+            ] }, line)?
+        }
+        let prior = host.group.with { mut g =>
+            let old = read_bits(g.blocks[block].view_of(), kind, offset)
+            g.put(block, offset, width, atomic_update(op, old, bits, mask, replacement))
+            old
+        }
+        return element_value(kind, prior)
+    }
+    let old = read_bits(vm.buffers[view.buffer].view_of(), kind, offset)
+    if wait {
+        let asynchronous = op == "waitAsync"
+        if !asynchronous && !vm.can_block { fail vm.node_error(line, "", "This agent cannot suspend")? }
+        let status = if old != (bits & mask) { "not-equal" } else if timeout <= 0.0 { "timed-out" } else { "" }
+        if !asynchronous {
+            if !status.is_empty() { return string(status) }
+            return vm.atomic_block(timeout, line)?
+        }
+        let result = if status.is_empty() { vm.atomic_waiter(array, index, timeout, line)? } else { string(status) }
+        return vm.record(Kind.Object, Record { ordinary: true, properties: [
+            Property { name: "async", value: boolean(status.is_empty()) }, Property { name: "value", value: result },
+        ] }, line)?
+    }
+    let next = atomic_update(op, old, bits, mask, replacement)
+    vm.put_bits(array, index, next)
+    element_value(kind, old)
+}
+
+priv fn atomic_update(op: str, old: u64, bits: u64, mask: u64, replacement: u64) -> u64 {
+    match op {
+        "add" => std.u64.wrapping_add(old, bits),
+        "sub" => std.u64.wrapping_sub(old, bits),
+        "or" => old | bits,
+        "xor" => old ^ bits,
+        "and" => old & bits,
+        "exchange" => bits,
+        "compareExchange" => if old == (bits & mask) { replacement } else { old },
+        _ => old,
+    }
+}
+
+// A waiter lives on the normal event queue. Its arguments keep the promise
+// and shared view alive for the collector, even when the caller drops them.
+priv fn Machine.atomic_waiter(mut vm: Machine, array: Value, index: u64, timeout: f64, line: u64) -> Value fails { Issue } {
+    if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending timers" } }
+    let promise = vm.bun_pending(line)?
+    let now = std.perf.now_ns()
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+    let at = if !timeout.is_finite() || timeout > 9000000000000.0 { std.u64.MAX }
+        else { now + (timeout * 1000000.0).ceil().to_u64() }
+    let offset = vm.views[array.index].start + index * array.kind.element_width()
+    vm.charge(408, line)?
+    vm.escaped = true
+    vm.bun.events.next += 1
+    let id = vm.bun.events.next
+    vm.bun.events.timers.push(MochaTimer { id, at, callback: builtin("promise.atomicWait"),
+        args: [promise.clone(), array.clone(), number(offset.to_f64())] })
+    promise
+}
+
+// Waiter lists are keyed by shared block and byte offset, not by the view
+// object. Queue removal uses swap_remove, so select by the original job id.
+priv fn Machine.atomic_notify(mut vm: Machine, array: Value, index: u64, count: f64, line: u64) -> Value fails { Issue } {
+    let view = vm.views[array.index]
+    let offset = view.start + index * array.kind.element_width()
+    let n = vm.bun.events.timers.len()
+    let all = count >= n.to_f64()
+    let woken = 0u64
+    while woken.to_f64() < count {
+        vm.spend_steps(n, line)?
+        let best = std.u64.MAX
+        let now = std.perf.now_ns()
+        for i in 0..n {
+            let job = vm.bun.events.timers[i]
+            if job.callback.text != "promise.atomicWait" || job.at <= now { continue }
+            if vm.views[job.args[1].index].shared_id != view.shared_id || job.args[2].number != offset.to_f64() { continue }
+            if all {
+                vm.bun.events.timers[i].callback = builtin("promise.atomicWake")
+                vm.bun.events.timers[i].at = SETTLED
+                woken += 1
+            } else if best == std.u64.MAX || job.id < vm.bun.events.timers[best].id { best = i }
+        }
+        if all || best == std.u64.MAX { break }
+        vm.bun.events.timers[best].callback = builtin("promise.atomicWake")
+        vm.bun.events.timers[best].at = SETTLED
+        woken += 1
+    }
+    number(woken.to_f64())
+}

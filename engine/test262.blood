@@ -1,0 +1,143 @@
+namespace bloodjs
+
+// A private diagnostic protocol. Do not infer exception classes from logs,
+// thrown strings, or messages describing unsupported syntax.
+@derive(std.Json)
+struct ModuleOutcome {
+    phase: str,
+    ok: bool = false,
+    exception: str = "",
+    reason: str = "",
+}
+
+fn Machine.start_harness(mut vm: Machine, scope: u64) fails { Issue } {
+    let root = vm.global_object()
+    vm.define(scope, "this", Slot { value: root })?
+    vm.install_script_host()?
+}
+
+// Only explicit harness runs get this object. evalScript uses the same
+// persistent script context as node:vm, including its lexical environment.
+fn Machine.install_script_host(mut vm: Machine) fails { Issue } {
+    let root = vm.global_object()
+    let host = Record {}
+    if vm.agents is .Some(a) {
+        let agent = Record { ordinary: true }
+        let methods: Vec<str> = if a.worker { ["receiveBroadcast", "report", "leaving"] } else { ["start", "broadcast", "getReport"] }
+        methods.push("sleep")
+        methods.push("monotonicNow")
+        for name in methods { agent.append_field(name, realm_builtin("agent.$name", vm.realm)) }
+        host.append_field("agent", vm.record(Kind.Object, move agent, 0)?)
+    }
+    host.append_field("IsHTMLDDA", realm_builtin("test262.IsHTMLDDA", vm.realm))
+    host.append_field("global", root)
+    // BloodJS's own script compiler and persistent main context.
+    let eval = vm.offline_import("node:vm", "runInThisContext", 0)?
+    eval.realm = vm.realm
+    host.append_field("evalScript", eval)
+    host.append_field("createRealm", realm_builtin("test262.createRealm", vm.realm))
+    host.append_field("detachArrayBuffer", realm_builtin("test262.detachArrayBuffer", vm.realm))
+    let object = vm.record(Kind.Object, move host, 0)?
+    vm.define_global("$$262", object, 0)?
+}
+
+fn Machine.publish_harness(mut vm: Machine, p: Program, body: u64, scope: u64) fails { Issue } {
+    for id in p.nodes[body].children {
+        for name in declared_names(p.nodes, id) {
+            if name == "__test262Completion" { continue }
+            let at = vm.local_slot(scope, name)
+            if at == std.u64.MAX { fail Issue { line: 0, message: "Missing harness binding $name" } }
+            let value = vm.locals[at].slot.value.clone()
+            vm.define_global(name, value, 0)?
+        }
+    }
+    // Keep the completion slot out of the JS global object.
+    vm.define(0, "*harness*", Slot { value: Value { kind: Kind.Number, scope } })?
+}
+
+// Runtime negatives must run with a real, independently evaluated
+// harness. Keep parser, harness and deferred-job failures distinct from
+// the exception thrown while evaluating the test's own script.
+fn Machine.script_exception(mut vm: Machine, p: Program, eval: Value, source: str, setup: str) -> ModuleOutcome needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try {
+        let _ = parse_script(source, vm.large)?
+    } catch {
+        e => return ModuleOutcome { phase: "parse", reason: e.message.clone() },
+    }
+    let test_proto = try {
+        let _ = vm.call(p, eval, [string(setup)], 0)?
+        let ctor = vm.read_member(p, vm.global_object(), "Test262Error", 0)?
+        if ctor.kind is .Function | .Class { vm.read_member(p, ctor, "prototype", 0)? } else { Value {} }
+    } catch {
+        e => return ModuleOutcome { phase: "harness", reason: e.message.clone() },
+    }
+    try {
+        let _ = vm.call(p, eval, [string(source)], 0)?
+    } catch {
+        e => {
+            let name = ""
+            if e.thrown && e.value is .Some(v) {
+                if v.kind == Kind.Error { name = v.error_type.name() }
+                else if v.kind == Kind.Object && test_proto.kind == Kind.Object && vm.prototype(v, 0)?.same(test_proto, true) {
+                    name = "Test262Error"
+                }
+            }
+            return ModuleOutcome { phase: "runtime", exception: name, reason: e.message.clone() }
+        },
+    }
+    try { vm.finish_host_jobs(p)? } catch {
+        e => return ModuleOutcome { phase: "async", reason: e.message.clone() },
+    }
+    ModuleOutcome { phase: "runtime", ok: true }
+}
+
+fn test262_module(mode: str, path: str, setup: str, experimental: bool) -> ModuleOutcome needs { std.sys.Fs, std.sys.Clock } fails { Issue, std.sys.IoError } {
+    let loader = Loader { test262: true }
+    let resolved = std.sys.Fs.resolve(path)?
+    loader.program.entry_path = resolved.clone()
+    if mode == "parse" {
+        let source = loader.read_source(resolved)?
+        try { let _ = loader.parse_module(resolved, source, false)? } catch {
+            e => return ModuleOutcome { phase: "parse", exception: if e.syntax { "SyntaxError" } else { "" }, reason: e.message.clone() },
+        }
+        return ModuleOutcome { phase: "parse", ok: true }
+    }
+    if !(mode is "resolution" | "run" | "async") { fail Issue { line: 0, message: "Invalid module phase" } }
+    if mode != "resolution" {
+        try {
+            let source = loader.read_source(setup)?
+            let _ = loader.add("<test262>", source, false)?
+        } catch { e => return ModuleOutcome { phase: "harness", reason: e.message.clone() } }
+    }
+    try {
+        let _ = loader.load(resolved)?
+        loader.finish_entry()?
+    } catch {
+        e => return ModuleOutcome { phase: if loader.entry_parsed { "resolution" } else { "parse" },
+            exception: if e.syntax { "SyntaxError" } else { "" }, reason: e.message.clone() },
+    }
+    if mode == "resolution" { return ModuleOutcome { phase: "resolution", ok: true } }
+    let vm = Machine { experimental }
+    for m in loader.program.modules { vm.dynamic.strict_files.insert(m.path.clone(), m.path != "<test262>") }
+    try {
+        vm.run(loader.program)?
+    } catch {
+        e => {
+            if vm.scopes.is_empty() || vm.hidden_local(0, "*harness*").kind != Kind.Number { return ModuleOutcome { phase: "harness", reason: e.message.clone() } }
+            let class = if e.thrown && e.value is .Some(v) && v.kind == Kind.Error { v.error_type.name() } else { "" }
+            return ModuleOutcome { phase: "runtime", exception: class, reason: e.message.clone() }
+        },
+    }
+    // A detached callback error is not an exception from module evaluation.
+    try { vm.finish_host_jobs(loader.program)? } catch {
+        e => return ModuleOutcome { phase: "async", reason: e.message.clone() },
+    }
+    if mode == "async" {
+        let harness = vm.hidden_local(0, "*harness*")
+        let state = vm.hidden_local(harness.scope, "__test262Completion")
+        if state.kind != Kind.String || state.text != "complete" {
+            return ModuleOutcome { phase: "async", reason: if state.kind == Kind.String { state.text.clone() } else { "missing completion state" } }
+        }
+    }
+    ModuleOutcome { phase: "runtime", ok: true }
+}

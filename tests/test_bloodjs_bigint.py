@@ -33,6 +33,24 @@ class BigIntConversion(unittest.TestCase):
             with self.subTest(tool=tool):
                 self.assertEqual(json.loads(self.cli(tool).stdout), expected)
 
+    def test_wide_radix_literals_are_exact(self):
+        for bits in (64, 65, 127, 128, 1024, 1025):
+            n = (1 << bits) + 3
+            self.compare(f"""
+                const values = [0x{n:_x}n, 0O{n:o}n, 0b{n:_b}n, {n}n];
+                return values.map(v => [String(v), v === values[3]]);
+            """)
+
+    def test_bigint_property_keys_use_decimal_value(self):
+        self.compare("""
+            const obj = {0x1_0000_0000_0000_0001n: 7};
+            const {18446744073709551617n: v} = obj;
+            let x;
+            ({0x10000000000000001n: x} = obj);
+            class C { 0x10000000000000001n() { return 9; } }
+            return [Object.keys(obj), v, x, new C()[18446744073709551617n]()];
+        """)
+
     def test_sign_radix_and_identity(self):
         self.compare("""
             const words=["","  ","0","+0","-0","-000000","0000019","+00120","-000010",
@@ -99,6 +117,7 @@ class BigIntConversion(unittest.TestCase):
 
     def test_limits_remain_fatal(self):
         for code, expected in (
+            ("0x" + "f" * 30000 + "n", "execution limit"),
             ('BigInt("0x"+"f".repeat(30000))', "execution limit"),
             ('BigInt("1".repeat(2000001))', "execution limit"),
             ('const pad="z".repeat(16700000);const s="5".repeat(50000);BigInt(s)', "allocation limit"),

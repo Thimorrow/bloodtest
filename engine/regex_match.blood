@@ -35,18 +35,28 @@ priv fn RegexStack.restore(mut stack: RegexStack, mut cells: Vec<u64>, size: u64
     }
 }
 
-priv fn pattern_boundary(op: u8, doc: RegexText, pos: u64, multiline: bool) -> bool {
+fn pattern_boundary(atom: PatternAtom, doc: RegexText, pos: u64, multiline: bool) -> bool {
+    let op = atom.op
+    let ignore_case = (atom.extra & 8) != 0
+    if op == 'A' { return pos == 0 }
+    if op == 'z' { return pos == doc.len() }
+    // A final CRLF permits both the full sequence and its LF suffix.
+    if op == 'Z' {
+        return pos == doc.len() || (pos + 1 == doc.len() && (doc.byte(pos) is '\n' | '\r' | 130u8)) ||
+            (pos + 2 == doc.len() && doc.byte(pos) == '\r' && doc.byte(pos + 1) == '\n')
+    }
     if op == '^' { return pos == 0 || (multiline && (doc.byte(pos - 1) is '\n' | '\r' | 130u8)) }
     if op == '$' { return pos == doc.len() || (multiline && (doc.byte(pos) is '\n' | '\r' | 130u8)) }
-    let before = pos > 0 && word_byte(doc.byte(pos - 1))
-    let after = pos < doc.len() && word_byte(doc.byte(pos))
+    let before = pos > 0 && doc.word(pos - 1, ignore_case)
+    let after = pos < doc.len() && doc.word(pos, ignore_case)
     (before != after) == (op == 'b')
 }
 
 // The class matcher collapses most non-ASCII input into a single symbol.
 // References need the actual code point (/u) or UTF-16 code unit instead.
-priv fn RegexText.reference_unit(doc: RegexText, i: u64, ignore_case: bool) -> u32 {
+fn RegexText.reference_unit(doc: RegexText, i: u64, ignore_case: bool) -> u32 {
     let b = doc.byte(i)
+    if ignore_case && b >= 131 { return if b == 131 { 115u32 } else { 107u32 } }
     if b < 128 { return if ignore_case { std.text.ascii_lower(b) } else { b }.to_u32() }
     let low = doc.offsets[i] == std.u32.MAX
     let offset = if low { doc.offsets[i - 1] } else { doc.offsets[i] }
@@ -58,8 +68,27 @@ priv fn RegexText.reference_unit(doc: RegexText, i: u64, ignore_case: bool) -> u
     regex_case_set(c, !doc.units.is_empty())[0]
 }
 
+// The two-word header gives the width and end of this sorted block.
+priv fn RegexCode.match_word(code: RegexCode, step: RegexStep, doc: RegexText, at: u64, mut vm: Machine) -> bool fails { Issue } {
+    let size = code.words[step.a].to_u64()
+    let lo = 0u64
+    let hi = (step.b - step.a - 2) / size
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let first = step.a + 2 + mid * size
+        let equal = for i in 0..size {
+            vm.tick(code.line)?
+            let c = doc.reference_unit(at + i, step.ignore_case)
+            if c < code.words[first + i] { hi = mid; break false }
+            if c > code.words[first + i] { lo = mid + 1; break false }
+        } else { true }
+        if equal { return true }
+    }
+    false
+}
+
 priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, seek: bool, reverse: bool,
-    multiline: bool, mut cells: Vec<u64>, mut vm: Machine, depth: u64) -> Option<(u64, u64)> fails { Issue } {
+    mut cells: Vec<u64>, mut vm: Machine, depth: u64) -> Option<(u64, u64)> fails { Issue } {
     if depth > 16 { fail Issue { line: code.line, message: "Regular expression lookaround limit exceeded" } }
     // Scratch storage belongs to this invocation and is reclaimed on return.
     let available = vm.bytes
@@ -80,13 +109,22 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
         match step.op {
             .Accept => return .Some((origin, pos)),
             .Unit => {
-                if step.atom.op != 0 { accepted = pattern_boundary(step.atom.op, doc, pos, multiline) }
+                if step.atom.op != 0 { accepted = pattern_boundary(step.atom, doc, pos, step.multiline) }
                 else if reverse {
                     accepted = pos > 0 && step.atom.accepts(code.ranges, doc, pos - 1)
                     if accepted { pos -= 1 }
                 } else {
                     accepted = pos < doc.len() && step.atom.accepts(code.ranges, doc, pos)
                     if accepted { pos += 1 }
+                }
+            },
+            .Words => {
+                let size = code.words[step.a].to_u64()
+                accepted = if reverse { size <= pos } else { size <= doc.len() - pos }
+                if accepted {
+                    let at = if reverse { pos - size } else { pos }
+                    accepted = code.match_word(step, doc, at, mut vm)?
+                    if accepted { pos = if reverse { at } else { pos + size } }
                 }
             },
             .Reference => {
@@ -101,7 +139,7 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
                         let at = if reverse { pos - size } else { pos }
                         for i in 0..size {
                             vm.tick(code.line)?
-                            if doc.reference_unit(a + i, code.ignore_case) != doc.reference_unit(at + i, code.ignore_case) {
+                            if doc.reference_unit(a + i, step.ignore_case) != doc.reference_unit(at + i, step.ignore_case) {
                                 accepted = false
                                 break
                             }
@@ -129,7 +167,7 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
                 vm.spend_steps(cells.len(), code.line)?
                 vm.charge(cells.len() * 8, code.line)?
                 let inner = cells.clone()
-                let result = code.walk(doc, step.a, pos, false, step.behind, multiline, mut inner, mut vm, depth + 1)?
+                let result = code.walk(doc, step.a, pos, false, step.behind, mut inner, mut vm, depth + 1)?
                 vm.bytes += inner.len() * 8
                 accepted = result.is_some() != step.negative
                 if accepted && !step.negative {
@@ -184,7 +222,7 @@ fn RegexCode.search(code: RegexCode, doc: RegexText, from: u64, sticky: bool, mu
     vm.charge(scratch, code.line)?
     defer { if vm.bytes != 0 { vm.bytes += scratch } }
     let cells = Vec.filled<u64>(code.cells, std.u64.MAX)
-    let result = code.walk(doc, code.start, from, !sticky, false, code.multiline, mut cells, mut vm, 0)?
+    let result = code.walk(doc, code.start, from, !sticky, false, mut cells, mut vm, 0)?
     let .Some(hit) = result else { return .None }
     cells[0] = hit.0
     cells[1] = hit.1

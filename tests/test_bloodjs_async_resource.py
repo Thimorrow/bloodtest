@@ -58,6 +58,20 @@ class AsyncResource(unittest.TestCase):
             console.log(store.getStore());
         """, "true true true\n1 24 19 11\n15\ntrue true\ninner 0\ntrue 17\nundefined\n")
 
+    def test_host_constructor_and_subclass_with_private_method(self):
+        self.compare("""
+            import { EventEmitter } from "node:events";
+            import { AsyncResource } from "node:async_hooks";
+            class Work extends EventEmitter {
+                #value() { return 2; }
+                run() { return this.#value(); }
+            }
+            const job = new Work();
+            console.log(new AsyncResource("a").asyncId() > 0, job.run(), typeof job.emit);
+            console.log(typeof Function.prototype.toString.call(EventEmitter) === "string",
+                        Function.prototype.toString.call(Work).includes("#value()"));
+        """, "true 2 function\ntrue true\n")
+
     def test_options_and_invalid_inputs(self):
         self.compare("""
             import { AsyncResource as R } from 'async_hooks';

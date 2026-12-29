@@ -5,7 +5,7 @@ enum Kind {
     Undefined, Null, Number, Boolean, String, BigInt, Object, Array,
     Function, Builtin, Error, Map, Set, Pattern, Iterator, Proxy,
     Expect, Matcher, Each, Break, Continue, Pending, Import,
-    Short, Class, Namespace, Mock, Date, Url, Params, Headers, Request, Response, Event, EventTarget, AbortSignal, AbortController, Symbol, Ava, BunPromise, Buffer, Bytes, Int8, Clamped, Int16, Uint16, Float32, Int32, Uint32, Float64, BigInt64, BigUint64, DataView, Stream, Png, Readable, ReadableIterator,
+    Short, Class, Namespace, Mock, Date, Url, Params, Headers, Request, Response, Event, EventTarget, AbortSignal, AbortController, Symbol, Ava, BunPromise, Buffer, Bytes, Int8, Clamped, Int16, Uint16, Float16, Float32, Int32, Uint32, Float64, BigInt64, BigUint64, DataView, Stream, Png, Readable, ReadableIterator,
 }
 
 fn Kind.name(k: Kind) -> str {
@@ -24,30 +24,31 @@ fn Kind.name(k: Kind) -> str {
         .Readable => "Readable", .ReadableIterator => "AsyncIterator",
         .BunPromise => "Promise", .Stream => "ReadStream", .Png => "PNG", .Buffer => "ArrayBuffer", .Bytes => "Uint8Array",
         .Int8 => "Int8Array", .Clamped => "Uint8ClampedArray", .Int16 => "Int16Array", .Uint16 => "Uint16Array",
-        .Int32 => "Int32Array", .Uint32 => "Uint32Array", .Float32 => "Float32Array", .Float64 => "Float64Array",
+        .Int32 => "Int32Array", .Uint32 => "Uint32Array", .Float16 => "Float16Array", .Float32 => "Float32Array", .Float64 => "Float64Array",
         .BigInt64 => "BigInt64Array", .BigUint64 => "BigUint64Array", .DataView => "DataView",
     }
 }
 
 @derive(Copy, std.Eq)
-enum ErrorKind { Generic, Syntax, Type, Range, Uri, Eval, Reference, Assertion, Abort, Timeout, Aggregate }
+enum ErrorKind { Generic, Syntax, Type, Range, Uri, Eval, Reference, Assertion, Abort, Timeout, Suppressed, Aggregate }
 
 fn ErrorKind.name(kind: ErrorKind) -> str {
     match kind {
-        .Aggregate => "AggregateError", .Abort => "AbortError", .Timeout => "TimeoutError", .Assertion => "AssertionError", .Generic => "Error", .Syntax => "SyntaxError", .Type => "TypeError", .Range => "RangeError", .Uri => "URIError", .Eval => "EvalError", .Reference => "ReferenceError",
+        .Suppressed => "SuppressedError", .Aggregate => "AggregateError", .Abort => "AbortError", .Timeout => "TimeoutError", .Assertion => "AssertionError", .Generic => "Error", .Syntax => "SyntaxError", .Type => "TypeError", .Range => "RangeError", .Uri => "URIError", .Eval => "EvalError", .Reference => "ReferenceError",
     }
 }
 
 // Objects and closures have identity. References are arena offsets, never
 // pointers into a Vec that may grow during a nested call.
 struct Value {
+    realm: u64 = 0,
     kind: Kind = Kind.Undefined,
     // Error.scope, when nonzero, is the one-based index of a details record.
     error_type: ErrorKind = ErrorKind.Generic,
     message_omitted: bool = false,
     null_prototype: bool = false,
     flags: RegexFlags = RegexFlags {},
-    // The UTF-16 cache entry made from this exact text, or 0.
+    // The UTF-16 or code point interval cache entry for this exact text, or 0.
     text_mark: u32 = 0,
     text: str = "",
     number: f64 = 0.0,
@@ -61,20 +62,34 @@ struct Property {
 }
 // Only wide scopes, wide objects and keyed collections need a hash
 // table. Keep the table itself out of every small arena entry.
-struct NameIndex { tables: Vec<Map<str, u64>> = [] }
+struct NameTable { slots: Map<str, u64>, shift: u64 = 0 }
+struct NameIndex { tables: Vec<NameTable> = [] }
 
+fn indexed_names(move slots: Map<str, u64>) -> NameIndex {
+    NameIndex { tables: [NameTable { slots }] }
+}
 fn NameIndex.is_empty(index: NameIndex) -> bool { index.tables.is_empty() }
 fn NameIndex.lookup(index: NameIndex, name: str) -> Option<u64> {
     if index.tables.is_empty() { return .None }
-    index.tables[0].lookup(name)
+    let position = index.tables[0].slots.lookup(name) ?? return .None
+    .Some(position - index.tables[0].shift)
 }
 fn NameIndex.contains(index: NameIndex, name: str) -> bool { index.lookup(name).is_some() }
 fn NameIndex.insert(mut index: NameIndex, move name: str, offset: u64) {
-    if index.tables.is_empty() { index.tables = [Map.new<str, u64>()] }
-    index.tables[0].insert(name, offset)
+    if index.tables.is_empty() { index.tables = [NameTable { slots: Map.new<str, u64>() }] }
+    let position = offset + index.tables[0].shift
+    index.tables[0].slots.insert(name, position)
+}
+fn NameIndex.remove(mut index: NameIndex, name: str) {
+    if !index.tables.is_empty() { let _ = index.tables[0].slots.remove(name) }
 }
 
 struct Record {
+    // Zero for dense arrays. Otherwise items is the dense prefix.
+    sparse_length: u64 = 0,
+    legacy_caller: bool = false,
+    mapped_arguments: bool = false,
+    range_paid: u32 = 0,
     private_store: u64 = std.u64.MAX,
     prototype: u64 = std.u64.MAX,
     frozen: bool = false,
@@ -84,6 +99,13 @@ struct Record {
     ordinary: bool = false,
     // The collector may drop entries whose key is otherwise unreachable.
     weak: bool = false,
+    deferred_namespace: bool = false,
+    // Error subclasses have [[ErrorData]] independently of their current prototype.
+    error_data: bool = false,
+    raw_json: bool = false,
+    // A deleted lazy property must not be reconstructed from its intrinsic
+    // table. A later definition lives in properties at its new insertion point.
+    removed: NameIndex = NameIndex {},
     fields: NameIndex = NameIndex {},
     properties: Vec<Property> = [],
     items: Vec<Value> = [],
@@ -111,13 +133,20 @@ fn Record.set_field(mut r: Record, name: str, move value: Value) {
 fn Record.append_field(mut r: Record, name: str, move value: Value) {
     let i = r.properties.len()
     r.properties.push(Property { name: name.clone(), value })
-    if i == 11 {
+    // Some builtins start with a prebuilt property vector. When the
+    // first named write creates an index, include all preexisting fields.
+    if i >= 11 && r.fields.is_empty() {
         for j in 0..r.properties.len() { r.fields.insert(r.properties[j].name.clone(), j) }
     } else if i > 11 { r.fields.insert(name.clone(), i) }
 }
-struct Slot { value: Value, writable: bool = false }
+struct Slot { value: Value, writable: bool = false, mapped: bool = false, function_name: bool = false, deletable: bool = false }
 struct Local { name: str, slot: Slot, previous: u64 }
 struct Scope {
+    tail_returns: bool = false,
+    with_scope: u64 = std.u64.MAX,
+    sloppy_script: bool = false,
+    expose_caller: bool = false,
+    parameters: u64 = std.u64.MAX,
     parent: u64,
     first: u64 = std.u64.MAX,
     head: u64 = std.u64.MAX,
@@ -126,6 +155,9 @@ struct Scope {
     index: NameIndex = NameIndex {},
     prog: u64 = 0,
     strict: bool = false,
+    // The this binding of a class field or static block, for direct eval.
+    initializer: bool = false,
+    method: bool = false,
     // The first name is a catch parameter, which a var may repeat.
     catches: bool = false,
     // Creation stamp for the collector, like Gc.born for records.
@@ -155,7 +187,21 @@ struct Utf16Cache {
     cursor_u16: u64 = 0,
 }
 
+struct TailCall {
+    target: Value,
+    receiver: Value,
+    args: Vec<Value>,
+    line: u64,
+}
+
 struct Machine {
+    realm: u64 = 0,
+    intl_fallback: Value = Value {},
+    realms: Vec<Realm> = [],
+    constructor_caller: u64 = 0,
+    shadow: ShadowState = ShadowState {},
+    shadow_pool: Vec<ParkedRealm> = [],
+    tail_call: Option<TailCall> = .None,
     // Names a sloppy script may create by assigning to them undeclared.
     implicit_globals: Set<str> = Set.new(),
     utf16_cache: Utf16Cache = Utf16Cache {},
@@ -196,8 +242,17 @@ struct Machine {
     preparing_stack: bool = false,
     object_proto: Value = Value {},
     error_proto: Value = Value {},
+    temporal: Value = Value {},
+    regexp_statics: RegExpStatics = RegExpStatics {},
+    generator_proto: Value = Value {},
+    generator_function_proto: Value = Value {},
+    async_generator_function_proto: Value = Value {},
+    async_generator_proto: Value = Value {},
+    disposal_proto: Value = Value {},
+    async_disposal_proto: Value = Value {},
     regexp_proto: Value = Value {},
     array_buffer_proto: Value = Value {},
+    shared_buffer_proto: Value = Value {},
     symbol_values: Map<str, Value> = Map.new(),
     addresses: Vec<Address> = [],
     process: Value = Value {},
@@ -212,6 +267,7 @@ struct Machine {
     // End of the arena prefix that can be referenced by a closure.
     captured: u64 = 0,
     argument_pool: Vec<Vec<Value>> = [],
+    code_runs: CodeRuns = CodeRuns {},
     empty_properties: Vec<Vec<Property>> = [],
     empty_items: Vec<Vec<Value>> = [],
     heap: Vec<Record> = [],
@@ -231,6 +287,9 @@ struct Machine {
     dyn_root: Vec<Program> = [],
     dyn_root_caches: Vec<ProgCache> = [],
     dyn_modules: Map<str, (u64, u64)> = Map.new(),
+    deferred_modules: Map<str, u64> = Map.new(),
+    deferred_paths: Map<str, (u64, u64, u64)> = Map.new(),
+    module_jobs: Map<str, Value> = Map.new(),
     dyn_errors: Map<str, Value> = Map.new(),
     dyn_loading: Set<str> = Set.new(),
     node_vm: NodeVM = NodeVM {},
@@ -256,6 +315,12 @@ struct Machine {
     deprecations: Vec<str> = [],
     deprecation_codes: NameIndex = NameIndex {},
     testing: bool = false,
+    can_block: bool = true,
+    experimental: bool = false,
+    agents: Option<AgentHost> = .None,
+    agent_blocks: Map<u64, u64> = Map.new(),
+    agent_cursor: u64 = 0,
+    agent_turns: u64 = 0,
     large: bool = false,
     collecting: bool = false,
     prior_scopes: u64 = 0,
@@ -286,11 +351,14 @@ struct Machine {
     ciphers: Vec<NodeCipher> = [],
     buffers: Vec<Vec<u8>> = [],
     views: Vec<ByteView> = [],
+    buffer_states: Vec<u8> = [],
+    buffer_prototypes: Map<u64, Value> = Map.new<u64, Value>(),
     number_formats: Vec<IntlNumber> = [],
     decoders: Vec<Utf8Decoder> = [],
     map_cursors: Vec<u64> = [],
     // Times of the dates a setter has changed, by identity, and whether a
     // stored copy may predate the last change.
+    date_fields: Map<u64, u64> = Map.new(),
     date_times: Map<u64, f64> = Map.new(),
     dates_stale: bool = false,
 }
@@ -303,7 +371,12 @@ fn boolean(b: bool) -> Value { Value { kind: Kind.Boolean, number: if b { 1.0 } 
 fn string(s: str) -> Value { Value { kind: Kind.String, text: s.clone() } }
 fn builtin(s: str) -> Value { Value { kind: Kind.Builtin, text: s.clone() } }
 fn Value.nullish(v: Value) -> bool { v.kind == Kind.Undefined || v.kind == Kind.Null }
+// This host object follows Annex B.3.6. IsNullish, strict equality and
+// argument defaults still distinguish it from both null and undefined.
+fn Value.is_html_dda(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "test262.IsHTMLDDA" }
+
 fn Value.truth(v: Value) -> bool {
+    if v.is_html_dda() { return false }
     if v.kind == Kind.Number || v.kind == Kind.Boolean { return v.number != 0.0 && !v.number.is_nan() }
     if v.kind == Kind.BigInt { return v.text != "0" }
     if v.kind == Kind.String { return !v.text.is_empty() }
@@ -363,7 +436,7 @@ fn Value.primitive(v: Value) -> bool {
 }
 @inline(always)
 fn Value.same(a: Value, b: Value, object_is: bool) -> bool {
-    if a.kind != b.kind { return false }
+    if a.kind != b.kind || (a.kind == Kind.Builtin && a.realm != b.realm) { return false }
     if a.kind == Kind.Undefined { return true }
     if a.kind == Kind.Number && object_is {
         if a.number.is_nan() { return b.number.is_nan() }
@@ -382,19 +455,26 @@ fn Machine.depth_limit(vm: Machine, base: u64) -> u64 {
 }
 @inline(always)
 fn Machine.charge(mut vm: Machine, n: u64, line: u64) fails { Issue } {
-    if vm.bytes < n { vm.bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
-    vm.bytes -= n
+    charge_bytes(mut vm.bytes, n, line)?
+}
+fn charge_bytes(mut bytes: u64, n: u64, line: u64) fails { Issue } {
+    if bytes < n { bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
+    bytes -= n
 }
 fn Machine.spend_steps(mut vm: Machine, count: u64, line: u64) fails { Issue } {
-    if count > vm.steps {
-        vm.steps = 0
+    spend_steps(mut vm.steps, count, line)?
+}
+fn spend_steps(mut steps: u64, count: u64, line: u64) fails { Issue } {
+    if count > steps {
+        steps = 0
         fail Issue { line, message: "BloodJS execution limit exceeded" }
     }
-    vm.steps -= count
+    steps -= count
 }
 
 @inline(always)
 fn Machine.tick(mut vm: Machine, line: u64) fails { Issue } {
+    if vm.agents is .Some(host) && vm.steps % 1024 == 0 { host.check(line)? }
     if vm.steps <= vm.node_vm.floor { vm.step_limit(line)? }
     vm.steps -= 1
 }
@@ -404,13 +484,13 @@ fn Machine.record(mut vm: Machine, kind: Kind, move data: Record, line: u64) -> 
         vm.charge(data.items.len() * 64 + data.properties.len() * 96, line)?
         vm.gc.born[index] = vm.gc.epoch
         vm.heap[index] = data
-        return Value { kind, index }
+        return Value { kind, index, realm: vm.realm }
     }
     let index = vm.heap.len()
     vm.charge(96 + data.items.len() * 64 + data.properties.len() * 96, line)?
     vm.heap.push(data)
     vm.gc.born.push(vm.gc.epoch)
-    Value { kind, index }
+    Value { kind, index, realm: vm.realm }
 }
 // Named regular expression groups and node:url HTTP options are dictionaries
 // without Object.prototype. Their own properties are otherwise ordinary.
@@ -431,6 +511,20 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
     if val.kind != Kind.Array && val.kind != Kind.Object && val.kind != Kind.Namespace {
         if val.kind == Kind.Number && val.number == 0.0 && std.f64.copysign(1.0, val.number) < 0.0 { return "-0" }
         if val.kind == Kind.String && depth > 0 { return std.json.encode(val.text) }
+        // Diagnostics must not invoke user getters while propagating a throw.
+        if val.kind == Kind.Error {
+            let label = val.error_type.name()
+            let message = val.text.clone()
+            if vm.application_index(val) is .Some(id) {
+                if vm.heap[id].removed.contains("message") { message = "" }
+                for prop in vm.heap[id].properties {
+                    if prop.accessor { continue }
+                    if prop.name == "name" && prop.value.kind != Kind.Undefined { label = prop.value.display() }
+                    if prop.name == "message" { message = if prop.value.kind == Kind.Undefined { "" } else { prop.value.display() } }
+                }
+            }
+            return if message.is_empty() { label } else if label.is_empty() { message } else { "$label: $message" }
+        }
         if val.kind == Kind.Date { return date_text(vm.date_now(val)) }
         return val.display()
     }
@@ -459,6 +553,17 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
 }
 @derive(Copy, std.Eq)
 enum Equality { Loose, Strict, Bun, BunStrict, Node, Ava }
+
+// Structural comparisons run without an evaluator. A missing sparse
+// descriptor denotes a hole, even when the other array has a dense slot.
+fn Record.comparison_item(r: Record, heap: Vec<Record>, i: u64) -> Value fails { Issue } {
+    if i < r.items.len() { return r.items[i].clone() }
+    if r.keys.len() < 2 { return array_hole() }
+    let rules = heap[r.keys[1].index]
+    let .Some(at) = rules.property("$i") else { return array_hole() }
+    if rules.properties[at].accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
+    rules.properties[at].value.clone()
+}
 
 fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>, node: Option<NodeComparison> = .None) -> bool fails { Issue } {
     let strict = mode != Equality.Loose && mode != Equality.Bun
@@ -491,7 +596,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     if node is .Some(options) {
         if options.special(heap, a, b, mut budget)? is .Some(equal) { return equal }
     } else {
-        if a.kind != b.kind { return false }
+        if a.kind != b.kind || (a.kind == Kind.Builtin && a.realm != b.realm) { return false }
         if strict && a.kind == Kind.Object && (a.instance() || b.instance()) && (a.scope != b.scope || a.instance() != b.instance()) { return false }
         if strict && mode != Equality.Ava && a.has_null_parent(heap) != b.has_null_parent(heap) { return false }
     }
@@ -507,7 +612,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         if from is .Some(left) && to is .Some(right) && heap[left].href() != heap[right].href() { return false }
     }
     if a.kind == Kind.Pattern {
-        return a.text == b.text && a.flags == b.flags && (mode != Equality.Node || heap[a.index].items[0].same(heap[b.index].items[0], true))
+        return a.text == b.text && a.flags == b.flags && (mode != Equality.Node || heap[a.index].properties[0].value.same(heap[b.index].properties[0].value, true))
     }
     if a.kind == Kind.Error {
         return a.text == b.text && (mode != Equality.Ava || a.error_type == b.error_type)
@@ -540,7 +645,18 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     let x = heap[a.index]
     let y = heap[b.index]
     let common = x.items.len()
-    if common != y.items.len() {
+    if a.kind == Kind.Array && (x.sparse_length != 0 || y.sparse_length != 0) {
+        if x.array_length() != y.array_length() && mode != Equality.Bun { return false }
+        let end = std.num.max(x.array_length(), y.array_length())
+        if end > budget { fail Issue { line: 0, message: "Comparison limit exceeded" } }
+        for i in 0..end {
+            let left = x.comparison_item(heap, i)?
+            let right = y.comparison_item(heap, i)?
+            if strict && left.hole() != right.hole() { return false }
+            if !deep_equal(heap, locals, left, right, mode, mut budget, mut stack, node)? { return false }
+        }
+        common = 0
+    } else if common != y.items.len() {
         if mode != Equality.Bun || a.kind != Kind.Array { return false }
         // Only trailing holes and undefined may be absent on the other side.
         common = std.num.min(x.items.len(), y.items.len())
@@ -717,7 +833,8 @@ fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Va
     if op == "===" || op == "!==" { return boolean(a.same(b, false) == (op == "===")) }
     if op == "==" || op == "!=" {
         let equal = if a.kind == b.kind { a.same(b, false) }
-            else if a.nullish() || b.nullish() { a.nullish() && b.nullish() }
+            else if a.nullish() { b.nullish() || b.is_html_dda() }
+            else if b.nullish() { a.is_html_dda() }
             else if a.kind == Kind.BigInt || b.kind == Kind.BigInt { vm.bigint_loose_equal(a, b, line)? }
             else if a.primitive() && b.primitive() { vm.array_number(a, line)? == vm.array_number(b, line)? }
             // A symbol only equals itself. Distinct object kinds share no identity.
@@ -761,6 +878,7 @@ fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Va
             if op == ">=" { return boolean(cmp >= 0) }
         }
     }
+    if a.kind == Kind.Symbol || b.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a number")? }
     if a.kind == Kind.BigInt || b.kind == Kind.BigInt { return vm.bigint_binary(op, a, b, line)? }
     if op is "&" | "|" | "^" | "<<" | ">>" | ">>>" {
         let left = js_bits(vm.array_number(a, line)?)
@@ -816,7 +934,7 @@ fn Machine.to_primitive_default(mut vm: Machine, p: Program, value: Value, line:
         }
         fail vm.node_error(line, "", "Cannot convert object to primitive value")?
     }
-    if value.kind is .Object | .Proxy | .Function | .Class | .Error {
+    if value.coercible() || value.typed_array() {
         if protocol_symbol("toPrimitive") is .Some(symbol) {
             let key = symbol.property_key(line)?
             let exotic = vm.read_member(p, value, key, line)?
@@ -869,6 +987,7 @@ fn Machine.to_primitive_default(mut vm: Machine, p: Program, value: Value, line:
     if value.kind == Kind.Map { return string(if value.text.is_empty() { "[object Map]" } else { "[object ${value.text}]" }) }
     if value.kind == Kind.Set { return string(if value.text.is_empty() { "[object Set]" } else { "[object ${value.text}]" }) }
     if value.kind == Kind.Namespace { return string("[object Module]") }
+    if value.shared_buffer() { return string("[object SharedArrayBuffer]") }
     if value.kind == Kind.Buffer { return string("[object ArrayBuffer]") }
     if value.kind == Kind.DataView { return string("[object DataView]") }
     if value.typed_array() {

@@ -1,0 +1,280 @@
+namespace bloodjs
+
+// A deferred request contributes just the asynchronous roots reachable
+// through it. Each such root in turn evaluates its ordinary dependencies.
+priv struct EvaluationPlan {
+    async_body: Vec<bool> = [],
+    dependencies: Vec<Vec<u64>> = [],
+    events: Vec<(u64, bool)> = [],
+    seen: Set<u64> = Set.new(),
+}
+
+priv fn Machine.async_roots(mut vm: Machine, p: Program, async_body: Vec<bool>, root: u64) -> Vec<u64> fails { Issue } {
+    let roots: Vec<u64> = []
+    let seen = Set.new<u64>()
+    let stack: Vec<u64> = [root]
+    while !stack.is_empty() {
+        let i = stack.pop() ?? break
+        if !seen.insert(i) { continue }
+        vm.tick(0)?
+        if async_body[i] { roots.push(i); continue }
+        let imports = p.modules[i].imports
+        for j in 0..imports.len() {
+            vm.tick(0)?
+            let dep = imports[imports.len() - 1 - j].index
+            if dep < p.modules.len() { stack.push(dep) }
+        }
+    }
+    roots
+}
+
+// Keep both entry and exit events so a deferred read can distinguish an
+// evaluating ancestor from a sibling which has not started yet.
+priv fn Machine.plan_root(mut vm: Machine, mut plan: EvaluationPlan, root: u64) fails { Issue } {
+    let stack: Vec<(u64, bool)> = [(root, true)]
+    while !stack.is_empty() {
+        let (i, start) = stack.pop() ?? break
+        vm.tick(0)?
+        if start {
+            if !plan.seen.insert(i) { continue }
+            stack.push((i, false))
+            let deps = plan.dependencies[i]
+            for j in 0..deps.len() { stack.push((deps[deps.len() - 1 - j], true)) }
+        }
+        plan.events.push((i, start))
+    }
+}
+
+// DFS exit order on the forward graph gives the roots for a reverse
+// traversal of each strongly connected component. Outside importers wait
+// for the entire cycle, while edges inside it keep their own ordering.
+priv fn EvaluationPlan.cycle_roots(plan: EvaluationPlan) -> Vec<u64> {
+    let count = plan.dependencies.len()
+    let parents: Vec<Vec<u64>> = []
+    for _ in 0..count { parents.push([]) }
+    for i in plan.seen.items_view() {
+        for dep in plan.dependencies[i] { parents[dep].push(i) }
+    }
+    let roots = Vec.filled<u64>(count, std.u64.MAX)
+    let stack: Vec<u64> = []
+    for j in 0..plan.events.len() {
+        let (root, start) = plan.events[plan.events.len() - 1 - j]
+        if start || roots[root] != std.u64.MAX { continue }
+        stack.push(root)
+        while !stack.is_empty() {
+            let at = stack.pop() ?? break
+            if roots[at] != std.u64.MAX { continue }
+            roots[at] = root
+            for parent in parents[at] { stack.push(parent) }
+        }
+    }
+    roots
+}
+
+fn Program.async_dependency(p: Program) -> bool {
+    for i in 0..p.modules.len() {
+        if i + 1 < p.modules.len() && module_suspends(p.nodes, p.modules[i].body) { return true }
+    }
+    false
+}
+
+fn Machine.evaluate_graph(mut vm: Machine, p: Program, scopes: Vec<u64>, mut namespaces: Map<u64, u64>, reused: Set<u64>, defer_entry: bool) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let count = scopes.len()
+    vm.charge(count * 160, 0)?
+    let plan = EvaluationPlan {}
+    for m in p.modules { plan.async_body.push(module_suspends(p.nodes, m.body)) }
+    let reachable = Set.new<u64>()
+    let stack: Vec<u64> = [count - 1]
+    while !stack.is_empty() {
+        let i = stack.pop() ?? break
+        if !reachable.insert(i) { continue }
+        for imp in p.modules[i].imports {
+            vm.tick(0)?
+            if imp.index < count { stack.push(imp.index) }
+        }
+    }
+    for m in p.modules {
+        let deps: Vec<u64> = []
+        for imp in m.imports {
+            if imp.index >= count { continue }
+            if imp.deferred {
+                for dep in vm.async_roots(p, plan.async_body, imp.index)? {
+                    vm.charge(24, 0)?
+                    deps.push(dep)
+                }
+            } else { deps.push(imp.index) }
+        }
+        plan.dependencies.push(deps)
+    }
+    // Preserve independent loader roots, including script preludes.
+    for i in 0..count { if !reachable.contains(i) { vm.plan_root(mut plan, i)? } }
+    if defer_entry {
+        for root in vm.async_roots(p, plan.async_body, count - 1)? { vm.plan_root(mut plan, root)? }
+    } else { vm.plan_root(mut plan, count - 1)? }
+    for i in 0..count {
+        if plan.seen.contains(i) || reused.contains(i) { continue }
+        let path = p.modules[i].path
+        vm.charge(path.len() + 80, 0)?
+        if vm.dyn_active != 0 {
+            let ns = vm.import_namespace(p, scopes, mut namespaces, i)?
+            vm.dyn_modules.insert(path.clone(), (scopes[i], ns.index))
+        }
+        vm.deferred_paths.insert(path.clone(), (vm.dyn_active, i, scopes[i]))
+    }
+    let roots = plan.cycle_roots()
+    let active = Set.new<u64>()
+    defer { for i in active.items_view() { let _ = vm.dyn_loading.remove(p.modules[i].path.clone()) } }
+    let waits: Vec<Value> = []
+    for event in plan.events {
+        let (i, start) = event
+        let m = p.modules[i]
+        if reused.contains(i) {
+            if start && !vm.module_jobs.contains(m.path) { vm.evaluate_linked(p, m.path, 0)? }
+            continue
+        }
+        if start {
+            if vm.dyn_loading.insert(m.path.clone()) { let _ = active.insert(i) }
+            continue
+        }
+        let inputs: Vec<u64> = []
+        for dep in plan.dependencies[i] {
+            let target = if roots[dep] == roots[i] { dep } else { roots[dep] }
+            if vm.module_jobs.get_view(p.modules[target].path) is .Some(job) { inputs.push(job.index) }
+        }
+        if !inputs.is_empty() || plan.async_body[i] {
+            let output = vm.bun_pending(0)?
+            vm.heap[output.index].items[1] = boolean(true)
+            // The private continuation records the module slot, its owning
+            // lexical scope and the number of outstanding dependencies.
+            let state = Value { kind: Kind.Pending, index: i, scope: scopes[i], text: m.path.clone(), number: inputs.len().to_f64() }
+            vm.charge(168 + 2 * m.path.len(), 0)?
+            vm.heap[output.index].keys.push(state)
+            vm.module_jobs.insert(m.path.clone(), output.clone())
+            if inputs.is_empty() { vm.start_module_body(p, output.index, 0)? }
+            for input in inputs {
+                let job = Value { kind: Kind.Builtin, text: "promise.module", index: output.index, scope: input }
+                vm.bun_subscribe(p, input, move job, 0)?
+            }
+            if defer_entry || (vm.dyn_active == 0 && i + 1 == count) { waits.push(output) }
+        } else {
+            try { vm.evaluate_module(p, i, scopes[i])? } catch {
+                issue => {
+                    if issue.thrown && vm.dyn_active != 0 {
+                        vm.dyn_errors.insert(m.path.clone(), issue.value.clone() ?? string(issue.message))
+                    }
+                    fail issue
+                },
+            }
+        }
+        // Publish only modules that have actually started. A synchronous
+        // throw must leave unvisited siblings available for a later import.
+        if vm.dyn_active != 0 {
+            let ns = vm.import_namespace(p, scopes, mut namespaces, i)?
+            vm.dyn_modules.insert(m.path.clone(), (scopes[i], ns.index))
+        }
+        if active.remove(i) { let _ = vm.dyn_loading.remove(m.path.clone()) }
+    }
+    // A standalone program waits at its outer boundary. Dynamic imports
+    // instead subscribe to the entry, leaving other import jobs runnable.
+    for promise in waits { let _ = vm.bun_wait(p, promise, 0)? }
+}
+
+priv fn Machine.finish_module(mut vm: Machine, p: Program, output: u64, reason: Value, rejected: bool, line: u64) fails { Issue } {
+    let path = vm.heap[output].keys[0].text.clone()
+    let _ = vm.module_jobs.remove(path.clone())
+    vm.heap[output].keys.clear()
+    if rejected { vm.dyn_errors.insert(path, reason.clone()) }
+    vm.bun_settle(p, output, reason, rejected, line)?
+}
+
+priv fn Machine.start_module_body(mut vm: Machine, p: Program, output: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let state = vm.heap[output].keys[0].clone()
+    let prog = vm.scopes[state.scope].prog
+    if prog != vm.dyn_active {
+        let (owner, previous) = vm.enter_program(prog, line)?
+        defer vm.exit_program(prog, previous, move owner)
+        return vm.start_module_body(owner, output, line)?
+    }
+    let body = p.modules[state.index].body
+    if module_suspends(p.nodes, body) {
+        vm.scopes[state.scope].strict = true
+        vm.push_module(body, state.scope, line)
+        defer vm.pop_frame()
+        let result = vm.async_start(p, body, state.scope, line, true)?
+        let job = Value { kind: Kind.Builtin, text: "promise.moduleDone", index: output, scope: result.index }
+        return vm.bun_subscribe(p, result.index, move job, line)?
+    }
+    try { vm.evaluate_module(p, state.index, state.scope)? } catch {
+        Issue { thrown: true, value, message, .. } => return vm.finish_module(p, output, value ?? string(message), true, line)?,
+        _ => ?,
+    }
+    vm.finish_module(p, output, Value {}, false, line)?
+}
+
+fn Machine.module_reaction(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let rejected = vm.heap[job.scope].items[2].truth()
+    let result = vm.heap[job.scope].items[0].clone()
+    if job.text == "promise.namespace" {
+        let ns = Value { kind: Kind.Namespace, index: job.number.to_u64() }
+        return vm.bun_settle(p, job.index, if rejected { result } else { ns }, rejected, line)?
+    }
+    if vm.heap[job.index].keys.is_empty() { return }
+    if rejected || job.text == "promise.moduleDone" { return vm.finish_module(p, job.index, result, rejected, line)? }
+    vm.heap[job.index].keys[0].number -= 1.0
+    if vm.heap[job.index].keys[0].number == 0.0 { vm.start_module_body(p, job.index, line)? }
+}
+
+// Check the whole synchronous dependency closure before running any body.
+// A temporarily blocked access must not cache an evaluation failure.
+fn Machine.evaluate_linked(mut vm: Machine, p: Program, path: str, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.dyn_loading.contains(path) || vm.module_jobs.contains(path) { fail vm.node_error(line, "", "Module is already evaluating")? }
+    if vm.dyn_errors.get_cloned(path) is .Some(reason) {
+        fail Issue { line, thrown: true, message: vm.render(reason), value: .Some(reason) }
+    }
+    let .Some((prog, i, scope)) = vm.deferred_paths.lookup(path) else { return }
+    if prog != vm.dyn_active {
+        let (owner, previous) = vm.enter_program(prog, line)?
+        defer vm.exit_program(prog, previous, move owner)
+        return vm.evaluate_linked(owner, path, line)?
+    }
+    let stack: Vec<u64> = [i]
+    let seen = Set.new<u64>()
+    while !stack.is_empty() {
+        let at = stack.pop() ?? break
+        if !seen.insert(at) { continue }
+        for imp in p.modules[at].imports {
+            vm.tick(line)?
+            if imp.index >= p.modules.len() { continue }
+            let target = p.modules[imp.index].path
+            if vm.dyn_loading.contains(target) || vm.module_jobs.contains(target) { fail vm.node_error(line, "", "Module is already evaluating")? }
+            if vm.deferred_paths.contains(target) { stack.push(imp.index) }
+        }
+    }
+    vm.run_linked(p, i, scope, line)?
+}
+
+priv fn Machine.run_linked(mut vm: Machine, p: Program, i: u64, scope: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let m = p.modules[i]
+    if vm.depth >= vm.depth_limit(144) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    let _ = vm.dyn_loading.insert(m.path.clone())
+    defer { vm.depth -= 1; let _ = vm.dyn_loading.remove(m.path.clone()) }
+    try {
+        for imp in m.imports {
+            vm.tick(line)?
+            if imp.deferred || imp.index >= p.modules.len() { continue }
+            let target = p.modules[imp.index].path
+            if vm.dyn_loading.contains(target) { continue }
+            if vm.deferred_paths.lookup(target) is .Some((prog, dep, local)) && prog == vm.dyn_active && !vm.dyn_errors.contains(target) {
+                vm.run_linked(p, dep, local, line)?
+            } else { vm.evaluate_linked(p, target, line)? }
+        }
+        vm.evaluate_module(p, i, scope)?
+        let _ = vm.deferred_paths.remove(m.path.clone())
+    } catch {
+        issue => {
+            if issue.thrown { vm.dyn_errors.insert(m.path.clone(), issue.value.clone() ?? string(issue.message)) }
+            fail issue
+        },
+    }
+}

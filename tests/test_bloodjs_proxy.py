@@ -34,6 +34,81 @@ class Proxies(unittest.TestCase):
             with self.subTest(binary=binary):
                 self.assertEqual(self.cli(ROOT / binary, entry).stdout, expected)
 
+    def test_constructor_metadata_uses_real_descriptors(self):
+        self.compare("""
+            function f(a, b) {}
+            class Parent { constructor(a, b, c = 1) {} }
+            class Child extends Parent {}
+            console.log(Parent.length, Child.length);
+            for (const fn of [f, Child]) {
+                for (const key of ["name", "length"]) {
+                    const d = Object.getOwnPropertyDescriptor(fn, key);
+                    console.log(d.writable, d.enumerable, d.configurable, Object.hasOwn(fn, key));
+                    console.log(Reflect.deleteProperty(fn, key), Object.hasOwn(fn, key),
+                                Object.getOwnPropertyNames(fn).includes(key),
+                                key in Object.getOwnPropertyDescriptors(fn));
+                }
+            }
+            console.log(f.name === "", f.length, Child.name, Child.length);
+            console.log(Reflect.deleteProperty(Child, "prototype"));
+            Object.defineProperty(Child, "name", {value: 42, enumerable: true});
+            console.log(Child.name, Object.keys(Child).join(), Reflect.deleteProperty(Child, "name"));
+            class Custom { static name = 3; static length() { return 7; } }
+            console.log(Custom.name, Custom.length(), Reflect.set(Custom, "length", 4), Custom.length);
+            Object.freeze(Parent);
+            console.log(Reflect.deleteProperty(Parent, "length"), Parent.length);
+        """, "2 0\n" + "false false true true\ntrue false false false\n" * 4 +
+            "true 0 Parent 2\nfalse\n42 name false\n3 7 true 4\nfalse 2\n")
+
+    def test_inherited_iterator_and_builtin_descriptors(self):
+        self.compare("""
+            const a = [1, 2, 3];
+            const original = Array.prototype[Symbol.iterator];
+            const seen = [];
+            Object.defineProperty(Array.prototype, Symbol.iterator, {
+                configurable: true,
+                get() {
+                    seen.push(this === a);
+                    return function* () {
+                        try { yield this[1]; yield 42; yield 19; }
+                        finally { seen.push("closed"); }
+                    };
+                }
+            });
+            const [x, y] = a;
+            Object.defineProperty(a, Symbol.iterator, { value: original });
+            const [z] = a;
+            Object.defineProperty(Array.prototype, Symbol.iterator, {value: original, writable: true});
+            console.log(x, y, z, seen.join());
+            try { Array.prototype = {}; } catch (e) { console.log(e.name); }
+            console.log(Reflect.set(Map, "prototype", null), Array.prototype.length);
+        """, "2 42 1 true,closed\nTypeError\nfalse 0\n")
+
+    def test_computed_class_and_reflect_keys_coerce_once(self):
+        self.compare("""
+            let calls = 0;
+            const sym = Symbol("method");
+            const key = {
+                [Symbol.toPrimitive](hint) {
+                    if (hint !== "string") throw Error("wrong coercion");
+                    calls++;
+                    return sym;
+                }
+            };
+            class C { [key]() { return 7; } }
+            const value = new C();
+            console.log(value[key](), key in value, calls);
+            console.log(Object.hasOwn(C.prototype, key), C.prototype.propertyIsEnumerable(key), calls);
+            const target = {};
+            const proxy = new Proxy(target, {});
+            console.log(Reflect.set(proxy, key, 5), Reflect.get(proxy, key), Reflect.has(proxy, key), calls);
+            console.log(Reflect.deleteProperty(proxy, key), sym in target, calls);
+            target["[object Object]"] = 1;
+            console.log(Reflect.deleteProperty(proxy, {}), "[object Object]" in target);
+            const bad = { toString() { throw new RangeError(); } };
+            try { class D { [bad]() {} } } catch (e) { console.log(e.name); }
+        """, "7 true 3\ntrue false 5\ntrue 5 true 8\ntrue false 9\ntrue false\nRangeError\n")
+
     def test_handler_and_receiver_identity_and_order(self):
         self.compare("""
             const events = [];
@@ -576,28 +651,48 @@ class Proxies(unittest.TestCase):
                         self.assertIn("evict",report["errors"][0])
                         self.assertIn("expected true toBe false",report["errors"][0])
 
+    def test_class_name_deletion_and_redefinition(self):
+        self.compare("""
+            class Base {}
+            class Derived extends Base {}
+            console.log(Reflect.deleteProperty(class {}, "name"));
+            console.log(Reflect.deleteProperty(Derived, "name"), Derived.name,
+                        Object.hasOwn(Derived, "name"), Reflect.ownKeys(Derived).includes("name"));
+            console.log(Object.getOwnPropertyDescriptor(Derived, "name") === undefined,
+                        Object.hasOwn(Object.getOwnPropertyDescriptors(Derived), "name"));
+            Object.defineProperty(Derived, "name", {value:"fixed", configurable:false});
+            console.log(Derived.name, Object.hasOwn(Derived, "name"), Reflect.deleteProperty(Derived, "name"));
+        """, "true\ntrue Base false false\ntrue false\nfixed true false\n")
+
+    def test_json_forwards_properties_and_propagates_trap_errors(self):
+        self.compare("""
+            const p = new Proxy({x:1}, {});
+            console.log(JSON.stringify(p));
+            const stop = {};
+            try { JSON.stringify(new Proxy(p, {ownKeys() {throw stop;}})); }
+            catch (e) { console.log(e === stop); }
+        """, '{"x":1}\ntrue\n')
+
     def test_unsupported_features_cannot_be_caught(self):
         for expr, message in (
             ("const f=new Proxy(()=>0,{apply(){return f();}});f()", "recursion limit"),
             ("function f(){return Reflect.apply(f,null,[]);} f()", "recursion limit"),
             ("new Proxy({}, [])", "plain object"),
-            ("new Proxy(Object.create({}), {})", "plain object"),
-            ("new (new Proxy(function(){}, {}))()", "Unsupported construction"),
-            ("new Proxy(function(){}, {construct(){return {};}})", "construct"),
+            ("const P=new Proxy(function(){},{construct(){return new P();}});new P()", "recursion limit"),
+            ("new (new Proxy(function(){},{construct(){return missingName();}}))()", "Undefined name"),
             ("Reflect.apply(()=>0,null,{length:1000000})", "argument limit"),
             ("new Proxy(()=>0,{apply(){return missingName();}})()", "Undefined name"),
-            ("Reflect.set({set x(v){this.n=v;}},'x',3,1)", "Unsupported write"),
+            # A sloppy setter boxes the number before the write.
+            ("Reflect.set({set x(v){'use strict';this.n=v;}},'x',3,1)", "Unsupported write"),
             ("Object.hasOwn(new Proxy({},{getOwnPropertyDescriptor(){return missingName();}}),'x')", "Undefined name"),
-            ("Object.freeze(p)", "Object.freeze"),
+            ("Object.freeze(new Proxy(p, {defineProperty(){return missingName();}}))", "Undefined name"),
             ("const q=new Proxy({},{ownKeys(){return Reflect.ownKeys(q);}});Reflect.ownKeys(q)", "Proxy recursion limit"),
             ("Object.keys(new Proxy({},{ownKeys(){return {length:999999};}}))", "key limit"),
             ("const q=new Proxy({},{deleteProperty(){return delete (1).x;}});delete q.x", "deletion"),
-            ("Reflect.deleteProperty(p,{})", "Unsupported property key"),
             ("const q=new Proxy({},{deleteProperty(){return delete q.x;}});delete q.x", "Proxy recursion limit"),
             ("const q=new Proxy({},{deleteProperty(){return unknown();}});delete q.x", "Undefined name"),
-            ("Reflect.deleteProperty(class {},'name')", "Unsupported class metadata"),
             ("({...new Proxy({},{ownKeys(){return missingName();}})})", "Undefined name"),
-            ("JSON.stringify(p)", "proxy"),
+            ("JSON.stringify(new Proxy(p, {ownKeys(){return missingName();}}))", "Undefined name"),
             ("new Proxy({}, {get(t,k,r){return r[k];}}).x", "Proxy recursion limit"),
             ("new Proxy({}, {set(t,k,v,r){r[k]=v; return true;}}).x=3", "Proxy recursion limit"),
             ("({set x(v){this.x=v;}}).x=3", "recursion limit"),

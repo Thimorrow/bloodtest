@@ -323,6 +323,44 @@ class DomExceptionAndMapInsertTests(unittest.TestCase):
              "true\n" * 12 +
              "true\n")
 
+    def test_mixed_map_set_deletions_keep_live_iterators_and_lookup(self):
+        self.compare("""
+            const keys = [0, 1, NaN, "three", 4, 5, 6, 7, 8, 9, {}, Symbol("end")];
+            const m = new Map(), s = new Set();
+            keys.forEach((v, i) => { m.set(v, i); s.add(v); });
+            const a = m.keys(), b = s.values();
+            const check = () => {
+                const seen = [...m.keys()];
+                const members = [...s];
+                if (seen.length !== s.size || m.size !== members.length) throw Error("size");
+                seen.forEach((k, i) => {
+                    if (!Object.is(members[i], k) || !s.has(k) || !m.has(k) ||
+                        !Object.is(keys[m.get(k)], k)) throw Error("index");
+                });
+            };
+            console.log(a.next().value, b.next().value);
+            for (const i of [1, 0, 9, 2, 11, 6, 7, 4]) {
+                if (!m.delete(keys[i]) || !s.delete(keys[i])) throw Error("missing");
+                if (m.has(keys[i]) || s.has(keys[i])) throw Error("stale");
+                check();
+            }
+            console.log(a.next().value, b.next().value, [...m.values()].join(","));
+            for (const i of [0, 2, 11, 6, 1]) {
+                m.set(keys[i], i);
+                s.add(keys[i]);
+                check();
+            }
+            m.set(-0, 0);
+            s.add(-0);
+            check();
+            console.log(m.get(NaN), m.get(keys[11]), [...m.values()].join(","));
+            m.clear();
+            s.clear();
+            m.set("new", 23);
+            s.add("new");
+            console.log(a.next().value, b.next().value, m.get("new"), s.has("new"));
+        """, "0 0\nthree three 3,5,8,10\n2 11 3,5,8,10,0,2,11,6,1\nnew new 23 true\n")
+
     def test_map_set_delete_10k_evictions_no_bogus_charge(self):
         # Differential check of correctness on 1k Map/Set deletes in default bloodjs.
         self.compare("""

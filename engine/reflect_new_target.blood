@@ -1,0 +1,172 @@
+namespace bloodjs
+
+// Keep compact default representations when the prototype comes from
+// the active realm. A foreign fallback must retain its exact identity.
+fn Machine.construction_prototype(mut vm: Machine, p: Program, ctor: Value, line: u64, intrinsic: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if ctor.kind == Kind.Undefined { return Value {} }
+    if !(ctor.kind == Kind.Builtin && (ctor.text is "Function.bound" | "Proxy")) {
+        let proto = vm.read_member(p, ctor, "prototype", line)?
+        if proto.object_like() { return proto }
+    }
+    let realm = vm.function_realm(ctor, line)?
+    if realm == vm.realm { Value {} } else { vm.realm_prototype(intrinsic, realm) }
+}
+
+// Dates and DataViews have non-heap identities. A custom prototype lives in
+// a separate ordinary record, leaving their internal slots intact.
+fn Machine.compact_prototype(vm: Machine, value: Value) -> Option<Value> {
+    if (value.kind is .Date | .DataView) && value.scope != 0 { return .Some(vm.heap[value.scope - 1].keys[0].clone()) }
+    if value.kind == Kind.Buffer && vm.buffer_prototypes.lookup(value.buffer_key()) is .Some(holder) && !vm.heap[holder.index].keys.is_empty() {
+        return .Some(vm.heap[holder.index].keys[0].clone())
+    }
+    .None
+}
+
+// The object is fresh. Setting its initial prototype cannot form a cycle
+// and must not inspect the prototype's own chain or invoke any traps.
+fn Machine.initial_prototype(mut vm: Machine, p: Program, id: u64, proto: Value, line: u64) fails { Issue } {
+    let link = Record {}
+    vm.set_literal_prototype(p, mut link, proto, line)?
+    vm.heap[id].prototype = link.prototype
+    vm.heap[id].keys = move link.keys
+}
+
+fn Machine.construct_distinct(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, ctor: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let previous_realm = vm.realm
+    if target.realm != vm.realm && (target.kind is .Function | .Builtin) { vm.switch_realm(target.realm) }
+    defer { if vm.realm != previous_realm { vm.switch_realm(previous_realm) } }
+    if target.kind == Kind.Builtin && target.text == "ShadowRealm" { return vm.new_shadow(p, ctor, line)? }
+    if target.kind == Kind.Proxy { return vm.proxy_construct(p, target, args, ctor, line)? }
+    if (target.kind == Kind.Function && (target.text is "bound" | "bound_getter")) ||
+        (target.kind == Kind.Builtin && target.text == "Function.bound") {
+        let id = if target.kind == Kind.Function { target.scope } else { target.index }
+        let saved = vm.heap[id].items.clone()
+        vm.charge(64 * (saved.len() + args.len()), line)?
+        let combined = saved.slice(2, saved.len())
+        for arg in args { combined.push(arg.clone()) }
+        // Calls flatten bound arguments. Keep the chain of bound identities
+        // for the newTarget substitution at each intermediate [[Construct]].
+        let at = id
+        while !vm.heap[at].keys.is_empty() {
+            vm.tick(line)?
+            let inner = vm.heap[at].keys[0]
+            if inner.same(ctor, true) { return vm.construct_value(p, saved[0], combined, line)? }
+            at = if inner.kind == Kind.Function { inner.scope } else { inner.index }
+        }
+        if saved[0].same(ctor, true) { return vm.construct_value(p, saved[0], combined, line)? }
+        return vm.construct_distinct(p, saved[0], combined, ctor, line)?
+    }
+    if target.byte_base() { return vm.reflect_typed(p, target, ctor, args, line)? }
+    if target.same(realm_builtin("SuppressedError", vm.realm), true) {
+        let proto = vm.construction_prototype(p, ctor, line, target.text)?
+        let error = vm.new_suppressed_error(p, args, line)?
+        if proto.object_like() { vm.heap[error.scope - 1].keys.push(proto) }
+        return error
+    }
+    if target.weak_base() { return vm.weak_construct(p, target.text, args, ctor, line)? }
+    if target.disposal_base() {
+        let proto = vm.construction_prototype(p, ctor, line, target.text)?
+        if !proto.object_like() { return vm.new_disposal_stack(p, target.text, line)? }
+        let stack = vm.with_prototype(p, proto, line)?
+        vm.init_disposal_stack(stack, target.text, line)?
+        return stack
+    }
+    if target.same(realm_builtin("Intl.DisplayNames", vm.realm), true) {
+        let proto = vm.construction_prototype(p, ctor, line, target.text)?
+        return vm.new_display_names(p, args, line, proto)?
+    }
+    if target.kind == Kind.Class { return vm.construct_class(p, target, args, line, ctor)? }
+    if (target.kind == Kind.Function && !(target.text is "node.deprecated" | "deprecated_getter")) ||
+        target.same(realm_builtin("Object", vm.realm), true) || target.iterator_base() {
+        let proto = vm.construction_prototype(p, ctor, line, if target.iterator_base() { "Iterator" } else { "Object" })?
+        let receiver = if proto.object_like() { vm.with_prototype(p, proto, line)? }
+            else if target.iterator_base() { vm.with_prototype(p, builtin("Iterator.prototype"), line)? }
+            else { vm.record(Kind.Object, Record { ordinary: true }, line)? }
+        if target.kind != Kind.Function { return receiver }
+        return vm.call(p, target, args, line, false, receiver, .Some(ctor.clone()), .Construct)?
+    }
+    if target.kind == Kind.Builtin {
+        let name = target.text
+        if name is "ArrayBuffer" | "SharedArrayBuffer" { return vm.new_array_buffer(p, args, line, name == "SharedArrayBuffer", ctor)? }
+        if name == "DataView" { return vm.new_data_view(p, args, line, ctor)? }
+        if name is "Proxy" | "Symbol" | "BigInt" | "TypedArray" { return vm.construct_value(p, target, args, line)? }
+        // These constructors convert or validate arguments before obtaining
+        // the prototype. Their unexposed result already owns all native slots.
+        if (name is "Number" | "String" | "Boolean" | "Date") ||
+            temporal_ctor(name) || dynamic_constructor(name) {
+            let result = vm.construct_value(p, target, args, line)?
+            let proto = vm.construction_prototype(p, ctor, line, name)?
+            if proto.kind == Kind.Undefined { return result }
+            if result.kind == Kind.Date { result.scope = vm.with_prototype(p, proto, line)?.index + 1 }
+            else {
+                let id = if result.kind == Kind.Function { vm.function_object(p, result, line)? } else { result.index }
+                vm.initial_prototype(p, id, proto, line)?
+                vm.heap[id].ordinary = true
+            }
+            return result
+        }
+        if name is "Map" | "Set" {
+            let proto = vm.construction_prototype(p, ctor, line, name)?
+            let result = vm.new_collection_with(p, name, [], line)?
+            if proto.object_like() { let _ = vm.prototype_api(p, "Object.setPrototypeOf", [result.clone(), proto], line)? }
+            if !args.is_empty() && !args[0].nullish() { vm.populate_collection(p, result, result, args[0], line)? }
+            return result
+        }
+        if name == "Promise" {
+            let executor = offline_arg(args, 0)
+            if !executor.host_callable() { return vm.bun_executor(p, args, line)? }
+            let proto = vm.construction_prototype(p, ctor, line, name)?
+            let result = vm.bun_executor(p, args, line)?
+            if proto.object_like() { result.scope = vm.with_prototype(p, proto, line)?.index + 1 }
+            return result
+        }
+        if (name is "Array" | "RegExp" | "Intl.NumberFormat" | "Intl.RelativeTimeFormat") || target.intl_base() || target.error_base() {
+            let proto = vm.construction_prototype(p, ctor, line, name)?
+            let result = if target.error_base() { vm.new_error_value(p, target, args, line)? }
+                else { vm.construct_value(p, target, args, line)? }
+            if proto.object_like() {
+                let id = if result.kind == Kind.Error { vm.ensure_error_record(result, line)? } else { result.index }
+                vm.initial_prototype(p, id, proto, line)?
+                vm.heap[id].ordinary = true
+            }
+            return result
+        }
+    }
+    fail Issue { line, message: "Unsupported Reflect.construct target with distinct newTarget" }
+}
+
+// A derived constructor can return an object without calling super(). Defer
+// GetPrototypeFromConstructor until a base constructor needs the receiver.
+fn Machine.reflect_class_prototype(mut vm: Machine, p: Program, receiver: Value, ctor: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if ctor.kind == Kind.Undefined || (ctor.kind == Kind.Class && ctor.index == receiver.scope) { return }
+    let proto = vm.construction_prototype(p, ctor, line, "Object")?
+    vm.initial_prototype(p, receiver.index, if proto.object_like() { proto } else { vm.object_proto.clone() }, line)?
+    vm.heap[receiver.index].ordinary = true
+}
+
+// Constructors and subclasses perform the observable lookups in the same
+// order. In particular a throwing cause getter precedes iteration of errors.
+fn Machine.error_inputs(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> (Value, Option<Value>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let offset = if target.text == "AggregateError" { 1u64 } else if target.text == "SuppressedError" { 2u64 } else { 0u64 }
+    let raw = offline_arg(args, offset)
+    let message = if raw.kind == Kind.Undefined { Value {} } else { vm.string_operand(p, raw, line)? }
+    let options = offline_arg(args, offset + 1)
+    let cause: Option<Value> = if target.text != "SuppressedError" && options.object_like() { vm.descriptor_field(p, options, "cause", line)? } else { .None }
+    (message, cause)
+}
+
+fn Machine.new_error_value(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.text == "SuppressedError" { return vm.new_suppressed_error(p, args, line)? }
+    let (message, cause) = vm.error_inputs(p, target, args, line)?
+    let result = if target.text == "AggregateError" {
+        let errors = vm.aggregate_items(p, offline_arg(args, 0), line)?
+        vm.aggregate_error(errors, message.text, line, cause)?
+    } else {
+        let error = vm.construct(target, [message.clone()], line)?
+        if cause is .Some(item) { vm.define_error_cause(error, item, line)? }
+        error
+    }
+    result.message_omitted = message.kind == Kind.Undefined
+    vm.capture_error_stack(result, line)?
+    result
+}

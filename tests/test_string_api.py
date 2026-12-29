@@ -50,9 +50,11 @@ class StringAPI(unittest.TestCase):
         """)
         self.assertEqual(out.splitlines()[0], "6 8 5 3")
         self.assertEqual(out.splitlines()[-1], "1 -1")
-        self.assert_rejected('"x".lastIndexOf({})')
+        self.assertEqual(self.assert_matches_node('console.log("x".lastIndexOf({}))'), "-1\n")
+        self.assert_rejected('"x".lastIndexOf(Symbol())')
 
     def test_slice_calls_value_of_left_to_right(self):
+        self.assertEqual(self.assert_matches_node('console.log("abc".slice(0, {}).length)'), "0\n")
         out = self.assert_matches_node("""
             const log = [];
             const start = { n: 1, valueOf() { log.push("start"); return this.n; } };
@@ -83,9 +85,15 @@ class StringAPI(unittest.TestCase):
             console.log("2".localeCompare("10000000000000000000000", "en", options));
         """)
         self.assertEqual(out.splitlines(), ["-,a,A,aA,Aa,B,Z,zz", "1 0 -1 -1", "-1"])
-        for expr in ['"f".localeCompare("g", "fr")', '"a".localeCompare("à")',
-                     '"a".localeCompare("A", "en", {caseFirst:"upper"})']:
-            self.assert_rejected(expr, "localeCompare")
+        out = self.assert_matches_node("""
+            console.log("f".localeCompare("g", "fr"), "a".localeCompare("à"),
+                        "a".localeCompare("A", "en", {caseFirst:"upper"}));
+            console.log("café".localeCompare("cafe\\u0301"), "ä".localeCompare("z", "sv"));
+        """)
+        self.assertEqual(out.splitlines(), ["-1 -1 1", "0 1"])
+        for expr in ['"f".localeCompare("g", "_")',
+                     '"a".localeCompare("A", "en", {caseFirst:"invalid"})']:
+            self.assert_rejected(expr, "RangeError")
 
     def test_regexp_flags_cursor_and_replacements(self):
         actual = self.assert_matches_node(r"""
@@ -128,7 +136,12 @@ class StringAPI(unittest.TestCase):
         """)
         self.assertIn("xxx éand🧪\n", actual)
         self.assertIn("_a_😄_b_ a/😄/b\n", actual)
-        self.assert_rejected('"😄".split(/x*/)', "surrogate")
+        units = self.assert_matches_node(r"""
+            console.log("😄".split(/x*/).map(s => s.charCodeAt(0)).join(","));
+            console.log("abc".split(/\p+/).join(), "abc".split(/[\k]+/).join());
+            console.log("apple".split(/\p+/).join(), "bookkeeper".split(/[\k]+/).join());
+        """)
+        self.assertEqual(units.splitlines(), ["55357,56836", "abc abc", "a,le boo,eeper"])
         for invalid in ["/a/gig", "/a/q", "/a/1", r"/\-/u", r"/[\w-z]/u", r"/[a-\d]/u"]:
             self.assert_rejected(invalid)
 
@@ -409,16 +422,16 @@ class StringAPI(unittest.TestCase):
             );
         """)
 
-    def test_isolated_surrogates_are_rejected(self):
-        # slice/substring/charAt/at now preserve lone UTF-16 surrogates via UNIT_PREFIX;
-        # split("") and replaceAll("") still reject isolated surrogate splits.
-        for code in (
-            '"a😄b".split("")',
-            '"a😄b".split("", 2)',
-            '"😄".replaceAll("", "-")',
+    def test_isolated_surrogate_boundaries(self):
+        for code, expected in (
+            ('"a😄b".split("")', ["a", "\ud83d", "\ude04", "b"]),
+            ('"a😄b".split("", 2)', ["a", "\ud83d"]),
+            ('"😄".replaceAll("", "-")', "-\ud83d-\ude04-"),
+            ('"😄".replaceAll("", "$&")', "😄"),
         ):
             with self.subTest(code=code):
-                self.assert_rejected(code, "surrogate")
+                self.assertEqual(json.loads(self.assert_matches_node(f"console.log(JSON.stringify({code}))")),
+                                 expected)
 
     def test_arguments_convert_like_node(self):
         for code, expected in (
@@ -448,19 +461,23 @@ class StringAPI(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(json.loads(self.assert_matches_node(f"console.log(JSON.stringify({code}))")), expected)
 
+    def test_object_separator_and_limit(self):
+        self.assertEqual(self.assert_matches_node('console.log(JSON.stringify("abc".split({}, 1)))'),
+                         '["abc"]\n')
+
     def test_unsupported_arguments_and_regexes_fail_closed(self):
         for code in (
             '"abc".split(/a|b)/)',
             '"abc".split(/(a/)',
-            '"abc".split(/\\p+/)',
-            '"abc".split(/[\\k]+/)',
+            '"abc".split(/\\p+/u)',
+            '"abc".split(/[\\k]+/u)',
             '"abc".split(/[\\s-a]/u)',
             '"abc".split(/[a-\\s]/u)',
             '"abc".split(/a+/, 0); "é".split(/\\s+/gg, 0)',
             '"a b".split(/[é-à]/i)',
-            '"abc".split({}, 1)',
+            '"abc".split({[Symbol.split]: 42}, 1)',
             '"abc".replaceAll(/a/, "b")',
-            '"abc".slice(0, {})',
+            '"abc".slice(0, Symbol())',
             '"abc".repeat(-1)',
             '"abc".repeat(-Infinity)',
             '"abc".repeat(Infinity)',
@@ -506,8 +523,8 @@ class StringAPI(unittest.TestCase):
                 test("assertion failure propagates", () => {
                     expect("a,b,c".split(",", 2)).toEqual(["a", "b", "c"]);
                 });
-                test("surrogate rejection cannot be swallowed by catch", () => {
-                    try { "a😄b".split(""); } catch { }
+                test("surrogate mismatch propagates", () => {
+                    expect("a😄b".split("").length).toBe(3);
                 });
             """, encoding="utf-8")
             proc = self.cli("bloodtest", "--blood", "--json", case, status=1)

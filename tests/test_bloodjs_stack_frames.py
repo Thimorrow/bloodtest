@@ -72,6 +72,57 @@ class StackFrames(unittest.TestCase):
         if NODE and node:
             self.assertEqual(self.normalize(self.execute(NODE, path)), expected)
 
+    def test_own_stack_and_reassignment(self):
+        # The Node host profile keeps an own stack on a fresh error.
+        self.check("""
+            console.log(Object.hasOwn(Error.prototype, "stack"));
+            class Child extends TypeError {}
+            for (const err of [Error("a"), new TypeError("b"), new Child("c")]) {
+                console.log(Object.hasOwn(err, "stack"), typeof err.stack, Object.keys(err).length);
+                err.stack = 17;
+                console.log(err.stack, delete err.stack, "stack" in err);
+            }
+        """, "false\n" + "true string 0\n17 true false\n" * 3)
+
+    def test_native_error_prototypes_and_subclasses(self):
+        self.check("""
+            for (const C of [TypeError, RangeError, URIError, SyntaxError, ReferenceError, EvalError, AggregateError]) {
+                console.log(Object.prototype.toString.call(C.prototype), C.prototype.hasOwnProperty("errors"));
+            }
+            class Combined extends AggregateError {}
+            class Suppressed extends SuppressedError {}
+            const err = new Combined([2, 3], "bad", {cause: 42});
+            const other = new Suppressed(1, 2, "fail");
+            console.log(err.name, err.message, err.errors.join(), err.cause, Object.keys(err).length);
+            console.log(err instanceof AggregateError, err instanceof Error, Error.isError(err), err.stack.startsWith("AggregateError: bad"));
+            console.log(other.name, other.error, other.suppressed, other.message, Error.isError(other));
+            console.log(Combined.length, AggregateError.length, SuppressedError.length);
+        """, "[object Object] false\n" * 7 +
+             "AggregateError bad 2,3 42 0\ntrue true true true\nSuppressedError 1 2 fail true\n0 2 3")
+
+    def test_aggregate_conversion_order_and_abrupt_completion(self):
+        self.check("""
+            const log = [];
+            const source = { *[Symbol.iterator]() { log.push("iterate"); yield 9; } };
+            const msg = { [Symbol.toPrimitive](hint) { log.push(hint); return ""; } };
+            const opts = { get cause() { log.push("cause"); return 0; } };
+            class Combined extends AggregateError {}
+            for (const make of [
+                (s,m,o) => new AggregateError(s,m,o),
+                (s,m,o) => AggregateError(s,m,o),
+                (s,m,o) => new Combined(s,m,o)
+            ]) {
+                log.length = 0;
+                const e = make(source, msg, opts);
+                console.log(log.join(), Object.getOwnPropertyNames(e).join(), e.cause, e.errors[0]);
+                const stop = {};
+                log.length = 0;
+                try { make(source, msg, {get cause(){ throw stop; }}); }
+                catch (err) { console.log(err === stop, log.join()); }
+                try { make(source, Symbol(), opts); } catch (err) { console.log(err.name); }
+            }
+        """, "string,cause,iterate stack,message,cause,errors 0 9\ntrue string\nTypeError\n" * 3)
+
     def test_nested_functions_and_arrows(self):
         self.check("""function outer() {
     return inner();
@@ -519,7 +570,114 @@ test("intentional failure", () => { assert.match(new Error("x").stack, /intentio
         report = json.loads(self.execute(ROOT / "bloodjs", "--test", "--json", path, code=1))
         self.assertEqual([report["passed"], report["failed"]], [0, 1], report)
 
-    def test_stack_descriptors_run_prepare_stack_trace(self):
+    def test_capture_trace_on_receivers_with_separate_storage(self):
+        self.check("""
+            for (const obj of [[], function f(){}, class C {}, new Date(), new Map(),
+                               new Set(), /x/, new Error("test"), new (class extends Error{})("x")]) {
+                let calls = 0;
+                Error.prepareStackTrace = e => { calls++; return e === obj ? 17 : -1; };
+                Error.captureStackTrace(obj);
+                const d = Object.getOwnPropertyDescriptor(obj, "stack");
+                console.log(typeof d.get, calls, obj.stack, calls, d.get.call(obj));
+                obj.stack = "changed";
+                console.log(obj.stack, calls);
+            }
+            try { Error.captureStackTrace(new Proxy({}, {})); } catch (e) { console.log(e.name); }
+        """, "function 0 17 1 17\nchanged 1\n" * 9 + "TypeError\n")
+
+    def test_inheriting_from_an_error_preserves_the_stack_receiver(self):
+        self.check("""
+            let calls = 0;
+            Error.prepareStackTrace = e => { calls++; return e.message; };
+            for (const parent of [new Error("first"), new TypeError("second")]) {
+                const child = Object.create(parent);
+                const grandchild = Object.setPrototypeOf({}, child);
+                console.log(child.message, grandchild.stack, calls);
+                grandchild.stack = "updated";
+                console.log(parent.stack, child.stack, Object.hasOwn(grandchild, "stack"));
+                delete parent.stack;
+                child.stack = "new";
+                console.log(Object.hasOwn(child, "stack"), parent.stack, grandchild.stack);
+            }
+        """, """
+first first 1
+updated updated false
+true undefined new
+second second 2
+updated updated false
+true undefined new
+""")
+
+    def test_stack_descriptor_identity_and_manual_calls(self):
+        self.check("""
+            const err = new Error("first");
+            const d = Object.getOwnPropertyDescriptor(err, "stack");
+            if (err.__lookupGetter__("stack") !== d.get || err.__lookupSetter__("stack") !== d.set)
+                throw new Error("legacy descriptor mismatch");
+            const other = new TypeError("second");
+            const q = Object.getOwnPropertyDescriptor(other, "stack");
+            const target = {};
+            Error.captureStackTrace(target);
+            const c = Object.getOwnPropertyDescriptor(target, "stack");
+            console.log(d.get === q.get, d.set === q.set, c.get === d.get, c.set === d.set);
+            console.log(d.get.name === "", d.get.length, d.set.name === "", d.set.length);
+            console.log(d.configurable, d.enumerable, "value" in d, "writable" in d);
+            const marker = {};
+            console.log(d.set.call(other, marker), d.get.call(other) === marker);
+            console.log(other.stack === marker, typeof err.stack, d.get.call({}), d.get.call(null));
+            console.log(delete other.stack, other.stack, d.get.call(other) === marker);
+            d.set.call(other, "manual");
+            console.log(d.get.call(other), Object.hasOwn(other, "stack"));
+            Object.freeze(err);
+            err.stack = 9;
+            console.log(err.stack, Object.getOwnPropertyDescriptor(err, "stack").configurable);
+        """, """
+true true true true
+true 0 true 1
+true false false false
+undefined true
+true string undefined undefined
+true undefined true
+manual false
+9 false
+""")
+
+    def test_stack_hooks_are_lazy_and_retry_after_a_throw(self):
+        self.check("""
+            let calls = 0;
+            const target = {name:"Target", message:"old"};
+            Error.prepareStackTrace = (err, sites) => {
+                calls++;
+                if (calls === 1) throw 9;
+                return {header: err.name + ":" + err.message, frames: sites.length > 0};
+            };
+            Error.captureStackTrace(target);
+            const d = Reflect.getOwnPropertyDescriptor(target, "stack");
+            target.message = "new";
+            console.log(typeof d.get, typeof d.set, calls);
+            try { console.log(target.stack); } catch (e) { console.log(e, calls); }
+            const result = target.stack;
+            console.log(result.header, result.frames, calls, d.get.call(target) === result);
+            target.stack = undefined;
+            console.log(target.stack, calls, typeof Object.getOwnPropertyDescriptor(target, "stack").get);
+            Error.captureStackTrace(target);
+            console.log(calls, target.stack !== result, calls);
+            for (const x of [Object.freeze({}), Object.preventExtensions({}),
+                             Object.defineProperty({}, "stack", {value:"fixed"})]) {
+                try { Error.captureStackTrace(x); } catch (e) { console.log(e.name); }
+            }
+        """, """
+function function 0
+9 1
+Target:new true 2 true
+undefined 2 function
+2 true 3
+TypeError
+TypeError
+TypeError
+""")
+
+    def test_stack_descriptors_defer_prepare_stack_trace(self):
         self.check("""
 class SubError extends Error {}
 let calls = 0;
@@ -537,8 +695,10 @@ const e4 = new SubError("four");
 const d4 = Object.getOwnPropertyDescriptor(e4, "stack");
 const e5 = new SubError("five");
 const d5 = Object.getOwnPropertyDescriptors(e5).stack;
-console.log(JSON.stringify([d1.value, d2.value, d3.value, d4.value, d5.value, calls]));
-""", '["prepared:1:one:true","prepared:2:two:true","prepared:3:three:true","prepared:4:four:true","prepared:5:five:true",5]', node=False)
+if (calls !== 0) throw new Error("reading the descriptor ran the hook");
+console.log(JSON.stringify([d1.get.call(e1), d2.get.call(e2), d3.get.call(e3),
+                            d4.get.call(e4), d5.get.call(e5), calls]));
+""", '["prepared:1:one:true","prepared:2:two:true","prepared:3:three:true","prepared:4:four:true","prepared:5:five:true",5]')
 
 
 if __name__ == "__main__":

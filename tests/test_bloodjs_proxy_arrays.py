@@ -55,6 +55,27 @@ class ProxyArrays(unittest.TestCase):
                 with self.subTest(binary=binary):
                     self.assertEqual(self.cli(path, entry).stdout, expected)
 
+    def test_construct_and_revoke_during_trap_lookup(self):
+        self.compare("""
+            let reads = 0;
+            const r = Proxy.revocable(function(){}, {
+                get construct() {
+                    reads++;
+                    r.revoke();
+                    return (t, args, ctor) => [args[0], ctor === r.proxy];
+                }
+            });
+            show("lazy", () => reads);
+            show("first", () => new r.proxy(7));
+            show("revoked", () => new r.proxy());
+            show("reads", () => reads);
+        """, """
+            lazy: 0
+            first: [7,true]
+            revoked: throws TypeError
+            reads: 1
+        """)
+
     def test_revocable_operations_before_and_after_revoke(self):
         self.compare("""
             const target = {a: 1, b: 2};
@@ -766,13 +787,14 @@ class ProxyArrays(unittest.TestCase):
 
     def test_limits_and_unsupported_cases_cannot_be_caught(self):
         for source, message in (
-            ("Object.defineProperty([], 4294967294, {value: 1})", "allocation limit"),
-            ("Object.defineProperty([], 'length', {value: 4294967295})", "allocation limit"),
+            # Defining a sparse element or length is cheap. Copying every slot is not.
+            ("Object.defineProperty([], 4294967294, {value: 1}).toReversed()", "allocation limit"),
+            ("Object.defineProperty([], 'length', {value: 4294967295}).toSorted()", "allocation limit"),
             ("const p = new Proxy([], {defineProperty(t, k, d) { return Reflect.defineProperty(p, k, d); }}); p[0] = 1", "Proxy recursion limit"),
             ("const p = new Proxy([], {isExtensible() { return Object.isExtensible(p); }}); Object.isExtensible(p)", "Proxy recursion limit"),
             ("const p = new Proxy([], {preventExtensions() { return Reflect.preventExtensions(p); }}); Object.preventExtensions(p)", "Proxy recursion limit"),
             ("const a = []; Object.defineProperty(a, 0, {get() { return a[0]; }}); a[0]", "recursion limit"),
-            ("Proxy.revocable(function() {}, {construct() { return {}; }})", "construct"),
+            ("const r = Proxy.revocable(function() {}, {construct() { return new r.proxy(); }}); new r.proxy()", "recursion limit"),
         ):
             with self.subTest(source=source):
                 result = self.cli(ROOT / "bloodjs", "-e", "try {" + source + "} catch { console.log('hidden'); }", status=1)

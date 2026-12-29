@@ -317,11 +317,17 @@ class Namespaces(unittest.TestCase):
             ('export * from "./absent.mjs";', "cannot resolve"),
             ('import * as ns from "./absent.mjs";', "cannot resolve"),
             ('import * as ns from "./bad.mjs";', "Expected identifier"),
-            ('export * as "a" from "./dep.mjs";', "String import"),
+            ('export * as "*" from "./dep.mjs";', "Unsupported empty or star module name"),
         ):
             self.write(star_mjs='export * from "./dep.mjs"; export {a as b2} from "./dep.mjs";')
             with self.subTest(source=source):
                 self.reject(source, message)
+
+    def test_quoted_namespace_export(self):
+        self.write(dep_mjs="export const n = 8;",
+                   ns_mjs='export * as "a" from "./dep.mjs";',
+                   entry_mjs='import {a} from "./ns.mjs"; console.log(a.n);')
+        self.output("8\n")
 
     def test_host_namespaces_resolve_members_before_running(self):
         self.write(entry_mjs="""

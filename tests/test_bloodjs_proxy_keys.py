@@ -277,11 +277,17 @@ class ProxyKeys(unittest.TestCase):
             try{ Reflect.set(p,"x",6); }catch(e){console.log(e===thrown,t.x);}
         """, "false 1 true\n3 false false false\ntrue x 5\ntrue 5\n")
 
-    def test_recursive_descriptor_and_unsupported_traps_cannot_pass(self):
+    def test_inherited_proto_setter_with_descriptor_trap(self):
+        self.compare("""
+            const p = new Proxy({}, {getOwnPropertyDescriptor:Reflect.getOwnPropertyDescriptor});
+            const proto = {x: 1};
+            console.log(Reflect.set(p, '__proto__', proto), Object.getPrototypeOf(p) === proto,
+                        p.x, Object.hasOwn(p, '__proto__'));
+        """, "true true 1 false\n")
+
+    def test_recursive_descriptor_traps_cannot_pass(self):
         for source, message in (
             ("const p=new Proxy({x:1},{});function visit(){for(const k in p)return visit();}visit()", "recursion limit"),
-            ("const p=new Proxy({},{getOwnPropertyDescriptor:Reflect.getOwnPropertyDescriptor});"
-             "Reflect.set(p,'__proto__',{})", "Unsupported Reflect.set"),
             ("const p=new Proxy({x:1},{getOwnPropertyDescriptor(){return Object.getOwnPropertyDescriptor(p,'x');}});Object.keys(p)", "recursion limit"),
             ("const p=new Proxy({x:1},{getOwnPropertyDescriptor(){return {get enumerable(){return Object.hasOwn(p,'x');}};}});Object.keys(p)", "recursion limit"),
         ):

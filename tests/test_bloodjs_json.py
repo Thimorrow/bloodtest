@@ -230,6 +230,20 @@ class JSONAPI(unittest.TestCase):
             console.log(JSON.stringify({}, ["__proto__"]));
         """, ["1", "1", "[1]", '{"message":"x"}', '{"size":0}', '{"__proto__":{"__proto__":null}}'])
 
+    def test_parse_unpaired_surrogates(self):
+        self.parity(r"""
+            for (const source of ['"\\ud83d"', '"\\ude00\\ud83d"', '"\\ud83d\\ud83d\\ude00"',
+                                  '"\\ufdd0\\ue000"', '{"\\ud800": "\\udfff"}']) {
+                console.log(JSON.stringify(JSON.parse(source)));
+            }
+        """, [r'"\ud83d"', r'"\ude00\ud83d"', '"\\ud83d😀"', '"\ufdd0\ue000"', r'{"\ud800":"\udfff"}'])
+
+    def test_indentation_truncates_to_ten_units(self):
+        self.parity(r"""
+            const result = JSON.stringify([1], null, "123456789\ud83d\ude00");
+            console.log(result.charCodeAt(11), JSON.stringify(result));
+        """, [r'55357 "[\n123456789\ud83d1\n]"'])
+
     def test_unsupported_forms_cannot_be_silenced(self):
         for expression, message in [
             ('JSON.parse(["1"])', "Unsupported array input to JSON.parse"),
@@ -239,10 +253,7 @@ class JSONAPI(unittest.TestCase):
             ('JSON.stringify({get x(){return new Uint8Array([3])}}, ["x"])', "Unsupported Uint8Array"),
             ('JSON.stringify({toJSON(){return new Uint8Array([1])}})', "Unsupported Uint8Array"),
             ('JSON.stringify(new Uint8Array([3]), ["0"])', "Unsupported Uint8Array"),
-            ('JSON.rawJSON("1")', "Unsupported builtin property 'rawJSON'"),
-            (r'JSON.parse("\"\\ud83d\"")', "isolated UTF-16 surrogate"),
-            (r'JSON.parse("\"\\ude00\\ud83d\"")', "isolated UTF-16 surrogate"),
-            (r'JSON.stringify([1], null, "123456789\ud83d\ude00")', "isolated UTF-16 surrogate"),
+            ('JSON.unknownMethod("1")', "Unsupported builtin property 'unknownMethod'"),
         ]:
             with self.subTest(expression=expression):
                 self.rejects(expression, message)

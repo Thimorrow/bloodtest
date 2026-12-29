@@ -212,27 +212,54 @@ class IntlDates(unittest.TestCase):
             catch(e) { console.log(e.name); }
         """, "00:00 00 cycle,zone,hour,minute\nTypeError\nRangeError\nRangeError\nTypeError\n")
 
+    def test_extended_zones_dates_and_fields(self):
+        self.compare("""
+            console.log(Intl.DateTimeFormat("en-US",{timeZone:"Europe/London"}).format(0));
+            console.log(new Date(0).toLocaleTimeString("de-DE",{timeZone:"America/New_York"}));
+            console.log(Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Berlin"}).format(-1));
+            console.log(new Date(Date.UTC(2038,0,1)).toLocaleString("de-DE",{timeZone:"Europe/Berlin"}));
+            console.log(Intl.DateTimeFormat("fr-FR").format(0));
+            console.log(Intl.DateTimeFormat("en-US",{numberingSystem:"arab"}).format(0));
+            console.log(Intl.DateTimeFormat("en-US",{era:"short"}).format(0));
+            for (const zone of ["America/New_York", "Europe/London", "Asia/Kathmandu"]) {
+                const f = new Intl.DateTimeFormat("en-GB", {timeZone:zone, hour:"2-digit", minute:"2-digit"});
+                for (const n of [Date.UTC(2023,0,2), Date.UTC(2023,6,2)]) console.log(f.format(n));
+            }
+        """)
+
+    def test_invalid_zones_and_fields_throw_range_error(self):
+        self.compare("""
+            for (const timeZone of ["+24", "-00:60", "+1", "+0x", "+08:", "-01:05:01", "+010:0",
+                                    "UTC+01", "Unknown/City"]) {
+                try { Intl.DateTimeFormat("en-CA", {timeZone}); }
+                catch (e) { console.log(e.name); continue; }
+                throw new Error("accepted invalid time zone");
+            }
+            try { Intl.DateTimeFormat("en-US", {hour:"bad"}); }
+            catch (e) { console.log(e.name); }
+        """, "RangeError\n" * 10)
+
     def test_unsupported_features_are_not_silently_substituted(self):
         for expr, message in (
-            ('Intl.DateTimeFormat("en-US",{timeZone:"Europe/London"})', "Unsupported Intl timeZone"),
-            ('new Date(0).toLocaleTimeString("de-DE",{timeZone:"America/New_York"})', "Unsupported Intl timeZone"),
-            ('Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Berlin"}).format(-1)', "1970 through 2037"),
-            ('new Date(Date.UTC(2038,0,1)).toLocaleString("de-DE",{timeZone:"Europe/Berlin"})', "1970 through 2037"),
-            *((f'Intl.DateTimeFormat("en-CA",{{timeZone:"{zone}"}})', "Unsupported Intl timeZone")
-              for zone in ("+24", "-00:60", "+1", "+0x", "+08:", "-01:05:01", "+010:0", "UTC+01")),
-            ('Intl.DateTimeFormat("fr-FR")', "Unsupported Intl locale"),
+            ('Intl.DateTimeFormat("ga-IE-x-" + "abc-".repeat(70) + "abc")', "Unsupported Intl.Locale tag length"),
+            ('(12345n).toLocaleString("ga-IE")', "Unsupported Intl locale"),
+            ('Intl.DateTimeFormat("ga-IE")', "Unsupported Intl locale"),
             ('Intl.DateTimeFormat("en-GB",{calendar:"islamic"})', "calendar"),
-            ('Intl.DateTimeFormat("en-US",{numberingSystem:"arab"})', "numberingSystem"),
-            ('Intl.DateTimeFormat("en-US",{era:"short"})', "era"),
-            ('Intl.DateTimeFormat("en-US",{hour:"bad"})', "hour"),
             ('Intl.DateTimeFormat("en-US",{hour:"numeric",second:"numeric"})', "field combination"),
-            ('Intl.DateTimeFormat().format()', "no clock"),
         ):
             with self.subTest(expr=expr):
                 source = 'try {' + expr + '} catch {console.log("hidden");}'
                 p = self.cli(ROOT / "bloodjs", "-e", source, status=1)
                 self.assertIn(message, p.stderr)
                 self.assertNotIn("hidden", p.stdout)
+
+    def test_default_format_uses_current_date(self):
+        result = self.cli(ROOT / "bloodjs", "-e", """
+            const f = new Intl.DateTimeFormat("en-US", {timeZone:"UTC"});
+            const before = f.format(Date.now()), current = f.format(), after = f.format(Date.now());
+            console.log(current === before || current === after);
+        """)
+        self.assertEqual(result.stdout.strip(), "true")
 
     def test_clock_failure_and_repair_in_blood(self):
         source = """

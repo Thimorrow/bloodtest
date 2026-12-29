@@ -36,9 +36,11 @@ class ArrayPop(unittest.TestCase):
             const d = [1, 2, 3];
             console.log(d.map(value => { d.pop(); d.push(5); return value; }).join(","));
         """), "3\n1,2\n2\n1,2,5\n")
-        self.assertIn("Sparse map", self.run_js(
-            "const a = [1, 2, 3]; a.map(x => a.pop());", False,
-        ))
+        self.assertEqual(self.run_js("""
+            const a = [1, 2, 3];
+            const out = a.map(x => a.pop());
+            console.log(out.length, out[0], out[1], 2 in out, a.length, a[0]);
+        """), "3 3 2 false 1 1\n")
 
     def test_mutating_comparator_restores_snapshot_and_keeps_appends(self):
         self.assertEqual(self.run_js("""

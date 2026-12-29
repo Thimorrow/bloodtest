@@ -153,6 +153,33 @@ priv fn Machine.loop_expired(vm: Machine, line: u64) -> Issue {
     Issue { line, message: "Timer queue exceeded the $limit file limit" }
 }
 
+// The only agent that can run during a synchronous wait is the current
+// one, so a matching finite wait can only time out. Do not run JS here.
+fn Machine.atomic_block(mut vm: Machine, timeout: f64, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
+    if !timeout.is_finite() { fail Issue { line, message: "An indefinite atomic wait requires another agent" } }
+    vm.start_host_jobs()
+    let now = std.perf.now_ns()
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+    let limit = vm.bun.events.limit + (if vm.large { 55000000000u64 } else { 0u64 })
+    if timeout > 60000.0 { fail vm.loop_expired(line) }
+    let wake = now + (timeout * 1000000.0).ceil().to_u64()
+    if wake > limit { fail vm.loop_expired(line) }
+    let budget = vm.callback_timeout()
+    if budget > 0.0 && budget < 2147483647.0 && wake >= vm.bun.started + (budget * 1000000.0).to_u64() {
+        fail vm.callback_expired(budget, line)
+    }
+    if vm.node_vm.deadline != 0 && wake >= vm.node_vm.deadline {
+        vm.node_vm.expired = true
+        fail Issue { line, message: "Script execution timed out" }
+    }
+    let current = now
+    while wake > current {
+        std.time.sleep(std.time.nanos(wake - current))
+        current = std.perf.now_ns()
+    }
+    string("timed-out")
+}
+
 // Drain ticks and microtasks before each macrotask, and sleep only until
 // the next deadline. An await stops at the continuation with its token.
 fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -162,6 +189,7 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
     while !(waiting && vm.bun.continued.remove(token)) && !vm.bun.events.timers.is_empty() {
         vm.gc_poll(mut span, std.u64.MAX)
         vm.spend_steps(vm.bun.events.timers.len(), line)?
+        let pending = vm.poll_agent_jobs(line)?
         let index = vm.bun.events.next_job(vm.bun.resumed)
         let at = vm.bun.events.timers[index].at
         if at >= MACROTASK {
@@ -169,6 +197,15 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
             // in this microtask turn have had a chance to handle a rejection.
             vm.bun_check_rejections(line)?
             if !waiting && !vm.holds_callback(vm.bun.events.timers[index].callback) { break }
+        }
+        // Pending atomic waits do not keep an otherwise idle process
+        // alive. Notification turns a waiter into a runnable settlement.
+        if !pending && vm.bun.events.timers[index].callback.text == "promise.atomicWait" {
+            if at == std.u64.MAX { break }
+            if !waiting && vm.bun.suspended == 0 &&
+                (for timer in vm.bun.events.timers { if timer.callback.text != "promise.atomicWait" { break false } } else { true }) {
+                break
+            }
         }
         // AbortSignal.timeout is unreferenced. It cannot keep an otherwise
         // idle VM alive, but it can settle a pending wait.
@@ -184,9 +221,19 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
         // All producers store the same five-second file deadline. Extend it
         // only at consumption so nested drains never renew the budget.
         let limit = vm.bun.events.limit + (if vm.large { 55000000000u64 } else { 0u64 })
+        if vm.agents is .Some(host) && wake > now && (pending || host.worker) {
+            if now > limit { fail vm.loop_expired(line) }
+            let _ = host.signal.wait_timeout(std.num.min(wake - now, 1000000u64))
+            continue
+        }
         if wake > limit || now > limit { fail vm.loop_expired(line) }
         if wake > now { std.time.sleep(std.time.nanos(wake - now)) }
         if std.perf.now_ns() >= deadline { fail vm.callback_expired(timeout, line) }
+        // A notification can win just before expiry, after the queue poll.
+        if pending && vm.bun.events.timers[index].callback.text == "promise.atomicWait" {
+            let ticket = vm.bun.events.timers[index].callback.index
+            if ticket != 0 && vm.agent_notified(ticket - 1) { continue }
+        }
         vm.bun_dispatch(p, index, line)?
     }
     if !waiting && !vm.bun.writable_hooks.is_empty() {

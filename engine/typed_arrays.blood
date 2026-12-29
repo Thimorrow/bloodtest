@@ -21,7 +21,7 @@ fn multibyte_array_kind(name: str) -> Option<Kind> {
 
 fn Kind.element_width(kind: Kind) -> u64 {
     match kind {
-        .Int16 | .Uint16 => 2,
+        .Int16 | .Uint16 | .Float16 => 2,
         .Float32 | .Int32 | .Uint32 => 4,
         .Float64 | .BigInt64 | .BigUint64 => 8,
         _ => 1,
@@ -90,6 +90,7 @@ priv fn clamp_byte(n: f64) -> u64 {
 priv fn number_bits(kind: Kind, n: f64) -> u64 {
     match kind {
         .Float64 => n.to_bits(),
+        .Float16 => n.to_f16().to_bits().to_u64(),
         .Float32 => n.to_f32().to_bits().to_u64(),
         .Clamped => clamp_byte(n),
         _ => js_bits(n),
@@ -109,6 +110,7 @@ fn element_value(kind: Kind, bits: u64) -> Value {
     }
     number(match kind {
         .Float64 => std.f64.from_bits(bits),
+        .Float16 => std.f16.from_bits(bits.to_u16()).to_f64(),
         .Float32 => std.f32.from_bits(bits.to_u32()).to_f64(),
         .Int32 if bits >= 0x80000000 => bits.to_f64() - 4294967296.0,
         .Int16 if bits >= 0x8000 => bits.to_f64() - 65536.0,
@@ -118,7 +120,7 @@ fn element_value(kind: Kind, bits: u64) -> Value {
 }
 
 // Both supported targets are little-endian. DataView selects its own order.
-priv fn read_bits(data: [u8], kind: Kind, at: u64) -> u64 {
+fn read_bits(data: [u8], kind: Kind, at: u64) -> u64 {
     match kind.element_width() {
         8 => std.bytes.load_u64_le(data, at),
         4 => std.bytes.load_u32_le(data, at).to_u64(),
@@ -129,7 +131,9 @@ priv fn read_bits(data: [u8], kind: Kind, at: u64) -> u64 {
 
 fn Machine.typed_value(vm: Machine, value: Value, index: u64) -> Value {
     let v = vm.views[value.index]
-    let bits = read_bits(vm.buffers[v.buffer].view_of(), value.kind, v.start + index * value.kind.element_width())
+    if index >= vm.typed_length(value) { return Value {} }
+    let offset = v.start + index * value.kind.element_width()
+    let bits = vm.store_bits(v.buffer, value.kind, offset)
     element_value(value.kind, bits)
 }
 
@@ -142,8 +146,31 @@ fn Machine.typed_read(vm: Machine, value: Value, index: u64) -> f64 {
 fn Machine.put_bits(mut vm: Machine, value: Value, index: u64, bits: u64) {
     let v = vm.views[value.index]
     let width = value.kind.element_width()
+    if index >= v.size / width || vm.immutable_buffer(v.buffer) { return }
     let start = v.start + width * index
-    for i in 0..width { vm.buffers[v.buffer][start + i] = ((bits >> (8 * i)) & 255).to_u8() }
+    vm.write_store(v.buffer, start, width, bits)
+}
+
+fn Machine.store_bits(vm: Machine, buffer: u64, kind: Kind, offset: u64) -> u64 {
+    if vm.agents is .Some(host) && vm.agent_blocks.lookup(buffer) is .Some(block) {
+        return host.group.with { g => read_bits(g.blocks[block].view_of(), kind, offset) }
+    }
+    read_bits(vm.buffers[buffer].view_of(), kind, offset)
+}
+
+fn Machine.store_slice(vm: Machine, buffer: u64, start: u64, end: u64) -> Vec<u8> {
+    if vm.agents is .Some(host) && vm.agent_blocks.lookup(buffer) is .Some(block) {
+        return host.group.with { g => g.blocks[block].slice(start, end) }
+    }
+    vm.buffers[buffer].slice(start, end)
+}
+
+fn Machine.write_store(mut vm: Machine, buffer: u64, start: u64, width: u64, bits: u64) {
+    if vm.agents is .Some(host) && vm.agent_blocks.lookup(buffer) is .Some(block) {
+        host.group.with { mut g => g.put(block, start, width, bits) }
+        return
+    }
+    for i in 0..width { vm.buffers[buffer][start + i] = ((bits >> (8 * i)) & 255).to_u8() }
 }
 
 fn Machine.typed_write(mut vm: Machine, value: Value, index: u64, n: f64) {
@@ -156,27 +183,26 @@ fn Machine.write_element(mut vm: Machine, p: Program, target: Value, i: u64, ite
 }
 
 // Computed updates must resolve the receiver and index just once. The
-// ordinary reference writer converts an indexed value to a Number.
+// reference writer checks immutability before converting the element.
 fn Machine.update_index_or_ref(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let place = p.nodes[n.children[0]]
+    if place.super_property(p) { return vm.update_ref(p, n, scope)? }
     if place.op != "index" { return vm.update_local(p, n, scope) ?? vm.update_ref(p, n, scope)? }
     let base = vm.eval_node(p, place.children[0], scope)?
     let key = vm.eval_node(p, place.children[1], scope)?
     if vm.update_element(p, n, base, key) is .Some(value) { return value }
-    let target = Reference { name: vm.to_property_key(p, key, place.line)?, receiver: .Some(base) }
+    let target = Reference { name: vm.assignment_key(p, base, key, place.line)?, receiver: .Some(base) }
     let old = vm.deref(p, target, scope, n.line)?
     old = vm.update_operand(p, old, n.line)?
     let next = if old.kind == Kind.BigInt { vm.bigint_unary(n.text, old, n.line)? } else {
         number(if n.text == "++" { old.number + 1.0 } else { old.number - 1.0 })
     }
-    if target.receiver is .Some(base) && base.kind.big_elements() && typed_index(target.name) is .Some(i) {
-        vm.write_element(p, base, i, next, n.line)?
-    } else { vm.assign_ref(p, target, next, scope, n.line)? }
+    vm.assign_ref(p, target, next, scope, n.line)?
     if n.op == "postfix_update" { old } else { next }
 }
 
-priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset: u64, source: Value, count: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let capacity = vm.typed_length(target)
+priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset: u64, source: Value, count: u64, line: u64, initial_length: u64 = std.u64.MAX) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let capacity = if initial_length == std.u64.MAX { vm.typed_length(target) } else { initial_length }
     if offset > capacity || count > capacity - offset { fail vm.node_error(line, "", "Invalid target range", "RangeError")? }
     if source.typed_array() && target.kind.big_elements() != source.kind.big_elements() {
         fail vm.node_error(line, "", "Cannot mix BigInt and Number typed arrays")?
@@ -192,8 +218,8 @@ priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset
         let reverse = src.buffer == dst.buffer && start > src.start
         for i in 0..src.size {
             let j = if reverse { src.size - 1 - i } else { i }
-            let b = vm.buffers[src.buffer][src.start + j]
-            vm.buffers[dst.buffer][start + j] = b
+            let b = vm.store_bits(src.buffer, Kind.Bytes, src.start + j)
+            vm.write_store(dst.buffer, start + j, 1, b)
         }
         return
     }
@@ -205,7 +231,7 @@ priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset
         // direction. Snapshot just the source range when it overlaps.
         if src.buffer == dst.buffer && start < src.start + src.size && src.start < end {
             vm.charge(src.size, line)?
-            let bytes = vm.buffers[src.buffer].slice(src.start, src.start + src.size)
+            let bytes = vm.store_slice(src.buffer, src.start, src.start + src.size)
             for i in 0..count {
                 let n = element_value(source.kind, read_bits(bytes.view_of(), source.kind, i * source.kind.element_width())).number
                 vm.typed_write(target, offset + i, n)
@@ -237,15 +263,14 @@ priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset
     }
     for i in 0..count {
         // An earlier valueOf can delete or replace later elements.
-        let value = if source.kind == Kind.Array {
-            if i < vm.heap[source.index].items.len() { vm.heap[source.index].items[i].element() } else { Value {} }
-        } else { vm.read_member(p, source, "$i", line)? }
+        let value = vm.elem_get(p, source, i, line)?.element()
         vm.write_element(p, target, offset + i, value, line)?
     }
 }
 
 fn Machine.typed_set(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if !target.typed_array() { fail vm.node_error(line, "", "Invalid typed array receiver")? }
+    vm.require_mutable(vm.views[target.index].buffer, line)?
     let offset = 0u64
     if args.len() > 1 {
         let n = vm.typed_number(vm.numeric_primitive(p, args[1], line)?, line)?.trunc()
@@ -253,10 +278,20 @@ fn Machine.typed_set(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         // A positive overflow fails after evaluating the source length.
         if n > 0.0 { offset = if n > 9007199254740991.0 { std.u64.MAX } else { n.to_u64() } }
     }
+    vm.validate_view(target, line)?
     if args.is_empty() { fail vm.node_error(line, "", "Missing typed array source")? }
-    let count = vm.array_like_length(p, args[0], line)?
-    vm.copy_elements(p, target, offset, args[0], count, line)?
+    if args[0].typed_array() { vm.validate_view(args[0], line)? }
+    let capacity = vm.typed_length(target)
+    // SetTypedArrayFromTypedArray uses [[ArrayLength]] after validation,
+    // whereas the array-like path must observe a public length getter.
+    let count = if args[0].typed_array() { vm.typed_length(args[0]) } else { vm.array_like_length(p, args[0], line)? }
+    vm.copy_elements(p, target, offset, args[0], count, line, capacity)?
     Value {}
+}
+
+fn Machine.custom_array_iteration(vm: Machine, input: Value) -> bool {
+    !vm.heap[input.index].properties.is_empty() || !vm.heap[input.index].keys.is_empty() ||
+        vm.builtin_record("Array.prototype").is_some() || vm.builtin_record("ArrayIterator.prototype").is_some()
 }
 
 fn Machine.new_multibyte_array(mut vm: Machine, p: Program, kind: Kind, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -275,13 +310,15 @@ fn Machine.new_multibyte_array(mut vm: Machine, p: Program, kind: Kind, args: Ve
         }
         return vm.new_bytes(name, view, line)?
     }
+    if input.typed_array() { vm.validate_view(input, line)? }
     if !input.object_like() {
         let count = vm.byte_offset(args, 0, 0, line)?
         return vm.new_bytes(name, [number(count.to_f64())], line)?
     }
     // Constructors consume an iterator before coercing its values. An
     // ordinary array needs a snapshot only if conversion can reenter JS.
-    let snapshot = if input.kind == Kind.Array {
+    let snapshot = if input.kind == Kind.Array && vm.custom_array_iteration(input) { true }
+    else if input.kind == Kind.Array {
         vm.spend_steps(vm.heap[input.index].items.len(), line)?
         for item in vm.heap[input.index].items {
             if item.kind is .Array | .Object { break true }
@@ -290,7 +327,7 @@ fn Machine.new_multibyte_array(mut vm: Machine, p: Program, kind: Kind, args: Ve
     let source = if input.typed_array() || (input.kind == Kind.Array && !snapshot) {
         input.clone()
     } else { vm.typed_source(p, input, line)? }
-    let count = vm.array_like_length(p, source, line)?
+    let count = if source.typed_array() { vm.typed_length(source) } else { vm.array_like_length(p, source, line)? }
     let result = vm.new_bytes(name, [number(count.to_f64())], line)?
     vm.copy_elements(p, result, 0, source, count, line)?
     result
@@ -350,6 +387,7 @@ priv fn Machine.typed_search(mut vm: Machine, p: Program, base: Value, name: str
         vm.tick(line)?
         let i = if backwards { count - 1 - pos } else { pos }
         let item = vm.typed_value(base, i)
+        if !includes && item.kind == Kind.Undefined { continue }
         if includes {
             if same_zero(item, needle) { return boolean(true) }
         } else {
@@ -374,7 +412,7 @@ priv fn Machine.typed_sort(mut vm: Machine, p: Program, base: Value, args: Vec<V
     let width = base.kind.element_width()
     let snapshot = Vec.with_capacity<u64>(count)
     for i in 0..count {
-        snapshot.push(read_bits(vm.buffers[v.buffer].view_of(), base.kind, v.start + i * width))
+        snapshot.push(vm.store_bits(v.buffer, base.kind, v.start + i * width))
     }
     let order = Vec.with_capacity<u64>(count)
     for i in 0..count { order.push(i) }
@@ -397,7 +435,7 @@ priv fn Machine.typed_sort(mut vm: Machine, p: Program, base: Value, args: Vec<V
                         let a = element_value(base.kind, snapshot[order[right]])
                         let b = element_value(base.kind, snapshot[order[left]])
                         let res = vm.call(p, callback, [a, b], line)?
-                        vm.array_number(res, line)? < 0.0
+                        vm.typed_number(vm.numeric_primitive(p, res, line)?, line)? < 0.0
                     }
                 } else { false }
                 if pick_right {
@@ -433,15 +471,21 @@ priv fn Machine.typed_iteration(mut vm: Machine, p: Program, base: Value, name: 
     let initialized = reduce && args.len() >= 2
     let accumulator = if initialized { args[1].clone() } else { Value {} }
     let mapped = if name == "map" {
-        vm.new_bytes(base.kind.name(), [number(count.to_f64())], line)?
+        vm.typed_species(p, base, count, line)?
     } else { Value {} }
-    let kept: Vec<u64> = []
+    // A callback can shrink the source, then grow it again. Keep missing
+    // values distinct until the species determines the destination type.
+    let kept: Vec<(u64, bool)> = []
     let params: Vec<Value> = if reduce { [Value {}, Value {}, Value {}, base.clone()] } else { [Value {}, Value {}, base.clone()] }
     for step in 0..count {
         vm.tick(line)?
         let i = if reverse { count - 1 - step } else { step }
         let key = number(i.to_f64())
-        let item = vm.typed_value(base, i)
+        let view = vm.views[base.index]
+        let present = i < vm.typed_length(base)
+        let bits = if present { vm.store_bits(view.buffer, base.kind, view.start + i * base.kind.element_width()) }
+            else { number_bits(base.kind, std.f64.NAN) }
+        let item = if present { element_value(base.kind, bits) } else { Value {} }
         if reduce {
             if !initialized { accumulator = item; initialized = true; continue }
             params[0] = accumulator
@@ -455,9 +499,8 @@ priv fn Machine.typed_iteration(mut vm: Machine, p: Program, base: Value, name: 
         let result = vm.call(p, args[0], params, line, false, receiver)?
         if name == "map" { vm.write_element(p, mapped, i, result, line)? }
         else if name == "filter" && result.truth() {
-            let v = vm.views[base.index]
-            vm.charge(base.kind.element_width(), line)?
-            kept.push(read_bits(vm.buffers[v.buffer].view_of(), base.kind, v.start + i * base.kind.element_width()))
+            vm.charge(16, line)?
+            kept.push((bits, present))
         } else if search && result.truth() == (name != "every") {
             if name is "find" | "findLast" { return item }
             if find { return number(i.to_f64()) }
@@ -470,8 +513,13 @@ priv fn Machine.typed_iteration(mut vm: Machine, p: Program, base: Value, name: 
     }
     if name == "map" { return mapped }
     if name == "filter" {
-        let out = vm.new_bytes(base.kind.name(), [number(kept.len().to_f64())], line)?
-        for i in 0..kept.len() { vm.put_bits(out, i, kept[i]) }
+        let out = vm.typed_species(p, base, kept.len(), line)?
+        for i in 0..kept.len() {
+            let (bits, present) = kept[i]
+            if !present { vm.write_element(p, out, i, Value {}, line)? }
+            else if out.kind == base.kind { vm.put_bits(out, i, bits) }
+            else { vm.write_element(p, out, i, element_value(base.kind, bits), line)? }
+        }
         return out
     }
     if name is "forEach" | "find" | "findLast" { return Value {} }
@@ -484,7 +532,7 @@ priv fn Machine.typed_copy(mut vm: Machine, base: Value, line: u64) -> Value fai
     let v = vm.views[base.index]
     vm.spend_steps(v.size, line)?
     vm.charge(v.size + 32, line)?
-    let bytes = vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+    let bytes = vm.store_slice(v.buffer, v.start, v.start + v.size)
     let buffer = vm.buffers.len()
     vm.buffers.push(move bytes)
     vm.byte_view(base.kind, ByteView { buffer, start: 0, size: v.size }, line)?
@@ -502,9 +550,21 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
         if at < 0.0 || at >= count.to_f64() { return Value {} }
         return vm.typed_value(base, at.to_u64())
     }
-    if name == "join" {
+    if name == "toString" {
+        // join may itself be the intrinsic toString, with no JS call frame.
+        if vm.depth >= vm.depth_limit(148) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        let step = if vm.large { 2u64 } else { 12u64 }
+        vm.depth += step
+        defer { vm.depth -= step }
+        let join = vm.read_member(p, base, "join", line)?
+        if !join.host_callable() { return vm.object_to_string(p, base, line)? }
+        return vm.call(p, join, [], line, false, base)?
+    }
+    if name is "join" | "toLocaleString" {
         let count = vm.typed_length(base)
-        let sep = if args.is_empty() || args[0].kind == Kind.Undefined { "," }
+        let locale = name == "toLocaleString"
+        if !locale && !args.is_empty() && args[0].kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert symbol to string")? }
+        let sep = if locale || args.is_empty() || args[0].kind == Kind.Undefined { "," }
             else { vm.string_value(p, args[0], line)?.text }
         let out = ""
         for i in 0..count {
@@ -513,7 +573,18 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
                 vm.charge(sep.len(), line)?
                 out.push(sep)
             }
-            let part = vm.typed_value(base, i).display()
+            if i >= vm.typed_length(base) { continue }
+            let item = vm.typed_value(base, i)
+            let part = if locale {
+                let proto = if base.kind.big_elements() { "BigInt.prototype" } else { "Number.prototype" }
+                let method = if vm.builtin_record(proto) is .Some(id) && vm.heap[id].property("toLocaleString") is .Some(at) {
+                    let raw = vm.heap[id].properties[at].read_value()
+                    if raw.is_getter() { vm.call_accessor(p, raw, [], line, item)? } else { raw }
+                } else if base.kind.big_elements() { builtin("BigInt.prototype.toString") }
+                else { builtin("Number.prototype.toLocaleString") }
+                let result = vm.call(p, method, args, line, false, item)?
+                vm.string_value(p, result, line)?.text
+            } else { item.display() }
             vm.charge(part.len(), line)?
             out.push(part)
         }
@@ -528,11 +599,10 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
             let j = count - 1 - i
             let left = v.start + i * width
             let right = v.start + j * width
-            for k in 0..width {
-                let tmp = vm.buffers[v.buffer][left + k]
-                vm.buffers[v.buffer][left + k] = vm.buffers[v.buffer][right + k]
-                vm.buffers[v.buffer][right + k] = tmp
-            }
+            let tmp = vm.store_bits(v.buffer, base.kind, left)
+            let other = vm.store_bits(v.buffer, base.kind, right)
+            vm.write_store(v.buffer, left, width, other)
+            vm.write_store(v.buffer, right, width, tmp)
         }
         return base.clone()
     }
@@ -549,9 +619,19 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
         let n = if args.is_empty() { 0.0 } else { vm.typed_number(vm.numeric_primitive(p, args[0], line)?, line)? }
         let at = relative_offset(if n.is_nan() { 0.0 } else { n.trunc() }, count)
         let bits = vm.element_bits(p, base.kind, if args.len() < 2 { Value {} } else { args[1].clone() }, line)?
-        if at < 0.0 || at >= count.to_f64() { fail vm.node_error(line, "", "Invalid typed array index", "RangeError")? }
-        let out = vm.typed_copy(base, line)?
-        vm.put_bits(out, at.to_u64(), bits)
+        let current = vm.typed_length(base)
+        if at < 0.0 || at >= current.to_f64() { fail vm.node_error(line, "", "Invalid typed array index", "RangeError")? }
+        let out = vm.new_bytes(base.kind.name(), [number(count.to_f64())], line)?
+        vm.spend_steps(count, line)?
+        let view = vm.views[base.index]
+        for i in 0..count {
+            if i == at.to_u64() { vm.put_bits(out, i, bits) }
+            else if i >= current { vm.write_element(p, out, i, Value {}, line)? }
+            else {
+                let raw = vm.store_bits(view.buffer, base.kind, view.start + i * base.kind.element_width())
+                vm.put_bits(out, i, raw)
+            }
+        }
         return out
     }
     if name == "copyWithin" {
@@ -559,7 +639,11 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
         let to = if args.is_empty() { 0u64 } else { vm.view_bound(p, args[0], count, line)? }
         let from = if args.len() < 2 { 0u64 } else { vm.view_bound(p, args[1], count, line)? }
         let end = if args.len() < 3 || args[2].kind == Kind.Undefined { count } else { vm.view_bound(p, args[2], count, line)? }
-        if end <= from { return base.clone() }
+        if end <= from || to == count { return base.clone() }
+        vm.validate_view(base, line)?
+        count = std.num.min(count, vm.typed_length(base))
+        end = std.num.min(end, count)
+        if end <= from || to >= count { return base.clone() }
         let v = vm.views[base.index]
         let width = base.kind.element_width()
         let size = std.num.min(end - from, count - to) * width
@@ -567,7 +651,8 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
         // Copy away from an overlap so no byte is read after it was written.
         for step in 0..size {
             let i = if from < to { size - 1 - step } else { step }
-            vm.buffers[v.buffer][v.start + to * width + i] = vm.buffers[v.buffer][v.start + from * width + i]
+            let b = vm.store_bits(v.buffer, Kind.Bytes, v.start + from * width + i)
+            vm.write_store(v.buffer, v.start + to * width + i, 1, b)
         }
         return base.clone()
     }

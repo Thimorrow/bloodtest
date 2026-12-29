@@ -21,8 +21,8 @@ fn Machine.expand_replacement(mut vm: Machine, mut out: str, doc: RegexText, nam
         let end = i + 2
         if next == '$' { vm.push_replacement(mut out, "$$", line)? }
         else if next == '&' { group = 0 }
-        else if next == '`' { vm.push_replacement(mut out, doc.text[0..doc.offset(hit[0], line)?], line)? }
-        else if next == '\'' { vm.push_replacement(mut out, doc.text[doc.offset(hit[1], line)?..doc.text.len()], line)? }
+        else if next == '`' { vm.push_regex_slice(mut out, doc, 0, hit[0], line)? }
+        else if next == '\'' { vm.push_regex_slice(mut out, doc, hit[1], doc.len(), line)? }
         else if std.text.is_ascii_digit(next) {
             let n = (next - '0').to_u64()
             if end < replacement.len() && std.text.is_ascii_digit(replacement.byte(end)) {
@@ -40,7 +40,7 @@ fn Machine.expand_replacement(mut vm: Machine, mut out: str, doc: RegexText, nam
             let key = replacement[end..end + close]
             for j in 1..names.len() {
                 vm.tick(line)?
-                if !key.is_empty() && names[j] == key { group = j; break }
+                if !key.is_empty() && names[j] == key && hit[2 * j] != std.u64.MAX { group = j; break }
             }
             end += close + 1
         } else {
@@ -49,9 +49,7 @@ fn Machine.expand_replacement(mut vm: Machine, mut out: str, doc: RegexText, nam
             end = i + 1
         }
         if group != std.u64.MAX && hit[2 * group] != std.u64.MAX {
-            let a = doc.offset(hit[2 * group], line)?
-            let b = doc.offset(hit[2 * group + 1], line)?
-            vm.push_replacement(mut out, doc.text[a..b], line)?
+            vm.push_regex_slice(mut out, doc, hit[2 * group], hit[2 * group + 1], line)?
         }
         i = end
         start = i
@@ -60,25 +58,28 @@ fn Machine.expand_replacement(mut vm: Machine, mut out: str, doc: RegexText, nam
 }
 
 fn Machine.replace_groups(mut vm: Machine, input: str, re: Value, replacement: str, line: u64) -> Value fails { Issue } {
-    let doc = RegexText { text: input }
-    doc.prepare(re.flags, mut vm, line)?
+    vm.check_regex_input(input, line)?
+    let doc = regex_input(input, re.flags)
     let code = vm.pattern_code(re, line)?
     let out = ""
-    if re.flags.global { vm.heap[re.index].items[0] = number(0.0) }
+    if re.flags.global { vm.regexp_update(re, 0.0, line)? }
     let from = 0u64
     let copied = 0u64
+    let last: Vec<u64> = []
     while from <= doc.len() {
         let found = if re.flags.global { code.search(doc, from, re.flags.sticky, mut vm)? }
             else { vm.regex_find(doc, code, re)? }
         let .Some(hit) = found else { break }
-        let start = doc.offset(hit[0], line)?
-        vm.push_replacement(mut out, input[copied..start], line)?
+        vm.push_regex_slice(mut out, doc, copied, hit[0], line)?
         vm.expand_replacement(mut out, doc, code.names, hit, replacement, line)?
-        copied = doc.offset(hit[1], line)?
+        copied = hit[1]
         if !re.flags.global { break }
         from = if hit[0] == hit[1] { hit[1] + 1 } else { hit[1] }
+        last = move hit
     }
-    vm.push_replacement(mut out, input[copied..input.len()], line)?
+    vm.save_regexp(doc, last, line)?
+    vm.push_regex_slice(mut out, doc, copied, doc.len(), line)?
+    if out.contains(UNIT_PREFIX) { out = join_units(out) }
     Value { kind: Kind.String, text: out }
 }
 
@@ -174,10 +175,12 @@ fn Machine.replace_callback(mut vm: Machine, p: Program, input: Value, search: V
         vm.charge(text.len() + 192, line)?
         matches.push((at, at + search.text.len(), [search.clone(), number(utf16_len(text[0..at]).to_f64()), input.clone()]))
     } else if search.kind == Kind.Pattern {
-        doc.prepare(search.flags, mut vm, line)?
+        vm.check_regex_input(text, line)?
+        doc = regex_input(text, search.flags)
         let code = vm.pattern_code(search, line)?
-        if search.flags.global { vm.heap[search.index].items[0] = number(0.0) }
+        if search.flags.global { vm.regexp_update(search, 0.0, line)? }
         let from = 0u64
+        let last: Vec<u64> = []
         while from <= doc.len() {
             let found = if search.flags.global { code.search(doc, from, search.flags.sticky, mut vm)? }
                 else { vm.regex_find(doc, code, search)? }
@@ -188,19 +191,127 @@ fn Machine.replace_callback(mut vm: Machine, p: Program, input: Value, search: V
             args.push(number(doc.position(hit[0]).to_f64()))
             args.push(input.clone())
             if groups.kind != Kind.Undefined { args.push(groups.clone()) }
-            matches.push((doc.offset(hit[0], line)?, doc.offset(hit[1], line)?, args))
+            matches.push((hit[0], hit[1], args))
             if !search.flags.global { break }
             from = if hit[0] == hit[1] { hit[1] + 1 } else { hit[1] }
+            last = move hit
         }
+        vm.save_regexp(doc, last, line)?
     } else { fail Issue { line, message: "Expected a string or RegExp search" } }
     let out = ""
     let copied = 0u64
     for hit in matches {
-        vm.push_replacement(mut out, text[copied..hit.0], line)?
+        vm.push_regex_slice(mut out, doc, copied, hit.0, line)?
         let result = vm.call(p, callback, hit.2, line)?
         vm.push_replacement(mut out, vm.implicit_text(p, result, line)?, line)?
         copied = hit.1
     }
-    vm.push_replacement(mut out, text[copied..text.len()], line)?
+    vm.push_regex_slice(mut out, doc, copied, doc.len(), line)?
+    if out.contains(UNIT_PREFIX) { out = join_units(out) }
     Value { kind: Kind.String, text: out }
+}
+
+// A user exec result need not describe a substring of the input. Read its
+// captures only after collecting every result, including repeated objects.
+fn Machine.regexp_replace(mut vm: Machine, p: Program, re: Value, subject: Value, replacement: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let functional = replacement.host_callable()
+    let template = if functional { "" } else { vm.regexp_text(p, replacement, line)? }
+    let raw = vm.regexp_read(p, re, "flags", line)?
+    let flags = vm.regexp_text(p, raw, line)?
+    let global = flags.contains("g")
+    let matcher = vm.regexp_matcher(re)
+    if vm.regexp_native_scan(matcher, flags, line)? && (global || vm.heap[matcher.index].properties[0].value.kind == Kind.Number) {
+        if functional { return vm.replace_callback(p, subject, matcher, replacement, line)? }
+        if extended_pattern(matcher.text) || template.contains("$$") { return vm.replace_groups(subject.text, matcher, template, line)? }
+        return vm.replace_pattern(subject.text, matcher, template, line)?
+    }
+    let unicode = flags.contains("u") || flags.contains("v")
+    if global { vm.regexp_set(p, re, number(0.0), line)? }
+    let results: Vec<Value> = []
+    loop {
+        vm.tick(line)?
+        let result = vm.regexp_exec(p, re, subject, line)?
+        if result.kind == Kind.Null { break }
+        vm.charge(64, line)?
+        results.push(result.clone())
+        if !global { break }
+        let first = vm.read_member(p, result, "0", line)?
+        if vm.regexp_text(p, first, line)?.is_empty() { vm.regexp_advance(p, re, subject.text, unicode, line)? }
+    }
+    let size = utf16_len(subject.text)
+    let out = ""
+    let copied = 0u64
+    for result in results {
+        let length = vm.read_member(p, result, "length", line)?
+        let count = vm.regexp_length(p, length, line)?.to_u64()
+        let first = vm.read_member(p, result, "0", line)?
+        let matched = vm.regexp_text(p, first, line)?
+        let index = vm.read_member(p, result, "index", line)?
+        let pos = std.num.min(size, vm.regexp_length(p, index, line)?.to_u64())
+        let end = pos + utf16_len(matched)
+        let args: Vec<Value> = [string(matched)]
+        for i in 1..count {
+            vm.tick(line)?
+            vm.charge(64, line)?
+            let capture = vm.read_member(p, result, "$i", line)?
+            args.push(if capture.kind == Kind.Undefined { Value {} } else { string(vm.regexp_text(p, capture, line)?) })
+        }
+        let groups = vm.read_member(p, result, "groups", line)?
+        let part = if functional {
+            vm.charge(subject.text.len() + 192, line)?
+            args.push(number(pos.to_f64()))
+            args.push(subject.clone())
+            if groups.kind != Kind.Undefined { args.push(groups.clone()) }
+            let value = vm.call(p, replacement, args, line)?
+            vm.regexp_text(p, value, line)?
+        } else {
+            if groups.kind == Kind.Null { fail vm.node_error(line, "", "Cannot convert null to object")? }
+            vm.regexp_substitute(p, template, args, groups, subject.text, pos, std.num.min(end, size), size, line)?
+        }
+        if pos >= copied {
+            vm.push_replacement(mut out, vm.slice_utf16_range_cached(subject.text, copied, pos, line)?, line)?
+            vm.push_replacement(mut out, part, line)?
+            copied = end
+        }
+    }
+    if copied < size { vm.push_replacement(mut out, vm.slice_utf16_range_cached(subject.text, copied, size, line)?, line)? }
+    Value { kind: Kind.String, text: out }
+}
+
+priv fn Machine.regexp_substitute(mut vm: Machine, p: Program, template: str, args: Vec<Value>, groups: Value, text: str,
+    pos: u64, end: u64, size: u64, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let out = ""
+    let i = 0u64
+    let start = 0u64
+    vm.spend_steps(template.len(), line)?
+    while i + 1 < template.len() {
+        if template.byte(i) != '$' { i += 1; continue }
+        let next = template.byte(i + 1)
+        vm.push_replacement(mut out, template[start..i], line)?
+        i += 2
+        if next == '$' { vm.push_replacement(mut out, "$$", line)? }
+        else if next == '&' { vm.push_replacement(mut out, args[0].text, line)? }
+        else if next == '`' { vm.push_replacement(mut out, vm.slice_utf16_range_cached(text, 0, pos, line)?, line)? }
+        else if next == '\'' { vm.push_replacement(mut out, vm.slice_utf16_range_cached(text, end, size, line)?, line)? }
+        else if next == '<' && groups.kind != Kind.Undefined && template[i..template.len()].contains(">") {
+            let n = template[i..template.len()].find(">") ?? 0u64
+            let item = vm.read_member(p, groups, string_key(template[i..i + n].clone()), line)?
+            if item.kind != Kind.Undefined { vm.push_replacement(mut out, vm.regexp_text(p, item, line)?, line)? }
+            i += n + 1
+        } else if std.text.is_ascii_digit(next) {
+            let n = (next - '0').to_u64()
+            if i < template.len() && std.text.is_ascii_digit(template.byte(i)) {
+                let both = n * 10 + (template.byte(i) - '0').to_u64()
+                if both > 0 && both < args.len() { n = both; i += 1 }
+            }
+            if n > 0 && n < args.len() { vm.push_replacement(mut out, args[n].text, line)? }
+            else { vm.push_replacement(mut out, template[i - 2..i], line)? }
+        } else {
+            vm.push_replacement(mut out, "$$", line)?
+            i -= 1
+        }
+        start = i
+    }
+    vm.push_replacement(mut out, template[start..template.len()], line)?
+    out
 }

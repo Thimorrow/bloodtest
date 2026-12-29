@@ -348,6 +348,114 @@ class AsyncGenerators(unittest.TestCase):
         script = 'async function* g(){ yield* [Promise.reject("failed value")]; } g().next();'
         self.assertIn("failed value", self.cli("-e", script, status=1).stderr)
 
+    def test_abrupt_promise_resolution_during_return(self):
+        self.check("""
+            test("return resumes catch and drains queued requests", async () => {
+                const reason = new Error("constructor");
+                const broken = Promise.resolve(0);
+                Object.defineProperty(broken, "constructor", {get() { throw reason; }});
+                let starts = 0;
+                async function* values() {
+                    starts++;
+                    try { yield 1; } catch (e) { yield e; }
+                    return 2;
+                }
+                const fresh = values();
+                expect(await fresh.return(broken).catch(e => e)).toBe(reason);
+                expect((await fresh.next()).done).toBe(true);
+                expect(starts).toBe(0);
+                const it = values();
+                const first = it.next(), second = it.return(broken), last = it.next();
+                expect((await first).value).toBe(1);
+                expect((await second).value).toBe(reason);
+                expect((await last).value).toBe(2);
+                expect(await it.return(broken).catch(e => e)).toBe(reason);
+                expect((await it.next()).done).toBe(true);
+            });
+        """, 1)
+
+    def test_sync_iterator_close_order_and_repair(self):
+        source = """
+            test("close before catch", async () => {
+                const log = [];
+                const reason = new Error("original");
+                const broken = Promise.resolve(0);
+                Object.defineProperty(broken, "constructor", {get() { throw reason; }});
+                const items = {
+                    [Symbol.iterator]() { return this; },
+                    next() { return {value: broken, done: false}; },
+                    return() { log.push("close"); throw new Error("secondary"); }
+                };
+                Promise.resolve().then(() => log.push("tick"));
+                try { for await (const item of items) throw new Error("unexpected"); }
+                catch (e) { expect(e).toBe(reason); log.push("catch"); }
+                expect(log.join(",")).toBe("close,tick,catch");
+            });
+        """
+        self.check(source.replace("close,tick,catch", "tick,close,catch"), 0, ["close before catch"])
+        self.check(source, 1)
+
+    def test_async_generator_protocol_and_missing_sync_return(self):
+        self.check("""
+            test("cache next but look up return at close", async () => {
+                async function* values() { yield "unexpected"; }
+                const source = values();
+                let count = 0;
+                const log = [];
+                source[Symbol.asyncIterator] = function() { log.push("open"); return this; };
+                source.next = function() {
+                    this.next = () => ({done: true});
+                    return {value: ++count, done: count > 2};
+                };
+                for await (const x of source) {
+                    log.push(x);
+                    if (x === 2) {
+                        source.return = () => { log.push("close"); return {done: true}; };
+                        break;
+                    }
+                }
+                expect(log).toEqual(["open", 1, 2, "close"]);
+            });
+            test("missing sync return completes without another value await", async () => {
+                const log = [];
+                const items = {
+                    [Symbol.iterator]() { return this; },
+                    next() { return {value: 1}; }
+                };
+                async function consume() {
+                    for await (const x of items) break;
+                    log.push("closed");
+                }
+                const loop = consume();
+                const ticks = Promise.resolve().then(() => log.push(1))
+                    .then(() => log.push(2)).then(() => log.push(3));
+                await loop;
+                await ticks;
+                expect(log).toEqual([1, 2, "closed", 3]);
+            });
+        """, 2)
+
+    def test_sync_return_rejection_and_string_rest(self):
+        self.check("""
+            test("return does not recursively close", async () => {
+                let calls = 0;
+                const items = {
+                    [Symbol.iterator]() { return this; },
+                    next() { return {value: "A😀"}; },
+                    return() { calls++; return {done: false, value: Promise.reject("stop")}; }
+                };
+                let head, rest, error;
+                try { for await ({0: head, ...rest} of items) break; }
+                catch (e) { error = e; }
+                expect(head).toBe("A");
+                expect(Object.keys(rest)).toEqual(["1", "2"]);
+                expect(rest[1].charCodeAt(0)).toBe(0xd83d);
+                expect(rest[2].charCodeAt(0)).toBe(0xde00);
+                expect(error).toBe("stop");
+                expect(calls).toBe(1);
+            });
+        """, 1)
+
     def test_real_failures_and_repair(self):
         source = """
             async function* values() { yield await Promise.resolve(4); }

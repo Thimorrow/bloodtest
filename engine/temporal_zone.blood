@@ -1,0 +1,185 @@
+namespace bloodjs
+
+// Each table begins with a three-digit offset (seconds + 86400), then
+// pairs of six-digit Unix seconds (biased by 2^34) and the new offset.
+// Base 64 uses ASCII 48..111, substituting '/' for the backslash.
+priv fn tz_number(data: str, at: u64, width: u64) -> i64 {
+    let n = 0i64
+    for i in at..at + width {
+        let c = data.byte(i)
+        n = n * 64 + (if c == '/' { 44 } else { c.to_i64() - 48 })
+    }
+    n
+}
+priv fn tz_time(data: str, i: u64) -> i64 { tz_number(data, 3 + 9 * i, 6) - 17179869184 }
+priv fn tz_upper(data: str, sec: i64) -> u64 {
+    let lo = 0u64
+    let hi = data.len() / 9
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if tz_time(data, mid) <= sec { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+fn tz_find(zone: str) -> Option<u64> {
+    if zone.is_empty() || zone.starts_with("+") || zone.starts_with("-") { return .None }
+    let lower = std.text.ascii_lower_str(zone)
+    let lo = 0u64
+    let hi = TZ_NAMES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = std.text.ascii_lower_str(TZ_NAMES[mid])
+        if key == lower { return .Some(mid) }
+        if js_string_cmp(key, lower) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+fn tz_equal(a: str, b: str) -> bool {
+    if a == b { return true }
+    let i = tz_find(a) ?? return false
+    let j = tz_find(b) ?? return false
+    TZ_PRIMARY[i] == TZ_PRIMARY[j]
+}
+
+// After 2100 the recurring TZif rules repeat every Gregorian 400 years.
+priv const TZ_REPEAT: i64 = 4102444800
+priv const TZ_CYCLE: i64 = 12622780800
+fn tz_offset(i: u64, sec: i64) -> i64 {
+    let future = sec >= TZ_REPEAT
+    let data = if future { TZ_FUTURE[TZ_FUTURE_INDEX[i]] } else { TZ_PAST[TZ_PAST_INDEX[i]] }
+    let at = if future { TZ_REPEAT + (sec - TZ_REPEAT) % TZ_CYCLE } else { sec }
+    (tz_number(data, tz_upper(data, at) * 9, 3) - 86400) * TEMP_SEC
+}
+fn TemporalParts.transition(t: TemporalParts, next: bool) -> Option<i64> {
+    let i = tz_find(t.zone) ?? return .None
+    let (sec, nano) = t.epoch()
+    let at = if next || nano != 0 { sec } else { sec - 1 }
+    let past = TZ_PAST[TZ_PAST_INDEX[i]]
+    let future = TZ_FUTURE[TZ_FUTURE_INDEX[i]]
+    let cycle = if at < TZ_REPEAT { 0i64 } else { (at - TZ_REPEAT) / TZ_CYCLE * TZ_CYCLE }
+    let data = if at < TZ_REPEAT { past } else { future }
+    let pos = tz_upper(data, at - cycle)
+    if next {
+        if pos < data.len() / 9 { return .Some(tz_time(data, pos) + cycle) }
+        if future.len() < 9 { return .None }
+        return .Some(tz_time(future, 0) + cycle + (if at < TZ_REPEAT { 0 } else { TZ_CYCLE }))
+    }
+    if pos > 0 { return .Some(tz_time(data, pos - 1) + cycle) }
+    if at < TZ_REPEAT { return .None }
+    if cycle > 0 && future.len() >= 9 { return .Some(tz_time(future, future.len() / 9 - 1) + cycle - TZ_CYCLE) }
+    if past.len() < 9 { return .None }
+    .Some(tz_time(past, past.len() / 9 - 1))
+}
+
+// Preserve the instant while changing zones or crossing a transition.
+fn TemporalParts.in_zone(mut t: TemporalParts, zone: str, fixed: i64) {
+    let (sec, _) = t.epoch()
+    let actual = if tz_find(zone) is .Some(i) { tz_offset(i, sec) } else { fixed }
+    let delta = actual - t.offset
+    t.shift(delta)
+    t.offset = actual
+    t.zone = zone.clone()
+}
+fn TemporalParts.refresh(mut t: TemporalParts) {
+    let id = t.zone.clone()
+    let fixed = t.offset
+    t.in_zone(id, fixed)
+}
+
+fn tz_minute(offset: i64) -> i64 { temp_round(offset, 60 * TEMP_SEC, "halfExpand") }
+
+// Try the offsets either side of the local date. A fold yields two valid
+// instants, a gap none. In a gap the pre-transition offset moves us forward.
+fn TemporalParts.resolve_zone(mut t: TemporalParts, dis: str = "compatible", mode: str = "ignore", supplied: i64 = 0, minutes: bool = false) -> bool {
+    if mode == "use" {
+        let fixed = t.offset
+        let id = t.zone.clone()
+        t.offset = supplied
+        t.in_zone(id, fixed)
+        return true
+    }
+    if (mode is "reject" | "prefer") && t.days().abs() > 100000000 { return false }
+    let i = tz_find(t.zone) ?? return mode != "reject" || t.offset == supplied
+    let local = t.days() * 86400 + t.clock() / TEMP_SEC
+    let before = tz_offset(i, local - 86400)
+    let after = tz_offset(i, local + 86400)
+    let choices = Vec.new<i64>()
+    for candidate in [before, after] {
+        if candidate == tz_offset(i, local - candidate / TEMP_SEC) {
+            if mode != "ignore" && (candidate == supplied || (minutes && tz_minute(candidate) == supplied)) {
+                t.offset = candidate
+                return true
+            }
+            choices.push(candidate)
+        }
+        if before == after { break }
+    }
+    if mode == "reject" || (choices.len() != 1 && dis == "reject") { return false }
+    if choices.is_empty() {
+        t.offset = if dis == "earlier" { after } else { before }
+        t.refresh()
+    } else {
+        t.offset = if dis == "later" { choices[choices.len() - 1] } else { choices[0] }
+    }
+    true
+}
+fn TemporalParts.day_start(mut t: TemporalParts) {
+    t.set_clock(0)
+    let _ = t.resolve_zone()
+    if t.clock() != 0 && t.transition(false) is .Some(sec) {
+        let (now, _) = t.epoch()
+        if now - sec < 86400 { t.shift((sec - now) * TEMP_SEC) }
+    }
+}
+fn TemporalParts.day_bounds(t: TemporalParts) -> (TemporalParts, TemporalParts) {
+    let start = t.clone()
+    let end = t.clone()
+    end.set_day(t.days() + 1)
+    start.day_start()
+    end.day_start()
+    (start, end)
+}
+
+// A zero duration uses the forward interval when measuring a zoned day.
+fn TemporalParts.valid_adjacent_day(t: TemporalParts, span: i64, direction: i64) -> bool {
+    let (s, n) = t.epoch()
+    let bound = if direction < 0 { s - span } else { s + span }
+    bound >= -8640000000000 && (bound < 8640000000000 || (bound == 8640000000000 && n == 0))
+}
+
+// Locate the whole calendar-day boundary on the starting clock, then
+// measure the adjacent interval in seconds for rounding and fractional days.
+priv fn TemporalParts.wall_day(t: TemporalParts, days: i64) -> TemporalParts {
+    let point = t.clone()
+    if days != 0 {
+        point.set_day(t.days() + days)
+        let _ = point.resolve_zone()
+    }
+    point
+}
+fn TemporalParts.zoned_days(t: TemporalParts, end: TemporalParts, step: i64, shifted_month: bool = false) -> (i64, TemporalParts, i64) {
+    let start = t.clone()
+    if shifted_month { let _ = start.resolve_zone() }
+    let dir = if temp_compare(end, start, "ZonedDateTime") < 0 { -1i64 } else { 1i64 }
+    let days = (end.days() - t.days()) / step * step
+    if days * dir < 0 { days = 0 }
+    // When moving backward, a skipped wall time may resolve to the
+    // endpoint itself. Prefer the smaller calendar component.
+    if days < 0 && end.clock() > t.clock() { days += step }
+    let base = t.wall_day(days)
+    while days != 0 && temp_compare(base, end, "ZonedDateTime") * dir > 0 {
+        days -= dir * step
+        base = t.wall_day(days)
+    }
+    if days == 0 { base = start }
+    let next = t.wall_day(days + dir * step)
+    let (a, _) = base.epoch()
+    let (b, _) = next.epoch()
+    // A date-line change can skip the adjacent date entirely.
+    if a == b {
+        let beyond = t.wall_day(days + dir * step * 2)
+        let (c, _) = beyond.epoch()
+        return (days, base, (c - a).abs())
+    }
+    (days, base, (b - a).abs())
+}

@@ -85,8 +85,8 @@ class UndiciWebStreamsFinishTests(unittest.TestCase):
         """)
 
     def test_unknown_non_web_builtin_property_still_rejected(self):
-        res = self.execute(BIN, 'JSON.rawJSON("1");', status=1)
-        self.assertIn("Unsupported builtin property 'rawJSON' on JSON", res.stderr)
+        res = self.execute(BIN, 'JSON.unknownMethod("1");', status=1)
+        self.assertIn("Unsupported builtin property 'unknownMethod' on JSON", res.stderr)
 
     def test_function_prototype_has_instance(self):
         self.compare("""

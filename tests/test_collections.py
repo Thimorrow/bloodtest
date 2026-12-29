@@ -20,6 +20,97 @@ class Collections(unittest.TestCase):
         self.assertEqual(proc.returncode, status, proc)
         return proc.stdout.splitlines()
 
+    def test_collection_adders_are_cached_before_iteration(self):
+        output = self.cli("-e", """
+            for (const [C, method] of [[Set, "add"], [Map, "set"]]) {
+                const log = [];
+                const insert = C.prototype[method];
+                Object.defineProperty(C.prototype, method, {
+                    configurable: true,
+                    get() {
+                        log.push("lookup");
+                        return function (key, value) {
+                            log.push(key, arguments.length, this instanceof C);
+                            if (key === 2) throw "stop";
+                            return insert.call(this, key, value);
+                        };
+                    }
+                });
+                new C(null);
+                const input = {
+                    *[Symbol.iterator]() {
+                        log.push("start");
+                        try {
+                            yield C === Set ? 1 : [1, "a"];
+                            yield C === Set ? 2 : [2, "b"];
+                        } finally { log.push("close"); throw "ignored"; }
+                    }
+                };
+                try { new C(input); } catch (e) { log.push(e); }
+                console.log(log.join(","));
+            }
+        """)
+        self.assertEqual(output, [
+            "lookup,start,1,1,true,2,1,true,close,stop",
+            "lookup,start,1,2,true,2,2,true,close,stop",
+        ])
+
+    def test_collection_getters_and_subclass_storage(self):
+        output = self.cli("-e", """
+            class S extends Set {
+                has() { throw "unexpected has"; }
+                keys() { throw "unexpected keys"; }
+                get size() { throw "unexpected size"; }
+            }
+            class M extends Map {}
+            for (const [C, D] of [[Set, S], [Map, M]]) {
+                const species = Object.getOwnPropertyDescriptor(C, Symbol.species).get;
+                const size = Object.getOwnPropertyDescriptor(C.prototype, "size").get;
+                console.log(species.name, species.length, species.call(D) === D, D[Symbol.species] === D);
+                console.log(size.name, size.length, size.call(new D()), C.prototype[Symbol.toStringTag]);
+                try { C.prototype.size; } catch (e) { console.log(e.name); }
+            }
+            Object.defineProperty(S, Symbol.species, { get() { throw "unexpected species"; } });
+            const s = new S([1, 2]);
+            for (const op of ["union", "intersection", "difference", "symmetricDifference"]) {
+                const result = s[op](new Set([2, 3]));
+                console.log(result.constructor === Set, [...result].join(","));
+            }
+            const m = new M();
+            console.log(m.set(1, 2) === m, m.getOrInsert(1, 9), m.getOrInsertComputed(2, x => x + 1));
+        """)
+        self.assertEqual(output, [
+            "get [Symbol.species] 0 true true", "get size 0 0 Set", "TypeError",
+            "get [Symbol.species] 0 true true", "get size 0 0 Map", "TypeError",
+            "true 1,2,3", "true 2", "true 1", "true 1,3", "true 2 3",
+        ])
+
+    def test_set_operations_observe_mutation_during_iteration(self):
+        output = self.cli("-e", """
+            for (const op of ["isSubsetOf", "isDisjointFrom", "intersection"]) {
+                const s = new Set([1, 2]);
+                const visited = [];
+                const other = {
+                    size: 3, keys() { throw "unexpected keys"; },
+                    has(x) {
+                        visited.push(x);
+                        s.delete(2);
+                        s.add(3);
+                        return op !== "isDisjointFrom";
+                    }
+                };
+                const result = s[op](other);
+                console.log(visited.join(","), op === "intersection" ? [...result].join(",") : result);
+            }
+            const s = new Set([1, 2]);
+            const other = {
+                size: 1, has() { throw "unexpected has"; },
+                *keys() { yield 1; s.delete(1); yield 2; }
+            };
+            console.log([...s.intersection(other)].join(","));
+        """)
+        self.assertEqual(output, ["1,3 true", "1,3 true", "1,3 1,3", "1,2"])
+
     def test_same_value_zero_and_distinct_types(self):
         output = self.cli("-e", """
             const keys = [NaN, 0/0, -0, 0, "0", true, 1, "true", false, null,

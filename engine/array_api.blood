@@ -19,15 +19,16 @@ fn Value.array_callback(v: Value) -> bool {
     if v.callable() { return true }
     if v.kind != Kind.Builtin { return false }
     v.error_base() || dynamic_constructor(v.text) || v.text == "eval" || v.array_method() || v.typed_array_factory() || v.text.starts_with("RegExp.") ||
-        (v.text is "collection.iterator" | "Number" | "Boolean" | "String" | "Array" | "BigInt" | "Symbol" | "Symbol.for" | "Symbol.keyFor" |
+        (v.text is "Function.bound" | "collection.iterator" | "Number" | "Boolean" | "String" | "Array" | "BigInt" | "Symbol" | "Symbol.for" | "Symbol.keyFor" |
             "parseInt" | "parseFloat" |
-            "Array.isArray" | "Array.from" | "ArrayBuffer.isView" | "Buffer.isBuffer" | "Buffer.isEncoding" |
+            "Array.isArray" | "Array.from" | "Array.fromAsync" | "Array.of" | "ArrayBuffer.isView" | "Buffer.isBuffer" | "Buffer.isEncoding" |
             "Number.isInteger" | "Number.isFinite" | "Number.isNaN" | "Number.isSafeInteger" |
-            "Number.prototype.toLocaleString" | "Intl.format" | "Intl.NumberFormat.formatToParts" | "Intl.NumberFormat.resolvedOptions" |
+            "Number.prototype.toLocaleString" | "BigInt.prototype.toLocaleString" | "Intl.format" | "Intl.NumberFormat.formatToParts" | "Intl.NumberFormat.resolvedOptions" |
+            "Intl.PluralRules.select" | "Intl.PluralRules.selectRange" | "Intl.PluralRules.resolvedOptions" | "Intl.PluralRules.supportedLocalesOf" |
             "Intl.Collator.compare" | "Intl.Collator.resolvedOptions" | "Intl.Collator.supportedLocalesOf" |
             "Intl.Segmenter.segment" | "Intl.Segments.containing" | "Intl.Segments.iterator" |
             "Object.is" | "Object.keys" | "Object.values" | "Object.entries" | "Object.hasOwn" | "Object.fromEntries" |
-            "JSON.parse" | "JSON.stringify" | "console.log" | "Date.parse" | "Date.now" |
+            "JSON.parse" | "JSON.stringify" | "JSON.rawJSON" | "JSON.isRawJSON" | "console.log" | "Date.parse" | "Date.now" |
             "encodeURI" | "decodeURI" | "encodeURIComponent" | "decodeURIComponent" |
             "String.fromCharCode" | "String.fromCodePoint" | "Math.random" | "Math.abs" | "Math.floor" |
             "Math.ceil" | "Math.trunc" | "Math.round" | "Math.log" | "Math.log10" | "Math.log2" |
@@ -42,7 +43,7 @@ fn array_callback_method(name: str) -> bool {
 fn array_proto_method(name: str) -> bool {
     array_callback_method(name) || (name is "slice" | "push" | "pop" | "shift" | "unshift" | "splice" |
         "concat" | "join" | "reverse" | "sort" | "fill" | "at" | "flat" | "copyWithin" |
-        "keys" | "values" | "entries" | "toString" | "toReversed" | "toSorted" | "toSpliced" | "with" |
+        "keys" | "values" | "entries" | "toString" | "toLocaleString" | "toReversed" | "toSorted" | "toSpliced" | "with" |
         "indexOf" | "lastIndexOf" | "includes")
 }
 
@@ -51,11 +52,15 @@ fn Value.array_method(v: Value) -> bool {
     v.kind == Kind.Builtin && v.text.starts_with(prefix) && array_callback_method(v.text[prefix.len()..v.text.len()])
 }
 
+// These namespace objects have no intrinsic length or indexed properties.
+fn array_namespace(value: Value) -> bool {
+    value.kind == Kind.Builtin && (value.text is "Math" | "JSON" | "Reflect" | "Atomics")
+}
+
 // LengthOfArrayLike reads length once. In particular, set() and borrowed
 // Array methods do not pull elements from a source's iterator.
 fn Machine.array_like_length(mut vm: Machine, p: Program, source: Value, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if source.typed_array() { return vm.typed_length(source) }
-    if source.kind == Kind.Array { return vm.heap[source.index].items.len() }
+    if source.kind == Kind.Array { return vm.heap[source.index].array_length() }
     if source.kind == Kind.String {
         vm.spend_steps(source.text.len(), line)?
         return utf16_len(source.text)
@@ -63,23 +68,52 @@ fn Machine.array_like_length(mut vm: Machine, p: Program, source: Value, line: u
     if source.nullish() { fail vm.node_error(line, "", "Expected an array-like source")? }
     if source.kind == Kind.Builtin && source.text == "Array.prototype" { return vm.array_prototype_length().to_u64() }
     if source.kind is .Number | .Boolean | .Symbol | .BigInt | .DataView | .Buffer | .Iterator |
-        .Set | .Map | .Params | .Date | .Pattern { return 0 }
-    if !(source.kind is .Object | .Function | .Proxy) { fail Issue { line, message: "Unsupported array-like source" } }
+        .Set | .Map | .Params { return 0 }
+    if array_namespace(source) {
+        let .Some(id) = vm.builtin_record(source.text) else { return 0 }
+        if vm.heap[id].property("length").is_none() { return 0 }
+    } else if !source.typed_array() && !(source.kind is .Object | .Date | .Pattern | .Function | .Proxy | .Class | .Error | .BunPromise | .Namespace) { fail Issue { line, message: "Unsupported array-like source" } }
     let length = vm.read_member(p, source, "length", line)?
-    let n = vm.typed_number(vm.numeric_primitive(p, length, line)?, line)?
+    let n = vm.to_int_or_inf(p, length, line)?
     if n.is_nan() || n <= 0.0 { return 0 }
     if n >= 9007199254740991.0 { return 9007199254740991 }
-    n.trunc().to_u64()
+    n.to_u64()
+}
+
+// Only skip unobservable holes. Recheck after each getter or callback,
+// which can add elements, shrink the array or change its prototype.
+// Positions are counted from the traversal end for reverse searches.
+priv fn Machine.next_present(mut vm: Machine, source: Value, pos: u64, count: u64, reverse: bool, line: u64) -> u64 fails { Issue } {
+    if source.kind != Kind.Array { return pos }
+    let dense = vm.heap[source.index].items.len()
+    let i = if reverse { count - 1 - pos } else { pos }
+    if i < dense || vm.array_indices || vm.heap[source.index].prototype != std.u64.MAX ||
+        !vm.simple_array_parent() || !vm.prototype(source, line)?.same(builtin("Array.prototype"), true) { return pos }
+    let next = if reverse { count - dense } else { count }
+    if vm.element_rules(source.index) is .Some(rules) {
+        if vm.heap[rules].property("$i").is_some() { return pos }
+        vm.spend_steps(vm.heap[rules].properties.len(), line)?
+        for prop in vm.heap[rules].properties {
+            let .Some(at) = property_index(prop.name) else { continue }
+            if at >= count { continue }
+            let candidate = if reverse { count - 1 - at } else { at }
+            if candidate >= pos && candidate < next { next = candidate }
+        }
+    }
+    next
 }
 
 // Snapshot length before checking the callback, then look up each index
 // at the time it is visited. Inherited indices and holes are observable.
-fn Machine.array_iteration(mut vm: Machine, p: Program, source: Value, name: str, args: Vec<Value>, line: u64, borrowed: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     // Account for reentry through the native operation and its callback.
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
     defer { vm.depth -= step }
+    if input.nullish() { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
+    // ToObject runs once. All callbacks receive the same wrapper.
+    let source = if input.object_like() { input.clone() } else { vm.object_construct(p, [input.clone()], line)? }
     let count = vm.array_like_length(p, source, line)?
     if args.is_empty() || !args[0].array_callback() { fail vm.node_error(line, "", "Expected a callable array callback")? }
     let reduce = name is "reduce" | "reduceRight"
@@ -92,35 +126,34 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, source: Value, name: str
     let rec = Record {}
     // Reserve the result before reentering JS. Nested callbacks must see
     // the remaining budget, including when the source is sparse.
-    let mapped = if name == "map" {
+    let target: Option<Value> = if name is "map" | "filter" | "flatMap" {
+        vm.array_species_target(p, source, if name == "map" { count } else { 0u64 }, line)?
+    } else { .None }
+    let written = 0u64
+    let sparse_map = source.kind == Kind.Array && count > vm.heap[source.index].items.len()
+    let mapped = if name == "map" && target.is_none() {
         if count > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
-        if count > vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
-        vm.data_array(count, line)?
+        if sparse_map { vm.record(Kind.Array, Record { sparse_length: count }, line)? }
+        else {
+            if count > vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
+            vm.data_array(count, line)?
+        }
     } else { Value {} }
+    let flat = if name == "flatMap" { target.clone() ?? vm.data_array(0, line)? } else { Value {} }
     let params: Vec<Value> = if reduce { [Value {}, Value {}, Value {}, source.clone()] } else { [Value {}, Value {}, source.clone()] }
-    for step in 0..count {
+    let step = 0u64
+    while step < count {
         vm.tick(line)?
+        if !find && (name != "map" || sparse_map || target.is_some()) {
+            step = vm.next_present(source, step, count, reverse, line)?
+            if step == count { break }
+        }
         let i = if reverse { count - 1 - step } else { step }
+        step += 1
         let key = number(i.to_f64())
-        let item = if vm.slow_array(source) {
-            if find || vm.elem_has(p, source, i, line)? { vm.elem_get(p, source, i, line)? } else { array_hole() }
-        } else if source.kind == Kind.Array {
-            if i < vm.heap[source.index].items.len() { vm.heap[source.index].items[i].clone() }
-            else if !borrowed && name == "map" { fail Issue { line, message: "Sparse map results are unsupported" } }
-            else { array_hole() }
-        } else if source.kind == Kind.String {
-            // A string index lookup walks UTF-8 up to this UTF-16 offset.
-            vm.spend_steps(i, line)?
-            vm.read_member(p, source, key.display(), line)?
-        } else if source.kind == Kind.Proxy {
-            if find || vm.proxy_operation(p, "has", source, key.display(), Value {}, Value {}, line)?.truth() {
-                vm.read_member(p, source, key.display(), line)?
-            } else { array_hole() }
-        } else if find || vm.property_in(key, source, line)? {
-            vm.read_member(p, source, key.display(), line)?
-        } else { array_hole() }
+        let item = vm.array_visit(p, source, i, find, line)?
         if item.hole() && !find {
-            if name == "map" { vm.heap[mapped.index].items.push(array_hole()) }
+            if name == "map" && target.is_none() && !sparse_map { vm.heap[mapped.index].items.push(array_hole()) }
             continue
         }
         if reduce {
@@ -134,14 +167,18 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, source: Value, name: str
         params[0] = item.element()
         params[1] = key
         let result = vm.call(p, args[0], params, line, false, receiver)?
-        if name == "map" { vm.heap[mapped.index].items.push(result) }
-        else if name == "filter" && result.truth() { rec.items.push(item) }
-        else if name == "flatMap" {
-            if result.kind == Kind.Array { vm.flatten_into(mut rec, result, line)? }
-            else if result.kind == Kind.Proxy && vm.is_array_value(result, line)? {
-                let part = vm.array_proto_call(p, result, "slice", [], line)?
-                vm.flatten_into(mut rec, part, line)?
-            } else { rec.items.push(result) }
+        if name == "map" || (name == "filter" && result.truth()) {
+            if target is .Some(dest) {
+                let at = if name == "map" { i } else { written }
+                let value = if name == "map" { result } else { item }
+                let output = if vm.collection_storage(dest) is .Some(data) && data.kind == Kind.Array { data } else { dest.clone() }
+                vm.define_species_item(p, dest, output, at, value, line)?
+                written += 1
+            } else if name == "map" && sparse_map { vm.store_element(mapped.index, i, "$i", result, line)? }
+            else if name == "map" { vm.heap[mapped.index].items.push(result) }
+            else { rec.items.push(item) }
+        } else if name == "flatMap" {
+            written = vm.flatten_item(p, flat, target.is_some(), written, result, 1.0, line)?
         } else if search && result.truth() == (name != "every") {
             if name is "find" | "findLast" { return item.element() }
             if find { return number(i.to_f64()) }
@@ -153,6 +190,8 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, source: Value, name: str
         if !initialized { fail vm.node_error(line, "", "Cannot reduce an empty array without an initial value")? }
         return accumulator
     }
+    if name == "flatMap" { return flat }
+    if target is .Some(dest) { return dest }
     if name == "map" { return mapped }
     if name is "forEach" | "find" | "findLast" { return Value {} }
     if find { return number(-1.0) }
@@ -296,6 +335,7 @@ fn Machine.new_array(mut vm: Machine, args: Vec<Value>, _: bool, line: u64) -> V
         fail Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
     }
     let count = n.to_u64()
+    if count > DENSE_GAP { return vm.record(Kind.Array, Record { sparse_length: count }, line)? }
     let result = vm.data_array(count, line)?
     for i in 0..count { vm.heap[result.index].items.push(array_hole()) }
     result
@@ -379,14 +419,6 @@ fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, 
         return result
     }
 
-    if name == "at" {
-        let offset = if args.is_empty() { 0.0 } else { vm.array_offset(args[0], line)? }
-        let at = relative_offset(offset, count)
-        if at < 0.0 || at >= count.to_f64() { return Value {} }
-        let index = at.to_u64()
-        vm.charge(vm.heap[base.index].items[index].text.len(), line)?
-        return vm.heap[base.index].items[index].element()
-    }
     if count == 0 { return number(-1.0) }
     let backwards = name == "lastIndexOf"
     let start = 0u64
@@ -407,7 +439,7 @@ fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, 
             if item.kind == Kind.Undefined { return number(i.to_f64()) }
         } else {
             let needle = args[0]
-            if item.kind == needle.kind && item.text.len() == needle.text.len() { vm.spend_steps(item.text.len(), line)? }
+            if item.kind == needle.kind && item.text.len() == needle.text.len() { spend_steps(mut vm.steps, item.text.len(), line)? }
             if item.same(needle, false) { return number(i.to_f64()) }
         }
     }
@@ -456,6 +488,16 @@ priv fn Machine.sort_before(mut vm: Machine, p: Program, callback: Value, a: Val
     vm.array_number(result, line)? < 0.0
 }
 
+priv fn Machine.sort_comparator(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() || args[0].kind == Kind.Undefined { return Value {} }
+    let callback = args[0].clone()
+    if !callback.array_callback() { fail vm.node_error(line, "", "Expected a synchronous sort comparator")? }
+    if callback.kind == Kind.Function && vm.source_node(p, callback).asynchronous() {
+        fail Issue { line, message: "Expected a synchronous sort comparator" }
+    }
+    callback
+}
+
 fn Machine.sort_array(mut vm: Machine, p: Program, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     // Account for reentry through the native operation and its callback.
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
@@ -464,14 +506,10 @@ fn Machine.sort_array(mut vm: Machine, p: Program, base: Value, args: Vec<Value>
     defer { vm.depth -= step }
     let count = vm.heap[base.index].items.len()
     vm.spend_steps(count, line)?
-    let default_sort = args.is_empty() || args[0].kind == Kind.Undefined
-    let callback = if default_sort { Value {} } else { args[0].clone() }
-    if !default_sort && (!callback.array_callback() || (callback.kind == Kind.Function && vm.source_node(p, callback).asynchronous())) {
-        fail Issue { line, message: "Expected a synchronous sort comparator" }
-    }
+    let callback = vm.sort_comparator(p, args, line)?
+    let default_sort = callback.kind == Kind.Undefined
     if count < 2 { return base.clone() }
     let items = vm.heap[base.index].items.clone()
-    let has_hole = for item in items { if item.hole() { break true } } else { false }
     let keys: Vec<str> = []
     let ranks: Vec<u8> = []
     let levels = 64 - count.leading_zeros()
@@ -539,33 +577,41 @@ fn Machine.sort_array(mut vm: Machine, p: Program, base: Value, args: Vec<Value>
         std.mem.swap(mut order, mut scratch)
         width *= 2
     }
-    if vm.heap[base.index].frozen {
-        fail vm.node_error(line, "", "Cannot assign to read only property '0' of object '[object Array]'")?
-    }
-    if has_hole && !vm.heap[base.index].extensible {
+    // Comparison can install setters, lock elements or shrink the receiver.
+    if vm.slow_array(base) || !vm.heap[base.index].extensible || vm.heap[base.index].items.len() < count {
         for i in 0..count {
-            if vm.heap[base.index].items.len() > i && vm.heap[base.index].items[i].hole() && !items[order[i]].hole() {
-                fail vm.node_error(line, "", "Cannot add property $i, object is not extensible")?
-            }
+            let item = items[order[i]]
+            if item.hole() { vm.elem_delete(p, base, i, line)? }
+            else { vm.elem_set(p, base, i, item.clone(), line)? }
         }
+    } else {
+        for i in 0..count { vm.heap[base.index].items[i] = items[order[i]].clone() }
     }
-    // Restore positions popped by the comparator before committing the sorted
-    // snapshot. Appends beyond the original range stay in place.
-    while vm.heap[base.index].items.len() < count { vm.heap[base.index].items.push(Value {}) }
-    for i in 0..count { vm.heap[base.index].items[i] = items[order[i]].clone() }
     base.clone()
+}
+
+// Object.prototype has its own built-in methods. Only indexed properties
+// and protocol symbols affect these array fast paths. Bound this check so
+// a user-populated prototype always falls back to observable property reads.
+fn Machine.simple_array_parent(vm: Machine) -> bool {
+    let proto = vm.heap[vm.object_proto.index]
+    if proto.properties.len() > 16 { return false }
+    for prop in proto.properties {
+        if property_index(prop.name).is_some() || symbol_key(prop.name) { return false }
+    }
+    true
 }
 
 // Generic array search snapshots length, then observes indexed getters in order.
 fn Machine.index_array_like(mut vm: Machine, p: Program, source: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if source.nullish() { fail vm.node_error(line, "", "Array search needs a receiver")? }
     let includes = name == "includes"
-    if !includes && source.kind == Kind.Array && !vm.slow_array(source) { return vm.array_api(source, name, args, line)? }
+    if !includes && source.kind == Kind.Array && !vm.slow_array(source) &&
+        vm.heap[source.index].prototype == std.u64.MAX && vm.simple_array_parent() &&
+        (args.len() < 2 || !args[1].object_like()) { return vm.array_api(source, name, args, line)? }
     if source.kind is .Number | .Boolean | .Symbol | .BigInt {
-        return if includes { boolean(false) } else { number(-1.0) }
-    }
-    if !(source.kind is .Object | .Bytes | .Array | .String | .Proxy | .Function) && !source.typed_array() {
-        fail Issue { line, message: "Unsupported array search receiver" }
+        let boxed = vm.object_construct(p, [source.clone()], line)?
+        return vm.index_array_like(p, boxed, name, args, line)?
     }
     let count = vm.array_like_length(p, source, line)?
     if count == 0 { return if includes { boolean(false) } else { number(-1.0) } }
@@ -580,11 +626,17 @@ fn Machine.index_array_like(mut vm: Machine, p: Program, source: Value, name: st
         } else { start = clamped_offset(offset, count) }
     }
     let needle = args.get_cloned(0) ?? Value {}
-    for pos in start..count {
+    let pos = start
+    while pos < count {
         vm.tick(line)?
+        if !includes || needle.kind != Kind.Undefined {
+            pos = vm.next_present(source, pos, count, backwards, line)?
+            if pos == count { break }
+        }
         let i = if backwards { count - 1 - pos } else { pos }
-        if !includes && !vm.elem_has(p, source, i, line)? { continue }
-        let item = vm.elem_get(p, source, i, line)?.element()
+        pos += 1
+        let item = vm.array_visit(p, source, i, includes, line)?
+        if item.hole() { continue }
         vm.spend_steps(item.text.len(), line)?
         if includes { if same_zero(item, needle) { return boolean(true) }; continue }
         if item.same(needle, false) { return number(i.to_f64()) }
@@ -592,26 +644,58 @@ fn Machine.index_array_like(mut vm: Machine, p: Program, source: Value, name: st
     if includes { boolean(false) } else { number(-1.0) }
 }
 
-priv fn Machine.to_int_or_inf(mut vm: Machine, p: Program, v: Value, line: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.to_int_or_inf(mut vm: Machine, p: Program, v: Value, line: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if v.kind == Kind.Undefined { return 0.0 }
-    let prim = vm.numeric_primitive(p, v, line)?
+    let prim = if v.kind == Kind.Date { v.clone() } else { vm.to_primitive_default(p, v, line, "number")? }
     let n = vm.typed_number(prim, line)?
     if n.is_nan() || n == 0.0 { return 0.0 }
     if n.is_infinite() { return n }
     n.trunc()
 }
 
+// A missing index and a present undefined differ for searches and callbacks.
+// Recheck the chain after every user call, including an earlier index getter.
+priv fn Machine.array_visit(mut vm: Machine, p: Program, source: Value, index: u64, read_holes: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if source.kind == Kind.Array && !vm.slow_array(source) && vm.heap[source.index].prototype == std.u64.MAX {
+        if index < vm.heap[source.index].items.len() && !vm.heap[source.index].items[index].hole() {
+            return vm.heap[source.index].items[index].clone()
+        }
+    } else if (read_holes && !(source.kind is .Array | .Object) && !array_namespace(source)) || vm.elem_has(p, source, index, line)? {
+        return vm.elem_get(p, source, index, line)?.element()
+    }
+    if (source.kind is .Array | .Object) && vm.heap[vm.object_proto.index].property("$index").is_some() &&
+        vm.has_object_parent(source, line)? {
+        let inherited = vm.member(vm.object_proto, "$index", line)?
+        if inherited.is_getter() { return vm.call_accessor(p, inherited, [], line, source)? }
+        return inherited
+    }
+    if read_holes { Value {} } else { array_hole() }
+}
+
 priv fn Machine.elem_has(mut vm: Machine, p: Program, source: Value, index: u64, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if source.kind == Kind.Array {
         if index < vm.heap[source.index].items.len() && !vm.heap[source.index].items[index].hole() { return true }
-        return vm.array_has_index(source, index) || vm.lookup_property(source.index, "$index", line)?.is_some()
+        if index < vm.heap[source.index].sparse_length && vm.element_rule(source.index, "$index").is_some() { return true }
+        if vm.exotic_parent(source, "$index") is .Some(parent) {
+            if parent.kind == Kind.Proxy { return vm.proxy_operation(p, "has", parent, "$index", Value {}, source, line)?.truth() }
+            return index < vm.typed_length(parent)
+        }
+        return vm.array_has_index(source, index, line)?
+    }
+    if array_namespace(source) {
+        let .Some(id) = vm.builtin_record(source.text) else { return false }
+        return vm.heap[id].property("$index").is_some()
     }
     if source.kind == Kind.String { return index < utf16_len(source.text) }
+    if source.kind == Kind.Object && vm.boxed_primitive(source) is .Some(inner) &&
+        inner.kind == Kind.String && index < vm.js_length_cached(inner.text, line)? { return true }
     if source.typed_array() { return index < vm.typed_length(source) }
     if source.kind == Kind.Proxy {
         return vm.proxy_operation(p, "has", source, "$index", Value {}, Value {}, line)?.truth()
     }
     if source.nullish() || (source.kind is .Number | .Boolean | .Symbol | .BigInt) { return false }
+    if source.kind == Kind.Function && vm.stored_property(builtin("Function.prototype"), "$index").is_some() &&
+        vm.has_intrinsic(source, true, line)? { return true }
     vm.property_in(number(index.to_f64()), source, line)?
 }
 
@@ -622,11 +706,7 @@ fn Machine.elem_get(mut vm: Machine, p: Program, source: Value, index: u64, line
             if item.is_getter() { return vm.call_accessor(p, item, [], line, source)? }
             if !item.hole() { return item }
         }
-        if vm.array_indices && vm.array_has_index(source, index) { return vm.read_member(p, source, "$index", line)? }
-        if vm.lookup_property(source.index, "$index", line)?.is_some() {
-            return vm.read_member(p, source, "$index", line)?
-        }
-        return Value {}
+        return vm.read_member(p, source, "$index", line)?
     }
     if source.typed_array() { return vm.typed_value(source, index) }
     if source.kind == Kind.String {
@@ -673,15 +753,17 @@ priv fn Machine.elem_delete(mut vm: Machine, p: Program, target: Value, index: u
         }
         return
     }
-    if target.kind is .Object | .Function | .Class {
-        let obj_id = if target.kind == Kind.Function { vm.function_object(p, target, line)? } else { target.index }
+    if target.kind is .Object | .Date | .Function | .Class {
+        let obj_id = if target.kind == Kind.Function { vm.function_object(p, target, line)? }
+            else if target.kind == Kind.Date { vm.date_fields.lookup(target.index) ?? return }
+            else { target.index }
         if !vm.delete_own(obj_id, "$index", line)? {
             fail vm.node_error(line, "", "Cannot delete property '$index'")?
         }
     }
 }
 
-priv fn Machine.set_like_length(mut vm: Machine, p: Program, target: Value, new_len: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.set_like_length(mut vm: Machine, p: Program, target: Value, new_len: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if target.kind == Kind.String {
         fail vm.node_error(line, "", "Cannot assign to read only property 'length' of string")?
     }
@@ -694,43 +776,62 @@ priv fn Machine.set_like_length(mut vm: Machine, p: Program, target: Value, new_
     vm.assign_ref(p, Reference { receiver: .Some(target.clone()), name: "length" }, number(new_len.to_f64()), 0, line)?
 }
 
+priv fn Machine.plain_concat_array(vm: Machine, value: Value) -> bool {
+    value.kind == Kind.Array && !vm.slow_array(value) && vm.heap[value.index].properties.is_empty() &&
+        vm.heap[value.index].prototype == std.u64.MAX
+}
+
 priv fn Machine.is_concat_spreadable(mut vm: Machine, p: Program, value: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if !value.object_like() { return false }
     if protocol_symbol("isConcatSpreadable") is .Some(sym) {
         let key = sym.property_key(line)?
-        if value.kind == Kind.Proxy {
+        // A missing member of a host namespace can resolve to a synthetic
+        // builtin. Only read an explicitly installed symbol on those objects.
+        if value.kind != Kind.Builtin || (vm.builtin_record(value.text) is .Some(id) && vm.heap[id].property(key).is_some()) {
             let flag = vm.read_member(p, value, key, line)?
             if flag.kind != Kind.Undefined { return flag.truth() }
-        } else if value.kind is .Object | .Array {
-            if vm.lookup_property(value.index, key, line)?.is_some() {
-                let flag = vm.read_member(p, value, key, line)?
-                if flag.kind != Kind.Undefined { return flag.truth() }
-            }
         }
     }
+    if value.kind == Kind.Builtin && value.text == "Array.prototype" { return true }
     vm.is_array_value(value, line)?
 }
 
-priv fn Machine.flatten_into_array(mut vm: Machine, p: Program, target: Value, source: Value, source_len: u64, depth: f64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.flatten_item(mut vm: Machine, p: Program, target: Value, custom: bool, at: u64, item: Value, depth: f64, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if depth > 0.0 && vm.is_array_value(item, line)? {
+        let len = vm.array_like_length(p, item, line)?
+        return vm.flatten_into_array(p, target, custom, at, item, len, depth - 1.0, line)?
+    }
+    if at >= 9007199254740991 { fail vm.node_error(line, "", "Maximum array length exceeded")? }
+    if custom {
+        let output = if vm.collection_storage(target) is .Some(data) && data.kind == Kind.Array { data } else { target.clone() }
+        vm.define_species_item(p, target, output, at, item, line)?
+    } else {
+        if vm.heap[target.index].items.len() >= vm.bytes / 64 {
+            fail Issue { line, message: "Array flatten limit exceeded" }
+        }
+        vm.charge(64 + item.text.len(), line)?
+        vm.heap[target.index].items.push(item.clone())
+    }
+    at + 1
+}
+
+priv fn Machine.flatten_into_array(mut vm: Machine, p: Program, target: Value, custom: bool, start: u64, source: Value, source_len: u64, depth: f64, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let next = start
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
     defer { vm.depth -= step }
-    for i in 0..source_len {
+    let pos = 0u64
+    while pos < source_len {
         vm.tick(line)?
+        let i = vm.next_present(source, pos, source_len, false, line)?
+        if i == source_len { break }
+        pos = i + 1
         if !vm.elem_has(p, source, i, line)? { continue }
         let item = vm.elem_get(p, source, i, line)?.element()
-        if depth > 0.0 && vm.is_array_value(item, line)? {
-            let inner_len = vm.array_like_length(p, item, line)?
-            vm.flatten_into_array(p, target, item, inner_len, depth - 1.0, line)?
-        } else {
-            if vm.heap[target.index].items.len() >= vm.bytes / 64 {
-                fail Issue { line, message: "Array flatten limit exceeded" }
-            }
-            vm.charge(64 + item.text.len(), line)?
-            vm.heap[target.index].items.push(item)
-        }
+        next = vm.flatten_item(p, target, custom, next, item, depth, line)?
     }
+    next
 }
 
 priv fn Machine.sort_array_like(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -738,11 +839,7 @@ priv fn Machine.sort_array_like(mut vm: Machine, p: Program, receiver: Value, ar
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
     defer { vm.depth -= step }
-    let default_sort = args.is_empty() || args[0].kind == Kind.Undefined
-    let callback = if default_sort { Value {} } else { args[0].clone() }
-    if !default_sort && (!callback.array_callback() || (callback.kind == Kind.Function && vm.source_node(p, callback).asynchronous())) {
-        fail Issue { line, message: "Expected a synchronous sort comparator" }
-    }
+    let _ = vm.sort_comparator(p, args, line)?
     let len = vm.array_like_length(p, receiver, line)?
     if len < 2 { return receiver.clone() }
     vm.spend_steps(len, line)?
@@ -771,13 +868,14 @@ priv fn Machine.sort_array_like(mut vm: Machine, p: Program, receiver: Value, ar
     receiver.clone()
 }
 
-priv fn Machine.join_array_like(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.join_array_like(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64, localized: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
     defer { vm.depth -= step }
     let len = vm.array_like_length(p, receiver, line)?
-    let sep = if args.is_empty() || args[0].kind == Kind.Undefined { "," }
+    let locale_args: Vec<Value> = if localized { [offline_arg(args, 0), offline_arg(args, 1)] } else { [] }
+    let sep = if localized || args.is_empty() || args[0].kind == Kind.Undefined { "," }
         else if args[0].kind == Kind.String { args[0].text.clone() }
         else if args[0].kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
         else { vm.string_value(p, args[0], line)?.text }
@@ -787,22 +885,99 @@ priv fn Machine.join_array_like(mut vm: Machine, p: Program, receiver: Value, ar
         if i != 0 { vm.charge(sep.len(), line)?; text.push(sep) }
         let elem = vm.elem_get(p, receiver, i, line)?.element()
         if elem.nullish() { continue }
-        let part = if elem.kind == Kind.String { elem.text.clone() }
-            else if elem.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
-            else { vm.string_value(p, elem, line)?.text }
+        let value = if localized {
+            let method = vm.read_member(p, elem, "toLocaleString", line)?
+            if !method.host_callable() { fail vm.node_error(line, "", "toLocaleString is not callable")? }
+            vm.call(p, method, locale_args, line, false, elem)?
+        } else { elem }
+        let part = if value.kind == Kind.String { value.text.clone() }
+            else if value.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+            else { vm.string_value(p, value, line)?.text }
         vm.charge(part.len(), line)?
         text.push(part)
     }
     string(text)
 }
 
+// Slice and splice both create the species result and set its length
+// before any subsequent writes to the source.
+priv fn Machine.array_species_range(mut vm: Machine, p: Program, receiver: Value, start: u64, stop: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let len = stop - start
+    let target = vm.array_species_target(p, receiver, len, line)?
+    if target.is_none() && len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
+    let sparse = receiver.kind == Kind.Array && stop > vm.heap[receiver.index].items.len()
+    let result = if target is .Some(value) { value.clone() }
+        else if sparse { vm.record(Kind.Array, Record { sparse_length: len }, line)? }
+        else { vm.data_array(len, line)? }
+    // Bounds and species getters can change the source before copying.
+    if target.is_none() && receiver.kind == Kind.Array && !vm.slow_array(receiver) &&
+        vm.simple_array_parent() &&
+        vm.heap[receiver.index].items.len() >= stop && vm.heap[receiver.index].prototype == std.u64.MAX {
+        vm.copy_array_range(result, receiver, start, stop, line)?
+        return result
+    }
+    let storage = vm.collection_storage(receiver)
+    let output = if vm.collection_storage(result) is .Some(data) && data.kind == Kind.Array { data } else { result.clone() }
+    let pos = start
+    while pos < stop {
+        vm.tick(line)?
+        let i = if sparse { vm.next_present(receiver, pos, stop, false, line)? } else { pos }
+        if i == stop { break }
+        pos = i + 1
+        // Subclass data elements shadow inherited indices. Holes and
+        // instance descriptors must use the original getter receiver.
+        let item = if storage is .Some(data) && data.kind == Kind.Array &&
+            i < vm.heap[data.index].items.len() && !vm.heap[data.index].items[i].hole() &&
+            vm.heap[receiver.index].property("$i").is_none() {
+            vm.elem_get(p, data, i, line)?.element()
+        } else if vm.elem_has(p, receiver, i, line)? {
+            vm.elem_get(p, receiver, i, line)?.element()
+        } else if storage is .Some(data) && data.kind == Kind.Array && vm.array_indices &&
+            vm.prototype_element("$i").is_some() && vm.inherits(receiver, builtin("Array.prototype"), line)? {
+            // An inherited undefined is a present property, not a hole.
+            vm.read_member(p, receiver, "$i", line)?
+        } else if (receiver.kind is .Array | .Object) && vm.heap[vm.object_proto.index].property("$i").is_some() &&
+            vm.has_object_parent(receiver, line)? {
+            // The implicit Object.prototype is outside the indexed storage.
+            // Recheck each index because a getter may change the next one.
+            let inherited = vm.member(vm.object_proto, "$i", line)?
+            if inherited.is_getter() { vm.call_accessor(p, inherited, [], line, receiver)? } else { inherited }
+        } else {
+            if target.is_none() && !sparse { vm.heap[result.index].items.push(array_hole()) }
+            continue
+        }
+        vm.charge(item.text.len(), line)?
+        if target.is_none() && sparse {
+            vm.store_element(result.index, i - start, "${i - start}", item, line)?
+        } else if target.is_none() {
+            vm.heap[result.index].items.push(item)
+        } else if output.typed_array() {
+            if i - start >= vm.typed_length(output) { fail vm.node_error(line, "", "Invalid typed array index")? }
+            vm.write_element(p, output, i - start, item, line)?
+        } else {
+            vm.define_species_item(p, result, output, i - start, item, line)?
+        }
+    }
+    if target.is_some() {
+        if result.instance() && output.kind == Kind.Array && vm.heap[result.index].frozen {
+            fail vm.node_error(line, "", "Cannot assign to read only property 'length'")?
+        }
+        vm.set_like_length(p, output, len, line)?
+    }
+    result
+}
+
 fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if receiver.nullish() {
         fail vm.node_error(line, "", "Cannot convert undefined or null to object")?
     }
-    let plain = receiver.kind == Kind.Array && !vm.slow_array(receiver)
+    if !receiver.object_like() {
+        let boxed = vm.object_construct(p, [receiver.clone()], line)?
+        return vm.array_proto_call(p, boxed, name, args, line)?
+    }
+    let plain = receiver.kind == Kind.Array && !vm.slow_array(receiver) && vm.heap[receiver.index].extensible
     if array_callback_method(name) {
-        return vm.array_iteration(p, receiver, name, args, line, true)?
+        return vm.array_iteration(p, receiver, name, args, line)?
     }
     if name is "indexOf" | "lastIndexOf" | "includes" {
         return vm.index_array_like(p, receiver, name, args, line)?
@@ -822,67 +997,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         let end = if args.len() < 2 || args[1].kind == Kind.Undefined { count }
             else { clamped_offset(vm.to_int_or_inf(p, args[1], line)?, count) }
         let stop = if end < start { start } else { end }
-        let len = stop - start
-        let target = vm.array_species_target(p, receiver, len, line)?
-        let result = if target is .Some(value) { value.clone() } else { vm.data_array(len, line)? }
-        // Bounds and species getters can change the source before copying.
-        if target.is_none() && receiver.kind == Kind.Array && !vm.slow_array(receiver) &&
-            vm.heap[vm.object_proto.index].properties.is_empty() &&
-            vm.heap[receiver.index].items.len() >= stop && vm.heap[receiver.index].prototype == std.u64.MAX {
-            vm.copy_array_range(result, receiver, start, stop, line)?
-            return result
-        }
-        let storage = vm.collection_storage(receiver)
-        let output = if vm.collection_storage(result) is .Some(data) && data.kind == Kind.Array { data } else { result.clone() }
-        for i in start..stop {
-            vm.tick(line)?
-            // Subclass data elements shadow inherited indices. Holes and
-            // instance descriptors must use the original getter receiver.
-            let item = if storage is .Some(data) && data.kind == Kind.Array &&
-                i < vm.heap[data.index].items.len() && !vm.heap[data.index].items[i].hole() &&
-                vm.heap[receiver.index].property("$i").is_none() {
-                vm.elem_get(p, data, i, line)?.element()
-            } else if vm.elem_has(p, receiver, i, line)? {
-                vm.elem_get(p, receiver, i, line)?.element()
-            } else if storage is .Some(data) && data.kind == Kind.Array && vm.array_indices &&
-                vm.prototype_element("$i").is_some() && vm.inherits(receiver, builtin("Array.prototype"), line)? {
-                // An inherited undefined is a present property, not a hole.
-                vm.read_member(p, receiver, "$i", line)?
-            } else if (receiver.kind is .Array | .Object) && vm.heap[vm.object_proto.index].property("$i").is_some() &&
-                vm.has_object_parent(receiver, line)? {
-                // The implicit Object.prototype is outside the indexed storage.
-                // Recheck each index because a getter may change the next one.
-                let inherited = vm.member(vm.object_proto, "$i", line)?
-                if inherited.is_getter() { vm.call_accessor(p, inherited, [], line, receiver)? } else { inherited }
-            } else {
-                if target.is_none() { vm.heap[result.index].items.push(array_hole()) }
-                continue
-            }
-            vm.charge(item.text.len(), line)?
-            if target.is_none() {
-                vm.heap[result.index].items.push(item)
-            } else if output.typed_array() {
-                if i - start >= vm.typed_length(output) { fail vm.node_error(line, "", "Invalid typed array index")? }
-                vm.write_element(p, output, i - start, item, line)?
-            } else {
-                // CreateDataPropertyOrThrow bypasses setters, even on an empty array.
-                let key = "${i - start}"
-                let desc = vm.property_descriptor(Property { name: key.clone(), value: item }, line)?
-                // Array subclasses keep integrity flags on the instance and indices in storage.
-                let locked = result.instance() && output.kind == Kind.Array && !vm.heap[result.index].extensible &&
-                    (vm.heap[result.index].sealed || vm.array_property(output, key).is_none())
-                if locked || !vm.define_own(p, output, key, desc, line)? {
-                    fail vm.node_error(line, "", "Cannot define property '$key'")?
-                }
-            }
-        }
-        if target.is_some() {
-            if result.instance() && output.kind == Kind.Array && vm.heap[result.index].frozen {
-                fail vm.node_error(line, "", "Cannot assign to read only property 'length'")?
-            }
-            vm.set_like_length(p, output, len, line)?
-        }
-        return result
+        return vm.array_species_range(p, receiver, start, stop, line)?
     }
     if name == "push" {
         if plain { return vm.array_change(receiver, "push", args, line)? }
@@ -918,12 +1033,6 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
             return Value {}
         }
         if plain {
-            if vm.heap[receiver.index].frozen {
-                fail vm.node_error(line, "", "Cannot assign to read only property '0' of object '[object Array]'")?
-            }
-            if vm.heap[receiver.index].sealed {
-                fail vm.node_error(line, "", "Cannot delete property '${len - 1}' of [object Array]")?
-            }
             vm.spend_steps(len, line)?
             let item = vm.heap[receiver.index].items.remove(0) ?? Value {}
             return item.element()
@@ -951,10 +1060,10 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         if add > 0 {
             if receiver.kind == Kind.String { fail vm.node_error(line, "", "Cannot assign to read only property 'length' of string")? }
             if receiver.typed_array() { fail vm.node_error(line, "", "Cannot redefine property: length")? }
-            vm.spend_steps(len + add, line)?
+            vm.spend_steps(add, line)?
             let k = len
             while k > 0 {
-                vm.tick(line)?
+                vm.spend_steps(2, line)?
                 k -= 1
                 if vm.elem_has(p, receiver, k, line)? {
                     let val = vm.elem_get(p, receiver, k, line)?
@@ -970,25 +1079,18 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         return number(next_len.to_f64())
     }
     if name == "splice" {
-        if plain { return vm.array_api(receiver, "splice", args, line)? }
+        if plain && vm.default_array_species(receiver) && vm.simple_array_parent() &&
+            vm.heap[receiver.index].extensible && (args.is_empty() || !args[0].object_like()) &&
+            (args.len() <= 1 || !args[1].object_like()) { return vm.array_api(receiver, "splice", args, line)? }
         let len = vm.array_like_length(p, receiver, line)?
         let start = if args.is_empty() { 0u64 } else { clamped_offset(vm.to_int_or_inf(p, args[0], line)?, len) }
         let remove = if args.is_empty() { 0u64 } else if args.len() == 1 { len - start }
             else { clamped_offset(std.num.max(0.0, vm.to_int_or_inf(p, args[1], line)?), len - start) }
         let insert = if args.len() > 2 { args.len() - 2 } else { 0u64 }
         if insert > 9007199254740991 - (len - remove) { fail vm.node_error(line, "", "Maximum array length exceeded")? }
-        let removed = vm.data_array(remove, line)?
-        for k in 0..remove {
-            vm.tick(line)?
-            if vm.elem_has(p, receiver, start + k, line)? {
-                let item = vm.elem_get(p, receiver, start + k, line)?.element()
-                vm.charge(item.text.len(), line)?
-                vm.heap[removed.index].items.push(item)
-            } else {
-                vm.heap[removed.index].items.push(array_hole())
-            }
-        }
-        vm.spend_steps(len - start + insert, line)?
+        let removed = vm.array_species_range(p, receiver, start, start + remove, line)?
+        // Equal-size replacements do not visit the suffix.
+        vm.spend_steps(if insert == remove { insert } else { len - start + insert }, line)?
         if insert < remove {
             for k in start..(len - remove) {
                 vm.tick(line)?
@@ -999,9 +1101,9 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
                     vm.elem_delete(p, receiver, k + insert, line)?
                 }
             }
-            for k in (len - remove + insert)..len {
+            for offset in 0..(remove - insert) {
                 vm.tick(line)?
-                vm.elem_delete(p, receiver, k, line)?
+                vm.elem_delete(p, receiver, len - 1 - offset, line)?
             }
         } else if insert > remove {
             let k = len - remove
@@ -1026,9 +1128,8 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         if plain { return vm.array_change(receiver, "reverse", [], line)? }
         let len = vm.array_like_length(p, receiver, line)?
         let middle = len / 2
-        vm.spend_steps(middle, line)?
         for lower in 0..middle {
-            vm.tick(line)?
+            vm.spend_steps(2, line)?
             let upper = len - lower - 1
             let lo_has = vm.elem_has(p, receiver, lower, line)?
             let lo_val = if lo_has { vm.elem_get(p, receiver, lower, line)? } else { Value {} }
@@ -1048,16 +1149,21 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         return receiver.clone()
     }
     if name == "fill" {
-        if plain { return vm.array_api(receiver, "fill", args, line)? }
+        if plain && (args.len() <= 1 || !args[1].object_like()) &&
+            (args.len() <= 2 || !args[2].object_like()) { return vm.array_api(receiver, "fill", args, line)? }
         let len = vm.array_like_length(p, receiver, line)?
         let value = if args.is_empty() { Value {} } else { args[0].clone() }
         let start = if args.len() < 2 { 0u64 } else { clamped_offset(vm.to_int_or_inf(p, args[1], line)?, len) }
         let end = if args.len() < 3 || args[2].kind == Kind.Undefined { len }
             else { clamped_offset(vm.to_int_or_inf(p, args[2], line)?, len) }
         if start < end {
-            vm.spend_steps(end - start, line)?
+            if receiver.kind == Kind.Array && vm.heap[receiver.index].sparse_length != 0 &&
+                vm.heap[receiver.index].keys.is_empty() && vm.heap[receiver.index].extensible &&
+                !vm.array_indices && vm.simple_array_parent() && end - start > vm.bytes / 64 {
+                fail Issue { line, message: "BloodJS allocation limit exceeded" }
+            }
             for k in start..end {
-                vm.tick(line)?
+                vm.spend_steps(2, line)?
                 vm.elem_set(p, receiver, k, value, line)?
             }
         }
@@ -1091,80 +1197,78 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         if plain { return vm.sort_array(p, receiver, args, line)? }
         return vm.sort_array_like(p, receiver, args, line)?
     }
-    if name == "join" {
+    if name is "join" | "toLocaleString" {
+        if name == "toLocaleString" { return vm.join_array_like(p, receiver, args, line, true)? }
         if plain { return vm.join_js(p, receiver, args, line)? }
         return vm.join_array_like(p, receiver, args, line)?
     }
     if name == "toString" {
-        if receiver.kind == Kind.Array {
-            if vm.heap[receiver.index].property("join").is_some() {
-                let join_fn = vm.read_member(p, receiver, "join", line)?
-                if join_fn.host_callable() { return vm.call(p, join_fn, [], line, false, receiver)? }
-            }
-            return if plain { vm.join_js(p, receiver, [], line)? } else { vm.join_array_like(p, receiver, [], line)? }
+        if array_namespace(receiver) && vm.stored_property(receiver, "join").is_none() {
+            return vm.object_to_string(p, receiver, line)?
         }
-        if receiver.kind is .Object | .Proxy | .Function | .Class {
-            if receiver.kind == Kind.Proxy || vm.property_in(string("join"), receiver, line)? {
-                let join_fn = vm.read_member(p, receiver, "join", line)?
-                if join_fn.host_callable() { return vm.call(p, join_fn, [], line, false, receiver)? }
-            }
-        }
-        if receiver.kind == Kind.Object && receiver.text == "arguments" { return string("[object Arguments]") }
-        if receiver.kind == Kind.String { return string("[object String]") }
-        return string("[object Object]")
+        let join = vm.read_member(p, receiver, "join", line)?
+        if join.host_callable() { return vm.call(p, join, [], line, false, receiver)? }
+        return vm.object_to_string(p, receiver, line)?
     }
     if name == "concat" {
-        let out = vm.data_array(0, line)?
-        let items: Vec<Value> = [receiver.clone()]
+        if vm.plain_concat_array(receiver) && vm.builtin_record("Array").is_none() &&
+            vm.builtin_record("Array.prototype").is_none() && vm.simple_array_parent() &&
+            (for arg in args { if arg.object_like() && !vm.plain_concat_array(arg) { break false } } else { true }) {
+            return vm.array_api(receiver, name, args, line)?
+        }
+        let source = if receiver.object_like() { receiver.clone() } else { vm.object_construct(p, [receiver.clone()], line)? }
+        let target = vm.array_species_target(p, source, 0, line)?
+        let result = if target is .Some(value) { value.clone() } else { vm.data_array(0, line)? }
+        let output = if vm.collection_storage(result) is .Some(data) && data.kind == Kind.Array { data } else { result.clone() }
+        let next = 0u64
+        let items: Vec<Value> = [source]
         for arg in args { items.push(arg.clone()) }
         for item in items {
             vm.tick(line)?
-            if vm.is_concat_spreadable(p, item, line)? {
-                let len = vm.array_like_length(p, item, line)?
-                vm.spend_steps(len, line)?
-                for k in 0..len {
-                    vm.tick(line)?
-                    if vm.elem_has(p, item, k, line)? {
-                        let elem = vm.elem_get(p, item, k, line)?.element()
-                        vm.charge(64 + elem.text.len(), line)?
-                        vm.heap[out.index].items.push(elem)
-                    } else {
-                        vm.charge(64, line)?
-                        vm.heap[out.index].items.push(array_hole())
-                    }
+            let spread = vm.is_concat_spreadable(p, item, line)?
+            let len = if spread { vm.array_like_length(p, item, line)? } else { 1u64 }
+            if len > 9007199254740991 - next { fail vm.node_error(line, "", "Maximum array length exceeded")? }
+            let pos = 0u64
+            while pos < len {
+                vm.spend_steps(2, line)?
+                let k = if spread { vm.next_present(item, pos, len, false, line)? } else { pos }
+                if k == len { break }
+                pos = k + 1
+                if spread && !vm.elem_has(p, item, k, line)? { continue }
+                let elem = if spread { vm.elem_get(p, item, k, line)?.element() } else { item.element() }
+                vm.charge(elem.text.len(), line)?
+                let at = next + k
+                if target.is_some() || at >= 4294967295 {
+                    vm.define_species_item(p, result, output, at, elem, line)?
+                } else {
+                    vm.store_element(result.index, at, "$at", elem, line)?
                 }
-            } else {
-                vm.charge(64 + item.text.len(), line)?
-                vm.heap[out.index].items.push(item.clone())
             }
+            next += len
         }
-        return out
+        vm.set_like_length(p, output, next, line)?
+        return result
     }
     if name == "flat" {
         let len = vm.array_like_length(p, receiver, line)?
         let depth = if args.is_empty() || args[0].kind == Kind.Undefined { 1.0 } else { vm.to_int_or_inf(p, args[0], line)? }
         if depth < 0.0 { depth = 0.0 }
-        let out = vm.data_array(0, line)?
-        vm.flatten_into_array(p, out, receiver, len, depth, line)?
+        let target = vm.array_species_target(p, receiver, 0, line)?
+        let out = target.clone() ?? vm.data_array(0, line)?
+        let _ = vm.flatten_into_array(p, out, target.is_some(), 0, receiver, len, depth, line)?
         return out
     }
     if name is "keys" | "values" | "entries" {
-        if receiver.kind is .Array | .Proxy || receiver.typed_array() {
-            return vm.collection_method(receiver, name, [], line)?
-        }
-        let len = vm.array_like_length(p, receiver, line)?
-        let snap = vm.data_array(len, line)?
-        vm.spend_steps(len, line)?
-        for k in 0..len {
-            vm.tick(line)?
-            let val = vm.elem_get(p, receiver, k, line)?.element()
-            vm.charge(val.text.len(), line)?
-            vm.heap[snap.index].items.push(val)
-        }
-        return vm.collection_method(snap, name, [], line)?
+        // A borrowed Array iterator reads length on next(), including
+        // validation of resizable views. It never snapshots its receiver.
+        let iter = vm.record(Kind.Iterator, Record { items: [receiver.clone(), number(0.0)] }, line)?
+        if receiver.kind != Kind.Array && !receiver.typed_array() { iter.scope = GENERIC_ARRAY_ITERATOR }
+        iter.text = name.clone()
+        return iter
     }
     if name == "toReversed" {
         let len = vm.array_like_length(p, receiver, line)?
+        if len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         let out = vm.data_array(len, line)?
         vm.spend_steps(len, line)?
         for k in 0..len {
@@ -1176,11 +1280,9 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         return out
     }
     if name == "toSorted" {
-        let default_sort = args.is_empty() || args[0].kind == Kind.Undefined
-        if !default_sort && (!args[0].array_callback() || (args[0].kind == Kind.Function && vm.source_node(p, args[0]).asynchronous())) {
-            fail Issue { line, message: "Expected a synchronous sort comparator" }
-        }
+        let _ = vm.sort_comparator(p, args, line)?
         let len = vm.array_like_length(p, receiver, line)?
+        if len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         let out = vm.data_array(len, line)?
         vm.spend_steps(len, line)?
         for k in 0..len {
@@ -1199,6 +1301,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         let insert = if args.len() > 2 { args.len() - 2 } else { 0u64 }
         if insert > 9007199254740991 - (len - remove) { fail vm.node_error(line, "", "Maximum array length exceeded")? }
         let new_len = len - remove + insert
+        if new_len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         let out = vm.data_array(new_len, line)?
         vm.spend_steps(new_len, line)?
         for k in 0..start {
@@ -1229,6 +1332,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         }
         let target_idx = actual.to_u64()
         let replacement = if args.len() < 2 { Value {} } else { args[1].clone() }
+        if len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         let out = vm.data_array(len, line)?
         vm.spend_steps(len, line)?
         for k in 0..len {
@@ -1244,7 +1348,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
 
 // Iterable- and generator-aware Array.from supporting custom Symbol.iterator,
 // mapFn/thisArg, IteratorClose on throw, and array-like fallback.
-fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: u64, ctor: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
@@ -1253,44 +1357,58 @@ fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: 
     if mapped && !args[1].array_callback() { fail vm.node_error(line, "", "Expected a callable Array.from callback")? }
     if args.is_empty() || args[0].nullish() { fail vm.node_error(line, "", "Expected an Array.from source")? }
     let receiver = if args.len() > 2 { args[2].clone() } else { Value {} }
-    let rec = Record {}
+    let custom = vm.factory_custom(p, ctor, line)?
     let params: Vec<Value> = if mapped { [Value {}, Value {}] } else { [] }
-    if vm.open_iterable(p, args[0], line)? is .Some(iter) {
-        while true {
-            let i = rec.items.len()
-            let .Some(next) = vm.step_iterable(p, mut iter, line)? else { break }
-            if i >= vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
-            if mapped {
-                params[0] = next
-                params[1] = number(i.to_f64())
-                let value = try { vm.call(p, args[1], params, line, false, receiver)? } catch {
-                    e => {
-                        if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
-                        fail e
-                    },
-                }
-                rec.items.push(value)
-            } else { rec.items.push(next) }
+    // Array.from constructs after GetMethod but before calling the
+    // iterator method. Only a user constructor can observe this boundary.
+    let target = Value {}
+    let opened: Option<IterableSource> = if custom {
+        let method = vm.read_member(p, args[0], iterator_symbol().property_key(line)?, line)?
+        if method.nullish() { .None } else {
+            if !method.host_callable() { fail vm.node_error(line, "", "Array.from iterator is not callable")? }
+            target = vm.construct_value(p, ctor, [], line)?
+            .Some(vm.invoke_iterator_method(p, args[0], method, line)?)
         }
-        return vm.record(Kind.Array, move rec, line)?
+    } else { vm.open_iterable(p, args[0], line)? }
+    if (move opened) is .Some(iter) {
+        let result = if custom { target } else { vm.record(Kind.Array, Record {}, line)? }
+        let i = 0u64
+        while vm.step_iterable(p, mut iter, line)? is .Some(next) {
+            try {
+                let item = if mapped {
+                    params[0] = next
+                    params[1] = number(i.to_f64())
+                    vm.call(p, args[1], params, line, false, receiver)?
+                } else { next }
+                vm.factory_element(p, result, i, item, custom, line)?
+            } catch {
+                e => {
+                    if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
+                    fail e
+                },
+            }
+            i += 1
+        }
+        if custom { vm.set_like_length(p, result, i, line)? }
+        return result
     }
-    let source = args[0].clone()
-    let count = if source.kind is .Object | .Function | .Proxy {
-        let n = vm.array_number(vm.read_member(p, source, "length", line)?, line)?
-        if n > 250000.0 { fail Issue { line, message: "Array length limit exceeded" } }
-        if n > 0.0 { n.trunc().to_u64() } else { 0u64 }
-    } else { 0u64 }
+    let source = if args[0].object_like() { args[0].clone() } else { vm.object_construct(p, [args[0].clone()], line)? }
+    let count = vm.array_like_length(p, source, line)?
+    if !custom && count > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
+    if count > 250000 || count > vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
+    let result = if custom { vm.construct_value(p, ctor, [number(count.to_f64())], line)? } else { vm.record(Kind.Array, Record {}, line)? }
     for i in 0..count {
         vm.tick(line)?
-        if i >= vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
         let next = vm.read_member(p, source, "$i", line)?
-        if mapped {
+        let item = if mapped {
             params[0] = next
             params[1] = number(i.to_f64())
-            rec.items.push(vm.call(p, args[1], params, line, false, receiver)?)
-        } else { rec.items.push(next) }
+            vm.call(p, args[1], params, line, false, receiver)?
+        } else { next }
+        vm.factory_element(p, result, i, item, custom, line)?
     }
-    vm.record(Kind.Array, move rec, line)?
+    if custom { vm.set_like_length(p, result, count, line)? }
+    result
 }
 
 test "array_from_with handles generators, custom iterables, mapFn, IteratorClose, and array-likes" {
@@ -1325,15 +1443,33 @@ test "array_from_with handles generators, custom iterables, mapFn, IteratorClose
     }
 }
 
-// None means slice can allocate and fill a private Array. A constructor
+priv fn Machine.define_species_item(mut vm: Machine, p: Program, result: Value, output: Value, index: u64, item: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // CreateDataPropertyOrThrow bypasses setters, even on an empty array.
+    let key = "$index"
+    let desc = vm.property_descriptor(Property { name: key.clone(), value: item.clone() }, line)?
+    // Array subclasses keep integrity flags on the instance and indices in storage.
+    let locked = result.instance() && output.kind == Kind.Array && !vm.heap[result.index].extensible &&
+        (vm.heap[result.index].sealed || vm.array_property(output, key).is_none())
+    if locked || !vm.define_own(p, output, key, desc, line)? {
+        fail vm.node_error(line, "", "Cannot define property '$key'")?
+    }
+}
+
+priv fn Machine.default_array_species(vm: Machine, receiver: Value) -> bool {
+    receiver.kind == Kind.Array && receiver.realm == vm.realm && vm.heap[receiver.index].property("constructor").is_none() &&
+        vm.heap[receiver.index].prototype == std.u64.MAX && vm.builtin_record("Array.prototype").is_none() &&
+        vm.builtin_record("Array").is_none()
+}
+
+// None means the caller can allocate and fill a private Array. A constructor
 // can return any existing object, including the source or a frozen array.
 priv fn Machine.array_species_target(mut vm: Machine, p: Program, receiver: Value, len: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if receiver.kind == Kind.Array && vm.heap[receiver.index].property("constructor").is_none() &&
-        vm.heap[receiver.index].prototype == std.u64.MAX && vm.builtin_record("Array.prototype").is_none() &&
-        vm.builtin_record("Array").is_none() { return .None }
+    if vm.default_array_species(receiver) { return .None }
     if !vm.is_array_value(receiver, line)? { return .None }
     let ctor = vm.read_member(p, receiver, "constructor", line)?
-    if ctor.kind == Kind.Undefined { return .None }
+    // ArraySpeciesCreate ignores a different realm's intrinsic Array before
+    // consulting @@species, even if the constructor has a custom getter.
+    if ctor.kind == Kind.Undefined || (ctor.kind == Kind.Builtin && ctor.text == "Array" && ctor.realm != vm.realm) { return .None }
     if !ctor.object_like() {
         fail vm.node_error(line, "", "Array species constructor must be an object or undefined")?
     }

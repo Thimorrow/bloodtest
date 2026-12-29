@@ -1,0 +1,242 @@
+namespace bloodjs
+
+fn PatternCursor.add_set(mut pos: PatternCursor, mut atom: PatternAtom, set: RegexSet) fails { Issue } {
+    for i in 0..set.bounds.len() / 2 {
+        pos.include(mut atom, set.bounds[2 * i], set.bounds[2 * i + 1] - 1)?
+    }
+}
+
+priv fn RegexSet.has(set: RegexSet, c: u32) -> bool {
+    let lo = 0u64
+    let hi = set.bounds.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if set.bounds[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    lo % 2 == 1
+}
+
+// /iv closes each operand under simple folding before subtraction or
+// complement. Only characters with a nontrivial folding class can change.
+priv fn PatternCursor.fold_set(mut pos: PatternCursor, move set: RegexSet) -> RegexSet fails { Issue } {
+    if !pos.flags.ignore_case || set.bounds.is_empty() { return set }
+    if set.bounds.len() == 2 && set.bounds[0] + 1 == set.bounds[1] {
+        let c = set.bounds[0]
+        for other in regex_case_set(c, true) {
+            if other != c { set = set.combine(RegexSet { bounds: [other, other + 1] }, '|') }
+        }
+        return set
+    }
+    pos.set_work(REGEX_FOLD_KEYS.len)?
+    let extra = RegexSet {}
+    for c in REGEX_FOLD_KEYS {
+        if set.has(c) { continue }
+        for other in regex_case_set(c, true) {
+            if other != c && set.has(other) {
+                let n = extra.bounds.len()
+                if n != 0 && extra.bounds[n - 1] == c { extra.bounds[n - 1] = c + 1 }
+                else { extra.bounds.push(c); extra.bounds.push(c + 1) }
+                break
+            }
+        }
+    }
+    set.combine(extra, '|')
+}
+
+priv fn PatternCursor.set_error(pos: PatternCursor) -> Issue {
+    Issue { line: pos.line, message: "Invalid Unicode set expression", syntax: true }
+}
+
+priv fn PatternCursor.set_character(mut pos: PatternCursor, s: str) -> u32 fails { Issue } {
+    if pos.at >= s.len() { fail pos.set_error() }
+    let b = s.byte(pos.at)
+    if b is '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '|' { fail pos.set_error() }
+    if pos.at + 1 < s.len() {
+        let next = s.byte(pos.at + 1)
+        if b == next && (b is '!' | '#' | '$' | '%' | '&' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '^' | '`' | '~') {
+            fail pos.set_error()
+        }
+        if b == '\\' && (next is '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~') {
+            pos.at += 2
+            return next.to_u32()
+        }
+    }
+    pos.literal(s)?
+}
+
+priv fn PatternCursor.set_escape(mut pos: PatternCursor, s: str) -> RegexSet fails { Issue } {
+    let kind = s.byte(pos.at + 1)
+    pos.at += 2
+    let set = RegexSet {}
+    if kind is 'p' | 'P' {
+        if !s.matches_at(pos.at, "{") { fail pos.set_error() }
+        pos.at += 1
+        let start = pos.at
+        while pos.at < s.len() && s.byte(pos.at) != '}' { pos.at += 1 }
+        if pos.at == s.len() { fail pos.set_error() }
+        let name = s[start..pos.at]
+        pos.at += 1
+        if kind == 'p' && (name is "Basic_Emoji" | "Emoji_Keycap_Sequence" | "RGI_Emoji_Modifier_Sequence" |
+            "RGI_Emoji_Flag_Sequence" | "RGI_Emoji_Tag_Sequence" | "RGI_Emoji_ZWJ_Sequence" | "RGI_Emoji") {
+            return pos.emoji_set(name)?
+        }
+        set = pos.set_property(name)?
+    } else if kind is 'w' | 'W' { set.bounds = [48, 58, 65, 91, 95, 96, 97, 123] }
+    else if kind is 'd' | 'D' { set.bounds = [48, 58] }
+    else { set.bounds = [9, 14, 32, 33, 160, 161, 0x1680, 0x1681, 0x2000, 0x200b, 0x2028, 0x202a, 0x202f, 0x2030, 0x205f, 0x2060, 0x3000, 0x3001, 0xfeff, 0xff00] }
+    set = pos.fold_set(move set)?
+    if kind is 'P' | 'W' | 'S' | 'D' { return set.complement() }
+    set
+}
+
+priv fn PatternCursor.set_class(mut pos: PatternCursor, s: str, depth: u64) -> RegexSet fails { Issue } {
+    if depth > 48 { fail Issue { line: pos.line, message: "Regular expression nesting limit exceeded" } }
+    pos.at += 1
+    let negative = s.matches_at(pos.at, "^")
+    if negative { pos.at += 1 }
+    let result = RegexSet {}
+    let op = 0u8
+    let count = 0u64
+    while pos.at < s.len() && s.byte(pos.at) != ']' {
+        if count > 0 {
+            let next = if s.matches_at(pos.at, "&&") { '&' } else if s.matches_at(pos.at, "--") { '-' } else { '|' }
+            if op != 0 && op != next { fail pos.set_error() }
+            op = next
+            if op != '|' {
+                pos.at += 2
+                if s.matches_at(pos.at, "&") && op == '&' { fail pos.set_error() }
+            }
+        }
+        let operand = if s.matches_at(pos.at, "[") { pos.set_class(s, depth + 1)? }
+        else if is_group(s, pos.at) || s.matches_at(pos.at, "\\p") || s.matches_at(pos.at, "\\P") { pos.set_escape(s)? }
+        else if s.matches_at(pos.at, "\\q{") { pos.quoted_set(s)? }
+        else {
+            let lo = pos.set_character(s)?
+            let hi = lo
+            if s.matches_at(pos.at, "-") && !s.matches_at(pos.at, "--") {
+                if op != 0 && op != '|' { fail pos.set_error() }
+                op = '|'
+                pos.at += 1
+                hi = pos.set_character(s)?
+                if hi < lo { fail pos.set_error() }
+            }
+            pos.fold_set(RegexSet { bounds: [lo, hi + 1] })?
+        }
+        pos.set_work(result.bounds.len() + operand.bounds.len() + result.words.len() + operand.words.len())?
+        result = result.combine(operand, op)
+        count += 1
+    }
+    if pos.at == s.len() { fail pos.set_error() }
+    pos.at += 1
+    if negative && result.strings { fail pos.set_error() }
+    if negative { return result.complement() }
+    result
+}
+
+fn PatternCursor.set_atom(mut pos: PatternCursor, s: str) -> PatternAtom fails { Issue } {
+    let start = pos.ranges.len()
+    let set = if s.byte(pos.at) == '[' { pos.set_class(s, 1)? } else { pos.set_escape(s)? }
+    // Index each length once. Counted repetitions can then emit their
+    // alternatives without rescanning every word in a Unicode property.
+    let i = 0u64
+    while i < set.words.len() {
+        let size = set.words[i]
+        let header = pos.words.len()
+        pos.words.push(size)
+        pos.words.push(0)
+        while i < set.words.len() && set.words[i] == size {
+            i += 1
+            for k in 0..size.to_u64() { pos.words.push(set.words[i + k]) }
+            i += size.to_u64()
+        }
+        pos.words[header + 1] = pos.words.len().to_u32()
+    }
+    let atom = PatternAtom {}
+    pos.add_set(mut atom, set)?
+    pos.finish_ranges(mut atom, start)
+    atom
+}
+
+priv fn PatternCursor.quoted_set(mut pos: PatternCursor, s: str) -> RegexSet fails { Issue } {
+    pos.at += 3
+    let result = RegexSet {}
+    while true {
+        let part = RegexSet { words: [0], strings: true }
+        while pos.at < s.len() && !(s.byte(pos.at) is '|' | '}') {
+            part.words.push(pos.set_character(s)?)
+        }
+        if pos.at == s.len() { fail pos.set_error() }
+        if part.words.len() == 2 {
+            let c = part.words[1]
+            part = pos.fold_set(RegexSet { bounds: [c, c + 1] })?
+        } else {
+            part.words[0] = (part.words.len() - 1).to_u32()
+            if pos.flags.ignore_case {
+                for i in 1..part.words.len() { part.words[i] = regex_word_key(part.words[i]) }
+            }
+        }
+        pos.set_work(result.words.len() + result.bounds.len() + part.words.len())?
+        result = result.combine(part, '|')
+        pos.at += 1
+        if s.byte(pos.at - 1) == '}' { break }
+    }
+    result
+}
+
+// An ascending interval belongs to a character set iff its first character
+// is inside and no boundary lies before its end. For an unanchored single
+// class we can similarly prove absence, leaving actual hits to normal search.
+priv fn RegexSet.covers_run(set: RegexSet, first: u32, end: u32, inside: bool) -> bool {
+    let lo = 0u64
+    let hi = set.bounds.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if set.bounds[mid] <= first { lo = mid + 1 } else { hi = mid }
+    }
+    (lo % 2 == 1) == inside && (lo == set.bounds.len() || set.bounds[lo] >= end)
+}
+
+fn Machine.test_runs(mut vm: Machine, re: Value, input: Value, line: u64) -> Option<bool> fails { Issue } {
+    if input.text_mark == 0 || input.text_mark != vm.code_runs.serial ||
+        re.flags.global || re.flags.sticky || re.flags.ignore_case || re.flags.multiline { return .None }
+    // A short string costs less to scan than expanding a category table.
+    if input.text.len() < CATEGORY_RANGES.len || vm.code_runs.bounds.len() > input.text.len() / 4 { return .None }
+    let source = re.text
+    let full = source.starts_with("^") && source.ends_with("+$")
+    let start = if full { 1u64 } else { 0u64 }
+    if source.len() < start + 2 || source.byte(start) != '\\' { return .None }
+    // Outside Unicode mode only the built-in ASCII/whitespace classes are
+    // eligible. Supplementary characters and both surrogate halves have
+    // identical membership in each of these classes.
+    if !is_group(source, start) && !(re.flags.unicode && (source.byte(start + 1) is 'p' | 'P')) { return .None }
+    let pos = PatternCursor { line, flags: re.flags, at: start }
+    let end = source.len() - (if full { 2u64 } else { 0u64 })
+    if is_group(source, start) {
+        if end != start + 2 { return .None }
+    } else if end <= start + 3 || source.byte(end - 1) != '}' ||
+        source[start + 3..end - 1].contains("}") { return .None }
+    let set = pos.set_escape(source)?
+    if set.strings || pos.at != end { return .None }
+    let runs = vm.code_runs.bounds
+    spend_steps(mut vm.steps, source.len() + pos.range_work + runs.len() / 2 * (65 - set.bounds.len().leading_zeros()), line)?
+    for i in 0..runs.len() / 2 {
+        if !set.covers_run(runs[2 * i], runs[2 * i + 1], full) {
+            if full { return .Some(false) }
+            return .None
+        }
+    }
+    if !full { return .Some(false) }
+    // Repeated whole-subject matches can retain their identical snapshot.
+    let saved = vm.regexp_statics
+    spend_steps(mut vm.steps, input.text.len() / 64 + 1, line)?
+    if saved.captures.len() == 1 && saved.start == 0 && saved.end == saved.length && saved.subject == input.text {
+        vm.regexp_statics.input = .None
+        vm.regexp_statics.iterator_id = 0
+    } else {
+        charge_bytes(mut vm.bytes, 2 * input.text.len() + 32, line)?
+        let units = vm.code_runs.units
+        vm.regexp_statics = RegExpStatics { subject: input.text.clone(), start: 0, end: units,
+            length: units, captures: [input.text.clone()] }
+    }
+    .Some(true)
+}

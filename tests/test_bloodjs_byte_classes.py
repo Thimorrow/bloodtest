@@ -1,4 +1,4 @@
-"""Uint8Array subclasses use real backing stores in the standalone interpreter."""
+"""Binary subclasses use real backing stores in the standalone interpreter."""
 
 import json
 from pathlib import Path
@@ -35,6 +35,78 @@ class ByteClasses(unittest.TestCase):
             result = self.cli(tool, "case.mjs")
             self.assertEqual(result.stdout, expected, result)
         self.assertEqual(list(self.root.iterdir()), [self.root / "case.mjs"])
+
+    def test_buffer_and_view_subclasses(self):
+        self.compare("""
+            for (const Base of [ArrayBuffer, SharedArrayBuffer]) {
+                class Store extends Base {
+                    label = "bytes";
+                    #extra = 8;
+                    size() { return super.byteLength + this.#extra; }
+                }
+                class Packet extends Store {}
+                class View extends DataView {
+                    start = this.byteOffset;
+                    #key = 42;
+                    constructor(b) { super(b, 1); this.setUint8(0, this.#key); }
+                    read() { return super.getUint8(0); }
+                }
+                const b = new Packet(4), v = new View(b);
+                console.log(b instanceof Store, b instanceof Base, b.constructor === Packet,
+                    Packet[Symbol.species] === Packet, b.byteLength, b.size(), b.label);
+                console.log(v instanceof View, v instanceof DataView, v.buffer === b,
+                    v.byteLength, v.start, v.read(), ArrayBuffer.isView(v));
+                const copy = b.slice(1);
+                console.log(copy instanceof Packet, new Uint8Array(copy)[0],
+                    Object.getPrototypeOf(Store.prototype) === Base.prototype);
+            }
+        """, "true true true true 4 12 bytes\ntrue true true 3 1 42 true\ntrue 42 true\n" * 2)
+
+    def test_binary_species_failure_and_repair(self):
+        source = """
+            class Packet extends ArrayBuffer {
+                static get [Symbol.species]() { return ArrayBuffer; }
+            }
+            const copy = new Packet(2).slice();
+            console.log(copy instanceof Packet, copy.byteLength);
+        """
+        self.write("case.mjs", source.replace("return ArrayBuffer", "return DataView"))
+        for tool in [CLI, ROOT / "bloodrun"]:
+            result = self.cli(tool, "case.mjs", status=1)
+            self.assertIn("TypeError", result.stderr)
+            self.assertEqual(result.stdout, "")
+        self.compare(source, "false 2\n")
+
+    def test_typed_species_and_distinct_new_target(self):
+        self.compare("""
+            class Words extends Uint16Array {}
+            class Bytes extends Uint8Array {
+                static get [Symbol.species]() { return new Proxy(Words, {}); }
+                label = "bytes";
+                #tag = 7;
+                static tag(obj) { return obj.#tag; }
+            }
+            const copy = new Bytes([12, 34]).slice();
+            console.log(copy instanceof Words, copy.join());
+            function Target() {}
+            const other = Reflect.construct(Bytes, [2], Target);
+            console.log(other instanceof Target, other.label, Bytes.tag(other), ArrayBuffer.isView(other));
+        """, "true 12,34\ntrue bytes 7 true\n")
+
+    def test_immutable_assignment_checks_before_conversion(self):
+        # The pinned Node lacks immutable buffers. Run both script modes in BloodJS.
+        source = """
+            for (const Type of [Float64Array, BigInt64Array]) {
+                const a = new Type(new ArrayBuffer(8).transferToImmutable());
+                let calls = 0;
+                const value = { valueOf() { calls++; return "1"; } };
+                try { a[0] = value; } catch (e) { console.log(e.name); }
+                console.log(calls, String(a[0]));
+            }
+        """
+        for directive, output in [("", "0 0\n"), ('"use strict";', "TypeError\n0 0\n")]:
+            self.write("case.js", directive + source)
+            self.assertEqual(self.cli(CLI, "case.js").stdout, output * 2)
 
     def test_implicit_construction_and_prototype_lookup(self):
         self.compare("""

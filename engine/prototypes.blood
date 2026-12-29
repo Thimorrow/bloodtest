@@ -10,22 +10,79 @@ fn Machine.with_prototype(mut vm: Machine, p: Program, proto: Value, line: u64) 
 }
 
 fn Machine.set_literal_prototype(mut vm: Machine, p: Program, mut data: Record, proto: Value, line: u64) fails { Issue } {
-    if !(proto.kind is .Object | .Function | .Array | .Class) && !(proto.kind == Kind.Builtin && proto.text.ends_with(".prototype")) {
-        fail Issue { line, message: "Unsupported __proto__ value" }
-    }
     vm.charge(64 + proto.text.len(), line)?
-    // A function's value index points into the AST, not the property heap.
-    data.prototype = if proto.kind == Kind.Function { vm.function_object(p, proto, line)? }
-        else if proto.kind == Kind.Builtin { std.u64.MAX } else { proto.index }
+    data.prototype = vm.prototype_link(p, proto, line)?
     data.keys.push(proto.clone())
 }
 
+// Only ordinary property records are safe to traverse as raw heap links.
+// Other values keep their identity in keys[0] and use their own dispatch.
+priv fn Machine.prototype_link(mut vm: Machine, p: Program, proto: Value, line: u64) -> u64 fails { Issue } {
+    if proto.kind == Kind.Error {
+        // An Error normally exposes its initial fields without allocating a
+        // record. Inherited reads and writes must see their real descriptors.
+        let index = vm.ensure_error_record(proto, line)?
+        vm.seed_error_property(proto, index, "stack", line)?
+        vm.seed_error_property(proto, index, "message", line)?
+        return index
+    }
+    if proto.kind == Kind.Function { return vm.function_object(p, proto, line)? }
+    if proto.kind is .Object | .Array | .Class | .Namespace { return proto.index }
+    std.u64.MAX
+}
+
+// Stop at the first shadowing property. Proxy traps require a program and
+// the original receiver, so handle them before entering read-only lookup.
+fn Machine.exotic_parent(vm: Machine, base: Value, key: str) -> Option<Value> {
+    if !base.typed_array() && !(base.kind is .Object | .Array) { return .None }
+    // Integer-indexed lookups never consult a typed array's prototype.
+    if base.typed_array() && typed_index(key).is_some() { return .None }
+    let id = if base.typed_array() { vm.byte_fields(base) } else { base.index }
+    if id == std.u64.MAX { return .None }
+    if vm.heap[id].keys.is_empty() { return .None }
+    if base.kind == Kind.Array && vm.array_property(base, key).is_some() { return .None }
+    for _ in 0..128 {
+        if vm.heap[id].keys.is_empty() || vm.heap[id].property(key).is_some() { return .None }
+        if !vm.heap[id].ordinary && !(id == base.index && base.kind == Kind.Array) { return .None }
+        let parent = vm.heap[id].keys[0]
+        if parent.kind == Kind.Proxy || parent.typed_array() { return .Some(parent.clone()) }
+        if parent.kind != Kind.Object { return .None }
+        id = parent.index
+    }
+    .None
+}
+
+// __proto__ is an inherited accessor, and may be shadowed or deleted.
+// Resolve its descriptor before falling back to kind-specific members.
+fn Machine.proto_property(vm: Machine, base: Value, line: u64) -> Option<Property> fails { Issue } {
+    let holder = base.clone()
+    for _ in 0..128 {
+        if holder.kind is .Null | .Proxy { return .None }
+        if vm.stored_property(holder, "__proto__") is .Some(prop) { return .Some(prop) }
+        holder = vm.prototype(holder, line)?
+    }
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
+// OrdinarySetPrototypeOf stops checking for cycles at a proxy. Reading
+// through it here would incorrectly run user code during validation.
+priv fn Machine.check_parent(mut vm: Machine, target: Value, proto: Value, line: u64) fails { Issue } {
+    let current = proto.clone()
+    for _ in 0..128 {
+        if current.kind is .Null | .Proxy { return }
+        if current.same(target, true) { fail vm.node_error(line, "", "Cyclic prototype value")? }
+        vm.tick(line)?
+        current = vm.prototype(current, line)?
+    }
+    fail Issue { line, message: "Prototype chain too deep" }
+}
+
 priv fn is_builtin_ctor(text: str) -> bool {
-    text is "Object" | "Function" | "Array" | "Date" | "RegExp" | "Number" | "String" | "Boolean" |
-        "Symbol" | "BigInt" | "Promise" | "Map" | "Set" | "WeakMap" | "WeakSet" |
+    dynamic_constructor(text) || text is "Object" | "Array" | "Date" | "RegExp" | "Number" | "String" | "Boolean" |
+        "Symbol" | "BigInt" | "Promise" | "Iterator" | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" |
         "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "URIError" |
-        "EvalError" | "AggregateError" | "DOMException" | "AssertionError" |
-        "ArrayBuffer" | "DataView" | "Uint8Array" | "Int8Array" | "Uint8ClampedArray" |
+        "EvalError" | "AggregateError" | "SuppressedError" | "DisposableStack" | "AsyncDisposableStack" | "DOMException" | "AssertionError" |
+        "ArrayBuffer" | "SharedArrayBuffer" | "TypedArray" | "DataView" | "Uint8Array" | "Int8Array" | "Uint8ClampedArray" |
         "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" | "Float32Array" |
         "Float64Array" | "BigInt64Array" | "BigUint64Array" |
         "URL" | "URLSearchParams" | "Headers" | "Request" | "Response" |
@@ -34,6 +91,16 @@ priv fn is_builtin_ctor(text: str) -> bool {
         "Blob" | "File" | "FormData" | "TextEncoder" | "TextDecoder" | "StringDecoder" |
         "node.EventEmitter" | "node.Stream" | "node.Readable" | "node.Writable" |
         "node.Duplex" | "node.Transform" | "node.PassThrough"
+}
+
+// A distinct newTarget can select even Function.prototype explicitly.
+// Only infer a function's intrinsic prototype when no link was installed.
+fn Machine.function_parent(vm: Machine, p: Program, target: Value, line: u64) -> Value fails { Issue } {
+    if target.text == "node.deprecated" { return vm.prototype(target, line)? }
+    if vm.functions.lookup(target.number.to_u64()) is .Some(id) && !vm.heap[id].keys.is_empty() {
+        return vm.heap[id].keys[0].clone()
+    }
+    vm.realm_prototype(vm.function_kind(p, target), target.realm)
 }
 
 fn Machine.inherits(mut vm: Machine, value: Value, proto: Value, line: u64) -> bool fails { Issue } {
@@ -57,7 +124,7 @@ priv fn host_object_prototype(text: str) -> Option<str> {
         "ReadableStreamDefaultReader" | "ReadableStreamDefaultController" |
         "WritableStreamDefaultWriter" | "WritableStreamDefaultController" |
         "TransformStreamDefaultController" | "ByteLengthQueuingStrategy" | "CountQueuingStrategy" | "Blob" | "File" | "FormData" | "StringDecoder" | "Storage" |
-        "Intl.DateTimeFormat" | "Intl.NumberFormat" | "Intl.Collator" | "Intl.Locale" | "Intl.Segmenter" | "ZlibTransform" | "FileHandle" |
+        "Intl.DateTimeFormat" | "Intl.NumberFormat" | "Intl.Collator" | "Intl.Locale" | "Intl.Segmenter" | "Intl.PluralRules" | "Intl.ListFormat" | "Intl.DisplayNames" | "Intl.RelativeTimeFormat" | "Intl.DurationFormat" | "ZlibTransform" | "FileHandle" |
         "offline.MessagePort" | "offline.MessageChannel" => .Some("${text}.prototype"),
         "dirent" => .Some("Dirent.prototype"),
         "stats" => .Some("Stats.prototype"),
@@ -76,11 +143,47 @@ priv fn primitive_prototype(kind: Kind) -> Option<str> {
     }
 }
 
+priv fn wrapper_intrinsic(v: Value) -> bool {
+    v.kind == Kind.Builtin && (v.text is "String.prototype" | "Boolean.prototype" | "Number.prototype" | "BigInt.prototype" | "Symbol.prototype")
+}
+
+// ToObject uses the running realm's primitive prototype. Keep the original
+// primitive as receiver when an inherited accessor or proxy handles a write.
+fn Machine.wrapper_parent(mut vm: Machine, base: Value, key: str, line: u64) -> Option<Value> fails { Issue } {
+    if vm.builtin_spies.is_empty() { return .None }
+    let .Some(name) = primitive_prototype(base.kind) else { return .None }
+    let .Some(id) = vm.builtin_record(name) else { return .None }
+    if vm.heap[id].keys.is_empty() || vm.heap[id].property(key).is_some() { return .None }
+    if base.kind == Kind.String {
+        if key == "length" { return .None }
+        if property_index(key) is .Some(pos) && pos < vm.js_length_cached(base.text, line)? { return .None }
+    }
+    if !vm.heap[id].removed.contains(key) && builtin_enumerability(name, key, line)?.is_some() { return .None }
+    .Some(vm.heap[id].keys[0].clone())
+}
+
 fn is_typed_array_proto(text: str) -> bool {
     text is "Uint8Array.prototype" | "Int8Array.prototype" | "Uint8ClampedArray.prototype" |
         "Int16Array.prototype" | "Uint16Array.prototype" | "Int32Array.prototype" |
         "Uint32Array.prototype" | "Float32Array.prototype" | "Float64Array.prototype" |
         "BigInt64Array.prototype" | "BigUint64Array.prototype"
+}
+
+fn iterator_tag(text: str) -> Option<str> {
+    match text {
+        "ArrayIterator.prototype" => .Some("Array Iterator"),
+        "StringIterator.prototype" => .Some("String Iterator"),
+        "MapIterator.prototype" => .Some("Map Iterator"),
+        "SetIterator.prototype" => .Some("Set Iterator"),
+        "RegExpStringIterator.prototype" => .Some("RegExp String Iterator"),
+        "IteratorHelper.prototype" => .Some("Iterator Helper"),
+        _ => .None,
+    }
+}
+
+fn iterator_prototype(text: str) -> bool {
+    text is "ArrayIterator.prototype" | "StringIterator.prototype" | "MapIterator.prototype" | "SetIterator.prototype" | "RegExpStringIterator.prototype" |
+        "IteratorHelper.prototype" | "IteratorWrapper.prototype"
 }
 
 // Class prototypes are ordinary records with non-enumerable methods. Follow
@@ -110,13 +213,17 @@ fn Machine.prototype(vm: Machine, base: Value, line: u64) -> Value fails { Issue
     if (base.kind is .Function | .Builtin) && base.text == "node.deprecated" && vm.heap[base.scope].items[4].truth() {
         return vm.heap[base.scope].items[0].clone()
     }
-    if base.byte_instance() { return vm.heap[base.byte_object().index].keys[0].clone() }
-    if base.kind == Kind.Bytes {
-        return builtin(if base.is_buffer() { "Buffer.prototype" } else { "Uint8Array.prototype" })
+    if base.typed_array() {
+        let id = vm.byte_fields(base)
+        if id != std.u64.MAX && !vm.heap[id].keys.is_empty() { return vm.heap[id].keys[0].clone() }
     }
-    if base.typed_array() { return builtin("${base.kind.name()}.prototype") }
-    if base.kind == Kind.DataView { return builtin("DataView.prototype") }
-    if base.kind == Kind.Date { return builtin("Date.prototype") }
+    if vm.compact_prototype(base) is .Some(proto) { return proto }
+    if base.kind == Kind.Bytes {
+        return realm_builtin(if base.is_buffer() { "Buffer.prototype" } else { "Uint8Array.prototype" }, base.realm)
+    }
+    if base.typed_array() { return realm_builtin("${base.kind.name()}.prototype", base.realm) }
+    if base.kind == Kind.DataView { return realm_builtin("DataView.prototype", base.realm) }
+    if base.kind == Kind.Date { return realm_builtin("Date.prototype", base.realm) }
     if base.instance() {
         if vm.heap[base.index].ordinary && !vm.heap[base.index].keys.is_empty() {
             return vm.heap[base.index].keys[0].clone()
@@ -130,16 +237,16 @@ fn Machine.prototype(vm: Machine, base: Value, line: u64) -> Value fails { Issue
         }
         let parent = vm.heap[if shared { base.index } else { base.scope }].items[0]
         if shared {
-            if parent.kind == Kind.Undefined { return builtin("Function.prototype") }
+            if parent.kind == Kind.Undefined { return realm_builtin("Function.prototype", base.realm) }
             return parent.clone()
         }
         if parent.kind == Kind.Function { return vm.heap[base.index].keys[0].clone() }
         if parent.kind == Kind.Class { return vm.heap[parent.index].items[3].clone() }
-        if parent.kind == Kind.Builtin && parent.text == "Error" { return vm.error_proto.clone() }
+        if parent.kind == Kind.Builtin && parent.text == "Error" { return vm.realm_prototype("Error", base.realm) }
         if parent.byte_base() || parent.error_base() || parent.collection_base() || parent.promise_base() {
-            return builtin("${parent.text}.prototype")
+            return realm_builtin("${parent.text}.prototype", base.realm)
         }
-        return vm.object_proto.clone()
+        return vm.realm_prototype("Object", base.realm)
     }
     if base.kind == Kind.Function && vm.functions.lookup(base.number.to_u64()) is .Some(id) &&
         vm.heap[id].ordinary && !vm.heap[id].keys.is_empty() { return vm.heap[id].keys[0].clone() }
@@ -150,73 +257,94 @@ fn Machine.prototype(vm: Machine, base: Value, line: u64) -> Value fails { Issue
         return Value { kind: Kind.Null }
     }
     if base.kind == Kind.Builtin && base.text != "Function.prototype" && base.text.ends_with("Function.prototype") &&
-        dynamic_constructor(base.text[0..base.text.len() - 10]) { return builtin("Function.prototype") }
+        dynamic_constructor(base.text[0..base.text.len() - 10]) { return realm_builtin("Function.prototype", base.realm) }
     if base.kind == Kind.Object {
         let index = vm.heap[base.index].prototype
         if index != std.u64.MAX {
             if !vm.heap[base.index].keys.is_empty() { return vm.heap[base.index].keys[0].clone() }
             return Value { kind: Kind.Object, index }
         }
-        if host_object_prototype(base.text) is .Some(name) { return builtin(name) }
-        return vm.object_proto.clone()
+        if host_object_prototype(base.text) is .Some(name) { return realm_builtin(name, base.realm) }
+        return vm.realm_prototype("Object", base.realm)
     }
     if base.kind == Kind.Pattern {
         if !vm.heap[base.index].keys.is_empty() { return vm.heap[base.index].keys[0].clone() }
-        return vm.regexp_proto.clone()
+        return vm.realm_prototype("RegExp", base.realm)
     }
-    if base.kind == Kind.Buffer { return vm.array_buffer_proto.clone() }
+    if base.shared_buffer() { return vm.realm_prototype("SharedArrayBuffer", base.realm) }
+    if base.kind == Kind.Buffer { return vm.realm_prototype("ArrayBuffer", base.realm) }
     if base.kind == Kind.Error {
         if vm.application_index(base) is .Some(i) && !vm.heap[i].keys.is_empty() {
             return vm.heap[i].keys[0].clone()
         }
-        if base.error_type == ErrorKind.Generic { return vm.error_proto.clone() }
-        if base.error_type is .Abort | .Timeout { return builtin("DOMException.prototype") }
-        return builtin("${base.error_type.name()}.prototype")
+        if base.error_type == ErrorKind.Generic { return vm.realm_prototype("Error", base.realm) }
+        if base.error_type is .Abort | .Timeout { return realm_builtin("DOMException.prototype", base.realm) }
+        return realm_builtin("${base.error_type.name()}.prototype", base.realm)
     }
     if base.kind == Kind.Array {
         if !vm.heap[base.index].keys.is_empty() { return vm.heap[base.index].keys[0].clone() }
-        return builtin("Array.prototype")
+        return realm_builtin("Array.prototype", base.realm)
     }
     if base.kind == Kind.Map {
         if vm.heap[base.index].prototype != std.u64.MAX {
             return vm.heap[vm.heap[base.index].prototype].keys[0].clone()
         }
-        return builtin(if base.text == "WeakMap" { "WeakMap.prototype" } else { "Map.prototype" })
+        return realm_builtin(if base.text == "WeakMap" { "WeakMap.prototype" } else { "Map.prototype" }, base.realm)
     }
     if base.kind == Kind.Set {
         if !vm.heap[base.index].keys.is_empty() { return vm.heap[base.index].keys[0].clone() }
-        return builtin(if base.text == "WeakSet" { "WeakSet.prototype" } else { "Set.prototype" })
+        return realm_builtin(if base.text == "WeakSet" { "WeakSet.prototype" } else { "Set.prototype" }, base.realm)
     }
     if base.kind == Kind.BunPromise {
         if base.scope != 0 && !vm.heap[base.scope - 1].keys.is_empty() {
             return vm.heap[base.scope - 1].keys[0].clone()
         }
-        return builtin("Promise.prototype")
+        return realm_builtin("Promise.prototype", base.realm)
     }
-    if base.kind == Kind.Url { return builtin("URL.prototype") }
-    if base.kind == Kind.Params { return builtin("URLSearchParams.prototype") }
-    if base.kind == Kind.Headers { return builtin("Headers.prototype") }
-    if base.kind == Kind.Request { return builtin("Request.prototype") }
-    if base.kind == Kind.Response { return builtin("Response.prototype") }
+    if base.kind == Kind.Url { return realm_builtin("URL.prototype", base.realm) }
+    if base.kind == Kind.Params { return realm_builtin("URLSearchParams.prototype", base.realm) }
+    if base.kind == Kind.Headers { return realm_builtin("Headers.prototype", base.realm) }
+    if base.kind == Kind.Request { return realm_builtin("Request.prototype", base.realm) }
+    if base.kind == Kind.Response { return realm_builtin("Response.prototype", base.realm) }
     if base.kind == Kind.Event {
         if !vm.heap[base.index].keys.is_empty() { return vm.heap[base.index].keys[0].clone() }
-        return builtin("Event.prototype")
+        return realm_builtin("Event.prototype", base.realm)
     }
-    if base.kind == Kind.EventTarget { return builtin("EventTarget.prototype") }
-    if base.kind == Kind.AbortSignal { return builtin("AbortSignal.prototype") }
-    if base.kind == Kind.AbortController { return builtin("AbortController.prototype") }
-    if base.kind == Kind.Iterator { return builtin("Iterator.prototype") }
-    if base.kind == Kind.Readable { return builtin("Readable.prototype") }
-    if base.kind == Kind.ReadableIterator { return builtin("AsyncIterator.prototype") }
-    if base.kind == Kind.Stream { return builtin("ReadStream.prototype") }
-    if base.kind == Kind.Png { return builtin("PNG.prototype") }
-    if base.kind == Kind.Mock { return builtin("Function.prototype") }
-    if base.kind == Kind.Builtin && (base.text is "RangeError.prototype" | "TypeError.prototype" | "ReferenceError.prototype" | "SyntaxError.prototype" | "URIError.prototype" | "EvalError.prototype" | "AggregateError.prototype" | "AssertionError.prototype") { return vm.error_proto.clone() }
-    if base.kind == Kind.Builtin && base.text == "AbortSignal.prototype" { return builtin("EventTarget.prototype") }
-    if base.kind == Kind.Builtin && base.text == "Buffer.prototype" { return builtin("Uint8Array.prototype") }
-    if base.kind == Kind.Builtin && is_typed_array_proto(base.text) { return builtin("TypedArray.prototype") }
-    if base.kind == Kind.Builtin && base.text.ends_with(".prototype") { return vm.object_proto.clone() }
-    if base.kind == Kind.Function || base.kind == Kind.Builtin { return builtin("Function.prototype") }
+    if base.kind == Kind.EventTarget { return realm_builtin("EventTarget.prototype", base.realm) }
+    if base.kind == Kind.AbortSignal { return realm_builtin("AbortSignal.prototype", base.realm) }
+    if base.kind == Kind.AbortController { return realm_builtin("AbortController.prototype", base.realm) }
+    if base.kind == Kind.Iterator {
+        if base.async_generator() || base.text == "generator" { return Value { kind: Kind.Object, index: vm.heap[base.index].prototype } }
+        if base.iterator_helper() { return realm_builtin("IteratorHelper.prototype", base.realm) }
+        if base.text == "matchAll" { return realm_builtin("RegExpStringIterator.prototype", base.realm) }
+        if base.text == "wrapped" { return realm_builtin("IteratorWrapper.prototype", base.realm) }
+        if base.text is "values" | "entries" | "keys" {
+            if base.scope == 4 { return realm_builtin("StringIterator.prototype", base.realm) }
+            if base.scope == 1 { return realm_builtin("MapIterator.prototype", base.realm) }
+            if base.scope == 2 { return realm_builtin("SetIterator.prototype", base.realm) }
+            return realm_builtin("ArrayIterator.prototype", base.realm)
+        }
+        return realm_builtin("Iterator.prototype", base.realm)
+    }
+    if (base.error_base() && base.text != "Error") || (base.kind == Kind.Builtin && base.text is "AggregateError" | "SuppressedError") { return realm_builtin("Error", base.realm) }
+    if base.function_base() && base.text != "Function" { return realm_builtin("Function", base.realm) }
+    if base.kind == Kind.Builtin && iterator_prototype(base.text) { return realm_builtin("Iterator.prototype", base.realm) }
+    if base.kind == Kind.Readable { return realm_builtin("Readable.prototype", base.realm) }
+    if base.kind == Kind.ReadableIterator { return realm_builtin("AsyncIterator.prototype", base.realm) }
+    if base.kind == Kind.Stream { return realm_builtin("ReadStream.prototype", base.realm) }
+    if base.kind == Kind.Png { return realm_builtin("PNG.prototype", base.realm) }
+    if base.kind == Kind.Mock { return realm_builtin("Function.prototype", base.realm) }
+    if base.kind == Kind.Builtin && (base.text is "RangeError.prototype" | "TypeError.prototype" | "ReferenceError.prototype" | "SyntaxError.prototype" | "URIError.prototype" | "EvalError.prototype" | "AggregateError.prototype" | "SuppressedError.prototype" | "AssertionError.prototype") { return vm.realm_prototype("Error", base.realm) }
+    if base.kind == Kind.Builtin && base.text == "AbortSignal.prototype" { return realm_builtin("EventTarget.prototype", base.realm) }
+    if base.kind == Kind.Builtin && base.text == "Buffer.prototype" { return realm_builtin("Uint8Array.prototype", base.realm) }
+    if base.kind == Kind.Builtin && (base.text is "Atomics" | "Reflect" | "Math" | "JSON" | "Intl") { return vm.realm_prototype("Object", base.realm) }
+    if base.byte_base() { return realm_builtin("TypedArray", base.realm) }
+    if base.kind == Kind.Builtin && is_typed_array_proto(base.text) { return realm_builtin("TypedArray.prototype", base.realm) }
+    if wrapper_intrinsic(base) && vm.builtin_record(base.text) is .Some(id) && !vm.heap[id].keys.is_empty() {
+        return vm.heap[id].keys[0].clone()
+    }
+    if base.kind == Kind.Builtin && base.text.ends_with(".prototype") { return vm.realm_prototype("Object", base.realm) }
+    if base.kind == Kind.Function || base.kind == Kind.Builtin { return realm_builtin("Function.prototype", base.realm) }
     fail Issue { line, message: "Unsupported prototype lookup on ${base.kind.name()}" }
 }
 
@@ -238,6 +366,7 @@ priv fn Machine.ordinary_index(mut vm: Machine, p: Program, value: Value, line: 
 }
 
 priv fn Machine.mutable_proto_index(mut vm: Machine, p: Program, value: Value, line: u64) -> u64 fails { Issue } {
+    if wrapper_intrinsic(value) { return vm.ensure_builtin_record(value.text, line)? }
     if value.kind == Kind.Array && value.text != "template" { return value.index }
     if value.kind == Kind.Pattern { return value.index }
     if value.kind is .Map | .Set { return value.index }
@@ -248,17 +377,25 @@ priv fn Machine.mutable_proto_index(mut vm: Machine, p: Program, value: Value, l
         vm.escaped = true
         return rec.index
     }
-    if value.byte_instance() { return value.byte_object().index }
+    if value.typed_array() { return vm.ensure_byte_fields(value, line)? }
     if value.promise_instance() { return value.promise_object().index }
     vm.ordinary_index(p, value, line)?
 }
 
 fn Machine.prototype_api(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let previous_realm = vm.realm
+    if !args.is_empty() && args[0].kind == Kind.Builtin && args[0].realm != vm.realm { vm.switch_realm(args[0].realm) }
+    defer { if vm.realm != previous_realm { vm.switch_realm(previous_realm) } }
     let target = if args.is_empty() { Value {} } else { args[0].clone() }
     if name is "Object.preventExtensions" | "Object.isExtensible" | "Object.isFrozen" | "Object.isSealed" {
         if !target.object_like() {
             if name == "Object.preventExtensions" { return target }
             return boolean(name is "Object.isFrozen" | "Object.isSealed")
+        }
+        if target.kind == Kind.Namespace {
+            if name == "Object.preventExtensions" { return target }
+            if name == "Object.isFrozen" { return boolean(vm.heap[target.index].properties.is_empty()) }
+            return boolean(name == "Object.isSealed")
         }
         if target.kind == Kind.Proxy && (name is "Object.isFrozen" | "Object.isSealed") {
             return boolean(vm.proxy_locked(p, target, name == "Object.isFrozen", line)?)
@@ -275,6 +412,10 @@ fn Machine.prototype_api(mut vm: Machine, p: Program, name: str, args: Vec<Value
                 return target
             }
             if vm.heap[id].extensible { return boolean(false) }
+            for i in vm.sparse_indices(id, line)? {
+                let .Some(prop) = vm.element_rule(id, "$i") else { continue }
+                if prop.configurable || (name == "Object.isFrozen" && !prop.accessor && prop.writable) { return boolean(false) }
+            }
             if name == "Object.isFrozen" {
                 if !vm.heap[id].frozen {
                     // Like V8, ignore a length that is still writable.
@@ -325,19 +466,45 @@ fn Machine.prototype_api(mut vm: Machine, p: Program, name: str, args: Vec<Value
             }
             return boolean(true)
         }
-        if target.typed_array() || target.byte_view() || target.kind == Kind.Buffer || target.kind == Kind.Date {
+        if target.typed_array() {
+            let id = vm.byte_fields(target)
+            if id == std.u64.MAX || vm.heap[id].extensible { return boolean(false) }
+            if name == "Object.isFrozen" && vm.typed_length(target) != 0 { return boolean(false) }
+            vm.spend_steps(vm.heap[id].properties.len(), line)?
+            for prop in vm.heap[id].properties {
+                if prop.configurable || (name == "Object.isFrozen" && !prop.accessor && prop.writable) { return boolean(false) }
+            }
+            return boolean(true)
+        }
+        if target.byte_view() || target.kind == Kind.Buffer || (target.kind == Kind.Date && vm.application_index(target).is_none()) {
             if name == "Object.isExtensible" { return boolean(true) }
             if name is "Object.isFrozen" | "Object.isSealed" { return boolean(false) }
         }
-        let id = if target.kind == Kind.Error {
-            if vm.application_index(target) is .Some(i) { i } else {
+        // A builtin with no materialized record still has its initial,
+        // extensible set of properties. Avoid allocating on a pure query.
+        if target.kind == Kind.Builtin && !target.promisified() && (name is "Object.isSealed" | "Object.isFrozen") {
+            let .Some(id) = vm.builtin_record(target.text) else { return boolean(false) }
+            if vm.heap[id].extensible { return boolean(false) }
+            if !recorded_builtin(target.text) {
+                return boolean(if name == "Object.isFrozen" { vm.heap[id].frozen } else { vm.heap[id].sealed })
+            }
+        }
+        let id = if target.kind == Kind.Date { vm.ensure_date_record(target, line)? }
+        else if target.kind == Kind.Error {
+            if vm.application_index(target) is .Some(i) {
+                // A lazy stack is still an own configurable property.
+                if !vm.experimental && !vm.heap[i].sealed && (name is "Object.isFrozen" | "Object.isSealed") &&
+                    vm.heap[i].property("stack").is_none() { return boolean(false) }
+                i
+            } else {
                 if name == "Object.isExtensible" { return boolean(true) }
                 if name is "Object.isFrozen" | "Object.isSealed" { return boolean(false) }
-                let rec = vm.record(Kind.Object, Record {}, line)?
-                vm.error_fields.insert(target.index, rec.index)
-                vm.escaped = true
-                rec.index
+                vm.ensure_error_record(target, line)?
             }
+        } else if target.kind == Kind.Builtin && recorded_builtin(target.text) {
+            vm.ensure_builtin_record(target.text, line)?
+        } else if target.kind == Kind.Object && (target.boxed() || target.text == "arguments" || target.index == vm.object_proto.index || target.index == vm.regexp_proto.index) {
+            target.index
         } else { vm.ordinary_index(p, target, line)? }
         if name == "Object.isExtensible" { return boolean(vm.heap[id].extensible) }
         if name == "Object.isFrozen" {
@@ -363,12 +530,8 @@ fn Machine.prototype_api(mut vm: Machine, p: Program, name: str, args: Vec<Value
         if !target.object_like() { fail vm.node_error(line, "", "Reflect.getPrototypeOf called on non-object")? }
         if target.kind == Kind.Proxy { return vm.proxy_get_prototype(p, target, line)? }
         if target.kind == Kind.Error || target.kind == Kind.Builtin || target.text == "prototype" { vm.link_error_proto(line)? }
-        let found = vm.prototype(target, line)?
-        // Async and generator functions have intrinsic prototypes of their own.
-        if target.kind == Kind.Function && found.kind == Kind.Builtin && found.text == "Function.prototype" {
-            return builtin("${vm.function_kind(p, target)}.prototype")
-        }
-        return found
+        if target.kind == Kind.Function { return vm.function_parent(p, target, line)? }
+        return vm.prototype(target, line)?
     }
     if name == "Reflect.setPrototypeOf" {
         if !target.object_like() { fail vm.node_error(line, "", "Reflect.setPrototypeOf called on non-object")? }
@@ -389,12 +552,8 @@ fn Machine.prototype_api(mut vm: Machine, p: Program, name: str, args: Vec<Value
         if primitive_prototype(target.kind) is .Some(proto_name) { return builtin(proto_name) }
         if target.kind == Kind.Proxy { return vm.proxy_get_prototype(p, target, line)? }
         if target.kind == Kind.Error || target.kind == Kind.Builtin || target.text == "prototype" { vm.link_error_proto(line)? }
-        let found = vm.prototype(target, line)?
-        // Async and generator functions have intrinsic prototypes of their own.
-        if target.kind == Kind.Function && found.kind == Kind.Builtin && found.text == "Function.prototype" {
-            return builtin("${vm.function_kind(p, target)}.prototype")
-        }
-        return found
+        if target.kind == Kind.Function { return vm.function_parent(p, target, line)? }
+        return vm.prototype(target, line)?
     }
     if args.len() < 2 || (args[1].kind != Kind.Null && !args[1].object_like()) {
         fail vm.node_error(line, "", "Object prototype may only be an object or null")?
@@ -407,7 +566,7 @@ fn Machine.prototype_api(mut vm: Machine, p: Program, name: str, args: Vec<Value
         }
         return target
     }
-    if target.same(vm.object_proto, true) {
+    if target.same(vm.object_proto, true) || target.kind == Kind.Namespace {
         if proto.kind == Kind.Null { return target }
         fail vm.node_error(line, "", "Immutable prototype object")?
     }
@@ -415,23 +574,12 @@ fn Machine.prototype_api(mut vm: Machine, p: Program, name: str, args: Vec<Value
     let id = vm.mutable_proto_index(p, target, line)?
     if !vm.heap[id].extensible { fail vm.node_error(line, "", "Object is not extensible")? }
 
-    // Only read class/prototype records as parents. Never use an opaque
-    // object's internal index or a function's AST index as a heap link.
-    let parent = if proto.kind == Kind.Null || (proto.kind == Kind.Builtin && (proto.text.ends_with(".prototype") || is_builtin_ctor(proto.text))) {
-        std.u64.MAX
-    } else if proto.kind == Kind.Class || (proto.kind == Kind.Object &&
-        (proto.text == "prototype" || proto.same(vm.object_proto, true) || proto.same(vm.error_proto, true) ||
-            proto.same(vm.regexp_proto, true) || proto.same(vm.array_buffer_proto, true))) {
-        proto.index
-    } else { vm.ordinary_index(p, proto, line)? }
-    // Validate without invoking getters or changing the old chain.
-    if target.same(proto, true) || vm.inherits(proto, target, line)? {
-        fail vm.node_error(line, "", "Cyclic prototype value")?
-    }
+    vm.check_parent(target, proto, line)?
+    let parent = vm.prototype_link(p, proto, line)?
     vm.charge(64 + proto.text.len(), line)?
     if id < vm.prior_heap { vm.escaped = true }
     if target.kind == Kind.Class {
-        let proto_obj = vm.heap[target.index].items[3]
+        let proto_obj = vm.heap[target.index].items[3].clone()
         if proto_obj.kind == Kind.Object && vm.heap[proto_obj.index].keys.is_empty() {
             let old_proto = vm.prototype(proto_obj, line)?
             if proto_obj.index < vm.prior_heap { vm.escaped = true }
@@ -495,7 +643,7 @@ fn Machine.intrinsic_property(vm: Machine, base: Value, key: str, line: u64) -> 
     Value {}
 }
 
-fn Machine.object_method(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.object_method(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let arg = if args.is_empty() { Value {} } else { args[0].clone() }
     if name is "Object.isPrototypeOf.call" | "Object.isPrototypeOf" {
         let direct = name == "Object.isPrototypeOf"
@@ -503,14 +651,12 @@ fn Machine.object_method(mut vm: Machine, p: Program, receiver: Value, name: str
         if !value.object_like() { return boolean(false) }
         let proto = if direct { receiver.clone() } else { arg.clone() }
         if proto.nullish() { fail vm.node_error(line, "", "Cannot convert undefined or null to object")? }
-        return boolean(vm.inherits(value, proto, line)?)
+        return boolean(vm.proxy_inherits(p, value, proto, line)?)
     }
     let base = receiver.clone()
     if receiver.kind == Kind.Function { base = Value { kind: Kind.Object, index: vm.function_object(p, receiver, line)? } }
     if name == "Object.hasOwnProperty" { return vm.object_api("Object.hasOwn", [base, arg], line)? }
-    if base.kind != Kind.Object { fail Issue { line, message: "Unsupported propertyIsEnumerable receiver" } }
-    let .Some(at) = vm.heap[base.index].property(arg.property_key(line)?) else { return boolean(false) }
-    boolean(vm.heap[base.index].properties[at].enumerable)
+    vm.object_property_enumerable(base, [arg], line)?
 }
 
 // Materialize the intrinsic link before exposing Error.prototype. This

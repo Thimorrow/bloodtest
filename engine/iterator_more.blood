@@ -1,0 +1,139 @@
+namespace bloodjs
+
+priv fn Machine.join_text(mut vm: Machine, p: Program, item: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let v = if item.kind is .Object | .Proxy { vm.object_primitive(p, item, true, line)? } else { item.clone() }
+    if v.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
+    vm.string_value(p, v, line)?
+}
+
+// Validate without coercing counts or touching next. A failed conversion
+// of the separator, like an invalid count, closes the original receiver.
+priv fn Machine.more_argument(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let first = offline_arg(args, 0)
+    let second = offline_arg(args, 1)
+    if name == "join" { return if first.kind == Kind.Undefined { string(",") } else { vm.join_text(p, first, line)? } }
+    let skipping = name == "includes"
+    let count = if skipping { second.clone() } else { first }
+    if skipping && count.kind == Kind.Undefined { return number(0.0) }
+    let n = count.number
+    if count.kind != Kind.Number || n.is_nan() || (!skipping && n.is_infinite()) || n.trunc() != n {
+        fail vm.node_error(line, "", "Expected an integral number")?
+    }
+    if (skipping && (n < 0.0 || (n > 9007199254740991.0 && !n.is_infinite()))) ||
+        (!skipping && (n < 1.0 || n > 4294967295.0)) {
+        fail vm.node_error(line, "", "Iterator count out of range", "RangeError")?
+    }
+    if name == "windows" && second.kind != Kind.Undefined && (second.kind != Kind.String || !(second.text is "only-full" | "allow-partial")) {
+        fail vm.node_error(line, "", "Invalid undersized window option")?
+    }
+    count
+}
+
+fn Machine.iterator_more(mut vm: Machine, p: Program, receiver: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let arg = try { vm.more_argument(p, name, args, line)? } catch {
+        e => {
+            if e.thrown { vm.close_after_throw(p, vm.protocol_source(receiver, Value {}, line)?, line)? }
+            fail e
+        },
+    }
+    let source = vm.protocol_source(receiver, vm.read_member(p, receiver, "next", line)?, line)?
+    if name is "chunks" | "windows" {
+        let partial = name == "chunks" || offline_arg(args, 1).text == "allow-partial"
+        let helper = vm.record(Kind.Iterator, Record { items: [Value {}, source, arg, boolean(partial)] }, line)?
+        helper.text = "helper.$name"
+        return helper
+    }
+    if name == "includes" {
+        let needle = offline_arg(args, 0)
+        let skip = arg.number
+        while skip > 0.0 {
+            if vm.helper_step(p, source, line, false)?.is_none() { return boolean(false) }
+            skip -= 1.0
+        }
+        while true {
+            let .Some(item) = vm.helper_step(p, source, line)? else { break }
+            if same_zero(item, needle) {
+                vm.close_iterator(p, source, line)?
+                return boolean(true)
+            }
+        }
+        return boolean(false)
+    }
+    let text = ""
+    let first = true
+    while true {
+        let .Some(item) = vm.helper_step(p, source, line)? else { break }
+        if !first { vm.charge(arg.text.len(), line)?; text.push(arg.text) }
+        first = false
+        if item.nullish() { continue }
+        let part = try { vm.join_text(p, item, line)? } catch {
+            e => {
+                if e.thrown { vm.close_after_throw(p, source, line)? }
+                fail e
+            },
+        }
+        vm.charge(part.text.len(), line)?
+        text.push(part.text)
+    }
+    string(text)
+}
+
+// Cache methods eagerly, but invoke only when the corresponding iterable
+// is reached. Slot 1 is the sole active protocol record.
+fn Machine.iterator_concat(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let data = Record { items: [Value {}, Value {}, number(3.0)] }
+    let key = iterator_symbol().property_key(line)?
+    for arg in args {
+        if !arg.object_like() { fail vm.node_error(line, "", "Expected an iterable object")? }
+        let method = vm.read_member(p, arg, key, line)?
+        if !method.host_callable() { fail vm.node_error(line, "", "Value is not iterable")? }
+        data.items.push(arg.clone())
+        data.items.push(method)
+    }
+    let helper = vm.record(Kind.Iterator, move data, line)?
+    helper.text = "helper.concat"
+    helper
+}
+
+fn Machine.more_request(mut vm: Machine, p: Program, helper: Value, returning: bool, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let at = helper.index
+    if helper.text is "helper.zip" | "helper.zipKeyed" { return vm.zip_request(p, helper, returning, line)? }
+    let source = vm.heap[at].items[1].clone()
+    if returning {
+        if source.protocol_iterator() { vm.close_iterator(p, source, line)? }
+        return .None
+    }
+    if helper.text == "helper.concat" {
+        while true {
+            if source.protocol_iterator() {
+                let item = vm.helper_step(p, source, line)?
+                if item.is_some() { return item }
+            }
+            let i = vm.heap[at].items[2].number.to_u64()
+            if i >= vm.heap[at].items.len() { return .None }
+            let arg = vm.heap[at].items[i].clone()
+            let method = vm.heap[at].items[i + 1].clone()
+            let opened = vm.invoke_iterator_method(p, arg, method, line)?
+            source = vm.protocol_source(opened.source, opened.next_fn, line)?
+            vm.heap[at].items[1] = source.clone()
+            vm.heap[at].items[2] = number((i + 2).to_f64())
+        }
+    }
+    // Keep an independent tail so mutating a yielded window cannot change
+    // the next one. Never allocate in proportion to an untrusted size.
+    let size = vm.heap[at].items[2].number.to_u64()
+    let row = Record { items: std.mem.take(mut vm.heap[at].keys) }
+    let start = row.items.len()
+    while row.items.len() < size {
+        let .Some(item) = vm.helper_step(p, source, line)? else {
+            if row.items.len() == start || !vm.heap[at].items[3].truth() { return .None }
+            break
+        }
+        if row.items.len() >= vm.bytes / 64 { fail Issue { line, message: "Iterator array limit exceeded" } }
+        row.items.push(item)
+    }
+    if helper.text == "helper.windows" && row.items.len() == size {
+        for i in 1..size { vm.heap[at].keys.push(row.items[i].clone()) }
+    }
+    .Some(vm.record(Kind.Array, move row, line)?)
+}

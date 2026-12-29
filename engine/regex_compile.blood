@@ -13,6 +13,7 @@ priv const LARGE_REGEX_WORK: u64 = 262144
 // capture registers. Both parsers share the same classes, flags and input units.
 fn extended_pattern(pattern: str) -> bool {
     pattern.contains("(") || pattern.contains("|") || pattern.contains("{") ||
+        pattern.contains("\\p") || pattern.contains("\\P") ||
         pattern.contains("*?") || pattern.contains("+?") || pattern.contains("??")
 }
 
@@ -21,6 +22,9 @@ priv enum RegexPart { Unit, Sequence, Choice, Capture, Look, Reference }
 
 priv struct Term {
     kind: RegexPart,
+    flags: RegexFlags = RegexFlags {},
+    word_start: u64 = 0,
+    word_end: u64 = 0,
     atom: PatternAtom = PatternAtom {},
     children: Vec<u64> = [],
     // The interval of captures owned by the unquantified term.
@@ -42,11 +46,19 @@ priv struct RegexTree {
     terms: Vec<Term> = [],
     // Capture zero is the entire match.
     names: Vec<str> = [""],
-    named_references: bool = false,
+    // Only captures reachable on the same alternative conflict. Keep
+    // earlier declarations linked for named backreferences across branches.
+    active: Vec<bool> = [false],
+    previous: Vec<u64> = [0],
+    captures: u64 = 0,
     term_limit: u64 = DEFAULT_REGEX_TERMS,
 }
 
 priv fn RegexTree.error(tree: RegexTree, message: str) -> Issue {
+    Issue { line: tree.cursor.line, message: "Regular expression: $message", syntax: true }
+}
+
+priv fn RegexTree.limit(tree: RegexTree, message: str) -> Issue {
     Issue { line: tree.cursor.line, message: "Regular expression: $message" }
 }
 
@@ -61,7 +73,7 @@ priv fn RegexTree.count(mut tree: RegexTree, text: str) -> u64 fails { Issue } {
     let n = 0u64
     while tree.cursor.at < text.len() && std.text.is_ascii_digit(text.byte(tree.cursor.at)) {
         n = n * 10 + (text.byte(tree.cursor.at) - '0').to_u64()
-        if n > 4096 { fail tree.error("repetition limit exceeded") }
+        if n > 4096 { fail tree.limit("repetition limit exceeded") }
         tree.cursor.at += 1
     }
     if start == tree.cursor.at { fail tree.error("expected a repetition count") }
@@ -87,7 +99,7 @@ priv fn RegexTree.quantify(mut tree: RegexTree, text: str, mut term: Term) fails
     let b = text.byte(tree.cursor.at)
     if !(b is '?' | '*' | '+' | '{') { return }
     if b == '{' && !tree.cursor.flags.unicode && !repetition_start(text, tree.cursor.at) { return }
-    if term.kind == RegexPart.Look || term.atom.op != 0 { fail tree.error("cannot quantify an assertion") }
+    if (term.kind == RegexPart.Look && (term.behind || tree.cursor.flags.unicode)) || term.atom.op != 0 { fail tree.error("cannot quantify an assertion") }
     tree.cursor.at += 1
     if b == '{' {
         term.min = tree.count(text)?
@@ -129,9 +141,11 @@ priv fn RegexTree.group_name(mut tree: RegexTree, text: str) -> str fails { Issu
     name
 }
 
-// Without /u, \k is an identity escape unless the pattern declares a
-// named group, possibly after the reference. Ignore classes and lookbehind.
-priv fn has_named_capture(text: str) -> bool {
+// Annex B decides whether a decimal escape is a reference using the
+// total number of captures, including those declared later in the pattern.
+priv fn legacy_captures(text: str) -> (u64, bool) {
+    let count = 0u64
+    let named = false
     let escaped = false
     let in_class = false
     for i in 0..text.len() {
@@ -140,10 +154,30 @@ priv fn has_named_capture(text: str) -> bool {
         if b == '\\' { escaped = true; continue }
         if b == '[' { in_class = true }
         if b == ']' { in_class = false }
-        if !in_class && b == '(' && text.matches_at(i, "(?<") &&
-            !text.matches_at(i + 3, "=") && !text.matches_at(i + 3, "!") { return true }
+        if in_class || b != '(' { continue }
+        if !text.matches_at(i + 1, "?") { count += 1 }
+        else if text.matches_at(i + 1, "?<") &&
+            !text.matches_at(i + 3, "=") && !text.matches_at(i + 3, "!") {
+            count += 1
+            named = true
+        }
     }
-    false
+    (count, named)
+}
+
+priv fn RegexTree.is_reference(tree: RegexTree, text: str) -> bool {
+    let i = tree.cursor.at + 1
+    if i == text.len() { return false }
+    if tree.cursor.named_references && text.matches_at(i, "k<") { return true }
+    if text.byte(i) < '1' || text.byte(i) > '9' { return false }
+    if tree.cursor.flags.unicode { return true }
+    let group = 0u64
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) {
+        group = group * 10 + (text.byte(i) - '0').to_u64()
+        if group > tree.captures { return false }
+        i += 1
+    }
+    true
 }
 
 priv fn RegexTree.reference(mut tree: RegexTree, text: str) -> Term fails { Issue } {
@@ -168,7 +202,7 @@ priv fn RegexTree.resolve(mut tree: RegexTree) fails { Issue } {
         if term.kind != RegexPart.Reference { continue }
         if !term.name.is_empty() {
             for i in 1..tree.names.len() {
-                if tree.names[i] == term.name { term.group = i; break }
+                if tree.names[i] == term.name { term.group = i }
             }
         }
         if term.group == 0 || term.group >= tree.names.len() {
@@ -177,7 +211,32 @@ priv fn RegexTree.resolve(mut tree: RegexTree) fails { Issue } {
     }
 }
 
+// Read the disjoint enable/disable lists, scoped to this group.
+priv fn RegexTree.modifiers(mut tree: RegexTree, text: str) fails { Issue } {
+    let start = tree.cursor.at
+    let enable = true
+    while tree.cursor.at < text.len() {
+        let c = text.byte(tree.cursor.at)
+        if c == ':' && tree.cursor.at > start && text[start..tree.cursor.at] != "-" {
+            tree.cursor.at += 1
+            return
+        }
+        if c >= 128 { break }
+        if text[start..tree.cursor.at].contains(text[tree.cursor.at..tree.cursor.at + 1]) { break }
+        match c {
+            '-' => enable = false,
+            'i' => tree.cursor.flags.ignore_case = enable,
+            's' => tree.cursor.flags.dot_all = enable,
+            'm' => tree.cursor.flags.multiline = enable,
+            _ => break,
+        }
+        tree.cursor.at += 1
+    }
+    fail tree.error("invalid group modifiers")
+}
+
 priv fn RegexTree.group(mut tree: RegexTree, text: str, depth: u64) -> Term fails { Issue } {
+    let outer = tree.cursor.flags
     let term = Term { kind: RegexPart.Capture, low: tree.names.len() }
     tree.cursor.at += 1
     let name = ""
@@ -195,19 +254,27 @@ priv fn RegexTree.group(mut tree: RegexTree, text: str, depth: u64) -> Term fail
                 term.negative = text.byte(tree.cursor.at) == '!'
                 tree.cursor.at += 1
             } else if angle { name = tree.group_name(text)? }
-            else { fail tree.error("unsupported group prefix") }
+            else { tree.modifiers(text)?; term.kind = .Sequence }
         }
     }
     if term.kind == RegexPart.Capture {
-        if tree.names.len() > MAX_CAPTURES { fail tree.error("capture limit exceeded") }
+        if tree.names.len() > MAX_CAPTURES { fail tree.limit("capture limit exceeded") }
+        let previous = 0u64
         if !name.is_empty() {
-            for prev in tree.names { if prev == name { fail tree.error("duplicate capture name") } }
+            for i in 1..tree.names.len() {
+                if tree.names[i] != name { continue }
+                if tree.active[i] { fail tree.error("duplicate capture name") }
+                previous = i
+            }
         }
+        tree.previous.push(previous)
+        tree.active.push(true)
         tree.names.push(name)
     }
     let inner = tree.expression(text, depth + 1)?
     if !text.matches_at(tree.cursor.at, ")") { fail tree.error("missing closing parenthesis") }
     tree.cursor.at += 1
+    tree.cursor.flags = outer
     term.children.push(inner)
     term.high = tree.names.len()
     term.nullable = term.kind == RegexPart.Look || tree.terms[inner].nullable
@@ -215,25 +282,29 @@ priv fn RegexTree.group(mut tree: RegexTree, text: str, depth: u64) -> Term fail
 }
 
 priv fn RegexTree.expression(mut tree: RegexTree, text: str, depth: u64) -> u64 fails { Issue } {
-    if depth > 48 { fail tree.error("nesting limit exceeded") }
+    if depth > 48 { fail tree.limit("nesting limit exceeded") }
+    let first = tree.names.len()
+    let branch = first
     let choices = Term { kind: RegexPart.Choice }
     while true {
         // Bound the syntax tree before lowering. A long character class
         // still costs one term, while a huge alternation stops early.
-        if tree.terms.len() >= tree.term_limit { fail tree.error("expansion limit exceeded") }
+        if tree.terms.len() >= tree.term_limit { fail tree.limit("expansion limit exceeded") }
         let seq = Term { kind: RegexPart.Sequence, nullable: true }
         while tree.cursor.at < text.len() {
-            if tree.terms.len() >= tree.term_limit { fail tree.error("expansion limit exceeded") }
+            if tree.terms.len() >= tree.term_limit { fail tree.limit("expansion limit exceeded") }
             let b = text.byte(tree.cursor.at)
             if b == '|' || b == ')' { break }
             let term = if b == '(' { tree.group(text, depth)? }
-            else if b == '\\' && tree.cursor.at + 1 < text.len() &&
-                ((text.byte(tree.cursor.at + 1) >= '1' && text.byte(tree.cursor.at + 1) <= '9') ||
-                    (tree.named_references && text.matches_at(tree.cursor.at + 1, "k<"))) { tree.reference(text)? }
+            else if b == '\\' && tree.is_reference(text) { tree.reference(text)? }
             else {
+                let word_start = tree.cursor.words.len()
                 let atom = tree.cursor.unit(text)?
-                Term { kind: RegexPart.Unit, atom, nullable: atom.op != 0 }
+                let word_end = tree.cursor.words.len()
+                let nullable = atom.op != 0 || (word_end > word_start && tree.cursor.words[word_start] == 0)
+                Term { kind: RegexPart.Unit, atom, nullable, word_start, word_end }
             }
+            term.flags = tree.cursor.flags
             tree.quantify(text, mut term)?
             if term.min > 0 && !term.nullable { seq.nullable = false }
             seq.children.push(tree.add(move term))
@@ -241,18 +312,26 @@ priv fn RegexTree.expression(mut tree: RegexTree, text: str, depth: u64) -> u64 
         if seq.nullable { choices.nullable = true }
         choices.children.push(tree.add(move seq))
         if !text.matches_at(tree.cursor.at, "|") { break }
+        // Sibling alternatives are mutually exclusive. Enclosing captures
+        // remain active, including the group containing this disjunction.
+        for i in branch..tree.names.len() { tree.active[i] = false }
+        branch = tree.names.len()
         tree.cursor.at += 1
     }
     if choices.children.len() == 1 { return choices.children[0] }
+    // A following term can run after any of these alternatives.
+    for i in first..branch { tree.active[i] = true }
     tree.add(move choices)
 }
 
 @derive(Copy, std.Eq)
-enum RegexOp { Accept, Unit, Fork, Mark, Clear, Progress, Look, Reference }
+enum RegexOp { Accept, Unit, Words, Fork, Mark, Clear, Progress, Look, Reference }
 
 @derive(Copy)
 struct RegexStep {
     op: RegexOp,
+    multiline: bool = false,
+    ignore_case: bool = false,
     behind: bool = false,
     negative: bool = false,
     next: u64 = 0,
@@ -262,14 +341,13 @@ struct RegexStep {
 }
 
 struct RegexCode {
+    words: Vec<u32> = [],
     ranges: Vec<u64> = [],
     steps: Vec<RegexStep> = [RegexStep { op: RegexOp.Accept }],
     start: u64 = 0,
     cells: u64,
     names: Vec<str> = [],
     branches: u64 = 0,
-    multiline: bool,
-    ignore_case: bool,
     references: bool = false,
     line: u64,
     work: u64 = 0,
@@ -297,10 +375,33 @@ priv fn RegexCode.once(mut code: RegexCode, tree: RegexTree, node: Term, next: u
     if code.work > code.work_limit { fail Issue { line: code.line, message: "Regular expression expansion limit exceeded" } }
     let at = next
     match node.kind {
-        .Unit => at = code.emit(RegexStep { op: .Unit, atom: node.atom, next })?,
+        .Unit => {
+            at = code.emit(RegexStep { op: .Unit, atom: node.atom, multiline: node.flags.multiline, ignore_case: node.flags.ignore_case, next })?
+            // Fork in increasing order so longer strings take priority.
+            // Backtracking can still choose a shorter string or the empty one.
+            let i = node.word_start
+            if i < node.word_end && tree.cursor.words[i] == 0 {
+                at = code.fork(at, next)?
+                i += 2
+            }
+            while i < node.word_end {
+                let first = i
+                i = tree.cursor.words[first + 1].to_u64()
+                let branch = code.emit(RegexStep { op: .Words, a: first, b: i, ignore_case: node.flags.ignore_case, next })?
+                at = code.fork(branch, at)?
+            }
+        },
         .Reference => {
             code.references = true
-            at = code.emit(RegexStep { op: .Reference, a: 2 * node.group, next })?
+            // At most one declaration participated. Unmatched references
+            // consume nothing, so ordinary reference steps preserve both
+            // backtracking and the instruction budget.
+            let group = node.group
+            while group != 0 {
+                at = code.emit(RegexStep { op: .Reference, a: 2 * group, ignore_case: node.flags.ignore_case, next: at })?
+                if node.name.is_empty() { break }
+                group = tree.previous[group]
+            }
         },
         .Sequence => {
             for i in 0..node.children.len() {
@@ -358,9 +459,10 @@ priv fn RegexCode.lower(mut code: RegexCode, tree: RegexTree, id: u64, next: u64
 
 fn compile_pattern(text: str, line: u64, flags: RegexFlags, large: bool = false) -> RegexCode fails { Issue } {
     if text.len() > MAX_PATTERN_BYTES { fail Issue { line, message: "Regular expression too long" } }
+    let (captures, named) = if !flags.unicode && text.contains("\\") { legacy_captures(text) } else { (0u64, false) }
     let tree = RegexTree {
-        cursor: PatternCursor { line, flags },
-        named_references: flags.unicode || (text.contains("\\k<") && has_named_capture(text)),
+        cursor: PatternCursor { line, flags, named_references: flags.unicode || named },
+        captures,
         term_limit: if large { LARGE_REGEX_TERMS } else { DEFAULT_REGEX_TERMS },
     }
     let root = tree.expression(text, 0)?
@@ -369,12 +471,11 @@ fn compile_pattern(text: str, line: u64, flags: RegexFlags, large: bool = false)
     let code = RegexCode {
         cells: 2 * tree.names.len(),
         line,
-        multiline: flags.multiline,
-        ignore_case: flags.ignore_case,
         step_limit: if large { LARGE_REGEX_STEPS } else { DEFAULT_REGEX_STEPS },
         work_limit: if large { LARGE_REGEX_WORK } else { DEFAULT_REGEX_WORK },
     }
     code.start = code.lower(tree, root, 0, false)?
+    code.words = std.mem.take(mut tree.cursor.words)
     code.ranges = std.mem.take(mut tree.cursor.ranges)
     code.work += tree.cursor.range_work
     code.names = std.mem.take(mut tree.names)

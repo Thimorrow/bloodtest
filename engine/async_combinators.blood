@@ -1,100 +1,167 @@
 namespace bloodjs
 
-// Each element gets a reaction even when already settled. Subscription order
-// determines the winner of a race, while the result array uses input order.
-fn Machine.combine_promises(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let source = if args.is_empty() { Value {} } else { args[0].clone() }
-    if source.kind == Kind.Proxy {
-        source = try { vm.sync_iterator(p, source, line)? ?? source.clone() } catch {
-            Issue { thrown: true, value, message, .. } => return vm.bun_promise(value ?? string(message), true, line)?,
-            _ => ?,
+// NewPromiseCapability precedes GetPromiseResolve and input traversal.
+// Only failure to create the capability escapes the static method directly.
+fn Machine.combine_promises(mut vm: Machine, p: Program, receiver: Value, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(158) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 2
+    defer { vm.depth -= 2 }
+    let cap = vm.new_capability(p, receiver, line)?
+    try {
+        let resolve = vm.read_member(p, receiver, "resolve", line)?
+        if !resolve.host_callable() { fail vm.node_error(line, "", "Promise resolve is not callable")? }
+        let source = offline_arg(args, 0)
+        let name = match method {
+            "Promise.allKeyed" => "Promise.all",
+            "Promise.allSettledKeyed" => "Promise.allSettled",
+            _ => method,
         }
-    }
-    if !(source.kind is .Array | .Set | .Map | .Params | .Headers | .Bytes | .Float32 | .Uint32 | .String | .Iterator) ||
-        ((source.kind is .Set | .Map) && !source.text.is_empty()) {
-        let error = vm.node_error(line, "", "Promise input is not iterable")?
-        return vm.bun_promise(error.value ?? string(error.message), true, line)?
-    }
-    let output = vm.bun_pending(line)?
-    let reaction = match name {
-        "Promise.all" => "promise.all",
-        "Promise.allSettled" => "promise.allSettled",
-        "Promise.any" => "promise.any",
-        "Promise.race" => "promise.race",
-        _ => fail Issue { line, message: "Invalid Promise combinator" },
-    }
-    let race = name == "Promise.race"
-    let results = if race { Value {} } else { vm.record(Kind.Array, Record {}, line)? }
-    let cursor = 0u64
-    let size = 0u64
-    while true {
-        let next = try { vm.iterator_item(p, source, mut cursor, line)? } catch {
-            Issue { thrown: true, value, message, .. } => {
-                vm.bun_settle(p, output.index, value ?? string(message), true, line)?
-                return output
-            },
-            _ => ?,
+        let keyed = name != method
+        let race = name == "Promise.race"
+        let results = if race { Value {} } else if keyed { vm.dictionary(Record {}, line)? } else { vm.record(Kind.Array, Record {}, line)? }
+        // The extra count belongs to the traversal. Even synchronous then
+        // callbacks cannot complete the result before traversal finishes.
+        let state = vm.record(Kind.Object, Record { items: [
+            results.clone(), number(1.0), cap.resolve.clone(), cap.reject.clone(), string(name)
+        ] }, line)?
+        if keyed {
+            if !source.object_like() { fail vm.node_error(line, "", "Expected an object")? }
+            let keys = if source.kind == Kind.Proxy { vm.proxy_keys(p, source, line)? } else {
+                let list = vm.descriptor_api(p, "Reflect.ownKeys", [source.clone()], line)?
+                std.mem.take(mut vm.heap[list.index].items)
+            }
+            // Snapshot keys once, but check each descriptor after earlier getters and then calls.
+            for key in keys {
+                vm.tick(line)?
+                let field = key.property_key(line)?
+                if source.kind == Kind.Proxy {
+                    let .Some(prop) = vm.proxy_descriptor(p, source, field, line)? else { continue }
+                    if !prop.enumerable { continue }
+                } else if !vm.object_property_enumerable(source, [key.clone()], line)?.truth() { continue }
+                let item = vm.read_member(p, source, field, line)?
+                // Reserve the property in input order before a synchronous then can settle it.
+                let size = vm.heap[results.index].properties.len()
+                vm.charge(96 + field.len(), line)?
+                vm.heap[results.index].append_field(field, Value {})
+                vm.heap[state.index].items[1].number += 1.0
+                vm.combine_then(p, receiver, resolve, state, name, size, move item, line)?
+            }
+        } else {
+            let iter = vm.open_iterable(p, source, line)? ?? fail vm.node_error(line, "", "Value is not iterable")?
+            let size = 0u64
+            while vm.step_iterable(p, mut iter, line)? is .Some(item) {
+                if !race {
+                    vm.charge(72, line)?
+                    vm.heap[results.index].items.push(Value {})
+                    vm.heap[state.index].items[1].number += 1.0
+                }
+                try {
+                    vm.combine_then(p, receiver, resolve, state, name, size, move item, line)?
+                } catch {
+                    e => {
+                        if e.thrown { vm.close_iterable_after_throw(p, iter, line)? }
+                        fail e
+                    },
+                }
+                size += 1
+            }
         }
-        let .Some(item) = next else { break }
-        let input = vm.bun_promise(item, false, line)?
-        let job = Value { kind: Kind.Builtin, text: reaction.clone(), scope: input.index, index: output.index, number: size.to_f64() }
-        vm.bun_subscribe(p, input.index, move job, line)?
-        if !race {
-            vm.charge(72, line)?
-            vm.heap[results.index].items.push(Value {})
-        }
-        size += 1
+        if !race { vm.combine_count_down(p, state.index, line)? }
+    } catch {
+        Issue { thrown: true, value, message, .. } => {
+            let _ = vm.call(p, cap.reject, [value ?? string(message)], line)?
+        },
+        _ => ?,
     }
-    if !race {
-        if size == 0 {
-            let empty = name == "Promise.any"
-            if empty { results = vm.aggregate_error(results, "All promises were rejected", line)? }
-            vm.bun_settle(p, output.index, results, empty, line)?
-        }
-        else {
-            vm.charge(144, line)?
-            vm.heap[output.index].keys = [results, number(size.to_f64())]
-        }
-    }
-    output
+    cap.promise
 }
 
-fn Machine.combine_reaction(mut vm: Machine, p: Program, job: Value, line: u64) fails { Issue } {
-    let index = job.index
-    if vm.heap[index].items[0].kind != Kind.Pending { return }
+priv fn Machine.combine_then(mut vm: Machine, p: Program, receiver: Value, resolve: Value, state: Value, name: str, size: u64, move item: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let input = vm.call(p, resolve, [item], line, false, receiver)?
+    let then_fn = vm.read_member(p, input, "then", line)?
+    if !then_fn.host_callable() { fail vm.node_error(line, "", "Promise then is not callable")? }
+    if receiver.promise_base() && input.kind == Kind.BunPromise && !vm.observable_promise(input) && then_fn.same(builtin("Promise.method.then"), true) {
+        let reaction = match name {
+            "Promise.all" => "promise.all",
+            "Promise.allSettled" => "promise.allSettled",
+            "Promise.any" => "promise.any",
+            _ => "promise.race",
+        }
+        let job = Value { kind: Kind.Builtin, text: reaction, index: state.index, scope: input.index, number: size.to_f64() }
+        vm.bun_subscribe(p, input.index, move job, line)?
+    } else {
+        let ok = vm.heap[state.index].items[2].clone()
+        let bad = vm.heap[state.index].items[3].clone()
+        if name != "Promise.race" {
+            let guard = vm.record(Kind.Object, Record { items: [boolean(false)] }, line)?
+            if name != "Promise.any" {
+                ok = Value { kind: Kind.Builtin, text: "promise.elementFulfilled", index: state.index, scope: guard.index, number: size.to_f64() }
+            }
+            if name != "Promise.all" {
+                bad = Value { kind: Kind.Builtin, text: "promise.elementRejected", index: state.index, scope: guard.index, number: size.to_f64() }
+            }
+        }
+        let _ = vm.call(p, then_fn, [ok, bad], line, false, input)?
+    }
+}
+
+fn Machine.combine_count_down(mut vm: Machine, p: Program, index: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.heap[index].items[1].number -= 1.0
+    if vm.heap[index].items[1].number != 0.0 { return }
+    let result = vm.heap[index].items[0].clone()
+    let failed = vm.heap[index].items[4].text == "Promise.any"
+    if failed { result = vm.aggregate_error(result, "All promises were rejected", line)? }
+    let finish = vm.heap[index].items[if failed { 3u64 } else { 2u64 }].clone()
+    let _ = vm.call(p, finish, [result], line)?
+}
+
+fn Machine.combine_element(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[target.scope].items[0].truth() { return Value {} }
+    vm.heap[target.scope].items[0] = boolean(true)
+    vm.combine_value(p, target, offline_arg(args, 0), target.text == "promise.elementRejected", line)?
+    Value {}
+}
+
+fn Machine.combine_reaction(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let rejected = vm.heap[job.scope].items[2].truth()
     let value = vm.heap[job.scope].items[0].clone()
-    if job.text == "promise.race" || (job.text == "promise.all" && rejected) || (job.text == "promise.any" && !rejected) {
-        vm.heap[index].keys.clear()
-        return vm.bun_settle(p, index, value, rejected, line)?
+    vm.combine_value(p, job, value, rejected, line)?
+}
+
+fn Machine.combine_value(mut vm: Machine, p: Program, job: Value, input: Value, rejected: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let index = job.index
+    let name = vm.heap[index].items[4].text.clone()
+    if name == "Promise.race" || (name == "Promise.all" && rejected) || (name == "Promise.any" && !rejected) {
+        let finish = vm.heap[index].items[if rejected { 3u64 } else { 2u64 }].clone()
+        let _ = vm.call(p, finish, [input.clone()], line)?
+        return
     }
-    if job.text == "promise.allSettled" {
-        let item = Record {}
+    let value = input.clone()
+    if name == "Promise.allSettled" {
+        let item = Record { ordinary: true }
         item.append_field("status", string(if rejected { "rejected" } else { "fulfilled" }))
         item.append_field(if rejected { "reason" } else { "value" }, value.clone())
         value = vm.record(Kind.Object, move item, line)?
     }
-    let array = vm.heap[index].keys[0].clone()
-    vm.heap[array.index].items[job.number.to_u64()] = value
-    vm.heap[index].keys[1].number -= 1.0
-    if vm.heap[index].keys[1].number == 0.0 {
-        vm.heap[index].keys.clear()
-        let failed = job.text == "promise.any"
-        if failed { array = vm.aggregate_error(array, "All promises were rejected", line)? }
-        vm.bun_settle(p, index, array, failed, line)?
+    let result = vm.heap[index].items[0].clone()
+    if result.kind == Kind.Object {
+        vm.heap[result.index].properties[job.number.to_u64()].value = value
+    } else {
+        vm.heap[result.index].items[job.number.to_u64()] = value
     }
+    vm.combine_count_down(p, index, line)?
 }
 
-fn Machine.aggregate_error(mut vm: Machine, errors: Value, message: str, line: u64) -> Value fails { Issue } {
+fn Machine.aggregate_error(mut vm: Machine, errors: Value, message: str, line: u64, cause: Option<Value> = .None) -> Value fails { Issue } {
     let details = Record {}
+    if cause is .Some(item) { details.properties.push(Property { name: "cause", value: item.clone(), enumerable: false }) }
     details.properties.push(Property { name: "errors", value: errors.clone(), enumerable: false })
     let info = vm.record(Kind.Object, move details, line)?
     vm.identity += 1
     Value { kind: Kind.Error, error_type: ErrorKind.Aggregate, index: vm.identity, scope: info.index + 1, text: message.clone(), message_omitted: message.is_empty() }
 }
 
-fn Machine.new_aggregate_error(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let input = offline_arg(args, 0)
+fn Machine.aggregate_items(mut vm: Machine, p: Program, input: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let source = vm.sync_iterator(p, input, line)? ?? input.clone()
     if !(source.kind is .Array | .Set | .Map | .String | .Iterator) { fail vm.node_error(line, "", "AggregateError errors are not iterable")? }
     let errors = vm.record(Kind.Array, Record {}, line)?
@@ -103,13 +170,5 @@ fn Machine.new_aggregate_error(mut vm: Machine, p: Program, args: Vec<Value>, li
         vm.charge(72 + item.text.len(), line)?
         vm.heap[errors.index].items.push(item)
     }
-    let message = offline_arg(args, 1)
-    if !message.primitive() { fail Issue { line, message: "Expected primitive error message" } }
-    let error = vm.aggregate_error(errors, if message.kind == Kind.Undefined { "" } else { message.display() }, line)?
-    let options = offline_arg(args, 2)
-    if options.kind == Kind.Object && vm.lookup_property(options.index, "cause", line)? is .Some(at) {
-        vm.define_error_cause(error, vm.heap[at.0].properties[at.1].read_value(), line)?
-    }
-    vm.capture_error_stack(error, line)?
-    error
+    errors
 }

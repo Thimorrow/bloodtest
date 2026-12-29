@@ -94,8 +94,21 @@ class Backreferences(unittest.TestCase):
                 self.assertEqual(self.cli("bloodjs", "--check", self.entry, status=1).stdout, "")
                 code = f'new RegExp({json.dumps(pattern)}, "u")'
                 self.assertIn("regular expression", self.cli("bloodjs", "-p", code, status=1).stderr.lower())
-        for expr in (r"/(a)\2/", r"/(a)\01/u", r"/(a)[\1]/"):
+        for expr in (r"/(?<x>a)\k/", r"/(a)\01/u", r"/(?<x>a)[\k]/"):
             self.assertIn("regular expression", self.cli("bloodjs", "-p", expr, status=1).stderr.lower())
+
+    def test_legacy_decimal_fallback_and_forward_references(self):
+        self.compare(r"""
+            return [
+                hit(/^(a)\2$/, "a\x02"), hit(/^(a)[\1]$/, "a\x01"),
+                hit(/^\2(a)(b)$/, "ab"), hit(/^\1(?<x>a)$/, "a"),
+                hit(/^\1(?:a)(?=b)b[(]\($/, "\x01ab(("),
+                hit(/^(a)\10$/, "a\b"), hit(/^(a)\18+$/, "a\x01888"),
+                hit(/^\377\400\777$/, "\xff 0?7"), hit(/^[\1-\7\8\9]+$/, "\x0189"),
+                hit(new RegExp("^(a)\\9999999999999999999999$"), "a" + "9".repeat(22)),
+                hit(/^\k\a\é\x4\u12$/, "kaéx4u12"), hit(/^\u{2}$/, "uu"),
+            ];
+        """)
 
     def test_leading_zero_is_octal_without_unicode_flag(self):
         self.compare(r"""

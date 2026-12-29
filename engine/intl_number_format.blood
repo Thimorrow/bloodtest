@@ -1,158 +1,197 @@
 namespace bloodjs
 
-priv fn IntlNumber.increment(fmt: IntlNumber, digits: str, cut: u64, negative: bool) -> bool {
-    let first = digits.byte(cut)
-    let rest = for i in cut + 1..digits.len() { if digits.byte(i) != '0' { break true } } else { false }
-    if first == '0' && !rest { return false }
-    match fmt.rounding {
-        "ceil" => return !negative, "floor" => return negative,
-        "expand" => return true, "trunc" => return false,
-        _ => {},
-    }
-    if first != '5' || rest { return first >= '5' }
-    match fmt.rounding {
-        "halfEven" => (digits.byte(cut - 1) - '0') % 2 == 1,
-        "halfFloor" => negative, "halfCeil" => !negative, "halfTrunc" => false,
-        _ => true,
-    }
-}
-
-// Shift the decimal point on the shortest JS representation. Multiplying a
-// double first would round ties such as 1.005 and could overflow for percent.
-priv fn IntlNumber.rounded(fmt: IntlNumber, raw: str, negative: bool, line: u64) -> (str, str, bool, bool) fails { Issue } {
-    let end = raw.find("e") ?? raw.find("E") ?? raw.len()
-    let exponent = 0i64
-    if end < raw.len() {
-        let start = if raw.matches_at(end + 1, "+") { end + 2 } else { end + 1 }
-        exponent = std.num.parse_i64(raw[start..raw.len()]) ?? fail Issue { line, message: "Unsupported Intl.NumberFormat exponent" }
-        if exponent < -400 || exponent > 400 { fail Issue { line, message: "Intl.NumberFormat exponent limit exceeded" } }
-    }
-    let base = raw[0..end].clone()
-    let point = (base.find(".") ?? base.len()).to_i64() + exponent
-    if fmt.style == "percent" { point += 2 }
-    let digits = base.replace(".", "")
-    if point <= 0 {
-        let zeros = std.text.repeat("0", (1 - point).to_u64())
-        digits = "$zeros$digits"
-        point = 1
-    }
-    let split = point.to_u64()
-    if digits.len() < split { digits.push(std.text.repeat("0", split - digits.len())) }
-    let cut = split + fmt.maximum
-    if digits.len() > cut {
-        if fmt.increment(digits, cut, negative) {
-            let i = cut
-            while i > 0 && digits.byte(i - 1) == '9' { i -= 1 }
-            let prefix = ""
-            if i == 0 { prefix = "1"; split += 1 }
-            else {
-                prefix = digits[0..i - 1].clone()
-                prefix.push_char(std.text.Char(digits.byte(i - 1).to_u32() + 1))
-            }
-            prefix.push(std.text.repeat("0", cut - i))
-            digits = prefix
-        } else { digits = digits[0..cut].clone() }
-    }
-    let start = 0u64
-    while start + 1 < split && digits.byte(start) == '0' { start += 1 }
-    let last = digits.len()
-    while last > split && digits.byte(last - 1) == '0' { last -= 1 }
-    let fraction = digits[split..last].clone()
-    if fraction.len() < fmt.minimum && !(fraction.is_empty() && fmt.trailing == "stripIfInteger") {
-        fraction.push(std.text.repeat("0", fmt.minimum - fraction.len()))
-    }
-    let integer = digits[start..split].clone()
-    let zero = integer == "0" && last == split
-    let one = integer == "1" && fraction.is_empty()
-    if integer.len() < fmt.integer {
-        let zeros = std.text.repeat("0", fmt.integer - integer.len())
-        integer = "$zeros$integer"
-    }
-    (integer, fraction, zero, one)
-}
-
 // Emit the same sequence to either a string or the JS parts array.
-priv struct NumberOutput { split: bool, text: str = "", parts: Record = Record {} }
+struct NumberOutput { split: bool, source: str = "", unit: str = "", text: str = "", parts: Record = Record {} }
 
-priv fn NumberOutput.add(mut out: NumberOutput, kind: str, text: str, mut vm: Machine, line: u64) fails { Issue } {
+fn NumberOutput.add(mut out: NumberOutput, kind: str, text: str, mut vm: Machine, line: u64) fails { Issue } {
     vm.spend_steps(text.len() + 1, line)?
     vm.charge(text.len(), line)?
     if !out.split { out.text.push(text); return }
     let item = Record {}
     item.append_field("type", string(kind))
     item.append_field("value", string(text))
+    if !out.source.is_empty() { item.append_field("source", string(out.source)) }
+    if !out.unit.is_empty() && kind != "literal" { item.append_field("unit", string(out.unit)) }
     out.parts.items.push(vm.record(Kind.Object, move item, line)?)
 }
 
-fn Machine.format_number(mut vm: Machine, fmt: IntlNumber, value: Value, parts: bool, line: u64) -> Value fails { Issue } {
+// Keep decimal strings and BigInts exact through rounding in both Intl APIs.
+fn Machine.intl_numeric_input(mut vm: Machine, value: Value, line: u64) -> (f64, bool, str) fails { Issue } {
     if value.text.len() > 512 { fail Issue { line, message: "Intl.NumberFormat input limit exceeded" } }
     let big = value.kind == Kind.BigInt
     let x = if big { 0.0 } else { vm.array_number(value, line)? }
     let negative = if big { value.text.starts_with("-") } else { !x.is_nan() && std.f64.copysign(1.0, x) < 0.0 }
+    if !x.is_finite() { return (x, negative, "") }
+    let input = trim_number_input(value.text)
+    if !input.is_ascii() { fail Issue { line, message: "Unsupported Intl.NumberFormat input" } }
+    let exact = big || (value.kind == Kind.String && !input.is_empty() &&
+        !(input.len() > 1 && input.byte(0) == '0' && (input.byte(1) is 'x' | 'X' | 'b' | 'B' | 'o' | 'O')))
+    let raw = if exact {
+        let start = if input.starts_with("+") || input.starts_with("-") { 1u64 } else { 0u64 }
+        input[start..input.len()].clone()
+    } else { number_text(x.abs()) }
+    (x, negative, raw)
+}
+
+fn Machine.format_number(mut vm: Machine, fmt: IntlNumber, value: Value, parts: bool, line: u64) -> Value fails { Issue } {
+    let (x, negative, raw) = vm.intl_numeric_input(value, line)?
     let integer = ""
     let fraction = ""
     let zero = x.is_nan()
     let one = false
+    let scale = 0i64
     if x.is_finite() {
-        // Use the same JS whitespace rules as array_number before slicing digits.
-        let input = trim_number_input(value.text)
-        if !input.is_ascii() { fail Issue { line, message: "Unsupported Intl.NumberFormat input" } }
-        // Decimal strings and BigInts retain their original digits.
-        let exact = big || (value.kind == Kind.String && !input.is_empty() &&
-            !(input.len() > 1 && input.byte(0) == '0' && (input.byte(1) is 'x' | 'X' | 'b' | 'B' | 'o' | 'O')))
-        let raw = if exact {
-            let start = if input.starts_with("+") || input.starts_with("-") { 1u64 } else { 0u64 }
-            input[start..input.len()].clone()
-        } else { number_text(x.abs()) }
         vm.spend_steps(raw.len() + fmt.minimum + fmt.integer, line)?
-        let result = fmt.rounded(raw, negative, line)?
+        let result = fmt.scaled_number(raw, negative, line)?
         integer = result.0
         fraction = result.1
         zero = result.2
         one = result.3
+        scale = result.4
     }
     let out = NumberOutput { split: parts }
-    let de = fmt.locale == "de-DE"
+    let lang = fmt.locale.split("-")[0]
+    let suffix = (lang is "de" | "fr" | "ru" | "pl" | "es" | "it" | "ar" | "bn") || fmt.locale.starts_with("pt-PT") || fmt.system == "arab"
     let money = fmt.style == "currency"
     let named = money && fmt.display == "name"
     let currency = if money { fmt.currency_label(one) } else { "" }
     let minus = negative && fmt.sign != "never" && !(zero && (fmt.sign is "exceptZero" | "negative"))
-    let accounting = minus && money && !de && !named && fmt.currency_sign == "accounting"
+    let accounting = minus && money && !(lang is "de" | "es" | "it" | "hi") && !named && fmt.currency_sign == "accounting"
+    let plus = !negative && (fmt.sign == "always" || (fmt.sign == "exceptZero" && !zero))
+    let (prefix, space, label) = if fmt.style == "unit" { fmt.measure(integer, fraction, one, line)? } else { ("", "", "") }
+    if !prefix.is_empty() {
+        out.add("unit", prefix, mut vm, line)?
+        out.add("literal", " ", mut vm, line)?
+    }
+    let bidi_money = money && !named && lang == "ar" && !accounting
+    if bidi_money && fmt.system == "latn" {
+        out.add("literal", if minus || plus { "\u{200f}\u{200e}" } else { "\u{200f}" }, mut vm, line)?
+    }
     if accounting { out.add("literal", "(", mut vm, line)? }
-    else if minus { out.add("minusSign", "-", mut vm, line)? }
-    else if fmt.sign == "always" || (fmt.sign == "exceptZero" && !zero) { out.add("plusSign", "+", mut vm, line)? }
-    if money && !de && !named {
+    else if minus || plus {
+        if fmt.system == "arab" && !fmt.locale.starts_with("zh-TW") { out.add("literal", "\u{61c}", mut vm, line)? }
+        if fmt.system == "arabext" || (lang == "ar" && fmt.system != "arab" && !bidi_money) { out.add("literal", "\u{200e}", mut vm, line)? }
+        if minus { out.add("minusSign", "-", mut vm, line)? }
+        else { out.add("plusSign", "+", mut vm, line)? }
+        if fmt.system == "arabext" { out.add("literal", "\u{200e}", mut vm, line)? }
+    }
+    if bidi_money && fmt.system == "arab" { out.add("literal", "\u{200f}", mut vm, line)? }
+    if money && !suffix && !named {
         out.add("currency", currency, mut vm, line)?
         if x.is_finite() && ((currency.is_ascii() && !currency.ends_with("$$")) || currency == "zł") {
             out.add("literal", "\u{a0}", mut vm, line)?
         }
     }
-    if x.is_nan() { out.add("nan", "NaN", mut vm, line)? }
+    if x.is_nan() {
+        let nan = if fmt.locale.starts_with("zh-TW") { "非數值" } else if lang == "ar" { "ليس رقمًا" } else if lang == "ru" { "не число" } else { "NaN" }
+        out.add("nan", nan, mut vm, line)?
+    }
     else if x.is_infinite() { out.add("infinity", "∞", mut vm, line)? }
     else {
-        let grouped = !fmt.grouping.is_empty() && (fmt.grouping != "min2" || integer.len() >= 5)
-        let at = 0u64
-        let end = if grouped { (integer.len() - 1) % 3 + 1 } else { integer.len() }
-        while at < integer.len() {
-            if at > 0 { out.add("group", if de { "." } else { "," }, mut vm, line)? }
-            out.add("integer", integer[at..end], mut vm, line)?
-            at = end
-            end += 3
-        }
-        if !fraction.is_empty() {
-            out.add("decimal", if de { "," } else { "." }, mut vm, line)?
-            out.add("fraction", fraction, mut vm, line)?
-        }
+        let min_two = fmt.grouping == "min2" || (((lang is "es" | "pl" | "it") || fmt.locale.starts_with("pt-PT")) && fmt.grouping == "auto")
+        let grouped = !fmt.grouping.is_empty() && (!min_two || integer.len() >= 5)
+        out.decimal(integer, fraction, fmt, grouped, mut vm, line)?
+        out.notation(fmt, scale, one, mut vm, line)?
     }
-    if money && (de || named) {
+    if money && (suffix || named) {
         out.add("literal", if named { " " } else { "\u{a0}" }, mut vm, line)?
         out.add("currency", currency, mut vm, line)?
     }
     if fmt.style == "percent" {
-        if de { out.add("literal", "\u{a0}", mut vm, line)? }
-        out.add("percentSign", "%", mut vm, line)?
+        let arabic = fmt.system is "arab" | "arabext"
+        if !arabic && (lang is "de" | "fr" | "es" | "ru") { out.add("literal", "\u{a0}", mut vm, line)? }
+        if !arabic && lang == "ar" { out.add("literal", "\u{200e}", mut vm, line)? }
+        out.add("percentSign", if arabic { "٪" } else { "%" }, mut vm, line)?
+        if fmt.system == "arab" { out.add("literal", "\u{61c}", mut vm, line)? }
+        else if !arabic && lang == "ar" { out.add("literal", "\u{200e}", mut vm, line)? }
+    }
+    if fmt.style == "unit" {
+        if !space.is_empty() { out.add("literal", space, mut vm, line)? }
+        out.add("unit", label, mut vm, line)?
     }
     if accounting { out.add("literal", ")", mut vm, line)? }
     if parts { return vm.record(Kind.Array, move out.parts, line)? }
     Value { kind: Kind.String, text: out.text }
+}
+
+priv fn decimal_digits(raw: str, system: str) -> str {
+    if system == "latn" { return raw.clone() }
+    let zero = duration_zero(system)
+    let out = ""
+    for i in 0..raw.len() {
+        let digit = raw.byte(i) - '0'
+        if system == "hanidec" {
+            let symbols = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+            out.push(symbols[digit.to_u64()])
+        } else { out.push_char(std.text.Char(zero + digit.to_u32())) }
+    }
+    out
+}
+
+fn NumberOutput.decimal(mut out: NumberOutput, integer: str, fraction: str, fmt: IntlNumber, grouped: bool, mut vm: Machine, line: u64) fails { Issue } {
+    let lang = fmt.locale.split("-")[0]
+    let system = fmt.system
+    let arabic = system is "arab" | "arabext"
+    let group = if arabic { "٬" } else if fmt.locale.starts_with("pt-PT") { "\u{a0}" } else { match lang { "pl" | "ru" => "\u{a0}", "fr" => "\u{202f}", "de" | "es" | "it" | "pt" => ".", _ => "," } }
+    let decimal = if arabic { "٫" } else if lang is "de" | "fr" | "es" | "pl" | "ru" | "it" | "pt" { "," } else { "." }
+    let at = 0u64
+    let indian = lang == "hi" || (lang == "bn" && fmt.style != "percent") ||
+        (fmt.locale.starts_with("en-IN") && !(fmt.style == "currency" && fmt.currency_sign == "accounting"))
+    let width = if indian { 2u64 } else { 3u64 }
+    let end = if !grouped || integer.len() <= 3 { integer.len() } else { (integer.len() - 4) % width + 1 }
+    while at < integer.len() {
+        if at > 0 { out.add("group", group, mut vm, line)? }
+        out.add("integer", decimal_digits(integer[at..end].clone(), system), mut vm, line)?
+        at = end
+        end += if integer.len() - at == 3 { 3u64 } else { width }
+    }
+    if !fraction.is_empty() {
+        out.add("decimal", decimal, mut vm, line)?
+        out.add("fraction", decimal_digits(fraction, system), mut vm, line)?
+    }
+}
+
+priv fn NumberOutput.notation(mut out: NumberOutput, fmt: IntlNumber, scale: i64, one: bool, mut vm: Machine, line: u64) fails { Issue } {
+    if fmt.notation is "scientific" | "engineering" {
+        out.add("exponentSeparator", "E", mut vm, line)?
+        if scale < 0 { out.add("exponentMinusSign", "-", mut vm, line)? }
+        let magnitude = if scale < 0 { -scale } else { scale }
+        out.add("exponentInteger", decimal_digits("$magnitude", fmt.system), mut vm, line)?
+    } else if scale > 0 {
+        let lang = fmt.locale.split("-")[0]
+        let long = fmt.compact == "long" && fmt.style != "currency"
+        let space = ""
+        let label = ""
+        if fmt.locale.starts_with("en-IN") && !long {
+            label = match scale { 3 => "K", 5 => "L", 7 => "Cr", 10 => "KCr", _ => "LCr" }
+        } else if lang is "ja" | "ko" | "zh" {
+            let units = if lang == "ko" { ["천", "만", "억", "조", "경"] }
+                else if fmt.locale.starts_with("zh-TW") { ["", "萬", "億", "兆", "京"] }
+                else if lang == "zh" { ["", "万", "亿", "万亿", "亿亿"] }
+                else { ["", "万", "億", "兆", "京"] }
+            label = units[scale.to_u64() / 4].clone()
+        } else {
+            let units = ["", "K", "M", "B", "T"]
+            if lang == "fr" {
+                space = "\u{a0}"
+                units = ["", "k", "M", "Md", "Bn"]
+                if long {
+                    space = " "
+                    units = if one { ["", "mille", "million", "milliard", "billion"] }
+                        else { ["", "mille", "millions", "milliards", "billions"] }
+                }
+            } else if lang == "de" {
+                space = "\u{a0}"
+                units = ["", "", "Mio.", "Mrd.", "Bio."]
+                if long {
+                    space = " "
+                    units = if one { ["", "Tausend", "Million", "Milliarde", "Billion"] }
+                        else { ["", "Tausend", "Millionen", "Milliarden", "Billionen"] }
+                }
+            } else if long { space = " "; units = ["", "thousand", "million", "billion", "trillion"] }
+            label = units[scale.to_u64() / 3].clone()
+        }
+        if !space.is_empty() { out.add("literal", space, mut vm, line)? }
+        out.add("compact", label, mut vm, line)?
+    }
 }
