@@ -156,6 +156,50 @@ class SliceSpecies(unittest.TestCase):
             console.log(c instanceof Result, c.size, c[0]);
         """, "true 1 2 false 4\ntrue 1 5\n")
 
+    def test_holes_copy_inherited_indices_as_own_values(self):
+        self.compare("""
+            const a = [0, , , , , 5];
+            let reads = 0;
+            Object.defineProperty(Object.prototype, "1", {
+                configurable: true, get() {
+                    reads++;
+                    if (this !== a) throw new Error("wrong receiver");
+                    Object.prototype[2] = undefined;
+                    return 11;
+                }
+            });
+            Object.prototype[3] = 13;
+            Array.prototype[3] = 23;
+            Object.prototype[5] = 15;
+            const b = a.slice(1);
+            delete Object.prototype[1];
+            delete Object.prototype[2];
+            delete Object.prototype[3];
+            delete Array.prototype[3];
+            delete Object.prototype[5];
+            console.log(reads, b.length, b[0], Object.hasOwn(b, 1), b[1],
+                        b[2], Object.hasOwn(b, 3), b[4]);
+        """, "1 5 11 true undefined 23 false 5\n")
+
+    def test_inherited_index_without_array_prototype_indices(self):
+        self.compare("""
+            const a = [1, , 3];
+            Object.prototype[1] = 42;
+            const b = a.slice();
+            const c = Array.prototype.slice.call(Object.create(null, {length: {value: 2}}));
+            delete Object.prototype[1];
+            console.log(b[1], Object.hasOwn(b, 1), Object.hasOwn(c, 1));
+        """, "42 true false\n")
+
+    def test_subclass_inherits_present_undefined(self):
+        self.compare("""
+            class Sub extends Array { static get [Symbol.species]() { return Array; } }
+            Array.prototype[1] = undefined;
+            const b = new Sub(2).slice();
+            delete Array.prototype[1];
+            console.log(Object.hasOwn(b, 0), Object.hasOwn(b, 1), b[1]);
+        """, "false true undefined\n")
+
     def test_inherited_constructor_and_index(self):
         self.compare("""
             function Result(n) { this.size = n; }
