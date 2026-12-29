@@ -157,3 +157,126 @@ class DescriptorConversion(unittest.TestCase):
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Invalid accessor parameters", result.stderr)
+
+    def test_freeze_proxy_reads_live_descriptors_and_propagates_errors(self):
+        self.compare("""
+            const log = [], key = Symbol("key");
+            const p = new Proxy({x: 1}, {});
+            console.log(Object.freeze(p) === p, Object.isFrozen(p));
+            const invalid = new Proxy({}, {ownKeys() { return ["missing"]; }});
+            const another = new Proxy({x: 1}, {
+                getOwnPropertyDescriptor() { throw key; }
+            });
+            try { Object.freeze(another); } catch (e) { console.log(e === key); }
+            const frozen = new Proxy({get x() { throw 1 }, [key]: 42}, {
+                getOwnPropertyDescriptor(t, k) {
+                    log.push(String(k));
+                    return Reflect.getOwnPropertyDescriptor(t, k);
+                },
+                defineProperty(t, k, d) {
+                    log.push(Object.keys(d).join("+"));
+                    return Reflect.defineProperty(t, k, d);
+                }
+            });
+            console.log(Object.freeze(frozen) === frozen, log.join(","));
+            try { Object.freeze(invalid); } catch (e) { console.log(e instanceof TypeError); }
+        """, "true true\ntrue\ntrue x,configurable,Symbol(key),writable+configurable\ntrue")
+
+    def test_nested_proxy_invariant_checks(self):
+        self.compare("""
+            const log = [], marker = {};
+            const inner = new Proxy({x: 1}, {
+                getOwnPropertyDescriptor(t, k) {
+                    log.push(k);
+                    return Reflect.getOwnPropertyDescriptor(t, k);
+                },
+                isExtensible() { throw marker; }
+            });
+            const outer = new Proxy(inner, {
+                has() { return true; }, deleteProperty() { return false; },
+                set() { return false; }, defineProperty() { return true; },
+                getOwnPropertyDescriptor() { return undefined; }
+            });
+            console.log("x" in outer, Reflect.deleteProperty(outer, "x"), Reflect.set(outer, "x", 2));
+            console.log(Object.getOwnPropertyDescriptor(outer, {toString() { return "missing"; }}));
+            try { Reflect.defineProperty(outer, "x", {}); } catch (e) { console.log(e === marker); }
+            console.log(log.join(","));
+        """, "true false false\nundefined\ntrue\nmissing,x")
+
+    def test_proxy_keys_descriptor_inherits_from_proxy(self):
+        self.compare("""
+            const log = [];
+            const proto = new Proxy({}, {
+                has(t, k) { log.push(k); return k === "enumerable"; },
+                get(t, k, receiver) { return receiver === desc; }
+            });
+            const desc = Object.create(proto);
+            Object.defineProperty(desc, "configurable", {value: true});
+            const obj = new Proxy({x: 1}, { getOwnPropertyDescriptor() { return desc; } });
+            console.log(Object.keys(obj).join(), log.join(","));
+        """, "x enumerable,value,writable,get,set")
+
+    def test_inherited_enumeration_shadowing_and_wrapper_brands(self):
+        self.compare("""
+            const root = {a: 1, hidden: 2};
+            const mid = Object.create(root, {b: {value: 3, enumerable: true}});
+            const leaf = Object.create(mid, {hidden: {value: 4}});
+            function keys(obj) { const result = []; for (const k in obj) result.push(k); return result.join(); }
+            console.log(keys(leaf), Object.keys(leaf).length);
+            Object.defineProperty(Object.prototype, "extra", {enumerable: true, configurable: true});
+            console.log(keys({}), keys(Object.create(null)).length);
+            delete Object.prototype.extra;
+            Object.defineProperty(Boolean.prototype, "flag", {value: 1, enumerable: true});
+            Object.defineProperty(Function.prototype, "method", {value: 2, enumerable: true});
+            Object.defineProperty(RegExp.prototype, "rx", {value: 3, enumerable: true});
+            console.log(keys(new Boolean()), keys((function() {}).bind(null)), keys(/a/));
+            console.log(Boolean.prototype.valueOf(), Boolean.prototype.toString(), Number.prototype == 0);
+            try { Boolean.prototype.valueOf.call(Object.create(Boolean.prototype)); }
+            catch (e) { console.log(e instanceof TypeError); }
+            delete Boolean.prototype.toString;
+            delete Number.prototype.toString;
+            console.log(new Boolean().toString(), new Number().toString());
+        """, "b,a 0\nextra 0\nflag method rx\nfalse false true\ntrue\n[object Boolean] [object Number]")
+
+    def test_namespace_inherited_accessors_and_primitive_receivers(self):
+        self.compare("""
+            let assigned;
+            Object.defineProperty(Object.prototype, "inherited", {
+                get() { return this === JSON; },
+                set(v) { assigned = this === JSON && v; }
+            });
+            JSON.inherited = 12;
+            console.log(JSON.inherited, assigned, Object.hasOwn(JSON, "inherited"));
+            Object.defineProperty(Object.prototype, "locked", {value: 23});
+            console.log(Reflect.set(JSON, "locked", 4), JSON.locked);
+            console.log(Reflect.set({p: 1}, "p", 2, "s"), "s".hasOwnProperty("p"),
+                        "s".propertyIsEnumerable(0));
+        """, "true 12 false\nfalse 23\nfalse false true")
+
+    def test_proxy_key_list_conversion_and_lazy_target_invariants(self):
+        self.compare("""
+            const marker = {};
+            const obj = new Proxy({x: 1}, {
+                ownKeys() { return {0: "x", length: {valueOf() { return 1; }}}; }
+            });
+            console.log(Object.keys(obj).join());
+            const bad = new Proxy({}, {
+                ownKeys() { return {length: {valueOf() { throw marker; }}}; }
+            });
+            try { Object.keys(bad); } catch (e) { console.log(e === marker); }
+            const numbers = new Proxy(Number, {ownKeys() { return []; }});
+            try { Object.keys(numbers); } catch (e) { console.log(e instanceof TypeError); }
+            console.log(Reflect.defineProperty(new Proxy(Math, {}), "PI", {value: 1}));
+        """, "x\ntrue\ntrue\nfalse")
+
+    def test_from_entries_closes_iterator_before_type_error(self):
+        self.compare("""
+            let closed = 0;
+            const source = {
+                [Symbol.iterator]() { return this; },
+                next() { return {value: null, done: false}; },
+                return() { closed++; throw 42; }
+            };
+            try { Object.fromEntries(source); }
+            catch (e) { console.log(e instanceof TypeError, closed); }
+        """, "true 1")

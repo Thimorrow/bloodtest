@@ -115,12 +115,23 @@ class BuiltinKeys(unittest.TestCase):
         }
         """, encoding="utf-8")
         expected = self.cli(NODE, path)
+        # In the pinned Node 24 build, Uint8Array codecs require this flag.
+        # Check both views and keep every other key identical.
+        codecs = self.cli(NODE, "--js-base-64", path)
+        self.assertEqual(codecs.count(",fromBase64,fromHex"), 2)
+        self.assertEqual(codecs.replace(",fromBase64,fromHex", ""), expected)
+        expected = codecs
         # Node 24 predates the keyed combinators in the pinned Test262 suite.
         # Require both own keys in both reflection views, in the same order.
         node_promise = "length,name,prototype,all,allSettled,any,race,resolve,reject,withResolvers,try"
         self.assertEqual(expected.count(node_promise), 2)
         expected = expected.replace(node_promise, node_promise.replace(
             ",any,", ",allKeyed,allSettledKeyed,any,"))
+        # Node 24 also predates Math.sumPrecise. Require its own key in
+        # both getOwnPropertyNames and getOwnPropertyDescriptors.
+        math_tail = "SQRT1_2,SQRT2,f16round"
+        self.assertEqual(expected.count(math_tail), 2)
+        expected = expected.replace(math_tail, math_tail + ",sumPrecise")
         self.assertEqual(self.cli(ROOT / "bloodjs", path), expected)
 
     def test_property_keys(self):

@@ -242,6 +242,7 @@ class IntlDates(unittest.TestCase):
     def test_unsupported_features_are_not_silently_substituted(self):
         for expr, message in (
             ('Intl.DateTimeFormat("ga-IE-x-" + "abc-".repeat(70) + "abc")', "Unsupported Intl.Locale tag length"),
+            ('(12345n).toLocaleString("ga-IE")', "Unsupported Intl locale"),
             ('Intl.DateTimeFormat("ga-IE")', "Unsupported Intl locale"),
             ('Intl.DateTimeFormat("en-GB",{calendar:"islamic"})', "calendar"),
             ('Intl.DateTimeFormat("en-US",{hour:"numeric",second:"numeric"})', "field combination"),

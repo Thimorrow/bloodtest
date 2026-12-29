@@ -166,7 +166,7 @@ class HoistedVariables(unittest.TestCase):
                        "const f = () => { const x = 1; try { var x; } finally {} };",
                        "let x; var [x] = [1];", "var x = 1; var x = 2; let x;",
                        "var x; const x = 2; var x;",
-                       "function f(x) { var x; }"]:
+                       "function f(x) { var x; let x; }"]:
             with self.subTest(source=source):
                 error = self.cli(ROOT / "bloodjs", "-e", source, status=1)
                 self.assertRegex(error, "var|Duplicate declaration")

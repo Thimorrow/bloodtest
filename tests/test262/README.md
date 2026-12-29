@@ -131,6 +131,37 @@ The same hook runs in the Node control. Direct host API tests retain the
 existing skip policy. The Node oracle uses VM modules for sibling JavaScript fixtures in the
 same context. Other specifiers do not use Node's system loader.
 
+### Additional script profiles
+
+The optional `--script-hosts` survey enables two BloodJS host facilities.
+`$262.evalScript` evaluates scripts in a shared global environment, including
+lexical bindings. The callable Annex B `$262.IsHTMLDDA` object models the
+special Boolean, equality and `typeof` behavior of an empty HTML collection.
+The private `bloodjs --test262-script FILE` entry point installs these hooks
+only for the diagnostic process. Ordinary scripts receive no `$262` global.
+The profile also runs cases that require a blocking or nonblocking agent.
+The nonblocking variant rejects synchronous waits even on an immediate
+mismatch or a zero timeout. The Node reference uses a VM context for
+script evaluation and reports IsHTMLDDA and the nonblocking agent as
+unavailable. Cross-realm and concurrent-agent tests remain skipped.
+
+This profile also runs each unadorned `raw` script once, with a `#raw` ID
+and no added harness, directive or completion statement. It checks the exit
+and output or the specified negative outcome. Module files are still covered
+by the separate module survey. Only compare reports using the same
+`--script-hosts` setting.
+
+Use `--large` for a separate survey of trusted sources with the larger
+bounded script budget. It applies to every execution, including verification
+runs. Parse-only checks and the five-second per-process timeout are
+unchanged. Reports record the selected settings. Keep the results separate
+from the default survey.
+
+```sh
+python3 tests/test262/survey.py build/test262.tgz --script-hosts --report build/hosts.json
+python3 tests/test262/survey.py build/test262.tgz --script-hosts --large --report build/large.json
+```
+
 ## Survey modules
 
 The separate executable `modules.py` selects the 832 non-fixture files
@@ -169,8 +200,9 @@ skipped variants as failed tests.
 
 BloodJS parses each entry as a strict module. Parse negatives stop before
 linking. Resolution negatives link without running any body. Only a
-parser-tagged early error or a proven missing or ambiguous static export
-can satisfy the corresponding SyntaxError expectation. Other loader
+parser-tagged early error, invalid JSON syntax during resolution or a
+proven missing or ambiguous static export can satisfy the corresponding
+SyntaxError expectation. Other loader
 rejections remain unclassified. Runtime negatives require an actual thrown
 built-in error of the expected class. A harness failure, thrown string,
 detached job failure or log line cannot supply that class. Async positives
@@ -184,7 +216,9 @@ declaration descriptor or later rebinding. The host provides `$262.global`
 and `$262.evalScript` through BloodJS's main script context. Other realms,
 agents and buffer detachment are unavailable. Exact relative static imports
 use the original file tree. Dynamic imports can reuse linked namespaces
-or lazily load local modules. General asynchronous cycle scheduling, import
-attributes and all proposal syntax are not fully supported. These results
+or lazily load local modules. Import attributes select JSON, text or
+immutable byte data. The loader rejects unknown attributes after parsing
+the complete clause. General asynchronous cycle scheduling and some
+proposal syntax remain unsupported. These results
 measure the interpreter against Test262 expectations without establishing
 full conformance.

@@ -197,7 +197,14 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     loader.bytes += source.len()
     if !loader.active.insert(path.clone()) { fail Issue { line: 0, message: "Cyclic import of $path" } }
     let empty_export = false
-    let file = if loader.program.commonjs.bodies.lookup(path) is .Some(body) { loader.commonjs_import(path, body)? }
+    let file = if data_type(path) == "bytes" {
+        let program = asset_program("")
+        program.nodes[0].op = "module_bytes"
+        program.nodes[0].form = .Other
+        program.nodes[0].label = loader.program.byte_sources.len() - 1
+        program
+    } else if data_type(path) == "text" { asset_program(source) }
+    else if loader.program.commonjs.bodies.lookup(path) is .Some(body) { loader.commonjs_import(path, body)? }
     else if path.ends_with("?raw") || path.ends_with("?url") {
         asset_program(source)
     } else if path.ends_with(".json") { json_module(path, source)? }
@@ -214,7 +221,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         }
     }
     if loader.test262 && path == loader.program.entry_path { loader.entry_parsed = true }
-    if !loader.test262 && loader.active.len() > 1 && !loader.program.commonjs.bodies.contains(path) && commonjs_dependency(path, file, empty_export)? {
+    if data_type(path).is_empty() && !loader.test262 && loader.active.len() > 1 && !loader.program.commonjs.bodies.contains(path) && commonjs_dependency(path, file, empty_export)? {
         let body = loader.link_commonjs(path, move file, loader.active.len())?
         file = loader.commonjs_import(path, body)?
     }
@@ -235,7 +242,9 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         else { loader.program.commonjs.json_sources.insert(path.clone(), offset) }
     }
     let standalone = loader.test_entry.is_empty() || loader.standalone_await
+    let span_offset = loader.program.sources.append(move file.sources)
     for node in move file.nodes {
+        if node.source_span != 0 { node.source_span += span_offset }
         if node.op == "computed_import" || (standalone && node.op == "dynamic_import") { loader.program.computed_imports = true }
         if node.form == Form.Name && node.text == "Deno" { loader.program.uses_deno = true }
         if node.form == Form.Name && (node.text is "__dirname" | "__filename") { m.path_globals = true }
@@ -246,6 +255,7 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     m.body += offset
     if path == loader.test_entry { loader.prepare_mocks(mut m)? }
     let previous = ""
+    let previous_type = ""
     let ancestor = ""
     let pending: Vec<(str, u64)> = []
     let reexport = false
@@ -265,12 +275,29 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         if loader.test262 && !(imp.source.starts_with("./") || imp.source.starts_with("../")) {
             fail Issue { line: 0, message: "Unsupported module specifier '${imp.source}'" }
         }
+        let data = imp.import_type is "text" | "bytes"
+        if imp.import_type == "unsupported" || (imp.import_type == "json" && !imp.source.ends_with(".json")) ||
+            (data && (!(imp.source.starts_with("./") || imp.source.starts_with("../")) ||
+                imp.source.contains("?") || imp.source.contains("#") || imp.source.contains("\0"))) {
+            // Attribute support is a host policy. Report a linking error
+            // from an earlier, complete dependency before this rejection.
+            // Ordinary file resolution must still precede cycle linking.
+            for edge in loader.back_edges {
+                if edge.module >= loader.deferred { continue }
+                let earlier = loader.program.modules[edge.module]
+                if ts_extension(earlier.path) { continue }
+                if loader.done.lookup(edge.path) is .Some(target) && target < loader.deferred {
+                    loader.check_binding(earlier.path, target, earlier.imports[edge.binding].name)?
+                }
+            }
+            fail Issue { line: 0, message: "$path: Expected end of statement, unsupported import attributes for '${imp.source}'" }
+        }
         // Resolve in declaration order. A missing dependency has its own
         // resolution error. Existing JS modules expose no ModuleSource and
         // must never execute just to satisfy a source-phase request.
         if imp.source_phase {
             if !host_module(imp.source) && imp.source != "mocha" {
-                let _ = loader.resolve_import(path, imp.source)?
+                let _ = if data { loader.resolve_data(path, imp.source)? } else { loader.resolve_import(path, imp.source)? }
             }
             fail Issue { line: 0, syntax: true, message: "Source phase import requires a module source object" }
         }
@@ -310,11 +337,13 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             }
             continue
         }
-        if index == std.u64.MAX || imp.source != previous {
-            let target = loader.resolve_import(path, imp.source)?
+        if index == std.u64.MAX || imp.source != previous || imp.import_type != previous_type {
+            let target = if data { loader.resolve_data(path, imp.source)? } else { loader.resolve_import(path, imp.source)? }
             if imp.source.ends_with(".json") && !target.ends_with(".json") {
                 fail Issue { line: 0, message: "$path: expected a JSON file for '${imp.source}'" }
             }
+            target = module_key(target, imp.import_type)
+            previous_type = imp.import_type.clone()
             ancestor = if loader.active.contains(target) { target.clone() } else { "" }
             if ancestor.is_empty() { index = loader.load(target)? }
             previous = imp.source.clone()
@@ -350,11 +379,11 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     // change the names and origins visible to subsequent importers.
     if reexport && loader.deferred == std.u64.MAX { loader.deferred = index }
     loader.link(mut m)?
+    if loader.in_dynamic > 0 { let _ = loader.lazy_modules.insert(index) }
+    loader.program.modules.push(m)
     for edge in pending {
         loader.back_edges.push(BackEdge { path: edge.0.clone(), module: index, binding: edge.1 })
     }
-    if loader.in_dynamic > 0 { let _ = loader.lazy_modules.insert(index) }
-    loader.program.modules.push(m)
     let _ = loader.active.remove(path.clone())
     loader.done.insert(path.clone(), index)
     loader.link_dynamic_imports(index, path, offset, end)?
@@ -593,7 +622,7 @@ fn Loader.check_binding(loader: Loader, path: str, index: u64, name: str) fails 
             fail Issue { line: 0, syntax: true, message: "Cyclic import of '$name' from ${target.path}" }
         }
         if target.mocked { return }
-        fail Issue { line: 0, syntax: loader.test262 || !loader.dynamic_root.is_empty(), message: "$path: ${target.path} does not export '$name'" }
+        fail Issue { line: 0, syntax: loader.test262 || !loader.dynamic_root.is_empty(), message: "$path: ${module_file(target.path)} does not export '$name'" }
     }
     if origin.ambiguous() {
         fail Issue { line: 0, syntax: loader.test262 || !loader.dynamic_root.is_empty(), message: "$path: ${target.path} has conflicting star exports for '$name'" }
@@ -604,6 +633,22 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
     if loader.done.lookup(path) is .Some(index) {
         if loader.in_dynamic == 0 { loader.mark_eager(index) }
         return index
+    }
+    let kind = data_type(path)
+    if !kind.is_empty() {
+        let file = module_file(path)
+        if file.ends_with("?raw") || file.ends_with("?url") {
+            fail Issue { line: 0, message: "Invalid data module path: $file" }
+        }
+        if kind == "text" { return loader.add(path, loader.read_source(file)?, false)? }
+        if !loader.dynamic_root.is_empty() && !within_project_root(loader.dynamic_root, file) {
+            fail Issue { line: 0, message: "Computed import path outside project root" }
+        }
+        let bound = std.num.min(SOURCE_BYTES, loader.graph_budget() - loader.bytes)
+        let bytes = std.sys.Fs.read_regular_bounded(file, bound) ?? fail Issue { line: 0, message: "Cannot read $file [reason=read]" }
+        loader.bytes += bytes.len()
+        loader.program.byte_sources.push(std.bytes.Bytes.into_vec(move bytes))
+        return loader.add(path, "", false)?
     }
     // Consume the factory before linking an explicitly requested original.
     if loader.factories.remove(path.clone()) is .Some(factory) { return loader.mock_module(path, factory)? }
@@ -728,7 +773,7 @@ fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str need
     loader.find_module(parent, spec)?
 }
 
-struct LoadOptions { standalone_await: bool = false, dynamic_root: str = "", test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, jest: bool = false, pngjs: bool = false, large: bool = false, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None }
+struct LoadOptions { import_type: str = "", standalone_await: bool = false, dynamic_root: str = "", test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, jest: bool = false, pngjs: bool = false, large: bool = false, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None }
 
 fn Loader.configure_limits(mut loader: Loader, large: bool) {
     loader.large = large
@@ -784,7 +829,7 @@ priv fn Loader.load_entry_file(mut loader: Loader, path: str, options: LoadOptio
         let _ = loader.load(setup)?
     }
     if options.test_entry { loader.test_entry = resolved.clone() }
-    let _ = loader.load(resolved, options.mocha_entry)?
+    let _ = loader.load(module_key(resolved, options.import_type), options.mocha_entry)?
     loader.finish_entry()?
 }
 

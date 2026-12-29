@@ -22,6 +22,16 @@ class DateRanges(unittest.TestCase):
             outputs.append(run.stdout.splitlines())
         self.assertEqual(outputs[0], outputs[1])
 
+    def test_derived_formatter_and_local_iso(self):
+        self.compare("""
+            class Formatter extends Intl.DateTimeFormat {}
+            const f = new Formatter("en-US", {month:"short", day:"numeric", year:"numeric"});
+            const start = new Date("2019-01-03T00:00:00"), end = Date.parse("2019-01-05T00:00");
+            console.log(f.format(start), f.formatRange(start, end));
+            console.log(JSON.stringify(f.formatRangeToParts(start, end)));
+            console.log(Object.getPrototypeOf(f) === Formatter.prototype, f instanceof Intl.DateTimeFormat);
+        """)
+
     def test_date_intervals(self):
         self.compare("""
             const t = Date.UTC(2024, 1, 28);

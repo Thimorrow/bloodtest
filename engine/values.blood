@@ -61,20 +61,31 @@ struct Property {
 }
 // Only wide scopes, wide objects and keyed collections need a hash
 // table. Keep the table itself out of every small arena entry.
-struct NameIndex { tables: Vec<Map<str, u64>> = [] }
+struct NameTable { slots: Map<str, u64>, shift: u64 = 0 }
+struct NameIndex { tables: Vec<NameTable> = [] }
 
+fn indexed_names(move slots: Map<str, u64>) -> NameIndex {
+    NameIndex { tables: [NameTable { slots }] }
+}
 fn NameIndex.is_empty(index: NameIndex) -> bool { index.tables.is_empty() }
 fn NameIndex.lookup(index: NameIndex, name: str) -> Option<u64> {
     if index.tables.is_empty() { return .None }
-    index.tables[0].lookup(name)
+    let position = index.tables[0].slots.lookup(name) ?? return .None
+    .Some(position - index.tables[0].shift)
 }
 fn NameIndex.contains(index: NameIndex, name: str) -> bool { index.lookup(name).is_some() }
 fn NameIndex.insert(mut index: NameIndex, move name: str, offset: u64) {
-    if index.tables.is_empty() { index.tables = [Map.new<str, u64>()] }
-    index.tables[0].insert(name, offset)
+    if index.tables.is_empty() { index.tables = [NameTable { slots: Map.new<str, u64>() }] }
+    let position = offset + index.tables[0].shift
+    index.tables[0].slots.insert(name, position)
+}
+fn NameIndex.remove(mut index: NameIndex, name: str) {
+    if !index.tables.is_empty() { let _ = index.tables[0].slots.remove(name) }
 }
 
 struct Record {
+    legacy_caller: bool = false,
+    mapped_arguments: bool = false,
     private_store: u64 = std.u64.MAX,
     prototype: u64 = std.u64.MAX,
     frozen: bool = false,
@@ -124,11 +135,13 @@ fn Record.append_field(mut r: Record, name: str, move value: Value) {
         for j in 0..r.properties.len() { r.fields.insert(r.properties[j].name.clone(), j) }
     } else if i > 11 { r.fields.insert(name.clone(), i) }
 }
-struct Slot { value: Value, writable: bool = false }
+struct Slot { value: Value, writable: bool = false, mapped: bool = false }
 struct Local { name: str, slot: Slot, previous: u64 }
 struct Scope {
     with_scope: u64 = std.u64.MAX,
     sloppy_script: bool = false,
+    expose_caller: bool = false,
+    parameters: u64 = std.u64.MAX,
     parent: u64,
     first: u64 = std.u64.MAX,
     head: u64 = std.u64.MAX,
@@ -282,6 +295,7 @@ struct Machine {
     deprecations: Vec<str> = [],
     deprecation_codes: NameIndex = NameIndex {},
     testing: bool = false,
+    can_block: bool = true,
     large: bool = false,
     collecting: bool = false,
     prior_scopes: u64 = 0,
@@ -332,7 +346,12 @@ fn boolean(b: bool) -> Value { Value { kind: Kind.Boolean, number: if b { 1.0 } 
 fn string(s: str) -> Value { Value { kind: Kind.String, text: s.clone() } }
 fn builtin(s: str) -> Value { Value { kind: Kind.Builtin, text: s.clone() } }
 fn Value.nullish(v: Value) -> bool { v.kind == Kind.Undefined || v.kind == Kind.Null }
+// This host object follows Annex B.3.6. IsNullish, strict equality and
+// argument defaults still distinguish it from both null and undefined.
+fn Value.is_html_dda(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "test262.IsHTMLDDA" }
+
 fn Value.truth(v: Value) -> bool {
+    if v.is_html_dda() { return false }
     if v.kind == Kind.Number || v.kind == Kind.Boolean { return v.number != 0.0 && !v.number.is_nan() }
     if v.kind == Kind.BigInt { return v.text != "0" }
     if v.kind == Kind.String { return !v.text.is_empty() }
@@ -760,7 +779,8 @@ fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Va
     if op == "===" || op == "!==" { return boolean(a.same(b, false) == (op == "===")) }
     if op == "==" || op == "!=" {
         let equal = if a.kind == b.kind { a.same(b, false) }
-            else if a.nullish() || b.nullish() { a.nullish() && b.nullish() }
+            else if a.nullish() { b.nullish() || b.is_html_dda() }
+            else if b.nullish() { a.is_html_dda() }
             else if a.kind == Kind.BigInt || b.kind == Kind.BigInt { vm.bigint_loose_equal(a, b, line)? }
             else if a.primitive() && b.primitive() { vm.array_number(a, line)? == vm.array_number(b, line)? }
             // A symbol only equals itself. Distinct object kinds share no identity.
@@ -804,6 +824,7 @@ fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Va
             if op == ">=" { return boolean(cmp >= 0) }
         }
     }
+    if a.kind == Kind.Symbol || b.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a number")? }
     if a.kind == Kind.BigInt || b.kind == Kind.BigInt { return vm.bigint_binary(op, a, b, line)? }
     if op is "&" | "|" | "^" | "<<" | ">>" | ">>>" {
         let left = js_bits(vm.array_number(a, line)?)
@@ -859,7 +880,7 @@ fn Machine.to_primitive_default(mut vm: Machine, p: Program, value: Value, line:
         }
         fail vm.node_error(line, "", "Cannot convert object to primitive value")?
     }
-    if (value.kind is .Object | .Proxy | .Function | .Class | .Error) || value.typed_array() {
+    if value.coercible() || value.typed_array() {
         if protocol_symbol("toPrimitive") is .Some(symbol) {
             let key = symbol.property_key(line)?
             let exotic = vm.read_member(p, value, key, line)?

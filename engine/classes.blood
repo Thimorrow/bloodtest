@@ -1,6 +1,6 @@
 namespace bloodjs
 
-// Class items hold the base, constructor, name, prototype and (when needed)
+// Class items hold the base, constructor, name, prototype, source and (when needed)
 // instance private method descriptors. Field definitions retain the computed
 // key, initializer node and lexical scope.
 fn Value.instance(v: Value) -> bool { v.kind == Kind.Object && v.text == "instance" }
@@ -17,7 +17,7 @@ fn Value.event_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "Ev
 fn Value.dom_exception_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "DOMException" }
 fn Value.web_stream_base(v: Value) -> bool { v.kind == Kind.Builtin && (v.text is "ReadableStream" | "WritableStream") }
 fn Value.wrapper_base(v: Value) -> bool {
-    v.kind == Kind.Builtin && (v.text is "String" | "Number" | "Boolean" | "RegExp" | "Date" | "Blob" | "URL" | "URLSearchParams")
+    v.kind == Kind.Builtin && (v.text is "Symbol" | "BigInt" | "String" | "Number" | "Boolean" | "RegExp" | "Date" | "Blob" | "URL" | "URLSearchParams")
 }
 fn Value.iterator_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Iterator" }
 fn Value.promise_base(v: Value) -> bool { v.kind == Kind.Builtin && v.text == "Promise" }
@@ -74,9 +74,12 @@ fn Value.function_base(v: Value) -> bool { v.kind == Kind.Builtin && dynamic_con
 
 fn Machine.class_setup(mut vm: Machine, p: Program, n: Node, names: u64, inferred: str, base: Value) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let parent = p.nodes[n.children[0]]
-    if parent.op != "noop" && !(base.kind is .Class | .Function | .Null) && !base.error_base() && !base.function_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.disposal_base() && !base.temporal_base() && !base.intl_base() && !base.iterator_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
+    if parent.op != "noop" && !(base.kind is .Class | .Function | .Null) && !base.error_base() && !base.function_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.disposal_base() && !base.temporal_base() && !base.intl_base() && !base.weak_base() && !base.iterator_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
         if !vm.is_constructor(p, base, n.line)? {
             fail vm.node_error(n.line, "", "Expected a supported base class: value is not a constructor or null")?
+        }
+        if base.kind == Kind.Builtin && base.text == "Proxy" && vm.stored_property(base, "prototype").is_none() {
+            fail vm.node_error(n.line, "", "Class extends value does not have a valid prototype")?
         }
         let kind = if base.kind == Kind.Builtin { base.text.clone() } else { base.kind.name() }
         fail Issue { line: n.line, message: "Expected a supported base class, got $kind" }
@@ -86,7 +89,11 @@ fn Machine.class_setup(mut vm: Machine, p: Program, n: Node, names: u64, inferre
             let .Some(symbol) = vm.symbol_values.lookup(inferred) else { fail Issue { line: n.line, message: "Missing symbol identity" } }
             if symbol.scope == 0 { "" } else { "[${symbol.text}]" }
         } else { key_string(inferred) }
-    let result = vm.record(Kind.Class, Record { items: [base.clone(), Value {}, string(name), Value {}] }, n.line)?
+    // Even a class without a constructor or fields can escape an eval.
+    // Keep its source span and defining program alive with the class.
+    let source = Value { index: n.source_span, scope: if vm.dyn_active == 0 { 0 } else { names } }
+    let result = vm.record(Kind.Class, Record { items: [base.clone(), Value {}, string(name), Value {}, source] }, n.line)?
+    if vm.dyn_active != 0 && names >= vm.captured { vm.captured = names + 1 }
     let keys = vm.private_scope(p, n, names, result)?
     let inner = vm.enter(keys, n.line)?
     vm.append_local(inner, "*super*", Slot { value: base.clone() })?
@@ -129,7 +136,7 @@ fn Machine.class_setup(mut vm: Machine, p: Program, n: Node, names: u64, inferre
         vm.heap[proto.index].keys.push(parent_proto)
     } else if ancestor.error_base() { vm.heap[proto.index].prototype = vm.error_proto.index }
     else if ancestor.promise_base() { vm.heap[proto.index].keys.push(builtin("Promise.prototype")) }
-    else if ancestor.intl_base() || ancestor.iterator_base() || ancestor.event_base() || ancestor.dom_exception_base() || ancestor.web_stream_base() {
+    else if ancestor.weak_base() || ancestor.intl_base() || ancestor.iterator_base() || ancestor.event_base() || ancestor.dom_exception_base() || ancestor.web_stream_base() {
         vm.heap[proto.index].ordinary = true
         vm.heap[proto.index].keys = [builtin("${ancestor.text}.prototype")]
     } else if ancestor.wrapper_base() {
@@ -186,6 +193,9 @@ fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inne
     let statics: Vec<Value> = []
     let methods = Record {}
     let static_methods = Record {}
+    // Methods retain their home object even when borrowed by another receiver.
+    vm.append_local(inner, "*home*", Slot { value: proto.clone() })?
+    let static_scope = std.u64.MAX
     for i in 1..n.children.len() {
         let member = p.nodes[n.children[i]]
         let key = if member.children.len() == 2 {
@@ -193,12 +203,17 @@ fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inne
             else { cursor += 1; saved[cursor - 1].text.clone() }
         } else { member.text.clone() }
         let shared = member.op.starts_with("static_")
+        if shared && static_scope == std.u64.MAX {
+            static_scope = vm.enter(inner, member.line)?
+            vm.append_local(static_scope, "*home*", Slot { value: result.clone() })?
+        }
+        let home = if shared { static_scope } else { inner }
         let id = member.children[member.children.len() - 1]
         if member.op is "field" | "static_field" | "static_block" {
             let init = p.nodes[id]
             if init.op is "auto_init" | "private_auto_init" {
-                let getter = vm.named_function(init.children[1], inner, key, member.line, "get ")?
-                let setter = vm.named_function(init.children[2], inner, key, member.line, "set ")?
+                let getter = vm.named_function(init.children[1], home, key, member.line, "get ")?
+                let setter = vm.named_function(init.children[2], home, key, member.line, "set ")?
                 vm.charge(160 + key.len(), member.line)?
                 if init.op == "private_auto_init" {
                     let name = vm.read(keys, key, member.line)?
@@ -217,9 +232,9 @@ fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inne
                 }
             }
             vm.charge(64 + key.len(), member.line)?
-            let field = Value { text: key, index: id, scope: inner }
+            let field = Value { text: key, index: id, scope: home }
             if shared { statics.push(field) } else { vm.heap[result.index].keys.push(field) }
-            if inner >= vm.captured { vm.captured = inner + 1 }
+            if home >= vm.captured { vm.captured = home + 1 }
             continue
         }
         let prefix = match member.op {
@@ -227,7 +242,7 @@ fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inne
             "setter" | "static_set" => "set ",
             _ => "",
         }
-        let method = vm.named_function(id, inner, key, member.line, prefix)?
+        let method = vm.named_function(id, home, key, member.line, prefix)?
         if p.nodes[id].private_method() {
             let name = vm.read(keys, key, member.line)?
             if shared { static_methods.private_method(member, name.text, move method) }
@@ -422,7 +437,7 @@ fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, lin
             if key is "resolve" | "reject" | "all" | "allSettled" | "allKeyed" | "allSettledKeyed" | "any" | "race" | "withResolvers" | "try" { return vm.member(data.items[0], key, line)? }
             if symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
         }
-        if data.items[0].intl_base() || data.items[0].temporal_base() || data.items[0].iterator_base() || data.items[0].wrapper_base() {
+        if data.items[0].weak_base() || data.items[0].intl_base() || data.items[0].temporal_base() || data.items[0].iterator_base() || data.items[0].wrapper_base() {
             let target = if shared { data.items[0].clone() } else { vm.heap[index].keys[0].clone() }
             return try { vm.member(target, key, line)? } catch {
                 Issue { thrown: false, message, .. } => {
@@ -478,9 +493,6 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
     if base.kind == Kind.Builtin && base.text == "node.https" && (key is "Agent" | "globalAgent") {
         return vm.https_agent_export("node.https.$key", line)?
     }
-    if base.kind == Kind.Object && base.text == "arguments" && key == "callee" {
-        fail vm.node_error(line, "", "Cannot access arguments.callee in strict mode")?
-    }
     if base.kind == Kind.Proxy { return vm.proxy_operation(p, "get", base, key, Value {}, base, line)? }
     if base.kind == Kind.Builtin && base.text == "Error" && key == "prototype" { vm.link_error_proto(line)? }
     if base.kind == Kind.Builtin && base.text == "node.fs" && key == "ReadStream" { return vm.read_stream_class(line)? }
@@ -490,7 +502,7 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
         vm.expand_calls(base.index, line)?
         vm.mocks[base.index].exposed = true
     }
-    if base.kind == Kind.Function && ((key is "prototype" | "name" | "length") ||
+    if base.kind == Kind.Function && ((key is "prototype" | "name" | "length" | "caller") ||
         ((key == "constructor" || symbol_key(key)) && (vm.function_kind(p, base) is "GeneratorFunction" | "AsyncGeneratorFunction"))) {
         let _ = vm.function_object(p, base, line)?
     }
@@ -582,7 +594,7 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
     } else if current.kind == Kind.Function {
         vm.reflect_class_prototype(p, receiver, new_target, line)?
         value = vm.call(p, current, args, line, false, receiver, .Some(actual.clone()), .Construct)?
-    } else if current.function_base() || current.temporal_base() || current.intl_base() {
+    } else if current.weak_base() || current.function_base() || current.temporal_base() || current.intl_base() {
         // Construct the branded object with the most-derived prototype before fields run.
         value = vm.construct_distinct(p, current, args, actual, line)?
     } else if current.kind == Kind.Builtin && new_target.kind != Kind.Undefined &&
@@ -773,6 +785,7 @@ fn Machine.delete_own(mut vm: Machine, object: u64, key: str, line: u64) -> bool
     if !vm.heap[object].properties[index].configurable { return false }
     let size = vm.heap[object].properties.len()
     vm.spend_steps(size, line)?
+    vm.heap[object].detach_argument(index)
     let _ = vm.heap[object].properties.remove(index) ?? fail Issue { line, message: "Invalid property index" }
     if !vm.heap[object].fields.is_empty() {
         let fields = NameIndex {}
@@ -788,17 +801,40 @@ fn Machine.delete_own(mut vm: Machine, object: u64, key: str, line: u64) -> bool
 
 // A super lookup starts at the declaring class's base. Both a getter and a
 // method still receive the actual instance, even on an indirect subclass.
-fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: str, line: u64, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    // An object literal holds its home object, so replacing its prototype
-    // also affects methods already extracted from the object.
-    if parent.kind == Kind.Null && receiver.kind != Kind.Class { fail vm.nullish_error(parent, key, line) }
-    if parent.kind == Kind.Object || parent.nullish() {
-        let proto = if parent.kind == Kind.Object { vm.prototype(parent, line)? }
-            else if receiver.kind == Kind.Class { builtin("Function.prototype") } else { vm.object_proto.clone() }
-        if proto.nullish() { fail vm.nullish_error(proto, key, line) }
-        let member = vm.member(proto, key, line)?
-        if member.is_getter() { return vm.call(p, member, [], line, false, receiver)? }
+fn Machine.super_base(vm: Machine, parent: Value, scope: u64, line: u64) -> Value fails { Issue } {
+    let home = if parent.kind == Kind.Object { parent.clone() } else { vm.read(scope, "*home*", line)? }
+    vm.prototype(home, line)?
+}
+
+fn Machine.super_get(mut vm: Machine, p: Program, base: Value, receiver: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if base.nullish() { fail vm.nullish_error(base, key, line) }
+    if base.kind == Kind.Object {
+        let member = vm.member(base, key, line)?
+        if member.is_getter() { return vm.call_accessor(p, member, [], line, receiver)? }
         return member
+    }
+    vm.proxy_operation(p, "get", base, key, Value {}, receiver, line)?
+}
+
+// Host-backed subclasses may expose slots through specialized accessors.
+priv fn Machine.ordinary_super(vm: Machine, parent: Value, receiver: Value) -> bool {
+    if parent.kind == Kind.Builtin { return parent.text == "Object" }
+    parent.kind != Kind.Class || (!receiver.byte_instance() && wrapped_url(vm.heap, receiver).is_none())
+}
+
+// GetSuperBase follows evaluation of the key expression, but precedes
+// ToPropertyKey, which may itself replace the home object's prototype.
+fn Machine.computed_super(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: Value, line: u64, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.ordinary_super(parent, receiver) {
+        let proto = vm.super_base(parent, scope, line)?
+        return vm.super_get(p, proto, receiver, vm.to_property_key(p, key, line)?, line)?
+    }
+    vm.super_member(p, parent, receiver, vm.to_property_key(p, key, line)?, line, scope)?
+}
+
+fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Value, key: str, line: u64, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.ordinary_super(parent, receiver) {
+        return vm.super_get(p, vm.super_base(parent, scope, line)?, receiver, key, line)?
     }
     if parent.kind == Kind.Builtin && receiver.kind == Kind.Class && symbol_key(key) &&
         key == has_instance_symbol().property_key(line)? { return builtin("Function.prototype.hasInstance") }
@@ -839,7 +875,7 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
         }
         return Value {}
     }
-    if parent.intl_base() {
+    if parent.weak_base() || parent.intl_base() {
         let start = if receiver.kind == Kind.Class { parent.clone() } else { builtin("${parent.text}.prototype") }
         let member = vm.member(start, key, line)?
         if member.is_getter() { return vm.call_accessor(p, member, [], line, receiver)? }
@@ -872,23 +908,7 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
         vm.lookup_property(vm.heap[parent.index].items[3].index, key, line)?.is_none() {
         return vm.byte_member(receiver, key, line)?
     }
-    let member = if parent.kind == Kind.Function {
-        if receiver.kind == Kind.Class { vm.member(parent, key, line)? } else {
-            let owner = vm.read(scope, "*class*", line)?
-            let proto = vm.heap[owner.index].items[3].index
-            let parent_proto = vm.heap[proto].keys[0].clone()
-            if parent_proto.kind == Kind.Null { Value {} }
-            else if parent_proto.kind == Kind.Builtin {
-                try { vm.member(parent_proto, key, line)? } catch {
-                    Issue { thrown: false, message, .. } => {
-                        if message.starts_with("Unsupported builtin property ") { Value {} }
-                        else { fail Issue { line, message } }
-                    },
-                    _ => ?,
-                }
-            } else { vm.member(parent_proto, key, line)? }
-        }
-    } else { vm.class_property(parent, key, receiver.kind == Kind.Class, line)? }
+    let member = vm.class_property(parent, key, receiver.kind == Kind.Class, line)?
     // URL attributes are read from the instance, not found on a prototype.
     if member.kind == Kind.Undefined && wrapped_url(vm.heap, receiver) is .Some(index) {
         return vm.wrapper_member(receiver, Value { kind: Kind.Url, index }, key, line)? ?? Value {}
@@ -1077,7 +1097,7 @@ fn Machine.collection_storage(vm: Machine, receiver: Value) -> Option<Value> {
 
 priv fn Machine.init_collection_class(mut vm: Machine, p: Program, parent: Value, receiver: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let data = if parent.text == "Array" { vm.new_array(args, false, line)? }
-        else { vm.new_collection(parent.text, [], line)? }
+        else { vm.new_collection_with(p, parent.text, [], line)? }
     vm.add_private(receiver, "collection", data, line)?
     if data.kind == Kind.Array || args.is_empty() || args[0].nullish() { return }
     vm.populate_collection(p, receiver, data, args[0], line)?
@@ -1294,6 +1314,7 @@ priv fn Machine.define_string_wrapper_props(mut vm: Machine, receiver: Value, da
 
 fn Machine.init_wrapper_class(mut vm: Machine, p: Program, parent: Value, receiver: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let data = match parent.text {
+        "Symbol" | "BigInt" => fail vm.node_error(line, "", "${parent.text} is not a constructor")?,
         "String" => {
             if args.is_empty() { string("") }
             else {
@@ -1348,7 +1369,7 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
     if data.kind == Kind.Symbol {
         if primitive_symbol_key(key, line)? { return .Some(vm.member(builtin("Symbol.prototype"), key, line)?) }
         if key == "description" { return .Some(if data.scope == 0 { Value {} } else { string(data.text) }) }
-        if key is "toString" | "valueOf" { return .Some(builtin("Symbol.prototype.$key")) }
+        if key is "toString" | "valueOf" { return .Some(vm.member(builtin("Symbol.prototype"), key, line)?) }
         return .None
     }
     if data.kind == Kind.String {

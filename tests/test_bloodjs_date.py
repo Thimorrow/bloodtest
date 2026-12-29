@@ -147,10 +147,19 @@ class Dates(unittest.TestCase):
             self.assertTrue(before <= first <= second <= after, result)
             self.assertEqual(kinds, "string string")
 
+    def test_local_iso_uses_runtime_utc(self):
+        for text in ("2024-01-01T10:00", "2024-01-01T10:00:00.5", "2024-02-29T24:00"):
+            with self.subTest(text=text):
+                code = f'console.log(new Date("{text}").toISOString(), Date.parse("{text}"))'
+                result = execute(JS, "-e", code)
+                self.assertEqual(result.returncode, 0, result)
+                if NODE:
+                    oracle = sp.run([NODE, "-e", code], env={**os.environ, "TZ": "UTC"},
+                                    capture_output=True, text=True, check=True)
+                    self.assertEqual(result.stdout, oracle.stdout)
+        self.assertEqual(execute(JS, "-p", 'Date.parse("1970-01-01T00:00")').stdout.strip(), "0")
+
     def test_zone_and_ambiguous_strings_fail(self):
-        for code in ('new Date("2024-01-01T10:00")', 'Date.parse("2024-01-01T10:00:00.5")'):
-            with self.subTest(code=code):
-                self.rejects(code, "local date string")
         self.assertEqual(execute(JS, "-p", "new Date(2024, 0).getTime()").stdout.strip(), "1704067200000")
         self.assertEqual(execute(JS, "-p", "new Date(99, 11, 31, 23, 59, 59, 500).toISOString()").stdout.strip(), "1999-12-31T23:59:59.500Z")
         self.rejects('new Date("2024-02-30")', "Engines disagree")
@@ -236,12 +245,12 @@ class Dates(unittest.TestCase):
             expect(start).toBeGreaterThan(0);
             expect(new Date().getTime()).toBeGreaterThanOrEqual(start);
           });
-          test("local", () => expect(() => new Date("2024-01-01T10:00")).toThrow());
+          test("malformed", () => expect(() => new Date("2024-01-01T10:00ZZ")).toThrow());
         """
         r = self.run_tests("--blood", {"a.test.ts": code}, 1)
         self.assertEqual((r["engine"], r["passed"], r["failed"]), ("bloodjs", 2, 2), r)
         self.assertIn("2024-01-01T00:00:00.000Z toEqual 1970-01-01T00:00:00.000Z", r["errors"][0])
-        self.assertIn("local date string", r["errors"][1])
+        self.assertIn("Unsupported date string", r["errors"][1])
 
     def test_hybrid_selects_before_running(self):
         def case(body):
@@ -276,14 +285,14 @@ class Dates(unittest.TestCase):
 
     def test_hybrid_never_reruns_a_date_failure(self):
         code = """
-          const text = ["2024-01-01", "10:00"].join("T");
+          const text = ["2024-01-01", "10:00ZZ"].join("T");
           test("dynamic", () => { console.log("once"); expect(new Date(text).getTime() > 0).toBe(true); });
         """
         r = self.run_tests("--hybrid", {"a.test.js": code}, 1)
         self.assertEqual((r["passed"], r["failed"], r["compiled"]), (0, 1, 0), r)
         self.assertEqual(len(r["logs"]), 1, r)
         self.assertNotIn("jsc_files", r)
-        self.assertIn("local date string", r["errors"][0])
+        self.assertIn("Unsupported date string", r["errors"][0])
 
 
 if __name__ == "__main__":

@@ -180,6 +180,25 @@ class Segmenter(unittest.TestCase):
             console.log(JSON.stringify(rows.map(s => [...seg.segment(s)])));
         """)
 
+    def test_segmenter_metadata_and_coercion(self):
+        self.compare("""
+            const S = Intl.Segmenter;
+            class Derived extends S { constructor(...args) { super(...args); this.extra = 1 } }
+            const out = [];
+            const value = { [Symbol.toPrimitive](hint) { out.push(hint); return "word" } };
+            const seg = new Derived("en", {granularity:value});
+            const tag = Object.getOwnPropertyDescriptor(S.prototype, Symbol.toStringTag);
+            out.push(seg.extra, seg instanceof S, Object.getPrototypeOf(seg) === Derived.prototype,
+                Object.prototype.toString.call(seg), tag.value, tag.writable, tag.enumerable,
+                tag.configurable, Object.isExtensible(seg), seg.segment(value).containing(0).segment,
+                S.supportedLocalesOf({length:3, 0:"en-us-u-lb-strict", 2:"de"}));
+            for (const key of ["granularity", "localeMatcher"]) {
+                try { new S("en", {[key]:{[Symbol.toPrimitive]() { throw new SyntaxError() }}}) }
+                catch (e) { out.push(e.name) }
+            }
+            console.log(JSON.stringify(out));
+        """)
+
     def test_constructor_options_and_receivers(self):
         self.compare(r"""
             const out = [];

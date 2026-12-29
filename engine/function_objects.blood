@@ -29,11 +29,17 @@ fn Machine.function_restriction(vm: Machine, base: Value, key: str, line: u64) -
         }
     }
     if !vm.has_intrinsic(base, true, line)? { return .None }
-    if vm.builtin_record("Function.prototype") is .Some(id) {
+    let prop = if vm.builtin_record("Function.prototype") is .Some(id) {
         let .Some(at) = vm.heap[id].property(key) else { return .None }
-        return .Some(vm.heap[id].properties[at].clone())
+        vm.heap[id].properties[at].clone()
+    } else { restricted_accessor(key) }
+    // A caller can change with each activation. Resolve it only on an
+    // inherited read, never as the value of a frozen own data property.
+    if key == "caller" && base.kind == Kind.Function && index is .Some(id) && vm.heap[id].legacy_caller &&
+        prop.accessor && prop.value.same(builtin("Function.throwTypeError"), true) {
+        return .Some(Property { name: key.clone(), value: vm.legacy_caller(base), writable: false, enumerable: false })
     }
-    .Some(restricted_accessor(key))
+    .Some(prop)
 }
 
 // Computed method keys are known at evaluation time. Keep their display
@@ -80,6 +86,9 @@ fn Machine.function_object(mut vm: Machine, p: Program, fn_value: Value, line: u
         let value = vm.with_prototype(p, proto, line)?
         data.properties.push(Property { name: "prototype", value, enumerable: false, configurable: false })
     } else if n.constructible() && fn_value.text != "bound" {
+        if n.sloppy_function && !(fn_value.text is "bound_getter" | "node.deprecated" | "deprecated_getter") && vm.sloppy_scope(fn_value.scope) {
+            data.legacy_caller = true
+        }
         let proto = Record { ordinary: true }
         proto.properties.push(Property { name: "constructor", value: fn_value.clone(), enumerable: false })
         let value = vm.record(Kind.Object, move proto, line)?
@@ -147,9 +156,9 @@ fn Machine.function_instance(mut vm: Machine, p: Program, left: Value, right: Va
 
 fn Machine.builtin_instance(mut vm: Machine, value: Value, class: Value, line: u64) -> Value fails { Issue } {
     if (value.kind == Kind.Array && vm.heap[value.index].ordinary) || vm.compact_prototype(value).is_some() ||
-        value.promise_instance() || (value.kind == Kind.Object && (value.text is "offline.WeakRef" | "offline.FinalizationRegistry") && vm.heap[value.index].ordinary) ||
+        value.promise_instance() ||
         (value.kind == Kind.Error && vm.application_index(value) is .Some(id) && vm.heap[id].ordinary && !vm.heap[id].keys.is_empty()) {
-        if class.text is "Array" | "Date" | "DataView" | "Promise" | "offline.WeakRef" | "offline.FinalizationRegistry" | "AggregateError" ||
+        if class.text is "Array" | "Date" | "DataView" | "Promise" | "AggregateError" ||
             class.error_base() || (class.text is "ArrayBuffer" | "SharedArrayBuffer") {
             let proto = vm.member(class, "prototype", line)?
             return boolean(vm.inherits(value, proto, line)?)
@@ -204,7 +213,6 @@ fn Machine.builtin_instance(mut vm: Machine, value: Value, class: Value, line: u
         "Response" => boolean(value.kind == Kind.Response),
         "Set" => boolean(value.kind == Kind.Set && value.text.is_empty()),
         "Map" => boolean(value.kind == Kind.Map && value.text.is_empty()),
-        "WeakMap" | "WeakSet" => boolean((value.kind is .Map | .Set) && value.text == class.text),
         "Array" => boolean(value.kind == Kind.Array || (value.kind == Kind.Object && vm.inherits(value, builtin("Array.prototype"), line)?)),
         "Function" if value.kind is .Function | .Object | .Class => boolean(vm.inherits(value, builtin("Function.prototype"), line)?),
         "Function" if value.kind == Kind.Builtin => boolean(!host_object(value.text) && !value.text.ends_with(".prototype")),
@@ -257,7 +265,7 @@ fn Machine.builtin_instance(mut vm: Machine, value: Value, class: Value, line: u
             let proto = if class.text == "DisposableStack" { vm.disposal_proto.clone() } else { vm.async_disposal_proto.clone() }
             boolean(vm.inherits(value, proto, line)?)
         },
-        "WeakRef" | "FinalizationRegistry" => boolean(value.kind == Kind.Object && value.text == "offline.${class.text}"),
+        "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" => boolean(vm.inherits(value, builtin("${class.text}.prototype"), line)?),
         "node.Console" => boolean(value.kind == Kind.Object && value.text == "offline.Console"),
         "node.EventEmitter" => boolean(
             (value.kind == Kind.Object && value.text == "node.EventEmitter") ||
@@ -385,7 +393,7 @@ fn Machine.is_constructor(mut vm: Machine, p: Program, value: Value, line: u64) 
     // throws, but both are valid as newTarget.
     temporal_ctor(name) || builtin_ctor_length(name).is_some() || web_constructor(name) ||
         (name is "Intl.NumberFormat" | "Intl.DateTimeFormat" | "Intl.Collator" | "Intl.Locale" | "Intl.Segmenter" | "Intl.PluralRules" | "Intl.ListFormat" | "Intl.DisplayNames" | "Intl.RelativeTimeFormat" | "Intl.DurationFormat" |
-            "offline.WeakRef" | "offline.FinalizationRegistry" | "MessageEvent")
+            "MessageEvent")
 }
 
 fn Machine.reflect_construct(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -466,4 +474,26 @@ fn Machine.function_method(mut vm: Machine, p: Program, name: str, target: Value
         params = args.slice(1, args.len())
     }
     vm.call(p, target, params, line, false, receiver)?
+}
+
+fn Machine.sloppy_scope(vm: Machine, scope: u64) -> bool {
+    let owner = vm.scopes[scope]
+    !owner.strict && (owner.sloppy_script || owner.prog != 0)
+}
+
+// Never retain a caller on the function object. Recursive calls use the
+// innermost matching activation, and a strict caller remains hidden.
+fn Machine.legacy_caller(vm: Machine, base: Value) -> Value {
+    let absent = Value { kind: Kind.Null }
+    if base.kind != Kind.Function { return absent }
+    let i = vm.frames.len()
+    while i > 1 {
+        i -= 1
+        if vm.frames[i].identity != base.number.to_u64() { continue }
+        let frame = vm.frames[i - 1]
+        if !(frame.kind is .Call | .Construct) || !vm.scopes[frame.scope].expose_caller { return absent }
+        return Value { kind: Kind.Function, index: frame.node, scope: vm.scopes[frame.scope].parent,
+            number: frame.identity.to_f64() }
+    }
+    absent
 }

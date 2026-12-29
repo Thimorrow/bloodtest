@@ -107,6 +107,59 @@ class BinaryParity(unittest.TestCase):
             console.log(Atomics.isLockFree(4), Atomics.isLockFree(3), Atomics.isLockFree(1.5), Atomics.pause());
         """, "not-equal timed-out false timed-out 0\nget byteLength 0 8 4 load\ntrue false false undefined\n")
 
+    def test_async_atomic_notifications_share_locations_and_keep_fifo_order(self):
+        self.compare("""
+            const store = new SharedArrayBuffer(24);
+            const a = new Int32Array(store);
+            const b = new Int32Array(store, 8, 2);
+            const c = new BigInt64Array(store, 8, 1);
+            const calls = [];
+            function wait(view, index, value, timeout, label) {
+                const r = Atomics.waitAsync(view, index, value, timeout);
+                console.log(r.async, r.value instanceof Promise);
+                r.value.then(v => calls.push(label + "-" + v));
+                return r.value;
+            }
+            const jobs = [wait(a, 2, 0, 1000, "a"), wait(b, 0, 0, undefined, "b"),
+                          wait(c, 0, 0n, 1000, "c")];
+            const other = new Int32Array(new SharedArrayBuffer(24));
+            console.log(Atomics.notify(other, 2), Atomics.notify(a, 1), Atomics.notify(b, 0, 0),
+                        Atomics.notify(c, 0, 1.5));
+            queueMicrotask(() => calls.push("tick"));
+            console.log(Atomics.notify(a, 2, Infinity), Atomics.notify(c, 0));
+            Promise.all(jobs).then(v => console.log(v.join(), calls.join()));
+        """, "true true\n" * 3 + "0 0 0 1\n2 0\nok,ok,ok tick,a-ok,b-ok,c-ok\n")
+
+    def test_atomic_timeout_and_unreferenced_waiter(self):
+        self.compare("""
+            const view = new Int32Array(new SharedArrayBuffer(8));
+            console.log(Atomics.wait(view, 1, 0, 1), Atomics.wait(view, 0, 1, 1));
+            const expiring = Atomics.waitAsync(view, 0, 0, 2);
+            const idle = Atomics.waitAsync(view, 1, 0, Infinity);
+            console.log(expiring.async, idle.async);
+            idle.value.then(() => { throw Error("woke the wrong waiter"); });
+            const hold = setTimeout(() => { throw Error("missed timeout"); }, 1000);
+            expiring.value.then(value => {
+                clearTimeout(hold);
+                console.log(value, Atomics.notify(view, 0));
+            });
+        """, "timed-out not-equal\ntrue true\ntimed-out 0\n")
+
+    def test_atomic_wait_failure_and_file_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            setup = "const view = new Int32Array(new SharedArrayBuffer(8));"
+            for body, reason in [
+                ("Atomics.wait(view,0,0)", "indefinite atomic wait"),
+                ("Atomics.wait(view,0,0,60001)", "file limit"),
+                ("Atomics.waitAsync(view,0,0).value.then(() => {throw Error('woke');}); "
+                 "Atomics.notify(view,0)", "woke"),
+            ]:
+                with self.subTest(body=body):
+                    proc = subprocess.run([ROOT / "bloodjs", "-e", setup + body], cwd=directory,
+                                          capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proc.returncode, 1, proc)
+                    self.assertIn(reason, proc.stderr)
+
     def test_typed_array_intrinsics(self):
         self.compare("""
             const T = Object.getPrototypeOf(Int16Array);

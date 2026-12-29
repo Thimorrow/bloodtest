@@ -1,12 +1,21 @@
 namespace bloodjs
 
 struct Token {
+    start: u64 = 0, end: u64 = 0,
     kind: str, text: str, line: u64, flags: RegexFlags = RegexFlags {}, template_op: bool = false,
     // An escaped spelling never acts as a keyword.
     escaped: bool = false,
     legacy_number: bool = false,
+    // A string may span lines without introducing a line break after it.
+    multiline_end: u64 = 0,
+    // First legacy escape in this string, or in the whole source on EOF.
+    legacy_escape_line: u64 = 0,
     // Only the EOF token records this, since module detection can occur after lexing.
     html_comment_line: u64 = 0,
+}
+
+fn Token.end_line(t: Token) -> u64 {
+    if t.multiline_end != 0 { t.multiline_end } else { t.line }
 }
 
 // Eval reads an already encoded JS string. Files contain raw UTF-8.
@@ -14,7 +23,7 @@ struct Token {
 @derive(Copy)
 enum LexMode { Static, JavaScript, TypeScript, Eval }
 
-struct LexCursor { mode: LexMode = .Static, at: u64 = 0, line: u64 = 1, jsx: bool = false, html_comment_line: u64 = 0, pragmas: JsxPragmas = JsxPragmas {} }
+struct LexCursor { mode: LexMode = .Static, at: u64 = 0, line: u64 = 1, jsx: bool = false, legacy_escape_line: u64 = 0, html_comment_line: u64 = 0, pragmas: JsxPragmas = JsxPragmas {} }
 
 priv fn lex_byte(s: str, at: u64) -> u8 {
     if at < s.len() { s.byte(at) } else { 0 }
@@ -439,15 +448,31 @@ fn Machine.unit_method(mut vm: Machine, s: str, name: str, args: Vec<Value>, lin
 
 // Leave the closing quote or interpolation marker for the caller. Quoted
 // strings and untagged templates share the same cooked escape sequences.
-priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, tagged: bool = false) -> (str, bool) fails { Issue } {
+// Annex B allows three octal digits only when the first is 0..3.
+// A leading 8 or 9 is an identity escape and consumes no further digits.
+priv fn LexCursor.numeric_escape(mut pos: LexCursor, s: str, first: u32) -> u32 {
+    if first >= '8' { return first }
+    let value = first - '0'
+    let end = pos.at + if first <= '3' { 2u64 } else { 1u64 }
+    while pos.at < end {
+        let digit = lex_byte(s, pos.at)
+        if digit < '0' || digit > '7' { break }
+        value = value * 8 + (digit - '0').to_u32()
+        pos.at += 1
+    }
+    value
+}
+
+priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, tagged: bool = false) -> (str, bool, u64) fails { Issue } {
     let text = ""
     let invalid = false
+    let legacy = 0u64
     let start = pos.at
     while pos.at < s.len() {
         let b = s.byte(pos.at)
         if b == quote || (quote == '`' && b == '$' && lex_byte(s, pos.at + 1) == '{') {
             literal_segment(mut text, s[start..pos.at], pos.mode)
-            if !text.contains(UNIT_PREFIX) { return (text, invalid) }
+            if !text.contains(UNIT_PREFIX) { return (text, invalid, legacy) }
             let cooked = join_units(text)
             // The static config reader passes paths directly to UTF-8 APIs.
             // Its grammar cannot carry JS-only code units across that boundary.
@@ -458,9 +483,9 @@ priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, 
                     if c >= 0xd800 && c <= 0xdfff { fail Issue { line, message: "Unsupported unpaired surrogate in config" } }
                     i += width
                 }
-                return (console_text(cooked), invalid)
+                return (console_text(cooked), invalid, legacy)
             }
-            return (cooked, invalid)
+            return (cooked, invalid, legacy)
         }
         if b == '\r' || b == '\n' {
             if quote != '`' { break }
@@ -494,7 +519,11 @@ priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, 
                     'u' => pos.unicode_escape(s)?,
                     // Sloppy strings permit octal escapes, templates never do.
                     c if c >= '0' && c <= '9' && quote == '`' => fail Issue { line: pos.line, message: "Invalid numeric escape in template", syntax: true },
-                    c if c >= '0' && c <= '9' => fail Issue { line: pos.line, message: "Unsupported numeric escape" },
+                    c if c >= '0' && c <= '9' => {
+                        if pos.mode is .Static { fail Issue { line: pos.line, message: "Unsupported numeric escape" } }
+                        if legacy == 0 { legacy = pos.line }
+                        pos.numeric_escape(s, c)
+                    },
                     c => c,
                 }
             } catch {
@@ -540,6 +569,32 @@ priv fn export_default(tokens: Vec<Token>) -> bool {
     n == 2 || tokens[n - 3].kind != "op" || (tokens[n - 3].text != "." && tokens[n - 3].text != "?.")
 }
 
+// Walk back to the enclosing parenthesis, skipping nested pairs.
+priv fn enclosing_paren(tokens: Vec<Token>, end: u64) -> u64 {
+    let i = end
+    let depth = 0u64
+    while i > 0 {
+        i -= 1
+        if tokens[i].kind != "op" { continue }
+        if tokens[i].text == ";" && depth == 0 { break }
+        if tokens[i].text == ")" { depth += 1 }
+        if tokens[i].text != "(" { continue }
+        if depth == 0 { return i }
+        depth -= 1
+    }
+    0
+}
+
+// "of" outside a for header is an operand, as in return of / 2.
+priv fn for_of_separator(tokens: Vec<Token>) -> bool {
+    if tokens.len() < 4 { return false }
+    let target = tokens[tokens.len() - 2]
+    if target.kind != "id" && !(target.kind == "op" && (target.text is "]" | "}" | ")")) { return false }
+    let i = enclosing_paren(tokens, tokens.len() - 1)
+    if i > 0 && tokens[i - 1].text == "await" { i -= 1 }
+    i > 0 && tokens[i - 1].kind == "id" && tokens[i - 1].text == "for"
+}
+
 // A slash after an operand is division. Only accept literals where a new
 // expression starts. An ambiguous slash will be rejected by the parser.
 priv fn pattern_position(tokens: Vec<Token>) -> bool {
@@ -552,8 +607,9 @@ priv fn pattern_position(tokens: Vec<Token>) -> bool {
             let before = tokens[tokens.len() - 2]
             if before.kind == "op" && (before.text is "." | "?.") { return false }
         }
+        if prev.text == "of" { return for_of_separator(tokens) }
         return prev.text is "return" | "throw" | "typeof" | "void" | "await" | "else" |
-            "do" | "case" | "yield" | "delete" | "in" | "instanceof" | "of" | "debugger"
+            "do" | "case" | "yield" | "delete" | "in" | "instanceof" | "debugger"
     }
     if prev.kind != "op" { return false }
     // A regex can start the next statement after a control header or block without ';'.
@@ -609,6 +665,18 @@ priv fn after_statement(tokens: Vec<Token>, close: str) -> bool {
         if i == 0 { return open == "{" }
         let before = tokens[i - 1]
         if open == "{" {
+            // In an expression a function body ends an operand. Keep
+            // declaration boundaries (including export default) intact.
+            if before.kind == "op" && before.text == ")" {
+                let j = enclosing_paren(tokens, i - 1)
+                if j > 0 && tokens[j - 1].kind == "id" && tokens[j - 1].text != "function" { j -= 1 }
+                if j > 0 && tokens[j - 1].kind == "op" && tokens[j - 1].text == "*" { j -= 1 }
+                if j > 1 && tokens[j - 1].kind == "id" && tokens[j - 1].text == "function" {
+                    let prefix = tokens[j - 2]
+                    if prefix.kind == "op" && (prefix.text is "(" | "=" | "," | "[" | ":" | "/" | "?" | "=>") { return false }
+                    if prefix.kind == "id" && (prefix.text is "return" | "throw") && prefix.line == tokens[j - 1].line { return false }
+                }
+            }
             // A function's return annotation may intervene between ')' and '{'.
             while i >= 2 && tokens[i - 1].text == "]" && tokens[i - 2].text == "[" { i -= 2 }
             if i >= 3 && tokens[i - 1].kind == "id" && tokens[i - 2].text == ":" && tokens[i - 3].text == ")" { return true }
@@ -693,7 +761,7 @@ priv fn LexCursor.template(mut pos: LexCursor, source: str, mut tokens: Vec<Toke
     while true {
         let start = pos.line
         let begin = pos.at
-        let (text, invalid) = pos.string_part(source, '`', line, tagged)?
+        let (text, invalid, _) = pos.string_part(source, '`', line, tagged)?
         if tagged {
             let last = source.byte(pos.at) == '`'
             let raw = source[begin..pos.at].clone().replace("\r\n", "\n").replace("\r", "\n")
@@ -745,10 +813,11 @@ fn LexCursor.token(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, dept
     }
     if b == '\'' || b == '"' {
         pos.at += 1
-        let text = pos.string_part(source, b, line)?.0
+        let (text, _, legacy_escape_line) = pos.string_part(source, b, line)?
+        if pos.legacy_escape_line == 0 { pos.legacy_escape_line = legacy_escape_line }
         pos.at += 1
         let escaped = source[start..pos.at].contains("\\")
-        tokens.push(Token { kind: "str", text, line, escaped })
+        tokens.push(Token { kind: "str", text, line, escaped, legacy_escape_line, multiline_end: pos.line })
         return
     }
     if pos.mode is .Eval && source.matches_at(start, UNIT_PREFIX) {
@@ -822,7 +891,15 @@ fn LexCursor.scan(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, depth
                 }
             }
         }
+        // Template and JSX expansions can emit several synthetic tokens.
+        // Nested expressions record their own boundaries during recursive scans.
+        let first_token = tokens.len()
+        let start = pos.at
         pos.token(source, mut tokens, depth)?
+        if tokens.len() > first_token {
+            tokens[first_token].start = start
+            tokens[tokens.len() - 1].end = pos.at
+        }
     }
     if depth > 0 { fail Issue { line: opening, message: "Unterminated $place" } }
 }
@@ -831,7 +908,7 @@ fn tokenize(source: str, mode: LexMode = .Static) -> Vec<Token> fails { Issue } 
     let tokens: Vec<Token> = []
     let pos = LexCursor { mode }
     pos.scan(source, mut tokens, 0)?
-    tokens.push(Token { kind: "eof", text: "", line: pos.line, html_comment_line: pos.html_comment_line })
+    tokens.push(Token { kind: "eof", text: "", line: pos.line, legacy_escape_line: pos.legacy_escape_line, html_comment_line: pos.html_comment_line })
     tokens
 }
 

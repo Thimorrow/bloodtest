@@ -34,6 +34,21 @@ class NumberFormat(unittest.TestCase):
             with self.subTest(tool=tool):
                 self.assertEqual(json.loads(self.cli(tool, self.entry).stdout), expected)
 
+    def test_bigint_locale_method(self):
+        self.compare("""
+            const method = BigInt.prototype.toLocaleString;
+            const d = Object.getOwnPropertyDescriptor(BigInt.prototype, "toLocaleString");
+            const n = -123456789012345678901234567890n;
+            const out = [method.name, method.length, d.enumerable, d.writable, d.configurable,
+                n.toLocaleString("de-DE"), method.call(Object(n), "en-US", {minimumFractionDigits:2}),
+                (88776655n).toLocaleString("en", {maximumSignificantDigits:4})];
+            for (const receiver of [1, {}, Object.create(BigInt.prototype), new Proxy(Object(n), {})]) {
+                try { method.call(receiver, {get length() { throw new Error("locales") }}) }
+                catch (e) { out.push(e.name) }
+            }
+            return out;
+        """)
+
     def test_locale_styles_and_parts(self):
         self.compare(r"""
             const options = [{}, {style:"percent", minimumFractionDigits:1},

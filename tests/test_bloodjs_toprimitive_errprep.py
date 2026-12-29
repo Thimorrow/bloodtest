@@ -133,7 +133,6 @@ class PrimitiveConversion(unittest.TestCase):
         """)
 
     def test_function_and_class(self):
-        # BloodJS uses native placeholders instead of retaining source text.
         self.suite("""
         import { test, vi } from "vitest";
         import assert from "node:assert/strict";
@@ -141,8 +140,8 @@ class PrimitiveConversion(unittest.TestCase):
             assert.equal("" + vi.fn(), "function () { [native code] }");
             function sample() {}
             class Result {}
-            assert.equal("" + sample, "function sample() { [native code] }");
-            assert.equal(Result + "", "class Result { [native code] }");
+            assert.equal("" + sample, "function sample() {}");
+            assert.equal(Result + "", "class Result {}");
             sample.valueOf = () => 5;
             assert.equal(sample + 2, 7);
         });

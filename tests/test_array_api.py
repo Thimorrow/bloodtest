@@ -230,7 +230,15 @@ class ArrayAPI(unittest.TestCase):
                 expect(() => [2, 1].sort(() => { throw new Error("caught"); })).toThrow("caught");
             });
             test("uncaught comparator", () => [2, 1].sort(() => { throw new Error("uncaught"); }));
-            test("bad radix", () => expect(() => parseInt("1", [])).toThrow());
+            test("object radix", () => {
+                expect(parseInt("1", [])).toBe(1);
+                expect(parseInt("1", {})).toBe(1);
+            });
+            test("bad radix", () => {
+                const bad = Object.create(null);
+                expect(() => parseInt("1", bad)).toThrow(TypeError);
+                parseInt("1", bad);
+            });
             test("bad comparator", () => {
                 expect(() => [].sort(null)).toThrow(TypeError);
                 [].sort(null);
@@ -242,7 +250,10 @@ class ArrayAPI(unittest.TestCase):
                 expect(() => Object.hasOwn({}, bad)).toThrow(TypeError);
                 Object.hasOwn({}, bad);
             });
-            test("bad entry", () => expect(() => Object.fromEntries([1])).toThrow());
+            test("bad entry", () => {
+                expect(() => Object.fromEntries([1])).toThrow(TypeError);
+                Object.fromEntries([1]);
+            });
             test("bad input", () => Object.keys(null));
             test("surrogate", () => {
                 const units = Object.values("😀");
@@ -252,10 +263,10 @@ class ArrayAPI(unittest.TestCase):
             });
         """, encoding="utf-8")
         report = json.loads(self.cli("bloodjs", "--test", "--json", case, status=1).stdout)
-        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 3, 7))
+        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 4, 7))
         self.assertEqual(len(report["errors"]), 7)
         for error, expected in zip(report["errors"], [
-            "uncaught", "Unsupported conversion", "TypeError: Expected a synchronous sort comparator",
+            "uncaught", "TypeError: Cannot convert object to primitive value", "TypeError: Expected a synchronous sort comparator",
             "Unsupported conversion", "TypeError: Cannot convert object to primitive value",
             "Expected an Object.fromEntries entry object", "Unsupported null input",
         ]):

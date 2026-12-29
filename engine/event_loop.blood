@@ -153,6 +153,33 @@ priv fn Machine.loop_expired(vm: Machine, line: u64) -> Issue {
     Issue { line, message: "Timer queue exceeded the $limit file limit" }
 }
 
+// The only agent that can run during a synchronous wait is the current
+// one, so a matching finite wait can only time out. Do not run JS here.
+fn Machine.atomic_block(mut vm: Machine, timeout: f64, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
+    if !timeout.is_finite() { fail Issue { line, message: "An indefinite atomic wait requires another agent" } }
+    vm.start_host_jobs()
+    let now = std.perf.now_ns()
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+    let limit = vm.bun.events.limit + (if vm.large { 55000000000u64 } else { 0u64 })
+    if timeout > 60000.0 { fail vm.loop_expired(line) }
+    let wake = now + (timeout * 1000000.0).ceil().to_u64()
+    if wake > limit { fail vm.loop_expired(line) }
+    let budget = vm.callback_timeout()
+    if budget > 0.0 && budget < 2147483647.0 && wake >= vm.bun.started + (budget * 1000000.0).to_u64() {
+        fail vm.callback_expired(budget, line)
+    }
+    if vm.node_vm.deadline != 0 && wake >= vm.node_vm.deadline {
+        vm.node_vm.expired = true
+        fail Issue { line, message: "Script execution timed out" }
+    }
+    let current = now
+    while wake > current {
+        std.time.sleep(std.time.nanos(wake - current))
+        current = std.perf.now_ns()
+    }
+    string("timed-out")
+}
+
 // Drain ticks and microtasks before each macrotask, and sleep only until
 // the next deadline. An await stops at the continuation with its token.
 fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -169,6 +196,15 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
             // in this microtask turn have had a chance to handle a rejection.
             vm.bun_check_rejections(line)?
             if !waiting && !vm.holds_callback(vm.bun.events.timers[index].callback) { break }
+        }
+        // Pending atomic waits do not keep an otherwise idle process
+        // alive. Notification turns a waiter into a runnable settlement.
+        if vm.bun.events.timers[index].callback.text == "promise.atomicWait" {
+            if at == std.u64.MAX { break }
+            if !waiting && vm.bun.suspended == 0 &&
+                (for timer in vm.bun.events.timers { if timer.callback.text != "promise.atomicWait" { break false } } else { true }) {
+                break
+            }
         }
         // AbortSignal.timeout is unreferenced. It cannot keep an otherwise
         // idle VM alive, but it can settle a pending wait.

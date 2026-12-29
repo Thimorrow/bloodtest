@@ -98,7 +98,10 @@ class ModuleSurvey(unittest.TestCase):
     def test_parse_only(self):
         self.check("let x; let x;", "pass", "parse")
         self.check("let x; let x;", "fail", "parse", "TypeError")
-        self.check("let = ;", "unsupported", "parse")
+        self.check("let = ;", "pass", "parse")
+        self.check("let = ;", "fail", "parse", "TypeError")
+        # A parser budget is still distinct from a language early error.
+        self.check("(" * 384 + "1" + ")" * 384, "unsupported", "parse")
         row = self.check('import "./missing.js"; throw new SyntaxError();', "fail", "parse")
         self.assertEqual(row["phase"], "parse")
         self.assertIn("missing SyntaxError", row["reason"])

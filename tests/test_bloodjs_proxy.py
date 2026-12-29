@@ -684,7 +684,7 @@ class Proxies(unittest.TestCase):
             ("new Proxy(()=>0,{apply(){return missingName();}})()", "Undefined name"),
             ("Reflect.set({set x(v){this.n=v;}},'x',3,1)", "Unsupported write"),
             ("Object.hasOwn(new Proxy({},{getOwnPropertyDescriptor(){return missingName();}}),'x')", "Undefined name"),
-            ("Object.freeze(p)", "Object.freeze"),
+            ("Object.freeze(new Proxy(p, {defineProperty(){return missingName();}}))", "Undefined name"),
             ("const q=new Proxy({},{ownKeys(){return Reflect.ownKeys(q);}});Reflect.ownKeys(q)", "Proxy recursion limit"),
             ("Object.keys(new Proxy({},{ownKeys(){return {length:999999};}}))", "key limit"),
             ("const q=new Proxy({},{deleteProperty(){return delete (1).x;}});delete q.x", "deletion"),

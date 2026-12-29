@@ -200,7 +200,7 @@ fn Machine.vm_assign(mut vm: Machine, p: Program, scope: u64, name: str, value: 
         .Main => {
             if vm.scopes[scope].strict || vm.local_slot(0, name) != std.u64.MAX || vm.global_owner(name).is_some() ||
                 vm.stubbed.property(name).is_some() { return false }
-            vm.main_global(name, value, line)?
+            if vm.heap[vm.global_root].extensible { vm.main_global(name, value, line)? }
             true
         },
         .Context(root) => {
@@ -326,7 +326,7 @@ priv fn vm_parser_gap(message: str) -> bool {
 
 fn parse_script(source: str, large: bool) -> Program fails { Issue } {
     let parser = Parser { tokens: tokenize(source, LexMode.JavaScript)?, typed: false, large, vm_script: true }
-    let file = parser.program()?
+    let file = parser.program(source)?
     if !file.modules[0].imports.is_empty() { fail Issue { line: 1, message: "Cannot use import statement outside a module", syntax: true } }
     if !file.modules[0].exports.is_empty() { fail Issue { line: 1, message: "Unexpected token 'export'", syntax: true } }
     if file.modules[0].meta.used() { fail Issue { line: 1, message: "Cannot use 'import.meta' outside a module", syntax: true } }
@@ -500,6 +500,14 @@ priv fn Machine.compile_script(mut vm: Machine, p: Program, source: str, options
 
 // Running
 
+// Include builtins whose descriptors have not been materialized yet.
+priv fn Machine.script_global_property(vm: Machine, name: str, line: u64) -> Option<Property> fails { Issue } {
+    if vm.heap[vm.global_root].property(name) is .Some(i) {
+        return .Some(vm.heap[vm.global_root].properties[i].clone())
+    }
+    vm.global_descriptor(name, line)?
+}
+
 priv fn Machine.lexical_conflict(vm: Machine, root: u64, name: str) -> bool {
     let at = vm.hidden_local(root, "*head*").scope
     while at != root && at < vm.scopes.len() {
@@ -512,10 +520,15 @@ priv fn Machine.lexical_conflict(vm: Machine, root: u64, name: str) -> bool {
 priv fn Machine.declare_global(mut vm: Machine, p: Program, root: u64, n: Node, id: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let function = n.op != "var"
     if root == vm.node_vm.main {
-        if function || vm.global_owner(n.text).is_none() {
-            // A var that repeats a builtin keeps its value.
-            let value = if function { vm.function_value(id, scope) } else { vm.hidden_local(0, n.text) }
+        // Script declarations create non-configurable global properties.
+        // A var redeclaration preserves every attribute of an existing one.
+        if function || vm.script_global_property(n.text, n.line)?.is_none() {
+            let value = if function { vm.function_value(id, scope) } else { Value {} }
             vm.main_global(n.text, value, n.line)?
+            let at = vm.heap[vm.global_root].property(n.text) ?? fail Issue { line: n.line, message: "Missing global declaration" }
+            vm.heap[vm.global_root].properties[at].configurable = false
+            vm.heap[vm.global_root].properties[at].enumerable = true
+            vm.heap[vm.global_root].properties[at].writable = true
         }
     } else {
         let object = vm.hidden_local(root, "*context*")
@@ -541,6 +554,9 @@ priv fn Machine.script_body(mut vm: Machine, p: Program, prog: u64, root: u64, l
     for id in p.nodes[body].children {
         for name in declared_names(p.nodes, id) {
             lexical = true
+            if root == vm.node_vm.main && vm.script_global_property(name, line)? is .Some(prop) && !prop.configurable {
+                fail vm.vm_syntax_error("Identifier '$name' has already been declared", "", line)
+            }
             if vm.lexical_conflict(root, name) || vm.local_slot(root, "decl:$name") != std.u64.MAX {
                 fail vm.vm_syntax_error("Identifier '$name' has already been declared", "", line)
             }
@@ -549,6 +565,20 @@ priv fn Machine.script_body(mut vm: Machine, p: Program, prog: u64, root: u64, l
     for id in globals {
         let name = p.nodes[id].text
         if vm.lexical_conflict(root, name) { fail vm.vm_syntax_error("Identifier '$name' has already been declared", "", line) }
+    }
+    // Validate the entire declaration list before publishing any binding
+    // or executing any statement, including in a nested script.
+    if root == vm.node_vm.main {
+        for id in globals {
+            let n = p.nodes[id]
+            if vm.script_global_property(n.text, line)? is .Some(prop) {
+                if n.op != "var" && !prop.configurable && (prop.accessor || !prop.enumerable || !prop.writable) {
+                    fail vm.node_error(line, "", "Cannot declare global function '${n.text}'")?
+                }
+            } else if !vm.heap[vm.global_root].extensible {
+                fail vm.node_error(line, "", "Cannot declare global '${n.text}' on a non-extensible object")?
+            }
+        }
     }
     let scope = vm.enter(vm.hidden_local(root, "*head*").scope, line)?
     vm.scopes[scope].prog = prog

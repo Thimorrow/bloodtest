@@ -19,9 +19,8 @@ struct DynamicProgram {
     // Recursion depth charged for each entry. Nested statements use native
     // stack without counting themselves, so follow the height of the tree.
     weight: u64 = 1,
-    // What a Function constructor built, for Function.prototype.toString.
-    function: u64 = std.u64.MAX,
-    source: str = "",
+    // Keep source once, outside the syntax trees leased on recursive calls.
+    sources: FunctionSources = FunctionSources {},
     ready: Vec<Program> = [],
 }
 
@@ -64,7 +63,13 @@ priv fn variables_name() -> str { "*variables*" }
 fn Machine.snapshot_root(mut vm: Machine, p: Program, line: u64) fails { Issue } {
     if !vm.dyn_root.is_empty() || vm.dyn_active != 0 { return }
     vm.spend_steps(1 + p.nodes.len() / 16, line)?
-    vm.dyn_root.push(p.clone())
+    vm.save_root_tree(p)
+}
+
+fn Machine.save_root_tree(mut vm: Machine, p: Program) {
+    let root = p.clone()
+    vm.dynamic.root.sources = std.mem.replace(mut root.sources, FunctionSources {})
+    vm.dyn_root.push(root)
 }
 
 priv fn Machine.lease_program(mut vm: Machine, prog: u64, line: u64) -> Program fails { Issue } {
@@ -172,9 +177,10 @@ priv fn Machine.install_program(mut vm: Machine, p: Program, move program: Progr
     let size = program.nodes.len()
     // Only a function needs the tree after its first run.
     let reusable = for n in program.nodes { if n.function_node() || n.op == "class" { break true } } else { false }
+    let sources = std.mem.replace(mut program.sources, FunctionSources {})
     let master = if reusable { program.clone() } else { Program {} }
     let cache = ProgCache { addresses: Vec.filled<Address>(size, Address {}), script: vm_context }
-    let info = DynamicProgram { used: true, script: true, copies: 1, cost, weight: 2 + height / 4, ready: [program] }
+    let info = DynamicProgram { used: true, sources, script: true, copies: 1, cost, weight: 2 + height / 4, ready: [program] }
     let files: Vec<StackFile> = [StackFile { body: size, path: "<anonymous>", strict }]
     let vacant = vm.dynamic.vacant.pop() ?? 0
     if vacant != 0 {
@@ -305,12 +311,32 @@ fn Machine.function_kind(vm: Machine, p: Program, value: Value) -> str {
     if n.asynchronous() { "AsyncFunction" } else { "Function" }
 }
 
-// Only code built by a Function constructor still has its source text.
-fn Machine.dynamic_source(vm: Machine, value: Value) -> Option<str> {
-    if value.kind != Kind.Function || (value.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter") { return .None }
-    let prog = vm.function_program(value)
-    if prog == 0 || vm.dynamic.programs[prog - 1].function != value.index { return .None }
-    .Some(vm.dynamic.programs[prog - 1].source.clone())
+// Bound functions and proxies have no source of their own. Never consult
+// the mutable name property or unwrap them to expose the target's source.
+fn Machine.callable_source(vm: Machine, p: Program, value: Value) -> Option<str> {
+    let prog = 0u64
+    let id = 0u64
+    if value.kind == Kind.Class {
+        let data = vm.heap[value.index]
+        if data.items.len() < 5 { return .None }
+        id = data.items[4].index
+        if data.items[4].scope != 0 { prog = vm.scopes[data.items[4].scope].prog }
+    } else {
+        if value.kind != Kind.Function || (value.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter") { return .None }
+        prog = vm.function_program(value)
+        id = vm.source_node(p, value).source_span
+    }
+    if id == 0 { return .None }
+    if prog != 0 { return vm.dynamic.programs[prog - 1].sources.extract(id) }
+    if vm.dyn_root.is_empty() { return p.sources.extract(id) }
+    vm.dynamic.root.sources.extract(id)
+}
+
+priv fn FunctionSources.extract(sources: FunctionSources, id: u64) -> Option<str> {
+    let span = sources.spans[id - 1]
+    let text = sources.files[span.file][span.start..span.end].clone()
+    if !sources.encoded && text.contains(UNIT_PREFIX) { return .Some(text.replace(UNIT_PREFIX, "\u{fdd0}\u{fdd0}")) }
+    .Some(text)
 }
 
 // Sources
@@ -515,7 +541,9 @@ priv fn eval_unit(text: str, move context: EvalContext, strict: bool, large: boo
     let height = p.heights[body]
     let saved: Vec<str> = []
     p.record_block(body, mut saved)?
-    EvalUnit { strict: p.strict, body, height, saved, cost: 0, program: Program { nodes: move p.nodes } }
+    let sources = if p.spans.is_empty() { FunctionSources {} }
+        else { FunctionSources { files: [text.clone()], spans: move p.spans, encoded: true } }
+    EvalUnit { strict: p.strict, body, height, saved, cost: 0, program: Program { nodes: move p.nodes, sources } }
 }
 
 // Standalone .js files without module syntax are sloppy, as in Node. Vitest
@@ -652,6 +680,7 @@ priv fn Machine.hoist_binding(mut vm: Machine, p: Program, scope: u64, name: str
     }
     if i != std.u64.MAX {
         if value is .Some(function) {
+            if vm.locals[i].slot.mapped { return vm.store(scope, name, function, line)? }
             if i < vm.prior_locals { vm.escaped = true }
             vm.locals[i].slot = Slot { value: function.clone(), writable: true }
         }
@@ -812,40 +841,30 @@ fn Machine.indirect_eval(mut vm: Machine, p: Program, args: Vec<Value>, line: u6
 
 priv struct FunctionUnit { program: Program, node: u64, height: u64, strict: bool }
 
-// Only simple parameter lists can repeat a binding. Preserve every argument
-// position for length and calls, but only the last occurrence binds the name.
-// The body directive deciding strictness is parsed after the parameters.
-priv fn shadow_duplicate_params(mut tokens: Vec<Token>) -> bool {
-    let end = tokens.len() - 1
-    for i in 1..end {
-        if i % 2 == 1 {
-            if tokens[i].kind != "id" { return false }
-        } else if tokens[i].kind != "op" || tokens[i].text != "," { return false }
-    }
-    let names = Set.new<str>()
-    let duplicate = false
-    let i = end
-    while i > 1 {
-        i -= 1
-        if i % 2 == 1 && !names.insert(tokens[i].text.clone()) {
-            tokens[i].text = "*shadowed:$i*"
-            duplicate = true
-        }
-    }
-    duplicate
-}
-
 // Lex and parse the parameters and the body on their own terms. Neither can
 // close the other's brackets or comments. Line numbers match V8, which puts
 // the body two lines below the parameters.
 priv fn function_unit(kind: str, params: str, body: str, large: bool) -> FunctionUnit fails { Issue } {
-    let tokens = tokenize("($params\n)", LexMode.JavaScript)?
+    let head = match kind {
+        "AsyncFunction" => "async function", "GeneratorFunction" => "function*",
+        "AsyncGeneratorFunction" => "async function*", _ => "function",
+    }
+    let prefix = "$head anonymous"
+    let parameters = "($params\n)"
+    let block_text = "{\n$body\n}"
+    let tokens = tokenize(parameters, LexMode.JavaScript)?
+    for token in mut tokens {
+        token.start += prefix.len()
+        token.end += prefix.len()
+    }
     let size = tokens.len() - 1
     tokens.truncate(size)
-    let duplicate = shadow_duplicate_params(mut tokens)
     let above = tokens[size - 1].line - 1
-    let rest = tokenize("{\n$body\n}", LexMode.JavaScript)?
+    let rest = tokenize(block_text, LexMode.JavaScript)?
+    let offset = prefix.len() + parameters.len() + 1
     for token in move rest {
+        token.start += offset
+        token.end += offset
         token.line += above
         tokens.push(token)
     }
@@ -855,17 +874,17 @@ priv fn function_unit(kind: str, params: str, body: str, large: bool) -> Functio
     let children = p.params(ParameterContext { asynchronous, generator })?
     if p.pos != size { fail p.early("Unexpected token in function parameters") }
     let block = p.constructed_body(kind)?
-    if duplicate && p.nodes[block].strict_prologue { fail p.early("Duplicate parameter in strict mode") }
     if p.tokens[p.pos].kind != "eof" { fail p.early("Unexpected token '${p.tokens[p.pos].text}'") }
     children.push(block)
     let op = if generator { "generator" } else if asynchronous { "async_function" } else { "function" }
-    let node = p.put(op, 1, "anonymous", move children)?
+    let node = p.put(op, 1, "anonymous", move children, 0)?
     p.nodes[node].async_decl = generator && asynchronous
     p.check_scopes()?
     if p.meta.used() { fail Issue { line: 1, message: "Cannot use 'import.meta' outside a module", syntax: true } }
     reject_imports(p.nodes)?
     let strict = p.nodes[block].strict_prologue
-    FunctionUnit { node, height: p.heights[node], strict, program: Program { nodes: move p.nodes } }
+    let sources = FunctionSources { files: ["$prefix$parameters $block_text"], spans: move p.spans }
+    FunctionUnit { node, height: p.heights[node], strict, program: Program { nodes: move p.nodes, sources } }
 }
 
 fn Machine.dynamic_function(mut vm: Machine, p: Program, kind: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -896,12 +915,6 @@ fn Machine.dynamic_function(mut vm: Machine, p: Program, kind: str, args: Vec<Va
     let cost = vm.settle_source(reserved, size, unit.program.nodes.len(), line)?
     let ctx_root = vm.active_context_root()
     let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, cost, line, ctx_root != 0)?
-    let head = match kind {
-        "AsyncFunction" => "async function", "GeneratorFunction" => "function*",
-        "AsyncGeneratorFunction" => "async function*", _ => "function",
-    }
-    vm.dynamic.programs[prog - 1].function = unit.node
-    vm.dynamic.programs[prog - 1].source = "$head anonymous($params\n) {\n$body\n}"
     // Closures over the global scope (or active vm context), never over caller locals.
     let scope = vm.enter(ctx_root, line)?
     vm.scopes[scope].prog = prog

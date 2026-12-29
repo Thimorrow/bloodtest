@@ -222,6 +222,38 @@ class EarlyParity(unittest.TestCase):
                         if code:
                             self.assertIn("SyntaxError", result.stderr)
 
+    def test_object_property_grammar(self):
+        for prop in ("x = 1", "0", "'s'", "[x]", "async\nm() {}", "async function m() {}",
+                     r"\u0061sync *m() {}", r"g\u0065t x() {}", r"\u0073et x(v) {}",
+                     "async async", "*foo", "*[x]", "get [x]", "#x", "async #m() {}",
+                     "*#m() {}", "get #m() {}", "set #m(v) {}"):
+            self.compare("({" + prop + "});")
+        self.compare(r"""
+            let x, async = 2;
+            ({x = 1} = {});
+            const obj = {x, async, \u0067et() {}, set() {}, async *m() {},
+                         get 3n() { return 3; }, async 4n() {}, [x]: 5};
+            console.log(obj.x, obj.async, obj[3], typeof obj[4], obj[1]);
+        """, True, output="1 2 3 function 5\n")
+
+    def test_required_blocks_and_bindings(self):
+        for source in ("try", "try (e) {} catch {}", "try {} catch () {}", "try {} catch ('e') {}",
+                       "try {} catch (e, f) {}", "try {} catch (e) ;", "try {} finally (e) {}",
+                       "try {} catch ({x}) { if (false) { var x; } }",
+                       "var x += 1;", "var x in y;", "var x++;", "var --x;", "var x && y;",
+                       "for (; {x++;}; ) {}", "for (x in {y;}) {}",
+                       "() => {} = 1;", "async () => {} = 1;", "function () {}", "function* () {}",
+                       "class {}", "arguments = 1;", "eval++;", "f()`` = 1;", "(obj.f()`a${x}`) = 1;"):
+            self.compare(source)
+        self.compare("""
+            var x = 1, y
+            ++x;
+            try { throw {x}; } catch ({x}) { function f() { var x; } console.log(x); }
+            try {} catch {} finally {}
+            const f = () => x = 3;
+            console.log(f(), typeof (function* () {}), typeof (class {}));
+        """, True, output="2\n3 function function\n")
+
     def test_statement_context_early_errors(self):
         for head in ("if (true)", "if (false) ; else", "while (false)", "for (;;)",
                      "for (var key in {})", "for (var key of [])", "label:"):

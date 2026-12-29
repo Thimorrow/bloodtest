@@ -497,8 +497,8 @@ class BloodMocks(unittest.TestCase):
                 self.fails_with(body, message)
 
     def test_engine_errors_are_not_recorded_as_throws(self):
-        self.fails_with("vi.fn(() => parseInt('1', {}))()", "Unsupported conversion")
-        self.fails_with("expect(vi.fn(() => parseInt('1', {}))).not.toThrow()", "Unsupported conversion")
+        self.fails_with("vi.fn(() => [2, 1].sort(() => ({})))()", "Unsupported conversion")
+        self.fails_with("expect(vi.fn(() => [2, 1].sort(() => ({})))).not.toThrow()", "Unsupported conversion")
         self.fails_with("const f = vi.fn(); f.mockImplementation(f); f()", "recursion limit")
         self.fails_with("const f = vi.fn(); while (true) { f(1); }", "limit exceeded")
         self.fails_with("const f = vi.fn(); const s = 'x'.repeat(1000000); while (true) { f(s); }",

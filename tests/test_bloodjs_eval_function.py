@@ -56,6 +56,53 @@ class DynamicCode(unittest.TestCase):
                 with self.subTest(engine=engine, code=body):
                     self.assertEqual((result.returncode, result.stdout.strip()), (0, expected), result.stderr[-600:])
 
+    def test_callable_source(self):
+        checks = {
+            'function /* λ */ f ( x ) { /* body */ } return f.toString()':
+                'function /* λ */ f ( x ) { /* body */ }',
+            'const f = ( /* outside */ async /* a */ x => (x + 1) /* outside */ ); return String(f)':
+                'async /* a */ x => (x + 1)',
+            'return (function f() {\r\n  // comment\r\n  return 3;\r\n}).toString()':
+                'function f() {\r\n  // comment\r\n  return 3;\r\n}',
+            'return (x => `v=${x}`).toString()': 'x => `v=${x}`',
+            'return (async function /* a */ * g () { yield 1 }).toString()':
+                'async function /* a */ * g () { yield 1 }',
+            'return ({ * ["g"] () { yield 3 } }).g.toString()': '* ["g"] () { yield 3 }',
+            'return Object.getOwnPropertyDescriptor({get /* a */ x (){}}, "x").get.toString()':
+                'get /* a */ x (){}',
+            'class C { static /* a */ async m () {} } return C.m.toString()': 'async m () {}',
+            'class C { #m /* x */ () {} get() { return this.#m } } return new C().get().toString()':
+                '#m /* x */ () {}',
+            'class C extends (class {}) { constructor () { super() } } return C.toString()':
+                'class C extends (class {}) { constructor () { super() } }',
+            'const f = () => 1; return Function("f", "return f.toString()")(f)': '() => 1',
+            'return eval("(class /* a */ C { })").toString()': 'class /* a */ C { }',
+            'return Function("x = () => 1", "return x")().toString()': '() => 1',
+            'return Function("return function /* b */ () {}")().toString()': 'function /* b */ () {}',
+            'const f = () => 1; Object.defineProperty(f, "name", {get(){throw 1}}); return f.toString()':
+                '() => 1',
+            'return (() => 1).bind(null).toString()': 'function () { [native code] }',
+            'return Function.prototype.toString.call(new Proxy(() => 1, {}))': 'function () { [native code] }',
+        }
+        self.compare({body: json.dumps(text, ensure_ascii=False) for body, text in checks.items()})
+        self.compare({'return Function.prototype.toString.call({})': 'throws TypeError'})
+
+    def test_imported_callable_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "static.mjs").write_text("export default function /* static */ f () {}", encoding="utf-8")
+            (root / "lazy.mjs").write_text("export const g = x /* lazy */ => x;", encoding="utf-8")
+            (root / "case.mjs").write_text("""
+                import f from "./static.mjs";
+                const name = "./lazy.mjs";
+                const { g } = await import(name);
+                console.log(f.toString(), g.toString());
+            """, encoding="utf-8")
+            for binary in [BLOODJS] + ([NODE] if NODE else []):
+                result = subprocess.run([binary, "case.mjs"], cwd=tmp, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "function /* static */ f () {} x /* lazy */ => x\n")
+
     def rejects(self, checks):
         """A resource or capability limit must pass through every catch."""
         def one(item):

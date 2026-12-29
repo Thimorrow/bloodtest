@@ -57,3 +57,116 @@ class ScriptHosts(unittest.TestCase):
             for name in ("../escape_FIXTURE.js", "dir/file_FIXTURE.js", "case.js"):
                 with self.assertRaises(ValueError):
                     run.stage_fixtures(Path(tmp), "test/entry.js", {"test": {name: b""}})
+
+    def test_raw_has_one_unmodified_variant_and_no_harness(self):
+        source = "#! /usr/bin/env js\nif (this !== globalThis) throw 1;\n"
+        case = dict(flags=["raw"], area="raw", negative=None, includes=[], source=source)
+        data = dict(harness=["throw 1;"], cases={"entry.js": case}, includes={})
+        original = list(run.script_cases(data))
+        self.assertEqual([item[2] for item in original], ["flags", "flags"])
+        [item] = run.script_cases(data, script_hosts=True)
+        self.assertEqual(item, ("entry.js#raw", "raw", None, source, [], source, False, None))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            self.assertEqual(run.evaluate(BINARY, directory, item, script_hosts=True), ("pass", ""))
+            self.assertEqual((directory / "case.js").read_bytes(), source.encode())
+            self.assertEqual(run.candidate(BINARY, directory, source + "throw 2;", None, "")[0], "fail")
+        case["flags"] = ["module", "raw"]
+        self.assertTrue(all(i[2] == "flags" for i in run.script_cases(data, script_hosts=True)))
+
+    def test_host_features_are_opt_in_and_unknown_hooks_stay_skipped(self):
+        case = dict(flags=[], area="host", negative=None, includes=[], source="$262.evalScript('1')")
+        self.assertEqual(run.skip_reason(case), "host API")
+        self.assertIsNone(run.skip_reason(case, script_hosts=True))
+        for unsupported in ("$262.agent.start('')", "$262.createRealm()", "$262.evalScript2()"):
+            other = dict(case, source=case["source"] + "; " + unsupported)
+            self.assertEqual(run.skip_reason(other, script_hosts=True), "host API")
+        with tempfile.TemporaryDirectory() as tmp:
+            absent = 'console.log(typeof $262, Object.hasOwn(globalThis, "$262"));'
+            self.assertEqual(run.candidate(BINARY, Path(tmp), absent, None, "undefined false\n"), ("pass", ""))
+
+    def test_eval_script_shares_bindings_and_preserves_throw(self):
+        source = """
+            if ($262.global !== globalThis) throw Error("wrong global");
+            const state = 4;
+            $262.evalScript("let n = state; var x = 20;");
+            if ($262.evalScript("++n") !== 5 || this.x !== 20 || n !== 5) throw Error("not shared");
+            let threw = false;
+            try { $262.evalScript("throw 104"); } catch (value) { threw = value === 104; }
+            if (!threw) throw Error("exception lost");
+        """
+        case = dict(flags=[], area="host", negative=None, includes=[], source=source)
+        data = dict(harness=[], cases={"entry.js": case}, includes={})
+        with tempfile.TemporaryDirectory() as tmp:
+            for item in run.script_cases(data, script_hosts=True):
+                result = run.evaluate(BINARY, Path(tmp), item, script_hosts=True)
+                self.assertEqual(result, ("pass", ""), item[0])
+
+    def test_declaration_conflicts_precede_execution(self):
+        source = """
+            var ran = false;
+            function blocked(source, expected) {
+                try { $262.evalScript("ran = true; " + source); }
+                catch (e) { if (e instanceof expected && !ran) return; }
+                throw Error("executed invalid script");
+            }
+            Object.defineProperty(this, "fixed", {value: 1});
+            blocked("var first; let fixed;", SyntaxError);
+            blocked("function fixed() {}", TypeError);
+            if ("first" in this) throw Error("partial declaration");
+            Object.preventExtensions(this);
+            blocked("var another;", TypeError);
+            $262.evalScript("let allowed = 5");
+            console.log(allowed, fixed, ran);
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(run.candidate(BINARY, Path(tmp), source, None, "5 1 false\n",
+                                           script_host=True), ("pass", ""))
+
+    def test_html_dda_is_a_callable_object_but_falsy(self):
+        source = """
+            const d = $262.IsHTMLDDA;
+            if (d || typeof d !== "undefined" || d != null || undefined != d ||
+                d === undefined || d === null || (d ?? 1) !== d ||
+                !Object.is(d, d) || d() !== null || d("") !== null) throw Error("DDA");
+            if ((function (value = 1) { return value; })(d) !== d) throw Error("default");
+            d[Symbol.match] = () => 37;
+            if ("foo".match(d) !== 37) throw Error("protocol");
+        """
+        case = dict(flags=[], area="host", negative=None, includes=[], source=source)
+        data = dict(harness=[], cases={"entry.js": case}, includes={})
+        with tempfile.TemporaryDirectory() as tmp:
+            for item in run.script_cases(data, script_hosts=True):
+                result = run.candidate(BINARY, Path(tmp), item[5], None, "completed\n", script_host=True)
+                self.assertEqual(result, ("pass", ""))
+                self.assertEqual(run.evaluate(BINARY, Path(tmp), item, script_hosts=True)[0], "unsupported")
+
+    def test_larger_script_budget_does_not_hide_failures(self):
+        source = "let sum = 0; for (let i=0;i<1000000;i++) sum += i; console.log(sum);"
+        with tempfile.TemporaryDirectory() as tmp:
+            for host in (False, True):
+                def check(code, large):
+                    return run.candidate(BINARY, Path(tmp), code, None, "499999500000\n",
+                                         script_host=host, large=large)
+                self.assertIn("execution limit exceeded", check(source, False)[1])
+                self.assertEqual(check(source, True), ("pass", ""))
+                self.assertEqual(check(source + "throw 1;", True)[0], "fail")
+
+    def test_nonblocking_agent_validates_first(self):
+        case = dict(flags=["CanBlockIsFalse"], area="host", negative=None, includes=[], source="")
+        self.assertEqual(run.skip_reason(case), "flags")
+        self.assertIsNone(run.skip_reason(case, script_hosts=True))
+        self.assertEqual(run.skip_reason(dict(case, flags=["CanBlockIsTrue", "CanBlockIsFalse"]),
+                                         script_hosts=True), "flags")
+        source = """
+            const a = new Int32Array(new SharedArrayBuffer(8)), log = [];
+            const count = {valueOf() { log.push("value"); return 0; }};
+            try { Atomics.wait(a, 0, count, 0); } catch (e) { log.push(e.name); }
+            try { Atomics.wait(a, 1, 1); } catch (e) { log.push(e.name); }
+            console.log(log.join(), Atomics.waitAsync(a, 0, 1).value);
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            for large in [False, True]:
+                self.assertEqual(run.candidate(BINARY, Path(tmp), source, None,
+                                               "value,TypeError,TypeError not-equal\n",
+                                               large=large, can_block=False), ("pass", ""))

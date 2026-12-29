@@ -1,12 +1,18 @@
 // Separate Script compilation from evaluation. Harness failures must escape both.
 const fs = require("node:fs");
 const vm = require("node:vm");
-const { source, harness, isAsync, fixtures } = JSON.parse(fs.readFileSync(0, "utf8"));
+const { source, harness, isAsync, fixtures, scriptHost } = JSON.parse(fs.readFileSync(0, "utf8"));
 const logs = [];
 // A contextified sandbox intercepts global writes. In particular it can
 // recreate a binding deleted by its own getter during a strict update.
 const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
 context.console = { log: s => logs.push(s) };
+if (scriptHost) {
+  context.$262 = {
+    global: context,
+    evalScript(sourceText) { return vm.runInContext(sourceText, context); },
+  };
+}
 const signals = [];
 if (isAsync) {
   Object.defineProperty(context, "print", {

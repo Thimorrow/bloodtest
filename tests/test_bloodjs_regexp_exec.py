@@ -112,6 +112,89 @@ class RegExpExec(unittest.TestCase):
             console.log('bab'.split(r).join(','), r.lastIndex);
         """)
 
+    def test_match_all_observes_exec_between_steps(self):
+        self.compare("""
+            const re = /(.)/g;
+            const it = "abc".matchAll(re);
+            const original = RegExp.prototype.exec;
+            console.log(it.next().value[1], RegExp.$1);
+            let calls = 0;
+            const sentinel = {};
+            RegExp.prototype.exec = function(s) {
+                console.log(this !== re, this.lastIndex, s);
+                if (++calls === 1) throw sentinel;
+                return {get 0() { throw sentinel; }};
+            };
+            for (let i = 0; i < 2; i++) {
+                try { it.next(); } catch (e) { console.log(e === sentinel); }
+            }
+            RegExp.prototype.exec = original;
+            console.log(it.next().value[1], RegExp.$1, re.lastIndex);
+            RegExp.prototype.exec = () => { calls++; return null; };
+            console.log(it.next().done, it.next().done, calls);
+        """)
+
+    def test_match_all_resumes_native_exec_after_getter(self):
+        self.compare("""
+            const it = "abc".matchAll(/(.)/dg);
+            const original = RegExp.prototype.exec;
+            let matcher;
+            Object.defineProperty(RegExp.prototype, "exec", {configurable: true, get() {
+                matcher = this;
+                return function() { this.lastIndex = 1; return [""]; };
+            }});
+            console.log(it.next().value[0], matcher.lastIndex);
+            Object.defineProperty(RegExp.prototype, "exec", {configurable: true, value: original});
+            console.log(it.next().value.indices[0].join(), matcher.lastIndex,
+                        RegExp.$1, it.next().done, matcher.lastIndex);
+        """)
+
+    def test_match_all_brand_and_completion(self):
+        self.compare("""
+            const r = /./g;
+            const native = "ab".matchAll(r);
+            const proto = Object.getPrototypeOf(native);
+            const string = "ab"[Symbol.iterator]();
+            let calls = 0;
+            r.constructor = { [Symbol.species]: function() {
+                return { exec() { return ++calls === 1 ? ["z"] : null; } };
+            }};
+            const custom = "ab".matchAll(r);
+            console.log(custom.next === proto.next, custom.next === string.next);
+            console.log(proto.next.call(custom).value[0], custom.next.call(native).value[0]);
+            console.log(custom.next().done, proto.next.call(custom).done, calls);
+            for (const other of [string, [1].values(), Object.create(proto), new Proxy(native, {})]) {
+                try { proto.next.call(other); } catch (e) { console.log(e.name); }
+            }
+            try { string.next.call(custom); } catch (e) { console.log(e.name); }
+            console.log(string.next().value, native.next().value[0]);
+        """)
+
+    def test_native_match_all_consumers_and_empty_unicode_matches(self):
+        self.compare(r"""
+            const it = "aabb".matchAll(/(.)\1/g);
+            console.log(new URLSearchParams(it).toString(), it.next().done, RegExp.$1);
+            const empty = "x😀".matchAll(/(?:)/gu);
+            console.log(Array.from(empty, m => m.index).join(), empty.next().done);
+            const one = /a/[Symbol.matchAll]("aa");
+            console.log(one.next().value.index, one.next().done, one.next().done);
+            const prefix = "x".repeat(50000).matchAll(/x/g);
+            console.log(prefix.next().value.index);
+        """)
+
+    def test_borrowed_methods_on_non_regexp_receivers(self):
+        self.compare("""
+            for (const key of ["exec", "test"]) {
+                Object.prototype[key] = RegExp.prototype[key];
+                try { "x"[key]("x"); } catch (e) { console.log(e.name); }
+                delete Object.prototype[key];
+            }
+            Math.test = RegExp.prototype.test;
+            try { Math.test("x"); } catch (e) { console.log(e.name); }
+            Math.exec = () => ({});
+            console.log(Math.test("x"));
+        """)
+
     def test_string_protocol_overrides_and_abrupt_completion(self):
         self.compare("""
             const r = /x/g;

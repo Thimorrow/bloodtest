@@ -21,7 +21,7 @@ fn Machine.index_imports(mut vm: Machine, p: Program, scopes: Vec<u64>, mut name
     for m in p.modules {
         let previous = ""
         for imp in m.imports {
-            if imp.index == std.u64.MAX || imp.source == previous { continue }
+            if (imp.import_type is "text" | "bytes") || imp.index == std.u64.MAX || imp.source == previous { continue }
             vm.index_alias(m.path, imp.source, p.modules[imp.index].path)?
             previous = imp.source.clone()
         }
@@ -63,11 +63,10 @@ priv fn import_path(parent: str, spec: str) -> Option<str> {
 // Evaluate both argument expressions before entering this operation. Only
 // abrupt completions from ToString and attribute processing reject the promise.
 fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value, line: u64, options: Value = Value {}, phase: str = "") -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let spec = try {
+    let (spec, import_type) = try {
         let primitive = vm.to_primitive_default(p, input, line, "string")?
         let text = vm.implicit_text(p, primitive, line)?
-        vm.import_options(p, options, text, line)?
-        text
+        (text.clone(), vm.import_options(p, options, text, line)?)
     } catch {
         Issue { thrown: true, value, message, .. } => return vm.bun_promise(value ?? string(message), true, line)?,
         _ => ?,
@@ -85,6 +84,7 @@ fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value
         let err = vm.dyn_import_error("Cannot find module '$spec'", "ERR_MODULE_NOT_FOUND", line)?
         return vm.schedule_import_reject(p, err, line)?
     }
+    path = module_key(path, import_type)
     if !phase.is_empty() {
         if vm.testing { fail Issue { line, message: "Unsupported phased import in test mode" } }
         let promise = vm.bun_pending(line)?
@@ -106,19 +106,22 @@ fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value
     promise
 }
 
-priv fn Machine.import_options(mut vm: Machine, p: Program, options: Value, spec: str, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if options.kind == Kind.Undefined { return }
+priv fn Machine.import_options(mut vm: Machine, p: Program, options: Value, spec: str, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if options.kind == Kind.Undefined { return "" }
     if !options.object_like() { fail vm.node_error(line, "", "Import options must be an object")? }
     let attrs = vm.read_member(p, options, "with", line)?
-    if attrs.kind == Kind.Undefined { return }
+    if attrs.kind == Kind.Undefined { return "" }
     if !attrs.object_like() { fail vm.node_error(line, "", "Import attributes must be an object")? }
     let keys = vm.object_api("Object.keys", [attrs.clone()], line)?
-    let valid = true
+    let import_type = ""
     for key in vm.heap[keys.index].items.clone() {
         let value = vm.read_member(p, attrs, key.text, line)?
-        if value.kind != Kind.String || key.text != "type" || value.text != "json" || !spec.ends_with(".json") { valid = false }
+        import_type = if value.kind == Kind.String { attribute_type(key.text, value.text, import_type) } else { "unsupported" }
     }
-    if !valid { fail vm.node_error(line, "", "Invalid import attributes")? }
+    if import_type == "unsupported" || (import_type == "json" && !spec.ends_with(".json")) {
+        fail vm.node_error(line, "", "Invalid import attributes")?
+    }
+    import_type
 }
 
 fn Machine.import_job(mut vm: Machine, p: Program, job: Value, path: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -202,15 +205,16 @@ fn Machine.load_prog_cache(mut vm: Machine, prog: u64) {
 // there are no others, so the first call also records that one.
 fn Machine.add_program(mut vm: Machine, p: Program, move added: Program, script: bool = false) -> u64 {
     if vm.dyn_root.is_empty() {
-        vm.dyn_root.push(p.clone())
+        vm.save_root_tree(p)
         vm.dyn_root_caches.push(ProgCache {})
         vm.node_vm.spares.push([])
     }
     let prog = vm.dyn_programs.len() + 1
     vm.index_stack_files(added, prog)
     vm.dyn_caches.push(ProgCache { addresses: Vec.filled<Address>(added.nodes.len(), Address {}), script })
+    let sources = std.mem.replace(mut added.sources, FunctionSources {})
     vm.dyn_programs.push(added)
-    vm.dynamic.programs.push(DynamicProgram { used: true })
+    vm.dynamic.programs.push(DynamicProgram { used: true, sources })
     vm.node_vm.spares.push([])
     prog
 }
@@ -283,7 +287,8 @@ fn Machine.async_resume_in_prog(mut vm: Machine, prog: u64, job: Value, line: u6
 
 priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u64, phase: u64 = 0) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let project_root = posix_absolute(".", line)?
-    let norm = std.path.normalize(path)
+    let import_type = data_type(path)
+    let norm = std.path.normalize(module_file(path))
     if !within_project_root(project_root, norm) { fail Issue { line, message: "Computed import path outside project root" } }
     let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(norm)?) } catch {
         std.sys.IoError { .. } => .None,
@@ -300,9 +305,13 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
             return vm.schedule_import_reject(p, err, line)?
         },
     }
+    if import_type.is_empty() && norm.ends_with(".json") && !resolved.ends_with(".json") {
+        let issue = vm.node_error(line, "", "Expected a JSON file")?
+        return vm.schedule_import_reject(p, issue.value ?? string(issue.message), line)?
+    }
     // Source text modules have no ModuleSource object. Reject without
     // evaluating the module, including when its ordinary namespace is cached.
-    if phase == 1 && dyn_module_extension(resolved) {
+    if phase == 1 && (!import_type.is_empty() || dyn_module_extension(resolved)) {
         if !(try { std.sys.Fs.stat(resolved)?.kind == .File } catch { std.sys.IoError { .. } => false }) {
             let err = vm.dyn_import_error("Cannot find module '$resolved'", "ERR_MODULE_NOT_FOUND", line)?
             return vm.schedule_import_reject(p, err, line)?
@@ -310,6 +319,8 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
         let issue = vm.node_error(line, "", "Source phase import requires a module source object", "SyntaxError")?
         return vm.schedule_import_reject(p, issue.value ?? string(issue.message), line)?
     }
+    let file = resolved.clone()
+    resolved = module_key(file, import_type)
     if phase == 2 {
         if vm.deferred_modules.lookup(resolved) is .Some(id) { return vm.schedule_import_resolve(p, id, line)? }
         if vm.computed_targets.contains(resolved) || vm.dyn_modules.contains(resolved) {
@@ -336,7 +347,7 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
         let err = vm.dyn_import_error("Cyclic dynamic import of '$resolved'", "", line)?
         return vm.schedule_import_reject(p, err, line)?
     }
-    if !dyn_module_extension(resolved) {
+    if import_type.is_empty() && !dyn_module_extension(resolved) {
         let err = vm.dyn_import_error("Unsupported dynamic import extension for '$resolved'", "ERR_UNKNOWN_FILE_EXTENSION", line)?
         return vm.schedule_import_reject(p, err, line)?
     }
@@ -345,7 +356,7 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
     }
     // Dynamic modules persist across tests inside this VM instance.
     vm.escaped = true
-    let dp = try { load_file(resolved, LoadOptions { large: vm.large, dynamic_root: project_root.clone() })? } catch {
+    let dp = try { load_file(file, LoadOptions { import_type, large: vm.large, dynamic_root: project_root.clone() })? } catch {
         Issue { message, syntax, .. } => {
             if message == "Computed import path outside project root" { fail Issue { line, message } }
             let code = if message.contains("[reason=read]") { "ERR_MODULE_NOT_FOUND" } else { "" }

@@ -28,15 +28,22 @@ ASYNC_PRINT = (
 )
 
 
-def skip_reason(case, includes=()):
+def skip_reason(case, includes=(), *, script_hosts=False):
     flags = set(case["flags"])
+    blocking = flags & {"CanBlockIsTrue", "CanBlockIsFalse"}
+    if script_hosts and len(blocking) == 1:
+        flags -= blocking
     if flags - {"onlyStrict", "noStrict", "generated", "async"}:
         return "flags"
     if "async" in flags and (case.get("negative") or "doneprintHandle.js" not in includes):
         return "flags"
     if any(name not in includes for name in case["includes"]):
         return "includes"
-    if "$262" in case["source"]:
+    source = case["source"]
+    if script_hosts:
+        # Keep realms, agents and unknown host hooks explicit skips.
+        source = re.sub(r"\$262\.(?:evalScript|global|IsHTMLDDA)\b", "", source)
+    if "$262" in source:
         return "host API"
     return None
 
@@ -53,13 +60,13 @@ def command(args, **kwargs):
                           timeout=5, **kwargs)
 
 
-def oracle(source, harness, *, is_async=False, fixtures=None):
+def oracle(source, harness, *, is_async=False, fixtures=None, script_host=False):
     args = ["node"]
     if fixtures:
         args.append("--experimental-vm-modules")
     proc = command([*args, ROOT / "oracle.cjs"],
                    input=json.dumps(dict(source=source, harness=harness, isAsync=is_async,
-                                         fixtures=fixtures)))
+                                         fixtures=fixtures, scriptHost=script_host)))
     proc.check_returncode()
     return json.loads(proc.stdout)
 
@@ -132,7 +139,8 @@ def stage_fixtures(directory, path, fixtures):
     return {name: raw.decode() for name, raw in siblings.items() if name.endswith(".js")}
 
 
-def candidate(binary, directory, source, negative, expected, *, is_async=False):
+def candidate(binary, directory, source, negative, expected, *, is_async=False,
+              large=False, script_host=False, can_block=True):
     (directory / "case.js").write_text(source, encoding="utf8")
     if negative:
         check = "--check-script" if negative["phase"] == "parse" else "--check"
@@ -140,7 +148,14 @@ def candidate(binary, directory, source, negative, expected, *, is_async=False):
                           negative, True, expected)
         if result:
             return result
-    return classify(command([binary, "case.js"], cwd=directory), negative, False, expected,
+    args = [binary]
+    if not can_block:
+        args.append("--test262-script-nonblocking")
+    elif script_host:
+        args.append("--test262-script")
+    if large:
+        args.append("--large")
+    return classify(command([*args, "case.js"], cwd=directory), negative, False, expected,
                     is_async=is_async)
 
 
@@ -164,10 +179,15 @@ var $262 = (function (proto) {
 """
 
 
-def script_cases(data):
+def script_cases(data, *, script_hosts=False):
     includes = data["includes"]
     for path, case in data["cases"].items():
-        skip = skip_reason(case, includes)
+        if script_hosts and case["flags"] == ["raw"] and not case["includes"]:
+            # Raw scripts run exactly once, with no prefix or completion code.
+            body = case["source"]
+            yield (path + "#raw", case["area"], None, body, [], body, False, case["negative"])
+            continue
+        skip = skip_reason(case, includes, script_hosts=script_hosts)
         is_async = "async" in case["flags"]
         harness = list(data["harness"])
         if not skip:
@@ -195,12 +215,17 @@ def cases(data):
         yield name, area, None, script, [], script, False, None
 
 
-def evaluate(binary, directory, item, *, fixtures=None):
+def evaluate(binary, directory, item, *, fixtures=None, large=False, script_hosts=False, can_block=True):
     name, area, skip, source, harness, target, is_async, negative = item
     if skip:
         return "skip", skip
+    host = script_hosts and "$262" in source and not name.endswith("#raw")
+    if not can_block:
+        return "unsupported", "The Node reference agent can block"
+    if host and "$262.IsHTMLDDA" in source:
+        return "unsupported", "Node has no IsHTMLDDA host object"
     try:
-        ref = oracle(source, harness, is_async=is_async, fixtures=fixtures)
+        ref = oracle(source, harness, is_async=is_async, fixtures=fixtures, script_host=host)
     except subprocess.CalledProcessError as exc:
         # This specific test reads a property on Promise.reject(undefined)
         # without handling the rejection. Node exits 1 after successful $DONE.
@@ -219,12 +244,13 @@ def evaluate(binary, directory, item, *, fixtures=None):
         failure = async_failure(ref["signals"])
         if failure is not None:
             return "error", f"oracle: {failure}"
-    expected = "completed\n"
+    expected = "" if name.endswith("#raw") else "completed\n"
     if name.startswith("diff/"):
         if len(ref["logs"]) != 1:
             return "error", "missing oracle output"
         expected = ref["logs"][0] + "\n"
-    return candidate(binary, directory, target, negative, expected, is_async=is_async)
+    return candidate(binary, directory, target, negative, expected, is_async=is_async,
+                     large=large, script_host=host)
 
 
 def regressions(old, new):

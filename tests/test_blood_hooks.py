@@ -179,7 +179,7 @@ class BloodHooks(unittest.TestCase):
             ("beforeEach(1)", "needs a function"),
             ("beforeEach((done) => done())", "not callable"),
             ("beforeAll(() => ({then: () => {}}))", "thenables"),
-            ("beforeEach(() => parseInt('1', {}))", "Unsupported conversion"),
+            ("beforeEach(() => [2, 1].sort(() => ({})))", "Unsupported conversion"),
             ("beforeEach(() => test('late', () => {}))", "after collection"),
         ]:
             with self.subTest(setup=setup):
