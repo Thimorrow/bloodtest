@@ -508,6 +508,184 @@ class CommonJSRequireEsm(unittest.TestCase):
         data = self.run_blood(entry, status=1)
         self.assertEqual((data["passed"], data["failed"]), (0, 1), data)
 
+    def write_index_pkg(self, name, source):
+        base = f"node_modules/@demo/{name}"
+        manifest = {"name": f"@demo/{name}", "type": "module", "exports": {".": "./index.js"}}
+        self.write(f"{base}/package.json", json.dumps(manifest))
+        self.write(f"{base}/index.js", source)
+
+    def write_state_pkg(self):
+        self.write_index_pkg(
+            "state",
+            """
+            import { bump } from "./helper.js";
+            export { hits } from "./helper.js";
+            globalThis.__stateLoads = (globalThis.__stateLoads || 0) + 1;
+            export const id = globalThis.__stateLoads;
+            export let count = 0;
+            export function inc() { bump(); return ++count; }
+            """,
+        )
+        self.write(
+            "node_modules/@demo/state/helper.js",
+            "export let hits = 0; export function bump() { hits++; }\n",
+        )
+
+    def assert_vitest(self, source, count=1):
+        data = self.run_blood(self.write("reset.test.mjs", source))
+        self.assertEqual((data["passed"], data["failed"]), (count, 0), data)
+
+    def test_reset_modules_reloads_eager_required_esm(self):
+        self.write_state_pkg()
+        self.write("bridge.cjs", 'module.exports = { ns: require("@demo/state") };\n')
+        self.write("wrapper.mjs", 'export { default as bridge } from "./bridge.cjs";\n')
+        self.assert_vitest("""
+            import { expect, test, vi } from "vitest";
+            test("reimported bridge gets fresh state", async () => {
+              const first = (await import("./wrapper.mjs")).bridge.ns;
+              expect([first.id, first.inc(), first.hits]).toEqual([1, 1, 1]);
+              for (const id of [2, 3]) {
+                vi.resetModules();
+                const next = (await import("./wrapper.mjs")).bridge.ns;
+                expect(next === first).toBe(false);
+                expect([next.id, next.count, next.hits]).toEqual([id, 0, 0]);
+                expect(next.inc()).toBe(1);
+                expect(await import("@demo/state") === next).toBe(true);
+              }
+              expect([first.id, first.count, first.hits]).toEqual([1, 1, 1]);
+              expect(globalThis.__stateLoads).toBe(3);
+            });
+        """)
+
+    def test_reset_modules_shares_required_esm_with_import(self):
+        self.write_state_pkg()
+        self.write("bridge.cjs", 'exports.load = () => require("@demo/state");\n')
+        self.assert_vitest("""
+            import { expect, test, vi } from "vitest";
+            import old from "./bridge.cjs";
+            test("require first", async () => {
+              const before = old.load();
+              before.inc();
+              expect(await import("@demo/state") === before).toBe(true);
+              vi.resetModules();
+              const bridge = (await import("./bridge.cjs")).default;
+              const ns = bridge.load();
+              expect(ns === before).toBe(false);
+              expect([ns.id, ns.count, ns.hits]).toEqual([2, 0, 0]);
+              expect(bridge.load() === ns).toBe(true);
+              expect(await import("@demo/state") === ns).toBe(true);
+              // Every require reads the current registry, like a CommonJS target.
+              expect(old.load() === ns).toBe(true);
+            });
+            test("import first", async () => {
+              vi.resetModules();
+              const ns = await import("@demo/state");
+              const bridge = (await import("./bridge.cjs")).default;
+              expect(bridge.load() === ns).toBe(true);
+              expect([ns.id, ns.inc(), bridge.load().count]).toEqual([3, 1, 1]);
+            });
+            test("state outlives its test", () => {
+              expect([old.load().id, old.load().count]).toEqual([3, 1]);
+            });
+        """, 3)
+
+    def test_reset_modules_clears_failed_required_esm(self):
+        self.write_index_pkg("flaky", """
+            globalThis.__flakyLoads = (globalThis.__flakyLoads || 0) + 1;
+            if (globalThis.__flakyLoads < 3) throw new Error("boom-" + globalThis.__flakyLoads);
+            export const id = globalThis.__flakyLoads;
+        """)
+        self.write("bridge.cjs", 'exports.load = () => require("@demo/flaky");\n')
+        self.assert_vitest("""
+            import { expect, test, vi } from "vitest";
+            import bridge from "./bridge.cjs";
+            const failure = () => { try { bridge.load(); } catch (e) { return e; } };
+            test("a reset retries once", async () => {
+              expect(failure().message).toBe("boom-1");
+              vi.resetModules();
+              const error = failure();
+              expect(error.message).toBe("boom-2");
+              expect(failure() === error).toBe(true);
+              const reason = await import("@demo/flaky").catch(e => e);
+              expect(reason === error).toBe(true);
+              vi.resetModules();
+              expect(bridge.load().id).toBe(3);
+              expect(await import("@demo/flaky") === bridge.load()).toBe(true);
+            });
+        """)
+
+    def test_reset_modules_evaluates_pending_required_esm(self):
+        # The wrapper links the package before its CommonJS dependency runs.
+        self.write_state_pkg()
+        self.write("bridge.cjs", 'const ns = require("@demo/state"); module.exports = { ns, id: ns.id };\n')
+        self.write("wrapper.mjs", """
+            import bridge from "./bridge.cjs";
+            import * as ns from "@demo/state";
+            export const same = bridge.ns === ns;
+            export const ids = [bridge.id, ns.id];
+        """)
+        self.assert_vitest("""
+            import { expect, test, vi } from "vitest";
+            test("one evaluation in the same graph", async () => {
+              vi.resetModules();
+              const { same, ids } = await import("./wrapper.mjs");
+              expect(same).toBe(true);
+              expect(ids).toEqual([1, 1]);
+              expect(globalThis.__stateLoads).toBe(1);
+            });
+        """)
+
+    def test_reset_modules_keeps_caught_require_failure(self):
+        self.write_index_pkg("broken", """
+            import "./first.js";
+            import { ready } from "./second.js";
+            export const value = ready;
+        """)
+        self.write("node_modules/@demo/broken/first.js", """
+            globalThis.__brokenLoads = (globalThis.__brokenLoads || 0) + 1;
+            throw new Error("broken-" + globalThis.__brokenLoads);
+        """)
+        self.write("node_modules/@demo/broken/second.js", "export const ready = true;\n")
+        self.write("bridge.cjs", """
+            try { require("@demo/broken"); } catch (e) { globalThis.__caught = e; }
+            module.exports = {};
+        """)
+        self.write("wrapper.mjs", """
+            import "./bridge.cjs";
+            import "@demo/broken";
+            globalThis.__wrapperRan = true;
+        """)
+        self.assert_vitest("""
+            import { expect, test, vi } from "vitest";
+            test("static importer rejects with the caught error", async () => {
+              vi.resetModules();
+              for (let i = 0; i < 2; i++) {
+                const error = await import("./wrapper.mjs").catch(e => e);
+                expect(error.message).toBe("broken-1");
+                expect(error === globalThis.__caught).toBe(true);
+              }
+              expect(globalThis.__brokenLoads).toBe(1);
+              expect(globalThis.__wrapperRan).toBe(undefined);
+            });
+        """)
+
+    def test_reset_modules_require_leaves_microtasks_queued(self):
+        self.write_state_pkg()
+        self.write("bridge.cjs", 'exports.load = () => require("@demo/state");\n')
+        self.assert_vitest("""
+            import { expect, test, vi } from "vitest";
+            import bridge from "./bridge.cjs";
+            test("require stays synchronous", async () => {
+              vi.resetModules();
+              const events = [];
+              queueMicrotask(() => events.push("job"));
+              expect(bridge.load().id).toBe(1);
+              events.push("sync");
+              await Promise.resolve();
+              expect(events).toEqual(["sync", "job"]);
+            });
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
