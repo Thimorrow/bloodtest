@@ -100,6 +100,20 @@ class BloodjsJestConfig(unittest.TestCase):
         self.write("value.js", "module.exports = 42;")
         self.assert_counts(self.run_jest(), 2, 2, 0)
 
+    def test_related_follows_package_mocks(self):
+        self.write("jest.config.json", MATCH)
+        self.write("node_modules/lib/package.json", {"name": "lib", "main": "index.js"})
+        self.write("node_modules/lib/index.js", "module.exports = 0;")
+        self.write("shared.js", "module.exports = 42;")
+        self.write("__mocks__/lib.js", "module.exports = require('../shared');")
+        self.write("direct.test.js", "test('direct', () => expect(require('./shared')).toBe(42));")
+        self.write("mock.test.js", "test('mock', () => expect(require('lib')).toBe(42));")
+        self.write("other.test.js", "test('other', () => {});")
+        self.assert_counts(self.run_jest("--related", "shared.js"), 2, 2, 0)
+        self.assert_counts(self.run_jest("--related", "__mocks__/lib.js"), 1, 1, 0)
+        self.write("shared.js", "module.exports = 1;")
+        self.assert_counts(self.run_jest("--related", "shared.js", status=1), 2, 0, 2)
+
     def test_filter_test_ids_and_selection(self):
         self.write("jest.config.json", MATCH)
         self.write("value.js", "module.exports = 1;")
