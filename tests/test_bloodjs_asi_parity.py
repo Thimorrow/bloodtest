@@ -134,8 +134,12 @@ class AsiParity(unittest.TestCase):
                        "x = '\u003b'", "x = [,,]", "x = (y => y)(2)", "x++\ny()"):
             self.check(source, True)
 
+    def test_call_expression_can_supply_a_template_tag(self):
+        for source in ("f()`tag`", "f()\n`tag`", "f()/* comment */\n`tag`"):
+            self.check(source, True)
+
     def test_valid_unsupported_scripts(self):
-        for source in ("for (var k = 1 in obj) {}", "for (;; f()++) {}", "f()--", "f()`tag`"):
+        for source in ("for (var k = 1 in obj) {}", "for (;; f()++) {}", "f()--"):
             self.check(source, True, unsupported=True)
 
     def test_line_breaks_and_continuations(self):

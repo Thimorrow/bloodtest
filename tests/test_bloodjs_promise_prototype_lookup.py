@@ -27,6 +27,32 @@ class PromisePrototypeLookupTest(unittest.TestCase):
         self.assertEqual(blood_proc.returncode, 0, blood_proc.stderr)
         self.assertEqual(blood_proc.stdout, node_proc.stdout)
 
+    def test_thenable_lookup_across_intrinsics_and_chaining(self):
+        self.assert_matches_node("""
+            const events = [];
+            const it = [1].values();
+            it.then = resolve => resolve(3);
+            Map.prototype.then = resolve => resolve(4);
+            const first = Promise.resolve(it).then(x => x + 1);
+            const second = Promise.resolve(new Map());
+            delete Map.prototype.then;
+            const source = {};
+            Object.defineProperty(Object.prototype, "then", {
+                configurable: true,
+                get() {
+                    events.push(this === source);
+                    return resolve => resolve(5);
+                }
+            });
+            const cap = Promise.withResolvers();
+            cap.resolve(source);
+            cap.reject("too late");
+            delete Object.prototype.then;
+            events.push("resolved");
+            Promise.all([first, second, cap.promise]).then(values =>
+                console.log(JSON.stringify([events, values])));
+        """)
+
     def test_adoption_captures_then_and_spends_resolvers_before_get(self):
         self.assert_matches_node("""
             const input = Promise.resolve(0);

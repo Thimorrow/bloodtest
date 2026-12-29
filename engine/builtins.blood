@@ -2,7 +2,7 @@ namespace bloodjs
 
 priv fn length(value: Value, heap: Vec<Record>, line: u64) -> u64 fails { Issue } {
     if value.kind == Kind.String { return js_length(value.text) }
-    if value.kind == Kind.Array { return heap[value.index].items.len() }
+    if value.kind == Kind.Array { return heap[value.index].array_length() }
     fail Issue { line, message: "Expected a string or array" }
 }
 
@@ -108,12 +108,18 @@ priv fn array_prototype_key(key: str) -> bool {
 }
 
 fn proto_method_meta(text: str, key: str) -> Option<Value> {
+    if text is "Error.prototype.get.stack" | "Error.prototype.set.stack" {
+        let getter = text == "Error.prototype.get.stack"
+        if key == "name" { return .Some(string(if getter { "get stack" } else { "set stack" })) }
+        if key == "length" { return .Some(number(if getter { 0.0 } else { 1.0 })) }
+        return .None
+    }
     if text is "Error.get.stack" | "Error.set.stack" {
         if key == "name" { return .Some(string("")) }
         if key == "length" { return .Some(number(if text == "Error.get.stack" { 0.0 } else { 1.0 })) }
         return .None
     }
-    if text is "encodeURI" | "encodeURIComponent" | "decodeURI" | "decodeURIComponent" |
+    if text is "eval" | "encodeURI" | "encodeURIComponent" | "decodeURI" | "decodeURIComponent" |
         "escape" | "unescape" | "isFinite" | "isNaN" | "parseFloat" | "parseInt" {
         if key == "name" { return .Some(string(text)) }
         if key == "length" { return .Some(number(if text == "parseInt" { 2.0 } else { 1.0 })) }
@@ -490,12 +496,24 @@ fn Machine.changed_prototype(vm: Machine, base: Value, key: str) -> Option<str> 
     .Some(proto)
 }
 
+// Constructors and intrinsic methods can have virtual own properties.
+// Only forward known inherited keys, so unknown host APIs keep failing.
+// read_member invokes inherited getters with the original receiver.
+fn Machine.inherited_function_key(vm: Machine, base: Value, key: str, line: u64) -> bool fails { Issue } {
+    if base.text == "Function.prototype" { return false }
+    let inherited = (key is "toString" | "valueOf" | "constructor") || primitive_symbol_key(key, line)? ||
+        (vm.builtin_record("Function.prototype") is .Some(id) &&
+            (vm.heap[id].property(key).is_some() || vm.heap[id].removed.contains(key))) ||
+        vm.heap[vm.object_proto.index].property(key).is_some()
+    inherited && base.builtin_function() && builtin_enumerability(base.text, key, line)?.is_none()
+}
+
 fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
     if base.nullish() {
         let message = "Cannot read properties of ${base.kind.name()} (reading '$key')"
         // Member lookup is read-only. Use the descending execution budget to
         // distinguish these errors from the VM's ascending object identities.
-        let error = Value { kind: Kind.Error, error_type: ErrorKind.Type, index: std.u64.MAX - vm.steps, text: message.clone() }
+        let error = Value { kind: Kind.Error, realm: vm.realm, error_type: ErrorKind.Type, index: std.u64.MAX - vm.steps, text: message.clone() }
         fail Issue { line, message: "TypeError: $message", thrown: true, value: .Some(error) }
     }
     if key == "__proto__" && base.object_like() && base.kind != Kind.Proxy {
@@ -503,7 +521,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         return prop.read_value()
     }
     if base.kind == Kind.Array && key == "length" && vm.heap[base.index].properties.is_empty() {
-        return number(vm.heap[base.index].items.len().to_f64())
+        return number(vm.heap[base.index].array_length().to_f64())
     }
     if (key is "caller" | "arguments") && vm.function_restriction(base, key, line)? is .Some(prop) {
         return prop.read_value()
@@ -603,12 +621,6 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
     if (base.kind == Kind.Date || (base.kind == Kind.Builtin && base.text == "Date.prototype")) && primitive_symbol_key(key, line)? {
         return builtin("Date.prototype.[Symbol.toPrimitive]")
     }
-    if (base.kind == Kind.Date || (base.kind == Kind.Builtin && base.text == "Date.prototype")) && locale_date_method(key) {
-        if !vm.builtin_spies.is_empty() && vm.builtin_spies.get_cloned("Date.prototype.$key") is .Some(spy) {
-            return spy
-        }
-        return builtin("Intl.$key")
-    }
     if base.kind == Kind.Builtin {
         if vm.builtin_record(base.text) is .Some(rec_idx) {
             if vm.heap[rec_idx].property(key) is .Some(at) { return vm.heap[rec_idx].properties[at].read_value() }
@@ -622,7 +634,8 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
                 if base.text.ends_with("Error.prototype") && (key is "constructor" | "message" | "name" | "toString") {
                     return vm.member(vm.error_proto, key, line)?
                 }
-                if !base.text.ends_with(".prototype") && !host_object(base.text) && (key is "name" | "length") {
+                if base.text == "Function.prototype" { return vm.member(vm.object_proto, key, line)? }
+                if base.builtin_function() || (!base.text.ends_with(".prototype") && !host_object(base.text) && (key is "name" | "length")) {
                     return vm.member(builtin("Function.prototype"), key, line)?
                 }
                 if key == "constructor" { return builtin("Object") }
@@ -634,8 +647,12 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             return spy
         }
         if base.is_html_dda() && symbol_key(key) { return Value {} }
-        if base.text == "Array" && builtin_enumerability("Array", key, line)?.is_none() &&
-            vm.stored_property(builtin("Function.prototype"), key) is .Some(prop) { return prop.read_value() }
+        if base.text == "Function.prototype" && builtin_enumerability(base.text, key, line)?.is_none() {
+            return vm.member(vm.object_proto, key, line)?
+        }
+        if vm.inherited_function_key(base, key, line)? {
+            return vm.member(realm_builtin("Function.prototype", vm.realm), key, line)?
+        }
         // Indexed reads on constructors (including apply argument lists)
         // inherit missing elements instead of synthesizing a static method.
         if property_index(key).is_some() && builtin_ctor_length(base.text).is_some() {
@@ -707,19 +724,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if (key is "bind" | "call" | "apply") && event_method(base) { return builtin("node.events.method.$key") }
         if base.text.starts_with("RegExp.") { return vm.regexp_function_member(base, key) }
         if base.text == "Function.bound" && (key is "name" | "length") {
-            let items = vm.heap[base.index].items
-            if !items.is_empty() {
-                let inner = items[0].clone()
-                if key == "name" {
-                    let inner_name = try { vm.member(inner, "name", line)? } catch { Issue { .. } => string("") }
-                    let label = if inner_name.kind == Kind.String { inner_name.text } else { "" }
-                    return string("bound $label")
-                }
-                let inner_len = try { vm.member(inner, "length", line)? } catch { Issue { .. } => number(0.0) }
-                let arity = if inner_len.kind == Kind.Number && !inner_len.number.is_nan() { inner_len.number.trunc() } else { 0.0 }
-                let supplied = if items.len() > 2 { (items.len() - 2).to_f64() } else { 0.0 }
-                return number(std.num.max(0.0, arity - supplied))
-            }
+            if vm.heap[base.index].property(key) is .Some(at) { return vm.heap[base.index].properties[at].read_value() }
         }
         if proto_method_meta(base.text, key) is .Some(meta) { return meta }
         if key == "prototype" && proto_method_meta(base.text, "length").is_some() { return Value {} }
@@ -1067,6 +1072,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if key == "prototype" && base.text == "AsyncDisposableStack" { return vm.async_disposal_proto.clone() }
         if base.text is "AggregateError.prototype" | "SuppressedError.prototype" | "TypeError.prototype" | "RangeError.prototype" | "SyntaxError.prototype" | "ReferenceError.prototype" | "URIError.prototype" | "EvalError.prototype" {
             if key != "toString" && object_proto_method_value(key) is .Some(method) { return method }
+            if vm.experimental && key == "stack" { return vm.member(vm.error_proto, key, line)? }
             return error_member(base.text[0..base.text.len() - 10].clone(), key)
         }
         if base.text.ends_with(".prototype") && key == "constructor" { return builtin(base.text[0..base.text.len() - 10].clone()) }
@@ -1097,6 +1103,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             return builtin("WeakSet.prototype.$key")
         }
         if base.text == "Date.prototype" && date_proto_arity(key).is_some() {
+            if locale_date_method(key) { return builtin("Intl.$key") }
             return builtin(date_proto_name(key))
         }
         if base.text == "String.prototype" {
@@ -1269,6 +1276,9 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         }
         if base.text == "Date" && key is "UTC" | "parse" | "now" { return builtin("Date.$key") }
         if base.text == "Object" || base.text == "Array" {
+            if !vm.realms.is_empty() && builtin_enumerability(base.text, key, line)?.is_none() {
+                return vm.member(builtin("Function.prototype"), key, line)?
+            }
             return builtin("${base.text}.$key")
         }
         if base.text == "JSON" {
@@ -1282,6 +1292,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if key == "constructor" { return builtin("Date") }
         if key == "__proto__" { return builtin("Date.prototype") }
         if key is "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf" { return builtin("Object.$key") }
+        if locale_date_method(key) { return vm.member(builtin("Date.prototype"), key, line)? }
         if date_proto_arity(key).is_some() {
             let name = date_proto_name(key)
             if !vm.builtin_spies.is_empty() && vm.builtin_spies.get_cloned(name) is .Some(spy) { return spy }
@@ -1294,14 +1305,14 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if key == "__proto__" { return builtin("Number.prototype") }
         if key is "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf" { return builtin("Object.$key") }
         if number_proto_arity(key).is_some() { return builtin("Number.prototype.$key") }
-        return Value {}
+        return vm.member(vm.object_proto, key, line)?
     }
     if base.kind == Kind.Boolean {
         if key == "constructor" { return builtin("Boolean") }
         if key == "__proto__" { return builtin("Boolean.prototype") }
         if boolean_proto_arity(key).is_some() { return builtin("Boolean.prototype.$key") }
         if object_proto_method_value(key) is .Some(method) { return method }
-        return Value {}
+        return vm.member(vm.object_proto, key, line)?
     }
     if base.kind is .Symbol | .BigInt {
         if base.kind == Kind.Symbol && primitive_symbol_key(key, line)? { return builtin("Symbol.prototype.[Symbol.toPrimitive]") }
@@ -1314,7 +1325,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             return builtin("${builtin_to_string_tag(base, false)}.prototype.$key")
         }
         if object_proto_method_value(key) is .Some(method) { return method }
-        return Value {}
+        return vm.member(vm.object_proto, key, line)?
     }
     if base.kind.event_object() { return vm.event_member(base, key, line)? }
     if base.web_host() { return vm.web_host_member(base, key, line)? }
@@ -1334,6 +1345,10 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             if vm.application_index(base) is .Some(id) && vm.heap[id].ordinary && !vm.heap[id].keys.is_empty() && !vm.application_has(base, key) {
                 if vm.heap[id].keys[0].kind == Kind.Null { return Value {} }
                 return vm.member(vm.heap[id].keys[0], key, line)?
+            }
+            if vm.experimental && key == "stack" {
+                let parent = vm.prototype(base, line)?
+                return if parent.nullish() { Value {} } else { vm.member(parent, key, line)? }
             }
             if !(key is "constructor" | "name" | "message" | "toString") && !vm.application_has(base, key) && vm.heap[vm.error_proto.index].property(key) is .Some(at) {
                 return vm.heap[vm.error_proto.index].properties[at].read_value()
@@ -1444,8 +1459,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if symbol_key(key) && key == has_instance_symbol().property_key(line)? && vm.has_intrinsic(base, true, line)? {
             return builtin("Function.prototype.hasInstance")
         }
-        if key == "toString" { return builtin("Function.prototype.toString") }
-        if (key is "length" | "name") && vm.has_intrinsic(base, true, line)? {
+        if ((key is "toString" | "valueOf" | "length" | "name") || primitive_symbol_key(key, line)?) && vm.has_intrinsic(base, true, line)? {
             return vm.member(builtin("Function.prototype"), key, line)?
         }
         if vm.builtin_record("Function.prototype") is .Some(index) &&
@@ -1491,7 +1505,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             if !vm.heap[base.index].keys.is_empty() {
                 let proto = vm.heap[base.index].keys[0]
                 if proto.kind == Kind.Null { return Value {} }
-                if !proto.same(builtin("${builtin_to_string_tag(data, false)}.prototype"), true) {
+                if !proto.same(realm_builtin("${builtin_to_string_tag(data, false)}.prototype", base.realm), true) {
                     if key == "__proto__" { return proto.clone() }
                     return vm.member(proto, key, line)?
                 }
@@ -1558,7 +1572,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             return collator_member(base, key, line)?
         }
         if (base.text == "Intl.DisplayNames" && vm.heap[base.index].keys.is_empty()) ||
-            (base.text is "Intl.RelativeTimeFormat" | "Intl.DurationFormat") {
+            base.text == "Intl.DurationFormat" {
             return intl_extra_static("${base.text}.prototype", key, line)? ?? object_proto_method_value(key) ?? Value {}
         }
         if base.text is "Intl.Segmenter" | "Intl.Segments" {
@@ -1579,8 +1593,8 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             if vm.clock.active && (key is "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval") {
                 return builtin("timer.$key")
             }
-            if host_timer(key) { return builtin("bun.$key") }
-            if key is "CustomEvent" | "MessageEvent" | "ByteLengthQueuingStrategy" | "CountQueuingStrategy" {
+            if vm.shadow.id == 0 && host_timer(key) { return builtin("bun.$key") }
+            if vm.shadow.id == 0 && (key is "CustomEvent" | "MessageEvent" | "ByteLengthQueuingStrategy" | "CountQueuingStrategy") {
                 return builtin(key)
             }
         }
@@ -1662,7 +1676,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         }
         if base.kind == Kind.Array && key != "length" && property_index(key).is_none() &&
             vm.builtin_record("Array.prototype") is .Some(id) && vm.heap[id].property(key) is .Some(at) &&
-            vm.prototype(base, line)?.same(builtin("Array.prototype"), true) {
+            vm.prototype(base, line)?.same(realm_builtin("Array.prototype", base.realm), true) {
             return vm.heap[id].properties[at].read_value()
         }
         if base.kind == Kind.Array && key == "constructor" {
@@ -1695,6 +1709,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             if index < vm.heap[base.index].items.len() && !vm.heap[base.index].items[index].hole() {
                 return vm.heap[base.index].items[index].element()
             }
+            if vm.element_rule(base.index, key) is .Some(rule) { return rule.read_value() }
             if vm.inherited_index(base, key, line)? is .Some(prop) { return prop.read_value() }
         } else {
             if js_unit_at(base.text, index, false) is .Some(c) { return unit_string(c) }
@@ -1702,8 +1717,8 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         return Value {}
     }
     if base.kind == Kind.Builtin {
+        if base.text == "ShadowRealm" || base.text.starts_with("ShadowRealm.") { return vm.member(builtin("Function.prototype"), key, line)? }
         if base.function_base() { return vm.member(vm.prototype(base, line)?, key, line)? }
-        if base.text == "Function.prototype" { return vm.member(vm.object_proto, key, line)? }
         if web_dom_stream_ctor(base.text) { return Value {} }
         if host_module_object(base.text) && builtin_enumerability(base.text, key, line)?.is_some() {
             return builtin("${base.text}.$key")
@@ -1711,7 +1726,10 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if user_symbol_key(key) { return Value {} }
         // Prototype methods are not constructors and have no extra own properties unless added.
         if base.text.contains(".prototype.") && !(key is "call" | "apply" | "bind" | "name" | "length" | "toString" | "constructor" | "__proto__") { return Value {} }
-        if array_namespace(base) && builtin_enumerability(base.text, key, line)?.is_none() {
+        if !vm.realms.is_empty() && base.text.ends_with(".prototype") && builtin_enumerability(base.text, key, line)?.is_none() {
+            return vm.member(vm.object_proto, key, line)?
+        }
+        if (base.text == "Intl" || array_namespace(base)) && builtin_enumerability(base.text, key, line)?.is_none() {
             return vm.member(vm.object_proto, key, line)?
         }
         fail Issue { line, message: "Unsupported builtin property '$key' on ${base.text}" }
@@ -1874,10 +1892,10 @@ fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     }
 }
 
-fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value = Value {}, tail: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.foreign_program(args) is .Some(prog) { return vm.host_in_program(prog, p, target, args, line, receiver)? }
     if vm.date_times.len() != 0 && vm.sync_dates(target, args, receiver, line)? is .Some(fresh) {
-        return vm.host_call(p, target, fresh, line, receiver)?
+        return vm.host_call(p, target, fresh, line, receiver, tail)?
     }
     if target.kind == Kind.Matcher {
         if vm.plan.active { vm.plan.count += 1 }
@@ -1890,14 +1908,12 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         let own_keys = name is "Object.keys" | "Object.values" | "Object.entries" | "Object.getOwnPropertyNames" |
             "Object.getOwnPropertyDescriptors" | "Object.getOwnPropertySymbols" | "Reflect.ownKeys" |
             "Object.freeze" | "Object.seal" | "Object.isSealed" | "Object.isFrozen"
-        let lookup = name is "Reflect.deleteProperty" |
-            "Object.hasOwn" | "Object.getOwnPropertyDescriptor" | "Reflect.getOwnPropertyDescriptor" |
-            "Reflect.get" | "Reflect.has"
-        if own_keys || (lookup && (args.len() < 2 || (args[1].kind != Kind.Symbol && args[1].text != "then"))) {
+        if own_keys {
             vm.evaluate_deferred(p, args[0], line)?
         }
     }
     if name == "Atomics" { fail vm.node_error(line, "", "Atomics is not a function")? }
+    if name.starts_with("agent.") { return vm.agent_call(p, name[6..], args, line)? }
     if name.starts_with("Atomics.") { return vm.atomic_call(p, name[8..], args, line)? }
     if name is "Map.get.species" | "Set.get.species" | "Array.get.species" | "Promise.get.species" | "SharedArrayBuffer.get.species" | "ArrayBuffer.get.species" | "TypedArray.get.species" { return receiver.clone() }
     if name.starts_with("SharedArrayBuffer.") { return vm.shared_call(p, name, receiver, args, line)? }
@@ -1926,6 +1942,8 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     // The host collection is empty. A call has no matching element.
     if target.is_html_dda() { return Value { kind: Kind.Null } }
     if name == "Error.get.stack" { return vm.get_stack(p, receiver, line)? }
+    if name == "Error.prototype.get.stack" { return vm.prototype_stack(p, receiver, line)? }
+    if name == "Error.prototype.set.stack" { vm.define_stack_override(p, receiver, offline_arg(args, 0), line)?; return Value {} }
     if name == "Error.set.stack" { vm.set_stack(receiver, offline_arg(args, 0), line)?; return Value {} }
     if name == "Error.captureStackTrace" { return vm.capture_stack_trace(p, args, line)? }
     if name.starts_with("Date.prototype.") {
@@ -2075,7 +2093,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         if (typed && !receiver.typed_array()) || (!typed && receiver.kind != Kind.DataView) {
             fail vm.node_error(line, "", "Method get $owner.prototype.$key called on incompatible receiver")?
         }
-        if !typed && key != "buffer" { vm.validate_view(receiver, line)? }
+        if !typed && key != "buffer" && !vm.experimental { vm.validate_view(receiver, line)? }
         return vm.byte_member(receiver, key, line)?
     }
     if name.starts_with("ArrayBuffer.get.") {
@@ -2116,7 +2134,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         return vm.queuing_strategy_size(p, name, args, line)?
     }
     if name is "Function.prototype.call" | "Function.prototype.apply" | "Function.prototype.bind" {
-        return vm.function_method(p, name, receiver, args, line)?
+        return vm.function_method(p, name, receiver, args, line, tail)?
     }
     if name is "webcrypto.digest" | "webcrypto.importKey" | "webcrypto.exportKey" | "webcrypto.generateKey" | "webcrypto.sign" | "webcrypto.verify" | "webcrypto.encrypt" | "webcrypto.decrypt" | "webcrypto.deriveBits" {
         if receiver.kind != Kind.Builtin || receiver.text != "node.subtle" {
@@ -2155,6 +2173,12 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         if receiver.nullish() {
             if !args.is_empty() { let _ = vm.to_property_key(p, args[0], line)? }
             fail vm.node_error(line, "", "Cannot convert undefined or null to object")?
+        }
+        if receiver.kind == Kind.Namespace && name == "Object.propertyIsEnumerable" {
+            let key = vm.to_property_key(p, offline_arg(args, 0), line)?
+            if !symbol_key(key) && key != "then" { vm.evaluate_deferred(p, receiver, line)? }
+            let _ = vm.namespace_read(receiver, key, line)?
+            return boolean(vm.heap[receiver.index].property(key).is_some())
         }
         if receiver.kind == Kind.Proxy && name == "Object.propertyIsEnumerable" {
             let key = vm.to_property_key(p, offline_arg(args, 0), line)?
@@ -2195,7 +2219,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name == "Proxy" { fail vm.node_error(line, "", "Constructor Proxy requires 'new'")? }
     if name == "Reflect" { fail vm.node_error(line, "", "Reflect is not callable")? }
     if name == "Reflect.construct" { return vm.reflect_construct(p, args, line)? }
-    if name == "Reflect.apply" { return vm.reflect_apply(p, args, line)? }
+    if name == "Reflect.apply" { return vm.reflect_apply(p, args, line, tail)? }
     if name is "Reflect.get" | "Reflect.set" | "Reflect.has" | "Reflect.deleteProperty" { return vm.reflect_call(p, name, args, line)? }
     if name.starts_with("Event.prototype.") || name.starts_with("EventTarget.prototype.") ||
         (name is "AbortController.prototype.abort" | "AbortSignal.prototype.throwIfAborted") {
@@ -2387,8 +2411,8 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     }
     if name is "isNaN" | "isFinite" {
         let input = if args.is_empty() { Value {} } else { args[0].clone() }
-        if input.kind is .BigInt | .Symbol { fail vm.node_error(line, "", "Cannot convert ${input.kind.name()} to a number")? }
-        let value = if input.kind is .Object | .Array { vm.numeric_primitive(p, input, line)? } else { input }
+        let value = if input.coercible() || input.host_callable() { vm.to_primitive_default(p, input, line, "number")? } else { input }
+        if value.kind is .BigInt | .Symbol { fail vm.node_error(line, "", "Cannot convert ${value.kind.name()} to a number")? }
         let x = vm.array_number(value, line)?
         return boolean(if name == "isNaN" { x.is_nan() } else { x.is_finite() })
     }
@@ -2499,6 +2523,12 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     }
     if name is "Object.isExtensible" | "Object.preventExtensions" | "Reflect.isExtensible" | "Reflect.preventExtensions" {
         return vm.proxy_extensibility(p, name, args, line)?
+    }
+    if name == "Object.hasOwn" && !args.is_empty() && args[0].kind == Kind.Namespace {
+        let key = vm.to_property_key(p, offline_arg(args, 1), line)?
+        if !symbol_key(key) && key != "then" { vm.evaluate_deferred(p, args[0], line)? }
+        let _ = vm.namespace_read(args[0], key, line)?
+        return boolean(key == tag_symbol().property_key(line)? || vm.heap[args[0].index].property(key).is_some())
     }
     if name == "Object.hasOwn" && args.len() > 1 && !args[0].nullish() && args[1].object_like() {
         let key = vm.to_property_key(p, args[1], line)?

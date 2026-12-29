@@ -41,13 +41,14 @@ fn ErrorKind.name(kind: ErrorKind) -> str {
 // Objects and closures have identity. References are arena offsets, never
 // pointers into a Vec that may grow during a nested call.
 struct Value {
+    realm: u64 = 0,
     kind: Kind = Kind.Undefined,
     // Error.scope, when nonzero, is the one-based index of a details record.
     error_type: ErrorKind = ErrorKind.Generic,
     message_omitted: bool = false,
     null_prototype: bool = false,
     flags: RegexFlags = RegexFlags {},
-    // The UTF-16 cache entry made from this exact text, or 0.
+    // The UTF-16 or code point interval cache entry for this exact text, or 0.
     text_mark: u32 = 0,
     text: str = "",
     number: f64 = 0.0,
@@ -84,8 +85,11 @@ fn NameIndex.remove(mut index: NameIndex, name: str) {
 }
 
 struct Record {
+    // Zero for dense arrays. Otherwise items is the dense prefix.
+    sparse_length: u64 = 0,
     legacy_caller: bool = false,
     mapped_arguments: bool = false,
+    range_paid: u32 = 0,
     private_store: u64 = std.u64.MAX,
     prototype: u64 = std.u64.MAX,
     frozen: bool = false,
@@ -135,9 +139,10 @@ fn Record.append_field(mut r: Record, name: str, move value: Value) {
         for j in 0..r.properties.len() { r.fields.insert(r.properties[j].name.clone(), j) }
     } else if i > 11 { r.fields.insert(name.clone(), i) }
 }
-struct Slot { value: Value, writable: bool = false, mapped: bool = false }
+struct Slot { value: Value, writable: bool = false, mapped: bool = false, function_name: bool = false, deletable: bool = false }
 struct Local { name: str, slot: Slot, previous: u64 }
 struct Scope {
+    tail_returns: bool = false,
     with_scope: u64 = std.u64.MAX,
     sloppy_script: bool = false,
     expose_caller: bool = false,
@@ -182,7 +187,21 @@ struct Utf16Cache {
     cursor_u16: u64 = 0,
 }
 
+struct TailCall {
+    target: Value,
+    receiver: Value,
+    args: Vec<Value>,
+    line: u64,
+}
+
 struct Machine {
+    realm: u64 = 0,
+    intl_fallback: Value = Value {},
+    realms: Vec<Realm> = [],
+    constructor_caller: u64 = 0,
+    shadow: ShadowState = ShadowState {},
+    shadow_pool: Vec<ParkedRealm> = [],
+    tail_call: Option<TailCall> = .None,
     // Names a sloppy script may create by assigning to them undeclared.
     implicit_globals: Set<str> = Set.new(),
     utf16_cache: Utf16Cache = Utf16Cache {},
@@ -248,6 +267,7 @@ struct Machine {
     // End of the arena prefix that can be referenced by a closure.
     captured: u64 = 0,
     argument_pool: Vec<Vec<Value>> = [],
+    code_runs: CodeRuns = CodeRuns {},
     empty_properties: Vec<Vec<Property>> = [],
     empty_items: Vec<Vec<Value>> = [],
     heap: Vec<Record> = [],
@@ -268,8 +288,8 @@ struct Machine {
     dyn_root_caches: Vec<ProgCache> = [],
     dyn_modules: Map<str, (u64, u64)> = Map.new(),
     deferred_modules: Map<str, u64> = Map.new(),
-    deferred_scopes: Vec<u64> = [],
-    deferred_paths: Map<str, u64> = Map.new(),
+    deferred_paths: Map<str, (u64, u64, u64)> = Map.new(),
+    module_jobs: Map<str, Value> = Map.new(),
     dyn_errors: Map<str, Value> = Map.new(),
     dyn_loading: Set<str> = Set.new(),
     node_vm: NodeVM = NodeVM {},
@@ -296,6 +316,11 @@ struct Machine {
     deprecation_codes: NameIndex = NameIndex {},
     testing: bool = false,
     can_block: bool = true,
+    experimental: bool = false,
+    agents: Option<AgentHost> = .None,
+    agent_blocks: Map<u64, u64> = Map.new(),
+    agent_cursor: u64 = 0,
+    agent_turns: u64 = 0,
     large: bool = false,
     collecting: bool = false,
     prior_scopes: u64 = 0,
@@ -411,7 +436,7 @@ fn Value.primitive(v: Value) -> bool {
 }
 @inline(always)
 fn Value.same(a: Value, b: Value, object_is: bool) -> bool {
-    if a.kind != b.kind { return false }
+    if a.kind != b.kind || (a.kind == Kind.Builtin && a.realm != b.realm) { return false }
     if a.kind == Kind.Undefined { return true }
     if a.kind == Kind.Number && object_is {
         if a.number.is_nan() { return b.number.is_nan() }
@@ -430,19 +455,26 @@ fn Machine.depth_limit(vm: Machine, base: u64) -> u64 {
 }
 @inline(always)
 fn Machine.charge(mut vm: Machine, n: u64, line: u64) fails { Issue } {
-    if vm.bytes < n { vm.bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
-    vm.bytes -= n
+    charge_bytes(mut vm.bytes, n, line)?
+}
+fn charge_bytes(mut bytes: u64, n: u64, line: u64) fails { Issue } {
+    if bytes < n { bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
+    bytes -= n
 }
 fn Machine.spend_steps(mut vm: Machine, count: u64, line: u64) fails { Issue } {
-    if count > vm.steps {
-        vm.steps = 0
+    spend_steps(mut vm.steps, count, line)?
+}
+fn spend_steps(mut steps: u64, count: u64, line: u64) fails { Issue } {
+    if count > steps {
+        steps = 0
         fail Issue { line, message: "BloodJS execution limit exceeded" }
     }
-    vm.steps -= count
+    steps -= count
 }
 
 @inline(always)
 fn Machine.tick(mut vm: Machine, line: u64) fails { Issue } {
+    if vm.agents is .Some(host) && vm.steps % 1024 == 0 { host.check(line)? }
     if vm.steps <= vm.node_vm.floor { vm.step_limit(line)? }
     vm.steps -= 1
 }
@@ -452,13 +484,13 @@ fn Machine.record(mut vm: Machine, kind: Kind, move data: Record, line: u64) -> 
         vm.charge(data.items.len() * 64 + data.properties.len() * 96, line)?
         vm.gc.born[index] = vm.gc.epoch
         vm.heap[index] = data
-        return Value { kind, index }
+        return Value { kind, index, realm: vm.realm }
     }
     let index = vm.heap.len()
     vm.charge(96 + data.items.len() * 64 + data.properties.len() * 96, line)?
     vm.heap.push(data)
     vm.gc.born.push(vm.gc.epoch)
-    Value { kind, index }
+    Value { kind, index, realm: vm.realm }
 }
 // Named regular expression groups and node:url HTTP options are dictionaries
 // without Object.prototype. Their own properties are otherwise ordinary.
@@ -522,6 +554,17 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
 @derive(Copy, std.Eq)
 enum Equality { Loose, Strict, Bun, BunStrict, Node, Ava }
 
+// Structural comparisons run without an evaluator. A missing sparse
+// descriptor denotes a hole, even when the other array has a dense slot.
+fn Record.comparison_item(r: Record, heap: Vec<Record>, i: u64) -> Value fails { Issue } {
+    if i < r.items.len() { return r.items[i].clone() }
+    if r.keys.len() < 2 { return array_hole() }
+    let rules = heap[r.keys[1].index]
+    let .Some(at) = rules.property("$i") else { return array_hole() }
+    if rules.properties[at].accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
+    rules.properties[at].value.clone()
+}
+
 fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>, node: Option<NodeComparison> = .None) -> bool fails { Issue } {
     let strict = mode != Equality.Loose && mode != Equality.Bun
     if budget == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
@@ -553,7 +596,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     if node is .Some(options) {
         if options.special(heap, a, b, mut budget)? is .Some(equal) { return equal }
     } else {
-        if a.kind != b.kind { return false }
+        if a.kind != b.kind || (a.kind == Kind.Builtin && a.realm != b.realm) { return false }
         if strict && a.kind == Kind.Object && (a.instance() || b.instance()) && (a.scope != b.scope || a.instance() != b.instance()) { return false }
         if strict && mode != Equality.Ava && a.has_null_parent(heap) != b.has_null_parent(heap) { return false }
     }
@@ -602,7 +645,18 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     let x = heap[a.index]
     let y = heap[b.index]
     let common = x.items.len()
-    if common != y.items.len() {
+    if a.kind == Kind.Array && (x.sparse_length != 0 || y.sparse_length != 0) {
+        if x.array_length() != y.array_length() && mode != Equality.Bun { return false }
+        let end = std.num.max(x.array_length(), y.array_length())
+        if end > budget { fail Issue { line: 0, message: "Comparison limit exceeded" } }
+        for i in 0..end {
+            let left = x.comparison_item(heap, i)?
+            let right = y.comparison_item(heap, i)?
+            if strict && left.hole() != right.hole() { return false }
+            if !deep_equal(heap, locals, left, right, mode, mut budget, mut stack, node)? { return false }
+        }
+        common = 0
+    } else if common != y.items.len() {
         if mode != Equality.Bun || a.kind != Kind.Array { return false }
         // Only trailing holes and undefined may be absent on the other side.
         common = std.num.min(x.items.len(), y.items.len())

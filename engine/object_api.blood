@@ -23,7 +23,7 @@ priv fn Machine.object_has_own(mut vm: Machine, base: Value, args: Vec<Value>, l
     if base.kind == Kind.Pattern { return boolean(vm.heap[base.index].property(key).is_some()) }
     if base.kind == Kind.Namespace {
         if key == tag_symbol().property_key(line)? { return boolean(true) }
-        let _ = vm.namespace_member(base, key, line)?
+        let _ = vm.namespace_read(base, key, line)?
     }
     if base.kind is .Map | .Set { return boolean(vm.heap[base.index].own_property(true, key).is_some()) }
     if base.kind == Kind.Object || base.kind == Kind.Namespace || base.kind == Kind.Class { return boolean(vm.heap[base.index].property(key).is_some()) }
@@ -37,7 +37,7 @@ priv fn Machine.object_has_own(mut vm: Machine, base: Value, args: Vec<Value>, l
         if key == "length" { return boolean(true) }
         if base.kind == Kind.Array && vm.heap[base.index].property(key).is_some() { return boolean(true) }
         let .Some(index) = property_index(key) else { return boolean(false) }
-        if base.kind == Kind.Array { return boolean(index < vm.heap[base.index].items.len() && !vm.heap[base.index].items[index].hole()) }
+        if base.kind == Kind.Array { return boolean(vm.array_property(base, key).is_some()) }
         vm.spend_steps(base.text.len(), line)?
         return boolean(index < js_length(base.text))
     }
@@ -58,7 +58,8 @@ priv fn Machine.enumerate_field(mut vm: Machine, result: Value, name: str, base:
     if (name != "Object.getOwnPropertyNames" && !vm.heap[base.index].properties[at].enumerable) || symbol_key(vm.heap[base.index].properties[at].name) { return }
     let key = if name == "Object.values" { "" } else { key_string(vm.heap[base.index].properties[at].name) }
     let value = if name == "Object.getOwnPropertyNames" || (name == "Object.keys" && base.kind != Kind.Namespace) { Value {} } else {
-        let current = binding_value(vm.locals, vm.heap[base.index].properties[at].value, line)?
+        let current = if base.kind == Kind.Namespace { vm.namespace_read(base, vm.heap[base.index].properties[at].name.clone(), line)? }
+            else { binding_value(vm.locals, vm.heap[base.index].properties[at].value, line)? }
         if current.is_getter() { fail Issue { line, message: "Unsupported getter during enumeration" } }
         if name != "Object.keys" { vm.charge(current.text.len(), line)? }
         current
@@ -90,6 +91,10 @@ priv fn Machine.enumerate_record(mut vm: Machine, base: Value, name: str, line: 
     let count = vm.heap[base.index].properties.len()
     let result = vm.data_array(count, line)?
     vm.spend_steps(2 * count, line)?
+    if base.kind == Kind.Namespace {
+        for i in 0..count { vm.enumerate_field(result, name, base, i, line)? }
+        return result
+    }
     let indexed = vm.indexed_properties(base.index, line)?
     for entry in indexed { vm.enumerate_field(result, name, base, entry & 4294967295, line)? }
     for i in 0..count {
@@ -105,7 +110,8 @@ priv fn Machine.object_enumerate(mut vm: Machine, base: Value, name: str, line: 
     if array.kind == Kind.Array {
         let count = vm.heap[array.index].items.len()
         let extra = vm.heap[base.index].properties.len()
-        let result = vm.data_array(count + extra + 1, line)?
+        let tail = vm.sparse_indices(array.index, line)?
+        let result = vm.data_array(count + extra + tail.len() + 1, line)?
         vm.spend_steps(count + extra, line)?
         for i in 0..count {
             if vm.heap[array.index].items[i].hole() { continue }
@@ -117,6 +123,12 @@ priv fn Machine.object_enumerate(mut vm: Machine, base: Value, name: str, line: 
             }
             let key = if name == "Object.values" { "" } else { "$i" }
             vm.add_enumerated(result, name, move key, move value, line)?
+        }
+        for i in tail {
+            let key = "$i"
+            let .Some(prop) = vm.element_rule(array.index, key) else { continue }
+            if name != "Object.getOwnPropertyNames" && !prop.enumerable { continue }
+            vm.add_enumerated(result, name, move key, prop.read_value(), line)?
         }
         if name == "Object.getOwnPropertyNames" { vm.add_enumerated(result, name, "length", Value {}, line)? }
         for i in 0..extra { vm.enumerate_field(result, name, base, i, line)? }
@@ -211,7 +223,7 @@ fn Machine.application_has(vm: Machine, base: Value, key: str) -> bool {
         if vm.heap[id].property(key).is_some() { return true }
         if vm.heap[id].removed.contains(key) { return false }
     }
-    if base.kind == Kind.Error && key == "stack" { return true }
+    if base.kind == Kind.Error && key == "stack" { return !vm.experimental }
     if base.kind == Kind.Error && key == "message" { return !base.message_omitted }
     false
 }
@@ -262,6 +274,9 @@ fn Machine.write_application(mut vm: Machine, base: Value, key: str, value: Valu
 }
 
 fn Machine.object_api(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let previous_realm = vm.realm
+    if !args.is_empty() && (args[0].kind == Kind.Builtin || args[0].text == "globalThis") && args[0].realm != vm.realm { vm.switch_realm(args[0].realm) }
+    defer { if vm.realm != previous_realm { vm.switch_realm(previous_realm) } }
     let base = if args.is_empty() { Value {} } else { args[0].clone() }
     if base.nullish() { fail vm.node_error(line, "", "Unsupported ${base.kind.name()} input to $name")? }
     if (base.kind is .BigInt | .Symbol) && name != "Object.hasOwn" { return vm.data_array(0, line)? }
@@ -410,6 +425,7 @@ fn Machine.assign_object(mut vm: Machine, p: Program, args: Vec<Value>, line: u6
         let array_store: Option<Value> = if source.kind == Kind.Array { .Some(source.clone()) } else { vm.collection_storage(source) }
         if array_store is .Some(arr) && arr.kind == Kind.Array {
             let count = vm.heap[arr.index].items.len()
+            let tail = vm.sparse_indices(arr.index, line)?
             vm.spend_steps(count, line)?
             for idx in 0..count {
                 vm.tick(line)?
@@ -417,6 +433,14 @@ fn Machine.assign_object(mut vm: Machine, p: Program, args: Vec<Value>, line: u6
                 let key = "$idx"
                 if vm.heap[source.index].property(key).is_some() { continue }
                 if vm.element_rule(arr.index, key) is .Some(rule) && !rule.enumerable { continue }
+                let value = vm.read_member(p, orig_source, key, line)?
+                vm.charge(value.text.len(), line)?
+                vm.assign_ref(p, Reference { receiver: .Some(result.clone()), name: key }, value, 0, line)?
+            }
+            for idx in tail {
+                let key = "$idx"
+                let .Some(prop) = vm.array_property(arr, key) else { continue }
+                if !prop.enumerable { continue }
                 let value = vm.read_member(p, orig_source, key, line)?
                 vm.charge(value.text.len(), line)?
                 vm.assign_ref(p, Reference { receiver: .Some(result.clone()), name: key }, value, 0, line)?
@@ -463,6 +487,7 @@ priv fn Machine.own_names(mut vm: Machine, base: Value, line: u64) -> Value fail
     let names = if base.message_omitted { "stack" } else { "stack message" }
     let result = vm.data_array(0, line)?
     for name in names.split(" ") {
+        if base.kind == Kind.Error && name == "stack" && vm.experimental { continue }
         if base.kind == Kind.Error && vm.application_index(base) is .Some(id) && vm.heap[id].removed.contains(name) { continue }
         vm.charge(64 + name.len(), line)?
         vm.heap[result.index].items.push(string(name))
@@ -475,7 +500,7 @@ priv fn Machine.own_names(mut vm: Machine, base: Value, line: u64) -> Value fail
         vm.tick(line)?
         let key = vm.heap[id].properties[i].name.clone()
         if base.kind == Kind.Error && !vm.heap[id].removed.contains(key) &&
-            (key == "stack" || (key == "message" && !base.message_omitted)) { continue }
+            ((key == "stack" && !vm.experimental) || (key == "message" && !base.message_omitted)) { continue }
         if symbol_key(key) { continue }
         vm.charge(64 + key.len(), line)?
         vm.heap[result.index].items.push(string(key_string(key)))
@@ -628,7 +653,7 @@ priv fn Machine.lookup_to_string_tag(mut vm: Machine, p: Program, value: Value, 
         let tag = vm.intrinsic_tag(p, value, value, line)?
         return if tag.kind == Kind.String { .Some(tag.text) } else { .None }
     }
-    if value.kind == Kind.Iterator || (value.kind == Kind.Builtin && (value.text is "Iterator.prototype" | "Intl.Locale.prototype" | "Intl.ListFormat.prototype" | "Intl.DurationFormat.prototype" | "Intl.Segmenter.prototype" | "Intl.DateTimeFormat.prototype" | "Intl.Collator.prototype" | "Intl.PluralRules.prototype")) {
+    if value.kind == Kind.Iterator || (value.kind == Kind.Builtin && (value.text is "Iterator.prototype" | "Intl.Locale.prototype" | "Intl.ListFormat.prototype" | "Intl.RelativeTimeFormat.prototype" | "Intl.DurationFormat.prototype" | "Intl.Segmenter.prototype" | "Intl.DateTimeFormat.prototype" | "Intl.Collator.prototype" | "Intl.PluralRules.prototype")) {
         let tag = vm.read_member(p, value, tag_key, line)?
         return if tag.kind == Kind.String { .Some(tag.text) } else { .None }
     }

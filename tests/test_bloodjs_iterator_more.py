@@ -5,7 +5,26 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+LIMIT = ("""
+        for (const method of ["take", "drop"]) {
+          const input = {
+            get next() { log.push("next"); },
+            return() { log.push("close"); throw Error("secondary"); }
+          };
+          try {
+            Iterator.prototype[method].call(input, {
+              valueOf() { log.push(method); return Number.MAX_SAFE_INTEGER + 1; }
+            });
+          } catch (e) { log.push(e instanceof RangeError); }
+        }
+    """, ["take", "close", True, "drop", "close", True])
 CASES = {
+    "primitive iterable and flattenable object": ("""
+        Number.prototype[Symbol.iterator] = function* () { yield this.valueOf(); };
+        log.push(Array.from(7));
+        try { Iterator.from(7); } catch (e) { log.push(e instanceof TypeError); }
+        log.push([7].values().flatMap(n => new Number(n)).toArray());
+    """, [[7], True, [7]]),
     "concat acquisition and early close": ("""
         function make(id) {
           return {get [Symbol.iterator]() {
@@ -96,6 +115,16 @@ CASES = {
 
 
 class IteratorMore(unittest.TestCase):
+    def test_large_finite_limit(self):
+        body, closes = LIMIT
+        script = "const log = [];\n" + body + "\nconsole.log(JSON.stringify(log));"
+        for flags, expected in (([], ["take", "next", "drop", "next"]), (["--experimental"], closes)):
+            with self.subTest(flags=flags):
+                run = subprocess.run([ROOT / "bloodjs", *flags, "-e", script],
+                                     capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout), expected)
+
     def test_examples(self):
         for name, (body, expected) in CASES.items():
             with self.subTest(name=name):

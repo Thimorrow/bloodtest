@@ -34,6 +34,21 @@ class RelativeTimeFormat(unittest.TestCase):
         expected = execute(NODE)
         self.assertEqual(execute(BLOODJS), expected)
 
+    def test_formatter_subclasses_and_locale_arguments(self):
+        self.compare("""
+          class Relative extends R { get unit() { return "week"; } }
+          const r = new Relative("en");
+          show(Object.getPrototypeOf(r) === Relative.prototype, Object.isExtensible(r),
+               Object.prototype.toString.call(R.prototype), Object.prototype.toString.call(r));
+          show(r.format(2, r.unit), R.prototype.format.call(r, -1, r.unit));
+          class Decimal extends Intl.NumberFormat {}
+          const d = new Decimal("en", { minimumFractionDigits: 2 });
+          show(Object.getPrototypeOf(d) === Decimal.prototype, [1, 2].map(d.format));
+          const probe = [{ toLocaleString(...args) { return JSON.stringify(args); } }];
+          show(probe.toLocaleString(), probe.toLocaleString("en", {}, 3));
+          show(String([["en", "de"], {}]), typeof Intl.missingConstructor);
+        """)
+
     def test_patterns(self):
         for locale in ("en-US", "en-GB", "pl-PL", "fr-FR", "de-DE"):
             with self.subTest(locale=locale):

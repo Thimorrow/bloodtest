@@ -407,6 +407,54 @@ class DateMutators(unittest.TestCase):
             "Jan", "February", "Mar", "April", "May", "June", "Jul", "August", "Sep", "October", "Nov", "December")]
         self.compare(f"for (const text of {json.dumps(texts)}) console.log(text, Date.parse(text), new Date(text).getTime());")
 
+    def test_slash_date_times(self):
+        self.compare("""
+            for (const text of ["1/2/1970 3:04", "12/31/1999 24:00", "02/29/2000 23:59:59.1259",
+                                "4/5/2012 06:07:08.5", "10/9/2021 00:01:02"]) {
+                const d = new Date(text);
+                console.log(d.toISOString(), d.getTime() === Date.parse(text));
+            }
+        """, ["1970-01-02T03:04:00.000Z true", "2000-01-01T00:00:00.000Z true",
+              "2000-02-29T23:59:59.125Z true", "2012-04-05T06:07:08.500Z true",
+              "2021-10-09T00:01:02.000Z true"])
+        self.compare("""
+            for (const text of ["0/1/2024 00:00", "13/1/2024 00:00", "1/0/2024 00:00",
+                                "1/32/2024 00:00", "1/1/2024 25:00", "1/1/2024 24:00:00.001",
+                                "1/1/2024 01:60", "1/1/2024 01:01:60"]) {
+                console.log(Date.parse(text), new Date(text).getTime());
+            }
+        """, ["NaN NaN"] * 8)
+        for text in ("1/1/24 00:00", "1/1/2024 00", "2//2024 12:00", "1/1/2024 01:02:03.",
+                     "1/1/2024 00:00 junk", "1/1/2024 00:000"):
+            with self.subTest(text=text):
+                self.rejects(f"Date.parse({json.dumps(text)})", "Unsupported date string")
+        self.rejects('new Date("2/29/1900 00:00")', "Engines disagree")
+
+    def test_date_descriptor_failure_and_repair(self):
+        code = """
+            const d = new Date("8/7/2006 05:04");
+            Object.defineProperty(d, "stamp", { value: d.getTime() });
+            if (d.stamp !== Date.UTC(2006, 7, 7, 5, 3)) throw new Error("wrong timestamp");
+        """
+        self.rejects(code, "wrong timestamp")
+        self.compare(code.replace("5, 3", "5, 4"), [])
+
+    def test_locale_method_descriptors(self):
+        self.compare("""
+            const date = new Date(0);
+            for (const key of ["toLocaleDateString", "toLocaleString", "toLocaleTimeString"]) {
+                const proto = Date.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, key);
+                console.log(desc.value === date[key], desc.writable, desc.enumerable, desc.configurable);
+                proto[key] = function () { return this.getTime() + 42; };
+                console.log(proto[key] === date[key], date[key]());
+                delete proto[key];
+                console.log(Object.hasOwn(proto, key), date[key] === Object.prototype[key]);
+                Object.defineProperty(proto, key, desc);
+                console.log(date[key] === desc.value, desc.value.name === key, desc.value.length);
+            }
+        """, ["true true false true", "true 42", "false true", "true true 0"] * 3)
+
     def test_ambiguous_strings_fail(self):
         # Node rolls these over or guesses. Other engines call them invalid.
         for text in ("2020-02-30", "2023-02-29T00:00Z", "Sun, 30 Feb 2020 00:00:00 GMT", "Feb 29, 2023 00:00:00 GMT"):

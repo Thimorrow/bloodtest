@@ -7,12 +7,24 @@ const logs = [];
 // recreate a binding deleted by its own getter during a strict update.
 const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
 context.console = { log: s => logs.push(s) };
-if (scriptHost) {
-  context.$262 = {
-    global: context,
-    evalScript(sourceText) { return vm.runInContext(sourceText, context); },
+function installHost(realm) {
+  // Capture these operations before the guest can replace or delete them.
+  const transfer = vm.runInContext("Function.prototype.call.bind(ArrayBuffer.prototype.transfer)", realm);
+  const detached = vm.runInContext(
+    'Function.prototype.call.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get)', realm
+  );
+  realm.$262 = {
+    global: realm,
+    evalScript(sourceText) { return vm.runInContext(sourceText, realm); },
+    createRealm() { return installHost(vm.createContext(vm.constants.DONT_CONTEXTIFY)); },
+    detachArrayBuffer(buffer) {
+      if (!detached(buffer)) transfer(buffer, 0);
+      return null;
+    },
   };
+  return realm.$262;
 }
+if (scriptHost) installHost(context);
 const signals = [];
 if (isAsync) {
   Object.defineProperty(context, "print", {

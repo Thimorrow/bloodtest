@@ -787,8 +787,9 @@ class ProxyArrays(unittest.TestCase):
 
     def test_limits_and_unsupported_cases_cannot_be_caught(self):
         for source, message in (
-            ("Object.defineProperty([], 4294967294, {value: 1})", "allocation limit"),
-            ("Object.defineProperty([], 'length', {value: 4294967295})", "allocation limit"),
+            # Defining a sparse element or length is cheap. Copying every slot is not.
+            ("Object.defineProperty([], 4294967294, {value: 1}).toReversed()", "allocation limit"),
+            ("Object.defineProperty([], 'length', {value: 4294967295}).toSorted()", "allocation limit"),
             ("const p = new Proxy([], {defineProperty(t, k, d) { return Reflect.defineProperty(p, k, d); }}); p[0] = 1", "Proxy recursion limit"),
             ("const p = new Proxy([], {isExtensible() { return Object.isExtensible(p); }}); Object.isExtensible(p)", "Proxy recursion limit"),
             ("const p = new Proxy([], {preventExtensions() { return Reflect.preventExtensions(p); }}); Object.preventExtensions(p)", "Proxy recursion limit"),

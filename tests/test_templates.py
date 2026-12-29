@@ -221,8 +221,8 @@ done`;
             ("`start\r\n${\nmissing}\nend`", "line 3: Undefined name"),
             ("`a\n${1}\rb\u2028c\u2029d`;\nthrow 'after'", "line 6: after"),
             ("`line 1\nline 2` console.log(1)", "<eval>:2: Expected end"),
-            ("`a\\\r\nb\n${1 +\n@}`", "<eval>:4: Unsupported character"),
-            ("(tag)\n`x`", "<eval>:2: Tagged templates"),
+            ("`a\\\r\nb\n${1 +\n@}`", "<eval>:4: SyntaxError: Expected decorator expression"),
+            ("(tag)\n`x`", "line 1: Undefined name 'tag'"),
             ("1;\n`open\nline", "<eval>:2: Unterminated template"),
             ("`a\n${1\n", "<eval>:2: Unterminated template substitution"),
         ):
@@ -230,14 +230,60 @@ done`;
                 result = self.cli("bloodjs", "-e", source, fails=True)
                 self.assertIn(diagnostic, result.stderr)
 
+    def test_bundle_retains_raw_fragments_and_tag_receiver(self):
+        path = self.root / "substitutions.js"
+        path.write_text(r"""
+            const tags = { prefix: "ok", read(parts, a, b) {
+                return [this.prefix, parts.raw[0], a, parts[1] === undefined, b, parts[2]].join("|");
+            }};
+            const key = "read";
+            console.log(tags[key]`a\n${1 + 1}\xZZ${3}z`);
+        """, encoding="utf-8")
+        bundle = self.root / "bundle.mjs"
+        self.cli("bloodpack", path, "-o", bundle)
+        expected = "ok|a\\n|2|true|3|z\n"
+        self.assertEqual(self.cli("bloodjs", path).stdout, expected)
+        if NODE:
+            self.assertEqual(self.cli(NODE, path).stdout, expected)
+            self.assertEqual(self.cli(NODE, bundle).stdout, expected)
+
+    def test_tag_expressions_parse_before_runtime_checks(self):
+        path = self.root / "tags.js"
+        bundle = self.root / "bundle.mjs"
+        prefix = """
+            function tag(parts) { return parts[0]; }
+            function fn() { return tag; }
+            const obj = {tag, if: fn}, key = "tag", x = 1;
+        """
+        for expr in ("obj[key]`x`", "fn()`x`", "(tag)`x`", "obj.if(x)`x`", "(tag)\n`x`"):
+            with self.subTest(expr=expr):
+                path.write_text(prefix + "console.log(" + expr + ");", encoding="utf-8")
+                self.cli("bloodjs", "--check", path)
+                for tool in ("bloodrun", "bloodjs"):
+                    self.assertEqual(self.cli(tool, path).stdout, "x\n")
+                self.cli("bloodpack", path, "-o", bundle)
+                if NODE:
+                    self.assertEqual(self.cli(NODE, path).stdout, "x\n")
+                    self.assertEqual(self.cli(NODE, bundle).stdout, "x\n")
+        for expr in ("let x = {}`x`", "`a``b`"):
+            with self.subTest(expr=expr):
+                path.write_text(expr, encoding="utf-8")
+                self.cli("bloodjs", "--check", path)
+                self.cli("bloodpack", path, "-o", bundle)
+                for tool in ("bloodjs", "bloodrun"):
+                    self.assertIn("TypeError", self.cli(tool, path, fails=True).stderr)
+                if NODE:
+                    self.assertIn("TypeError", self.cli(NODE, path, fails=True).stderr)
+                    self.assertIn("TypeError", self.cli(NODE, bundle, fails=True).stderr)
+
     def test_invalid_templates_fail_before_execution_or_output(self):
         path = self.root / "entry.js"
         for expr in (
             "`open", "`${1}", "`${}`", "`${/* } */}`", "`${1 +}`", "`${1) + (2}`",
             "`${1; 2}`", "`${x?.}`", "`${/* unterminated", "`${`open",
             r"`\xZZ`", r"`\u{}`", r"`\8`", r"`\01`", r"`\uD80Z`",
-            "tag?.`x`", "obj?.return /* comment */ `x`", "obj[key]`x`", "fn()`x`",
-            "(tag)`x`", "obj.if(x)`x`", "let x = {}`x`", "`a``b`", "`${tag`${}`}`", "String.raw`${1 +}`",
+            "tag?.`x`", "obj?.return /* comment */ `x`", "obj?.[key]`x`", "fn?.()`x`",
+            "obj?.if(x)`x`", "`${tag`${}`}`", "String.raw`${1 +}`",
             "`${" * 120 + "1" + "}`" * 120,
         ):
             with self.subTest(expr=expr):

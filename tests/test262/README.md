@@ -133,7 +133,7 @@ same context. Other specifiers do not use Node's system loader.
 
 ### Additional script profiles
 
-The optional `--script-hosts` survey enables two BloodJS host facilities.
+The optional `--script-hosts` survey enables the BloodJS script host.
 `$262.evalScript` evaluates scripts in a shared global environment, including
 lexical bindings. The callable Annex B `$262.IsHTMLDDA` object models the
 special Boolean, equality and `typeof` behavior of an empty HTML collection.
@@ -142,14 +142,35 @@ only for the diagnostic process. Ordinary scripts receive no `$262` global.
 The profile also runs cases that require a blocking or nonblocking agent.
 The nonblocking variant rejects synchronous waits even on an immediate
 mismatch or a zero timeout. The Node reference uses a VM context for
-script evaluation and reports IsHTMLDDA and the nonblocking agent as
-unavailable. Cross-realm and concurrent-agent tests remain skipped.
+script evaluation. It reports IsHTMLDDA, the nonblocking profile and
+the concurrent agent API as unavailable.
+
+`$262.createRealm()` creates another global environment with separate
+intrinsics on the same interpreter heap. Its `evalScript` keeps lexical
+bindings across calls. `$262.detachArrayBuffer` detaches the backing
+store. The Node reference creates independent contexts for these cases.
+
+`$262.agent` runs up to eight workers in scoped Blood tasks. Each worker
+owns an interpreter. Only messages, reports and fixed-length shared
+buffer storage cross task boundaries. Shared waiters use registration
+order. A group accepts up to 256 broadcasts, 4,096 reports and 4,096 wait
+registrations, with a 2 MiB aggregate payload budget. The external
+five-second survey timeout still applies. Unknown hooks stay visible
+as skips. The additional methods from `atomicsHelper.js` require the
+original upstream helper.
+
+For negative runtime cases this profile uses a separate harness script.
+An exception from parsing the test, setting up the harness, or draining
+later jobs cannot satisfy a runtime expectation. BloodJS checks the
+native error class or the prototype of the harness's Test262Error
+constructor. Messages and printed text cannot supply an error class.
+Synchronous tests also receive the print function used by the harness.
 
 This profile also runs each unadorned `raw` script once, with a `#raw` ID
 and no added harness, directive or completion statement. It checks the exit
 and output or the specified negative outcome. Module files are still covered
 by the separate module survey. Only compare reports using the same
-`--script-hosts` setting.
+`--script-hosts` and `--experimental` settings.
 
 Use `--large` for a separate survey of trusted sources with the larger
 bounded script budget. It applies to every execution, including verification
@@ -160,6 +181,16 @@ from the default survey.
 ```sh
 python3 tests/test262/survey.py build/test262.tgz --script-hosts --report build/hosts.json
 python3 tests/test262/survey.py build/test262.tgz --script-hosts --large --report build/large.json
+```
+
+The independent `--experimental` switch enables opt-in interpreter
+semantics in both surveys. It preserves the same archive, variant
+selection and checks. It does not activate script hosts or raise limits.
+Use distinct paths for the three reports.
+
+```sh
+python3 tests/test262/survey.py build/test262.tgz --large --script-hosts --experimental --report build/experimental.json
+python3 tests/test262/modules.py build/test262.tgz --experimental --report build/experimental-modules.json
 ```
 
 ## Survey modules
@@ -213,12 +244,12 @@ The harness loads separately before dependency bodies and publishes its
 top-level bindings to the shared global object. This approximates global
 scripts by copying bindings after setup. It does not reproduce every global
 declaration descriptor or later rebinding. The host provides `$262.global`
-and `$262.evalScript` through BloodJS's main script context. Other realms,
-agents and buffer detachment are unavailable. Exact relative static imports
+and `$262.evalScript` through BloodJS's main script context. It also exposes
+realm creation and buffer detachment. The module runner does not start
+a concurrent agent group. Exact relative static imports
 use the original file tree. Dynamic imports can reuse linked namespaces
 or lazily load local modules. Import attributes select JSON, text or
 immutable byte data. The loader rejects unknown attributes after parsing
-the complete clause. General asynchronous cycle scheduling and some
-proposal syntax remain unsupported. These results
+the complete clause. Deferred evaluation and asynchronous cycles have partial support. These results
 measure the interpreter against Test262 expectations without establishing
 full conformance.

@@ -56,9 +56,10 @@ fn Machine.install_class_prototype(mut vm: Machine, class: Value, proto: Value, 
 
 fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let names = vm.class_scope(n, scope)?
+    let decorators = vm.decorators(p, n, names)?
     let base = if p.nodes[n.children[0]].op == "noop" { Value {} } else { vm.eval_node(p, n.children[0], names)? }
     let inner = vm.class_setup(p, n, names, inferred, base)?
-    vm.class_elements(p, n, names, inner, [], 0)?
+    vm.class_elements(p, n, names, inner, [], 0, decorators)?
 }
 
 fn Machine.class_scope(mut vm: Machine, n: Node, scope: u64) -> u64 fails { Issue } {
@@ -74,7 +75,7 @@ fn Value.function_base(v: Value) -> bool { v.kind == Kind.Builtin && dynamic_con
 
 fn Machine.class_setup(mut vm: Machine, p: Program, n: Node, names: u64, inferred: str, base: Value) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let parent = p.nodes[n.children[0]]
-    if parent.op != "noop" && !(base.kind is .Class | .Function | .Null) && !base.error_base() && !base.function_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.disposal_base() && !base.temporal_base() && !base.intl_base() && !base.weak_base() && !base.iterator_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
+    if parent.op != "noop" && !(base.kind is .Class | .Function | .Null) && !base.error_base() && !base.function_base() && !base.intrinsic_base() && !base.byte_base() && !base.binary_base() && !base.collection_base() && !base.disposal_base() && !base.temporal_base() && !base.intl_base() && !base.weak_base() && !base.iterator_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
         if !vm.is_constructor(p, base, n.line)? {
             fail vm.node_error(n.line, "", "Expected a supported base class: value is not a constructor or null")?
         }
@@ -123,9 +124,8 @@ fn Machine.class_setup(mut vm: Machine, p: Program, n: Node, names: u64, inferre
             else if parent_proto.kind == Kind.Function { vm.function_object(p, parent_proto, n.line)? }
             else { std.u64.MAX }
         vm.heap[proto.index].keys.push(parent_proto)
-    } else if ancestor.function_base() {
-        // Generator constructors expose ordinary prototype objects, while
-        // Function.prototype and AsyncFunction.prototype are intrinsic values.
+    } else if ancestor.function_base() || ancestor.binary_base() {
+        // Both families mix ordinary prototype objects and intrinsic values.
         let parent_proto = vm.member(ancestor, "prototype", n.line)?
         vm.initial_prototype(p, proto.index, parent_proto, n.line)?
         vm.heap[proto.index].ordinary = true
@@ -185,7 +185,7 @@ fn Machine.class_key(mut vm: Machine, p: Program, member: Node, value: Value) ->
 
 // Resumed classes have already converted each computed key at its evaluation
 // site. Ordinary classes evaluate inline without allocating a key list.
-fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inner: u64, saved: Vec<Value>, start: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inner: u64, saved: Vec<Value>, start: u64, decorators: Vec<Decorator> = []) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let keys = vm.scopes[inner].parent
     let result = vm.read(inner, "*class*", n.line)?
     let proto = vm.heap[result.index].items[3].clone()
@@ -196,9 +196,20 @@ fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inne
     // Methods retain their home object even when borrowed by another receiver.
     vm.append_local(inner, "*home*", Slot { value: proto.clone() })?
     let static_scope = std.u64.MAX
+    let plan = Decoration {}
+    if n.decorated_elements(p) {
+        static_scope = vm.enter(inner, n.line)?
+        vm.append_local(static_scope, "*home*", Slot { value: result.clone() })?
+        plan = vm.decorate_elements(p, n, inner, static_scope)?
+        if !vm.heap[plan.instance.index].items.is_empty() {
+            plan.instance.scope = inner
+            vm.heap[result.index].keys.push(plan.instance.clone())
+        }
+    }
     for i in 1..n.children.len() {
         let member = p.nodes[n.children[i]]
-        let key = if member.children.len() == 2 {
+        let key = if !plan.elements.is_empty() { plan.elements[i].key.clone() }
+        else if member.children.len() == 2 {
             if saved.is_empty() { vm.class_key(p, member, vm.eval_node(p, member.children[0], keys)?)? }
             else { cursor += 1; saved[cursor - 1].text.clone() }
         } else { member.text.clone() }
@@ -232,7 +243,10 @@ fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inne
                 }
             }
             vm.charge(64 + key.len(), member.line)?
-            let field = Value { text: key, index: id, scope: home }
+            // Decorated fields retain their queue as a traced object. Its
+            // one-based node ID distinguishes it from a method initializer queue.
+            let field = if member.decorators == 0 { Value { text: key, index: id, scope: home } }
+                else { Value { kind: Kind.Object, text: key, index: plan.elements[i].field_queue.index, number: (id + 1).to_f64(), scope: home } }
             if shared { statics.push(field) } else { vm.heap[result.index].keys.push(field) }
             if home >= vm.captured { vm.captured = home + 1 }
             continue
@@ -242,7 +256,8 @@ fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inne
             "setter" | "static_set" => "set ",
             _ => "",
         }
-        let method = vm.named_function(id, home, key, member.line, prefix)?
+        let method = if member.decorators != 0 { plan.elements[i].method.clone() }
+            else { vm.named_function(id, home, key, member.line, prefix)? }
         if p.nodes[id].private_method() {
             let name = vm.read(keys, key, member.line)?
             if shared { static_methods.private_method(member, name.text, move method) }
@@ -271,12 +286,24 @@ fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inne
         vm.heap[result.index].private_store = table.index
     }
     if !n.text.is_empty() { vm.define(names, n.text, Slot { value: result.clone() })? }
+    let queue = Value {}
+    let final = result.clone()
+    if !decorators.is_empty() {
+        queue = vm.record(Kind.Object, Record {}, n.line)?
+        let name = vm.heap[result.index].items[2].clone()
+        final = vm.decorate(p, decorators, result, "class", name, false, queue, inner)?
+    }
+    vm.run_initializers(p, plan.shared, result, n.line)?
     for field in statics { vm.initialize_field(p, field, result, n.line)? }
-    result
+    vm.run_initializers(p, queue, final, n.line)?
+    final
 }
 
 fn Machine.define_data(mut vm: Machine, receiver: Value, key: str, value: Value, line: u64, enumerable: bool = true) fails { Issue } {
-    if receiver.byte_instance() { return vm.define_byte_field(receiver, key, value, line, enumerable)? }
+    if receiver.kind is .Buffer | .DataView {
+        return vm.define_data(vm.binary_fields(receiver, line)?, key, value, line, enumerable)?
+    }
+    if receiver.typed_array() { return vm.define_byte_field(receiver, key, value, line, enumerable)? }
     if receiver.promise_instance() {
         if receiver.index < vm.prior_heap {
             if vm.heap[receiver.index].property(key).is_none() { vm.retained += 96 + key.len() }
@@ -307,11 +334,21 @@ fn Machine.define_data(mut vm: Machine, receiver: Value, key: str, value: Value,
 }
 
 priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, receiver: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if field.kind == Kind.Object {
+        if field.number == 0.0 { return vm.run_initializers(p, field, receiver, line)? }
+        let plain = Value { text: field.text.clone(), index: field.number.to_u64() - 1, scope: field.scope }
+        vm.field_definition(p, plain, receiver, line, field)?
+        return vm.run_initializers(p, field, receiver, line)?
+    }
+    vm.field_definition(p, field, receiver, line, Value {})?
+}
+
+priv fn Machine.field_definition(mut vm: Machine, p: Program, field: Value, receiver: Value, line: u64, queue: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let prog = vm.scopes[field.scope].prog
     if prog != vm.dyn_active {
         let (owner, previous) = vm.enter_program(prog, line)?
         defer vm.exit_program(prog, previous, move owner)
-        return vm.initialize_field(owner, field, receiver, line)?
+        return vm.field_definition(owner, field, receiver, line, queue)?
     }
     let init = p.nodes[field.index]
     let private_init = init.op is "private_init" | "auto_init" | "private_auto_init"
@@ -333,9 +370,21 @@ priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, rece
         }
         vm.eval_node(p, id, local, .Ordinary, field.text)?
     }
+    if queue.kind == Kind.Object {
+        let i = vm.heap[queue.index].keys.len()
+        while i > 0 {
+            i -= 1
+            let transform = vm.heap[queue.index].keys[i].clone()
+            value = vm.guarded_call(p, transform, [value.clone()], line, receiver)?
+        }
+    }
     if private_init {
         let key = vm.read(field.scope, init.text, n.line)?
         vm.add_private(receiver, key.text, value, n.line)?
+    } else if receiver.kind == Kind.Namespace {
+        if !symbol_key(field.text) && field.text != "then" { vm.evaluate_deferred(p, receiver, n.line)? }
+        let _ = vm.namespace_read(receiver, field.text, n.line)?
+        fail vm.node_error(n.line, "", "Cannot define property ${field.text}")?
     } else if receiver.kind is .Proxy | .Array | .Function {
         let desc = vm.property_descriptor(Property { name: field.text.clone(), value }, n.line)?
         if !vm.define_own(p, receiver, field.text, desc, n.line)? {
@@ -423,6 +472,8 @@ fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, lin
             }
             return vm.member(parent_proto, key, line)?
         }
+        if shared && data.items[0].binary_base() && data.items[0].text != "DataView" &&
+            symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
         if data.items[0].byte_base() {
             if shared && symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
             return byte_intrinsic(key, shared, data.items[0].text)
@@ -437,7 +488,7 @@ fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, lin
             if key is "resolve" | "reject" | "all" | "allSettled" | "allKeyed" | "allSettledKeyed" | "any" | "race" | "withResolvers" | "try" { return vm.member(data.items[0], key, line)? }
             if symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
         }
-        if data.items[0].weak_base() || data.items[0].intl_base() || data.items[0].temporal_base() || data.items[0].iterator_base() || data.items[0].wrapper_base() {
+        if data.items[0].binary_base() || data.items[0].weak_base() || data.items[0].intl_base() || data.items[0].temporal_base() || data.items[0].iterator_base() || data.items[0].wrapper_base() {
             let target = if shared { data.items[0].clone() } else { vm.heap[index].keys[0].clone() }
             return try { vm.member(target, key, line)? } catch {
                 Issue { thrown: false, message, .. } => {
@@ -467,9 +518,16 @@ fn Machine.call_accessor(mut vm: Machine, p: Program, method: Value, args: Vec<V
 }
 
 fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let previous_realm = vm.realm
+    if base.realm != vm.realm && (base.object_like() && base.kind != Kind.Proxy) { vm.switch_realm(base.realm) }
+    defer { if vm.realm != previous_realm { vm.switch_realm(previous_realm) } }
     if key == "format" && ((base.kind == Kind.Builtin && base.text == "Intl.DateTimeFormat.prototype") ||
         (base.kind == Kind.Object && base.text.is_empty() && vm.heap[base.index].property(key).is_none() && vm.date_prototype_parent(base, line)?)) {
         return vm.intl_call(p, builtin("Intl.DateTimeFormat.getFormat"), base, [], line)?
+    }
+    if vm.wrapper_parent(base, key, line)? is .Some(parent) {
+        if parent.nullish() { return Value {} }
+        return vm.proxy_operation(p, "get", parent, key, Value {}, base, line)?
     }
     if vm.exotic_parent(base, key) is .Some(parent) && parent.kind == Kind.Proxy {
         return vm.proxy_operation(p, "get", parent, key, Value {}, base, line)?
@@ -478,10 +536,11 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
         vm.heap[base.index].keys[0].kind == Kind.Namespace && vm.heap[base.index].property(key).is_none() {
         let parent = vm.heap[base.index].keys[0].clone()
         if !symbol_key(key) && key != "then" { vm.evaluate_deferred(p, parent, line)? }
-        return vm.member(parent, key, line)?
+        return vm.namespace_read(parent, key, line)?
     }
-    if base.kind == Kind.Namespace && !symbol_key(key) && key != "then" {
-        vm.evaluate_deferred(p, base, line)?
+    if base.kind == Kind.Namespace {
+        if !symbol_key(key) && key != "then" { vm.evaluate_deferred(p, base, line)? }
+        return vm.namespace_read(base, key, line)?
     }
     if symbol_key(key) && (base.kind == Kind.Array || (base.kind == Kind.Builtin && base.text == "Array.prototype")) &&
         key == unscopables_key(line)? {
@@ -508,10 +567,13 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
     }
     if base.nullish() { fail vm.nullish_error(base, key, line) }
     let value = vm.member(base, key, line)?
+    if vm.realm != 0 && value.kind == Kind.Builtin && value.realm == 0 && vm.stored_property(base, key).is_none() {
+        value.realm = vm.realm
+    }
     if value.is_getter() { return vm.call_accessor(p, value, [], line, base)? }
     if key == "constructor" && base.kind == Kind.Function && value.kind == Kind.Builtin && value.text == "Function" {
         if vm.function_parent(p, base, line)?.same(builtin("Function.prototype"), true) { return value }
-        return builtin(vm.function_kind(p, base))
+        return realm_builtin(vm.function_kind(p, base), base.realm)
     }
     value
 }
@@ -526,6 +588,14 @@ fn Machine.invoke_setter(mut vm: Machine, p: Program, setter: Value, receiver: V
 }
 
 fn Machine.construct_class(mut vm: Machine, p: Program, class: Value, args: Vec<Value>, line: u64, new_target: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let caller = vm.realm
+    let previous = vm.constructor_caller
+    vm.constructor_caller = caller
+    if class.realm != caller { vm.switch_realm(class.realm) }
+    defer {
+        vm.constructor_caller = previous
+        if vm.realm != caller { vm.switch_realm(caller) }
+    }
     // The allocation and initialization frames survive nested new calls.
     if vm.depth >= vm.depth_limit(158) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 2
@@ -543,7 +613,7 @@ fn Machine.class_receiver(mut vm: Machine, class_id: u64, line: u64) -> Value fa
 }
 
 fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value, args: Vec<Value>, line: u64, new_target: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let actual = if new_target.kind == Kind.Undefined { Value { kind: Kind.Class, index: receiver.scope } } else { new_target.clone() }
+    let actual = if new_target.kind == Kind.Undefined { Value { kind: Kind.Class, index: receiver.scope, realm: receiver.realm } } else { new_target.clone() }
     let current = class.clone()
     let pending: Vec<Value> = []
     let value = receiver.clone()
@@ -594,7 +664,7 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
     } else if current.kind == Kind.Function {
         vm.reflect_class_prototype(p, receiver, new_target, line)?
         value = vm.call(p, current, args, line, false, receiver, .Some(actual.clone()), .Construct)?
-    } else if current.weak_base() || current.function_base() || current.temporal_base() || current.intl_base() {
+    } else if current.binary_base() || current.weak_base() || current.function_base() || current.temporal_base() || current.intl_base() {
         // Construct the branded object with the most-derived prototype before fields run.
         value = vm.construct_distinct(p, current, args, actual, line)?
     } else if current.kind == Kind.Builtin && new_target.kind != Kind.Undefined &&
@@ -770,8 +840,7 @@ fn Machine.delete_property(mut vm: Machine, target: Reference, line: u64) -> Val
     if vm.collection_storage(base) is .Some(data) && data.kind == Kind.Array {
         if target.name == "length" { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
         if property_index(target.name) is .Some(i) {
-            if i < vm.heap[data.index].items.len() { vm.heap[data.index].items[i] = array_hole() }
-            return boolean(true)
+            return boolean(vm.delete_element(data, i, line)?)
         }
     }
     if !vm.delete_own(base.index, target.name, line)? { fail vm.node_error(line, "", "Cannot delete non-configurable property")? }
@@ -875,6 +944,14 @@ fn Machine.super_member(mut vm: Machine, p: Program, parent: Value, receiver: Va
         }
         return Value {}
     }
+    if parent.binary_base() {
+        if receiver.kind == Kind.Class && parent.text != "DataView" && symbol_key(key) &&
+            key == byte_species_key(line)? { return receiver.clone() }
+        let start = if receiver.kind == Kind.Class { parent.clone() } else { vm.member(parent, "prototype", line)? }
+        let member = vm.member(start, key, line)?
+        if member.is_getter() { return vm.call_accessor(p, member, [], line, receiver)? }
+        return member
+    }
     if parent.weak_base() || parent.intl_base() {
         let start = if receiver.kind == Kind.Class { parent.clone() } else { builtin("${parent.text}.prototype") }
         let member = vm.member(start, key, line)?
@@ -952,13 +1029,18 @@ fn Machine.bound_function(mut vm: Machine, target: Value, args: Vec<Value>, line
     let record = vm.record(Kind.Object, move data, line)?
     vm.identity += 1
     let index = if target.callable_proxy() { vm.heap[target.index].items[0].index } else { target.index }
-    Value { kind: Kind.Function, text: "bound", index, scope: record.index, number: vm.identity.to_f64() }
+    Value { kind: Kind.Function, realm: target.realm, text: "bound", index, scope: record.index, number: vm.identity.to_f64() }
 }
 
 fn Machine.make_error_prototype(mut vm: Machine) -> Value fails { Issue } {
     let data = Record { ordinary: true, prototype: vm.object_proto.index, keys: [vm.object_proto.clone()] }
     for key in ["constructor", "name", "message", "toString"] {
         data.properties.push(Property { name: key.clone(), value: error_member("Error", key), enumerable: false })
+    }
+    if vm.experimental {
+        data.properties.push(Property { name: "stack", value: realm_builtin("Error.prototype.get.stack", vm.realm),
+            setters: [realm_builtin("Error.prototype.set.stack", vm.realm)], accessor: true,
+            writable: false, enumerable: false, configurable: true })
     }
     vm.record(Kind.Object, move data, 0)?
 }
@@ -1144,7 +1226,7 @@ fn Machine.collection_class_call(mut vm: Machine, p: Program, receiver: Value, n
     let result = vm.method(p, data, name, args, line)?
     if result.same(data, true) { return receiver.clone() }
     if data.kind == Kind.Array && result.kind == Kind.Array && (name is "concat" | "splice" | "flat") {
-        let class = Value { kind: Kind.Class, index: receiver.scope }
+        let class = Value { kind: Kind.Class, index: receiver.scope, realm: receiver.realm }
         let output = vm.construct_class(p, class, [number(vm.heap[result.index].items.len().to_f64())], line)?
         let store = vm.collection_storage(output) ?? fail Issue { line, message: "Invalid Array subclass result" }
         let items = std.mem.take(mut vm.heap[result.index].items)
@@ -1167,7 +1249,7 @@ priv fn Machine.array_class_visit(mut vm: Machine, p: Program, receiver: Value, 
     let output = Value {}
     if name == "reduce" { result = owner.clone() }
     if name is "map" | "filter" | "flatMap" {
-        let class = Value { kind: Kind.Class, index: receiver.scope }
+        let class = Value { kind: Kind.Class, index: receiver.scope, realm: receiver.realm }
         let length = if name == "map" { count } else { 0u64 }
         result = vm.construct_class(p, class, [number(length.to_f64())], line)?
         output = vm.collection_storage(result) ?? fail Issue { line, message: "Invalid Array subclass result" }
@@ -1223,12 +1305,7 @@ fn Machine.write_class_index(mut vm: Machine, data: Value, key: str, value: Valu
         fail vm.node_error(line, "", "Invalid array length", "RangeError")?
     }
     let n = length.to_u64()
-    let old = vm.heap[data.index].items.len()
-    if n > old {
-        vm.charge(64 * (n - old), line)?
-        vm.spend_steps(n - old, line)?
-        for i in old..n { vm.heap[data.index].items.push(array_hole()) }
-    } else { vm.heap[data.index].items.truncate(n) }
+    if !vm.resize_array(data.index, n, line)? { fail vm.node_error(line, "", "Cannot truncate array")? }
 }
 
 // An object created by new Number, String or Boolean, or by Object(1n). Its
@@ -1237,7 +1314,7 @@ fn Machine.write_class_index(mut vm: Machine, data: Value, key: str, value: Valu
 fn Value.boxed(v: Value) -> bool { v.kind == Kind.Object && v.text == "boxed" }
 
 fn Machine.box_record(mut vm: Machine, class: str, line: u64) -> Value fails { Issue } {
-    let result = vm.record(Kind.Object, Record { ordinary: true, keys: [builtin("$class.prototype")] }, line)?
+    let result = vm.record(Kind.Object, Record { ordinary: true, keys: [realm_builtin("$class.prototype", vm.realm)] }, line)?
     result.text = "boxed"
     result
 }
@@ -1445,7 +1522,7 @@ fn Machine.wrapper_regexp_call(mut vm: Machine, p: Program, target: Value, recei
     defer { vm.depth -= 1 }
     let name = target.text
     if name is "RegExp.compile" | "RegExp.call" | "RegExp.apply" | "RegExp.bind" | "RegExp.bound" |
-        "RegExp.hasOwnProperty" | "RegExp.isPrototypeOf" | "RegExp.get.flags" {
+        "RegExp.hasOwnProperty" | "RegExp.isPrototypeOf" | "RegExp.get.flags" | "RegExp.symbol.replace" {
         return vm.regexp_call(p, target, receiver, args, line)?
     }
     if name == "RegExp.toString" {

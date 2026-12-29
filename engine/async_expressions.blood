@@ -15,6 +15,12 @@ priv fn Machine.async_class(mut vm: Machine, p: Program, mut task: AsyncTask, st
     let n = p.nodes[id]
     let scope = step.scope
     if step.text is "eval" | "named_class" {
+        if n.decorators != 0 || n.decorated_elements(p) {
+            if vm.has_await(p, id)? { fail Issue { line: n.line, message: "Unsupported suspension in decorated class" } }
+            let hint = if step.text == "eval" { "" } else { task.pop(n.line)?.text }
+            task.value = vm.make_class(p, n, scope, hint)?
+            return
+        }
         let names = vm.class_scope(n, scope)?
         if step.text == "eval" { task.stack.push(string("")) }
         task.push("class_base", id, names)
@@ -125,11 +131,11 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
                     task.value = old
                     return
                 }
-                task.stack.push(ref.receiver ?? Value {})
+                task.stack.push(ref.receiver ?? Value { index: ref.slot ?? std.u64.MAX })
                 task.stack.push(string(ref.name))
                 task.stack.push(old)
                 task.push("assign", id, scope, if ref.with_binding { 1 } else { 0 })
-                let hint = if p.nodes[first].form == Form.Name && (n.text is "=" | "??=" | "||=" | "&&=") { ref.name.clone() } else { "" }
+                let hint = if p.nodes[first].form == Form.Name && !p.nodes[first].grouped && (n.text is "=" | "??=" | "||=" | "&&=") { ref.name.clone() } else { "" }
                 task.eval_named(p, n.children[1], scope, hint)
                 return
             }
@@ -153,7 +159,7 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
                 return
             }
             task.push("callee", id, scope)
-            if n.form == Form.Method { first = p.nodes[first].children[0] }
+            if n.form == Form.Method { first = p.nodes[method_property(p.nodes, first)].children[0] }
         } else if n.op is "array" | "object" {
             let result = vm.record(if n.op == "array" { Kind.Array } else { Kind.Object }, Record {}, line)?
             result.null_prototype = n.op == "object" && n.text == "null"
@@ -232,7 +238,7 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         }
         let base = if op == "update_key" { task.pop(line)? } else { task.value.clone() }
         if inherited { base = vm.super_base(base, scope, line)? }
-        let name = if op == "update_key" { vm.to_property_key(p, task.value, line)? } else { lhs.text.clone() }
+        let name = if op == "update_key" { vm.assignment_key(p, base, task.value, line)? } else { lhs.text.clone() }
         let ref = Reference { name, super_property: inherited, private_field: lhs.op == "private_get", receiver: .Some(base) }
         let old = vm.deref(p, ref, scope, line)?
         old = vm.update_operand(p, old, line)?
@@ -250,7 +256,8 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
             task.value = vm.compound_value(p, n.text, old, task.value, line)?
         }
         let name = if target == "index" && n.text == "=" { vm.assignment_key(p, base, key, line)? } else { key.text.clone() }
-        let ref = Reference { name, super_property: p.nodes[n.children[0]].super_property(p), private_field: target == "private_get", with_binding: step.number != 0.0,
+        let ref = Reference { name, slot: if target == "id" && vm.experimental && !vm.node_vm.active { .Some(base.index) } else { .None },
+            super_property: p.nodes[n.children[0]].super_property(p), private_field: target == "private_get", with_binding: step.number != 0.0,
             receiver: if target == "id" && step.number == 0.0 { .None } else { .Some(base.clone()) } }
         task.value = vm.put_assignment(p, ref, task.value, scope, line)?
     } else if op == "left" {
@@ -305,25 +312,30 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         let base = if step.number != 0.0 { task.pop(line)? } else { Value {} }
         let target = task.value.clone()
         if n.form == Form.Method {
-            let prop = p.nodes[n.children[0]]
+            let prop = p.nodes[method_property(p.nodes, n.children[0])]
             base = task.value.clone()
-            if base.kind == Kind.Short || (prop.optional && base.nullish()) { task.value = Value { kind: Kind.Short }; return }
-            if prop.super_property(p) { let _ = vm.this_binding(scope, line)? }
-            if prop.op == "index" && vm.has_await(p, prop.children[1])? {
-                task.stack.push(base)
-                task.push("callee_key", id, scope)
-                task.push("eval", prop.children[1], scope)
-                return
+            if base.kind == Kind.Short || (prop.optional && base.nullish()) {
+                if p.nodes[n.children[0]].op != "chain" || n.optional { task.value = Value { kind: Kind.Short }; return }
+                base = Value {}
+                target = Value {}
+            } else {
+                if prop.super_property(p) { let _ = vm.this_binding(scope, line)? }
+                if prop.op == "index" && vm.has_await(p, prop.children[1])? {
+                    task.stack.push(base)
+                    task.push("callee_key", id, scope)
+                    task.push("eval", prop.children[1], scope)
+                    return
+                }
+                if prop.super_property(p) {
+                    let receiver = vm.this_binding(scope, line)?
+                    target = if prop.op == "index" {
+                        let key = vm.eval_node(p, prop.children[1], scope)?
+                        vm.computed_super(p, base, receiver, key, line, scope)?
+                    } else { vm.super_member(p, base, receiver, prop.text, line, scope)? }
+                    base = receiver
+                } else if prop.op == "private_get" { target = vm.private_read(p, base, prop.text, scope, line)? }
+                else { target = vm.method_target(p, base, prop, scope, line)? }
             }
-            if prop.super_property(p) {
-                let receiver = vm.this_binding(scope, line)?
-                target = if prop.op == "index" {
-                    let key = vm.eval_node(p, prop.children[1], scope)?
-                    vm.computed_super(p, base, receiver, key, line, scope)?
-                } else { vm.super_member(p, base, receiver, prop.text, line, scope)? }
-                base = receiver
-            } else if prop.op == "private_get" { target = vm.private_read(p, base, prop.text, scope, line)? }
-            else { target = vm.method_target(p, base, prop, scope, line)? }
         }
         if target.kind == Kind.Short || (n.optional && target.nullish()) { task.value = Value { kind: Kind.Short }; return }
         let args = vm.record(Kind.Array, Record {}, line)?
@@ -333,7 +345,7 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         task.push("collect", id, scope, 1)
     } else if op == "callee_key" {
         let base = task.pop(line)?
-        let prop = p.nodes[n.children[0]]
+        let prop = p.nodes[method_property(p.nodes, n.children[0])]
         let target = if prop.super_property(p) {
             let receiver = vm.this_binding(scope, line)?
             let method = vm.computed_super(p, base, receiver, task.value, line, scope)?
@@ -404,7 +416,7 @@ fn Machine.async_expression(mut vm: Machine, p: Program, mut task: AsyncTask, st
         if n.op == "construct" {
             task.value = vm.construct_value(p, target, args, line)?
         } else if target.kind == Kind.Pending { task.value = vm.method(p, base, target.text, args, line)? }
-        else if p.calls_eval(n, target) { task.value = vm.direct_eval(p, id, args, scope, line)? }
+        else if target.realm == vm.realm && p.calls_eval(n, target) { task.value = vm.direct_eval(p, id, args, scope, line)? }
         else { task.value = vm.call(p, target, args, line, false, base)? }
     } else if op == "obj_computed_key" {
         let i = step.number.to_u64()

@@ -34,6 +34,22 @@ class LocaleCaseAndReplaceAll(unittest.TestCase):
             with self.subTest(tool=tool):
                 self.assertEqual(json.loads(self.cli(tool, self.entry).stdout), expected)
 
+    def test_contextual_casing_across_combining_marks(self):
+        self.compare(r"""
+            const out = [];
+            for (const language of ["lt", "lt-LT", "az", "tr-TR", "en"]) {
+                for (const text of [
+                    "I\u0323\u0307", "I\u0300\u0307", "I\u0323a\u0307",
+                    "I\u0307\u0307", "\u0130", "ÌÍĨ", "Į\u0300J\u0323\u0300",
+                    "j\u0323\u0307", "\u012F\u0307", "i\u0300\u0307",
+                    "i\u{1D185}\u0307", "\u{1D422}\u0307", "I\u0323\u0307Σ",
+                ]) {
+                    out.push([text.toLocaleLowerCase(language), text.toLocaleUpperCase(language)]);
+                }
+            }
+            console.log(JSON.stringify(out));
+        """)
+
     def test_locale_case_conversions(self):
         self.compare(r"""
             console.log(JSON.stringify([

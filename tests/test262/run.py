@@ -41,8 +41,15 @@ def skip_reason(case, includes=(), *, script_hosts=False):
         return "includes"
     source = case["source"]
     if script_hosts:
-        # Keep realms, agents and unknown host hooks explicit skips.
-        source = re.sub(r"\$262\.(?:evalScript|global|IsHTMLDDA)\b", "", source)
+        # atomicsHelper extends the agent in JavaScript. Those methods
+        # only exist if the case actually loads the upstream helper.
+        if "atomicsHelper.js" in case["includes"]:
+            source = re.sub(r"\$262\.agent\.(?:getReportAsync|safeBroadcast(?:Async)?|waitUntil|timeouts|"
+                            r"tryYield|trySleep|setTimeout)\b", "", source)
+        # Leave unknown host hooks as explicit skips.
+        source = re.sub(r"\$262\.agent\.(?:start|broadcast|getReport|receiveBroadcast|report|leaving|sleep|monotonicNow)\b", "", source)
+        source = re.sub(r"\$262\.agent\b(?!\s*\.)", "", source)
+        source = re.sub(r"\$262\.(?:createRealm|evalScript|global|IsHTMLDDA|detachArrayBuffer)\b", "", source)
     if "$262" in source:
         return "host API"
     return None
@@ -139,16 +146,42 @@ def stage_fixtures(directory, path, fixtures):
     return {name: raw.decode() for name, raw in siblings.items() if name.endswith(".js")}
 
 
+def runtime_negative(command_line, directory, harness, kind, large, can_block):
+    (directory / "harness.js").write_text("\n".join(harness) + "\n", encoding="utf8")
+    option = "--test262-script" if can_block else "--test262-script-nonblocking"
+    args = [*command_line, option]
+    if large:
+        args.append("--large")
+    proc = command([*args, "--runtime-error", "harness.js", "case.js"], cwd=directory)
+    if proc.returncode not in (0, 1) or proc.stderr:
+        return "error", f"runtime protocol exit {proc.returncode}: {proc.stderr.strip()}"
+    try:
+        row = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return "error", "invalid runtime protocol"
+    if not isinstance(row, dict) or row.get("ok") is not (proc.returncode == 0):
+        return "error", "inconsistent runtime protocol"
+    if row.get("phase") != "runtime":
+        return "fail", f"{row.get('phase')}: {row.get('reason')}"
+    if row["ok"]:
+        return "fail", "missing " + kind
+    if row.get("exception") != kind:
+        return "fail", f"expected {kind}, got {row.get('exception') or 'unclassified'}: {row.get('reason')}"
+    return "pass", ""
+
+
 def candidate(binary, directory, source, negative, expected, *, is_async=False,
-              large=False, script_host=False, can_block=True):
+              large=False, script_host=False, can_block=True, runtime_harness=None, experimental=False):
+    args = [binary, "--experimental"] if experimental else [binary]
     (directory / "case.js").write_text(source, encoding="utf8")
+    if negative and negative["phase"] == "runtime" and runtime_harness is not None:
+        return runtime_negative(args, directory, runtime_harness, negative["type"], large, can_block)
     if negative:
         check = "--check-script" if negative["phase"] == "parse" else "--check"
-        result = classify(command([binary, check, "case.js"], cwd=directory),
+        result = classify(command([*args, check, "case.js"], cwd=directory),
                           negative, True, expected)
         if result:
             return result
-    args = [binary]
     if not can_block:
         args.append("--test262-script-nonblocking")
     elif script_host:
@@ -191,9 +224,14 @@ def script_cases(data, *, script_hosts=False):
         is_async = "async" in case["flags"]
         harness = list(data["harness"])
         if not skip:
+            if script_hosts and not is_async:
+                harness.insert(0, 'Object.defineProperty(globalThis, "print", {configurable: true, '
+                               'writable: true, value: function print(value) { console.log(String(value)); }});')
             if is_async and "doneprintHandle.js" not in case["includes"]:
                 harness.append(includes["doneprintHandle.js"])
-            if "detachArrayBuffer.js" in case["includes"]:
+            # The native host already supplies detachment. Replacing the
+            # whole host would also erase createRealm, global and evalScript.
+            if "detachArrayBuffer.js" in case["includes"] and not (script_hosts and "$262" in case["source"]):
                 harness.append(DETACH_HOST)
             harness.extend(includes[name] for name in case["includes"])
         helper = "\n".join(harness) + "\n"
@@ -215,13 +253,15 @@ def cases(data):
         yield name, area, None, script, [], script, False, None
 
 
-def evaluate(binary, directory, item, *, fixtures=None, large=False, script_hosts=False, can_block=True):
+def evaluate(binary, directory, item, *, fixtures=None, large=False, script_hosts=False, can_block=True, experimental=False):
     name, area, skip, source, harness, target, is_async, negative = item
     if skip:
         return "skip", skip
     host = script_hosts and "$262" in source and not name.endswith("#raw")
     if not can_block:
         return "unsupported", "The Node reference agent can block"
+    if host and "$262.agent" in source:
+        return "unsupported", "The Node reference harness does not implement Test262 agents"
     if host and "$262.IsHTMLDDA" in source:
         return "unsupported", "Node has no IsHTMLDDA host object"
     try:
@@ -250,7 +290,8 @@ def evaluate(binary, directory, item, *, fixtures=None, large=False, script_host
             return "error", "missing oracle output"
         expected = ref["logs"][0] + "\n"
     return candidate(binary, directory, target, negative, expected, is_async=is_async,
-                     large=large, script_host=host)
+                     large=large, script_host=host, experimental=experimental,
+                     runtime_harness=harness if script_hosts and not name.endswith("#raw") else None)
 
 
 def regressions(old, new):

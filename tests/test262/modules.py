@@ -121,7 +121,7 @@ def classify(proc, mode, negative):
     return row
 
 
-def measure(binary, root, helpers, path, meta):
+def measure(binary, root, helpers, path, meta, *, experimental=False):
     flags = set(meta["flags"])
     negative = meta.get("negative")
     phase = negative["phase"] if negative else "runtime"
@@ -143,7 +143,8 @@ def measure(binary, root, helpers, path, meta):
                 return dict(status="unsupported", reason=f"missing include {exc}")
             setup.write_text(HOST + source + ("\n" + ASYNC if mode == "async" else ""), encoding="utf8")
         try:
-            proc = run.command([binary, "--test262-module", mode, root / path, setup], cwd=root)
+            args = [binary, "--experimental"] if experimental else [binary]
+            proc = run.command([*args, "--test262-module", mode, root / path, setup], cwd=root)
             row = classify(proc, mode, negative)
             if "reason" in row:
                 row["reason"] = row["reason"].replace(str(root) + "/", "").replace(tmp, "<tmp>")
@@ -163,6 +164,7 @@ def main():
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--area", choices=survey.AREAS, action="append")
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--experimental", action="store_true", help="use bloodjs --experimental throughout")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -179,15 +181,17 @@ def main():
         paths = sorted(cases)
         if args.compare:
             baseline = json.loads(args.compare.read_bytes())
+            if bool(baseline.get("experimental", False)) != args.experimental:
+                parser.error("baseline and current module survey must use the same --experimental setting")
             previous = baseline["results"]
             if any(baseline.get(k) != v for k, v in summary.items()) or previous.keys() != cases.keys():
                 parser.error("baseline revision, engine, areas or module IDs differ")
             summary["previous_binary_sha256"] = baseline["binary_sha256"]
-        summary.update(files=len(paths), binary_sha256=survey.digest(binary))
+        summary.update(files=len(paths), binary_sha256=survey.digest(binary), experimental=args.experimental)
 
         def check(path):
             meta = cases[path]
-            row = measure(binary, root, helpers, path, meta)
+            row = measure(binary, root, helpers, path, meta, experimental=args.experimental)
             if meta.get("negative"):
                 row["expected"] = meta["negative"]
             if "async" in meta["flags"]:

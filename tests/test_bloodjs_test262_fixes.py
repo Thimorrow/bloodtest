@@ -207,9 +207,17 @@ class Test262Fixes(unittest.TestCase):
                 if NODE:
                     self.assertIn("SyntaxError", self.execute(NODE, code, "--check", status=1).stderr)
 
-    def test_parser_limits_do_not_claim_syntax_error(self):
-        # Valid JavaScript that this parser does not accept yet.
+    def test_repeated_function_declarations(self):
         code = "function f() { function g() {} function g() {} }"
+        self.execute(BIN, code, "--check")
+        if NODE:
+            self.execute(NODE, code, "--check")
+        self.check("function f() { function g() { return 1 } function g() { return 2 } return g() } show(f());",
+                   ["number:2"])
+
+    def test_parser_limits_do_not_claim_syntax_error(self):
+        # This expression is valid JavaScript but exceeds the parser depth budget.
+        code = "(" * 140 + "1" + ")" * 140
         self.assertNotIn("SyntaxError", self.rejects(code, "case.mjs:1: "))
         if NODE:
             self.execute(NODE, code, "--check")

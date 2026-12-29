@@ -78,7 +78,14 @@ class ScriptHosts(unittest.TestCase):
         case = dict(flags=[], area="host", negative=None, includes=[], source="$262.evalScript('1')")
         self.assertEqual(run.skip_reason(case), "host API")
         self.assertIsNone(run.skip_reason(case, script_hosts=True))
-        for unsupported in ("$262.agent.start('')", "$262.createRealm()", "$262.evalScript2()"):
+        agent = dict(case, source="$262.agent.start('')")
+        self.assertEqual(run.skip_reason(agent), "host API")
+        self.assertIsNone(run.skip_reason(agent, script_hosts=True))
+        extended = dict(agent, source="$262.agent.getReportAsync()")
+        self.assertEqual(run.skip_reason(extended, script_hosts=True), "host API")
+        extended["includes"] = ["atomicsHelper.js"]
+        self.assertIsNone(run.skip_reason(extended, extended["includes"], script_hosts=True))
+        for unsupported in ("$262.agent.start2('')", "$262.agent2", "$262.createRealm2()", "$262.evalScript2()"):
             other = dict(case, source=case["source"] + "; " + unsupported)
             self.assertEqual(run.skip_reason(other, script_hosts=True), "host API")
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,3 +177,86 @@ class ScriptHosts(unittest.TestCase):
                 self.assertEqual(run.candidate(BINARY, Path(tmp), source, None,
                                                "value,TypeError,TypeError not-equal\n",
                                                large=large, can_block=False), ("pass", ""))
+
+    def test_runtime_negative_requires_exact_thrown_value_and_phase(self):
+        harness = ["function Test262Error(msg) { this.message = msg; }"]
+        good = 'throw new Test262Error("expected");'
+        for body, setup, status in [
+            (good, harness, "pass"),
+            ('throw "Test262Error: expected";', harness, "fail"),
+            ('throw {name:"Test262Error", message:"expected"};', harness, "fail"),
+            ('throw new Error("expected");', harness, "fail"),
+            ('console.log("Test262Error: expected");', harness, "fail"),
+            ('Promise.reject(new Test262Error("late"));', harness, "fail"),
+            ('0;', [*harness, good], "fail"),
+            ('const ;', harness, "fail"),
+            ('0;', harness, "fail"),
+        ]:
+            for large in [False, True]:
+                with self.subTest(body=body, large=large), tempfile.TemporaryDirectory() as tmp:
+                    directory = Path(tmp)
+                    result = run.candidate(BINARY, directory, body, dict(type="Test262Error", phase="runtime"),
+                                           "", large=large, runtime_harness=setup)
+                    self.assertEqual(result[0], status, result)
+                    self.assertEqual((directory / "case.js").read_text(), body)
+        for body, status in [('throw new SyntaxError("body");', "pass"), ('let ; const ;', "fail"),
+                             ('throw "SyntaxError: invalid";', "fail")]:
+            with tempfile.TemporaryDirectory() as tmp:
+                result = run.candidate(BINARY, Path(tmp), body, dict(type="SyntaxError", phase="runtime"),
+                                       "", runtime_harness=harness)
+                self.assertEqual(result[0], status, result)
+
+    def test_host_helper_runs_separately_and_preserves_strict_directive(self):
+        harness = ["function Test262Error() {}"]
+        case = dict(flags=[], area="host", negative=dict(type="Test262Error", phase="runtime"),
+                    includes=[], source='if (typeof print === "function") throw new Test262Error();')
+        data = dict(harness=harness, cases={"entry.js": case}, includes={})
+        for item in run.script_cases(data, script_hosts=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                self.assertEqual(run.evaluate(BINARY, directory, item, script_hosts=True), ("pass", ""))
+                self.assertEqual((directory / "case.js").read_text(), item[3])
+        case.update(negative=dict(type="ReferenceError", phase="runtime"),
+                    source='"use strict"; freshVariable = 1;')
+        for item in run.script_cases(data, script_hosts=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(run.evaluate(BINARY, Path(tmp), item, script_hosts=True), ("pass", ""))
+
+    def test_native_realm_and_detachment_coexist(self):
+        helper = "function detach(b) { return $262.detachArrayBuffer(b); }"
+        source = """
+            const other = $262.createRealm();
+            if (other.global.Array === Array) throw Error("shared Array");
+            const ab = new other.global.ArrayBuffer(8);
+            other.global.ArrayBuffer.prototype.transfer = null;
+            ArrayBuffer.prototype.transfer = null;
+            detach(ab);
+            if (!ab.detached || other.evalScript("Array") !== other.global.Array)
+                throw Error("lost host");
+        """
+        case = dict(flags=[], area="host", negative=None, includes=["detachArrayBuffer.js"], source=source)
+        data = dict(harness=[], cases={"entry.js": case}, includes={"detachArrayBuffer.js": helper})
+        self.assertEqual(run.skip_reason(case, data["includes"]), "host API")
+        for item in run.script_cases(data, script_hosts=True):
+            self.assertIsNone(item[2])
+            self.assertNotIn(run.DETACH_HOST, item[4])
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(run.evaluate(BINARY, Path(tmp), item, script_hosts=True), ("pass", ""))
+
+    def test_standalone_experimental_features_do_not_enable_harness(self):
+        script = """
+            const ab = new ArrayBuffer(4), dv = new DataView(ab, 1);
+            const get = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset").get;
+            ab.transfer();
+            const check = f => { try { return f(); } catch (e) { return e.name; } };
+            console.log(typeof ShadowRealm, typeof $262, check(() => dv.byteLength), check(() => get.call(dv)),
+                        check(() => dv.getUint8(0)));
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            for large in [False, True]:
+                self.assertEqual(run.candidate(BINARY, Path(tmp), script, None,
+                                               "undefined undefined TypeError TypeError TypeError\n",
+                                               large=large), ("pass", ""))
+                self.assertEqual(run.candidate(BINARY, Path(tmp), script, None,
+                                               "function undefined 0 0 TypeError\n",
+                                               large=large, experimental=True), ("pass", ""))

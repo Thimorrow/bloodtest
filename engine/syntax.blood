@@ -29,6 +29,8 @@ enum BinOp {
 }
 
 struct Node {
+    // One-based decorator list, separate from the key and initializer operands.
+    decorators: u64 = 0,
     // One-based index into the owning program's callable source spans.
     source_span: u64 = 0,
     op: str,
@@ -59,6 +61,11 @@ struct Node {
     flags: RegexFlags = RegexFlags {},
     children: Vec<u64> = [],
     line: u64 = 0,
+}
+
+// Parentheses terminate short circuiting but preserve a property Reference.
+fn method_property(nodes: Vec<Node>, callee: u64) -> u64 {
+    if nodes[callee].op == "chain" { nodes[callee].children[0] } else { callee }
 }
 
 fn Node.generator(n: Node) -> bool { n.op is "generator" | "generator_decl" | "private_generator" }
@@ -172,7 +179,6 @@ struct Parser {
     legacy_number_line: u64 = 0,
     future_word_line: u64 = 0,
     with_line: u64 = 0,
-    unsupported_tag_line: u64 = 0,
     meta: ModuleMeta = ModuleMeta {},
     loops: u64 = 0,
     labels: Vec<Label> = [],
@@ -364,7 +370,7 @@ fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: 
         "str" => Form.String,
         "get" => Form.Member,
         "binary" => Form.Binary,
-        "call" => if p.nodes[children[0]].op is "get" | "index" | "private_get" { Form.Method } else { Form.Call },
+        "call" => if p.nodes[method_property(p.nodes, children[0])].op is "get" | "index" | "private_get" { Form.Method } else { Form.Call },
         "construct" => Form.Construct,
         "assign" => Form.Assign,
         "unary" => Form.Unary,
@@ -608,6 +614,7 @@ priv fn Parser.parameter_list(mut p: Parser, context: ParameterContext, construc
     let args: Vec<u64> = []
     let names = Set.new<str>()
     let duplicate = false
+    if !p.typed && (p.at(".") || p.at(",")) { fail p.early("Expected '(' after function name") }
     p.need("(")?
     if context.allow_this { p.this_parameter()? }
     while !p.eat(")") {
@@ -863,7 +870,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
         if p.functions == 0 && p.method.is_empty() { fail p.early("'super' keyword unexpected here") }
         fail p.early("Unsupported super reference")
     }
-    if p.at("class") { return p.class_value(true)? }
+    if p.at("class") || p.at("@") { return p.class_value(true)? }
     if p.eat("new") {
         if p.eat(".") {
             if p.method.is_empty() { fail p.early("new.target requires a constructor") }
@@ -878,12 +885,14 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
         // A constructor target is a MemberExpression or another new
         // expression. Parse just the atom here so its argument list remains
         // attached to the right constructor, even for new new F()().
-        let primary = p.at("(") || p.at("[") || p.at("{") || p.at("class") || p.at("this") ||
+        let primary = p.at("(") || p.at("[") || p.at("{") || p.at("class") || p.at("@") || p.at("this") ||
             p.at("function") || p.at("new") || p.at("true") || p.at("false") || p.at("null") ||
             (p.tokens[p.pos].kind is "str" | "num" | "bigint" | "pattern") || p.meta_start() ||
             (p.at("async") && p.tokens[p.pos + 1].text == "function" && p.tokens[p.pos + 1].line == p.line()) ||
             (p.at("super") && (p.tokens[p.pos + 1].text is "." | "["))
-        let name = if primary { "" } else { p.name()? }
+        // A constructor target is a reference, not a binding or an
+        // assignment. Even strict code can read eval and arguments here.
+        let name = if primary { "" } else { p.name(p.tokens[p.pos].text is "eval" | "arguments")? }
         let callee = if primary {
             if p.depth >= 96 { fail p.error("Expression nesting limit reached") }
             p.depth += 1
@@ -907,10 +916,12 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
             }
             custom = !url
         }
-        while p.at(".") || p.at("[") {
+        while p.at(".") || p.at("[") || (p.tokens[p.pos].kind is "tag_part" | "tag_end") {
             custom = true
             url = false
-            if p.eat(".") {
+            if p.tokens[p.pos].kind is "tag_part" | "tag_end" {
+                callee = p.tagged_call(callee)?
+            } else if p.eat(".") {
                 if p.tokens[p.pos].kind == "private" {
                     if p.nodes[callee].op == "id" && p.nodes[callee].text == "*super*" { fail p.early("Invalid private access on super") }
                     let key = p.private_use()?
@@ -1092,7 +1103,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     }
     if p.eat("++") || p.eat("--") {
         let target = p.expr(14)?
-        if !p.assignable(p.nodes[target]) { fail p.early("Invalid update target") }
+        if !p.assignable(p.nodes[target]) && !p.call_target(p.nodes[target]) { fail p.early("Invalid update target") }
         return p.put("prefix_update", line, token.text, [target])?
     }
     // A module dependency may have valid top-level await even when the
@@ -1128,6 +1139,30 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     p.put("id", line, name)?
 }
 
+// A template suffix is also a MemberExpression production inside new,
+// where an ordinary argument list belongs to the constructor instead.
+priv fn Parser.tagged_call(mut p: Parser, lhs: u64) -> u64 fails { Issue } {
+    let line = p.line()
+    let parts: Vec<u64> = []
+    let args: Vec<u64> = [lhs, 0]
+    while true {
+        let part = p.tokens[p.pos].clone()
+        if !(part.kind is "tag_part" | "tag_end") { fail p.error("Expected template fragment") }
+        p.pos += 1
+        let invalid = p.tokens[p.pos].kind == "raw_invalid"
+        let raw = p.tokens[p.pos].text.clone()
+        p.pos += 1
+        parts.push(if invalid { p.put("uncooked", part.line)? } else { p.put("str", part.line, part.text)? })
+        parts.push(p.put("str", part.line, raw)?)
+        if part.kind == "tag_end" { break }
+        p.need("(")?
+        args.push(p.sequence()?)
+        p.need(")")?
+    }
+    args[1] = p.put("template_site", line, "", move parts)?
+    p.put("call", line, "", move args)?
+}
+
 // A chain ends before a binary operator or closing parenthesis. Within the
 // chain a null receiver can suppress several subsequent reads and calls.
 priv fn Parser.postfix(mut p: Parser) -> u64 fails { Issue } {
@@ -1145,29 +1180,7 @@ priv fn Parser.postfix(mut p: Parser) -> u64 fails { Issue } {
         }
         if p.tokens[p.pos].kind is "tag_part" | "tag_end" {
             if chain { fail p.early("Optional chains cannot be template tags") }
-            if p.tokens[p.pos - 1].text == ")" && !(p.nodes[lhs].grouped && (p.nodes[lhs].op is "function" | "arrow" | "sequence")) {
-                // Parse the template first so an invalid assignment to the
-                // result is diagnosed before reporting the unsupported tag.
-                if p.unsupported_tag_line == 0 { p.unsupported_tag_line = line }
-            }
-            let parts: Vec<u64> = []
-            let args: Vec<u64> = [lhs, 0]
-            while true {
-                let part = p.tokens[p.pos].clone()
-                if !(part.kind is "tag_part" | "tag_end") { fail p.error("Expected template fragment") }
-                p.pos += 1
-                let invalid = p.tokens[p.pos].kind == "raw_invalid"
-                let raw = p.tokens[p.pos].text.clone()
-                p.pos += 1
-                parts.push(if invalid { p.put("uncooked", part.line)? } else { p.put("str", part.line, part.text)? })
-                parts.push(p.put("str", part.line, raw)?)
-                if part.kind == "tag_end" { break }
-                p.need("(")?
-                args.push(p.sequence()?)
-                p.need(")")?
-            }
-            args[1] = p.put("template_site", line, "", move parts)?
-            lhs = p.put("call", line, "", move args)?
+            lhs = p.tagged_call(lhs)?
         } else if p.eat("(") {
             let args = p.list(")", [lhs])?
             lhs = p.put("call", line, "", move args)?
@@ -1266,7 +1279,7 @@ priv fn Parser.assignment_target(mut p: Parser, iteration: bool = false) -> u64 
         }
     }
     let target = if iteration { p.postfix()? } else { p.expr(2)? }
-    if !p.assignable(p.nodes[target]) {
+    if !p.assignable(p.nodes[target]) && !(iteration && p.call_target(p.nodes[target])) {
         fail p.early("Invalid destructuring target")
     }
     target
@@ -1439,7 +1452,9 @@ fn Parser.expr(mut p: Parser, min: u64, pending: u64 = 0) -> u64 fails { Issue }
                 for child in p.nodes[lhs].children {
                     if p.nodes[child].op != "elision" && !p.assignable(p.nodes[child]) { fail p.early("Invalid destructuring target") }
                 }
-            } else if !p.assignable(p.nodes[lhs]) { fail p.early("Invalid assignment target") }
+            } else if !p.assignable(p.nodes[lhs]) && ((t.text is "??=" | "&&=" | "||=") || !p.call_target(p.nodes[lhs])) {
+                fail p.early("Invalid assignment target")
+            }
             let rhs = p.expr(1, pending)?
             lhs = p.put("assign", t.line, t.text, [lhs, rhs])?
         } else if t.text is "||" | "&&" | "??" {
@@ -1524,7 +1539,7 @@ priv fn Parser.block(mut p: Parser, function_body: bool = false) -> u64 fails { 
             if escape != 0 { fail legacy_escape_error(escape) }
         }
     }
-    p.finish_vars(mut body, first, function_body)?
+    p.finish_vars(mut body, first, if function_body { VarScope.Function } else { VarScope.Block })?
     let block = p.put("block", line, "", move body)?
     p.nodes[block].strict_prologue = directive
     block
@@ -1587,19 +1602,67 @@ fn Parser.constructed_body(mut p: Parser, kind: str) -> u64 fails { Issue } {
     p.function_block(asynchronous)?
 }
 
+// A decorator permits one terminal call on a dotted reference. Other
+// expressions require parentheses, leaving a computed element name untouched.
+priv fn Parser.decorator_list(mut p: Parser) -> u64 fails { Issue } {
+    if !p.at("@") { return 0 }
+    let line = p.line()
+    let list: Vec<u64> = []
+    while p.eat("@") {
+        let at = p.line()
+        let id = 0u64
+        if p.eat("(") {
+            id = p.sequence()?
+            p.need_early(")")?
+        } else {
+            if p.tokens[p.pos].kind != "id" { fail p.early("Expected decorator expression") }
+            let name = if p.tokens[p.pos].text is "arguments" | "eval" { p.name(true)? } else { p.name()? }
+            id = p.put("id", at, name)?
+            while p.eat(".") {
+                if p.tokens[p.pos].kind == "private" {
+                    let key = p.private_use()?
+                    id = p.put("private_get", at, key, [id])?
+                } else {
+                    if p.tokens[p.pos].kind != "id" { fail p.early("Expected decorator property") }
+                    let key = p.name(true)?
+                    id = p.put("get", at, key, [id])?
+                }
+            }
+            if p.eat("(") {
+                let args = p.list(")", [id])?
+                id = p.put("call", at, "", move args)?
+            }
+        }
+        if p.nodes[id].suspends { fail p.error("Unsupported suspension in decorator") }
+        list.push(id)
+    }
+    p.put("decorators", line, "", move list)? + 1
+}
+
+priv fn Parser.attach_decorators(mut p: Parser, id: u64, decorators: u64) {
+    if decorators == 0 { return }
+    p.nodes[id].decorators = decorators
+    let list = p.nodes[decorators - 1].clone()
+    if p.heights[decorators - 1] >= p.heights[id] { p.heights[id] = p.heights[decorators - 1] + 1 }
+    if list.uses_arguments { p.nodes[id].uses_arguments = true }
+    if list.contains_arguments { p.nodes[id].contains_arguments = true }
+    if list.uses_new_target { p.nodes[id].uses_new_target = true }
+    if list.uses_super { p.nodes[id].uses_super = true }
+}
+
 // Keep abstract contextual. It can still be an identifier or a member name.
 priv fn Parser.class_start(p: Parser) -> bool {
-    p.at("class") || (p.typed && p.at("abstract") && p.tokens[p.pos + 1].kind == "id" &&
+    p.at("@") || p.at("class") || (p.typed && p.at("abstract") && p.tokens[p.pos + 1].kind == "id" &&
         p.tokens[p.pos + 1].text == "class" && p.tokens[p.pos + 1].line == p.line())
 }
 
 // Class declarations have the same outer temporal dead zone as let.
-priv fn Parser.class_declaration(mut p: Parser, default_export: bool = false) -> u64 fails { Issue } {
+priv fn Parser.class_declaration(mut p: Parser, default_export: bool = false, leading: u64 = 0, start: u64 = 0) -> u64 fails { Issue } {
     let abstract_class = p.typed && p.eat("abstract")
     if !default_export && p.tokens[p.pos + 1].kind == "op" && p.tokens[p.pos + 1].text == "{" {
         fail p.early("Expected identifier after class")
     }
-    let value = p.class_value(default_export, abstract_class)?
+    let value = p.class_value(default_export, abstract_class, leading, start)?
     let name = if p.nodes[value].text.is_empty() { default_local() } else { p.nodes[value].text.clone() }
     p.put("let", p.nodes[value].line, name, [value])?
 }
@@ -1641,10 +1704,12 @@ priv fn Parser.auto_initializer(mut p: Parser, line: u64, init: u64, private_nam
     p.put(if private_name { "private_auto_init" } else { "auto_init" }, line, backing, [init, getter, setter])?
 }
 
-priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool = false) -> u64 fails { Issue } {
+priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool = false, leading: u64 = 0, leading_start: u64 = 0) -> u64 fails { Issue } {
     let outer_types = p.type_stack.len()
     defer p.restore_types(outer_types)
-    let class_start = p.tokens[p.pos].start
+    let class_start = if leading == 0 { p.tokens[p.pos].start } else { leading_start }
+    let decorators = if leading == 0 { p.decorator_list()? } else { leading }
+    if decorators != 0 && !p.at("class") { fail p.early("Expected class after decorators") }
     let outer_strict = std.mem.replace(mut p.strict, true)
     defer { p.strict = outer_strict }
     if p.depth >= 96 { fail p.error("Class nesting limit reached") }
@@ -1652,6 +1717,7 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
     defer { p.depth -= 1 }
     let line = p.line()
     p.need("class")?
+    if decorators != 0 && !anonymous && p.at("{") { fail p.early("Expected identifier after class") }
     let name = if anonymous && (p.at("{") || p.at("extends") || (p.typed && (p.at("<") || p.at("implements")))) {
         ""
     } else { p.name()? }
@@ -1680,7 +1746,9 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
             if overload.is_some() { fail p.error("Expected method implementation after overload") }
             continue
         }
+        let decorations = p.decorator_list()?
         let at = p.line()
+        if decorations != 0 && (p.at(";") || p.at("}")) { fail p.early("Expected decorated class element") }
         let access = ""
         let readonly = false
         while p.typed && (p.at("public") || p.at("private") || p.at("protected") || p.at("override") || p.at("readonly")) &&
@@ -1704,6 +1772,7 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
         let shared = p.at("static") && p.class_modifier()
         if shared { p.pos += 1 }
         if shared && p.at("{") {
+            if decorations != 0 { fail p.early("Cannot decorate a static block") }
             if overload.is_some() { fail p.error("Expected method implementation after overload") }
             let outer = std.mem.replace(mut p.method, "static")
             let enclosing = std.mem.replace(mut p.can_await, false)
@@ -1773,6 +1842,10 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
         if private_name && !access.is_empty() { fail p.error("Invalid private access modifier") }
         if access.is_empty() { access = "public" }
         let ctor = !shared && key == "constructor"
+        if decorations != 0 {
+            if ctor { fail p.early("Cannot decorate a constructor") }
+            if private_name || auto { fail p.error("Unsupported character '@' on private elements or auto-accessors") }
+        }
         if (ctor && (getter || setter || asynchronous || generator || has_constructor)) || (shared && key == "prototype") {
             fail p.early("Invalid or duplicate class member '$key'")
         }
@@ -1811,13 +1884,15 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
             else if private_name { parts.push(p.put("private_init", at, key, [init])?) }
             else { parts.push(init) }
             // ASI cannot separate adjacent class elements on the same line.
-            // Leave unsupported extensions (including decorators) unclassified.
+            if p.at("@") && p.line() == p.tokens[p.pos - 1].line { fail p.early("Expected end of class field") }
             if !p.typed && p.line() == p.tokens[p.pos - 1].line &&
                 ((p.tokens[p.pos].kind is "id" | "private") || p.at("{") || (p.tokens[p.pos].kind == "op" && precedence(p.tokens[p.pos].text) > 0)) {
                 fail p.early("Expected end of statement near '${p.tokens[p.pos].text}'")
             }
             p.end()?
-            children.push(p.put(if shared { "static_field" } else { "field" }, at, key, move parts)?)
+            let field = p.put(if shared { "static_field" } else { "field" }, at, key, move parts)?
+            p.attach_decorators(field, decorations)
+            children.push(field)
             continue
         }
         if optional && (ctor || getter || setter) { fail p.error("Invalid optional class member") }
@@ -1878,7 +1953,9 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
             p.nodes[method].async_decl = asynchronous
             p.nodes[method].concise_method = true
             parts.push(method)
-            children.push(p.put(op, at, key, move parts)?)
+            let element = p.put(op, at, key, move parts)?
+            p.attach_decorators(element, decorations)
+            children.push(element)
             continue
         }
         args.push(p.function_block(asynchronous, kind)?)
@@ -1889,11 +1966,15 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
             p.nodes[method].concise_method = true
             parts.push(method)
         }
-        children.push(p.put(op, at, key, move parts)?)
+        let element = p.put(op, at, key, move parts)?
+        p.attach_decorators(element, decorations)
+        children.push(element)
     }
     if overload is .Some(previous) { fail p.error("Missing implementation for '${previous.key}'") }
     p.finish_private_names()?
-    p.put("class", line, name, move children, class_start)?
+    let class = p.put("class", line, name, move children, class_start)?
+    p.attach_decorators(class, decorators)
+    class
 }
 
 priv fn Parser.declaration(mut p: Parser) -> u64 fails { Issue } {
@@ -1918,7 +1999,7 @@ priv fn Parser.declarator(mut p: Parser, t: Token) -> u64 fails { Issue } {
     if t.text != "function" && (p.at("{") || p.at("[")) {
         let pattern = p.binding(t.text != "var")?
         p.annotation()?
-        p.need("=")?
+        if p.typed { p.need("=")? } else { p.need_early("=")? }
         let rhs = p.expr(1)?
         if t.text == "var" {
             p.hoist_pattern(pattern, t.line)?
@@ -1943,9 +2024,14 @@ priv fn Parser.declarator(mut p: Parser, t: Token) -> u64 fails { Issue } {
     if (t.text == "let" || t.text == "var") && !p.at("=") {
         return p.put(t.text, t.line, name)?
     }
-    p.need("=")?
+    if p.typed { p.need("=")? } else { p.need_early("=")? }
     let rhs = p.expr(1)?
     p.put(t.text, t.line, name, [rhs])?
+}
+// Annex B allows ordinary calls only, excluding tagged templates,
+// logical assignments, and targets inside destructuring patterns.
+priv fn Parser.call_target(p: Parser, n: Node) -> bool {
+    !p.strict && !p.typed && n.op == "call" && (n.children.len() < 2 || p.nodes[n.children[1]].op != "template_site")
 }
 priv fn Parser.assignable(p: Parser, n: Node) -> bool {
     (n.op == "id" && (!p.strict || !(n.text is "arguments" | "eval")) && n.text != module_meta_name()) || (n.op is "get" | "index" | "private_get")
@@ -1970,10 +2056,16 @@ priv fn duplicate_declaration(nodes: Vec<Node>, body: Vec<u64>, name: str, line:
     Issue { line, message: "Duplicate declaration '$name'", syntax }
 }
 
+@derive(Copy, std.Eq)
+priv enum VarScope { Block, Function, Script, Module, Namespace }
+
 // Lower block and loop var declarations into a shared binding plus an
 // assignment at the original execution point. A skipped branch still
 // contributes its binding. Nested functions drain only their own suffix.
-priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, boundary: bool, script: bool = false) fails { Issue } {
+priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, scope: VarScope) fails { Issue } {
+    let boundary = scope != VarScope.Block
+    let script = scope == VarScope.Script
+    let shared = script || scope == VarScope.Function
     // A redeclaration shares the first var binding. Its initializer still
     // runs in source order, while a bare redeclaration does nothing.
     // Block and switch functions are lexical. Only ordinary, non-strict
@@ -1992,8 +2084,8 @@ priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, bounda
     }
     let vars = Set.new<str>()
     if boundary {
-        if script {
-            // Script functions share their variable environment with var.
+        if shared {
+            // At script and function level, functions share bindings with var.
             // Instantiate only the last function. Keep each initializer at
             // its original position, as for repeated var declarations below.
             for j in 0..body.len() {
@@ -2001,7 +2093,7 @@ priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, bounda
                 let id = body[i]
                 if !(p.nodes[id].op is "fn" | "generator_decl") { continue }
                 if !vars.insert(p.nodes[id].text.clone()) {
-                    p.shared_script_names = true
+                    if script { p.shared_script_names = true }
                     body[i] = p.put("noop", p.nodes[id].line)?
                 }
             }
@@ -2032,7 +2124,10 @@ priv fn Parser.finish_vars(mut p: Parser, mut body: Vec<u64>, first: u64, bounda
         let id = p.hoisted_vars[i]
         let decl = p.nodes[id]
         if lexical.contains(decl.text) {
-            if script && vars.contains(decl.text) { p.shared_script_names = true; continue }
+            if shared && vars.contains(decl.text) {
+                if script { p.shared_script_names = true }
+                continue
+            }
             if !boundary { fail Issue { line: decl.line, message: "Duplicate declaration '${decl.text}'", syntax: true } }
             fail duplicate_declaration(p.nodes, body, decl.text, decl.line)
         }
@@ -2153,7 +2248,7 @@ priv fn Parser.if_branch(mut p: Parser) -> u64 fails { Issue } {
 priv fn Parser.branch(mut p: Parser) -> u64 fails { Issue } {
     let async_declaration = p.at("async") && p.tokens[p.pos + 1].kind == "id" &&
         p.tokens[p.pos + 1].text == "function" && p.tokens[p.pos + 1].line == p.line()
-    if p.resource_start()? != ResourceMode.None || async_declaration || p.at("function") || p.let_declaration(true) || p.at("const") || p.at("class") {
+    if p.resource_start()? != ResourceMode.None || async_declaration || p.at("function") || p.let_declaration(true) || p.at("const") || p.at("class") || p.at("@") {
         fail p.early("Expected a block around this declaration")
     }
     p.statement()?
@@ -2243,10 +2338,10 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         return id
     }
     if p.eat("switch") {
-        p.need("(")?
+        p.need_early("(")?
         let subject = p.sequence()?
         p.need(")")?
-        p.need("{")?
+        p.need_early("{")?
         // Labels divide one lexical block. The discriminant stays outside
         // it, but even the first case expression sees every declaration.
         let body: Vec<u64> = []
@@ -2259,7 +2354,7 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
             let key: Vec<u64> = []
             if p.eat("case") { key.push(p.sequence()?) }
             else if !fallback && p.eat("default") { fallback = true }
-            else { fail p.error("Expected case or unique default") }
+            else { fail p.early("Expected case or unique default") }
             p.need(":")?
             body.push(p.put("case", at, "", move key)?)
             while !p.at("case") && !p.at("default") && !p.at("}") {
@@ -2267,7 +2362,7 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
                 p.body_item(mut body, false, false)?
             }
         }
-        p.finish_vars(mut body, first, false)?
+        p.finish_vars(mut body, first, VarScope.Block)?
         let block = p.put("block", line, "", move body)?
         return p.put("switch", line, "", [subject, block])?
     }
@@ -2307,11 +2402,10 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
             if pattern is .Some(pat) {
                 let err_id = p.put("id", line, name)?
                 let unpack = p.put("unpack", line, "let", [pat, err_id])?
-                let stmts: Vec<u64> = [unpack]
-                for child in p.nodes[block].children { stmts.push(child) }
-                p.nodes[block].children = stmts
-            }
-            block
+                // Parameter defaults close over the catch environment before
+                // the body introduces its own lexical declarations.
+                p.put("block", line, "", [unpack, block])?
+            } else { block }
         } else { p.put("noop", line)? }
         let cleanup = if p.eat("finally") { p.required_block()? } else { p.put("noop", line)? }
         if p.nodes[handler].op == "noop" && p.nodes[cleanup].op == "noop" { fail p.early("Missing catch or finally") }
@@ -2825,7 +2919,7 @@ priv fn Parser.ts_namespace_body(mut p: Parser, ns_name: str, mut stmts: Vec<u64
             }
         }
     }
-    p.finish_vars(mut stmts, first, true)?
+    p.finish_vars(mut stmts, first, VarScope.Namespace)?
 }
 
 priv fn Parser.ts_namespace(mut p: Parser, exported: bool, outer_ns: str, mut body: Vec<u64>, top_level: bool) fails { Issue } {
@@ -3234,9 +3328,6 @@ priv fn Parser.ambient_block(mut p: Parser, kind: str) fails { Issue } {
 
 // Parameters, function bodies and blocks each allow a lexical name once.
 fn Parser.check_scopes(mut p: Parser) fails { Issue } {
-    if p.unsupported_tag_line != 0 {
-        fail Issue { line: p.unsupported_tag_line, message: "Tagged templates require a named tag or a function expression" }
-    }
     if p.annex_functions { p.annex_bodies()? }
     for node in p.nodes {
         if node.function_node() && node.children.len() > 1 {
@@ -3279,6 +3370,22 @@ fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
         if !script_call && !p.meta_start() && p.eat("import") {
             if p.vm_script && !p.at("(") { fail p.early("Cannot use import statement outside a module") }
             p.imports_from()?
+            continue
+        }
+        // A decorator list can precede the export or follow it, never both.
+        if p.at("@") {
+            let start = p.tokens[p.pos].start
+            let leading = p.decorator_list()?
+            if p.vm_script && p.at("export") { fail p.early("Unexpected token 'export'") }
+            let exported = p.eat("export")
+            let default_export = exported && p.eat("default")
+            if !p.at("class") { fail p.early("Expected class after decorators") }
+            let decl = p.class_declaration(default_export, leading, start)?
+            if exported {
+                let local = p.nodes[decl].text.clone()
+                p.publish(if default_export { "default" } else { local.clone() }, local, p.nodes[decl].line)?
+            }
+            body.push(decl)
             continue
         }
         let exported = p.eat("export")
@@ -3330,7 +3437,7 @@ fn Parser.module_body(mut p: Parser) -> u64 fails { Issue } {
         fail Issue { line: p.duplicate_parameter_line, message: "Duplicate parameter in module", syntax: true }
     }
     if !script && html_line != 0 { fail Issue { line: html_line, message: "HTML comments are not allowed in modules", syntax: true } }
-    p.finish_vars(mut body, 0, true, script)?
+    p.finish_vars(mut body, 0, if script { VarScope.Script } else { VarScope.Module })?
     p.link_jsx(mut body)?
     let names = Set.new<str>()
     for imp in p.imports {

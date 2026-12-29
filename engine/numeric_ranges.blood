@@ -1,0 +1,202 @@
+namespace bloodjs
+
+// Only plain lexical slots can be read or advanced without invoking user code.
+priv fn Machine.range_slot(vm: Machine, scope: u64, node: Node) -> Option<u64> {
+    if node.form != Form.Name { return .None }
+    let at = vm.find_slot(scope, node.text)
+    if at == std.u64.MAX || at == vm.local_slot(0, node.text) || vm.locals[at].slot.mapped { return .None }
+    .Some(at)
+}
+
+priv fn Machine.range_limit(vm: Machine, scope: u64, node: Node, a: u64, b: u64) -> Option<f64> {
+    if node.form == Form.Number { return .Some(node.numeric) }
+    let at = vm.range_slot(scope, node) ?? return .None
+    if at == a || at == b || vm.locals[at].slot.value.kind != Kind.Number { return .None }
+    .Some(vm.locals[at].slot.value.number)
+}
+
+// Batch consecutive appends in a counted loop. Stop BEFORE the iteration
+// that could enter a conditional, so its body, update and any abrupt exit
+// still run in the interpreter. Revalidate every slot after that boundary.
+fn Machine.append_range(mut vm: Machine, p: Program, loop_node: Node, scope: u64) -> bool fails { Issue } {
+    let body = p.nodes[loop_node.children[3]]
+    if body.form != Form.PlainBlock || body.children.is_empty() || body.children.len() > 2 { return false }
+    let stmt = p.nodes[body.children[0]]
+    if stmt.form != Form.Stmt { return false }
+    let write = p.nodes[stmt.children[0]]
+    if write.form != Form.Assign || write.text != "=" { return false }
+    let dest = p.nodes[write.children[0]]
+    if dest.form != Form.Index || vm.depth >= 32 || vm.expr_depth >= 512 || vm.node_vm.active ||
+        vm.dynamic.extended || vm.scopes[scope].with_scope != std.u64.MAX || vm.captured > scope { return false }
+    let key = p.nodes[dest.children[1]]
+    let step = p.nodes[loop_node.children[2]]
+    let condition = p.nodes[loop_node.children[1]]
+    if key.form != Form.PostfixUpdate || key.text != "++" || step.op != "update" || step.text != "++" ||
+        condition.form != Form.Binary || !(condition.text is "<=" | "<") { return false }
+    let i = vm.range_slot(scope, p.nodes[key.children[0]]) ?? return false
+    let j = vm.range_slot(scope, p.nodes[write.children[1]]) ?? return false
+    if i == j || vm.range_slot(scope, p.nodes[condition.children[0]]) != .Some(j) ||
+        vm.range_slot(scope, p.nodes[step.children[0]]) != .Some(j) { return false }
+    let list = vm.range_slot(scope, p.nodes[dest.children[0]]) ?? return false
+    let array = vm.locals[list].slot.value
+    if array.kind != Kind.Array || !array.text.is_empty() || vm.slow_array(array) { return false }
+    let store = array.index
+    let data = vm.heap[store]
+    if data.frozen || data.sealed || !data.extensible || !data.properties.is_empty() { return false }
+    let x = vm.locals[i].slot
+    let y = vm.locals[j].slot
+    if !x.writable || !y.writable || x.value.kind != Kind.Number || y.value.kind != Kind.Number { return false }
+    let at = data.items.len()
+    let start = y.value.number
+    let limit = vm.range_limit(scope, p.nodes[condition.children[1]], i, j) ?? return false
+    if x.value.number != at.to_f64() || !(start.abs() < 4294967296.0 && limit.abs() < 4294967296.0) ||
+        start != start.trunc() || limit != limit.trunc() { return false }
+    let count = limit - start + (if condition.text == "<=" { 1.0 } else { 0.0 })
+    if body.children.len() == 2 {
+        let branch = p.nodes[body.children[1]]
+        if branch.form != Form.If || branch.children.len() != 2 { return false }
+        let guard = p.nodes[branch.children[0]]
+        if guard.form != Form.Binary || guard.text != "===" || vm.range_slot(scope, p.nodes[guard.children[0]]) != .Some(i) { return false }
+        let stop = vm.range_limit(scope, p.nodes[guard.children[1]], i, j) ?? return false
+        if stop > at.to_f64() && stop == stop.trunc() && stop <= at.to_f64() + count { count = stop - at.to_f64() - 1.0 }
+    }
+    if count < 8.0 || count > 65536.0 { return false }
+    let size = count.to_u64()
+    let line = write.line
+    // Each materialized element costs one write. Reuse storage retained
+    // across truncations, only up to the number of slots already charged.
+    spend_steps(mut vm.steps, size, line)?
+    let paid = std.num.max(at, std.num.min(data.items.cap(), data.range_paid.to_u64()))
+    charge_bytes(mut vm.bytes, (at + size).saturating_sub(paid) * 64, line)?
+    vm.heap[store].range_paid = std.num.max(paid, at + size).to_u32()
+    if store < vm.prior_heap { vm.escaped = true }
+    for k in 0..size {
+        vm.heap[store].items.push(number(if k == 0 { start } else { start + k.to_f64() }))
+    }
+    vm.locals[i].slot.value.number = (at + size).to_f64()
+    vm.locals[j].slot.value.number = start + count
+    true
+}
+
+// A bounded, single-entry index of ascending code point intervals. It
+// describes a particular immutable string, never the source array. Copies
+// retain the serial. Appending invalidates every earlier copy's index.
+struct CodeRuns {
+    serial: u32 = 0,
+    bounds: Vec<u32> = [],
+    units: u64 = 0,
+}
+
+priv fn CodeRuns.include(mut runs: CodeRuns, first: u32, end: u32) {
+    runs.units += (end - first).to_u64() + end.saturating_sub(std.num.max(first, 65536u32)).to_u64()
+    let n = runs.bounds.len()
+    if n > 0 && runs.bounds[n - 1] == first { runs.bounds[n - 1] = end }
+    else { runs.bounds.push(first); runs.bounds.push(end) }
+}
+
+// Recognize an ascending numeric run four lanes at a time. Avoid both the
+// argument vector and individual ToNumber calls. Non-numeric entries, holes
+// and exceptional conversions must take the ordinary apply path.
+priv fn code_run(items: Vec<Value>, start: u64, mut work: u64) -> u64 {
+    let a = items[start].number
+    if items[start].kind != Kind.Number || !(a >= 0.0 && a <= 1114111.0) || a.trunc() != a { return start }
+    let i = start + 1
+    while i + 4 <= items.len() {
+        let v = a + (i - start).to_f64()
+        work += 1
+        if items[i].kind != Kind.Number || items[i + 1].kind != Kind.Number ||
+            items[i + 2].kind != Kind.Number || items[i + 3].kind != Kind.Number ||
+            items[i].number != v || items[i + 1].number != v + 1.0 ||
+            items[i + 2].number != v + 2.0 || items[i + 3].number != v + 3.0 { break }
+        i += 4
+    }
+    work += 1
+    if a + (i - start).to_f64() > 1114112.0 { return start }
+    i
+}
+
+priv fn Machine.append_codes(mut vm: Machine, slot: u64, array: u64, point: bool, line: u64) -> bool fails { Issue } {
+    let items = vm.heap[array].items
+    if items.len() > 65536 || items.len() > vm.bytes / 6 { return false }
+    if items.is_empty() { return true }
+    let chunk = CodeRuns {}
+    let work = 0u64
+    let at = 0u64
+    let last = 0u32
+    while at < items.len() {
+        let end = code_run(items, at, mut work)
+        if end == at || chunk.bounds.len() >= 8192 { return false }
+        let first = items[at].number.to_u32()
+        let stop = first + (end - at).to_u32()
+        if !point && stop > 65536 { return false }
+        // A high/low pair is one scalar, including across chunk boundaries.
+        if last >= 0xd800 && last <= 0xdbff && first >= 0xdc00 && first <= 0xdfff { return false }
+        if first < 0xdc00 && stop > 0xdc00 { return false }
+        chunk.include(first, stop)
+        last = stop - 1
+        at = end
+    }
+    let old = vm.locals[slot].slot.value
+    let indexed = old.text_mark != 0 && old.text_mark == vm.code_runs.serial
+    if !indexed && old.text.len() > 65536 { return false }
+    if chunk.bounds[0] >= 0xdc00 && chunk.bounds[0] <= 0xdfff && old.text.len() >= 6 &&
+        old.text.matches_at(old.text.len() - 6, UNIT_PREFIX) { return false }
+    spend_steps(mut vm.steps, work + chunk.bounds.len() + (if indexed { 0u64 } else { old.text.len() }), line)?
+    let before = old.text.len()
+    let prefix = if indexed { "" } else { old.text.clone() }
+    let capacity = vm.code_runs.bounds.cap()
+    if !indexed {
+        vm.code_runs.bounds.clear()
+        vm.code_runs.units = 0
+        let off = 0u64
+        while off < prefix.len() {
+            let (c, width) = js_character(prefix, off)
+            vm.code_runs.include(c, c + 1)
+            off += width
+        }
+    }
+    let needed = vm.code_runs.bounds.len() + chunk.bounds.len()
+    if needed > 131072 { vm.code_runs.serial = vm.next_text_mark(); return false }
+    charge_bytes(mut vm.bytes, needed.saturating_sub(capacity) * 4 + chunk.bounds.cap() * 4, line)?
+    for i in 0..chunk.bounds.len() / 2 {
+        let first = chunk.bounds[i * 2]
+        let end = chunk.bounds[i * 2 + 1]
+        vm.code_runs.include(first, end)
+        for c in first..end { append_unit(mut vm.locals[slot].slot.value.text, c) }
+    }
+    vm.code_runs.serial = vm.next_text_mark()
+    vm.locals[slot].slot.value.text_mark = vm.code_runs.serial
+    // Account for the native UTF-8 pass in the same blocks as text scans.
+    let bytes = vm.locals[slot].slot.value.text.len() - before
+    spend_steps(mut vm.steps, bytes / 64 + 1, line)?
+    charge_bytes(mut vm.bytes, bytes + 1, line)?
+    true
+}
+
+// Fuse a discarded local += with an intrinsic applied to a plain array.
+// Guard every lookup before bypassing it. No user code or coercion can run
+// between reading the old value and extending its owned buffer.
+fn Machine.append_intrinsic(mut vm: Machine, p: Program, expr: Node, scope: u64) -> bool fails { Issue } {
+    let call = p.nodes[expr.children[1]]
+    if call.form != Form.Method || call.children.len() != 3 || vm.depth >= 32 || vm.expr_depth >= 512 ||
+        vm.node_vm.active || vm.dynamic.extended || vm.scopes[scope].with_scope != std.u64.MAX { return false }
+    let prop = p.nodes[call.children[0]]
+    if prop.form != Form.Member || prop.text != "apply" || p.nodes[call.children[1]].form != Form.Null { return false }
+    let target = p.nodes[prop.children[0]]
+    if target.form != Form.Member || !(target.text is "fromCodePoint" | "fromCharCode") { return false }
+    let owner = p.nodes[target.children[0]]
+    if owner.form != Form.Name || vm.global_owner(owner.text).is_some() { return false }
+    let index = vm.find_slot(scope, owner.text)
+    if index == std.u64.MAX || !vm.locals[index].slot.value.same(builtin("String"), true) ||
+        vm.builtin_record("String").is_some() || vm.builtin_record("String.${target.text}").is_some() ||
+        vm.builtin_record("Function.prototype").is_some() { return false }
+    let slot = vm.range_slot(scope, p.nodes[expr.children[0]]) ?? return false
+    if !vm.locals[slot].slot.writable || vm.locals[slot].slot.value.kind != Kind.String { return false }
+    let list = vm.range_slot(scope, p.nodes[call.children[2]]) ?? return false
+    let array = vm.locals[list].slot.value
+    if array.kind != Kind.Array || vm.slow_array(array) || !vm.heap[array.index].properties.is_empty() { return false }
+    if !vm.append_codes(slot, array.index, target.text == "fromCodePoint", expr.line)? { return false }
+    // Assignment, method call, member and owner, two arguments, two calls.
+    spend_steps(mut vm.steps, 8, expr.line)?
+    true
+}

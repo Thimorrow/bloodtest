@@ -222,6 +222,59 @@ class Generators(unittest.TestCase):
             });
         """, 1)
 
+    def test_delegated_results_preserve_identity_and_lazy_values(self):
+        source = """
+            function* relay(input) { return yield* input; }
+            test("delegate requests", () => {
+                let reads = 0;
+                const result = { get value() { reads++; return 17; } };
+                const input = {
+                    [Symbol.iterator]() { return this; },
+                    next() { return result; },
+                    throw() { return result; },
+                    return() { return result; }
+                };
+                const it = relay(input);
+                expect(it.next()).toBe(result);
+                expect(it.throw(1)).toBe(result);
+                expect(it.return(2)).toBe(result);
+                if (reads !== 0) throw new Error("unexpected access count");
+                expect(it.next().value).toBe(17);
+                expect(reads).toBe(1);
+            });
+        """
+        self.check(source.replace("reads !== 0", "reads !== 1"), 0, "unexpected access count")
+        self.check(source, 1)
+
+    def test_drop_delegated_result_without_getting_value(self):
+        self.check("""
+            function* relay() {
+                let calls = 0;
+                yield* {
+                    [Symbol.iterator]() { return this; },
+                    next() {
+                        if (++calls === 1) return {get value() { throw Error("skipped"); }};
+                        return {done: true};
+                    }
+                };
+                yield 9;
+            }
+            test("drop", () => expect(relay().drop(1).toArray()).toEqual([9]));
+        """, 1)
+
+    def test_named_function_assignment_uses_caller_strictness(self):
+        script = """
+            const fn = function* self() {
+                self = 1;
+                yield self === fn;
+                yield () => { "use strict"; self = 2; };
+            };
+            const it = fn();
+            console.log(it.next().value);
+            try { it.next().value(); } catch (e) { console.log(e instanceof TypeError); }
+        """
+        self.assertEqual(self.cli(ROOT / "bloodjs", "-e", script), "true\ntrue\n")
+
     def test_suspended_bindings_cleanup_and_delegation(self):
         self.check("""
             function* g() { try { const x = yield 1; return x; } finally { yield 2; } }

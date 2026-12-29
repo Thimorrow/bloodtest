@@ -1,0 +1,177 @@
+namespace bloodjs
+
+// Resolve references once. In particular a getter or a factory must not run
+// again when its decorator is applied later in reverse order.
+struct Decorator { function: Value, receiver: Value, line: u64 }
+
+fn Machine.decorators(mut vm: Machine, p: Program, n: Node, scope: u64) -> Vec<Decorator> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let list: Vec<Decorator> = []
+    if n.decorators == 0 { return list }
+    for id in p.nodes[n.decorators - 1].children {
+        let expr = p.nodes[id]
+        if vm.has_await(p, id)? { fail Issue { line: expr.line, message: "Unsupported suspension in decorator" } }
+        let receiver = Value {}
+        let function = if expr.op == "chain" && (p.nodes[expr.children[0]].op is "get" | "index" | "private_get") {
+            // Optional member expressions can still produce references. Do
+            // not evaluate a computed name on a short-circuited path.
+            let member = p.nodes[expr.children[0]]
+            receiver = vm.eval_node(p, member.children[0], scope)?
+            if receiver.kind == Kind.Short || (member.optional && receiver.nullish()) { Value {} }
+            else if member.op == "private_get" { vm.private_read(p, receiver, member.text, scope, member.line)? }
+            else {
+                let key = if member.op == "index" {
+                    vm.to_property_key(p, vm.eval_node(p, member.children[1], scope)?, member.line)?
+                } else { member.text.clone() }
+                vm.read_member(p, receiver, key, member.line)?
+            }
+        } else if expr.op is "get" | "index" | "private_get" | "id" {
+            let ref = vm.reference(p, id, scope)?
+            if ref.super_property { receiver = vm.this_binding(scope, expr.line)? }
+            else if ref.receiver is .Some(base) { receiver = base.clone() }
+            vm.deref(p, ref, scope, expr.line)?
+        } else { vm.eval_node(p, id, scope)? }
+        vm.charge(144, expr.line)?
+        list.push(Decorator { function, receiver, line: expr.line })
+    }
+    list
+}
+
+// The state captured by addInitializer is unique to each invocation. The
+// queue it points at is shared by the initializers for that phase.
+fn Machine.decorator_callback(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let first = args.get_cloned(0) ?? Value {}
+    let state = vm.heap[target.index].items[0].clone()
+    if target.text == "decorator.addInitializer" {
+        if !vm.heap[target.index].extensible { fail vm.node_error(line, "", "Decorator has already finished")? }
+        if !first.host_callable() && first.kind != Kind.Class { fail vm.node_error(line, "", "Expected initializer function")? }
+        vm.charge(64, line)?
+        vm.heap[state.index].items.push(first)
+        return Value {}
+    }
+    if target.text == "decorator.has" { return vm.operation(p, "in", state, first, line)? }
+    let key = state.property_key(line)?
+    if target.text == "decorator.get" { return vm.read_member(p, first, key, line)? }
+    let ref = Reference { name: key, receiver: .Some(first) }
+    vm.assign_ref(p, ref, args.get_cloned(1) ?? Value {}, target.scope, line)?
+    Value {}
+}
+
+priv fn Machine.decorator_context(mut vm: Machine, kind: str, name: Value, shared: bool, state: Value, scope: u64, line: u64) -> Value fails { Issue } {
+    let context = vm.record(Kind.Object, Record {}, line)?
+    vm.define_data(context, "kind", string(kind), line)?
+    vm.define_data(context, "name", name, line)?
+    if kind != "class" {
+        vm.define_data(context, "static", boolean(shared), line)?
+        vm.define_data(context, "private", boolean(false), line)?
+        let access = vm.record(Kind.Object, Record { items: [name.clone()] }, line)?
+        if scope >= vm.captured { vm.captured = scope + 1 }
+        for op in ["has", "get", "set"] {
+            if op == "get" && kind == "setter" { continue }
+            if op == "set" && !(kind is "setter" | "field") { continue }
+            vm.define_data(access, op, Value { kind: Kind.Builtin, text: "decorator.$op", index: access.index, scope }, line)?
+        }
+        vm.define_data(context, "access", access, line)?
+    }
+    vm.define_data(context, "addInitializer", Value { kind: Kind.Builtin, text: "decorator.addInitializer", index: state.index }, line)?
+    context
+}
+
+// Field transforms are stored separately and composed in source order.
+// addInitializer callbacks always run in registration order.
+fn Machine.decorate(mut vm: Machine, p: Program, list: Vec<Decorator>, original: Value, kind: str, name: Value, shared: bool, queue: Value, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = original.clone()
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        let dec = list[i]
+        let line = dec.line
+        if !dec.function.host_callable() { fail vm.node_error(line, "", "Decorator is not callable")? }
+        let state = vm.record(Kind.Object, Record { items: [queue.clone()] }, line)?
+        defer { vm.heap[state.index].extensible = false }
+        let context = vm.decorator_context(kind, name, shared, state, scope, line)?
+        let next = vm.guarded_call(p, dec.function, [value.clone(), context], line, dec.receiver)?
+        if next.kind == Kind.Undefined { continue }
+        if !next.host_callable() && next.kind != Kind.Class { fail vm.node_error(line, "", "Expected a function or undefined from decorator")? }
+        if kind == "field" {
+            vm.charge(64, line)?
+            vm.heap[queue.index].keys.push(next)
+        } else { value = next }
+    }
+    value
+}
+
+fn Machine.run_initializers(mut vm: Machine, p: Program, queue: Value, receiver: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if queue.kind == Kind.Undefined { return }
+    for i in 0..vm.heap[queue.index].items.len() {
+        let callback = vm.heap[queue.index].items[i].clone()
+        let _ = vm.guarded_call(p, callback, [], line, receiver)?
+    }
+}
+
+struct DecoratedElement {
+    key: str = "",
+    list: Vec<Decorator> = [],
+    method: Value = Value {},
+    field_queue: Value = Value {},
+}
+
+struct Decoration {
+    elements: Vec<DecoratedElement> = [],
+    shared: Value = Value {},
+    instance: Value = Value {},
+}
+
+fn Node.decorated_elements(n: Node, p: Program) -> bool {
+    for i in 1..n.children.len() {
+        if p.nodes[n.children[i]].decorators != 0 { return true }
+    }
+    false
+}
+
+fn Machine.decorate_elements(mut vm: Machine, p: Program, n: Node, inner: u64, shared_scope: u64) -> Decoration needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let keys = vm.scopes[inner].parent
+    let plan = Decoration {}
+    plan.shared = vm.record(Kind.Object, Record {}, n.line)?
+    plan.instance = vm.record(Kind.Object, Record {}, n.line)?
+    vm.charge(192 * n.children.len(), n.line)?
+    plan.elements.push(DecoratedElement {})
+    for i in 1..n.children.len() {
+        let member = p.nodes[n.children[i]]
+        let list = vm.decorators(p, member, keys)?
+        let key = if member.children.len() == 2 {
+            vm.class_key(p, member, vm.eval_node(p, member.children[0], keys)?)?
+        } else { member.text.clone() }
+        plan.elements.push(DecoratedElement { key, list })
+    }
+    // Static methods, instance methods, static fields, then instance fields.
+    for field in [false, true] {
+        for shared in [true, false] {
+            for i in 1..n.children.len() {
+                let member = p.nodes[n.children[i]]
+                if member.decorators == 0 || member.op.starts_with("static_") != shared ||
+                    (member.op is "field" | "static_field") != field { continue }
+                let kind = match member.op {
+                    "field" | "static_field" => "field",
+                    "getter" | "static_get" => "getter",
+                    "setter" | "static_set" => "setter",
+                    _ => "method",
+                }
+                let key = plan.elements[i].key.clone()
+                let name = if symbol_key(key) {
+                    vm.symbol_values.lookup(key) ?? fail Issue { line: member.line, message: "Missing symbol identity" }
+                } else { string(key_string(key)) }
+                let home = if shared { shared_scope } else { inner }
+                let original = if field { Value {} } else {
+                    let prefix = if kind == "getter" { "get " } else if kind == "setter" { "set " } else { "" }
+                    vm.named_function(member.children[member.children.len() - 1], home, key, member.line, prefix)?
+                }
+                let queue = if field { vm.record(Kind.Object, Record {}, member.line)? }
+                    else if shared { plan.shared.clone() } else { plan.instance.clone() }
+                let method = vm.decorate(p, plan.elements[i].list, original, kind, name, shared, queue, home)?
+                if field { plan.elements[i].field_queue = queue }
+                else { plan.elements[i].method = method }
+            }
+        }
+    }
+    plan
+}

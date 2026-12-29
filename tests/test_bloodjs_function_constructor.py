@@ -24,6 +24,51 @@ class FunctionConstructor(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result)
                         self.assertEqual(result.stdout, expected)
 
+    def test_instanceof_observes_non_callable_objects(self):
+        self.compare("""
+            let log = [];
+            const proto = {
+                get [Symbol.hasInstance]() {
+                    log.push(this.id);
+                    return function(x) {
+                        log.push(this.id, arguments.length);
+                        return this.value === x ? {} : 0;
+                    };
+                }
+            };
+            const right = Object.create(proto);
+            right.id = "owner";
+            right.value = 42;
+            console.log(42 instanceof right, 7 instanceof right, log.join());
+            const proxy = new Proxy(right, {
+                get(target, key, receiver) {
+                    return key === "id" ? "proxy" : Reflect.get(target, key, receiver);
+                }
+            });
+            log = [];
+            console.log(42 instanceof proxy, log.join());
+            for (const rhs of [null, 3, 0n, Symbol(), {}, {[Symbol.hasInstance]: null},
+                               {[Symbol.hasInstance]: 1}]) {
+                try { console.log(1 instanceof rhs); } catch (e) { console.log(e.name); }
+            }
+            const token = {};
+            try { console.log(1 instanceof {get [Symbol.hasInstance]() {throw token;}}); }
+            catch (e) { console.log(e === token); }
+        """, "true false owner,owner,1,owner,owner,1\ntrue proxy,proxy,1\n" +
+             "TypeError\n" * 7 + "true\n")
+
+    def test_eval_metadata_and_strict_constructor_targets(self):
+        self.compare("""
+            const d = Object.getOwnPropertyDescriptor(eval, "length");
+            console.log(eval.name, eval.length, eval.prototype, d.value,
+                        d.writable, d.enumerable, d.configurable);
+            try { new eval("throw 1"); } catch (e) { console.log(e.name); }
+            function f() {
+                try { new arguments(); } catch (e) { console.log(e.name); }
+            }
+            f();
+        """, "eval 1 undefined 1 false false true\nTypeError\nTypeError\n")
+
     def test_duplicate_positions_and_last_binding(self):
         self.compare(r"""
             const f = new Function("a,b", "/* comment */ a,", "return a");

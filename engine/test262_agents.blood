@@ -1,0 +1,308 @@
+namespace bloodjs
+
+// Only plain data crosses a task boundary. In particular a JS value, scope,
+// callback or promise always belongs to exactly one interpreter.
+struct AgentGroup {
+    sources: Vec<str> = [],
+    starts: Vec<u64> = [],
+    reports: Vec<str> = [],
+    read: u64 = 0,
+    messages: Vec<AgentMessage> = [],
+    blocks: Vec<Vec<u8>> = [],
+    waits: Vec<AgentWait> = [],
+    bytes: u64 = 0,
+    error: str = "",
+    finished: bool = false,
+    deadline: u64,
+}
+@derive(Copy)
+struct AgentMessage { block: u64, id: f64 }
+@derive(Copy)
+struct AgentHost {
+    group: view std.sync.Mutex<AgentGroup>,
+    // WaitFlag is one-shot. Set it only to cancel the group. Short timed
+    // parks release a pool token while awaiting messages or notifications.
+    signal: view std.sync.WaitFlag,
+    worker: bool = false,
+    experimental: bool = false,
+    cursor: u64 = 0,
+}
+
+fn AgentHost.check(host: AgentHost, line: u64) fails { Issue } {
+    let error = host.group.with { g =>
+        if !g.error.is_empty() { g.error.clone() }
+        else if std.perf.now_ns() >= g.deadline { "Test262 agent deadline exceeded" } else { "" }
+    }
+    if !error.is_empty() { fail Issue { line, message: error } }
+}
+
+struct ScriptResult {
+    logs: Vec<str> = [],
+    outcome: Option<ModuleOutcome> = .None,
+}
+
+priv fn agent_script(host: AgentHost, source: str, cpu_count: u64, large: bool, can_block: bool, setup: Option<str> = .None) -> ScriptResult needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let vm = Machine { cpu_count, can_block, experimental: host.experimental, agent_cursor: host.cursor, agents: .Some(host) }
+    if large { vm.large_initialization() }
+    let empty = eval_script("", false)?
+    vm.run(empty)?
+    vm.install_script_host()?
+    let eval = vm.offline_import("node:vm", "runInThisContext", 0)?
+    if setup is .Some(harness) {
+        return ScriptResult { outcome: .Some(vm.script_exception(empty, eval, source, harness)?) }
+    }
+    let _ = vm.call(empty, eval, [string(source)], 0)?
+    vm.finish_host_jobs(empty)?
+    ScriptResult { logs: vm.logs.clone() }
+}
+
+priv fn agent_worker(host: AgentHost, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let source = host.group.with { g => g.sources[i].clone() }
+    try { let _ = agent_script(host, source, 1, false, true)? } catch {
+        e => {
+            host.group.with { mut g =>
+                if g.error.is_empty() { g.error = "Agent $i: ${e.message}" }
+            }
+            host.signal.notify_all()
+        },
+    }
+}
+
+// One scoped supervisor owns the forks. Each start publishes a source and
+// the current broadcast cursor before returning to JS. Scope exit joins all
+// workers, including after a failure in the parent or a sibling.
+priv fn agent_supervise(host: AgentHost, i: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let state: u64 = host.group.with { g =>
+            if !g.error.is_empty() || std.perf.now_ns() >= g.deadline { 0 }
+            else if i < g.sources.len() { 1 } else if g.finished { 0 } else { 2 }
+        }
+        if state == 0 { return }
+        if state == 1 { break }
+        let _ = host.signal.wait_timeout(250000)
+    }
+    let worker = AgentHost { group: host.group, signal: host.signal, worker: true, experimental: host.experimental,
+        cursor: host.group.with({ g => g.starts[i] }) }
+    scope {
+        let task = fork { agent_worker(worker, i) }
+        agent_supervise(host, i + 1)
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+fn test262_script(source: str, cpu_count: u64, large: bool, mode: str, experimental: bool, setup: Option<str>) -> ScriptResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Issue } {
+    let group = std.sync.Mutex.new(AgentGroup { deadline: std.perf.now_ns() + (if large { 60000000000u64 } else { 5000000000u64 }) })
+    defer { let _ = std.sync.Mutex.into_inner(move group) }
+    let signal = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move signal)
+    let host = AgentHost { group, signal, experimental }
+    let output = ScriptResult {}
+    scope {
+        let supervisor = fork { agent_supervise(host, 0) }
+        let result = try { agent_script(host, source, cpu_count, large, mode != "--test262-script-nonblocking", setup)? }
+        group.with { mut g =>
+            g.finished = true
+            if result is .Err(_) && g.error.is_empty() { g.error = "Test262 script failed" }
+        }
+        if result is .Err(_) { signal.notify_all() }
+        std.tasks.Task.join_ok(move supervisor)
+        output = result?
+    }
+    host.check(0)?
+    output
+}
+
+fn Machine.agent_call(mut vm: Machine, p: Program, op: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if op == "getReport" { vm.agent_turn(line)? }
+    let arg = args.get_cloned(0) ?? Value {}
+    let text = if op is "start" | "report" { vm.string_operand(p, arg, line)?.text.clone() } else { "" }
+    let delay = if op == "sleep" { vm.atomic_number(p, arg, line)? } else { 0.0 }
+    let id = if op == "broadcast" && args.len() > 1 { vm.atomic_number(p, args[1], line)? } else { 0.0 }
+    let .Some(host) = vm.agents else { fail Issue { line, message: "Missing agent host" } }
+    host.check(line)?
+    if op == "monotonicNow" { return number(std.perf.now_ns().to_f64() / 1000000.0) }
+    if op == "leaving" {
+        vm.agent_cursor = std.u64.MAX
+        return Value {}
+    }
+    if op == "sleep" {
+        if delay > 5000.0 { fail Issue { line, message: "Test262 agent sleep exceeds deadline" } }
+        if delay > 0.0 {
+            let until = std.perf.now_ns() + (delay * 1000000.0).ceil().to_u64()
+            loop {
+                let now = std.perf.now_ns()
+                if now >= until { break }
+                let _ = host.signal.wait_timeout(std.num.min(until - now, 1000000u64))
+                host.check(line)?
+            }
+        }
+        return Value {}
+    }
+    if op == "getReport" {
+        return host.group.with { mut g =>
+            if g.read == g.reports.len() { Value { kind: Kind.Null } }
+            else {
+                g.read += 1
+                string(g.reports[g.read - 1])
+            }
+        }
+    }
+    if op is "start" | "report" {
+        let ok = host.group.with { mut g =>
+            if g.bytes + text.len() > 2097152 || g.reports.len() >= 4096 || (op == "start" && g.sources.len() >= 8) { false }
+            else {
+                g.bytes += text.len()
+                if op == "start" {
+                    g.sources.push(text.clone())
+                    g.starts.push(g.messages.len())
+                } else { g.reports.push(text.clone()) }
+                true
+            }
+        }
+        if !ok { fail Issue { line, message: "Test262 agent capacity exceeded" } }
+        return Value {}
+    }
+    if op == "broadcast" {
+        if !arg.shared_buffer() || arg.number != 0.0 { fail Issue { line, message: "Expected a fixed SharedArrayBuffer" } }
+        let block = vm.agent_blocks.lookup(arg.index) ?? std.u64.MAX
+        // A waitAsync on a local shared store may predate publication.
+        // Transfer those waiters in registration order before any receiver
+        // can observe the broadcast. The promise stays on this VM.
+        let prior: Vec<u64> = []
+        if block == std.u64.MAX {
+            for i in 0..vm.bun.events.timers.len() {
+                let t = vm.bun.events.timers[i]
+                if t.callback.text != "promise.atomicWait" || vm.views[t.args[1].index].buffer != arg.index { continue }
+                let j = prior.len()
+                prior.push(i)
+                while j > 0 && vm.bun.events.timers[prior[j - 1]].id > t.id {
+                    prior.swap(j - 1, j)
+                    j -= 1
+                }
+            }
+        }
+        let data = vm.buffers[arg.index]
+        let timers = vm.bun.events.timers
+        let sent = host.group.with { mut g =>
+            let ticket = g.waits.len()
+            if g.messages.len() >= 256 || ticket + prior.len() > 4096 ||
+                (block == std.u64.MAX && data.len() + g.bytes > 2097152) { (std.u64.MAX, ticket) }
+            else {
+                let key = block
+                if key == std.u64.MAX {
+                    key = g.blocks.len()
+                    g.bytes += data.len()
+                    g.blocks.push(data.clone())
+                    for i in prior {
+                        let t = timers[i]
+                        g.waits.push(AgentWait { block: key, offset: t.args[2].number.to_u64(), until: t.at })
+                    }
+                }
+                g.messages.push(AgentMessage { block: key, id })
+                (key, ticket)
+            }
+        }
+        if sent.0 == std.u64.MAX { fail Issue { line, message: "Test262 broadcast capacity exceeded" } }
+        for i in 0..prior.len() { vm.bun.events.timers[prior[i]].callback.index = sent.1 + i + 1 }
+        vm.agent_blocks.insert(arg.index, sent.0)
+        return Value {}
+    }
+    if op == "receiveBroadcast" {
+        let cursor = vm.agent_cursor
+        if cursor == std.u64.MAX { fail Issue { line, message: "Agent already leaving" } }
+        loop {
+            let message = host.group.with { g => g.messages.get_cloned(cursor) }
+            if message is .Some(m) {
+                let size = host.group.with { g => g.blocks[m.block].len() }
+                let store = vm.new_bytes("ArrayBuffer", [number(size.to_f64())], line)?
+                vm.identity += 1
+                store.scope = vm.identity
+                vm.agent_blocks.insert(store.index, m.block)
+                vm.agent_cursor += 1
+                let _ = vm.call(p, arg, [store, number(m.id)], line)?
+                return Value {}
+            }
+            let _ = host.signal.wait_timeout(250000)
+            host.check(line)?
+        }
+    }
+    fail Issue { line, message: "Unknown Test262 agent operation" }
+}
+
+// An index into this append-only list is a stable waiter ticket. The same
+// mutex serializes the comparison, insertion, and notify (including async
+// waiters). Promise resolution happens only on the owning VM's event loop.
+@derive(Copy)
+struct AgentWait {
+    block: u64,
+    offset: u64,
+    until: u64,
+    notified: bool = false,
+}
+
+fn AgentGroup.put(mut g: AgentGroup, block: u64, offset: u64, width: u64, bits: u64) {
+    for i in 0..width { g.blocks[block][offset + i] = ((bits >> (8 * i)) & 255).to_u8() }
+}
+
+fn AgentHost.notify(host: AgentHost, block: u64, offset: u64, count: f64) -> Value {
+    let n: u64 = host.group.with { mut g =>
+        let now = std.perf.now_ns()
+        let woken = 0u64
+        for i in 0..g.waits.len() {
+            if woken.to_f64() >= count { break }
+            let w = g.waits[i]
+            if w.block == block && w.offset == offset && !w.notified && now < w.until {
+                g.waits[i].notified = true
+                woken += 1
+            }
+        }
+        woken
+    }
+    number(n.to_f64())
+}
+
+fn AgentHost.wait_for(host: AgentHost, ticket: u64, deadline: u64, line: u64) -> Value fails { Issue } {
+    loop {
+        host.check(line)?
+        let w = host.group.with { g => g.waits[ticket] }
+        if w.notified { return string("ok") }
+        let now = std.perf.now_ns()
+        if now >= deadline { fail Issue { line, message: "Script execution timed out" } }
+        if now >= w.until {
+            if host.group.with({ g => g.waits[ticket].notified }) { return string("ok") }
+            return string("timed-out")
+        }
+        let _ = host.signal.wait_timeout(std.num.min(w.until - now, 1000000u64))
+    }
+}
+
+fn Machine.poll_agent_jobs(mut vm: Machine, line: u64) -> bool fails { Issue } {
+    let .Some(host) = vm.agents else { return false }
+    host.check(line)?
+    let pending = false
+    for i in 0..vm.bun.events.timers.len() {
+        let job = vm.bun.events.timers[i]
+        if job.callback.text != "promise.atomicWait" || job.callback.index == 0 { continue }
+        let ticket = job.callback.index - 1
+        if vm.agent_notified(ticket) {
+            vm.bun.events.timers[i].callback = builtin("promise.atomicWake")
+            vm.bun.events.timers[i].at = SETTLED
+        } else { pending = true }
+    }
+    pending
+}
+
+fn Machine.agent_notified(vm: Machine, ticket: u64) -> bool {
+    let .Some(host) = vm.agents else { return false }
+    host.group.with { g => g.waits[ticket].notified }
+}
+
+// A busy JS poller must periodically return its pool token, even on a
+// single-core host. This is outside the critical section and never runs JS.
+fn Machine.agent_turn(mut vm: Machine, line: u64) fails { Issue } {
+    vm.agent_turns += 1
+    if vm.agent_turns % 64 == 0 && vm.agents is .Some(host) {
+        host.check(line)?
+        let _ = host.signal.wait_timeout(250000)
+    }
+}

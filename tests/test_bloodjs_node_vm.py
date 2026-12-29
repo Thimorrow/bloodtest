@@ -456,6 +456,29 @@ class NodeVM(unittest.TestCase):
             });
         """)
 
+    def test_eval_global_lexicals_and_declaration_targets(self):
+        self.parity(r"""
+            const log = [];
+            for (const local of [false, true]) {
+                const context = local ? vm.createContext({}) : null;
+                function run(source) {
+                    try {
+                        return local ? vm.runInContext(source, context) : vm.runInThisContext(source);
+                    } catch (e) { return e.name; }
+                }
+                log.push(run('let occupied = 9; eval("var occupied;");'));
+                log.push(run('eval("function occupied(){}");'));
+                log.push(run('(0, eval)("var occupied;")'));
+                log.push(run('eval("var vmAdded = 7;"); this.vmAdded'));
+                log.push(run('vmAdded + (0,eval)("occupied")'));
+                log.push(run('function f(){ eval("var occupied=2"); return occupied; } f()'));
+                log.push(run('function g(){ let x=2; eval("var x;"); } g()'));
+                log.push(run('"use strict"; eval("var vmHidden=3"); typeof vmHidden'));
+                log.push(run('eval("let occupied=0;"); occupied'));
+            }
+            console.log(JSON.stringify(log));
+        """)
+
     def test_direct_eval_retains_context_name_resolution(self):
         self.parity("""
             const a = vm.runInNewContext('eval("x")', {x: 42});

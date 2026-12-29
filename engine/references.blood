@@ -1,7 +1,10 @@
 namespace bloodjs
 
 // Evaluate the receiver and key once, before the RHS of an assignment.
-struct Reference { name: str, super_property: bool = false, with_binding: bool = false, private_field: bool = false, receiver: Option<Value> = .None }
+// A direct eval on the right can add a nearer binding. The experimental
+// semantics retain the original slot, including MAX for an unbound name.
+// Node 24 and 26 resolve a newly introduced local again at PutValue.
+struct Reference { name: str, slot: Option<u64> = .None, super_property: bool = false, with_binding: bool = false, private_field: bool = false, receiver: Option<Value> = .None }
 
 fn Machine.name_reference(mut vm: Machine, p: Program, n: Node, scope: u64) -> Reference needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let target = Reference { name: n.text.clone() }
@@ -10,6 +13,7 @@ fn Machine.name_reference(mut vm: Machine, p: Program, n: Node, scope: u64) -> R
         if target.receiver.is_some() { target.with_binding = true; return target }
     }
     if vm.node_vm.active { target.receiver = vm.vm_receiver(p, scope, n.text, n.line)? }
+    else if vm.experimental { target.slot = .Some(vm.find_slot(scope, n.text)) }
     return target
 }
 
@@ -21,6 +25,11 @@ fn Machine.reference(mut vm: Machine, p: Program, id: u64, scope: u64) -> Refere
     let n = p.nodes[id]
     if n.op == "id" {
         return vm.name_reference(p, n, scope)?
+    }
+    if n.op == "call" {
+        // Annex B call targets evaluate the call, then fail before the RHS.
+        let _ = vm.eval_node(p, id, scope)?
+        fail vm.node_error(n.line, "", "Invalid left-hand side in assignment", "ReferenceError")?
     }
     let base = vm.eval_node(p, n.children[0], scope)?
     let inherited = n.super_property(p)
@@ -42,7 +51,7 @@ fn Machine.deref(mut vm: Machine, p: Program, target: Reference, scope: u64, lin
         return vm.read_member(p, base, target.name, line)?
     }
     if vm.node_vm.active && vm.vm_lookup(p, scope, target.name, line)? is .Some(value) { return value }
-    let slot = vm.find_slot(scope, target.name)
+    let slot = target.slot ?? vm.find_slot(scope, target.name)
     if (slot == std.u64.MAX || slot == vm.local_slot(0, target.name)) && vm.global_owner(target.name).is_some() {
         // A getter can delete the binding. Keep the identifier reference so
         // store checks the name again after the read and RHS evaluation.
@@ -150,26 +159,22 @@ fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u6
     }
     if base.kind == Kind.Array {
         if base.text == "template" { fail vm.node_error(line, "", "Cannot write to a frozen template")? }
-        let size = vm.heap[base.index].items.len()
+        let size = vm.heap[base.index].array_length()
         if property_index(target.name) is .Some(i) {
             if i >= size {
                 if !vm.heap[base.index].extensible || !vm.length_writable(base.index) {
                     fail vm.node_error(line, "", "Cannot add property ${target.name}, object is not extensible")?
                 }
-                vm.charge((i + 1 - size) * 64, line)?
-                vm.spend_steps(i - size, line)?
-                for j in size..i { vm.heap[base.index].items.push(array_hole()) }
-                vm.heap[base.index].items.push(value.clone())
             } else {
                 let rule = vm.element_rule(base.index, target.name)
                 if vm.heap[base.index].frozen || (rule is .Some(prop) && (prop.accessor || !prop.writable)) {
                     fail vm.node_error(line, "", "Cannot assign to read only property '${target.name}' of object '[object Array]'")?
                 }
-                if !vm.heap[base.index].extensible && vm.heap[base.index].items[i].hole() {
+                if !vm.heap[base.index].extensible && vm.array_property(base, target.name).is_none() {
                     fail vm.node_error(line, "", "Cannot add property ${target.name}, object is not extensible")?
                 }
-                vm.heap[base.index].items[i] = value.clone()
             }
+            vm.store_element(base.index, i, target.name, value, line)?
             return
         }
         if target.name == "length" {
@@ -182,7 +187,7 @@ fn Machine.write_ref(mut vm: Machine, target: Reference, value: Value, scope: u6
             }
             let new_len = if n == 0.0 { 0u64 } else { n.to_u64() }
             if !vm.resize_array(base.index, new_len, line)? {
-                let last = vm.heap[base.index].items.len() - 1
+                let last = vm.heap[base.index].array_length() - 1
                 fail vm.node_error(line, "", "Cannot delete property '$last' of [object Array]")?
             }
             return
@@ -464,11 +469,18 @@ priv fn Machine.bind_pattern(mut vm: Machine, p: Program, n: Node, input: Value,
 }
 
 fn Machine.attempt(mut vm: Machine, p: Program, n: Node, scope: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.large { vm.enter_control_frame(n.line)? }
+    defer { if vm.large { vm.depth -= 1 } }
     let handler = p.nodes[n.children[1]]
+    let has_finally = p.nodes[n.children[2]].op != "noop"
+    // The try body always has a handler. Only a catch without finally
+    // and the finally body itself can inherit the enclosing tail position.
+    let tail = std.mem.replace(mut vm.scopes[scope].tail_returns, false)
     let result = try {
         try { vm.execute(p, n.children[0], scope)? } catch {
             Issue { thrown: true, value: thrown_value, message, .. } if handler.op != "noop" => {
                 let local = vm.enter(scope, n.line)?
+                vm.scopes[local].tail_returns = tail && !has_finally
                 if !n.text.is_empty() {
                     let value = thrown_value ?? string(message)
                     vm.define(local, n.text, Slot { value, writable: true })?
@@ -479,9 +491,10 @@ fn Machine.attempt(mut vm: Machine, p: Program, n: Node, scope: u64) -> Option<V
             _ => ?,
         }
     }
+    vm.scopes[scope].tail_returns = tail
     // A runtime capability error can never be silenced by a catch or return.
     if result is .Err(e) && !e.thrown { fail e.clone() }
-    if p.nodes[n.children[2]].op != "noop" {
+    if has_finally {
         if vm.execute(p, n.children[2], scope)? is .Some(done) { return .Some(done) }
     }
     result?

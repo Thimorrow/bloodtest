@@ -60,7 +60,7 @@ fn array_namespace(value: Value) -> bool {
 // LengthOfArrayLike reads length once. In particular, set() and borrowed
 // Array methods do not pull elements from a source's iterator.
 fn Machine.array_like_length(mut vm: Machine, p: Program, source: Value, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if source.kind == Kind.Array { return vm.heap[source.index].items.len() }
+    if source.kind == Kind.Array { return vm.heap[source.index].array_length() }
     if source.kind == Kind.String {
         vm.spend_steps(source.text.len(), line)?
         return utf16_len(source.text)
@@ -78,6 +78,29 @@ fn Machine.array_like_length(mut vm: Machine, p: Program, source: Value, line: u
     if n.is_nan() || n <= 0.0 { return 0 }
     if n >= 9007199254740991.0 { return 9007199254740991 }
     n.to_u64()
+}
+
+// Only skip unobservable holes. Recheck after each getter or callback,
+// which can add elements, shrink the array or change its prototype.
+// Positions are counted from the traversal end for reverse searches.
+priv fn Machine.next_present(mut vm: Machine, source: Value, pos: u64, count: u64, reverse: bool, line: u64) -> u64 fails { Issue } {
+    if source.kind != Kind.Array { return pos }
+    let dense = vm.heap[source.index].items.len()
+    let i = if reverse { count - 1 - pos } else { pos }
+    if i < dense || vm.array_indices || vm.heap[source.index].prototype != std.u64.MAX ||
+        !vm.simple_array_parent() || !vm.prototype(source, line)?.same(builtin("Array.prototype"), true) { return pos }
+    let next = if reverse { count - dense } else { count }
+    if vm.element_rules(source.index) is .Some(rules) {
+        if vm.heap[rules].property("$i").is_some() { return pos }
+        vm.spend_steps(vm.heap[rules].properties.len(), line)?
+        for prop in vm.heap[rules].properties {
+            let .Some(at) = property_index(prop.name) else { continue }
+            if at >= count { continue }
+            let candidate = if reverse { count - 1 - at } else { at }
+            if candidate >= pos && candidate < next { next = candidate }
+        }
+    }
+    next
 }
 
 // Snapshot length before checking the callback, then look up each index
@@ -107,20 +130,30 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
         vm.array_species_target(p, source, if name == "map" { count } else { 0u64 }, line)?
     } else { .None }
     let written = 0u64
+    let sparse_map = source.kind == Kind.Array && count > vm.heap[source.index].items.len()
     let mapped = if name == "map" && target.is_none() {
         if count > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
-        if count > vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
-        vm.data_array(count, line)?
+        if sparse_map { vm.record(Kind.Array, Record { sparse_length: count }, line)? }
+        else {
+            if count > vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
+            vm.data_array(count, line)?
+        }
     } else { Value {} }
     let flat = if name == "flatMap" { target.clone() ?? vm.data_array(0, line)? } else { Value {} }
     let params: Vec<Value> = if reduce { [Value {}, Value {}, Value {}, source.clone()] } else { [Value {}, Value {}, source.clone()] }
-    for step in 0..count {
+    let step = 0u64
+    while step < count {
         vm.tick(line)?
+        if !find && (name != "map" || sparse_map || target.is_some()) {
+            step = vm.next_present(source, step, count, reverse, line)?
+            if step == count { break }
+        }
         let i = if reverse { count - 1 - step } else { step }
+        step += 1
         let key = number(i.to_f64())
         let item = vm.array_visit(p, source, i, find, line)?
         if item.hole() && !find {
-            if name == "map" && target.is_none() { vm.heap[mapped.index].items.push(array_hole()) }
+            if name == "map" && target.is_none() && !sparse_map { vm.heap[mapped.index].items.push(array_hole()) }
             continue
         }
         if reduce {
@@ -141,7 +174,8 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
                 let output = if vm.collection_storage(dest) is .Some(data) && data.kind == Kind.Array { data } else { dest.clone() }
                 vm.define_species_item(p, dest, output, at, value, line)?
                 written += 1
-            } else if name == "map" { vm.heap[mapped.index].items.push(result) }
+            } else if name == "map" && sparse_map { vm.store_element(mapped.index, i, "$i", result, line)? }
+            else if name == "map" { vm.heap[mapped.index].items.push(result) }
             else { rec.items.push(item) }
         } else if name == "flatMap" {
             written = vm.flatten_item(p, flat, target.is_some(), written, result, 1.0, line)?
@@ -301,6 +335,7 @@ fn Machine.new_array(mut vm: Machine, args: Vec<Value>, _: bool, line: u64) -> V
         fail Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
     }
     let count = n.to_u64()
+    if count > DENSE_GAP { return vm.record(Kind.Array, Record { sparse_length: count }, line)? }
     let result = vm.data_array(count, line)?
     for i in 0..count { vm.heap[result.index].items.push(array_hole()) }
     result
@@ -404,7 +439,7 @@ fn Machine.array_api(mut vm: Machine, base: Value, name: str, args: Vec<Value>, 
             if item.kind == Kind.Undefined { return number(i.to_f64()) }
         } else {
             let needle = args[0]
-            if item.kind == needle.kind && item.text.len() == needle.text.len() { vm.spend_steps(item.text.len(), line)? }
+            if item.kind == needle.kind && item.text.len() == needle.text.len() { spend_steps(mut vm.steps, item.text.len(), line)? }
             if item.same(needle, false) { return number(i.to_f64()) }
         }
     }
@@ -591,9 +626,15 @@ fn Machine.index_array_like(mut vm: Machine, p: Program, source: Value, name: st
         } else { start = clamped_offset(offset, count) }
     }
     let needle = args.get_cloned(0) ?? Value {}
-    for pos in start..count {
+    let pos = start
+    while pos < count {
         vm.tick(line)?
+        if !includes || needle.kind != Kind.Undefined {
+            pos = vm.next_present(source, pos, count, backwards, line)?
+            if pos == count { break }
+        }
         let i = if backwards { count - 1 - pos } else { pos }
+        pos += 1
         let item = vm.array_visit(p, source, i, includes, line)?
         if item.hole() { continue }
         vm.spend_steps(item.text.len(), line)?
@@ -603,7 +644,7 @@ fn Machine.index_array_like(mut vm: Machine, p: Program, source: Value, name: st
     if includes { boolean(false) } else { number(-1.0) }
 }
 
-priv fn Machine.to_int_or_inf(mut vm: Machine, p: Program, v: Value, line: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.to_int_or_inf(mut vm: Machine, p: Program, v: Value, line: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if v.kind == Kind.Undefined { return 0.0 }
     let prim = if v.kind == Kind.Date { v.clone() } else { vm.to_primitive_default(p, v, line, "number")? }
     let n = vm.typed_number(prim, line)?
@@ -634,6 +675,7 @@ priv fn Machine.array_visit(mut vm: Machine, p: Program, source: Value, index: u
 priv fn Machine.elem_has(mut vm: Machine, p: Program, source: Value, index: u64, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if source.kind == Kind.Array {
         if index < vm.heap[source.index].items.len() && !vm.heap[source.index].items[index].hole() { return true }
+        if index < vm.heap[source.index].sparse_length && vm.element_rule(source.index, "$index").is_some() { return true }
         if vm.exotic_parent(source, "$index") is .Some(parent) {
             if parent.kind == Kind.Proxy { return vm.proxy_operation(p, "has", parent, "$index", Value {}, source, line)?.truth() }
             return index < vm.typed_length(parent)
@@ -779,8 +821,12 @@ priv fn Machine.flatten_into_array(mut vm: Machine, p: Program, target: Value, c
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
     defer { vm.depth -= step }
-    for i in 0..source_len {
+    let pos = 0u64
+    while pos < source_len {
         vm.tick(line)?
+        let i = vm.next_present(source, pos, source_len, false, line)?
+        if i == source_len { break }
+        pos = i + 1
         if !vm.elem_has(p, source, i, line)? { continue }
         let item = vm.elem_get(p, source, i, line)?.element()
         next = vm.flatten_item(p, target, custom, next, item, depth, line)?
@@ -822,12 +868,13 @@ priv fn Machine.sort_array_like(mut vm: Machine, p: Program, receiver: Value, ar
     receiver.clone()
 }
 
-priv fn Machine.join_array_like(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64, localized: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.join_array_like(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64, localized: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
     defer { vm.depth -= step }
     let len = vm.array_like_length(p, receiver, line)?
+    let locale_args: Vec<Value> = if localized { [offline_arg(args, 0), offline_arg(args, 1)] } else { [] }
     let sep = if localized || args.is_empty() || args[0].kind == Kind.Undefined { "," }
         else if args[0].kind == Kind.String { args[0].text.clone() }
         else if args[0].kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
@@ -841,7 +888,7 @@ priv fn Machine.join_array_like(mut vm: Machine, p: Program, receiver: Value, ar
         let value = if localized {
             let method = vm.read_member(p, elem, "toLocaleString", line)?
             if !method.host_callable() { fail vm.node_error(line, "", "toLocaleString is not callable")? }
-            vm.call(p, method, args, line, false, elem)?
+            vm.call(p, method, locale_args, line, false, elem)?
         } else { elem }
         let part = if value.kind == Kind.String { value.text.clone() }
             else if value.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
@@ -858,7 +905,10 @@ priv fn Machine.array_species_range(mut vm: Machine, p: Program, receiver: Value
     let len = stop - start
     let target = vm.array_species_target(p, receiver, len, line)?
     if target.is_none() && len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
-    let result = if target is .Some(value) { value.clone() } else { vm.data_array(len, line)? }
+    let sparse = receiver.kind == Kind.Array && stop > vm.heap[receiver.index].items.len()
+    let result = if target is .Some(value) { value.clone() }
+        else if sparse { vm.record(Kind.Array, Record { sparse_length: len }, line)? }
+        else { vm.data_array(len, line)? }
     // Bounds and species getters can change the source before copying.
     if target.is_none() && receiver.kind == Kind.Array && !vm.slow_array(receiver) &&
         vm.simple_array_parent() &&
@@ -868,8 +918,12 @@ priv fn Machine.array_species_range(mut vm: Machine, p: Program, receiver: Value
     }
     let storage = vm.collection_storage(receiver)
     let output = if vm.collection_storage(result) is .Some(data) && data.kind == Kind.Array { data } else { result.clone() }
-    for i in start..stop {
+    let pos = start
+    while pos < stop {
         vm.tick(line)?
+        let i = if sparse { vm.next_present(receiver, pos, stop, false, line)? } else { pos }
+        if i == stop { break }
+        pos = i + 1
         // Subclass data elements shadow inherited indices. Holes and
         // instance descriptors must use the original getter receiver.
         let item = if storage is .Some(data) && data.kind == Kind.Array &&
@@ -889,11 +943,13 @@ priv fn Machine.array_species_range(mut vm: Machine, p: Program, receiver: Value
             let inherited = vm.member(vm.object_proto, "$i", line)?
             if inherited.is_getter() { vm.call_accessor(p, inherited, [], line, receiver)? } else { inherited }
         } else {
-            if target.is_none() { vm.heap[result.index].items.push(array_hole()) }
+            if target.is_none() && !sparse { vm.heap[result.index].items.push(array_hole()) }
             continue
         }
         vm.charge(item.text.len(), line)?
-        if target.is_none() {
+        if target.is_none() && sparse {
+            vm.store_element(result.index, i - start, "${i - start}", item, line)?
+        } else if target.is_none() {
             vm.heap[result.index].items.push(item)
         } else if output.typed_array() {
             if i - start >= vm.typed_length(output) { fail vm.node_error(line, "", "Invalid typed array index")? }
@@ -1004,10 +1060,10 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         if add > 0 {
             if receiver.kind == Kind.String { fail vm.node_error(line, "", "Cannot assign to read only property 'length' of string")? }
             if receiver.typed_array() { fail vm.node_error(line, "", "Cannot redefine property: length")? }
-            vm.spend_steps(len + add, line)?
+            vm.spend_steps(add, line)?
             let k = len
             while k > 0 {
-                vm.tick(line)?
+                vm.spend_steps(2, line)?
                 k -= 1
                 if vm.elem_has(p, receiver, k, line)? {
                     let val = vm.elem_get(p, receiver, k, line)?
@@ -1072,9 +1128,8 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         if plain { return vm.array_change(receiver, "reverse", [], line)? }
         let len = vm.array_like_length(p, receiver, line)?
         let middle = len / 2
-        vm.spend_steps(middle, line)?
         for lower in 0..middle {
-            vm.tick(line)?
+            vm.spend_steps(2, line)?
             let upper = len - lower - 1
             let lo_has = vm.elem_has(p, receiver, lower, line)?
             let lo_val = if lo_has { vm.elem_get(p, receiver, lower, line)? } else { Value {} }
@@ -1102,9 +1157,13 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         let end = if args.len() < 3 || args[2].kind == Kind.Undefined { len }
             else { clamped_offset(vm.to_int_or_inf(p, args[2], line)?, len) }
         if start < end {
-            vm.spend_steps(end - start, line)?
+            if receiver.kind == Kind.Array && vm.heap[receiver.index].sparse_length != 0 &&
+                vm.heap[receiver.index].keys.is_empty() && vm.heap[receiver.index].extensible &&
+                !vm.array_indices && vm.simple_array_parent() && end - start > vm.bytes / 64 {
+                fail Issue { line, message: "BloodJS allocation limit exceeded" }
+            }
             for k in start..end {
-                vm.tick(line)?
+                vm.spend_steps(2, line)?
                 vm.elem_set(p, receiver, k, value, line)?
             }
         }
@@ -1169,25 +1228,25 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
             let spread = vm.is_concat_spreadable(p, item, line)?
             let len = if spread { vm.array_like_length(p, item, line)? } else { 1u64 }
             if len > 9007199254740991 - next { fail vm.node_error(line, "", "Maximum array length exceeded")? }
-            vm.spend_steps(len, line)?
-            if target.is_none() { vm.charge(64 * len, line)? }
-            for k in 0..len {
-                vm.tick(line)?
-                if !spread || vm.elem_has(p, item, k, line)? {
-                    let elem = if spread { vm.elem_get(p, item, k, line)?.element() } else { item.clone() }
-                    vm.charge(elem.text.len(), line)?
-                    if target.is_some() {
-                        vm.define_species_item(p, result, output, next, elem, line)?
-                    } else {
-                        vm.heap[result.index].items.push(elem)
-                    }
-                } else if target.is_none() {
-                    vm.heap[result.index].items.push(array_hole())
+            let pos = 0u64
+            while pos < len {
+                vm.spend_steps(2, line)?
+                let k = if spread { vm.next_present(item, pos, len, false, line)? } else { pos }
+                if k == len { break }
+                pos = k + 1
+                if spread && !vm.elem_has(p, item, k, line)? { continue }
+                let elem = if spread { vm.elem_get(p, item, k, line)?.element() } else { item.element() }
+                vm.charge(elem.text.len(), line)?
+                let at = next + k
+                if target.is_some() || at >= 4294967295 {
+                    vm.define_species_item(p, result, output, at, elem, line)?
+                } else {
+                    vm.store_element(result.index, at, "$at", elem, line)?
                 }
-                next += 1
             }
+            next += len
         }
-        if target.is_some() { vm.set_like_length(p, output, next, line)? }
+        vm.set_like_length(p, output, next, line)?
         return result
     }
     if name == "flat" {
@@ -1209,6 +1268,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
     }
     if name == "toReversed" {
         let len = vm.array_like_length(p, receiver, line)?
+        if len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         let out = vm.data_array(len, line)?
         vm.spend_steps(len, line)?
         for k in 0..len {
@@ -1222,6 +1282,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
     if name == "toSorted" {
         let _ = vm.sort_comparator(p, args, line)?
         let len = vm.array_like_length(p, receiver, line)?
+        if len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         let out = vm.data_array(len, line)?
         vm.spend_steps(len, line)?
         for k in 0..len {
@@ -1240,6 +1301,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         let insert = if args.len() > 2 { args.len() - 2 } else { 0u64 }
         if insert > 9007199254740991 - (len - remove) { fail vm.node_error(line, "", "Maximum array length exceeded")? }
         let new_len = len - remove + insert
+        if new_len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         let out = vm.data_array(new_len, line)?
         vm.spend_steps(new_len, line)?
         for k in 0..start {
@@ -1270,6 +1332,7 @@ fn Machine.array_proto_call(mut vm: Machine, p: Program, receiver: Value, name: 
         }
         let target_idx = actual.to_u64()
         let replacement = if args.len() < 2 { Value {} } else { args[1].clone() }
+        if len > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         let out = vm.data_array(len, line)?
         vm.spend_steps(len, line)?
         for k in 0..len {
@@ -1393,7 +1456,7 @@ priv fn Machine.define_species_item(mut vm: Machine, p: Program, result: Value, 
 }
 
 priv fn Machine.default_array_species(vm: Machine, receiver: Value) -> bool {
-    receiver.kind == Kind.Array && vm.heap[receiver.index].property("constructor").is_none() &&
+    receiver.kind == Kind.Array && receiver.realm == vm.realm && vm.heap[receiver.index].property("constructor").is_none() &&
         vm.heap[receiver.index].prototype == std.u64.MAX && vm.builtin_record("Array.prototype").is_none() &&
         vm.builtin_record("Array").is_none()
 }
@@ -1404,7 +1467,9 @@ priv fn Machine.array_species_target(mut vm: Machine, p: Program, receiver: Valu
     if vm.default_array_species(receiver) { return .None }
     if !vm.is_array_value(receiver, line)? { return .None }
     let ctor = vm.read_member(p, receiver, "constructor", line)?
-    if ctor.kind == Kind.Undefined { return .None }
+    // ArraySpeciesCreate ignores a different realm's intrinsic Array before
+    // consulting @@species, even if the constructor has a custom getter.
+    if ctor.kind == Kind.Undefined || (ctor.kind == Kind.Builtin && ctor.text == "Array" && ctor.realm != vm.realm) { return .None }
     if !ctor.object_like() {
         fail vm.node_error(line, "", "Array species constructor must be an object or undefined")?
     }

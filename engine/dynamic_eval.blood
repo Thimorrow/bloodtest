@@ -284,7 +284,7 @@ fn Machine.parameters_in_program(mut vm: Machine, prog: u64, ctor: Value, receiv
 fn Machine.generator_in_program(mut vm: Machine, prog: u64, iterator: Value, name: str, value: Value, line: u64) -> GeneratorResult needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let (program, previous) = vm.enter_program(prog, line)?
     defer vm.exit_program(prog, previous, move program)
-    vm.sync_generator_request(program, iterator, name, value, line)?
+    vm.raw_generator_request(program, iterator, name, value, line)?
 }
 
 @inline(never)
@@ -356,7 +356,7 @@ priv fn parser_gap(e: Issue) -> bool {
 
 priv fn Machine.syntax_error(mut vm: Machine, message: str, line: u64) -> Issue {
     vm.identity += 1
-    let error = Value { kind: Kind.Error, index: vm.identity, error_type: ErrorKind.Syntax, text: message.clone() }
+    let error = Value { kind: Kind.Error, realm: vm.realm, index: vm.identity, error_type: ErrorKind.Syntax, text: message.clone() }
     vm.trace_error(error, line)
     Issue { line, message: "SyntaxError: $message", thrown: true, value: .Some(error) }
 }
@@ -564,6 +564,9 @@ fn Machine.strict_file(mut vm: Machine, p: Program, node: u64, prog: u64) -> boo
 
 priv fn Machine.strict_caller(mut vm: Machine, p: Program, id: u64, scope: u64) -> bool needs { std.sys.Fs } fails { Issue } {
     if vm.scopes[scope].strict || p.nodes[id].text == "strict" { return true }
+    // A vm.Script is a Script even when its filename looks like a
+    // module. The parsed strict directives and caller scope decide here.
+    if vm.node_vm.active { return false }
     let prog = vm.scopes[scope].prog
     if prog != 0 && vm.dynamic.programs[prog - 1].script { return false }
     vm.strict_file(p, id, prog)?
@@ -594,7 +597,12 @@ priv fn Machine.variable_scope(vm: Machine, p: Program, scope: u64) -> VariableS
             let frame = vm.frames[top - 1]
             if vm.scopes[at].prog != vm.dyn_active { return VariableScope { scope: at } }
             if frame.kind == FrameKind.Initializer { return VariableScope { scope: at } }
-            if frame.kind == FrameKind.Module { return VariableScope { scope: at, node: frame.node } }
+            if frame.kind == FrameKind.Module {
+                // Script lexical bindings sit above its global object. A
+                // sloppy eval must check them before installing global vars.
+                if vm.node_vm.active { return VariableScope { scope: vm.active_context_root() } }
+                return VariableScope { scope: at, node: frame.node }
+            }
             let children = p.nodes[frame.node].children
             let body = children[children.len() - 1]
             // Non-simple parameters give the body a scope of its own.
@@ -682,12 +690,12 @@ priv fn Machine.hoist_binding(mut vm: Machine, p: Program, scope: u64, name: str
         if value is .Some(function) {
             if vm.locals[i].slot.mapped { return vm.store(scope, name, function, line)? }
             if i < vm.prior_locals { vm.escaped = true }
-            vm.locals[i].slot = Slot { value: function.clone(), writable: true }
+            vm.locals[i].slot.value = function.clone()
         }
         return
     }
     if scope < vm.prior_scopes { vm.escaped = true }
-    vm.append_local(scope, name, Slot { value: value.clone() ?? Value {}, writable: true })?
+    vm.append_local(scope, name, Slot { value: value.clone() ?? Value {}, writable: true, deletable: true })?
     // The slot lies above those of every open block. Pin all of them, or
     // leaving a block would cut it off again.
     vm.captured = vm.scopes.len()
@@ -698,7 +706,7 @@ fn Machine.define_global(mut vm: Machine, name: str, value: Value, line: u64) fa
     vm.define_data(vm.global_object(), name, value, line)?
 }
 
-fn Machine.global_object(vm: Machine) -> Value { Value { kind: Kind.Object, index: vm.global_root, text: "globalThis" } }
+fn Machine.global_object(vm: Machine) -> Value { Value { kind: Kind.Object, index: vm.global_root, text: "globalThis", realm: vm.realm } }
 
 // Sloppy dynamic code can create a global by assigning to it. Files declare
 // theirs up front in Machine.implicit_globals.
@@ -716,11 +724,15 @@ priv fn Machine.active_context_root(vm: Machine) -> u64 {
     if root < vm.scopes.len() { root } else { 0 }
 }
 
-// Its functions also see the global object in place of a missing receiver.
-fn Machine.dynamic_receiver(vm: Machine, scope: u64, receiver: Value) -> Value {
-    if receiver.nullish() && vm.sloppy_dynamic(scope) {
-        if vm.node_vm.active { return vm.vm_this(scope, receiver) }
-        return vm.global_object()
+// OrdinaryCallBindThis runs once per invocation, before parameter defaults.
+// Bound functions retain the raw receiver until their target is entered.
+fn Machine.call_receiver(mut vm: Machine, p: Program, scope: u64, receiver: Value, line: u64, sloppy_function: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.scopes[scope].strict { return receiver.clone() }
+    if receiver.nullish() && vm.node_vm.active { return vm.vm_this(scope, receiver) }
+    if !vm.scopes[scope].sloppy_script && !vm.sloppy_dynamic(scope) && !(sloppy_function && vm.node_vm.active) { return receiver.clone() }
+    if receiver.nullish() { return vm.global_object() }
+    if receiver.kind is .Boolean | .String | .Number | .Symbol | .BigInt {
+        return vm.object_construct(p, [receiver.clone()], line)?
     }
     receiver.clone()
 }
@@ -736,8 +748,12 @@ priv fn Machine.declare_eval(mut vm: Machine, program: Program, body: u64, scope
     }
 }
 
+fn Machine.shadow_eval(mut vm: Machine, p: Program, text: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.eval_source(p, text, .None, false, line, true)?
+}
+
 // Without a calling scope this is an indirect eval in the global scope.
-priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Option<u64>, strict: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Option<u64>, strict: bool, line: u64, shadow: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     // The parser, the program switch and the statement loop all add to the
     // native stack of the expression that called eval.
     let step = if vm.large { 2u64 } else { 6u64 }
@@ -745,17 +761,23 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
     vm.depth += step
     defer { vm.depth -= step }
     let ctx_root = vm.active_context_root()
-    let outer = caller ?? if ctx_root == 0 { vm.dynamic.script_scope } else { ctx_root }
+    let root = if ctx_root == 0 { vm.node_vm.main } else { ctx_root }
+    let indirect = caller.is_none() && vm.node_vm.active && root != std.u64.MAX
+    let outer = caller ?? if indirect { vm.hidden_local(root, "*head*").scope }
+        else if ctx_root == 0 { vm.dynamic.script_scope } else { ctx_root }
     let context = if caller.is_some() { vm.eval_context(outer, line)? } else { EvalContext {} }
     let reserved = vm.reserve_source(text.len(), line)?
     let unit = try { eval_unit(text, move context, strict, vm.large)? } catch {
         e => {
             if vm.bytes != 0 { vm.bytes += reserved }
-            fail vm.source_error(e, line)
+            let issue = vm.source_error(e, line)
+            if shadow && issue.thrown { issue.syntax = true }
+            fail issue
         },
     }
     unit.cost = vm.settle_source(reserved, text.len(), unit.program.nodes.len(), line)?
-    let vars = if unit.strict { VariableScope {} } else if caller.is_some() { vm.variable_scope(p, outer) } else { VariableScope { scope: outer } }
+    let vars = if unit.strict { VariableScope {} } else if caller.is_some() { vm.variable_scope(p, outer) }
+        else { VariableScope { scope: if indirect { ctx_root } else { outer } } }
     if !unit.strict {
         let blocked = Set.new<str>()
         for id in unit.program.nodes[unit.body].children {
@@ -764,11 +786,16 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
             if !n.annex { fail vm.syntax_error("Identifier '${n.text}' has already been declared", line) }
             let _ = blocked.insert(n.text.clone())
         }
-        // Validate every global function before creating any bindings.
+        // Validate global declarations before creating any bindings.
         if vars.scope == 0 || vars.scope == vm.dynamic.script_scope {
             for id in unit.program.nodes[unit.body].children {
                 let n = unit.program.nodes[id]
-                if !(n.op is "fn" | "generator_decl") { continue }
+                if !(n.op is "var" | "fn" | "generator_decl") { continue }
+                if !vm.heap[vm.global_root].extensible && vm.global_owner(n.text).is_none() && vm.local_slot(0, n.text) == std.u64.MAX {
+                    if n.annex { let _ = blocked.insert(n.text.clone()); continue }
+                    fail vm.node_error(line, "", "Cannot declare global '${n.text}' on a non-extensible object")?
+                }
+                if n.op == "var" { continue }
                 if vm.heap[vm.global_root].property(n.text) is .Some(at) {
                     let prop = vm.heap[vm.global_root].properties[at]
                     if prop.configurable || (!prop.accessor && prop.writable && prop.enumerable) { continue }
@@ -778,7 +805,7 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
         }
         if !blocked.is_empty() { suppress_eval_annex(mut unit.program.nodes, unit.body, blocked) }
     }
-    let vm_context = (caller.is_some() && vm.node_vm.active) || ctx_root != 0
+    let vm_context = (caller.is_some() && vm.node_vm.active) || ctx_root != 0 || !vm.realms.is_empty()
     let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, unit.cost, line, vm_context)?
     let scope = vm.enter(outer, line)?
     defer vm.finish_eval(prog, scope)
@@ -914,9 +941,10 @@ fn Machine.dynamic_function(mut vm: Machine, p: Program, kind: str, args: Vec<Va
     }
     let cost = vm.settle_source(reserved, size, unit.program.nodes.len(), line)?
     let ctx_root = vm.active_context_root()
-    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, cost, line, ctx_root != 0)?
+    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, cost, line, ctx_root != 0 || !vm.realms.is_empty())?
     // Closures over the global scope (or active vm context), never over caller locals.
-    let scope = vm.enter(ctx_root, line)?
+    let outer = if ctx_root == 0 { vm.dynamic.script_scope } else { ctx_root }
+    let scope = vm.enter(outer, line)?
     vm.scopes[scope].prog = prog
     vm.function_value(unit.node, scope)
 }

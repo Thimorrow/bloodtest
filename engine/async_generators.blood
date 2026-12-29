@@ -59,8 +59,18 @@ fn Machine.drive_generator(mut vm: Machine, p: Program, index: u64, move task: A
             if request.text == "return" {
                 // Await before injecting the completion. Rejection can be
                 // caught by a try enclosing the suspended yield.
-                task.push("return", 0, 0)
-                task.waiting = .Some(vm.resolve_input(p, task.value, line)?)
+                try {
+                    let input = vm.resolve_input(p, task.value, line)?
+                    task.push("return", 0, 0)
+                    task.waiting = .Some(input)
+                } catch {
+                    // PromiseResolve can throw before there is a job to resume us.
+                    Issue { thrown: true, value, message, .. } => {
+                        task.signal = "throw"
+                        task.value = value ?? string(message)
+                    },
+                    _ => ?,
+                }
             }
         }
         if task.waiting.is_none() { vm.async_drive(p, mut task, line)? }
@@ -72,7 +82,7 @@ fn Machine.drive_generator(mut vm: Machine, p: Program, index: u64, move task: A
         } else {
             if task.signal.is_empty() { task.value = Value {} }
             let result = vm.generator_result(GeneratorResult { done: task.signal != "yield", value: task.value.clone() }, line)?
-            vm.bun_settle(p, request.index, result, false, line)?
+            vm.settle_js(p, request.index, result, false, line)?
         }
         if at + 2 == vm.heap[index].items.len() {
             vm.heap[index].items.truncate(1)
@@ -99,7 +109,6 @@ fn Machine.open_async_source(mut vm: Machine, p: Program, source: Value, line: u
         return .Some(vm.fs_dir_async_iterator(source, line)?)
     }
     if source.kind is .Readable | .ReadableIterator { return .Some(vm.readable_iterator(source, true, line)?) }
-    if source.async_generator() { return .Some(source.clone()) }
     if source.kind is .Object | .Class | .Proxy | .Function | .Array | .Map | .Set | .Iterator | .Error | .BunPromise | .Namespace {
         let method = vm.read_member(p, source, async_iterator_key(line)?, line)?
         if !method.nullish() {
@@ -108,7 +117,7 @@ fn Machine.open_async_source(mut vm: Machine, p: Program, source: Value, line: u
             if !iterator.object_like() {
                 fail vm.node_error(line, "", "Result of the Symbol.asyncIterator method is not an object")?
             }
-            if iterator.async_generator() || iterator.kind == Kind.ReadableIterator || iterator.text == "node.fs.DirIterator" {
+            if iterator.kind == Kind.ReadableIterator || iterator.text == "node.fs.DirIterator" {
                 return .Some(iterator)
             }
             let next_method = vm.read_member(p, iterator, "next", line)?
@@ -146,33 +155,52 @@ fn Machine.async_iterator_request(mut vm: Machine, p: Program, source: Value, mu
         let result = vm.call(p, method, call_args, line, false, iter)?
         return vm.resolve_input(p, result, line)?
     }
-    if source.async_generator() { return vm.generator_request(p, source, name, [value.clone()], line)? }
     if source.kind == Kind.ReadableIterator {
         if name == "next" { return vm.readable_method(p, source, "readable.next", [], line)? }
         if name == "return" { return vm.readable_method(p, source, "readable.return", [value.clone()], line)? }
     }
-    let result = if source.closable_iterator() {
-        try {
-            if source.protocol_iterator() {
-                let call_args: Vec<Value> = if has_arg { [value.clone()] } else { [] }
-                vm.protocol_request(p, source, name, call_args, line)?
-            } else { vm.sync_generator_request(p, source, name, value, line)? }
-        } catch {
-            Issue { thrown: true, value: reason, message, .. } => return vm.bun_promise(reason ?? string(message), true, line)?,
-            _ => ?,
-        }
+    // The adapter returns a promise even when stepping throws. Await
+    // performs a separate, observable PromiseResolve on that promise.
+    let request = try { vm.async_from_sync(p, source, mut cursor, name, value, line, has_arg)? } catch {
+        Issue { thrown: true, value: reason, message, .. } => vm.bun_promise(reason ?? string(message), true, line)?,
+        _ => ?,
+    }
+    vm.resolve_input(p, request, line)?
+}
+
+priv fn Machine.async_from_sync(mut vm: Machine, p: Program, source: Value, mut cursor: u64, name: str, value: Value, line: u64, has_arg: bool) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let result = if source.protocol_iterator() {
+        let call_args: Vec<Value> = if has_arg { [value.clone()] } else { [] }
+        vm.protocol_request(p, source, name, call_args, line)?
+    } else if source.closable_iterator() {
+        vm.sync_generator_request(p, source, name, value, line)?
     } else if name == "throw" {
         let error = vm.node_error(line, "", "The iterator does not provide a 'throw' method.")?
         return vm.bun_promise(error.value ?? string(error.message), true, line)?
     } else if name == "return" {
-        let closed = vm.generator_result(GeneratorResult { value: value.clone() }, line)?
-        return vm.bun_promise(closed, false, line)?
+        GeneratorResult { value: value.clone(), missing_return: true }
     } else if vm.live_item(p, source, mut cursor, line)? is .Some(item) {
         GeneratorResult { value: item.clone(), done: false }
     } else { GeneratorResult {} }
-    let input = vm.resolve_input(p, result.value, line)?
+    // With no return method the adapter resolves the completed result
+    // directly, without an extra reaction for its value.
+    if result.missing_return {
+        let closed = vm.generator_result(move result, line)?
+        let output = vm.bun_pending(line)?
+        vm.settle_js(p, output.index, closed, false, line)?
+        return output
+    }
+    // Only next and throw close an unfinished iterator on value rejection.
+    // A failing return must never invoke return a second time.
+    let close = name != "return" && source.closable_iterator() && !result.done
+    let input = try { vm.resolve_input(p, result.value, line)? } catch {
+        e => {
+            if e.thrown && close { vm.close_after_throw(p, source, line)? }
+            fail e
+        },
+    }
     let output = vm.bun_pending(line)?
-    if source.closable_iterator() && !result.done {
+    if close {
         vm.charge(72, line)?
         vm.heap[output.index].keys.push(source.clone())
     }
@@ -190,7 +218,7 @@ fn Machine.iterator_reaction(mut vm: Machine, p: Program, job: Value, line: u64)
         return vm.bun_settle(p, job.index, value, true, line)?
     }
     let result = vm.generator_result(GeneratorResult { value, done: job.number != 0.0 }, line)?
-    vm.bun_settle(p, job.index, result, false, line)?
+    vm.settle_js(p, job.index, result, false, line)?
 }
 
 fn Machine.delegate_step(mut vm: Machine, p: Program, mut task: AsyncTask, step: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {

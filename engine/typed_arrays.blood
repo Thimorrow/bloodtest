@@ -132,7 +132,8 @@ fn read_bits(data: [u8], kind: Kind, at: u64) -> u64 {
 fn Machine.typed_value(vm: Machine, value: Value, index: u64) -> Value {
     let v = vm.views[value.index]
     if index >= vm.typed_length(value) { return Value {} }
-    let bits = read_bits(vm.buffers[v.buffer].view_of(), value.kind, v.start + index * value.kind.element_width())
+    let offset = v.start + index * value.kind.element_width()
+    let bits = vm.store_bits(v.buffer, value.kind, offset)
     element_value(value.kind, bits)
 }
 
@@ -147,7 +148,29 @@ fn Machine.put_bits(mut vm: Machine, value: Value, index: u64, bits: u64) {
     let width = value.kind.element_width()
     if index >= v.size / width || vm.immutable_buffer(v.buffer) { return }
     let start = v.start + width * index
-    for i in 0..width { vm.buffers[v.buffer][start + i] = ((bits >> (8 * i)) & 255).to_u8() }
+    vm.write_store(v.buffer, start, width, bits)
+}
+
+fn Machine.store_bits(vm: Machine, buffer: u64, kind: Kind, offset: u64) -> u64 {
+    if vm.agents is .Some(host) && vm.agent_blocks.lookup(buffer) is .Some(block) {
+        return host.group.with { g => read_bits(g.blocks[block].view_of(), kind, offset) }
+    }
+    read_bits(vm.buffers[buffer].view_of(), kind, offset)
+}
+
+fn Machine.store_slice(vm: Machine, buffer: u64, start: u64, end: u64) -> Vec<u8> {
+    if vm.agents is .Some(host) && vm.agent_blocks.lookup(buffer) is .Some(block) {
+        return host.group.with { g => g.blocks[block].slice(start, end) }
+    }
+    vm.buffers[buffer].slice(start, end)
+}
+
+fn Machine.write_store(mut vm: Machine, buffer: u64, start: u64, width: u64, bits: u64) {
+    if vm.agents is .Some(host) && vm.agent_blocks.lookup(buffer) is .Some(block) {
+        host.group.with { mut g => g.put(block, start, width, bits) }
+        return
+    }
+    for i in 0..width { vm.buffers[buffer][start + i] = ((bits >> (8 * i)) & 255).to_u8() }
 }
 
 fn Machine.typed_write(mut vm: Machine, value: Value, index: u64, n: f64) {
@@ -160,7 +183,7 @@ fn Machine.write_element(mut vm: Machine, p: Program, target: Value, i: u64, ite
 }
 
 // Computed updates must resolve the receiver and index just once. The
-// ordinary reference writer converts an indexed value to a Number.
+// reference writer checks immutability before converting the element.
 fn Machine.update_index_or_ref(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let place = p.nodes[n.children[0]]
     if place.super_property(p) { return vm.update_ref(p, n, scope)? }
@@ -168,15 +191,13 @@ fn Machine.update_index_or_ref(mut vm: Machine, p: Program, n: Node, scope: u64)
     let base = vm.eval_node(p, place.children[0], scope)?
     let key = vm.eval_node(p, place.children[1], scope)?
     if vm.update_element(p, n, base, key) is .Some(value) { return value }
-    let target = Reference { name: vm.to_property_key(p, key, place.line)?, receiver: .Some(base) }
+    let target = Reference { name: vm.assignment_key(p, base, key, place.line)?, receiver: .Some(base) }
     let old = vm.deref(p, target, scope, n.line)?
     old = vm.update_operand(p, old, n.line)?
     let next = if old.kind == Kind.BigInt { vm.bigint_unary(n.text, old, n.line)? } else {
         number(if n.text == "++" { old.number + 1.0 } else { old.number - 1.0 })
     }
-    if target.receiver is .Some(base) && base.kind.big_elements() && typed_index(target.name) is .Some(i) {
-        vm.write_element(p, base, i, next, n.line)?
-    } else { vm.assign_ref(p, target, next, scope, n.line)? }
+    vm.assign_ref(p, target, next, scope, n.line)?
     if n.op == "postfix_update" { old } else { next }
 }
 
@@ -197,8 +218,8 @@ priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset
         let reverse = src.buffer == dst.buffer && start > src.start
         for i in 0..src.size {
             let j = if reverse { src.size - 1 - i } else { i }
-            let b = vm.buffers[src.buffer][src.start + j]
-            vm.buffers[dst.buffer][start + j] = b
+            let b = vm.store_bits(src.buffer, Kind.Bytes, src.start + j)
+            vm.write_store(dst.buffer, start + j, 1, b)
         }
         return
     }
@@ -210,7 +231,7 @@ priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset
         // direction. Snapshot just the source range when it overlaps.
         if src.buffer == dst.buffer && start < src.start + src.size && src.start < end {
             vm.charge(src.size, line)?
-            let bytes = vm.buffers[src.buffer].slice(src.start, src.start + src.size)
+            let bytes = vm.store_slice(src.buffer, src.start, src.start + src.size)
             for i in 0..count {
                 let n = element_value(source.kind, read_bits(bytes.view_of(), source.kind, i * source.kind.element_width())).number
                 vm.typed_write(target, offset + i, n)
@@ -242,9 +263,7 @@ priv fn Machine.copy_elements(mut vm: Machine, p: Program, target: Value, offset
     }
     for i in 0..count {
         // An earlier valueOf can delete or replace later elements.
-        let value = if source.kind == Kind.Array {
-            if i < vm.heap[source.index].items.len() { vm.heap[source.index].items[i].element() } else { Value {} }
-        } else { vm.read_member(p, source, "$i", line)? }
+        let value = vm.elem_get(p, source, i, line)?.element()
         vm.write_element(p, target, offset + i, value, line)?
     }
 }
@@ -393,7 +412,7 @@ priv fn Machine.typed_sort(mut vm: Machine, p: Program, base: Value, args: Vec<V
     let width = base.kind.element_width()
     let snapshot = Vec.with_capacity<u64>(count)
     for i in 0..count {
-        snapshot.push(read_bits(vm.buffers[v.buffer].view_of(), base.kind, v.start + i * width))
+        snapshot.push(vm.store_bits(v.buffer, base.kind, v.start + i * width))
     }
     let order = Vec.with_capacity<u64>(count)
     for i in 0..count { order.push(i) }
@@ -464,7 +483,7 @@ priv fn Machine.typed_iteration(mut vm: Machine, p: Program, base: Value, name: 
         let key = number(i.to_f64())
         let view = vm.views[base.index]
         let present = i < vm.typed_length(base)
-        let bits = if present { read_bits(vm.buffers[view.buffer].view_of(), base.kind, view.start + i * base.kind.element_width()) }
+        let bits = if present { vm.store_bits(view.buffer, base.kind, view.start + i * base.kind.element_width()) }
             else { number_bits(base.kind, std.f64.NAN) }
         let item = if present { element_value(base.kind, bits) } else { Value {} }
         if reduce {
@@ -513,7 +532,7 @@ priv fn Machine.typed_copy(mut vm: Machine, base: Value, line: u64) -> Value fai
     let v = vm.views[base.index]
     vm.spend_steps(v.size, line)?
     vm.charge(v.size + 32, line)?
-    let bytes = vm.buffers[v.buffer].slice(v.start, v.start + v.size)
+    let bytes = vm.store_slice(v.buffer, v.start, v.start + v.size)
     let buffer = vm.buffers.len()
     vm.buffers.push(move bytes)
     vm.byte_view(base.kind, ByteView { buffer, start: 0, size: v.size }, line)?
@@ -580,11 +599,10 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
             let j = count - 1 - i
             let left = v.start + i * width
             let right = v.start + j * width
-            for k in 0..width {
-                let tmp = vm.buffers[v.buffer][left + k]
-                vm.buffers[v.buffer][left + k] = vm.buffers[v.buffer][right + k]
-                vm.buffers[v.buffer][right + k] = tmp
-            }
+            let tmp = vm.store_bits(v.buffer, base.kind, left)
+            let other = vm.store_bits(v.buffer, base.kind, right)
+            vm.write_store(v.buffer, left, width, other)
+            vm.write_store(v.buffer, right, width, tmp)
         }
         return base.clone()
     }
@@ -610,7 +628,7 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
             if i == at.to_u64() { vm.put_bits(out, i, bits) }
             else if i >= current { vm.write_element(p, out, i, Value {}, line)? }
             else {
-                let raw = read_bits(vm.buffers[view.buffer].view_of(), base.kind, view.start + i * base.kind.element_width())
+                let raw = vm.store_bits(view.buffer, base.kind, view.start + i * base.kind.element_width())
                 vm.put_bits(out, i, raw)
             }
         }
@@ -633,7 +651,8 @@ fn Machine.typed_method(mut vm: Machine, p: Program, base: Value, name: str, arg
         // Copy away from an overlap so no byte is read after it was written.
         for step in 0..size {
             let i = if from < to { size - 1 - step } else { step }
-            vm.buffers[v.buffer][v.start + to * width + i] = vm.buffers[v.buffer][v.start + from * width + i]
+            let b = vm.store_bits(v.buffer, Kind.Bytes, v.start + from * width + i)
+            vm.write_store(v.buffer, v.start + to * width + i, 1, b)
         }
         return base.clone()
     }

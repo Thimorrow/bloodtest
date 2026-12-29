@@ -1,5 +1,25 @@
 namespace bloodjs
 
+// Maximum contiguous gap to materialize when growing an array.
+const DENSE_GAP: u64 = 4096
+
+fn Record.array_length(r: Record) -> u64 {
+    if r.sparse_length != 0 { r.sparse_length } else { r.items.len() }
+}
+
+// The rule record also owns full descriptors beyond the dense prefix.
+// Use the same numeric ordering as ordinary objects, ignoring dense rules.
+fn Machine.sparse_indices(mut vm: Machine, index: u64, line: u64) -> Vec<u64> fails { Issue } {
+    if vm.heap[index].sparse_length == 0 { return [] }
+    let .Some(rules) = vm.element_rules(index) else { return [] }
+    let indices: Vec<u64> = []
+    for entry in vm.indexed_properties(rules, line)? {
+        let i = entry >> 32
+        if i >= vm.heap[index].items.len() { indices.push(i) }
+    }
+    indices
+}
+
 // Array elements are writable, enumerable and configurable unless
 // Object.defineProperty says otherwise. Keep those exceptions in a record
 // named by index, so ordinary arrays stay a dense list of values. The item
@@ -16,7 +36,7 @@ fn Machine.element_rules(vm: Machine, index: u64) -> Option<u64> {
 // These arrays need a property lookup for each element. Index properties on
 // Array.prototype show through the holes of every array.
 fn Machine.slow_array(vm: Machine, value: Value) -> bool {
-    value.kind == Kind.Array && (vm.array_indices || !vm.heap[value.index].keys.is_empty() || !vm.simple_array_parent())
+    value.kind == Kind.Array && (vm.heap[value.index].sparse_length != 0 || vm.array_indices || !vm.heap[value.index].keys.is_empty() || !vm.simple_array_parent())
 }
 
 fn Machine.set_element_rules(mut vm: Machine, index: u64, rules: Option<u64>) {
@@ -43,10 +63,11 @@ fn Machine.array_property(vm: Machine, base: Value, key: str) -> Option<Property
     let fixed = vm.heap[index].frozen || base.text == "template"
     if key == "length" {
         let writable = !fixed && vm.length_writable(index)
-        return .Some(Property { name: "length", value: number(vm.heap[index].items.len().to_f64()), writable, enumerable: false, configurable: false })
+        return .Some(Property { name: "length", value: number(vm.heap[index].array_length().to_f64()), writable, enumerable: false, configurable: false })
     }
     if property_index(key) is .Some(i) {
-        if i >= vm.heap[index].items.len() || vm.heap[index].items[i].hole() { return .None }
+        if i >= vm.heap[index].items.len() { return vm.element_rule(index, key) }
+        if vm.heap[index].items[i].hole() { return .None }
         if vm.element_rule(index, key) is .Some(rule) {
             let prop = rule.clone()
             if !prop.accessor { prop.value = vm.heap[index].items[i].clone() }
@@ -79,6 +100,7 @@ fn Machine.inherited_index(vm: Machine, base: Value, key: str, line: u64) -> Opt
 
 fn Machine.array_has_index(vm: Machine, base: Value, i: u64, line: u64) -> bool fails { Issue } {
     if i < vm.heap[base.index].items.len() && !vm.heap[base.index].items[i].hole() { return true }
+    if i < vm.heap[base.index].sparse_length && vm.element_rule(base.index, "$i").is_some() { return true }
     vm.inherited_index(base, "$i", line)?.is_some()
 }
 
@@ -158,6 +180,12 @@ fn Machine.array_size(mut vm: Machine, p: Program, value: Value, line: u64) -> u
 priv fn Machine.grow_array(mut vm: Machine, index: u64, size: u64, line: u64) fails { Issue } {
     let old = vm.heap[index].items.len()
     if size <= old { return }
+    // Bound the gap materialized by any one growth. Never expand a
+    // dense prefix across existing sparse properties.
+    if vm.heap[index].sparse_length != 0 || size - old > DENSE_GAP {
+        vm.heap[index].sparse_length = std.num.max(size, vm.heap[index].sparse_length)
+        return
+    }
     if size - old > vm.bytes / 64 {
         vm.bytes = 0
         fail Issue { line, message: "BloodJS allocation limit exceeded" }
@@ -167,11 +195,50 @@ priv fn Machine.grow_array(mut vm: Machine, index: u64, size: u64, line: u64) fa
     for i in old..size { vm.heap[index].items.push(array_hole()) }
 }
 
+// Caller has checked extensibility, writability and inherited setters.
+fn Machine.store_element(mut vm: Machine, index: u64, i: u64, key: str, value: Value, line: u64) fails { Issue } {
+    // Sequential writes (including fill) can grow the prefix without
+    // crossing a descriptor or materializing any intervening holes.
+    if i == vm.heap[index].items.len() && vm.element_rule(index, key).is_none() {
+        vm.charge(64, line)?
+        vm.heap[index].items.push(value.clone())
+        if i + 1 >= vm.heap[index].sparse_length { vm.heap[index].sparse_length = 0 }
+        return
+    }
+    vm.grow_array(index, i + 1, line)?
+    if i < vm.heap[index].items.len() {
+        vm.heap[index].items[i] = value.clone()
+        return
+    }
+    let rules = if vm.element_rules(index) is .Some(at) { at } else {
+        let record = vm.record(Kind.Object, Record {}, line)?
+        vm.set_element_rules(index, .Some(record.index))
+        record.index
+    }
+    if vm.heap[rules].property(key).is_none() { vm.charge(96 + key.len(), line)? }
+    vm.heap[rules].set_field(key, value.clone())
+}
+
 // Elements are removed from the end. The first one that cannot be deleted
 // stops the operation and stays the last element.
 fn Machine.resize_array(mut vm: Machine, index: u64, size: u64, line: u64) -> bool fails { Issue } {
     let old = vm.heap[index].items.len()
-    if size >= old { vm.grow_array(index, size, line)?; return true }
+    if size >= vm.heap[index].array_length() { vm.grow_array(index, size, line)?; return true }
+    if vm.heap[index].sparse_length != 0 {
+        if vm.element_rules(index) is .Some(record) {
+            let tail = vm.sparse_indices(index, line)?
+            tail.reverse()
+            for i in tail {
+                if i < size { break }
+                if !vm.delete_own(record, "$i", line)? {
+                    vm.heap[index].sparse_length = i + 1
+                    return false
+                }
+            }
+        }
+        vm.heap[index].sparse_length = if size > old { size } else { 0 }
+        if size >= old { return true }
+    }
     let rules = vm.element_rules(index)
     let fixed = vm.heap[index].sealed || vm.heap[index].frozen
     if fixed || rules.is_some() {
@@ -193,7 +260,11 @@ fn Machine.resize_array(mut vm: Machine, index: u64, size: u64, line: u64) -> bo
 
 fn Machine.delete_element(mut vm: Machine, base: Value, i: u64, line: u64) -> bool fails { Issue } {
     let index = base.index
-    if i >= vm.heap[index].items.len() || vm.heap[index].items[i].hole() { return true }
+    if i >= vm.heap[index].items.len() {
+        if vm.element_rules(index) is .Some(record) { return vm.delete_own(record, "$i", line)? }
+        return true
+    }
+    if vm.heap[index].items[i].hole() { return true }
     if vm.heap[index].sealed || vm.heap[index].frozen || base.text == "template" { return false }
     if vm.element_rules(index) is .Some(rules) && !vm.delete_own(rules, "$i", line)? { return false }
     vm.heap[index].items[i] = array_hole()
@@ -208,7 +279,7 @@ fn Machine.define_array_property(mut vm: Machine, p: Program, base: Value, key: 
     let .Some(i) = property_index(key) else { return vm.try_define_property(index, key, desc, line)? }
     let current = vm.array_property(base, key)
     if current.is_none() && (!vm.heap[index].extensible || base.text == "template" ||
-        (i >= vm.heap[index].items.len() && !vm.length_writable(index))) { return false }
+        (i >= vm.heap[index].array_length() && !vm.length_writable(index))) { return false }
     let known = vm.element_rules(index)
     let rules = if known is .Some(at) { at } else { vm.record(Kind.Object, Record {}, line)?.index }
     let seeded = false
@@ -228,6 +299,10 @@ fn Machine.define_array_property(mut vm: Machine, p: Program, base: Value, key: 
     }
     vm.grow_array(index, i + 1, line)?
     if index < vm.prior_heap { vm.escaped = true }
+    if i >= vm.heap[index].items.len() {
+        if known.is_none() { vm.set_element_rules(index, .Some(rules)) }
+        return true
+    }
     let .Some(slot) = vm.heap[rules].property(key) else { fail Issue { line, message: "Missing array element rule" } }
     let prop = vm.heap[rules].properties[slot].clone()
     vm.heap[index].items[i] = prop.read_value().element()
@@ -263,9 +338,9 @@ priv fn Machine.define_array_length(mut vm: Machine, p: Program, base: Value, de
         }
     }
     // Converting the value can change the array.
-    let size = wanted ?? vm.heap[index].items.len()
+    let size = wanted ?? vm.heap[index].array_length()
     if base.text == "template" || !vm.length_writable(index) {
-        return size == vm.heap[index].items.len() && !(writable ?? false)
+        return size == vm.heap[index].array_length() && !(writable ?? false)
     }
     if index < vm.prior_heap { vm.escaped = true }
     let done = vm.resize_array(index, size, line)?
@@ -390,7 +465,7 @@ fn Machine.live_item(mut vm: Machine, p: Program, source: Value, mut cursor: u64
     if source.kind == Kind.Iterator && source.text == "matchAll" { return vm.regexp_next(p, source, line)? }
     vm.tick(line)?
     if source.kind == Kind.Array {
-        if cursor >= vm.heap[source.index].items.len() { return .None }
+        if cursor >= vm.heap[source.index].array_length() { return .None }
         cursor += 1
         return .Some(vm.elem_get(p, source, cursor - 1, line)?.element())
     }
@@ -427,6 +502,7 @@ fn Machine.copy_array_fields(mut vm: Machine, p: Program, mut data: Record, sour
         vm.tick(line)?
         names.push("$i")
     }
+    for i in vm.sparse_indices(source.index, line)? { names.push("$i") }
     for prop in vm.heap[source.index].properties { names.push(prop.name.clone()) }
     for key in names {
         if excluded.contains(key) { continue }

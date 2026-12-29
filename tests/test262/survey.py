@@ -50,7 +50,7 @@ def read_archive(archive, areas, fixtures=None):
     return helpers, files
 
 
-def measure(binary, helpers, path, source, previous, fixtures=None, *, large=False, script_hosts=False):
+def measure(binary, helpers, path, source, previous, fixtures=None, *, large=False, script_hosts=False, experimental=False):
     block = re.search(r"/\*---(.*?)---\*/", source, re.S)
     if not block:
         raise ValueError(f"{path}: missing Test262 metadata")
@@ -63,7 +63,7 @@ def measure(binary, helpers, path, source, previous, fixtures=None, *, large=Fal
     can_block = "CanBlockIsFalse" not in case["flags"]
     for item in run.script_cases(data, script_hosts=script_hosts):
         with tempfile.TemporaryDirectory() as tmp:
-            name, _, skip, _, _, target, is_async, negative = item
+            name, _, skip, _, harness, target, is_async, negative = item
             if skip:
                 status, reason = "skip", skip
             elif negative and negative["phase"] not in ("parse", "runtime"):
@@ -77,7 +77,9 @@ def measure(binary, helpers, path, source, previous, fixtures=None, *, large=Fal
                     host = script_hosts and "$262" in source and not raw
                     status, reason = run.candidate(binary, Path(tmp), target, negative,
                                                    "" if raw else "completed\n", is_async=is_async,
-                                                   large=large, script_host=host, can_block=can_block)
+                                                   large=large, script_host=host, can_block=can_block,
+                                                   experimental=experimental,
+                                                   runtime_harness=harness if script_hosts and not raw else None)
                 except subprocess.TimeoutExpired:
                     status, reason = "error", "timeout"
                 except UnicodeError:
@@ -90,7 +92,8 @@ def measure(binary, helpers, path, source, previous, fixtures=None, *, large=Fal
                 # is never counted as a Node-confirmed improvement.
                 try:
                     ref, detail = run.evaluate(binary, Path(tmp), item, fixtures=modules,
-                                               large=large, script_hosts=script_hosts, can_block=can_block)
+                                               large=large, script_hosts=script_hosts, can_block=can_block,
+                                               experimental=experimental)
                 except (subprocess.SubprocessError, ValueError, UnicodeError) as exc:
                     ref, detail = "error", type(exc).__name__
                 row["verification"] = ref
@@ -110,7 +113,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--large", action="store_true", help="use bloodjs --large for every execution")
     parser.add_argument("--script-hosts", action="store_true",
-                        help="include raw scripts, blocking profiles, $262.evalScript and IsHTMLDDA")
+                        help="include raw scripts, blocking profiles, evalScript, createRealm, agents and IsHTMLDDA")
+    parser.add_argument("--experimental", action="store_true", help="use bloodjs --experimental throughout")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -128,11 +132,13 @@ def main():
             parser.error("baseline revision or areas differ")
         if bool(baseline.get("script_hosts", False)) != args.script_hosts:
             parser.error("baseline and current survey must use the same --script-hosts setting")
+        if bool(baseline.get("experimental", False)) != args.experimental:
+            parser.error("baseline and current survey must use the same --experimental setting")
         previous = baseline["results"]
 
     def check(path):
         return measure(binary, helpers, path, files[path], previous, fixtures,
-                       large=args.large, script_hosts=args.script_hosts)
+                       large=args.large, script_hosts=args.script_hosts, experimental=args.experimental)
 
     results = {}
     paths = sorted(files)
@@ -150,7 +156,7 @@ def main():
             and previous[key]["status"] == "pass" and row["status"] != "pass"]
     summary = dict(revision=select_cases.REVISION, areas=areas, files=len(paths),
                    binary_sha256=binary_hash, counts=counts, verification=verification, lost_passes=lost,
-                   large=args.large, script_hosts=args.script_hosts)
+                   large=args.large, script_hosts=args.script_hosts, experimental=args.experimental)
     if previous is not None:
         summary.update(previous_binary_sha256=baseline["binary_sha256"],
                        previous_large=bool(baseline.get("large", False)),

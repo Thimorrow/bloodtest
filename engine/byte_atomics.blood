@@ -27,7 +27,7 @@ fn binary_member(target: str, key: str, line: u64) -> Value fails { Issue } {
     Value {}
 }
 
-priv fn Machine.atomic_number(mut vm: Machine, p: Program, item: Value, line: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.atomic_number(mut vm: Machine, p: Program, item: Value, line: u64) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.typed_number(vm.numeric_primitive(p, item, line)?, line)?
 }
 
@@ -71,10 +71,15 @@ fn Machine.atomic_call(mut vm: Machine, p: Program, op: str, args: Vec<Value>, l
     // A tracking view can lose the index while the view itself stays valid.
     // Delay the error until operand conversion, which can restore the range.
     let outside = index >= vm.typed_length(array)
+    if vm.agents.is_some() && vm.agent_blocks.contains(vm.views[array.index].buffer) { vm.agent_turn(line)? }
     let item = args.get_cloned(2) ?? Value {}
     if op == "notify" {
         let count = if item.kind == Kind.Undefined { std.f64.INFINITY } else { vm.atomic_number(p, item, line)?.trunc() }
         if !(count > 0.0) || vm.views[array.index].shared_id == 0 { return number(0.0) }
+        let view = vm.views[array.index]
+        if vm.agents is .Some(host) && vm.agent_blocks.lookup(view.buffer) is .Some(block) {
+            return host.notify(block, view.start + index * kind.element_width(), count)
+        }
         return vm.atomic_notify(array, index, count, line)?
     }
     let operand = if op == "load" { Value {} } else { vm.atomic_operand(p, kind, item, line)? }
@@ -94,8 +99,47 @@ fn Machine.atomic_call(mut vm: Machine, p: Program, op: str, args: Vec<Value>, l
     }
     let view = vm.views[array.index]
     let width = kind.element_width()
-    let old = read_bits(vm.buffers[view.buffer].view_of(), kind, view.start + index * width)
+    let offset = view.start + index * width
     let mask = std.u64.MAX >> (64 - width * 8)
+    if vm.agents is .Some(host) && vm.agent_blocks.lookup(view.buffer) is .Some(block) {
+        host.check(line)?
+        if wait {
+            if op == "wait" && !vm.can_block { fail vm.node_error(line, "", "This agent cannot suspend")? }
+            let registration = host.group.with { mut g =>
+                let old = read_bits(g.blocks[block].view_of(), kind, offset)
+                let ticket = g.waits.len()
+                let status = if old != (bits & mask) { "not-equal" } else if timeout <= 0.0 { "timed-out" } else { "" }
+                let until = if !timeout.is_finite() || timeout > 9000000000000.0 { std.u64.MAX }
+                    else if timeout <= 0.0 { 0u64 } else { std.perf.now_ns() + (timeout * 1000000.0).ceil().to_u64() }
+                if status.is_empty() && ticket < 4096 { g.waits.push(AgentWait { block, offset, until }) }
+                (status, ticket, until)
+            }
+            let (status, ticket, until) = registration
+            if ticket >= 4096 && status.is_empty() { fail Issue { line, message: "Too many agent waits" } }
+            if op == "wait" {
+                if !status.is_empty() { return string(status) }
+                let deadline = if vm.node_vm.deadline == 0 { std.u64.MAX } else { vm.node_vm.deadline }
+                return host.wait_for(ticket, deadline, line)?
+            }
+            let result = if status.is_empty() {
+                let promise = vm.atomic_waiter(array, index, timeout, line)?
+                let i = vm.bun.events.timers.len() - 1
+                vm.bun.events.timers[i].callback.index = ticket + 1
+                vm.bun.events.timers[i].at = until
+                promise
+            } else { string(status) }
+            return vm.record(Kind.Object, Record { ordinary: true, properties: [
+                Property { name: "async", value: boolean(status.is_empty()) }, Property { name: "value", value: result },
+            ] }, line)?
+        }
+        let prior = host.group.with { mut g =>
+            let old = read_bits(g.blocks[block].view_of(), kind, offset)
+            g.put(block, offset, width, atomic_update(op, old, bits, mask, replacement))
+            old
+        }
+        return element_value(kind, prior)
+    }
+    let old = read_bits(vm.buffers[view.buffer].view_of(), kind, offset)
     if wait {
         let asynchronous = op == "waitAsync"
         if !asynchronous && !vm.can_block { fail vm.node_error(line, "", "This agent cannot suspend")? }
@@ -109,7 +153,13 @@ fn Machine.atomic_call(mut vm: Machine, p: Program, op: str, args: Vec<Value>, l
             Property { name: "async", value: boolean(status.is_empty()) }, Property { name: "value", value: result },
         ] }, line)?
     }
-    let next = match op {
+    let next = atomic_update(op, old, bits, mask, replacement)
+    vm.put_bits(array, index, next)
+    element_value(kind, old)
+}
+
+priv fn atomic_update(op: str, old: u64, bits: u64, mask: u64, replacement: u64) -> u64 {
+    match op {
         "add" => std.u64.wrapping_add(old, bits),
         "sub" => std.u64.wrapping_sub(old, bits),
         "or" => old | bits,
@@ -117,10 +167,8 @@ fn Machine.atomic_call(mut vm: Machine, p: Program, op: str, args: Vec<Value>, l
         "and" => old & bits,
         "exchange" => bits,
         "compareExchange" => if old == (bits & mask) { replacement } else { old },
-        _ => fail Issue { line, message: "Unknown atomic operation" },
+        _ => old,
     }
-    vm.put_bits(array, index, next)
-    element_value(kind, old)
 }
 
 // A waiter lives on the normal event queue. Its arguments keep the promise

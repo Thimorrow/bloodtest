@@ -36,7 +36,12 @@ namespace bloodjs
 // gc-untraced FileDescriptors: next
 // gc-untraced IntlNumber: integer maximum minimum min_sig max_sig step
 // gc-untraced Issue: line
-// gc-untraced Machine: addresses argument_pool array_indices bytes captured collecting cpu_count current_resource_id
+// A parked ShadowRealm has a separate heap and collector. Its indices
+// are meaningful only after switch_shadow restores that arena. Realm and
+// caller IDs index the retained realm table, not the current heap.
+// gc-untraced Machine: shadow_pool realm constructor_caller
+// gc-untraced ShadowState: id
+// gc-untraced Machine: agents agent_blocks agent_cursor agent_turns addresses argument_pool array_indices bytes captured collecting cpu_count current_resource_id
 // gc-untraced Machine: dates_stale decoders deprecation_codes depth dyn_active dyn_loading dyn_programs dyn_root dynamic
 // gc-untraced Machine: empty_items empty_properties escaped expr_depth filter frame_base gc identity implicit_globals invocations
 // gc-untraced Machine: large next_resource_id plan preparing_stack prior_heap prior_locals prior_scopes
@@ -58,6 +63,9 @@ namespace bloodjs
 // gc-untraced StackTraces: held_end
 // gc-untraced Suite: end start
 // gc-untraced SyncFile: cursor
+// CodeRuns.units counts UTF-16 code units in the cached string.
+// gc-untraced CodeRuns: units
+// gc-untraced TailCall: line
 // gc-untraced TempEntry: file_id gid mode uid
 // gc-untraced TempFs: next_fd next_file serial
 // gc-untraced VirtualClock: elapsed
@@ -328,7 +336,8 @@ priv fn GcMarker.table(mut m: GcMarker, vm: Machine, table: Map<str, Value>) {
 
 // Everything but the items and keys, which a weak collection holds back.
 priv fn GcMarker.header(mut m: GcMarker, vm: Machine, rec: Record) {
-    m.bytes += (rec.items.len() + rec.keys.len()) * 64
+    let slots = std.num.max(rec.items.len(), std.num.min(rec.range_paid.to_u64(), rec.items.cap()))
+    m.bytes += (slots + rec.keys.len()) * 64
     if !rec.fields.is_empty() { m.bytes += rec.fields.tables[0].slots.len() * 96 }
     m.slot(rec.prototype)
     if rec.private_store < vm.heap.len() {
@@ -556,6 +565,7 @@ priv fn GcMarker.results(mut m: GcMarker, results: Vec<CaseResult>) {
 // towards the live size. An entry that measures less than it was charged
 // would hand out the difference again on every collection.
 priv fn GcMarker.host(mut m: GcMarker, vm: Machine) {
+    m.bytes += vm.code_runs.bounds.cap() * 4
     m.bytes += vm.regexp_statics.subject.len()
     if vm.regexp_statics.input is .Some(text) { m.bytes += text.len() }
     for capture in vm.regexp_statics.captures { m.bytes += 32 + capture.len() }
@@ -644,6 +654,10 @@ priv fn GcMarker.program_cache(mut m: GcMarker, vm: Machine, commonjs: Map<u64, 
 
 priv fn GcMarker.roots(mut m: GcMarker, vm: Machine) {
     if vm.dynamic.script_scope != 0 { m.scope(vm.dynamic.script_scope) }
+    if vm.shadow.import_scope != 0 { m.scope(vm.shadow.import_scope) }
+    for target in vm.shadow.exports { m.value(vm, target) }
+    m.value(vm, vm.shadow.proto)
+    m.value(vm, vm.intl_fallback)
     m.value(vm, vm.zlib_constants)
     m.value(vm, vm.buffer_constants)
     m.value(vm, vm.fs_constants)
@@ -683,7 +697,30 @@ priv fn GcMarker.roots(mut m: GcMarker, vm: Machine) {
     m.table(vm, vm.symbol_values)
     m.table(vm, vm.duplex_classes)
     m.table(vm, vm.dyn_errors)
+    m.table(vm, vm.module_jobs)
     m.table(vm, vm.builtin_spies)
+    for r in vm.realms {
+        m.scope(r.scope)
+        if r.main != std.u64.MAX { m.scope(r.main) }
+        if r.global_root != std.u64.MAX { m.slot(r.global_root) }
+        m.table(vm, r.builtin_spies)
+        m.value(vm, r.shadow_proto)
+        m.value(vm, r.intl_fallback)
+        m.value(vm, r.object_proto)
+        m.value(vm, r.error_proto)
+        m.value(vm, r.temporal)
+        m.value(vm, r.generator_proto)
+        m.value(vm, r.generator_function_proto)
+        m.value(vm, r.async_generator_proto)
+        m.value(vm, r.async_generator_function_proto)
+        m.value(vm, r.disposal_proto)
+        m.value(vm, r.async_disposal_proto)
+        m.value(vm, r.regexp_proto)
+        m.value(vm, r.array_buffer_proto)
+        m.value(vm, r.shared_buffer_proto)
+        m.value(vm, r.error_prepare_stack_trace)
+        m.value(vm, r.error_stack_trace_limit)
+    }
     m.table(vm, vm.object_urls)
     m.program_cache(vm, vm.commonjs, vm.template_sites)
     for v in vm.required_namespaces.values_view() { m.value(vm, v) }
@@ -699,12 +736,11 @@ priv fn GcMarker.roots(mut m: GcMarker, vm: Machine) {
     }
     for entry in vm.computed_targets.values_view() { m.raw(entry.1) }
     for entry in vm.dyn_modules.values_view() { m.raw(entry.1) }
-    // Paths map to static module numbers, whose scopes are marked below.
+    // Deferred paths store the owning program, module index and live scope.
     for path in vm.deferred_paths.keys_view() { m.bytes += 64 + path.len() }
     for path in vm.deferred_modules.keys_view() { m.bytes += 96 + path.len() }
-    m.bytes += vm.deferred_scopes.len() * 8
     for id in vm.deferred_modules.values_view() { m.raw(id) }
-    for scope in vm.deferred_scopes { if scope != 0 { m.scope(scope) } }
+    for entry in vm.deferred_paths.values_view() { m.scope(entry.2) }
     for v in vm.gc.held { m.value(vm, v) }
     m.record(vm, vm.stubbed)
     m.record(vm, vm.stubbed_env)
@@ -727,6 +763,11 @@ priv fn GcMarker.roots(mut m: GcMarker, vm: Machine) {
         }
     }
     m.bytes += vm.error_stacks.sites.len() * 96 + vm.error_stacks.heads.len() * 32
+    if vm.tail_call is .Some(next) {
+        m.value(vm, next.target)
+        m.value(vm, next.receiver)
+        m.values(vm, next.args)
+    }
     for frame in vm.frames {
         m.scope(frame.scope)
         if frame.identity > 0 { m.function(vm, frame.identity.to_f64()) }
