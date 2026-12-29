@@ -128,3 +128,78 @@ class TemporalZoneTests(unittest.TestCase):
     def test_failures_propagate(self):
         result = self.check('equal(new Z(0n, "Asia/Tokyo").hour, 0);', False)
         self.assertIn("9 != 0", result.stderr)
+
+    def test_instant_span_and_offset_boundaries(self):
+        self.check("""
+            const limit = 8640000000000000000000n;
+            const first = new Temporal.Instant(-limit);
+            const last = new Temporal.Instant(limit);
+            const span = Temporal.Duration.from({nanoseconds: 17280000000000000000000});
+            equal(first.add(span).epochNanoseconds, limit);
+            equal(last.add(span.negated()).epochNanoseconds, -limit);
+            equal(first.until(last, {largestUnit:"nanosecond"}).nanoseconds, span.nanoseconds);
+            equal(last.subtract({microseconds: 17280000000000000000}).epochNanoseconds, -limit);
+            rejects(() => first.add({nanoseconds:-1}));
+            rejects(() => last.add({nanoseconds:1}));
+            const text = "-271821-04-19T00:01-23:59[-23:59]";
+            for (const offset of ["use", "ignore"]) {
+                const z = Z.from(text, {offset});
+                equal(z.epochNanoseconds, -limit);
+                equal(z.add(span).epochNanoseconds, limit);
+                rejects(() => z.subtract({nanoseconds:1}));
+            }
+            for (const offset of ["reject", "prefer"]) rejects(() => Z.from(text, {offset}));
+            const end = Z.from("+275760-09-13T23:59+23:59[+23:59]");
+            equal(end.epochNanoseconds, limit);
+            rejects(() => end.add({nanoseconds:1}));
+            rejects(() => new Temporal.Duration().total({unit:"days", relativeTo:end}));
+        """)
+
+    def test_civil_limits_and_rounding_dates(self):
+        self.check("""
+            const min = new Temporal.PlainDate(-271821, 4, 19);
+            const max = new Temporal.PlainDate(275760, 9, 13);
+            equal(min.until(max).days, 200000001);
+            rejects(() => min.subtract({days:1}));
+            rejects(() => max.add({days:1}));
+            rejects(() => Temporal.PlainDateTime.from(min));
+            const start = min.toPlainDateTime({nanosecond:1});
+            rejects(() => start.subtract({nanoseconds:1}));
+            equal(start.add({nanoseconds:9007199254740990976}).nanosecond, 977);
+            const end = max.toPlainDateTime("23:59:59.999999999");
+            rejects(() => end.add({nanoseconds:1}));
+            const month = min.toPlainYearMonth();
+            equal(month.until(month).blank, true);
+            rejects(() => month.add({months:1}));
+            rejects(() => month.until(max.toPlainYearMonth()));
+            const epoch = new Temporal.PlainYearMonth(1970, 1);
+            rejects(() => epoch.until("1971-01", {roundingIncrement:100000000}));
+        """)
+
+    def test_format_very_large_subsecond_fields(self):
+        self.check("""
+            const f = new Intl.DurationFormat("en", {style: "digital"});
+            const nano = new Temporal.Duration(0,0,0,0,0,0,0,0,0,1e22);
+            const micro = new Temporal.Duration(0,0,0,0,0,0,0,0,1e20);
+            equal(f.format(nano), "0:00:10000000000000");
+            equal(f.format(micro), "0:00:100000000000000");
+        """)
+
+    def test_duration_precision_and_overflow(self):
+        self.check("""
+            const d = Temporal.Duration.from({
+                milliseconds:4503599627370497000, microseconds:4503599627370495000000
+            });
+            equal(d.toString(), "PT9007199254740991.975424S");
+            equal(d.negated().abs().microseconds, d.microseconds);
+            equal(d.with({microseconds:1}).microseconds, 1);
+            rejects(() => d.add({milliseconds:25}));
+            rejects(() => d.toString({fractionalSecondDigits:0, roundingMode:"ceil"}));
+            equal(Temporal.Duration.from({hours:4000, nanoseconds:1}).total("hours"),
+                  4000.0000000000005);
+            const relativeTo = new Temporal.PlainDate(2020, 1, 31);
+            const fortyDays = Temporal.Duration.from({days:40});
+            equal(fortyDays.total({unit:"months", relativeTo}), 1.3548387096774193);
+            const part = Temporal.Duration.from({months:1, hours:10});
+            equal(part.round({relativeTo, smallestUnit:"month", roundingMode:"expand"}).months, 2);
+        """)

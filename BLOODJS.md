@@ -8,6 +8,7 @@ These experimental programs share one parser and module loader written in Blood.
 | --- | --- |
 | `bloodjs -p '2 + 3 * 4'` | Evaluate a JavaScript expression and print its value. |
 | `bloodjs -e 'console.log("hello")'` | Run an inline script. |
+| `bloodjs --large entry.js` | Run a trusted file with the same larger limits as test initialization (600 million steps and a 512 MiB allocation budget). The default limits still apply to `bloodjs entry.js`. |
 | `bloodjs --check-script entry.js` | Parse a classic JavaScript script without linking or executing it. Static imports, exports and `import.meta` are invalid here. |
 | `bloodjs --check entry.ts` | Parse and resolve the graph without running it. This does no type checking. |
 | `bloodrun entry.ts arg` | Execute a module and expose the first user argument at `process.argv[2]`. |

@@ -52,13 +52,23 @@ fn Machine.install_class_prototype(mut vm: Machine, class: Value, proto: Value, 
 }
 
 fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let names = vm.class_scope(n, scope)?
+    let base = if p.nodes[n.children[0]].op == "noop" { Value {} } else { vm.eval_node(p, n.children[0], names)? }
+    let inner = vm.class_setup(p, n, names, inferred, base)?
+    vm.class_elements(p, n, names, inner, [], 0)?
+}
+
+fn Machine.class_scope(mut vm: Machine, n: Node, scope: u64) -> u64 fails { Issue } {
     // Only explicit names introduce an immutable binding. It is already
     // in the temporal dead zone during heritage and computed-key evaluation.
     let names = vm.enter(scope, n.line)?
     vm.scopes[names].strict = true
     if !n.text.is_empty() { vm.append_local(names, n.text, Slot { value: Value { kind: Kind.Pending } })? }
+    names
+}
+
+fn Machine.class_setup(mut vm: Machine, p: Program, n: Node, names: u64, inferred: str, base: Value) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let parent = p.nodes[n.children[0]]
-    let base = if parent.op == "noop" { Value {} } else { vm.eval_node(p, n.children[0], names)? }
     if parent.op != "noop" && !(base.kind is .Class | .Function | .Null) && !base.error_base() && !base.intrinsic_base() && !base.byte_base() && !base.collection_base() && !base.disposal_base() && !base.temporal_base() && !base.collator_base() && !base.iterator_base() && !base.promise_base() && !base.event_base() && !base.dom_exception_base() && !base.web_stream_base() && !base.wrapper_base() {
         if !vm.is_constructor(p, base, n.line)? {
             fail vm.node_error(n.line, "", "Expected a supported base class: value is not a constructor or null")?
@@ -74,7 +84,7 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
     let result = vm.record(Kind.Class, Record { items: [base.clone(), Value {}, string(name), Value {}] }, n.line)?
     let keys = vm.private_scope(p, n, names, result)?
     let inner = vm.enter(keys, n.line)?
-    vm.append_local(inner, "*super*", Slot { value: base })?
+    vm.append_local(inner, "*super*", Slot { value: base.clone() })?
     let proto = vm.record(Kind.Object, Record {}, n.line)?
     let ancestor = vm.heap[result.index].items[0].clone()
     if ancestor.kind == Kind.Null {
@@ -146,16 +156,32 @@ fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred
         vm.define_data(proto, "toString", builtin("Error.prototype.toString"), n.line, false)?
     }
     vm.append_local(inner, "*class*", Slot { value: result.clone() })?
+    inner
+}
+
+fn Machine.class_key(mut vm: Machine, p: Program, member: Node, value: Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = vm.to_property_key(p, value, member.line)?
+    if member.op.starts_with("static_") && key == "prototype" { fail vm.node_error(member.line, "", "Invalid static property 'prototype'")? }
+    key
+}
+
+// Resumed classes have already converted each computed key at its evaluation
+// site. Ordinary classes evaluate inline without allocating a key list.
+fn Machine.class_elements(mut vm: Machine, p: Program, n: Node, names: u64, inner: u64, saved: Vec<Value>, start: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let keys = vm.scopes[inner].parent
+    let result = vm.read(inner, "*class*", n.line)?
+    let proto = vm.heap[result.index].items[3].clone()
+    let cursor = start
     let statics: Vec<Value> = []
     let methods = Record {}
     let static_methods = Record {}
     for i in 1..n.children.len() {
         let member = p.nodes[n.children[i]]
         let key = if member.children.len() == 2 {
-            vm.to_property_key(p, vm.eval_node(p, member.children[0], keys)?, member.line)?
+            if saved.is_empty() { vm.class_key(p, member, vm.eval_node(p, member.children[0], keys)?)? }
+            else { cursor += 1; saved[cursor - 1].text.clone() }
         } else { member.text.clone() }
         let shared = member.op.starts_with("static_")
-        if shared && key == "prototype" { fail vm.node_error(member.line, "", "Invalid static property 'prototype'")? }
         let id = member.children[member.children.len() - 1]
         if member.op is "field" | "static_field" | "static_block" {
             vm.charge(64 + key.len(), member.line)?
@@ -262,7 +288,25 @@ priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, rece
     if init.op == "private_init" {
         let key = vm.read(field.scope, field.text, n.line)?
         vm.add_private(receiver, key.text, value, n.line)?
-    } else { vm.define_data(receiver, field.text, value, n.line)? }
+    } else if receiver.kind is .Proxy | .Array {
+        let desc = vm.property_descriptor(Property { name: field.text.clone(), value }, n.line)?
+        if !vm.define_own(p, receiver, field.text, desc, n.line)? {
+            fail vm.node_error(n.line, "", "Cannot define property ${field.text}")?
+        }
+    } else {
+        // Public fields use CreateDataPropertyOrThrow, including when a
+        // preceding initializer has frozen or sealed the receiver.
+        if receiver.kind is .Object | .Class {
+            if vm.heap[receiver.index].property(field.text) is .Some(at) {
+                if !vm.heap[receiver.index].properties[at].configurable || vm.heap[receiver.index].sealed || vm.heap[receiver.index].frozen {
+                    fail vm.node_error(n.line, "", "Cannot redefine property: ${field.text}")?
+                }
+            } else if !vm.heap[receiver.index].extensible {
+                fail vm.node_error(n.line, "", "Cannot define property ${field.text}, object is not extensible")?
+            }
+        }
+        vm.define_data(receiver, field.text, value, n.line)?
+    }
 }
 
 // TypeScript with ES2022 fields declares parameter properties first. The
@@ -332,8 +376,10 @@ fn Machine.class_property(vm: Machine, class: Value, key: str, shared: bool, lin
             if shared && symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
             return byte_intrinsic(key, shared, data.items[0].text)
         }
-        if data.items[0].collection_base() && shared && data.items[0].text == "Array" {
-            if key is "isArray" | "from" | "fromAsync" | "of" { return builtin("Array.$key") }
+        if data.items[0].collection_base() && shared {
+            if data.items[0].text != "Array" && ((data.items[0].text == "Map" && key == "groupBy") ||
+                (symbol_key(key) && key == byte_species_key(line)?)) { return vm.member(data.items[0], key, line)? }
+            if data.items[0].text == "Array" && (key is "isArray" | "from" | "fromAsync" | "of") { return builtin("Array.$key") }
             if symbol_key(key) && key == byte_species_key(line)? { return class.clone() }
         }
         if data.items[0].promise_base() && shared {
@@ -848,6 +894,14 @@ fn Machine.bound_function(mut vm: Machine, target: Value, args: Vec<Value>, line
     Value { kind: Kind.Function, text: "bound", index, scope: record.index, number: vm.identity.to_f64() }
 }
 
+fn Machine.make_error_prototype(mut vm: Machine) -> Value fails { Issue } {
+    let data = Record { ordinary: true, prototype: vm.object_proto.index, keys: [vm.object_proto.clone()] }
+    for key in ["constructor", "name", "message", "toString"] {
+        data.properties.push(Property { name: key.clone(), value: error_member("Error", key), enumerable: false })
+    }
+    vm.record(Kind.Object, move data, 0)?
+}
+
 fn error_member(name: str, key: str) -> Value {
     if key == "constructor" { return builtin(name) }
     if key == "name" { return string(name) }
@@ -985,27 +1039,7 @@ priv fn Machine.init_collection_class(mut vm: Machine, p: Program, parent: Value
         else { vm.new_collection(parent.text, [], line)? }
     vm.add_private(receiver, "collection", data, line)?
     if data.kind == Kind.Array || args.is_empty() || args[0].nullish() { return }
-    let map = data.kind == Kind.Map
-    let add = vm.read_member(p, receiver, if map { "set" } else { "add" }, line)?
-    if !add.host_callable() { fail vm.node_error(line, "", "Collection adder is not callable")? }
-    let source = vm.sync_iterator(p, args[0], line)? ?? args[0].clone()
-    let cursor = 0u64
-    while true {
-        let .Some(item) = vm.iterator_item(p, source, mut cursor, line)? else { break }
-        try {
-            let values: Vec<Value> = if map {
-                if !item.object_like() { fail vm.node_error(line, "", "Iterator value is not an entry object")? }
-                let key = vm.read_member(p, item, "0", line)?
-                [key, vm.read_member(p, item, "1", line)?]
-            } else { [item] }
-            let _ = vm.call(p, add, values, line, false, receiver)?
-        } catch {
-            e => {
-                if source.closable_iterator() && e.thrown { vm.close_after_throw(p, source, line)? }
-                fail e
-            },
-        }
-    }
+    vm.populate_collection(p, receiver, data, args[0], line)?
 }
 
 fn Machine.collection_class_member(vm: Machine, receiver: Value, key: str, line: u64) -> Value fails { Issue } {
@@ -1018,9 +1052,7 @@ fn Machine.collection_class_member(vm: Machine, receiver: Value, key: str, line:
             return Value {}
         }
     } else {
-        if key == "size" { return vm.member(data, key, line)? }
-        if !(key is "entries" | "keys" | "values" | "clear" | "has" | "delete" | "forEach") &&
-            !(data.kind == Kind.Map && (key is "get" | "set")) && !(data.kind == Kind.Set && key == "add") { return Value {} }
+        return vm.member(data, key, line)?
     }
     builtin("collection.$key")
 }
@@ -1274,6 +1306,7 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
         return .None
     }
     if data.kind == Kind.Symbol {
+        if primitive_symbol_key(key, line)? { return .Some(vm.member(builtin("Symbol.prototype"), key, line)?) }
         if key == "description" { return .Some(if data.scope == 0 { Value {} } else { string(data.text) }) }
         if key is "toString" | "valueOf" { return .Some(builtin("Symbol.prototype.$key")) }
         return .None
@@ -1296,7 +1329,7 @@ fn Machine.wrapper_member(vm: Machine, receiver: Value, data: Value, key: str, l
         return .None
     }
     if data.kind == Kind.Date {
-        if date_primitive_key(key, line)? { return .Some(builtin("Date.prototype.[Symbol.toPrimitive]")) }
+        if primitive_symbol_key(key, line)? { return .Some(builtin("Date.prototype.[Symbol.toPrimitive]")) }
         if locale_date_method(key) {
             let name = "Date.prototype.$key"
             if !vm.builtin_spies.is_empty() && vm.builtin_spies.get_cloned(name) is .Some(spy) { return .Some(spy) }

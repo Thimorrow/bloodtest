@@ -385,7 +385,13 @@ fn Parser.end(mut p: Parser, module_declaration: bool = false) fails { Issue } {
     if p.eat(";") || p.at("}") || p.tokens[p.pos].kind == "eof" { return }
     if p.pos > 0 && p.line() > p.tokens[p.pos - 1].line { return }
     let message = "Expected end of statement near '${p.tokens[p.pos].text}'"
-    if module_declaration || (p.tokens[p.pos].kind is "num" | "str" | "bool" | "null") { fail p.early(message) }
+    if p.pos > 0 && p.tokens[p.pos - 1].kind == "op" && (p.tokens[p.pos - 1].text is "++" | "--") &&
+        (p.tokens[p.pos].kind == "id" || p.at("++") || p.at("--")) { fail p.early(message) }
+    // These keywords may follow a statement, but cannot terminate it
+    // without an explicit semicolon or a permitted ASI boundary.
+    if module_declaration || (p.tokens[p.pos].kind is "num" | "str" | "bigint" | "bool" | "null") ||
+        p.at("else") || p.at("while") || p.at("case") || p.at("default") || p.at("return") ||
+        p.at("throw") || p.at("var") || p.at("const") || p.at("if") { fail p.early(message) }
     fail p.error(message)
 }
 
@@ -711,6 +717,12 @@ priv fn Parser.import_call(mut p: Parser, line: u64, phase: str) -> u64 fails { 
 priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     let line = p.line()
     let token = p.tokens[p.pos].clone()
+    // A required operand cannot be supplied by ASI. Only diagnose known
+    // delimiters and infix-only operators here. Slash can introduce a regexp.
+    if token.kind == "eof" || (token.kind == "op" && ((token.text is ";" | "," | ")" | "]" | "}" | ":" | "=>" | "?.") ||
+        (!(token.text is "+" | "-" | "/" | "/=" | "<") && precedence(token.text) != 0))) {
+        fail p.early("Expected identifier or expression, got '${token.text}'")
+    }
     // A leading decimal point with digits is already a number token.
     if p.at(".") { fail p.early("Unexpected dot at start of expression") }
     if token.kind == "pattern" {
@@ -877,6 +889,7 @@ priv fn Parser.atom(mut p: Parser) -> u64 fails { Issue } {
     }
     if p.eat("(") {
         let x = p.sequence()?
+        if p.at(";") { fail p.early("Unexpected semicolon in parenthesized expression") }
         p.need(")")?
         p.nodes[x].grouped = true
         return x
@@ -1073,8 +1086,9 @@ priv fn Parser.postfix(mut p: Parser) -> u64 fails { Issue } {
         p.nodes[lhs].optional = optional
     }
     if p.tokens[p.pos - 1].line == p.line() && (p.at("++") || p.at("--")) {
-        // Sloppy scripts reject a call target only when it is evaluated.
-        if !chain && p.nodes[lhs].op == "call" { return lhs }
+        // A call update may fail only at runtime. Do not let a surrounding
+        // for header mistake the unconsumed operator for a missing separator.
+        if !chain && p.nodes[lhs].op == "call" { fail p.error("Unsupported update of call result") }
         if chain || !assignable(p.nodes[lhs]) { fail p.early("Expected end of statement near '${p.tokens[p.pos].text}'") }
         let op = p.tokens[p.pos].clone()
         p.pos += 1
@@ -1916,7 +1930,7 @@ priv fn Parser.check_loop_vars(p: Parser, first: u64, names: Vec<str>) fails { I
 
 // An unenclosed 'in' always belongs to a for-in head. The middle operand of
 // a conditional is the one unbracketed position that still permits it.
-priv fn Parser.check_for_init(p: Parser, start: u64, end: u64) fails { Issue } {
+priv fn Parser.for_init_in(p: Parser, start: u64, end: u64) -> Option<u64> {
     let depth = 0u64
     let conditional = 0u64
     for i in start..end {
@@ -1930,8 +1944,9 @@ priv fn Parser.check_for_init(p: Parser, start: u64, end: u64) fails { Issue } {
         }
         if depth > 0 || conditional > 0 || t.kind != "id" || t.text != "in" { continue }
         if i > start && p.tokens[i - 1].kind == "op" && (p.tokens[i - 1].text is "." | "?.") { continue }
-        fail Issue { line: t.line, message: "Unenclosed 'in' in for initializer", syntax: true }
+        return .Some(t.line)
     }
+    .None
 }
 
 // Look past calls, computed keys and nested patterns without parsing the
@@ -2149,7 +2164,7 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         let body = p.loop_body()?
         p.need_early("while")?
         p.need_early("(")?
-        let cond = p.expr(1)?
+        let cond = p.sequence()?
         p.need(")")?
         // After do...while, ASI also applies before a same-line statement.
         let _ = p.eat(";")
@@ -2229,16 +2244,26 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Issue } {
         if p.at("var") {
             p.var_initializers(mut prefix)?
             if p.at("of") { fail p.early("Invalid initializer in for-of") }
-            if !p.at(";") { fail p.error("Expected semicolon after var initializer") }
+            if !p.at(";") {
+                // Annex B permits an initializer on a sloppy var for-in
+                // binding. The expression parser already consumed the 'in'.
+                if !p.strict && p.at(")") && p.for_init_in(start, p.pos) is .Some(_) {
+                    fail p.error("Unsupported initializer in var for-in")
+                }
+                fail p.early("Expected semicolon after var initializer")
+            }
         }
         let init = if p.at("let") || p.at("const") { p.for_declarations()? } else if p.at(";") { p.put("noop", line)? } else { p.simple()? }
         if p.at("of") { fail p.early("Invalid initializer in for-of") }
-        p.need(";")?
-        p.check_for_init(start, p.pos - 1)?
+        // Neither separator in a classic for header can be inserted.
+        p.need_early(";")?
+        if p.for_init_in(start, p.pos - 1) is .Some(at_line) {
+            fail Issue { line: at_line, message: "Unenclosed 'in' in for initializer", syntax: true }
+        }
         let cond = if p.at(";") { p.put("bool", line, "true")? } else { p.sequence()? }
-        p.need(";")?
+        p.need_early(";")?
         let step = if p.at(")") { p.put("noop", line)? } else { p.simple()? }
-        p.need(")")?
+        p.need_early(")")?
         let first = p.hoisted_vars.len()
         let body = p.loop_body()?
         p.check_loop_vars(first, declared_names(p.nodes, init))?
