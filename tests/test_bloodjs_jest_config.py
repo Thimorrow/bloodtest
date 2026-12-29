@@ -172,6 +172,50 @@ class BloodjsJestConfig(unittest.TestCase):
         self.write("jest.config.json", {"testMatch": ["**/*.none.js"]})
         self.assertEqual(self.run_jest(status=1)["passed"], 0)
 
+    def test_package_mocks(self):
+        # Jest applies a manual mock of an installed package without jest.mock.
+        # Expected results were checked with Jest 22 and the current Jest.
+        self.write("jest.config.json", MATCH)
+        self.write("package.json", {})
+        for name in ["lib", "real", "plain"]:
+            self.write(f"node_modules/{name}/index.js", f"module.exports = {{who: 'installed {name}'}};")
+        self.write("__mocks__/real.js", "module.exports = {who: 'mock over ' + require('real').who};")
+        self.write("__mocks__/os.js", "module.exports = {platform: 'mocked'};")
+        self.write("test/__mocks__/lib.js", "const lib = require('../../src')\n\nmodule.exports = lib\n")
+        self.write("src/state.js", "export let count = 0; export function bump() { count++; }")
+        self.write("src/index.js", "export default function who() { return 'local'; } export { bump, count } from './state';")
+        self.write("src/user.js", "module.exports = require('real').who;")
+        self.write("test/esm.test.js", """
+            import lib, { bump, count } from 'lib';
+            import real from 'real';
+            import plain from 'plain';
+            import os from 'os';
+            import direct from '../src';
+            import user from '../src/user.js';
+            test('forwards to the source', () => { expect(lib()).toBe('local'); expect(lib).toBe(direct); });
+            test('keeps live bindings', () => { expect(count).toBe(0); bump(); expect(count).toBe(1); });
+            test('reaches the real package', () => expect(real.who).toBe('mock over installed real'));
+            test('applies to dependencies', () => expect(user).toBe('mock over installed real'));
+            test('leaves others alone', () => expect(plain.who).toBe('installed plain'));
+            test('leaves core modules alone', () => expect(typeof os.platform).toBe('function'));
+            test('control', () => expect(real.who).toBe('installed real'));
+        """)
+        script = "const { who } = require('real'); test('script', () => expect(who).toBe('mock over installed real'));"
+        self.write("test/script.test.js", script)
+        self.write("test/script.cjs", script)
+        data = self.run_jest(status=1)
+        self.assert_counts(data, 2, 7, 1)
+        self.assertIn("control", data["errors"][0])
+
+        # The same files without a configuration, and Vitest without its call.
+        self.write("vitest.js", "import { test, expect } from 'vitest'; import real from 'real'; test('import', () => expect(real.who).toBe('installed real'));")
+        for framework, path, status in [("jest", "test/script.test.js", 0), ("jest", "test/script.cjs", 0),
+                                        ("vitest", "vitest.js", 0)]:
+            with self.subTest(framework=framework, path=path):
+                proc = subprocess.run([str(BIN), "--blood", "--framework", framework, "--json", path],
+                                      capture_output=True, timeout=15, **self.options())
+                self.assertEqual(proc.returncode, status, proc)
+
     def test_rejects_explicit_paths(self):
         self.write("jest.config.json", MATCH)
         self.write("a.test.js", "test('a', () => {});")
