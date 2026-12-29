@@ -2,27 +2,29 @@
 
 import json
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
+BLOODTEST = Path(__file__).resolve().parents[1] / "bloodtest"
 
 
 class SharedSources(unittest.TestCase):
-    def run_files(self, files, *options, tool="bloodtest"):
-        """Serial and parallel runs must agree. Return the report and the exit status."""
+    def run_files(self, files, links=()):
+        """Every mode must agree. Return the report and the exit status."""
         with TemporaryDirectory() as home:
             for name, source in files.items():
                 path = Path(home, name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(source)
+            for name, target in links:
+                Path(home, name).symlink_to(target)
             tests = sorted(name for name in files if ".test." in name)
-            command = [ROOT / "bloodtest", "--blood"] if tool == "bloodtest" else [ROOT / "bloodjs", "--test"]
             reports = []
             for mode in (["--serial"], []):
                 result = subprocess.run(
-                    [*command, "--json", *mode, *options, *tests], cwd=home,
+                    [BLOODTEST, "--blood", "--json", *mode, *tests], cwd=home,
                     env={"HOME": home, "PATH": ""}, text=True, capture_output=True, timeout=60,
                 )
                 self.assertTrue(result.stdout, result)
@@ -84,6 +86,65 @@ class SharedSources(unittest.TestCase):
             "value.js": "const empty = require('./empty.js'); module.exports = { n: 3, empty };",
         }
         self.assertEqual(self.run_files(files), (3, 0, 0, []))
+
+    def test_a_source_rewritten_during_the_run_is_read_again(self):
+        # The new text has the same length, so only the metadata tells. The
+        # first file waits until this process has changed the source.
+        files = {
+            "a.test.ts": """
+                import { test } from "vitest";
+                import { existsSync } from "node:fs";
+                import "./value";
+                test("wait", async () => {
+                    while (!existsSync("changed")) await new Promise(done => setTimeout(done, 5));
+                });
+            """,
+            "b.test.ts": """
+                import { test, expect } from "vitest";
+                import { value } from "./value";
+                test("value", () => expect(value).toBe(2));
+            """,
+            "value.ts": "export const value = 1;",
+        }
+        with TemporaryDirectory() as home:
+            for name, source in files.items():
+                Path(home, name).write_text(source)
+            with subprocess.Popen(
+                [BLOODTEST, "--blood", "--serial", "a.test.ts", "b.test.ts"], cwd=home,
+                env={"HOME": home, "PATH": ""}, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            ) as process:
+                time.sleep(0.5)  # An early write would only weaken the test, not break it.
+                Path(home, "value.ts").write_text("export const value = 2;")
+                Path(home, "changed").touch()
+                output, _ = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 0, output)
+
+    def test_linked_directories_resolve_to_one_module(self):
+        # link/../ names the parent of the target, not the parent of the link.
+        case = """
+            import { test, expect } from "vitest";
+            import { list } from "./src/list";
+            import { list as linked } from "./link/list";
+            import { list as file } from "./file";
+            import { where } from "./link/../where";
+            import { back } from "./link/deep/back";
+            test("same", () => {
+                list.push(1);
+                expect(linked).toBe(list);
+                expect(file).toBe(list);
+                expect(back).toBe(list);
+                expect(where).toBe("inside");
+            });
+        """
+        files = {
+            "a.test.ts": case, "b.test.ts": case,
+            "where.ts": "export const where = 'outside';",
+            "pkg/where.ts": "export const where = 'inside';",
+            "pkg/src/list.ts": "export const list: number[] = [];",
+            "pkg/src/deep/back.ts": "export { list as back } from '../../src/list';",
+        }
+        links = [("src", "pkg/src"), ("link", "pkg/src"), ("file.ts", "pkg/src/list.ts")]
+        self.assertEqual(self.run_files(files, links), (2, 0, 0, []))
 
 
 if __name__ == "__main__":
