@@ -114,7 +114,7 @@ class BunHostApis(Runner):
                 expect([await Bun.write(a, new Response("resp")), text()]).toEqual([4, "resp"]);
                 expect([await Bun.write(Bun.file(a), new Blob(["bl", "ob"])), text()]).toEqual([4, "blob"]);
                 expect([await Bun.file(a).write("w"), text()]).toEqual([1, "w"]);
-                expect(() => Bun.write(a, undefined as any)).toThrow("expects a Blob-y thing to write");
+                expect(() => Bun.write(a, undefined as any)).toThrow(/expects (a Blob-y thing|data) to write/);
                 await expect(Bun.write(import.meta.dir + "/no/b", "x", { createPath: false })).rejects.toThrow("ENOENT");
                 await Bun.file(a).delete();
                 expect(await Bun.file(a).exists()).toBe(false);

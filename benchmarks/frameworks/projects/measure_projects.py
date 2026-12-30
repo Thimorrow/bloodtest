@@ -40,6 +40,14 @@ def ids(row):
     return recorded
 
 
+def aligned(ref, row):
+    # Several Vitest versions leave the project out of their JSON report. Then
+    # there is nothing to compare it with, and everything else still counts.
+    if any(t.get("project") for t in ref.get("tests", [])):
+        return row
+    return {**row, "tests": [{**t, "project": ""} for t in row.get("tests", [])]}
+
+
 def entry(file, project, titles, status):
     if not file or not titles or not all(isinstance(s, str) for s in titles):
         raise ValueError("incomplete identity")
@@ -405,6 +413,7 @@ def verdict(ref, plain, detail, native, upstream=None):
         signatures = {r.get("inputDigest") for r in (ref, plain, detail, native, upstream)}
         if len(signatures) > 1 and None not in signatures:
             raise ValueError("Different starting source trees")
+    detail, native = aligned(ref, detail), aligned(ref, native)
 
     def same(other):
         return bool(

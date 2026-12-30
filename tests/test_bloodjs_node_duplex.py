@@ -109,6 +109,31 @@ class NodeDuplex(unittest.TestCase):
             s.end("saved");
         """, "true false saved\n")
 
+    def test_end_directly_before_destroy(self):
+        self.compare("""
+            const io = {read() {}, write(c, e, cb) { cb(); }};
+            const final = {...io, final(cb) { cb(); }};
+            for (const [name, make, error] of [
+                ["duplex", () => new Duplex(io)],
+                ["final", () => new Duplex(final)],
+                ["duplex error", () => new Duplex(io), new Error("boom")],
+                ["final error", () => new Duplex(final), new Error("boom")],
+                ["transform", () => new PassThrough()],
+            ]) await new Promise(done => {
+                const s = make(), log = [];
+                for (const event of ["finish", "end"]) s.on(event, () => log.push(event));
+                s.on("error", e => log.push("error " + e.message));
+                s.on("close", () => { log.push("close"); console.log(name + ": " + log.join(", ")); done(); });
+                s.end(e => log.push("callback " + (e ? e.code ?? e.message : "ok")));
+                s.destroy(error);
+            });
+        """, """duplex: callback ERR_STREAM_DESTROYED, close
+final: callback ok, finish, close
+duplex error: callback boom, error boom, close
+final error: callback ok, finish, error boom, close
+transform: callback ok, finish, close
+""")
+
     def test_constructor_identity_and_subclasses(self):
         self.compare("""
             import * as streams from "stream";

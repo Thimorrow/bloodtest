@@ -10,7 +10,7 @@ import shutil
 import tarfile
 
 from workspace import Q, HERE, read, sha, cohort, write
-from measure_projects import ANSI, ids, normal, read_ref, read_detail, verdict
+from measure_projects import ANSI, aligned, ids, normal, read_ref, read_detail, verdict
 
 LANES = ("upstream", "reference", "plain", "diagnostic", "native")
 LABELS = {
@@ -192,6 +192,7 @@ def summarize(e, stage, runs, baseline, old=None, strict=True):
     key = e["id"]
     if strict:
         validate_lanes(e, stage, runs)
+    runs = {k: aligned(runs["reference"], v) for k, v in runs.items()}
     up, r, p, d, n = [runs[k] for k in LANES]
     v = verdict(r, p, d, n, up)
     if strict and read(Q / "measure" / stage / key / "verdict.json") != {"id": key, **v}:

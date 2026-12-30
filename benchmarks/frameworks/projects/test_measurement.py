@@ -76,6 +76,18 @@ class VerdictTests(unittest.TestCase):
                 self.detail["tests"][0][field] = value
                 self.assertFalse(self.verify()["normal"])
 
+    def test_project_is_only_ignored_when_the_reference_reports_none(self):
+        for test in self.ref["tests"]:
+            test["project"] = ""
+        self.assertTrue(self.verify()["native"])
+        self.native["tests"][0]["titles"] = ["same"]
+        self.assertFalse(self.verify()["native"])
+        self.native = fixture("bloodjs")
+        for test in self.native["tests"]:
+            test["project"] = ""
+        self.ref = fixture()
+        self.assertFalse(self.verify()["native"])
+
     def test_no_equal_empty_or_synthetic_sum(self):
         for f in (self.ref, self.detail, self.native):
             f.update(tests=[], counts=[0, 0, 0], files=0)
