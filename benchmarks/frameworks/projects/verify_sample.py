@@ -14,6 +14,16 @@ QUOTAS = {
     "bun": {"S": 5, "M": 6, "L": 5},
 }
 
+# Projects whose ORIGINAL run gives no clean reference. BloodJS results play no
+# part. Striking them and repeating the draw keeps the other 45 projects.
+REPLACED = {
+    "J04": ("J18", "expects local times of a UTC+8 machine and fails in UTC"),
+    "J10": ("J19", "its test script selects a file that does not exist"),
+    "B09": ("B17", "its first hook deletes out.log, which a fresh checkout lacks"),
+    "B11": ("B18", "its own tests rewrite a tracked source file"),
+    "B15": ("B19", "needs a running database (DATABASE_URL)"),
+}
+
 
 def rank(r):
     return hashlib.sha256((SEED + "\0" + r["repo"].lower()).encode()).hexdigest()
@@ -150,6 +160,19 @@ def draw(rows):
     return chosen
 
 
+def redraw(rows):
+    first = draw(rows)
+    struck = {x["repo"]: REPLACED[x["id"]][0] for x in first if x["id"] in REPLACED}
+    kept = {x["repo"]: x["id"] for x in first if x["repo"] not in struck}
+    sample = draw([x for x in rows if x["repo"] not in struck])
+    if not kept.keys() <= {x["repo"] for x in sample}:
+        raise ValueError("The replacement moved another project")
+    free = {fw: [new for old, (new, _) in sorted(REPLACED.items()) if old[0] == fw[0].upper()] for fw in QUOTAS}
+    for x in sample:
+        x["id"] = kept.get(x["repo"]) or free[x["fw"]].pop(0)
+    return sample
+
+
 def verify(source):
     here = Path(__file__).parent
     records = json.loads(source.read_text())
@@ -159,7 +182,7 @@ def verify(source):
         if reason != eligible(record):
             raise ValueError("eligibility drift: " + record["repo"])
         rows.append(record)
-    sample = draw(rows)
+    sample = redraw(rows)
     expected = {"schema": 1, "seed": SEED, "quotas": QUOTAS, "projects": sample}
     frozen = (here / "cohort.json").read_bytes()
     if (

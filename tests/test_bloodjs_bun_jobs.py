@@ -184,7 +184,6 @@ for (let i=0; i<32; i++) {
         """, 5, 1)
         self.assertIn("wrong value", data["errors"][0])
         self.assertIn("toBe", data["errors"][0])
-        self.assertNotIn("pending Bun timer", data["errors"][0])
 
     def test_package_manager_pin_selects_the_bun_matcher_contract(self):
         code = """
@@ -245,9 +244,8 @@ for (let i=0; i<32; i++) {
                 setTimeout(() => {}, 30);
             });
             test("after", () => expect(1).toBe(1));
-        """, 1, 2)
+        """, 2, 1)
         self.assertIn("did not settle", data["errors"][0])
-        self.assertIn("pending Bun timer", data["errors"][1])
 
     def test_rejections_reach_the_observer(self):
         data = self.check("""

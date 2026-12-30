@@ -28,6 +28,7 @@ priv struct PlanProject {
     allow_only: bool = true,
     environment: str = "node",
     url: str = "",
+    dom: str = "",
     prelude: str = "",
     setup: Vec<str> = [],
     aliases: Vec<AliasRule> = [],
@@ -160,6 +161,16 @@ const tsconfigPaths = (file, depth = 0) => {
   return Object.entries(compilerOptions.paths).map(([find, targets]) => ({ regex: true, find: "^" + quote(find).replace("\\*", "(.*)") + "$",
     targets: targets.map(target => nodePath.resolve(dir, compilerOptions.baseUrl ?? ".", target).replace("*", "$1")) }));
 };
+// jsdom receives these. Objects such as a cookie jar cannot leave the configuration.
+// Only a file that uses jsdom fails, so name the unsupported option instead.
+const domOptions = (options, prefix) => {
+  for (const [key, value] of Object.entries(options)) {
+    const type = { html: "string", url: "string", referrer: "string", contentType: "string", userAgent: "string",
+      includeNodeLocations: "boolean", pretendToBeVisual: "boolean", storageQuota: "number" }[key];
+    if (value !== undefined && typeof value !== type && !(key === "runScripts" && value === "dangerously")) return "!" + prefix + key;
+  }
+  return JSON.stringify(options);
+};
 const vitest = (config, root, name) => {
   const test = config.test ?? {}, out = { name, root, dir: "" };
   const neutral = ["server", "build", "preview", "optimizeDeps", "base", "mode", "css", "cacheDir", "logLevel", "clearScreen",
@@ -198,7 +209,8 @@ const vitest = (config, root, name) => {
   out.allow_only = test.allowOnly ?? true;
   out.css = test.css === true || list(test.css?.include).length > 0;
   out.environment = String(flag(["--environment"], test.environment ?? "node"));
-  out.url = test.environmentOptions?.jsdom?.url ?? test.environmentOptions?.happyDOM?.url ?? "http://localhost:3000/";
+  out.url = (out.environment === "jsdom" ? undefined : test.environmentOptions?.happyDOM?.url) ?? "http://localhost:3000/";
+  out.dom = domOptions(test.environmentOptions?.jsdom ?? {}, "test.environmentOptions.jsdom.");
   const jsx = config.oxc?.jsx ?? config.esbuild;
   if (jsx && (jsx.jsx === "automatic" || jsx.runtime === "automatic" || jsx.importSource || jsx.jsxImportSource)) out.jsx = jsx.jsxImportSource ?? jsx.importSource ?? "react";
   out.aliases = [config.resolve?.alias, test.alias].flatMap(alias => Array.isArray(alias) ? alias :
@@ -338,9 +350,10 @@ const jest = (config, base, filters) => {
   for (const value of Object.values(config.transform ?? {})) if (!known.test(list(value)[0])) refuse("transform " + local(list(value)[0]));
   const modern = INPUT.major >= 29, format = { escapeString: !modern, printBasicPrototype: !modern };
   for (const [key, value] of Object.entries(config.snapshotFormat ?? {})) if (format[key] !== value) refuse("snapshotFormat." + key);
-  const options = config.testEnvironmentOptions ?? {};
-  for (const key of Object.keys(options)) if (!["url", "customExportConditions", "globalsCleanup"].includes(key)) refuse("testEnvironmentOptions." + key);
+  const { customExportConditions, globalsCleanup, ...options } = config.testEnvironmentOptions ?? {};
   const environment = String(flag(["--env", "--environment"], config.testEnvironment ?? (INPUT.major < 27 ? "jsdom" : "node"))).replace(/^jest-environment-/, "");
+  const dom = domOptions(options, "testEnvironmentOptions.");
+  if (!["jsdom", "node"].includes(environment)) for (const key of Object.keys(options)) if (key !== "url") refuse("testEnvironmentOptions." + key);
   const { "ts-jest": _, ...globals } = config.globals ?? {};
   let prelude = Object.keys(globals).length ? `Object.assign(globalThis, ${JSON.stringify(globals)});` : "";
   const timeout = flag(["--testTimeout"], config.testTimeout);
@@ -350,7 +363,7 @@ const jest = (config, base, filters) => {
   if (before.length) prelude += `beforeEach(() => { ${before.join(";")} });`;
   prelude += serializers(list(config.snapshotSerializers).map(local).reverse(), root, "@jest/globals");
   return {
-    name: "", ...jestHooks(config, root), environment, url: options.url ?? config.testURL ?? "http://localhost/", globals: config.injectGlobals ?? true,
+    name: "", ...jestHooks(config, root), environment, dom, conditions: INPUT.major >= 28 ? list(customExportConditions) : [], url: options.url ?? config.testURL ?? "http://localhost/", globals: config.injectGlobals ?? true,
     files: jestFiles(config, root, filters), prelude, env: [],
     setup: [...list(config.setupFiles), ...list(config.setupFilesAfterEnv)].map(name => setupFile(root, local(name))),
     aliases: Object.entries(config.moduleNameMapper ?? {}).map(([find, target]) => ({ find, regex: true, targets: list(target).map(local) })),
@@ -471,36 +484,46 @@ priv fn expand_target(target: str, spec: str, slots: Vec<u64>) -> str {
 
 // The comment at the start of a Jest test, or anywhere in a Vitest test,
 // overrides the configured environment.
-fn Loader.choose_environment(mut loader: Loader, source: str) needs { std.sys.Fs } fails { Issue } {
+fn Loader.choose_environment(mut loader: Loader, source: str, load: bool) needs { std.sys.Fs } fails { Issue } {
     let name = loader.config.environment.clone()
+    let options = ""
     let text = source.trim().clone()
     if loader.config.jest { text = if text.starts_with("/*") { text[0..text.find("*/") ?? 0].clone() } else { "" } }
     for key in ["@vitest-environment", "@jest-environment"] {
         if loader.config.jest && key != "@jest-environment" { continue }
-        let at = text.find(key) ?? continue
-        let rest = text[at + key.len()..text.len()].clone()
-        if rest.starts_with("-options") { fail Issue { line: 0, message: "$key-options is unsupported" } }
-        let words = rest.replace("\n", " ").replace("*/", " ").trim().split(" ")
-        name = words[0].replace("jest-environment-", "")
-        break
-    }
-    match name {
-        "node" => return,
-        "jsdom" | "happy-dom" => {},
-        _ => fail Issue { line: 0, message: "Test environment '$name' is unsupported" },
-    }
-    let dir = std.path.parent(loader.program.entry_path) ?? "."
-    while true {
-        for package in [name.clone(), "jest-environment-$name"] {
-            let file = std.path.join(dir, "node_modules/$package/package.json")
-            if try { let _ = std.sys.Fs.stat(file)?; true } catch { std.sys.IoError { .. } => false } {
-                loader.program.window = true
-                return
+        let rest = text.clone()
+        let chosen = false
+        while true {
+            let at = rest.find(key) ?? break
+            rest = rest[at + key.len()..rest.len()].clone()
+            let line = rest[0..rest.find("\n") ?? rest.len()].clone().replace("*/", " ").trim().clone()
+            if line.starts_with("-options") { options = line["-options".len()..line.len()].trim().clone() }
+            else if !chosen {
+                name = line.split(" ")[0].replace("jest-environment-", "")
+                chosen = true
             }
         }
-        dir = std.path.parent(dir) ?? break
+        if chosen { break }
     }
-    fail Issue { line: 0, message: "Test environment '$name' is not installed" }
+    if options.contains("customExportConditions") { fail Issue { line: 0, message: "customExportConditions in @jest-environment-options is unsupported" } }
+    if name == "jsdom" && loader.config.jest && loader.config.major >= 28 && loader.config.jest_conditions.is_empty() { loader.config.jest_conditions = ["browser"] }
+    loader.program.jest_conditions = loader.config.jest_conditions.clone()
+    match name {
+        "node" => return,
+        "jsdom" => {
+            loader.program.dom = true
+            if load { loader.load_environment(options)? }
+            return
+        },
+        "happy-dom" => {},
+        _ => fail Issue { line: 0, message: "Test environment '$name' is unsupported" },
+    }
+    if !options.is_empty() { fail Issue { line: 0, message: "Options for test environment '$name' are unsupported" } }
+    let dir = std.path.parent(loader.program.entry_path) ?? "."
+    if installed_package(dir, name).is_none() && installed_package(dir, "jest-environment-$name").is_none() {
+        fail Issue { line: 0, message: "Test environment '$name' is not installed" }
+    }
+    loader.program.window = true
 }
 
 priv fn read_plan(input: PlanInput, mut env: Vec<(str, str)>, mut inputs: Vec<str>) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -570,6 +593,8 @@ priv fn PlanProject.settings(p: PlanProject, jest: bool, major: u64, env: Vec<(s
     cfg.allow_only = p.allow_only
     cfg.environment = p.environment.clone()
     cfg.window_url = p.url.clone()
+    cfg.dom_options = p.dom.clone()
+    cfg.major = major
     cfg.prelude = p.prelude.clone()
     cfg.setup = p.setup.clone()
     cfg.rules = p.aliases.clone()
@@ -583,7 +608,8 @@ priv fn PlanProject.settings(p: PlanProject, jest: bool, major: u64, env: Vec<(s
     cfg.global_setup = p.global_setup.clone()
     cfg.global_teardown = p.global_teardown.clone()
     cfg.root_dir = p.root.clone()
-    if !p.conditions.is_empty() { cfg.conditions = p.conditions.clone() }
+    if jest { cfg.jest_conditions = p.conditions.clone() }
+    else if !p.conditions.is_empty() { cfg.conditions = p.conditions.clone() }
     if p.include is .Some(include) { cfg.include = include.clone() }
     if p.exclude is .Some(exclude) { cfg.exclude = exclude.clone() }
     cfg

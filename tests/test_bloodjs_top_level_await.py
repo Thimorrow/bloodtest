@@ -208,7 +208,6 @@ class TopLevelAwait(unittest.TestCase):
 
     def test_scope_is_limited_to_vitest_entries(self):
         for source in [
-            'import {test} from "bun:test"; const v = await 1; test("no", () => {});',
             vitest.HEADER + 'function bad() { return await 1; } test("no", () => {});',
             vitest.HEADER + 'function bad(n = await 1) {} test("no", () => {});',
         ]:

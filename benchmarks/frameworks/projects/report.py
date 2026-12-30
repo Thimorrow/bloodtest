@@ -40,13 +40,8 @@ AREAS = {
     "tooling": "Entwicklungswerkzeug",
 }
 NOTES = {
-    "J04": "Der Test erzeugt eine lokale Uhrzeit und erwartet einen festen Wert mit einer Verschiebung von acht Stunden. In UTC schlägt dieselbe Assertion fehl.",
-    "J10": "Das Testskript sucht mdReporter.test.js, die Konfiguration wählt TypeScript. Der Originalaufruf findet keinen ausführbaren Test.",
     "J11": "Ein Test erzeugt seinen Titel aus der aktuellen Uhrzeit. Der Vergleich behält den Zeitstempel bei.",
-    "B09": "Der erste Hook möchte out.log entfernen. Die Datei fehlt in der frischen Kopie. Es wurde keine Ersatzdatei angelegt.",
-    "B11": "Die unveränderte Suite schreibt selbst in test/.project/src/index.ts. Dieser Pfad ist im Archiv enthalten. Er zählt als Änderung. Mit Bun 1.5.0 wichen zusätzlich Snapshots ab.",
     "B12": "Die Prüfung konkurrierender SQLite-Schreibvorgänge schwankte in unabhängigen Durchläufen. Der Test verwendet lokale Daten und einen simulierten Speicher.",
-    "B15": "Die Suite erwartet lokale Dienste. Der Originallauf bricht wegen einer fehlenden Datenbankkonfiguration (DATABASE_URL) vor der Gesamtübersicht ab. Frühere Versuche erreichten das Zeitlimit.",
 }
 RUNTIMES = {
     "V01": "20.15.1",
@@ -56,7 +51,7 @@ RUNTIMES = {
     "V16": "26.7.0",
     "J17": "24.14.0",
 }
-BUNS = {"B11": "1.3.6", "B13": "1.4.5", "B14": "1.4.5"}
+BUNS = {"B13": "1.4.5", "B14": "1.4.5"}
 
 
 def rows_from(stage, project):

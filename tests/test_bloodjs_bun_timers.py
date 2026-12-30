@@ -117,7 +117,7 @@ class BloodBunTimers(unittest.TestCase):
             test.failing("unsupported", done => setTimeout(() => { unsupportedHost(); done(); }, 1));
             test("clean", done => process.nextTick(done));
         """, 1, 4)
-        self.assertIn("pending Bun timer", data["errors"][0])
+        self.assertIn("marked as failing passed", data["errors"][0])
         self.assertIn("unsupportedHost", data["errors"][1])
         self.assertIn("unsupportedHost", data["errors"][-1])
 

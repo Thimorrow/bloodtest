@@ -206,16 +206,12 @@ def sandbox(
             bun = Q / "tools/pinned-more/node_modules/@oven/bun-linux-x64/bin/bun"
     if not online and release and key == "J17" and not runtime:
         runtime = "node2414"
-    if not online and release and key == "B11" and not runtime:
-        runtime = "bun136"
     if runtime:
         if online:
             raise ValueError("Runtime override restricted to offline comparisons")
         runtime_dir = Q / "tools/study-pins/node_modules"
         if runtime in ("node2020", "node2222", "node2414"):
             node = runtime_dir / runtime / "bin/node"
-        elif runtime == "bun136":
-            bun = runtime_dir / runtime / "bin/bun"
         else:
             raise ValueError("Unknown runtime version")
     args = [

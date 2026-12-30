@@ -146,10 +146,10 @@ fn core_require(spec: str) -> bool {
 
 // Use require conditions and canonical package paths for literal bare
 // requests. Preserve the lazy failure of an unavailable optional dependency.
-priv fn require_path(parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+priv fn require_path(parent: str, spec: str, config: ViteConfig) -> Option<str> needs { std.sys.Fs } fails { Issue } {
     if !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec) {
         let lookup = if spec.ends_with("/") && !spec.ends_with("//") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
-        let target = resolve_package(parent, lookup, ViteConfig {}, true)?
+        let target = resolve_package(parent, lookup, config, true)?
         if target.ends_with(".js") || target.ends_with(".cjs") || target.ends_with(".json") { return .Some(target) }
         return .None
     }
@@ -351,7 +351,7 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
             if root.is_empty() || bare {
                 let mapped: Option<str> = if loader.config.jest { loader.mapped_import(path, spec)? } else { .None }
                 if mapped.is_none() { mapped = loader.package_mock(path, spec)? }
-                if mapped is .Some(target) { mocked = true; Option.Some(target.clone()) } else { require_path(path, spec)? }
+                if mapped is .Some(target) { mocked = true; Option.Some(target.clone()) } else { require_path(path, spec, ViteConfig { jest_conditions: loader.config.jest_conditions.clone() })? }
             } else { require_relative(dir, spec, root) }
         } catch {
             Issue { missing_package: true, .. } => {
@@ -382,7 +382,9 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
             target = replacement
             mocked = true
         }
-        let origin = if mocked { RequireOrigin.Mock } else if bare { RequireOrigin.Package } else { RequireOrigin.Local }
+        // Jest transforms project files, so a script there can require an ES module.
+        let transformed = loader.jest && !target.contains("/node_modules/")
+        let origin = if mocked || transformed { RequireOrigin.Mock } else if bare { RequireOrigin.Package } else { RequireOrigin.Local }
         let .Some(child) = loader.require_body(target, depth + 1, if bare { "" } else { root }, origin)? else { continue }
         loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: child })
     }
@@ -435,9 +437,22 @@ fn Machine.require_node_data(mut vm: Machine, spec: str, line: u64) -> Option<Va
     vm.require_fs_metadata(spec, line)?
 }
 
-fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Program.commonjs_path(p: Program, target: CommonJSTarget) -> str {
+    match target {
+        .Body(id) => p.nodes[id].text.clone(),
+        .EsModule(slot) => p.modules[p.commonjs.es_modules[slot]].path.clone(),
+        .Json(id) => p.commonjs.json_path(id),
+        _ => "",
+    }
+}
+
+fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64, actual: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let call = p.nodes[id]
     let line = call.line
+    if !actual && !vm.do_mocks.is_empty() {
+        let path = if p.commonjs.calls.lookup(id) is .Some(edge) { p.commonjs_path(edge.target) } else { node_canonical(p.nodes[call.children[1]].text) }
+        if vm.jest_replaced(p, path, line)? is .Some(value) { return value }
+    }
     if p.commonjs.calls.lookup(id) is .Some(edge) && edge.owner == owner {
         match edge.target {
             .Json(source_id) => return vm.json_export(p, source_id, line)?,
@@ -456,6 +471,9 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Va
                 }
                 if index < vm.vitest_scopes.len() && vm.vitest_scopes[index] == std.u64.MAX {
                     fail vm.node_error(line, "ERR_REQUIRE_CYCLE_MODULE", "Cannot require() ES module '${p.modules[index].path}' while evaluating it", "Error")?
+                }
+                if index < vm.vitest_scopes.len() && vm.vitest_scopes[index] != 0 && vm.module_awaits(p, index) {
+                    fail vm.node_error(line, "ERR_REQUIRE_ASYNC_MODULE", "require() async module \"${p.modules[index].path}\" is unsupported. use \"await import()\" instead.")?
                 }
                 try {
                     vm.evaluate_lazy(p, index, line)?
@@ -483,7 +501,7 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Va
     }
     let spec = p.nodes[call.children[1]].text
     if vm.require_host(spec, line)? is .Some(module) { return module }
-    fail vm.unlinked_require(p.nodes[owner].text, spec, line)?
+    fail vm.unlinked_require(p, p.nodes[owner].text, spec, line)?
 }
 
 // Use the same allowlisted adapters and VM-local state as ESM.
@@ -587,7 +605,7 @@ priv fn Machine.resolve_from(mut vm: Machine, p: Program, parent: str, spec: str
         fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
     }
     let lookup = if spec.ends_with("/") && !spec.ends_with("//") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
-    let target = try { resolve_package(parent, lookup, ViteConfig {}, true)? } catch {
+    let target = try { resolve_package(parent, lookup, vm.package_config(p), true)? } catch {
         Issue { .. } => fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?,
     }
     string(target)
@@ -613,8 +631,10 @@ fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64, paren
     vm.check_extension(path, line)?
     // Each wrapper has its own bindings under the VM global scope. Keep
     // the original module object even if the script reassigns either name.
-    let scope = vm.enter(0, line)?
+    let scope = vm.enter(if body < p.environment_end { vm.environment } else { 0 }, line)?
     vm.scopes[scope].prog = vm.dyn_active
+    // The file can declare the wrapper's parameters again.
+    vm.scopes[scope].parameters = scope
     let exports = vm.record(Kind.Object, Record { ordinary: true }, line)?
     let module = vm.module_record(path, exports, parent, line)?
     if vm.dyn_active == 0 && (path == p.entry_path || (p.entry_path.is_empty() && path == p.modules[p.modules.len() - 1].path)) {
@@ -625,9 +645,11 @@ fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64, paren
     vm.define(scope, "this", Slot { value: exports.clone() })?
     vm.define(scope, "exports", Slot { value: exports, writable: true })?
     vm.define(scope, "module", Slot { value: module.clone(), writable: true })?
-    vm.define(scope, "require", Slot { value: Value { kind: Kind.Builtin, text: "commonjs.require", index: body, scope: vm.dyn_active } })?
-    vm.define(scope, "__filename", Slot { value: string(path) })?
-    vm.define(scope, "__dirname", Slot { value: string(dir) })?
+    let require = Value { kind: Kind.Builtin, text: "commonjs.require", index: body, scope: vm.dyn_active }
+    vm.heap[module.index].properties.push(Property { name: "require", value: require.clone(), enumerable: false })
+    vm.define(scope, "require", Slot { value: require, writable: true })?
+    vm.define(scope, "__filename", Slot { value: string(path), writable: true })?
+    vm.define(scope, "__dirname", Slot { value: string(dir), writable: true })?
     vm.define(scope, "*importer*", Slot { value: string(path) })?
     // Install the real module before executing the wrapper. A require
     // back edge reads its current exports, even after reassignment.
@@ -771,7 +793,11 @@ fn eval_script(source: str, typed: bool) -> Program needs { std.sys.Fs } fails {
 
 priv fn needs_await(loaded: Result<Program, Issue>) -> bool {
     let .Ok(program) = loaded else { return true }
-    for n in program.nodes { if n.form == Form.Name && n.text == "await" { return true } }
+    program.names_await()
+}
+
+fn Program.names_await(p: Program) -> bool {
+    for n in p.nodes { if n.form == Form.Name && n.text == "await" { return true } }
     false
 }
 

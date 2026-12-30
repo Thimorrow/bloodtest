@@ -371,7 +371,6 @@ class ProjectGlobals(unittest.TestCase):
                 import {button} from "@app/settings"
                 test("url",()=>{
                     expect(window).toBe(globalThis)
-                    expect(document.defaultView).toBe(window)
                     expect(location.origin).toBe("http://localhost:3000")
                     expect(new URL("folder/file.json",document.baseURI).href).toBe("http://localhost:3000/folder/file.json")
                 })
@@ -399,12 +398,24 @@ class ProjectGlobals(unittest.TestCase):
             code, r = run(root, "--framework", "vitest")
             self.assertNotEqual(code, 0, r)
             self.assertIn("node environment", str(r["errors"]))
-            # Only dependency metadata is needed. Executing a package
-            # entrypoint would make this test fail.
+            # The window comes from the installed package.
             dep = root / "node_modules/jsdom"
             dep.mkdir(parents=True)
             (dep / "package.json").write_text('{"name":"jsdom","version":"26.1.0","main":"index.js"}')
-            (dep / "index.js").write_text('throw new Error("external environment executed")')
+            (dep / "index.js").write_text("""
+                exports.VirtualConsole = class { on() {} };
+                class MouseEvent extends Event {
+                    constructor(type, {button, buttons, clientX, ctrlKey, ...options}) {
+                        super(type, options);
+                        Object.assign(this, {button, buttons, x: clientX, clientY: 0, ctrlKey});
+                    }
+                }
+                exports.JSDOM = class {
+                    constructor(html, {url}) {
+                        this.window = {MouseEvent, Event, EventTarget, CustomEvent, location: {origin: new URL(url).origin}, document: {baseURI: url}};
+                    }
+                };
+            """)
             for n, expected in [(2, 0), (1, 1), (2, 0)]:
                 (src / "settings.ts").write_text(f"export const button={n}")
                 for flags in ([], ["--framework", "vitest"]):

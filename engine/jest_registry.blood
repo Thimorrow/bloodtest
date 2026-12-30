@@ -1,0 +1,212 @@
+namespace bloodjs
+
+// Every module instance that requires and imports share. Parsed programs
+// stay, so that a fresh registry only runs its modules again.
+struct ModuleRegistry {
+    // Tells an isolateModulesAsync() whose callback settles late that its
+    // registry is gone.
+    token: u64 = 0,
+    generation: u64 = 0,
+    adopting: bool = false,
+    modules: Map<u64, ResetModule> = Map.new(),
+    imported: Map<str, (u64, u64)> = Map.new(),
+    import_errors: Map<str, Value> = Map.new(),
+    // CommonJS and JSON modules by program.
+    commonjs: Vec<(u64, Map<u64, Value>)> = [],
+    namespaces: Map<u64, Value> = Map.new(),
+    errors: Map<u64, Value> = Map.new(),
+    // The slots of each jest.doMock() record after its factory.
+    mocks: Vec<(u64, Vec<Value>)> = [],
+}
+
+// jest.mock() is hoisted into the graph. These calls run in place, so give
+// them the module that their literal names.
+fn Loader.link_jest_mocks(mut loader: Loader, m: Module, name: str, first: u64, end: u64) needs { std.sys.Fs } {
+    if name.is_empty() { return }
+    for i in first..end {
+        let n = loader.program.nodes[i].clone()
+        if n.op != "call" || n.optional || n.children.len() < 2 || loader.program.nodes[n.children[1]].op != "str" { continue }
+        let callee = loader.program.nodes[n.children[0]]
+        if callee.op != "get" || callee.quoted || callee.optional || !(callee.text is "doMock" | "dontMock" | "unmock") { continue }
+        let base = loader.program.nodes[callee.children[0]]
+        if base.op != "id" || base.text != name { continue }
+        let factory = callee.text == "doMock"
+        let spec = loader.program.nodes[n.children[1]].text.clone()
+        let target = if core_require(spec) { node_canonical(spec) } else {
+            // The literal stays as it is, and the call reports it.
+            try {
+                if loader.package_mock(m.path, spec)?.is_some() { continue }
+                loader.find_module(m.path, spec)?
+            } catch { Issue { .. } => continue }
+        }
+        // A linked replacement stays in the graph. Its factory can be
+        // overruled at run time, a file from __mocks__ cannot.
+        let replaced = loader.jest_overrides.get_cloned(target) ?? loader.host_mock(m.path, spec) ?? ""
+        if !replaced.is_empty() && (!factory || mocked_path(replaced) != target) { continue }
+        n.children[1] = loader.program.nodes.len()
+        loader.program.nodes.push(Node { op: "str", form: Form.String, text: do_mock_target(target), line: n.line })
+        loader.program.nodes[i] = n
+    }
+}
+
+// Hoisted like jest.mock(), so it undoes an earlier one and keeps a package
+// from its file in __mocks__.
+fn Loader.jest_unmock(mut loader: Loader, parent: str, spec: str) needs { std.sys.Fs } {
+    let _ = loader.unmocked.insert(spec.clone())
+    let _ = loader.host_mocks.remove(node_canonical(spec))
+    let target = if core_require(spec) { spec.clone() } else {
+        try { loader.find_module(parent, spec)? } catch { Issue { .. } => return }
+    }
+    let _ = loader.jest_overrides.remove(target)
+    let _ = loader.factories.remove(jest_mock_target(target))
+}
+
+fn registry_api(key: str) -> bool {
+    key is "resetModules" | "isolateModules" | "isolateModulesAsync" | "doMock" | "dontMock" | "unmock"
+}
+
+priv fn Machine.swap_registry(mut vm: Machine, move next: ModuleRegistry) -> ModuleRegistry {
+    let old = ModuleRegistry { token: next.token, generation: vm.vitest_reset_gen, adopting: vm.vitest_adopting }
+    vm.vitest_reset_gen = next.generation
+    vm.vitest_adopting = next.adopting
+    old.modules = std.mem.replace(mut vm.vitest_reset_modules, move next.modules)
+    old.imported = std.mem.replace(mut vm.dyn_modules, move next.imported)
+    old.import_errors = std.mem.replace(mut vm.dyn_errors, move next.import_errors)
+    old.namespaces = std.mem.replace(mut vm.required_namespaces, move next.namespaces)
+    old.errors = std.mem.replace(mut vm.required_errors, move next.errors)
+    for prog in 0..vm.dyn_programs.len() + 1 { old.commonjs.push((prog, vm.swap_commonjs(prog, Map.new()))) }
+    for item in move next.commonjs { let _ = vm.swap_commonjs(item.0, item.1) }
+    for id in vm.do_mocks.values_view().to_vec() {
+        old.mocks.push((id, vm.heap[id].items.slice(1, vm.heap[id].items.len())))
+        vm.forget_mock(id)
+    }
+    for item in next.mocks {
+        vm.heap[item.0].items.truncate(1)
+        for value in item.1 { vm.heap[item.0].items.push(value.clone()) }
+    }
+    // Reading require.cache lists the current registry again.
+    vm.require_state.cache = Value {}
+    vm.escaped = true
+    old
+}
+
+priv fn Machine.swap_commonjs(mut vm: Machine, prog: u64, move next: Map<u64, Value>) -> Map<u64, Value> {
+    if prog == 0 && vm.environment_end != 0 {
+        // The test environment lives outside every registry.
+        let current = if vm.dyn_active == 0 { vm.commonjs.entries() } else { vm.dyn_root_caches[0].commonjs.entries() }
+        for (body, module) in current { if body < vm.environment_end { let _ = next.insert(body, module.clone()) } }
+    }
+    if prog == vm.dyn_active { return std.mem.replace(mut vm.commonjs, move next) }
+    if prog == 0 { return std.mem.replace(mut vm.dyn_root_caches[0].commonjs, move next) }
+    std.mem.replace(mut vm.dyn_caches[prog - 1].commonjs, move next)
+}
+
+// The result of a factory belongs to a registry, the factory does not.
+priv fn Machine.forget_mock(mut vm: Machine, id: u64) {
+    for i in 1..vm.heap[id].items.len() { vm.heap[id].items[i] = Value {} }
+}
+
+priv fn Machine.registry_ready(vm: Machine, name: str, line: u64) fails { Issue } {
+    if vm.vitest_awaiting || vm.vitest_evaluating > 0 || !vm.dyn_loading.is_empty() {
+        fail Issue { line, message: "$name is unsupported while a module loads" }
+    }
+}
+
+priv fn Machine.open_isolation(mut vm: Machine, name: str, line: u64) -> u64 fails { Issue } {
+    vm.registry_ready(name, line)?
+    if !vm.jest_outer.is_empty() {
+        let other = if name == "isolateModules" { "isolateModules or isolateModulesAsync" } else { "isolateModulesAsync or isolateModules" }
+        fail vm.node_error(line, "", "$name cannot be nested inside another $other.", "Error")?
+    }
+    vm.identity += 1
+    let token = vm.identity
+    let outer = vm.swap_registry(ModuleRegistry { token, generation: vm.vitest_reset_gen + 1 })
+    vm.jest_outer.push(outer)
+    token
+}
+
+// jest.resetModules() also ends an isolation. Nothing is left to return to.
+fn Machine.close_isolation(mut vm: Machine, token: u64) {
+    if vm.jest_outer.is_empty() || vm.jest_outer[0].token != token { return }
+    let outer = vm.jest_outer.pop() ?? return
+    let _ = vm.swap_registry(outer)
+    if !vm.do_mocks.is_empty() { vm.follow_do_mocks() }
+}
+
+fn Machine.jest_registry(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "resetModules" {
+        vm.registry_ready("jest.resetModules", line)?
+        vm.jest_outer.clear()
+        let _ = vm.swap_registry(ModuleRegistry { generation: vm.vitest_reset_gen + 1 })
+        // Jest also clears the calls of mock functions on the global object.
+        let global = vm.global_object()
+        let keys = vm.object_api("Object.keys", [global.clone()], line)?
+        for key in vm.heap[keys.index].items.clone() {
+            let value = vm.member(global, key.text, line)?
+            if value.is_mock() { vm.clear_mock(value.index, line)? }
+        }
+        return builtin("jest")
+    }
+    if name is "isolateModules" | "isolateModulesAsync" {
+        if args.is_empty() || !args[0].callable() { fail vm.node_error(line, "", "jest.$name expects a function")? }
+        if name == "isolateModules" {
+            let token = vm.open_isolation(name, line)?
+            defer vm.close_isolation(token)
+            let _ = vm.call(p, args[0], [], line, true)?
+            return builtin("jest")
+        }
+        vm.start_host_jobs()
+        let token = 0u64
+        let input = try {
+            token = vm.open_isolation(name, line)?
+            let result = vm.call(p, args[0], [], line, true)?
+            vm.resolve_input(p, result, line)?
+        } catch {
+            Issue { thrown: true, value, message, .. } => {
+                vm.close_isolation(token)
+                return vm.bun_promise(value ?? string(message), true, line)?
+            },
+            _ => ?,
+        }
+        let done = vm.bun_pending(line)?
+        let job = Value { kind: Kind.Builtin, text: "promise.isolated", index: done.index, scope: input.index, number: token.to_f64() }
+        vm.bun_subscribe(p, input.index, move job, line)?
+        return done
+    }
+    let key = if args.is_empty() || args[0].kind != Kind.String { Option<str>.None } else { do_mock_key(args[0].text) }
+    let .Some(path) = key else {
+        fail Issue { line, message: "jest.$name requires the literal name of an installed module, without a hoisted jest.mock or a file in __mocks__" }
+    }
+    vm.escaped = true
+    if name != "doMock" {
+        let _ = vm.do_mocks.remove(path)
+        return builtin("jest")
+    }
+    if args.len() < 2 || !args[1].callable() { fail Issue { line, message: "jest.doMock requires a factory function" } }
+    if vm.do_mocks.len() >= 1024 { fail Issue { line, message: "Too many jest.doMock modules" } }
+    // The factory, what it returned, a namespace for imports and whether it ran.
+    let mock = vm.record(Kind.Object, Record { items: [args[1].clone(), Value {}, Value {}, Value {}] }, line)?
+    vm.do_mocks.insert(path, mock.index)
+    vm.follow_do_mocks()
+    builtin("jest")
+}
+
+// What require returns for a module that jest.doMock() replaced.
+fn Machine.jest_replaced(mut vm: Machine, p: Program, path: str, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.do_mocks.is_empty() || !vm.root_program(p).jest_globals { return .None }
+    let mock = vm.do_mocks.lookup(mocked_path(path)) ?? return .None
+    .Some(vm.jest_factory(p, mock, line)?)
+}
+
+fn Machine.jest_factory(mut vm: Machine, p: Program, mock: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let ran = vm.heap[mock].items[3].clone()
+    if ran.kind == Kind.Pending { fail Issue { line, message: "A jest.doMock factory requires its own mock" } }
+    if ran.truth() { return vm.heap[mock].items[1].clone() }
+    vm.escaped = true
+    vm.heap[mock].items[3] = Value { kind: Kind.Pending }
+    defer { if vm.heap[mock].items[3].kind == Kind.Pending { vm.heap[mock].items[3] = Value {} } }
+    let result = vm.call(p, vm.heap[mock].items[0].clone(), [], line, true)?
+    vm.heap[mock].items[1] = result.clone()
+    vm.heap[mock].items[3] = boolean(true)
+    result
+}

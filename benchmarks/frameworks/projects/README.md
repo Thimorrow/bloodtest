@@ -7,8 +7,11 @@ dependencies, invalid selectors, timeouts and unstable IDs in the denominator.
 
 ## Fixed sample
 
-The cohort in `cohort.json` was drawn before running the projects. The
-SHA-256 is `cae752e4ecc71d99de3ed118a9acdaa6f7c05710f7b8c837bf8998e6a7198cbd`.
+The first cohort was drawn before running the projects and has SHA-256
+`cae752e4ecc71d99de3ed118a9acdaa6f7c05710f7b8c837bf8998e6a7198cbd`.
+Five of its projects were replaced after the run of commit 3d59512, see
+below. The SHA-256 of the current `cohort.json` is
+`ce5847bd3f483f59b7ea89415cc7d7443ca48c92fd5fa0654be227cf699e9459`.
 The input was a public npm package list and keyword search, followed by
 release metadata and source archives pinned to public repository revisions.
 The accompanying candidate file records 384 projects, of which 309 passed
@@ -21,6 +24,21 @@ Use `python3 verify_sample.py /path/to/candidates.json` to reproduce the draw.
 | Vitest | 6 | 6 | 5 | 17 |
 | Jest | 5 | 6 | 6 | 17 |
 | Bun | 5 | 6 | 5 | 16 |
+
+A project is replaced only if its original run cannot give a clean reference.
+Bloodtest and BloodJS results play no part in that decision. Striking the
+five and repeating the same draw keeps the other 45 projects unchanged.
+
+| Struck | Reason | Next in the draw |
+| --- | --- | --- |
+| J04 rudyhuynh/use-url-search-params | expects local times of a UTC+8 machine, fails in UTC | J18 rayrutjes/jest-serializer-html |
+| J10 SamSike/jest-markdown-expand-reporter | its test script selects a file that does not exist | J19 libre-org/atom |
+| B09 bogeychan/elysia-logger | its first hook deletes a file that a fresh checkout lacks | B17 vermaysha/elysia-compress |
+| B11 bunup/dts | its own tests rewrite a tracked source file | B18 kwhitley/itty-router |
+| B15 temenosjs/temenos | needs a running database | B19 stainless-code/persist |
+
+With the first cohort, commit 3d59512 reached 29 of 50 in pure BloodJS on
+Linux x86-64. Results of the two cohorts are not directly comparable.
 
 Sizes use pre-run filename conventions, including helper files under test
 directories. Actual suite sizes come from the runner. Ranking uses the seed
@@ -120,9 +138,7 @@ checksums, engine labels and the exact invocations.
 The release profile uses project-declared Node and Bun versions where
 available. It supplies the public Git index and HEAD for lint-staged and
 a pre-fetched Rust dependency cache for bincode-ts. It also checks
-ts-luxon under its CI locale and Node 24.14.0. The optional Bun 1.3.6
-comparison for bunup/dts is reported explicitly because its own tests
-rewrite a tracked scratch file. No repository gets replacement tests,
+ts-luxon under its CI locale and Node 24.14.0. No repository gets replacement tests,
 an edited configuration or a pre-created passing snapshot.
 
 Use `replay.py` for an explicitly labelled comparison with the same

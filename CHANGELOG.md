@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `bloodtest --blood` runs the `jsdom` environment of Jest and Vitest by executing the project's own jsdom in BloodJS. The configuration, the installed Jest version or a file comment selects it. It replaces the small built-in window for jsdom projects. Jest resolves packages with `customExportConditions`, which is `browser` for jsdom from version 28.
 - BloodJS dates follow `process.env.TZ`, including changes at run time. Without TZ the local zone stays UTC on every host. Date strings follow V8, including its legacy formats, and fractional advances of fake timers add up as in Vitest and Jest.
 - Made the pure Blood engine faster on suites whose files share sources and on code that indexes arrays or scans long strings. The files of one run share source text and syntax trees, but no module state. With `--blood --serial` on macOS ARM64, the retired instructions fell by 63% for Zod 3.23.8, 75% for Valibot, 82% for Hono 5.0.6, 15% for date-fns 3.6.0 and 14% for javascript-algorithms with `--large`. Test IDs and outcomes stayed the same.
 - Added static Jest JSON discovery via `--blood --framework jest --config`, Vitest `test.dir` and `vi.resetModules()` in BloodJS.

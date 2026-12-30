@@ -14,8 +14,6 @@ BUILD = {
     "V11": [["npm", "run", "build"]],
     "V13": [["npm", "run", "build"]],
     "V15": [["yarn", "release:build"]],
-    "J04": [["yarn", "build"]],
-    "J10": [["yarn", "build"]],
     "J08": [["cargo", "build", "--offline", "--manifest-path", "tests/rust-integration/Cargo.toml"]],
     "B16": [["npm", "run", "build"]],
 }

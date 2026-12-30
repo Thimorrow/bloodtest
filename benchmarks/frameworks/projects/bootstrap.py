@@ -30,7 +30,6 @@ PACKAGES = {
     "pinned-more": {"node18": "node-linux-x64@18.20.8", "@oven/bun-linux-x64": "@oven/bun-linux-x64@1.4.5"},
     "study-pins": {
         "node2414": "node-linux-x64@24.14.0",
-        "bun136": "@oven/bun-linux-x64@1.3.6",
         "node2020": "node-linux-x64@20.20.1",
         "node2222": "node-linux-x64@22.22.1",
     },

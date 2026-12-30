@@ -275,9 +275,8 @@ class EventLoop(unittest.TestCase):
         """
         for _ in self.every(source, 2):
             pass
-        # The Bun adapter keeps requiring done() from a synchronous callback.
-        report = self.adapter("bun", 'run("sync", () => { setTimeout(() => {}, 1); });', 0, 1)
-        self.assertIn("pending Bun timer", report["errors"][0])
+        # Bun does not wait for a timer that a synchronous callback leaves.
+        self.adapter("bun", 'run("sync", () => { setTimeout(() => {}, 1); });', 1)
 
     def test_process_lifetime_follows_the_framework(self):
         source = 'run("ends first", () => { setTimeout(() => { throw new Error("after file"); }, 2); });'
