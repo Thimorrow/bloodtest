@@ -224,7 +224,7 @@ class NumberFormat(unittest.TestCase):
         """)
         for expr in ('Intl.NumberFormat(Array(17).fill("en"))',
                      'Intl.NumberFormat("en",{numberingSystem:"a".repeat(65)})',
-                     'Intl.NumberFormat("en",{style:"currency",currency:"XYZ",currencyDisplay:"name"})',
+                     'Intl.NumberFormat("en",{style:"currency",currency:"AFN",currencyDisplay:"name"})',
                      'Intl.NumberFormat().format("0e-401")',
                      'Intl.NumberFormat().format("1".repeat(513))'):
             with self.subTest(expr=expr):

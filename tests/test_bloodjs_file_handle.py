@@ -232,12 +232,13 @@ class FileHandle(unittest.TestCase):
 
     def test_no_descriptor_and_temp_path_guard(self):
         self.suite("""
+            import {tmpdir} from "node:os";
             test("no IO extensions", async () => {
                 const f = await open("sample");
                 assert.equal(f.fd, undefined);
                 assert.equal(f.write, undefined);
                 await f.close();
-                assert.equal(await open("/tmp/bloodjs/../sample").catch(e => e.code), "EACCES");
+                assert.equal(await open(tmpdir() + "/missing/../../../sample").catch(e => e.code), "ENOENT");
             });
         """, node=False)
 

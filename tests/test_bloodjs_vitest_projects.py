@@ -1,6 +1,7 @@
 """Static test.projects, define, coverage and glob settings in BloodJS."""
 import json
 import os
+import select
 import subprocess
 import unittest
 from collections import Counter
@@ -93,6 +94,178 @@ class BloodjsVitestProjects(unittest.TestCase):
         # Paths narrow every project, and never add a file to one.
         self.assertEqual(self.files("test/only.ts"), ["test/only.ts"])
         self.assertGreater(self.run_bt("test/help.ts", status=1)["failed"], 0)
+
+    def test_selected_project_isolation_defect_and_repair(self):
+        self.write("package.json", '{"type":"module","scripts":{"test":"vitest run --browser"}}')
+        self.config("""{ test: { setupFiles: ['./setup.ts'], projects: [
+            { extends: true, test: { name: {label:'Server',color:'blue'}, setupFiles: ['./server.ts'],
+                include: ['shared.test.ts','extra.test.ts'] } },
+            { extends: true, test: { name: 'server.ssr', setupFiles: ['./ssr.ts'], include: ['shared.test.ts'] } },
+            { test: { name: 'client', include: ['web.test.ts'] } }
+        ] } }""")
+        self.write("setup.ts", "globalThis.starts = (globalThis.starts || 0) + 1")
+        self.write("server.ts", "globalThis.mode = 'unit'; globalThis.input = 3")
+        self.write("ssr.ts", "globalThis.mode = 'ssr'; globalThis.input = -3")
+        self.write("web.test.ts", BAD)
+        self.write("shared.test.ts", """
+            import { describe, test, expect } from 'vitest'
+            import { twiceAbs } from './math'
+            describe(globalThis.mode, () => {
+                test('fresh setup', () => {
+                    expect(globalThis.starts).toBe(1)
+                    expect(globalThis.touched).toBeUndefined()
+                    globalThis.touched = true
+                })
+                test('twice', () => expect(twiceAbs(globalThis.input)).toBe(6))
+                test.skip('pending', () => { throw Error('skip ran') })
+            })
+        """)
+        self.write("extra.test.ts", """
+            import { test, expect } from 'vitest'
+            test('extra', () => expect([globalThis.mode, globalThis.starts, globalThis.touched]).toEqual(['unit', 1, undefined]))
+        """)
+        runners = os.environ.get("BLOODTEST_RUNNERS")
+        if runners:
+            (self.root / "node_modules").symlink_to(Path(runners).resolve() / "node_modules")
+        for defect in (0, 1, 0):
+            expr = "n" if defect else "Math.abs(n)"
+            self.write("math.ts", f"export function twiceAbs(n: number) {{ return {expr} * 2 }}")
+            expected = [("extra.test.ts", "Server", "extra", "passed")]
+            for project, suite in [("Server", "unit"), ("server.ssr", "ssr")]:
+                expected.extend([
+                    ("shared.test.ts", project, suite, "fresh setup", "passed"),
+                    ("shared.test.ts", project, suite, "twice", "failed" if defect and suite == "ssr" else "passed"),
+                    ("shared.test.ts", project, suite, "pending", "skipped"),
+                ])
+            counts = (3, 5 - defect, defect, 2)
+            if runners:
+                ref = self.root / "ref.json"
+                ref.unlink(missing_ok=True)
+                proc = subprocess.run(["node", "node_modules/vitest/vitest.mjs", "run", "--no-cache",
+                                       "--reporter=json", "--outputFile=ref.json", "--project=ser*"],
+                                      cwd=self.root, text=True, capture_output=True, timeout=30)
+                self.assertEqual(proc.returncode, defect, proc)
+                result = json.loads(ref.read_text())
+                self.assertEqual((len(result["testResults"]), result["numPassedTests"], result["numFailedTests"],
+                                  result["numPendingTests"] + result["numTodoTests"]), counts, result)
+                # Vitest's JSON identifies the two runs by their setup-dependent suite titles.
+                rows = [(Path(f["name"]).name, *t["ancestorTitles"], t["title"], t["status"])
+                        for f in result["testResults"] for t in f["assertionResults"]]
+                self.assertCountEqual(rows, [(f, *titles) for f, _, *titles in expected])
+                failures = [m for f in result["testResults"] for t in f["assertionResults"] for m in t["failureMessages"]]
+                self.assertEqual(len(failures), defect, result)
+                if defect:
+                    self.assertIn("-6", failures[0])
+            for command in ([BLOODTEST, "--blood", "--test-ids", "--json"], [BLOODJS, "--test", "--vitest-cases"]):
+                for flags in ([], ["--serial", "--config=vitest.config.ts"]):
+                    proc = subprocess.run([*command, *flags, "--vitest-project=ser*"], cwd=self.root,
+                                          env={"PATH": "", "HOME": str(self.root)}, text=True, capture_output=True, timeout=15)
+                    self.assertEqual(proc.returncode, defect, proc)
+                    data = json.loads(proc.stdout)
+                    report = data.get("summary", data)
+                    self.assertEqual(report["engine"], "bloodjs")
+                    self.assertEqual(tuple(report[k] for k in ("files", "passed", "failed", "skipped")), counts, data)
+                    self.assertEqual(len(report["errors"]), defect, data)
+                    if defect:
+                        self.assertRegex(report["errors"][0], r"^\[server\.ssr\] .*shared\.test\.ts > ssr > twice: .*expected -6 toBe 6")
+                    if "reports" in data:
+                        data["tests"] = [dict(t, file=f["file"], project=f["project"]) for f in data["reports"] for t in f["tests"]]
+                    self.assertEqual(self.rows(data), Counter(expected), data)
+
+    def test_selects_before_project_validation_and_discovery(self):
+        self.config("""{ test: { globals: true, projects: [
+            {test:{browser:{enabled:true}, setupFiles:['missing.ts'], name:'client'}},
+            {extends:true,test:{name:{label:'Server',color:'blue'},include:['unit.test.ts']}},
+            {extends:true,test:{name:'server.ssr',include:['unit.test.ts','extra.test.ts']}},
+            {test:{name:'empty',include:['missing/*.ts']}},
+            {test:{include:['index.ts']}},
+            {test:{name:'other',environment:'jsdom'}}
+        ] } }""")
+        self.write("unit.test.ts", "test('unit', () => {})")
+        self.write("extra.test.ts", OK)
+        self.write("index.ts", OK)
+        self.write("web.test.ts", BAD)
+        for command in ([BLOODTEST, "--blood", "--json"], [BLOODJS, "--test", "--json"]):
+            for args, count in [
+                (["--vitest-project", "SERVER"], 1),
+                (["--vitest-project=server", "--vitest-project=SERVER.SSR", "--vitest-project", "server"], 3),
+                (["--config", ".", "--vitest-project=!*.ssr", "--vitest-project=s*r*"], 1),
+                (["--vitest-project=!client", "--vitest-project=!other"], 4),
+                (["--vitest-project=4"], 1),
+                (["--vitest-project=ser*", "unit.test.ts", "unit.test.ts"], 2),
+                (["--vitest-project=ser*", "extra.test.ts"], 1),
+            ]:
+                with self.subTest(command=command, args=args):
+                    data = self.run_bt(*args, command=command)
+                    self.assertEqual((data["files"], data["passed"], data["failed"], data["skipped"], data["errors"]),
+                                     (count, count, 0, 0, []), data)
+            for args, error in [
+                (["--vitest-project=serverXssr"], "--vitest-project"),
+                (["--vitest-project=!*"], "--vitest-project"),
+                (["--vitest-project=server", "--vitest-project=!Server"], "--vitest-project"),
+                (["--vitest-project=empty"], "no test files"),
+                (["--vitest-project=server", "unit.test.ts", "web.test.ts"], "web.test.ts"),
+                (["--vitest-project=server", "extra.test.ts"], "extra.test.ts"),
+                (["--vitest-project=client"], "[client] test.browser"),
+                (["--vitest-project=*"], "test.browser"),
+                (["--vitest-project=server", "--vitest-project=other"], "[other] Only the node environment"),
+            ]:
+                with self.subTest(command=command, args=args):
+                    data = self.run_bt(*args, command=command, status=1)
+                    self.assertEqual((data["files"], data["passed"], data["failed"], data["skipped"], data["logs"]),
+                                     (0, 0, 1, 0, []), data)
+                    self.assertEqual(len(data["errors"]), 1)
+                    self.assertIn(error, data["errors"][0])
+
+    def test_single_project_and_invalid_selection(self):
+        self.write("unit.test.ts", OK)
+        self.write("ignored.test.ts", BAD)
+        self.config("{test:{name:'@org/unit (node)',include:['unit.test.ts']}}")
+        for command in ([BLOODTEST, "--blood", "--json"], [BLOODJS, "--test", "--json"]):
+            self.assertEqual(self.run_bt("--vitest-project=@* (node)", command=command)["passed"], 1)
+            for args in (["--vitest-project=other"], ["--vitest-project=*", "ignored.test.ts"]):
+                self.assertEqual(self.run_bt(*args, status=1, command=command)["files"], 0)
+            for args in ([], [""], ["!"], ["--serial"], ["*", "--framework", "bun"]):
+                proc = subprocess.run([*command, "--vitest-project", *args], cwd=self.root, env={"PATH": ""},
+                                      text=True, capture_output=True, timeout=15)
+                self.assertEqual(proc.returncode, 2 if command[0] == BLOODTEST else 1, proc)
+                self.assertIn("--", proc.stderr)
+        self.assertEqual(self.rows(self.run_bt("--vitest-project=*")),
+                         Counter({("unit.test.ts", "@org/unit (node)", "ok", "passed"): 1}))
+        (self.root / "vitest.config.ts").unlink()
+        for command in ([BLOODTEST, "--blood", "--json"], [BLOODJS, "--test", "--json"]):
+            self.assertIn("--vitest-project", self.run_bt("--vitest-project=missing", status=1, command=command)["errors"][0])
+
+    def test_selected_project_rename_and_recovery(self):
+        self.write("unit.test.ts", OK)
+        config = "{ test: { projects: [{test:{name:'unit'}}, {test:{name:'client', browser:{enabled:true}}}] } }"
+        self.config(config)
+        with subprocess.Popen([BLOODTEST, "--blood", "--json", "--stdin", "--vitest-project=unit"],
+                              cwd=self.root, env={"PATH": "", "HOME": str(self.root)}, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                for name, failed in [("unit", 0), ("other", 1), ("unit", 0)]:
+                    self.config(config.replace("'unit'", f"'{name}'"))
+                    proc.stdin.write("\n")
+                    proc.stdin.flush()
+                    self.assertTrue(select.select([proc.stdout], [], [], 15)[0])
+                    data = json.loads(proc.stdout.readline())
+                    self.assertEqual((data["engine"], data["files"], data["passed"], data["failed"]),
+                                     ("bloodjs", 1 - failed, 1 - failed, failed), data)
+                    if failed:
+                        self.assertIn("--vitest-project", data["errors"][0])
+                proc.stdin.close()
+                self.assertEqual(proc.wait(10), 0)
+            finally:
+                proc.kill()
+
+    def test_selection_rejects_dynamic_data_and_ambiguous_names(self):
+        self.write("unit.test.ts", OK)
+        for other in ("{ test: { name: 'client', browser: load() } }", "{ test: { name: 'client', name: 'unit' } }",
+                      "{ test: { name: 'unit' } }", "{test: {name: {color: 'red'}}}", "'packages/*'"):
+            self.config("{test:{projects:[{test:{name:'unit'}}, " + other + "]}}")
+            data = self.run_bt("--vitest-project=unit", status=1)
+            self.assertEqual((data["files"], data["passed"], data["failed"], data["tests"]), (0, 0, 1, []), data)
 
     def test_repeated_runs_follow_the_configuration(self):
         config = """{ test: { projects: [ { test: { name: 'a' }, define: { 'global.N': 1 } },

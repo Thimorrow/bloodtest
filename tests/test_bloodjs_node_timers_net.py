@@ -475,13 +475,13 @@ class NodeTimersNetSuite(unittest.TestCase):
 
         for blocked_src, expected in [
             ('test("cluster", async () => { await import("node:cluster"); });', "Dynamic import requires a static import"),
-            ('test("cp", async () => { const cp = await import("node:child_process"); cp.execSync("echo hi"); });', "Child processes are unsupported in BloodJS"),
+            ('test("cp", async () => { const cp = await import("node:child_process"); cp.fork("hi", [], {execArgv: ["--require", "x"]}); });', "unsupported in BloodJS"),
         ]:
             self.run_vitest(blocked_src, passed=0, failed=1, error=expected)
 
         for blocked_src, expected in [
-            ('require("child_process").execSync("echo hi");', "child processes are unsupported"),
-            ('require("node:child_process").spawn("echo", ["hi"]);', "child processes are unsupported"),
+            ('require("child_process").execSync("exit 3");', "command failed: exit 3"),
+            ('require("node:child_process").fork("hi", [], {execArgv: ["--require", "x"]});', "unsupported in bloodjs"),
             ('require("cluster");', "unsupported"),
         ]:
             script = self.write("blocked.cjs", blocked_src)

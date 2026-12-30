@@ -1,0 +1,433 @@
+namespace bloodjs
+
+// Keep node:test registrations separate from the Jest/Vitest registrars.
+// In particular, a TODO body runs and a dynamic skip does not abort the body.
+@derive(Copy)
+struct NodeOptions {
+    tags: u64 = 0,
+    leaf: u64 = 0,
+    skip: bool = false,
+    todo: bool = false,
+    plan: Option<u64> = .None,
+}
+
+struct NodeFrame {
+    tags: u64 = 0,
+    waiting_done: bool = false,
+    called: bool = false,
+    done_error: str = "",
+    wait_plan: bool = false,
+    wait_ms: u64 = std.u64.MAX,
+    deadline: u64 = 0,
+    token: u64 = 0,
+    skipped: bool = false,
+    plan: Option<u64> = .None,
+    count: u64 = 0,
+    label: str = "",
+    titles: Vec<str> = [],
+    failed_children: u64 = 0,
+    depth: u64 = 0,
+}
+
+// Top-level test IDs already exist at collection time. Keep subtests in
+// registration order and interleave them with their parents once per file.
+struct NodeChildren {
+    // One-based indices keep inherited tag lists immutable between registrations.
+    tags: Vec<Vec<str>> = [],
+    suite_tags: u64 = 0,
+    root: u64 = 0,
+    pending: u64 = 0,
+    suite_todo: bool = false,
+    roots: Vec<u64> = [],
+    rows: Vec<CaseResult> = [],
+    summary: Results = Results {},
+    before: Vec<Value> = [],
+    after: Vec<Value> = [],
+}
+
+priv fn node_plan(n: Value, line: u64) -> u64 fails { Issue } {
+    if n.kind != Kind.Number || !n.number.is_finite() || n.number < 0.0 ||
+        n.number > 9007199254740991.0 || n.number.trunc() != n.number {
+        fail Issue { line, message: "node:test plan requires a nonnegative integer" }
+    }
+    n.number.to_u64()
+}
+
+priv fn Machine.node_options(mut vm: Machine, name: str, options: Value, line: u64) -> NodeOptions fails { Issue } {
+    let result = NodeOptions { skip: name.ends_with(".skip"), todo: name.ends_with(".todo") }
+    result.tags = if vm.node_frame.token == 0 { vm.subtests.suite_tags } else { vm.node_frame.tags }
+    if options.kind == Kind.Undefined { return result }
+    if options.kind != Kind.Object { fail Issue { line, message: "Expected node:test options" } }
+    let fields = vm.heap[options.index].properties.clone()
+    for field in fields {
+        if !field.enumerable { continue }
+        if field.accessor { fail Issue { line, message: "Unsupported node:test option getter" } }
+        let v = field.value
+        match field.name {
+            "plan" => result.plan = .Some(node_plan(v, line)?),
+            "tags" if v.kind != Kind.Undefined => {
+                if v.kind != Kind.Array { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "options.tags must be an array")? }
+                let tags: Vec<str> = if result.tags == 0 { [] } else { vm.subtests.tags[result.tags - 1].clone() }
+                let seen = Set.new<str>()
+                for tag in tags { vm.charge(tag.len() + 48, line)?; let _ = seen.insert(tag.clone()) }
+                let values = vm.heap[v.index].items.clone()
+                for item in values {
+                    if item.kind != Kind.String { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Each tag must be a string")? }
+                    if item.text.is_empty() { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Tag must not be empty")? }
+                    vm.charge(item.text.len() * 2 + 96, line)?
+                    if seen.insert(item.text.clone()) { tags.push(item.text.clone()) }
+                }
+                vm.subtests.tags.push(move tags)
+                result.tags = vm.subtests.tags.len()
+            },
+            "skip" if v.kind is .Boolean | .String => result.skip = result.skip || v.truth(),
+            "todo" if v.kind is .Boolean | .String => result.todo = result.todo || v.truth(),
+            // Node's --test-only mode is not enabled.
+            "only" if v.kind == Kind.Boolean => {},
+            "concurrency" if v.kind == Kind.Boolean && !v.truth() => {},
+            _ => fail Issue { line, message: "Unsupported node:test option '${field.name}'" },
+        }
+    }
+    result
+}
+
+priv fn Machine.node_definition(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> (NodeOptions, Value) fails { Issue } {
+    if args.is_empty() || args.len() > 3 || args[0].kind != Kind.String {
+        fail Issue { line, message: "Expected a named node:test test" }
+    }
+    let body = args[args.len() - 1]
+    let has_body = body.kind == Kind.Function
+    if args.len() == 3 && !has_body { fail Issue { line, message: "Expected a node:test callback" } }
+    let options = if args.len() == 3 || (args.len() == 2 && !has_body) { args[1].clone() } else { Value {} }
+    let opts = vm.node_options(name, options, line)?
+    if !opts.skip && has_body && vm.source_node(p, body).children.len() > (if name.starts_with("nodeTest.describe") { 2u64 } else { 3u64 }) {
+        fail Issue { line, message: "Too many node:test callback parameters" }
+    }
+    (opts, if has_body { body.clone() } else { Value {} })
+}
+
+fn Machine.node_register(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.collecting { fail Issue { line, message: "Cannot register node:test tests after collection" } }
+    let (opts, callback) = vm.node_definition(p, name, args, line)?
+    opts.leaf = vm.suite.name.len()
+    let label = "${vm.suite.name}${args[0].text}"
+    vm.charge(label.len() + 128, line)?
+    opts.todo = opts.todo || vm.subtests.suite_todo
+    if name.starts_with("nodeTest.describe") {
+        if opts.plan.is_some() { fail Issue { line, message: "Unsupported node:test suite plan" } }
+        if opts.skip || callback.kind == Kind.Undefined { return Value {} }
+        let old_tags = std.mem.replace(mut vm.subtests.suite_tags, opts.tags)
+        defer { vm.subtests.suite_tags = old_tags }
+        let previous = vm.subtests.suite_todo
+        vm.subtests.suite_todo = opts.todo
+        defer { vm.subtests.suite_todo = previous }
+        let context = vm.record(Kind.Object, node_names(label, opts.leaf), line)?
+        vm.describe(p, label, callback, false, line, [context.clone()], 0, context)?
+        return Value {}
+    }
+    let report_index = std.u64.MAX
+    if vm.report_cases {
+        let titles = vm.report_titles.clone()
+        titles.push(args[0].text.clone())
+        report_index = vm.case_results.len()
+        vm.case_results.push(CaseResult { titles: move titles, status: "skipped" })
+    }
+    if opts.skip { vm.subtests.pending += 1 }
+    if opts.skip || !vm.selected(label) { vm.skipped += 1; return Value {} }
+    vm.cases.push(Case { report_index, name: label, callback, node: .Some(opts) })
+    Value {}
+}
+
+priv fn node_names(label: str, leaf: u64) -> Record {
+    let rec = Record {}
+    rec.append_field("name", string(label[leaf..].clone()))
+    rec.append_field("fullName", string(label))
+    rec.append_field("passed", boolean(false))
+    rec.properties[2].writable = false
+    rec.properties[0].writable = false
+    rec.properties[1].writable = false
+    rec
+}
+
+priv fn Machine.node_context(mut vm: Machine, label: str, opts: NodeOptions) -> Value fails { Issue } {
+    vm.identity += 1
+    let token = vm.identity
+    vm.node_frame = NodeFrame { token, label: label.clone(), skipped: opts.todo, plan: opts.plan, tags: opts.tags }
+    vm.charge(label.len() * 3, 0)?
+    let rec = node_names(label, opts.leaf)
+    let tags: Vec<Value> = []
+    if opts.tags != 0 {
+        for tag in vm.subtests.tags[opts.tags - 1].clone() {
+            vm.charge(tag.len() + 64, 0)?
+            tags.push(string(tag))
+        }
+    }
+    // A standalone BloodJS test VM represents one node:test worker.
+    rec.append_field("workerId", number(1.0))
+    rec.append_field("tags", vm.record(Kind.Array, Record { items: move tags, frozen: true, sealed: true, extensible: false }, 0)?)
+    rec.append_field("error", Value { kind: Kind.Null })
+    for at in 3..6 { rec.properties[at].writable = false }
+    for key in ["plan", "skip", "todo", "test"] {
+        rec.append_field(key, Value { kind: Kind.Builtin, text: "nodeContext.$key", index: token })
+    }
+    let assertions = Record {}
+    for key in ["deepEqual", "deepStrictEqual", "doesNotMatch", "doesNotReject", "doesNotThrow",
+        "equal", "fail", "ifError", "match", "notDeepEqual", "notDeepStrictEqual", "notEqual",
+        "notStrictEqual", "rejects", "strictEqual", "throws", "ok", "snapshot", "fileSnapshot",
+        "partialDeepStrictEqual"] {
+        assertions.append_field(key, Value { kind: Kind.Builtin, text: "nodeContext.assert.$key", index: token })
+    }
+    rec.append_field("assert", vm.record(Kind.Object, move assertions, 0)?)
+    vm.record(Kind.Object, move rec, 0)?
+}
+
+fn Machine.node_context_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.index == 0 || target.index != vm.node_frame.token {
+        fail Issue { line, message: "Inactive node:test context" }
+    }
+    if target.text == "nodeContext.done" {
+        if vm.node_frame.called { vm.node_frame.done_error = "callback invoked multiple times" }
+        else if !args.is_empty() && args[0].truth() { vm.node_frame.done_error = args[0].display() }
+        vm.node_frame.called = true
+        return Value {}
+    }
+    if target.text == "nodeContext.test" { fail Issue { line, message: "BloodJS requires direct await t.test(...)" } }
+    if target.text is "nodeContext.skip" | "nodeContext.todo" {
+        vm.node_frame.skipped = true
+        return Value {}
+    }
+    if target.text == "nodeContext.plan" {
+        if args.is_empty() || args.len() > 2 { fail Issue { line, message: "Expected t.plan(count[, options])" } }
+        if args.len() == 2 && args[1].kind != Kind.Undefined {
+            if args[1].kind != Kind.Object { fail Issue { line, message: "Expected t.plan wait options" } }
+            for field in vm.heap[args[1].index].properties {
+                if field.accessor || field.name != "wait" { fail Issue { line, message: "Unsupported t.plan option" } }
+                if field.value.kind == Kind.Boolean { vm.node_frame.wait_plan = field.value.truth() }
+                else {
+                    vm.node_frame.wait_ms = attempt_number(field.value, "plan wait", 2147483647, line)?
+                    vm.node_frame.wait_plan = true
+                }
+            }
+        }
+        if vm.node_frame.plan.is_some() { fail vm.node_error(line, "", "cannot set plan more than once", "Error")? }
+        vm.node_frame.plan = .Some(node_plan(args[0], line)?)
+        return Value {}
+    }
+    // Only t.assert calls after the plan was set count, not node:assert calls.
+    if vm.node_frame.plan.is_some() { vm.node_frame.count += 1 }
+    let key = target.text["nodeContext.assert.".len()..]
+    if key is "snapshot" | "fileSnapshot" | "partialDeepStrictEqual" {
+        fail Issue { line, message: "t.assert.$key is unsupported in BloodJS" }
+    }
+    vm.node_call(p, "node.assert.$key", args, line)?
+}
+
+// Expose the result before afterEach runs, including user-thrown errors,
+// plan failures and failed subtests. The hook still observes the original
+// context and cannot convert a failure into a pass by replacing a property.
+priv fn Machine.node_outcome(mut vm: Machine, ctx: Value, error: Option<Issue>, line: u64) fails { Issue } {
+    let details = vm.node_frame.failure(error)
+    if details.is_none() && error.is_none() {
+        vm.heap[ctx.index].set_field("passed", boolean(true))
+        return
+    }
+    let cause = Value {}
+    let message = details ?? ""
+    if error is .Some(e) {
+        cause = e.value.clone() ?? string(e.message)
+        message = if cause.kind == Kind.Error { cause.text.clone() } else { e.message.clone() }
+    }
+    let problem = vm.node_error(line, "ERR_TEST_FAILURE", message, "Error")?
+    let .Some(value) = problem.value else { fail problem }
+    if cause.kind != Kind.Undefined { vm.heap[value.scope - 1].set_field("cause", cause) }
+    let kind = if error.is_none() && vm.node_frame.failed_children != 0 { "subtestsFailed" } else { "testCodeFailure" }
+    vm.heap[value.scope - 1].set_field("failureType", string(kind))
+    vm.heap[ctx.index].set_field("error", value.clone())
+}
+
+fn TestRun.node_case(mut run: TestRun, mut r: Results, item: Case, opts: NodeOptions, chain: Vec<EachHooks>) needs { std.sys.Fs, std.sys.Clock } {
+    let saved = run.vm.begin_callbacks()
+    defer { run.vm.node_frame = NodeFrame {}; run.vm.end_callbacks(saved) }
+    let ctx = try { run.vm.node_context(item.name, opts)? } catch {
+        e => { r.failure("${run.prefix}${item.name}: ${e.description()}"); return },
+    }
+    run.vm.subtests.root = item.report_index
+    if item.report_index != std.u64.MAX { run.vm.node_frame.titles = run.vm.case_results[item.report_index].titles.clone() }
+    defer { run.vm.subtests.before.clear(); run.vm.subtests.after.clear() }
+    for i in 0..chain.len() {
+        for hook in chain[i].before_each { run.vm.subtests.before.push(hook.clone()) }
+        for hook in chain[chain.len() - 1 - i].after_each { run.vm.subtests.after.push(hook.clone()) }
+    }
+    let args: Vec<Value> = [ctx.clone()]
+    let error: Option<Issue> = .None
+    try {
+        for group in chain {
+            for i in 0..group.before_each.len() { let _ = run.invoke(group.before_each[i], args, .Regular, ctx)? }
+        }
+        if item.callback.kind != Kind.Undefined { let _ = run.invoke(item.callback, args, .Node, ctx)? }
+    } catch { e => error = .Some(e) }
+    try { run.vm.node_outcome(ctx, error, 0)? } catch { e => error = .Some(e) }
+    for i in 0..chain.len() {
+        let index = chain.len() - 1 - i
+        for j in 0..chain[index].after_each.len() {
+            try { let _ = run.invoke(chain[index].after_each[j], args, .Regular, ctx)? } catch {
+                e => { if error.is_none() || !e.thrown { error = .Some(e) } },
+            }
+        }
+    }
+    for message in move std.mem.take(mut run.vm.subtests.summary.errors) {
+        run.diagnostic(mut r, "${run.prefix}$message")
+    }
+    if run.vm.node_frame.failure(error) is .Some(message) {
+        r.failure("${run.prefix}${item.name}: $message")
+    } else if run.vm.node_frame.skipped { run.vm.subtests.pending += 1; r.skipped += 1 }
+    else { r.passed += 1 }
+}
+
+priv fn NodeFrame.failure(frame: NodeFrame, error: Option<Issue>) -> Option<str> {
+    if error is .Some(e) && (!frame.skipped || !e.thrown) { return .Some(e.description()) }
+    if frame.skipped { return .None }
+    if frame.failed_children != 0 {
+        let noun = if frame.failed_children == 1 { "subtest" } else { "subtests" }
+        return .Some("Error: ${frame.failed_children} $noun failed")
+    }
+    if frame.plan is .Some(n) && n != frame.count {
+        return .Some("plan expected $n assertions but received ${frame.count}")
+    }
+    .None
+}
+
+priv fn Machine.node_child_callback(mut vm: Machine, p: Program, body: Value, ctx: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let value = vm.call(p, body, [ctx.clone()], line, true, ctx)?
+    if value.kind == Kind.BunPromise { value = vm.bun_wait(p, value, line)? }
+    if vm.may_be_thenable(value) { fail Issue { line, message: "Returned thenables are unsupported" } }
+}
+
+// A directly awaited child shares its parent's event loop and resource
+// budget. Its failure counts against the parent but does not reject t.test().
+fn Machine.node_subtest(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.index == 0 || target.index != vm.node_frame.token { fail Issue { line, message: "Inactive node:test context" } }
+    if vm.node_frame.depth >= 16 { fail Issue { line, message: "node:test nesting limit exceeded" } }
+    let (opts, body) = vm.node_definition(p, "test", args, line)?
+    if vm.node_frame.plan.is_some() { vm.node_frame.count += 1 }
+    let label = "${vm.node_frame.label} > ${args[0].text}"
+    opts.leaf = vm.node_frame.label.len() + 3
+    vm.charge(label.len() + 128, line)?
+    let row = vm.subtests.rows.len()
+    if vm.report_cases {
+        let titles = vm.node_frame.titles.clone()
+        titles.push(args[0].text.clone())
+        vm.subtests.roots.push(vm.subtests.root)
+        vm.subtests.rows.push(CaseResult { titles: move titles, status: "skipped" })
+    }
+    if opts.skip { vm.subtests.summary.skipped += 1; return Value {} }
+    let parent = std.mem.replace(mut vm.node_frame, NodeFrame {})
+    defer { vm.node_frame = parent }
+    let ctx = vm.node_context(label, opts)?
+    vm.node_frame.depth = parent.depth + 1
+    if vm.report_cases { vm.node_frame.titles = vm.subtests.rows[row].titles.clone() }
+    let error: Option<Issue> = .None
+    try {
+        for i in 0..vm.subtests.before.len() {
+            let hook = vm.subtests.before[i].clone()
+            vm.node_child_callback(p, hook, ctx, line)?
+        }
+        if body.kind != Kind.Undefined { let _ = vm.node_body(p, body, ctx, line)? }
+    } catch { e => error = .Some(e) }
+    vm.node_outcome(ctx, error, line)?
+    for i in 0..vm.subtests.after.len() {
+        let hook = vm.subtests.after[i].clone()
+        try { vm.node_child_callback(p, hook, ctx, line)? } catch {
+            e => { if error.is_none() || !e.thrown { error = .Some(e) } },
+        }
+    }
+    if vm.node_frame.failure(error) is .Some(message) {
+        let diagnostic = "$label: $message"
+        vm.charge(diagnostic.len() + 24, line)?
+        vm.subtests.summary.failure(diagnostic)
+        parent.failed_children += 1
+        if vm.report_cases { vm.subtests.rows[row].status = "failed" }
+    } else if vm.node_frame.skipped { vm.subtests.summary.skipped += 1 }
+    else {
+        vm.subtests.summary.passed += 1
+        if vm.report_cases { vm.subtests.rows[row].status = "passed" }
+    }
+    Value {}
+}
+
+fn Machine.merge_subtests(mut vm: Machine, mut r: Results) {
+    // Defer counters until group() has assigned each parent's own status.
+    r.passed += vm.subtests.summary.passed
+    r.failed += vm.subtests.summary.failed
+    r.skipped += vm.subtests.summary.skipped
+    if vm.subtests.rows.is_empty() { return }
+    let original = std.mem.take(mut vm.case_results)
+    let i = 0u64
+    let j = 0u64
+    for item in move original {
+        vm.case_results.push(move item)
+        while j < vm.subtests.roots.len() && vm.subtests.roots[j] == i {
+            vm.case_results.push(vm.subtests.rows[j].clone())
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn NodeFrame.holds_test(frame: NodeFrame) -> bool {
+    if frame.waiting_done { return !frame.called }
+    frame.deadline != 0 && frame.plan is .Some(expected) && frame.count < expected
+}
+
+fn Machine.expire_node_plan(vm: Machine, line: u64) needs { std.sys.Clock } fails { Issue } {
+    let now = std.perf.now_ns()
+    let deadline = vm.node_frame.deadline
+    let limit = vm.bun.events.limit + vm.extra_wait()
+    if deadline > limit { fail Issue { line, message: "Plan wait exceeds the file time limit" } }
+    if now < deadline { std.time.sleep(std.time.nanos(deadline - now)) }
+    let count = vm.node_frame.count
+    let expected = vm.node_frame.plan ?? 0u64
+    fail Issue { line, message: "plan timed out after ${vm.node_frame.wait_ms}ms with $count assertions when expecting $expected", thrown: true }
+}
+
+// A callback and the assertion plan are separate completion conditions.
+// Start a numbered plan's clock only after the body itself has settled.
+fn Machine.node_body(mut vm: Machine, p: Program, body: Value, ctx: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let args: Vec<Value> = [ctx.clone()]
+    let done = vm.function_arity(p, body) > 1
+    if done {
+        vm.node_frame.waiting_done = true
+        args.push(Value { kind: Kind.Builtin, text: "nodeContext.done", index: vm.node_frame.token })
+    }
+    defer { vm.node_frame.waiting_done = false; vm.node_frame.deadline = 0 }
+    let value = vm.call(p, body, args, line, true, ctx)?
+    if done && awaits_work(vm, p, body, value) { fail Issue { line, message: "passed a callback but also returned a Promise" } }
+    value = vm.finish_callback(p, body, move value, line)?
+    if done {
+        if !vm.node_frame.called { fail Issue { line, message: "node:test done() was not called" } }
+        if !vm.node_frame.done_error.is_empty() { fail Issue { line, message: vm.node_frame.done_error.clone(), thrown: true } }
+        vm.node_frame.waiting_done = false
+    }
+    if vm.node_frame.wait_plan && vm.node_frame.plan is .Some(expected) && vm.node_frame.count < expected {
+        let now = std.perf.now_ns()
+        if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+        let wait = vm.node_frame.wait_ms
+        vm.node_frame.deadline = if wait == std.u64.MAX { std.u64.MAX } else { now + wait * 1000000 }
+        vm.bun_drain(p, line)?
+        vm.bun_check_rejections(line)?
+        if vm.node_frame.count < expected && wait != std.u64.MAX { vm.expire_node_plan(line)? }
+    }
+    value
+}
+
+fn Machine.node_timer_ref(mut vm: Machine, target: Value, line: u64) -> Value fails { Issue } {
+    vm.spend_steps(vm.bun.events.timers.len(), line)?
+    for i in 0..vm.bun.events.timers.len() {
+        if vm.bun.events.timers[i].id != target.index { continue }
+        if target.text == "nodeTimer.hasRef" { return boolean(!vm.bun.events.timers[i].unref) }
+        vm.bun.events.timers[i].unref = target.text == "nodeTimer.unref"
+        break
+    }
+    if target.text == "nodeTimer.hasRef" { return boolean(false) }
+    Value { kind: Kind.Object, text: "node.timer", index: target.scope, number: target.index.to_f64() }
+}

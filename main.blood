@@ -73,10 +73,14 @@ struct Options {
     project: bool = false,
     parallel: bool = false,
     roots: Vec<str> = [],
+    implicit_roots: bool = false,
+    bun_test_env: bool = false,
     filter: str = "",
     config: str = "",
     rstest_config: bool = false,
     implicit_config: bool = false,
+    // The configuration of the package's own test script applies.
+    detected: bool = false,
     vitest_projects: Vec<str> = [],
     mode: str = "",
     framework: str = "",
@@ -240,7 +244,7 @@ priv fn options(args: Vec<str>) -> Options {
         return o
     }
     if take_vitest_project { o.error = "Missing argument for --vitest-project"; return o }
-    if !o.vitest_projects.is_empty() && (o.rstest_config || o.blood || (!o.framework.is_empty() && o.framework != "vitest")) {
+    if !o.vitest_projects.is_empty() && (o.rstest_config || (!o.framework.is_empty() && o.framework != "vitest")) {
         o.error = "--vitest-project selects native Vitest projects only"
         return o
     }
@@ -272,15 +276,18 @@ priv fn options(args: Vec<str>) -> Options {
         // The configuration supplies the paths unless some are given.
         return o
     }
-    if o.roots.is_empty() && (o.blood || o.framework != "jest") { o.roots.push(".") }
+    if o.roots.is_empty() && (o.blood || o.framework != "jest") {
+        o.implicit_roots = true
+        o.roots.push(".")
+    }
     o
 }
 
 // Exact results need one fresh isolated VM per file.
 priv fn test_ids_error(o: Options) -> str {
     if !o.test_ids { return "" }
-    if (!o.native_only && !o.blood && !o.hybrid) || !o.json {
-        return "--test-ids requires --native, --blood or --hybrid with --json"
+    if (!o.native_only && !o.blood && !o.hybrid && !o.project) || !o.json {
+        return "--test-ids requires --native, --blood, --hybrid or a supported --project runner with --json"
     }
     if o.watch || o.stdin || o.hot || o.shared {
         return "--test-ids runs fresh isolated files once. It cannot be combined with --watch, --stdin, --hot or --no-isolate"
@@ -335,13 +342,15 @@ priv fn discover(roots: Vec<str>, bun: bool = false) -> Vec<str> needs { std.sys
     ordered
 }
 
-// Whether explicit arguments select a file. Without any, all are.
-priv fn in_roots(file: str, roots: Vec<str>) -> bool needs { std.sys.Fs } {
-    for root in roots {
-        let path = std.sys.Fs.resolve(root) ?? continue
-        if file == path || file.starts_with(if path == "/" { "/" } else { "$path/" }) { return true }
+priv fn discover_tests(o: Options) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if o.blood && o.implicit_roots && o.framework.is_empty() && o.config.is_empty() {
+        let selection = bloodjs.bun_project_selection()
+        if selection.enabled {
+            let paths = discover(o.roots, true)?
+            return selection.selected(move paths)
+        }
     }
-    roots.is_empty()
+    discover(o.roots, o.framework == "bun")?
 }
 
 // See vitestPlan in compiler/vitest_config.go.
@@ -411,9 +420,16 @@ struct HostReport {
     provide: str = "{}",
 }
 
-priv fn blood_config(o: Options) -> bloodjs.BloodConfig needs { std.sys.Fs } {
-    if o.framework == "jest" { bloodjs.load_jest_config(o.config) }
-    else { bloodjs.load_blood_config(o.config, o.implicit_config) }
+priv fn blood_config(o: Options) -> bloodjs.BloodConfig needs { std.sys.Fs, std.sys.Clock } {
+    if o.detected {
+        let bc = bloodjs.load_project_config()
+        if bc.ordinary {
+            bc.files = try { discover(["."])? } catch { std.sys.IoError { path, .. } => return bloodjs.BloodConfig { error: "Cannot read $path" } }
+        }
+        bc
+    }
+    else if o.framework == "jest" { bloodjs.load_jest_config(o.config) }
+    else { bloodjs.load_blood_config(o.config, o.implicit_config, o.vitest_projects, o.roots) }
 }
 
 @derive(std.Json)
@@ -575,6 +591,40 @@ priv fn changed(file: File, check_packages: bool, mut stats: Map<str, Option<std
     false
 }
 
+// The time of the last write among the changed inputs. MAX stands for an
+// import target or a glob, which have no time of their own.
+priv fn changed_at(file: File) -> u64 needs { std.sys.Fs } {
+    let newest = 0u64
+    let dated = false
+    for i in 0..file.resources.len() + file.inputs.len() {
+        let input = if i < file.resources.len() { file.resources[i] } else { file.inputs[i - file.resources.len()] }
+        if input.glob || !input.package_name.is_empty() { continue }
+        let stat = metadata(input.path)
+        if stat == input.stat || (input.candidate && eligible(input.stat) == eligible(stat)) { continue }
+        dated = true
+        if stat is .Some(info) { newest = std.num.max(newest, info.changed.ns.to_u64()) }
+    }
+    if dated { newest } else { std.u64.MAX }
+}
+
+// A test can write files that it depends on. Two reruns settle whatever a
+// repeated run settles. After that only a later edit runs the file again.
+const ECHO_LIMIT: u64 = 3
+
+priv fn Session.echoed(mut session: Session, key: str, mut file: File) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let at = changed_at(file)
+    let count = (session.echoes.lookup(key) ?? 0u64) + 1
+    // Nobody adds a file for a glob within a moment after three runs in a row.
+    let own = if at == std.u64.MAX { count > ECHO_LIMIT || std.sys.Clock.wall().ns.to_u64() < session.ended + 1000000000 } else { at <= session.ended }
+    if !own { let _ = session.echoes.remove(key.clone()) ?? 0; return false }
+    session.echoes.insert(key.clone(), count)
+    if count < ECHO_LIMIT { return false }
+    for input in mut file.resources { input.stat = metadata(input.path) }
+    for input in mut file.inputs { if !input.glob && input.package_name.is_empty() { input.stat = metadata(input.path) } }
+    if count == ECHO_LIMIT { std.sys.Stdio.eprintln("Stopped rerunning $key. Every run changes files that it depends on. Edit one of them to run it again.") }
+    true
+}
+
 // Single and Batch are one-shot processes. A single VM can exit with the
 // process. A batch releases finished VMs to bound its peak memory usage.
 @derive(Copy)
@@ -603,6 +653,7 @@ struct Work {
     path: str,
     watch: bool = false,
     blood: bool = false,
+    bun_test_env: bool = false,
     hybrid: bool = false,
     allow_bloodjs: bool = true,
     large: bool = false,
@@ -627,6 +678,8 @@ struct Work {
     // An earlier failure stopped the run before this file.
     skipped: bool = false,
     report: Report = Report {},
+    // What the interpreter said when all files ran in one go.
+    outcome: Option<bloodjs.FileReport> = .None,
     compiled: u64 = 0,
     done: bool = false,
 }
@@ -681,30 +734,35 @@ priv fn unresolved(parent: str, name: str) -> str {
     if name.starts_with("./") || name.starts_with("../") { "\0${std.path.normalize(std.path.join(parent, name))}" } else { "\0$name" }
 }
 
-priv fn interpret(mut work: Work, parsed: Option<view std.sync.Mutex<bloodjs.ParsedModules>> = .None) needs { Engine, std.sys.Fs, std.sys.Clock } {
-    if work.fail_fast && Engine.stopped() != 0 {
-        work.skipped = true
-        work.done = true
-        return
-    }
-    let opts = bloodjs.TestOptions {
+priv fn Work.interpretation(work: Work) -> bloodjs.TestOptions {
+    bloodjs.TestOptions {
         cpu_count: work.cpu_count,
-        report_cases: work.test_ids,
+        report_cases: work.test_ids, bun_test_env: work.bun_test_env,
+        infer: work.blood && work.framework.is_empty(),
         config: work.vite_config.clone(),
         pngjs: work.pngjs,
         large: work.large,
+        hybrid: !work.blood,
         filter: work.filter.clone(),
         mocha: work.framework == "mocha",
         jest: work.framework == "jest",
         bun: work.framework == "bun",
     }
-    let r = if work.blood {
-        bloodjs.run_file(work.path, opts, parsed)
-    } else {
-        if !work.allow_bloodjs { return }
-        let .Some(res) = bloodjs.try_file(work.path, work.filter, opts, parsed) else { return }
-        res
+}
+
+priv fn interpret(mut work: Work, parsed: Option<view std.sync.Shared<std.sync.Mutex<bloodjs.ParsedModules>>> = .None) needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
+    if work.fail_fast && Engine.stopped() != 0 {
+        work.skipped = true
+        work.done = true
+        return
     }
+    if !work.blood && !work.allow_bloodjs { return }
+    let outcome = std.mem.replace(mut work.outcome, .None)
+    if outcome.is_none() {
+        let outcomes = bloodjs.interpret_files([(work.path.clone(), work.interpretation())], parsed)
+        outcome = outcomes.pop() ?? .None
+    }
+    let .Some(r) = outcome else { return }
     work.done = true
     work.interpreted = true
     let titles: Vec<Vec<str>> = []
@@ -756,7 +814,7 @@ priv fn interpret(mut work: Work, parsed: Option<view std.sync.Mutex<bloodjs.Par
     if work.fail_fast && work.report.failed > 0 { Engine.stop() }
 }
 
-priv fn interpret_chunk(mut chunk: [Work], parsed: Option<view std.sync.Mutex<bloodjs.ParsedModules>>) needs { Engine, std.sys.Fs, std.sys.Clock } {
+priv fn interpret_chunk(mut chunk: [Work], parsed: Option<view std.sync.Shared<std.sync.Mutex<bloodjs.ParsedModules>>>) needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
     for job in mut chunk {
         if job.done { continue }
         interpret(mut job, parsed)
@@ -1182,7 +1240,7 @@ priv fn connect(how: Linking, i: u64, mut file: File, stat: Option<std.sys.Stat>
     .None
 }
 
-priv fn execute(mut work: Work, parsed: Option<view std.sync.Mutex<bloodjs.ParsedModules>> = .None) needs { Engine, std.sys.Fs, std.sys.Clock } {
+priv fn execute(mut work: Work, parsed: Option<view std.sync.Shared<std.sync.Mutex<bloodjs.ParsedModules>>> = .None) needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
     if !work.graph_only && (work.blood || work.hybrid) {
         interpret(mut work, parsed)
         if work.done || work.blood { return }
@@ -1252,7 +1310,7 @@ priv fn execute(mut work: Work, parsed: Option<view std.sync.Mutex<bloodjs.Parse
     }
 }
 
-priv fn execute_chunk(mut chunk: [Work], parsed: Option<view std.sync.Mutex<bloodjs.ParsedModules>>) needs { Engine, std.sys.Fs, std.sys.Clock } {
+priv fn execute_chunk(mut chunk: [Work], parsed: Option<view std.sync.Shared<std.sync.Mutex<bloodjs.ParsedModules>>>) needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
     for job in mut chunk {
         if job.done { continue }
         if job.fail_fast && Engine.stopped() != 0 { job.skipped = true; continue }
@@ -1485,6 +1543,8 @@ struct Session {
     config: Plan = Plan {},
     blood_config: bloodjs.ViteConfig = bloodjs.ViteConfig {},
     allow_bloodjs: bool = true,
+    problems: Vec<str> = [],
+    notes: Vec<str> = [],
     projects: Vec<ConfigProject> = [],
     // The IDs of the files that depend on each watched path. An outdated
     // entry only causes another check of that file.
@@ -1494,6 +1554,10 @@ struct Session {
     reindex: bool = true,
     // The end of the last full scan.
     scanned: u64 = 0,
+    // When the last batch ended, and how many reruns in a row each file has
+    // caused itself. The empty key counts batches that added test files.
+    ended: u64 = 0,
+    echoes: Map<str, u64> = Map.new(),
     // What the files of a single run have shown, for --last-failed.
     outcomes: Vec<Outcome> = [],
     // Global setups wait here for their teardown, in the order they started.
@@ -1589,6 +1653,7 @@ priv fn module_graph(work: Work, index: u64, missing: bool) -> str {
 // compiler never sees. Use the graph that the interpreter would run.
 priv fn blood_graph(work: Work, index: u64, missing: bool) -> str needs { std.sys.Fs } {
     let found = bloodjs.file_graph(work.path, bloodjs.TestOptions {
+        infer: work.blood && work.framework.is_empty(),
         config: work.vite_config.clone(), pngjs: work.pngjs, large: work.large,
         jest: work.framework == "jest", mocha: work.framework == "mocha", bun: work.framework == "bun",
     })
@@ -1623,7 +1688,7 @@ priv fn blood_graph(work: Work, index: u64, missing: bool) -> str needs { std.sy
     "{\"links\":[${std.text.join(links, ",")}],${text[1..text.len()]}"
 }
 
-priv fn probe_chunk(_: u64, mut chunk: [Probe]) needs { Engine, std.sys.Fs, std.sys.Clock } {
+priv fn probe_chunk(_: u64, mut chunk: [Probe]) needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
     for probe in mut chunk {
         // Jest resolves package mocks even when there is no Vitest root.
         if probe.work.blood && (probe.work.framework == "jest" || !probe.work.vite_config.root.is_empty()) {
@@ -1658,7 +1723,7 @@ priv fn project_vite_config(config: bloodjs.ViteConfig, blood: bool, id: u64) ->
 
 // Keep only the files that --related, --changed or --last-failed ask for. The
 // graphs are discarded, so the selected files run exactly as in a full run.
-priv fn choose(o: Options, config: Plan, blood_config: bloodjs.ViteConfig, tests: Vec<TestFile>, mut projects: Vec<ConfigProject>, mut total: Summary) needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn choose(o: Options, config: Plan, blood_config: bloodjs.ViteConfig, tests: Vec<TestFile>, mut projects: Vec<ConfigProject>, mut total: Summary) needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Threads } {
     let request = "{\"options\":${std.json.encode(o)},\"tests\":${std.json.encode(tests)},\"inputs\":${std.json.encode(config.inputs)},\"volatile\":${config.volatile},\"shared\":${config.shares_files()}}"
     let chosen = selection_reply(Engine.selection_begin(request))
     if chosen.graphs {
@@ -1826,7 +1891,7 @@ priv fn prepare_standby(mut session: Session, count: u64) needs { Engine } {
     }
 }
 
-priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Threads } fails { std.sys.IoError } {
     let use_hybrid = o.hybrid || session.blood_first
     let once = !o.watch && !o.stdin
     let start = std.perf.now_ns()
@@ -1849,16 +1914,17 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     let compact_blood = o.blood && once && !o.test_ids && !o.selects() && !o.fail_fast
     if blood_configured && scan {
         let bc = blood_config(o)
-        let key = if bc.inputs.is_empty() { "default" } else {
-            try { std.sys.Fs.read_text(bc.inputs[0])? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "unreadable:${bc.inputs[0]}" }
+        let key = if bc.inputs.is_empty() { "default" } else { "" }
+        for input in bc.inputs {
+            key.push(try { std.sys.Fs.read_text(input)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "unreadable:$input" })
         }
         let repeated = !force && !bc.error.is_empty() && bc.error == session.config.error
         if key != session.config.key || !bc.error.is_empty() { clear_files(mut session.files) }
-        session.config = Plan { error: bc.error.clone(), files: bc.files.clone(), inputs: bc.inputs.clone(), key }
+        session.config = Plan { error: bc.error.clone(), files: bc.files.clone(), inputs: bc.inputs.clone(), key, empty: bc.empty }
+        session.problems = bc.problems.clone()
+        session.notes = bc.notes.clone()
         for i in 0..bc.projects.len() {
-            let files: Vec<str> = []
-            for file in bc.projects[i] { if in_roots(file, o.roots) { files.push(file.clone()) } }
-            session.config.projects.push(ConfigProject { id: i + 1, name: bc.config.projects[i].name.clone(), files, settings: "", serial })
+            session.config.projects.push(ConfigProject { id: i + 1, name: bc.config.projects[i].name.clone(), files: bc.projects[i].clone(), settings: "", serial })
         }
         session.blood_config = bc.config
         session.allow_bloodjs = true
@@ -1916,9 +1982,9 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         serial = serial || session.config.serial
     }
     let discovered = if !scan { [] }
-        else if blood_configured && o.roots.is_empty() { session.config.files.clone() }
+        else if blood_configured && (o.roots.is_empty() || !o.vitest_projects.is_empty() || !session.config.projects.is_empty()) { session.config.files.clone() }
         else if configured { session.config.files.clone() }
-        else { try { discover(o.roots, o.framework == "bun")? } catch {
+        else { try { discover_tests(o)? } catch {
             std.sys.IoError { path, .. } => {
                 if first != 0 { Engine.destroy(first) }
                 if !force && session.missing == .Some(path.clone()) { return 2 }
@@ -1938,7 +2004,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         for path in discovered {
             if o.native_only || o.hybrid || o.blood || Engine.selected(path) == 1 { paths.push(path.clone()) }
         }
-        session.projects = [ConfigProject { files: paths, settings, serial, shared: session.config.shared, separate: session.config.separate.clone() }]
+        session.projects = [ConfigProject { files: paths, name: session.blood_config.name.clone(), settings, serial, shared: session.config.shared, separate: session.config.separate.clone() }]
     }
     let projects = session.projects.clone()
     let tests: Vec<TestFile> = []
@@ -1955,7 +2021,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         total.logs.push("No test files are affected")
         return report(mut total, o.json, start)?
     }
-    if configured && scan && session.config.empty {
+    if (configured || (o.detected && count == 0 && session.problems.is_empty())) && scan && session.config.empty {
         clear_files(mut session.files)
         total.logs.push("No test files found (test.passWithNoTests)")
         return report(mut total, o.json, start)?
@@ -1963,7 +2029,15 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     let mode = if once {
         if count == 1 { RunMode.Single } else { RunMode.Batch }
     } else if o.hot { RunMode.Hot } else { RunMode.Fresh }
+    let echo = o.watch && (o.blood || use_hybrid) && !force
     let all_files = force || session.missing.is_some() || count != session.files.len()
+    if echo && all_files && session.missing.is_none() {
+        // Tests that leave new test files behind start those, not everything.
+        let own = std.sys.Clock.wall().ns.to_u64() < session.ended + 1000000000
+        let rounds = if own { (session.echoes.lookup("") ?? 0u64) + 1 } else { 0u64 }
+        session.echoes.insert("", rounds)
+        if rounds >= ECHO_LIMIT { all_files = false }
+    }
     session.missing = .None
     let dirty = all_files
     let stats = Map.new<str, Option<std.sys.Stat>>()
@@ -1988,15 +2062,16 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             let check = wake.scope is .All || file.failed || file.inputs.is_empty() || wake.users.contains(file.id)
             if check && !chosen { Engine.select_vitest(id); chosen = true }
             let modified = check && changed(file, true, mut stats, vite_config)
+            if echo && modified && !file.inputs.is_empty() && session.echoed(key, mut file) { modified = false }
             if modified { dirty = true }
             if !all_files && !modified && !file.failed && file.valid {
                 next.insert(key, file)
                 total.unchanged_files += 1
                 continue
             }
-            let rebuild = modified || !file.valid
+            let rebuild = modified || !file.valid || (session.echoes.lookup(key) ?? 0u64) >= ECHO_LIMIT
             if rebuild { total.rebuilt += 1 }
-            jobs.push(Work { path: path.clone(), watch: o.watch, blood: o.blood, hybrid: use_hybrid, allow_bloodjs: session.allow_bloodjs, large: o.large, pngjs: o.pngjs, cpu_count: std.tasks.Tasks.width(), vite_config: vite_config.clone(), file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
+            jobs.push(Work { path: path.clone(), watch: o.watch, blood: o.blood, bun_test_env: o.bun_test_env, hybrid: use_hybrid, allow_bloodjs: session.allow_bloodjs, large: o.large, pngjs: o.pngjs, cpu_count: std.tasks.Tasks.width(), vite_config: vite_config.clone(), file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
         }
         selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, setup: project.setup, jobs })
     }
@@ -2014,28 +2089,42 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         if total.failed > 0 {
             // No test runs. Try again with the next edit.
             finish_setups(mut session, mut total)
-            for selection in move selections {
-                let id = selection.id
-                for job in move selection.jobs {
-                    let file = job.file
-                    file.failed = true
-                    session.files.insert(project_key(id, job.path), file)
-                }
-            }
+            fail_selections(mut session, move selections)
             return report(mut total, o.json, start)?
         }
         apply_setups(session, mut selections)
     }
-    let pending_only = false
+    let hooked: Vec<bloodjs.ViteConfig> = []
+    for selection in selections { if !selection.jobs.is_empty() { hooked.push(selection.jobs[0].vite_config.clone()) } }
+    if !hooked.is_empty() { hooked.push(session.blood_config.clone()) }
+    let globals = bloodjs.jest_global_setup(hooked)
+    if !globals.errors.is_empty() {
+        globals.finish()
+        add_globals(mut total, globals)
+        fail_selections(mut session, move selections)
+        return report(mut total, o.json, start)?
+    }
+    for i in 0..selections.len() {
+        for j in 0..selections[i].jobs.len() { globals.apply(mut selections[i].jobs[j].vite_config) }
+    }
+    let pending_only = true
     for selection in move selections {
         if selection.jobs.is_empty() { continue }
-        pending_only = run_selection(o, mut session, mut total, selection)
+        let pending = run_selection(o, mut session, mut total, selection)
+        pending_only = pending_only && pending
     }
+    globals.finish()
+    add_globals(mut total, globals)
     if !tests.is_empty() {
         Engine.record_failures("{\"options\":${std.json.encode(o)},\"tests\":${std.json.encode(tests)},\"results\":${std.json.encode(session.outcomes)},\"shared\":${session.config.shares_files()}}")
     }
     if once { finish_setups(mut session, mut total) }
-    finish(mut total, o.json, start, pending_only, compact_blood)?
+    for note in session.notes { total.logs.push(note.clone()) }
+    for problem in session.problems { total.errors.push(problem.clone()) }
+    total.failed += session.problems.len()
+    let code = finish(mut total, o.json, start, pending_only, compact_blood)?
+    if o.blood && o.framework == "mocha" && total.failed != 0 { return bloodjs.test_exit(total.failed, true) }
+    code
 }
 
 // An entry may have different graphs and results in different projects.
@@ -2052,6 +2141,24 @@ struct Selection {
     first: u64,
     setup: u64,
     jobs: Vec<Work>,
+}
+
+// No test ran. Try them again with the next edit.
+priv fn fail_selections(mut session: Session, move selections: Vec<Selection>) {
+    for selection in move selections {
+        let id = selection.id
+        for job in move selection.jobs {
+            let file = job.file
+            file.failed = true
+            session.files.insert(project_key(id, job.path), file)
+        }
+    }
+}
+
+priv fn add_globals(mut total: Summary, globals: bloodjs.JestGlobals) {
+    for line in globals.logs { total.logs.push(line.clone()) }
+    for line in globals.errors { total.errors.push(line.clone()) }
+    total.failed += globals.errors.len()
 }
 
 priv fn setup_context(active: ActiveSetup, own: bool) -> str {
@@ -2106,7 +2213,7 @@ priv fn end_setups(mut session: Session, status: u8) -> u8 needs { Engine, std.s
 }
 
 // Like Vitest, only prepare projects with a selected file, and the root last.
-priv fn start_setups(mut session: Session, mut total: Summary, selections: Vec<Selection>) needs { Engine, std.sys.Fs, std.sys.Clock } {
+priv fn start_setups(mut session: Session, mut total: Summary, selections: Vec<Selection>) needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
     let wanted: Vec<u64> = []
     for selection in selections {
         if !selection.jobs.is_empty() && selection.setup != 0 && !wanted.contains(selection.setup) { wanted.push(selection.setup) }
@@ -2165,7 +2272,7 @@ priv fn add_test_ids(mut total: Summary, mut r: Report, path: str, project: str)
     }
 }
 
-priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move selection: Selection) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move selection: Selection) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Threads } {
     let use_hybrid = o.hybrid || session.blood_first
     let once = !o.watch && !o.stdin
     let id = selection.id
@@ -2197,10 +2304,27 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
     // interpreter never sends an executed file to JavaScriptCore, even
     // after a failed test. Serial mode keeps the exact execution order.
     let parallel = !serial && jobs.len() > 1
-    let shared = std.sync.Mutex.new(bloodjs.ParsedModules.new())
-    defer { bloodjs.ParsedModules.release(std.sync.Mutex.into_inner(move shared)) }
-    let parsed: Option<view std.sync.Mutex<bloodjs.ParsedModules>> = if jobs.len() > 1 { .Some(shared) } else { .None }
-    if (use_hybrid || o.blood) && parallel { std.tasks.par_for_chunks_mut(mut jobs, 1) { _, mut chunk => interpret_chunk(mut chunk, parsed) } }
+    let shared = bloodjs.shared_modules()
+    defer bloodjs.release_modules(move shared)
+    let parsed: Option<view std.sync.Shared<std.sync.Mutex<bloodjs.ParsedModules>>> = if jobs.len() > 1 { .Some(shared) } else { .None }
+    if (use_hybrid || o.blood) && parallel {
+        // A failure must be able to stop the files behind it one by one.
+        if !o.fail_fast {
+            let slots: Vec<u64> = []
+            let files: Vec<(str, bloodjs.TestOptions)> = []
+            for i in 0..jobs.len() {
+                if jobs[i].done || (!jobs[i].blood && !jobs[i].allow_bloodjs) { continue }
+                slots.push(i)
+                files.push((jobs[i].path.clone(), jobs[i].interpretation()))
+            }
+            let outcomes = bloodjs.interpret_files(files, parsed)
+            for at in 0..slots.len() {
+                jobs[slots[at]].allow_bloodjs = outcomes[at].is_some()
+                jobs[slots[at]].outcome = std.mem.replace(mut outcomes[at], .None)
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut jobs, 1) { _, mut chunk => interpret_chunk(mut chunk, parsed) }
+    }
     let pending = 0u64
     for job in jobs {
         if job.done { continue }
@@ -2351,13 +2475,15 @@ priv fn watch_next(w: u64, mut session: Session, last: Wake, configured: bool) -
     wake
 }
 
-priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks, std.sys.Threads } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "doctor" {
         let rest: Vec<str> = []
         for i in 1..args.len() { rest.push(args[i].clone()) }
         return Engine.doctor(std.json.encode(rest)).to_u8()
     }
+    // child_process.fork runs this program again as a script host.
+    if args.len() > 0 && args[0] == "--fork-script" { return bloodjs.start("bloodtest") }
     let o = options(args)
     if o.error.is_empty() { o.error = test_ids_error(o) }
     if o.error.is_empty() { o.error = selection_error(o) }
@@ -2367,31 +2493,55 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
         return 0
     }
     if o.help {
-        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the BloodJS interpreter (supports --framework bun, mocha, jest, deno, rstest, vitest)\n  --pngjs        Use the built-in RGBA8 PNG reader with --blood or --hybrid\n  --large        Raise interpreter limits for trusted tests with --blood or --hybrid\n  --hybrid       Choose BloodJS or JavaScriptCore before running each file\n  --native       Only use Blood and JavaScriptCore\n  --framework NAME  Select globals for mocha, jest, deno, rstest or bun\n  --project      Use the configured project runner\n  --framework vitest  Use Vite discovery with or without a configuration\n  --vitest-project NAME  Select native Vitest projects by name (repeatable, * and ! supported)\n  --mode NAME    Choose the Vite environment mode (default: test)\n  --rstest-config PATH  Apply a static Rstest configuration in isolated JavaScriptCore VMs\n  --config PATH  Apply a Vitest or Vite configuration, or a static Jest .json file with --blood --framework jest\n  -t, --filter   Select test names containing the given text\n  --vitest-cases Emit individual Vitest titles and outcomes with --blood\n  --test-ids     List each test with --native, --blood or --hybrid and --json\n  --related PATH Run test files that depend on a file or directory (repeatable)\n  --changed      Run test files affected by uncommitted Git changes\n  --last-failed  Run test files that failed in their last run\n  --why          Explain each selected file, also as selection_reasons with --json\n  --fail-fast    Start no further files after the first failure\n  --json         Print machine-readable results\n  --serial       Run test files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
+        std.sys.Stdio.write_out("bloodtest [options] [--] [files or directories]\n  --blood        Use the BloodJS interpreter (supports --framework bun, mocha, jest, deno, rstest, vitest)\n  --pngjs        Use the built-in RGBA8 PNG reader with --blood or --hybrid\n  --large        Raise interpreter limits for trusted tests with --blood or --hybrid\n  --hybrid       Choose BloodJS or JavaScriptCore before running each file\n  --native       Only use Blood and JavaScriptCore\n  --framework NAME  Select globals for mocha, jest, deno, rstest or bun\n  --project      Use the configured project runner\n  --framework vitest  Use Vite discovery with or without a configuration\n  --vitest-project NAME  Select Vitest projects by name (static with --blood, repeatable, * and ! supported)\n  --mode NAME    Choose the Vite environment mode (default: test)\n  --rstest-config PATH  Apply a static Rstest configuration in isolated JavaScriptCore VMs\n  --config PATH  Apply a Vitest or Vite configuration, or a static Jest .json file with --blood --framework jest\n  -t, --filter   Select test names containing the given text\n  --vitest-cases Emit individual Vitest titles and outcomes with --blood\n  --test-ids     List each test with --native, --blood, --hybrid or --project and --json\n  --related PATH Run test files that depend on a file or directory (repeatable)\n  --changed      Run test files affected by uncommitted Git changes\n  --last-failed  Run test files that failed in their last run\n  --why          Explain each selected file, also as selection_reasons with --json\n  --fail-fast    Start no further files after the first failure\n  --json         Print machine-readable results\n  --serial       Run test files one at a time\n  --parallel     Request three Bun workers for one run\n  -w, --watch    Run on source changes\n  --stdin        Run once per line until EOF\n  --hot          Reuse JS globals within each file between native runs\n  --no-isolate   Let native files share globals and modules in a single run\n  -V, --version  Print the version\n  -h, --help     Show this help\n")?
         return 0
     }
+    if o.blood && o.config.is_empty() && o.framework.is_empty() && o.roots.len() == 1 && o.roots[0] == "." &&
+        bloodjs.static_vitest_package() {
+        o.config = "."
+        o.implicit_config = true
+        o.roots = []
+    }
+    if o.blood && o.config.is_empty() && o.framework.is_empty() && o.roots.len() == 1 && o.roots[0] == "." {
+        let runner = bloodjs.project_command().runner
+        if runner is "jest" | "vitest" {
+            o.config = "."
+            o.detected = true
+            o.roots = []
+            if runner == "jest" { o.framework = runner }
+        }
+    }
+    let bun_env: Vec<(str, str)> = []
+    if o.blood && o.implicit_roots && o.framework.is_empty() && o.config.is_empty() && !o.watch && !o.stdin {
+        let selection = bloodjs.bun_project_selection()
+        o.bun_test_env = selection.test_environment
+        bun_env = selection.env.clone()
+    }
     if o.blood && o.report_cases {
-        let cfg = bloodjs.ViteConfig {}
+        let options = bloodjs.TestOptions { cpu_count: std.tasks.Tasks.width(), report_cases: true, bun_test_env: o.bun_test_env, pngjs: o.pngjs, large: o.large,
+            infer: o.framework.is_empty(), filter: o.filter.clone(), json: o.json, serial: o.serial, mocha: o.framework == "mocha", jest: o.framework == "jest", bun: o.framework == "bun" }
+        let projects: Vec<Vec<str>> = []
         let paths: Vec<str> = []
         if !o.config.is_empty() {
             let bc = blood_config(o)
-            if bc.error.is_empty() && !bc.projects.is_empty() { bc.error = "--vitest-cases does not support test.projects. Use --test-ids" }
+            if bc.error.is_empty() && o.vitest_projects.is_empty() && !bc.projects.is_empty() { bc.error = "Use --vitest-project or --test-ids with test.projects" }
+            if bc.error.is_empty() && !bc.problems.is_empty() { bc.error = bc.problems[0].clone() }
             if !bc.error.is_empty() {
-                std.sys.Stdio.eprintln(bc.error)
-                return 1
+                return bloodjs.config_failure(bc.error, options)?
             }
-            cfg = bc.config
-            paths = if o.roots.is_empty() { bc.files } else {
-                try { discover(o.roots, o.framework == "bun")? } catch {
+            options.config = bc.config
+            projects = bc.projects
+            paths = if o.roots.is_empty() || !o.vitest_projects.is_empty() { bc.files } else {
+                try { discover_tests(o)? } catch {
                     std.sys.IoError { path, .. } => return bloodjs.discovery_failure(path, o.json)?,
                 }
             }
         } else {
-            paths = try { discover(o.roots, o.framework == "bun")? } catch {
+            paths = try { discover_tests(o)? } catch {
                 std.sys.IoError { path, .. } => return bloodjs.discovery_failure(path, o.json)?,
             }
         }
-        return bloodjs.run_tests(paths, bloodjs.TestOptions { cpu_count: std.tasks.Tasks.width(), report_cases: o.report_cases, config: cfg, pngjs: o.pngjs, large: o.large, filter: o.filter.clone(), json: o.json, serial: o.serial, mocha: o.framework == "mocha", jest: o.framework == "jest", bun: o.framework == "bun" })?
+        return bloodjs.run_tests(paths, options, projects)?
     }
     if o.framework == "rstest" && !o.rstest_config && !o.blood { Engine.rstest_globals() }
     if !o.native_only && !o.hybrid && !o.blood {
@@ -2403,7 +2553,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
     // --native, --blood, --hot, --no-isolate, --parallel or --rstest-config
     // was explicitly requested.
     let blood_first = !o.native_only && !o.hybrid && !o.blood && !o.hot && !o.shared && !o.parallel && !o.rstest_config
-    let session = Session { blood_first }
+    let session = Session { blood_first, blood_config: bloodjs.ViteConfig { process_env: bun_env } }
     defer clear_files(mut session.files)
     let warm = (o.watch || o.stdin) && !o.hot && !o.blood && !o.hybrid && !blood_first
     if warm { prepare_standby(mut session, 1) }
@@ -2427,6 +2577,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
     let wake = Wake {}
     status = batch(o, mut session, true, wake)?
     if !o.watch { Engine.quit(status.to_i32()) }
+    session.ended = std.sys.Clock.wall().ns.to_u64()
     let configured = !o.config.is_empty() || o.framework == "jest"
     let watcher = Engine.watch()
     defer Engine.done(watcher)
@@ -2445,6 +2596,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
         let code = batch(o, mut session, false, wake)?
         if code != 2 {
             status = code
+            session.ended = std.sys.Clock.wall().ns.to_u64()
             if !(wake.scope is .Users) { session.reindex = true }
         }
     }
@@ -2452,7 +2604,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks } fails { std.
 }
 
 pub fn main() -> u8 {
-    provide { Engine, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Engine, std.sys.Host, bloodjs.HostSys, bloodjs.HostFs, std.tasks.PoolTasks, std.sys.Threads.Live } {
         try { cli()? } catch {
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("IO error: $path"); 2 },
         }
@@ -2492,6 +2644,9 @@ test "options reject ambiguous modes and incomplete filters" {
     assert !options(["--mode", "production"]).error.is_empty()
     let selected = options(["--vitest-project", "server", "--vitest-project=!e2e"])
     assert selected.native_only && selected.implicit_config && selected.vitest_projects.len() == 2
+    let interpreted = options(["--blood", "--vitest-project=unit", "--vitest-project", "!client"])
+    assert interpreted.error.is_empty() && interpreted.blood && !interpreted.native_only && interpreted.implicit_config
+    assert interpreted.vitest_projects == ["unit", "!client"]
     assert !options(["--vitest-project", "unit", "--project"]).error.is_empty()
     assert !options(["--vitest-project", "unit", "--rstest-config", "."]).error.is_empty()
     assert !options(["--vitest-project="]).error.is_empty()

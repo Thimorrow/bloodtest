@@ -14,9 +14,9 @@ class ModuleLimits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / "graph.test.js"
-            for i in range(21):
+            for i in range(41):
                 (root / f"part{i}.js").write_text("0;\n" * 100000)
-            for count, large, fail in [(3, False, 1), (3, True, 0), (21, True, 1)]:
+            for count, large, fail in [(3, False, 0), (41, False, 1), (41, True, 1)]:
                 imports = "".join(f'import "./part{i}.js";\n' for i in range(count))
                 path.write_text(imports + 'import {test, expect} from "vitest";\n'
                                 'test("loaded", () => expect(true).toBe(true));')
@@ -33,7 +33,7 @@ class ModuleLimits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / "setup.test.js"
-            for count, large, fail in [(500000, False, 1), (500000, True, 0), (1000000000, True, 1)]:
+            for count, large, fail in [(500000, False, 0), (1000000000, False, 1), (1000000000, True, 1)]:
                 path.write_text('import {test, expect} from "vitest";\n'
                                 f'let n = 0; for (let i=0; i<{count}; i++) n += 1;\n'
                                 f'test("count", () => expect(n).toBe({count}));')
@@ -74,6 +74,6 @@ class ModuleLimits(unittest.TestCase):
                     self.assertIn(error, report["errors"][0])
 
             for tool in ("bloodjs", "bloodtest"):
-                check(tool, False, 512, "Module graph too large")
+                check(tool, False, 512)
                 check(tool, True, 513, "last module")
                 check(tool, True, 512)

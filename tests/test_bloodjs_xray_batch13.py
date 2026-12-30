@@ -123,7 +123,7 @@ class XrayBatch13Tests(unittest.TestCase):
         )
 
     def test_fs_write_sync_blocks_host_paths(self):
-        # BloodJS strictly denies openSync(..., "w") outside the virtual temp FS sandbox.
+        # Nothing outside the project and the temporary directory opens for writing.
         self.entry.write_text(
             """
             import test from "node:test";
@@ -132,7 +132,7 @@ class XrayBatch13Tests(unittest.TestCase):
 
             test("host path write open is rejected", () => {
                 let err;
-                try { fs.openSync("outside.txt", "w"); } catch (e) { err = e; }
+                try { fs.openSync("../outside.txt", "w"); } catch (e) { err = e; }
                 assert.equal(Boolean(err), true);
                 assert.equal(err.code, "EACCES");
             });
@@ -141,7 +141,7 @@ class XrayBatch13Tests(unittest.TestCase):
         report = json.loads(self.run_js(BLOODJS, "--test", "--json", self.entry.name, status=0))
         self.assertEqual(report["passed"], 1, report)
         self.assertEqual(report["failed"], 0, report)
-        self.assertFalse((self.root / "outside.txt").exists())
+        self.assertFalse((self.root.parent / "outside.txt").exists())
 
     def test_stream_uint8array_promises_abort_and_compose(self):
         self.run_suite(

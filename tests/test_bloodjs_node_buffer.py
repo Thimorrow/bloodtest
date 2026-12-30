@@ -280,11 +280,11 @@ class NodeBuffer(unittest.TestCase):
 
     def test_budget_and_unsupported_cases(self):
         for body, message in (
-            ('Buffer.alloc(50000000)', "allocation limit"),
-            ('Buffer.concat([Buffer.from("x")], 50000000)', "allocation limit"),
-            ('Buffer.concat([Buffer.from("x")], 2100000)', "execution limit"),
-            ('Buffer.from(new Uint8Array(2100000))', "execution limit"),
-            ('Buffer.from(new ArrayBuffer(2100000)).toString("base64")', "execution limit"),
+            ('Buffer.alloc(600000000)', "allocation limit"),
+            ('Buffer.concat([Buffer.from("x")], 600000000)', "allocation limit"),
+            ('Buffer.concat([Buffer.from("x")], 500000000)', "execution limit"),
+            ('Buffer.from(new Uint8Array(500000000))', "allocation limit"),
+            ('Buffer.from(new ArrayBuffer(500000000)).toString("base64")', "execution limit"),
             ('Buffer.from("00d8", "hex").toString("utf16le")', "isolated UTF-16 surrogate"),
             ('Buffer.from({length:3, "0":42})', "Unsupported array-like"),
         ):

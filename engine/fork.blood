@@ -1,0 +1,142 @@
+namespace bloodjs
+
+// child_process.fork starts this program again with --fork-script FILE ARGS.
+// Everything else comes through one environment variable, because other users
+// can read a command line. The channel speaks the protocol of Node, one JSON
+// text per line on the socket NODE_CHANNEL_FD, so spawn() can also use it to
+// talk to a real Node.
+const FORK_FLAG: str = "--fork-script"
+priv const FORK_SETUP: str = "BLOODJS_FORK"
+
+@derive(std.Json)
+struct ForkSetup {
+    env: Vec<str>,
+    // The private directory and the writable roots of the first BloodJS.
+    // A child must not gain others through its own cwd.
+    temp: str,
+    roots: Vec<str>,
+    exec_path: str,
+    exec_argv: Vec<str>,
+    ppid: u64,
+    large: bool,
+}
+
+// fork env execPath execArgv. The answer is the program and its environment.
+fn Machine.fork_request(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    vm.make_temp(line)?
+    vm.write_roots(line)?
+    let setup = ForkSetup { env: vm.string_items(args[1]), exec_path: args[2].text.clone(), exec_argv: vm.string_items(args[3]),
+        temp: vm.temp_base(), roots: vm.temp_fs.roots.clone(), ppid: vm.own_pid(), large: vm.large }
+    let text = std.json.encode(setup)
+    vm.charge(2 * text.len(), line)?
+    let program = host_text("self", []) ?? fail Issue { line, message: "Cannot find the running program for child_process.fork" }
+    vm.record(Kind.Array, Record { items: [string(program), string("$FORK_SETUP=$text")] }, line)?
+}
+
+// The VM of a test has the pid 1. A forked script leads its own group.
+priv fn Machine.own_pid(vm: Machine) -> u64 needs { std.sys.Fs } {
+    if vm.children.forked { (host_int("group", ["0"]) ?? 1).to_u64() } else { 1 }
+}
+
+fn Machine.open_channel(mut vm: Machine, fd: i32, notify: Value, line: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    let copy = host_int("channel", ["$fd"]) ?? {
+        close_raw(fd)
+        fail Issue { line, message: "Cannot open the IPC channel of a child process" }
+    }
+    vm.start_host_jobs()
+    vm.children.used = true
+    vm.children.idle = 0
+    vm.children.next += 1
+    vm.escaped = true
+    vm.children.list.push(Child { id: vm.children.next, pid: 0, exited: true, alone: true, notify: notify.clone(), context: vm.async_context, line, stdin: fd, input: std.bytes.Bytes.new(),
+        outputs: [ChildOutput { slot: 1, fd: copy.to_i32(), purpose: .Stream, bytes: std.bytes.Bytes.new() }] })
+    vm.children.next
+}
+
+fn Machine.push_channel(mut vm: Machine, at: u64) needs { std.sys.Fs } fails { Issue } {
+    while vm.children.list[at].sent < vm.children.list[at].input.len() {
+        let before = vm.children.list[at].sent
+        vm.feed_child(at)?
+        if vm.children.list[at].sent == before { break }
+    }
+}
+
+// Run once before the script, and give process its channel.
+fn Machine.attach_fork(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let _ = host_text("quiet", []) ?? ""
+    let module = vm.child_module(p, 0)?
+    let _ = vm.call(p, vm.member(module, "attach", 0)?, [], 0)?
+}
+
+// process.exit(), and the end of a script without it. The 'exit' listeners
+// can still change the code or call process.exit() again.
+fn Machine.leave_fork(mut vm: Machine, p: Program, code: Value, line: u64) -> u8 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let module = vm.child_module(p, line)?
+    let status = vm.call(p, vm.member(module, "leave", line)?, [code.clone()], line)?
+    (status.number.to_i64() & 255).to_u8()
+}
+
+fn Machine.exit_fork(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let code = vm.leave_fork(p, offline_arg(args, 0), line)?
+    vm.children.exit = .Some(code)
+    // Not a JavaScript exception, so no handler of the script can stop it.
+    fail Issue { line, message: "process.exit" }
+}
+
+// Node writes most messages at once and drops the rest. A slow parent must
+// not lose any here, but it also cannot keep this program.
+priv fn Machine.finish_channel(mut vm: Machine) needs { std.sys.Fs } {
+    let end = std.perf.now_ns() + 1000000000
+    for at in 0..vm.children.list.len() {
+        if vm.children.list[at].pid != 0 { continue }
+        while !vm.children.list[at].input.is_empty() && std.perf.now_ns() < end {
+            vm.push_channel(at) ?? return
+            let _ = host_text("poll", ["10", "w${vm.children.list[at].stdin}"]) ?? ""
+        }
+    }
+}
+
+// node FILE accepts a path without its extension and a directory.
+priv fn fork_entry(path: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let file = posix_absolute(path, 0)?
+    if try { std.sys.Fs.stat(file)?.kind == .File } catch { std.sys.IoError { .. } => false } { return std.sys.Fs.resolve(file) ?? file }
+    let loader = Loader {}
+    loader.resolve_import("/entry", ".$file") ?? fail Issue { line: 0, message: "Cannot find module '$file'" }
+}
+
+fn run_fork(args: Vec<str>, cpu_count: u64, stack: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Issue } {
+    let text = host_text("env", [FORK_SETUP.clone()]) ?? ""
+    if text.is_empty() || args.is_empty() { fail Issue { line: 0, message: "$FORK_FLAG is reserved for child_process.fork" } }
+    let setup = std.json.decode<ForkSetup>(text) ?? fail Issue { line: 0, message: "Invalid $FORK_SETUP" }
+    let path = fork_entry(args[0])?
+    let file = load_script(path, setup.large)?
+    let vm = Machine { cpu_count, stack_units: stack }
+    if setup.large { vm.large_initialization() }
+    vm.children.forked = true
+    vm.temp_fs = TempFs { base: setup.temp.clone(), shared: true, roots: setup.roots.clone() }
+    for item in setup.env {
+        let at = item.find("=") ?? continue
+        vm.process_env.push((item[0..at].clone(), item[at + 1..item.len()].clone()))
+    }
+    vm.implicit_globals = script_globals(file)?
+    let argv = Record { items: [string(setup.exec_path), string(posix_absolute(args[0], 0)?)] }
+    for i in 1..args.len() { argv.items.push(string(args[i])) }
+    let exec_argv = Record {}
+    for item in setup.exec_argv { exec_argv.items.push(string(item)) }
+    let process = Record {}
+    process.set_field("argv", vm.record(Kind.Array, move argv, 0)?)
+    process.set_field("execArgv", vm.record(Kind.Array, move exec_argv, 0)?)
+    process.set_field("pid", number(vm.own_pid().to_f64()))
+    process.set_field("ppid", number(setup.ppid.to_f64()))
+    process.set_field("exit", builtin("process.exit"))
+    vm.process = vm.record(Kind.Object, move process, 0)?
+    defer vm.print_deprecations()
+    defer { vm.finish_channel(); vm.close_host() }
+    let status = try {
+        vm.run(file)?
+        vm.finish_host_jobs(file)?
+        vm.leave_fork(file, Value {}, 0)?
+    }
+    if vm.children.exit is .Some(code) { return code }
+    status?
+}

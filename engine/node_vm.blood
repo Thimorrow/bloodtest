@@ -7,8 +7,10 @@ namespace bloodjs
 // becomes the parent of the next script, which gives a context its shared
 // lexical bindings without ever growing a scope that is already in use.
 //
-// Contexts have their own globals but share the intrinsics of this VM. An
-// array made in a context is therefore an instance of the outer Array.
+// Every context has a realm for its own intrinsics. An array made in a
+// context is therefore no instance of the outer Array.
+// shortcut: a realm of about 180 KB stays until the file ends. Collect it with
+// its context once a file needs thousands of contexts.
 struct NodeVM {
     // A WeakMap from each context object to its root scope.
     contexts: Value = Value {},
@@ -23,6 +25,8 @@ struct NodeVM {
     // Machine.tick asks for a clock check once the steps reach the floor.
     floor: u64 = 0,
     deadline: u64 = 0,
+    // When the whole callback has to stop, script timeout or not.
+    wall: u64 = 0,
     // Steps a timed script leaves for its caller.
     reserve: u64 = 0,
     expired: bool = false,
@@ -119,6 +123,9 @@ fn Machine.context_builtin(mut vm: Machine, root: u64, name: str, line: u64) -> 
     if !intrinsic_global(name) {
         return if vm.local_slot(root, "var:$name") == std.u64.MAX { .None } else { .Some(Value {}) }
     }
+    let previous = vm.realm
+    vm.switch_realm(vm.hidden_local(root, "*realm*").index)
+    defer vm.switch_realm(previous)
     let i = vm.local_slot(0, name)
     if i == std.u64.MAX { return .None }
     .Some(vm.locals[i].slot.value.clone())
@@ -292,6 +299,7 @@ priv fn Machine.new_context(mut vm: Machine, p: Program, object: Value, line: u6
     vm.append_local(root, "*context*", Slot { value: object.clone() })?
     vm.append_local(root, "*head*", Slot { value: scope_value(root) })?
     vm.append_local(root, "this", Slot { value: global })?
+    vm.append_local(root, "*realm*", Slot { value: Value { kind: Kind.Number, index: vm.new_realm(p, line)? } })?
     vm.remember_context(object, root, line)?
     root
 }
@@ -607,15 +615,37 @@ priv fn Machine.run_script(mut vm: Machine, prog: u64, root: u64, line: u64) -> 
     vm.escaped = true
     let (p, previous) = vm.enter_program(prog, line)?
     defer vm.exit_program(prog, previous, move p)
+    let caller = vm.realm
+    if root != vm.node_vm.main { vm.switch_realm(vm.hidden_local(root, "*realm*").index) }
+    defer vm.switch_realm(caller)
     vm.script_body(p, prog, root, line)?
 }
 
-// The slow half of Machine.tick. Only a script with a timeout has a floor.
+// One step can copy a string of many megabytes, so steps alone do not bound
+// the time. A callback gets ten times what its steps usually take.
+priv const STEP_NANOS: u64 = 150
+priv const CLOCK_STEPS: u64 = 4096
+fn Machine.grant_steps(mut vm: Machine, steps: u64, timeout: u64 = 0) {
+    vm.steps = steps
+    vm.node_vm.floor = steps.saturating_sub(CLOCK_STEPS)
+    vm.node_vm.wall = std.perf.now_ns() + timeout * 1000000 + std.num.max(60000000000, steps * STEP_NANOS)
+}
+
+// The slow half of Machine.tick.
 @inline(never)
 fn Machine.step_limit(mut vm: Machine, line: u64) fails { Issue } {
     if vm.steps == 0 { fail Issue { line, message: "BloodJS execution limit exceeded" } }
+    let now = std.perf.now_ns()
+    if vm.node_vm.wall != 0 && now >= vm.node_vm.wall {
+        vm.steps = 0
+        fail Issue { line, message: "BloodJS execution limit exceeded" }
+    }
+    if vm.node_vm.deadline == 0 {
+        vm.node_vm.floor = vm.steps.saturating_sub(CLOCK_STEPS)
+        return
+    }
     vm.node_vm.starved = vm.steps <= vm.node_vm.reserve
-    vm.node_vm.expired = vm.node_vm.starved || std.perf.now_ns() >= vm.node_vm.deadline
+    vm.node_vm.expired = vm.node_vm.starved || now >= vm.node_vm.deadline
     // Not a JavaScript throw, so the script cannot catch it.
     if vm.node_vm.expired { fail Issue { line, message: "Script execution timed out" } }
     vm.node_vm.floor = std.num.max(vm.node_vm.reserve, vm.steps.saturating_sub(1024))
@@ -793,6 +823,12 @@ priv fn Machine.compile_function(mut vm: Machine, p: Program, args: Vec<Value>, 
         }
     }
     let prog = vm.compile_script(p, "(function ($names) {${code.text}\n})", options, true, line)?
+    vm.run_script(prog, vm.main_context(line)?, line)?
+}
+
+// A module of the engine itself that is written in JavaScript.
+fn Machine.engine_script(mut vm: Machine, p: Program, name: str, params: str, source: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let prog = vm.compile_script(p, "(function ($params) {'use strict';$source})", ScriptOptions { filename: name.clone() }, true, line)?
     vm.run_script(prog, vm.main_context(line)?, line)?
 }
 

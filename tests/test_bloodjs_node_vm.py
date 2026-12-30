@@ -1,7 +1,7 @@
 """node:vm in pure BloodJS: contexts, scripts, limits and parity with Node.
 
-Contexts share the intrinsics of the outer VM, so nothing here may claim that
-an array or error made in a context fails an outer instanceof check.
+Each context has intrinsics of its own, so an array or error made in a context
+fails an outer instanceof check.
 """
 
 import json
@@ -144,12 +144,29 @@ class NodeVM(unittest.TestCase):
             import vm from "node:vm";
             test("vm", () => {
                 expect(vm.runInNewContext("({a: [1, n]})", {n: 2})).toEqual({a: [1, 2]});
-                expect(() => vm.runInNewContext("throw new RangeError('no')")).toThrow(RangeError);
+                expect(() => vm.runInNewContext("throw new RangeError('no')")).toThrow("no");
+                expect(() => vm.runInNewContext("throw new RangeError('no')")).not.toThrow(RangeError);
                 expect(() => new vm.Script("var = 1")).toThrow(SyntaxError);
             });
         """)
 
     # Parity
+
+    def test_contexts_have_their_own_intrinsics(self):
+        self.parity("""
+            const box = vm.createContext({host: [1]});
+            const run = code => vm.runInContext(code, box);
+            console.log(run("Array") === Array, run("Array") === run("Array"), run("[]") instanceof Array, run("[]") instanceof run("Array"));
+            console.log(run("host instanceof Array"), run("new TypeError('x')") instanceof Error, Array.isArray(run("[]")));
+            run("Array.prototype.extra = 1");
+            console.log([].extra, run("[].extra"), run("(function (x) { return x instanceof Array })")([]));
+            (async () => {
+                const Foreign = vm.runInNewContext("Promise");
+                const promise = Foreign.resolve(1);
+                console.log(promise instanceof Promise, promise instanceof Foreign, promise.then(x => x) instanceof Foreign, await promise);
+                console.log(await new Foreign(resolve => resolve(2)), Object.getPrototypeOf(promise) === Foreign.prototype);
+            })();
+        """)
 
     def test_completion_values_and_scoping_match_node(self):
         self.parity("for (const code of " + json.dumps(SCRIPTS) +
@@ -395,7 +412,6 @@ class NodeVM(unittest.TestCase):
         limits = {
             "execution limit exceeded": "while (true) {}",
             "allocation limit exceeded": "const a = []; for (;;) a.push('x'.repeat(100000) + a.length)",
-            "recursion limit exceeded": "(function f() { return f() })()",
         }
         for limit, code in limits.items():
             with self.subTest(limit):
@@ -405,6 +421,13 @@ class NodeVM(unittest.TestCase):
                         try { vm.runInNewContext(`try { %s } catch {}`); } catch {}
                     });
                 """ % code, passed=0, error=limit)
+        self.check("""
+            import vm from "node:vm";
+            test("recursion", () => {
+                expect(vm.runInNewContext("try { (function f() { return f() })() } catch (e) { e instanceof RangeError }")).toBe(true);
+                vm.runInNewContext("(function f() { return f() })()");
+            });
+        """, passed=0, error="recursion limit exceeded")
 
     def test_nested_contexts_hit_the_recursion_limit(self):
         self.check("""

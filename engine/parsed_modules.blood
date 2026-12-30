@@ -23,12 +23,18 @@ priv const PARSED_NODES: u64 = 400000
 priv const PARSED_BYTES: u64 = 33554432
 priv const SHARED_BYTES: u64 = 16777216
 
-pub fn ParsedModules.new() -> ParsedModules {
+fn ParsedModules.new() -> ParsedModules {
     ParsedModules { slots: Map.new<str, u64>(), entries: Vec.new_linear<std.sync.Shared<ParsedModule>>(), nodes: 0, program_bytes: 0,
         sources: Map.new<str, SourceText>(), bytes: 0 }
 }
 
-pub fn ParsedModules.release(move parsed: ParsedModules) {
+pub fn shared_modules() -> std.sync.Shared<std.sync.Mutex<ParsedModules>> { std.sync.Shared.new_mutex(ParsedModules.new()) }
+
+pub fn release_modules(move shared: std.sync.Shared<std.sync.Mutex<ParsedModules>>) {
+    std.sync.Shared.release_mutex_with(move shared) { move parsed => ParsedModules.release(move parsed) }
+}
+
+fn ParsedModules.release(move parsed: ParsedModules) {
     let ParsedModules { entries, .. } = move parsed
     Vec.drain_with(move entries) { move entry => std.sync.Shared.release(move entry) }
 }
@@ -65,17 +71,35 @@ priv fn Loader.parse_source(loader: Loader, path: str, source: str, typed: bool,
     let vite = !loader.config.root.is_empty()
     let jsx = jsx_source(path)
     let strict = strict_package || typed || jsx || path.ends_with(".mjs") || path.ends_with(".mts") || path == "<eval>"
-    if !candidate && !vite && !jsx && !loader.large && path != loader.test_entry && strict == typed { return (parse_file(source, typed)?, false) }
+    let package_code = path.contains("/node_modules/") && source.contains("import.meta.env")
+    if !candidate && !package_code && !vite && !loader.bun && !jsx && !loader.large && path != loader.test_entry && strict == typed && !(typed && path.ends_with(".js")) { return (parse_file(source, typed)?, false) }
     let jsx_config = loader.config.jsx.clone()
     let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
         else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
-    let parser = Parser { tokens, typed, strict, module_goal: strict_package || path.ends_with(".mjs"), vite, jsx, jsx_config, large: loader.large, can_await: path == loader.test_entry }
+    let bun_mode = loader.bun
+    if !bun_mode && path == loader.test_entry {
+        for i in 1..tokens.len() {
+            if tokens[i].kind == "str" && tokens[i].text == "bun:test" && (tokens[i - 1].text is "from" | "import") {
+                bun_mode = true
+                break
+            }
+        }
+    }
+    let flow = typed && (path.ends_with(".js") || path.ends_with(".jsx"))
+    let parser = Parser { tokens, typed, flow, strict, module_goal: strict_package || path.ends_with(".mjs"), vite, bun_mode, package_code, jsx, jsx_config, large: loader.large, deep: loader.deep, can_await: path == loader.test_entry }
     let empty_export = candidate && parser.empty_export()
     (parser.program(source)?, empty_export)
 }
 
 // The second result says whether a CommonJS candidate has an empty export.
 fn Loader.parse_package_module(loader: Loader, path: str, source: str, typed: bool) -> (Program, bool) needs { std.sys.Fs } fails { Issue } {
+    // Inside an import at run time a script may be CommonJS. Module syntax,
+    // such as a top-level await, sends it to the module parser below. That
+    // parser reports any error again.
+    if !loader.dynamic_root.is_empty() && loader.active.len() > 1 && path.ends_with(".js") && js_package_type(path)? != "module" {
+        let script: Option<(Program, bool)> = try { .Some(loader.parse_source(path, source, typed, true)?) } catch { Issue { .. } => .None }
+        if script is .Some(found) && !found.1 && commonjs_script(found.0) { return found }
+    }
     let parsed = loader.parse_module(path, source, typed)?
     // Package type can change independently of the cached source. Only
     // reconsider a classic parse that used syntax affected by strict mode.
@@ -88,7 +112,7 @@ fn Loader.parse_package_module(loader: Loader, path: str, source: str, typed: bo
 fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool) -> (Program, bool) fails { Issue } {
     let dynamic_module = !loader.dynamic_root.is_empty() && (path.ends_with(".js") || path.ends_with(".mjs"))
     if (loader.test262 && path != "<test262>") || dynamic_module {
-        let parser = Parser { tokens: tokenize(source, LexMode.JavaScript)?, typed: false, strict: true, module_goal: true, can_await: true, large: loader.large }
+        let parser = Parser { tokens: tokenize(source, LexMode.JavaScript)?, typed: false, strict: true, module_goal: true, can_await: true, large: loader.large, deep: loader.deep }
         return (parser.program(source)?, false)
     }
     let candidate = loader.active.len() > 1 && (path.ends_with(".js") || path.ends_with(".cjs") || extensionless_dependency(path))
@@ -96,9 +120,9 @@ fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool) -> (
     // Other files never import a test entry.
     if path == loader.test_entry { return loader.parse_source(path, source, typed, candidate)? }
     let jsx = loader.config.jsx
-    let key = "$path\0$typed$candidate${loader.large}${loader.config.root.is_empty()}\0${jsx.factory}\0${jsx.fragment}\0${jsx.source}"
+    let key = "$path\0$typed$candidate${loader.large}${loader.bun}${loader.config.root.is_empty()}\0${jsx.factory}\0${jsx.fragment}\0${jsx.source}"
     // Hold the lock only to find the entry. Copy the tree without it.
-    let hit: Option<(Program, bool)> = match shared.with({ parsed => parsed.find(key) }) {
+    let hit: Option<(Program, bool)> = match shared.with_mutex({ parsed => parsed.find(key) }) {
         .Some(entry) => {
             defer { std.sync.Shared.release(move entry) }
             entry.with { module =>
@@ -109,7 +133,7 @@ fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool) -> (
     }
     if hit is .Some(found) { return found }
     let result = loader.parse_source(path, source, typed, candidate)?
-    shared.with { mut parsed => parsed.add(key, source, result.0, result.1) }
+    shared.with_mutex { mut parsed => parsed.add(key, source, result.0, result.1) }
     result
 }
 
@@ -118,14 +142,14 @@ fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool) -> (
 fn Loader.read_shared(loader: Loader, path: str, bound: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let .Some(shared) = loader.parsed else { return std.sys.Fs.read_regular_bounded(path, bound)?.to_str()?.clone() }
     let info = std.sys.Fs.stat(path)?
-    let known: Option<str> = shared.with { parsed =>
+    let known: Option<str> = shared.with_mutex { parsed =>
         if parsed.sources.get_view(path) is .Some(entry) && entry.info == info && info.len <= bound { .Some(entry.text.clone()) } else { .None }
     }
     if known is .Some(text) { return text }
     let text = std.sys.Fs.read_regular_bounded(path, bound)?.to_str()?.clone()
     // A write during the read changes the metadata again.
     if path != loader.test_entry && info.kind == .File && std.sys.Fs.stat(path)? == info {
-        shared.with { mut parsed =>
+        shared.with_mutex { mut parsed =>
             if parsed.bytes + text.len() <= SHARED_BYTES {
                 parsed.bytes += text.len()
                 parsed.sources.insert(path.clone(), SourceText { info, text: text.clone() })
@@ -211,19 +235,19 @@ test "duplicate and rejected parsed modules use no capacity" {
 }
 
 test "modules still parse once the shared byte budget is spent" {
-    let shared = std.sync.Mutex.new(ParsedModules.new())
-    defer { ParsedModules.release(std.sync.Mutex.into_inner(move shared)) }
+    let shared = shared_modules()
+    defer release_modules(move shared)
     let loader = Loader { parsed: .Some(shared) }
     let first = loader.parse_module("/a.mjs", "export default 'one';", false)?
-    assert shared.with({ parsed => parsed.entries.len() }) == 1
-    shared.with { mut parsed => parsed.program_bytes = PARSED_BYTES }
+    assert shared.with_mutex({ parsed => parsed.entries.len() }) == 1
+    shared.with_mutex { mut parsed => parsed.program_bytes = PARSED_BYTES }
     for _ in 0..2 {
         let next = loader.parse_module("/b.mjs", "export default 'two';", false)?
         assert next.0.nodes.len() == first.0.nodes.len()
         assert next.0.nodes[0].text == "two"
     }
-    assert shared.with({ parsed => parsed.entries.len() }) == 1
-    assert shared.with({ parsed => parsed.program_bytes }) == PARSED_BYTES
+    assert shared.with_mutex({ parsed => parsed.entries.len() }) == 1
+    assert shared.with_mutex({ parsed => parsed.program_bytes }) == PARSED_BYTES
     // Entries from before the limit are still found.
     assert loader.parse_module("/a.mjs", "export default 'one';", false)?.0.nodes[0].text == "one"
 }

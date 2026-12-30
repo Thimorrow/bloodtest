@@ -107,7 +107,7 @@ class JestBloodSamples(unittest.TestCase):
                 const matcher = expect.stringMatching('^' + 'a'.repeat(50) + 'z$');
                 for (let i = 0; i < repetitions; i += 1) expect(text).not.toEqual(matcher);
             }
-            test('limited', () => check(20));
+            test('limited', () => check(2000));
             test('independent', () => check(1));
         """, 1, 1)
         self.assertIn("limited: BloodJS execution limit exceeded", result["errors"][0])

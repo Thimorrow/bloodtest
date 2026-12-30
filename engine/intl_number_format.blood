@@ -1,18 +1,371 @@
 namespace bloodjs
 
-// Emit the same sequence to either a string or the JS parts array.
-struct NumberOutput { split: bool, source: str = "", unit: str = "", text: str = "", parts: Record = Record {} }
+// Locale data that a number formatter needs, resolved once per formatter.
+struct NumberLook {
+    tag: str = "", symbols: str = "", pattern: str = "", compact: str = "", range: str = "",
+    decimal: str = ".", group: str = ",", least: u64 = 1, currency: str = "",
+    long: str = "", per: str = "", names: str = "", cardinal: str = "", shifts: Vec<i64> = [],
+}
 
-fn NumberOutput.add(mut out: NumberOutput, kind: str, text: str, mut vm: Machine, line: u64) fails { Issue } {
+struct NumberPiece { kind: str, text: str }
+
+// The parts of a pattern around the digits, for both signs, and its group sizes.
+struct NumberPattern {
+    prefix: str = "", suffix: str = "", minus_prefix: str = "", minus_suffix: str = "", signed: bool = false,
+    first: u64 = 0, next: u64 = 0,
+}
+
+// ICU nests the affixes: a unit surrounds sign and currency, and those
+// surround the digits with their exponent.
+struct NumberForm {
+    digits: Vec<NumberPiece> = [], exponent: Vec<NumberPiece> = [],
+    before: Vec<NumberPiece> = [], after: Vec<NumberPiece> = [],
+    category: str = "other", negative: bool = false,
+}
+
+// The first form is "other", the following ones name their category.
+fn plural_form(forms: str, category: str) -> str {
+    let list = forms.split("~")
+    for form in list[1..] {
+        if form.len() > category.len() && form.starts_with(category) && form.byte(category.len()) == ':' { return form[category.len() + 1..].clone() }
+    }
+    list[0].clone()
+}
+
+// Take one pattern of a numbering system, else the one for latin digits.
+priv fn Cldr.number_pattern(mut c: Cldr, locale: str, system: str, index: u64) -> str {
+    let text = cldr_position(c.text("numbers", locale, "$system.pat"), index)
+    if text.is_empty() && system != "latn" { text = cldr_position(c.text("numbers", locale, "other.pat"), index) }
+    if text.is_empty() { cldr_position(c.text("numbers", locale, "latn.pat"), index) } else { text }
+}
+
+fn Cldr.number_look(mut c: Cldr, fmt: IntlNumber, line: u64) -> NumberLook fails { Issue } {
+    let tag = c.data_tag(fmt.locale.split("-u-")[0].clone())
+    let look = NumberLook { tag: tag.clone(), cardinal: plural_rules(tag, false) }
+    let money = fmt.style == "currency"
+    let named = money && fmt.display == "name"
+    let compact = fmt.notation == "compact"
+    let percent = fmt.style == "percent" || fmt.unit_style() == "percent"
+    // Like ICU, only a short percent sign without a compact form uses a pattern.
+    let measured = (fmt.style == "unit" && (fmt.unit != "percent" || fmt.unit_display == "long")) || (percent && compact)
+    look.symbols = c.text("numbers", tag, "${fmt.system}.sym")
+    if look.symbols.is_empty() { look.symbols = c.text("numbers", tag, "latn.sym") }
+    look.decimal = cldr_position(look.symbols, 0)
+    look.group = cldr_position(look.symbols, 1)
+    look.range = c.number_pattern(tag, fmt.system, 4)
+    let kind = if percent && !measured { 1u64 } else if !money || named { 0u64 } else if fmt.currency_sign == "accounting" && fmt.sign != "never" { 3u64 } else { 2u64 }
+    look.pattern = c.number_pattern(tag, fmt.system, kind)
+    if money {
+        for (index, own) in [(9u64, true), (10u64, false)] {
+            let symbol = cldr_position(look.symbols, index)
+            if symbol.is_empty() { symbol = cldr_position(c.text("numbers", tag, "latn.sym"), index) }
+            if !symbol.is_empty() { if own { look.decimal = symbol } else { look.group = symbol } }
+        }
+        if named {
+            look.names = c.currency_names(tag, fmt.currency, line)?
+            look.long = c.text("numbers", tag, "latn.cu")
+        } else {
+            look.currency = c.currency_symbol(tag, fmt.currency, fmt.display)
+            let own = c.text("numbers", tag, "$$p${fmt.currency}")
+            if !own.is_empty() && !compact { look.pattern = own }
+        }
+    }
+    let grouping = std.num.parse_u64(c.text("numbers", tag, "min")) ?? 1
+    look.least = match fmt.grouping { "always" => 1, "auto" if !compact => grouping, _ => std.num.max(2, grouping) }
+    if measured {
+        let unit = if fmt.style == "unit" { fmt.unit.clone() } else { "percent" }
+        let (long, per) = c.unit_patterns(tag, unit, if fmt.style == "unit" { fmt.unit_display } else { "short" })
+        if long.is_empty() { fail Issue { line, message: "Unsupported Intl.NumberFormat unit '$unit' in '$tag'" } }
+        look.long = long
+        look.per = per
+    }
+    if compact {
+        let size = if money && !named { "cc" } else if fmt.compact == "long" { "cl" } else { "cs" }
+        look.compact = c.compact_patterns(tag, fmt.system, size)
+        look.shifts = compact_shifts(look.compact)
+    }
+    look
+}
+
+fn Cldr.compact_patterns(mut c: Cldr, tag: str, system: str, size: str) -> str {
+    let out = c.text("numbers", tag, "$system.$size")
+    if out.is_empty() { c.text("numbers", tag, "latn.$size") } else { out }
+}
+
+// The power of ten that each magnitude from a thousand on leaves out.
+fn compact_shifts(patterns: str) -> Vec<i64> {
+    let out: Vec<i64> = [0, 0, 0]
+    for pattern in patterns.split("\t") {
+        let form = pattern.split("~")[0]
+        let zeros = 0i64
+        for i in 0..form.len() { if form.byte(i) == '0' { zeros += 1 } }
+        out.push(if form == "0" { 0i64 } else { out.len().to_i64() + 1 - zeros })
+    }
+    out
+}
+
+priv fn IntlNumber.unit_style(fmt: IntlNumber) -> str { if fmt.style == "unit" { fmt.unit.clone() } else { "" } }
+
+priv fn pattern_body(c: u8) -> bool { (c >= '0' && c <= '9') || (c is '#' | ',' | '.' | '@') }
+
+priv fn split_pattern(text: str) -> (str, str, str) {
+    let quoted = false
+    let start = 0u64
+    while start < text.len() && (quoted || !pattern_body(text.byte(start))) {
+        if text.byte(start) == '\'' { quoted = !quoted }
+        start += 1
+    }
+    let end = start
+    while end < text.len() && pattern_body(text.byte(end)) { end += 1 }
+    (text[0..start].clone(), text[start..end].clone(), text[end..].clone())
+}
+
+fn number_pattern(text: str) -> NumberPattern {
+    let halves = text.split(";")
+    let (prefix, body, suffix) = split_pattern(halves[0])
+    let p = NumberPattern { prefix, suffix }
+    let whole = body.split(".")[0].split(",")
+    if whole.len() > 1 {
+        p.first = whole[whole.len() - 1].len()
+        p.next = if whole.len() > 2 { whole[whole.len() - 2].len() } else { p.first }
+    }
+    if halves.len() > 1 {
+        let (prefix, _, suffix) = split_pattern(halves[1])
+        p.minus_prefix = prefix; p.minus_suffix = suffix; p.signed = true
+    }
+    p
+}
+
+priv fn has_sign(affix: str, sign: u8) -> bool {
+    let quoted = false
+    for i in 0..affix.len() {
+        if affix.byte(i) == '\'' { quoted = !quoted }
+        else if !quoted && affix.byte(i) == sign { return true }
+    }
+    false
+}
+
+priv fn piece(mut out: Vec<NumberPiece>, kind: str, text: str) {
+    if text.is_empty() { return }
+    if !out.is_empty() && out[out.len() - 1].kind == kind { out[out.len() - 1].text.push(text) }
+    else { out.push(NumberPiece { kind: kind.clone(), text: text.clone() }) }
+}
+
+// Replace the placeholders of an affix. The signs stand for a minus.
+priv fn IntlNumber.affix(fmt: IntlNumber, look: NumberLook, affix: str, signs: str, literal: str) -> Vec<NumberPiece> {
+    let out: Vec<NumberPiece> = []
+    let quoted = false
+    let i = 0u64
+    while i < affix.len() {
+        let step = std.text.decode_char(affix, i)
+        let text = affix[i..i + step.len].clone()
+        i += step.len
+        if text == "'" {
+            if i < affix.len() && affix.byte(i) == '\'' { piece(mut out, literal, "'"); i += 1 } else { quoted = !quoted }
+        } else if quoted { piece(mut out, literal, text) }
+        else if text == "-" || text == "+" {
+            for sign in (if text == "-" { signs } else { "+" }).chars() {
+                match sign {
+                    126 => piece(mut out, "approximatelySign", cldr_position(look.symbols, 5)),
+                    43 => piece(mut out, "plusSign", cldr_position(look.symbols, 3)),
+                    _ => piece(mut out, "minusSign", cldr_position(look.symbols, 4)),
+                }
+            }
+        }
+        else if text == "%" { piece(mut out, if fmt.style == "unit" { "unit" } else { "percentSign" }, cldr_position(look.symbols, 2)) }
+        else if text == "¤" { piece(mut out, "currency", look.currency) }
+        else { piece(mut out, literal, text) }
+    }
+    out
+}
+
+fn IntlNumber.digit_pieces(fmt: IntlNumber, look: NumberLook, pattern: NumberPattern, integer: str, fraction: str) -> Vec<NumberPiece> {
+    let out: Vec<NumberPiece> = []
+    let first = pattern.first
+    let next = pattern.next
+    if fmt.grouping == "always" && first == 0 { first = 3; next = 3 }
+    let grouped = !fmt.grouping.is_empty() && first > 0 && integer.len() >= first + look.least
+    let start = 0u64
+    for i in 1..integer.len() {
+        let left = integer.len() - i
+        if !grouped || left < first || (left - first) % next != 0 { continue }
+        piece(mut out, "integer", cldr_digits(integer[start..i].clone(), fmt.system))
+        piece(mut out, "group", look.group)
+        start = i
+    }
+    piece(mut out, "integer", cldr_digits(integer[start..].clone(), fmt.system))
+    if !fraction.is_empty() {
+        piece(mut out, "decimal", look.decimal)
+        piece(mut out, "fraction", cldr_digits(fraction, fmt.system))
+    }
+    out
+}
+
+fn Machine.number_form(mut vm: Machine, fmt: IntlNumber, value: (f64, bool, str), near: bool, line: u64) -> NumberForm fails { Issue } {
+    let (x, negative, raw) = value
+    let look = fmt.look
+    let form = NumberForm { negative }
+    let zero = x.is_nan()
+    let source = look.pattern.clone()
+    let literal = "literal"
+    let base = number_pattern(look.pattern)
+    if x.is_nan() { piece(mut form.digits, "nan", cldr_position(look.symbols, 8)) }
+    else if x.is_infinite() { piece(mut form.digits, "infinity", cldr_position(look.symbols, 7)) }
+    else {
+        vm.spend_steps(raw.len() + fmt.minimum + fmt.integer, line)?
+        let (integer, fraction, empty, scale, magnitude) = fmt.scaled_number(raw, negative, line)?
+        zero = empty
+        form.digits = fmt.digit_pieces(look, base, integer, fraction)
+        if fmt.notation is "scientific" | "engineering" {
+            piece(mut form.exponent, "exponentSeparator", cldr_position(look.symbols, 6))
+            if scale < 0 { piece(mut form.exponent, "exponentMinusSign", cldr_position(look.symbols, 4)) }
+            piece(mut form.exponent, "exponentInteger", cldr_digits("${scale.abs()}", fmt.system))
+        } else if fmt.notation == "compact" && !zero && magnitude >= 3 {
+            let rows = look.compact.split("\t")
+            let row = rows[std.num.min((magnitude - 3).to_u64(), rows.len() - 1)]
+            let whole = plural_integer(integer, fraction)
+            let pattern = if whole == "1" { plural_form(row, "1") } else { row[0..row.find("~") ?? row.len()].clone() }
+            if whole != "1" || pattern == row.split("~")[0] { pattern = plural_form(row, plural_select(look.cardinal, integer, fraction, 0)) }
+            if pattern != "0" { source = pattern.clone(); literal = "compact" }
+            // A word such as "mille" can stand for the number itself.
+            if !pattern.contains("0") { form.digits = [] }
+        }
+        if !look.long.is_empty() {
+            // Units agree with the number before its compact form shortens it.
+            if fmt.notation == "compact" {
+                let plain = fmt.clone()
+                plain.notation = "standard"
+                let result = plain.scaled_number(raw, negative, line)?
+                integer = result.0; fraction = result.1; scale = 0
+            }
+            form.category = plural_scaled(look.cardinal, integer, fraction, scale)
+        }
+    }
+    let minus = negative && fmt.sign != "never" && !(zero && (fmt.sign is "exceptZero" | "negative"))
+    let plus = !negative && (fmt.sign == "always" || (fmt.sign == "exceptZero" && !zero))
+    let pattern = if literal == "compact" { number_pattern(source) } else { base }
+    plus = plus && !has_sign(pattern.prefix, '+') && !has_sign(pattern.suffix, '+')
+    let own = pattern.signed && (minus || ((has_sign(pattern.minus_prefix, '-') || has_sign(pattern.minus_suffix, '-')) && (plus || near)))
+    let signs = "${if near { "~" } else { "" }}${if plus { "+" } else if minus || !near { "-" } else { "" }}"
+    let prefix = if own { pattern.minus_prefix.clone() } else if minus || plus || near { "-${pattern.prefix}" } else { pattern.prefix.clone() }
+    form.before = fmt.affix(look, prefix, signs, literal)
+    form.after = fmt.affix(look, if own { pattern.minus_suffix } else { pattern.suffix }, signs, literal)
+    form
+}
+
+// Symbols that separate themselves from the digits need no space.
+priv fn detached(c: u64) -> bool {
+    trimmable(c) || (c is 0x24 | 0x2b | 0x3c | 0x3d | 0x3e | 0x5e | 0x60 | 0x7c | 0x7e | 0x58f | 0x60b | 0x9f2 | 0x9f3 | 0xaf1 | 0xbf9 | 0xe3f | 0x17db | 0xfdfc | 0xfe69 | 0xff04 | 0xffe0 | 0xffe1 | 0xffe5 | 0xffe6) ||
+        (c >= 0xa0 && c <= 0xa9 && c != 0xa1 && c != 0xa7) || (c >= 0x20a0 && c <= 0x20cf)
+}
+
+fn first_char(text: str) -> u64 {
+    for c in text.chars() { return c.to_u64() }
+    0
+}
+
+fn last_char(text: str) -> u64 {
+    let last = 0u64
+    for c in text.chars() { last = c.to_u64() }
+    last
+}
+
+fn append_pieces(mut out: Vec<NumberPiece>, items: Vec<NumberPiece>) { for item in items { piece(mut out, item.kind, item.text) } }
+
+// Attach sign, currency and percent. A lettered currency keeps a distance.
+fn NumberForm.wrap(form: NumberForm, content: Vec<NumberPiece>) -> Vec<NumberPiece> {
+    let out: Vec<NumberPiece> = []
+    append_pieces(mut out, form.before)
+    if !form.before.is_empty() && !content.is_empty() {
+        let last = form.before[form.before.len() - 1]
+        let digit = first_char(content[0].text)
+        if last.kind == "currency" && !detached(last_char(last.text)) && content[0].kind == "integer" && digit != 0x3007 && !han_digit(digit) { piece(mut out, "literal", "\u{a0}") }
+    }
+    append_pieces(mut out, content)
+    if !form.after.is_empty() && !content.is_empty() {
+        let last = content[content.len() - 1]
+        let digit = last_char(last.text)
+        if form.after[0].kind == "currency" && !detached(first_char(form.after[0].text)) &&
+            (last.kind is "integer" | "fraction" | "exponentInteger") && !han_digit(digit) { piece(mut out, "literal", "\u{a0}") }
+    }
+    append_pieces(mut out, form.after)
+    out
+}
+
+priv fn han_digit(c: u64) -> bool { c == 0x3007 || (c >= 0x4e00 && c < 0xa000) }
+
+// The unit or currency name that belongs to a plural category.
+fn IntlNumber.surround(fmt: IntlNumber, category: str, content: Vec<NumberPiece>) -> Vec<NumberPiece> {
+    let look = fmt.look
+    if look.long.is_empty() { return content.clone() }
+    let pattern = plural_form(look.long, category)
+    if !look.per.is_empty() { pattern = fill_pattern(look.per, [pattern]) }
+    let kind = "unit"
+    if !look.names.is_empty() { pattern = fill_pattern(pattern, ["{0}", plural_form(look.names, category)]); kind = "currency" }
+    let out: Vec<NumberPiece> = []
+    // Some languages say "a day" without the number.
+    let at = pattern.find("{0}") ?? { piece(mut out, kind, pattern); return out }
+    piece(mut out, kind, pattern[0..at].clone())
+    append_pieces(mut out, content)
+    piece(mut out, kind, pattern[at + 3..].clone())
+    out
+}
+
+priv fn trimmable(c: u64) -> bool {
+    (c is 9 | 0x20 | 0xa0 | 0x1680 | 0x202f | 0x205f | 0x3000 | 0x61c | 0x200e | 0x200f) || (c >= 0x2000 && c <= 0x200a) ||
+        (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+// ICU leaves spaces and direction marks out of the fields.
+fn trim_pieces(items: Vec<NumberPiece>) -> Vec<NumberPiece> {
+    let out: Vec<NumberPiece> = []
+    for item in items {
+        if item.kind is "literal" | "group" { piece(mut out, item.kind, item.text); continue }
+        let at = 0u64
+        let start = item.text.len()
+        let end = 0u64
+        while at < item.text.len() {
+            let step = std.text.decode_char(item.text, at)
+            if !trimmable(first_char(item.text[at..at + step.len])) { start = std.num.min(start, at); end = at + step.len }
+            at += step.len
+        }
+        if end == 0 { piece(mut out, "literal", item.text); continue }
+        piece(mut out, "literal", item.text[0..start].clone())
+        piece(mut out, item.kind, item.text[start..end].clone())
+        piece(mut out, "literal", item.text[end..].clone())
+    }
+    out
+}
+
+// Emit the same sequence to either a string or the JS parts array. The
+// spans of a range tell to which endpoint a part belongs.
+struct NumberOutput { split: bool, spans: Vec<(u64, u64)> = [], ranged: bool = false, unit: str = "" }
+
+fn Machine.number_output(mut vm: Machine, out: NumberOutput, pieces: Vec<NumberPiece>, line: u64) -> Value fails { Issue } {
+    let text = ""
+    for item in pieces { text.push(item.text) }
     vm.spend_steps(text.len() + 1, line)?
     vm.charge(text.len(), line)?
-    if !out.split { out.text.push(text); return }
-    let item = Record {}
-    item.append_field("type", string(kind))
-    item.append_field("value", string(text))
-    if !out.source.is_empty() { item.append_field("source", string(out.source)) }
-    if !out.unit.is_empty() && kind != "literal" { item.append_field("unit", string(out.unit)) }
-    out.parts.items.push(vm.record(Kind.Object, move item, line)?)
+    if !out.split { return string(text) }
+    let list = Record {}
+    let at = 0u64
+    for item in trim_pieces(pieces) {
+        let end = at + item.text.len()
+        let part = Record {}
+        part.append_field("type", string(item.kind))
+        part.append_field("value", string(item.text))
+        if out.ranged {
+            let source = "shared"
+            for i in 0..out.spans.len() {
+                if at >= out.spans[i].0 && end <= out.spans[i].1 { source = if i == 0 { "startRange" } else { "endRange" } }
+            }
+            part.append_field("source", string(source))
+        }
+        if !out.unit.is_empty() && item.kind != "literal" { part.append_field("unit", string(out.unit)) }
+        list.items.push(vm.record(Kind.Object, move part, line)?)
+        at = end
+    }
+    vm.record(Kind.Array, move list, line)?
 }
 
 // Keep decimal strings and BigInts exact through rounding in both Intl APIs.
@@ -33,165 +386,15 @@ fn Machine.intl_numeric_input(mut vm: Machine, value: Value, line: u64) -> (f64,
     (x, negative, raw)
 }
 
-fn Machine.format_number(mut vm: Machine, fmt: IntlNumber, value: Value, parts: bool, line: u64) -> Value fails { Issue } {
-    let (x, negative, raw) = vm.intl_numeric_input(value, line)?
-    let integer = ""
-    let fraction = ""
-    let zero = x.is_nan()
-    let one = false
-    let scale = 0i64
-    if x.is_finite() {
-        vm.spend_steps(raw.len() + fmt.minimum + fmt.integer, line)?
-        let result = fmt.scaled_number(raw, negative, line)?
-        integer = result.0
-        fraction = result.1
-        zero = result.2
-        one = result.3
-        scale = result.4
-    }
-    let out = NumberOutput { split: parts }
-    let lang = fmt.locale.split("-")[0]
-    let suffix = (lang is "de" | "fr" | "ru" | "pl" | "es" | "it" | "ar" | "bn") || fmt.locale.starts_with("pt-PT") || fmt.system == "arab"
-    let money = fmt.style == "currency"
-    let named = money && fmt.display == "name"
-    let currency = if money { fmt.currency_label(one) } else { "" }
-    let minus = negative && fmt.sign != "never" && !(zero && (fmt.sign is "exceptZero" | "negative"))
-    let accounting = minus && money && !(lang is "de" | "es" | "it" | "hi") && !named && fmt.currency_sign == "accounting"
-    let plus = !negative && (fmt.sign == "always" || (fmt.sign == "exceptZero" && !zero))
-    let (prefix, space, label) = if fmt.style == "unit" { fmt.measure(integer, fraction, one, line)? } else { ("", "", "") }
-    if !prefix.is_empty() {
-        out.add("unit", prefix, mut vm, line)?
-        out.add("literal", " ", mut vm, line)?
-    }
-    let bidi_money = money && !named && lang == "ar" && !accounting
-    if bidi_money && fmt.system == "latn" {
-        out.add("literal", if minus || plus { "\u{200f}\u{200e}" } else { "\u{200f}" }, mut vm, line)?
-    }
-    if accounting { out.add("literal", "(", mut vm, line)? }
-    else if minus || plus {
-        if fmt.system == "arab" && !fmt.locale.starts_with("zh-TW") { out.add("literal", "\u{61c}", mut vm, line)? }
-        if fmt.system == "arabext" || (lang == "ar" && fmt.system != "arab" && !bidi_money) { out.add("literal", "\u{200e}", mut vm, line)? }
-        if minus { out.add("minusSign", "-", mut vm, line)? }
-        else { out.add("plusSign", "+", mut vm, line)? }
-        if fmt.system == "arabext" { out.add("literal", "\u{200e}", mut vm, line)? }
-    }
-    if bidi_money && fmt.system == "arab" { out.add("literal", "\u{200f}", mut vm, line)? }
-    if money && !suffix && !named {
-        out.add("currency", currency, mut vm, line)?
-        if x.is_finite() && ((currency.is_ascii() && !currency.ends_with("$$")) || currency == "zł") {
-            out.add("literal", "\u{a0}", mut vm, line)?
-        }
-    }
-    if x.is_nan() {
-        let nan = if fmt.locale.starts_with("zh-TW") { "非數值" } else if lang == "ar" { "ليس رقمًا" } else if lang == "ru" { "не число" } else { "NaN" }
-        out.add("nan", nan, mut vm, line)?
-    }
-    else if x.is_infinite() { out.add("infinity", "∞", mut vm, line)? }
-    else {
-        let min_two = fmt.grouping == "min2" || (((lang is "es" | "pl" | "it") || fmt.locale.starts_with("pt-PT")) && fmt.grouping == "auto")
-        let grouped = !fmt.grouping.is_empty() && (!min_two || integer.len() >= 5)
-        out.decimal(integer, fraction, fmt, grouped, mut vm, line)?
-        out.notation(fmt, scale, one, mut vm, line)?
-    }
-    if money && (suffix || named) {
-        out.add("literal", if named { " " } else { "\u{a0}" }, mut vm, line)?
-        out.add("currency", currency, mut vm, line)?
-    }
-    if fmt.style == "percent" {
-        let arabic = fmt.system is "arab" | "arabext"
-        if !arabic && (lang is "de" | "fr" | "es" | "ru") { out.add("literal", "\u{a0}", mut vm, line)? }
-        if !arabic && lang == "ar" { out.add("literal", "\u{200e}", mut vm, line)? }
-        out.add("percentSign", if arabic { "٪" } else { "%" }, mut vm, line)?
-        if fmt.system == "arab" { out.add("literal", "\u{61c}", mut vm, line)? }
-        else if !arabic && lang == "ar" { out.add("literal", "\u{200e}", mut vm, line)? }
-    }
-    if fmt.style == "unit" {
-        if !space.is_empty() { out.add("literal", space, mut vm, line)? }
-        out.add("unit", label, mut vm, line)?
-    }
-    if accounting { out.add("literal", ")", mut vm, line)? }
-    if parts { return vm.record(Kind.Array, move out.parts, line)? }
-    Value { kind: Kind.String, text: out.text }
+fn Machine.number_pieces(mut vm: Machine, fmt: IntlNumber, value: (f64, bool, str), near: bool, line: u64) -> Vec<NumberPiece> fails { Issue } {
+    let form = vm.number_form(fmt, value, near, line)?
+    let content = form.digits.clone()
+    append_pieces(mut content, form.exponent)
+    fmt.surround(form.category, form.wrap(content))
 }
 
-priv fn decimal_digits(raw: str, system: str) -> str {
-    if system == "latn" { return raw.clone() }
-    let zero = duration_zero(system)
-    let out = ""
-    for i in 0..raw.len() {
-        let digit = raw.byte(i) - '0'
-        if system == "hanidec" {
-            let symbols = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
-            out.push(symbols[digit.to_u64()])
-        } else { out.push_char(std.text.Char(zero + digit.to_u32())) }
-    }
-    out
-}
-
-fn NumberOutput.decimal(mut out: NumberOutput, integer: str, fraction: str, fmt: IntlNumber, grouped: bool, mut vm: Machine, line: u64) fails { Issue } {
-    let lang = fmt.locale.split("-")[0]
-    let system = fmt.system
-    let arabic = system is "arab" | "arabext"
-    let group = if arabic { "٬" } else if fmt.locale.starts_with("pt-PT") { "\u{a0}" } else { match lang { "pl" | "ru" => "\u{a0}", "fr" => "\u{202f}", "de" | "es" | "it" | "pt" => ".", _ => "," } }
-    let decimal = if arabic { "٫" } else if lang is "de" | "fr" | "es" | "pl" | "ru" | "it" | "pt" { "," } else { "." }
-    let at = 0u64
-    let indian = lang == "hi" || (lang == "bn" && fmt.style != "percent") ||
-        (fmt.locale.starts_with("en-IN") && !(fmt.style == "currency" && fmt.currency_sign == "accounting"))
-    let width = if indian { 2u64 } else { 3u64 }
-    let end = if !grouped || integer.len() <= 3 { integer.len() } else { (integer.len() - 4) % width + 1 }
-    while at < integer.len() {
-        if at > 0 { out.add("group", group, mut vm, line)? }
-        out.add("integer", decimal_digits(integer[at..end].clone(), system), mut vm, line)?
-        at = end
-        end += if integer.len() - at == 3 { 3u64 } else { width }
-    }
-    if !fraction.is_empty() {
-        out.add("decimal", decimal, mut vm, line)?
-        out.add("fraction", decimal_digits(fraction, system), mut vm, line)?
-    }
-}
-
-priv fn NumberOutput.notation(mut out: NumberOutput, fmt: IntlNumber, scale: i64, one: bool, mut vm: Machine, line: u64) fails { Issue } {
-    if fmt.notation is "scientific" | "engineering" {
-        out.add("exponentSeparator", "E", mut vm, line)?
-        if scale < 0 { out.add("exponentMinusSign", "-", mut vm, line)? }
-        let magnitude = if scale < 0 { -scale } else { scale }
-        out.add("exponentInteger", decimal_digits("$magnitude", fmt.system), mut vm, line)?
-    } else if scale > 0 {
-        let lang = fmt.locale.split("-")[0]
-        let long = fmt.compact == "long" && fmt.style != "currency"
-        let space = ""
-        let label = ""
-        if fmt.locale.starts_with("en-IN") && !long {
-            label = match scale { 3 => "K", 5 => "L", 7 => "Cr", 10 => "KCr", _ => "LCr" }
-        } else if lang is "ja" | "ko" | "zh" {
-            let units = if lang == "ko" { ["천", "만", "억", "조", "경"] }
-                else if fmt.locale.starts_with("zh-TW") { ["", "萬", "億", "兆", "京"] }
-                else if lang == "zh" { ["", "万", "亿", "万亿", "亿亿"] }
-                else { ["", "万", "億", "兆", "京"] }
-            label = units[scale.to_u64() / 4].clone()
-        } else {
-            let units = ["", "K", "M", "B", "T"]
-            if lang == "fr" {
-                space = "\u{a0}"
-                units = ["", "k", "M", "Md", "Bn"]
-                if long {
-                    space = " "
-                    units = if one { ["", "mille", "million", "milliard", "billion"] }
-                        else { ["", "mille", "millions", "milliards", "billions"] }
-                }
-            } else if lang == "de" {
-                space = "\u{a0}"
-                units = ["", "", "Mio.", "Mrd.", "Bio."]
-                if long {
-                    space = " "
-                    units = if one { ["", "Tausend", "Million", "Milliarde", "Billion"] }
-                        else { ["", "Tausend", "Millionen", "Milliarden", "Billionen"] }
-                }
-            } else if long { space = " "; units = ["", "thousand", "million", "billion", "trillion"] }
-            label = units[scale.to_u64() / 3].clone()
-        }
-        if !space.is_empty() { out.add("literal", space, mut vm, line)? }
-        out.add("compact", label, mut vm, line)?
-    }
+fn Machine.format_number(mut vm: Machine, fmt: IntlNumber, value: Value, split: bool, line: u64) -> Value fails { Issue } {
+    let input = vm.intl_numeric_input(value, line)?
+    let pieces = vm.number_pieces(fmt, input, false, line)?
+    vm.number_output(NumberOutput { split }, pieces, line)?
 }

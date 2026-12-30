@@ -192,11 +192,11 @@ class TypedFactories(unittest.TestCase):
             ("Uint32Array.from({length:Infinity})", "allocation limit"),
             ("Float32Array.from({length:4194304},()=>1)", "allocation limit"),
             ("Uint32Array.from({length:2000001})", "execution limit"),
-            ("function m(){return Float32Array.from([1],m)} m()", "recursion limit"),
-            ("const v={valueOf(){return Uint32Array.of(v)}}; Uint32Array.of(v)", "recursion limit"),
-            ("const a={[Symbol.iterator]:()=>Uint32Array.from(a)};Uint32Array.from(a)", "recursion limit"),
+            ("function m(){return Float32Array.from([1],m)} m()", "Maximum call stack size exceeded"),
+            ("const v={valueOf(){return Uint32Array.of(v)}}; Uint32Array.of(v)", "Maximum call stack size exceeded"),
+            ("const a={[Symbol.iterator]:()=>Uint32Array.from(a)};Uint32Array.from(a)", "Maximum call stack size exceeded"),
         ):
-            self.entry.write_text("try { " + code + "; } catch(e) {}")
+            self.entry.write_text("try { " + code + "; } catch(e) { if (e instanceof RangeError) throw e; }")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(message, self.cli(tool, status=1).stderr)

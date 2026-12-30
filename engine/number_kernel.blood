@@ -1,0 +1,832 @@
+namespace bloodjs
+
+// Functions that only compute with numbers have no effect that a script can
+// observe before they return. After a few calls such a function is translated
+// into register code, with the numeric functions it calls inlined. Anything
+// else declines at translation, or abandons the run before it has touched the
+// VM. The interpreter then evaluates the whole call from the start, so
+// errors, conversions and limits keep their usual place.
+
+@derive(Copy, std.Eq)
+priv enum KernelOp {
+    Abort, Return, Copy, Add, Sub, Mul, Div, Rem, Neg, BitNot, Trunc32,
+    BitAnd, BitOr, BitXor, Shl, Shr, UShr,
+    Floor, Ceil, Trunc, Abs, Sqrt, Min, Max, IsFinite, IsInteger, IsSafe, IsNaN,
+    Load, Length, Defined, Jump, JumpTrue, JumpFalse, JumpIf, JumpUnless,
+}
+
+// Jumps keep their target in out. Comparing jumps also use relation.
+@derive(Copy)
+priv struct KernelStep { op: KernelOp, out: u64 = 0, a: u64 = 0, b: u64 = 0, relation: Comparison = Comparison.Same }
+
+@derive(Copy, std.Eq)
+priv enum KernelKind { Number, Boolean, Fields }
+
+// A value known at translation. Fields lists one register per property.
+priv struct KernelTerm { kind: KernelKind, reg: u64 = 0, names: Vec<str> = [], fields: Vec<KernelTerm> = [], fresh: bool = false }
+
+// An outer binding that the code depends on, checked again on every entry.
+// Zero as the base stands for the scope of the compiled function itself.
+priv struct KernelGuard {
+    base: u64, name: str, kind: Kind, hops: u64, offset: u64,
+    node: u64 = 0, text: str = "", reg: u64 = 0,
+    // The scope of a function or the record of an array, as of this entry.
+    index: u64 = 0,
+}
+
+struct Kernel {
+    steps: Vec<KernelStep> = [],
+    regs: Vec<f64> = [],
+    guards: Vec<KernelGuard> = [],
+    params: u64 = 0,
+    result: KernelTerm = KernelTerm { kind: KernelKind.Number },
+    builtins: bool = false,
+    runs: u64 = 0,
+    misses: u64 = 0,
+}
+
+// A function's cell in vm.addresses counts its calls, then holds its kernel.
+const KERNEL_CALLS: u32 = 32
+const KERNEL_NEVER: u32 = std.u32.MAX
+// A translated operation takes about a nanosecond, a step of the interpreter
+// around ten. Eight for one keeps an endless loop within the same time limit.
+priv const KERNEL_RATE: u64 = 8
+
+priv struct KernelName { name: str, term: KernelTerm, defined: u64 = std.u64.MAX, writable: bool = false, pending: bool = false }
+priv struct KernelLoop { breaks: Vec<u64> = [], continues: Vec<u64> = [] }
+
+priv struct KernelBuilder {
+    code: Kernel,
+    names: Vec<KernelName> = [],
+    // Names below this belong to a caller and are invisible to the callee.
+    base: u64 = 0,
+    // The guard, plus one, whose function is being translated.
+    owner: u64 = 0,
+    scope: u64,
+    loops: Vec<KernelLoop> = [],
+    loop_base: u64 = 0,
+    returns: Vec<u64> = [],
+    result: Option<KernelTerm> = .None,
+    active: Vec<u64> = [],
+    // The latest position that some jump leads to.
+    label: u64 = 0,
+    nodes: u64 = 0,
+}
+
+priv fn KernelBuilder.register(mut b: KernelBuilder, value: f64 = 0.0) -> u64 fails { std.NotFound } {
+    if b.code.regs.len() == 1024 { fail std.NotFound {} }
+    b.code.regs.push(value)
+    b.code.regs.len() - 1
+}
+
+priv fn KernelBuilder.emit(mut b: KernelBuilder, step: KernelStep) -> u64 fails { std.NotFound } {
+    if b.code.steps.len() == 2048 { fail std.NotFound {} }
+    b.code.steps.push(step)
+    b.code.steps.len() - 1
+}
+
+priv fn KernelBuilder.compute(mut b: KernelBuilder, op: KernelOp, x: u64, y: u64, kind: KernelKind = .Number) -> KernelTerm fails { std.NotFound } {
+    let out = b.register()?
+    let _ = b.emit(KernelStep { op, out, a: x, b: y })?
+    KernelTerm { kind, reg: out, fresh: true }
+}
+
+priv fn KernelBuilder.land(mut b: KernelBuilder, jumps: Vec<u64>) {
+    if jumps.is_empty() { return }
+    b.label = b.code.steps.len()
+    for i in jumps { b.code.steps[i].out = b.label }
+}
+
+priv fn KernelBuilder.jump_to(mut b: KernelBuilder, jumps: Vec<u64>, target: u64) {
+    for i in jumps { b.code.steps[i].out = target }
+}
+
+// Move a value into a register. A temporary's only writer is retargeted.
+priv fn KernelBuilder.move_to(mut b: KernelBuilder, out: u64, from: KernelTerm) fails { std.NotFound } {
+    let last = b.code.steps.len()
+    if from.fresh && last > 0 && b.label < last && b.code.steps[last - 1].out == from.reg && b.code.steps[last - 1].op.computes() {
+        b.code.steps[last - 1].out = out
+        return
+    }
+    if out != from.reg { let _ = b.emit(KernelStep { op: .Copy, out, a: from.reg, b: from.reg })? }
+}
+
+priv fn KernelOp.computes(op: KernelOp) -> bool {
+    !(op is .Abort | .Return | .Defined | .Jump | .JumpTrue | .JumpFalse | .JumpIf | .JumpUnless)
+}
+
+// Give a term registers of its own.
+priv fn KernelBuilder.own(mut b: KernelBuilder, term: KernelTerm) -> KernelTerm fails { std.NotFound } {
+    let out = KernelTerm { kind: term.kind, names: term.names.clone() }
+    if term.kind == KernelKind.Fields {
+        for field in term.fields { out.fields.push(KernelTerm { kind: field.kind, reg: b.register()? }) }
+    } else { out.reg = b.register()? }
+    b.store(out, term)?
+    out
+}
+
+priv fn KernelBuilder.store(mut b: KernelBuilder, out: KernelTerm, from: KernelTerm) fails { std.NotFound } {
+    if out.kind != from.kind || out.names != from.names { fail std.NotFound {} }
+    if out.kind != KernelKind.Fields { b.move_to(out.reg, from)?; return }
+    for i in 0..out.fields.len() {
+        if out.fields[i].kind != from.fields[i].kind { fail std.NotFound {} }
+        b.move_to(out.fields[i].reg, KernelTerm { kind: from.fields[i].kind, reg: from.fields[i].reg })?
+    }
+}
+
+priv fn KernelBuilder.find(b: KernelBuilder, name: str) -> Option<u64> {
+    let i = b.names.len()
+    while i > b.base {
+        i -= 1
+        if b.names[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// Locate a guarded name without consulting any per-node cache.
+priv fn Machine.guard_slot(vm: Machine, scope: u64, name: str) -> Option<(u64, u64, u64)> {
+    let at = scope
+    let hops = 0u64
+    while at != std.u64.MAX {
+        let i = vm.local_slot(at, name)
+        if i != std.u64.MAX {
+            if !vm.scopes[at].contiguous { return .None }
+            return .Some((i, hops, i - vm.scopes[at].first))
+        }
+        at = vm.scopes[at].parent
+        hops += 1
+    }
+    .None
+}
+
+priv fn KernelBuilder.outer(mut b: KernelBuilder, vm: Machine, name: str) -> u64 fails { std.NotFound } {
+    for i in 0..b.code.guards.len() {
+        if b.code.guards[i].base == b.owner && b.code.guards[i].name == name { return i }
+    }
+    let .Some(at) = vm.guard_slot(b.scope, name) else { fail std.NotFound {} }
+    let value = settled(vm.locals, vm.locals[at.0].slot.value)
+    let global = at.0 == vm.local_slot(0, name)
+    let guard = KernelGuard { base: b.owner, name: name.clone(), kind: value.kind, hops: at.1, offset: at.2, node: value.index }
+    match value.kind {
+        .Builtin if global && (value.text is "Math" | "Number" | "Date") => { guard.text = value.text.clone(); b.code.builtins = true },
+        .Function | .Array if !global => {},
+        .Number if !global => guard.reg = b.register()?,
+        _ => fail std.NotFound {},
+    }
+    b.code.guards.push(guard)
+    b.code.guards.len() - 1
+}
+
+// Whether the function assigns to a name. Aliasing an argument is only
+// possible while neither side can change it.
+priv fn assigns_name(nodes: Vec<Node>, id: u64, name: str, mut left: u64) -> bool {
+    if left == 0 { return true }
+    left -= 1
+    let n = nodes[id]
+    if (n.form is .Assign | .Update | .PrefixUpdate | .PostfixUpdate | .Var) &&
+        (n.text == name || (!n.children.is_empty() && nodes[n.children[0]].text == name)) { return true }
+    for child in n.children { if assigns_name(nodes, child, name, mut left) { return true } }
+    false
+}
+
+// A function of the running program without a bound receiver or with block.
+priv fn Machine.kernel_function(vm: Machine, f: Value) -> bool {
+    (f.text.is_empty() || f.text.starts_with("name:")) && vm.scopes[f.scope].prog == vm.dyn_active && vm.scopes[f.scope].with_scope == std.u64.MAX
+}
+
+priv fn kernel_shape(f: Node) -> bool {
+    (f.op is "fn" | "function" | "arrow") && f.simple_params && !f.asynchronous() && !f.uses_arguments && !f.uses_new_target && !f.uses_super
+}
+
+priv fn KernelBuilder.inline_call(mut b: KernelBuilder, vm: Machine, p: Program, n: Node) -> KernelTerm fails { std.NotFound } {
+    let callee = p.nodes[n.children[0]]
+    if n.op != "call" || n.optional || callee.form != Form.Name || b.find(callee.text).is_some() { fail std.NotFound {} }
+    let at = b.outer(vm, callee.text)?
+    if b.code.guards[at].kind != Kind.Function { fail std.NotFound {} }
+    let i = vm.guard_slot(b.scope, callee.text) ?? fail std.NotFound {}
+    let target = settled(vm.locals, vm.locals[i.0].slot.value)
+    if !vm.kernel_function(target) { fail std.NotFound {} }
+    let f = p.nodes[target.index]
+    let count = f.children.len() - 1
+    if !kernel_shape(f) || n.children.len() != count + 1 || b.active.len() == 16 || b.active.contains(target.index) { fail std.NotFound {} }
+    let args: Vec<KernelName> = []
+    for i in 0..count {
+        let param = p.nodes[f.children[i]]
+        let term = b.value(vm, p, n.children[i + 1])?
+        let left = 400u64
+        let changed = assigns_name(p.nodes, target.index, param.text, mut left)
+        if changed { term = b.own(term)? }
+        args.push(KernelName { name: param.text.clone(), term, writable: true })
+    }
+    // Translate the body with the callee's own names, scope and exits.
+    let names = b.names.len()
+    let base = std.mem.replace(mut b.base, names)
+    let owner = std.mem.replace(mut b.owner, at + 1)
+    let scope = std.mem.replace(mut b.scope, target.scope)
+    let loop_base = std.mem.replace(mut b.loop_base, b.loops.len())
+    let returns = std.mem.replace(mut b.returns, [])
+    let result = std.mem.replace(mut b.result, .None)
+    b.active.push(target.index)
+    b.names.append_move(move args)
+    b.body(vm, p, f.children[count])?
+    let _ = b.active.pop()?
+    let done = b.returns.clone()
+    b.land(done)
+    b.names.truncate(names)
+    b.base = base
+    b.owner = owner
+    b.scope = scope
+    b.loop_base = loop_base
+    b.returns = returns
+    std.mem.replace(mut b.result, result) ?? fail std.NotFound {}
+}
+
+// A function body. A trailing return needs neither a copy nor a jump.
+priv fn KernelBuilder.body(mut b: KernelBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let body = p.nodes[id]
+    if !(body.form is .Block | .PlainBlock) { fail std.NotFound {} }
+    for child in body.children {
+        let n = p.nodes[child]
+        if n.form != Form.Var || b.find(n.text).is_some() { continue }
+        let defined = b.register()?
+        let reg = b.register()?
+        let _ = b.emit(KernelStep { op: .Copy, out: defined, a: 0 })?
+        b.names.push(KernelName { name: n.text.clone(), term: KernelTerm { kind: .Number, reg }, defined, writable: true })
+    }
+    b.lexical(p, body.children)
+    for i in 0..body.children.len() {
+        let n = p.nodes[body.children[i]]
+        if n.form == Form.Return && i + 1 == body.children.len() && b.result.is_none() && !n.children.is_empty() {
+            let term = b.value(vm, p, n.children[0])?
+            term.fresh = false
+            b.result = .Some(term)
+            return
+        }
+        b.statement(vm, p, body.children[i])?
+    }
+    // Falling off the end returns undefined.
+    let _ = b.emit(KernelStep { op: .Abort })?
+}
+
+// Lexical names hide outer ones from the start of their block.
+priv fn KernelBuilder.lexical(mut b: KernelBuilder, p: Program, ids: Vec<u64>) {
+    for child in ids {
+        if p.nodes[child].form is .Let | .Const | .Unpack {
+            for name in move declared_names(p.nodes, child) {
+                b.names.push(KernelName { name, term: KernelTerm { kind: .Number }, pending: true })
+            }
+        }
+    }
+}
+
+priv fn KernelBuilder.declare(mut b: KernelBuilder, name: str, term: KernelTerm, writable: bool, defined: u64 = std.u64.MAX) {
+    let entry = KernelName { name: name.clone(), term: term.clone(), defined, writable }
+    if b.find(name) is .Some(i) && b.names[i].pending { b.names[i] = entry } else { b.names.push(entry) }
+}
+
+priv fn KernelBuilder.assign(mut b: KernelBuilder, vm: Machine, p: Program, place: Node, op: str, rhs: u64) fails { std.NotFound } {
+    if place.form != Form.Name { fail std.NotFound {} }
+    let at = b.find(place.text) ?? fail std.NotFound {}
+    if b.names[at].pending || !b.names[at].writable { fail std.NotFound {} }
+    let term = b.value(vm, p, rhs)?
+    let own = b.names[at].term.clone()
+    if own.kind == KernelKind.Fields { fail std.NotFound {} }
+    if op != "=" {
+        if own.kind != KernelKind.Number || term.kind != KernelKind.Number { fail std.NotFound {} }
+        b.defined(at)?
+        term = b.compute(binary_op(op[0..op.len() - 1])?, own.reg, term.reg)?
+    }
+    b.store(own, term)?
+    if b.names[at].defined != std.u64.MAX { let _ = b.emit(KernelStep { op: .Copy, out: b.names[at].defined, a: 1 })? }
+}
+
+priv fn KernelBuilder.defined(mut b: KernelBuilder, at: u64) fails { std.NotFound } {
+    if b.names[at].defined != std.u64.MAX { let _ = b.emit(KernelStep { op: .Defined, a: b.names[at].defined })? }
+}
+
+priv fn KernelBuilder.effect(mut b: KernelBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    match n.form {
+        .Assign => b.assign(vm, p, p.nodes[n.children[0]], n.text, n.children[1])?,
+        .Update | .PrefixUpdate | .PostfixUpdate => {
+            let place = p.nodes[n.children[0]]
+            if place.form != Form.Name { fail std.NotFound {} }
+            let at = b.find(place.text) ?? fail std.NotFound {}
+            if b.names[at].pending || !b.names[at].writable || b.names[at].term.kind != KernelKind.Number { fail std.NotFound {} }
+            b.defined(at)?
+            let reg = b.names[at].term.reg
+            let _ = b.emit(KernelStep { op: if n.text == "++" { .Add } else { .Sub }, out: reg, a: reg, b: 1 })?
+        },
+        _ => { let _ = b.value(vm, p, id)? },
+    }
+}
+
+priv fn KernelBuilder.block(mut b: KernelBuilder, vm: Machine, p: Program, body: Node) fails { std.NotFound } {
+    let names = b.names.len()
+    b.lexical(p, body.children)
+    for child in body.children { b.statement(vm, p, child)? }
+    b.names.truncate(names)
+}
+
+priv fn KernelBuilder.statement(mut b: KernelBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    b.visit(n)?
+    match n.form {
+        .Noop if n.op == "noop" => {},
+        .Block | .PlainBlock => b.block(vm, p, n)?,
+        .ForList => { for child in n.children { b.statement(vm, p, child)? } },
+        .Stmt => b.effect(vm, p, n.children[0])?,
+        .Update => b.effect(vm, p, id)?,
+        .Let | .Const => {
+            if n.resource != ResourceMode.None { fail std.NotFound {} }
+            if n.children.is_empty() {
+                let defined = b.register()?
+                let reg = b.register()?
+                let _ = b.emit(KernelStep { op: .Copy, out: defined, a: 0 })?
+                b.declare(n.text, KernelTerm { kind: .Number, reg }, true, defined)
+            } else {
+                let term = b.value(vm, p, n.children[0])?
+                if !term.fresh || n.form == Form.Let { term = b.own(term)? }
+                term.fresh = false
+                b.declare(n.text, term, n.form == Form.Let)
+            }
+        },
+        .Var => {
+            let at = b.find(n.text) ?? fail std.NotFound {}
+            if n.children.is_empty() { return }
+            let term = b.value(vm, p, n.children[0])?
+            let own = b.names[at].term.clone()
+            b.store(own, term)?
+            if b.names[at].defined != std.u64.MAX { let _ = b.emit(KernelStep { op: .Copy, out: b.names[at].defined, a: 1 })? }
+        },
+        .Unpack => {
+            let pattern = p.nodes[n.children[0]]
+            if pattern.form != Form.FlatBinding { fail std.NotFound {} }
+            let term = b.value(vm, p, n.children[1])?
+            if term.kind != KernelKind.Fields { fail std.NotFound {} }
+            for child in pattern.children {
+                let field = term.field(string_key(p.nodes[child].text)) ?? fail std.NotFound {}
+                b.declare(p.nodes[p.nodes[child].children[0]].text, b.own(field)?, n.text == "let")
+            }
+        },
+        .Return => {
+            if n.children.is_empty() { fail std.NotFound {} }
+            let term = b.value(vm, p, n.children[0])?
+            if b.result is .Some(own) { b.store(own, term)? }
+            else { b.result = .Some(b.own(term)?) }
+            b.returns.push(b.emit(KernelStep { op: .Jump })?)
+        },
+        .If => {
+            // The other branch may well do something that has no numeric form.
+            if b.known(vm, p, n.children[0])? is .Some(truth) {
+                if truth { b.statement(vm, p, n.children[1])? }
+                else if n.children.len() == 3 { b.statement(vm, p, n.children[2])? }
+                return
+            }
+            let skip = b.branch(vm, p, n.children[0], false)?
+            b.statement(vm, p, n.children[1])?
+            if n.children.len() == 3 {
+                let end = b.emit(KernelStep { op: .Jump })?
+                b.land(skip)
+                b.statement(vm, p, n.children[2])?
+                b.land([end])
+            } else { b.land(skip) }
+        },
+        .For | .While | .Do => b.cycle(vm, p, n)?,
+        .Break | .Continue => {
+            if n.label != 0 || b.loops.len() == b.loop_base { fail std.NotFound {} }
+            let at = b.emit(KernelStep { op: .Jump })?
+            let top = b.loops.len() - 1
+            if n.form == Form.Break { b.loops[top].breaks.push(at) } else { b.loops[top].continues.push(at) }
+        },
+        // The interpreter creates and throws the error.
+        .Throw => { let _ = b.emit(KernelStep { op: .Abort })? },
+        _ => fail std.NotFound {},
+    }
+}
+
+priv fn KernelBuilder.cycle(mut b: KernelBuilder, vm: Machine, p: Program, n: Node) fails { std.NotFound } {
+    let counted = n.form == Form.For
+    let names = b.names.len()
+    if counted {
+        let header = p.nodes[n.children[0]]
+        b.lexical(p, if header.form == Form.ForList { header.children } else { [n.children[0]] })
+        b.statement(vm, p, n.children[0])?
+    }
+    b.loops.push(KernelLoop {})
+    let guard = n.children[if counted { 1u64 } else { 0u64 }]
+    // Test before the first round and again after each one.
+    let leave = if n.form == Form.Do { [] } else { b.branch(vm, p, guard, false)? }
+    let top = b.code.steps.len()
+    b.label = top
+    b.statement(vm, p, n.children[if counted { 3u64 } else { 1u64 }])?
+    let done = b.loops.pop() ?? fail std.NotFound {}
+    b.land(done.continues)
+    if counted { b.statement(vm, p, n.children[2])? }
+    let again = b.branch(vm, p, guard, true)?
+    b.jump_to(again, top)
+    b.land(leave)
+    b.land(done.breaks)
+    b.names.truncate(names)
+}
+
+priv fn KernelTerm.field(term: KernelTerm, name: str) -> Option<KernelTerm> {
+    for i in 0..term.names.len() { if term.names[i] == name { return .Some(term.fields[i].clone()) } }
+    .None
+}
+
+priv fn comparison_op(op: BinOp) -> Option<Comparison> {
+    match op {
+        .Lt => .Some(.Less), .Le => .Some(.LessEqual), .Gt => .Some(.Greater), .Ge => .Some(.GreaterEqual),
+        .StrictEq | .Eq => .Some(.Same), .StrictNe | .Ne => .Some(.Different), _ => .None,
+    }
+}
+
+priv fn binary_op(op: str) -> KernelOp fails { std.NotFound } {
+    match op {
+        "+" => .Add, "-" => .Sub, "*" => .Mul, "/" => .Div, "%" => .Rem, "&" => .BitAnd, "|" => .BitOr, "^" => .BitXor,
+        "<<" => .Shl, ">>" => .Shr, ">>>" => .UShr, _ => fail std.NotFound {},
+    }
+}
+
+// A check of an argument's type, which is settled before the code runs.
+priv fn KernelBuilder.known(mut b: KernelBuilder, vm: Machine, p: Program, id: u64) -> Option<bool> fails { std.NotFound } {
+    let n = p.nodes[id]
+    if n.form == Form.Unary && n.text == "!" {
+        let truth = b.known(vm, p, n.children[0])? ?? return .None
+        return .Some(!truth)
+    }
+    if n.form != Form.Binary { return .None }
+    let left = p.nodes[n.children[0]]
+    let right = p.nodes[n.children[1]]
+    let checked = if n.binop == BinOp.InstanceOf { left }
+        else if left.form == Form.Unary && left.text == "typeof" && right.form == Form.String { p.nodes[left.children[0]] }
+        else { return .None }
+    let at = if checked.form == Form.Name { b.find(checked.text) ?? return .None } else { return .None }
+    if b.names[at].pending || b.names[at].defined != std.u64.MAX { return .None }
+    if n.binop == BinOp.InstanceOf {
+        // No primitive is an instance of an unmodified builtin class.
+        if b.names[at].term.kind == KernelKind.Fields || right.form != Form.Name || b.find(right.text).is_some() { return .None }
+        let guard = b.outer(vm, right.text)?
+        return if b.code.guards[guard].text == "Date" { .Some(false) } else { .None }
+    }
+    let kind = match b.names[at].term.kind { .Number => "number", .Boolean => "boolean", .Fields => "object" }
+    match n.binop {
+        .StrictEq | .Eq => .Some(kind == right.text), .StrictNe | .Ne => .Some(kind != right.text), _ => .None,
+    }
+}
+
+// Emit a test that jumps when the expression has the wanted truth value and
+// falls through otherwise. The caller fills in the target.
+priv fn KernelBuilder.branch(mut b: KernelBuilder, vm: Machine, p: Program, id: u64, wanted: bool) -> Vec<u64> fails { std.NotFound } {
+    let n = p.nodes[id]
+    b.visit(n)?
+    if b.known(vm, p, id)? is .Some(truth) {
+        return if truth == wanted { [b.emit(KernelStep { op: .Jump })?] } else { [] }
+    }
+    if n.form == Form.Unary && n.text == "!" { return b.branch(vm, p, n.children[0], !wanted)? }
+    if n.form == Form.Binary {
+        if n.binop is .And | .Or {
+            // One operand decides alone for false in && and for true in ||.
+            let decisive = n.binop == BinOp.Or
+            if wanted == decisive {
+                let out = b.branch(vm, p, n.children[0], wanted)?
+                out.append_move(b.branch(vm, p, n.children[1], wanted)?)
+                return out
+            }
+            let skip = b.branch(vm, p, n.children[0], decisive)?
+            let out = b.branch(vm, p, n.children[1], wanted)?
+            b.land(skip)
+            return out
+        }
+        if comparison_op(n.binop) is .Some(relation) {
+            let x = b.value(vm, p, n.children[0])?
+            let y = b.value(vm, p, n.children[1])?
+            if x.kind != y.kind || x.kind == KernelKind.Fields { fail std.NotFound {} }
+            return [b.emit(KernelStep { op: if wanted { .JumpIf } else { .JumpUnless }, a: x.reg, b: y.reg, relation })?]
+        }
+    }
+    let x = b.value(vm, p, id)?
+    if x.kind == KernelKind.Fields { fail std.NotFound {} }
+    [b.emit(KernelStep { op: if wanted { .JumpTrue } else { .JumpFalse }, a: x.reg })?]
+}
+
+priv fn KernelBuilder.visit(mut b: KernelBuilder, n: Node) fails { std.NotFound } {
+    b.nodes += 1
+    if b.nodes > 4096 || n.decorators != 0 { fail std.NotFound {} }
+}
+
+priv fn KernelBuilder.value(mut b: KernelBuilder, vm: Machine, p: Program, id: u64) -> KernelTerm fails { std.NotFound } {
+    let n = p.nodes[id]
+    b.visit(n)?
+    match n.form {
+        .Number => return KernelTerm { kind: .Number, reg: b.register(n.numeric)? },
+        .Bool => return KernelTerm { kind: .Boolean, reg: if n.text == "true" { 1 } else { 0 } },
+        .Name => {
+            if b.find(n.text) is .Some(at) {
+                if b.names[at].pending { fail std.NotFound {} }
+                b.defined(at)?
+                let term = b.names[at].term.clone()
+                term.fresh = false
+                return term
+            }
+            let at = b.outer(vm, n.text)?
+            if b.code.guards[at].kind != Kind.Number { fail std.NotFound {} }
+            return KernelTerm { kind: .Number, reg: b.code.guards[at].reg }
+        },
+        .Unary => return b.unary(vm, p, n)?,
+        .Binary => {
+            if comparison_op(n.binop).is_some() || (n.binop is .And | .Or) { return b.logical(vm, p, n, id)? }
+            let x = b.value(vm, p, n.children[0])?
+            let y = b.value(vm, p, n.children[1])?
+            if x.kind != KernelKind.Number || y.kind != KernelKind.Number { fail std.NotFound {} }
+            return b.compute(binary_op(n.text)?, x.reg, y.reg)?
+        },
+        .Ternary => {
+            let skip = b.branch(vm, p, n.children[0], false)?
+            let out = b.own(b.value(vm, p, n.children[1])?)?
+            let end = b.emit(KernelStep { op: .Jump })?
+            b.land(skip)
+            b.store(out, b.value(vm, p, n.children[2])?)?
+            b.land([end])
+            return out
+        },
+        .Call => return b.inline_call(vm, p, n)?,
+        .Method => return b.builtin_call(vm, p, n)?,
+        .Index => {
+            let base = p.nodes[n.children[0]]
+            if n.optional || base.form != Form.Name || b.find(base.text).is_some() { fail std.NotFound {} }
+            let at = b.outer(vm, base.text)?
+            let key = b.value(vm, p, n.children[1])?
+            if b.code.guards[at].kind != Kind.Array || key.kind != KernelKind.Number { fail std.NotFound {} }
+            return b.compute(.Load, key.reg, at)?
+        },
+        .Member => {
+            let base = p.nodes[n.children[0]]
+            if n.optional { fail std.NotFound {} }
+            if base.form == Form.Call {
+                return b.value(vm, p, n.children[0])?.field(string_key(n.text)) ?? fail std.NotFound {}
+            }
+            if base.form != Form.Name { fail std.NotFound {} }
+            if b.find(base.text) is .Some(at) {
+                if b.names[at].pending || b.names[at].term.kind != KernelKind.Fields { fail std.NotFound {} }
+                return b.names[at].term.field(string_key(n.text)) ?? fail std.NotFound {}
+            }
+            let at = b.outer(vm, base.text)?
+            if b.code.guards[at].kind != Kind.Array || n.text != "length" { fail std.NotFound {} }
+            return b.compute(.Length, at, at)?
+        },
+        .Fields => {
+            let out = KernelTerm { kind: .Fields }
+            if n.text == "null" || n.children.len() > 11 { fail std.NotFound {} }
+            for child in n.children {
+                let term = b.value(vm, p, p.nodes[child].children[0])?
+                if term.kind == KernelKind.Fields || p.nodes[child].text == "__proto__" { fail std.NotFound {} }
+                out.names.push(string_key(p.nodes[child].text))
+                out.fields.push(term)
+            }
+            return out
+        },
+        _ => fail std.NotFound {},
+    }
+}
+
+// Comparisons yield a boolean. The other operators yield an operand.
+priv fn KernelBuilder.logical(mut b: KernelBuilder, vm: Machine, p: Program, n: Node, id: u64) -> KernelTerm fails { std.NotFound } {
+    if n.binop is .And | .Or {
+        let out = b.own(b.value(vm, p, n.children[0])?)?
+        if out.kind == KernelKind.Fields { fail std.NotFound {} }
+        let end = b.emit(KernelStep { op: if n.binop == BinOp.Or { .JumpTrue } else { .JumpFalse }, a: out.reg })?
+        b.store(out, b.value(vm, p, n.children[1])?)?
+        b.land([end])
+        return out
+    }
+    let out = b.register()?
+    let skip = b.branch(vm, p, id, false)?
+    let _ = b.emit(KernelStep { op: .Copy, out, a: 1 })?
+    let end = b.emit(KernelStep { op: .Jump })?
+    b.land(skip)
+    let _ = b.emit(KernelStep { op: .Copy, out, a: 0 })?
+    b.land([end])
+    KernelTerm { kind: .Boolean, reg: out }
+}
+
+priv fn KernelBuilder.unary(mut b: KernelBuilder, vm: Machine, p: Program, n: Node) -> KernelTerm fails { std.NotFound } {
+    let inner = p.nodes[n.children[0]]
+    // ~~x is the usual spelling of a truncation to 32 bits.
+    let truncate = n.text == "~" && inner.form == Form.Unary && inner.text == "~"
+    let x = b.value(vm, p, if truncate { inner.children[0] } else { n.children[0] })?
+    if n.text == "!" {
+        if x.kind == KernelKind.Fields { fail std.NotFound {} }
+        let out = b.register()?
+        let _ = b.emit(KernelStep { op: .Copy, out, a: 0 })?
+        let skip = b.emit(KernelStep { op: .JumpTrue, a: x.reg })?
+        let _ = b.emit(KernelStep { op: .Copy, out, a: 1 })?
+        b.land([skip])
+        return KernelTerm { kind: .Boolean, reg: out }
+    }
+    if x.kind != KernelKind.Number { fail std.NotFound {} }
+    if truncate { return b.compute(.Trunc32, x.reg, x.reg)? }
+    match n.text {
+        "+" => x,
+        "-" => b.compute(.Neg, x.reg, x.reg)?,
+        "~" => b.compute(.BitNot, x.reg, x.reg)?,
+        _ => fail std.NotFound {},
+    }
+}
+
+priv fn KernelBuilder.builtin_call(mut b: KernelBuilder, vm: Machine, p: Program, n: Node) -> KernelTerm fails { std.NotFound } {
+    let member = p.nodes[n.children[0]]
+    if n.op != "call" || n.optional || member.form != Form.Member || member.optional { fail std.NotFound {} }
+    let base = p.nodes[member.children[0]]
+    if base.form != Form.Name || b.find(base.text).is_some() { fail std.NotFound {} }
+    let at = b.outer(vm, base.text)?
+    if b.code.guards[at].kind != Kind.Builtin { fail std.NotFound {} }
+    let args: Vec<u64> = []
+    for i in 1..n.children.len() {
+        let term = b.value(vm, p, n.children[i])?
+        if term.kind != KernelKind.Number { fail std.NotFound {} }
+        args.push(term.reg)
+    }
+    let pair = member.text is "min" | "max"
+    if args.len() != (if pair { 2u64 } else { 1u64 }) { fail std.NotFound {} }
+    if b.code.guards[at].text == "Math" {
+        let op: KernelOp = match member.text {
+            "floor" => .Floor, "ceil" => .Ceil, "trunc" => .Trunc, "abs" => .Abs, "sqrt" => .Sqrt, "min" => .Min, "max" => .Max,
+            _ => fail std.NotFound {},
+        }
+        return b.compute(op, args[0], args[args.len() - 1])?
+    }
+    let op: KernelOp = match member.text {
+        "isFinite" => .IsFinite, "isInteger" => .IsInteger, "isSafeInteger" => .IsSafe, "isNaN" => .IsNaN,
+        _ => fail std.NotFound {},
+    }
+    b.compute(op, args[0], args[0], .Boolean)?
+}
+
+priv fn Machine.kernel_plan(vm: Machine, p: Program, target: Value) -> Kernel fails { std.NotFound } {
+    let f = p.nodes[target.index]
+    if !kernel_shape(f) { fail std.NotFound {} }
+    // The first two registers are false and true, zero and one.
+    let b = KernelBuilder { code: Kernel { regs: [0.0, 1.0] }, scope: target.scope, active: [target.index] }
+    let count = f.children.len() - 1
+    for i in 0..count {
+        let param = p.nodes[f.children[i]]
+        if param.shadowed_param { fail std.NotFound {} }
+        b.names.push(KernelName { name: param.text.clone(), term: KernelTerm { kind: .Number, reg: b.register()? }, writable: true })
+    }
+    b.body(vm, p, f.children[count])?
+    let done = b.returns.clone()
+    b.land(done)
+    let _ = b.emit(KernelStep { op: .Return })?
+    b.code.params = count
+    b.code.result = b.result ?? fail std.NotFound {}
+    b.code
+}
+
+// Check that every outer binding still means what the code assumed.
+priv fn Machine.kernel_guards(mut vm: Machine, k: u64) -> bool {
+    for i in 0..vm.kernels[k].guards.len() {
+        let g = vm.kernels[k].guards[i]
+        let at = if g.base == 0 { vm.kernel_scope } else { vm.kernels[k].guards[g.base - 1].index }
+        for _ in 0..g.hops { at = vm.scopes[at].parent }
+        let s = vm.scopes[at]
+        let slot = s.first + g.offset
+        if !s.contiguous || s.first == std.u64.MAX || slot > s.head || vm.locals[slot].name != g.name { return false }
+        let direct = vm.locals[slot].slot.value
+        let value = if direct.kind == Kind.Import { settled(vm.locals, direct) } else { direct.clone() }
+        if value.kind != g.kind || value.realm != vm.realm { return false }
+        match g.kind {
+            .Number => { let reg = g.reg; vm.kernels[k].regs[reg] = value.number },
+            .Array => {
+                if vm.heap[value.index].sparse_length != 0 || !value.text.is_empty() { return false }
+                vm.kernels[k].guards[i].index = value.index
+            },
+            .Function => {
+                if value.index != g.node || !vm.kernel_function(value) { return false }
+                vm.kernels[k].guards[i].index = value.scope
+            },
+            _ => if value.text != g.text || vm.global_owner(g.name).is_some() { return false },
+        }
+    }
+    true
+}
+
+// Returns None before any effect if the interpreter has to take over.
+fn Machine.kernel_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Option<Value> fails { Issue } {
+    let state = vm.addresses[target.index].hops
+    if state == KERNEL_NEVER { return .None }
+    if state < KERNEL_CALLS { vm.addresses[target.index].hops = state + 1; return .None }
+    if state == KERNEL_CALLS {
+        let plan = try { vm.kernel_plan(p, target)? } catch { std.NotFound { .. } => {
+            vm.addresses[target.index].hops = KERNEL_NEVER
+            return .None
+        } }
+        vm.kernels.push(plan)
+        vm.addresses[target.index].hops = KERNEL_CALLS + vm.kernels.len().to_u32()
+        state = vm.addresses[target.index].hops
+    }
+    let k = (state - KERNEL_CALLS - 1).to_u64()
+    if vm.realm != 0 || vm.dynamic.extended || vm.node_vm.active || vm.node_vm.deadline != 0 || vm.agents.is_some() ||
+        (vm.kernels[k].builtins && !vm.builtin_spies.is_empty()) || (vm.depth + 32) * 2 + vm.expr_depth >= vm.stack_units { return .None }
+    if vm.kernel_function(target) && vm.kernel_run(k, target.scope, args) {
+        vm.kernels[k].runs += 1
+        return .Some(vm.kernel_result(vm.kernels[k].result.clone(), k, line)?)
+    }
+    // A function that keeps falling back only pays for the attempts.
+    vm.kernels[k].misses += 1
+    if vm.kernels[k].misses > 16 + vm.kernels[k].runs / 8 { vm.addresses[target.index].hops = KERNEL_NEVER }
+    .None
+}
+
+priv fn Machine.kernel_run(mut vm: Machine, k: u64, scope: u64, args: Vec<Value>) -> bool {
+    let count = vm.kernels[k].params
+    if args.len() < count { return false }
+    for i in 0..count {
+        if args[i].kind != Kind.Number { return false }
+        vm.kernels[k].regs[i + 2] = args[i].number
+    }
+    vm.kernel_scope = scope
+    if !vm.kernel_guards(k) { return false }
+    let left = vm.steps * KERNEL_RATE
+    let regs = std.mem.take(mut vm.kernels[k].regs)
+    let done = run_kernel(vm.kernels[k].steps, vm.kernels[k].guards, vm.heap, mut regs, mut left)
+    vm.kernels[k].regs = regs
+    if !done { return false }
+    vm.steps = left / KERNEL_RATE
+    true
+}
+
+priv fn Machine.kernel_result(mut vm: Machine, term: KernelTerm, k: u64, line: u64) -> Value fails { Issue } {
+    if term.kind == KernelKind.Number { return number(vm.kernels[k].regs[term.reg]) }
+    if term.kind == KernelKind.Boolean { return boolean(vm.kernels[k].regs[term.reg] != 0.0) }
+    let data = Record { properties: vm.empty_properties.pop() ?? Vec.with_capacity<Property>(term.fields.len()), ordinary: true }
+    for i in 0..term.fields.len() {
+        let x = vm.kernels[k].regs[term.fields[i].reg]
+        data.append_field(term.names[i], if term.fields[i].kind == KernelKind.Number { number(x) } else { boolean(x != 0.0) })
+    }
+    vm.record(Kind.Object, move data, line)?
+}
+
+@inline(always)
+priv fn to_int32(x: f64) -> f64 {
+    if x.abs() < 2147483648.0 { return x.to_i64().to_f64() }
+    signed_bits(js_bits(x)).number
+}
+
+// False means that the code met a value, an error or a limit it cannot
+// represent. It has changed nothing but its own registers.
+priv fn run_kernel(steps: Vec<KernelStep>, guards: Vec<KernelGuard>, heap: Vec<Record>, mut r: Vec<f64>, mut left: u64) -> bool {
+    let at = 0u64
+    while left > 0 {
+        left -= 1
+        let s = steps[at]
+        at += 1
+        match s.op {
+            .Copy => r[s.out] = r[s.a],
+            .Add => r[s.out] = r[s.a] + r[s.b],
+            .Sub => r[s.out] = r[s.a] - r[s.b],
+            .Mul => r[s.out] = r[s.a] * r[s.b],
+            .Div => r[s.out] = r[s.a] / r[s.b],
+            .Rem => r[s.out] = r[s.a] % r[s.b],
+            .Neg => r[s.out] = -r[s.a],
+            .Trunc32 => r[s.out] = to_int32(r[s.a]),
+            .BitNot => r[s.out] = signed_bits(js_bits(r[s.a]) ^ 0xffffffff).number,
+            .BitAnd => r[s.out] = signed_bits(js_bits(r[s.a]) & js_bits(r[s.b])).number,
+            .BitOr => r[s.out] = signed_bits(js_bits(r[s.a]) | js_bits(r[s.b])).number,
+            .BitXor => r[s.out] = signed_bits(js_bits(r[s.a]) ^ js_bits(r[s.b])).number,
+            .Shl => r[s.out] = signed_bits(js_bits(r[s.a]) << (js_bits(r[s.b]) & 31)).number,
+            .Shr => r[s.out] = (to_int32(r[s.a]).to_i64() >> (js_bits(r[s.b]) & 31).to_i64()).to_f64(),
+            .UShr => r[s.out] = (js_bits(r[s.a]) >> (js_bits(r[s.b]) & 31)).to_f64(),
+            .Floor => r[s.out] = r[s.a].floor(),
+            .Ceil => r[s.out] = r[s.a].ceil(),
+            .Trunc => r[s.out] = r[s.a].trunc(),
+            .Abs => r[s.out] = r[s.a].abs(),
+            .Sqrt => r[s.out] = r[s.a].sqrt(),
+            .Min => r[s.out] = std.f64.minimum(r[s.a], r[s.b]),
+            .Max => r[s.out] = std.f64.maximum(r[s.a], r[s.b]),
+            .IsFinite => r[s.out] = if r[s.a].is_finite() { 1.0 } else { 0.0 },
+            .IsInteger => r[s.out] = if r[s.a].is_finite() && r[s.a].trunc() == r[s.a] { 1.0 } else { 0.0 },
+            .IsSafe => r[s.out] = if r[s.a].abs() < 9007199254740992.0 && r[s.a].trunc() == r[s.a] { 1.0 } else { 0.0 },
+            .IsNaN => r[s.out] = if r[s.a].is_nan() { 1.0 } else { 0.0 },
+            .Load => {
+                let record = heap[guards[s.b].index]
+                let x = r[s.a]
+                if !(x >= 0.0 && x < record.items.len().to_f64()) || x.trunc() != x { return false }
+                let i = x.to_u64()
+                if record.items[i].kind != Kind.Number { return false }
+                r[s.out] = record.items[i].number
+            },
+            .Length => r[s.out] = heap[guards[s.a].index].items.len().to_f64(),
+            .Defined => if r[s.a] == 0.0 { return false },
+            .Jump => at = s.out,
+            .JumpTrue => if r[s.a] != 0.0 && !r[s.a].is_nan() { at = s.out },
+            .JumpFalse => if r[s.a] == 0.0 || r[s.a].is_nan() { at = s.out },
+            .JumpIf => if compare_numbers(s.relation, r[s.a], r[s.b]) { at = s.out },
+            .JumpUnless => if !compare_numbers(s.relation, r[s.a], r[s.b]) { at = s.out },
+            .Return => return true,
+            .Abort => return false,
+        }
+    }
+    false
+}

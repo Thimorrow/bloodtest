@@ -154,9 +154,9 @@ class Int16Arrays(unittest.TestCase):
             ("const a=new Int16Array(1000001);a.set(a)", "execution limit"),
             ("new Uint16Array(1000001).slice()", "execution limit"),
             ("new Int16Array(2000001).fill(-1)", "execution limit"),
-            ("const v={[Symbol.iterator]:()=>new Int16Array(v)};new Int16Array(v)", "recursion limit"),
+            ("const v={[Symbol.iterator]:()=>new Int16Array(v)};new Int16Array(v)", "Maximum call stack size exceeded"),
         ):
-            self.entry.write_text("try {" + code + ";} catch(e) {}")
+            self.entry.write_text("try {" + code + ";} catch(e) { if (e instanceof RangeError) throw e; }")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(error, self.cli(tool, status=1).stderr)

@@ -1,8 +1,66 @@
 namespace bloodjs
 
+// Streams that a program feeds, such as the output of a child process, move
+// through pipe(). A failure of one stream destroys all of them.
+priv const PIPELINE_JS: str = r#"
+return (streams, options) => new Promise((resolve, reject) => {
+  const last = streams.length - 1;
+  const end = options?.end !== false && !streams[last]._isStdio;
+  const listeners = [];
+  let settled = false;
+  const listen = (stream, name, listener) => { listeners.push([stream, name, listener]); stream.on(name, listener); };
+  const settle = action => value => {
+    if (settled) return;
+    settled = true;
+    for (const [stream, name, listener] of listeners.splice(0)) stream.off(name, listener);
+    action(value);
+  };
+  const succeed = settle(resolve);
+  const fail = settle(error => {
+    for (const stream of streams) if (!stream._isStdio) { stream.on('error', () => {}); stream.destroy(); }
+    reject(error);
+  });
+  streams.forEach((stream, at) => {
+    listen(stream, 'error', fail);
+    listen(stream, 'close', () => {
+      if (at < last ? stream.readableEnded : stream.writableFinished) return;
+      fail(Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }));
+    });
+    if (at < last) stream.pipe(streams[at + 1], { end: end || at + 1 < last });
+  });
+  const signal = options?.signal;
+  const abort = () => fail(Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR', cause: signal.reason }));
+  if (signal) signal.aborted ? abort() : signal.addEventListener('abort', abort, { once: true });
+  if (end) listen(streams[last], 'finish', succeed); else listen(streams[last - 1], 'end', succeed);
+});
+"#
+
+priv fn Machine.live_pipeline(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let streams = args.clone()
+    let options = Value {}
+    if streams.len() > 2 && !vm.event_stream(streams[streams.len() - 1]) { options = streams.pop() ?? options }
+    if streams.len() < 2 { return .None }
+    for stream in streams { if !vm.event_stream(stream) { return .None } }
+    let start = vm.offline.modules.get_cloned("node.stream.pump") ?? Value {}
+    if start.kind == Kind.Undefined {
+        let factory = vm.engine_script(p, "node:stream", "", PIPELINE_JS, line)?
+        start = vm.call(p, factory, [], line)?
+        vm.offline.modules.insert("node.stream.pump", start.clone())
+        vm.escaped = true
+    }
+    let list = vm.record(Kind.Array, Record { items: streams }, line)?
+    .Some(vm.call(p, start, [list, options], line)?)
+}
+
+priv fn Machine.event_stream(vm: Machine, value: Value) -> bool {
+    value.kind == Kind.Object && (vm.heap[value.index].property("_isStdio").is_some() || value.text == "node.WriteStream" ||
+        vm.private_slot(value, "node.duplex").is_some())
+}
+
 // The output promise keeps the iterator and writer alive. Pull only after
 // the previous write callback so even a one-byte highWaterMark is respected.
 fn Machine.pipeline(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.live_pipeline(p, args, line)? is .Some(done) { return done }
     if args.len() != 2 || args[1].kind != Kind.Object || args[1].text != "node.WriteStream" {
         fail Issue { line, message: "Expected pipeline(source, WriteStream)" }
     }
@@ -90,12 +148,11 @@ fn Machine.callback_pipeline(mut vm: Machine, p: Program, args: Vec<Value>, line
     }
     let streams = if args.len() == 2 && args[0].kind == Kind.Array { vm.heap[args[0].index].items.clone() }
         else { args.slice(0, args.len() - 1) }
-    if streams.len() != 2 { fail Issue { line, message: "Expected a source and a destination" } }
     let output = vm.pipeline(p, streams, line)?
     let callback = vm.record(Kind.Object, Record { items: [args[args.len() - 1].clone()] }, line)?
     let job = Value { kind: Kind.Builtin, text: "promise.pipelineCallback", scope: output.index, index: callback.index, number: vm.async_context.to_f64() }
     vm.bun_subscribe(p, output.index, move job, line)?
-    streams[1].clone()
+    streams[streams.len() - 1].clone()
 }
 
 fn Machine.pipeline_callback_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {

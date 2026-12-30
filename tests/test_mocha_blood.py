@@ -170,7 +170,7 @@ class InterpretedMocha(unittest.TestCase):
         for code, expected in [
             ('require("assert").equal(1, "2")', "assertionerror"),
             ('require("./subtotal.js")', "unsupported"),
-            ('const p = "assert"; require(p)', "literal"),
+            ('const p = "node:inspector"; require(p)', "node:inspector"),
             ('it("bad", async done => done())', "promise"),
             ('it("bad", function (a, b) { a(); })', "done argument"),
             ('before(() => { it("late", () => {}); })', "after collection"),

@@ -1,19 +1,36 @@
 namespace bloodjs
 
 const RUNTIME_VERSION: str = "0.1.0"
+// The Node release whose behavior and export tables BloodJS follows. Packages
+// choose their code path by it. versions.bloodtest identifies the runtime.
+const NODE_VERSION: str = "24.22.2"
 
 // CommonJS wrappers and ES modules both inherit scope zero. Allocate once
 // per VM, including for a test file whose modules run in different scopes.
-fn Machine.node_globals(mut vm: Machine, p: Program, global: u64) fails { Issue } {
+fn Machine.node_globals(mut vm: Machine, p: Program, global: u64) needs { std.sys.Fs } fails { Issue } {
     let env = Record {}
+    // Child processes inherit these and the time zone. Nothing else of the user's environment
+    // enters the VM.
+    let search = host_text("env", ["PATH"]) ?? ""
+    // A forked script has exactly the environment its parent chose.
+    if !vm.children.forked {
+        if !search.is_empty() { env.append_field("PATH", string(search)) }
+        let base = vm.temp_base()
+        env.append_field("HOME", string("$base/home"))
+        env.append_field("TMPDIR", string("$base/tmp"))
+        let zone: Option<str> = try { .Some(host_text("env", ["TZ"])?) } catch { std.sys.IoError { .. } => .None }
+        if zone is .Some(name) { env.append_field("TZ", string(name)) }
+    }
     if vm.testing { env.append_field("NODE_ENV", string("test")) }
-    // Only the explicit VITE_ settings parsed from test.env cross over.
+    if vm.testing && vm.bun.test_environment { vm.bun_environment(mut env)? }
+    // Vite contributes only the explicit VITE_ settings parsed from test.env.
     // import.meta.env also carries built-in flags that are not env vars.
     if vm.vite_env.kind == Kind.Object {
         for prop in vm.heap[vm.vite_env.index].properties {
             if prop.name.starts_with("VITE_") { env.append_field(prop.name, prop.value.clone()) }
         }
     }
+    for item in vm.process_env { env.set_field(item.0, string(item.1)) }
     // Vitest sets each dotted define on the global object.
     // shortcut: before Vitest 5, reads of the property in the source are also
     // replaced, so they ignore a later write. Add that when a project needs it.
@@ -22,23 +39,41 @@ fn Machine.node_globals(mut vm: Machine, p: Program, global: u64) fails { Issue 
         let name = define.0[(define.0.find(".") ?? 0) + 1..define.0.len()].clone()
         vm.heap[vm.global_root].set_field(name, define.1.clone())
     }
+    let _ = vm.default_locale()
+    if env.property("TZ") is .Some(i) { vm.set_local_zone(env.properties[i].value.text, 0)? }
     let environment = vm.dictionary(move env, 0)?
+    if !vm.zone.fixed { vm.zone.vars = environment.clone() }
     let versions = Record {}
+    versions.append_field("node", string(NODE_VERSION))
     versions.append_field("bloodtest", string(RUNTIME_VERSION))
+    // The revisions of the embedded locale, character and time zone data.
+    versions.append_field("cldr", string("48.0"))
+    versions.append_field("icu", string("78.3"))
+    versions.append_field("tz", string("2026f"))
+    versions.append_field("unicode", string("17.0"))
+    let release = Record {}
+    release.append_field("name", string("node"))
+    release.append_field("lts", string("Krypton"))
+    let release_info = vm.record(Kind.Object, move release, 0)?
     let releases = vm.record(Kind.Object, move versions, 0)?
     // bloodrun has already allocated the process object with its real argv.
     if vm.process.kind != Kind.Object { vm.process = vm.record(Kind.Object, Record {}, 0)? }
     let process = vm.process.index
+    // Tests start their own scripts with process.execPath, so it names a real
+    // Node or Bun. Without one the bare name fails with ENOENT.
+    let runtime = if vm.bun.explicit { host_text("which", ["bun", search]) ?? "bun" } else { host_text("which", ["node", search]) ?? "node" }
     vm.heap[process].append_field("env", environment)
-    vm.heap[process].append_field("version", string("v$RUNTIME_VERSION"))
+    vm.heap[process].append_field("version", string("v$NODE_VERSION"))
     vm.heap[process].append_field("versions", releases)
+    vm.heap[process].append_field("release", release_info)
     if vm.heap[process].property("argv").is_none() {
         let entry = if !p.entry_path.is_empty() { p.entry_path.clone() }
             else if !p.modules.is_empty() { p.modules[p.modules.len() - 1].path.clone() }
             else { "" }
-        let argv = vm.record(Kind.Array, Record { items: [string("bloodjs"), string(entry)] }, 0)?
+        let argv = vm.record(Kind.Array, Record { items: [string(runtime), string(entry)] }, 0)?
         vm.heap[process].append_field("argv", argv)
     }
+    vm.heap[process].append_field("execPath", string(runtime))
     if vm.heap[process].property("execArgv").is_none() {
         let exec_argv = vm.record(Kind.Array, Record {}, 0)?
         vm.heap[process].append_field("execArgv", exec_argv)
@@ -52,11 +87,23 @@ fn Machine.node_globals(mut vm: Machine, p: Program, global: u64) fails { Issue 
     if vm.heap[process].property("cwd").is_none() {
         vm.heap[process].append_field("cwd", builtin("process.cwd"))
     }
+    // Libraries recognise Node by this tag and pick their HTTP client by it.
+    let tag = tag_symbol().property_key(0)?
+    if vm.heap[process].property(tag).is_none() {
+        vm.heap[process].properties.push(Property { name: tag, value: string("process"), enumerable: false, writable: false })
+    }
     if vm.heap[process].property("emitWarning").is_none() {
         vm.heap[process].append_field("emitWarning", builtin("process.emitWarning"))
     }
+    if vm.heap[process].property("stdin").is_none() {
+        // Tests receive an empty non-terminal stream. Never read host stdin.
+        let empty = vm.record(Kind.Array, Record {}, 0)?
+        let input = vm.new_finite_readable(move empty, 0)?
+        input.text = "process.stdin"
+        vm.heap[process].append_field("stdin", input)
+    }
     if vm.heap[process].property("stdout").is_none() {
-        let out = Record {}
+        let out = Record { ordinary: true }
         out.append_field("fd", number(1.0))
         out.append_field("isTTY", boolean(false))
         out.append_field("write", builtin("process.stdio.write"))
@@ -64,7 +111,7 @@ fn Machine.node_globals(mut vm: Machine, p: Program, global: u64) fails { Issue 
         vm.heap[process].append_field("stdout", stdout)
     }
     if vm.heap[process].property("stderr").is_none() {
-        let err = Record {}
+        let err = Record { ordinary: true }
         err.append_field("fd", number(2.0))
         err.append_field("isTTY", boolean(false))
         err.append_field("write", builtin("process.stdio.write"))
@@ -81,10 +128,36 @@ fn Machine.node_globals(mut vm: Machine, p: Program, global: u64) fails { Issue 
     let ee_ctor = vm.events_module(0)?
     let ee_proto = vm.heap[ee_ctor.index].items[3].clone()
     vm.heap[process].prototype = ee_proto.index
-    vm.heap[process].keys = [ee_proto]
+    vm.heap[process].keys = [ee_proto.clone()]
     vm.init_emitter(vm.process, [], 0)?
+    // pipe() listens on its destination and never ends these two.
+    for name in ["stdout", "stderr"] {
+        let at = vm.heap[process].property(name) ?? continue
+        let stream = vm.heap[process].properties[at].value.clone()
+        if vm.heap[stream.index].property("_isStdio").is_some() { continue }
+        vm.heap[stream.index].append_field("writable", boolean(true))
+        vm.heap[stream.index].append_field("_isStdio", boolean(true))
+        vm.heap[stream.index].prototype = ee_proto.index
+        vm.heap[stream.index].keys = [ee_proto.clone()]
+        vm.init_emitter(stream, [], 0)?
+    }
     vm.heap[process].append_field("nextTick", builtin("bun.nextTick"))
     vm.heap[process].append_field("hrtime", builtin("process.hrtime"))
+    for name in ["uptime", "memoryUsage", "getuid", "getgid", "geteuid", "getegid", "kill"] {
+        vm.heap[process].append_field(name, builtin("process.$name"))
+    }
+    // Node keeps the streams of the global console in hidden properties.
+    let console = vm.offline_import("node:console", "default", 0)?
+    for name in ["stdout", "stderr"] {
+        let at = vm.heap[process].property(name) ?? continue
+        let stream = vm.heap[process].properties[at].value.clone()
+        vm.heap[console.index].append_field("_$name", stream)
+        let last = vm.heap[console.index].properties.len() - 1
+        vm.heap[console.index].properties[last].enumerable = false
+    }
+    if vm.testing && (p.bun_globals || p.jest_globals) {
+        vm.heap[process].append_field("exit", builtin("process.exit"))
+    }
     vm.define(global, "process", Slot { value: vm.process.clone(), writable: true })?
     vm.define(global, "Buffer", Slot { value: builtin("Buffer"), writable: true })?
     vm.define(global, "crypto", Slot { value: builtin("node.webcrypto"), writable: true })?

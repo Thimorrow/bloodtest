@@ -88,6 +88,24 @@ class ImportParity(unittest.TestCase):
             "true true", "evaluated", "count,increment", "true 1 1", "2",
         ], result)
 
+    def test_computed_import_preserves_unrelated_deferred_initialization(self):
+        self.write("held.mjs", 'globalThis.loaded = true; console.log("held"); export const n = 4;')
+        self.write("hot.mjs", "export const n = 2;")
+        self.write("entry.mjs", """
+            import defer * as lazy from "./held.mjs";
+            const spec = "./hot.mjs";
+            console.log("entry", globalThis.loaded === true);
+            import(spec).then(m => {
+                console.log("import", m.n, globalThis.loaded === true);
+                console.log("read", lazy.n, lazy.n, globalThis.loaded === true);
+            });
+        """)
+        result = self.execute(BLOODJS, "entry.mjs")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.splitlines(), [
+            "entry false", "import 2 false", "held", "read 4 4 true",
+        ], result)
+
     def test_static_deferred_graph(self):
         self.write("shared.mjs", 'console.log("shared"); export const base = 41;')
         self.write("dep.mjs", """

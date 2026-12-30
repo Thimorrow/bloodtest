@@ -28,8 +28,10 @@ class HomeDirectory(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.parent_home = self.root / "synthetic-parent"
-        self.parent_home.mkdir()
+        # Outside the project, whose files may change.
+        parent = TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        self.parent_home = Path(parent.name).resolve()
         (self.parent_home / "marker").write_text("unchanged")
         self.oracle_home = self.root / "node-home"
         self.oracle_home.mkdir(mode=0o700)
@@ -171,9 +173,8 @@ class HomeDirectory(unittest.TestCase):
                 assert.deepEqual(fs.readdirSync(tmpdir()), ["value"]);
                 fs.renameSync(tmp, file);
                 assert.deepEqual(fs.readdirSync(tmpdir()), []);
-                const escape = home + "//./../../" + PARENT + "/marker";
-                assert.equal(fs.existsSync(escape), false);
-                assert.equal(await api.readFile(escape).catch(e => e.code), "EACCES");
+                const escape = home + "//./" + "../".repeat(30) + PARENT + "/marker";
+                assert.equal(await api.readFile(escape, "utf8"), "unchanged");
                 assert.equal(await api.writeFile(escape, "bad").catch(e => e.code), "EACCES");
                 assert.equal(await api.rename(file, PARENT + "/marker").catch(e => e.code), "EACCES");
                 assert.equal(await api.writeFile(home + "-sibling", "bad").catch(e => e.code), "EACCES");

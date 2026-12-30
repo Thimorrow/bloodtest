@@ -1,0 +1,145 @@
+namespace bloodjs
+
+// A transformed Jest file may use imports and literal require() in the same
+// module. Reuse BloodJS's graph and lazy CommonJS/ESM evaluator. No package
+// runner, Node process or code from a transform is evaluated by this linker.
+fn Module.jest_handle(m: Module, implicit: bool, nodes: Vec<Node>) -> Option<Binding> {
+    for imp in m.imports {
+        if imp.source == "@jest/globals" && imp.name == "jest" { return .Some(imp.clone()) }
+        if imp.local == "jest" || imp.source is "bun:test" | "@rstest/core" | "vitest" { return .None }
+    }
+    if !implicit { return .None }
+    for id in nodes[m.body].children {
+        if declared_names(nodes, id).contains("jest") { return .None }
+    }
+    .Some(Binding { source: "@jest/globals", name: "jest", local: "jest", index: std.u64.MAX })
+}
+
+// A test that replaces modules needs their mocks linked before its body runs.
+fn Program.mocks_modules(p: Program) -> bool {
+    for n in p.nodes {
+        if n.op == "get" && !n.quoted && n.text == "mock" && p.nodes[n.children[0]].op == "id" && p.nodes[n.children[0]].text == "jest" { return true }
+    }
+    false
+}
+
+priv fn Loader.jest_sibling(mut loader: Loader, target: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(target) ?? return .None
+    let base = std.path.file_name(target) ?? return .None
+    let end = base.rfind(".") ?? base.len()
+    let prefix = std.path.join(dir, "__mocks__/${base[0..end]}")
+    for ext in [".js", ".jsx", ".ts", ".tsx", ".cjs", ".mjs"] {
+        let path = "$prefix$ext"
+        loader.program.watch_candidates.push(path.clone())
+        if (source_file(path) ?? .None) is .Some(mock) { return .Some(mock) }
+    }
+    .None
+}
+
+// A mock without a factory uses the file in __mocks__, or else an automock.
+fn Loader.jest_manual(mut loader: Loader, parent: str, spec: str, jest: bool, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let local = spec.starts_with("./") || spec.starts_with("../")
+    let host = core_require(spec)
+    let target = if host { spec.clone() } else if jest { loader.find_module(parent, spec)? } else { loader.resolve_import(parent, spec)? }
+    let mock = if local { loader.jest_sibling(target) } else { loader.package_mock(parent, spec, true)? }
+    if !host && (loader.jest_overrides.contains(target) || loader.done.contains(target) || loader.factories.contains(target)) {
+        fail Issue { line, message: "Duplicate or already loaded ${if jest { "jest" } else { "vi" }}.mock target '$spec'" }
+    }
+    let replacement = if mock is .Some(path) { path.clone() } else {
+        let path = if host { host_mock_target(spec, jest) } else if jest { jest_mock_target(target) } else { target.clone() }
+        loader.factories.insert(path.clone(), Factory { prelude: std.u64.MAX, local: "", line, auto: true, dynamic: true })
+        path
+    }
+    if host { loader.mock_host(spec, replacement) }
+    else if replacement != target { loader.jest_overrides.insert(target, replacement) }
+}
+
+// Preserve the path of the declaring module even if its body is later tagged
+// lazy. Only sites identified by the lexical traversal can use linked edges.
+fn Loader.jest_calls(mut loader: Loader, mut m: Module, first: u64, end: u64) needs { std.sys.Fs } fails { Issue } {
+    if !loader.jest || m.path.contains("/node_modules/") || loader.program.commonjs.bodies.contains(m.path) { return }
+    let handle = m.jest_handle(true, loader.program.nodes)
+    let name = if handle is .Some(imp) { imp.local.clone() } else { "" }
+    let check = for i in first..end {
+        let n = loader.program.nodes[i]
+        if n.op == "id" && (n.text == "require" || n.text == name) { break true }
+    } else { false }
+    if !check { return }
+    let sites = RequireSites { jest_name: name.clone() }
+    let shadowed = for imp in m.imports { if imp.local == "require" { break true } } else { false }
+    if shadowed { sites.bind("require") }
+    sites.visit(loader.program.nodes, m.body)
+    // Hoisted factories require modules from the test's own path.
+    let factories = if m.path == loader.test_entry { loader.prelude } else { std.u64.MAX }
+    if factories != std.u64.MAX { sites.visit(loader.program.nodes, loader.program.modules[factories].body) }
+    if !sites.script && sites.calls.is_empty() { return }
+    // A plain .js script without Jest helpers keeps its existing wrapper.
+    if m.script_require && !ts_extension(m.path) && sites.jest_helpers.is_empty() &&
+        loader.jest_overrides.is_empty() && loader.host_mocks.is_empty() && m.imports.is_empty() && m.exports.is_empty() { return }
+    if loader.program.nodes.len() >= loader.node_budget(1) { fail graph_limit(m.path, "graph-nodes", loader.node_budget(1)) }
+    let owner = loader.program.nodes.len()
+    loader.program.nodes.push(Node { op: "str", form: Form.String, text: m.path.clone() })
+    if sites.script {
+        m.jest_require = owner
+        if factories != std.u64.MAX { loader.program.modules[factories].jest_require = owner }
+    }
+    m.script_require = false
+    for id in sites.calls {
+        let line = loader.program.nodes[id].line
+        let spec = loader.program.nodes[loader.program.nodes[id].children[1]].text.clone()
+        let helper = sites.jest_helpers.get_cloned(id) ?? ""
+        if helper == "requireActual" {
+            let base = loader.program.nodes[loader.program.nodes[id].children[0]].children[0]
+            loader.program.nodes[base].text = name.clone()
+        } else if loader.host_mock(m.path, spec) is .Some(mock) {
+            let child = loader.require_mock(mock, loader.active.len() + 1)?
+            loader.program.commonjs.calls.insert(id, CommonJSCall { owner, target: child })
+            continue
+        }
+        if core_require(spec) {
+            if helper == "requireMock" { fail Issue { line, message: "Unsupported mocked host '$spec'" } }
+            continue
+        }
+        let target = try {
+            if helper == "requireActual" { loader.find_module(m.path, spec)? }
+            else { loader.resolve_import(m.path, spec)? }
+        } catch {
+            e => {
+                if e.missing_package || e.message.ends_with(": cannot resolve '$spec'") ||
+                    e.message.ends_with(": cannot resolve JSON module '$spec'") {
+                    loader.program.commonjs.calls.insert(id, CommonJSCall { owner, target: .Missing })
+                    continue
+                }
+                fail e
+            },
+        }
+        let replacement = target.starts_with("*jest_mock*:") || target.contains("/__mocks__/")
+        if helper == "requireMock" && !replacement {
+            fail Issue { line, message: "jest.requireMock needs a registered mock for '$spec'" }
+        }
+        let child = if target.starts_with("*jest_mock*:") {
+            CommonJSTarget.EsModule(loader.link_required_module(target, loader.active.len() + 1)?)
+        } else {
+            loader.require_body(target, loader.active.len() + 1, "", .Mock)? ??
+                fail Issue { line, message: "Unsupported Jest require('$spec') from ${m.path}" }
+        }
+        loader.program.commonjs.calls.insert(id, CommonJSCall { owner, target: child })
+    }
+}
+
+fn Machine.jest_require_call(mut vm: Machine, p: Program, id: u64, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if p.commonjs.calls.lookup(id) is .Some(edge) { return vm.local_require(p, id, edge.owner)? }
+    let args = p.nodes[id].children
+    if name == "jest.requireActual" && args.len() == 2 && p.nodes[args[1]].form == Form.String &&
+        core_require(p.nodes[args[1]].text) {
+        return vm.local_require(p, id, id)?
+    }
+    fail Issue { line, message: "$name requires a linked literal module" }
+}
+
+fn Machine.jest_parent(mut vm: Machine, m: Module, parent: u64) -> u64 fails { Issue } {
+    if m.jest_require == std.u64.MAX { return parent }
+    let scope = vm.enter(parent, 0)?
+    vm.define(scope, "require", Slot { value: Value { kind: Kind.Builtin, text: "commonjs.require", index: m.jest_require, scope: vm.dyn_active } })?
+    scope
+}

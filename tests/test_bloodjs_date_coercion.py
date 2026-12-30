@@ -14,7 +14,7 @@ NODE = shutil.which("node")
 
 
 class DateCoercion(unittest.TestCase):
-    def check(self, body, *, unsupported=None):
+    def check(self, body):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "date.test.mjs"
             path.write_text("""
@@ -23,26 +23,23 @@ class DateCoercion(unittest.TestCase):
                 test("dates", () => {
             """ + body + "\n});\n", encoding="utf-8")
 
-            def run(zone, *args):
+            def run(*args, **zone):
+                env = {name: value for name, value in os.environ.items() if name != "TZ"}
                 return subprocess.run(
                     [*args, path], cwd=tmp, timeout=20, text=True, capture_output=True,
-                    env={**os.environ, "PATH": "", "TZ": zone},
+                    env={**env, "PATH": "", **zone},
                 )
 
-            if NODE and not unsupported:
-                node = run("UTC", NODE, "--test")
+            if NODE:
+                node = run(NODE, "--test", TZ="UTC")
                 self.assertEqual(node.returncode, 0, node)
-            result = run("Asia/Kolkata", BINARY, "--blood", "--json", "--test-ids")
-            failed = int(bool(unsupported))
-            self.assertEqual(result.returncode, failed, result)
+            result = run(BINARY, "--blood", "--json", "--test-ids")
+            self.assertEqual(result.returncode, 0, result)
             report = json.loads(result.stdout)
             self.assertEqual(report["engine"], "bloodjs")
             self.assertEqual((report["passed"], report["failed"], report["skipped"]),
-                             (1 - failed, failed, 0), report)
-            self.assertEqual([case["status"] for case in report["tests"]],
-                             ["failed" if failed else "passed"], report)
-            if unsupported:
-                self.assertIn(unsupported, " ".join(report["errors"]))
+                             (1, 0, 0), report)
+            self.assertEqual([case["status"] for case in report["tests"]], ["passed"], report)
 
     def test_named_dates_use_midnight_and_zoned_times_keep_their_offset(self):
         self.check("""
@@ -76,11 +73,12 @@ class DateCoercion(unittest.TestCase):
             }
         """)
 
-    def test_unsupported_strings_still_fail(self):
-        for text in ["Thu Jan 01 1970 00:00:00", "Jan 1 2024 trailing", "5x", "20240101"]:
-            with self.subTest(text=text):
-                self.check(f"new Date({json.dumps(text)});", unsupported="Unsupported date string")
-        self.check('Date.parse("Feb 29 2023");', unsupported="Engines disagree")
+    def test_lenient_strings_follow_v8(self):
+        self.check("""
+            assert.equal(Date.parse("Thu Jan 01 1970 00:00:00"), 0);
+            assert.equal(Date.parse("Feb 29 2023"), Date.UTC(2023, 2, 1));
+            for (const text of ["Jan 1 2024 trailing", "5x", "20240101"]) assert.equal(Date.parse(text), NaN);
+        """)
 
 
 if __name__ == "__main__":

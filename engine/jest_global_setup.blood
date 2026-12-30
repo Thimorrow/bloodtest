@@ -1,0 +1,147 @@
+namespace bloodjs
+
+// Jest runs globalSetup once before the first test file and globalTeardown
+// once after the last one, in a process of their own. Both share this VM.
+// Tests only see the environment variables and files a setup leaves behind.
+pub struct JestGlobals {
+    errors: Vec<str> = [],
+    logs: Vec<str> = [],
+    // Environment variables that the setups changed. None removes one.
+    env: Vec<(str, Option<str>)> = [],
+    teardowns: Vec<(str, str)> = [],
+    program: Program = Program {},
+    vm: Machine = Machine {},
+}
+
+priv const JEST_GLOBALS_JS: str = r#"
+import { inspect } from "node:util";
+const before = { ...process.env };
+// Tests never receive these objects, so an unknown option must not look unset.
+const options = (label, known) => new Proxy(known, { get(target, key) {
+  if (typeof key === "symbol" || Object.hasOwn(target, key)) return target[key];
+  throw new Error(`Unsupported ${label}.${key}`);
+} });
+globalThis["<bloodtest>"] = async (kind, file, rootDir) => {
+  if (kind === "env") return JSON.stringify([...new Set([...Object.keys(before), ...Object.keys(process.env)])]
+    .filter(name => before[name] !== process.env[name]).map(name => ({ name, value: name in process.env ? String(process.env[name]) : null })));
+  try {
+    let hook = (await MODULES[file]()).default;
+    if (hook?.__esModule) hook = hook.default;
+    if (typeof hook !== "function") throw new TypeError(`${kind} file must export a function at ${file}`);
+    await hook(options("globalConfig", { rootDir: ROOT }), options("projectConfig", { rootDir }));
+    return "";
+  } catch (error) {
+    return `Jest: Got error running ${kind} - ${file}, reason: ${error instanceof Error ? error.message : inspect(error)}`;
+  }
+};
+"#
+
+@derive(std.Json)
+priv struct JestVariable { name: str, value: Option<str> = .None }
+
+priv fn call_global(mut vm: Machine, p: Program, args: Vec<Value>) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let run = vm.read_member(p, Value { kind: Kind.Object, index: vm.global_root }, "<bloodtest>", 0)?
+    vm.open_loop(std.perf.now_ns(), 0)
+    defer vm.close_loop()
+    let promise = vm.call(p, run, args, 0)?
+    vm.bun_wait(p, promise, 0)?.text
+}
+
+// Jest keeps serving what a setup leaves open while the tests run. Here
+// nothing would answer them, so refuse it instead of letting tests hang.
+priv fn settle_globals(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.open_loop(std.perf.now_ns(), 0)
+    defer vm.close_loop()
+    vm.bun.events.limit = (std.perf.now_ns() + 1000000000).saturating_sub(vm.extra_wait())
+    vm.bun.finishing = true
+    defer vm.bun.finishing = false
+    try { vm.bun_drain(p, 0)? } catch {
+        Issue { message, .. } if message.starts_with("Timer queue exceeded") =>
+            fail Issue { line: 0, message: "Unsupported globalSetup that leaves a server, timer or child process open" },
+        _ => ?
+    }
+    vm.bun_check_rejections(0)?
+}
+
+fn JestGlobals.run(mut g: JestGlobals, kind: str, file: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let from = g.vm.logs.len()
+    let problem = try {
+        let text = call_global(mut g.vm, g.program, [string(kind), string(file), string(root)])?
+        if text.is_empty() && kind == "globalSetup" { settle_globals(mut g.vm, g.program)? }
+        text
+    } catch { e => "Jest: Got error running $kind - $file, reason: ${e.description()}" }
+    for i in from..g.vm.logs.len() { g.logs.push(g.vm.logs[i].clone()) }
+    if problem.is_empty() { return true }
+    g.errors.push(problem)
+    false
+}
+
+priv fn add_global(mut hooks: Vec<(str, str)>, file: str, root: str) {
+    for item in hooks { if item.0 == file { return } }
+    if !file.is_empty() { hooks.push((file.clone(), root.clone())) }
+}
+
+// The configurations are those of the projects with a test file to run,
+// followed by the one of the whole run. Each path runs once.
+pub fn jest_global_setup(configs: Vec<ViteConfig>) -> JestGlobals needs { std.sys.Fs, std.sys.Clock } {
+    let g = JestGlobals {}
+    let setups: Vec<(str, str)> = []
+    let teardowns: Vec<(str, str)> = []
+    let files = Set.new<str>()
+    let modules = ""
+    for config in configs {
+        for file in [config.global_setup.clone(), config.global_teardown.clone()] {
+            if !file.is_empty() && files.insert(file.clone()) { modules.push("${std.json.encode(file)}: () => import(${std.json.encode(file)}),") }
+        }
+        add_global(mut setups, config.global_setup, config.root_dir)
+        add_global(mut teardowns, config.global_teardown, config.root_dir)
+    }
+    if files.is_empty() { return g }
+    g.teardowns = teardowns
+    let last = configs[configs.len() - 1]
+    let kind = if setups.is_empty() { "globalTeardown" } else { "globalSetup" }
+    let _ = try {
+        let loader = Loader { jest: true }
+        loader.configure_limits(true)
+        let entry = std.path.join(last.root_dir, config_module("bloodtest"))
+        loader.program.entry_path = entry.clone()
+        let _ = loader.add(entry, "const ROOT = ${std.json.encode(last.root_dir)}, MODULES = {$modules};\n$JEST_GLOBALS_JS", false)?
+        loader.link_created_requires()?
+        g.program = loader.program
+        g.vm.process_env = [("NODE_ENV", "test")]
+        for item in last.process_env { g.vm.process_env.push(item.clone()) }
+        g.vm.jest_hooks = true
+        g.vm.large_initialization()
+        g.vm.run(g.program)?
+        g.vm.finish_host_jobs(g.program)?
+    } catch { e => { g.errors.push("Jest: Got error running $kind, reason: ${e.description()}"); return g } }
+    for item in setups { if !g.run("globalSetup", item.0, item.1) { return g } }
+    try {
+        let changed = std.json.decode<Vec<JestVariable>>(call_global(mut g.vm, g.program, [string("env")])?) ??
+            fail Issue { line: 0, message: "invalid environment" }
+        for item in changed {
+            g.env.push((item.name.clone(), item.value.clone()))
+        }
+    } catch { e => g.errors.push("Jest: globalSetup: ${e.description()}") }
+    g
+}
+
+pub fn JestGlobals.apply(g: JestGlobals, mut config: ViteConfig) {
+    for (name, value) in g.env {
+        let kept: Vec<(str, str)> = []
+        for item in config.process_env { if item.0 != name { kept.push(item.clone()) } }
+        if value is .Some(text) { kept.push((name.clone(), text.clone())) }
+        config.process_env = kept
+    }
+}
+
+// Jest skips the teardown when a setup failed, and it reports the first
+// teardown that fails.
+pub fn JestGlobals.finish(mut g: JestGlobals) needs { std.sys.Fs, std.sys.Clock } {
+    if g.errors.is_empty() {
+        let files = std.mem.take(mut g.teardowns)
+        for item in files { if !g.run("globalTeardown", item.0, item.1) { break } }
+    }
+    g.vm.close_sockets()
+    g.vm.close_host()
+}

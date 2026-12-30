@@ -231,34 +231,43 @@ class Filesystem(unittest.TestCase):
         for serial in (True, False):
             self.standalone(source, copies=3, passed=6, serial=serial)
 
-    def test_host_is_read_only(self):
+    def test_host_outside_the_roots_is_read_only(self):
         source = IMPORTS + """
-        test("only the temporary tree can change", async () => {
+        test("only the project and the temporary tree can change", async () => {
             const local = join(tmpdir(), "local");
             await api.writeFile(local, "local");
-            assert.equal(await api.writeFile("fixture/input", "bad").catch(e => e.code), "EACCES");
-            assert.equal(await api.mkdir("fixture/new").catch(e => e.code), "EACCES");
-            assert.equal(await api.mkdtemp("fixture/bad-").catch(e => e.code), "EACCES");
-            assert.equal(await api.rm("fixture", {recursive:true, force:true}).catch(e => e.code), "EACCES");
-            assert.equal(await rename(local, "fixture/input").catch(e => e.code), "EACCES");
-            assert.equal(await rename("fixture/input", local).catch(e => e.code), "EACCES");
-            const link = pathToFileURL("fixture/link");
+            const host = HOST;
+            assert.equal(await api.writeFile(host + "/input", "bad").catch(e => e.code), "EACCES");
+            assert.equal(await api.mkdir(host + "/new").catch(e => e.code), "EACCES");
+            assert.equal(await api.mkdtemp(host + "/bad-").catch(e => e.code), "EACCES");
+            assert.equal(await api.rm(host, {recursive:true, force:true}).catch(e => e.code), "EACCES");
+            assert.equal(await rename(local, host + "/input").catch(e => e.code), "EACCES");
+            assert.equal(await rename(host + "/input", local).catch(e => e.code), "EACCES");
+            await api.symlink(host + "/input", "fixture/outside");
+            const link = pathToFileURL("fixture/outside");
             assert.equal(await api.writeFile(link, "bad").catch(e => e.code), "EACCES");
-            const escape = tmpdir() + "//./../../" + await api.realpath("fixture/input");
+            const escape = tmpdir() + "//./" + "../".repeat(30) + host + "/input";
             assert.equal(await api.writeFile(escape, "bad").catch(e => e.code), "EACCES");
-            assert.equal(await api.readFile(escape).catch(e => e.code), "EACCES");
-            assert.equal(existsSync(escape), false);
+            assert.equal(await api.readFile(escape, "utf8"), "untouched");
+            await api.rm("fixture/outside");
+            await api.writeFile("fixture/link", "through");
+            assert.equal(await api.readFile("fixture/input", "utf8"), "through");
             const sibling = tmpdir() + "-sibling";
             assert.equal(await api.writeFile(sibling, "bad").catch(e => e.code), "EACCES");
             assert.equal(await api.rm(tmpdir() + "/.", {recursive:true}).catch(e => e.code), "EINVAL");
             assert.equal(await api.rm(tmpdir(), {recursive:true}).catch(e => e.code), "EACCES");
             assert.equal(await readFile(local, "utf8"), "local");
-            assert.throws(() => fs.unlinkSync("fixture/input"), /EACCES/);
+            assert.throws(() => fs.unlinkSync(host + "/input"), /EACCES/);
         });
         """
-        self.standalone(source)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        host = Path(outside.name).resolve()
+        (host / "input").write_text("untouched")
+        self.standalone(source.replace("HOST", json.dumps(str(host))))
+        self.assertEqual({p.name: p.read_text() for p in host.iterdir()}, {"input": "untouched"})
         fixture = self.root / "bloodjs/fixture"
-        self.assertEqual((fixture / "input").read_bytes(), "hé!".encode())
+        self.assertEqual((fixture / "input").read_bytes(), b"through")
         self.assertTrue((fixture / "link").is_symlink())
         self.assertEqual(sorted(p.name for p in fixture.iterdir()), ["dangling", "input", "link"])
 
@@ -314,7 +323,7 @@ class Filesystem(unittest.TestCase):
             ('readFile("fixture/input", "base64")', "Unsupported readFile"),
             ('readdir("fixture", {unknownOption:true})', "Unsupported readdir"),
             ('api.writeFile(join(tmpdir(), "x"), "text", {flag:"r+"})', "Unsupported writeFile"),
-            ('fs.createReadStream(join(tmpdir(), "x"))', "Streams from temporary files"),
+            ('fs.createReadStream(join(tmpdir(), "x"))', "Uncaught ReadStream exception: Error: ENOENT"),
             ('readFile("large")', "2 MiB"),
         ):
             with self.subTest(call=call):

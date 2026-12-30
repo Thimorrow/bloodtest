@@ -360,16 +360,19 @@ class DynamicCode(unittest.TestCase):
             'const keep = []; for (;;) keep.push(new Function("a", "return a + 1"))': "allocation limit exceeded",
             'const keep = []; for (;;) keep.push(eval("() => 1"))': "allocation limit exceeded",
             'eval("x;".repeat(9000000))': "allocation limit exceeded",
-            'function f() { return eval("f()") } f()': "recursion limit exceeded",
-            'const f = new Function("g", "return g(g)"); f(f)': "recursion limit exceeded",
-            'const f = new Function("g", "return g()"); const g = () => f(g); g()': "recursion limit exceeded",
-            'function f() { eval("{".repeat(90) + "f()" + "}".repeat(90)) } f()': "recursion limit exceeded",
+            'const f = new Function("g", "return g()"); const g = () => f(g); g()': "allocation limit exceeded",
+            'function f() { eval("{".repeat(90) + "f()" + "}".repeat(90)) } f()': "allocation limit exceeded",
             'eval("(".repeat(500) + "1" + ")".repeat(500))': "nesting limit reached",
             'eval("1+".repeat(200000) + "1")': "Program too complex",
             """eval("import('./x.js')")""": "Unsupported import() in dynamic code",
             """new Function("return import('./x.js')")""": "Unsupported import() in dynamic code",
         })
-        # Test files run on worker threads, whose native stacks are smaller.
+        # Recursion is the one limit a script may catch, as in Node.
+        for body in ('function f() { return eval("f()") } f()', 'const f = new Function("g", "return g(g)"); f(f)'):
+            with self.subTest(body):
+                result = run_script(BLOODJS, f"try {{ {body} }} catch (e) {{ console.log(e instanceof RangeError, e.message); }}")
+                self.assertEqual((result.returncode, result.stdout), (0, "true Maximum call stack size exceeded\n"), result.stderr[-600:])
+        # Deep syntax and deep calls share one native stack.
         for flags in ([], ["--large"]):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory(prefix="bloodjs-eval-") as root:
                 names = []
@@ -379,14 +382,14 @@ class DynamicCode(unittest.TestCase):
                         (Path(root) / names[-1]).write_text(f"""import {{ test }} from "vitest";
 const source = "{start}".repeat(45) + "nest()" + "}}".repeat(45);
 function nest() {{ {run}; }}
-test("nested", () => {{ try {{ nest(); }} catch {{}} }});
+test("nested", () => {{ nest(); }});
 """, encoding="utf-8")
                 result = subprocess.run([str(BLOODJS), "--test", "--json", *flags, *names], cwd=root,
                                         env={"PATH": "", "HOME": root}, text=True, capture_output=True, timeout=60, check=False)
                 self.assertEqual(result.returncode, 1, result.stderr[-600:])
                 report = json.loads(result.stdout)
                 self.assertEqual((report["passed"], report["failed"]), (0, 4))
-                self.assertIn("limit", report["errors"][0])
+                self.assertRegex(report["errors"][0], "limit|Maximum call stack size exceeded")
 
     # Function constructors
 

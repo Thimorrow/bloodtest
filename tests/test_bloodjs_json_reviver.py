@@ -339,10 +339,10 @@ class JSONReviverTests(unittest.TestCase):
         deep_proc = self.cli(
             ROOT / "bloodjs",
             "-e",
-            'const t = "[".repeat(400) + "]".repeat(400); try { JSON.parse(t, (k, v) => v); } catch (e) {} console.log("silenced");',
+            'const t = "[".repeat(20000) + "]".repeat(20000); try { JSON.parse(t, (k, v) => v); } catch (e) { if (e instanceof RangeError) throw e; } console.log("silenced");',
             status=1,
         )
-        self.assertIn("recursion limit exceeded", deep_proc.stderr)
+        self.assertIn("Maximum call stack size exceeded", deep_proc.stderr)
         self.assertEqual(deep_proc.stdout, "")
 
     def test_runner_pass_and_failure_propagation(self):

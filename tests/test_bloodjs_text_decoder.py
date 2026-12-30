@@ -186,9 +186,9 @@ class TextDecoderTests(unittest.TestCase):
                 ("const d=new TextDecoder();const a=new Uint8Array(10000);"
                  "const pad='a'.repeat(16750000);d.decode(a)", "allocation limit"),
                 ("const d=new TextDecoder();const opt={get stream(){return d.decode(undefined,opt)}};"
-                 "d.decode(undefined,opt)", "recursion limit"),
+                 "d.decode(undefined,opt)", "Maximum call stack size exceeded"),
             ):
-                self.entry.write_text("try {" + code + ";} catch(e) {}")
+                self.entry.write_text("try {" + code + ";} catch(e) { if (e instanceof RangeError) throw e; }")
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(reason, self.cli(tool, status=1).stderr)
 

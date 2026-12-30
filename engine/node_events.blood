@@ -14,6 +14,11 @@ fn Machine.events_module(mut vm: Machine, line: u64 = 0) -> Value fails { Issue 
     vm.define_data(ctor, "defaultMaxListeners", number(10.0), line)?
     vm.define_data(ctor, "listenerCount", builtin("node.events.staticCount"), line)?
     vm.define_data(ctor, "addAbortListener", builtin("node.events.addAbortListener"), line)?
+    vm.define_data(ctor, "once", builtin("node.events.staticOnce"), line)?
+    vm.define_data(ctor, "on", builtin("node.events.staticOn"), line)?
+    vm.identity += 1
+    let monitor = vm.remember_symbol(Value { kind: Kind.Symbol, scope: 1, index: vm.identity, text: "events.errorMonitor" }, line)?
+    vm.define_data(ctor, "errorMonitor", monitor, line)?
     vm.define_data(ctor, "getEventListeners", builtin("node.events.getEventListeners"), line)?
     vm.define_data(ctor, "getMaxListeners", builtin("node.events.getMaxListeners"), line)?
     vm.define_data(ctor, "setMaxListeners", builtin("node.events.setMaxListeners"), line)?
@@ -49,6 +54,7 @@ fn Machine.init_emitter(mut vm: Machine, receiver: Value, args: Vec<Value>, line
 }
 
 priv fn Machine.emitter_host(mut vm: Machine, p: Program, receiver: Value, line: u64) -> Option<Value> fails { Issue } {
+    if receiver.kind == Kind.Readable { return .Some(Value { kind: Kind.Object, index: receiver.index }) }
     if receiver.kind == Kind.Object { return .Some(receiver.clone()) }
     if receiver.kind == Kind.Function {
         return .Some(Value { kind: Kind.Object, index: vm.function_object(p, receiver, line)? })
@@ -60,7 +66,7 @@ priv fn Machine.listener_table(vm: Machine, emitter: Value) -> Option<u64> {
     let host = if emitter.kind == Kind.Function {
         let id = vm.functions.lookup(emitter.number.to_u64()) ?? return .None
         Value { kind: Kind.Object, index: id }
-    } else { emitter }
+    } else if emitter.kind == Kind.Readable { Value { kind: Kind.Object, index: emitter.index } } else { emitter }
     let .Some(slot) = vm.private_slot(host, "node.events") else { return .None }
     .Some(vm.heap[slot.0].properties[slot.1].value.index)
 }
@@ -118,6 +124,10 @@ priv fn Machine.remove_listener(mut vm: Machine, p: Program, emitter: Value, eve
 }
 
 fn Machine.emit_event(mut vm: Machine, p: Program, emitter: Value, key: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if key == "error" {
+        let monitor = vm.error_monitor(line)?.property_key(line)?
+        let _ = vm.emit_event(p, emitter, monitor, args, line)?
+    }
     let list = vm.listener_list(emitter, key) ?? std.u64.MAX
     if list == std.u64.MAX || vm.heap[list].items.is_empty() {
         if key == "error" { fail vm.unhandled_event(args, line)? }
@@ -172,9 +182,7 @@ priv fn Machine.forward_event(mut vm: Machine, p: Program, method: Value, target
             vm.charge(64 * args.len(), line)?
             values = args.slice(1, args.len())
         } else if !args[1].nullish() {
-            if args[1].kind != Kind.Array { fail Issue { line, message: "Expected an array of event arguments" } }
-            vm.charge(64 * vm.heap[args[1].index].items.len(), line)?
-            values = vm.heap[args[1].index].items.clone()
+            values = vm.apply_list(p, args[1], line)?
         }
     }
     vm.call(p, method, values, line, false, owner)?
@@ -281,6 +289,8 @@ priv fn Machine.get_target_max_listeners(mut vm: Machine, target: Value, line: u
 fn Machine.emitter_call(mut vm: Machine, p: Program, receiver: Value, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text
     if name == "node.events.addAbortListener" { return vm.add_abort_listener(p, args, line)? }
+    if name == "node.events.staticOnce" { return vm.events_wait(p, "once", args, line)? }
+    if name == "node.events.staticOn" { return vm.events_wait(p, "on", args, line)? }
     if name == "node.events.getEventListeners" {
         let target_obj = args.get_cloned(0) ?? Value {}
         let event_val = args.get_cloned(1) ?? Value {}
@@ -590,4 +600,98 @@ test "maxListeners static and prototype APIs match Node 24 semantics" {
         }
         assert(threw_plain)
     }
+}
+
+// events.once and events.on, with the rules of Node's own implementation.
+priv const EVENTS_JS: str = r#"
+const abortError = signal => Object.assign(new Error('The operation was aborted', { cause: signal.reason }), { name: 'AbortError', code: 'ABORT_ERR' });
+const usable = signal => {
+  if (signal != null && !(signal instanceof AbortSignal)) throw Object.assign(new TypeError('The "options.signal" property must be an instance of AbortSignal'), { code: 'ERR_INVALID_ARG_TYPE' });
+  if (signal?.aborted) throw abortError(signal);
+};
+const add = (target, name, listener, flags) => {
+  if (typeof target?.on === 'function') target[flags?.once ? 'once' : 'on'](name, listener);
+  else if (typeof target?.addEventListener === 'function') target.addEventListener(name, listener, flags);
+  else throw Object.assign(new TypeError('The "emitter" argument must be an instance of EventEmitter'), { code: 'ERR_INVALID_ARG_TYPE' });
+};
+const remove = (target, name, listener) => {
+  if (typeof target.removeListener === 'function') target.removeListener(name, listener);
+  else target.removeEventListener(name, listener);
+};
+return {
+  async once(emitter, name, options = {}) {
+    const signal = options?.signal;
+    usable(signal);
+    return new Promise((resolve, reject) => {
+      const done = settle => value => {
+        remove(emitter, name, resolved);
+        if (watched) remove(emitter, 'error', failed);
+        if (signal != null) remove(signal, 'abort', aborted);
+        settle(value);
+      };
+      const watched = name !== 'error' && typeof emitter?.once === 'function';
+      const resolved = (...args) => done(resolve)(args);
+      const failed = done(reject);
+      const aborted = () => done(reject)(abortError(signal));
+      add(emitter, name, resolved, { once: true });
+      if (watched) emitter.once('error', failed);
+      if (signal != null) add(signal, 'abort', aborted, { once: true });
+    });
+  },
+  on(emitter, name, options = {}) {
+    const signal = options?.signal;
+    usable(signal);
+    const values = [];
+    const waiting = [];
+    let failure;
+    let finished = false;
+    const push = (...args) => { if (waiting.length) waiting.shift().resolve({ value: args, done: false }); else values.push(args); };
+    const fail = error => { if (waiting.length) waiting.shift().reject(error); else failure = { error }; stop(); };
+    const aborted = () => fail(abortError(signal));
+    const watched = name !== 'error' && typeof emitter?.on === 'function';
+    const stop = () => {
+      if (finished) return;
+      finished = true;
+      remove(emitter, name, push);
+      if (watched) remove(emitter, 'error', fail);
+      for (const event of options.close ?? []) remove(emitter, event, close);
+      if (signal != null) remove(signal, 'abort', aborted);
+      for (const { resolve } of waiting.splice(0)) resolve({ value: undefined, done: true });
+    };
+    const close = () => stop();
+    add(emitter, name, push);
+    if (watched) emitter.on('error', fail);
+    for (const event of options.close ?? []) add(emitter, event, close);
+    if (signal != null) add(signal, 'abort', aborted, { once: true });
+    return {
+      next() {
+        if (values.length) return Promise.resolve({ value: values.shift(), done: false });
+        if (failure) { const { error } = failure; failure = undefined; return Promise.reject(error); }
+        if (finished) return Promise.resolve({ value: undefined, done: true });
+        return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+      },
+      return() { stop(); return Promise.resolve({ value: undefined, done: true }); },
+      throw(error) { fail(error); return Promise.resolve({ value: undefined, done: true }); },
+      [Symbol.asyncIterator]() { return this; },
+    };
+  },
+};
+"#
+
+priv fn Machine.events_wait(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let library = vm.offline.modules.get_cloned("*node.events*") ?? Value {}
+    if library.kind == Kind.Undefined {
+        let factory = vm.engine_script(p, "node:events", "", EVENTS_JS, line)?
+        library = vm.call(p, factory, [], line)?
+        vm.offline.modules.insert("*node.events*", library.clone())
+        vm.escaped = true
+    }
+    let entry = vm.member(library, name, line)?
+    vm.call(p, entry, args, line)?
+}
+
+// One symbol per VM. Its listeners see an error without handling it.
+priv fn Machine.error_monitor(mut vm: Machine, line: u64) -> Value fails { Issue } {
+    let events = vm.events_module(line)?
+    vm.member(events, "errorMonitor", line)?
 }

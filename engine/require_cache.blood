@@ -1,0 +1,162 @@
+namespace bloodjs
+
+// State behind require.cache, require.extensions and require.main. Each part
+// exists once a program reads it, so that other programs pay nothing.
+struct RequireState {
+    cache: Value = Value {},
+    extensions: Value = Value {},
+    main: Value = Value {},
+    // Files that changed on disk after their entry was deleted, with the
+    // program that holds the new version.
+    reloaded: Map<str, u64> = Map.new(),
+}
+
+// The program that the VM started with.
+priv fn Machine.root_program(vm: Machine, p: Program) -> view Program {
+    if vm.dyn_root.is_empty() { p } else { vm.dyn_root[0] }
+}
+
+fn Machine.require_member(mut vm: Machine, p: Program, key: str, line: u64) -> Value fails { Issue } {
+    if key == "main" { return vm.require_main(p, line)? }
+    let extensions = key == "extensions"
+    let known = if extensions { vm.require_state.extensions.clone() } else { vm.require_state.cache.clone() }
+    if known.kind == Kind.Object { return known }
+    let object = vm.record(Kind.Object, Record { ordinary: true, keys: [Value { kind: Kind.Null }] }, line)?
+    object.null_prototype = true
+    vm.escaped = true
+    if extensions {
+        vm.require_state.extensions = object.clone()
+        if vm.root_program(p).jest_globals { return object }
+        for ext in [".js", ".json", ".node"] { vm.define_data(object, ext, builtin("commonjs.extension$ext"), line)? }
+        if vm.root_program(p).bun_globals {
+            for ext in [".ts", ".cts", ".mjs", ".mts"] { vm.define_data(object, ext, builtin("commonjs.extension$ext"), line)? }
+        }
+        return object
+    }
+    vm.require_state.cache = object.clone()
+    for prog in 0..vm.dyn_programs.len() + 1 {
+        let graph = if prog == vm.dyn_active { p.commonjs } else if prog == 0 { vm.dyn_root[0].commonjs } else { vm.dyn_programs[prog - 1].commonjs }
+        let loaded: Vec<(str, Value)> = []
+        for path in graph.bodies.keys_view() {
+            if graph.bodies.lookup(path) is .Some(id) && vm.module_value(prog, id) is .Some(module) { loaded.push((path.clone(), module)) }
+        }
+        let first_json = loaded.len()
+        for path in graph.json_sources.keys_view() {
+            if graph.json_sources.lookup(path) is .Some(id) && vm.module_value(prog, id) is .Some(value) { loaded.push((path.clone(), value)) }
+        }
+        for i in 0..loaded.len() {
+            let (path, value) = loaded[i]
+            if vm.heap[object.index].property(path).is_some() { continue }
+            if i < first_json { vm.define_data(object, path, value, line)? } else { vm.cache_json(path, value, line)? }
+        }
+    }
+    object
+}
+
+// What a program already evaluated for one of its CommonJS or JSON nodes.
+fn Machine.module_value(vm: Machine, prog: u64, id: u64) -> Option<Value> {
+    if prog == vm.dyn_active { return vm.commonjs.get_cloned(id) }
+    if prog == 0 { return vm.dyn_root_caches[0].commonjs.get_cloned(id) }
+    vm.dyn_caches[prog - 1].commonjs.get_cloned(id)
+}
+
+fn Machine.cache_json(mut vm: Machine, path: str, value: Value, line: u64) fails { Issue } {
+    if vm.require_state.cache.kind != Kind.Object { return }
+    let module = vm.module_record(path, value, Value {}, line)?
+    vm.define_data(module, "loaded", boolean(true), line)?
+    vm.define_data(vm.require_state.cache, path, module, line)?
+}
+
+fn Machine.module_record(mut vm: Machine, path: str, exports: Value, parent: Value, line: u64) -> Value fails { Issue } {
+    let children = vm.record(Kind.Array, Record {}, line)?
+    let data = Record { ordinary: true }
+    data.append_field("id", string(path))
+    data.append_field("path", string(std.path.parent(path) ?? "."))
+    data.append_field("exports", exports.clone())
+    data.append_field("filename", string(path))
+    data.append_field("loaded", boolean(false))
+    data.append_field("children", children)
+    data.properties.push(Property { name: "parent", value: parent.clone(), enumerable: false })
+    let module = vm.record(Kind.Object, move data, line)?
+    vm.adopt_module(parent, module, line)?
+    module
+}
+
+fn Machine.adopt_module(mut vm: Machine, parent: Value, module: Value, line: u64) fails { Issue } {
+    if parent.kind != Kind.Object { return }
+    let .Some(at) = vm.heap[parent.index].property("children") else { return }
+    let children = vm.heap[parent.index].properties[at].value.clone()
+    if children.kind != Kind.Array { return }
+    for child in vm.heap[children.index].items { if child.kind == Kind.Object && child.index == module.index { return } }
+    vm.charge(48, line)?
+    if children.index < vm.prior_heap { vm.escaped = true }
+    vm.heap[children.index].items.push(module.clone())
+}
+
+// The module of the entry file. Vitest and node:test start from ES modules,
+// which have none. Jest and Bun give every test file one.
+fn Machine.require_main(mut vm: Machine, p: Program, line: u64) -> Value fails { Issue } {
+    if vm.require_state.main.kind == Kind.Object { return vm.require_state.main.clone() }
+    let root = vm.root_program(p)
+    let entry = if !root.entry_path.is_empty() || root.modules.is_empty() { root.entry_path.clone() } else { root.modules[root.modules.len() - 1].path.clone() }
+    if root.commonjs.bodies.lookup(entry) is .Some(body) { return vm.module_value(0, body) ?? Value {} }
+    if !root.jest_globals && !root.bun_globals { return Value {} }
+    let exports = vm.record(Kind.Object, Record { ordinary: true }, line)?
+    let module = vm.module_record(entry, exports, Value { kind: Kind.Null }, line)?
+    vm.escaped = true
+    vm.require_state.main = module.clone()
+    module
+}
+
+// The entry that decides what a require returns. Jest hands out a view of
+// its registry that ignores writes and deletions, so requires never ask it.
+fn Machine.cached_module(vm: Machine, p: Program, path: str) -> Option<Value> {
+    if !vm.follows_cache(p) { return .None }
+    let at = vm.heap[vm.require_state.cache.index].property(path) ?? return .None
+    .Some(vm.heap[vm.require_state.cache.index].properties[at].read_value())
+}
+
+fn Machine.follows_cache(vm: Machine, p: Program) -> bool {
+    vm.require_state.cache.kind == Kind.Object && !vm.root_program(p).jest_globals
+}
+
+fn Machine.forget_modules(mut vm: Machine) {
+    vm.require_state.reloaded = Map.new()
+    if vm.require_state.cache.kind != Kind.Object { return }
+    vm.heap[vm.require_state.cache.index].properties = []
+    vm.heap[vm.require_state.cache.index].fields = NameIndex {}
+}
+
+// Node reads a file again once its entry is gone. An unchanged one can run
+// from the parsed program.
+fn Machine.reload_module(mut vm: Machine, p: Program, path: str, line: u64) -> Option<(u64, CommonJSTarget)> needs { std.sys.Fs } fails { Issue } {
+    let source = vm.read_module(path, line)?
+    let known = if vm.dyn_active != 0 { vm.dynamic.programs[vm.dyn_active - 1].sources.files }
+        else if vm.dyn_root.is_empty() { p.sources.files } else { vm.dynamic.root.sources.files }
+    for text in known { if text == source { return .None } }
+    let (prog, target) = vm.link_required(p, path, "", line)?
+    vm.require_state.reloaded.insert(path.clone(), prog)
+    .Some((prog, target))
+}
+
+fn Machine.read_module(mut vm: Machine, path: str, line: u64) -> str needs { std.sys.Fs } fails { Issue } {
+    let loader = Loader {}
+    loader.configure_limits(vm.large)
+    let source = try { loader.read_source(path)? } catch {
+        Issue { .. } => fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$path'", "Error")?,
+    }
+    vm.charge(source.len(), line)?
+    source
+}
+
+// A replaced handler decides how a file becomes a module. BloodJS cannot
+// run one, so the next file it would handle stops the run.
+fn Machine.check_extension(vm: Machine, path: str, line: u64) fails { Issue } {
+    if vm.require_state.extensions.kind != Kind.Object { return }
+    let ext = if path.ends_with(".json") { ".json" } else { ".js" }
+    let at = vm.heap[vm.require_state.extensions.index].property(ext) ?? return
+    let handler = vm.heap[vm.require_state.extensions.index].properties[at].value
+    if handler.kind != Kind.Builtin || handler.text != "commonjs.extension$ext" {
+        fail Issue { line, message: "Unsupported require.extensions handler for '$ext' while loading $path" }
+    }
+}

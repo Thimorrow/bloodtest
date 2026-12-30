@@ -172,8 +172,11 @@ class BloodJS(unittest.TestCase):
         """
         for source in (
             passing + "class Unsupported { #field = 1; #field; }",
-            'import {value} from "./missing";' + passing,
-            'import {absent} from "./lib";' + passing,
+            # Bun removes unused TypeScript bindings. A live import or
+            # explicit side-effect import must still fail before test code.
+            'import "./missing";' + passing,
+            'import {value} from "./missing";' + passing.replace("console.log", "void value; console.log"),
+            'import {absent} from "./lib";' + passing.replace("console.log", "void absent; console.log"),
         ):
             with self.subTest(source=source):
                 self.write(CASE, source)

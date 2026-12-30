@@ -1,0 +1,246 @@
+namespace bloodjs
+
+// expect.extend, expect.addSnapshotSerializer and the receiver of a custom
+// matcher. The registrations live in the VM of one test file.
+const SAMPLE_QUESTION: str = "A custom asymmetric matcher needs an answer"
+
+fn Machine.custom_matcher(vm: Machine, name: str) -> Option<Value> {
+    let table = vm.offline.modules.get_cloned("expect.matchers") ?? return .None
+    let i = vm.heap[table.index].property(name) ?? return .None
+    .Some(vm.heap[table.index].properties[i].value.clone())
+}
+
+// The properties that extend adds to expect and expect.not.
+fn Machine.expect_member(vm: Machine, base: str, key: str) -> Option<Value> {
+    let inverted = base.ends_with(".not")
+    if !inverted && (key is "extend" | "addSnapshotSerializer") { return .Some(builtin("expect.$key")) }
+    if vm.custom_matcher(key).is_none() { return .None }
+    .Some(Value { kind: Kind.Builtin, text: "expect.custom:$key", number: if inverted { 1.0 } else { 0.0 } })
+}
+
+priv fn Machine.expect_store(mut vm: Machine, name: str, kind: Kind, line: u64) -> Value fails { Issue } {
+    if vm.offline.modules.get_cloned(name) is .Some(found) { return found }
+    let made = vm.record(kind, Record { ordinary: true }, line)?
+    vm.offline.modules.insert(name.clone(), made.clone())
+    // The entry outlives the callback that created it.
+    vm.escaped = true
+    made
+}
+
+fn Machine.expect_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let first = offline_arg(args, 0)
+    if target.text == "expect.extend" {
+        if !first.object_like() { fail vm.node_error(line, "", "expect.extend needs an object of matchers")? }
+        let table = vm.expect_store("expect.matchers", Kind.Object, line)?
+        let names = vm.host_call(p, builtin("Object.keys"), [first.clone()], line)?
+        for i in 0..vm.heap[names.index].items.len() {
+            let name = vm.heap[names.index].items[i].text.clone()
+            let matcher = vm.read_member(p, first, name, line)?
+            if !matcher.host_callable() {
+                fail vm.node_error(line, "", "expect.extend: `$name` is not a valid matcher. Must be a function, is \"${vitest_typeof(matcher)}\"")?
+            }
+            vm.charge(96 + name.len(), line)?
+            vm.heap[table.index].set_field(name, matcher)
+        }
+        return .Some(Value {})
+    }
+    if target.text == "expect.addSnapshotSerializer" {
+        if !vm.option(p, first, "test", line)?.host_callable() ||
+            (!vm.option(p, first, "serialize", line)?.host_callable() && !vm.option(p, first, "print", line)?.host_callable()) {
+            fail vm.node_error(line, "", "expect.addSnapshotSerializer needs an object with the functions test and serialize or print")?
+        }
+        let list = vm.expect_store("expect.serializers", Kind.Array, line)?
+        vm.charge(64, line)?
+        vm.heap[list.index].items.push(first)
+        return .Some(Value {})
+    }
+    if target.text.starts_with("expect.custom:") {
+        let name = target.text["expect.custom:".len()..target.text.len()]
+        let matcher = vm.custom_matcher(name) ?? return .None
+        let memo = vm.expect_store("expect.answers", Kind.Object, line)?
+        let items: Vec<Value> = [matcher, memo, string(name.clone()), boolean(target.number != 0.0)]
+        items.append_move(args.clone())
+        let marker = vm.record(Kind.Object, Record { items }, line)?
+        marker.text = "jest.custom"
+        marker.number = target.number
+        return .Some(marker)
+    }
+    if target.text == "expect.result" { return .Some(vm.custom_result(p, first, target.number == 1.0, line)?) }
+    if target.text == "expect.equals" {
+        let other = offline_arg(args, 1)
+        let subset = false
+        let testers = offline_arg(args, 2)
+        if testers.kind == Kind.Array {
+            for tester in vm.heap[testers.index].items {
+                if tester.text == "expect.utils.subsetEquality" { subset = true }
+                else if tester.text != "expect.utils.iterableEquality" { fail Issue { line, message: "Unsupported custom equality tester in this.equals" } }
+            }
+        }
+        if subset && first.object_like() && other.object_like() { return .Some(boolean(vm.expect_subset(p, first, other, line)?)) }
+        let api = if target.number == 0.0 { ExpectAPI.Shared } else { ExpectAPI.Jest }
+        return .Some(boolean(vm.expect_equal(p, first, other, api.equality(offline_arg(args, 3).truth()), line)?))
+    }
+    if target.text is "expect.printer" | "expect.print" { return .Some(vm.serializer_child(p, target, args, line)?) }
+    if target.text == "expect.indent" {
+        let indent = vm.heap[target.index].items[0].text
+        return .Some(string("$indent  ${first.display().replace("\n", "\n$indent  ")}"))
+    }
+    if target.text.starts_with("expect.utils.") { return .Some(vm.matcher_util(p, target.text["expect.utils.".len()..target.text.len()], args, line)?) }
+    .None
+}
+
+priv fn Machine.expect_subset(mut vm: Machine, p: Program, a: Value, b: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let start = vm.sample_answers()
+    defer vm.forget_answers(start)
+    while true {
+        return try { vm.jest_subset_with(p, a, b, ExpectAPI.Jest, line)? } catch { e => { vm.answer_sample(p, move e, line)?; continue } }
+    }
+    false
+}
+
+priv fn Machine.matcher_context(mut vm: Machine, p: Program, promise: str, inverted: bool, api: ExpectAPI, line: u64) -> Value fails { Issue } {
+    let utils = if vm.offline.modules.get_cloned("expect.utils") is .Some(found) { found } else {
+        let data = Record { ordinary: true }
+        for name in ["EXPECTED_COLOR", "RECEIVED_COLOR", "INVERTED_COLOR", "BOLD_WEIGHT", "DIM_COLOR", "matcherHint", "matcherErrorMessage", "stringify",
+            "printExpected", "printReceived", "printDiffOrStringify", "diff", "iterableEquality", "subsetEquality"] {
+            data.append_field(name, builtin("expect.utils.$name"))
+        }
+        let made = vm.record(Kind.Object, move data, line)?
+        vm.offline.modules.insert("expect.utils", made.clone())
+        vm.escaped = true
+        made
+    }
+    let title = vm.snapshots.title.clone()
+    let context = Record { ordinary: true }
+    context.append_field("customTesters", vm.record(Kind.Array, Record {}, line)?)
+    context.append_field("isNot", boolean(inverted))
+    context.append_field("promise", string(promise))
+    context.append_field("expand", boolean(false))
+    context.append_field("equals", Value { kind: Kind.Builtin, text: "expect.equals", number: if api == ExpectAPI.Shared { 0.0 } else { 1.0 } })
+    context.append_field("utils", utils)
+    context.append_field("currentTestName", string(if vm.vitest || vm.rstest { title.clone() } else { title.replace(" > ", " ") }))
+    context.append_field("testPath", string(p.entry_path))
+    vm.record(Kind.Object, move context, line)?
+}
+
+fn Machine.custom_assertion(mut vm: Machine, p: Program, matcher: Value, target: Value, actual: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let promise = if target.scope == 2 { "resolves" } else if target.scope == 3 { "rejects" } else { "" }
+    let inverted = target.number == 1.0
+    let receiver = vm.matcher_context(p, promise, inverted, vm.heap[target.index].expect_api, line)?
+    let row: Vec<Value> = [actual.clone()]
+    row.append_move(args.clone())
+    let result = vm.call(p, matcher, row, line, false, receiver)?
+    if result.kind != Kind.BunPromise && !vm.may_be_thenable(result) { return vm.custom_result(p, result, inverted, line)? }
+    vm.start_host_jobs()
+    let source = if result.kind == Kind.BunPromise { result } else { vm.bun_promise(result, false, line)? }
+    let check = Value { kind: Kind.Builtin, text: "expect.result", number: target.number }
+    vm.bun_then(p, source, "Promise.prototype.then", [check], line)?
+}
+
+fn Machine.matcher_error(mut vm: Machine, message: str, line: u64) -> Issue fails { Issue } {
+    let error = vm.node_error(line, "", message, "Error")?
+    // Reports show the message without the class.
+    error.message = message.clone()
+    error
+}
+
+priv fn Machine.custom_result(mut vm: Machine, p: Program, result: Value, inverted: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let pass = if result.object_like() { vm.read_member(p, result, "pass", line)? } else { Value {} }
+    let message = if pass.kind == Kind.Boolean { vm.read_member(p, result, "message", line)? } else { Value {} }
+    if pass.kind != Kind.Boolean || (message.truth() && message.kind != Kind.String && !message.host_callable()) {
+        let shown = vm.render(result)
+        fail vm.matcher_error("Unexpected return from a matcher function.\nMatcher functions should return an object in the following format:\n  {message?: string | function, pass: boolean}\n'$shown' was returned", line)?
+    }
+    if pass.truth() != inverted { return Value {} }
+    let text = if message.host_callable() { vm.call(p, message, [], line)? }
+        else if message.truth() { message }
+        else { string("No message was specified for this matcher.") }
+    fail vm.matcher_error(if text.kind == Kind.String { text.text } else { vm.render(text) }, line)?
+}
+
+// Comparisons run without an evaluator. The first one that meets a custom
+// matcher stops with a question. Its caller runs the matcher, stores the
+// answer and compares again. The answers last for a single assertion, since
+// a test can change the compared value afterwards.
+fn sample_answer(heap: Vec<Record>, marker: Value, actual: Value) -> bool fails { Issue } {
+    let memo = heap[heap[marker.index].items[1].index]
+    for i in 0..memo.items.len() {
+        if memo.keys[2 * i].index == marker.index && memo.keys[2 * i + 1].same(actual, true) { return memo.items[i].truth() }
+    }
+    fail Issue { line: marker.index, message: SAMPLE_QUESTION, value: .Some(actual.clone()) }
+}
+
+fn Machine.sample_answers(vm: Machine) -> u64 {
+    let memo = vm.offline.modules.get_cloned("expect.answers") ?? return 0
+    vm.heap[memo.index].items.len()
+}
+
+fn Machine.forget_answers(mut vm: Machine, start: u64) {
+    let memo = vm.offline.modules.get_cloned("expect.answers") ?? return
+    vm.heap[memo.index].items.truncate(start)
+    vm.heap[memo.index].keys.truncate(2 * start)
+}
+
+fn Machine.answer_sample(mut vm: Machine, p: Program, move question: Issue, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if question.message != SAMPLE_QUESTION { fail question }
+    vm.tick(line)?
+    let marker = Value { kind: Kind.Object, index: question.line, text: "jest.custom" }
+    let actual = question.value.clone() ?? Value {}
+    let parts = vm.heap[marker.index].items.clone()
+    let row: Vec<Value> = [actual.clone()]
+    for i in 4..parts.len() { row.push(parts[i].clone()) }
+    let receiver = vm.matcher_context(p, "", parts[3].truth(), ExpectAPI.Jest, line)?
+    let result = vm.call(p, parts[0], row, line, false, receiver)?
+    let pass = if result.object_like() { vm.read_member(p, result, "pass", line)? } else { Value {} }
+    if pass.kind != Kind.Boolean { fail Issue { line, message: "Unsupported result of the asymmetric matcher '${parts[2].text}'" } }
+    vm.charge(192, line)?
+    vm.heap[parts[1].index].keys.push(marker)
+    vm.heap[parts[1].index].keys.push(actual)
+    vm.heap[parts[1].index].items.push(pass)
+}
+
+priv fn Machine.option(mut vm: Machine, p: Program, base: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if base.object_like() { vm.read_member(p, base, key, line)? } else { Value {} }
+}
+
+priv fn Machine.matcher_util(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let first = offline_arg(args, 0)
+    if name is "iterableEquality" | "subsetEquality" {
+        let other = offline_arg(args, 1)
+        if name == "subsetEquality" {
+            return if first.object_like() && other.object_like() { boolean(vm.expect_subset(p, first, other, line)?) } else { Value {} }
+        }
+        if !(first.kind is .Array | .Set | .Map) || first.kind != other.kind { return Value {} }
+        return boolean(vm.expect_equal(p, first, other, Equality.JestBun, line)?)
+    }
+    if name is "stringify" | "printReceived" | "printExpected" { return string(vm.stringify(p, first, line)?) }
+    // A report has no colors, as in both runners without a terminal.
+    if name.ends_with("_COLOR") || name == "BOLD_WEIGHT" { return first }
+    if name == "matcherErrorMessage" {
+        let detail = offline_arg(args, 2)
+        return string("${first.display()}\n\nMatcher error: ${offline_arg(args, 1).display()}${if detail.kind == Kind.String { "\n\n${detail.text}" } else { "" }}")
+    }
+    if name is "printDiffOrStringify" | "diff" {
+        // shortcut: whole values instead of a line diff, extend when a test asserts on the diff
+        let labels: Vec<str> = []
+        for i in 2..4 {
+            let label = if name == "diff" { Value {} } else { offline_arg(args, i) }
+            labels.push(if label.kind == Kind.String { label.text } else if i == 2 { "Expected" } else { "Received" })
+        }
+        return string("${labels[0]}: ${vm.stringify(p, first, line)?}\n${labels[1]}: ${vm.stringify(p, offline_arg(args, 1), line)?}")
+    }
+    // matcherHint(name, received, expected, options)
+    let options = offline_arg(args, 3)
+    let received = if args.len() > 1 && args[1].kind == Kind.String { args[1].text.clone() } else { "received" }
+    let expected = if args.len() > 2 && args[2].kind == Kind.String { args[2].text.clone() } else { "expected" }
+    let promise = vm.option(p, options, "promise", line)?
+    let second = vm.option(p, options, "secondArgument", line)?
+    let comment = vm.option(p, options, "comment", line)?
+    let out = if vm.option(p, options, "isDirectExpectCall", line)?.truth() { "expect" } else if received.is_empty() { "" } else { "expect($received)" }
+    if promise.truth() { out.push(".${promise.display()}") }
+    if vm.option(p, options, "isNot", line)?.truth() { out.push(".not") }
+    out.push(if first.display().contains(".") { first.display() } else { ".${first.display()}" })
+    out.push(if expected.is_empty() { "()" } else if second.truth() { "($expected, ${second.display()})" } else { "($expected)" })
+    if comment.truth() { out.push(" // ${comment.display()}") }
+    string(out)
+}

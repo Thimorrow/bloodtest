@@ -265,19 +265,23 @@ class Promisify(unittest.TestCase):
         self.check(path, passed=2)
 
     def test_file_isolation_and_host_denial(self):
-        host = self.write("canary", "unchanged")
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        host = Path(outside.name).resolve() / "canary"
+        host.write_text("unchanged")
         files = [self.write(f"isolated{i}.test.ts", IMPORTS + VITEST + """
             import fs from "fs";
+            import {tmpdir} from "os";
             const read = promisify(fs.readFile);
             const write = promisify(fs.writeFile);
             test("isolated", async () => {
-                const path = "/tmp/bloodjs/shared";
+                const path = tmpdir() + "/shared";
                 await expect(read(path)).rejects.toThrow("ENOENT");
                 await write(path, "CONTENTS");
                 expect(await read(path, "utf8")).toBe("CONTENTS");
-                await expect(read(HOST)).rejects.toThrow("EACCES");
+                expect(await read(HOST, "utf8")).toBe("unchanged");
                 await expect(write(HOST, "changed")).rejects.toThrow("EACCES");
-                await expect(write("/tmp/bloodjs/../forbidden", "changed")).rejects.toThrow("EACCES");
+                await expect(write(tmpdir() + "/../../../forbidden-bloodjs", "changed")).rejects.toThrow("EACCES");
             });
         """.replace("CONTENTS", f"file-{i}").replace("HOST", json.dumps(str(host)))) for i in range(2)]
         for serial in [False, True]:
@@ -314,7 +318,7 @@ class Promisify(unittest.TestCase):
             test("recursive custom getter", () => {
                 function api() {}
                 Object.defineProperty(api, promisify.custom, {get() { return promisify(api); }});
-                try { promisify(api); } catch (e) {}
+                promisify(api);
             });
             test("recursive", async () => {
                 const fn = promisify(cb => { fn(); });
@@ -322,4 +326,4 @@ class Promisify(unittest.TestCase):
             });
         """)
         self.check(path, passed=0, errors=["did not settle", "unavailableHost",
-                                           "recursion limit", "recursion limit"])
+                                           "recursion limit", "did not settle"])

@@ -1,0 +1,144 @@
+namespace bloodjs
+
+// Share the existing bounded file reads, decoding and typed-array storage.
+// Bun.file() itself does no I/O. Reads observe edits after handle creation.
+fn bun_export(key: str) -> bool {
+    key is "Glob" | "JSONC" | "gc" | "semver" | "version" | "hash" | "sleep" | "file" | "fileURLToPath" | "pathToFileURL" | "gzipSync" | "gunzipSync" |
+        "deflateSync" | "inflateSync" | "spawn" | "spawnSync" | "$"
+}
+
+fn bun_host_binding(key: str) -> Value {
+    if key is "fileURLToPath" | "pathToFileURL" { return builtin("node.$key") }
+    builtin("bun.$key")
+}
+
+fn Machine.bun_file(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.len() != 1 || !(args[0].kind is .String | .Url) {
+        fail Issue { line, message: "Bun.file requires one local path or file URL" }
+    }
+    let path = if args[0].kind == Kind.Url { vm.file_path(args[0], line)? } else { args[0].text.clone() }
+    vm.charge(896 + 2 * path.len(), line)?
+    let data = Record { items: [string(path)] }
+    let result = vm.record(Kind.Object, move data, line)?
+    result.text = "BunFile"
+    result
+}
+
+// Resolve metadata lazily, using the same real/virtual file policy as fs.
+// Missing files have a size of zero. Directories do not pass exists().
+fn Machine.bun_stat(mut vm: Machine, base: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let path = vm.heap[base.index].items[0].clone()
+    let stat = try { vm.fs_call("stat", [path], line)? } catch {
+        Issue { thrown: true, .. } => return if key == "size" { number(0.0) } else { boolean(false) },
+        _ => ?,
+    }
+    if key == "size" { return vm.member(stat, "size", line)? }
+    boolean(stat.scope == 1)
+}
+
+priv fn bun_file_type(path: str) -> str {
+    let pos = path.rfind(".") ?? return "application/octet-stream"
+    let ext = std.text.ascii_lower_str(path[pos + 1..path.len()].clone())
+    match ext {
+        "json" => "application/json;charset=utf-8",
+        "js" | "ts" | "mjs" | "jsx" | "tsx" | "cjs" => "text/javascript;charset=utf-8",
+        "txt" => "text/plain;charset=utf-8",
+        "css" => "text/css;charset=utf-8",
+        "html" | "htm" => "text/html;charset=utf-8",
+        "md" => "text/markdown",
+        "yaml" | "yml" => "text/yaml",
+        "csv" => "text/csv",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn Machine.bun_file_property(vm: Machine, base: Value, key: str) -> Value {
+    let path = vm.heap[base.index].items[0]
+    if key == "name" { return path.clone() }
+    if key == "type" { return string(bun_file_type(path.text)) }
+    if key == "constructor" { return builtin("Blob") }
+    if key is "arrayBuffer" | "bytes" | "text" | "json" | "exists" { return builtin("bun.file.$key") }
+    Value {}
+}
+
+fn Machine.bun_file_read(mut vm: Machine, p: Program, receiver: Value, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if receiver.kind != Kind.Object || receiver.text != "BunFile" {
+        fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a Bun file")?
+    }
+    vm.start_host_jobs()
+    let path = vm.heap[receiver.index].items[0].clone()
+    let value = try {
+        if name == "bun.file.exists" { vm.bun_stat(receiver, "exists", line)? }
+        else if name is "bun.file.text" | "bun.file.json" {
+            let text = vm.fs_call("readFile", [path, string("utf8")], line)?
+            if name == "bun.file.json" { vm.host_call(p, builtin("JSON.parse"), [text], line)? } else { text }
+        } else {
+            let bytes = vm.fs_call("readFile", [path], line)?
+            if name == "bun.file.arrayBuffer" {
+                Value { kind: Kind.Buffer, index: vm.views[bytes.index].buffer }
+            } else {
+                bytes.text = ""
+                bytes
+            }
+        }
+    } catch {
+        Issue { thrown: true, value: .Some(err), .. } => {
+            if err.kind == Kind.Error && vm.member(err, "code", line)?.text == "EISDIR" {
+                let problem = vm.node_error(line, "EISDIR", "Directories cannot be read like files", "Error")?
+                return vm.bun_promise(problem.value ?? err, true, line)?
+            }
+            return vm.bun_promise(err, true, line)?
+        },
+        _ => ?,
+    }
+    vm.bun_promise(value, false, line)?
+}
+
+// Bun reports codec failures as plain errors without Node's error code.
+// Distinguish invalid headers from incomplete streams using the input view.
+priv fn Machine.bun_codec_failure(vm: Machine, name: str, data: Value) -> str {
+    let v = if data.kind == Kind.String { ByteView { buffer: 0, start: 0, size: data.text.len() } }
+        else { node_byte_view(data, vm.buffers, vm.views) }
+    if v.size == 0 { return "Zlib returned an error" }
+    let first = if data.kind == Kind.String { data.text.byte(0) } else { vm.buffers[v.buffer][v.start] }
+    if name == "bun.inflateSync" && (first & 6u8) == 6 { return "invalid block type" }
+    if name == "bun.gunzipSync" && v.size >= 2 {
+        let next = if data.kind == Kind.String { data.text.byte(1) } else { vm.buffers[v.buffer][v.start + 1] }
+        if first != 31 || next != 139 { return "incorrect header check" }
+    }
+    "Zlib returned an error"
+}
+
+fn Machine.bun_codec(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = match name {
+        "bun.gzipSync" => "gzipSync",
+        "bun.gunzipSync" => "gunzipSync",
+        "bun.deflateSync" => "deflateRawSync",
+        "bun.inflateSync" => "inflateRawSync",
+        _ => fail Issue { line, message: "Unknown Bun codec" },
+    }
+    if args.is_empty() || (!(args[0].kind is .String | .Buffer) && !args[0].byte_view()) {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "data must be a string, ArrayBuffer or ArrayBufferView")?
+    }
+    let value = try { vm.codec_call(p, op, args, line)? } catch {
+        error => {
+            if error.thrown && error.value is .Some(err) && err.kind == Kind.Error &&
+                (vm.member(err, "code", line)?.text is "Z_DATA_ERROR" | "Z_BUF_ERROR") {
+                let message = vm.bun_codec_failure(name, args[0])
+                fail vm.node_error(line, "", message, "Error")?
+            }
+            fail error
+        },
+    }
+    // The Node adapter marks the same Uint8Array storage as a Buffer.
+    value.text = ""
+    value
+}

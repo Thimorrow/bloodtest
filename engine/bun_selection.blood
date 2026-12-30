@@ -1,0 +1,137 @@
+namespace bloodjs
+
+// Only a recognized literal command can narrow built-in discovery.
+pub struct BunSelection {
+    enabled: bool = false,
+    test_environment: bool = false,
+    filters: Vec<str> = [],
+    paths: Vec<str> = [],
+    ignore: Vec<str> = [],
+    env: Vec<(str, str)> = [],
+}
+
+priv fn bun_literal(word: str) -> Option<str> {
+    if word.is_empty() || word.contains("'") || word.contains("\"") ||
+        word.starts_with("-") || word.starts_with("/") || word.contains("..") { return .None }
+    .Some(word.clone())
+}
+
+pub fn bun_project_selection() -> BunSelection needs { std.sys.Fs } {
+    let command = project_command()
+    if command.runner != "bun" { return BunSelection {} }
+    let plan = bun_arguments(command.args)
+    plan.env = command.env.clone()
+    plan
+}
+
+priv fn bun_arguments(words: Vec<str>) -> BunSelection {
+    let plan = BunSelection { enabled: true }
+    let take = false
+    let take_env = false
+    for word in words {
+        if word == "--env-file" && !take && !take_env { take_env = true; continue }
+        if !take && (take_env || word.starts_with("--env-file=")) {
+            let raw = if take_env { word.clone() } else { word["--env-file=".len()..word.len()].clone() }
+            let name = bun_literal(raw) ?? return BunSelection { enabled: true }
+            if plan.test_environment || !(name is ".env.test" | "./.env.test") { return BunSelection { enabled: true } }
+            plan.test_environment = true
+            take_env = false
+            continue
+        }
+        if word == "--path-ignore-patterns" && !take { take = true; continue }
+        let prefix = "--path-ignore-patterns="
+        if take || word.starts_with(prefix) {
+            let raw = if take { word.clone() } else { word[prefix.len()..word.len()].clone() }
+            let value = bun_literal(raw) ?? return BunSelection { enabled: true }
+            plan.ignore.push(value)
+            take = false
+            continue
+        }
+        // These do not change which tests run or how each of them ends.
+        if word is "--bail" | "--coverage" || word.starts_with("--bail=") { continue }
+        let value = bun_literal(word) ?? return BunSelection { enabled: true }
+        for mark in ["*", "?", "[", "{", "="] {
+            if value.contains(mark) { return BunSelection { enabled: true } }
+        }
+        // Bun runs a ./ path itself, whatever the name of the file is.
+        if value.starts_with("./") { plan.paths.push(value) } else { plan.filters.push(value) }
+    }
+    if take || take_env { return BunSelection { enabled: true } }
+    plan
+}
+
+pub fn BunSelection.selected(plan: BunSelection, move files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if !plan.enabled || (plan.filters.is_empty() && plan.paths.is_empty() && plan.ignore.is_empty()) { return files }
+    let cwd = std.sys.Fs.resolve(".") ?? return files
+    let prefix = if cwd == "/" { "/" } else { "$cwd/" }
+    let selected: Vec<str> = []
+    let directories: Vec<str> = []
+    for path in plan.paths {
+        let target = std.sys.Fs.resolve(path) ?? path.clone()
+        let kind = try { std.sys.Fs.stat(target)?.kind } catch { std.sys.IoError { .. } => .File }
+        if kind == .Dir { directories.push("$target/") } else { selected.push(target) }
+    }
+    let vm = Machine {}
+    for file in files {
+        if !file.starts_with(prefix) { return files }
+        let relative = file[prefix.len()..file.len()]
+        let keep = (plan.filters.is_empty() && plan.paths.is_empty()) || (for filter in plan.filters {
+            if relative.contains(filter) { break true }
+        } else { false }) || (for dir in directories { if file.starts_with(dir) { break true } } else { false })
+        if !keep || selected.contains(file) { continue }
+        // Bun applies ignore globs to relative file names and each ancestor.
+        let skip = for pattern in plan.ignore {
+            if pattern.starts_with("./") || pattern.ends_with("/") { continue }
+            let hit = for i in 0..relative.len()+1 {
+                if i < relative.len() && relative.byte(i) != '/' { continue }
+                let name = relative[0..i].clone()
+                let result = vm.matches_glob([string(name), string(pattern)], 0, true) ?? return files
+                if result.truth() { break true }
+            } else { false }
+            if hit { break true }
+        } else { false }
+        if !skip { selected.push(file.clone()) }
+    }
+    selected
+}
+
+// Read only the test fixture explicitly named by a simple package test
+// command. No directory search, inherited variables, shell expansion,
+// additional dotenv names or environment changes outside this one realm.
+fn Machine.bun_environment(mut vm: Machine, mut environment: Record) needs { std.sys.Fs } fails { Issue } {
+    let path = ".env.test"
+    let invalid = Issue { line: 0, message: "Expected a local regular .env.test file containing literal key/value pairs" }
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { .. } => fail invalid,
+    }
+    if stat.kind != .File || stat.len > 65536 { fail invalid }
+    let raw = std.sys.Fs.read_regular_bounded(path, 65536) ?? fail invalid
+    let text = raw.to_str() ?? fail invalid
+    vm.spend_steps(text.len(), 0)?
+    vm.charge(text.len() * 2, 0)?
+    let entries = 0u64
+    for row in text.split("\n") {
+        let item = row.trim().clone()
+        if item.is_empty() || item.starts_with("#") { continue }
+        entries += 1
+        if entries > 256 { fail invalid }
+        let sep = item.find("=") ?? fail invalid
+        let key = item[0..sep].trim().clone()
+        if key.is_empty() || key.len() > 255 { fail invalid }
+        for i in 0..key.len() {
+            let c = key.byte(i)
+            if c != '_' && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+                !(i != 0 && std.text.is_ascii_digit(c)) { fail invalid }
+        }
+        let value = item[sep+1..item.len()].trim().clone()
+        if value.contains("\\") || value.contains("\0") || value.contains("$") || value.contains("`") { fail invalid }
+        if value.starts_with("'") || value.starts_with("\"") {
+            if value.len() < 2 || value.byte(value.len()-1) != value.byte(0) { fail invalid }
+            value = value[1..value.len()-1].clone()
+        } else if value.contains("#") { fail invalid }
+        if value.contains("'") || value.contains("\"") { fail invalid }
+        vm.charge(96, 0)?
+        environment.set_field(key, string(value))
+    }
+}

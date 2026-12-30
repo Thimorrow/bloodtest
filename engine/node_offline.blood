@@ -12,7 +12,7 @@ struct OfflineState {
 
 fn offline_module(source: str) -> str {
     let name = if source.starts_with("node:") { source[5..source.len()] } else { source }
-    if name is "tty" | "punycode" | "constants" | "perf_hooks" | "diagnostics_channel" | "worker_threads" | "console" | "timers" | "timers/promises" | "vm" {
+    if name is "tty" | "punycode" | "constants" | "perf_hooks" | "diagnostics_channel" | "worker_threads" | "console" | "timers" | "timers/promises" | "readline" | "readline/promises" | "v8" | "vm" {
         return name.clone()
     }
     ""
@@ -29,6 +29,10 @@ priv fn offline_exports(name: str) -> Vec<str> {
         "console" => console_exports(),
         "timers" => ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "active", "unenroll", "enroll", "promises"],
         "timers/promises" => ["setTimeout", "setImmediate", "scheduler"],
+        "readline" => ["createInterface", "promises"],
+        "readline/promises" => ["createInterface"],
+        "v8" => ["startupSnapshot", "cachedDataVersionTag", "getHeapSnapshot", "getHeapStatistics", "getHeapSpaceStatistics", "setFlagsFromString",
+            "serialize", "deserialize", "takeCoverage", "stopCoverage", "writeHeapSnapshot"],
         "vm" => vm_exports(),
         _ => [],
     }
@@ -88,6 +92,14 @@ fn Machine.offline_import(mut vm: Machine, source: str, key: str, line: u64) -> 
                     sched.append_field("yield", builtin("offline.timers.scheduler.yield"))
                     vm.record(Kind.Object, move sched, line)?
                 } else { builtin("offline.timers.promises.$name") }
+            } else if module == "readline" {
+                if name == "promises" { vm.offline_import("node:readline/promises", "default", line)? } else { builtin("offline.readline.$name") }
+            } else if module == "v8" {
+                if name == "startupSnapshot" {
+                    let snapshot = Record {}
+                    snapshot.append_field("isBuildingSnapshot", builtin("offline.v8.isBuildingSnapshot"))
+                    vm.record(Kind.Object, move snapshot, line)?
+                } else { builtin("offline.v8.$name") }
             } else if module == "vm" {
                 if name == "constants" { vm.vm_constants(line)? } else { builtin("offline.vm.$name") }
             } else { match name {
@@ -111,6 +123,7 @@ fn Machine.offline_import(mut vm: Machine, source: str, key: str, line: u64) -> 
             data.append_field(name, item)
         }
     }
+    if module == "tty" && key != "*" { vm.tty_prototypes(line)? }
     let value = vm.record(if key == "*" { Kind.Namespace } else { Kind.Object }, move data, line)?
     if vm.prior_heap != 0 { vm.escaped = true }
     vm.offline.modules.insert(cache, value.clone())
@@ -138,7 +151,13 @@ fn Machine.offline_construct(mut vm: Machine, name: str, args: Vec<Value>, line:
 
 fn Machine.offline_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text
+    if name.starts_with("offline.io.") { return vm.net_io(p, name["offline.io.".len()..].clone(), args, line)? }
     if name.starts_with("offline.vm.") { return vm.vm_call(p, target, base, args, line)? }
+    if name == "offline.createInterface" || name.starts_with("offline.readline.") {
+        return vm.readline_call(p, name, base, args, line)?
+    }
+    if name == "offline.v8.isBuildingSnapshot" { return boolean(false) }
+    if name.starts_with("offline.v8.") { fail Issue { line, message: "V8 heap and serialization functions are unsupported in BloodJS" } }
     if name == "offline.createRequire" {
         if args.len() == 1 && args[0].kind == Kind.String {
             for m in p.modules {
@@ -159,6 +178,7 @@ fn Machine.offline_call(mut vm: Machine, p: Program, target: Value, base: Value,
         }
         return Value {}
     }
+    if name == "offline.net.Socket" && vm.testing { return vm.net_apply(p, "socket", args, line)? }
     if name == "offline.net.Socket" || name.starts_with("offline.net.Socket.") {
         return vm.net_socket_call(p, target, base, args, line)?
     }
@@ -247,8 +267,8 @@ priv fn Machine.timers_schedule_cb(mut vm: Machine, p: Program, method: str, arg
     let delay = if !is_immediate && args.len() > 1 && args[1].kind != Kind.Undefined { args[1].numeric(line)? } else { 0.0 }
     let wait = if !delay.is_finite() || delay < 1.0 { 1.0 } else if delay > 2147483647.0 { 2147483647.0 } else { delay.trunc() }
     let call_args = if first < args.len() { args.slice(first, args.len()) } else { [] }
-    // state.items: [cb, handle, active, is_interval, fired, wait, ...call_args]
-    let state_items: Vec<Value> = [args[0].clone(), Value {}, boolean(true), boolean(is_interval), number(0.0), number(wait)]
+    // state.items: [cb, handle, active, is_interval, wait, ...call_args]
+    let state_items: Vec<Value> = [args[0].clone(), Value {}, boolean(true), boolean(is_interval), number(wait)]
     for a in call_args { state_items.push(a.clone()) }
     let state = vm.record(Kind.Object, Record { items: state_items }, line)?
     let is_fake = vm.clock.active && !is_immediate
@@ -320,8 +340,8 @@ priv fn Machine.timers_handle_call(mut vm: Machine, p: Program, method: str, bas
             let wait = vm.heap[base.index].items[6].number
             vm.timers_clear_id(p, old_id, is_fake, is_interval, line)?
             let cb = vm.heap[state.index].items[0].clone()
-            let call_args = if vm.heap[state.index].items.len() > 6 {
-                vm.heap[state.index].items.slice(6, vm.heap[state.index].items.len())
+            let call_args = if vm.heap[state.index].items.len() > 5 {
+                vm.heap[state.index].items.slice(5, vm.heap[state.index].items.len())
             } else { [] }
             let new_id = if is_fake {
                 let op = if is_interval { "timer.setInterval" } else { "timer.setTimeout" }
@@ -392,16 +412,11 @@ fn Machine.timers_call(mut vm: Machine, p: Program, target: Value, base: Value, 
         let cb = vm.heap[state].items[0].clone()
         let handle = vm.heap[state].items[1].clone()
         let is_interval = vm.heap[state].items[3].truth()
-        let wait = vm.heap[state].items[5].number
-        let call_args = if vm.heap[state].items.len() > 6 {
-            vm.heap[state].items.slice(6, vm.heap[state].items.len())
+        let wait = vm.heap[state].items[4].number
+        let call_args = if vm.heap[state].items.len() > 5 {
+            vm.heap[state].items.slice(5, vm.heap[state].items.len())
         } else { [] }
         if is_interval {
-            let fired = vm.heap[state].items[4].number.to_u64() + 1
-            if fired > 4096 || vm.bun.events.timers.len() >= 4096 {
-                fail Issue { line, message: "Too many pending timers" }
-            }
-            vm.heap[state].items[4] = number(fired.to_f64())
             let next_id = vm.bun_timer("bun.setTimeout", [target.clone(), number(wait)], line)?
             vm.heap[handle.index].items[0] = next_id
         } else {

@@ -177,10 +177,10 @@ class Uint32Arrays(unittest.TestCase):
             ("const a=new Uint32Array(510000);a.set(a)", "execution limit"),
             ("new Uint32Array(510000).slice()", "execution limit"),
             ("new Uint32Array(2000001).fill(-1)", "execution limit"),
-            ("const a=new Uint32Array(1);const v={valueOf(){a[0]=v;return 0}};a[0]=v", "recursion limit"),
-            ("const v={get length(){return new Uint32Array(v)}};new Uint32Array(v)", "recursion limit"),
+            ("const a=new Uint32Array(1);const v={valueOf(){a[0]=v;return 0}};a[0]=v", "Maximum call stack size exceeded"),
+            ("const v={get length(){return new Uint32Array(v)}};new Uint32Array(v)", "Maximum call stack size exceeded"),
         ):
-            self.entry.write_text("try {" + code + ";} catch(e) {}")
+            self.entry.write_text("try {" + code + ";} catch(e) { if (e instanceof RangeError) throw e; }")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(error, self.cli(tool, status=1).stderr)

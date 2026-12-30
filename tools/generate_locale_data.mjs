@@ -1,4 +1,5 @@
-// Run with the repository's Node version and optionally cldr-core and cldr-bcp47 tarballs.
+// Run with the repository's Node version and optionally cldr-core and cldr-bcp47 tarballs
+// and a directory with the CLDR 48.2 archives of generate_locale_formats.mjs.
 import { readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -161,4 +162,4 @@ output += '\nfn locale_list_pattern(index: str) -> str {\n    match index {\n';
 for (const [pattern,id] of patterns) output += '        "' + id + '" => ' + JSON.stringify(pattern) + ',\n';
 output += '        _ => "",\n    }\n}\n';
 writeFileSync("engine/intl_locale_data.blood", output);
-writeFileSync("licenses/cldr.txt", unpack("LICENSE"));
+await (await import("./generate_locale_formats.mjs")).generate(process.argv[4]);

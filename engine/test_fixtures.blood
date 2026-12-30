@@ -1,0 +1,161 @@
+namespace bloodjs
+
+// Each definition owns its provider, the previous definition of the same
+// name (for overrides), its flags and optionally a file-scoped result.
+fn Machine.extend_tests(mut vm: Machine, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if !vm.collecting || args.len() != 1 || args[0].kind != Kind.Object {
+        fail Issue { line, message: "Expected test.extend({ fixtures }) during collection" }
+    }
+    let definitions = if target.text == "test.extendMore" { vm.heap[target.index].clone() } else { Record {} }
+    let fields = vm.heap[args[0].index].properties.clone()
+    for field in fields {
+        if !field.enumerable { continue }
+        if field.accessor || (field.name is "task" | "expect" | "skip") {
+            fail Issue { line, message: "Unsupported fixture '${field.name}'" }
+        }
+        let value = field.value.clone()
+        let automatic = false
+        let file = false
+        if value.kind == Kind.Array && vm.heap[value.index].items.len() == 2 && vm.heap[value.index].items[1].kind == Kind.Object {
+            let at = vm.heap[value.index].items[1].index
+            // An empty options object is just an array-valued fixture.
+            if !vm.heap[at].properties.is_empty() {
+                for option in vm.heap[at].properties {
+                    let flag = option.value
+                    if option.accessor { fail Issue { line, message: "Unsupported fixture option getter" } }
+                    if option.name == "auto" && flag.kind == Kind.Boolean { automatic = flag.truth() }
+                    else if option.name == "scope" && flag.kind == Kind.String && (flag.text is "file" | "test") {
+                        file = flag.text == "file"
+                    } else { fail Issue { line, message: "Unsupported fixture option '${option.name}'" } }
+                }
+                value = vm.heap[value.index].items[0].clone()
+            }
+        }
+        let previous = Value {}
+        if definitions.property(field.name) is .Some(i) { previous = definitions.properties[i].value.clone() }
+        let handle = vm.record(Kind.Object, Record { items: [value, previous, boolean(automatic), boolean(file)] }, line)?
+        handle.text = field.name.clone()
+        definitions.set_field(field.name, move handle)
+    }
+    let fn_value = vm.record(Kind.Builtin, move definitions, line)?
+    fn_value.text = "test.extended"
+    fn_value
+}
+
+struct FixtureOrder {
+    ready: Set<u64> = Set.new(),
+    visiting: Set<u64> = Set.new(),
+    pending: Vec<Value> = [],
+}
+
+priv fn FixtureOrder.add(mut plan: FixtureOrder, vm: Machine, p: Program, definitions: Value, current: Value, depth: u64) fails { Issue } {
+    if depth > 64 { fail Issue { line: 0, message: "Fixture nesting limit exceeded" } }
+    if plan.ready.contains(current.index) { return }
+    if !plan.visiting.insert(current.index) { fail Issue { line: 0, message: "Circular fixture '${current.text}'" } }
+    let items = vm.heap[current.index].items
+    if items[0].kind == Kind.Function && items.len() == 4 { plan.dependencies(vm, p, definitions, items[0], current, depth + 1)? }
+    let _ = plan.visiting.remove(current.index)
+    let _ = plan.ready.insert(current.index)
+    plan.pending.push(current.clone())
+}
+
+priv fn FixtureOrder.dependencies(mut plan: FixtureOrder, vm: Machine, p: Program, definitions: Value, callback: Value, current: Value, depth: u64) fails { Issue } {
+    if callback.kind != Kind.Function || vm.function_program(callback) != vm.dyn_active {
+        fail Issue { line: 0, message: "Unsupported fixture callback" }
+    }
+    let body = p.nodes[callback.index]
+    if body.children.len() <= 1 { return }
+    let binding = p.nodes[body.children[0]]
+    if binding.op != "binding" || binding.text != "object" {
+        fail Issue { line: body.line, message: "Destructure the fixture context in the first parameter" }
+    }
+    for id in binding.children {
+        let field = p.nodes[id]
+        if field.op != "field" { fail Issue { line: field.line, message: "Unsupported fixture binding" } }
+        let key = field.text
+        let .Some(index) = vm.heap[definitions.index].property(key) else { continue }
+        let dependency = vm.heap[definitions.index].properties[index].value.clone()
+        if current.kind != Kind.Undefined {
+            let items = vm.heap[current.index].items
+            if key == current.text && items[1].kind != Kind.Undefined { dependency = items[1].clone() }
+            if items[3].truth() && !vm.heap[dependency.index].items[3].truth() {
+                fail Issue { line: field.line, message: "File fixture cannot depend on test fixture '$key'" }
+            }
+        }
+        plan.add(vm, p, definitions, dependency, depth)?
+    }
+}
+
+fn TestRun.prepare_fixtures(mut run: TestRun, definitions: Value, ctx: Value, handle: Value, mut plan: FixtureOrder, mut cleanups: Vec<Value>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if handle.kind == Kind.Undefined {
+        for field in run.vm.heap[definitions.index].properties {
+            if run.vm.heap[field.value.index].items[2].truth() { plan.add(run.vm, run.program, definitions, field.value, 0)? }
+        }
+    } else {
+        let callback = if handle.kind == Kind.Builtin { run.vm.heap[handle.index].items[0].clone() } else { handle.clone() }
+        plan.dependencies(run.vm, run.program, definitions, callback, Value {}, 0)?
+    }
+    let pending = std.mem.take(mut plan.pending)
+    for field in pending {
+        let file = run.vm.heap[field.index].items[3].truth()
+        let value = run.vm.heap[field.index].items[0].clone()
+        if run.vm.heap[field.index].items.len() > 4 {
+            value = run.vm.heap[field.index].items[4].clone()
+        } else if value.kind == Kind.Function {
+            let start = run.vm.record(Kind.Builtin, Record { items: [value.clone(), ctx.clone()] }, 0)?
+            start.text = "fixture.start"
+            let .Some(cleanup) = run.invoke(start, [], .Setup)? else {
+                fail Issue { line: 0, message: "Missing fixture cleanup" }
+            }
+            value = run.vm.heap[cleanup.index].items[2].clone()
+            if file {
+                run.vm.charge(144 + value.text.len(), 0)?
+                run.vm.file_fixtures.push(move cleanup)
+                run.vm.heap[field.index].items.push(value.clone())
+                run.vm.escaped = true
+            } else { cleanups.push(move cleanup) }
+        }
+        run.vm.charge(96 + field.text.len() + value.text.len(), 0)?
+        run.vm.heap[ctx.index].set_field(field.text, move value)
+    }
+}
+
+// Calling use(value) wakes setup, then suspends the provider until cleanup.
+// Run these callbacks through invoke to retain the usual per-test limits.
+fn Machine.fixture_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if target.text == "fixture.use" {
+        if vm.heap[target.index].items.len() != 2 { fail Issue { line, message: "Fixture use() called more than once" } }
+        let value = args.get_cloned(0) ?? Value {}
+        vm.charge(72 + value.text.len(), line)?
+        vm.heap[target.index].items.push(move value)
+        let ready = vm.heap[target.index].items[0].index
+        vm.bun_settle(p, ready, boolean(true), false, line)?
+        return vm.heap[target.index].items[1].clone()
+    }
+    if target.text == "fixture.finish" {
+        let release = vm.heap[target.index].items[1].index
+        let result = vm.heap[target.index].items[3].clone()
+        vm.bun_settle(p, release, Value {}, false, line)?
+        if result.kind == Kind.BunPromise { let _ = vm.bun_wait(p, result, line)? }
+        return Value {}
+    }
+    let provider = vm.heap[target.index].items[0].clone()
+    let ctx = vm.heap[target.index].items[1].clone()
+    let ready = vm.bun_pending(line)?
+    let release = vm.bun_pending(line)?
+    let use_fn = vm.record(Kind.Builtin, Record { items: [ready.clone(), release] }, line)?
+    use_fn.text = "fixture.use"
+    let result = vm.call(p, provider, [ctx, use_fn.clone()], line)?
+    if vm.heap[use_fn.index].items.len() == 2 && result.kind == Kind.BunPromise {
+        let pair = vm.record(Kind.Array, Record { items: [ready, result.clone()] }, line)?
+        let race = vm.combine_promises(p, realm_builtin("Promise", vm.realm), "Promise.race", [pair], line)?
+        let _ = vm.bun_wait(p, race, line)?
+    }
+    if vm.heap[use_fn.index].items.len() != 3 { fail Issue { line, message: "Fixture must call use()" } }
+    vm.charge(72 + result.text.len(), line)?
+    vm.heap[use_fn.index].items.push(result)
+    // The provider and its pending continuation now belong to teardown.
+    vm.escaped = true
+    use_fn.text = "fixture.finish"
+    use_fn
+}

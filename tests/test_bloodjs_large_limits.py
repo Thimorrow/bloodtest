@@ -47,18 +47,18 @@ class LargeLimits(unittest.TestCase):
     def test_default_recursion_limits_unchanged(self):
         self.run_suite("""
             function f(n) { return n === 0 ? 0 : f(n - 1); }
-            test("default 200 deep", () => { expect(f(200)).toBe(0); });
+            test("default 100000 deep", () => { expect(f(100000)).toBe(0); });
         """, passed=0, failed=1, large=False, message="recursion limit")
 
         self.run_suite("""
             function f(n) { return n === 0 ? 0 : f.call(null, n - 1); }
-            test("default call 20 deep", () => { expect(f(20)).toBe(0); });
-        """, passed=0, failed=1, large=False, message="Function call recursion limit exceeded")
+            test("default call 100000 deep", () => { expect(f(100000)).toBe(0); });
+        """, passed=0, failed=1, large=False, message="recursion limit exceeded")
 
         self.run_suite("""
             function f(n) { return n === 0 ? 0 : Reflect.apply(f, null, [n - 1]); }
-            test("default reflect 20 deep", () => { expect(f(20)).toBe(0); });
-        """, passed=0, failed=1, large=False, message="Reflect.apply recursion limit exceeded")
+            test("default reflect 100000 deep", () => { expect(f(100000)).toBe(0); });
+        """, passed=0, failed=1, large=False, message="recursion limit exceeded")
 
     def test_large_deep_recursion_direct_and_call(self):
         # Verify deeper direct calls (fails at default limit 160), plus 45-deep
@@ -119,11 +119,11 @@ class LargeLimits(unittest.TestCase):
 
         self.run_suite("""
             test("inf call", () => { function f() { return f.call(null); } f(); });
-        """, passed=0, failed=1, large=True, message="Function call recursion limit exceeded")
+        """, passed=0, failed=1, large=True, message="recursion limit exceeded")
 
         self.run_suite("""
             test("inf reflect", () => { function f() { return Reflect.apply(f, null, []); } f(); });
-        """, passed=0, failed=1, large=True, message="Reflect.apply recursion limit exceeded")
+        """, passed=0, failed=1, large=True, message="recursion limit exceeded")
 
     def test_default_execution_limit_unchanged(self):
         self.run_suite("""

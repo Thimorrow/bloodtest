@@ -1,0 +1,681 @@
+namespace bloodjs
+
+// Follow a package's own Vitest or Jest command. The configuration runs in
+// its own VM of this interpreter with the usual limits, never in the runner.
+// PLAN_JS reduces it to the settings below. Every option that could change a
+// result and has no counterpart here is reported and fails the run.
+// shortcut: unknown plugins of a Vitest configuration become markers, so a
+// configuration that computes settings from one fails. Load the real plugin
+// when a project needs that.
+
+@derive(std.Json)
+struct AliasRule { find: str, flags: str = "", targets: Vec<str>, regex: bool = false }
+
+@derive(std.Json)
+priv struct PlanEnv { name: str, value: str }
+
+@derive(std.Json)
+priv struct PlanProject {
+    name: str = "",
+    root: str,
+    dir: str = "",
+    // Jest selects files itself. Vitest uses include and exclude.
+    files: Vec<str> = [],
+    include: Option<Vec<str>> = .None,
+    exclude: Option<Vec<str>> = .None,
+    conditions: Vec<str> = [],
+    globals: bool = false,
+    allow_only: bool = true,
+    environment: str = "node",
+    url: str = "",
+    prelude: str = "",
+    setup: Vec<str> = [],
+    aliases: Vec<AliasRule> = [],
+    env: Vec<PlanEnv> = [],
+    jsx: str = "",
+    css: bool = false,
+    global_setup: str = "",
+    global_teardown: str = "",
+}
+
+@derive(std.Json)
+priv struct PlanNested { root: str, config: str }
+
+@derive(std.Json)
+priv struct Plan {
+    projects: Vec<PlanProject> = [],
+    nested: Vec<PlanNested> = [],
+    // The hooks of a Jest configuration that only lists projects.
+    global_setup: str = "",
+    global_teardown: str = "",
+    empty: bool = false,
+    // Substrings of the paths to run, from the Vitest command.
+    filters: Vec<str> = [],
+    notes: Vec<str> = [],
+    unsupported: Vec<str> = [],
+    // The time zone the configuration leaves in process.env, which the test workers inherit.
+    tz: str = "",
+    failed: bool = false,
+}
+
+@derive(std.Json)
+priv struct PlanInput { runner: str, major: u64, root: str, config: str, args: Vec<str>, nested: bool }
+
+priv const VITE_CONFIG_JS: str = r#"
+const merge = (base, over) => {
+  if (base == null) return over;
+  if (over == null) return base;
+  if (Array.isArray(base) || Array.isArray(over)) return [].concat(base, over);
+  if (typeof base !== "object" || typeof over !== "object") return over;
+  const out = { ...base };
+  for (const key of Object.keys(over)) out[key] = key in base ? merge(base[key], over[key]) : over[key];
+  return out;
+};
+export const mergeConfig = merge;
+export const defineConfig = config => config;
+export const defineProject = defineConfig;
+export const defineWorkspace = defineConfig;
+export const defaultInclude = ["**/*.{test,spec}.{js,ts,mjs,mts,jsx,tsx,cjs,cts}"];
+export const defaultExclude = DEFAULT_EXCLUDE;
+export const coverageConfigDefaults = { include: ["**"], exclude: [], enabled: false };
+export const configDefaults = { include: defaultInclude, exclude: defaultExclude, coverage: coverageConfigDefaults,
+  environment: "node", globals: false, watch: false, testTimeout: 5000, hookTimeout: 10000, setupFiles: [] };
+export const normalizePath = path => path;
+export const loadEnv = () => { throw new Error("loadEnv is unsupported"); };
+"#
+
+// Runs behind the import of the configuration and prints one Plan.
+priv const PLAN_JS: str = r#"
+import fs from "node:fs";
+import nodePath from "node:path";
+import { createRequire } from "node:module";
+import { mergeConfig } from "vitest/config";
+const plan = { projects: [], nested: [], empty: false, notes: [], unsupported: [] };
+const add = (list, text) => { if (!list.includes(text)) list.push(text); };
+const refuse = text => add(plan.unsupported, text);
+const list = value => value == null ? [] : Array.isArray(value) ? value : [value];
+const off = value => value == null || value === false || value === 0 || value === "" ||
+  (typeof value === "object" && Object.keys(value).length === 0);
+const env = value => Object.entries(value ?? {}).filter(e => e[1] !== undefined).map(([name, value]) => ({ name, value: String(value) }));
+const isFile = file => { try { return fs.statSync(file).isFile(); } catch { return false; } };
+const isDir = file => { try { return fs.statSync(file).isDirectory(); } catch { return false; } };
+const flag = (names, fallback) => {
+  for (let i = 0; i < INPUT.args.length; i++) for (const name of names) {
+    if (INPUT.args[i] === name) return INPUT.args[i + 1] ?? "";
+    if (INPUT.args[i].startsWith(name + "=")) return INPUT.args[i].slice(name.length + 1);
+  }
+  return fallback;
+};
+// Split the command into switches with a value, plain switches and filters.
+const command = (valued, plain, skipped) => {
+  const filters = [];
+  for (let i = 0; i < INPUT.args.length; i++) {
+    const word = INPUT.args[i], name = word.split("=")[0];
+    if (!word.startsWith("-")) filters.push(word);
+    else if (valued.includes(name)) { if (!word.includes("=")) i++; }
+    else if (!plain.includes(name) && !skipped.some(rule => name.startsWith(rule))) refuse("option " + word);
+  }
+  return filters;
+};
+
+// The matching rules that both runners take from picomatch, with dot files.
+const glob = pattern => {
+  let out = "", depth = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i], next = pattern[i + 1];
+    if (c === "*" && next === "*" && (i === 0 || pattern[i - 1] === "/") && (pattern[i + 2] === "/" || i + 2 === pattern.length)) {
+      if (pattern[i + 2] === "/") { out += "(?:.*/)?"; i += 2; } else { out += ".*"; i++; }
+    } else if ("?*+@!".includes(c) && next === "(") {
+      if (c === "!") throw new Error("Unsupported glob " + pattern);
+      out += "(?:"; depth.push(c === "@" ? ")" : ")" + c); i++;
+    } else if (c === "(") { out += "(?:"; depth.push(")"); }
+    else if (c === "{") { out += "(?:"; depth.push("}"); }
+    else if (c === ")" || c === "}") { const end = depth.pop(); out += end === "}" ? ")" : end; }
+    else if (c === "|" || (c === "," && depth.at(-1) === "}")) out += "|";
+    else if (c === "*") { while (pattern[i + 1] === "*") i++; out += "[^/]*"; }
+    else if (c === "?") out += "[^/]";
+    else if (c === "[") {
+      const end = pattern.indexOf("]", i + 2);
+      if (end < 0) throw new Error("Unsupported glob " + pattern);
+      out += "[" + pattern.slice(i + 1, end).replace(/^!/, "^") + "]"; i = end;
+    } else if (c === "\\") { out += "\\" + next; i++; }
+    else out += c.replace(/[.+^$()|{}[\]]/, "\\$&");
+  }
+  if (depth.length) throw new Error("Unsupported glob " + pattern);
+  return new RegExp("^" + out + "$");
+};
+// A path below the root if there is one, and otherwise a package.
+const setupFile = (root, name) => /^[./]/.test(name) || isFile(nodePath.resolve(root, name)) ? nodePath.resolve(root, name) : name;
+// The first Jest serializer and the last Vitest serializer take precedence.
+const serializers = (names, root, runner) => names.map((name, i) => `import serializer${i} from ${JSON.stringify(setupFile(root, name))};`).join("") +
+  (names.length ? `import { expect as serializing } from "${runner}";` : "") + names.map((_, i) => `serializing.addSnapshotSerializer(serializer${i});`).join("");
+const quote = text => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+
+// The nearest paths of a tsconfig.json, which can have comments.
+const tsconfigPaths = (file, depth = 0) => {
+  if (!isFile(file) || depth > 8) return [];
+  const text = fs.readFileSync(file, "utf8").replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[^]*?\*\//g, "$1").replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, "$1");
+  const { compilerOptions = {}, extends: parent } = JSON.parse(text), dir = nodePath.dirname(file);
+  if (!compilerOptions.paths) return list(parent).flatMap(name => name.startsWith(".") ? tsconfigPaths(nodePath.resolve(dir, /\.json$/.test(name) ? name : name + ".json"), depth + 1) : []);
+  return Object.entries(compilerOptions.paths).map(([find, targets]) => ({ regex: true, find: "^" + quote(find).replace("\\*", "(.*)") + "$",
+    targets: targets.map(target => nodePath.resolve(dir, compilerOptions.baseUrl ?? ".", target).replace("*", "$1")) }));
+};
+const vitest = (config, root, name) => {
+  const test = config.test ?? {}, out = { name, root, dir: "" };
+  const neutral = ["server", "build", "preview", "optimizeDeps", "base", "mode", "css", "cacheDir", "logLevel", "clearScreen",
+    "publicDir", "json", "worker", "ssr", "appType", "customLogger", "envDir", "envPrefix", "extends", "root", "test", "plugins",
+    "define", "resolve", "esbuild", "oxc", "assetsInclude", "environments", "lint", "fmt", "pack", "run", "staged"];
+  for (const key of Object.keys(config)) if (!neutral.includes(key) && !off(config[key])) refuse("option " + key);
+  const quiet = ["name", "root", "dir", "include", "exclude", "globals", "environment", "environmentOptions", "setupFiles", "snapshotSerializers", "alias", "env",
+    "testTimeout", "hookTimeout", "allowOnly", "projects", "coverage", "reporters", "outputFile", "pool", "poolOptions", "maxWorkers",
+    "minWorkers", "fileParallelism", "maxConcurrency", "watch", "ui", "open", "api", "silent", "logHeapUsage", "slowTestThreshold",
+    "teardownTimeout", "server", "deps", "css", "onConsoleLog", "passWithNoTests", "color", "benchmark", "cache", "isolate",
+    "clearMocks", "mockReset", "restoreMocks", "unstubGlobals", "unstubEnvs", "typecheck", "update", "forceRerunTriggers",
+    "watchTriggerPatterns", "printConsoleTrace", "hideSkippedTests", "workspace", "sequence", "expect", "disableConsoleIntercept", "includeTaskLocation"];
+  for (const key of Object.keys(config.resolve ?? {})) if (!["alias", "conditions", "tsconfigPaths", "extensions", "dedupe", "externalConditions"].includes(key) && !off(config.resolve[key])) refuse("resolve." + key);
+  for (const key of Object.keys(test)) if (!quiet.includes(key) && !off(test[key])) refuse("test." + key);
+  if (test.typecheck?.enabled) refuse("test.typecheck");
+  if (test.sequence?.shuffle || test.sequence?.concurrent || (test.sequence?.hooks && test.sequence.hooks !== "stack")) refuse("test.sequence");
+  if (!off(test.expect)) refuse("test.expect");
+  if (test.workspace) refuse("test.workspace");
+  if (test.coverage?.enabled) add(plan.notes, "Coverage is not collected");
+  let paths = config.resolve?.tsconfigPaths === true;
+  // Only plugins with no effect on test modules can be left out.
+  for (const plugin of [config.plugins].flat(Infinity)) {
+    if (!plugin) continue;
+    const from = plugin.bloodtestPlugin ?? plugin.name ?? "plugin";
+    if (from === "vite-tsconfig-paths") { paths = true; continue; }
+    if (/^@vitejs\/plugin-react(-swc)?$/.test(from) && !plugin.options?.[0]?.babel && !plugin.options?.[0]?.plugins) {
+      if (plugin.options?.[0]?.jsxRuntime !== "classic") out.jsx = plugin.options?.[0]?.jsxImportSource ?? "react";
+    } else if ((plugin.bloodtestPlugin || ["transform", "load", "resolveId"].some(hook => plugin[hook]))) refuse("plugin " + from);
+  }
+  out.dir = test.dir ? nodePath.relative(root, nodePath.resolve(root, test.dir)) : "";
+  if (test.include) out.include = list(test.include);
+  if (test.exclude) out.exclude = list(test.exclude);
+  out.conditions = config.resolve?.conditions ?? [];
+  // Without a configuration the interpreter has always offered the globals.
+  out.globals = test.globals ?? (!INPUT.config || flag(["--globals"]) !== undefined);
+  out.allow_only = test.allowOnly ?? true;
+  out.css = test.css === true || list(test.css?.include).length > 0;
+  out.environment = String(flag(["--environment"], test.environment ?? "node"));
+  out.url = test.environmentOptions?.jsdom?.url ?? test.environmentOptions?.happyDOM?.url ?? "http://localhost:3000/";
+  const jsx = config.oxc?.jsx ?? config.esbuild;
+  if (jsx && (jsx.jsx === "automatic" || jsx.runtime === "automatic" || jsx.importSource || jsx.jsxImportSource)) out.jsx = jsx.jsxImportSource ?? jsx.importSource ?? "react";
+  out.aliases = [config.resolve?.alias, test.alias].flatMap(alias => Array.isArray(alias) ? alias :
+    Object.entries(alias ?? {}).map(([find, replacement]) => ({ find, replacement }))).map(rule => {
+    if (typeof rule.replacement !== "string" || rule.customResolver) throw new Error("Unsupported alias " + rule.find);
+    return rule.find instanceof RegExp ? { find: rule.find.source, flags: rule.find.flags.replace(/[gy]/g, ""), regex: true, targets: [rule.replacement] }
+      : { find: rule.find, targets: [rule.replacement] };
+  });
+  if (paths) out.aliases.push(...tsconfigPaths(nodePath.join(root, "tsconfig.json")));
+  const values = { ...test.env };
+  let prelude = "";
+  for (const [key, value] of Object.entries(config.define ?? {})) {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    const name = /^(process\.env|import\.meta\.env|global|globalThis)\.([A-Za-z_$][\w$]*)$/.exec(key);
+    if (key === "import.meta.vitest" || /^process\.env$/.test(key)) continue;
+    if (!name && !/^[A-Za-z_$][\w$]*$/.test(key)) { refuse("define " + key); continue; }
+    let data;
+    try { data = JSON.parse(text); } catch { refuse("define " + key); continue; }
+    if (name?.[1].endsWith("env")) values[name[2]] = data; else prelude += `globalThis[${JSON.stringify(name?.[2] ?? key)}] = ${JSON.stringify(data)};`;
+  }
+  out.env = env(values);
+  const limits = {};
+  const testTimeout = flag(["--testTimeout", "--test-timeout"], test.testTimeout), hookTimeout = flag(["--hookTimeout", "--hook-timeout"], test.hookTimeout);
+  if (testTimeout != null) limits.testTimeout = Number(testTimeout);
+  if (hookTimeout != null) limits.hookTimeout = Number(hookTimeout);
+  if (Object.keys(limits).length) prelude += `vi.setConfig(${JSON.stringify(limits)});`;
+  const before = [test.mockReset && "vi.resetAllMocks()", test.clearMocks && "vi.clearAllMocks()", test.restoreMocks && "vi.restoreAllMocks()",
+    test.unstubGlobals && "vi.unstubAllGlobals()", test.unstubEnvs && "vi.unstubAllEnvs()"].filter(Boolean);
+  if (before.length) prelude += `beforeEach(() => { ${before.join(";")} });`;
+  out.prelude = prelude && 'import { vi, beforeEach } from "vitest";' + prelude;
+  out.prelude += serializers(list(test.snapshotSerializers), root, "vitest");
+  out.setup = list(test.setupFiles).map(name => setupFile(root, name));
+  return out;
+};
+const vitestPlan = config => {
+  const filters = command(["--config", "-c", "--root", "-r", "--environment", "--testTimeout", "--test-timeout", "--hookTimeout", "--hook-timeout", "--reporter", "--outputFile", "--pool", "--maxWorkers", "--minWorkers", "--project"],
+    ["--run", "--coverage", "--passWithNoTests", "--globals", "--silent", "--watch", "-w", "--ui", "--open", "--no-watch", "--no-color", "--color", "--no-file-parallelism",
+     "--fileParallelism", "--isolate", "--no-isolate", "--no-coverage", "--logHeapUsage", "--hideSkippedTests"], ["--coverage.", "--poolOptions.", "--reporter", "--outputFile."])
+    .filter((word, i) => i || !["run", "watch", "dev"].includes(word));
+  if (INPUT.args.includes("--coverage")) add(plan.notes, "Coverage is not collected");
+  if (flag(["--project"]) !== undefined) refuse("option --project");
+  const test = config.test ?? {};
+  const root = nodePath.resolve(INPUT.root, test.root ?? config.root ?? ".");
+  plan.empty = INPUT.args.includes("--passWithNoTests") || !!test.passWithNoTests;
+  const label = value => typeof value === "object" && value ? value.label : value;
+  if (!test.projects || INPUT.nested) {
+    let name = label(test.name) ?? "";
+    if (!name && INPUT.nested) { try { name = JSON.parse(fs.readFileSync(nodePath.join(root, "package.json"), "utf8")).name; } catch {} name ||= nodePath.basename(root); }
+    plan.projects.push(vitest(config, root, name));
+  } else {
+    const { projects, name, include, exclude, ...shared } = test;
+    const common = { ...config, test: { ...shared, ...(include && { include }), ...(exclude && { exclude }) } };
+    vitest({ ...common, plugins: [] }, root, "");
+    projects.forEach((entry, i) => {
+      if (typeof entry === "string") {
+        const text = entry.replace("<rootDir>", root).replace(/^\.\//, "").replace(/\/$/, "");
+        if (text.startsWith("!")) return refuse("project pattern " + entry);
+        const parts = text.split("/");
+        let found = [nodePath.isAbsolute(text) ? "/" : root];
+        for (const part of parts) {
+          if (!part) continue;
+          if (part === "**") throw new Error("Unsupported project pattern " + entry);
+          found = !/[*?{([]/.test(part) ? found.map(dir => nodePath.join(dir, part)).filter(file => fs.existsSync(file)) :
+            found.flatMap(dir => isDir(dir) ? fs.readdirSync(dir).sort().filter(name => name !== "node_modules" && !name.startsWith(".") && glob(part).test(name)).map(name => nodePath.join(dir, name)) : []);
+        }
+        const wild = /[*?{([]/.test(text);
+        for (const file of found) {
+          if (!isDir(file)) { if (!wild || /vite(st)?(\.\w+)?\.config\.|config\.\w+$/.test(file)) plan.nested.push({ root: nodePath.dirname(file), config: file }); continue; }
+          const config = ["vitest.config.", "vite.config."].flatMap(stem => ["ts", "mts", "cts", "js", "mjs", "cjs"].map(ext => nodePath.join(file, stem + ext))).find(isFile);
+          if (file !== root) plan.nested.push({ root: file, config: config ?? "" });
+        }
+      } else {
+        const inherit = entry.extends ?? INPUT.major >= 5;
+        if (typeof inherit === "string") throw new Error("Unsupported project extends " + inherit);
+        const own = inherit ? mergeConfig(common, entry) : entry;
+        const place = nodePath.resolve(root, entry.test?.root ?? entry.root ?? ".");
+        const project = vitest(own, place, String(label(entry.test?.name) ?? i));
+        if (!inherit) project.env = env({ ...shared.env, ...entry.test?.env });
+        plan.projects.push(project);
+      }
+    });
+  }
+  return filters;
+};
+
+const jestFiles = (config, root, filters) => {
+  const local = value => String(value).replaceAll("<rootDir>", root);
+  const rule = value => new RegExp(String(value).replaceAll("<rootDir>", quote(root)));
+  const extensions = config.moduleFileExtensions ?? ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "json", "node"];
+  const ignored = [...(config.testPathIgnorePatterns ?? ["/node_modules/"]), ...(config.modulePathIgnorePatterns ?? [])].map(rule);
+  const cli = [flag(["--testPathIgnorePatterns"])].filter(Boolean).map(rule);
+  if (cli.length) ignored.splice(0, (config.testPathIgnorePatterns ?? [0]).length, ...cli);
+  const names = INPUT.major >= 30 ? "?([mc])[jt]s?(x)" : "[jt]s?(x)";
+  const regexes = list(config.testRegex).map(rule);
+  const globs = (config.testMatch ?? [`**/__tests__/**/*.${names}`, `**/?(*.)+(spec|test).${names}`]).map(text => {
+    const negative = text.startsWith("!");
+    return { negative, test: glob(local(negative ? text.slice(1) : text)) };
+  });
+  const selected = file => {
+    if (regexes.length) return regexes.some(test => test.test(file));
+    let match = globs.every(item => item.negative);
+    for (const item of globs) if (item.test.test(file)) match = !item.negative;
+    return match;
+  };
+  const wanted = filters.map(text => new RegExp(text.replace(/^\.\//, "/"), "i"));
+  const files = [];
+  const visit = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = dir + "/" + entry.name;
+      if (entry.isDirectory()) { if (![".git", ".hg", ".sl", "node_modules"].includes(entry.name)) visit(file); }
+      else if (entry.isFile() && extensions.includes(entry.name.slice(entry.name.lastIndexOf(".") + 1)) && selected(file) &&
+        !ignored.some(test => test.test(file)) && (!wanted.length || wanted.some(test => test.test(file)))) files.push(file);
+    }
+  };
+  for (const dir of new Set((config.roots ?? ["<rootDir>"]).map(dir => nodePath.resolve(root, local(dir))))) visit(dir);
+  return [...new Set(files)].sort();
+};
+const jestHooks = (config, root) => ({ root, ...Object.fromEntries([["global_setup", config.globalSetup], ["global_teardown", config.globalTeardown]].map(([key, file]) =>
+  [key, file ? createRequire(root + "/").resolve(setupFile(root, String(file).replaceAll("<rootDir>", root))) : ""])) });
+const jest = (config, base, filters) => {
+  const root = nodePath.resolve(base, String(flag(["--rootDir"], config.rootDir ?? ".")).replace("<rootDir>", base));
+  const local = value => String(value).replaceAll("<rootDir>", root);
+  const quiet = ["rootDir", "roots", "testMatch", "testRegex", "testPathIgnorePatterns", "modulePathIgnorePatterns", "moduleFileExtensions", "testEnvironment",
+    "testEnvironmentOptions", "testURL", "setupFiles", "setupFilesAfterEnv", "snapshotSerializers", "moduleNameMapper", "globals", "injectGlobals", "clearMocks", "resetMocks",
+    "restoreMocks", "testTimeout", "preset", "transform", "transformIgnorePatterns", "projects", "displayName", "verbose", "silent", "bail", "cache", "cacheDirectory",
+    "collectCoverage", "collectCoverageFrom", "coverageDirectory", "coveragePathIgnorePatterns", "coverageProvider", "coverageReporters", "coverageThreshold",
+    "reporters", "notify", "notifyMode", "maxWorkers", "maxConcurrency", "workerIdleMemoryLimit", "watchPathIgnorePatterns", "watchPlugins", "watchman", "forceExit",
+    "openHandlesTimeout", "detectOpenHandles", "detectLeaks", "errorOnDeprecated", "slowTestThreshold", "passWithNoTests", "extensionsToTreatAsEsm", "testRunner", "testLocationInResults",
+    "ci", "changedSince", "logHeapUsage", "prettierPath", "forceCoverageMatch", "id", "timers", "fakeTimers", "snapshotFormat", "moduleDirectories", "globalSetup", "globalTeardown"];
+  for (const key of Object.keys(config)) if (!quiet.includes(key) && !off(config[key])) refuse(key);
+  if (config.collectCoverage) add(plan.notes, "Coverage is not collected");
+  if (config.testRunner && !/jest-(circus|jasmine2)/.test(config.testRunner)) refuse("testRunner");
+  if (config.moduleDirectories && config.moduleDirectories.some(dir => dir !== "node_modules")) refuse("moduleDirectories");
+  // TypeScript, JSX and Flow types are handled by the interpreter's own parser.
+  const known = /(^|\/)(ts-jest|babel-jest|@swc\/jest|esbuild-jest|jest-esbuild|@sucrase\/jest-plugin|jest-flow-transform)(\/|$)/;
+  if (config.preset && !/^(ts-jest|@swc\/jest)(\/|$)/.test(config.preset)) refuse("preset " + config.preset);
+  for (const value of Object.values(config.transform ?? {})) if (!known.test(list(value)[0])) refuse("transform " + local(list(value)[0]));
+  const modern = INPUT.major >= 29, format = { escapeString: !modern, printBasicPrototype: !modern };
+  for (const [key, value] of Object.entries(config.snapshotFormat ?? {})) if (format[key] !== value) refuse("snapshotFormat." + key);
+  const options = config.testEnvironmentOptions ?? {};
+  for (const key of Object.keys(options)) if (!["url", "customExportConditions", "globalsCleanup"].includes(key)) refuse("testEnvironmentOptions." + key);
+  const environment = String(flag(["--env", "--environment"], config.testEnvironment ?? (INPUT.major < 27 ? "jsdom" : "node"))).replace(/^jest-environment-/, "");
+  const { "ts-jest": _, ...globals } = config.globals ?? {};
+  let prelude = Object.keys(globals).length ? `Object.assign(globalThis, ${JSON.stringify(globals)});` : "";
+  const timeout = flag(["--testTimeout"], config.testTimeout);
+  if (timeout != null) prelude += `jest.setTimeout(${Number(timeout)});`;
+  if (config.fakeTimers?.enableGlobally || (config.timers && config.timers !== "real")) refuse("fakeTimers");
+  const before = [config.resetMocks && "jest.resetAllMocks()", config.clearMocks && "jest.clearAllMocks()", config.restoreMocks && "jest.restoreAllMocks()"].filter(Boolean);
+  if (before.length) prelude += `beforeEach(() => { ${before.join(";")} });`;
+  prelude += serializers(list(config.snapshotSerializers).map(local).reverse(), root, "@jest/globals");
+  return {
+    name: "", ...jestHooks(config, root), environment, url: options.url ?? config.testURL ?? "http://localhost/", globals: config.injectGlobals ?? true,
+    files: jestFiles(config, root, filters), prelude, env: [],
+    setup: [...list(config.setupFiles), ...list(config.setupFilesAfterEnv)].map(name => setupFile(root, local(name))),
+    aliases: Object.entries(config.moduleNameMapper ?? {}).map(([find, target]) => ({ find, regex: true, targets: list(target).map(local) })),
+  };
+};
+const jestPlan = config => {
+  const filters = command(["--config", "-c", "--maxWorkers", "-w", "--env", "--environment", "--testTimeout", "--testPathIgnorePatterns", "--rootDir", "--reporters", "--coverageDirectory", "--coverageReporters", "--maxConcurrency", "--testPathPattern", "--testPathPatterns"],
+    ["--coverage", "--runInBand", "-i", "--no-cache", "--cache", "--verbose", "--silent", "--ci", "--passWithNoTests", "--forceExit", "--detectOpenHandles", "--watchAll",
+     "--watch", "--colors", "--no-colors", "--bail", "-b", "--logHeapUsage", "--no-coverage", "--collectCoverage", "--no-watchman", "--watchman", "--useStderr", "--expand", "--errorOnDeprecated"],
+    ["--coverage", "--collectCoverage"]);
+  const pattern = flag(["--testPathPattern", "--testPathPatterns"]);
+  if (pattern) filters.push(pattern);
+  if (INPUT.args.includes("--coverage")) add(plan.notes, "Coverage is not collected");
+  const base = INPUT.root;
+  plan.empty = INPUT.args.includes("--passWithNoTests") || !!config.passWithNoTests;
+  if (!config.projects?.length || INPUT.nested) return void plan.projects.push(jest(config, base, filters));
+  { const { root, ...hooks } = jestHooks(config, nodePath.resolve(base, String(config.rootDir ?? ".").replace("<rootDir>", base))); Object.assign(plan, hooks); }
+  for (const entry of config.projects) {
+    if (typeof entry === "object") { plan.projects.push(jest({ passWithNoTests: false, ...entry }, base, filters)); continue; }
+    let found = [base];
+    for (const part of entry.replace("<rootDir>", ".").split("/")) {
+      if (!part || part === ".") continue;
+      found = !/[*?{([]/.test(part) ? found.map(dir => nodePath.join(dir, part)).filter(file => fs.existsSync(file)) :
+        found.flatMap(dir => isDir(dir) ? fs.readdirSync(dir).sort().filter(name => name !== "node_modules" && glob(part).test(name)).map(name => nodePath.join(dir, name)) : []);
+    }
+    for (const file of found) plan.nested.push(isDir(file) ? { root: file, config: "" } : { root: nodePath.dirname(file), config: file });
+  }
+};
+const run = async () => {
+let settings = SOURCE;
+if (typeof settings === "function") settings = settings({ mode: "test", command: "serve", isSsrBuild: false, isPreview: false });
+settings = await settings;
+if (settings === null || typeof settings !== "object") throw new Error("Expected a configuration object");
+plan.filters = INPUT.runner === "jest" ? jestPlan(settings) ?? [] : vitestPlan(settings);
+plan.tz = process.env.TZ;
+return plan;
+};
+run().then(plan => console.log(JSON.stringify(plan)), error => console.log(JSON.stringify({ unsupported: [String(error?.message ?? error)], failed: true })));
+"#
+
+// Modules without a file. The brackets keep them out of the watched files.
+fn config_module(name: str) -> str { "<$name>.mjs" }
+
+fn Loader.config_source(loader: Loader, path: str) -> Option<str> {
+    if !path.starts_with("<") { return .None }
+    if path == config_module("setup") { return .Some(loader.config.prelude.clone()) }
+    if path == config_module("vitest/config") {
+        let excluded = default_config("", loader.config_major).exclude
+        return .Some(VITE_CONFIG_JS.replace("DEFAULT_EXCLUDE", std.json.encode(excluded)))
+    }
+    if !path.starts_with("<plugin>") { return .None }
+    let parts = path["<plugin>".len()..path.len()].clone().split("\0")
+    let marker = "const plugin = (...options) => ({ bloodtestPlugin: ${std.json.encode(parts[0])}, options });"
+    .Some(if parts[1] is "" | "*" | "default" { "$marker export default plugin;" } else { "$marker export { plugin as ${parts[1]} };" })
+}
+
+// While a configuration loads, its framework helpers come from here. The
+// packages of a Vitest configuration are plugins, which never run.
+fn Loader.config_import(loader: Loader, imp: Binding) -> str {
+    if loader.config_major == 0 { return "" }
+    if imp.source is "vitest/config" | "vite" { return config_module("vitest/config") }
+    if loader.jest || imp.source.starts_with(".") || imp.source.starts_with("/") || imp.source.starts_with("#") ||
+        imp.source.ends_with(".json") || host_module(imp.source) { return "" }
+    "<plugin>${imp.source}\0${imp.name}"
+}
+
+// First match wins, like in both runners. Jest then tries every target.
+fn Loader.mapped_import(mut loader: Loader, parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if loader.config.rules.is_empty() || spec.starts_with("<") { return .None }
+    // Vitest leaves the imports of installed packages to Node.
+    if !loader.config.jest && parent.contains("/node_modules/") { return .None }
+    for i in 0..loader.config.rules.len() {
+        let rule = loader.config.rules[i].clone()
+        let targets: Vec<str> = []
+        if rule.regex {
+            if !spec.is_ascii() { continue }
+            let flags = regex_flags(rule.flags, 0)?
+            let vm = Machine {}
+            let doc = regex_input(spec, flags)
+            let .Some(slots) = compile_pattern(rule.find, 0, flags)?.search(doc, 0, false, mut vm)? else { continue }
+            for target in rule.targets {
+                let text = expand_target(target, spec, slots)
+                // Vite replaces the match, and Jest the whole request.
+                targets.push(if loader.config.jest { text } else { "${spec[0..slots[0]]}$text${spec[slots[1]..spec.len()]}" })
+            }
+        } else {
+            if spec != rule.find && !spec.starts_with(if rule.find.ends_with("/") { rule.find.clone() } else { "${rule.find}/" }) { continue }
+            targets.push("${rule.targets[0]}${spec[rule.find.len()..spec.len()]}")
+        }
+        for target in targets {
+            let found = try {
+                if target.starts_with("/") { loader.find_module("/entry", ".$target")? } else { loader.find_module(parent, target)? }
+            } catch { Issue { .. } => continue }
+            return .Some(found)
+        }
+        fail Issue { line: 0, message: "$parent: cannot resolve '$spec' mapped to ${std.json.encode(targets)}" }
+    }
+    .None
+}
+
+priv fn expand_target(target: str, spec: str, slots: Vec<u64>) -> str {
+    let text = ""
+    let at = 0u64
+    while at < target.len() {
+        if target.byte(at) == '$' && at + 1 < target.len() && std.text.is_ascii_digit(target.byte(at + 1)) {
+            let group = (target.byte(at + 1) - '0').to_u64() * 2
+            if group + 1 < slots.len() && slots[group] != std.u64.MAX { text.push(spec[slots[group]..slots[group + 1]]) }
+            at += 2
+            continue
+        }
+        let end = at + 1
+        while end < target.len() && target.byte(end) != '$' { end += 1 }
+        text.push(target[at..end])
+        at = end
+    }
+    text
+}
+
+// The comment at the start of a Jest test, or anywhere in a Vitest test,
+// overrides the configured environment.
+fn Loader.choose_environment(mut loader: Loader, source: str) needs { std.sys.Fs } fails { Issue } {
+    let name = loader.config.environment.clone()
+    let text = source.trim().clone()
+    if loader.config.jest { text = if text.starts_with("/*") { text[0..text.find("*/") ?? 0].clone() } else { "" } }
+    for key in ["@vitest-environment", "@jest-environment"] {
+        if loader.config.jest && key != "@jest-environment" { continue }
+        let at = text.find(key) ?? continue
+        let rest = text[at + key.len()..text.len()].clone()
+        if rest.starts_with("-options") { fail Issue { line: 0, message: "$key-options is unsupported" } }
+        let words = rest.replace("\n", " ").replace("*/", " ").trim().split(" ")
+        name = words[0].replace("jest-environment-", "")
+        break
+    }
+    match name {
+        "node" => return,
+        "jsdom" | "happy-dom" => {},
+        _ => fail Issue { line: 0, message: "Test environment '$name' is unsupported" },
+    }
+    let dir = std.path.parent(loader.program.entry_path) ?? "."
+    while true {
+        for package in [name.clone(), "jest-environment-$name"] {
+            let file = std.path.join(dir, "node_modules/$package/package.json")
+            if try { let _ = std.sys.Fs.stat(file)?; true } catch { std.sys.IoError { .. } => false } {
+                loader.program.window = true
+                return
+            }
+        }
+        dir = std.path.parent(dir) ?? break
+    }
+    fail Issue { line: 0, message: "Test environment '$name' is not installed" }
+}
+
+priv fn read_plan(input: PlanInput, mut env: Vec<(str, str)>, mut inputs: Vec<str>) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let dir = if input.config.is_empty() { input.root.clone() } else { std.path.parent(input.config) ?? "." }
+    let leaf = std.path.file_name(input.config) ?? ""
+    let source = if leaf.is_empty() { "const SOURCE = {};" }
+        else if leaf == "package.json" { "import SETTINGS from \"./package.json\"; const SOURCE = SETTINGS.jest;" }
+        else { "import SOURCE from ${std.json.encode("./$leaf")};" }
+    let loader = Loader { config_major: input.major, jest: input.runner == "jest" }
+    loader.configure_limits(true)
+    let entry = std.path.join(dir, config_module("bloodtest"))
+    loader.program.entry_path = entry.clone()
+    let _ = loader.add(entry, "$source const INPUT = ${std.json.encode(input)};\n$PLAN_JS", false)?
+    loader.link_created_requires()?
+    for file in program_files(loader.program) { if file != entry && !inputs.contains(file) { inputs.push(file.clone()) } }
+    let vm = Machine { process_env: [("NODE_ENV", "test")] }
+    for item in env { vm.process_env.push(item.clone()) }
+    vm.large_initialization()
+    vm.run(loader.program)?
+    vm.finish_host_jobs(loader.program)?
+    if vm.logs.is_empty() { fail Issue { line: 0, message: "The configuration never finished loading" } }
+    let plan = std.json.decode<Plan>(vm.logs[vm.logs.len() - 1]) ?? fail Issue { line: 0, message: "Invalid configuration result" }
+    if plan.failed { fail Issue { line: 0, message: plan.unsupported[0].clone() } }
+    if !plan.tz.is_empty() { env.push(("TZ", plan.tz.clone())) }
+    plan
+}
+
+priv fn installed_major(root: str, name: str) -> u64 needs { std.sys.Fs } {
+    let dir = root.clone()
+    while true {
+        if (package_manifest(std.path.join(dir, "node_modules/$name"), name) ?? return 0) is .Some(manifest) {
+            let version = if manifest.get_view("version") is .Some(value) { value.as_str() ?? "" } else { "" }
+            return std.num.parse_u64(version[0..version.find(".") ?? 0].clone()) ?? 0
+        }
+        dir = std.path.parent(dir) ?? break
+    }
+    0
+}
+
+priv fn config_file(dir: str, stems: Vec<str>, extensions: Vec<str>) -> str needs { std.sys.Fs } {
+    for stem in stems {
+        for ext in extensions {
+            let file = std.path.join(dir, "$stem$ext")
+            if try { std.sys.Fs.stat(file)?.kind == .File } catch { std.sys.IoError { .. } => false } { return file }
+        }
+    }
+    ""
+}
+
+// Jest also reads its options from the package manifest.
+priv fn runner_config(dir: str, jest: bool) -> str needs { std.sys.Fs } fails { Issue } {
+    let scripts: Vec<str> = ["ts", "mts", "cts", "js", "mjs", "cjs"]
+    if !jest { return config_file(dir, ["vitest.config.", "vite.config."], scripts) }
+    scripts.push("json")
+    let config = config_file(dir, ["jest.config."], scripts)
+    if config.is_empty() && package_manifest(dir, "package.json")? is .Some(manifest) &&
+        manifest.get_view("jest") is .Some(value) && value.is_object() { return std.path.join(dir, "package.json") }
+    config
+}
+
+priv fn PlanProject.settings(p: PlanProject, jest: bool, major: u64, env: Vec<(str, str)>) -> ViteConfig {
+    // An empty root keeps every Vite rule away from a Jest project.
+    let cfg = if jest { ViteConfig { jest } } else { default_config(p.root, major) }
+    cfg.name = p.name.clone()
+    cfg.dir = p.dir.clone()
+    cfg.globals = p.globals
+    cfg.allow_only = p.allow_only
+    cfg.environment = p.environment.clone()
+    cfg.window_url = p.url.clone()
+    cfg.prelude = p.prelude.clone()
+    cfg.setup = p.setup.clone()
+    cfg.rules = p.aliases.clone()
+    cfg.process_env = env.clone()
+    for item in p.env {
+        cfg.process_env.push((item.name.clone(), item.value.clone()))
+        cfg.env.push((item.name.clone(), item.value.clone()))
+    }
+    cfg.jsx.source = p.jsx.clone()
+    cfg.css = p.css
+    cfg.global_setup = p.global_setup.clone()
+    cfg.global_teardown = p.global_teardown.clone()
+    cfg.root_dir = p.root.clone()
+    if !p.conditions.is_empty() { cfg.conditions = p.conditions.clone() }
+    if p.include is .Some(include) { cfg.include = include.clone() }
+    if p.exclude is .Some(exclude) { cfg.exclude = exclude.clone() }
+    cfg
+}
+
+// Vitest compares lower-case paths below the working directory.
+priv fn vitest_filter(files: Vec<str>, filters: Vec<str>, cwd: str) -> Vec<str> {
+    if filters.is_empty() { return files.clone() }
+    let kept: Vec<str> = []
+    for file in files {
+        let path = if file.starts_with("$cwd/") { file[cwd.len() + 1..file.len()].clone() } else { file.clone() }
+        path = std.text.lower(path)
+        for filter in filters {
+            let text = std.text.lower(filter)
+            if text.starts_with("./") { text = text[2..text.len()].clone() }
+            if path.contains(text) || (filter.starts_with("/") && file.starts_with(filter)) { kept.push(file.clone()); break }
+        }
+    }
+    kept
+}
+
+// Apply the configuration that the package's own test command would load.
+pub fn load_project_config() -> BloodConfig needs { std.sys.Fs, std.sys.Clock } {
+    let command = project_command()
+    let jest = command.runner == "jest"
+    let result = BloodConfig { config: ViteConfig { jest, globals: jest, process_env: command.env.clone() } }
+    for note in command.notes { result.notes.push("Not run: $note") }
+    try { result.load_plan(command)? } catch {
+        e => {
+            result.projects = []
+            result.config.projects = []
+            result.files = []
+            result.ordinary = true
+            result.problems = ["${if jest { "Jest" } else { "Vitest" }} configuration: ${e.description()}"]
+        },
+    }
+    result
+}
+
+priv fn BloodConfig.load_plan(mut result: BloodConfig, command: ProjectCommand) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let jest = command.runner == "jest"
+    let cwd = std.sys.Fs.resolve(".") ?? fail Issue { line: 0, message: "Cannot resolve the working directory" }
+    let root = cwd.clone()
+    let config = ""
+    for i in 0..command.args.len() {
+        let word = command.args[i]
+        for name in ["--config", "-c", "--root", "-r"] {
+            let value = if word == name { command.args.get_cloned(i + 1) ?? "" }
+                else if word.starts_with("$name=") { word[name.len() + 1..word.len()].clone() } else { continue }
+            if value.starts_with("{") { fail Issue { line: 0, message: "Unsupported inline configuration" } }
+            if name is "--config" | "-c" { config = std.path.normalize(std.path.join(cwd, value)) }
+            else { root = std.path.normalize(std.path.join(cwd, value)) }
+        }
+    }
+    let major = if jest { installed_major(cwd, "jest") } else { vitest_major(root) }
+    if jest && major == 0 { major = 30 }
+    if config.is_empty() { config = runner_config(root, jest)? }
+    if !config.is_empty() { config = std.sys.Fs.resolve(config) ?? fail Issue { line: 0, message: "Cannot read $config" } }
+    if jest && !config.is_empty() { root = std.path.parent(config) ?? root }
+    let env = command.env.clone()
+    let plan = read_plan(PlanInput { runner: command.runner.clone(), major, root: root.clone(), config, args: command.args.clone(), nested: false }, mut env, mut result.inputs)?
+    let projects: Vec<PlanProject> = move plan.projects
+    for text in plan.unsupported { result.problems.push("Unsupported $text") }
+    for nested in plan.nested {
+        let file = if nested.config.is_empty() { runner_config(nested.root, jest)? } else { nested.config.clone() }
+        let input = PlanInput { runner: command.runner.clone(), major, root: nested.root.clone(), config: file.clone(), args: command.args.clone(), nested: true }
+        let child = try { read_plan(input, mut env, mut result.inputs)? } catch {
+            e => { result.problems.push("${if file.is_empty() { nested.root } else { file }}: ${e.description()}"); continue },
+        }
+        for text in child.unsupported { result.problems.push("[${child.projects[0].name}] Unsupported $text") }
+        for project in move child.projects { projects.push(project) }
+    }
+    result.empty = plan.empty
+    result.config.global_setup = plan.global_setup.clone()
+    result.config.global_teardown = plan.global_teardown.clone()
+    result.config.root_dir = root.clone()
+    for text in plan.notes { result.notes.push(text.clone()) }
+    for project in projects {
+        let cfg = project.settings(jest, major, env)
+        for file in [cfg.global_setup.clone(), cfg.global_teardown.clone(), plan.global_setup.clone(), plan.global_teardown.clone()] {
+            if !file.is_empty() && !result.inputs.contains(file) { result.inputs.push(file.clone()) }
+        }
+        let files = if jest { project.files.clone() } else {
+            let found = absolutize_files(cfg.root, cfg.discover()?)
+            vitest_filter(found, plan.filters, cwd)
+        }
+        if projects.len() == 1 && cfg.name.is_empty() {
+            result.config = cfg
+            result.files = files
+            return
+        }
+        result.config.projects.push(cfg)
+        result.projects.push(files)
+    }
+}

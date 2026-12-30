@@ -6,6 +6,7 @@ namespace bloodjs
 struct Factory {
     prelude: u64, local: str, line: u64, keys: Vec<str> = [],
     original: bool = false, spread: bool = false, spy: bool = false,
+    auto: bool = false, dynamic: bool = false,
 }
 
 priv fn is_spy_option(nodes: Vec<Node>, id: u64) -> bool {
@@ -45,7 +46,7 @@ priv struct Prebind {
     line: u64,
 }
 
-priv fn mk_id(mut nodes: Vec<Node>, name: str, line: u64) -> u64 {
+fn mk_id(mut nodes: Vec<Node>, name: str, line: u64) -> u64 {
     let id = nodes.len()
     nodes.push(Node { op: "id", form: Form.Name, text: name.clone(), line })
     id
@@ -464,13 +465,19 @@ priv fn Factory.analyze(mut factory: Factory, mut nodes: Vec<Node>, id: u64, vi:
 
 fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } fails { Issue } {
     let api = for imp in m.imports {
-        if imp.source == "vitest" && imp.name == "vi" { break imp.clone() }
-    } else { return }
+        if imp.source == "vitest" && (imp.name is "vi" | "vitest") { break imp.clone() }
+    } else {
+        if !loader.jest && loader.config.globals && !loader.config.root.is_empty() { Binding { source: "vitest", name: "vi", local: "vi", index: std.u64.MAX } }
+        else { m.jest_handle(loader.jest, loader.program.nodes) ?? return }
+    }
+    let jest = api.source == "@jest/globals"
+    if jest { loader.jest = true }
     let index = loader.program.modules.len()
     let prelude = Module { path: m.path.clone(), body: 0, imports: [api.clone()], exports: [], meta: m.meta }
     let before: Vec<u64> = []
     let after: Vec<u64> = []
     let body = loader.program.nodes[m.body].children.clone()
+    if !jest { loader.name_mocks(m, body, api.local) }
     for id in body {
         let stmt = loader.program.nodes[id]
         after.push(id)
@@ -479,9 +486,9 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
         let call = loader.program.nodes[call_id]
         if call.op != "call" || call.optional { continue }
         let member = loader.program.nodes[call.children[0]]
-        if member.op != "get" || member.optional || !(member.text is "mock" | "hoisted") { continue }
+        if member.op != "get" || member.optional || member.quoted || !(member.text is "mock" | "hoisted") { continue }
         let base = loader.program.nodes[member.children[0]]
-        if base.op != "id" || base.text != api.local { continue }
+        if base.op != "id" || base.text != api.local || (jest && member.text != "mock") { continue }
         let line = call.line
         let _ = after.pop() ?? fail vite_error("Invalid mock statement")
         if member.text == "hoisted" {
@@ -498,14 +505,32 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
             before.push(id)
             continue
         }
+        if stmt.op == "stmt" && call.children.len() == 2 && loader.program.nodes[call.children[1]].op == "str" {
+            let spec = loader.program.nodes[call.children[1]].text.clone()
+            loader.jest_manual(m.path, spec, jest, line)?
+            continue
+        }
+        if jest && (stmt.op != "stmt" || call.children.len() != 3 || loader.program.nodes[call.children[1]].op != "str" ||
+            !loader.program.nodes[call.children[2]].function_node() || loader.program.nodes[call.children[2]].asynchronous()) {
+            fail Issue { line, message: "jest.mock requires a literal module and a synchronous factory or a manual mock" }
+        }
         if stmt.op != "stmt" || call.children.len() != 3 || loader.program.nodes[call.children[1]].op != "str" {
             fail Issue { line, message: "vi.mock requires a literal module and a factory" }
         }
         let spec = loader.program.nodes[call.children[1]].text.clone()
         let factory = call.children[2]
-        if host_module(spec) { fail Issue { line, message: "Cannot mock a host module" } }
+        let host = core_require(spec)
+        if host && is_spy_option(loader.program.nodes, factory) { fail Issue { line, message: "Unsupported spy option for host module '$spec'" } }
         let virtual_mock = false
-        let target = try { loader.resolve_import(m.path, spec)? } catch {
+        let target = if host { host_mock_target(spec, jest) } else if jest {
+            let actual = loader.find_module(m.path, spec)?
+            if loader.jest_overrides.contains(actual) || loader.done.contains(actual) {
+                fail Issue { line, message: "Duplicate or already loaded jest.mock target '$spec'" }
+            }
+            let replacement = jest_mock_target(actual)
+            loader.jest_overrides.insert(actual, replacement.clone())
+            replacement
+        } else { try { loader.resolve_import(m.path, spec)? } catch {
             err => {
                 let bare = !spec.is_empty() && !spec.starts_with("./") && !spec.starts_with("../") &&
                     !spec.starts_with("/") && !spec.contains("\0")
@@ -513,7 +538,7 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
                 virtual_mock = true
                 "*virtual_mock*:$spec"
             },
-        }
+        } }
         if loader.done.contains(target) || loader.active.contains(target) || loader.factories.contains(target) {
             fail Issue { line, message: "Duplicate or already loaded vi.mock target '$spec'" }
         }
@@ -523,7 +548,13 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
         }
         let local = "*factory$id"
         let entry = Factory { prelude: index, local: local.clone(), line }
-        entry.analyze(mut loader.program.nodes, factory, api.local, spec)?
+        if host { loader.mock_host(spec, target) }
+        if host || jest { entry.dynamic = true } else {
+            try { entry.analyze(mut loader.program.nodes, factory, api.local, spec)? } catch {
+                Issue { .. } => entry = Factory { prelude: index, local: local.clone(), line, dynamic: true },
+            }
+        }
+        if entry.dynamic { entry.original = loader.program.nodes[factory].uses_original(loader.program.nodes, jest, line)? }
         if virtual_mock && entry.original {
             fail Issue { line, message: "Cannot import original module for unresolvable vi.mock target '$spec'" }
         }
@@ -729,11 +760,25 @@ fn Loader.prepare_mocks(mut loader: Loader, mut m: Module) needs { std.sys.Fs } 
     prelude.body = loader.program.nodes.len()
     loader.program.nodes.push(Node { op: "block", children: before })
     loader.link(mut prelude)?
+    loader.prelude = loader.program.modules.len()
+    for name in direct_refs.items_view() { let _ = loader.prelude_refs.insert(name.clone()) }
+    for name in nested_refs.items_view() { let _ = loader.prelude_refs.insert(name.clone()) }
     loader.program.modules.push(prelude)
+}
+
+// A named parameter that the factory reads is importOriginal.
+fn Node.uses_original(n: Node, nodes: Vec<Node>, jest: bool, line: u64) -> bool fails { Issue } {
+    if !n.function_node() { fail Issue { line, message: "vi.mock requires a factory function" } }
+    if n.children.len() == 1 || jest { return false }
+    if n.children.len() != 2 || nodes[n.children[0]].op != "id" { fail Issue { line, message: "Unsupported vi.mock factory parameters" } }
+    let refs = Set.new<str>()
+    collect_refs(nodes, n.children[1], false, false, mut refs)
+    refs.contains(nodes[n.children[0]].text)
 }
 
 fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 needs { std.sys.Fs } fails { Issue } {
     let line = factory.line
+    if factory.dynamic || (factory.original && loader.actuals.contains(path)) { return loader.dynamic_mock(path, factory)? }
     let m = if factory.spy {
         let invoke = Binding { source: "vitest", name: "*vitest.spy", local: "*invoke", index: std.u64.MAX }
         Module { path: path.clone(), body: 0, imports: [invoke], exports: [], mocked: true }
@@ -746,6 +791,7 @@ fn Loader.mock_module(mut loader: Loader, path: str, factory: Factory) -> u64 ne
     if factory.original {
         m.vitest_start = loader.program.modules.len()
         let original = loader.load(path)?
+        loader.actuals.insert(path.clone(), original)
         m.imports.push(Binding { source: path.clone(), name: "*", local: "*original", index: original })
         if factory.spread {
             let key_limit = if loader.large { 2048 } else { 512 }
@@ -865,8 +911,11 @@ fn Machine.evaluate_lazy(mut vm: Machine, p: Program, index: u64, line: u64) nee
     let _ = line
 }
 
-priv fn Machine.dynamic_load(mut vm: Machine, p: Program, lazy_idx: u64, ns_idx: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.dynamic_load(mut vm: Machine, p: Program, lazy_idx: u64, ns_idx: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.start_host_jobs()
+    if lazy_idx >= p.modules.len() || lazy_idx >= vm.vitest_scopes.len() || ns_idx >= vm.heap.len() {
+        fail Issue { line, message: "Missing linked scope for dynamic import" }
+    }
     if vm.vitest_reset_gen > 0 { return vm.reset_dynamic_load(p, lazy_idx, line)? }
     // Return cached rejection if a prior dynamic import of this module failed.
     if vm.vitest_scopes[lazy_idx] == std.u64.MAX && !vm.heap[ns_idx].keys.is_empty() {
@@ -906,6 +955,8 @@ fn Machine.vitest_reset_modules_call(mut vm: Machine, p: Program, args: Vec<Valu
     }
     vm.escaped = true
     vm.vitest_reset_gen += 1
+    vm.adopt_modules()
+    vm.vitest_adopting = false
     // Preserve evaluated mocked module results across resets. Ordinary
     // modules, failed modules, CJS caches, and computed disk imports clear.
     let preserved = Map.new<u64, ResetModule>()
@@ -920,6 +971,7 @@ fn Machine.vitest_reset_modules_call(mut vm: Machine, p: Program, args: Vec<Valu
     vm.dyn_modules = Map.new()
     vm.dyn_errors = Map.new()
     vm.commonjs = Map.new()
+    vm.forget_modules()
     // From here on require(esm) resolves through vitest_reset_modules.
     vm.required_namespaces = Map.new()
     vm.required_errors = Map.new()
@@ -946,14 +998,14 @@ priv fn Machine.reset_collect_deps(vm: Machine, p: Program, index: u64, sync: bo
     if m.mocked && index < vm.vitest_scopes.len() && vm.vitest_scopes[index] == 0 { return .None }
     if index + 1 == p.modules.len() && !p.entry_path.is_empty() && m.path == p.entry_path { return .None }
     for imp in m.imports {
-        if !reset_dependency(m, imp) { continue }
+        if !reset_dependency(m, imp) || vm.do_mock_of(p, m.path, imp).is_some() { continue }
         if vm.reset_collect_deps(p, imp.index, sync, mut seen, mut order) is .Some(reason) { return .Some(reason) }
     }
     order.push(index)
     .None
 }
 
-priv fn Machine.reset_bind_host_import(mut vm: Machine, p: Program, imp: Binding, line: u64) -> Option<Value> fails { Issue } {
+fn Machine.reset_bind_host_import(mut vm: Machine, p: Program, imp: Binding, line: u64) -> Option<Value> fails { Issue } {
     if node_module(imp.source) {
         if imp.source == "node:test" && !vm.testing { fail Issue { line, message: "Run test imports in test mode" } }
         if imp.name.is_empty() { return .None }
@@ -972,7 +1024,7 @@ priv fn Machine.reset_bind_host_import(mut vm: Machine, p: Program, imp: Binding
         else if imp.source == "ava" {
             vm.ava.file = p.modules[p.modules.len() - 1].path.clone()
             builtin(if imp.name == "default" { "ava.test" } else { "ava.complete" })
-        } else if imp.source == "bun:test" { bun_binding(imp.name) } else { builtin(imp.name) }
+        } else { vm.test_binding(imp.source, imp.name) }
     .Some(value)
 }
 
@@ -1022,9 +1074,11 @@ priv fn Machine.reset_failed(mut vm: Machine, p: Program, order: Vec<u64>, fresh
     }
 }
 
-fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: u64, original: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.start_host_jobs()
     if root_idx >= p.modules.len() { fail Issue { line, message: "Invalid module index" } }
+    vm.adopt_modules()
+    if !original && vm.do_mocks.lookup(p.modules[root_idx].path) is .Some(mock) { return vm.do_mock_import(p, mock, line)? }
     if vm.vitest_reset_modules.lookup(root_idx) is .Some(existing) {
         if existing.state == 2 {
             if vm.heap[existing.ns].property("then").is_some() {
@@ -1050,6 +1104,7 @@ fn Machine.reset_dynamic_load(mut vm: Machine, p: Program, root_idx: u64, line: 
 // require(esm) shares instances and failures with import(), but returns the
 // namespace itself and leaves queued jobs alone.
 fn Machine.reset_require(mut vm: Machine, p: Program, index: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.adopt_modules()
     if vm.vitest_reset_modules.lookup(index) is .Some(entry) {
         if entry.state == 1 {
             fail vm.node_error(line, "ERR_REQUIRE_CYCLE_MODULE", "Cannot require() ES module '${p.modules[index].path}' while evaluating it", "Error")?
@@ -1076,9 +1131,20 @@ priv fn Machine.reset_load(mut vm: Machine, p: Program, root_idx: u64, sync: boo
     let order: Vec<u64> = []
     let seen = Set.new<u64>()
     let prior_failure = vm.reset_collect_deps(p, root_idx, sync, mut seen, mut order)
+    // A factory can import modules itself, so run it before linking any.
+    for idx in order {
+        if vm.vitest_reset_modules.contains(idx) { continue }
+        for imp in p.modules[idx].imports {
+            let mock = vm.do_mock_of(p, p.modules[idx].path, imp) ?? continue
+            try { let _ = vm.do_mock_namespace(p, mock, line)? } catch {
+                Issue { thrown: true, value, message, .. } => return .Some(value ?? string(message)),
+                _ => ?,
+            }
+        }
+    }
     if !order.is_empty() {
         let global = 0u64
-        let paths = vm.testing && test_path_globals(p)
+        let paths = vm.path_globals(p)
         let computed = vm.vitest && p.computed_imports
         let metadata = Map.new<str, Value>()
         let fresh: Vec<u64> = []
@@ -1092,7 +1158,7 @@ priv fn Machine.reset_load(mut vm: Machine, p: Program, root_idx: u64, sync: boo
                 vm.define(parent, "__filename", Slot { value: string(m.path) })?
                 vm.define(parent, "__dirname", Slot { value: string(dir) })?
             }
-            if vm.testing && !vm.mocha.enabled { parent = vm.bun_environment(m, parent)? }
+            if m.jest_require != std.u64.MAX { parent = vm.jest_parent(m, parent)? }
             let local = vm.enter(parent, 0)?
             if computed { vm.define(local, "*importer*", Slot { value: number(idx.to_f64()) })? }
             if m.meta.used() {
@@ -1111,7 +1177,10 @@ priv fn Machine.reset_load(mut vm: Machine, p: Program, root_idx: u64, sync: boo
             let m = p.modules[idx]
             let local = (vm.vitest_reset_modules.lookup(idx) ?? fail Issue { line, message: "Missing reset module scope" }).scope
             for imp in m.imports {
-                let value = if imp.index == std.u64.MAX {
+                let value = if vm.do_mock_of(p, m.path, imp) is .Some(mock) {
+                    if imp.name.is_empty() { continue }
+                    vm.do_mock_binding(mock, imp.name)
+                } else if imp.index == std.u64.MAX {
                     let .Some(v) = vm.reset_bind_host_import(p, imp, line)? else { continue }
                     v
                 } else {
@@ -1188,6 +1257,11 @@ priv fn Machine.reset_load(mut vm: Machine, p: Program, root_idx: u64, sync: boo
     prior_failure
 }
 
+// These imports follow the registry instead of the binding linked at the start.
+fn Machine.relinked_import(vm: Machine, name: str) -> bool {
+    vm.vitest_reset_gen > 0 && (name.starts_with("*await") || name.starts_with("*entry") || (name.starts_with("*dyn_node") && !vm.do_mocks.is_empty()))
+}
+
 fn Machine.resolve_linked_import(mut vm: Machine, p: Program, scope: u64, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let at = scope
     while at != std.u64.MAX && vm.local_slot(at, name) == std.u64.MAX {
@@ -1195,8 +1269,12 @@ fn Machine.resolve_linked_import(mut vm: Machine, p: Program, scope: u64, name: 
     }
     let target_idx = std.u64.MAX
     for i in 0..p.modules.len() {
-        if i >= vm.vitest_orig_scopes.len() || vm.vitest_orig_scopes[i] != at { continue }
+        if i >= vm.vitest_orig_scopes.len() || (vm.vitest_orig_scopes[i] != at &&
+            !(vm.vitest_reset_modules.lookup(i) is .Some(entry) && entry.scope == at)) { continue }
         for imp in p.modules[i].imports {
+            if imp.local == name && imp.index == std.u64.MAX && vm.do_mock_of(p, p.modules[i].path, imp) is .Some(mock) {
+                return vm.do_mock_import(p, mock, line)?
+            }
             if imp.local == name && imp.index != std.u64.MAX {
                 target_idx = imp.index
                 break
@@ -1230,7 +1308,7 @@ fn Machine.vitest_original(mut vm: Machine, p: Program, target: Value, line: u64
     if vm.vitest_reset_gen > 0 && end < p.modules.len() {
         for imp in p.modules[end].imports {
             if imp.local == "*original" && imp.index != std.u64.MAX {
-                return vm.reset_dynamic_load(p, imp.index, line)?
+                return vm.reset_dynamic_load(p, imp.index, line, true)?
             }
         }
     }
@@ -1256,7 +1334,7 @@ fn Machine.vitest_spy_module(mut vm: Machine, p: Program, args: Vec<Value>, line
         if prop.name.is_empty() || symbol_key(prop.name) { continue }
         let val = vm.read_member(p, ns, prop.name, line)?
         let wrapped = if val.kind == Kind.Function {
-            let spy = vm.new_mock(Behavior { effect: Effect.Call, value: val }, line)?
+            let spy = vm.new_mock(p, Behavior { effect: Effect.Call, value: val }, line)?
             vm.mocks[spy.index].name = prop.name.clone()
             spy
         } else { val }
@@ -1277,8 +1355,11 @@ fn Machine.vitest_factory(mut vm: Machine, p: Program, args: Vec<Value>, line: u
             return vm.record(Kind.Object, move out, line)?
         }
     }
+    let target = p.modules[args[1].number.to_u64()]
+    if target.jest_mock() { return vm.call(p, args[0], [], line, true)? }
     let params: Vec<Value> = []
-    if args.len() == 3 { params.push(Value { kind: Kind.Builtin, text: "*vitest.original", index: args[2].index, scope: args[1].number.to_u64() }) }
+    if target.dynamic && args.len() == 3 { params.push(args[2].clone()) }
+    else if args.len() == 3 { params.push(Value { kind: Kind.Builtin, text: "*vitest.original", index: args[2].index, scope: args[1].number.to_u64() }) }
     // The importing module may already have unrelated promises pending.
     vm.start_host_jobs()
     let outstanding = vm.bun.outstanding
@@ -1287,16 +1368,18 @@ fn Machine.vitest_factory(mut vm: Machine, p: Program, args: Vec<Value>, line: u
     vm.bun_drain(p, line)?
     vm.bun_check_rejections(line)?
     if vm.bun.outstanding > outstanding { fail Issue { line, message: "Unsettled promise in vi.mock factory" } }
-    if args.len() == 3 {
+    if args.len() == 3 && !target.dynamic {
         let original = args[1].number.to_u64() - 1
         let loaded = if vm.vitest_reset_gen == 0 { vm.vitest_scopes[original] == 0 }
             else { vm.vitest_reset_modules.lookup(original) is .Some(entry) && entry.state == 2 }
         if !loaded { fail Issue { line, message: "Conditional vi.mock original import is unsupported" } }
     }
+    if target.dynamic && result.kind == Kind.Namespace { return result }
     if result.kind != Kind.Object || vm.heap[result.index].property("then").is_some() {
         fail Issue { line, message: "vi.mock factory must return an exports object" }
     }
-    let exports = p.modules[args[1].number.to_u64()].exports
+    if target.dynamic { return result }
+    let exports = target.exports
     if vm.heap[result.index].properties.len() != exports.len() { fail Issue { line, message: "Unexpected vi.mock exports" } }
     for item in exports {
         if vm.heap[result.index].property(item.name).is_none() {

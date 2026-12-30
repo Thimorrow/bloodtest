@@ -1,6 +1,6 @@
 namespace bloodjs
 
-fn Machine.structured_clone(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.structured_clone(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() { fail vm.node_error(line, "", "Expected a value to clone")? }
     let transfers = Map.new<u64, bool>()
     if args.len() > 1 && !args[1].nullish() {
@@ -21,14 +21,14 @@ fn Machine.structured_clone(mut vm: Machine, args: Vec<Value>, line: u64) -> Val
     }
     let seen = Map.new<str, Value>()
     // Serialization must succeed before any source loses its bytes.
-    let result = vm.clone_data(args[0], mut seen, line)?
+    let result = vm.clone_data(p, args[0], mut seen, line)?
     for id in transfers.keys_view() { vm.resize_store(id, 0, line, true)? }
     result
 }
 
 // Heap records, backing stores, views and dates use independent identity
 // spaces. Register containers before visiting children to preserve cycles.
-priv fn Machine.clone_data(mut vm: Machine, value: Value, mut seen: Map<str, Value>, line: u64) -> Value fails { Issue } {
+priv fn Machine.clone_data(mut vm: Machine, p: Program, value: Value, mut seen: Map<str, Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.tick(line)?
     if value.primitive() || value.kind == Kind.BigInt {
         vm.charge(value.text.len(), line)?
@@ -40,12 +40,18 @@ priv fn Machine.clone_data(mut vm: Machine, value: Value, mut seen: Map<str, Val
     }
     let key = if value.shared_buffer() { "shared:${value.scope}" } else { "${value.kind.name()}:${value.index}" }
     if seen.get_cloned(key) is .Some(copy) { return copy }
-    if vm.depth >= if vm.large { 235u64 } else { 160u64 } { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 1
     defer { vm.depth -= 1 }
     vm.charge(96, line)?
     let result = match value.kind {
-        .Object if value.text.is_empty() || value.instance() => vm.record(Kind.Object, Record { ordinary: true }, line)?,
+        _ if vm.is_native_error(value) => vm.clone_error(p, value, mut seen, line)?,
+        .Object if vm.boxed_primitive(value).is_some() => {
+            let inner = vm.boxed_primitive(value) ?? Value {}
+            if inner.kind == Kind.Symbol { fail vm.node_error(line, "", "Value could not be cloned", "DataCloneError")? }
+            return vm.object_construct(p, [inner], line)?
+        },
+        .Object if value.text.is_empty() || value.text == "accessor" || value.instance() => vm.record(Kind.Object, Record { ordinary: true }, line)?,
         .Array => vm.data_array(vm.heap[value.index].items.len(), line)?,
         .Map | .Set => vm.record(value.kind, Record {}, line)?,
         .Date => {
@@ -70,7 +76,7 @@ priv fn Machine.clone_data(mut vm: Machine, value: Value, mut seen: Map<str, Val
         _ if value.byte_view() => {
             let view = vm.views[value.index]
             if view.invalid { fail vm.node_error(line, "", "Invalid view", "DataCloneError")? }
-            let store = vm.clone_data(view.store(), mut seen, line)?
+            let store = vm.clone_data(p, view.store(), mut seen, line)?
             view.buffer = store.index
             view.shared_id = store.scope
             vm.byte_view(value.kind, view, line)?
@@ -80,13 +86,14 @@ priv fn Machine.clone_data(mut vm: Machine, value: Value, mut seen: Map<str, Val
     seen.insert(move key, result.clone())
     if value.kind is .Array | .Map | .Set {
         for i in 0..vm.heap[value.index].items.len() {
-            let item = vm.heap[value.index].items[i].clone()
-            let copy = vm.clone_data(item, mut seen, line)?
+            let item = if vm.element_rule(value.index, "$i") is .Some(rule) && rule.accessor { vm.read_member(p, value, "$i", line)? }
+                else if i < vm.heap[value.index].items.len() { vm.heap[value.index].items[i].clone() } else { Value {} }
+            let copy = vm.clone_data(p, item, mut seen, line)?
             if value.kind == Kind.Array { vm.heap[result.index].items.push(move copy) }
             else if value.kind == Kind.Set { let _ = vm.collection_method(result, "add", [copy], line)? }
             else {
                 let member = vm.heap[value.index].keys[i].clone()
-                let cloned_key = vm.clone_data(member, mut seen, line)?
+                let cloned_key = vm.clone_data(p, member, mut seen, line)?
                 let _ = vm.collection_method(result, "set", [cloned_key, copy], line)?
             }
         }
@@ -96,23 +103,47 @@ priv fn Machine.clone_data(mut vm: Machine, value: Value, mut seen: Map<str, Val
         for i in vm.sparse_indices(value.index, line)? {
             let .Some(prop) = vm.element_rule(value.index, "$i") else { continue }
             if !prop.enumerable { continue }
-            if prop.accessor { fail Issue { line, message: "Unsupported structuredClone accessor" } }
-            let copy = vm.clone_data(prop.value, mut seen, line)?
+            let item = if prop.accessor { vm.read_member(p, value, "$i", line)? } else { prop.value.clone() }
+            let copy = vm.clone_data(p, item, mut seen, line)?
             vm.store_element(result.index, i, "$i", copy, line)?
         }
     }
     if value.kind is .Array | .Object {
-        for i in 0..vm.heap[value.index].properties.len() {
+        // A getter may add or delete properties of its own object.
+        let names: Vec<str> = []
+        for prop in vm.heap[value.index].properties { names.push(prop.name.clone()) }
+        vm.charge(names.len() * 32, line)?
+        for name in names {
             vm.tick(line)?
-            let prop = vm.heap[value.index].properties[i]
-            if !prop.enumerable || symbol_key(prop.name) { continue }
-            if prop.accessor { fail Issue { line, message: "Unsupported structuredClone accessor" } }
-            let name = prop.name.clone()
-            let item = prop.value.clone()
+            let .Some(at) = vm.heap[value.index].property(name) else { continue }
+            let prop = vm.heap[value.index].properties[at]
+            if !prop.enumerable || symbol_key(name) { continue }
+            let item = if prop.accessor { vm.read_member(p, value, name, line)? } else { prop.value.clone() }
             vm.charge(96 + name.len(), line)?
-            let copy = vm.clone_data(item, mut seen, line)?
-            vm.heap[result.index].append_field(name, move copy)
+            let copy = vm.clone_data(p, item, mut seen, line)?
+            vm.heap[result.index].append_field(name.clone(), move copy)
         }
+    }
+    result
+}
+
+// Only the standard error names survive. Own fields such as code do not.
+priv fn Machine.clone_error(mut vm: Machine, p: Program, value: Value, mut seen: Map<str, Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if value.kind == Kind.Error && (value.error_type is .Abort | .Timeout) {
+        fail Issue { line, message: "Unsupported structuredClone input" }
+    }
+    let label = vm.read_member(p, value, "name", line)?
+    let name = if label.kind == Kind.String && (label.text is "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError" | "URIError") { label.text.clone() } else { "Error" }
+    let args: Vec<Value> = [vm.read_member(p, value, "message", line)?]
+    let result = vm.new_error_value(p, builtin(name), args, line)?
+    if value.kind == Kind.Error && vm.error_stacks.traces.get_cloned(value.index) is .Some(trace) && trace.held == 0 {
+        vm.error_stacks.traces.insert(result.index, trace)
+    }
+    seen.insert("${value.kind.name()}:${value.index}", result.clone())
+    let cause = vm.read_member(p, value, "cause", line)?
+    if cause.kind != Kind.Undefined {
+        let copy = vm.clone_data(p, cause, mut seen, line)?
+        vm.define_error_cause(result, copy, line)?
     }
     result
 }

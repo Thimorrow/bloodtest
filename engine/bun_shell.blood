@@ -1,0 +1,268 @@
+namespace bloodjs
+
+// The core of Bun Shell: one simple command with quoting, where every
+// interpolated value stays an argument. rm and echo run in process like in
+// Bun, other names start a real program. Everything else that a shell would
+// interpret fails the run instead of reaching a program as plain text.
+priv const BUN_SHELL_JS: str = r#"
+const { lstatSync, statSync, readdirSync, unlinkSync, rmdirSync } = fs;
+const { signals } = os.constants;
+const unsupported = what => host('unsupported', `${what} in Bun Shell are unsupported in BloodJS`);
+const reserved = ['if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'function', '[[',
+  'cd', 'exit', 'export', 'exec', 'eval', 'source', '.', 'set', 'unset', 'alias'];
+const reasons = { ENOENT: 'No such file or directory', EACCES: 'Permission denied', EPERM: 'Operation not permitted', ENOTDIR: 'Not a directory',
+  EISDIR: 'Is a directory', ENOTEMPTY: 'Directory not empty', EINVAL: 'Invalid argument', EBUSY: 'Resource busy', ELOOP: 'Too many levels of symbolic links',
+  ENAMETOOLONG: 'File name too long', EROFS: 'Read-only file system' };
+
+function parse(strings, values) {
+  const words = [];
+  let word, bare = false, quote = '', comment = false, over = false;
+  const add = text => {
+    if (over) unsupported('Several commands');
+    if (word === undefined) { word = ''; bare = true; }
+    word += text;
+  };
+  const end = () => {
+    if (word === undefined) return;
+    if (words.length === 0 && bare) {
+      if (reserved.includes(word)) unsupported(`The command '${word}' and similar builtins`);
+      if (/^[A-Za-z_]\w*\+?=/.test(word)) unsupported('Variable assignments');
+    }
+    words.push(word);
+    word = undefined;
+  };
+  const source = text => {
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i], next = text[i + 1];
+      if (comment) { if (c !== '\n') continue; comment = false; }
+      if (quote === "'") { if (c === quote) quote = ''; else add(c); continue; }
+      if (c === '\\') {
+        if (next === undefined) continue;
+        i++;
+        if (next === '\n') continue;
+        add(quote && !'$`"\\'.includes(next) ? c + next : next);
+        bare = false;
+      } else if (c === '`' || (c === '$' && (next === undefined ? text !== strings.raw.at(-1) : /[\w({@*#?!-]/.test(next)))) unsupported('Variables and command substitutions');
+      else if (c === '"') { add(''); bare = false; quote = quote ? '' : c; }
+      else if (quote) add(c);
+      else if (c === "'") { add(''); bare = false; quote = c; }
+      else if (c === '\n') { end(); over = words.length > 0; }
+      else if (c === ' ' || c === '\t' || c === '\r') end();
+      else if (c === '#' && word === undefined) comment = true;
+      else if ('|&;<>()'.includes(c)) unsupported('Pipes, redirections and command lists');
+      else if (c === '*') unsupported('Globs');
+      else if (c === '~' && word === undefined) unsupported('Home directories');
+      else if (c === '{' && !/^\{[^},.]*\}/.test(text.slice(i))) unsupported('Brace expansions');
+      else add(c);
+    }
+  };
+  const literal = value => {
+    const text = String(value);
+    if (text === '[object Object]') throw new Error('Invalid JS object used in shell: [object Object], you might need to call `.toString()` on it');
+    if (text.includes('\0')) throw Object.assign(new TypeError(`The shell argument must be a string without null bytes. Received "${text}"`), { code: 'ERR_INVALID_ARG_VALUE' });
+    add(text);
+    bare = false;
+  };
+  const interpolate = value => {
+    if (comment) return;
+    if (Array.isArray(value)) {
+      const items = value.flat(Infinity);
+      items.forEach((item, i) => {
+        if (i > 0) { if (quote) add(' '); else end(); }
+        interpolate(item);
+      });
+    } else if (typeof value === 'object' && value !== null) {
+      if (typeof value.raw === 'string') source(value.raw);
+      else if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || typeof value.arrayBuffer === 'function') unsupported('Buffers and files as arguments');
+      else literal(value);
+    } else literal(value);
+  };
+  strings.raw.forEach((text, i) => {
+    source(text);
+    if (i < values.length) interpolate(values[i]);
+  });
+  if (quote) throw new Error(`Unclosed ${quote === '"' ? 'double' : 'single'} quote`);
+  end();
+  return words;
+}
+
+function remove(args, cwd) {
+  let out = '', err = '', at = 0;
+  const flags = new Set();
+  const fail = text => ({ code: 1, out, err: err + text });
+  for (; at < args.length && args[at].length > 1 && args[at][0] === '-'; at++) {
+    const names = args[at].slice(1);
+    if (names[0] === '-') return fail('rm: illegal option -- -\n');
+    if (/[iI]/.test(names)) return fail('rm: "-i" is not supported yet');
+    if (/[Wx]/.test(names)) unsupported('The rm flags -W and -x');
+    if (/[^rRfdvP]/.test(names)) return fail(`rm: illegal option -- ${names}\n`);
+    for (const name of names) flags.add(name.toLowerCase());
+  }
+  const paths = args.slice(at);
+  if (paths.length === 0) return fail('usage: rm [-f | -i] [-dIPRrvWx] file ...\n       unlink [--] file\n');
+  const full = path => path[0] === '/' ? path : `${cwd}/${path}`;
+  for (const path of paths) if (/^\/[/.]*$/.test(path)) return fail(`rm: "${path}" may not be removed\n`);
+  const attempt = (path, action) => {
+    try { action(); } catch (error) {
+      const reason = reasons[error.code];
+      if (!reason) throw error;
+      if (error.code !== 'ENOENT' || !flags.has('f')) { err += `rm: ${path}: ${reason}\n`; return; }
+    }
+    if (flags.has('v')) out += path + '\n';
+  };
+  const visit = path => attempt(path, () => {
+    if (!lstatSync(full(path)).isDirectory()) unlinkSync(full(path));
+    else if (flags.has('r')) {
+      for (const name of readdirSync(full(path))) visit(`${path.replace(/\/+$/, '')}/${name}`);
+      rmdirSync(full(path));
+    } else if (flags.has('d')) rmdirSync(full(path));
+    else throw { code: 'EISDIR' };
+  });
+  for (const path of paths) {
+    if (path === '') err += 'rm: No such file or directory\n';
+    else if (/(^|\/)\.\.?\/*$/.test(path)) err += `rm: ${path}: Invalid argument\n`;
+    else visit(path);
+  }
+  return { code: err ? 1 : 0, out, err };
+}
+
+function execute(words, cwd, env, done) {
+  const [file, ...args] = words;
+  if (file === undefined || (file === '' && !args.length)) return done(0, '', '');
+  if (file === 'echo') {
+    const line = args[0] !== '-n';
+    return done(0, (line ? args : args.slice(1)).join(' ') + (line ? '\n' : ''), '');
+  }
+  if (file === 'rm') {
+    const result = remove(args, cwd);
+    return done(result.code, result.out, result.err);
+  }
+  const missing = () => done(1, '', `bun: command not found: ${file}\n`);
+  if (file === '') return missing();
+  const program = child.spawn(file, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const out = [], err = [];
+  let failed = false;
+  program.stdout.on('data', chunk => out.push(chunk));
+  program.stderr.on('data', chunk => err.push(chunk));
+  program.on('error', () => { failed = true; missing(); });
+  program.on('close', (code, signal) => { if (!failed) done(signal ? 128 + (signals[signal] ?? 0) : code, Buffer.concat(out), Buffer.concat(err)); });
+}
+
+class ShellOutput {
+  constructor(stdout, stderr, exitCode) {
+    this.stdout = stdout;
+    this.stderr = stderr;
+    this.exitCode = exitCode;
+  }
+  text(encoding) { return this.stdout.toString(encoding); }
+  json() { return JSON.parse(this.stdout.toString()); }
+  bytes() { return new Uint8Array(this.arrayBuffer()); }
+  arrayBuffer() { return this.stdout.buffer.slice(this.stdout.byteOffset, this.stdout.byteOffset + this.stdout.byteLength); }
+  blob() { return new Blob([this.stdout]); }
+}
+class ShellError extends Error {
+  #output;
+  constructor(output) {
+    super(`Failed with exit code ${output.exitCode}`);
+    this.#output = output;
+    Object.defineProperty(this, 'info', { value: { exitCode: output.exitCode, stderr: output.stderr.toString(), stdout: output.stdout.toString() }, writable: true, configurable: true });
+    this.exitCode = output.exitCode;
+    this.stdout = output.stdout;
+    this.stderr = output.stderr;
+    this.name = 'ShellError';
+  }
+  text(encoding) { return this.#output.text(encoding); }
+  json() { return this.#output.json(); }
+  bytes() { return this.#output.bytes(); }
+  arrayBuffer() { return this.#output.arrayBuffer(); }
+  blob() { return this.#output.blob(); }
+}
+
+// Nothing starts before the first await or run().
+class ShellPromise extends Promise {
+  #words; #options; #resolve; #reject; #running = false;
+  static get [Symbol.species]() { return Promise; }
+  constructor(words, options) {
+    let resolve, reject;
+    super((yes, no) => { resolve = yes; reject = no; });
+    this.#words = words;
+    this.#options = { ...options };
+    this.#resolve = resolve;
+    this.#reject = reject;
+  }
+  #set(name, value) {
+    if (this.#running) throw new Error('Shell is already running');
+    this.#options[name] = value;
+    return this;
+  }
+  cwd(path) { return this.#set('cwd', path); }
+  env(values) { return this.#set('env', values); }
+  quiet(value = true) { this.#options.quiet = !!value; return this; }
+  nothrow() { return this.throws(false); }
+  throws(value) { this.#options.throws = !!value; return this; }
+  run() {
+    if (this.#running) return this;
+    this.#running = true;
+    const options = this.#options;
+    try {
+      let cwd = options.cwd || process.cwd();
+      if (cwd[0] !== '/') cwd = `${process.cwd()}/${cwd}`;
+      if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error('No such file or directory');
+      execute(this.#words, cwd, options.env ?? process.env, (code, out, err) => {
+        const output = new ShellOutput(Buffer.from(out), Buffer.from(err), code);
+        if (!options.quiet) {
+          if (output.stdout.length) host('log', 'stdout', output.stdout.toString());
+          if (output.stderr.length) host('log', 'stderr', output.stderr.toString());
+        }
+        if (code !== 0 && options.throws) this.#reject(new ShellError(output));
+        else this.#resolve(output);
+      });
+    } catch (error) { this.#reject(error); }
+    return this;
+  }
+  then(resolved, rejected) { this.run(); return super.then(resolved, rejected); }
+  async text(encoding) { return (await this.quiet()).text(encoding); }
+  async json() { return (await this.quiet()).json(); }
+  async arrayBuffer() { return (await this.quiet()).arrayBuffer(); }
+  async bytes() { return (await this.quiet()).bytes(); }
+  async blob() { return (await this.quiet()).blob(); }
+  async *lines() { yield* (await this.quiet()).text().split('\n'); }
+}
+
+function create() {
+  const options = { throws: true, quiet: false, cwd: undefined, env: undefined };
+  const shell = (strings, ...values) => {
+    if (!Array.isArray(strings?.raw)) throw new Error("Please use '$' as a tagged template function: $`cmd arg1 arg2`");
+    return new ShellPromise(parse(strings, values), options);
+  };
+  shell.throws = value => { options.throws = !!value; return shell; };
+  shell.nothrow = () => shell.throws(false);
+  shell.cwd = path => { options.cwd = path; return shell; };
+  shell.env = values => { options.env = values; return shell; };
+  return shell;
+}
+function Shell() {
+  if (!new.target) throw new TypeError('Class constructor Shell cannot be invoked without \'new\'');
+  return create();
+}
+return Object.assign(create(), { Shell, ShellPromise, ShellError,
+  braces: () => unsupported('Brace expansions'), escape: () => unsupported('The escape helper and similar functions') });
+"#
+
+// The $ of 'bun'. The builtin stands for this function until a test uses it.
+fn Machine.bun_shell(mut vm: Machine, p: Program, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.offline.modules.get_cloned("bun.shell") is .Some(shell) { return shell }
+    let child = vm.child_module(p, line)?
+    let factory = vm.engine_script(p, "bun:shell", "host, child, fs, os, process, Buffer", BUN_SHELL_JS, line)?
+    let shell = vm.call(p, factory, [builtin("node.child.host"), child, builtin("node.fs"), builtin("node.os"), vm.process.clone(), builtin("Buffer")], line)?
+    vm.offline.modules.insert("bun.shell", shell.clone())
+    shell
+}
+
+fn Machine.bun_shell_call(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let shell = vm.bun_shell(p, line)?
+    vm.children.caller = line
+    try { vm.call(p, shell, args, line)? } catch {
+        error => { let failure = error; failure.line = line; fail failure },
+    }
+}

@@ -1,0 +1,574 @@
+namespace bloodjs
+
+// Processes that a test file started. Each one leads its own process group,
+// which the file kills when a callback times out and when the file ends.
+// An IPC channel is an entry of its own that never had a process: its pid is
+// zero, stdin is the sending side and the only output the receiving side.
+struct Child {
+    id: u64,
+    pid: i32,
+    // The leader is gone but others of its group may still run.
+    exited: bool = false,
+    alone: bool = false,
+    refed: bool = true,
+    started: u64 = 0,
+    // options.timeout, as a monotonic time.
+    expires: u64 = 0,
+    // The JavaScript side. Undefined while spawnSync waits.
+    notify: Value = Value {},
+    context: u64 = std.u64.MAX,
+    line: u64 = 0,
+    status: i64 = 0,
+    // Our end of stdin, what it still has to take, and end() after that.
+    stdin: i32 = -1,
+    input: std.bytes.Bytes,
+    sent: u64 = 0,
+    ending: bool = false,
+    outputs: Vec<ChildOutput> = [],
+}
+@derive(Copy)
+enum OutputUse { Stream, Log, Keep }
+struct ChildOutput {
+    slot: u64,
+    fd: i32,
+    purpose: OutputUse,
+    // A stream asks for one chunk at a time, so an unread pipe fills up and
+    // slows the child down instead of filling the heap.
+    wanted: bool = true,
+    bytes: std.bytes.Bytes,
+}
+struct Children {
+    list: Vec<Child> = [],
+    next: u64 = 0,
+    // A file that used processes gets the sixty-second limit.
+    used: bool = false,
+    // Milliseconds of the last idle wait.
+    idle: u64 = 0,
+    // Milliseconds the current callback may wait for its processes.
+    patience: u64 = 0,
+    // Where the test called this module. The script has its own lines.
+    caller: u64 = 0,
+    // This program is the forked child of another BloodJS, and the exit code
+    // that its script chose.
+    forked: bool = false,
+    exit: Option<u8> = .None,
+    guard: i32 = 0,
+    guard_fd: i32 = -1,
+}
+
+const CHILD_LIMIT: u64 = 128
+const CHILD_WAIT: u64 = 60000000000
+// Outlives this program for a moment and kills the groups that are left if
+// the run is interrupted or crashes.
+priv const GUARD: str = r#"trap '' INT TERM HUP QUIT
+groups=
+while read -r op id; do
+  if [ "$op" = + ]; then groups="$groups $id"; continue; fi
+  left=
+  for group in $groups; do [ "$group" = "$id" ] || left="$left $group"; done
+  groups=$left
+done
+for group in $groups; do kill -KILL -- "-$group"; done"#
+
+fn Machine.child_module(mut vm: Machine, p: Program, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.offline.modules.get_cloned("node.child_process") is .Some(module) { return module }
+    vm.ensure_host_tables("node.os", line)?
+    let factory = vm.engine_script(p, "node:child_process", "host, EventEmitter, Readable, Writable, Buffer, process, os, url, promisify", CHILD_PROCESS_JS, line)?
+    let args: Vec<Value> = [builtin("node.child.host"), vm.events_module(line)?, vm.stream_constructor("node.Readable", line)?,
+        vm.stream_constructor("node.Writable", line)?, builtin("Buffer"), vm.process.clone(), builtin("node.os"), builtin("node.url"), builtin("node.promisify")]
+    let module = vm.call(p, factory, args, line)?
+    vm.offline.modules.insert("node.child_process", module.clone())
+    vm.escaped = true
+    module
+}
+
+// Calls of the exports, and Bun.spawn.
+fn Machine.child_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let module = vm.child_module(p, line)?
+    vm.children.caller = line
+    if name == "ChildProcess" { fail vm.node_error(line, "", "Class constructor ChildProcess cannot be invoked without 'new'")? }
+    // An error belongs to the caller's line, not to one of CHILD_PROCESS_JS.
+    try { vm.call(p, vm.member(module, name, line)?, args, line)? } catch {
+        error => { let failure = error; failure.line = line; fail failure },
+    }
+}
+
+fn Machine.string_items(vm: Machine, list: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if list.kind == Kind.Array { for item in vm.heap[list.index].items { out.push(item.text.clone()) } }
+    out
+}
+
+priv fn Machine.child_index(vm: Machine, id: Value) -> Option<u64> {
+    if id.kind != Kind.Number || id.number < 1.0 { return .None }
+    for i in 0..vm.children.list.len() { if vm.children.list[i].id == id.number.to_u64() { return .Some(i) } }
+    .None
+}
+
+// The private host object of CHILD_PROCESS_JS.
+fn Machine.child_host(mut vm: Machine, args: Vec<Value>, inner: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let line = if vm.children.caller == 0 { inner } else { vm.children.caller }
+    let op = offline_arg(args, 0).text
+    match op {
+        "unsupported" => fail Issue { line, message: args[1].text.clone() },
+        "tick" => return vm.bun_timer("bun.nextTick", args.slice(1, args.len()), line)?,
+        "log" => return vm.child_log(args[2].text, args[1].text == "stderr", line)?,
+        "spawn" => {
+            let ipc = -1i32
+            let id = try { vm.start_child(args.slice(1, 6), offline_arg(args, 6), line, mut ipc)? } catch {
+                std.sys.IoError { kind, .. } => return string(fs_code(kind)),
+                _ => ?,
+            }
+            let pid = vm.children.list[vm.children.list.len() - 1].pid
+            let channel = if ipc < 0 { 0u64 } else { vm.open_channel(ipc, offline_arg(args, 7), line)? }
+            return vm.record(Kind.Array, Record { items: [number(id.to_f64()), number(pid.to_f64()), number(channel.to_f64())] }, line)?
+        },
+        "fork" => return vm.fork_request(args, line)?,
+        "attach" => {
+            let fd = host_number(host_text("env", ["NODE_CHANNEL_FD"]) ?? "0").to_i32()
+            return number(if fd < 3 { 0.0 } else { vm.open_channel(fd, args[1], line)?.to_f64() })
+        },
+        "run" => return vm.run_child(args.slice(1, args.len()), line)?,
+        "signal" => return vm.signal_process(args[1].number, args[2].number.to_i64().to_i32()),
+        _ => {},
+    }
+    let .Some(at) = vm.child_index(offline_arg(args, 1)) else { return boolean(false) }
+    match op {
+        "resume" | "close" => {
+            let slot = args[2].number.to_u64()
+            if op == "close" && slot == 0 { vm.close_stdin(at); return Value {} }
+            for output in mut vm.children.list[at].outputs {
+                if output.slot != slot { continue }
+                if op == "resume" { output.wanted = true }
+                else if output.fd >= 0 { close_raw(output.fd); output.fd = -1 }
+            }
+        },
+        "write" => {
+            if vm.children.list[at].stdin < 0 { return boolean(false) }
+            let bytes = vm.view_copy(args[2], line)?
+            vm.children.list[at].input.push_bytes(bytes.view_of())
+            // A script may exit right after process.send(), so do not wait
+            // for the next turn.
+            if vm.children.list[at].pid == 0 { vm.push_channel(at)? }
+        },
+        "end" => {
+            vm.children.list[at].ending = true
+            if vm.children.list[at].input.is_empty() { vm.close_stdin(at) }
+        },
+        "timer" => vm.children.list[at].expires = std.perf.now_ns() + (args[2].number * 1000000.0).to_u64(),
+        "ref" => vm.children.list[at].refed = args[2].truth(),
+        "kill" => {
+            if vm.children.list[at].exited { return boolean(false) }
+            // The leader alone, as in Node. Its group dies with the test file.
+            let sent = try { let _ = host_text("kill", ["${vm.children.list[at].pid}", "${args[2].number.to_i64()}"])?; true } catch { std.sys.IoError { .. } => false }
+            return boolean(sent)
+        },
+        _ => fail Issue { line, message: "Unknown process operation '$op'" },
+    }
+    boolean(true)
+}
+
+priv fn Machine.view_copy(mut vm: Machine, data: Value, line: u64) -> std.bytes.Bytes fails { Issue } {
+    let start = vm.views[data.index].start
+    let size = vm.views[data.index].size
+    vm.charge(size, line)?
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(vm.buffers[vm.views[data.index].buffer].view_of()[start..start + size])
+    out
+}
+
+priv fn Machine.close_stdin(mut vm: Machine, at: u64) needs { std.sys.Fs } {
+    let fd = std.mem.replace(mut vm.children.list[at].stdin, -1)
+    if fd >= 0 { close_raw(fd) }
+    vm.children.list[at].input.clear()
+    vm.children.list[at].sent = 0
+}
+
+// file, argv, env, cwd and the kind of each slot.
+priv fn Machine.start_child(mut vm: Machine, args: Vec<Value>, notify: Value, line: u64, mut ipc: i32) -> u64 needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let count = 0u64
+    for child in vm.children.list { if child.pid != 0 { count += 1 } }
+    if count >= CHILD_LIMIT { fail Issue { line, message: "Too many child processes" } }
+    vm.make_temp(line)?
+    vm.start_host_jobs()
+    let env = vm.string_items(args[2])
+    let path = "/usr/bin:/bin"
+    for item in env { if item.starts_with("PATH=") { path = item[5..item.len()].clone() } }
+    let request: Vec<str> = [path, args[0].text.clone(), posix_absolute(args[3].text, line)?]
+    let kinds = vm.string_items(args[4])
+    for kind in kinds {
+        let slot = if kind is "stdout" | "stderr" | "ipc" { "pipe" } else { kind.clone() }
+        if !(slot is "pipe" | "ignore") {
+            let id = std.num.parse_u64(slot) ?? 0u64
+            let raw = if vm.descriptors.files.get_view(id) is .Some(file) { file.raw } else { -1 }
+            if raw < 0 { fail Issue { line, message: "Only files opened for writing can become the stdio of a child process" } }
+            slot = "$raw"
+        }
+        request.push(" $slot")
+    }
+    let size = 0u64
+    for list in [vm.string_items(args[1]), env] {
+        request.push("")
+        for item in list { size += item.len() + 1; request.push(" $item") }
+    }
+    vm.spend_steps(1000 + size, line)?
+    vm.start_guard()
+    let answer = host_text("spawn", request)?.split(" ")
+    let pid = host_number(answer[0]).to_i32()
+    vm.guard_note("+ $pid\n")
+    vm.children.used = true
+    vm.children.idle = 0
+    vm.children.next += 1
+    vm.escaped = true
+    let child = Child { id: vm.children.next, pid, started: std.perf.now_ns(), notify: notify.clone(), context: vm.async_context, line, input: std.bytes.Bytes.new() }
+    for i in 0..kinds.len() {
+        let fd = host_number(answer[i + 1]).to_i32()
+        if fd < 0 { continue }
+        if kinds[i] == "ipc" { ipc = fd; continue }
+        if i == 0 { child.stdin = fd; continue }
+        let purpose = if kinds[i] != "pipe" { OutputUse.Log } else if notify.kind == Kind.Undefined { OutputUse.Keep } else { OutputUse.Stream }
+        child.outputs.push(ChildOutput { slot: i, fd, purpose, wanted: !(purpose is .Stream), bytes: std.bytes.Bytes.new() })
+    }
+    vm.children.list.push(child)
+    vm.children.next
+}
+
+priv fn Machine.start_guard(mut vm: Machine) needs { std.sys.Fs } {
+    if vm.children.guard != 0 { return }
+    let answer = host_text("spawn", ["/bin", "/bin/sh", "/", " pipe", " ignore", " ignore", "", " sh", " -c", " $GUARD", "", " PATH=/bin:/usr/bin"]) ?? return
+    let parts = answer.split(" ")
+    vm.children.guard = host_number(parts[0]).to_i32()
+    vm.children.guard_fd = host_number(parts[1]).to_i32()
+}
+
+priv fn Machine.guard_note(vm: Machine, text: str) needs { std.sys.Fs } {
+    if vm.children.guard_fd < 0 { return }
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    host("send", ["${vm.children.guard_fd}"], mut data) ?? return
+}
+
+priv fn Machine.child_event(mut vm: Machine, at: u64, event: str, slot: i64, value: Value) fails { Issue } {
+    let line = vm.children.list[at].line
+    vm.charge(512, line)?
+    vm.start_host_jobs()
+    let now = std.perf.now_ns()
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+    vm.bun.events.next += 1
+    let callback = Value { kind: Kind.Builtin, text: "node.child.event", index: line, scope: vm.children.list[at].context }
+    let args: Vec<Value> = [vm.children.list[at].notify.clone(), string(event), number(slot.to_f64()), value.clone()]
+    vm.bun.events.timers.push(MochaTimer { id: vm.bun.events.next, at: now, callback, args })
+}
+
+// Output of a child that shares the terminal in Node belongs to the report.
+priv fn Machine.child_log(mut vm: Machine, text: str, error: bool, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    let body = text[0..end].clone()
+    for part in body.split("\n") { vm.log_line(part, error, line)? }
+    Value {}
+}
+
+// Console output is part of the report. A forked script has a parent that
+// reads its output while it runs.
+fn Machine.log_line(mut vm: Machine, text: str, error: bool, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if vm.children.forked { return write_descriptor(if error { 2 } else { 1 }, "$text\n") }
+    vm.charge(text.len() + 24, line)?
+    vm.retained += text.len() + 24
+    vm.logs.push(text.clone())
+}
+
+priv fn write_descriptor(fd: i64, text: str) needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    host("write", ["$fd", "-1"], mut data) ?? return
+}
+
+// process.stdout.write and process.stderr.write. Only a forked script has
+// someone who reads them.
+fn Machine.stdio_write(mut vm: Machine, receiver: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if !vm.children.forked { return boolean(true) }
+    let error = receiver.kind == Kind.Object && vm.heap[receiver.index].property("fd") is .Some(at) && vm.heap[receiver.index].properties[at].value.number == 2.0
+    let data = if offline_arg(args, 0).byte_view() { vm.view_copy(args[0], line)? } else {
+        let text = std.bytes.Bytes.new()
+        text.push_str(console_text(offline_arg(args, 0).text))
+        text
+    }
+    vm.spend_steps(1 + data.len(), line)?
+    host("write", [if error { "2" } else { "1" }, "-1"], mut data) ?? return boolean(false)
+    let done = offline_arg(args, args.len() - std.num.min(args.len(), 1))
+    if done.kind == Kind.Function { let _ = vm.bun_timer("bun.nextTick", [done], line)? }
+    boolean(true)
+}
+
+priv fn Machine.child_output(mut vm: Machine, at: u64, index: u64, bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { Issue } {
+    let line = vm.children.list[at].line
+    let slot = vm.children.list[at].outputs[index].slot
+    match vm.children.list[at].outputs[index].purpose {
+        .Stream => {
+            vm.children.list[at].outputs[index].wanted = false
+            let buffer = vm.output_buffer(bytes, bytes.len(), line)?
+            vm.child_event(at, "data", slot.to_i64(), buffer)?
+        },
+        .Keep => {
+            vm.charge(bytes.len(), line)?
+            vm.children.list[at].outputs[index].bytes.push_bytes(bytes.view_of())
+        },
+        .Log => {
+            // Whole lines only. The rest waits for its line break or the end.
+            vm.children.list[at].outputs[index].bytes.push_bytes(bytes.view_of())
+            let text = std.text.from_utf8_lossy(vm.children.list[at].outputs[index].bytes.view_of())
+            let whole = (text.rfind("\n") ?? return) + 1
+            vm.children.list[at].outputs[index].bytes.clear()
+            vm.children.list[at].outputs[index].bytes.push_str(text[whole..text.len()])
+            let lines = text[0..whole].clone()
+            let _ = vm.child_log(lines, slot == 2, line)?
+        },
+    }
+}
+
+priv fn Machine.output_buffer(mut vm: Machine, bytes: std.bytes.Bytes, size: u64, line: u64) -> Value fails { Issue } {
+    let copy = std.bytes.Bytes.with_capacity(size)
+    copy.push_bytes(bytes.view_of()[0..size])
+    let buffer = vm.owned_bytes(std.bytes.Bytes.into_vec(move copy), line)?
+    buffer.text = "Buffer"
+    buffer
+}
+
+// Exchange data with one child or with all of them, and notice exits.
+fn Machine.poll_children(mut vm: Machine, only: u64, wait_ms: u64) needs { std.sys.Fs } fails { Issue } {
+    let request: Vec<str> = ["$wait_ms"]
+    // The output of each entry, or MAX for stdin.
+    let owners: Vec<(u64, u64)> = []
+    for i in 0..vm.children.list.len() {
+        let child = vm.children.list[i]
+        if only != 0 && child.id != only { continue }
+        if child.stdin >= 0 && child.sent < child.input.len() { request.push("w${child.stdin}"); owners.push((i, std.u64.MAX)) }
+        for j in 0..child.outputs.len() {
+            if child.outputs[j].fd >= 0 && child.outputs[j].wanted { request.push("r${child.outputs[j].fd}"); owners.push((i, j)) }
+        }
+    }
+    // A synchronous child must not run the callbacks of other owners.
+    let sockets = if only == 0 { vm.socket_slots(mut request) } else { [] }
+    vm.spend_steps(8 + 8 * (owners.len() + sockets.len()), 0)?
+    let busy = false
+    if wait_ms > 0 || request.len() > 1 {
+        let ready = host_text("poll", request) ?? ""
+        for place in ready.split(" ") {
+            if place.is_empty() { continue }
+            let slot = host_number(place).to_u64()
+            busy = true
+            if slot >= owners.len() {
+                let (id, output) = sockets[slot - owners.len()]
+                vm.socket_ready(id, output, 0)?
+                continue
+            }
+            let (at, index) = owners[slot]
+            if index == std.u64.MAX { vm.feed_child(at)? } else { vm.drain_output(at, index)? }
+        }
+    }
+    let now = std.perf.now_ns()
+    let gone: Vec<u64> = []
+    for i in 0..vm.children.list.len() {
+        if only != 0 && vm.children.list[i].id != only { continue }
+        let watched = vm.children.list[i].notify.kind != Kind.Undefined
+        if !vm.children.list[i].exited {
+            if vm.children.list[i].expires != 0 && now >= vm.children.list[i].expires {
+                vm.children.list[i].expires = 0
+                vm.child_event(i, "timeout", 0, Value {})?
+                busy = true
+            }
+            let answer = host_text("wait", ["${vm.children.list[i].pid}"]) ?? ""
+            if answer.is_empty() { continue }
+            busy = true
+            let status = host_number(answer)
+            vm.children.list[i].exited = true
+            vm.children.list[i].status = status
+            if watched { vm.child_event(i, "exit", (status >> 8) & 255, number((status & 127).to_f64()))? }
+        }
+        vm.forget_group(i)
+        let open = for output in vm.children.list[i].outputs { if output.fd >= 0 { break true } } else { false }
+        let unsent = vm.children.list[i].pid == 0 && !vm.children.list[i].input.is_empty()
+        if watched && vm.children.list[i].alone && !open && !unsent { gone.push(i) }
+    }
+    while !gone.is_empty() {
+        let i = gone.pop() ?? 0
+        vm.close_stdin(i)
+        let _ = vm.children.list.remove(i) ?? continue
+    }
+    if busy { vm.children.idle = 0 }
+}
+
+// The number of a group without members can be used again by the system.
+priv fn Machine.forget_group(mut vm: Machine, at: u64) needs { std.sys.Fs } {
+    if vm.children.list[at].alone { return }
+    let pid = vm.children.list[at].pid
+    let gone = try { let _ = host_text("kill", ["-$pid", "0"])?; false } catch { std.sys.IoError { kind, .. } => fs_code(kind) == "ESRCH" }
+    if !gone { return }
+    vm.children.list[at].alone = true
+    vm.guard_note("- $pid\n")
+}
+
+fn Machine.feed_child(mut vm: Machine, at: u64) needs { std.sys.Fs } fails { Issue } {
+    let start = vm.children.list[at].sent
+    let end = std.num.min(vm.children.list[at].input.len(), start + 65536)
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(vm.children.list[at].input.view_of()[start..end])
+    let problem = Value {}
+    try {
+        host("send", ["${vm.children.list[at].stdin}"], mut data)?
+        vm.children.list[at].sent += host_number(std.text.from_utf8_lossy(data.view_of())).to_u64()
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if host_would_block(kind) { return }
+            problem = string("EPIPE")
+        },
+    }
+    if problem.kind == Kind.Undefined && vm.children.list[at].sent < vm.children.list[at].input.len() { return }
+    vm.children.list[at].input.clear()
+    vm.children.list[at].sent = 0
+    if vm.children.list[at].notify.kind != Kind.Undefined { vm.child_event(at, "drain", 0, problem)? }
+    if vm.children.list[at].ending || problem.kind != Kind.Undefined { vm.close_stdin(at) }
+}
+
+priv fn Machine.drain_output(mut vm: Machine, at: u64, index: u64) needs { std.sys.Fs } fails { Issue } {
+    let data = std.bytes.Bytes.new()
+    let fd = vm.children.list[at].outputs[index].fd
+    try { host("recv", ["$fd"], mut data)? } catch {
+        // A reset connection has ended like any other.
+        std.sys.IoError { kind, .. } => { if host_would_block(kind) { return }; data.clear() },
+    }
+    if !data.is_empty() { return vm.child_output(at, index, data)? }
+    close_raw(fd)
+    vm.children.list[at].outputs[index].fd = -1
+    let slot = vm.children.list[at].outputs[index].slot
+    match vm.children.list[at].outputs[index].purpose {
+        .Stream => vm.child_event(at, "end", slot.to_i64(), Value {})?,
+        .Log => {
+            let rest = std.text.from_utf8_lossy(vm.children.list[at].outputs[index].bytes.view_of())
+            if !rest.is_empty() { let _ = vm.child_log(rest, slot == 2, vm.children.list[at].line)? }
+        },
+        .Keep => {},
+    }
+}
+
+// Whether a child can still report something.
+fn Machine.children_live(vm: Machine, refed: bool) -> bool {
+    for child in vm.children.list {
+        // Messages leave even if nobody listens on the channel.
+        if child.pid == 0 && !child.input.is_empty() { return true }
+        if refed && !child.refed { continue }
+        if !child.exited { return true }
+        for output in child.outputs { if output.fd >= 0 && output.wanted { return true } }
+    }
+    false
+}
+
+// Wait for a child, but not past the given time. The pause grows to ten
+// milliseconds, because an exit without open pipes wakes nobody.
+fn Machine.await_children(mut vm: Machine, until: u64, only: u64 = 0) needs { std.sys.Fs } fails { Issue } {
+    vm.children.idle = std.num.min(vm.children.idle + 1, 10)
+    let now = std.perf.now_ns()
+    let left = if until == std.u64.MAX { 10u64 } else if until > now { (until - now + 999999) / 1000000 } else { 0u64 }
+    vm.poll_children(only, std.num.min(vm.children.idle, left))?
+}
+
+// spawnSync and its relatives. The answer is an error name, or the pid, a
+// later error name, the exit code, the signal and the outputs.
+priv fn Machine.run_child(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let ipc = -1i32
+    let id = try { vm.start_child(args.slice(0, 5), Value {}, line, mut ipc)? } catch {
+        std.sys.IoError { kind, .. } => return string(fs_code(kind)),
+        _ => ?,
+    }
+    let at = vm.children.list.len() - 1
+    vm.children.list[at].ending = true
+    if args[5].byte_view() {
+        let bytes = vm.view_copy(args[5], line)?
+        vm.children.list[at].input = bytes
+    }
+    if vm.children.list[at].input.is_empty() { vm.close_stdin(at) }
+    let started = std.perf.now_ns()
+    let expires = if args[6].number > 0.0 { started + (args[6].number * 1000000.0).to_u64() } else { std.u64.MAX }
+    let limit = args[8].number
+    let problem = ""
+    while true {
+        let done = vm.children.list[at].exited
+        for output in vm.children.list[at].outputs {
+            if output.fd >= 0 { done = false }
+            if output.bytes.len().to_f64() > limit && problem.is_empty() { problem = "ENOBUFS" }
+        }
+        if problem.is_empty() && std.perf.now_ns() >= expires { problem = "ETIMEDOUT" }
+        if done { break }
+        let open = for output in vm.children.list[at].outputs { if output.fd >= 0 { break true } } else { false }
+        if !problem.is_empty() && (open || expires != std.u64.MAX) {
+            // Node stops reading here, so a grandchild cannot keep it waiting.
+            let _ = host_text("kill", ["-${vm.children.list[at].pid}", "${args[7].number.to_i64()}"]) ?? ""
+            for output in mut vm.children.list[at].outputs { if output.fd >= 0 { close_raw(output.fd); output.fd = -1 } }
+            expires = std.u64.MAX
+        }
+        vm.check_child_wait(started, line)?
+        vm.await_children(expires, id)?
+    }
+    let status = vm.children.list[at].status
+    let pid = vm.children.list[at].pid
+    let outputs: Vec<Value> = []
+    for _ in vm.string_items(args[4]) { outputs.push(Value { kind: Kind.Null }) }
+    for i in 0..vm.children.list[at].outputs.len() {
+        if !(vm.children.list[at].outputs[i].purpose is .Keep) { continue }
+        let bytes = std.mem.replace(mut vm.children.list[at].outputs[i].bytes, std.bytes.Bytes.new())
+        let size = if limit < bytes.len().to_f64() { limit.to_u64() } else { bytes.len() }
+        outputs[vm.children.list[at].outputs[i].slot] = vm.output_buffer(bytes, size, line)?
+    }
+    vm.close_stdin(at)
+    // Background processes of the command stay until the file ends.
+    if vm.children.list[at].alone { vm.children.list.truncate(at) }
+    let list = vm.record(Kind.Array, Record { items: outputs }, line)?
+    vm.record(Kind.Array, Record { items: [number(pid.to_f64()), string(problem), number(((status >> 8) & 255).to_f64()), number((status & 127).to_f64()), list] }, line)?
+}
+
+// process.kill reaches this VM and the groups it started, nothing else.
+priv fn Machine.signal_process(vm: Machine, target: f64, signal: i32) -> Value needs { std.sys.Fs } {
+    let pid = if target > -2147483647.0 && target < 2147483647.0 { target.to_i64().to_i32() } else { 0 }
+    if pid == 1 && signal == 0 { return string("") }
+    let group = if pid < 0 { 0 - pid } else { (host_int("group", ["$pid"]) ?? 0).to_i32() }
+    let own = vm.children.forked && pid == (host_int("group", ["0"]) ?? 0).to_i32()
+    let ours = pid != 0 && (own || for child in vm.children.list { if child.pid == group && !child.alone { break true } } else { false })
+    if !ours { return string("ESRCH") }
+    try { let _ = host_text("kill", ["$pid", "$signal"])?; string("") } catch { std.sys.IoError { kind, .. } => string(fs_code(kind)) }
+}
+
+// Kill everything that a callback started. Zero means the whole file.
+fn Machine.kill_children(vm: Machine, since: u64) needs { std.sys.Fs } {
+    for child in vm.children.list {
+        if child.started >= since && !child.alone { let _ = host_text("kill", ["-${child.pid}", "9"]) ?? "" }
+    }
+}
+
+// The last act of a VM, whatever ended it.
+fn Machine.close_host(mut vm: Machine) needs { std.sys.Fs } {
+    vm.kill_children(0)
+    for child in vm.children.list {
+        if child.stdin >= 0 { close_raw(child.stdin) }
+        for output in child.outputs { if output.fd >= 0 { close_raw(output.fd) } }
+        if !child.exited { reap(child.pid) }
+    }
+    vm.children.list.clear()
+    vm.close_files()
+    vm.remove_temp()
+    if vm.children.guard != 0 {
+        let _ = host_text("kill", ["${vm.children.guard}", "9"]) ?? ""
+        close_raw(vm.children.guard_fd)
+        reap(vm.children.guard)
+        vm.children.guard = 0
+        vm.children.guard_fd = -1
+    }
+}
+
+// SIGKILL takes effect at once, except in an uninterruptible system call.
+priv fn reap(pid: i32) needs { std.sys.Fs } {
+    for _ in 0..2000 {
+        let answer = host_text("wait", ["$pid"]) ?? return
+        if !answer.is_empty() { return }
+        let _ = host_text("poll", ["1"]) ?? ""
+    }
+}

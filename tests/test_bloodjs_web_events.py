@@ -233,9 +233,9 @@ class WebEvents(unittest.TestCase):
         for code, error in [
             ('for (let i=0; i<1025; i++) t.addEventListener("x", () => {});', "listener limit"),
             ('t.addEventListener("x", () => t.dispatchEvent(new Event("x")));'
-             't.dispatchEvent(new Event("x"));', "recursion limit"),
+             't.dispatchEvent(new Event("x"));', "Maximum call stack size exceeded"),
         ]:
-            result = self.execute(BIN, 'const t = new EventTarget(); try {' + code + '} catch (e) {}', status=1)
+            result = self.execute(BIN, 'const t = new EventTarget(); try {' + code + '} catch (e) { if (e instanceof RangeError) throw e; }', status=1)
             self.assertIn(error, result.stderr)
 
 

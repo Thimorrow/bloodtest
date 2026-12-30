@@ -160,9 +160,9 @@ class CreateRequire(unittest.TestCase):
             test("changed", () => {
                 import.meta.url = new URL("./sub/file.js", import.meta.url).href;
                 const load = createRequire(import.meta.url);
-                try { load("./dep.cjs"); } catch {}
+                expect(() => load("./dep.cjs")).toThrow("redirected");
             });
-        """, passed=0, error="unsupported createRequire")
+        """)
 
     def test_shadowed_or_dead_calls_do_not_expand_the_graph(self):
         # Linking this chain would exceed the CommonJS depth budget.
@@ -213,15 +213,39 @@ class CreateRequire(unittest.TestCase):
         self.write("node_modules/private/index.cjs", "module.exports = 4;")
         self.write("pkg/package.json", '{"type":"commonjs"}')
         self.write("pkg/local.js", 'module.exports = 7;')
+        self.write("pkg/index.js", 'module.exports = 8;')
         self.write("loop.cjs", 'exports.same = require("./loop.cjs") === exports;')
         self.check("""
             import Module from "module";
             const get = Module.createRequire(import.meta.url);
             test("local", () => expect(get("./pkg/local")).toBe(7));
+            test("directory", () => {
+                const name = "./pkg/";
+                expect([get("./pkg"), get(name), get.resolve(name) === get.resolve("./pkg/index")]).toEqual([8, 8, true]);
+            });
+        """, passed=2)
+        # Nothing exists for these names. An optional dependency can fall back.
+        for name in ["./missing.cjs", "./typed.js", "absent", "@scope/absent/sub"]:
+            with self.subTest(name=name):
+                self.check("""
+                    import {createRequire} from "node:module";
+                    const get = createRequire(import.meta.url);
+                    test("fallback", () => {
+                        for (const load of [get, get.resolve]) {
+                            let error;
+                            try { load(%s); } catch (e) { error = e; }
+                            expect(error).toBeInstanceOf(Error);
+                            expect(error.code).toBe("MODULE_NOT_FOUND");
+                        }
+                    });
+                """ % json.dumps(name))
+        self.check("""
+            import {createRequire} from "node:module";
+            import cp from "node:child_process";
+            test("processes", () => expect(createRequire(import.meta.url)("node:child_process")).toBe(cp));
         """)
-        for name in ["./missing.cjs", "./esm.js", "./explicit.cjs", "./typed.ts",
-                     "./typed.js", "./pkg", "./node_modules/private/index.cjs",
-                     "private", "node:child_process", "node:cluster", "https://example.invalid/code",
+        for name in ["./esm.js", "./explicit.cjs", "./typed.ts",
+                     "./node_modules/private/index.cjs", "private", "node:cluster", "https://example.invalid/code",
                      "./pkg/local.js?x", "./pkg/local.js#x", "./pkg/local.js\0"]:
             with self.subTest(name=name):
                 self.check("""
@@ -257,6 +281,87 @@ class CreateRequire(unittest.TestCase):
                 proc = self.cli(cjs.ROOT / "bloodjs", path, status=1)
                 self.assertIn("unsupported", proc.stderr)
                 self.assertNotIn("escaped", proc.stdout)
+
+    def test_requests_only_known_at_run_time(self):
+        self.write("package.json", '{"name":"app","version":"1.2.3"}')
+        self.write("node_modules/dep/package.json", '{"version":"4.5.6","main":"main.js"}')
+        self.write("node_modules/dep/main.js", """
+            const inner = require("inner");
+            exports.count = 0;
+            exports.next = () => ++exports.count + inner.step;
+        """)
+        self.write("node_modules/dep/node_modules/inner/lib/index.js", "exports.step = 10;")
+        self.write("node_modules/dep/node_modules/inner/package.json", '{"name":"inner","main":"./lib/"}')
+        self.write("build/index.cjs", 'exports.dep = require("dep"); exports.data = require("./data.json"); exports.size = require("dep/package.json").version.length;')
+        self.write("build/data.json", '{"n":7}')
+        self.compare("""
+            import {createRequire} from "node:module";
+            import {fileURLToPath} from "node:url";
+            import dep from "dep";
+            const load = createRequire(import.meta.url);
+            const built = load(fileURLToPath(new URL("./build/index.cjs", import.meta.url)));
+            console.log(dep.next(), built.dep === dep, built.dep.next(), load("d" + "ep").next());
+            console.log(built.data.n, built.size, load("./build/data") === built.data);
+            console.log(load("./package.json").version, load("dep/package.json").version);
+            const nested = createRequire(load.resolve("dep"));
+            console.log(nested("inner").step, nested("inner") === nested(nested.resolve("inner")));
+            for (const name of ["inn" + "er", "./build/absent"]) {
+                try { load(name); } catch (e) { console.log(e.code); }
+            }
+        """, "11 true 12 13\n7 5 true\n1.2.3 4.5.6\n10 true\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND\n")
+
+    def test_state_survives_later_tests_and_failures_are_retried(self):
+        self.write("node_modules/counter/index.js", "exports.n = 0; exports.add = () => ++exports.n;")
+        self.write("node_modules/flaky/index.js", """
+            const c = require("counter");
+            if (c.add() < 3) throw new Error("try " + c.n);
+            module.exports = "ready";
+        """)
+        self.check("""
+            import {createRequire} from "node:module";
+            const load = createRequire(import.meta.url);
+            test("first", () => {
+                expect(() => load("fla" + "ky")).toThrow("try 1");
+                expect(() => load("flaky")).toThrow("try 2");
+            });
+            test("second", () => {
+                expect(load("counter").n).toBe(2);
+                expect(load("flaky")).toBe("ready");
+                expect(load("flaky")).toBe("ready");
+                expect(load("counter").n).toBe(3);
+            });
+        """, passed=2)
+
+    def test_native_addon_falls_back(self):
+        # The loader pattern that napi-rs generates for every platform.
+        self.write("node_modules/native/package.json", '{"main":"index.js"}')
+        self.write("node_modules/native/here.node", "not a library")
+        self.write("node_modules/native/index.js", """
+            const errors = [];
+            let binding = null;
+            try { binding = require("./here.node"); } catch (e) { errors.push(e.code); }
+            try { binding = require("./other.node"); } catch (e) { errors.push(e.code); }
+            try { binding = require("@native/binding-other"); } catch (e) { errors.push(e.code); }
+            module.exports = binding || {fallback: true, errors};
+        """)
+        self.write("node_modules/native/index.mjs", """
+            import {createRequire} from "node:module";
+            const require = createRequire(import.meta.url);
+            const errors = [];
+            try { require("./here.node"); } catch (e) { errors.push(e.code); }
+            try { require("./other.node"); } catch (e) { errors.push(e.code); }
+            export default errors;
+        """)
+        codes = "ERR_DLOPEN_FAILED,MODULE_NOT_FOUND"
+        self.compare("""
+            import native from "native";
+            import errors from "./node_modules/native/index.mjs";
+            console.log(native.fallback, native.errors.join(), errors.join());
+        """, f"true {codes},MODULE_NOT_FOUND {codes}\n")
+        self.check("""
+            import {createRequire} from "node:module";
+            test("escape", () => { try { createRequire(import.meta.url)("../outside" + ".cjs"); } catch {} });
+        """, passed=0, error="createRequire")
 
 
 if __name__ == "__main__":

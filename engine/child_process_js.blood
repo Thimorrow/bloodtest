@@ -1,0 +1,664 @@
+namespace bloodjs
+
+// node:child_process and Bun.spawn above the host calls in node_children.blood.
+// The script runs inside the test's VM, so it stays within its budgets. It
+// uses host('tick') instead of timers and process.nextTick, which tests fake.
+const CHILD_PROCESS_JS: str = r#"
+const custom = promisify.custom;
+const darwin = process.platform === 'darwin';
+const signals = { ...os.constants.signals, ...(darwin && { SIGUSR1: 30, SIGUSR2: 31, SIGCHLD: 20, SIGCONT: 19, SIGSTOP: 17, SIGTSTP: 18, SIGBUS: 10, SIGURG: 16, SIGIO: 23, SIGSYS: 12 }) };
+const errnos = { EPERM: 1, ENOENT: 2, ESRCH: 3, EIO: 5, E2BIG: 7, ENOEXEC: 8, ENOMEM: 12, EACCES: 13, ENOTDIR: 20, EINVAL: 22, EMFILE: 24, EPIPE: 32,
+  EAGAIN: darwin ? 35 : 11, ELOOP: darwin ? 62 : 40, ENAMETOOLONG: darwin ? 63 : 36, ENOBUFS: darwin ? 55 : 105, ETIMEDOUT: darwin ? 60 : 110 };
+const signalName = number => Object.keys(signals).find(name => signals[name] === number) ?? null;
+
+function coded(Type, code, message) {
+  const error = new Type(message);
+  error.code = code;
+  return error;
+}
+function received(value) {
+  if (value == null) return ` Received ${value}`;
+  if (typeof value === 'function') return ` Received function ${value.name}`;
+  if (typeof value === 'object') return value.constructor?.name ? ` Received an instance of ${value.constructor.name}` : ' Received an object';
+  return ` Received type ${typeof value} (${typeof value === 'string' ? `'${value.length > 28 ? value.slice(0, 25) + '...' : value}'` : String(value)})`;
+}
+function expected(name, type, value) {
+  const label = name.includes('.') ? 'property' : 'argument';
+  return coded(TypeError, 'ERR_INVALID_ARG_TYPE', `The "${name}" ${label} must be ${type}.${received(value)}`);
+}
+function invalid(name, value, reason) {
+  const label = name.includes('.') ? 'property' : 'argument';
+  const shown = typeof value === 'string' ? `'${value}'` : Array.isArray(value) ? '[ ' + value.map(String).join(', ') + ' ]' : String(value);
+  return coded(TypeError, 'ERR_INVALID_ARG_VALUE', `The ${label} '${name}' ${reason ?? 'is invalid'}. Received ${shown}`);
+}
+function failure(code, syscall) {
+  const error = coded(Error, code, `${syscall} ${code}`);
+  error.errno = -(errnos[code] ?? 5);
+  error.syscall = syscall;
+  return error;
+}
+function plain(name, value) {
+  if (typeof value !== 'string') throw expected(name, 'of type string', value);
+  if (value.includes('\0')) throw invalid(name, value, 'must be a string without null bytes');
+  return value;
+}
+function signalNumber(signal) {
+  if (signal === undefined || signal === null) return 15;
+  if (typeof signal === 'number' && (signal === 0 || signalName(signal))) return signal;
+  const number = typeof signal === 'string' ? signals[signal.toUpperCase()] : undefined;
+  if (number === undefined) throw coded(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${signal}`);
+  return number;
+}
+function duration(name, value) {
+  if (value == null) return 0;
+  if (typeof value !== 'number') throw expected(name, 'of type number', value);
+  if (!(value >= 0) || (name === 'timeout' && !Number.isInteger(value))) throw coded(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${name === 'timeout' ? 'an unsigned integer' : 'a positive number'}. Received ${value}`);
+  return value;
+}
+function directory(cwd) {
+  if (cwd == null) return process.cwd();
+  if (cwd instanceof URL) return url.fileURLToPath(cwd);
+  return plain('options.cwd', cwd);
+}
+function environment(env) {
+  if (env != null && typeof env !== 'object') throw expected('options.env', 'of type object', env);
+  const pairs = [];
+  env ??= process.env;
+  for (const name in env) {
+    if (env[name] !== undefined) pairs.push(plain(`options.env['${name}']`, `${name}=${env[name]}`));
+  }
+  return pairs;
+}
+// The descriptor of a number, a stream or a file, if there is one.
+function descriptor(item) {
+  if (typeof item === 'number') return item;
+  if (item === null || typeof item !== 'object' || ArrayBuffer.isView(item) || item instanceof ArrayBuffer) return undefined;
+  return typeof item.fd === 'number' ? item.fd : undefined;
+}
+function slots(stdio, ipc) {
+  if (stdio == null) stdio = 'pipe';
+  if (typeof stdio === 'string') {
+    if (!['pipe', 'overlapped', 'ignore', 'inherit'].includes(stdio)) throw invalid('stdio', stdio);
+    stdio = [stdio, stdio, stdio];
+  } else if (!Array.isArray(stdio)) throw invalid('stdio', stdio);
+  const out = [];
+  for (let i = 0; i < Math.max(stdio.length, 3); i++) {
+    let item = stdio[i];
+    if (item == null) item = i < 3 ? 'pipe' : 'ignore';
+    if (item === 'ipc') {
+      if (!ipc) throw coded(Error, 'ERR_IPC_SYNC_FORK', 'IPC cannot be used with synchronous forks');
+      if (out.includes('ipc')) throw coded(Error, 'ERR_IPC_ONE_PIPE', 'Child process can have only one IPC pipe');
+      out.push(item);
+      continue;
+    }
+    if (item === 'inherit') item = i;
+    else if (item === process.stdin) item = 0;
+    else item = descriptor(item) ?? item;
+    // Children have no terminal. Their output joins the report of the test file.
+    if (item === 0) item = 'ignore';
+    else if (item === 1) item = 'stdout';
+    else if (item === 2) item = 'stderr';
+    else if (item === 'overlapped') item = 'pipe';
+    else if (typeof item === 'number') item = String(item);
+    else if (item !== 'pipe' && item !== 'ignore') throw invalid('stdio', stdio[i]);
+    out.push(item);
+  }
+  if (out.slice(0, 3).includes('ipc')) host('unsupported', 'An IPC channel in place of stdin, stdout or stderr is unsupported in BloodJS');
+  return out;
+}
+
+function normalize(file, args, options) {
+  if (typeof file !== 'string') throw expected('file', 'of type string', file);
+  if (file.length === 0) throw invalid('file', file, 'cannot be empty');
+  plain('file', file);
+  if (Array.isArray(args)) args = args.slice();
+  else if (args == null) args = [];
+  else if (typeof args !== 'object') throw expected('args', 'of type object', args);
+  else { options = args; args = []; }
+  if (options === undefined) options = {};
+  else if (options === null || typeof options !== 'object') throw expected('options', 'of type object', options);
+  options = { ...options };
+  args = args.map((arg, i) => plain(`args[${i}]`, String(arg)));
+  for (const name of ['uid', 'gid']) if (options[name] != null) host('unsupported', `The ${name} option of child processes is unsupported in BloodJS`);
+  if (options.argv0 != null) plain('options.argv0', options.argv0);
+  if (options.shell != null && typeof options.shell !== 'boolean' && typeof options.shell !== 'string') throw expected('options.shell', 'one of type boolean or string', options.shell);
+  if (options.detached != null && typeof options.detached !== 'boolean') throw expected('options.detached', 'of type boolean', options.detached);
+  duration('timeout', options.timeout);
+  if (options.shell) {
+    args = ['-c', [file, ...args].join(' ')];
+    file = typeof options.shell === 'string' ? options.shell : '/bin/sh';
+  }
+  args.unshift(options.argv0 ?? file);
+  return { ...options, file, args, cwd: directory(options.cwd), envPairs: environment(options.env) };
+}
+
+class AbortError extends Error {
+  constructor(cause) {
+    super('The operation was aborted', cause === undefined ? undefined : { cause });
+    this.name = 'AbortError';
+    this.code = 'ABORT_ERR';
+  }
+}
+function onAbort(signal, id, stop) {
+  if (!signal) return () => {};
+  if (typeof signal !== 'object' || !('aborted' in signal)) throw expected('options.signal', 'an instance of AbortSignal', signal);
+  const abort = () => stop(signal.reason);
+  if (signal.aborted) { host('tick', abort); return () => {}; }
+  signal.addEventListener('abort', abort, { once: true });
+  return () => signal.removeEventListener('abort', abort);
+}
+
+function sink(id, attach) {
+  let waiting;
+  const settle = error => {
+    const done = waiting;
+    waiting = undefined;
+    done?.(error);
+  };
+  attach(code => settle(code ? failure(code, 'write') : undefined));
+  return new Writable({
+    write(chunk, encoding, done) {
+      waiting = done;
+      if (!host('write', id, chunk)) host('tick', settle, failure('EPIPE', 'write'));
+    },
+    final(done) { host('end', id); done(); },
+    destroy(error, done) { host('close', id, 0); done(error); },
+  });
+}
+function source(id, slot) {
+  return new Readable({
+    read() { host('resume', id, slot); },
+    destroy(error, done) { host('close', id, slot); done(error); },
+  });
+}
+
+// The channel of both sides. Messages wait until somebody listens. closed()
+// runs if the other side hung up, because Node has no 'close' event after an
+// own disconnect().
+const MESSAGE_LIMIT = 16777216;
+function connect(target, open, closed) {
+  let id, parts = [], size = 0, waiting = [], pending = [];
+  const oversized = () => host('unsupported', 'IPC messages are limited to 16 MiB in BloodJS');
+  const emit = message => {
+    if (target.listenerCount('message') > 0) target.emit('message', message, undefined);
+    else pending.push(message);
+  };
+  const receive = line => {
+    const message = JSON.parse(line);
+    if (typeof message?.cmd === 'string' && message.cmd.startsWith('NODE_')) {
+      if (message.cmd.startsWith('NODE_HANDLE')) host('unsupported', 'Sending handles to child processes is unsupported in BloodJS');
+      host('tick', () => target.emit('internalMessage', message, undefined));
+    } else host('tick', emit, message);
+  };
+  const read = chunk => {
+    let start = 0;
+    for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
+      const last = chunk.subarray(start, end);
+      receive((parts.length ? Buffer.concat([...parts, last]) : last).toString());
+      parts = [];
+      size = 0;
+      start = end + 1;
+      if (!target.connected) return;
+    }
+    if (start < chunk.length) {
+      parts.push(chunk.subarray(start));
+      size += chunk.length - start;
+      if (size > MESSAGE_LIMIT) oversized();
+    }
+    host('resume', id, 1);
+  };
+  const disconnect = ended => {
+    if (!target.connected) return;
+    target.connected = false;
+    target.channel = null;
+    host('tick', () => {
+      host('end', id);
+      host('close', id, 1);
+      target.emit('disconnect');
+      if (ended) closed();
+    });
+  };
+  id = open((event, slot, value) => {
+    if (event === 'data') { if (target.connected) read(value); }
+    else if (event === 'end') disconnect(true);
+    else if (event === 'drain') {
+      const done = waiting;
+      waiting = [];
+      for (const callback of done) {
+        if (callback) callback(value ? failure(value, 'write') : null);
+        else if (value) target.emit('error', failure(value, 'write'));
+      }
+    }
+  });
+  if (!id) return 0;
+  target.on('newListener', () => host('tick', () => {
+    if (!target.listenerCount('message')) return;
+    for (const message of pending.splice(0)) target.emit('message', message, undefined);
+  }));
+  target.connected = true;
+  target.channel = { ref() { host('ref', id, true); }, unref() { host('ref', id, false); } };
+  target.send = (message, handle, options, callback) => {
+    if (typeof handle === 'function') { callback = handle; handle = undefined; }
+    else if (typeof options === 'function') callback = options;
+    if (!target.connected) {
+      const error = coded(Error, 'ERR_IPC_CHANNEL_CLOSED', 'Channel closed');
+      host('tick', typeof callback === 'function' ? callback : () => target.emit('error', error), error);
+      return false;
+    }
+    if (message === undefined) throw coded(TypeError, 'ERR_MISSING_ARGS', 'The "message" argument must be specified');
+    if (!['string', 'object', 'number', 'boolean'].includes(typeof message)) throw expected('message', 'one of type string, object, number, or boolean', message);
+    if (handle != null) host('unsupported', 'Sending handles to child processes is unsupported in BloodJS');
+    const data = Buffer.from(JSON.stringify(message) + '\n');
+    if (data.length > MESSAGE_LIMIT) oversized();
+    waiting.push(callback);
+    host('write', id, data);
+    return true;
+  };
+  target.disconnect = () => {
+    if (target.connected) disconnect();
+    else target.emit('error', coded(Error, 'ERR_IPC_DISCONNECTED', 'IPC channel is already disconnected'));
+  };
+  return id;
+}
+
+class ChildProcess extends EventEmitter {
+  constructor() {
+    super();
+    this.connected = false;
+    this.signalCode = null;
+    this.exitCode = null;
+    this.killed = false;
+    this.spawnfile = null;
+  }
+  kill(signal) {
+    const number = signalNumber(signal);
+    if (!this.pid || this.exitCode !== null || this.signalCode !== null || !host('kill', this.#id, number)) return false;
+    this.killed = this.killed || number !== 0;
+    return true;
+  }
+  ref() { host('ref', this.#id, true); }
+  unref() { host('ref', this.#id, false); }
+  [Symbol.dispose]() { if (!this.killed) this.kill(); }
+
+  #id = 0;
+  spawn(options) {
+    const kinds = slots(options.stdio, true), ipc = kinds.indexOf('ipc');
+    if (ipc >= 0) {
+      if (options.serialization != null && options.serialization !== 'json') host('unsupported', `The ${options.serialization} serialization of child processes is unsupported in BloodJS`);
+      options.envPairs = [...options.envPairs, `NODE_CHANNEL_FD=${ipc}`, 'NODE_CHANNEL_SERIALIZATION_MODE=json'];
+    }
+    this.spawnfile = options.file;
+    this.spawnargs = options.args;
+    let drained, detach = () => {};
+    // One for the exit itself and one for every stream.
+    let open = 1;
+    const closed = () => { if (--open === 0) this.emit('close', this.exitCode, this.signalCode); };
+    const exited = error => {
+      detach();
+      this.stdin?.destroy();
+      if (error) {
+        const failed = failure(error, `spawn ${options.file}`);
+        this.exitCode = failed.errno;
+        failed.path = options.file;
+        failed.spawnargs = options.args.slice(1);
+        this.emit('error', failed);
+      } else this.emit('exit', this.exitCode, this.signalCode);
+      // Unread output must not hold back the close event.
+      host('tick', () => {
+        for (const stream of this.stdio) if (stream !== this.stdin && stream?.readable && stream.listenerCount('readable') === 0) stream.resume();
+        closed();
+      });
+    };
+    let receive;
+    const result = host('spawn', options.program ?? options.file, options.command ?? options.args, options.envPairs, options.cwd, kinds, (event, slot, value) => {
+      if (event === 'data') this.stdio[slot].push(value);
+      else if (event === 'end') this.stdio[slot].push(null);
+      else if (event === 'drain') drained(value);
+      else if (event === 'timeout') this.kill(options.killSignal);
+      else {
+        if (value) this.signalCode = signalName(value) ?? String(value);
+        else this.exitCode = slot;
+        exited();
+      }
+    }, (...event) => receive(...event));
+    const error = typeof result === 'string' ? result : undefined;
+    if (error && !['ENOENT', 'EACCES', 'EAGAIN', 'EMFILE'].includes(error)) throw failure(error, 'spawn');
+    this.#id = error ? 0 : result[0];
+    if (!error) this.pid = result[1];
+    this.stdio = kinds.map((kind, slot) => {
+      if (kind !== 'pipe') return null;
+      const stream = slot === 0 ? sink(this.#id, done => { drained = done; }) : source(this.#id, slot);
+      if (slot !== 0) { open++; stream.on('close', closed); if (error) stream.push(null); }
+      return stream;
+    });
+    [this.stdin, this.stdout, this.stderr] = this.stdio;
+    if (error) { host('tick', exited, error); return error; }
+    host('tick', () => this.emit('spawn'));
+    if (ipc >= 0) { open++; connect(this, notify => { receive = notify; return result[2]; }, closed); }
+    if (options.timeout) host('timer', this.#id, options.timeout);
+    detach = onAbort(options.signal, this.#id, reason => {
+      try {
+        if (this.kill(options.killSignal)) this.emit('error', new AbortError(reason));
+      } catch (problem) { this.emit('error', problem); }
+    });
+  }
+}
+
+function spawn(file, args, options) {
+  options = normalize(file, args, options);
+  if (options.killSignal != null) signalNumber(options.killSignal);
+  const child = new ChildProcess();
+  child.spawn(options);
+  return child;
+}
+
+function execFile(file, args, options, callback) {
+  if (Array.isArray(args)) args = args.slice();
+  else if (args != null && typeof args === 'object') { callback = options; options = args; args = null; }
+  else if (typeof args === 'function') { callback = args; options = null; args = null; }
+  args ??= [];
+  if (typeof options === 'function') { callback = options; options = undefined; }
+  if (options != null && typeof options !== 'object') throw expected('options', 'of type object', options);
+  if (callback != null && typeof callback !== 'function') throw expected('callback', 'of type function', callback);
+  options = { encoding: 'utf8', timeout: 0, maxBuffer: 1048576, killSignal: 'SIGTERM', shell: false, ...options };
+  duration('options.maxBuffer', options.maxBuffer);
+  const { timeout, ...rest } = options;
+  duration('timeout', timeout);
+  const child = spawn(file, args, { ...rest, stdio: 'pipe', timeout });
+  const encoding = options.encoding !== 'buffer' && Buffer.isEncoding(options.encoding) ? options.encoding : null;
+  let failed = null, exited = false, killed = false;
+  const collect = name => {
+    const stream = child[name], parts = [];
+    let size = 0;
+    if (encoding) stream.setEncoding(encoding);
+    stream.on('data', chunk => {
+      const length = encoding ? Buffer.byteLength(chunk, encoding) : chunk.length;
+      size += length;
+      if (size > options.maxBuffer) {
+        parts.push(chunk.slice(0, options.maxBuffer - (size - length)));
+        failed = coded(RangeError, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', `${name} maxBuffer length exceeded`);
+        stop();
+      } else parts.push(chunk);
+    });
+    return () => encoding ? parts.join('') : Buffer.concat(parts);
+  };
+  const stop = () => {
+    child.stdout.destroy();
+    child.stderr.destroy();
+    killed = true;
+    try { child.kill(options.killSignal); } catch (error) { failed ??= error; finish(); }
+  };
+  const finish = (code, signal) => {
+    if (exited) return;
+    exited = true;
+    if (!callback) return;
+    const out = stdout(), err = stderr();
+    if (!failed && code === 0 && signal === null) return callback(null, out, err);
+    const command = args.length ? `${file} ${args.join(' ')}` : file;
+    failed ??= Object.assign(new Error(`Command failed: ${command}\n${err}`), { code, killed: child.killed || killed, signal });
+    failed.cmd = command;
+    callback(failed, out, err);
+  };
+  const stdout = collect('stdout'), stderr = collect('stderr');
+  child.on('close', finish);
+  child.on('error', error => {
+    failed = error;
+    child.stdout.destroy();
+    child.stderr.destroy();
+    finish();
+  });
+  return child;
+}
+function shellCommand(command, options) {
+  if (typeof command !== 'string') throw expected('command', 'of type string', command);
+  return { ...options, shell: typeof options?.shell === 'string' ? options.shell : true };
+}
+function exec(command, options, callback) {
+  if (typeof options === 'function') { callback = options; options = undefined; }
+  return execFile(command, shellCommand(command, options), callback);
+}
+for (const original of [exec, execFile]) {
+  Object.defineProperty(original, custom, {
+    enumerable: false,
+    value: (...args) => {
+      let child;
+      const promise = new Promise((resolve, reject) => {
+        child = original(...args, (error, stdout, stderr) => {
+          if (error) reject(Object.assign(error, { stdout, stderr }));
+          else resolve({ stdout, stderr });
+        });
+      });
+      promise.child = child;
+      return promise;
+    },
+  });
+}
+
+function bytes(input) {
+  if (typeof input === 'string') return Buffer.from(input);
+  if (ArrayBuffer.isView(input)) return input;
+  if (input instanceof ArrayBuffer) return Buffer.from(input);
+  throw expected('options.input', 'one of type string or an instance of Buffer, TypedArray, or DataView', input);
+}
+function run(options, kinds, input) {
+  const max = duration('options.maxBuffer', options.maxBuffer ?? 1048576);
+  const raw = host('run', options.file, options.args, options.envPairs, options.cwd, kinds, input, duration('timeout', options.timeout), signalNumber(options.killSignal), max);
+  return typeof raw === 'string' ? { failed: raw } : { pid: raw[0], failed: raw[1] || undefined, status: raw[3] ? null : raw[2], signal: raw[3] ? signalName(raw[3]) : null, output: raw[4] };
+}
+function spawnSync(file, args, options) {
+  options = normalize(file, args, options);
+  const kinds = slots(options.stdio);
+  let input = options.input;
+  if (input == null && options.stdio?.[0]?.input != null) input = options.stdio[0].input;
+  if (input != null) { input = Buffer.from(typeof input === 'string' ? Buffer.from(input, options.encoding === 'buffer' ? undefined : options.encoding) : bytes(input)); kinds[0] = 'pipe'; }
+  const done = run(options, kinds, input ?? null);
+  const result = {};
+  if (done.failed) {
+    result.error = failure(done.failed, `spawnSync ${options.file}`);
+    result.error.path = options.file;
+    result.error.spawnargs = options.args.slice(1);
+  }
+  Object.assign(result, { status: done.status ?? null, signal: done.signal ?? null, output: done.output ?? null, pid: done.pid ?? 0, stdout: null, stderr: null });
+  if (done.output) {
+    if (options.encoding && options.encoding !== 'buffer') result.output = done.output.map(item => item && item.toString(options.encoding));
+    result.stdout = result.output[1];
+    result.stderr = result.output[2];
+  }
+  return result;
+}
+function checked(result, options, command) {
+  // Without an explicit stdio the child's stderr reaches the terminal too.
+  if (options?.stdio == null && result.stderr?.length) host('log', 'stderr', result.stderr.toString());
+  if (result.error) throw Object.assign(result.error, result);
+  if (result.status === 0) return result.stdout;
+  const detail = result.stderr?.length ? `\n${result.stderr.toString()}` : '';
+  throw Object.assign(new Error(`Command failed: ${command}${detail}`), result);
+}
+function execFileSync(file, args, options) {
+  if (args != null && typeof args === 'object' && !Array.isArray(args)) { options = args; args = []; }
+  return checked(spawnSync(file, args, options), options, [options?.argv0 ?? file, ...(args ?? [])].join(' '));
+}
+function execSync(command, options) {
+  return checked(spawnSync(command, shellCommand(command, options)), options, command);
+}
+
+// The child is this program again. A given execPath starts a real one.
+const preload = /^(-[rCep]|--(require|import|loader|experimental-loader|conditions|eval|print|input-type|env-file)\b)/;
+function fork(modulePath, args, options) {
+  if (modulePath instanceof URL) modulePath = url.fileURLToPath(modulePath);
+  else if (Buffer.isBuffer(modulePath)) modulePath = modulePath.toString();
+  if (typeof modulePath !== 'string') throw expected('modulePath', 'of type string or an instance of Buffer or URL', modulePath);
+  plain('modulePath', modulePath);
+  if (args != null && !Array.isArray(args)) {
+    if (typeof args !== 'object') throw expected('args', 'an instance of Array', args);
+    options = args;
+    args = [];
+  }
+  if (options != null && typeof options !== 'object') throw expected('options', 'of type object', options);
+  options = { ...options, shell: false };
+  options.execPath ??= process.execPath;
+  const flags = options.execArgv ?? process.execArgv;
+  if (!Array.isArray(flags)) throw expected('options.execArgv', 'an instance of Array', flags);
+  if (typeof options.stdio === 'string') options.stdio = [...slots(options.stdio).map((_, i) => options.stdio === 'inherit' ? i : options.stdio), 'ipc'];
+  else if (!Array.isArray(options.stdio)) { const kind = options.silent ? 'pipe' : 'inherit'; options.stdio = [kind, kind, kind, 'ipc']; }
+  else if (!options.stdio.includes('ipc')) throw coded(Error, 'ERR_CHILD_PROCESS_IPC_REQUIRED', "Forked processes must have an IPC channel, missing value 'ipc' in options.stdio");
+  options = normalize(options.execPath, [...flags, modulePath, ...(args ?? [])], options);
+  if (options.killSignal != null) signalNumber(options.killSignal);
+  if (options.file === process.execPath) {
+    const flag = flags.map(String).find(item => preload.test(item));
+    if (flag) host('unsupported', `The execArgv flag '${flag}' of child_process.fork is unsupported in BloodJS`);
+    const [program, setup] = host('fork', options.envPairs, options.file, options.args.slice(1, flags.length + 1));
+    options.program = program;
+    options.command = [program, '--fork-script', ...options.args.slice(flags.length + 1)];
+    options.envPairs = [...options.envPairs.filter(item => item.startsWith('PATH=')), setup];
+  }
+  const child = new ChildProcess();
+  child.spawn(options);
+  return child;
+}
+
+// The other end, in a program that fork() started.
+function attach() {
+  if (!connect(process, notify => host('attach', notify), () => {})) return;
+  // Only a listener keeps the script running.
+  let listeners = 0;
+  const count = step => name => {
+    if (name !== 'message' && name !== 'disconnect') return;
+    listeners += step;
+    if (listeners === 0) process.channel?.unref();
+    else if (step > 0) process.channel?.ref();
+  };
+  process.channel.unref();
+  process.on('newListener', count(1));
+  process.on('removeListener', count(-1));
+}
+let leaving = false;
+function leave(code) {
+  if (code !== undefined) process.exitCode = code;
+  if (!leaving) {
+    leaving = true;
+    process.emit('exit', Number(process.exitCode ?? 0));
+  }
+  return Number(process.exitCode ?? 0);
+}
+
+// Bun reports a missing program at the call.
+function bunOptions(command, options, sync) {
+  if (!Array.isArray(command)) { options = command; command = options?.cmd; }
+  if (!Array.isArray(command)) throw new TypeError('cmd must be an array');
+  if (command.length === 0) throw new TypeError('cmd must not be empty');
+  options = { ...options };
+  for (const name of ['ipc', 'terminal', 'serialization']) if (options[name] !== undefined) host('unsupported', `Bun.spawn option '${name}' is unsupported in BloodJS`);
+  const stdio = options.stdio ?? [options.stdin, options.stdout, options.stderr];
+  const [stdin = 'ignore', stdout = 'pipe', stderr = sync ? 'pipe' : 'inherit', ...rest] = stdio;
+  const given = [stdin, stdout, stderr, ...rest].map(item => item === null ? 'ignore' : item);
+  let input = null;
+  if (typeof given[0] === 'object' && descriptor(given[0]) === undefined) { input = given[0]; given[0] = 'pipe'; }
+  if (given.some((item, slot) => slot > 0 && typeof item === 'object' && descriptor(item) === undefined)) host('unsupported', 'Bun.spawn output to a file or buffer object is unsupported in BloodJS');
+  const [file, ...args] = command.map(String);
+  return { ...normalize(file, args, { ...options, shell: false }), input, kinds: slots(given) };
+}
+function bunFailure(code, options) {
+  const error = code === 'ENOENT'
+    ? coded(Error, code, `Executable not found in $PATH: "${options.file}"`)
+    : failure(code, 'posix_spawn');
+  error.path = options.file;
+  error.errno ??= -errnos.ENOENT;
+  return error;
+}
+function web(id, slot, wake) {
+  let controller, over = false;
+  const finish = () => { if (!over) { over = true; controller.close(); } };
+  wake[slot] = value => {
+    if (over) return;
+    if (value) controller.enqueue(new Uint8Array(value));
+    else finish();
+  };
+  const stream = new ReadableStream({
+    start(value) { controller = value; },
+    pull() { host('resume', id, slot); },
+    cancel() { over = true; host('close', id, slot); },
+  });
+  for (const name of ['text', 'json', 'bytes', 'arrayBuffer', 'blob']) {
+    Object.defineProperty(stream, name, { enumerable: false, configurable: true, value: () => new Response(stream)[name]() });
+  }
+  return stream;
+}
+function bunSpawn(command, given) {
+  const options = bunOptions(command, given, false);
+  const wake = [], drains = [];
+  let detach = () => {}, finish;
+  const exited = new Promise(resolve => { finish = resolve; });
+  const result = host('spawn', options.file, options.args, options.envPairs, options.cwd, options.kinds, (event, slot, value) => {
+    if (event === 'data') wake[slot](value);
+    else if (event === 'end') wake[slot]();
+    else if (event === 'drain') drains.shift()?.();
+    else if (event === 'timeout') child.kill(options.killSignal);
+    else {
+      detach();
+      if (value) child.signalCode = signalName(value); else child.exitCode = slot;
+      try { options.onExit?.(child, child.exitCode, child.signalCode, undefined); } finally { finish(value ? 128 + value : slot); }
+    }
+  });
+  if (typeof result === 'string') throw bunFailure(result, options);
+  const [id, pid] = result;
+  const send = data => {
+    const chunk = Buffer.from(bytes(data));
+    if (chunk.length) host('write', id, chunk);
+    return chunk.length;
+  };
+  const child = {
+    pid, exited, exitCode: null, signalCode: null, killed: false,
+    stdin: undefined, stdout: undefined, stderr: undefined, stdio: [null, null, null],
+    kill(signal) {
+      const number = signalNumber(signal);
+      if (child.exitCode === null && child.signalCode === null && host('kill', id, number) && number) child.killed = true;
+    },
+    ref() { host('ref', id, true); },
+    unref() { host('ref', id, false); },
+    send() { host('unsupported', 'IPC channels to child processes are unsupported in BloodJS'); },
+    disconnect() {},
+    async [Symbol.asyncDispose]() { child.kill(); await exited; },
+  };
+  child.readable = undefined;
+  if (options.kinds[1] === 'pipe') child.readable = child.stdout = web(id, 1, wake);
+  if (options.kinds[2] === 'pipe') child.stderr = web(id, 2, wake);
+  if (options.input) {
+    const input = options.input;
+    if (ArrayBuffer.isView(input) || input instanceof ArrayBuffer) { send(input); host('end', id); }
+    else if (typeof input.getReader === 'function') {
+      (async () => { for await (const chunk of input) send(chunk); })().finally(() => host('end', id));
+    }
+    else input.arrayBuffer().then(data => send(data)).finally(() => host('end', id));
+  } else if (options.kinds[0] === 'pipe') {
+    child.stdin = {
+      write: send,
+      flush: () => 0,
+      end(data) { const size = data === undefined ? 0 : send(data); host('end', id); return size; },
+      ref() {}, unref() {}, start() {},
+    };
+  }
+  if (options.timeout) host('timer', id, options.timeout);
+  detach = onAbort(options.signal, id, () => child.kill(options.killSignal));
+  return child;
+}
+function bunSpawnSync(command, given) {
+  const options = bunOptions(command, given, true);
+  const done = run({ ...options, maxBuffer: options.maxBuffer ?? Infinity }, options.kinds, options.input === null ? null : Buffer.from(bytes(options.input)));
+  if (done.failed && done.pid === undefined) throw bunFailure(done.failed, options);
+  const result = { pid: done.pid, exitCode: done.status, success: done.status === 0 };
+  if (options.kinds[1] === 'pipe') result.stdout = done.output[1];
+  if (options.kinds[2] === 'pipe') result.stderr = done.output[2];
+  if (done.signal) result.signalCode = done.signal;
+  if (done.failed === 'ETIMEDOUT') result.exitedDueToTimeout = true;
+  if (done.failed === 'ENOBUFS') result.exitedDueToMaxBuffer = true;
+  return result;
+}
+return { attach, leave, ChildProcess, exec, execFile, execFileSync, execSync, fork, spawn, spawnSync, bunSpawn, bunSpawnSync,
+  signal: (pid, signal) => {
+    if (typeof pid !== 'number') throw expected('pid', 'of type number', pid);
+    const code = host('signal', pid, signalNumber(signal));
+    if (code) throw failure(code, 'kill');
+    return true;
+  } };
+"#

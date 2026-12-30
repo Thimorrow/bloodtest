@@ -227,8 +227,8 @@ class GeneratorStatements(unittest.TestCase):
 
     def test_recursive_and_reentrant_iterators(self):
         for source, message in (
-            ("function* g(){yield* g()} g().next()", "recursion limit"),
-            ("function* g(){for (const x of g()) yield x} g().next()", "recursion limit"),
+            ("function* g(){yield* g()} g().next()", "Maximum call stack size exceeded"),
+            ("function* g(){for (const x of g()) yield x} g().next()", "Maximum call stack size exceeded"),
             ("function* g(){yield* it} const it=g(); it.next()", "already running"),
         ):
             self.case.write_text(source)

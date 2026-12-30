@@ -239,8 +239,8 @@ class CommonJS(unittest.TestCase):
         self.write("node_modules/cluster/index.js", 'throw Error("shadowed");')
         self.write("dep.cjs", 'module.exports = require("child_process");')
         self.check('import cp from "node:child_process"; import cjs from "./dep.cjs"; test("same", () => expect(cjs).toBe(cp));')
-        self.write("dep.cjs", 'require("child_process").execSync("echo blocked");')
-        self.check('import "./dep.cjs";', passed=0, error="Child processes are unsupported in BloodJS")
+        self.write("dep.cjs", 'module.exports = String(require("child_process").execSync("echo started"));')
+        self.check('import out from "./dep.cjs"; test("real", () => expect(out).toBe("started\\n"));')
         self.write("dep.cjs", 'require("cluster");')
         self.check('import "./dep.cjs";', passed=0, error="require('cluster')")
 
@@ -306,9 +306,12 @@ class CommonJS(unittest.TestCase):
             import api from "./dep.cjs";
             console.log(api.fs === fs, api.proc === process, api.read());
         """, "true true payload\n")
-        self.write("dep.cjs", 'require("node:fs").writeFileSync("not-allowed", "bad");')
+        self.write("dep.cjs", 'require("node:fs").writeFileSync("../not-allowed", "bad");')
         self.check('import "./dep.cjs"; test("not reached", () => {});', passed=0, error="EACCES")
-        self.assertFalse((self.root / "not-allowed").exists())
+        self.assertFalse((self.root.parent / "not-allowed").exists())
+        self.write("dep.cjs", 'require("node:fs").writeFileSync("allowed", "good");')
+        self.check('import "./dep.cjs"; test("reached", () => {});')
+        self.assertEqual((self.root / "allowed").read_text(), "good")
 
     def test_optional_eval_path_executes_strings_in_its_own_scope(self):
         self.write("dep.cjs", """
@@ -385,7 +388,7 @@ class CommonJS(unittest.TestCase):
         self.write("loop.cjs", 'require("./dep.cjs");')
         self.write("esm.mjs", "export default 1;")
         for body, error in (
-            ('const path = "./other.cjs"; require(path);', "local string literal"),
+            ('const path = "./esm.mjs"; require(path);', "require('./esm.mjs')"),
             ('require("node:inspector");', "require('node:inspector')"),
             ('require("another-pkg");', "require('another-pkg')"),
             ('require("./esm.mjs");', "require('./esm.mjs')"),

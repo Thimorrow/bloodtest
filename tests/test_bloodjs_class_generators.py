@@ -260,7 +260,7 @@ class ClassGenerators(unittest.TestCase):
         ):
             self.write("case.mjs", source)
             for tool in (CLI, ROOT / "bloodrun"):
-                self.assertIn("recursion limit", self.cli(tool, "case.mjs", status=1).stderr)
+                self.assertRegex(self.cli(tool, "case.mjs", status=1).stderr, "recursion limit|Maximum call stack size")
 
     def test_typed_method_failure_and_repair(self):
         series = """

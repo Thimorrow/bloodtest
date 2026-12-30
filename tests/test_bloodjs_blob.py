@@ -234,10 +234,10 @@ class BlobTests(unittest.TestCase):
 
     def test_resource_limits_and_unsupported_stream_are_final(self):
         for expr, error in (("new Blob([new ArrayBuffer(2100000)])", "execution limit"),
-                            ("const o = {get type(){return new Blob([], this);}}; new Blob([], o)", "recursion limit"),
-                            ("const b = new Blob(); b.slice({valueOf(){return b.slice(this);}})", "recursion limit"),
+                            ("const o = {get type(){return new Blob([], this);}}; new Blob([], o)", "Maximum call stack size exceeded"),
+                            ("const b = new Blob(); b.slice({valueOf(){return b.slice(this);}})", "Maximum call stack size exceeded"),
                             ("new Blob().stream()", "Unsupported Blob method")):
-            proc = subprocess.run([ROOT / "bloodjs", "-e", "try { " + expr + "; } catch (e) {}"],
+            proc = subprocess.run([ROOT / "bloodjs", "-e", "try { " + expr + "; } catch (e) { if (e instanceof RangeError) throw e; }"],
                                   cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 1, proc)
             self.assertIn(error, proc.stderr)

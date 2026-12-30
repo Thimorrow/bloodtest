@@ -159,10 +159,10 @@ class RegExpPrototype(unittest.TestCase):
         ):
             for tool in TOOLS:
                 with self.subTest(tool=tool, expression=expression):
-                    code = 'try { ' + expression + '; } catch (e) { console.log("caught"); }'
+                    code = 'try { ' + expression + '; } catch (e) { if (e instanceof RangeError) throw e; console.log("caught"); }'
                     result = self.cli(tool, "-e", code, status=1)
                     self.assertEqual(result.stdout, "")
-                    self.assertIn("limit", result.stderr.lower())
+                    self.assertRegex(result.stderr, "limit|Maximum call stack size exceeded")
 
     def test_failure_and_repair(self):
         case = self.root / "case.test.mjs"

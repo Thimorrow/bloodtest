@@ -7,7 +7,14 @@ struct VirtualClock {
     fake_date: bool = false,
     fake_timers: bool = false,
     should_advance: bool = false,
+    advance_delta: u64 = 20,
+    next_advance: u64 = 0,
+    system_time: bool = false,
+    system_only: bool = false,
+    loop_limit: u64 = 10000,
     elapsed: u64 = 0,
+    // Fractions of a millisecond add up until they move the clock.
+    nanos: u64 = 0,
     epoch: f64 = 0.0,
     events: MochaEvents = MochaEvents {},
 }
@@ -15,7 +22,10 @@ struct VirtualClock {
 fn virtual_api(key: str) -> bool {
     key is "useFakeTimers" | "useRealTimers" | "isFakeTimers" | "advanceTimersByTime" |
         "advanceTimersByTimeAsync" | "runAllTimersAsync" | "runOnlyPendingTimersAsync" |
-        "setSystemTime" | "getTimerCount" | "clearAllTimers" | "runAllTimers" | "waitFor" | "contextSkip"
+        "advanceTimersToNextTimer" | "advanceTimersToNextTimerAsync" | "advanceTimersToNextFrame" |
+        "getMockedSystemTime" | "getRealSystemTime" | "now" | "runOnlyPendingTimers" | "runAllTicks" |
+        "setTimerTickMode" | "jumpTimersByTime" | "setSystemTime" | "getTimerCount" | "clearAllTimers" |
+        "runAllTimers" | "waitFor" | "waitUntil" | "contextSkip"
 }
 
 fn Machine.virtual_timer_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
@@ -53,7 +63,10 @@ fn Machine.virtual_timer(mut vm: Machine, name: str, args: Vec<Value>, line: u64
         fail Issue { line, message: if interval { "Too many pending timers" } else { "Virtual timer queue limit exceeded" } }
     }
     let delay = if args.len() < 2 { 0.0 } else { args[1].numeric(line)? }
-    if !delay.is_finite() || delay < 0.0 || delay > 2147483647.0 { fail Issue { line, message: "Unsupported timer delay" } }
+    // The fake clock treats a negative timeout like a zero timeout.
+    // Keep an interval's one-millisecond minimum to avoid a spin.
+    if delay < 0.0 { delay = 0.0 }
+    if !delay.is_finite() || delay > 2147483647.0 { fail Issue { line, message: "Unsupported timer delay" } }
     let wait = if interval && delay < 1.0 { 1u64 } else if delay < 1.0 && vm.clock.events.dispatching { 1u64 } else { delay.trunc().to_u64() }
     let at = vm.clock.elapsed + wait
     let first = std.num.min(2u64, args.len())
@@ -85,10 +98,19 @@ priv fn Machine.virtual_flush_microtasks(mut vm: Machine, p: Program, line: u64)
     vm.bun_check_rejections(line)?
 }
 
+// Use one scheduler per machine, preserving the public API when a framework
+// supports fluent chaining. Bun and Jest keep their own mocking semantics.
+fn Machine.framework_clock(mut vm: Machine, p: Program, owner: str, key: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let v = vm.virtual_control(p, "vi.$key", args, line)?
+    if v.kind == Kind.Builtin && v.text == "vi" { return builtin(owner) }
+    v
+}
+
 priv fn Machine.parse_fake_timer_options(mut vm: Machine, arg: Value, line: u64) -> (bool, bool, bool, f64) needs { std.sys.Clock } fails { Issue } {
     let fake_date = true
     let fake_timers = true
     let should_advance = false
+    vm.clock.advance_delta = 20
     let epoch = (std.sys.Clock.wall().ns / 1000000).to_f64()
     if arg.kind == Kind.Undefined { return (fake_date, fake_timers, should_advance, epoch) }
     if arg.kind != Kind.Object { fail Issue { line, message: "Unsupported arguments to vi.useFakeTimers" } }
@@ -114,8 +136,24 @@ priv fn Machine.parse_fake_timer_options(mut vm: Machine, arg: Value, line: u64)
                     if item.kind != Kind.String { fail Issue { line, message: "Expected string entries in toFake for vi.useFakeTimers" } }
                     match item.text {
                         "Date" => fake_date = true,
+                        "queueMicrotask" | "nextTick" => {},
                         "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval" => fake_timers = true,
                         _ => fail Issue { line, message: "Unsupported toFake target '${item.text}' in vi.useFakeTimers" },
+                    }
+                }
+            },
+            "loopLimit" | "timerLimit" => {
+                if prop.value.kind != Kind.Number || prop.value.number <= 0.0 { fail Issue { line, message: "Invalid timer loop limit" } }
+                vm.clock.loop_limit = attempt_number(prop.value, prop.name, 100000, line)?
+            },
+            "doNotFake" | "toNotFake" => {
+                if prop.value.kind != Kind.Array { fail Issue { line, message: "Expected an array of timer names" } }
+                for item in vm.heap[prop.value.index].items {
+                    if item.kind != Kind.String { fail Issue { line, message: "Invalid timer name" } }
+                    match item.text {
+                        "Date" => fake_date = false,
+                        "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval" => fake_timers = false,
+                        _ => fail Issue { line, message: "Unsupported timer exclusion '${item.text}'" },
                     }
                 }
             },
@@ -124,9 +162,11 @@ priv fn Machine.parse_fake_timer_options(mut vm: Machine, arg: Value, line: u64)
                 should_advance = prop.value.truth()
             },
             "advanceTimeDelta" => {
-                if prop.value.kind != Kind.Number || !prop.value.number.is_finite() || prop.value.number < 0.0 {
+                if prop.value.kind != Kind.Number || !prop.value.number.is_finite() ||
+                    prop.value.number < 0.0 || prop.value.number > 2147483647.0 {
                     fail Issue { line, message: "Expected nonnegative numeric advanceTimeDelta in vi.useFakeTimers" }
                 }
+                vm.clock.advance_delta = std.num.max(1u64, prop.value.number.trunc().to_u64())
             },
             _ => fail Issue { line, message: "Unsupported option '${prop.name}' in vi.useFakeTimers" },
         }
@@ -139,10 +179,35 @@ fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Val
         if !args.is_empty() && args[0].kind == Kind.Boolean && !args[0].truth() { return Value {} }
         fail Issue { line, message: "__bloodjs_context_skip__" }
     }
-    if name == "vi.waitFor" { return vm.vi_wait_for(p, args, line)? }
+    if name == "vi.waitFor" || name == "vi.waitUntil" { return vm.vi_wait_for(p, args, line, name == "vi.waitUntil")? }
+    if name == "vi.getRealSystemTime" { return number((std.sys.Clock.wall().ns / 1000000).to_f64()) }
+    if name == "vi.now" { return number(vm.now_ms()) }
+    if name == "vi.getMockedSystemTime" {
+        if !vm.clock.system_time { return Value { kind: Kind.Null } }
+        return vm.new_date([number(vm.clock.epoch + vm.clock.elapsed.to_f64())], line)?
+    }
+    if name == "vi.setSystemTime" && !vm.clock.active {
+        if args.len() != 1 { fail Issue { line, message: "setSystemTime requires a time" } }
+        let time = if args[0].kind == Kind.Date { args[0].number } else { vm.new_date(args, line)?.number }
+        if !time.is_finite() { fail Issue { line, message: "Invalid system time" } }
+        vm.clock.system_time = true
+        vm.clock.system_only = true
+        vm.clock.fake_date = true
+        vm.clock.active = true
+        vm.clock.elapsed = 0
+        vm.clock.nanos = 0
+        vm.clock.epoch = time
+        return builtin("vi")
+    }
     if name == "vi.useFakeTimers" {
         if args.len() > 1 { fail Issue { line, message: "Unsupported arguments to $name" } }
         if vm.clock.events.dispatching { fail Issue { line, message: "Cannot replace a running clock" } }
+        vm.clock.loop_limit = 10000
+        if !args.is_empty() || !vm.clock.active { vm.clock.nanos = 0 }
+        if vm.clock.system_only {
+            vm.clock.system_only = false
+            vm.clock.fake_timers = true
+        }
         if args.is_empty() {
             if !vm.clock.active {
                 vm.clock.epoch = (std.sys.Clock.wall().ns / 1000000).to_f64()
@@ -160,17 +225,28 @@ fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Val
             vm.clock.fake_date = fake_date
             vm.clock.fake_timers = fake_timers
             vm.clock.should_advance = should_advance
+            if should_advance {
+                let started = std.perf.now_ns()
+                vm.clock.next_advance = started + vm.clock.advance_delta * 1000000
+                if vm.bun.events.limit == 0 { vm.bun.events.limit = started + 5000000000 }
+            }
             if !fake_timers { vm.clock.events.timers.clear() }
         }
         return builtin("vi")
     }
+    if name is "vi.advanceTimersToNextTimer" | "vi.advanceTimersToNextTimerAsync" | "vi.advanceTimersToNextFrame" |
+        "vi.jumpTimersByTime" | "vi.setTimerTickMode" | "vi.runAllTicks" {
+        return vm.clock_step(p, name, args, line)?
+    }
     let one = name is "vi.setSystemTime" | "vi.advanceTimersByTime" | "vi.advanceTimersByTimeAsync"
     if args.len() != (if one { 1u64 } else { 0u64 }) { fail Issue { line, message: "Unsupported arguments to $name" } }
-    if name == "vi.isFakeTimers" { return boolean(vm.clock.active) }
+    if name == "vi.isFakeTimers" { return boolean(vm.clock.active && !vm.clock.system_only) }
     if name == "vi.useRealTimers" {
         if vm.clock.events.dispatching { fail Issue { line, message: "Cannot replace a running clock" } }
         vm.clock.events.timers.clear()
         vm.clock.active = false
+        vm.clock.system_only = false
+        vm.clock.system_time = false
         vm.clock.fake_date = false
         vm.clock.fake_timers = false
         vm.clock.should_advance = false
@@ -182,19 +258,22 @@ fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Val
     if name == "vi.setSystemTime" {
         let time = if args[0].kind == Kind.Date { args[0].number } else { vm.new_date(args, line)?.number }
         if !time.is_finite() { fail Issue { line, message: "Invalid system time" } }
+        vm.clock.system_time = true
         vm.clock.epoch = time - vm.clock.elapsed.to_f64()
+        vm.clock.nanos = 0
         return builtin("vi")
     }
     if vm.clock.events.dispatching { fail Issue { line, message: "Nested timer advancement is unsupported" } }
     let is_async = name is "vi.advanceTimersByTimeAsync" | "vi.runAllTimersAsync" | "vi.runOnlyPendingTimersAsync"
-    let all = name is "vi.runAllTimers" | "vi.runAllTimersAsync" | "vi.runOnlyPendingTimersAsync"
-    let pending_only = name == "vi.runOnlyPendingTimersAsync"
+    let pending_only = name is "vi.runOnlyPendingTimers" | "vi.runOnlyPendingTimersAsync"
+    let all = pending_only || (name is "vi.runAllTimers" | "vi.runAllTimersAsync")
     let delta = if all { 0.0 } else { args[0].numeric(line)? }
-    if !delta.is_finite() || delta < 0.0 || delta > 2147483647.0 || delta != delta.trunc() {
-        fail Issue { line, message: "Expected a nonnegative integer timer advance" }
-    }
+    if delta < 0.0 { fail vm.node_error(line, "", "Negative ticks are not supported")? }
+    if !delta.is_finite() || delta > 9007199254740991.0 { fail Issue { line, message: "Unsupported timer advance" } }
     if is_async && !vm.bun.running { vm.start_host_jobs() }
-    let end = vm.clock.elapsed + delta.to_u64()
+    vm.clock.nanos += (delta * 1000000.0 % 1000000.0).to_u64()
+    let end = vm.clock.elapsed + delta.to_u64() + vm.clock.nanos / 1000000
+    vm.clock.nanos %= 1000000
     let pending_limit = vm.clock.events.next
     vm.clock.events.dispatching = true
     defer { vm.clock.events.dispatching = false }
@@ -218,7 +297,10 @@ fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Val
             i = best
         }
         if !all && vm.clock.events.timers[i].at > end { break }
-        if count == 10000 {
+        if count >= vm.clock.loop_limit {
+            if vm.clock.loop_limit < 10000 {
+                fail Issue { line, message: "Aborting after running ${vm.clock.loop_limit} timers", thrown: true }
+            }
             let msg = if vm.clock.events.timers[i].callback.kind == Kind.Builtin && vm.clock.events.timers[i].callback.text == "timer.interval" {
                 "Too many pending timers"
             } else { "Virtual timer execution limit exceeded" }
@@ -226,7 +308,7 @@ fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Val
         }
         count += 1
         let job = vm.clock.events.timers.swap_remove(i) ?? fail Issue { line, message: "Invalid timer queue" }
-        vm.clock.elapsed = job.at
+        if job.at > vm.clock.elapsed { vm.clock.elapsed = job.at }
         if job.callback.kind == Kind.Builtin && job.callback.text == "timer.interval" {
             if !vm.heap[job.callback.index].items[2].truth() { continue }
             if vm.clock.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending timers" } }
@@ -253,7 +335,8 @@ fn Machine.virtual_control(mut vm: Machine, p: Program, name: str, args: Vec<Val
 struct VitestEntry { item: Case, group: bool, skip: bool, line: u64 }
 
 fn vitest_registrar(name: str) -> bool {
-    name is "describe" | "describe.skip" | "it" | "test" | "test.skip"
+    name is "describe" | "describe.skip" | "describe.only" | "it" | "test" | "test.skip" |
+        "test.only" | "test.fails" | "test.only.fails"
 }
 
 fn Machine.vitest_collect(mut vm: Machine, p: Program, depth: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -279,17 +362,20 @@ fn Machine.vitest_collect(mut vm: Machine, p: Program, depth: u64) needs { std.s
             }
         }
         if entry.group {
-            vm.describe(p, item.name, item.callback, entry.skip, entry.line, item.args, depth)?
+            vm.describe(p, item.name, item.callback, entry.skip, entry.line, item.args, depth, Value {}, SuiteOptions { only: item.only, policy: item.policy })?
             if vm.report_cases { vm.report_titles.truncate(vm.report_titles.len() - 1) }
-        } else if !entry.skip && vm.selected(item.name) {
-            vm.cases.push(item)
-        } else { vm.skipped += 1 }
+        } else {
+            if item.only && !entry.skip && !vm.suite.skip { vm.suite.focused_child = true }
+            item.task_id = vm.cases.len()
+            if !entry.skip && vm.selected(item.name) { vm.cases.push(item) }
+            else { vm.skipped += 1 }
+        }
     }
 }
 
 // In a tagged table only the header is literal. Each interpolation is a
 // cell, so an incomplete final row must never be silently discarded.
-priv fn Machine.vitest_template(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+priv fn Machine.vitest_template(mut vm: Machine, args: Vec<Value>, line: u64, jest: bool) -> Value fails { Issue } {
     let bad = Issue { line, message: "Expected a Vitest table header and complete interpolated rows" }
     let parts = vm.heap[args[0].index].items
     if args.len() < 2 || parts.len() != args.len() { fail bad }
@@ -301,7 +387,14 @@ priv fn Machine.vitest_template(mut vm: Machine, args: Vec<Value>, line: u64) ->
         if key.is_empty() || names.contains(key) { fail bad }
         names.push(key)
     }
-    if names.is_empty() || (args.len() - 1) % names.len() != 0 { fail bad }
+    if names.is_empty() { fail bad }
+    let rest = (args.len() - 1) % names.len()
+    if rest != 0 {
+        // Jest registers a failing test for a malformed tagged table.
+        // Leave the supplied callback untouched and continue collection.
+        if jest { return Value { kind: Kind.Builtin, text: "jest.invalidTable", index: names.len() - rest } }
+        fail bad
+    }
     for i in 1..parts.len() {
         let separator = if i % names.len() == 0 { "" } else { "|" }
         if parts[i].text.trim() != separator { fail bad }
@@ -326,48 +419,73 @@ fn Machine.vitest_register(mut vm: Machine, p: Program, target: Value, args: Vec
     if name.ends_with("If") {
         if args.len() != 1 { fail Issue { line, message: "$name requires a condition" } }
         let skip = args[0].truth() == name.ends_with(".skipIf")
+        if !skip && name.starts_with("test.extended.") {
+            return Value { kind: Kind.Builtin, text: "test.extended", index: target.index }
+        }
         let api = if group { "describe" } else { "test" }
         return builtin(if skip { "$api.skip" } else { api })
     }
-    if name.ends_with(".each") {
+    if name.ends_with(".each") || name.ends_with(".for") {
         let rows = if !args.is_empty() && args[0].kind == Kind.Array && args[0].text == "template" {
-            vm.vitest_template(args, line)?.index
+            let table = vm.vitest_template(args, line, name.starts_with("jest.test"))?
+            if table.kind == Kind.Builtin {
+                return Value { kind: Kind.Builtin, text: "$name.invalidRows", index: table.index }
+            }
+            table.index
         } else if args.len() == 1 && args[0].kind == Kind.Array {
             args[0].index
         } else { fail Issue { line, message: "$name expects an array" } }
         vm.identity += 1
-        return Value { kind: Kind.Builtin, text: "${name[0..name.len() - 5]}.rows", index: rows, scope: vm.identity }
+        let table = if name.ends_with(".for") { "${name[0..name.len() - 4]}.forRows" }
+            else { "${name[0..name.len() - 5]}.rows" }
+        return Value { kind: Kind.Builtin, text: table, index: rows, scope: vm.identity }
     }
     if !vm.collecting { fail Issue { line, message: "Cannot register tests after collection" } }
     if args.is_empty() { fail Issue { line, message: "$name needs a name" } }
     let label = vm.vitest_name(p, args[0], line)?
     let skip = name.contains(".skip")
-    let table = name.ends_with(".rows")
-    if !group && skip && !table && args.len() == 1 {
-        if vm.report_cases { vm.vitest_queue(label, Value {}, [], false, true, line)? }
-        else { vm.skipped += 1 }
+    if name.ends_with(".invalidRows") {
+        let callback = Value { kind: Kind.Builtin, text: "jest.invalidTable", index: target.index }
+        vm.vitest_queue(p, label, Case { name: "", callback, jest: true, only: name.contains(".only") }, false, skip, line)?
         return Value {}
     }
-    let timed = args.len() == 3 && !group
-    let options = timed && args[1].kind == Kind.Object
+    let table = name.ends_with(".rows") || name.ends_with(".forRows")
+    let jest = name.starts_with("jest.test")
+    let failure = if name.contains(".failing") { ExpectedFailure.Failing }
+        else if name.contains(".fails") { ExpectedFailure.Fails }
+        else { ExpectedFailure.None }
+    let only = name.contains(".only")
+    if only && !vm.allow_only { fail Issue { line, message: "$label: .only is forbidden by test.allowOnly" } }
+    if !group && skip && !table && args.len() == 1 {
+        vm.vitest_queue(p, label, Case { name: "", callback: Value {} }, false, true, line)?
+        return Value {}
+    }
+    let options = args.len() == 3 && args[1].kind == Kind.Object
     let at = if options { 2u64 } else { 1u64 }
-    if (!timed && args.len() != 2) || args[at].kind != Kind.Function || (!table && (group || (!skip && !vm.suite.skip)) &&
+    if !(args.len() == 2 || args.len() == 3) || args[at].kind != Kind.Function || (!table && (group || (!skip && !vm.suite.skip)) &&
         vm.source_node(p, args[at]).children.len() > (if group { 1u64 } else { 2u64 })) {
         fail Issue { line, message: "$name needs a name and a callback" }
     }
-    let callback = args[at].clone()
-    if timed {
-        let timeout = if options {
-            let props = vm.heap[args[1].index].properties
-            if props.len() != 1 || props[0].name != "timeout" || props[0].accessor {
-                fail Issue { line, message: "Expected Vitest options with only a timeout" }
-            }
-            props[0].value.clone()
-        } else { args[2].clone() }
-        callback = vm.timed_callback(args[at], timeout, "test", line)?
+    let policy = vm.suite.policy
+    if options {
+        if jest { fail Issue { line, message: "Expected a Jest timeout after the callback" } }
+        policy = vm.test_policy(args[1], line)?
+    } else if args.len() == 3 {
+        policy.timeout = .Some(attempt_number(args[2], "timeout", 2147483647, line)?)
     }
+    if !group && policy.timeout.is_none() {
+        if jest { policy.timeout = vm.jest_timeout }
+        else if vm.vitest || vm.rstest { policy.timeout = vm.test_timeout }
+    }
+    let callback = args[at].clone()
+    if !group && policy.timeout is .Some(ms) {
+        callback = vm.timed_callback(args[at], number(ms.to_f64()), "test", line)?
+    }
+    let fixtures = if name.starts_with("test.extended") { target.clone() } else { Value {} }
+    let item = Case { name: "", callback, policy, only, jest, fixtures, expected_failure: failure,
+        with_context: !group && name.ends_with(".forRows") }
     if !table {
-        vm.vitest_queue(label, callback, [], group, skip, line)?
+        vm.vitest_queue(p, label, move item, group, skip, line)?
         return Value {}
     }
     let count = vm.heap[target.index].items.len()
@@ -387,10 +505,14 @@ fn Machine.vitest_register(mut vm: Machine, p: Program, target: Value, args: Vec
             vm.charge(72 * vm.heap[value.index].items.len(), line)?
             for cell in vm.heap[value.index].items { row.push(cell.element()) }
         } else { row.push(value.clone()) }
-        let title = vm.vitest_title(p, label, row, i, line)?
+        let named = vm.rstest && args[0].kind == Kind.Function
+        let formatted = if named { "" } else { vm.vitest_title(p, label, row, i, line, jest || p.jest_globals)? }
         // Mixed tables pass the original element as a single argument.
-        if !spread { row = [value] }
-        vm.vitest_queue(title, callback, move row, group, skip, line)?
+        if !spread || name.ends_with(".forRows") { row = [value] }
+        let current = item.clone()
+        current.args = move row
+        if named { vm.vitest_queue(p, label, move current, group, skip, line)? }
+        else { vm.vitest_queue(p, formatted, move current, group, skip, line)? }
     }
     Value {}
 }
@@ -404,10 +526,22 @@ priv fn Machine.vitest_name(mut vm: Machine, p: Program, value: Value, line: u64
     if name.truth() { vm.string_value(p, name, line)?.text } else { "<anonymous>" }
 }
 
-priv fn Machine.vitest_queue(mut vm: Machine, title: str, callback: Value, move row: Vec<Value>, group: bool, skip: bool, line: u64) fails { Issue } {
-    vm.charge(vm.suite.name.len() + title.len() + 152, line)?
-    let item = Case { name: "${vm.suite.name}$title", callback: callback.clone(), args: row }
-    vm.suite.pending.push(VitestEntry { item, group, skip, line })
+priv fn Machine.vitest_queue(mut vm: Machine, p: Program, title: str, move item: Case, group: bool, skip: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.charge(vm.suite.name.len() + title.len() + 192, line)?
+    item.name = "${vm.suite.name}$title"
+    if vm.vitest || vm.rstest {
+        vm.suite.pending.push(VitestEntry { item, group, skip, line })
+    } else if group {
+        // Jest evaluates suite factories during collection, not afterwards.
+        vm.describe(p, item.name, item.callback, skip, line, item.args, 0, Value {}, SuiteOptions { only: item.only, policy: item.policy })?
+    } else if skip {
+        vm.skipped += 1
+        if vm.report_cases {
+            let titles = vm.report_titles.clone()
+            titles.push(title.clone())
+            vm.case_results.push(CaseResult { titles: move titles, status: "skipped" })
+        }
+    } else { vm.register_case(title, move item) }
 }
 
 // Vitest passes one argument per percent sign left after %# and %$ to its
@@ -426,7 +560,7 @@ priv fn vitest_title_args(template: str) -> u64 {
 
 // Title interpolation is independent of the callback's parameters. Index
 // tokens and named attributes do not advance the printf argument cursor.
-priv fn Machine.vitest_title(mut vm: Machine, p: Program, template: str, row: Vec<Value>, index: u64, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.vitest_title(mut vm: Machine, p: Program, template: str, row: Vec<Value>, index: u64, line: u64, jest: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.spend_steps(template.len(), line)?
     vm.charge(template.len(), line)?
     let out = ""
@@ -441,20 +575,41 @@ priv fn Machine.vitest_title(mut vm: Machine, p: Program, template: str, row: Ve
         let at = i
         i += 1
         if template.byte(at) == '$' {
-            while i < template.len() && (word_byte(template.byte(i)) || (template.byte(i) is '.' | '$')) { i += 1 }
-            let key = template[at + 1..i].clone()
+            while i < template.len() {
+                let b = template.byte(i)
+                if word_byte(b) || (b is '.' | '$') { i += 1; continue }
+                if b < 128 { break }
+                let ch = std.text.decode_char(template, i)
+                if !unicode_id_continue(ch.c) { break }
+                i += ch.len
+            }
             let object = !row.is_empty() && row[0].kind == Kind.Object
+            if jest && object {
+                // A column name can contain punctuation, including regex
+                // metacharacters. Consume a complete literal key first.
+                let rest = template[at + 1..]
+                let record = row[0].index
+                for j in 0..vm.heap[record].properties.len() {
+                    let width = vm.heap[record].properties[j].name.len()
+                    vm.spend_steps(1 + width, line)?
+                    if width > i - at - 1 && rest.starts_with(vm.heap[record].properties[j].name) { i = at + 1 + width }
+                }
+            }
+            let key = template[at + 1..i].clone()
             if key.is_empty() || (!object && property_index(key).is_none()) { out.push(template[at..i]); continue }
             let value = Value {}
             if object {
                 value = row[0].clone()
                 for field in key.split(".") {
-                    if value.nullish() { value = Value {}; break }
+                    if value.nullish() { if !jest { value = Value {} }; break }
                     value = vm.read_member(p, value, field, line)?
                 }
             }
             if value.kind == Kind.Undefined && property_index(key) is .Some(n) && n < row.len() { value = row[n].clone() }
-            let part = if value.kind == Kind.String {
+            // Only Vitest shortens a long string.
+            let part = if jest && value.kind == Kind.String { value.text.clone() }
+            else if jest { vm.jest_pretty(p, value, false, line)? }
+            else if value.kind == Kind.String {
                 if vm.quote_attributes.is_none() { vm.quote_attributes = .Some(vitest_quoted_attributes(p.entry_path)) }
                 if vm.quote_attributes is .Some(true) {
                     vm.charge(6 * value.text.len() + 2, line)?
@@ -470,13 +625,16 @@ priv fn Machine.vitest_title(mut vm: Machine, p: Program, template: str, row: Ve
         if spec == '#' { out.push("$index") }
         else if spec == '$' { out.push("${index + 1}") }
         else if spec == '%' { out.push("%") }
-        else if pos < limit && spec is 's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'j' | 'c' {
+        else if pos < limit && ((spec is 's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'j' | 'c') || (jest && spec == 'p')) {
             let value = row[pos].clone()
             pos += 1
             let part = match spec {
+                'p' => vm.jest_pretty(p, value, false, line)?,
+                // Jest formats each value with util.format, Vitest with Loupe.
+                's' | 'd' | 'i' | 'f' | 'o' | 'O' if jest => vm.util_format_string(p, [string(template[i - 1..i + 1].clone()), value], line)?,
                 'c' => "",
                 's' | 'd' | 'i' if value.kind == Kind.BigInt => "${value.text}n",
-                's' if value.kind == Kind.Date => date_string(vm.date_now(value)),
+                's' if value.kind == Kind.Date => vm.date_string(vm.date_now(value), line)?,
                 'd' => number_text(vm.array_number(value, line)?),
                 'i' | 'f' => {
                     let parse = if spec == 'i' { "parseInt" } else { "parseFloat" }
@@ -487,6 +645,8 @@ priv fn Machine.vitest_title(mut vm: Machine, p: Program, template: str, row: Ve
                 's' if value.kind == Kind.Array => vm.join_js(p, value, [], line)?.text,
                 's' if value.typed_array() && !value.is_buffer() => vm.typed_method(p, value, "join", [], line)?.text,
                 's' if value.kind == Kind.String => value.text.clone(),
+                's' if vitest_typeof(value) == "function" => vm.function_text(p, value, line)?.text,
+                's' if value.kind == Kind.Number => vm.render(value),
                 _ => vm.vitest_inspect(value, 0, line)?,
             }
             vm.charge(part.len(), line)?
@@ -494,8 +654,10 @@ priv fn Machine.vitest_title(mut vm: Machine, p: Program, template: str, row: Ve
         } else { out.push("%"); continue }
         i += 1
     }
-    while pos < limit {
-        let part = if row[pos].kind == Kind.String { row[pos].text.clone() } else { vm.vitest_inspect(row[pos], 0, line)? }
+    while pos < limit && !jest {
+        let part = if row[pos].primitive() { row[pos].display() }
+            else if vitest_typeof(row[pos]) == "function" { vm.function_text(p, row[pos], line)?.text }
+            else { vm.vitest_inspect(row[pos], 0, line)? }
         vm.charge(part.len() + 1, line)?
         out.push(" $part")
         pos += 1
@@ -523,6 +685,7 @@ priv fn Machine.vitest_inspect(mut vm: Machine, value: Value, depth: u64, line: 
         let escaped = value.text.replace("\\", "\\\\").replace("'", "\\'")
         return "'$escaped'"
     }
+    if value.kind == Kind.Number && value.number == 0.0 { return if vm.render(value) == "-0" { "-0" } else { "+0" } }
     if !(value.kind is .Array | .Object) { return vm.render(value) }
     let array = value.kind == Kind.Array
     if depth == 10 { return if array { "[Array]" } else { "[Object]" } }
@@ -677,6 +840,7 @@ fn Machine.vitest_instance(mut vm: Machine, p: Program, actual: Value, expected:
 }
 
 fn vitest_assert_member(key: str, line: u64) -> Value fails { Issue } {
+    if extra_chai_assert(key) { return builtin("assert.$key") }
     if key is "ok" | "isOk" | "isNotOk" | "fail" | "equal" | "notEqual" | "strictEqual" | "notStrictEqual" |
         "deepEqual" | "notDeepEqual" | "isTrue" | "isFalse" | "isNull" | "isNotNull" | "isUndefined" |
         "isDefined" | "exists" | "notExists" | "instanceOf" | "notInstanceOf" | "match" | "notMatch" {
@@ -688,6 +852,9 @@ fn vitest_assert_member(key: str, line: u64) -> Value fails { Issue } {
 // Chai assert.equal uses ==, strictEqual uses ===, and neither contributes
 // to an expect.assertions plan. Argument errors must survive negation.
 fn Machine.vitest_assert(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name.starts_with("assert.") && extra_chai_assert(name[7..name.len()]) {
+        return vm.chai_assert(p, name[7..name.len()], args, line)?
+    }
     let count = match name {
         "assert.fail" => 0u64,
         "assert.equal" | "assert.notEqual" | "assert.strictEqual" | "assert.notStrictEqual" |
@@ -770,6 +937,10 @@ priv fn Machine.vitest_error_matches(mut vm: Machine, p: Program, actual: Value,
     }
     if expected.kind == Kind.Object {
         if expected.text == "jest.objectContaining" { return vm.jest_subset(actual, expected, line)? }
+        if expected.text.starts_with("jest.") {
+            let stack: Vec<(u64, u64)> = []
+            return jest_asymmetric(vm.heap, vm.locals, actual, expected, mut vm.steps, mut stack)?
+        }
         if vm.lookup_property(expected.index, "message", line)? is .Some(_) {
             let .Some(exp_msg) = vm.vitest_error_message(p, expected, line)? else { return false }
             let .Some(act_msg) = vm.vitest_error_message(p, actual, line)? else { return false }
@@ -801,6 +972,12 @@ fn Machine.vitest_rejects_throw(mut vm: Machine, p: Program, target: Value, actu
 }
 
 fn Machine.vitest_sync_throw(mut vm: Machine, p: Program, actual: Value, args: Vec<Value>, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let thrown = ""
+    vm.check_throw(p, actual, args, line, mut thrown)?
+}
+
+// Also gives the text of what the function threw, for the failure message.
+fn Machine.check_throw(mut vm: Machine, p: Program, actual: Value, args: Vec<Value>, line: u64, mut thrown: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let valid_arg = args.is_empty() || args[0].kind is .String | .Pattern | .Error | .Function | .Class | .Undefined | .Object || args[0].error_base()
     if !actual.callable() || args.len() > 1 || !valid_arg {
         fail Issue { line, message: "toThrow expects a function and an optional message substring" }
@@ -810,8 +987,10 @@ fn Machine.vitest_sync_throw(mut vm: Machine, p: Program, actual: Value, args: V
         false
     } catch {
         Issue { thrown: true, message, value, .. } => {
+            let error = value ?? string(message)
+            thrown = vm.render(error)
             if args.is_empty() || args[0].kind == Kind.Undefined { true }
-            else { vm.vitest_error_matches(p, value ?? string(message), args[0], line)? }
+            else { vm.vitest_error_matches(p, error, args[0], line)? }
         },
         _ => ?,
     }
@@ -878,6 +1057,10 @@ priv fn Machine.wait_for_attempt(mut vm: Machine, p: Program, state_idx: u64, li
     let outcome = try { vm.call(p, cb, [], line)? }
     if outcome is .Err(e) {
         if !e.thrown { fail e.clone() }
+        if vm.heap[state_idx].items[11].truth() {
+            vm.bun_settle(p, out.index, e.value.clone() ?? string(e.message), true, line)?
+            return
+        }
         vm.heap[state_idx].items[2] = e.value.clone() ?? string(e.message)
         vm.heap[state_idx].items[3] = boolean(true)
         vm.wait_for_retry(p, state_idx, line)?
@@ -891,6 +1074,10 @@ priv fn Machine.wait_for_attempt(mut vm: Machine, p: Program, state_idx: u64, li
         let _ = vm.bun_then(p, adopted, "Promise.prototype.then", [on_resolve, on_reject], line)?
         return
     }
+    if vm.heap[state_idx].items[11].truth() && !result.truth() {
+        vm.wait_for_retry(p, state_idx, line)?
+        return
+    }
     vm.bun_settle(p, out.index, result, false, line)?
 }
 
@@ -902,7 +1089,7 @@ priv fn Machine.wait_for_fail(mut vm: Machine, p: Program, out: Value, message: 
 
 fn Machine.wait_for_step(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let .Some(state_idx) = parse_u64_suffix(name) else { fail Issue { line, message: "Invalid vi.waitFor callback '$name'" } }
-    if state_idx >= vm.heap.len() || vm.heap[state_idx].items.len() != 11 || vm.heap[state_idx].items[10].text != "vi.waitFor.state" {
+    if state_idx >= vm.heap.len() || vm.heap[state_idx].items.len() != 12 || vm.heap[state_idx].items[10].text != "vi.waitFor.state" {
         fail Issue { line, message: "Inactive vi.waitFor state" }
     }
     let call_line = vm.heap[state_idx].items[9].number.to_u64()
@@ -914,10 +1101,18 @@ fn Machine.wait_for_step(mut vm: Machine, p: Program, name: str, args: Vec<Value
     if vm.heap[out.index].items[0].kind != Kind.Pending { return Value {} }
     let payload = if args.is_empty() { Value {} } else { args[0].clone() }
     if name.starts_with("vi.waitFor.resolve:") {
+        if vm.heap[state_idx].items[11].truth() && !payload.truth() {
+            vm.wait_for_retry(p, state_idx, call_line)?
+            return Value {}
+        }
         vm.bun_settle(p, out.index, payload, false, call_line)?
         return Value {}
     }
     if name.starts_with("vi.waitFor.reject:") {
+        if vm.heap[state_idx].items[11].truth() {
+            vm.bun_settle(p, out.index, payload, true, call_line)?
+            return Value {}
+        }
         vm.heap[state_idx].items[2] = payload
         vm.heap[state_idx].items[3] = boolean(true)
         vm.wait_for_retry(p, state_idx, call_line)?
@@ -926,7 +1121,7 @@ fn Machine.wait_for_step(mut vm: Machine, p: Program, name: str, args: Vec<Value
     fail Issue { line, message: "Unknown vi.waitFor callback '$name'" }
 }
 
-priv fn Machine.vi_wait_for(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.vi_wait_for(mut vm: Machine, p: Program, args: Vec<Value>, line: u64, until: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.start_host_jobs()
     let out = vm.bun_pending(line)?
     if args.is_empty() || !args[0].callable() {
@@ -984,6 +1179,7 @@ priv fn Machine.vi_wait_for(mut vm: Machine, p: Program, args: Vec<Value>, line:
             boolean(use_fake),
             number(line.to_f64()),
             string("vi.waitFor.state"),
+            boolean(until),
         ],
     }, line)?
     vm.wait_for_attempt(p, state.index, line)?
@@ -1067,4 +1263,83 @@ test "virtual_timer_call forwards real timers when only Date is faked" {
         let _ = vm.virtual_timer_call(p, "timer.clearTimeout", [id], 1)?
         assert vm.bun.events.timers.is_empty()
     }
+}
+
+// jest-each uses pretty-format with a maximum depth of one for %p and
+// non-string named columns. Nested containers are shown by type.
+priv fn Machine.jest_pretty(mut vm: Machine, p: Program, value: Value, nested: bool, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.tick(line)?
+    if value.kind == Kind.String { vm.charge(6 * value.text.len() + 2, line)?; return std.json.encode(value.text) }
+    if value.kind == Kind.Function {
+        let name = vm.vitest_name(p, value, line)?
+        return if name == "<anonymous>" { "[Function anonymous]" } else { "[Function $name]" }
+    }
+    if !(value.kind is .Object | .Array) { return vm.render(value) }
+    let array = value.kind == Kind.Array
+    if nested { return if array { "[Array]" } else { "[Object]" } }
+    let parts: Vec<str> = []
+    let n = if array { vm.heap[value.index].items.len() } else { vm.heap[value.index].properties.len() }
+    vm.spend_steps(n, line)?
+    for i in 0..n {
+        let key = ""
+        let item = if array { vm.heap[value.index].items[i].element() } else {
+            let field = vm.heap[value.index].properties[i].clone()
+            if !field.enumerable || symbol_key(field.name) { continue }
+            if field.accessor { fail Issue { line, message: "Unsupported getter in Jest table title" } }
+            key = "${std.json.encode(field.name)}: "
+            field.value.clone()
+        }
+        let text = vm.jest_pretty(p, item, true, line)?
+        vm.charge(key.len() + text.len() + 24, line)?
+        parts.push("$key$text")
+    }
+    let body = std.text.join(parts, ", ")
+    if array { "[$body]" } else { "{$body}" }
+}
+
+// Move the scheduler to the next due time. Reading and removing a timer
+// remains the responsibility of virtual_control, including interval renewal.
+priv fn Machine.clock_step(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.clock.active || vm.clock.system_only { fail Issue { line, message: "$name requires fake timers" } }
+    if vm.clock.events.dispatching { fail Issue { line, message: "Nested timer advancement is unsupported" } }
+    if name == "vi.setTimerTickMode" {
+        if args.len() != 1 { fail Issue { line, message: "Expected a tick mode" } }
+        let mode = if args[0].kind == Kind.Object { vm.read_member(p, args[0], "mode", line)? } else { args[0].clone() }
+        if mode.kind != Kind.String || mode.text != "manual" { fail Issue { line, message: "Unsupported fake timer mode" } }
+        vm.clock.should_advance = false
+        return builtin("vi")
+    }
+    if name == "vi.runAllTicks" {
+        if !args.is_empty() { fail Issue { line, message: "runAllTicks takes no arguments" } }
+        vm.virtual_flush_microtasks(p, line)?
+        return builtin("vi")
+    }
+    if name == "vi.jumpTimersByTime" {
+        if args.len() != 1 { fail Issue { line, message: "jumpTimersByTime requires a duration" } }
+        let ms = args[0].numeric(line)?.floor()
+        if !(ms >= 0.0 && ms <= 9007199254740991.0) { fail Issue { line, message: "Unsupported timer advance" } }
+        let end = vm.clock.elapsed + ms.to_u64()
+        for i in 0..vm.clock.events.timers.len() {
+            if vm.clock.events.timers[i].at < end { vm.clock.events.timers[i].at = end }
+        }
+        return vm.virtual_control(p, "vi.advanceTimersByTime", [number(ms)], line)?
+    }
+    if name == "vi.advanceTimersToNextFrame" {
+        if !args.is_empty() { fail Issue { line, message: "advanceTimersToNextFrame takes no arguments" } }
+        let delta = 16u64 - vm.clock.elapsed % 16
+        return vm.virtual_control(p, "vi.advanceTimersByTime", [number(delta.to_f64())], line)?
+    }
+    if args.len() > 1 { fail Issue { line, message: "$name expects an optional timer count" } }
+    let count = if args.is_empty() { 1u64 } else { attempt_number(args[0], "timer count", 10000, line)? }
+    let asynchronous = name == "vi.advanceTimersToNextTimerAsync"
+    if asynchronous { vm.virtual_flush_microtasks(p, line)? }
+    for i in 0..count {
+        if vm.clock.events.timers.is_empty() { break }
+        let due = vm.clock.events.timers[vm.clock.events.earliest()].at
+        let delta = if due > vm.clock.elapsed { due - vm.clock.elapsed } else { 0u64 }
+        let op = if asynchronous { "vi.advanceTimersByTimeAsync" } else { "vi.advanceTimersByTime" }
+        let _ = vm.virtual_control(p, op, [number(delta.to_f64())], line)?
+    }
+    if asynchronous { return vm.bun_promise(builtin("vi"), false, line)? }
+    builtin("vi")
 }

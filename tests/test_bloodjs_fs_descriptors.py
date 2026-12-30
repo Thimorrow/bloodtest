@@ -200,7 +200,7 @@ class Descriptors(unittest.TestCase):
                 }
                 assert.equal(fstatSync(current).size, 6);
                 closeSync(current);
-                assert.equal(failure(() => openSync("/tmp/bloodjs/../input")).code, "EACCES");
+                assert.equal(failure(() => openSync("../bloodjs-forbidden", "w")).code, "EACCES");
             });
         """, node=False)
 
@@ -241,13 +241,28 @@ class Descriptors(unittest.TestCase):
 
     def test_limit_and_unsupported_modes_are_fatal(self):
         (self.root / "large").write_bytes(bytes(2097153))
-        for call in ('openSync("input", "r+")', 'openSync("input", "w")'):
-            with self.subTest(call=call):
-                self.suite('test("host write denied", () => {' + call + ';});', "EACCES", node=False)
-                self.assertEqual(self.input.read_bytes(), b"abcdef")
+        outside = TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        host = Path(outside.name) / "host"
+        host.write_bytes(b"abcdef")
+        for flags in ('"r+"', '"w"', '"rs+"', "constants.O_WRONLY | constants.O_TRUNC"):
+            with self.subTest(flags=flags):
+                self.suite('test("write denied", () => {openSync(' + json.dumps(str(host)) + "," + flags + ');});', "EACCES", node=False)
+                self.assertEqual(host.read_bytes(), b"abcdef")
+        self.suite("""
+            test("project files", () => {
+                for (const [flags, left] of [["r+", "Xbcdef"], ["rs+", "Xbcdef"], [constants.O_WRONLY | constants.O_TRUNC, "X"], ["w", "X"]]) {
+                    fs.writeFileSync("mine", "abcdef");
+                    const fd = openSync("mine", flags);
+                    fs.writeSync(fd, "X");
+                    closeSync(fd);
+                    assert.equal(fs.readFileSync("mine", "utf8"), left);
+                }
+            });
+        """, node=False)
         for call, error in [
-            ('openSync("input", "rs+")', "Unsupported openSync"),
-            ('openSync("input", constants.O_WRONLY | constants.O_TRUNC)', "Unsupported openSync"),
+            ('openSync("input", constants.O_WRONLY | constants.O_NOFOLLOW)', "Unsupported openSync"),
+            ('openSync("input", "w!")', "Unsupported openSync"),
             ('openSync("large")', "2 MiB"),
             ('fstatSync(openSync("input"), {bigint:true})', "Unsupported stat"),
             ('for(let i=0;i<1025;i++) openSync("input")', "descriptor limit"),

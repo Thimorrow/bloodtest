@@ -16,8 +16,10 @@ NODE = shutil.which("node")
 
 
 def execute(*command):
-    # A result that depended on the local zone would differ from UTC here.
-    env = {**os.environ, "PATH": "", "TZ": "Asia/Kolkata"}
+    # Without TZ BloodJS uses UTC, whatever the zone of this machine. Node would ask the machine.
+    env = {**os.environ, "PATH": "", "TZ": "UTC"}
+    if command[0] != NODE:
+        del env["TZ"]
     return sp.run(command, env=env, check=False, text=True, capture_output=True, timeout=20)
 
 
@@ -159,21 +161,19 @@ class Dates(unittest.TestCase):
                     self.assertEqual(result.stdout, oracle.stdout)
         self.assertEqual(execute(JS, "-p", 'Date.parse("1970-01-01T00:00")').stdout.strip(), "0")
 
-    def test_zone_and_ambiguous_strings_fail(self):
+    def test_default_zone_and_lenient_strings(self):
         self.assertEqual(execute(JS, "-p", "new Date(2024, 0).getTime()").stdout.strip(), "1704067200000")
         self.assertEqual(execute(JS, "-p", "new Date(99, 11, 31, 23, 59, 59, 500).toISOString()").stdout.strip(), "1999-12-31T23:59:59.500Z")
-        self.rejects('new Date("2024-02-30")', "Engines disagree")
-        self.rejects('Date.parse("2023-02-29T00:00Z")', "Engines disagree")
-        for text, iso in (("1", "2001-01-01"), ("Jan 1 2024", "2024-01-01")):
+        for text, iso in (("1", "2001-01-01"), ("Jan 1 2024", "2024-01-01"),
+                          ("2024-02-30", "2024-03-01"), ("2023-02-29T00:00Z", "2023-03-01")):
             with self.subTest(text=text):
                 result = execute(JS, "-p", f"new Date({json.dumps(text)}).toISOString()")
                 self.assertEqual((result.returncode, result.stdout.strip()), (0, iso + "T00:00:00.000Z"))
-        for text in ("2024-1-1", "2024/01/01", "20240101", " 2024-01-01", "2024-01-01 ",
-                     "2024-01-01Z", "2024-01-01 10:00Z", "2024-01-01t10:00z", "2024-01-01T10Z", "2024-01-01T10:00+0530",
-                     "2024-01-01T10:00:00.Z", "2024-01-01T10:00:00.0542228069Z", "+2024-01-01", "2024-", "2024-01-01T", "2024-01-01T10:00ZZ",
-                     "Thu, 01 Jan 1970 00:00:00"):
-            with self.subTest(text=text):
-                self.rejects(f"new Date({json.dumps(text)})", "Unsupported date string")
+        texts = ("2024-1-1", "2024/01/01", "20240101", " 2024-01-01", "2024-01-01 ",
+                 "2024-01-01Z", "2024-01-01 10:00Z", "2024-01-01t10:00z", "2024-01-01T10Z", "2024-01-01T10:00+0530",
+                 "2024-01-01T10:00:00.Z", "2024-01-01T10:00:00.0542228069Z", "+2024-01-01", "2024-", "2024-01-01T", "2024-01-01T10:00ZZ",
+                 "Thu, 01 Jan 1970 00:00:00")
+        self.compare(f"for (const text of {json.dumps(texts)}) console.log(text, Date.parse(text), new Date(text).getTime());")
         self.compare('console.log(new Date(0).toLocaleDateString("en-US", {timeZone:"UTC"}))', ["1/1/1970"])
         self.compare('console.log(new Date(0).toLocaleDateString("en-US", {timeZone:"Europe/London"}))', ["1/1/1970"])
         self.rejects('new Date(0).toLocaleDateString("en-US", {timeZone:"Unknown/City"})', "RangeError")
@@ -204,20 +204,18 @@ class Dates(unittest.TestCase):
             "ok",
         ])
         self.compare("const d = new Date(0); d.x = 1; console.log(d.x, d.getTime())", ["1 0"])
-        for code in ("Date.parse(new Date(0))",
-                     "try { new Date(0).unknownDateMethod() } catch { console.log('hidden') }"):
-            with self.subTest(code=code):
-                self.rejects(code, "Unsupported")
+        self.compare("console.log(Date.parse(new Date(0)))", ["0"])
+        self.rejects("try { new Date(0).unknownDateMethod() } catch { console.log('hidden') }", "Unsupported")
         self.compare('console.log(String(new Date([])), String(new Date({})), new Date({ valueOf: () => 5 }).getTime())',
                      ["Invalid Date Invalid Date 5"])
         self.rejects("[new Date(0)].join()", "Expected primitive values")
         self.compare("console.log(Number.isInteger(Date.now()))", ["true"])
 
-    def run_tests(self, engine, files, status=0):
+    def run_tests(self, engine, files, status=0, zone="UTC"):
         for name, code in files.items():
             (self.root / name).write_text(code)
         p = sp.run([ROOT / "bloodtest", engine, "--json", self.root], cwd=self.root, check=False, text=True,
-                   capture_output=True, timeout=30, env={**os.environ, "PATH": "", "TZ": "Asia/Kolkata"})
+                   capture_output=True, timeout=30, env={**os.environ, "PATH": "", "TZ": zone})
         self.assertEqual(p.returncode, status, p)
         return json.loads(p.stdout)
 
@@ -245,12 +243,12 @@ class Dates(unittest.TestCase):
             expect(start).toBeGreaterThan(0);
             expect(new Date().getTime()).toBeGreaterThanOrEqual(start);
           });
-          test("malformed", () => expect(() => new Date("2024-01-01T10:00ZZ")).toThrow());
+          test("malformed", () => expect(new Date("2024-01-01T10:00ZZ").getTime()).toBe(0));
         """
         r = self.run_tests("--blood", {"a.test.ts": code}, 1)
         self.assertEqual((r["engine"], r["passed"], r["failed"]), ("bloodjs", 2, 2), r)
         self.assertIn("2024-01-01T00:00:00.000Z toEqual 1970-01-01T00:00:00.000Z", r["errors"][0])
-        self.assertIn("Unsupported date string", r["errors"][1])
+        self.assertIn("expected NaN toBe 0", r["errors"][1])
 
     def test_hybrid_selects_before_running(self):
         def case(body):
@@ -278,7 +276,7 @@ class Dates(unittest.TestCase):
             "intl": "expect(typeof Intl).toBe('object')",
         }
         files = {f"{name}.test.js": case(body) for name, body in {**here, **there}.items()}
-        r = self.run_tests("--hybrid", files)
+        r = self.run_tests("--hybrid", files, zone="Asia/Kolkata")
         self.assertEqual((r["passed"], r["failed"]), (len(files), 0), r)
         self.assertEqual(r["bloodjs_files"], sorted(str(self.root / f"{n}.test.js") for n in here))
         self.assertEqual(r["jsc_files"], sorted(str(self.root / f"{n}.test.js") for n in there))
@@ -292,7 +290,7 @@ class Dates(unittest.TestCase):
         self.assertEqual((r["passed"], r["failed"], r["compiled"]), (0, 1, 0), r)
         self.assertEqual(len(r["logs"]), 1, r)
         self.assertNotIn("jsc_files", r)
-        self.assertIn("Unsupported date string", r["errors"][0])
+        self.assertIn("expected false toBe true", r["errors"][0])
 
 
 if __name__ == "__main__":

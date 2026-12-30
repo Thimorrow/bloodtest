@@ -126,7 +126,7 @@ class Packages(unittest.TestCase):
                 if broken:
                     self.assertIn("math > records", r["errors"][0])
 
-    def test_read_only_file_and_posix_operations(self):
+    def test_file_and_posix_operations(self):
         folder = self.root / "files"
         file = self.write(folder / "ümlaut test.txt", "hello")
         self.write(self.entry, f"""
@@ -141,9 +141,12 @@ class Packages(unittest.TestCase):
             console.log(readFileSync(path, "utf8"), normalize("a/../b"), join("a", "/b"), dirname("/a"));
         """)
         self.parity("hello b a/b /\n")
-        self.write(self.entry, 'import {writeFileSync} from "node:fs"; writeFileSync("./files/ümlaut test.txt", "bad");')
+        self.write(self.entry, 'import {writeFileSync} from "node:fs"; writeFileSync("../forbidden.txt", "bad");')
         self.assertIn("EACCES", self.cli("bloodjs", self.entry, status=1).stderr)
-        self.assertEqual(file.read_text(), "hello")
+        self.assertFalse((self.root.parent / "forbidden.txt").exists())
+        self.write(self.entry, 'import {writeFileSync} from "node:fs"; writeFileSync("./files/ümlaut test.txt", "new");')
+        self.cli("bloodjs", self.entry)
+        self.assertEqual(file.read_text(), "new")
         self.write(self.entry, 'import {watchFile} from "node:fs";')
         self.cli("bloodjs", "--check", self.entry, status=1)
         self.write(self.entry, 'import check from "node:assert/strict"; check.throws(() => missing());')
