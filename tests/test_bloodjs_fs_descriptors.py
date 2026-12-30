@@ -241,7 +241,8 @@ class Descriptors(unittest.TestCase):
         self.suite(source.replace("new Uint8Array", "Buffer.alloc"), flags=("--large",))
 
     def test_limit_and_unsupported_modes_are_fatal(self):
-        (self.root / "large").write_bytes(bytes(2097153))
+        with open(self.root / "large", "wb") as file:
+            file.truncate((1 << 28) + 1)
         outside = TemporaryDirectory()
         self.addCleanup(outside.cleanup)
         host = Path(outside.name) / "host"
@@ -264,7 +265,7 @@ class Descriptors(unittest.TestCase):
         for call, error in [
             ('openSync("input", constants.O_WRONLY | constants.O_NOFOLLOW)', "Unsupported openSync"),
             ('openSync("input", "w!")', "Unsupported openSync"),
-            ('openSync("large")', "2 MiB"),
+            ('openSync("large")', "256 MiB"),
             ('fstatSync(openSync("input"), {bigint:true})', "Unsupported stat"),
             ('for(let i=0;i<1025;i++) openSync("input")', "descriptor limit"),
         ]:

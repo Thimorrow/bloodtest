@@ -109,7 +109,7 @@ class Scripts(ProjectCase):
 
     def test_streamed_files_and_whole_reads_stay_bounded(self):
         for code, reason in (
-            ('fs.readFileSync("large")', "2 MiB"),
+            ('fs.readFileSync("over")', "256 MiB maximum"),
             ('fs.appendFileSync("full", "x")', "File exceeds 256 MiB maximum"),
             ('fs.writeSync(fs.openSync("full", "a"), "x")', "File exceeds 256 MiB maximum"),
             ('fs.createWriteStream("full", { flags: "a" }).end("x")', "File exceeds 256 MiB maximum"),
@@ -117,7 +117,7 @@ class Scripts(ProjectCase):
         ):
             with self.subTest(code=code):
                 root = self.project({"probe.mjs": f'import fs from "node:fs"; try {{ {code}; }} catch {{ console.log("caught"); }}'})
-                for name, size in (("large", (1 << 21) + 1), ("full", 1 << 28), ("over", (1 << 28) + 1)):
+                for name, size in (("full", 1 << 28), ("over", (1 << 28) + 1)):
                     with open(root / name, "wb") as file:
                         file.truncate(size)
                 proc = self.execute(BLOODJS, root, 1)

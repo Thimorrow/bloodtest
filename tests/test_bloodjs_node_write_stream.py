@@ -347,9 +347,20 @@ class NodeWriteStream(unittest.TestCase):
             test("whole", () => expect(fs.readFileSync(dest).length).toBe(2097152));
             test("fifth", chunk);
             test("stat", () => expect(fs.statSync(dest).size).toBe(2621440));
-            test("whole read", () => { try { fs.readFileSync(dest); } catch (e) {} });
+            test("whole files over 2 MiB", () => {
+                const text = "é".repeat(1500000);
+                expect(fs.readFileSync(dest).length).toBe(2621440);
+                fs.writeFileSync(dest, text);
+                fs.copyFileSync(dest, tmpdir() + "/copy");
+                expect(fs.readFileSync(tmpdir() + "/copy", "utf8") === text).toBe(true);
+            });
+            test("one chunk over 2 MiB", () => {
+                const s = fs.createWriteStream(tmpdir() + "/chunk");
+                s.end(Buffer.alloc(3000000));
+                s.on("finish", () => expect(fs.statSync(tmpdir() + "/chunk").size).toBe(3000000));
+            });
         """)
-        self.check(path, passed=7, errors=["2 MiB maximum"])
+        self.check(path, passed=9)
 
     def test_unsupported_options_and_limits_cannot_be_caught_as_success(self):
         path = self.write("limits.test.js", """
@@ -359,11 +370,5 @@ class NodeWriteStream(unittest.TestCase):
             const path = tmpdir() + "/limits";
             test("fd", () => { try { createWriteStream(path, {fd:1}); } catch (e) {} });
             test("flags", () => { try { createWriteStream(path, {flags:"r+"}); } catch (e) {} });
-            test("limit", () => {
-                const s = createWriteStream(path);
-                s.on("error", () => {});
-                const mb = Buffer.alloc(1048576);
-                try { s.write(mb); s.write(mb); s.end("!"); } catch (e) {}
-            });
         """)
-        self.check(path, passed=0, errors=["option 'fd'", "option 'flags'", "2 MiB maximum"])
+        self.check(path, passed=0, errors=["option 'fd'", "option 'flags'"])

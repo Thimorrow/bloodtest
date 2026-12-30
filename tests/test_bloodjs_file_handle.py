@@ -210,12 +210,13 @@ class FileHandle(unittest.TestCase):
         """)
 
     def test_limits_and_unobserved_rejections(self):
-        (self.root / "large").write_bytes(bytes(2097153))
+        with open(self.root / "large", "wb") as file:
+            file.truncate((1 << 28) + 1)
         for call, error in [
             ('open("sample", "w")', "Unsupported open"),
             ('open("sample", "r+")', "Unsupported open"),
             ('open("sample", 1)', "Unsupported open"),
-            ('open("large")', "2 MiB"),
+            ('open("large")', "256 MiB"),
             ('(await open("sample")).readFile("hex")', "Unsupported readFile"),
         ]:
             with self.subTest(call=call):

@@ -318,13 +318,14 @@ class Filesystem(unittest.TestCase):
                 self.assertIn("ENOENT", errors[0])
 
     def test_unsupported_options_and_limits_cannot_be_caught(self):
-        (self.root / "bloodjs/large").write_bytes(bytes(2097153))
+        with open(self.root / "bloodjs/large", "wb") as file:
+            file.truncate((1 << 28) + 1)
         for call, message in (
             ('readFile("fixture/input", "base64")', "Unsupported readFile"),
             ('readdir("fixture", {unknownOption:true})', "Unsupported readdir"),
             ('api.writeFile(join(tmpdir(), "x"), "text", {flag:"r+"})', "Unsupported writeFile"),
             ('fs.createReadStream(join(tmpdir(), "x"))', "Uncaught ReadStream exception: Error: ENOENT"),
-            ('readFile("large")', "2 MiB"),
+            ('readFile("large")', "256 MiB"),
         ):
             with self.subTest(call=call):
                 errors = self.standalone(IMPORTS + 'test("unsupported", async () => { try { await ' +
