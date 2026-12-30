@@ -104,7 +104,7 @@ class ProjectGlobals(unittest.TestCase):
                 )
             pkg = root / "package.json"
             for flags, indices in [
-                ("", range(7)), (" src", [0, 1, 6]), (" tests/", [2, 3, 4, 5]),
+                ("", range(7)), (" src", [0, 1, 6]), (" --isolate src", [0, 1, 6]), (" tests/", [2, 3, 4, 5]),
                 (" --path-ignore-patterns='tests/skip.test.ts'", [0, 1, 3, 4, 5, 6]),
                 (" --path-ignore-patterns tests/skip.test.ts", [0, 1, 3, 4, 5, 6]),
                 (" --path-ignore-patterns='**/skip.test.ts'", [0, 3, 4, 6]),

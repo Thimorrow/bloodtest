@@ -1,4 +1,4 @@
-"""Standalone UTF-8 TextDecoder controls using synthetic bytes and Node."""
+"""Standalone TextDecoder controls using synthetic bytes and Node."""
 
 import json
 import os
@@ -175,12 +175,48 @@ class TextDecoderTests(unittest.TestCase):
             return checks.map(fn=>{try{fn();return "ok"}catch(e){return [e.name,e.code]}});
         """)
 
+    def test_single_byte_encodings_match_node(self):
+        self.compare("""
+            const high=bytes(Array.from({length:256},(_,i)=>i));
+            const labels=`866 cp866 csibm866 latin2 l2 iso_8859-3:1988 iso88594 cyrillic asmo-708 iso-8859-6-e sun_eu_greek
+                visual logical iso-8859-8-e l6 iso885913 iso8859-14 l9 iso-8859-16 koi koi8-ru mac tis-620 iso-8859-11 cp1250
+                x-cp1251 latin1 ascii us-ascii ansi_x3.4-1968 iso_8859-1:1987 windows-1252 cp1253 l5 iso-8859-9 cp1255
+                cp1256 cp1257 cp1258 x-mac-ukrainian x-user-defined`.split(/\\s+/);
+            return labels.map(label=>{
+                const d=new TextDecoder(` ${label.toUpperCase()}\\n`,{ignoreBOM:true}), fatal=new TextDecoder(label,{fatal:true});
+                let bad="";
+                for(let i=0;i<256;i++){try{fatal.decode(high.subarray(i,i+1),{stream:true})}catch(e){bad+=i+e.code}}
+                return [label,d.encoding,d.decode(high),d.decode(high.subarray(120,130),{stream:true}),d.decode(),bad];
+            });
+        """)
+
+    def test_utf16_split_surrogates_and_bom(self):
+        self.compare("""
+            const samples=[[255,254,65,0],[255,254,255,254],[0,216],[0,216,0,220],[0,216,65,0],[0,216,0,216,0,220],
+                [0,220,65,0],[65,0,66],[0,216,66],[65,0,255,254,65,0],[254,255,0,65],[]];
+            const out=[];
+            for(const label of ["utf-16","ucs-2","utf-16be","unicodefffe"]) for(const opts of [{},{ignoreBOM:true},{fatal:true}]){
+                const d=new TextDecoder(label,opts);
+                out.push([d.encoding,d.fatal,d.ignoreBOM]);
+                for(const raw of samples) for(const swap of [false,true]) for(let i=0;i<=raw.length;i++){
+                    const a=bytes(swap&&raw.length%2===0?raw.map((_,k)=>raw[k^1]):raw);
+                    const row=[];
+                    for(const [part,stream] of [[a.subarray(0,i),true],[a.subarray(i),false]]){
+                        try{row.push(d.decode(part,{stream}))}catch(e){row.push(e.name+e.code+e.message);d.decode();break}
+                    }
+                    out.push(row);
+                }
+            }
+            for(const label of ["utf_16","latin","replacement",""]) try{new TextDecoder(label)}catch(e){out.push([e.name,e.code,e.message])}
+            return out;
+        """)
+
     def test_unsupported_encodings_and_limits(self):
         for tool in ("bloodjs", "bloodrun"):
-            for label in ("utf-16le", "windows-1252"):
+            for label in ("GBK", "sjis"):
                 self.entry.write_text(f'new TextDecoder("{label}")')
                 with self.subTest(tool=tool, label=label):
-                    self.assertIn("TextDecoder supports only UTF-8", self.cli(tool, status=1).stderr)
+                    self.assertIn("does not support the multi-byte encoding", self.cli(tool, status=1).stderr)
             for code, reason in (
                 ("new TextDecoder().decode(new Uint8Array(2000001))", "execution limit"),
                 ("const d=new TextDecoder();const a=new Uint8Array(10000);"

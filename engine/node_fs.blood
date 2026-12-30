@@ -9,7 +9,7 @@ fn fs_metadata(name: str) -> bool {
 fn Machine.fs_promise_exports(mut vm: Machine, line: u64) -> Value fails { Issue } {
     if vm.fs_promise_namespace.kind == Kind.Namespace { return vm.fs_promise_namespace.clone() }
     let data = Record {}
-    for key in ["access", "appendFile", "chmod", "chown", "constants", "copyFile", "default", "lstat", "lutimes", "mkdir", "mkdtemp", "open",
+    for key in ["access", "appendFile", "chmod", "chown", "constants", "copyFile", "cp", "default", "glob", "lstat", "lutimes", "mkdir", "mkdtemp", "open",
         "opendir", "readFile", "readdir", "readlink", "realpath", "rename", "rm", "rmdir", "stat", "symlink", "unlink", "utimes", "writeFile"] {
         let api = node_binding("node:fs/promises", key) ?? fail Issue { line, message: "Invalid fs/promises export" }
         data.append_field(key, vm.require_builtin(api, line)?)
@@ -20,7 +20,7 @@ fn Machine.fs_promise_exports(mut vm: Machine, line: u64) -> Value fails { Issue
 }
 
 fn fs_method(name: str) -> bool {
-    (name is "opendir" | "readFile" | "readdir" | "stat" | "lstat" | "access" | "realpath") || fs_mutation(name) || fs_metadata(name)
+    (name is "cp" | "opendir" | "readFile" | "readdir" | "stat" | "lstat" | "access" | "realpath") || fs_mutation(name) || fs_metadata(name)
 }
 
 priv fn fs_mutation(name: str) -> bool {
@@ -61,6 +61,7 @@ fn Machine.fs_error(mut vm: Machine, op: str, path: str, line: u64, code: str, d
         "EACCES" => "permission denied", "ELOOP" => "too many symbolic links encountered",
         "ENOSYS" => "function not implemented",
         "EINVAL" => "invalid argument",
+        "ERR_FS_CP_EINVAL" => "cannot copy a directory to itself or to a subdirectory of itself",
         "EPERM" => "operation not permitted", "EROFS" => "read-only file system", "ENOSPC" => "no space left on device",
         "EMFILE" => "too many open files", "ENAMETOOLONG" => "name too long",
         _ => "I/O error",
@@ -202,7 +203,7 @@ fn Machine.fs_path(mut vm: Machine, input: Value, line: u64) -> str fails { Issu
         else { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a string or file URL")? }
     vm.spend_steps(path.len() + 1, line)?
     if path.contains("\0") { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "Path contains null bytes")? }
-    path
+    if !vm.cwd.is_empty() && !path.is_empty() && !path.starts_with("/") { "${vm.cwd}/$path" } else { path }
 }
 
 @derive(Copy, std.Eq)
@@ -230,6 +231,10 @@ fn Machine.fs_call(mut vm: Machine, raw_op: str, args: Vec<Value>, line: u64, mo
     if fs_metadata(op) { return vm.file_metadata(op, args, line)? }
     if op == "opendir" { return vm.fs_opendir(args, line)? }
     if op == "copyFile" { return vm.fs_copy_file(args, line)? }
+    if op == "cp" { return vm.fs_copy_tree(args, line)? }
+    // Nothing can be watched, so there is nothing to stop either.
+    if op == "unwatchFile" { return Value {} }
+    if op is "watch" | "watchFile" { fail Issue { line, message: "fs.$op is unsupported in BloodJS" } }
     let count = if op is "writeFile" | "appendFile" | "rename" { 2u64 } else { 1u64 }
     if args.len() < count || args.len() > count + 1 || (args.len() > count && (op is "exists" | "rename" | "unlink")) {
         fail Issue { line, message: "Unsupported $op arguments" }
@@ -299,6 +304,18 @@ priv fn Machine.fs_entry(mut vm: Machine, move data: Record, kind: std.sys.FileK
     value
 }
 
+// The type bits of a path that is no file, directory or link.
+fn Machine.special_file(vm: Machine, entry: Value, method: str, line: u64) -> bool fails { Issue } {
+    let mode = if entry.text == "stats" && vm.heap[entry.index].property("mode") is .Some(at) { vm.heap[entry.index].properties[at].value.number.to_u64() & 0o170000 } else { 0 }
+    match mode {
+        0o010000 => method == "dirent.isFIFO",
+        0o140000 => method == "dirent.isSocket",
+        0o060000 => method == "dirent.isBlockDevice",
+        0o020000 => method == "dirent.isCharacterDevice",
+        _ => fail Issue { line, message: "Unsupported file type in ${method["dirent.".len()..]}" },
+    }
+}
+
 fn Machine.fs_stat(mut vm: Machine, kind: std.sys.FileKind, size: u64, mode: u64, ns: i64, line: u64) -> Value fails { Issue } {
     let data = Record {}
     data.append_field("size", number(size.to_f64()))
@@ -309,25 +326,35 @@ fn Machine.fs_stat(mut vm: Machine, kind: std.sys.FileKind, size: u64, mode: u64
     vm.fs_entry(move data, kind, "stats", line)?
 }
 
+// new fs.Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs)
 fn Machine.fs_stats_construct(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
-    let mode = if args.len() > 1 && args[1].kind == Kind.Number { args[1].number } else { 0.0 }
-    let size = if args.len() > 3 && args[3].kind == Kind.Number { args[3].number } else { 0.0 }
+    vm.charge(960, line)?
     let data = Record {}
-    data.append_field("size", number(size))
-    data.append_field("mode", number(mode))
-    data.append_field("mtimeMs", number(0.0))
-    vm.identity += 1
-    data.append_field("mtime", Value { kind: Kind.Date, index: vm.identity, number: 0.0 })
-    let value = vm.record(Kind.Object, move data, line)?
-    value.text = "stats"
-    let fmt = mode.to_u64() & 0o170000
-    value.scope = if fmt == 0o100000 { 1 } else if fmt == 0o040000 { 2 } else if fmt == 0o120000 { 3 } else { 0 }
-    value
+    let fields: Vec<str> = ["dev", "mode", "nlink", "uid", "gid", "rdev", "blksize", "ino", "size", "blocks", "atimeMs", "mtimeMs", "ctimeMs", "birthtimeMs"]
+    for i in 0..fields.len() { data.append_field(fields[i], args.get_cloned(i) ?? Value {}) }
+    let dates: Vec<str> = ["atime", "mtime", "ctime", "birthtime"]
+    for i in 0..dates.len() {
+        let time = args.get_cloned(10 + i) ?? Value {}
+        vm.identity += 1
+        data.append_field(dates[i], Value { kind: Kind.Date, index: vm.identity, number: if time.kind == Kind.Number { (time.number + 0.5).floor() } else { std.f64.NAN } })
+    }
+    let mode = if args.len() > 1 && args[1].kind == Kind.Number { args[1].number.to_u64() } else { 0u64 }
+    vm.fs_entry(move data, match mode & 0o170000 { 0o100000 => .File, 0o040000 => .Dir, 0o120000 => .Symlink, _ => .Other }, "stats", line)?
+}
+
+// new fs.Dirent(name, type, path)
+fn Machine.fs_dirent_construct(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let data = Record {}
+    data.append_field("name", args.get_cloned(0) ?? Value {})
+    data.append_field("parentPath", args.get_cloned(2) ?? Value {})
+    let kind = args.get_cloned(1) ?? Value {}
+    if kind.kind == Kind.Number && kind.number > 3.0 { fail Issue { line, message: "Unsupported file type in new fs.Dirent" } }
+    vm.fs_entry(move data, if kind.kind != Kind.Number { .Other } else { match kind.number.to_u64() { 1 => .File, 2 => .Dir, 3 => .Symlink, _ => .Other } }, "dirent", line)?
 }
 
 test "fs_stats_construct builds stats object matching mode and size" {
     let vm = Machine {}
-    let st = vm.fs_stats_construct([number(0.0), number(33188.0), number(1.0), number(42.0)], 1)?
+    let st = vm.fs_stats_construct([number(0.0), number(33188.0), number(1.0), number(0.0), number(0.0), number(0.0), number(4096.0), number(7.0), number(42.0)], 1)?
     assert(st.text == "stats")
     assert(st.scope == 1)
     assert(vm.member(st, "size", 1)?.number == 42.0)
@@ -335,7 +362,7 @@ test "fs_stats_construct builds stats object matching mode and size" {
     let dir = vm.fs_stats_construct([number(0.0), number(16877.0)], 1)?
     assert(dir.text == "stats" && dir.scope == 2)
     let empty = vm.fs_stats_construct([], 1)?
-    assert(empty.text == "stats" && empty.scope == 0 && vm.member(empty, "size", 1)?.number == 0.0)
+    assert(empty.text == "stats" && empty.scope == 0 && vm.member(empty, "size", 1)?.kind == Kind.Undefined)
 }
 
 fn Machine.fs_dirent(mut vm: Machine, parent: str, name: str, kind: std.sys.FileKind, line: u64) -> Value fails { Issue } {
@@ -671,6 +698,50 @@ fn Machine.fs_dir_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64) 
         return vm.fs_dir_iter_request(Value { kind: Kind.Iterator, scope: dir_idx, text: "node.fs.DirIterator" }, "return", val, line)?
     }
     fail Issue { line, message: "Unsupported Dir method '$op'" }
+}
+
+// fs.cp of a file or, with recursive, of a directory tree.
+priv fn Machine.fs_copy_tree(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() < 2 { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected source and destination paths")? }
+    let options = args.get_cloned(2) ?? Value {}
+    for name in ["filter", "errorOnExist", "dereference", "preserveTimestamps", "mode"] {
+        if vm.read_option(options, name, line)?.truth() { fail Issue { line, message: "Unsupported fs.cp option '$name'" } }
+    }
+    let force = vm.read_option(options, "force", line)?
+    if force.kind != Kind.Undefined && !force.truth() { fail Issue { line, message: "Unsupported fs.cp option 'force: false'" } }
+    let recursive = vm.read_option(options, "recursive", line)?.truth()
+    let from = vm.fs_path(args[0], line)?
+    let into = vm.fs_path(args[1], line)?
+    let _ = vm.in_temp(from, line)?
+    let work: Vec<(str, str)> = [(from.clone(), into.clone())]
+    let deep = vm.record(Kind.Object, Record {}, line)?
+    vm.heap[deep.index].append_field("recursive", boolean(true))
+    let _ = vm.fs_call("mkdir", [string(node_dirname(into)), deep.clone()], line)?
+    let count = 0u64
+    while !work.is_empty() {
+        let (src, dest) = work.pop() ?? break
+        count += 1
+        if count > 16384 { fail Issue { line, message: "fs.cp entry limit exceeded" } }
+        vm.spend_steps(1 + src.len() + dest.len(), line)?
+        let kind = try { std.sys.Fs.lstat(src)?.kind } catch {
+            std.sys.IoError { kind, .. } => fail vm.fs_error("cp", src, line, fs_code(kind), dest)?,
+        }
+        if kind == .File {
+            let _ = vm.fs_copy_file([string(src), string(dest)], line)?
+            continue
+        }
+        if kind != .Dir { fail Issue { line, message: "Unsupported file type in fs.cp" } }
+        if !recursive { fail vm.fs_error("cp", src, line, "ERR_FS_EISDIR", dest)? }
+        let _ = vm.fs_call("mkdir", [string(dest), deep.clone()], line)?
+        if count == 1 && "${std.sys.Fs.resolve(dest) ?? dest}/".starts_with("${std.sys.Fs.resolve(src) ?? src}/") {
+            fail vm.fs_error("cp", src, line, "ERR_FS_CP_EINVAL", dest)?
+        }
+        let entries = try { std.sys.Fs.list(src)? } catch {
+            std.sys.IoError { kind, .. } => fail vm.fs_error("cp", src, line, fs_code(kind), dest)?,
+        }
+        for entry in entries { work.push(("$src/${entry.name}", "$dest/${entry.name}")) }
+    }
+    Value {}
 }
 
 priv fn Machine.fs_copy_file(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {

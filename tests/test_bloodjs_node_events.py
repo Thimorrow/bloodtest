@@ -312,8 +312,8 @@ class NodeEvents(unittest.TestCase):
                 bus.on("x", () => { throw new Error("failed callback"); });
                 bus.emit("x");
             });
-            test("unsupported options", () => {
-                expect(() => new EventEmitter({captureRejections: true})).toThrow();
+            test("invalid options", () => {
+                expect(() => new EventEmitter({captureRejections: 1})).toThrow("must be of type boolean");
             });
             test("no recursion bypass", () => {
                 const bus = new EventEmitter();
@@ -322,4 +322,4 @@ class NodeEvents(unittest.TestCase):
             });
             test("control", () => expect(new EventEmitter().emit("x")).toBe(false));
         """)
-        self.check(entry, passed=1, errors=("lost event", "failed callback", "Unsupported EventEmitter options", "recursion limit"))
+        self.check(entry, passed=2, errors=("lost event", "failed callback", "recursion limit"))

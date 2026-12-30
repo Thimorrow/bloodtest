@@ -147,7 +147,7 @@ class Packages(unittest.TestCase):
         self.write(self.entry, 'import {writeFileSync} from "node:fs"; writeFileSync("./files/ümlaut test.txt", "new");')
         self.cli("bloodjs", self.entry)
         self.assertEqual(file.read_text(), "new")
-        self.write(self.entry, 'import {watchFile} from "node:fs";')
+        self.write(self.entry, 'import {openAsBlob} from "node:fs";')
         self.cli("bloodjs", "--check", self.entry, status=1)
         self.write(self.entry, 'import check from "node:assert/strict"; check.throws(() => missing());')
         self.assertIn("Undefined name", self.cli("bloodrun", self.entry, status=1).stderr)

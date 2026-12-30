@@ -1,23 +1,49 @@
 namespace bloodjs
 
-// Only the unfinished scalar and its continuation constraints cross calls.
+// Only the unfinished character and its continuation constraints cross calls.
 // No view into the caller's buffer survives decode().
+// UTF-16 keeps a lead surrogate in `scalar` and an odd byte in `low`, counted
+// by the bits 2 and 1 of `remaining`.
 @derive(Copy)
-struct Utf8Decoder {
+struct ByteDecoder {
     fatal: bool = false, ignore_bom: bool = false, seen: bool = false,
     scalar: u32 = 0, remaining: u8 = 0, low: u8 = 0x80, high: u8 = 0xbf,
+    encoding: u64 = 0,
 }
+
+const UTF_16LE: u64 = 1
+const UTF_16BE: u64 = 2
 
 priv fn label_space(b: u8) -> bool { b is ' ' | '\t' | '\n' | '\r' | 12u8 }
 
-priv fn decoder_label(label: str) -> bool {
+// The line of a label in ENCODING_LABELS.
+priv fn encoding_of(label: str) -> Option<u64> {
     let start = 0u64
     let end = label.len()
     while start < end && label_space(label.byte(start)) { start += 1 }
     while end > start && label_space(label.byte(end - 1)) { end -= 1 }
-    if end - start > 17 { return false }
-    std.text.ascii_lower_str(label[start..end].clone()) is "utf-8" | "utf8" | "unicode-1-1-utf-8" |
-        "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8"
+    // The longest label has 19 bytes.
+    if start == end || end - start > 19 { return .None }
+    let wanted = std.text.ascii_lower_str(label[start..end].clone())
+    let line = 0u64
+    let at = 0u64
+    for i in 0..ENCODING_LABELS.len() + 1 {
+        let b = if i < ENCODING_LABELS.len() { ENCODING_LABELS.byte(i) } else { '\n' }
+        if b != ' ' && b != '\n' { continue }
+        if ENCODING_LABELS[at..i] == wanted { return .Some(line) }
+        at = i + 1
+        if b == '\n' { line += 1 }
+    }
+    .None
+}
+
+priv fn encoding_name(encoding: u64) -> str {
+    let line = 0u64
+    let at = 0u64
+    while line < encoding { if ENCODING_LABELS.byte(at) == '\n' { line += 1 }; at += 1 }
+    let end = at
+    while end < ENCODING_LABELS.len() && ENCODING_LABELS.byte(end) != ' ' && ENCODING_LABELS.byte(end) != '\n' { end += 1 }
+    ENCODING_LABELS[at..end].clone()
 }
 
 priv fn Machine.decoder_flag(mut vm: Machine, p: Program, opts: Value, key: str, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -28,21 +54,19 @@ priv fn Machine.decoder_flag(mut vm: Machine, p: Program, opts: Value, key: str,
 }
 
 fn Machine.new_text_decoder(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let decoder = ByteDecoder {}
     if !args.is_empty() && args[0].kind != Kind.Undefined {
         if args[0].kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
-        let supported = if args[0].kind == Kind.String {
-            vm.spend_steps(args[0].text.len(), line)?
-            decoder_label(args[0].text)
-        } else {
-            let label = vm.string_value(p, args[0], line)?
-            vm.spend_steps(label.text.len(), line)?
-            decoder_label(label.text)
+        let label = if args[0].kind == Kind.String { args[0].clone() } else { vm.string_value(p, args[0], line)? }
+        vm.spend_steps(label.text.len(), line)?
+        let .Some(encoding) = encoding_of(label.text) else {
+            fail vm.node_error(line, "ERR_ENCODING_NOT_SUPPORTED", "The \"${label.text}\" encoding is not supported", "RangeError")?
         }
-        if !supported {
-            fail vm.node_error(line, "ERR_ENCODING_NOT_SUPPORTED", "TextDecoder supports only UTF-8", "RangeError")?
+        if encoding >= FIRST_MULTI_BYTE {
+            fail vm.node_error(line, "ERR_ENCODING_NOT_SUPPORTED", "TextDecoder in BloodJS does not support the multi-byte encoding \"${encoding_name(encoding)}\"", "RangeError")?
         }
+        decoder.encoding = encoding
     }
-    let decoder = Utf8Decoder {}
     if args.len() > 1 {
         decoder.fatal = vm.decoder_flag(p, args[1], "fatal", line)?
         decoder.ignore_bom = vm.decoder_flag(p, args[1], "ignoreBOM", line)?
@@ -60,7 +84,7 @@ fn decoder_attribute(key: str) -> bool { key is "encoding" | "fatal" | "ignoreBO
 
 fn Machine.decoder_member(vm: Machine, base: Value, key: str) -> Value {
     match key {
-        "encoding" => string("utf-8"),
+        "encoding" => string(encoding_name(vm.decoders[base.scope].encoding)),
         "fatal" => boolean(vm.decoders[base.scope].fatal),
         "ignoreBOM" => boolean(vm.decoders[base.scope].ignore_bom),
         "decode" => builtin("TextDecoder.decode"),
@@ -69,12 +93,12 @@ fn Machine.decoder_member(vm: Machine, base: Value, key: str) -> Value {
     }
 }
 
-priv fn Utf8Decoder.emit(mut d: Utf8Decoder, mut out: str, scalar: u32) {
+priv fn ByteDecoder.emit(mut d: ByteDecoder, mut out: str, scalar: u32) {
     if d.seen || d.ignore_bom || scalar != 0xfeff { out.push_scalar(scalar) }
     d.seen = true
 }
 
-priv fn Utf8Decoder.consume(mut d: Utf8Decoder, input: [u8], mut out: str) -> bool {
+priv fn ByteDecoder.consume(mut d: ByteDecoder, input: [u8], mut out: str) -> bool {
     let i = 0u64
     while i < input.len() {
         let b = input[i]
@@ -120,8 +144,66 @@ priv fn Utf8Decoder.consume(mut d: Utf8Decoder, input: [u8], mut out: str) -> bo
     true
 }
 
-priv fn Utf8Decoder.decode(mut d: Utf8Decoder, input: [u8], stream: bool) -> Option<str> {
+// One unit of UTF-16. A surrogate without its partner becomes one error.
+priv fn ByteDecoder.unit(mut d: ByteDecoder, unit: u32, mut out: str) -> bool {
+    if d.remaining & 2 != 0 {
+        d.remaining = 0
+        if unit >= 0xdc00 && unit <= 0xdfff {
+            d.emit(mut out, 0x10000 + ((d.scalar - 0xd800) << 10) + unit - 0xdc00)
+            return true
+        }
+        if d.fatal { return false }
+        d.emit(mut out, 0xfffd)
+    }
+    if unit >= 0xd800 && unit <= 0xdbff {
+        d.scalar = unit
+        d.remaining = 2
+    } else if unit >= 0xdc00 && unit <= 0xdfff {
+        if d.fatal { return false }
+        d.emit(mut out, 0xfffd)
+    } else { d.emit(mut out, unit) }
+    true
+}
+
+priv fn ByteDecoder.consume_utf16(mut d: ByteDecoder, input: [u8], mut out: str) -> bool {
+    for b in input {
+        if d.remaining & 1 == 0 {
+            d.low = b
+            d.remaining |= 1
+            continue
+        }
+        d.remaining &= 2
+        let first = d.low.to_u32()
+        let unit = if d.encoding == UTF_16LE { b.to_u32() << 8 | first } else { first << 8 | b.to_u32() }
+        if !d.unit(unit, mut out) { return false }
+    }
+    true
+}
+
+// These encodings keep no state between bytes and have no byte order mark.
+priv fn ByteDecoder.single_bytes(d: ByteDecoder, input: [u8]) -> Option<str> {
+    let out = std.text.with_capacity(input.len())
+    for b in input {
+        let unit = if b < 0x80 { b.to_u32() }
+            else if d.encoding < FIRST_SINGLE_BYTE { 0xf700 + b.to_u32() }
+            else { SINGLE_BYTES[(d.encoding - FIRST_SINGLE_BYTE) * 128 + b.to_u64() - 128].to_u32() }
+        if unit == 0xfffd && d.fatal { return .None }
+        out.push_scalar(unit)
+    }
+    .Some(out)
+}
+
+priv fn ByteDecoder.decode(mut d: ByteDecoder, input: [u8], stream: bool) -> Option<str> {
+    if d.encoding > UTF_16BE { return d.single_bytes(input) }
     let out = std.text.with_capacity(input.len() + 3)
+    if d.encoding != 0 {
+        if !d.consume_utf16(input, mut out) { return .None }
+        if !stream && d.remaining != 0 {
+            if d.fatal { return .None }
+            d.emit(mut out, 0xfffd)
+        }
+        return .Some(out)
+    }
     let at = 0u64
     // Node 24 checks the BOM separately on the remainder of a call that
     // finishes an initial split character. Consume only enough bytes to
@@ -169,10 +251,10 @@ fn Machine.text_decode(mut vm: Machine, p: Program, base: Value, args: Vec<Value
     if stream && result.is_some() { vm.decoders[base.scope] = d }
     else {
         let seen = stream && vm.decoders[base.scope].seen
-        vm.decoders[base.scope] = Utf8Decoder { fatal: d.fatal, ignore_bom: d.ignore_bom, seen }
+        vm.decoders[base.scope] = ByteDecoder { fatal: d.fatal, ignore_bom: d.ignore_bom, seen, encoding: d.encoding }
     }
     let .Some(text) = result else {
-        fail vm.node_error(line, "ERR_ENCODING_INVALID_ENCODED_DATA", "The encoded data was not valid for encoding utf-8")?
+        fail vm.node_error(line, "ERR_ENCODING_INVALID_ENCODED_DATA", "The encoded data was not valid for encoding ${encoding_name(d.encoding)}")?
     }
     Value { kind: Kind.String, text }
 }

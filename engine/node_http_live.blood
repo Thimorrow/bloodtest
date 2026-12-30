@@ -7,7 +7,7 @@ fn net_library_source() -> str {
     r#"const { Duplex } = Stream;
 const { now, timer, clear, tick } = io;
 const { IncomingMessage, OutgoingMessage, ServerResponse, ClientRequest } = http;
-const { Request, Response, Headers, ReadableStream, URL } = web;
+const { Request, Response, Headers, ReadableStream, URL, AbortController } = web;
 const OFFLINE = "Network sockets are offline in BloodJS";
 const LISTEN = "Listening sockets are unsupported in BloodJS";
 // What one connection may hold back for a peer that does not read.
@@ -539,7 +539,9 @@ function headText(message, state, length) {
   if (message.sendDate && !dated) add("Date", io.date());
   if (message.statusCode === 204 || message.statusCode === 304) chunked = false;
   if (!connection) {
-    if (message.shouldKeepAlive && !state.last && (sized || message.useChunkedEncodingByDefault || state.client)) {
+    if (state.bare && !state.last) {
+      // Bun keeps the connection open without saying so.
+    } else if (message.shouldKeepAlive && !state.last && (sized || message.useChunkedEncodingByDefault || state.client)) {
       add("Connection", "keep-alive");
       if (state.keepAlive) add("Keep-Alive", `timeout=${Math.floor(state.keepAlive / 1000)}`);
     } else {
@@ -562,11 +564,14 @@ function headText(message, state, length) {
 function sendHead(message, state, length) {
   if (state.sent) return [];
   state.sent = true;
-  if (message.headersSent) length = undefined;
-  else if (message instanceof ServerResponse) message.writeHead(message.statusCode);
-  else io.set(message, "headersSent", true);
-  return [headText(message, state, length)];
+  if (!message.headersSent) {
+    state.length = length;
+    if (message instanceof ServerResponse) message.writeHead(message.statusCode);
+    else io.set(message, "headersSent", true);
+  }
+  return [headOf(message, state)];
 }
+const headOf = (message, state) => state.head ??= headText(message, state, state.length);
 function bytesOf(chunk, encoding) {
   if (typeof chunk === "string") return Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8");
   if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
@@ -575,7 +580,7 @@ function bytesOf(chunk, encoding) {
 }
 const frame = (message, part) => message.chunkedEncoding
   ? [Buffer.from(`${part.length.toString(16)}\r\n`), part, Buffer.from("\r\n")] : [part];
-const flush = (state, parts) => state.socket.write(parts.length === 1 ? parts[0] : Buffer.concat(parts));
+const flush = (state, parts, done) => state.socket.write(parts.length === 1 ? parts[0] : Buffer.concat(parts), done);
 define(OutgoingMessage.prototype, {
   write(chunk, encoding, callback) {
     const state = sending(this);
@@ -615,14 +620,17 @@ define(OutgoingMessage.prototype, {
     const parts = sendHead(this, state, part.length);
     if (this._hasBody && part.length) parts.push(...frame(this, part));
     if (this._hasBody && this.chunkedEncoding) parts.push(Buffer.from(`0\r\n${state.extra}\r\n`, "latin1"));
-    if (parts.length) flush(state, parts);
-    tick(() => {
+    const finish = () => {
       if (this.destroyed) return;
       io.set(this, "writableFinished", true);
       this.emit("prefinish");
       this.emit("finish");
       state.finished?.();
-    });
+    };
+    // A stream that a test assigned as the socket can take its time.
+    const waits = parts.length && state.assigned;
+    if (parts.length) flush(state, parts, waits ? finish : undefined);
+    if (!waits) tick(finish);
     return this;
   },
   flushHeaders() {
@@ -655,7 +663,24 @@ define(OutgoingMessage.prototype, {
   },
   pipe() { this.emit("error", coded(Error, "ERR_STREAM_CANNOT_PIPE", "Cannot pipe, not readable")); },
 });
+Object.defineProperty(OutgoingMessage.prototype, "_header", { configurable: true, get() {
+  const state = outgoing.get(this);
+  return state && this.headersSent ? headOf(this, state).toString("latin1") : null;
+} });
+function assignSocket(response, socket) {
+  if (socket._httpMessage) throw coded(Error, "ERR_HTTP_SOCKET_ASSIGNED", "ServerResponse has an already assigned socket");
+  socket._httpMessage = response;
+  socket.on("close", () => { if (socket._httpMessage) closed(socket._httpMessage); });
+  response.socket = socket;
+  start(response, socket, () => `HTTP/1.1 ${response.statusCode} ${response.statusMessage}`);
+  outgoing.get(response).assigned = true;
+  response.emit("socket", socket);
+}
 define(ServerResponse.prototype, {
+  detachSocket(socket) {
+    socket._httpMessage = null;
+    this.socket = null;
+  },
   writeContinue(callback) {
     sending(this).socket.write("HTTP/1.1 100 Continue\r\n\r\n");
     if (callback) tick(callback);
@@ -1031,11 +1056,136 @@ function bodyStream(message, signal) {
   });
 }
 
+// Bun.serve on the same loopback servers.
+const badServe = (message) => coded(TypeError, "ERR_INVALID_ARG_TYPE", message);
+const verbs = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"]);
+function compileRoute([path, target]) {
+  const usable = (value) => typeof value === "function" || value instanceof Response || value === false;
+  const table = typeof target === "object" && target !== null && !(target instanceof Response);
+  if (!path.startsWith("/") || (table ? !Object.entries(target).every(([verb, value]) => verbs.has(verb) && usable(value)) : !usable(target))) {
+    io.fail(`Unsupported Bun.serve route '${path}'`);
+  }
+  const names = [], rest = path.endsWith("*");
+  const source = (rest ? path.slice(0, -1) : path).split("/").map((part) => {
+    if (part.startsWith(":")) { names.push(part.slice(1)); return "([^/]+)"; }
+    return part.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  }).join("/");
+  return { test: new RegExp(`^${source}${rest ? "" : "$"}`), names, target, table, rank: rest ? 2 : names.length ? 1 : 0, size: path.length };
+}
+function serveConfig(options) {
+  if (typeof options !== "object" || options === null) throw badServe("Bun.serve expects an object");
+  for (const key of ["websocket", "tls", "unix", "static"]) if (options[key] !== undefined) io.fail(`Unsupported Bun.serve option '${key}'`);
+  if (options.fetch !== undefined && typeof options.fetch !== "function") throw badServe("Expected fetch() to be a function");
+  if (options.fetch === undefined && options.routes === undefined) {
+    throw badServe(`Bun.serve() needs either:\n\n  - A routes object:\n     routes: {\n       "/path": {\n         GET: (req) => new Response("Hello")\n       }\n     }\n\n  - Or a fetch handler:\n     fetch: (req) => {\n       return new Response("Hello")\n     }\n\nLearn more at https://bun.com/docs/api/http`);
+  }
+  const routes = Object.entries(options.routes ?? {}).map(compileRoute).sort((a, b) => a.rank - b.rank || b.size - a.size);
+  return { fetch: options.fetch, error: options.error, routes };
+}
+function bunServe([options]) {
+  let config = serveConfig(options);
+  const http1 = http.createServer(), wanted = options.port ?? io.env.BUN_PORT ?? io.env.PORT ?? io.env.NODE_PORT ?? 3000;
+  const hostname = options.hostname ?? "localhost", addresses = new WeakMap();
+  http1.on("error", () => {});
+  serverCall(http1, "listen", [{ port: wanted, host: hostname }]);
+  const place = serverCall(http1, "address", []);
+  if (!place) throw coded(Error, "EADDRINUSE", `Failed to start server. Is port ${wanted} in use?`, { syscall: "listen", errno: 0 });
+  let pending = 0;
+  const route = (request) => {
+    const { pathname } = new URL(request.url);
+    for (const { test, names, target, table } of config.routes) {
+      const found = test.exec(pathname);
+      if (!found) continue;
+      const answer = table ? target[request.method] ?? (request.method === "HEAD" ? target.GET : undefined) : target;
+      if (answer === undefined || answer === false) break;
+      if (answer instanceof Response) return answer.clone();
+      Object.defineProperty(request, "params", { value: Object.fromEntries(names.map((name, i) => [name, decodeURIComponent(found[i + 1])])), configurable: true });
+      return answer.call(server, request, server);
+    }
+    return config.fetch ? config.fetch.call(server, request, server) : new Response(null, { status: 404 });
+  };
+  const respond = async (request) => {
+    try { return await route(request); } catch (error) {
+      if (config.error) return config.error.call(server, error);
+      // Without a handler Bun answers and still reports the error.
+      tick(() => { throw error; });
+      return new Response("Something went wrong!", { status: 500 });
+    }
+  };
+  http1.on("request", async (message, answer) => {
+    pending++;
+    outgoing.get(answer).bare = true;
+    const abort = new AbortController();
+    answer.once("close", () => { pending--; if (!answer.writableFinished) abort.abort(); });
+    // shortcut: the handler starts once the body is complete, stream it when
+    // a test answers while the upload still runs.
+    const parts = [];
+    message.on("error", () => {});
+    message.on("data", (part) => parts.push(part));
+    await new Promise((resolve) => message.on("end", resolve));
+    const { method } = message, headers = new Headers();
+    for (let i = 0; i < message.rawHeaders.length; i += 2) headers.append(message.rawHeaders[i], message.rawHeaders[i + 1]);
+    const request = new Request(new URL(message.url, `http://${message.headers.host ?? `${hostname}:${place.port}`}`), {
+      method, headers, signal: abort.signal, body: method === "GET" || method === "HEAD" ? undefined : Buffer.concat(parts),
+    });
+    addresses.set(request, message.socket);
+    const response = await respond(request);
+    if (!(response instanceof Response)) io.fail(`Expected a Response object, but received '${String(response)}'`);
+    if (answer.destroyed) return;
+    answer.statusCode = response.status;
+    if (response.statusText) answer.statusMessage = response.statusText;
+    for (const [name, value] of response.headers) answer.appendHeader(name, value);
+    const finish = (body) => {
+      if (!answer.headersSent && !answer.hasHeader("content-length")) answer.setHeader("content-length", body.length);
+      answer.end(body);
+    };
+    if (response.body === null) return finish(Buffer.alloc(0));
+    // A body that is complete at once has a length, any other is sent in chunks.
+    const reader = response.body.getReader(), ready = [];
+    for (;;) {
+      const next = reader.read();
+      const pause = new Promise((resolve) => tick(() => tick(resolve)));
+      let step = await Promise.race([next, pause]);
+      if (step === undefined) {
+        for (const part of ready.splice(0)) answer.write(part);
+        step = await next;
+      }
+      if (answer.destroyed) return void reader.cancel();
+      if (step.done) return finish(Buffer.concat(ready));
+      ready.push(bytesOf(step.value));
+    }
+  });
+  const shown = hostname.includes(":") ? `[${hostname}]` : hostname;
+  const server = {
+    port: place.port, hostname, id: options.id ?? "", development: options.development ?? io.env.NODE_ENV !== "production",
+    url: new URL(`http://${shown}:${place.port}/`), pendingWebSockets: 0,
+    get pendingRequests() { return pending; },
+    async fetch(input) { return config.fetch.call(server, input instanceof Request ? input : new Request(new URL(input, server.url)), server); },
+    reload(next) { config = serveConfig({ ...next, routes: next?.routes ?? options.routes, fetch: next?.fetch ?? config.fetch }); return server; },
+    stop(force) {
+      return new Promise((resolve) => {
+        if (!close(http1, resolve)) resolve();
+        if (force) serverCall(http1, "closeAllConnections", []);
+      });
+    },
+    requestIP(request) {
+      const socket = addresses.get(request);
+      return socket ? { address: socket.remoteAddress, family: socket.remoteFamily, port: socket.remotePort } : null;
+    },
+    timeout() {}, ref() {}, unref() {},
+    upgrade() { io.fail("Bun.serve WebSockets are unsupported in BloodJS"); },
+    publish() { io.fail("Bun.serve WebSockets are unsupported in BloodJS"); },
+  };
+  server[Symbol.dispose] = server.stop;
+  server[Symbol.asyncDispose] = server.stop;
+  return server;
+}
+
 function connect(args) {
   const [first] = args, options = typeof first === "object" && first !== null ? first : {};
   const socket = new Socket({ allowHalfOpen: options.allowHalfOpen });
   if (options.timeout) socket.setTimeout(options.timeout);
   return socket.connect(...args);
 }
-return { server: serverCall, socket: (args) => new Socket(...args), isSocket: (value) => value instanceof Socket, connect, initRequest, request, get, fetch: (args) => fetch(...args) };"#
+return { server: serverCall, socket: (args) => new Socket(...args), isSocket: (value) => value instanceof Socket, connect, initRequest, assignSocket: (args) => assignSocket(...args), request, get, fetch: (args) => fetch(...args), bunServe };"#
 }

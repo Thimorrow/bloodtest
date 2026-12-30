@@ -208,7 +208,7 @@ class Dates(unittest.TestCase):
         self.rejects("try { new Date(0).unknownDateMethod() } catch { console.log('hidden') }", "Unsupported")
         self.compare('console.log(String(new Date([])), String(new Date({})), new Date({ valueOf: () => 5 }).getTime())',
                      ["Invalid Date Invalid Date 5"])
-        self.rejects("[new Date(0)].join()", "Expected primitive values")
+        self.compare("console.log([new Date(0)].join())", ["Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)"])
         self.compare("console.log(Number.isInteger(Date.now()))", ["true"])
 
     def run_tests(self, engine, files, status=0, zone="UTC"):

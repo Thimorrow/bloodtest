@@ -70,7 +70,7 @@ class CommonJS(unittest.TestCase):
                 expect(dep.late).toBeUndefined();
                 expect(typeof module).toBe("undefined");
                 expect(typeof exports).toBe("undefined");
-                expect(typeof require).toBe("undefined");
+                expect(typeof require).toBe("function");
             });
         """)
 
@@ -388,7 +388,6 @@ class CommonJS(unittest.TestCase):
         self.write("loop.cjs", 'require("./dep.cjs");')
         self.write("esm.mjs", "export default 1;")
         for body, error in (
-            ('const path = "./esm.mjs"; require(path);', "require('./esm.mjs')"),
             ('require("node:inspector");', "require('node:inspector')"),
             ('require("another-pkg");', "require('another-pkg')"),
             ('require("./esm.mjs");', "require('./esm.mjs')"),

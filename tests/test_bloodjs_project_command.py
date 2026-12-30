@@ -138,6 +138,59 @@ class VitestConfig(ProjectCase):
             "a.test.ts": PASS,
         }, [("a.test.ts", "", "ok")], 1, ["Unsupported test.globalSetup", "Unsupported plugin some-transform-plugin"])
 
+    def typecheck(self, checker, options="", source=None):
+        """A project whose tsc is a shell script, with PATH left empty."""
+        files = {
+            "package.json": self.package,
+            "vitest.config.ts": """export default { test: { projects: [{ test: { name: "types", include: ["a.types.ts"],
+                typecheck: { enabled: true, include: ["*.types.ts"], %s } } }] } };""" % options,
+            "a.types.ts": source or """import { test, describe } from "vitest";
+test("first", () => {
+  const n: number = "x";
+});
+describe("group", () => { test("ü second", () => { let ok; }); test.todo("later"); });
+""",
+            "node_modules/.bin/tsc": "#!/bin/sh\n" + checker,
+        }
+        root = self.project(files)
+        (root / "node_modules/.bin/tsc").chmod(0o755)
+        status, report = self.run_project(root)
+        types = sorted((*item["titles"], item["status"]) for item in report["tests"] if item["titles"][0] == "a.types.ts")
+        return status, types, report
+
+    def test_a_typecheck_project_reports_each_type_test(self):
+        status, types, report = self.typecheck('case "$*" in *"--noEmit"*"--pretty false"*) exit 0;; esac; exit 3')
+        passed = [("a.types.ts", "first", "passed"), ("a.types.ts", "group", "later", "skipped"), ("a.types.ts", "group", "ü second", "passed")]
+        self.assertEqual((status, types), (0, passed), report)
+        # The runtime tests of the same file still count.
+        self.assertEqual((report["passed"], report["skipped"], report["files"]), (4, 2, 2), report)
+
+        status, types, report = self.typecheck("echo 'a.types.ts(3,9): error TS2322: Wrong type.'; echo '  More.'; exit 2")
+        self.assertEqual((status, types[0], types[2][-1]), (1, ("a.types.ts", "first", "failed"), "passed"), report)
+        self.assertIn("a.types.ts > first > 3:9: error TS2322: Wrong type.\n  More.", report["errors"][0])
+
+        status, types, report = self.typecheck("echo 'a.types.ts(5,56): error TS1: Second.'; exit 2")
+        self.assertEqual((status, types[2]), (1, ("a.types.ts", "group", "ü second", "failed")), report)
+
+    def test_a_typecheck_failure_outside_the_tests_is_never_green(self):
+        for checker, options, reason, code in (
+            ("echo 'a.types.ts(1,1): error TS1: Outside.'; exit 2", "", "Outside.", 1),
+            ("echo 'src/b.ts(1,1): error TS1: Source.'; exit 2", "", "Source.", 1),
+            ("echo 'src/b.ts(1,1): error TS1: Source.'; exit 2", "ignoreSourceErrors: true", "", 0),
+            ("echo 'error TS5083: No config.'; exit 1", "", "No config.", 1),
+            ("exit 0", "checker: 'none'", "Cannot run none", 1),
+            ("exit 0", "only: true", "Unsupported test.typecheck.only", 1),
+        ):
+            with self.subTest(checker=checker, options=options):
+                status, types, report = self.typecheck(checker, options)
+                self.assertEqual((status, len(report["errors"])), (code, code), report)
+                self.assertIn(reason, "".join(report["errors"]))
+        for call in ('test.each([1])("n", () => {})', "test(`a${1}`, () => {})", 'test.only("n", () => {})'):
+            with self.subTest(call=call):
+                status, types, report = self.typecheck("exit 0", source='import { test } from "vitest"; ' + call)
+                self.assertEqual((status, types), (1, []), report)
+                self.assertIn("Typecheck: Unsupported", "".join(report["errors"]))
+
     def test_a_config_that_cannot_run_is_an_error(self):
         for config, reason in (("export default missing;", "missing"), ("while (true) {} export default {};", "limit"), ("export default 5;", "configuration object")):
             with self.subTest(config=config):

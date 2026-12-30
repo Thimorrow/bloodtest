@@ -22,6 +22,7 @@ fn Machine.events_module(mut vm: Machine, line: u64 = 0) -> Value fails { Issue 
     vm.define_data(ctor, "getEventListeners", builtin("node.events.getEventListeners"), line)?
     vm.define_data(ctor, "getMaxListeners", builtin("node.events.getMaxListeners"), line)?
     vm.define_data(ctor, "setMaxListeners", builtin("node.events.setMaxListeners"), line)?
+    vm.define_data(ctor, "EventEmitterAsyncResource", vm.async_emitter_class(ctor, line)?, line)?
     vm.define_data(ctor, "call", builtin("node.events.call"), line, false)?
     vm.define_data(ctor, "apply", builtin("node.events.apply"), line, false)?
     vm.define_data(proto, "constructor", ctor, line, false)?
@@ -44,13 +45,16 @@ fn Machine.events_module(mut vm: Machine, line: u64 = 0) -> Value fails { Issue 
 // and user-defined properties, even for an event named "__proto__".
 fn Machine.init_emitter(mut vm: Machine, receiver: Value, args: Vec<Value>, line: u64) fails { Issue } {
     if receiver.kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")? }
-    if !args.is_empty() && !args[0].nullish() && !(args[0].kind == Kind.Object && vm.heap[args[0].index].properties.is_empty()) {
-        fail Issue { line, message: "Unsupported EventEmitter options" }
+    let capture = if !args.is_empty() && args[0].object_like() { vm.member(args[0], "captureRejections", line)? } else { Value {} }
+    if !(capture.kind is .Undefined | .Boolean) {
+        if capture.is_getter() { fail Issue { line, message: "Unsupported EventEmitter options" } }
+        if capture.truth() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options.captureRejections\" property must be of type boolean.${received_type(capture)}")? }
     }
     if vm.private_slot(receiver, "node.events").is_none() {
         let table = vm.dictionary(Record {}, line)?
         vm.add_private(receiver, "node.events", table, line)?
     }
+    if capture.truth() { vm.add_private(receiver, "node.events.capture", boolean(true), line)? }
 }
 
 priv fn Machine.emitter_host(mut vm: Machine, p: Program, receiver: Value, line: u64) -> Option<Value> fails { Issue } {
@@ -60,6 +64,54 @@ priv fn Machine.emitter_host(mut vm: Machine, p: Program, receiver: Value, line:
         return .Some(Value { kind: Kind.Object, index: vm.function_object(p, receiver, line)? })
     }
     .None
+}
+
+// Objects that only inherit from EventEmitter.prototype get their listeners on first use.
+priv fn Machine.ready_emitter(mut vm: Machine, p: Program, receiver: Value, line: u64) -> Value fails { Issue } {
+    let host = vm.emitter_host(p, receiver, line)? ?? fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
+    if vm.listener_table(host).is_none() { vm.init_emitter(host, [], line)? }
+    host
+}
+
+// The end of Node's ERR_INVALID_ARG_TYPE messages.
+fn received_type(value: Value) -> str {
+    if value.nullish() { " Received ${value.display()}" }
+    else if value.primitive() { " Received type ${crypto_type_name(value)} (${if value.kind == Kind.String { "'${value.text}'" } else { value.display() }})" }
+    else { "" }
+}
+
+// EventEmitterAsyncResource emits in the async context it was created in.
+priv fn Machine.async_emitter_class(mut vm: Machine, base: Value, line: u64) -> Value fails { Issue } {
+    let ctor = vm.record(Kind.Class, Record { items: [base.clone(), Value {}, string("EventEmitterAsyncResource"), Value {}], prototype: base.index }, line)?
+    ctor.text = "node.EventEmitterAsyncResource"
+    let proto = vm.record(Kind.Object, Record { prototype: vm.heap[base.index].items[3].index }, line)?
+    proto.text = "prototype"
+    proto.scope = ctor.index
+    vm.install_class_prototype(ctor, proto, 0, line)?
+    vm.define_data(proto, "constructor", ctor, line, false)?
+    vm.define_data(proto, "emit", builtin("node.events.resourceEmit"), line, false)?
+    vm.define_data(proto, "emitDestroy", builtin("node.events.resourceDestroy"), line, false)?
+    for name in ["asyncId", "triggerAsyncId", "asyncResource"] {
+        vm.heap[proto.index].properties.push(Property { name: name.clone(), value: builtin("node.events.get.$name"), enumerable: false, writable: false, accessor: true })
+    }
+    ctor
+}
+
+fn Machine.init_async_emitter(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, class: Value, direct: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let options = args.get_cloned(0) ?? Value {}
+    let name = Value {}
+    if options.kind == Kind.String { name = options; options = Value {} }
+    else {
+        if options.object_like() { name = vm.read_member(p, options, "name", line)? }
+        if direct && name.kind != Kind.String {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"options.name\" property must be of type string.${received_type(name)}")?
+        }
+        if !name.truth() { name = vm.read_member(p, class, "name", line)? }
+    }
+    let ctor = vm.async_export("node.AsyncResource", line)?
+    let resource = vm.construct_class(p, ctor, [name, options], line)?
+    vm.define_data(resource, "eventEmitter", receiver, line, false)?
+    vm.add_private(receiver, "node.events.resource", resource, line)?
 }
 
 priv fn Machine.listener_table(vm: Machine, emitter: Value) -> Option<u64> {
@@ -142,7 +194,10 @@ fn Machine.emit_event(mut vm: Machine, p: Program, emitter: Value, key: str, arg
     vm.spend_steps(count, line)?
     let snapshot = vm.heap[list].items.clone()
     for callback in snapshot {
-        let _ = vm.call(p, callback, args, line, false, emitter)?
+        let result = vm.call(p, callback, args, line, false, emitter)?
+        if result.primitive() || vm.private_slot(emitter, "node.events.capture").is_none() { continue }
+        let event = if symbol_key(key) { vm.symbol_values.get_cloned(key) ?? Value {} } else { string(key_string(key)) }
+        let _ = vm.events_wait(p, "capture", [emitter.clone(), result, builtin("bun.nextTick"), event, vm.record(Kind.Array, Record { items: args.clone() }, line)?], line)?
     }
     boolean(true)
 }
@@ -339,18 +394,30 @@ fn Machine.emitter_call(mut vm: Machine, p: Program, receiver: Value, target: Va
         return Value {}
     }
     if name == "node.events.protoGetMaxListeners" {
-        if vm.listener_table(receiver).is_none() {
-            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
-        }
-        return vm.get_target_max_listeners(receiver, line)?
+        return vm.get_target_max_listeners(vm.ready_emitter(p, receiver, line)?, line)?
     }
     if name == "node.events.protoSetMaxListeners" {
-        if vm.listener_table(receiver).is_none() {
-            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
-        }
+        let host = vm.ready_emitter(p, receiver, line)?
         let n = vm.validate_max_listeners(args.get_cloned(0) ?? Value {}, line)?
-        vm.set_target_max_listeners(receiver, n, line)?
+        vm.set_target_max_listeners(host, n, line)?
         return receiver.clone()
+    }
+    if name.starts_with("node.events.get.") || (name is "node.events.resourceEmit" | "node.events.resourceDestroy") {
+        let .Some(slot) = vm.private_slot(receiver, "node.events.resource") else {
+            fail vm.node_error(line, "ERR_INVALID_THIS", "Value of \"this\" must be of type EventEmitterAsyncResource")?
+        }
+        let resource = vm.heap[slot.0].properties[slot.1].value.clone()
+        if name == "node.events.get.asyncResource" { return resource }
+        if name == "node.events.resourceEmit" {
+            let .Some(at) = vm.private_slot(resource, "node.resource") else { fail Issue { line, message: "Missing async resource state" } }
+            let state = vm.heap[at.0].properties[at.1].value.clone()
+            return vm.run_resource(p, state, builtin("node.events.emit"), receiver, args, line)?
+        }
+        if name == "node.events.resourceDestroy" {
+            let _ = vm.resource_call(p, builtin("node.resource.emitDestroy"), resource, [], line)?
+            return Value {}
+        }
+        return vm.resource_call(p, builtin("node.resource.${name["node.events.get.".len()..]}"), resource, [], line)?
     }
     if name == "node.events.disposeNoop" { return Value {} }
     if name == "node.events.disposeAbort" {
@@ -392,14 +459,8 @@ fn Machine.emitter_call(mut vm: Machine, p: Program, receiver: Value, target: Va
     }
     let shared = name == "node.events.staticCount"
     let emitter = if shared && !args.is_empty() { args[0].clone() } else { receiver.clone() }
-    let host = vm.emitter_host(p, emitter, line)? ?? fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
-    let table = match vm.listener_table(host) {
-        .Some(existing) => existing,
-        .None => {
-            vm.init_emitter(host, [], line)?
-            vm.listener_table(host) ?? fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
-        },
-    }
+    let host = vm.ready_emitter(p, emitter, line)?
+    let table = vm.listener_table(host) ?? fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an EventEmitter receiver")?
     if name == "node.events.eventNames" {
         return vm.descriptor_api(p, "Reflect.ownKeys", [Value { kind: Kind.Object, index: table }], line)?
     }
@@ -619,6 +680,14 @@ const remove = (target, name, listener) => {
   else target.removeEventListener(name, listener);
 };
 return {
+  capture(emitter, result, nextTick, type, args) {
+    const then = result.then;
+    if (typeof then !== 'function') return;
+    then.call(result, undefined, error => nextTick(() => {
+      const handler = emitter[Symbol.for('nodejs.rejection')];
+      if (typeof handler === 'function') handler.call(emitter, error, type, ...args); else emitter.emit('error', error);
+    }));
+  },
   async once(emitter, name, options = {}) {
     const signal = options?.signal;
     usable(signal);

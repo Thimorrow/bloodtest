@@ -38,6 +38,24 @@ class NodeInspect(unittest.TestCase):
         for tool in ["bloodjs", "bloodrun"] + ([shutil.which("node")] if shutil.which("node") else []):
             self.assertEqual(self.cli(tool), "true false\n"*3 + "42\n")
 
+    def test_errors_show_their_stack_and_fields(self):
+        self.entry.write_text(IMPORT + r"""
+            const plain = error => { error.stack = `${error.name}: ${error.message}\n    at here`; return error; };
+            const brief = error => { error.stack = `${error.name}: ${error.message}`; return error; };
+            console.log(inspect(plain(new TypeError("a"))));
+            console.log(inspect(Object.assign(plain(new Error("b")), {code: "X", list: [1]})));
+            console.log(inspect({deep: {error: plain(new Error("c", {cause: brief(new RangeError("d"))}))}, last: 1}));
+            console.log(inspect(brief(new Error("e"))), inspect([brief(new Error("f"))]));
+            const loop = plain(new Error("g")); loop.self = loop; console.log(inspect(loop));
+            console.log(inspect(plain(new AggregateError([1, 2], "h"))));
+        """)
+        if not (node := shutil.which("node")):
+            self.skipTest("Node required for differential check")
+        expected = self.cli(node)
+        for tool in ("bloodjs", "bloodrun"):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.cli(tool), expected)
+
     def test_compact_output_against_node(self):
         self.entry.write_text(IMPORT + r"""
             console.log(util.inspect === inspect, inspect === bare, inspect.name, inspect.length,

@@ -152,6 +152,77 @@ class Fork(unittest.TestCase):
         """)
         self.assertEqual(proc.stdout, "early first\nearly second\n0\nbye\n0\n1 true\n1 undefined undefined\n")
 
+    def test_the_child_reads_its_stdin(self):
+        self.write("line.mjs", """
+            import {createInterface} from "node:readline";
+            const input = createInterface({input: process.stdin});
+            input.prompt();
+            input.on("line", line => { input.close(); console.log("line", line); });
+        """)
+        self.write("all.js", """
+            let text = "";
+            process.stdin.setEncoding("utf8");
+            process.stdin.on("data", part => { text += part; });
+            process.stdin.on("end", () => console.log(process.stdin.fd, text.length, text.slice(-3)));
+        """)
+        self.write("each.mjs", "let n = 0; for await (const part of process.stdin) n += part.length; console.log(n);")
+        self.write("unread.js", "console.log(typeof process.stdin.on);")
+        self.write("paused.js", "process.stdin.once('data', part => { process.stdin.pause(); console.log(String(part)); });")
+        proc = self.script("""
+            const {fork} = require("child_process");
+            const run = (file, input, end) => new Promise(done => {
+              const child = fork(file, [], {stdio: ["pipe", "pipe", "inherit", "ipc"]});
+              let text = "";
+              child.stdout.on("data", part => { text += part; });
+              child.on("close", code => done([file, code, text]));
+              if (input) child.stdin.write(input);
+              if (end) child.stdin.end();
+            });
+            (async () => {
+              console.log(JSON.stringify([
+                await run("line.mjs", '{"a":1}', true), await run("line.mjs", "first\\nsecond\\n", false),
+                await run("all.js", "é".repeat(200000) + "end", true), await run("each.mjs", "x".repeat(100000), true),
+                await run("unread.js", "", false), await run("paused.js", "one", false)]));
+              const empty = fork("all.js", {stdio: ["ignore", "inherit", "inherit", "ipc"]});
+              empty.on("close", code => console.log(code));
+            })();
+        """)
+        first, *rest = proc.stdout.splitlines()
+        self.assertEqual(json.loads(first), [
+            ["line.mjs", 0, 'line {"a":1}\n'], ["line.mjs", 0, "line first\n"], ["all.js", 0, "0 200003 end\n"],
+            ["each.mjs", 0, "100000\n"], ["unread.js", 0, "function\n"], ["paused.js", 0, "one\n"]])
+        self.assertEqual(rest, ["0 0 ", "0"])
+
+    def test_an_uncaught_error_reads_as_in_node(self):
+        self.write("config.mjs", "export default () => {\n  throw new Error('bad config');\n};\n")
+        self.write("late.mjs", "import load from './config.mjs';\nprocess.on('exit', code => console.log('exit', code));\n"
+                               "const start = async () => { await 1; load(); };\nawait start();\n")
+        self.write("fields.js", "const make = () => Object.assign(new TypeError('no'), {code: 'E_NO'});\n    throw make();\n")
+        self.write("value.js", "throw {a: 1};\n")
+        self.write("engine.js", "process.send({}, {});\n")
+        proc = self.script("""
+            const {fork} = require("child_process");
+            (async () => {
+              for (const file of ["late.mjs", "fields.js", "value.js", "engine.js"]) await new Promise(done => {
+                const child = fork(file, {silent: true});
+                let out = "", err = "";
+                child.stdout.on("data", part => { out += part; });
+                child.stderr.on("data", part => { err += part; });
+                child.on("close", code => { console.log(JSON.stringify([code, out, err])); done(); });
+              });
+            })();
+        """)
+        late, fields, value, engine = (json.loads(line) for line in proc.stdout.splitlines())
+        self.assertEqual(late[:2], [1, "exit 1\n"])
+        self.assertIn("config.mjs:2\n  throw new Error('bad config');\n  ^\n\nError: bad config\n    at ", late[2])
+        self.assertRegex(late[2], r"\n\nNode\.js v\d+\.\d+\.\d+\n$")
+        self.assertEqual(fields[0], 1)
+        self.assertIn("TypeError: no\n    at ", fields[2])
+        self.assertIn("code: 'E_NO'\n}", fields[2])
+        self.assertEqual(value[0], 1)
+        self.assertIn("{ a: 1 }", value[2])
+        self.assertEqual((engine[0], "Node.js v" in engine[2]), (1, False))
+
     def test_arguments_and_unsupported_parts(self):
         proc = self.script("""
             const {fork, spawn, spawnSync} = require("child_process");

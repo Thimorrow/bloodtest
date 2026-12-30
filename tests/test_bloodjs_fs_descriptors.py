@@ -193,7 +193,8 @@ class Descriptors(unittest.TestCase):
                 const current = openSync("input");
                 assert.notEqual(old, current);
                 for (const fd of [0,1,2,3,old,2147483647]) {
-                    assert.equal(failure(() => fstatSync(fd)).code, "EBADF");
+                    // Descriptors 1 and 2 can be written and described.
+                    if (fd !== 1 && fd !== 2) assert.equal(failure(() => fstatSync(fd)).code, "EBADF");
                     assert.equal(failure(() => closeSync(fd)).code, "EBADF");
                     assert.equal(failure(() => readSync(fd, new Uint8Array(1))).code, "EBADF");
                     assert.equal(failure(() => readSync(fd, new Uint8Array(0))).code, "EBADF");

@@ -29,12 +29,14 @@ priv struct PlanProject {
     environment: str = "node",
     url: str = "",
     dom: str = "",
+    drop_type_fields: bool = false,
     prelude: str = "",
     setup: Vec<str> = [],
     aliases: Vec<AliasRule> = [],
     env: Vec<PlanEnv> = [],
     jsx: str = "",
     css: bool = false,
+    typecheck: Option<Typecheck> = .None,
     global_setup: str = "",
     global_teardown: str = "",
 }
@@ -152,11 +154,34 @@ const serializers = (names, root, runner) => names.map((name, i) => `import seri
   (names.length ? `import { expect as serializing } from "${runner}";` : "") + names.map((_, i) => `serializing.addSnapshotSerializer(serializer${i});`).join("");
 const quote = text => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 
-// The nearest paths of a tsconfig.json, which can have comments.
+// A tsconfig.json can have comments.
+const readTypeScript = file => {
+  const text = fs.readFileSync(file, "utf8").replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[^]*?\*\//g, "$1").replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, "$1");
+  return JSON.parse(text);
+};
+// The nearest value of a compiler option.
+const typeScriptOption = (file, name, depth = 0) => {
+  if (!isFile(file) || depth > 8) return;
+  const { compilerOptions = {}, extends: parent } = readTypeScript(file);
+  if (compilerOptions[name] !== undefined) return compilerOptions[name];
+  for (const from of list(parent).reverse()) {
+    let path;
+    if (/^\.{0,2}\//.test(from)) path = nodePath.resolve(nodePath.dirname(file), /\.json$/.test(from) ? from : from + ".json");
+    else try { path = createRequire(file).resolve(from); } catch { continue; }
+    const value = typeScriptOption(path, name, depth + 1);
+    if (value !== undefined) return value;
+  }
+};
+// TypeScript leaves out a field that only has a type, unless it defines fields.
+// shortcut: other fields are always defined, assign them once a project relies on an inherited setter.
+const dropsTypeFields = file =>
+  !(typeScriptOption(file, "useDefineForClassFields") ?? /^es(202[2-9]|next)$/i.test(typeScriptOption(file, "target") ?? ""));
+// The module of the automatic JSX runtime, or nothing for the classic one.
+const typeScriptJsx = file => /^react-jsx/.test(typeScriptOption(file, "jsx") ?? "") ? typeScriptOption(file, "jsxImportSource") ?? "react" : "";
+// The nearest paths of a tsconfig.json.
 const tsconfigPaths = (file, depth = 0) => {
   if (!isFile(file) || depth > 8) return [];
-  const text = fs.readFileSync(file, "utf8").replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[^]*?\*\//g, "$1").replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, "$1");
-  const { compilerOptions = {}, extends: parent } = JSON.parse(text), dir = nodePath.dirname(file);
+  const { compilerOptions = {}, extends: parent } = readTypeScript(file), dir = nodePath.dirname(file);
   if (!compilerOptions.paths) return list(parent).flatMap(name => name.startsWith(".") ? tsconfigPaths(nodePath.resolve(dir, /\.json$/.test(name) ? name : name + ".json"), depth + 1) : []);
   return Object.entries(compilerOptions.paths).map(([find, targets]) => ({ regex: true, find: "^" + quote(find).replace("\\*", "(.*)") + "$",
     targets: targets.map(target => nodePath.resolve(dir, compilerOptions.baseUrl ?? ".", target).replace("*", "$1")) }));
@@ -185,19 +210,24 @@ const vitest = (config, root, name) => {
     "watchTriggerPatterns", "printConsoleTrace", "hideSkippedTests", "workspace", "sequence", "expect", "disableConsoleIntercept", "includeTaskLocation"];
   for (const key of Object.keys(config.resolve ?? {})) if (!["alias", "conditions", "tsconfigPaths", "extensions", "dedupe", "externalConditions"].includes(key) && !off(config.resolve[key])) refuse("resolve." + key);
   for (const key of Object.keys(test)) if (!quiet.includes(key) && !off(test[key])) refuse("test." + key);
-  if (test.typecheck?.enabled) refuse("test.typecheck");
+  if (test.typecheck?.enabled) {
+    const { enabled, checker = "tsc", include = ["**/*.{test,spec}-d.{ts,js,mts,cts,mjs,cjs,tsx,jsx}"], exclude, allowJs, ignoreSourceErrors, tsconfig, spawnTimeout, ...rest } = test.typecheck;
+    for (const key of Object.keys(rest)) if (!off(rest[key])) refuse("test.typecheck." + key);
+    out.typecheck = { checker, include: list(include), ...(exclude && { exclude: list(exclude) }), allow_js: !!allowJs, ignore_source_errors: !!ignoreSourceErrors, tsconfig: tsconfig ?? "" };
+  }
   if (test.sequence?.shuffle || test.sequence?.concurrent || (test.sequence?.hooks && test.sequence.hooks !== "stack")) refuse("test.sequence");
   if (!off(test.expect)) refuse("test.expect");
   if (test.workspace) refuse("test.workspace");
   if (test.coverage?.enabled) add(plan.notes, "Coverage is not collected");
-  let paths = config.resolve?.tsconfigPaths === true;
+  let paths = config.resolve?.tsconfigPaths === true, classic = false;
   // Only plugins with no effect on test modules can be left out.
   for (const plugin of [config.plugins].flat(Infinity)) {
     if (!plugin) continue;
     const from = plugin.bloodtestPlugin ?? plugin.name ?? "plugin";
     if (from === "vite-tsconfig-paths") { paths = true; continue; }
     if (/^@vitejs\/plugin-react(-swc)?$/.test(from) && !plugin.options?.[0]?.babel && !plugin.options?.[0]?.plugins) {
-      if (plugin.options?.[0]?.jsxRuntime !== "classic") out.jsx = plugin.options?.[0]?.jsxImportSource ?? "react";
+      if (plugin.options?.[0]?.jsxRuntime === "classic") classic = true;
+      else out.jsx = plugin.options?.[0]?.jsxImportSource ?? "react";
     } else if ((plugin.bloodtestPlugin || ["transform", "load", "resolveId"].some(hook => plugin[hook]))) refuse("plugin " + from);
   }
   out.dir = test.dir ? nodePath.relative(root, nodePath.resolve(root, test.dir)) : "";
@@ -213,12 +243,14 @@ const vitest = (config, root, name) => {
   out.dom = domOptions(test.environmentOptions?.jsdom ?? {}, "test.environmentOptions.jsdom.");
   const jsx = config.oxc?.jsx ?? config.esbuild;
   if (jsx && (jsx.jsx === "automatic" || jsx.runtime === "automatic" || jsx.importSource || jsx.jsxImportSource)) out.jsx = jsx.jsxImportSource ?? jsx.importSource ?? "react";
+  if (!out.jsx && !classic && !jsx?.jsx && !jsx?.runtime && !jsx?.jsxFactory && !jsx?.pragma) out.jsx = typeScriptJsx(nodePath.join(root, "tsconfig.json"));
   out.aliases = [config.resolve?.alias, test.alias].flatMap(alias => Array.isArray(alias) ? alias :
     Object.entries(alias ?? {}).map(([find, replacement]) => ({ find, replacement }))).map(rule => {
     if (typeof rule.replacement !== "string" || rule.customResolver) throw new Error("Unsupported alias " + rule.find);
     return rule.find instanceof RegExp ? { find: rule.find.source, flags: rule.find.flags.replace(/[gy]/g, ""), regex: true, targets: [rule.replacement] }
       : { find: rule.find, targets: [rule.replacement] };
   });
+  out.drop_type_fields = isFile(nodePath.join(root, "tsconfig.json")) && dropsTypeFields(nodePath.join(root, "tsconfig.json"));
   if (paths) out.aliases.push(...tsconfigPaths(nodePath.join(root, "tsconfig.json")));
   const values = { ...test.env };
   let prelude = "";
@@ -328,6 +360,35 @@ const jestFiles = (config, root, filters) => {
   for (const dir of new Set((config.roots ?? ["<rootDir>"]).map(dir => nodePath.resolve(root, local(dir))))) visit(dir);
   return [...new Set(files)].sort();
 };
+// The global spyOn of jest-jasmine2. Unlike jest.spyOn it replaces the method and ends with the test.
+// shortcut: jest.resetAllMocks also resets these spies, separate them once a project mixes both.
+const JASMINE = `{
+  let spies = [];
+  globalThis.spyOn = (object, name, access) => {
+    const fail = text => { throw new Error("<spyOn> : " + text + "\\nUsage: spyOn(<object>, <methodName>)"); };
+    if (access) throw new Error("BloodJS does not support spyOn with an access type");
+    if (object === undefined) fail("could not find an object to spy upon for " + name + "()");
+    if (name === undefined) fail("No method name supplied");
+    const original = object[name], own = Object.getOwnPropertyDescriptor(object, name);
+    if (original === undefined) fail(name + "() method does not exist");
+    if (original?.and && original.calls) fail(name + " has already been spied upon");
+    if (own && !(own.writable || own.set)) fail(name + " is not declared writable or has no setter");
+    const spy = jest.fn(), plan = run => (spy.mockImplementation(run), spy), log = spy.mock;
+    const call = i => i in log.calls ? { object: log.instances[i], args: log.calls[i], returnValue: log.results[i].value } : undefined;
+    spy.and = {
+      identity: () => name, stub: () => plan(() => {}), callFake: plan, callThrough: () => plan(original), returnValue: value => plan(() => value),
+      returnValues: (...values) => plan(() => values.shift()),
+      throwError: error => plan(() => { throw error instanceof Error ? error : new Error(error); }),
+    };
+    spy.calls = {
+      any: () => log.calls.length > 0, count: () => log.calls.length, argsFor: i => log.calls[i] ?? [], allArgs: () => [...log.calls],
+      all: () => log.calls.map((_, i) => call(i)), first: () => call(0), mostRecent: () => call(log.calls.length - 1), reset: () => { spy.mockClear(); },
+    };
+    spies.push(() => { if (own || !delete object[name]) object[name] = original; });
+    return object[name] = spy;
+  };
+  afterEach(() => { for (const restore of spies.splice(0)) restore(); });
+}`;
 const jestHooks = (config, root) => ({ root, ...Object.fromEntries([["global_setup", config.globalSetup], ["global_teardown", config.globalTeardown]].map(([key, file]) =>
   [key, file ? createRequire(root + "/").resolve(setupFile(root, String(file).replaceAll("<rootDir>", root))) : ""])) });
 const jest = (config, base, filters) => {
@@ -348,6 +409,16 @@ const jest = (config, base, filters) => {
   const known = /(^|\/)(ts-jest|babel-jest|@swc\/jest|esbuild-jest|jest-esbuild|@sucrase\/jest-plugin|jest-flow-transform)(\/|$)/;
   if (config.preset && !/^(ts-jest|@swc\/jest)(\/|$)/.test(config.preset)) refuse("preset " + config.preset);
   for (const value of Object.values(config.transform ?? {})) if (!known.test(list(value)[0])) refuse("transform " + local(list(value)[0]));
+  // Babel removes fields that only have a type, SWC and esbuild keep them.
+  const compilers = [config.preset ?? "", ...Object.values(config.transform ?? {}).map(value => list(value)[0])];
+  const typescript = Object.values(config.transform ?? {}).find(value => /ts-jest/.test(list(value)[0]));
+  const { tsconfig = config.globals?.["ts-jest"]?.tsconfig ?? config.globals?.["ts-jest"]?.tsConfig ?? "tsconfig.json" } = list(typescript)[1] ?? {};
+  const typed = compilers.some(name => /ts-jest/.test(name));
+  const jsx = !typed ? "" : typeof tsconfig === "string" ? typeScriptJsx(nodePath.resolve(root, local(tsconfig)))
+    : /^react-jsx/.test(tsconfig.jsx ?? "") ? tsconfig.jsxImportSource ?? "react" : "";
+  const drop_type_fields = typed ? typeof tsconfig === "string" ? dropsTypeFields(nodePath.resolve(root, local(tsconfig)))
+      : !(tsconfig.useDefineForClassFields ?? /^es(202[2-9]|next)$/i.test(tsconfig.target ?? ""))
+    : !compilers.some(name => /swc|esbuild|sucrase/.test(name));
   const modern = INPUT.major >= 29, format = { escapeString: !modern, printBasicPrototype: !modern };
   for (const [key, value] of Object.entries(config.snapshotFormat ?? {})) if (format[key] !== value) refuse("snapshotFormat." + key);
   const { customExportConditions, globalsCleanup, ...options } = config.testEnvironmentOptions ?? {};
@@ -361,9 +432,10 @@ const jest = (config, base, filters) => {
   if (config.fakeTimers?.enableGlobally || (config.timers && config.timers !== "real")) refuse("fakeTimers");
   const before = [config.resetMocks && "jest.resetAllMocks()", config.clearMocks && "jest.clearAllMocks()", config.restoreMocks && "jest.restoreAllMocks()"].filter(Boolean);
   if (before.length) prelude += `beforeEach(() => { ${before.join(";")} });`;
+  if (INPUT.major < 27 ? !/circus/.test(config.testRunner) : /jasmine2/.test(config.testRunner)) prelude += JASMINE;
   prelude += serializers(list(config.snapshotSerializers).map(local).reverse(), root, "@jest/globals");
   return {
-    name: "", ...jestHooks(config, root), environment, dom, conditions: INPUT.major >= 28 ? list(customExportConditions) : [], url: options.url ?? config.testURL ?? "http://localhost/", globals: config.injectGlobals ?? true,
+    name: "", ...jestHooks(config, root), environment, dom, drop_type_fields, jsx, conditions: INPUT.major >= 28 ? list(customExportConditions) : [], url: options.url ?? config.testURL ?? (INPUT.major < 23 ? "about:blank" : "http://localhost/"), globals: config.injectGlobals ?? true,
     files: jestFiles(config, root, filters), prelude, env: [],
     setup: [...list(config.setupFiles), ...list(config.setupFilesAfterEnv)].map(name => setupFile(root, local(name))),
     aliases: Object.entries(config.moduleNameMapper ?? {}).map(([find, target]) => ({ find, regex: true, targets: list(target).map(local) })),
@@ -594,6 +666,7 @@ priv fn PlanProject.settings(p: PlanProject, jest: bool, major: u64, env: Vec<(s
     cfg.environment = p.environment.clone()
     cfg.window_url = p.url.clone()
     cfg.dom_options = p.dom.clone()
+    cfg.drop_type_fields = p.drop_type_fields
     cfg.major = major
     cfg.prelude = p.prelude.clone()
     cfg.setup = p.setup.clone()
@@ -605,6 +678,7 @@ priv fn PlanProject.settings(p: PlanProject, jest: bool, major: u64, env: Vec<(s
     }
     cfg.jsx.source = p.jsx.clone()
     cfg.css = p.css
+    cfg.typecheck = p.typecheck.clone()
     cfg.global_setup = p.global_setup.clone()
     cfg.global_teardown = p.global_teardown.clone()
     cfg.root_dir = p.root.clone()
@@ -689,6 +763,7 @@ priv fn BloodConfig.load_plan(mut result: BloodConfig, command: ProjectCommand) 
     for text in plan.notes { result.notes.push(text.clone()) }
     for project in projects {
         let cfg = project.settings(jest, major, env)
+        cfg.typecheck_filters = plan.filters.clone()
         for file in [cfg.global_setup.clone(), cfg.global_teardown.clone(), plan.global_setup.clone(), plan.global_teardown.clone()] {
             if !file.is_empty() && !result.inputs.contains(file) { result.inputs.push(file.clone()) }
         }

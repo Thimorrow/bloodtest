@@ -286,7 +286,7 @@ class NodeGlobals(unittest.TestCase):
             test("control", () => assert.equal(process.env.NODE_ENV, "test"));
             test("wrong", () => assert.equal(process.env.NODE_ENV, "host", "wrong mode"));
             test("exit unavailable", () => assert.throws(() => process.exit(0), TypeError));
-            test("binding unavailable", () => assert.throws(() => process.binding("fs"), TypeError));
+            test("binding", () => assert.equal(typeof process.binding("fs").open, "function"));
             test("network unavailable", () => assert.throws(() => fetch("invalid:")));
         """)
         self.check(entry, passed=3, errors=("wrong mode", "fetch"))

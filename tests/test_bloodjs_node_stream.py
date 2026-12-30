@@ -209,7 +209,7 @@ class NodeStream(unittest.TestCase):
             ('const s = new Stream(); s.pipe(new Stream()); s.emit("error", new Error("pipe-fault"));', "pipe-fault"),
             ('const d = new Stream(); new Stream().pipe(d); d.emit("error", new Error("sink-fault"));', "sink-fault"),
             ('new Stream().pipe({});', "not callable"),
-            ('new Stream({captureRejections:true});', "Unsupported EventEmitter options"),
+            ('new Stream({captureRejections:1});', "must be of type boolean"),
             ("""
                 const s = new Stream();
                 const d = new Stream();
