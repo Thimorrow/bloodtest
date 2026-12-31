@@ -632,6 +632,33 @@ class Watch(Runner):
         time.sleep(1.5)
         self.assertEqual(self.runs(5), "01234")
 
+    def test_an_edit_counts_beside_a_child_process(self):
+        self.write({"edit.js": "export default 0;", "a.test.js": """
+            import {test} from "vitest"; import fs from "node:fs"; import { execSync } from "node:child_process"; import edit from "./edit.js";
+            test("x", async () => { fs.appendFileSync("runs", "" + edit); execSync("true"); await new Promise(done => setTimeout(done, 700)); });
+        """})
+        self.watch()
+        for i in range(1, 3):
+            self.assertEqual(self.runs(i), "012"[:i])
+            time.sleep(0.2)
+            self.write({"edit.js": f"export default {i};"})
+        self.assertEqual(self.runs(3), "012")
+        time.sleep(1.5)
+        self.assertEqual(self.runs(3), "012")
+
+    def test_the_writes_of_a_child_process_settle(self):
+        self.write({"edit.js": "export default 0;", "made.js": "export default 0;", "a.test.js": """
+            import {test} from "vitest"; import fs from "node:fs"; import { execSync } from "node:child_process"; import "./made.js"; import edit from "./edit.js";
+            test("x", () => { fs.appendFileSync("runs", "" + edit); execSync("echo 'export default 1;' > made.js"); });
+        """})
+        self.watch()
+        # Nobody can tell the first writes from edits. Later edits cost one run.
+        time.sleep(3)
+        self.assertEqual(self.runs(3), "000")
+        self.write({"edit.js": "export default 1;"})
+        time.sleep(2)
+        self.assertEqual(self.runs(4), "0001")
+
     def test_every_new_file_of_a_glob_counts(self):
         self.write({"parts/p0.js": "export default 0;", "package.json": '{"type":"module","devDependencies":{"vitest":"*"}}', "a.test.js": """
             import {test} from "vitest";

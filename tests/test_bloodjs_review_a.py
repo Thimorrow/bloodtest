@@ -297,6 +297,10 @@ class Streams(Runner):
             const q = new Readable({ read() {} }); q.setEncoding("utf8"); q.push(Buffer.from([0x61, 0xe2, 0x82])); q.push(null);
             const text = []; q.on("readable", () => { for (let c; (c = q.read()) !== null;) text.push(c); });
             await new Promise(done => q.on("end", done)); assert.equal(text.join(""), "a\ufffd");
+            for (const bytes of [[0x61, 0xe2], [0xe2]]) {
+                const late = new Readable({ read() {} }); late.push(Buffer.from(bytes)); late.push(null); late.setEncoding("utf8");
+                let text = ""; for await (const part of late) text += part; assert.equal(text, Buffer.from(bytes).toString());
+            }
             const f = new Readable({ read() {} }); f.setEncoding("utf8"); f.push(Buffer.from([0x61, 0xe2])); f.push(null);
             let flow = ""; f.on("data", d => flow += d); await new Promise(done => f.on("end", done)); assert.equal(flow, "a\ufffd");
             console.log("ok");
@@ -545,6 +549,9 @@ class Processes(Runner):
             console.log("ok");
         ''', stdout='one\n€\nok\n')
 
+    def test_output_may_end_within_a_character(self):
+        self.script("process.stdout.write(Buffer.from([0x61, 0xe2]));", "a\ufffd", node=False)
+
     def test_inherited_output_is_charged(self):
         self.script('''
             import { spawnSync } from "node:child_process";
@@ -573,7 +580,8 @@ class Processes(Runner):
     def test_more_than_a_hundred_slots(self):
         self.script(r'''
             import { spawn } from "node:child_process";
-            const child = spawn("/bin/sh", ["-c", "echo hi >&101 || echo bad >&2"], { stdio: [...Array(101).fill("ignore"), "pipe"] });
+            // Other shells only redirect to descriptors with one digit.
+            const child = spawn("/bin/bash", ["-c", "echo hi >&101 || echo bad >&2"], { stdio: [...Array(101).fill("ignore"), "pipe"] });
             let got = ""; child.stdio[101].on("data", d => { got += d; });
             await new Promise(done => child.on("close", done));
             assert.equal(got, "hi\n");
@@ -680,7 +688,7 @@ class Files(Runner):
             const code = action => { try { action(); return "done"; } catch (error) { return error.code; } };
             for (const path of ["f/.", "f/", "f/./", "link/.", "via"]) {
               reset();
-              assert.deepEqual([code(() => fs.copyFileSync("src", path)), code(() => fs.writeFileSync(path, "new")), code(() => fs.appendFileSync(path, "new"))], ["ENOTDIR", "ENOTDIR", "ENOTDIR"], path);
+              assert.deepEqual([code(() => fs.copyFileSync("src", path)), code(() => fs.writeFileSync(path, "new")), code(() => fs.appendFileSync(path, "new"))], Array(3).fill(path === "f/" && process.platform === "linux" ? "EISDIR" : "ENOTDIR"), path);
               assert.equal(fs.readFileSync("f", "utf8"), "old", path);
             }
             for (const path of ["f/.", "f/"]) assert.equal(code(() => fs.renameSync("src", path)), "ENOTDIR", path);
