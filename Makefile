@@ -25,7 +25,12 @@ endif
 # runtime of clang.
 ifeq ($(PGO),1)
 PGO_PROFILE = build/training.profdata
-PROFDATA ?= $(shell xcrun -f llvm-profdata 2>/dev/null || command -v llvm-profdata || ls /usr/lib/llvm-*/bin/llvm-profdata 2>/dev/null | tail -1)
+ifeq ($(PLATFORM),Linux)
+CLANG_MAJOR := $(shell clang -dumpversion | cut -d. -f1)
+PROFDATA ?= $(firstword $(wildcard /usr/lib/llvm-$(CLANG_MAJOR)/bin/llvm-profdata) $(shell command -v llvm-profdata-$(CLANG_MAJOR)) llvm-profdata)
+else
+PROFDATA ?= $(shell xcrun -f llvm-profdata)
+endif
 endif
 .PHONY: all test check install tools
 ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood) engine/native/napi.c
@@ -77,7 +82,13 @@ build/training.profdata: $(TEST_SOURCES) benchmarks/training.mjs
 	LLVM_PROFILE_FILE='$(abspath build)/training-%p$(if $(filter Darwin,$(PLATFORM)),%c).profraw' build/bloodtest.training --blood benchmarks/training.mjs
 	$(PROFDATA) merge -o $@ build/training-*.profraw
 
-bloodtest: $(TEST_SOURCES) $(PGO_PROFILE)
+# Holds the mode of the last build, so that a change of PGO builds again.
+build/pgo.mode: FORCE
+	@mkdir -p build
+	@echo '$(PGO_PROFILE)' | cmp -s - $@ || echo '$(PGO_PROFILE)' > $@
+.PHONY: FORCE
+
+bloodtest: $(TEST_SOURCES) $(PGO_PROFILE) build/pgo.mode
 	blood build --slot $@ --release $(RELEASE) $(PGO_PROFILE:%=--pgo=use=$(CURDIR)/%) -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)

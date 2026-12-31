@@ -36,6 +36,7 @@ class BunBodies(unittest.TestCase):
         """, 2, header=HEADER)
 
     def test_types_of_blobs_and_files(self):
+        (self.root / "package.json").write_text('{"packageManager":"bun@1.3.13"}')
         (self.root / "a.txt").write_text("content")
         self.check("""
             test("types", () => {

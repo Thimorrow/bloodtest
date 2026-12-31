@@ -239,13 +239,16 @@ class IntlDates(unittest.TestCase):
             catch (e) { console.log(e.name); }
         """, "RangeError\n" * 10)
 
+    def test_generic_city_label(self):
+        self.compare('console.log(Intl.DateTimeFormat("de",{timeZone:"America/Phoenix",timeZoneName:"shortGeneric"}).format(0))',
+                     "31.12.1969, Phoenix (Ortszeit)\n")
+
     def test_unsupported_features_are_not_silently_substituted(self):
         for expr, message in (
             ('Intl.DateTimeFormat("ga-IE-x-" + "abc-".repeat(70) + "abc")', "Unsupported Intl.Locale tag length"),
             ('(12345n).toLocaleString("ga-IE")', "Unsupported Intl locale"),
             ('Intl.DateTimeFormat("ga-IE")', "Unsupported Intl locale"),
             ('new Intl.RelativeTimeFormat("ga-IE")', "Unsupported Intl locale"),
-            ('Intl.DateTimeFormat("de",{timeZone:"America/Phoenix",timeZoneName:"shortGeneric"}).format(0)', "timeZoneName"),
         ):
             with self.subTest(expr=expr):
                 source = 'try {' + expr + '} catch {console.log("hidden");}'

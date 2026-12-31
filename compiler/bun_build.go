@@ -31,14 +31,14 @@ const unknownNodeEnv = "__bloodjs_node_env__"
 // Returns the only output and whether the build had warnings. Whatever
 // esbuild cannot do like Bun is a failure.
 func buildForBun(q bunBuild) (text string, warned bool, failure string) {
-	define := map[string]string{nodeEnv: unknownNodeEnv}
+	define := map[string]string{nodeEnv: "globalThis." + unknownNodeEnv}
 	for key, value := range q.Define {
 		define[key] = value
 	}
 	out := api.Build(api.BuildOptions{
 		EntryPoints: []string{q.Entry}, Bundle: true, Write: false, AbsWorkingDir: q.Cwd, Outdir: "/out",
 		Platform: api.PlatformBrowser, Format: api.FormatESModule, Target: api.ESNext, Charset: api.CharsetUTF8,
-		Define: define, External: q.External, JSX: api.JSXAutomatic, JSXDev: define[nodeEnv] != `"production"`,
+		Define: define, External: q.External, JSX: api.JSXAutomatic,
 		MinifyWhitespace: q.Whitespace, MinifyIdentifiers: q.Identifiers, MinifySyntax: q.Syntax, LogLevel: api.LogLevelSilent,
 	})
 	if len(out.Errors) != 0 {

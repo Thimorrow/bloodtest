@@ -2,9 +2,19 @@
 
 ## Unreleased
 
+- Assertion chains in BloodJS follow Chai 6, so `expect(list).to.be.an("array").that.includes(3)` checks the list. Some wrong chains passed before.
+- `toStrictEqual` in BloodJS tells a `Buffer` from a `Uint8Array`, as in Vitest and Jest. Tests that mix the two fail now.
+- BloodJS reports output that a test writes through `process.stdout`, `pipe(process.stdout)` or the descriptors 1 and 2. It used to get lost.
+- Views that BloodJS passes to compiled addons have their real length even if a program overrides `byteLength`, and calls from other threads survive the end of a script. Some WebAssembly start functions, element segments and array imports no longer crash.
+- `pipeline` in BloodJS fails instead of hanging when a stream is closed already. Writing to `file/.` leaves the file unchanged, and `import(name)` finds the exports of `node:assert`.
+- Statements of a closed `bun:sqlite` database behave as in Bun 1.5, and rows follow columns that were renamed or added after `prepare`. Asynchronous factories of `mock.module` work with `import(name)`.
+- `bloodtest --blood --watch` runs a file again when it or its imports are edited during a run.
+- Jest projects in BloodJS follow `transformIgnorePatterns`, compile `globalSetup` with the project's Babel and fail on a broken Babel configuration.
+- `Intl.DateTimeFormat` in BloodJS names cities in every supported language and keeps daylight saving time after 2099.
+- The benchmark study of public projects needs Bubblewrap 0.11.
 - BloodJS keeps `.not` and the other Chai flags for the rest of a chain, so `expect(false).not.to.be.ok.and.equal(false)` fails as in Vitest.
 - BloodJS follows `resolve.extensions` of Vitest and its default order. `./file` now means `file.js` before `file.ts` when both exist.
-- Tests no longer see variables that Jest's `globalSetup` deleted. `v8.deserialize` restores an error that causes itself, and statements of a closed `bun:sqlite` database stay readable.
+- Tests no longer see variables that Jest's `globalSetup` deleted. `v8.deserialize` restores an error that causes itself.
 - `bloodtest --blood --watch` no longer ignores the third of several edits that each follow a report within a few milliseconds.
 - CI and the release preflight build `bloodtest` with a profile (`make PGO=1`), which speeds up BloodJS, most of all in jsdom tests.
 - `bloodtest --blood PATH` applies the project's Jest or Vitest configuration to the named files. Installed packages no longer see `import.meta.env` in a configured Vitest project.

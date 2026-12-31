@@ -1,6 +1,6 @@
 // Generates engine/intl_cldr_{dates,numbers,zones}.blood from the CLDR 48.2 JSON packages.
 // generate_locale_data.mjs runs this too. The daylight flags come from the running ICU.
-// ICU 78.3 uses this revision. Pass a directory with NAME.tgz archives to work offline.
+// ICU 78.3 uses this revision. Pass a directory with NAME.tgz archives and root.xml to work offline.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -298,7 +298,7 @@ function zones(tag) {
   const walk = (path, node) => {
     if (node._type === "zone") {
       if (node.long || node.short) out[path] = names(node);
-      if (node.exemplarCity && tag.split("-")[0] === "en") out["@" + path] = node.exemplarCity;
+      if (node.exemplarCity && node.exemplarCity !== "∅∅∅") out["@" + path] = node.exemplarCity;
     } else for (const [k, v] of Object.entries(node)) if (typeof v === "object") walk(path ? path + "/" + k : k, v);
   };
   walk("", data.zone);
@@ -309,6 +309,7 @@ function shared() {
   const supplemental = name => json("cldr-core", "supplemental/" + name).supplemental;
   let out = "";
   const add = (name, entries) => { out += `const ${name}: str = ${quote(table(entries))}\n`; };
+  add("CLDR_MIN_DAYS", supplemental("weekData").weekData.minDays);
   add("CLDR_PARENTS", Object.fromEntries(order.filter(t => parents[t] && t !== "und").map(t => [t, parent(t)])));
   const rules = {}, known = l => LANGS.has(l.split("-")[0]);
   for (const [file, kind] of [["plurals", "cardinal"], ["ordinals", "ordinal"]]) {
@@ -367,6 +368,7 @@ function daylight() {
   const list = name => source.split(`const ${name}: `)[1].split("\n]\n")[0].split("= [")[1];
   const strings = name => [...list(name).matchAll(/"([^"]*)"/g)].map(m => m[1]);
   const names = strings("TZ_PRIMARY"), past = strings("TZ_PAST"), index = list("TZ_PAST_INDEX").match(/\d+/g).map(Number);
+  const future = strings("TZ_FUTURE"), tail = list("TZ_FUTURE_INDEX").match(/\d+/g).map(Number);
   const number = (data, at, width) => {
     let n = 0;
     for (const c of data.slice(at, at + width)) n = n * 64 + (c === "/" ? 44 : c.charCodeAt(0) - 48);
@@ -375,7 +377,7 @@ function daylight() {
   const out = {};
   names.forEach((zone, z) => {
     if (out[zone] !== undefined || !zone.includes("/") || zone.startsWith("Etc/")) return;
-    const data = past[index[z]], time = [-Infinity], offset = [number(data, 0, 3) - 86400];
+    const data = past[index[z]] + future[tail[z]].slice(3, 12), time = [-Infinity], offset = [number(data, 0, 3) - 86400];
     for (let at = 3; at < data.length; at += 9) {
       time.push(number(data, at, 6) - 2 ** 34);
       offset.push(number(data, at + 6, 3) - 86400);

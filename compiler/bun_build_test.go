@@ -26,8 +26,10 @@ func TestBuildForBun(t *testing.T) {
 		{"index.ts", "", "", "", "needs a define"},
 		{"index.ts", "not valid", "", "", "define"},
 		{"bad.ts", `"test"`, "", "", "bad.ts: Could not resolve"},
-		{"view.jsx", `"test"`, "react/jsx-dev-runtime", "", ""},
+		{"view.jsx", "", "react/jsx-runtime", "jsx-dev-runtime", ""},
+		{"view.jsx", `"test"`, "react/jsx-runtime", "jsx-dev-runtime", ""},
 		{"view.jsx", `"production"`, "react/jsx-runtime", "", ""},
+		{"view.jsx", `'production'`, "react/jsx-runtime", "", ""},
 	} {
 		text, warned, failure := buildForBun(request(tc.entry, tc.env))
 		if warned || (failure == "") != (tc.failure == "") || !strings.Contains(failure, tc.failure) {

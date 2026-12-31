@@ -44,10 +44,12 @@ class Sqlite(Runner):
             test("statements after close", () => {
                 const db = new Database(":memory:");
                 db.run("create table t(a); insert into t values(1), (2)");
-                const read = db.prepare("select a from t"), write = db.prepare("insert into t values(3)");
+                const read = db.prepare("select a from t"), write = db.prepare("insert into t values(3)"), cached = db.query("select a from t");
                 db.close();
                 expect([read.get(), read.all(), read.values()]).toEqual([{ a: 1 }, [{ a: 1 }, { a: 2 }], [[1], [2]]]);
-                expect(() => write.run()).toThrow("Database has closed");
+                expect([write.run(), read.all().length]).toEqual([{ changes: 1, lastInsertRowid: 3 }, 3]);
+                expect(() => cached.all()).toThrow("Database has closed");
+                expect([cached.isFinalized, String(cached), read.isFinalized]).toEqual([true, "", false]);
                 read.finalize(); write.finalize();
                 expect(() => read.get()).toThrow("Statement has finalized");
             });

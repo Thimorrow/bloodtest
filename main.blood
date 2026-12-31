@@ -551,6 +551,10 @@ struct File {
     known: Map<str, u64> = Map.new(),
     valid: bool = false,
     failed: bool = false,
+    // BloodJS looks at the inputs once the file has run.
+    late: bool = false,
+    // Somebody edited an input meanwhile.
+    edited: bool = false,
 }
 
 priv fn File.links(file: File) -> str {
@@ -571,8 +575,16 @@ priv fn eligible(stat: Option<std.sys.Stat>) -> bool {
     stat is .Some(info) && info.kind == .File
 }
 
+priv fn Input.target(input: Input, id: u64, config: bloodjs.ViteConfig) -> str needs { Engine, std.sys.Fs } {
+    if !input.blood_package { return package_target(id, input.path, input.package_name) }
+    bloodjs.package_probe_target(bloodjs.PackageProbe {
+        parent: input.path.clone(), spec: input.package_name.clone(),
+        resolved: input.resolved.clone(), commonjs: input.blood_commonjs,
+    }, config)
+}
+
 priv fn changed(file: File, check_packages: bool, mut stats: Map<str, Option<std.sys.Stat>>, blood_config: bloodjs.ViteConfig) -> bool needs { std.sys.Fs, Engine } {
-    if file.inputs.is_empty() { return true }
+    if file.inputs.is_empty() || file.edited { return true }
     for read in file.resources {
         if metadata(read.path) != read.stat { return true }
     }
@@ -582,16 +594,7 @@ priv fn changed(file: File, check_packages: bool, mut stats: Map<str, Option<std
             continue
         }
         if !input.package_name.is_empty() {
-            if check_packages {
-                if input.blood_package {
-                    if bloodjs.package_probe_changed(bloodjs.PackageProbe {
-                        parent: input.path.clone(),
-                        spec: input.package_name.clone(),
-                        resolved: input.resolved.clone(),
-                        commonjs: input.blood_commonjs,
-                    }, blood_config) { return true }
-                } else if package_target(file.id, input.path, input.package_name) != input.resolved { return true }
-            }
+            if check_packages && input.target(file.id, blood_config) != input.resolved { return true }
             continue
         }
         let stat = match stats.lookup(input.path) {
@@ -609,45 +612,104 @@ priv fn changed(file: File, check_packages: bool, mut stats: Map<str, Option<std
     false
 }
 
-// The time of the last write among the changed inputs. MAX stands for an
-// import target or a glob, which have no time of their own.
-priv fn changed_at(file: File) -> u64 needs { std.sys.Fs } {
-    let newest = 0u64
-    let dated = false
+// The changed inputs that are files, with their present state. An import
+// target and a glob have none of their own.
+priv fn File.touched(file: File) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys.Fs } {
+    let found: Vec<(str, Option<std.sys.Stat>)> = []
     for i in 0..file.resources.len() + file.inputs.len() {
         let input = if i < file.resources.len() { file.resources[i] } else { file.inputs[i - file.resources.len()] }
         if input.glob || !input.package_name.is_empty() { continue }
         let stat = metadata(input.path)
         if stat == input.stat || (input.candidate && eligible(input.stat) == eligible(stat)) { continue }
-        dated = true
-        if stat is .Some(info) { newest = std.num.max(newest, info.changed.ns.to_u64()) }
+        found.push((input.path.clone(), stat))
     }
-    if dated { newest } else { std.u64.MAX }
+    found
+}
+
+priv fn last_write(touched: Vec<(str, Option<std.sys.Stat>)>) -> u64 {
+    let newest = 0u64
+    for (_, stat) in touched { if stat is .Some(info) { newest = std.num.max(newest, info.changed.ns.to_u64()) } }
+    newest
 }
 
 // A test can write files that it depends on. Two reruns settle whatever a
 // repeated run settles. After that only a later edit runs the file again.
 const ECHO_LIMIT: u64 = 3
 
-// File times are too coarse to tell a write of the last run from an edit made
-// right after its report. So look once more before the report.
-priv fn Session.settle(mut session: Session) needs { std.sys.Fs } {
-    session.settled.clear()
-    session.files.for_each { key, file =>
-        if (session.echoes.lookup(key) ?? 0u64) + 1 >= ECHO_LIMIT { session.settled.insert(key.clone(), changed_at(file)) }
+priv fn Session.record(mut session: Session, written: bloodjs.Written) {
+    session.unseen = session.unseen || written.unseen
+    for (path, state) in written.paths {
+        let states = session.written.remove(path.clone()) ?? []
+        states.push(state)
+        session.written.insert(path.clone(), states)
     }
 }
 
-priv fn Session.echoed(mut session: Session, key: str, mut file: File) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let at = changed_at(file)
+// Whether this state of a file is what a test of the last batch left behind.
+priv fn Session.wrote(session: Session, path: str, stat: Option<std.sys.Stat>, until: u64) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    if session.written.lookup(real) is .Some(states) && states.contains(stat) { return true }
+    if stat is .Some(info) && info.changed.ns.to_u64() > until { return false }
+    loop {
+        let at = real.rfind("/") ?? return false
+        if session.written.contains(real[0..at + 1]) { return true }
+        real = real[0..at].clone()
+    }
+}
+
+// File times are too coarse to tell a write of the last run from an edit made
+// right after its report. So look once more before the report.
+// shortcut: a file that is deleted while its test runs only counts once it is
+// back. A module without a file looks the same.
+priv fn Session.settle(mut session: Session, started: u64) needs { std.sys.Fs } {
+    session.settled.clear()
+    let edited: Vec<str> = []
+    session.files.for_each { key, file =>
+        if session.unseen {
+            if (session.echoes.lookup(key) ?? 0u64) + 1 >= ECHO_LIMIT { session.settled.insert(key.clone(), last_write(file.touched())) }
+        } else if file.late {
+            for input in file.inputs {
+                if !input.package_name.is_empty() { continue }
+                let .Some(info) = input.stat else { continue }
+                if info.kind == .File && info.changed.ns.to_u64() >= started && !session.wrote(input.path, input.stat, std.u64.MAX) { edited.push(key.clone()); break }
+            }
+        }
+    }
+    for key in edited {
+        let .Some(file) = session.files.remove(key.clone()) else { continue }
+        file.edited = true
+        session.files.insert(key.clone(), file)
+    }
+}
+
+// Whether the last batch changed all changed inputs of this file itself.
+priv fn Session.caused(session: Session, key: str, file: File, touched: Vec<(str, Option<std.sys.Stat>)>, count: u64) -> bool needs { Engine, std.sys.Fs, std.sys.Clock } {
+    if file.edited { return false }
+    // Only JavaScriptCore expands globs, and its tests cannot write files.
+    for input in file.inputs { if input.glob && !input.resolved.is_empty() && Engine.glob_changed(input.resolved) != 0 { return false } }
+    // After suppression the stored targets are current. A new difference is an edit.
+    if touched.is_empty() { return count <= ECHO_LIMIT && std.sys.Clock.wall().ns.to_u64() < session.ended + 1000000000 }
+    if session.unseen {
+        let at = last_write(touched)
+        return at <= session.ended && (count < ECHO_LIMIT || session.settled.lookup(key) == .Some(at))
+    }
+    for (path, stat) in touched { if !session.wrote(path, stat, session.ended) { return false } }
+    true
+}
+
+priv fn Session.echoed(mut session: Session, key: str, mut file: File, config: bloodjs.ViteConfig) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let touched = file.touched()
     let count = (session.echoes.lookup(key) ?? 0u64) + 1
-    // Nobody adds a file for a glob within a moment after three runs in a row.
-    let own = if at == std.u64.MAX { count > ECHO_LIMIT || std.sys.Clock.wall().ns.to_u64() < session.ended + 1000000000 } else { at <= session.ended && (count < ECHO_LIMIT || session.settled.lookup(key) == .Some(at)) }
-    if !own { let _ = session.echoes.remove(key.clone()) ?? 0; return false }
+    if !session.caused(key, file, touched, count) { let _ = session.echoes.remove(key.clone()) ?? 0; return false }
     session.echoes.insert(key.clone(), count)
     if count < ECHO_LIMIT { return false }
-    for input in mut file.resources { input.stat = metadata(input.path) }
-    for input in mut file.inputs { if !input.glob && input.package_name.is_empty() { input.stat = metadata(input.path) } }
+    for (path, stat) in touched {
+        for input in mut file.resources { if input.path == path { input.stat = stat } }
+        for input in mut file.inputs { if input.path == path { input.stat = stat } }
+    }
+    for input in mut file.inputs {
+        if !input.package_name.is_empty() { input.resolved = input.target(file.id, config) }
+    }
     if count == ECHO_LIMIT { std.sys.Stdio.eprintln("Stopped rerunning $key. Every run changes files that it depends on. Edit one of them to run it again.") }
     true
 }
@@ -688,6 +750,7 @@ struct Work {
     cpu_count: u64 = 0,
     vite_config: bloodjs.ViteConfig = bloodjs.ViteConfig {},
     interpreted: bool = false,
+    written: bloodjs.Written = bloodjs.Written {},
     file: File,
     rebuild: bool,
     mode: RunMode,
@@ -838,7 +901,8 @@ priv fn interpret(mut work: Work, parsed: Option<view std.sync.Shared<std.sync.M
             })
         }
     }
-    work.file = File { id: work.file.id, inputs, valid: true }
+    work.file = File { id: work.file.id, inputs, valid: true, late: true }
+    work.written = r.written
     if work.fail_fast && work.report.failed > 0 { Engine.stop() }
 }
 
@@ -1586,7 +1650,11 @@ struct Session {
     // caused itself. The empty key counts batches that added test files.
     ended: u64 = 0,
     echoes: Map<str, u64> = Map.new(),
-    // The last write to the inputs of such files before their report.
+    // What the tests of the last batch wrote, and whether something else could
+    // write on their behalf. Only then the times of the files have to do:
+    // settled has the last write to the inputs of such files before the report.
+    written: Map<str, Vec<Option<std.sys.Stat>>> = Map.new(),
+    unseen: bool = false,
     settled: Map<str, u64> = Map.new(),
     // What the files of a single run have shown, for --last-failed.
     outcomes: Vec<Outcome> = [],
@@ -1925,6 +1993,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     let use_hybrid = o.hybrid || session.blood_first
     let once = !o.watch && !o.stdin
     let start = std.perf.now_ns()
+    let started = std.sys.Clock.wall().ns.to_u64()
     let scan = !(wake.scope is .Users)
     // A full scan never sees an earlier resolution. In between, the compiler
     // checks the directories and manifests that its targets depend on.
@@ -2092,7 +2161,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             let check = wake.scope is .All || file.failed || file.inputs.is_empty() || wake.users.contains(file.id)
             if check && !chosen { Engine.select_vitest(id); chosen = true }
             let modified = check && changed(file, true, mut stats, vite_config)
-            if echo && modified && !file.inputs.is_empty() && session.echoed(key, mut file) { modified = false }
+            if echo && modified && !file.inputs.is_empty() && session.echoed(key, mut file, vite_config) { modified = false }
             if modified { dirty = true }
             if !all_files && !modified && !file.failed && file.valid {
                 next.insert(key, file)
@@ -2124,6 +2193,8 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         }
         apply_setups(session, mut selections)
     }
+    session.written.clear()
+    session.unseen = o.blood && (session.blood_config.typecheck.is_some() || for cfg in session.blood_config.projects { if cfg.typecheck.is_some() { break true } } else { false })
     let hooked: Vec<bloodjs.ViteConfig> = []
     for selection in selections { if !selection.jobs.is_empty() { hooked.push(selection.jobs[0].vite_config.clone()) } }
     if !hooked.is_empty() { hooked.push(session.blood_config.clone()) }
@@ -2144,6 +2215,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
         pending_only = pending_only && pending
     }
     globals.finish()
+    session.record(globals.written)
     add_globals(mut total, globals)
     if o.blood { add_types(mut total, session.blood_config, o) }
     if !tests.is_empty() {
@@ -2153,7 +2225,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     for note in session.notes { total.logs.push(note.clone()) }
     for problem in session.problems { total.errors.push(problem.clone()) }
     total.failed += session.problems.len()
-    if echo { session.settle() }
+    if o.watch && (o.blood || use_hybrid) { session.settle(started) }
     let code = finish(mut total, o.json, start, pending_only, compact_blood)?
     if o.blood && o.framework == "mocha" && total.failed != 0 { return bloodjs.test_exit(total.failed, true) }
     code
@@ -2366,7 +2438,7 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
     let parsed: Option<view std.sync.Shared<std.sync.Mutex<bloodjs.ParsedModules>>> = if jobs.len() > 1 || (jobs.len() == 1 && !jobs[0].interpretation().config.babel.is_empty()) { .Some(shared) } else { .None }
     if (use_hybrid || o.blood) && parallel {
         // A failure must be able to stop the files behind it one by one.
-        if !o.fail_fast {
+        if !o.fail_fast && !o.watch {
             let slots: Vec<u64> = []
             let files: Vec<(str, bloodjs.TestOptions)> = []
             for i in 0..jobs.len() {
@@ -2418,6 +2490,7 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
             session.files.insert(project_key(id, path), job.file)
             continue
         }
+        if !once { session.record(job.written) }
         let r = move job.report
         if o.test_ids { add_test_ids(mut total, mut r, path, selection.name) }
         let file_pending = if job.interpreted { r.mocha_pending } else if node_run { r.node_pending } else if vitest_run { r.skipped > 0 } else { r.mocha_pending }
@@ -2577,7 +2650,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks, std.sys.Threa
     }
     if o.blood && o.report_cases {
         let options = bloodjs.TestOptions { cpu_count: std.tasks.Tasks.width(), report_cases: true, bun_test_env: o.bun_test_env, pngjs: o.pngjs, large: o.large,
-            infer: o.framework.is_empty(), filter: o.filter.clone(), json: o.json, serial: o.serial, mocha: o.framework == "mocha", jest: o.framework == "jest", bun: o.framework == "bun" }
+            infer: o.framework.is_empty(), filter: o.filter.clone(), json: o.json, serial: o.serial, mocha: o.framework == "mocha", jest: o.framework == "jest", bun: o.framework == "bun", config: bloodjs.ViteConfig { process_env: bun_env } }
         let projects: Vec<Vec<str>> = []
         let paths: Vec<str> = []
         if !o.config.is_empty() {

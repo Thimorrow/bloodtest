@@ -73,8 +73,8 @@ Attempts are available inside tests. Calling `t.try()` from a hook fails
 the hook. Unsupported interpreter operations and resource limits fail the
 run even inside a discarded attempt or a test marked `failing`. Snapshot
 comparisons, per-attempt timeouts, observable results and custom thenables
-returned directly from an attempt are unsupported. The top-level numeric
-`t.timeout()` argument is accepted but does not enforce an AVA deadline.
+returned directly from an attempt are unsupported. A top-level `t.timeout()`
+fails the test when no assertion runs for that many milliseconds.
 The interpreter's limits still apply. Avoid depending on the exact order
 of detached promise callbacks.
 
