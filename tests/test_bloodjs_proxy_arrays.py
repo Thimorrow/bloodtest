@@ -798,7 +798,7 @@ class ProxyArrays(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 # Only a recursion error may be caught, so any other limit must not print the marker.
-                handler = "throw e;" if "call stack" in message else "console.log('hidden');"
+                handler = "if (e instanceof RangeError) throw e;" if "call stack" in message else "console.log('hidden');"
                 result = self.cli(ROOT / "bloodjs", "-e", "try {" + source + "} catch(e) {" + handler + "}", status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)

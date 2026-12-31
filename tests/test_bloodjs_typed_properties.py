@@ -167,7 +167,7 @@ class TypedProperties(unittest.TestCase):
             ]:
                 with self.subTest(message=message):
                     # Only a recursion error may be caught, so any other limit must not reach the catch block.
-                    rethrow = "throw e;" if "call stack" in message else ""
+                    rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in message else ""
                     script.write_text("try {" + body + "} catch (e) {" + rethrow + "}", encoding="utf-8")
                     result = subprocess.run([ROOT / "bloodjs", script], cwd=directory,
                                             capture_output=True, text=True, timeout=15)

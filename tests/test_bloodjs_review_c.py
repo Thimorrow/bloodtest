@@ -52,7 +52,9 @@ class Runner(unittest.TestCase):
 
     def report(self, *arguments):
         proc = self.run_in(RUNNER, "--blood", "--json", *arguments)
-        return json.loads(proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, int(data["failed"] > 0), data)
+        return data
 
     def bun(self, source, files=None):
         self.write({"case.test.ts": HEADER + source, **(files or {})})

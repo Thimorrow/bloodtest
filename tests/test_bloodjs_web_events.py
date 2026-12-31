@@ -236,7 +236,7 @@ class WebEvents(unittest.TestCase):
              't.dispatchEvent(new Event("x"));', "Maximum call stack size exceeded"),
         ]:
             # Only a recursion error may be caught, so any other limit must not reach the catch block.
-            rethrow = "throw e;" if "call stack" in error else ""
+            rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in error else ""
             result = self.execute(BIN, 'const t = new EventTarget(); try {' + code + '} catch (e) {' + rethrow + '}', status=1)
             self.assertIn(error, result.stderr)
 

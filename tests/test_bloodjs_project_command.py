@@ -42,7 +42,8 @@ class ProjectCase(unittest.TestCase):
         self.assertEqual({test: found for test, found in statuses.items() if found != "passed"}, other or {}, report)
         found = [item["status"] for item in report["tests"]]
         self.assertEqual((report["passed"], report["skipped"]), (found.count("passed"), found.count("skipped")), report)
-        self.assertEqual(status, code, report)
+        self.assertEqual((status, bool(report["failed"])), (code, bool(code)), report)
+        self.assertGreaterEqual(report["failed"], found.count("failed"), report)
         self.assertEqual(len(report["errors"]), len(errors), report)
         for text in errors:
             self.assertIn(text, "\n".join(report["errors"]))

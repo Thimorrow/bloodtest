@@ -34,7 +34,9 @@ class ReviewCase(unittest.TestCase):
         code, report = self.run_project(root or self.project(files), *args)
         titles = {status: sorted(t["titles"][-1] for t in report["tests"] if t["status"] == status) for status in ("passed", "failed")}
         self.assertEqual(titles, {"passed": sorted(passed), "failed": sorted(failed)}, report)
-        self.assertEqual(code, int(bool(failed or errors)), report)
+        self.assertEqual((code, bool(report["failed"])), (int(bool(failed or errors)), bool(failed or errors)), report)
+        self.assertEqual(report["passed"], len(passed), report)
+        self.assertGreaterEqual(report["failed"], len(failed), report)
         self.assertEqual(len(report["errors"]), len(failed) if errors is None else len(errors), report)
         for text in errors or ():
             self.assertIn(text, "\n".join(report["errors"]))
@@ -111,7 +113,7 @@ class Values(ReviewCase):
     def test_a_custom_asymmetric_matcher_reads_a_getter_once(self):
         self.file(VITEST, """
             expect.extend({ anyNumber: value => ({ pass: typeof value === "number", message: () => "a number" }) });
-            test("counts", () => { let reads = 0; expect({ get n() { return ++reads; } }).toEqual({ n: expect.anyNumber() }); });
+            test("counts", () => { let reads = 0; expect({ get n() { return ++reads; } }).toEqual({ n: expect.anyNumber() }); expect(reads).toBe(1); });
             test("wrong", () => { expect({ get n() { return "x"; } }).toEqual({ n: expect.anyNumber() }); });
         """, ["counts"], ["wrong"])
 

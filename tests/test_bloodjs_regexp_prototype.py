@@ -186,7 +186,7 @@ class RegExpPrototype(unittest.TestCase):
             for tool in TOOLS:
                 with self.subTest(tool=tool, expression=expression):
                     # Only the recursion error may be caught.
-                    handler = "throw e;" if "call stack" in reason else 'console.log("caught");'
+                    handler = "if (e instanceof RangeError) throw e;" if "call stack" in reason else 'console.log("caught");'
                     code = "try { " + expression + "; } catch (e) { " + handler + " }"
                     result = self.cli(tool, "-e", code, status=1)
                     self.assertEqual(result.stdout, "")

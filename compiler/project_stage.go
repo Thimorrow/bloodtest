@@ -83,11 +83,26 @@ func companionRunsTests(stage string, scripts map[string]string, seen map[string
 	}
 	for _, command := range commandBreak.Split(stage, -1) {
 		words := strings.Fields(strings.NewReplacer("'", " ", `"`, " ", "(", " ", ")", " ").Replace(command))
+		manager, ran := "", false
 		for len(words) > 0 && (strings.Contains(words[0], "=") || strings.HasPrefix(words[0], "-") || slices.Contains(runnerPrefixes, words[0])) {
 			if words[0] == "bun" && len(words) > 1 && words[1] == "test" {
 				return true
 			}
+			if slices.Contains([]string{"npm", "pnpm", "yarn", "bun"}, words[0]) {
+				manager = words[0]
+			}
+			ran = ran || words[0] == "run" || words[0] == "run-script"
 			words = words[1:]
+		}
+		// An option before the run command may take a value.
+		if at := slices.IndexFunc(words, func(w string) bool { return w == "run" || w == "run-script" }); manager != "" && !ran && at >= 0 {
+			for words, ran = words[at+1:], true; len(words) > 0 && strings.HasPrefix(words[0], "-"); words = words[1:] {
+			}
+		}
+		// npm and pnpm only run scripts. Another word before the script is the
+		// value of an option such as --workspace, so nobody knows what runs.
+		if ran && (manager == "npm" || manager == "pnpm") && len(words) > 1 && scripts[words[0]] == "" {
+			return true
 		}
 		if len(words) == 0 {
 			continue
@@ -98,6 +113,17 @@ func companionRunsTests(stage string, scripts map[string]string, seen map[string
 		}
 		if strings.HasPrefix(name, "run-") || name == "npm-run-all" {
 			words = words[1:]
+			// A pattern such as test:* names several scripts. Follow all that
+			// start like it, which can only be too many.
+			for _, word := range words {
+				if at := strings.IndexAny(word, "*?{"); at >= 0 {
+					for key := range scripts {
+						if strings.HasPrefix(key, word[:at]) && follow(key) {
+							return true
+						}
+					}
+				}
+			}
 		} else {
 			words = words[:1]
 		}

@@ -248,6 +248,7 @@ class Threads(Runner):
         proc = self.run_in(self.root, BLOODJS, "--test", file)
         self.assertIn("Too many pending timers", proc.stdout + proc.stderr)
         self.assertIn("1 passed, 1 failed", proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 1)
 
 
 class Streams(Runner):
@@ -707,6 +708,7 @@ class Files(Runner):
         (self.root / "case.mjs").write_text(source, encoding="utf-8")
         proc = self.run_in(self.root, BLOODJS, "case.mjs")
         self.assertIn("256 MiB", proc.stderr)
+        self.assertEqual(proc.returncode, 1)
         self.assertEqual(file.stat().st_size, 256 << 20)
 
 
@@ -1070,6 +1072,7 @@ class Addons(Runner):
         for tool in [BLOODJS, *([NODE] if NODE else [])]:
             proc = self.run_in(self.root, tool, "case.cjs")
             self.assertEqual(proc.stdout, "0,1,4,4,4,16\n0,3,2,8,8,16\n0,-1,6,2,2,16\n0,-1,5,0,3,16\n0,1,2,1,1,16\n1\n", proc)
+            self.assertEqual(proc.returncode, 0)
 
     def test_calls_of_other_threads_during_the_shutdown(self):
         self.build(THREADS)

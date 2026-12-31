@@ -181,7 +181,7 @@ class Uint32Arrays(unittest.TestCase):
             ("const v={get length(){return new Uint32Array(v)}};new Uint32Array(v)", "Maximum call stack size exceeded"),
         ):
             # Only a recursion error may be caught, so any other limit must not reach the catch block.
-            rethrow = "throw e;" if "call stack" in error else ""
+            rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in error else ""
             self.entry.write_text("try {" + code + ";} catch(e) {" + rethrow + "}")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(tool=tool, code=code):

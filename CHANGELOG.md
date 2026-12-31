@@ -28,6 +28,8 @@
 - BloodJS loads compiled addons (`*.node`) through Node-API, with `require`, `createRequire` and `process.dlopen`. Addons that need V8 or libuv directly still fail to load. `--hybrid` can therefore choose BloodJS for files that use an addon.
 - `bloodtest --blood` runs the `jsdom` environment of Jest and Vitest by executing the project's own jsdom in BloodJS. The configuration, the installed Jest version or a file comment selects it. It replaces the small built-in window for jsdom projects. Jest resolves packages with `customExportConditions`, which is `browser` for jsdom from version 28.
 - BloodJS dates follow `process.env.TZ`, including changes at run time. Without TZ the local zone stays UTC on every host. Date strings follow V8, including its legacy formats, and fractional advances of fake timers add up as in Vitest and Jest.
+- Custom matchers in BloodJS receive the original value instead of a copy. A fetch that is aborted while its body arrives fails, and a promise that fails late in a `globalSetup` teardown fails the run.
+- `bloodtest --blood --changed` reports an invalid configuration even if no test is selected. Test scripts with patterns such as `run-s test:*` that Bloodtest cannot resolve are refused instead of being run in part.
 
 ## 0.2.0
 

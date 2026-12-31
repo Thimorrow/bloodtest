@@ -207,7 +207,7 @@ class NodeAssert(unittest.TestCase):
         ):
             with self.subTest(expr=expr):
                 # Only a recursion error may be caught, so any other limit must not print the marker.
-                handler = "throw e;" if "call stack" in message else 'console.log("hidden");'
+                handler = "if (e instanceof RangeError) throw e;" if "call stack" in message else 'console.log("hidden");'
                 path = self.write("bad.cjs", 'const a=require("assert");try {'+expr+'}catch(e){'+handler+'}')
                 result = self.cli(ROOT / "bloodjs", path, status=1)
                 self.assertIn(message, result.stderr)

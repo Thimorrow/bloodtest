@@ -197,7 +197,7 @@ class TypedFactories(unittest.TestCase):
             ("const a={[Symbol.iterator]:()=>Uint32Array.from(a)};Uint32Array.from(a)", "Maximum call stack size exceeded"),
         ):
             # Only a recursion error may be caught, so any other limit must not reach the catch block.
-            rethrow = "throw e;" if "call stack" in message else ""
+            rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in message else ""
             self.entry.write_text("try { " + code + "; } catch(e) {" + rethrow + "}")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(tool=tool, code=code):

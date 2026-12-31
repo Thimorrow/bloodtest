@@ -225,7 +225,7 @@ class TextDecoderTests(unittest.TestCase):
                  "d.decode(undefined,opt)", "Maximum call stack size exceeded"),
             ):
                 # Only a recursion error may be caught, so any other limit must not reach the catch block.
-                rethrow = "throw e;" if "call stack" in reason else ""
+                rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in reason else ""
                 self.entry.write_text("try {" + code + ";} catch(e) {" + rethrow + "}")
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(reason, self.cli(tool, status=1).stderr)

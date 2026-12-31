@@ -237,7 +237,7 @@ class BlobTests(unittest.TestCase):
                             ("const o = {get type(){return new Blob([], this);}}; new Blob([], o)", "Maximum call stack size exceeded"),
                             ("const b = new Blob(); b.slice({valueOf(){return b.slice(this);}})", "Maximum call stack size exceeded")):
             # Only a recursion error may be caught, so any other limit must not reach the catch block.
-            rethrow = "throw e;" if "call stack" in error else ""
+            rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in error else ""
             proc = subprocess.run([ROOT / "bloodjs", "-e", "try { " + expr + "; } catch (e) {" + rethrow + "}"],
                                   cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 1, proc)

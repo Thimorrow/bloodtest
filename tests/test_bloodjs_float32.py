@@ -240,7 +240,7 @@ class Float32Arrays(unittest.TestCase):
         ):
             with self.subTest(code=code):
                 # Only a recursion error may be caught, so any other limit must not reach the catch block.
-                rethrow = "throw e;" if "call stack" in error else ""
+                rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in error else ""
                 self.entry.write_text("try {" + code + ";} catch(e) {" + rethrow + "}")
                 for tool in ("bloodjs", "bloodrun"):
                     self.assertIn(error, self.cli(tool, status=1).stderr)

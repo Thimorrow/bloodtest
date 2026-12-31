@@ -376,7 +376,7 @@ class BloodMocks(unittest.TestCase):
         # The sentinel shows that the failure stays inside its own test, and
         # try/catch shows that a program cannot swallow it.
         # Only recursion errors may reach the catch block, as in Node.
-        rethrow = "throw e;" if "call stack" in message else ""
+        rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in message else ""
         data = self.run_source(HEAD + setup + f"""
             test("rejected", () => {{ try {{ {body}; }} catch (e) {{ {rethrow} }} }});
             test("sentinel", () => {{ expect(1).toBe(1); }});
