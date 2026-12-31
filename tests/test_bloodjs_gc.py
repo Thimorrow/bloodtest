@@ -318,6 +318,15 @@ test("mixed", () => {
 });
 """)
 
+    def test_a_test_can_hold_more_than_its_budget_from_the_reserve(self):
+        self.passes("""
+test("large", () => {
+    const keep = [];
+    for (let i = 0; i < 8000; i++) keep.push("x".repeat(100000));
+    expect(keep.length).toBe(8000);
+});
+""")
+
     def test_values_held_by_native_callers_stay_charged(self):
         # The partial result exists only on the native stack.
         report = self.exhausts("""
@@ -330,7 +339,7 @@ test("native", () => {
 test("report", () => { throw new Error("calls:" + calls); });
 """)
         calls = int(re.search(r"calls:(\d+)", report["errors"][1])[1])
-        self.assertLess(calls * 80000, 536870912 + 80000)
+        self.assertLess(calls * 80000, 2 * 536870912 + 80000)
 
     def test_retention_across_tests(self):
         report = self.exhausts("""

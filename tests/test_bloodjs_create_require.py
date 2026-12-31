@@ -381,10 +381,27 @@ class CreateRequire(unittest.TestCase):
             import errors from "./node_modules/native/index.mjs";
             console.log(native.fallback, native.errors.join(), errors.join());
         """, f"true {codes},MODULE_NOT_FOUND {codes}\n")
-        self.check("""
+        # An existing file outside is refused. Without one the request is just missing.
+        outside = self.root.parent / f"{self.root.name}-outside.cjs"
+        self.addCleanup(outside.unlink)
+        outside.write_text("module.exports = 1;", encoding="utf-8")
+        self.check(f"""
+            import {{createRequire}} from "node:module";
+            const load = createRequire(import.meta.url);
+            test("missing", () => expect(() => load("../{self.root.name}-missing" + ".cjs")).toThrow("Cannot find module"));
+            test("escape", () => {{ try {{ load("../{outside.stem}" + ".cjs"); }} catch {{}} }});
+        """, passed=1, error="createRequire")
+
+    def test_resolve_finds_files_of_any_kind(self):
+        for name in ("lib/a.ts", "lib/b.node", "lib/c.mjs", "lib/d/index.json"): self.write(name, "")
+        self.compare("""
             import {createRequire} from "node:module";
-            test("escape", () => { try { createRequire(import.meta.url)("../outside" + ".cjs"); } catch {} });
-        """, passed=0, error="createRequire")
+            const {resolve} = createRequire(import.meta.url), paths = [import.meta.dirname + "/lib"];
+            const names = ["../lib/a.ts", "./b", "./c.mjs", "./d", "./a", "./a.js"].map(id => {
+                try { return resolve(id, {paths}).slice(paths[0].length); } catch (e) { return e.code; }
+            });
+            console.log(names.join());
+        """, "/a.ts,/b.node,/c.mjs,/d/index.json,MODULE_NOT_FOUND,MODULE_NOT_FOUND\n")
 
 
 if __name__ == "__main__":

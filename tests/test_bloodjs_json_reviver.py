@@ -334,7 +334,8 @@ class JSONReviverTests(unittest.TestCase):
             status=1,
         )
         self.assertIn("Unhandled promise rejection: Error: reviver", async_proc.stderr)
-        self.assertEqual(async_proc.stdout, "")
+        # The first promise prints before the rejection ends the script, as in Node.
+        self.assertEqual(async_proc.stdout, "1\n")
 
         deep_proc = self.cli(
             ROOT / "bloodjs",

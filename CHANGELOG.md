@@ -4,6 +4,7 @@
 
 - BloodJS runs the project's own Babel when a Jest project configures plugins beyond the official presets, resolves the `require` build of packages in Jest, prints React and DOM nodes in snapshots, and supports `bun:sqlite`, `v8.serialize`, worker threads with messages, happy-dom and Vue components.
 - Files that BloodJS loads with `require` at run time no longer read packages again that the program already holds. Projects with their own Babel plugins start faster and need less memory. TypeScript types can contain bigint literals.
+- Outside of test files, BloodJS runs `import()` in code from `eval` and `new Function`, and `import(name)` reaches built-in modules. `require.resolve` finds files with any extension, a failed script keeps the output it printed before, and a test may hold up to 1 GiB if the reserve of its file allows it.
 - BloodJS stack traces contain the columns of calls, in Jest projects those of the original source.
 - Modules that BloodJS loads with `import()` or `require` and that call each other share their syntax trees at any depth. Prettier used a copy of its plugins per level before.
 - BloodJS runs WebAssembly modules in an interpreter, supports `fs.watch`, lets classes extend the fetch classes and proxies, and applies replaced methods of the fetch classes. Vitest projects can use plugins that transform, resolve or load files, aliases in modules that a computed import loads, and `vi.doMock` with originals in CommonJS.
