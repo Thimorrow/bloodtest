@@ -223,3 +223,10 @@ void bt_done(Watch *w) {
   free(w->dirty);
   free(w);
 }
+
+// The time that a file written now gets.
+uint64_t bt_file_clock(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}

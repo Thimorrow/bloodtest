@@ -241,3 +241,11 @@ void bt_done(Watch *w) {
   free(w->slots);
   free(w);
 }
+
+// The time that a file written now gets. Linux takes it from the last clock
+// tick, a few milliseconds behind the usual clock.
+uint64_t bt_file_clock(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME_COARSE, &now);
+  return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
