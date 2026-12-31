@@ -1,6 +1,9 @@
 """Standalone node:module uses VM builtins and lazily evaluated local CJS bodies."""
 
 import json
+import os
+import subprocess
+import sys
 import unittest
 
 if __package__:
@@ -42,6 +45,26 @@ class CreateRequire(unittest.TestCase):
         """, "function function require 1 false\ntrue true\ntrue true\ntrue x/y\nnode:path path\n4\n"
              + "TypeError ERR_INVALID_ARG_VALUE\n" * 7
              + "TypeError ERR_INVALID_ARG_TYPE\nTypeError ERR_INVALID_ARG_VALUE\n")
+
+    def test_plugins_share_a_loaded_package(self):
+        self.write("big.cjs", "let count = 0; exports.next = () => ++count;\n" + "".join(f"exports.f{i} = (a, b) => a + b * {i};\n" for i in range(9000)))
+        self.write("middle.cjs", 'exports.next = () => require("./big.cjs").next();')
+        for i in range(40):
+            self.write(f"plugin{i}.cjs", 'module.exports = require("./middle.cjs").next() + require("./big.cjs").next();')
+        source = """
+            import {createRequire} from "node:module";
+            const load = createRequire(import.meta.url), sums = [];
+            for (let i = 0; i < 40; i++) sums.push(load(["./plugin", i, ".cjs"].join("")));
+            console.log(sums.join());
+        """
+        self.compare(source, ",".join(str(4 * i + 3) for i in range(40)) + "\n")
+        # One syntax tree per plugin took 1.9 GB.
+        entry = self.write("memory.mjs", source)
+        proc = subprocess.Popen([cjs.ROOT / "bloodjs", entry], stdout=subprocess.DEVNULL)
+        _, status, usage = os.wait4(proc.pid, 0)
+        proc.returncode = status
+        self.assertEqual(status, 0)
+        self.assertLess(usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024), 500_000_000)
 
     def test_inline_module_base(self):
         self.write("answer.cjs", "module.exports = 42;")
