@@ -1,21 +1,34 @@
 namespace bloodjs
 
-// Jest runs globalSetup once before the first test file and globalTeardown
-// once after the last one, in a process of their own. Both share this VM.
-// Tests only see the environment variables and files a setup leaves behind.
+// What the hooks report. Tests only see the environment variables and files a
+// setup leaves behind.
 pub struct JestGlobals {
     errors: Vec<str> = [],
     logs: Vec<str> = [],
     // Environment variables that the setups changed. None removes one.
     env: Vec<(str, Option<str>)> = [],
+    // Complete after the teardown.
+    written: Written = Written {},
+}
+
+// Jest runs globalSetup once before the first test file and globalTeardown
+// once after the last one, in a process of their own. Both share this VM.
+priv struct GlobalHooks {
+    result: JestGlobals = JestGlobals {},
     teardowns: Vec<(str, str)> = [],
     // The Babel settings of each hook.
     babel: Map<str, str> = Map.new(),
-    // Complete once finish() returns.
-    written: Written = Written {},
     program: Program = Program {},
     vm: Machine = Machine {},
 }
+
+// The VM cannot change its thread and needs as much stack as a test, because
+// Babel recurses deeply. So one thread runs the setup, waits for the tests and
+// runs the teardown.
+priv linear struct HookThread { thread: std.sys.Thread<JestGlobals>, finish: std.sync.Sink<bool> }
+priv linear struct HookInput { configs: Vec<ViteConfig>, stack: u64, ready: std.sync.Sink<JestGlobals>, finish: std.sync.Channel<bool> }
+
+pub linear struct JestHooks { result: JestGlobals, thread: Option<HookThread> }
 
 priv const JEST_GLOBALS_JS: str = r#"
 import { inspect } from "node:util";
@@ -69,7 +82,7 @@ priv fn settle_globals(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.
     vm.bun_check_rejections(0)?
 }
 
-fn JestGlobals.run(mut g: JestGlobals, kind: str, file: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn GlobalHooks.run(mut g: GlobalHooks, kind: str, file: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let from = g.vm.logs.len()
     g.program.babel = g.babel.get_cloned(file) ?? ""
     let problem = try {
@@ -77,9 +90,9 @@ fn JestGlobals.run(mut g: JestGlobals, kind: str, file: str, root: str) -> bool 
         if text.is_empty() && kind == "globalSetup" { settle_globals(mut g.vm, g.program)? }
         text
     } catch { e => "Jest: Got error running $kind - $file, reason: ${e.description()}" }
-    for i in from..g.vm.logs.len() { g.logs.push(g.vm.logs[i].clone()) }
+    for i in from..g.vm.logs.len() { g.result.logs.push(g.vm.logs[i].clone()) }
     if problem.is_empty() { return true }
-    g.errors.push(problem)
+    g.result.errors.push(problem)
     false
 }
 
@@ -88,10 +101,68 @@ priv fn add_global(mut hooks: Vec<(str, str)>, file: str, root: str) {
     if !file.is_empty() { hooks.push((file.clone(), root.clone())) }
 }
 
+priv fn run_hooks(move input: HookInput) -> JestGlobals needs { std.sys.Fs, std.sys.Clock } {
+    let HookInput { configs, stack, ready, finish } = move input
+    let g = run_global_setups(configs, stack)
+    let _ = ready.send(g.result.clone())
+    std.sync.Sink.release(move ready)
+    let _ = try { finish.recv()? } catch { std.sync.ChannelClosed => true }
+    std.sync.Channel.release(move finish)
+    g.finish()
+    g.result
+}
+
 // The configurations are those of the projects with a test file to run,
 // followed by the one of the whole run. Each path runs once.
-pub fn jest_global_setup(configs: Vec<ViteConfig>) -> JestGlobals needs { std.sys.Fs, std.sys.Clock } {
-    let g = JestGlobals {}
+pub fn jest_global_setup(configs: Vec<ViteConfig>) -> JestHooks needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let used = for config in configs { if !config.global_setup.is_empty() || !config.global_teardown.is_empty() { break true } } else { false }
+    if !used { return JestHooks { result: JestGlobals {}, thread: .None } }
+    let ready = std.sync.Channel.new<JestGlobals>(1)
+    let finish = std.sync.Channel.new<bool>(1)
+    let sink = finish.sink()
+    let input = HookInput { configs: configs.clone(), stack: stack_units(DEEP_STACK_BYTES), ready: ready.sink(), finish: move finish }
+    let started: Result<std.sys.Thread<JestGlobals>, std.sys.Thread.SpawnError<HookInput>> = match std.sys.Thread.spawn(move input, std.sys.Thread.Options { stack_bytes: .Some(DEEP_STACK_BYTES) }, { move input => run_hooks(move input) }) {
+        .Ok(thread) => .Ok(move thread),
+        .Err(refused) => {
+            // The usual stack is still enough for most hooks.
+            let std.sys.Thread.SpawnError { arg: input, .. } = move refused
+            input.stack = stack_units(POOL_STACK_BYTES)
+            std.sys.Thread.spawn(move input, std.sys.Thread.Options {}, { move input => run_hooks(move input) })
+        },
+    }
+    match move started {
+        .Ok(thread) => {
+            let result = try { ready.recv()? } catch { std.sync.ChannelClosed => JestGlobals { errors: ["Jest: globalSetup never finished"] } }
+            std.sync.Channel.release(move ready)
+            JestHooks { result, thread: .Some(HookThread { thread: move thread, finish: move sink }) }
+        },
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg: input, error } = move refused
+            let HookInput { ready: unused, finish, .. } = move input
+            std.sync.Sink.release(move unused)
+            std.sync.Channel.release(move finish)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ready)
+            JestHooks { result: JestGlobals { errors: ["Jest: cannot start globalSetup: $error"] }, thread: .None }
+        },
+    }
+}
+
+pub fn jest_global_teardown(move hooks: JestHooks) -> JestGlobals needs { std.sys.Threads } {
+    let JestHooks { result, thread } = move hooks
+    match move thread {
+        .Some(running) => {
+            let HookThread { thread, finish } = move running
+            finish.close()
+            std.sync.Sink.release(move finish)
+            std.sys.Thread.join(move thread)
+        },
+        .None => result,
+    }
+}
+
+priv fn run_global_setups(configs: Vec<ViteConfig>, stack: u64) -> GlobalHooks needs { std.sys.Fs, std.sys.Clock } {
+    let g = GlobalHooks {}
     let setups: Vec<(str, str)> = []
     let teardowns: Vec<(str, str)> = []
     let files = Set.new<str>()
@@ -103,7 +174,6 @@ pub fn jest_global_setup(configs: Vec<ViteConfig>) -> JestGlobals needs { std.sy
         add_global(mut setups, config.global_setup, config.root_dir)
         add_global(mut teardowns, config.global_teardown, config.root_dir)
     }
-    if files.is_empty() { return g }
     g.teardowns = teardowns
     let last = configs[configs.len() - 1]
     // Like Jest, the first project with this hook compiles it, or else the first one.
@@ -120,27 +190,28 @@ pub fn jest_global_setup(configs: Vec<ViteConfig>) -> JestGlobals needs { std.sy
     let kind = if setups.is_empty() { "globalTeardown" } else { "globalSetup" }
     let _ = try {
         let loader = Loader { jest: true }
-        loader.configure_limits(true)
+        loader.configure_limits(true, stack > stack_units(POOL_STACK_BYTES))
         let entry = std.path.join(last.root_dir, config_module("bloodtest"))
         loader.program.entry_path = entry.clone()
         let _ = loader.add(entry, "const ROOT = ${std.json.encode(last.root_dir)}, MODULES = {$modules};\n$JEST_GLOBALS_JS", false)?
         loader.link_created_requires()?
         g.program = loader.program
+        g.vm.stack_units = stack
         g.vm.process_env = [("NODE_ENV", "test")]
         for item in last.process_env { g.vm.process_env.push(item.clone()) }
         g.vm.jest_hooks = true
         g.vm.large_initialization()
         g.vm.run(g.program)?
         g.vm.finish_host_jobs(g.program)?
-    } catch { e => { g.errors.push("Jest: Got error running $kind, reason: ${e.description()}"); return g } }
+    } catch { e => { g.result.errors.push("Jest: Got error running $kind, reason: ${e.description()}"); return g } }
     for item in setups { if !g.run("globalSetup", item.0, item.1) { return g } }
     try {
         let changed = std.json.decode<Vec<JestVariable>>(call_global(mut g.vm, g.program, [string("env")])?) ??
             fail Issue { line: 0, message: "invalid environment" }
         for item in changed {
-            g.env.push((item.name.clone(), item.value.clone()))
+            g.result.env.push((item.name.clone(), item.value.clone()))
         }
-    } catch { e => g.errors.push("Jest: globalSetup: ${e.description()}") }
+    } catch { e => g.result.errors.push("Jest: globalSetup: ${e.description()}") }
     g
 }
 
@@ -155,12 +226,12 @@ pub fn JestGlobals.apply(g: JestGlobals, mut config: ViteConfig) {
 
 // Jest skips the teardown when a setup failed, and it reports the first
 // teardown that fails.
-pub fn JestGlobals.finish(mut g: JestGlobals) needs { std.sys.Fs, std.sys.Clock } {
-    if g.errors.is_empty() {
+priv fn GlobalHooks.finish(mut g: GlobalHooks) needs { std.sys.Fs, std.sys.Clock } {
+    if g.result.errors.is_empty() {
         let files = std.mem.take(mut g.teardowns)
         for item in files { if !g.run("globalTeardown", item.0, item.1) { break } }
     }
     g.vm.close_sockets()
     g.vm.close_host()
-    g.vm.report_written(mut g.written)
+    g.vm.report_written(mut g.result.written)
 }

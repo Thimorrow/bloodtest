@@ -342,6 +342,24 @@ class Hooks(ReviewCase):
         self.check({**Projects.BABEL, "package.json": {"scripts": {"test": "jest"}, "jest": {"globalSetup": "./up.js", "globalTeardown": "./down.js"}},
                     "up.js": up, "down.js": down, "a.test.js": 'test("set", () => { expect(process.env.UP).toBe("compiled"); });'}, ["set"])
 
+    def test_a_global_hook_recurses_as_deeply_as_a_test(self):
+        # Babel does, for example with preset-env. Setup and teardown share their variables.
+        deep = "const deep = n => n ? deep(n - 1) + 1 : 0;"
+        self.check({
+            "package.json": {"scripts": {"test": "jest"}, "jest": {"globalSetup": "./up.js", "globalTeardown": "./down.js"}},
+            "up.js": deep + "module.exports = () => { globalThis.depth = deep(5000); process.env.DEPTH = String(globalThis.depth); };",
+            "down.js": deep + "module.exports = () => { if (globalThis.depth !== 5000 || deep(5000) !== 5000) throw new Error('lost'); };",
+            "a.test.js": deep + 'test("deep", () => { expect([process.env.DEPTH, deep(5000)]).toEqual(["5000", 5000]); });',
+        }, ["deep"])
+
+    def test_a_global_hook_loads_long_export_chains_of_babel(self):
+        # @babel/types since 7.28 has such lines.
+        core = "node_modules/@babel/core/index.js"
+        chain = "".join(f"exports.a{i} = " for i in range(100)) + "void 0;\n"
+        self.check({**Projects.BABEL, core: chain + Projects.BABEL[core], "package.json": {"scripts": {"test": "jest"}, "jest": {"globalSetup": "./up.js"}},
+                    "up.js": chain + "module.exports = () => { process.env.UP = 'NAME'; };",
+                    "a.test.js": 'test("set", () => { expect(process.env.UP).toBe("compiled"); });'}, ["set"])
+
 
 class Projects(ReviewCase):
     def test_a_single_project_keeps_the_global_hooks_of_its_parent(self):
