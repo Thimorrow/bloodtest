@@ -1463,16 +1463,15 @@ static void run_event(struct vm *vm, struct event *event) {
     else if (function && !fixed(env, SLOT_UNDEFINED, &self)) invoke(env, "call", self, function, 0, NULL, NULL);
     return;
   }
+  void *context = own->context, *data = own->finalize_data;
+  napi_finalize finalize = own->finalize;
+  if (own->function) tell(env, (struct ask){.op = "unref", .args = {V(own)}});
   pthread_mutex_lock(&queue_lock);
+  // From here on the last thread to let go frees it, so nothing may read it below.
   own->closing = own->finished = true;
   vm->open--;
   if (own->held) vm->held--;
   pthread_cond_broadcast(&own->space);
-  pthread_mutex_unlock(&queue_lock);
-  if (own->function) tell(env, (struct ask){.op = "unref", .args = {V(own)}});
-  void *context = own->context, *data = own->finalize_data;
-  napi_finalize finalize = own->finalize;
-  pthread_mutex_lock(&queue_lock);
   if (!own->threads) tsfn_free(own);
   pthread_mutex_unlock(&queue_lock);
   if (finalize) finalize(env, data, context);
@@ -1502,21 +1501,32 @@ static void run_job(struct fiber *fiber, struct vm *vm) {
         free(hook);
       }
     }
-    while (vm->first) {
-      struct event *event = vm->first;
-      vm->first = event->next;
-      if (!vm->first) vm->last = NULL;
-      if (event->kind == EVENT_CALL) ((struct tsfn *)event->target)->closing = true;
-      if (event->kind == EVENT_WORK) ((struct work *)event->target)->state = WORK_CANCELLED;
-      run_event(vm, event);
+    // Other threads may still call. From here on they hear napi_closing, but
+    // what was accepted before still gets its cleanup call.
+    pthread_mutex_lock(&queue_lock);
+    for (struct tsfn *own = tsfns; own; own = own->next) {
+      if (own->vm != vm) continue;
+      own->closing = true;
+      pthread_cond_broadcast(&own->space);
+    }
+    for (;;) {
+      struct event *event = vm->first, final = {.kind = EVENT_FINAL};
+      if (event) {
+        vm->first = event->next;
+        if (!vm->first) vm->last = NULL;
+        if (event->kind == EVENT_WORK) ((struct work *)event->target)->state = WORK_CANCELLED;
+      } else {
+        struct tsfn *own = tsfns;
+        while (own && (own->vm != vm || own->finished)) own = own->next;
+        if (!own) break;
+        final.target = own;
+      }
+      pthread_mutex_unlock(&queue_lock);
+      run_event(vm, event ? event : &final);
       free(event);
+      pthread_mutex_lock(&queue_lock);
     }
-    for (struct tsfn *own = tsfns, *next; own; own = next) {
-      next = own->next;
-      if (own->vm != vm || own->finished) continue;
-      struct event event = {.kind = EVENT_FINAL, .target = own};
-      run_event(vm, &event);
-    }
+    pthread_mutex_unlock(&queue_lock);
     for (napi_env env = vm->envs; env; env = env->next) {
       while (env->boxes.next != &env->boxes) box_finalize((struct box *)env->boxes.next);
       struct box data = env->instance;

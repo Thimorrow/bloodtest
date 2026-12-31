@@ -15,6 +15,8 @@ priv const RL_PUMP: u64 = 8
 priv const RL_PROMPT: u64 = 9
 // Detaches the interface from a live input.
 priv const RL_STOP: u64 = 10
+// The read of the pump that an async iterator took over.
+priv const RL_TAKEN: u64 = 11
 
 // Like Node, listen for data instead of reading. A mocked stdin only emits.
 priv const LINE_FEED_JS: str = r#"
@@ -51,6 +53,7 @@ return input => {
 priv fn Machine.new_readline(mut vm: Machine, args: Vec<Value>, source: Value, line: u64) -> Value fails { Issue } {
     let input = args.get_cloned(0) ?? Value {}
     let output = args.get_cloned(1) ?? Value {}
+    let delay = 0.0
     if input.kind == Kind.Object && args.len() == 1 {
         let options = input.index
         input = Value {}
@@ -60,7 +63,7 @@ priv fn Machine.new_readline(mut vm: Machine, args: Vec<Value>, source: Value, l
                 if prop.name == "output" { output = prop.value.clone(); continue }
                 if prop.name == "prompt" && prop.value.kind == Kind.String { continue }
                 if prop.name == "terminal" && prop.value.kind == Kind.Boolean && !prop.value.truth() { continue }
-                if prop.name == "crlfDelay" && prop.value.kind == Kind.Number && prop.value.number == std.f64.INFINITY { continue }
+                if prop.name == "crlfDelay" && prop.value.kind is .Number | .Undefined | .Null { delay = prop.value.number; continue }
             }
             fail Issue { line, message: "Unsupported readline option '${prop.name}'" }
         }
@@ -68,10 +71,11 @@ priv fn Machine.new_readline(mut vm: Machine, args: Vec<Value>, source: Value, l
     if source.kind != Kind.Readable { fail Issue { line, message: "readline requires a Readable stream" } }
     let it = vm.readable_iterator(source, false, line)?
     let decoder = vm.new_decoder([], line)?
-    let data = Record { items: [it, output.clone(), decoder, string(""), boolean(false), boolean(false), boolean(false)] }
+    let data = Record { items: [it, output.clone(), decoder, string(""), number(0.0), boolean(false), boolean(false)] }
     data.append_field("input", input)
     data.append_field("output", output)
     data.append_field("terminal", boolean(false))
+    data.append_field("crlfDelay", number(if delay < 100.0 || delay.is_nan() { 100.0 } else { delay }))
     data.append_field("closed", boolean(false))
     data.offline_methods("readline", ["question", "close"])
     data.properties.push(Property { name: async_iterator_key(line)?, value: builtin("offline.readline.iterator"), enumerable: false })
@@ -88,6 +92,7 @@ priv fn Machine.new_line_emitter(mut vm: Machine, args: Vec<Value>, source: Valu
     let prompt = if args.len() == 1 && args[0].kind == Kind.Object { vm.member(args[0], "prompt", line)? } else { Value {} }
     vm.heap[id].items.push(if prompt.kind == Kind.String { prompt } else { string("> ") })
     vm.heap[id].items.push(stop.clone())
+    vm.heap[id].items.push(Value {})
     vm.heap[id].offline_methods("readline", ["prompt", "setPrompt"])
     let events = vm.events_module(line)?
     let proto = vm.heap[events.index].items[3].clone()
@@ -105,12 +110,16 @@ priv fn Machine.readline_pump(mut vm: Machine, p: Program, reader: Value, line: 
     // The last line without a line break has already ended the input.
     if vm.heap[id].items[RL_CLOSED].truth() { return vm.readline_close(p, reader, line)? }
     let request = vm.readline_call(p, "offline.readline.next", reader, [], line)?
+    vm.heap[id].items[RL_TAKEN] = request.clone()
     vm.bun_subscribe(p, request.index, Value { kind: Kind.Builtin, text: "promise.readlineEvent", scope: request.index, index: id }, line)?
 }
 
 fn Machine.readline_event(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let reader = Value { kind: Kind.Object, index: job.index, text: "offline.readline" }
     let result = vm.heap[job.scope].items[0].clone()
+    let pump = vm.heap[job.index].items[RL_PUMP].clone()
+    if pump.kind == Kind.Boolean && !pump.truth() && vm.heap[job.index].items[RL_ANSWER].nullish() { return }
+    vm.heap[job.index].items[RL_TAKEN] = Value {}
     if vm.heap[job.scope].items[2].truth() {
         let _ = vm.emit_event(p, reader, "error", [result], line)?
         return
@@ -151,7 +160,9 @@ priv fn Machine.readline_finish(mut vm: Machine, p: Program, out: u64, value: Va
     vm.bun_settle(p, out, result, false, line)?
 }
 
-// A CR may be followed by LF in the next chunk. The decoder also preserves
+priv fn readline_now() -> f64 needs { std.sys.Clock } { std.perf.now_ns().to_f64() / 1000000.0 }
+
+// A CR may be followed by LF in the next chunk, up to crlfDelay later. The decoder also preserves
 // partial UTF-8 characters when a Buffer boundary splits a code point.
 priv fn Machine.readline_chunk(mut vm: Machine, p: Program, out: u64, chunk: str, end: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let id = vm.heap[out].keys[0].index
@@ -160,14 +171,17 @@ priv fn Machine.readline_chunk(mut vm: Machine, p: Program, out: u64, chunk: str
     vm.spend_steps(length + 1, line)?
     vm.charge(length * 2 + 64, line)?
     let data = "${vm.heap[id].items[RL_TAIL].text}$chunk"
-    let skip = vm.heap[id].items[RL_CR].truth()
+    let waited = readline_now() - vm.heap[id].items[RL_CR].number
+    let skip = vm.heap[id].items[RL_CR].truth() && waited <= vm.heap[id].duplex_field("crlfDelay").number
     let start = if skip && data.starts_with("\n") { 1u64 } else { 0u64 }
-    if !data.is_empty() { vm.heap[id].items[RL_CR] = boolean(false) }
+    if !data.is_empty() { vm.heap[id].items[RL_CR] = number(0.0) }
     for i in start..data.len() {
         let c = data.byte(i)
         if c != '\n' && c != '\r' { continue }
-        vm.heap[id].items[RL_TAIL] = string(data[i+1..data.len()].clone())
-        vm.heap[id].items[RL_CR] = boolean(c == '\r')
+        let pair = c == '\r' && i + 1 < data.len() && data.byte(i + 1) == '\n'
+        let rest = if pair { i + 2 } else { i + 1 }
+        vm.heap[id].items[RL_TAIL] = string(data[rest..data.len()].clone())
+        if c == '\r' && rest == i + 1 && rest == data.len() { vm.heap[id].items[RL_CR] = number(readline_now()) }
         return vm.readline_finish(p, out, string(data[start..i].clone()), false, false, line)?
     }
     if end {
@@ -177,6 +191,8 @@ priv fn Machine.readline_chunk(mut vm: Machine, p: Program, out: u64, chunk: str
         return vm.readline_finish(p, out, if done { Value {} } else { string(data[start..data.len()].clone()) }, done, false, line)?
     }
     vm.heap[id].items[RL_TAIL] = string(data[start..data.len()].clone())
+    // Count from the read, so that a slow consumer does not split a CRLF.
+    if vm.heap[id].items[RL_CR].truth() { vm.heap[id].items[RL_CR] = number(readline_now()) }
     let it = vm.heap[id].items[RL_INPUT].clone()
     let request = vm.readable_method(p, it, "readable.next", [], line)?
     let job = Value { kind: Kind.Builtin, text: "promise.readline", scope: request.index, index: out }
@@ -199,10 +215,13 @@ fn Machine.readline_reaction(mut vm: Machine, p: Program, job: Value, line: u64)
 fn Machine.readline_call(mut vm: Machine, p: Program, name: str, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if name is "offline.createInterface" | "offline.readline.createInterface" {
         let source = args.get_cloned(0) ?? Value {}
-        if source.kind == Kind.Object && args.len() == 1 && vm.private_slot(source, "node.duplex").is_none() { source = vm.member(source, "input", line)? }
+        if source.kind == Kind.Object && args.len() == 1 && vm.private_slot(source, "node.duplex").is_none() && vm.private_slot(source, "node.reader").is_none() {
+            source = vm.member(source, "input", line)?
+        }
         let stop = Value {}
-        if source.kind == Kind.Object && vm.private_slot(source, "node.duplex").is_some() {
-            let feed = if name == "offline.createInterface" { vm.duplex_iterator(p, source, line)? } else {
+        let duplex = source.kind == Kind.Object && vm.private_slot(source, "node.duplex").is_some()
+        if duplex || (source.kind == Kind.Object && vm.private_slot(source, "node.reader").is_some()) {
+            let feed = if duplex && name == "offline.createInterface" { vm.duplex_iterator(p, source, line)? } else {
                 let factory = vm.engine_script(p, "node:readline", "", LINE_FEED_JS, line)?
                 let made = vm.call(p, vm.call(p, factory, [], line)?, [source.clone()], line)?
                 stop = vm.heap[made.index].items[1].clone()
@@ -221,10 +240,7 @@ fn Machine.readline_call(mut vm: Machine, p: Program, name: str, base: Value, ar
     let id = reader.index
     if name == "offline.readline.iterator" {
         if iter { return base.clone() }
-        if vm.heap[id].items.len() > RL_PUMP {
-            if vm.heap[id].items[RL_BUSY].truth() { fail Issue { line, message: "Iterating a readline interface that already reads is unsupported" } }
-            vm.heap[id].items[RL_PUMP] = boolean(false)
-        }
+        if vm.heap[id].items.len() > RL_PUMP { vm.heap[id].items[RL_PUMP] = boolean(false) }
         let data = Record { items: [reader] }
         data.offline_methods("readline", ["next", "return"])
         data.properties.push(Property { name: async_iterator_key(line)?, value: builtin("offline.readline.iterator"), enumerable: false })
@@ -250,6 +266,9 @@ fn Machine.readline_call(mut vm: Machine, p: Program, name: str, base: Value, ar
         return Value {}
     }
     if name == "offline.readline.question" && vm.heap[id].items.len() > RL_PUMP { return vm.readline_ask(p, reader, args, line)? }
+    if iter && vm.heap[id].items.len() > RL_PUMP && !vm.heap[id].items[RL_TAKEN].nullish() {
+        return std.mem.replace(mut vm.heap[id].items[RL_TAKEN], Value {})
+    }
     if vm.heap[id].items[RL_BUSY].truth() { fail Issue { line, message: "Concurrent readline questions are unsupported" } }
     let question = name == "offline.readline.question"
     if question {

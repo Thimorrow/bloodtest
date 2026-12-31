@@ -13,10 +13,11 @@ struct BabelFiles {
 }
 
 @derive(std.Json)
-priv struct BabelInput { files: Vec<str> = [] }
+struct BabelInput { files: Vec<str> = [], ignored: Vec<str> = [] }
 
+// changed and size are those of the source that the VM read.
 @derive(std.Json)
-struct BabelFile { id: str, code: Option<str> = .None, error: str = "" }
+struct BabelFile { id: str, code: Option<str> = .None, error: str = "", changed: f64 = 0.0, size: u64 = 0 }
 
 @derive(std.Json)
 priv struct BabelBatch { units: Vec<BabelFile> = [], error: str = "" }
@@ -31,6 +32,7 @@ import fs from "node:fs";
 import nodePath from "node:path";
 import { createRequire } from "node:module";
 const { root, rules, ignored, haste } = INPUT;
+const skipped = ignored.map(text => new RegExp(text));
 const isFile = path => { try { return fs.statSync(path).isFile(); } catch { return false; } };
 const compileFiles = () => {
   const near = createRequire(root + "/");
@@ -38,7 +40,7 @@ const compileFiles = () => {
   try { from = createRequire(near.resolve("babel-jest")); } catch {}
   const babel = from("@babel/core");
   const local = text => text.replaceAll("<rootDir>", root.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
-  const tests = rules.map(rule => new RegExp(local(rule.pattern))), skipped = ignored.map(text => new RegExp(local(text)));
+  const tests = rules.map(rule => new RegExp(local(rule.pattern)));
   const compile = id => {
     const rule = rules[tests.findIndex(test => test.test(id))];
     if (!rule || !/(^|\/)babel-jest(\/|$)/.test(rule.name) || skipped.some(test => test.test(id))) return { id };
@@ -68,8 +70,9 @@ const compileFiles = () => {
     const [id] = queue.splice(units.length ? REQUEST.seed * 7919 % queue.length : 0, 1);
     if (seen.has(id) || (units.length && fs.statSync(id, { throwIfNoEntry: false })?.size > budget)) continue;
     seen.add(id);
+    const { ctimeMs: changed, size } = fs.statSync(id, { throwIfNoEntry: false }) ?? { ctimeMs: 0, size: 0 };
     try {
-      const unit = compile(id);
+      const unit = { ...compile(id), changed, size };
       units.push(unit);
       const code = unit.code ?? fs.readFileSync(id, "utf8");
       budget -= code.length;
@@ -78,10 +81,10 @@ const compileFiles = () => {
         const pack = haste.find(({ name }) => spec === name || spec.startsWith(name + "/"));
         const base = pack ? pack.value + spec.slice(pack.name.length) : /^\.{0,2}\//.test(spec) ? nodePath.resolve(nodePath.dirname(id), spec) : "";
         const file = base && extensions.map(end => base + end).find(isFile);
-        if (file && /\.[cm]?[jt]sx?$/.test(file) && !file.includes("/node_modules/")) next.push(fs.realpathSync(file));
+        if (file && /\.[cm]?[jt]sx?$/.test(file) && !skipped.some(test => test.test(fs.realpathSync(file)))) next.push(fs.realpathSync(file));
       }
       queue.unshift(...next);
-    } catch (error) { units.push({ id, error: String(error?.message ?? error) }); }
+    } catch (error) { units.push({ id, changed, size, error: String(error?.message ?? error) }); }
   }
   return { units };
 };
@@ -90,12 +93,34 @@ try { result = compileFiles(); } catch (error) { result = { error: String(error?
 console.log(JSON.stringify(result));
 "#
 
+// A test may rewrite a source that an earlier test compiled.
+priv fn BabelFile.current(file: BabelFile) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(file.id) ?? return false
+    info.len == file.size && info.changed.ns.to_f64() / 1000000.0 == file.changed
+}
+
+// The transformIgnorePatterns of Jest. An ignored file must not start a VM.
+priv fn ignores(patterns: Vec<str>, path: str) -> bool fails { Issue } {
+    for text in patterns {
+        if text == "/node_modules/" { if path.contains(text) { return true } else { continue } }
+        let flags = regex_flags("", 0)?
+        if compile_pattern(text, 0, flags)?.search(regex_input(path, flags), 0, false, mut Machine {})?.is_some() { return true }
+    }
+    false
+}
+
 // The compiled text of a project file. A file that no transform matches keeps its source.
-fn Loader.babel_source(loader: Loader, path: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
-    let config = loader.config.babel
-    if config.is_empty() || !path.starts_with("/") || path.contains("/node_modules/") || path.contains("?") ||
+fn Loader.babel_source(mut loader: Loader, path: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if loader.config.babel.is_empty() || !path.starts_with("/") || path.contains("?") ||
         !(ts_extension(path) || path.ends_with(".tsx") || path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".cjs") || path.ends_with(".mjs")) { return .None }
-    let input = std.json.decode<BabelInput>(config) ?? fail Issue { line: 0, message: "Invalid Babel settings" }
+    if loader.babel_input.is_none() {
+        let decoded = std.json.decode<BabelInput>(loader.config.babel) ?? fail Issue { line: 0, message: "Invalid Babel settings" }
+        loader.babel_input = .Some(decoded)
+    }
+    let config = loader.config.babel
+    let input = loader.babel_input ?? BabelInput {}
+    if ignores(input.ignored, path)? { return .None }
+    let files = input.files.clone()
     let found: Option<BabelFile> = .None
     let known: Vec<str> = []
     let wanted: Vec<str> = [path.clone()]
@@ -103,10 +128,10 @@ fn Loader.babel_source(loader: Loader, path: str) -> Option<str> needs { std.sys
     if loader.parsed is .Some(shared) {
         shared.with_mutex { mut parsed =>
             let state = parsed.babel.remove(config.clone()) ?? BabelFiles {}
-            found = state.done.get_cloned(path)
+            if state.done.get_cloned(path) is .Some(file) && file.current() { found = .Some(file) }
             if found.is_none() {
-                state.done.for_each { id, _ => known.push(id.clone()) }
-                for file in input.files {
+                state.done.for_each { id, file => if file.current() { known.push(id.clone()) } }
+                for file in files {
                     if wanted.len() > BABEL_TESTS { break }
                     if file != path && !state.taken.contains(file) { wanted.push(file.clone()) }
                 }
@@ -121,7 +146,7 @@ fn Loader.babel_source(loader: Loader, path: str) -> Option<str> needs { std.sys
         // The compiler recurses deeply. shortcut: it takes an eighth of the
         // deep stack without knowing how much the caller already uses.
         let stack = stack_units(if loader.deep { DEEP_STACK_BYTES / 8 } else { POOL_STACK_BYTES })
-        let task = "{wanted:$request,known:${std.json.encode(known)},seed:$seed,budget:$BABEL_SOURCE}"
+        let task = "{wanted:$request,known:${std.json.encode(known)},seed:$seed,budget:${if loader.parsed.is_some() { BABEL_SOURCE } else { 0u64 }}}"
         let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
         let units = if size > BABEL_SOURCE && loader.parsed is .Some(shared) {
             // A large file takes gigabytes for its syntax tree. Several at once

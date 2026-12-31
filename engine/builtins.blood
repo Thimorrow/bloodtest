@@ -975,6 +975,8 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if base.text is "node.assert" | "node.assert.ok" {
             if key is "default" | "__esModule" { return Value {} }
             if assert_binding(base.text == "node.assert", key) is .Some(name) { return builtin(name) }
+            // Present as in Node, but a call says that it is unsupported.
+            if key is "Assert" | "CallTracker" | "partialDeepStrictEqual" { return builtin("node.assert.$key") }
         }
         if (base.text is "nodeTest" | "nodeTest.it" | "nodeTest.describe") && (key is "skip" | "todo" | "only") {
             return builtin("${base.text}.$key")
@@ -1888,6 +1890,9 @@ priv fn Machine.check_assertion(mut vm: Machine, p: Program, target: Value, args
             return Value {}
         }
     }
+    if api == ExpectAPI.Shared && target.text.starts_with("chai") && target.text.contains(":") {
+        return vm.chai_assertion(p, target, actual, args, line)?
+    }
     if vm.custom_matcher(target.text) is .Some(matcher) { return vm.custom_assertion(p, matcher, target, actual, args, line)? }
     let name = if target.text == "toThrowError" { "toThrow" }
         else if api != ExpectAPI.Bun && (target.text is "instanceOf" | "instanceof") { "toBeInstanceOf" }
@@ -1901,21 +1906,7 @@ priv fn Machine.check_assertion(mut vm: Machine, p: Program, target: Value, args
         }
         return Value {}
     }
-    if api == ExpectAPI.Shared && vm.vitest && chai_mock(name) is .Some(rule) {
-        vm.mock_assertion(p, rule, target, actual, args, line)?
-        return Value {}
-    }
     if mock_check(name) is .Some(rule) { vm.mock_assertion(p, rule, target, actual, args, line)?; return Value {} }
-    if api == ExpectAPI.Shared && (vm.vitest || vm.rstest) && vm.chai_compare(p, actual, name, args, line)? is .Some(ok) {
-        if ok == (target.number == 1.0) {
-            let op = if target.number == 1.0 { "not.$name" } else { name.clone() }
-            let expected = if args.is_empty() { "" } else { " ${vm.render(args[0])}" }
-            let context = vm.heap[target.index].items
-            let prefix = if context.len() > 1 && !context[1].text.is_empty() { "${context[1].text}: " } else { "" }
-            fail Issue { line, message: "${prefix}expected ${vm.render(actual)} $op$expected", thrown: true }
-        }
-        return Value {}
-    }
     if (vm.vitest || vm.rstest || (name is "toBeOneOf" | "toBeTypeOf" | "toBeNullable" | "toSatisfy")) && vm.vitest_check(p, actual, name, args, line)? is .Some(ok) {
         if ok == (target.number == 1.0) {
             let op = if target.number == 1.0 { "not.$name" } else { name.clone() }
@@ -2023,7 +2014,10 @@ priv fn Machine.check_assertion(mut vm: Machine, p: Program, target: Value, args
 
 priv fn Machine.equal_values(mut vm: Machine, p: Program, actual: Value, expected: Value, mode: Equality, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let stack: Vec<(u64, u64)> = []
-    if actual.typed_array() && actual.kind == expected.kind {
+    // toStrictEqual of Vitest and Jest tells a Buffer from a Uint8Array, that of Bun does not.
+    let classes = mode is .Strict | .JestBunStrict && !vm.bun_host
+    if classes && actual.is_buffer() != expected.is_buffer() { false }
+    else if actual.typed_array() && actual.kind == expected.kind {
         vm.equal_typed_elements(actual, expected, line)?
     } else if actual.kind == expected.kind && (actual.kind == Kind.Buffer || actual.kind == Kind.DataView) {
         if actual.index == expected.index { true } else {
@@ -2041,14 +2035,15 @@ priv fn Machine.equal_values(mut vm: Machine, p: Program, actual: Value, expecte
         let left = if actual.kind == Kind.Proxy { vm.materialize_proxy(p, actual, line)? } else { actual }
         let right = if expected.kind == Kind.Proxy { vm.materialize_proxy(p, expected, line)? } else { expected }
         try {
-            deep_equal(vm.heap, vm.locals, vm.date_times, left, right, mode, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views)))?
+            deep_equal(vm.heap, vm.locals, vm.date_times, left, right, mode, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields, classes)))?
         } catch {
             Issue { message, .. } if needs_copy(message) => {
-                let seen = Map.new<u64, Value>()
+                let seen = vm.copies()
                 let mleft = vm.materialize(p, left, mut seen, 0, line)?
                 let mright = vm.materialize(p, right, mut seen, 0, line)?
+                vm.keep_copies(seen)
                 let retry_stack: Vec<(u64, u64)> = []
-                deep_equal(vm.heap, vm.locals, vm.date_times, mleft, mright, mode, mut vm.steps, mut retry_stack, .Some(matcher_bytes(vm.buffers, vm.views)))?
+                deep_equal(vm.heap, vm.locals, vm.date_times, mleft, mright, mode, mut vm.steps, mut retry_stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields, classes)))?
             },
             e => fail e,
         }
@@ -2070,9 +2065,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         return vm.host_call(p, target, fresh, line, receiver, tail)?
     }
     if target.kind == Kind.Matcher {
-        if (vm.vitest || vm.rstest) && target.scope == 0 && vm.heap[target.index].expect_api == ExpectAPI.Shared &&
-            chai_change_matcher(target.text) { return vm.chai_change(p, target, args, line)? }
-        if vm.plan.active { vm.plan.count += 1 }
+        if vm.plan.active && vm.counts_matchers(target) { vm.plan.count += 1 }
         if target.scope == 2 || target.scope == 3 { return vm.promise_assertion(p, target, args, line)? }
         return vm.assertion(p, target, args, line)?
     }
@@ -2606,6 +2599,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if (vm.vitest || vm.testing) && name == "assertType" { return Value {} }
     if (vm.vitest || vm.rstest) && (name == "assert" || name.starts_with("assert.")) { return vm.vitest_assert(p, name, args, line)? }
     if name is "vi.setConfig" | "vi.resetConfig" { return vm.runtime_limits(name, args, line)? }
+    if name.starts_with("vi.implementation.") { return vm.implementation_settled(target, args, line)? }
     if name.starts_with("vi.") { return vm.vi_call(p, name, args, line)? }
     if name == "Date" || name.starts_with("Date.") { return vm.date_call(p, name, args, line)? }
     if name.starts_with("node.resource.") { return vm.resource_call(p, target, receiver, args, line)? }

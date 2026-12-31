@@ -391,7 +391,7 @@ class ChildProcess(unittest.TestCase):
             setTimeout(() => early.destroy(), 5);
             await pipeline(early, new PassThrough()).catch(error => show(error.code));
             spawn("echo", ["y"]).stdout.pipe(process.stdout);
-        """, '[["a","b"]]\n["UP\\n"]\n["sink",true,true]\n[null]\n["AbortError","ABORT_ERR"]\n["ERR_STREAM_PREMATURE_CLOSE"]\n')
+        """, '[["a","b"]]\n["UP\\n"]\n["sink",true,true]\n[null]\n["AbortError","ABORT_ERR"]\n["ERR_STREAM_PREMATURE_CLOSE"]\ny\n')
 
     def test_errors_name_the_line_of_the_call(self):
         self.report({"a.test.js": r"""import {test} from "vitest"; import {execSync, spawnSync} from "node:child_process";

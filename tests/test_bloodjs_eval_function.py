@@ -456,7 +456,7 @@ test("nested", () => {{ nest(); }});
         # Some names that Node exports for each module.
         names = {"path": ["join", "sep"], "node:fs": ["readFileSync", "promises"], "fs/promises": ["readFile", "mkdir"], "os": ["tmpdir", "EOL"],
                  "util": ["inspect", "promisify"], "events": ["EventEmitter", "once"], "stream": ["Readable", "pipeline"],
-                 "url": ["URL", "fileURLToPath"], "assert": [], "child_process": ["spawn", "execFileSync"], "module": ["createRequire"],
+                 "url": ["URL", "fileURLToPath"], "assert": ["equal", "deepStrictEqual"], "child_process": ["spawn", "execFileSync"], "module": ["createRequire"],
                  "timers/promises": ["setTimeout", "setImmediate"], "worker_threads": ["Worker", "isMainThread"],
                  "zlib": ["gzipSync", "constants"], "http": ["createServer", "request"], "buffer": ["Buffer", "Blob"],
                  "process": ["cwd", "env"], "vm": ["Script", "runInContext"], "async_hooks": ["AsyncLocalStorage"]}

@@ -136,12 +136,13 @@ fn Machine.writable_path(mut vm: Machine, op: str, path: str, line: u64, dest: s
     let named = if dest.is_empty() { path.clone() } else { dest.clone() }
     if named.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
     if named.is_empty() { fail vm.fs_error(op, path, line, "ENOENT", dest)? }
-    if (op is "rm" | "rename" | "rmdir" | "unlink") && (named is "." | ".." || named.ends_with("/.") || named.ends_with("/..")) {
+    if (op is "rm" | "rename" | "rmdir" | "unlink") && (named is "." | ".." || named.ends_with("/..")) {
         fail vm.fs_error(op, path, line, "EINVAL", dest)?
     }
     vm.write_roots(line)?
     if named.contains(vm.temp_fs.base) { vm.make_temp(line)? }
-    let slash = named.ends_with("/")
+    // What follows the last name: "/" and "/." both ask for a directory.
+    let tail = ""
     let pending: Vec<str> = []
     for part in named.split("/") { pending.push(part.clone()) }
     pending.reverse()
@@ -155,17 +156,19 @@ fn Machine.writable_path(mut vm: Machine, op: str, path: str, line: u64, dest: s
         if part == ".." {
             if missing { fail vm.fs_error(op, path, line, "ENOENT", dest)? }
             real = real[0..real.rfind("/") ?? 0].clone()
+            tail = ""
             continue
         }
         let next = "$real/$part"
         if next.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
         let last = for rest in pending { if !(rest is "" | ".") { break false } } else { true }
+        tail = if pending.contains(".") { "/." } else if pending.is_empty() { "" } else { "/" }
         if !missing {
             let kind = try { std.sys.Fs.lstat(next)?.kind } catch {
                 std.sys.IoError { kind: .NotFound, .. } => { missing = true; std.sys.FileKind.Dir },
                 std.sys.IoError { kind, .. } => fail vm.fs_error(op, path, line, fs_code(kind), dest)?,
             }
-            if !missing && kind == .Symlink && (!last || follow || slash) {
+            if !missing && kind == .Symlink && (!last || follow || !tail.is_empty()) {
                 hops += 1
                 if hops > 40 { fail vm.fs_error(op, path, line, "ELOOP", dest)? }
                 let target = std.sys.Fs.read_link(next) ?? fail vm.fs_error(op, path, line, "ENOENT", dest)?
@@ -175,7 +178,8 @@ fn Machine.writable_path(mut vm: Machine, op: str, path: str, line: u64, dest: s
                 for item in parts { pending.push(item.clone()) }
                 continue
             }
-            if !missing && kind != .Dir && !last { fail vm.fs_error(op, path, line, "ENOTDIR", dest)? }
+            if !missing && kind != .Dir && !(last && tail.is_empty()) { fail vm.fs_error(op, path, line, "ENOTDIR", dest)? }
+            if missing && last && tail == "/." && op != "mkdir" { fail vm.fs_error(op, path, line, "ENOENT", dest)? }
         } else if op != "mkdir" && op != "mkdtemp" { fail vm.fs_error(op, path, line, "ENOENT", dest)? }
         real = next
     }
@@ -184,9 +188,9 @@ fn Machine.writable_path(mut vm: Machine, op: str, path: str, line: u64, dest: s
     let allowed = for i in 0..vm.temp_fs.roots.len() { if (!own || i < 2) && inside(real, vm.temp_fs.roots[i]) { break true } } else { false }
     // Neither the project nor the temporary directory may disappear itself.
     if !allowed || ((op is "rm" | "rename" | "rmdir") && vm.temp_fs.roots.contains(real)) {
-        fail vm.fs_error(op, path, line, "EACCES", dest)?
+        fail vm.fs_error(op, path, line, if allowed && tail == "/." { "EINVAL" } else { "EACCES" }, dest)?
     }
-    if slash { "$real/" } else { real }
+    "$real$tail"
 }
 
 // Kernel errors keep their own codes.
@@ -203,8 +207,10 @@ fn errno_name(code: i32) -> str {
 
 // Open for writing on behalf of any API. The path comes from writable_path.
 fn Machine.open_raw(mut vm: Machine, op: str, path: str, real: str, flags: i32, mode: u64, line: u64, dest: str = "") -> i32 needs { std.sys.Fs } fails { Issue } {
-    // Opening a pipe or a device could block or have side effects.
-    let kind = try { std.sys.Fs.stat(real)?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.File }
+    // Opening a pipe or a device could block or have side effects. An
+    // exclusive open never opens what exists.
+    let exclusive = std.os.O_CREAT | std.os.O_EXCL
+    let kind = if (flags & exclusive) == exclusive { std.sys.FileKind.File } else { try { std.sys.Fs.stat(real)?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.File } }
     if kind != .File && kind != .Dir { fail Issue { line, message: "Expected a regular file: '$path'" } }
     try { host_int("open", [real.clone(), "$flags", "${mode & 0o7777}"])?.to_i32() } catch {
         std.sys.IoError { kind, .. } => fail vm.fs_error(op, path, line, fs_code(kind), dest)?,
@@ -244,7 +250,7 @@ fn write_flags(append: bool, exclusive: bool) -> i32 {
 fn Machine.fs_change(mut vm: Machine, op: str, path: str, args: Vec<Value>, opts: FsOptions, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
     if op is "writeFile" | "appendFile" {
         let bytes = vm.write_bytes(args[1], line)?
-        let real = vm.writable_path(op, path, line)?
+        let real = vm.writable_path(op, path, line, "", !opts.exclusive)?
         if opts.append {
             let size = try { std.sys.Fs.stat(real)?.len } catch { std.sys.IoError { .. } => 0u64 }
             if size + bytes.len() > STREAM_LIMIT { fail Issue { line, message: "File exceeds 256 MiB maximum" } }
@@ -278,7 +284,7 @@ fn Machine.fs_change(mut vm: Machine, op: str, path: str, args: Vec<Value>, opts
         issue => {
             // Report both names of a rename, whichever one is refused.
             let code = if issue.value is .Some(error) { vm.member(error, "code", line)?.text } else { fail issue }
-            if opts.force && code == "ENOENT" { return Value {} }
+            if opts.force && (code == "ENOENT" || (opts.recursive && code == "ENOTDIR")) { return Value {} }
             fail vm.fs_error(op, path, line, code, dest)?
         },
     }
@@ -289,6 +295,8 @@ fn Machine.fs_change(mut vm: Machine, op: str, path: str, args: Vec<Value>, opts
         if op == "unlink" && kind == .Dir { fail vm.fs_error(op, path, line, "EISDIR")? }
         if op == "rmdir" && kind != .Dir { fail vm.fs_error(op, path, line, "ENOTDIR")? }
         if op == "rm" && kind == .Dir && !opts.recursive { fail vm.fs_error(op, path, line, "ERR_FS_EISDIR")? }
+        // Node empties "d/." before it fails. Refuse it while everything is still there.
+        if opts.recursive && real.ends_with("/.") { fail vm.fs_error(op, path, line, "EINVAL")? }
         if opts.recursive { std.sys.Fs.remove_tree(real)? } else { std.sys.Fs.remove(real)? }
         Value {}
     } catch {

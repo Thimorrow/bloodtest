@@ -173,6 +173,7 @@ fn Machine.expectation(mut vm: Machine, api: ExpectAPI, args: Vec<Value>, line: 
         }
         vm.charge(args[1].text.len(), line)?
     }
+    if vm.plan.active && api == ExpectAPI.Shared && (vm.vitest || vm.rstest) { vm.plan.count += 1 }
     vm.record(Kind.Expect, Record { items: args.clone(), expect_api: api }, line)?
 }
 
@@ -202,7 +203,7 @@ fn Machine.expect_contains(mut vm: Machine, p: Program, actual: Value, expected:
     for item in items {
         if name == "toContain" {
             if item.same(expected, false) { return true }
-        } else if deep_equal(vm.heap, vm.locals, vm.date_times, item, expected, Equality.JestBun, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views)))? { return true }
+        } else if deep_equal(vm.heap, vm.locals, vm.date_times, item, expected, Equality.JestBun, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))? { return true }
     }
     false
 }
@@ -213,7 +214,7 @@ fn Machine.jest_contains(mut vm: Machine, actual: Value, expected: Value, line: 
     }
     let stack: Vec<(u64, u64)> = []
     for value in vm.heap[actual.index].items {
-        if deep_equal(vm.heap, vm.locals, vm.date_times, value, expected, Equality.Loose, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views)))? { return true }
+        if deep_equal(vm.heap, vm.locals, vm.date_times, value, expected, Equality.Loose, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))? { return true }
     }
     false
 }
@@ -296,7 +297,7 @@ priv fn Machine.subset(mut vm: Machine, p: Program, a: Value, b: Value, api: Exp
     let sample = b.kind == Kind.Object && (b.text.is_empty() || (api != ExpectAPI.Shared && b.text == "accessor"))
     if !sample && b.kind != Kind.Array && b.kind != Kind.Error {
         let mode = if api == ExpectAPI.Jest { Equality.JestBun } else { Equality.Loose }
-        return deep_equal(vm.heap, vm.locals, vm.date_times, a, b, mode, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views)))?
+        return deep_equal(vm.heap, vm.locals, vm.date_times, a, b, mode, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))?
     }
     if a.kind != Kind.Array && a.kind != Kind.Object && a.kind != Kind.Error { return false }
     if vm.steps == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
@@ -378,6 +379,13 @@ priv fn Machine.subset(mut vm: Machine, p: Program, a: Value, b: Value, api: Exp
 
 fn Machine.materialize_proxy(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if value.kind != Kind.Proxy { return value.clone() }
+    if vm.sampling && vm.samples[vm.samples.len() - 1].get_cloned(value.index) is .Some(known) { return known }
+    let flat = vm.flatten_proxy(p, value, line)?
+    if vm.sampling { vm.samples[vm.samples.len() - 1].insert(value.index, flat.clone()) }
+    flat
+}
+
+priv fn Machine.flatten_proxy(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.is_array_value(value, line)? {
         let raw_len = vm.read_member(p, value, "length", line)?.numeric(line)?
         let len = if raw_len > 0.0 && !raw_len.is_nan() && !raw_len.is_infinite() { raw_len.trunc().to_u64() } else { 0u64 }
@@ -390,7 +398,14 @@ fn Machine.materialize_proxy(mut vm: Machine, p: Program, value: Value, line: u6
                 items.push(array_hole())
             }
         }
-        return vm.record(Kind.Array, Record { items }, line)?
+        let list = vm.record(Kind.Array, Record { items }, line)?
+        let keys = vm.host_call(p, builtin("Object.keys"), [value.clone()], line)?
+        for key in vm.heap[keys.index].items.clone() {
+            if property_index(key.text).is_some() { continue }
+            let field = vm.read_member(p, value, key.text, line)?
+            vm.heap[list.index].append_field(key.text, field)
+        }
+        return list
     }
     let proto = vm.proxy_get_prototype(p, value, line)?
     let data = Record { ordinary: true }
@@ -434,8 +449,17 @@ fn Machine.materialize(mut vm: Machine, p: Program, value: Value, mut seen: Map<
         vm.heap[copy.index].items.push(next)
         i += 1
     }
+    if value.kind == Kind.Array && vm.heap[value.index].sparse_length != 0 {
+        let indices = vm.sparse_indices(value.index, line)?
+        vm.heap[copy.index].sparse_length = vm.heap[value.index].sparse_length
+        for at in indices {
+            let item = vm.read_member(p, value, "$at", line)?
+            let next = vm.materialize(p, item, mut seen, depth + 1, line)?
+            vm.store_element(copy.index, at, "$at", next, line)?
+        }
+    }
     i = 0
-    while value.kind == Kind.Object && i < vm.heap[value.index].properties.len() {
+    while i < vm.heap[value.index].properties.len() {
         vm.tick(line)?
         let prop = vm.heap[value.index].properties[i].clone()
         i += 1
@@ -445,6 +469,18 @@ fn Machine.materialize(mut vm: Machine, p: Program, value: Value, mut seen: Map<
         vm.heap[copy.index].append_field(prop.name, next)
     }
     copy
+}
+
+// Compare copies whose getters ran once. While a custom matcher answers
+// questions about them, every attempt has to see the same values.
+fn Machine.copies(vm: Machine) -> Map<u64, Value> {
+    if vm.sampling { vm.samples[vm.samples.len() - 1].clone() } else { Map.new<u64, Value>() }
+}
+
+fn Machine.keep_copies(mut vm: Machine, seen: Map<u64, Value>) {
+    if !vm.sampling { return }
+    let last = vm.samples.len() - 1
+    for id in seen.keys_view() { if seen.get_cloned(id) is .Some(copy) { vm.samples[last].insert(id, copy) } }
 }
 
 // The structural comparisons stop at values that only user code can read.
@@ -468,5 +504,11 @@ fn Machine.jest_subset_with(mut vm: Machine, p: Program, a: Value, b: Value, api
     }
     let left = vm.materialize_proxy(p, a, line)?
     let right = vm.materialize_proxy(p, b, line)?
+    if vm.sampling {
+        let seen = vm.copies()
+        left = vm.materialize(p, left, mut seen, 0, line)?
+        right = vm.materialize(p, right, mut seen, 0, line)?
+        vm.keep_copies(seen)
+    }
     vm.jest_subset(left, right, line, api, p)?
 }

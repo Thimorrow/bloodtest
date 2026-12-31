@@ -133,6 +133,8 @@ func TestFailClosedOnMissingProjectIDs(t *testing.T) {
 		`{"success":true,"numPassedTests":1,"testResults":[{"name":"a","assertionResults":[{"status":"passed"}]}]}`,
 		`{"success":true,"numPassedTests":1,"testResults":[{"name":"a","assertionResults":[{"title":"t","status":"unknown"}]}]}`,
 		`{"success":true,"numPassedTests":1,"testResults":[{"assertionResults":[{"title":"t","status":"passed"}]}]}`,
+		`{"success":false,"numFailedTests":1,"testResults":[]}`,
+		`{"success":false,"numFailedTests":2,"testResults":[{"name":"a","assertionResults":[{"title":"t","status":"failed"}]}]}`,
 	} {
 		r, err := parseReport("vitest", []byte(raw))
 		if err != nil {
@@ -193,5 +195,31 @@ func TestUnitStageCannotIgnoreSecondRunnerInAlias(t *testing.T) {
 	scripts := map[string]string{"test": "npm run test:unit", "test:unit": "vitest run && jest"}
 	if got, _, _ := unitStage(t.TempDir(), scripts["test"], scripts); got != "" {
 		t.Fatal(got)
+	}
+}
+
+func TestUnitStageLooksInsideCompanions(t *testing.T) {
+	for _, c := range []struct {
+		scripts map[string]string
+		partial bool
+	}{
+		{map[string]string{"build": "vitest run"}, false},
+		{map[string]string{"build": "NODE_ENV=test npx vitest run"}, false},
+		{map[string]string{"build": "tsc && npm run check", "check": "node --test"}, false},
+		{map[string]string{"build": "tsc", "postbuild": "yarn mocha"}, false},
+		{map[string]string{"build": "run-s compile check", "compile": "tsc", "check": "bun test"}, false},
+		{map[string]string{"build": "npm run build"}, true},
+		{map[string]string{"build": "eslint --plugin jest . && tsc"}, true},
+		{map[string]string{"build": "webpack --config jest"}, true},
+		{map[string]string{}, true},
+	} {
+		got, _, omitted := unitStage(t.TempDir(), "npm run build && jest", c.scripts)
+		if (got == "jest") != c.partial || (len(omitted) == 1) != c.partial {
+			t.Errorf("%v selected %q and omitted %v", c.scripts, got, omitted)
+		}
+	}
+	dist := map[string]string{"test:dist": "npm run build && tsc -p test/dist/tsconfig.json", "build": "jest"}
+	if knownCompanion("test:dist", dist) {
+		t.Error("a companion inside test:dist hides a runner")
 	}
 }

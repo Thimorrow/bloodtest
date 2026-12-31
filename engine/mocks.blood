@@ -32,7 +32,11 @@ struct Mock {
     // Consumed entries stay in front of next until the queue drains.
     once: Vec<Behavior> = [],
     next: u64 = 0,
+    // What withImplementation() replaced while its promise is pending.
+    replaced: Vec<Replaced> = [],
 }
+
+struct Replaced { token: u64, current: Behavior, once: Vec<Behavior>, next: u64 }
 
 fn Value.is_mock(v: Value) -> bool { v.kind == Kind.Mock && v.text.is_empty() }
 fn Value.callable(v: Value) -> bool {
@@ -644,8 +648,8 @@ priv fn Machine.perform(mut vm: Machine, p: Program, behavior: Behavior, args: V
     }
 }
 
-// shortcut: an async callback settles before the call returns its promise, so
-// work the caller starts afterwards cannot see the replacement.
+// An async callback keeps the replacement until its promise settles. Code
+// that runs in between, also that of the caller, sees the replacement.
 priv fn Machine.temporary_mock(mut vm: Machine, p: Program, at: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.len() != 2 || !args[0].callable() || !args[1].callable() {
         fail Issue { line, message: "withImplementation requires two functions" }
@@ -653,20 +657,42 @@ priv fn Machine.temporary_mock(mut vm: Machine, p: Program, at: u64, args: Vec<V
     let owner = vm.mocks[at].owner
     let temporary = vm.implementation(p, args[0], line, owner)?
     vm.touch_mock(at)
+    vm.identity += 1
+    let token = vm.identity
     let saved = std.mem.replace(mut vm.mocks[at].current, move temporary)
     let once = std.mem.take(mut vm.mocks[at].once)
-    let next = vm.mocks[at].next
+    vm.mocks[at].replaced.push(Replaced { token, current: saved, once, next: vm.mocks[at].next })
     vm.mocks[at].next = 0
-    defer {
-        vm.mocks[at].current = saved
-        vm.mocks[at].once = once
-        vm.mocks[at].next = next
-    }
+    let pending = false
+    defer { if !pending { vm.restore_implementation(at, token) } }
     let result = vm.call(p, args[1], [], line)?
-    let stub = if owner == MockOwner.Vitest { Value { kind: Kind.Mock, index: at } } else { Value {} }
-    if result.kind != Kind.BunPromise { return stub }
-    let _ = vm.bun_wait(p, result, line)?
-    vm.bun_promise(stub, false, line)?
+    if result.kind != Kind.BunPromise { return if owner == MockOwner.Vitest { Value { kind: Kind.Mock, index: at } } else { Value {} } }
+    let done = Value { kind: Kind.Builtin, text: "vi.implementation.done", index: at, number: token.to_f64() }
+    let failed = Value { kind: Kind.Builtin, text: "vi.implementation.failed", index: at, number: token.to_f64() }
+    let promise = vm.bun_then(p, result, "Promise.prototype.then", [done, failed], line)?
+    pending = true
+    promise
+}
+
+priv fn Machine.restore_implementation(mut vm: Machine, at: u64, token: u64) {
+    if at >= vm.mocks.len() { return }
+    let i = for i in 0..vm.mocks[at].replaced.len() { if vm.mocks[at].replaced[i].token == token { break i } } else { return }
+    let old = vm.mocks[at].replaced[i].clone()
+    vm.mocks[at].replaced = vm.mocks[at].replaced.filter { item => item.token != token }
+    vm.touch_mock(at)
+    vm.mocks[at].current = old.current
+    vm.mocks[at].once = old.once
+    vm.mocks[at].next = old.next
+}
+
+fn Machine.implementation_settled(mut vm: Machine, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let at = target.index
+    vm.restore_implementation(at, target.number.to_u64())
+    if target.text == "vi.implementation.failed" {
+        let reason = offline_arg(args, 0)
+        fail Issue { line, message: vm.render(reason), thrown: true, value: .Some(reason) }
+    }
+    if at < vm.mocks.len() && vm.mocks[at].owner == MockOwner.Vitest { Value { kind: Kind.Mock, index: at } } else { Value {} }
 }
 
 // Reflect.construct accepts only a class or an ordinary function.
@@ -848,13 +874,13 @@ fn mock_check(name: str) -> Option<MockCheck> {
 // The single place where call matchers compare values.
 // Recursively evaluates asymmetric matchers including expect.objectContaining
 // against inherited prototype properties, Error fields, and Namespace exports.
-fn mock_object_field(heap: Vec<Record>, locals: Vec<Local>, actual: Value, name: str) -> Option<Value> {
+fn mock_object_field(heap: Vec<Record>, locals: Vec<Local>, actual: Value, name: str, known: Option<u64>) -> Option<Value> {
     if actual.kind == Kind.Error {
+        // What the test assigned comes before the values of the class.
+        let fields: Option<u64> = if actual.scope != 0 { .Some(actual.scope - 1) } else { known }
+        if fields is .Some(at) && heap[at].property(name) is .Some(i) { return .Some(heap[at].properties[i].read_value()) }
         if name == "name" { return .Some(string(actual.error_type.name())) }
         if name == "message" { return .Some(string(actual.text)) }
-        if actual.scope != 0 && heap[actual.scope - 1].property(name) is .Some(i) {
-            return .Some(heap[actual.scope - 1].properties[i].value.clone())
-        }
         return .None
     }
     if actual.kind == Kind.Namespace {
@@ -883,7 +909,7 @@ priv fn Machine.mock_match(mut vm: Machine, a: Value, b: Value, mut stack: Vec<(
     }
     if b.kind == Kind.Object && b.text == "jest.objectContaining" && !(a.kind == Kind.Object && a.text.starts_with("jest.")) {
         if a.kind == Kind.Null {
-            return deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views)))?
+            return deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))?
         }
         if !(a.kind is .Object | .Error | .Namespace) { return false }
         if stack.len() > 96 { fail Issue { line, message: "Comparison limit exceeded" } }
@@ -893,7 +919,7 @@ priv fn Machine.mock_match(mut vm: Machine, a: Value, b: Value, mut stack: Vec<(
         let sample = vm.heap[b.index].items[0].index
         let ok = for j in 0..vm.heap[sample].properties.len() {
             let field = vm.heap[sample].properties[j]
-            let .Some(val) = mock_object_field(vm.heap, vm.locals, a, field.name) else { break false }
+            let .Some(val) = mock_object_field(vm.heap, vm.locals, a, field.name, vm.error_fields.lookup(a.index)) else { break false }
             if !vm.mock_match(val, field.value.clone(), mut stack, line)? { break false }
         } else { true }
         return ok != (b.number != 0.0)
@@ -985,16 +1011,17 @@ priv fn Machine.mock_match(mut vm: Machine, a: Value, b: Value, mut stack: Vec<(
         return std.crypto.ct_eq(vm.buffers[x.buffer].view_of()[x.start..x.start + x.size],
             vm.buffers[y.buffer].view_of()[y.start..y.start + y.size])
     }
-    deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views)))?
+    deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))?
 }
 
 priv fn Machine.mock_equal(mut vm: Machine, p: Program, a: Value, b: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let stack: Vec<(u64, u64)> = []
     try { vm.mock_match(a, b, mut stack, line)? } catch {
         Issue { message, .. } if needs_copy(message) => {
-            let seen = Map.new<u64, Value>()
+            let seen = vm.copies()
             let left = vm.materialize(p, a, mut seen, 0, line)?
             let right = vm.materialize(p, b, mut seen, 0, line)?
+            vm.keep_copies(seen)
             stack = []
             vm.mock_match(left, right, mut stack, line)?
         },
@@ -1004,9 +1031,12 @@ priv fn Machine.mock_equal(mut vm: Machine, p: Program, a: Value, b: Value, line
 
 priv fn Machine.call_matches(mut vm: Machine, p: Program, calls: u64, at: u64, args: Vec<Value>, from: u64, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.tick(line)?
+    // A getter that an earlier comparison ran can shorten the log.
+    if at >= vm.heap[calls].items.len() { return false }
     let call = vm.heap[calls].items[at].clone()
     if call.kind != Kind.Array || vm.heap[call.index].items.len() != args.len() - from { return false }
     for i in from..args.len() {
+        if i - from >= vm.heap[call.index].items.len() { return false }
         let actual = vm.heap[call.index].items[i - from].clone()
         if !vm.mock_equal(p, actual, args[i], line)? { return false }
     }
@@ -1021,6 +1051,7 @@ priv fn Machine.result_type(vm: Machine, result: Value) -> str {
 
 priv fn Machine.result_matches(mut vm: Machine, p: Program, results: u64, at: u64, expected: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.tick(line)?
+    if at >= vm.heap[results].items.len() { return false }
     let result = vm.heap[results].items[at].clone()
     if vm.result_type(result) != "return" { return false }
     let value = vm.member(result, "value", line)?

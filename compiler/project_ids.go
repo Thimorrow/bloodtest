@@ -40,10 +40,14 @@ func (r *report) projectIDs(dir string, raw []byte) error {
 		tests = append(tests, projectCase{filepath.Clean(file), project, append([]string(nil), names...), status})
 		return nil
 	}
+	// Failures of a suite or a load error have no case of their own. The
+	// JSON reports count failed cases separately.
+	declared := 0
 	switch r.Engine {
 	case "vitest", "jest":
 		var doc struct {
-			TestResults []struct {
+			NumFailedTests int
+			TestResults    []struct {
 				Name, ProjectName string
 				AssertionResults  []struct {
 					Title          *string
@@ -55,6 +59,7 @@ func (r *report) projectIDs(dir string, raw []byte) error {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			return err
 		}
+		declared = doc.NumFailedTests
 		for _, suite := range doc.TestResults {
 			for _, test := range suite.AssertionResults {
 				if test.Title == nil {
@@ -111,7 +116,7 @@ func (r *report) projectIDs(dir string, raw []byte) error {
 	default:
 		return fmt.Errorf("--test-ids: unsupported project runner %s", r.Engine)
 	}
-	if passed != r.Passed || skipped != r.Skipped || failed > r.Failed {
+	if passed != r.Passed || skipped != r.Skipped || failed > r.Failed || failed < declared {
 		return fmt.Errorf("--test-ids: project cases do not match the report totals")
 	}
 	r.Tests = &tests

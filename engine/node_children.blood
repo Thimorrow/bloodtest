@@ -57,6 +57,10 @@ struct Children {
     // What it may allocate beyond the budget of one message, as a test file.
     reserve: u64 = 0,
     exit: Option<u8> = .None,
+    // The log line that raw output has not ended yet, and the first bytes of
+    // a character that the next write to standard output or error completes.
+    open_log: u64 = std.u64.MAX,
+    tails: Vec<std.bytes.Bytes> = [],
     guard: i32 = 0,
     guard_fd: i32 = -1,
 }
@@ -285,7 +289,35 @@ fn Machine.log_line(mut vm: Machine, text: str, error: bool, line: u64) needs { 
     if vm.children.forked { return write_descriptor(if error { 2 } else { 1 }, "$text\n") }
     vm.charge(text.len() + 24, line)?
     vm.retained += text.len() + 24
-    vm.logs.push(text.clone())
+    vm.log_text(text)
+    vm.children.open_log = std.u64.MAX
+}
+
+priv fn Machine.log_text(mut vm: Machine, text: str) {
+    let last = vm.logs.len() - std.num.min(vm.logs.len(), 1)
+    if !vm.logs.is_empty() && last == vm.children.open_log { vm.logs[last].push(text) } else { vm.logs.push(text.clone()) }
+}
+
+// Raw output continues the line that the last write left open.
+priv fn Machine.log_bytes(mut vm: Machine, fd: u64, data: std.bytes.Bytes, line: u64) fails { Issue } {
+    while vm.children.tails.len() < 2 { vm.children.tails.push(std.bytes.Bytes.new()) }
+    let at = if fd == 2 { 1u64 } else { 0u64 }
+    let bytes = std.mem.replace(mut vm.children.tails[at], std.bytes.Bytes.new())
+    bytes.push_bytes(data.view_of())
+    let end = reader_boundary(bytes.view_of(), 0, bytes.len())
+    vm.children.tails[at].push_bytes(bytes.view_of()[end..bytes.len()])
+    if end == 0 { return }
+    vm.charge(end, line)?
+    let parts = std.text.from_utf8_lossy(bytes.view_of()[0..end]).split("\n")
+    let size = end + 24 * parts.len()
+    vm.charge(size, line)?
+    vm.retained += size
+    for i in 0..parts.len() {
+        if i > 0 { vm.children.open_log = std.u64.MAX }
+        if i + 1 == parts.len() && parts[i].is_empty() { break }
+        vm.log_text(parts[i])
+        vm.children.open_log = vm.logs.len() - 1
+    }
 }
 
 // The console of a worker thread writes to its streams, which the script can
@@ -304,11 +336,11 @@ fn write_descriptor(fd: i64, text: str) needs { std.sys.Fs } {
     host("write", ["$fd", "-1"], mut data) ?? return
 }
 
-// Bytes for standard output or standard error. Only a forked script has
-// someone who reads them.
+// Bytes for standard output or standard error. They belong to the report
+// like console output, unless a parent reads them.
 fn Machine.stdio_bytes(mut vm: Machine, fd: u64, move data: std.bytes.Bytes, line: u64) -> bool needs { std.sys.Fs } fails { Issue } {
     vm.spend_steps(1 + data.len(), line)?
-    if !vm.children.forked { return true }
+    if !vm.children.forked { vm.log_bytes(fd, data, line)?; return true }
     host("write", ["$fd", "-1"], mut data) ?? return false
     true
 }
@@ -333,6 +365,7 @@ priv fn Machine.child_output(mut vm: Machine, at: u64, index: u64, bytes: std.by
     match vm.children.list[at].outputs[index].purpose {
         .Stream => {
             vm.children.list[at].outputs[index].wanted = false
+            vm.charge(bytes.len(), line)?
             let buffer = vm.output_buffer(bytes, bytes.len(), line)?
             vm.child_event(at, "data", slot.to_i64(), buffer)?
         },
@@ -342,13 +375,16 @@ priv fn Machine.child_output(mut vm: Machine, at: u64, index: u64, bytes: std.by
         },
         .Log => {
             // Whole lines only. The rest waits for its line break or the end.
-            vm.children.list[at].outputs[index].bytes.push_bytes(bytes.view_of())
-            let text = std.text.from_utf8_lossy(vm.children.list[at].outputs[index].bytes.view_of())
-            let whole = (text.rfind("\n") ?? return) + 1
-            vm.children.list[at].outputs[index].bytes.clear()
-            vm.children.list[at].outputs[index].bytes.push_str(text[whole..text.len()])
-            let lines = text[0..whole].clone()
-            let _ = vm.child_log(lines, slot == 2, line)?
+            vm.charge(bytes.len(), line)?
+            let whole = bytes.len()
+            while whole > 0 && bytes.view_of()[whole - 1] != 10 { whole -= 1 }
+            vm.children.list[at].outputs[index].bytes.push_bytes(bytes.view_of()[0..whole])
+            if whole > 0 {
+                let text = std.text.from_utf8_lossy(vm.children.list[at].outputs[index].bytes.view_of())
+                vm.children.list[at].outputs[index].bytes.clear()
+                let _ = vm.child_log(text, slot == 2, line)?
+            }
+            vm.children.list[at].outputs[index].bytes.push_bytes(bytes.view_of()[whole..bytes.len()])
         },
     }
 }

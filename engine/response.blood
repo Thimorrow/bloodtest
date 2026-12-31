@@ -65,7 +65,8 @@ fn Machine.web_construct(mut vm: Machine, p: Program, name: str, args: Vec<Value
     if name == "ReadableStream" { return vm.new_readable(p, args, line)? }
     if name == "Request" { return vm.new_request(p, args, line)? }
     if event_constructor(name) || name == "AbortSignal.abort" { return vm.event_construct(p, name, args, line)? }
-    let data = vm.web_slots(args.get_cloned(0) ?? Value {})
+    let data = args.get_cloned(0) ?? Value {}
+    if name != "Response.json" { data = vm.web_slots(data) }
     if name == "Headers" { return vm.new_headers(p, data, line)? }
     if name == "FormData" { return vm.new_form_data(args, line)? }
     let error = name == "Response.error"
@@ -83,15 +84,11 @@ fn Machine.web_construct(mut vm: Machine, p: Program, name: str, args: Vec<Value
             let value = vm.object_primitive(p, code, false, line)?
             status = js_bits(vm.array_number(value, line)?) & 65535
         }
-        let text = vm.read_member(p, options, "statusText", line)?
-        if text.kind != Kind.Undefined { reason = vm.web_string(p, text, line)? }
+        reason = vm.status_text(p, options, line)?
         init = vm.read_member(p, options, "headers", line)?
     }
     if !error && (status < 200 || status > 599) {
         fail vm.node_error(line, "", "init[\"status\"] must be in the range of 200 to 599, inclusive.", "RangeError")?
-    }
-    for ch in reason.chars() {
-        if (ch < 32 && ch != 9) || ch == 127 { fail vm.node_error(line, "", "Invalid statusText")? }
     }
     let headers = vm.new_headers(p, init, line)?
     vm.heap[headers.index].frozen = error
@@ -105,25 +102,43 @@ fn Machine.web_construct(mut vm: Machine, p: Program, name: str, args: Vec<Value
     vm.make_response(body.0, headers, status, reason, if error { "error" } else { "default" }, "", line)?
 }
 
+priv fn Machine.status_text(mut vm: Machine, p: Program, options: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let given = vm.read_member(p, options, "statusText", line)?
+    if given.kind == Kind.Undefined || (vm.bun_host && given.kind == Kind.Null) { return "" }
+    let text = vm.web_string(p, given, line, !vm.bun_host)?
+    // Bun accepts these too, but they would split the status line of a server.
+    for ch in text.chars() {
+        if (ch < 32 && ch != 9) || ch == 127 { fail vm.node_error(line, "", "Invalid statusText")? }
+    }
+    text
+}
+
 // Bun keeps the text of the address and takes a ResponseInit for the status.
 fn Machine.redirect_response(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() && !vm.bun_host { fail vm.node_error(line, "", "Response.redirect: 1 argument required, but 0 found.")? }
-    let target = if args.is_empty() { "" } else { vm.web_string(p, args[0], line)? }
+    let target = if args.is_empty() { "" } else { vm.web_string(p, args[0], line, false)? }
     let option = args.get_cloned(1) ?? Value {}
-    let given = vm.bun_host && option.kind == Kind.Object
-    if !vm.bun_host {
-        target = parse_web_url(target)?.text catch { std.Malformed { .. } => fail vm.node_error(line, "", "Failed to parse URL from $target")? }
+    let given = vm.bun_host && option.kind is .Object | .Proxy
+    // Bun takes what is no complete URL as it is.
+    target = parse_web_url(target)?.text catch {
+        std.Malformed { .. } => {
+            if !vm.bun_host { fail vm.node_error(line, "", "Failed to parse URL from $target")? }
+            for ch in target.chars() { if ch > 255 { fail vm.node_error(line, "", "Header 'Location' has invalid value")? } }
+            target
+        },
     }
+    let init = if given { vm.read_member(p, option, "headers", line)? } else { Value {} }
     let code = if given { vm.read_member(p, option, "status", line)? } else { option }
     let status = if code.kind == Kind.Undefined || (vm.bun_host && code.kind != Kind.Number) { 302u64 }
         else { js_bits(vm.array_number(vm.object_primitive(p, code, false, line)?, line)?) & 65535 }
+    let reason = if given { vm.status_text(p, option, line)? } else { "" }
     if !(status is 301 | 302 | 303 | 307 | 308) {
         fail vm.node_error(line, "", if vm.bun_host { "Failed to execute 'redirect' on 'Response': Invalid status code" } else { "Invalid status code $status" }, "RangeError")?
     }
-    let headers = vm.new_headers(p, if given { vm.read_member(p, option, "headers", line)? } else { Value {} }, line)?
+    let headers = vm.new_headers(p, init, line)?
     if !args.is_empty() { let _ = vm.header_field(headers.index, "set", "location", target, line)? }
     vm.heap[headers.index].frozen = !vm.bun_host
-    vm.make_response(Value { kind: Kind.Null }, headers, status, "", "default", "", line)?
+    vm.make_response(Value { kind: Kind.Null }, headers, status, reason, "default", "", line)?
 }
 
 fn Machine.attach_body_stream(mut vm: Machine, body: Value, line: u64) -> Value fails { Issue } {
@@ -131,8 +146,8 @@ fn Machine.attach_body_stream(mut vm: Machine, body: Value, line: u64) -> Value 
     let size = vm.buffers[body.index].len()
     let chunks = std.VecDeque.new<Value>()
     let phase = if size == 0 { ReadablePhase.Closed } else {
-        let copy = vm.buffers[body.index].clone()
         vm.charge(size + 32, line)?
+        let copy = vm.buffers[body.index].clone()
         let buffer = vm.buffers.len()
         vm.buffers.push(move copy)
         chunks.push_back(vm.byte_view(Kind.Bytes, ByteView { buffer, start: 0, size }, line)?)

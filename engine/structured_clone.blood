@@ -26,6 +26,7 @@ fn Machine.transfer_items(mut vm: Machine, given: Value, line: u64) -> Vec<Value
 fn Machine.clone_message(mut vm: Machine, p: Program, value: Value, list: Vec<Value>, source: Value, local: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let seen = Map.new<str, Value>()
     let buffers = Map.new<u64, bool>()
+    // Each listed port and its new object.
     let ports: Vec<(Value, Value)> = []
     for item in list {
         vm.tick(line)?
@@ -39,25 +40,28 @@ fn Machine.clone_message(mut vm: Machine, p: Program, value: Value, list: Vec<Va
             // The place holder keeps the check for duplicates simple.
             else { seen.insert(key, item.clone()) }
             ports.push((item.clone(), item.clone()))
-        } else if item.kind != Kind.Buffer || item.shared_buffer() || vm.immutable_buffer(item.index) { problem = "Found invalid value in transferList." }
+        } else if item.kind != Kind.Buffer || item.shared_buffer() || vm.immutable_buffer(item.index) || vm.wasm_memory(item.index) { problem = "Found invalid value in transferList." }
         else if buffers.lookup(item.index).is_some() { problem = "Transfer list contains duplicate ArrayBuffer" }
         else if vm.detached(item.index) { problem = "An ArrayBuffer is detached and could not be cloned." }
         else { buffers.insert(item.index, true) }
         if !problem.is_empty() { fail vm.node_error(line, "", problem, "DataCloneError")? }
         vm.charge(32, line)?
     }
-    if local && !ports.is_empty() {
-        // The clone holds the new objects, so check it with the old ones.
-        let trial = Map.new<str, Value>()
-        for pair in ports { trial.insert(clone_key(pair.0), pair.0.clone()) }
-        let _ = vm.clone_data(p, value, mut trial, line)?
+    // The clone holds the new port objects, which stay empty until it is done.
+    if local {
         for i in 0..ports.len() {
-            let made = vm.port_move(p, ports[i].0, line)?
-            seen.insert(clone_key(ports[i].0), made)
+            ports[i].1 = vm.new_port(line)?
+            seen.insert(clone_key(ports[i].0), ports[i].1.clone())
         }
     }
-    // Serialization must succeed before any source loses its bytes.
+    // Serialization must succeed before any source loses its bytes. A getter
+    // in the value runs once and can take a listed object away.
     let result = vm.clone_data(p, value, mut seen, line)?
+    let gone = false
+    for pair in ports { if vm.port_detached(vm.port_object(pair.0)) { gone = true } }
+    for id in buffers.keys_view() { if vm.detached(id) { gone = true } }
+    if gone { fail vm.node_error(line, "", "An object in the transfer list is already detached", "DataCloneError")? }
+    if local { for pair in ports { vm.port_move(p, pair.0, pair.1, line)? } }
     for id in buffers.keys_view() { vm.resize_store(id, 0, line, true)? }
     result
 }
@@ -72,7 +76,7 @@ priv fn Machine.clone_data(mut vm: Machine, p: Program, value: Value, mut seen: 
         vm.charge(value.text.len(), line)?
         return value.clone()
     }
-    if value.kind is .Function | .Builtin | .Class | .Symbol | .BunPromise | .Namespace | .Mock ||
+    if value.kind is .Function | .Builtin | .Class | .Symbol | .BunPromise | .Namespace | .Mock | .Proxy ||
         ((value.kind is .Map | .Set) && !value.text.is_empty()) {
         fail vm.node_error(line, "", "Value could not be cloned", "DataCloneError")?
     }
@@ -95,7 +99,9 @@ priv fn Machine.clone_data(mut vm: Machine, p: Program, value: Value, mut seen: 
         .Object if vm.boxed_primitive(value).is_some() => {
             let inner = vm.boxed_primitive(value) ?? Value {}
             if inner.kind == Kind.Symbol { fail vm.node_error(line, "", "Value could not be cloned", "DataCloneError")? }
-            return vm.object_construct(p, [inner], line)?
+            let made = vm.object_construct(p, [inner], line)?
+            seen.insert(move key, made.clone())
+            return made
         },
         .Object if value.text.is_empty() || value.text == "accessor" || value.instance() => vm.record(Kind.Object, Record { ordinary: true }, line)?,
         .Array => vm.data_array(vm.heap[value.index].items.len(), line)?,
@@ -130,18 +136,25 @@ priv fn Machine.clone_data(mut vm: Machine, p: Program, value: Value, mut seen: 
         _ => fail Issue { line, message: "Unsupported structuredClone input" },
     }
     seen.insert(move key, result.clone())
-    if value.kind is .Array | .Map | .Set {
+    if value.kind is .Map | .Set {
+        // A getter in an entry may change the collection.
+        let count = vm.heap[value.index].items.len()
+        vm.charge(count * 128, line)?
+        let items = vm.heap[value.index].items.clone()
+        let members = if value.kind == Kind.Map { vm.heap[value.index].keys.clone() } else { [] }
+        for i in 0..count {
+            let copy = vm.clone_data(p, items[i], mut seen, line)?
+            if value.kind == Kind.Set { let _ = vm.collection_method(result, "add", [copy], line)?; continue }
+            let cloned_key = vm.clone_data(p, members[i], mut seen, line)?
+            let _ = vm.collection_method(result, "set", [cloned_key, copy], line)?
+        }
+    }
+    if value.kind == Kind.Array {
         for i in 0..vm.heap[value.index].items.len() {
             let item = if vm.element_rule(value.index, "$i") is .Some(rule) && rule.accessor { vm.read_member(p, value, "$i", line)? }
                 else if i < vm.heap[value.index].items.len() { vm.heap[value.index].items[i].clone() } else { Value {} }
             let copy = vm.clone_data(p, item, mut seen, line)?
-            if value.kind == Kind.Array { vm.heap[result.index].items.push(move copy) }
-            else if value.kind == Kind.Set { let _ = vm.collection_method(result, "add", [copy], line)? }
-            else {
-                let member = vm.heap[value.index].keys[i].clone()
-                let cloned_key = vm.clone_data(p, member, mut seen, line)?
-                let _ = vm.collection_method(result, "set", [cloned_key, copy], line)?
-            }
+            vm.heap[result.index].items.push(move copy)
         }
     }
     if value.kind == Kind.Array && vm.heap[value.index].sparse_length != 0 {
@@ -173,6 +186,13 @@ priv fn Machine.clone_data(mut vm: Machine, p: Program, value: Value, mut seen: 
     result
 }
 
+// Like V8, copy only what the error itself holds as data. A getter is left out.
+priv fn Machine.own_data(mut vm: Machine, p: Program, value: Value, key: str, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let slot = vm.descriptor_api(p, "Object.getOwnPropertyDescriptor", [value.clone(), string(key)], line)?
+    if slot.kind == Kind.Undefined || vm.heap[slot.index].property("value").is_none() { return .None }
+    .Some(vm.member(slot, "value", line)?)
+}
+
 // Only the standard error names survive. Own fields such as code do not.
 priv fn Machine.clone_error(mut vm: Machine, p: Program, value: Value, mut seen: Map<str, Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if value.kind == Kind.Error && (value.error_type is .Abort | .Timeout) {
@@ -180,14 +200,16 @@ priv fn Machine.clone_error(mut vm: Machine, p: Program, value: Value, mut seen:
     }
     let label = vm.read_member(p, value, "name", line)?
     let name = if label.kind == Kind.String && (label.text is "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError" | "URIError") { label.text.clone() } else { "Error" }
-    let args: Vec<Value> = [vm.read_member(p, value, "message", line)?]
+    let args: Vec<Value> = []
+    if vm.own_data(p, value, "message", line)? is .Some(text) {
+        args.push(if text.kind == Kind.Undefined { string("undefined") } else { text })
+    }
     let result = vm.new_error_value(p, builtin(name), args, line)?
     if value.kind == Kind.Error && vm.error_stacks.traces.get_cloned(value.index) is .Some(trace) && trace.held == 0 {
         vm.error_stacks.traces.insert(result.index, trace)
     }
     seen.insert("${value.kind.name()}:${value.index}", result.clone())
-    let cause = vm.read_member(p, value, "cause", line)?
-    if cause.kind != Kind.Undefined {
+    if vm.own_data(p, value, "cause", line)? is .Some(cause) {
         let copy = vm.clone_data(p, cause, mut seen, line)?
         vm.define_error_cause(result, copy, line)?
     }

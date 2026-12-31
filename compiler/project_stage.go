@@ -62,6 +62,52 @@ var extraProgram = regexp.MustCompile(`^(?:node|bun run) (?:\./)?(?:[-a-zA-Z0-9_
 var packageInstall = regexp.MustCompile(`^npm install --prefix \./(?:[-a-zA-Z0-9_]+/)+$`)
 var distTypecheck = regexp.MustCompile(`^tsc -p (?:\./)?(?:[-a-zA-Z0-9_]+/)+tsconfig[.a-zA-Z0-9_-]*\.json$`)
 
+var testRunners = []string{"vitest", "jest", "mocha", "ava", "rstest", "tap", "tape", "jasmine", "karma", "playwright", "cypress", "wtr", "uvu"}
+var runnerPrefixes = []string{"npx", "bunx", "pnpx", "npm", "pnpm", "yarn", "bun", "run", "run-script", "exec", "dlx", "x", "cross-env", "c8", "nyc", "--"}
+var commandBreak = regexp.MustCompile(`&&|\|\||[;|&\r\n]`)
+
+// The name of a companion does not say what it runs. Follow its script and the
+// scripts that it calls, so that a hidden test run is never left out silently.
+func companionRunsTests(stage string, scripts map[string]string, seen map[string]bool) bool {
+	follow := func(name string) bool {
+		if seen[name] {
+			return false
+		}
+		seen[name] = true
+		for _, key := range []string{"pre" + name, name, "post" + name} {
+			if companionRunsTests(scripts[key], scripts, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, command := range commandBreak.Split(stage, -1) {
+		words := strings.Fields(strings.NewReplacer("'", " ", `"`, " ", "(", " ", ")", " ").Replace(command))
+		for len(words) > 0 && (strings.Contains(words[0], "=") || strings.HasPrefix(words[0], "-") || slices.Contains(runnerPrefixes, words[0])) {
+			if words[0] == "bun" && len(words) > 1 && words[1] == "test" {
+				return true
+			}
+			words = words[1:]
+		}
+		if len(words) == 0 {
+			continue
+		}
+		name := filepath.Base(words[0])
+		if slices.Contains(testRunners, name) || name == "node" && slices.ContainsFunc(words, func(w string) bool { return w == "--test" }) {
+			return true
+		}
+		if strings.HasPrefix(name, "run-") || name == "npm-run-all" {
+			words = words[1:]
+		} else {
+			words = words[:1]
+		}
+		if slices.ContainsFunc(words, follow) {
+			return true
+		}
+	}
+	return false
+}
+
 func knownCompanion(key string, scripts map[string]string) bool {
 	source := scripts[key]
 	if source == "" || strings.ContainsAny(source, "\r\n") {
@@ -78,7 +124,7 @@ func knownCompanion(key string, scripts map[string]string) bool {
 		step = strings.TrimSpace(step)
 		switch {
 		case key == "test:node" && packageInstall.MatchString(step):
-		case key == "test:dist" && stageCompanion.MatchString(step):
+		case key == "test:dist" && stageCompanion.MatchString(step) && !companionRunsTests(step, scripts, map[string]bool{}):
 		case key == "test:dist" && distTypecheck.MatchString(step):
 			found = true
 		case (key == "test:node" || key == "test:fuzz") && extraProgram.MatchString(step):
@@ -103,6 +149,9 @@ func unitStage(dir, script string, scripts map[string]string) (string, []string,
 			return "", nil, nil
 		}
 		if stageCompanion.MatchString(stage) || coverageUpload.MatchString(stage) {
+			if companionRunsTests(stage, scripts, map[string]bool{}) {
+				return "", nil, nil
+			}
 			omitted = append(omitted, stage)
 			continue
 		}
