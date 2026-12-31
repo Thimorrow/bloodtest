@@ -77,6 +77,11 @@ test("one property read",()=>{let n=0;const o={get x(){n++;return 1}};expect(o).
 test("literal length",()=>{expect(function(x,y){}).toHaveLength(pick(2,3))});
 test("set",()=>{expect(new Set([2,3])).toContain(pick(3,4))});
 test("mock",()=>{const f=tools.fn(x=>x);f(1);expect(f).toHaveBeenCalledWith(pick(1,2))});
+test("negated chain",()=>{expect(false).not.to.be.ok.and.equal(pick(true,false))});
+test("negated properties",()=>{expect(pick(0,null)).not.to.be.ok.and.be.null});
+test("repeated not",()=>{expect(false).not.to.be.ok.and.not.equal(pick(true,false))});
+test("kept flag",()=>{expect({a:1}).to.be.deep.ok.and.equal({a:pick(1,2)})});
+test("negated by",()=>{const x={n:1},f=()=>x.n+=3;expect(f).to.increase(x,"n").but.not.by(2).and.equal(pick(x,f))});
 test("negative",()=>{assert.notDeepEqual({a:1},{a:pick(2,1)})});
 """
 

@@ -45,6 +45,22 @@ class JestGlobals(ProjectCase):
         self.assertEqual((proc.returncode, json.loads(proc.stdout)["summary"]["passed"]), (0, 2), proc)
         self.assertEqual((root / "log").read_text().split(), log)
 
+    def test_a_setup_can_delete_default_variables(self):
+        names = ["NODE_ENV", "PATH", "HOME", "TMPDIR", "TZ"]
+        body = "".join(f"delete process.env.{name};" for name in names)
+        test = f"""test("ok", () => expect({json.dumps(names)}.filter(name => name in process.env)).toEqual(%s));"""
+        project = {"displayName": "a", "globalSetup": "./setup.js"}
+        for config, setup, left in (
+            ({"globalSetup": "./setup.js"}, body, []),
+            ({"projects": [project]}, body, []),
+            ({"globalSetup": "./setup.js"}, body + 'process.env.NODE_ENV = "again";', ["NODE_ENV"]),
+        ):
+            with self.subTest(config=config, left=left):
+                report, _ = self.run_hooks({
+                    "package.json": self.package(**config), "setup.js": hook("setup", setup), "a.test.js": test % json.dumps(left),
+                })
+                self.assertEqual(report["passed"], 1, report)
+
     def test_a_failed_setup_runs_no_test_and_no_teardown(self):
         for body, reason in (
             ('throw new TypeError("no database")', "no database"),
