@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -243,6 +244,27 @@ class ProjectWrites(unittest.TestCase):
         self.assertLess(len(before), 9, output)
         self.assertIn("Stopped rerunning", output)
         self.assertGreater(len(after), len(before), "an edit starts the files again")
+
+    def test_watch_reports_every_edit_made_right_after_a_report(self):
+        edit, following = self.work / "edit.js", self.work / ".next"
+        edit.write_text("export default 0;")
+        (self.work / "a.test.js").write_text("""
+            import {test, expect} from "vitest"; import edit from "./edit.js";
+            test("x", () => expect(edit).toBe(0));
+        """)
+        proc = subprocess.Popen([RUNNER, "--blood", "--watch", "--json", "."], cwd=self.work, env=self.environment,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.communicate)
+        self.addCleanup(proc.kill)
+        timer = threading.Timer(60, proc.kill)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        for i in range(60):
+            following.write_text(f"export default {(i + 1) % 2};")
+            line = proc.stdout.readline()
+            following.replace(edit)
+            self.assertTrue(line, f"no report after edit {i}")
+            self.assertEqual(json.loads(line)["failed"], i % 2)
 
     def test_watch_settles_when_a_test_leaves_new_tests(self):
         (self.work / "edit.js").write_text("export default 1;")
