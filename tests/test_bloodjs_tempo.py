@@ -179,6 +179,41 @@ console.log(total, shadowed, protoMutated, viaGetter, getterCalls, b2._set, froz
 """
         self.assertMatchesNode(source)
 
+    def test_recursive_callbacks_do_not_keep_unreferenced_calls_alive(self):
+        # The callbacks fit in the standalone allocation budget. Keeping
+        # the parameters and locals of every recursive call does not.
+        self.assertMatchesNode("""
+const scalar = v => typeof v === "number" || typeof v === "string";
+function collect(checks, depth) {
+  const remaining = depth - 1;
+  const check = value => scalar(value);
+  checks.push(check);
+  if (depth > 0) collect(checks, remaining);
+}
+const checks = [];
+for (let i = 0; i < 1000; i++) collect(checks, 39);
+console.log(checks.length, checks[0] !== checks[39999], checks[0]("a"), checks[39999](null));
+""")
+
+    def test_callbacks_keep_referenced_call_bindings(self):
+        self.assertMatchesNode("""
+function make(start) {
+  const read = () => () => count++;
+  let count = start;
+  return [read(), () => start, () => this.tag, () => arguments[1]];
+}
+const a = make.call({tag: "first"}, 2, 3);
+const b = make.call({tag: "second"}, 7, 8);
+console.log(a[0](), b[0](), a[0](), a[1](), b[2](), a[3]());
+const label = "outer";
+function late(value) {
+  const read = () => label;
+  eval("var label = value");
+  return read;
+}
+console.log(late("inner")(), label);
+""", entry="main.js")
+
     def test_loop_closures_arguments_length_and_empty_array_fast_paths(self):
         source = """
 const limit = 2;

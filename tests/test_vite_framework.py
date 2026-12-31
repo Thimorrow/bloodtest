@@ -74,6 +74,88 @@ class Framework(ViteProject, unittest.TestCase):
         self.invoke("--framework", "vitest", "--mode=qa")
         self.assertIn("qa", self.invoke("--framework", "vitest", status=1)["errors"][0])
 
+    def test_react_swc_lingui(self):
+        self.write("package.json", '{"type":"module","scripts":{"test":"vitest run"}}')
+        self.write("node_modules/vitest/package.json", '{"version":"5.0.0"}')
+        self.write("node_modules/vite/package.json", '{"version":"8.0.0"}')
+        config = """
+          import {defineConfig} from "vite"
+          import react from "@vitejs/plugin-react-swc"
+          import {lingui} from "@lingui/vite-plugin"
+          export default defineConfig({
+            plugins: [react({ plugins: [["@lingui/swc-plugin", {}]] }), lingui()],
+          })
+        """
+        self.write("vite.config.ts", config)
+        # Only the runtime entry points are fixtures. There is no macro package
+        # or SWC executable to supply a missing compile-time transformation.
+        self.write("node_modules/react/package.json",
+                   '{"version":"19.0.0","type":"module","exports":{"./jsx-runtime":"./jsx.js"}}')
+        self.write("node_modules/react/jsx.js", "export const jsx = (type, props) => ({type, props})")
+        self.write("node_modules/@lingui/core/package.json", '{"type":"module","exports":"./index.js"}')
+        runtime = """
+          const de = {OVaF9k: "Hallo {name}"}
+          export const i18n = { _({id, values}) { return de[id].replace("{name}", values.name) } }
+        """
+        self.write("node_modules/@lingui/core/index.js", runtime)
+        self.write("src/greeting.tsx", """
+          import {t as translate, msg, defineMessage} from "@lingui/core/macro"
+          export const Greeting = (name: string) => <p>{translate`Hello ${name}`}</p>
+          export const title = msg`Hello World`
+          export const cancel = defineMessage({id: "cancel", message: "Cancel"})
+          export const button = (name: string) => msg({message: `Hello ${name}`, context: "button"})
+          export const local = (msg: Function) => msg`local`
+        """)
+        self.write("src/greeting.test.ts", """
+          import {test, expect} from "vitest"
+          import {Greeting, title, cancel, button, local} from "./greeting"
+          test("translated JSX", () => expect(Greeting("Ada").props.children).toBe("Hallo Ada"))
+          test("descriptors", () => {
+            expect(title).toEqual({id: "mY42CM", message: "Hello World"})
+            expect(cancel).toEqual({id: "cancel", message: "Cancel"})
+            expect(button("Ada")).toEqual({id: "aQtgM_", context: "button", message: "Hello {name}", values: {name: "Ada"}})
+            expect(local(([s]) => s)).toBe("local")
+          })
+        """)
+        self.write("src/api.test.ts", """
+          import {test, expect} from "vitest"
+          import {generateKeyPairSync, sign, verify} from "node:crypto"
+          test("signal", context => {
+            expect(context.signal).toBeInstanceOf(AbortSignal)
+            expect(context.signal.aborted).toBe(false)
+          })
+          test("signature", () => {
+            const {publicKey, privateKey} = generateKeyPairSync("ed25519")
+            const data = Buffer.from("signed")
+            const signature = sign(null, data, privateKey)
+            expect(verify(null, data, publicKey, signature)).toBe(true)
+            expect(verify(null, Buffer.from("changed"), publicKey, signature)).toBe(false)
+          })
+        """)
+        args = ("--framework", "vitest", "--test-ids")
+        self.assertEqual(self.invoke(*args)["passed"], 4)
+        self.write("node_modules/@lingui/core/index.js", runtime.replace("Hallo", "Wrong"))
+        failed = self.invoke(*args, status=1)
+        self.assertEqual((failed["passed"], failed["failed"]), (3, 1))
+        self.assertEqual([t["titles"] for t in failed["tests"] if t["status"] == "failed"], [["translated JSX"]])
+        self.assertIn("Wrong Ada", failed["errors"][0])
+        self.write("node_modules/@lingui/core/index.js", runtime)
+        self.assertEqual(self.invoke(*args)["passed"], 4)
+        self.write("vite.config.ts", config.replace('react({ plugins: [["@lingui/swc-plugin", {}]] })', "react()"))
+        self.assertIn("@lingui/core/macro", self.invoke(*args, status=1)["errors"][0])
+        self.write("vite.config.ts", config)
+        for source, error in (
+            ('import {plural} from "@lingui/core/macro"; export const title = plural(1, {})', "unsupported macro plural"),
+            ('import {msg} from "@lingui/core/macro"; export const title = msg`${getName()}`', "simple variable"),
+            ('export {Trans} from "@lingui/react/macro"', "unsupported Lingui macro import"),
+        ):
+            self.write("src/greeting.tsx", source)
+            self.assertIn(error, self.invoke(*args, status=1)["errors"][0])
+        for options in ('["other", {}]', '["@lingui/swc-plugin", {stripMessage:true}]',
+                        '["@lingui/swc-plugin", {}], ["other", {}]'):
+            self.write("vite.config.ts", config.replace('["@lingui/swc-plugin", {}]', options))
+            self.assertIn("plugin-react-swc", self.invoke(*args, status=1)["errors"][0])
+
     def test_argument_validation(self):
         for args in (
             ["--mode", "qa"], ["--framework", "vitest", "--mode"],

@@ -69,6 +69,67 @@ class Sqlite(Runner):
             });
         """, passed=4)
 
+    def test_statement_cursors(self):
+        self.check(OPEN + """
+            test("leaving an iterator releases its WAL snapshot", () => {
+                const path = import.meta.dir + "/snapshot.db", reader = new Database(path);
+                reader.exec("pragma journal_mode = wal; create table q(id integer primary key); insert into q values (1), (2)");
+                const writer = new Database(path);
+                const rows = reader.query("select id from q order by id"), count = reader.query("select count(*) as n from q");
+                const cursor = rows.iterate();
+                expect(cursor.next().value).toEqual({ id: 1 });
+                writer.run("insert into q values (3)");
+                expect(count.get()).toEqual({ n: 2 });
+                cursor.return();
+                expect(count.get()).toEqual({ n: 3 });
+                for (const row of rows) { expect(row).toEqual({ id: 1 }); break; }
+                writer.run("insert into q values (4)");
+                expect(count.get()).toEqual({ n: 4 });
+                reader.close(); writer.close();
+            });
+            test("only the current iterator may advance or reset a statement", () => {
+                const db = new Database();
+                const rows = db.query("select 1 as id union all select 2 union all select 3");
+                const first = rows.iterate(), second = rows.iterate();
+                expect(first.next().value).toEqual({ id: 1 });
+                expect(second.next().value).toEqual({ id: 1 });
+                expect(() => first.next()).toThrow("This iterator was invalidated");
+                expect(second.next().value).toEqual({ id: 2 });
+                const third = rows.iterate();
+                expect(third.next().value).toEqual({ id: 1 });
+                second.return();
+                expect(third.next().value).toEqual({ id: 2 });
+                expect(rows.get()).toEqual({ id: 1 });
+                expect(() => third.next()).toThrow("This iterator was invalidated");
+                const last = rows.iterate();
+                expect(last.next().done).toBe(false);
+                db.close();
+                expect(last.return().done).toBe(true);
+            });
+            test("RETURNING reports a failed commit even when only one row is read", () => {
+                const path = import.meta.dir + "/locked.db", writer = new Database(path);
+                writer.exec("pragma journal_mode = delete; create table q(id integer primary key)");
+                const reader = new Database(path);
+                reader.exec("begin; select * from q");
+                const insert = writer.query("insert into q values (1), (2) returning id");
+                const busy = (run: () => unknown) => {
+                    let error: any;
+                    try { run(); } catch (e) { error = e; }
+                    expect([error?.name, error?.code, error?.errno]).toEqual(["SQLiteError", "SQLITE_BUSY", 5]);
+                };
+                busy(() => insert.get());
+                const cursor = insert.iterate();
+                expect(cursor.next().done).toBe(false);
+                busy(() => cursor.return());
+                reader.exec("commit");
+                const count = reader.query("select count(*) as n from q");
+                expect(count.get()).toEqual({ n: 0 });
+                expect(insert.get()).not.toBeNull();
+                expect(count.get()).toEqual({ n: 2 });
+                reader.close(); writer.close();
+            });
+        """, passed=3)
+
     def test_files_and_ways_to_import(self):
         self.check("""
             import { Database } from "bun:sqlite";

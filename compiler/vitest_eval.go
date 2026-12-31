@@ -1075,6 +1075,9 @@ func pluginModule(name string) *object {
 		export = "svelte"
 	}
 	m.set(export, builtin(func(args []any) any {
+		if name == "@vitejs/plugin-react-swc" && linguiSWC(args) {
+			return plugin{"@lingui/swc-plugin"}
+		}
 		if pluginOptions(name, args) {
 			return plugin{name}
 		}

@@ -1,11 +1,5 @@
 // Real global contexts for node:vm. A new context joins the file's VM, so its
 // values cross over without copying while keeping their own constructors.
-// JSC exports this SPI on macOS and in JavaScriptCoreGTK 4.1. Unlike
-// JSObjectSetPrivate, the collector traces the value.
-extern bool JSObjectSetPrivateProperty(JSContextRef, JSObjectRef, JSStringRef,
-                                       JSValueRef);
-extern JSValueRef JSObjectGetPrivateProperty(JSContextRef, JSObjectRef,
-                                             JSStringRef);
 
 static pthread_once_t realm_once = PTHREAD_ONCE_INIT;
 static JSClassRef realm_class;

@@ -88,7 +88,8 @@ class Project(unittest.TestCase):
         if not (self.root / ".git").exists():
             self.git("init", "-q")
         self.git("add", "-A")
-        self.git("commit", "-qm", "state", "--allow-empty")
+        # A detached maintenance job can remove maintenance.lock during fixture cleanup.
+        self.git("-c", "maintenance.auto=false", "commit", "-qm", "state", "--allow-empty")
 
     def kinds(self, result, name=None):
         return {r["kind"] for r in result["selection_reasons"]

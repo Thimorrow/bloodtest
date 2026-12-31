@@ -29,6 +29,54 @@ extern void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef,
                                                          JSObjectRef,
                                                          JSValueRef *);
 
+// JSC exports this SPI on macOS and in JavaScriptCoreGTK 4.1. Unlike
+// JSObjectSetPrivate, the collector traces the value.
+extern bool JSObjectSetPrivateProperty(JSContextRef, JSObjectRef, JSStringRef,
+                                       JSValueRef);
+extern JSValueRef JSObjectGetPrivateProperty(JSContextRef, JSObjectRef,
+                                             JSStringRef);
+
+// These optional JSC exports let bun:jsc report real heap statistics.
+// Never replace a requested synchronous collection with a no-op.
+#ifdef __APPLE__
+#define BT_OPTIONAL_JSC __attribute__((weak_import))
+#else
+#define BT_OPTIONAL_JSC __attribute__((weak))
+#endif
+extern JSObjectRef JSGetMemoryUsageStatistics(JSContextRef) BT_OPTIONAL_JSC;
+extern void JSSynchronousGarbageCollectForDebugging(JSContextRef) BT_OPTIONAL_JSC;
+
+#if defined(__linux__) && !defined(BT_LIST_JSC)
+// Pure BloodJS needs no JavaScriptCore. Load the library on
+// the first actual API call, which may come from a compiler or VM thread.
+static void *required_symbol(void *library, const char *name) {
+  void *address = dlsym(library, name);
+  if (!address) {
+    fprintf(stderr, "bloodtest: %s\n", dlerror());
+    _exit(1);
+  }
+  return address;
+}
+
+#include "../build/jsc-api.h"
+
+static void load_jsc(void) {
+  // Existing optional SPI lookups and native adapters use RTLD_DEFAULT.
+  void *library = dlopen("libjavascriptcoregtk-4.1.so.0", RTLD_LAZY | RTLD_GLOBAL);
+  if (!library) {
+    fprintf(stderr, "bloodtest: cannot load JavaScriptCoreGTK 4.1: %s\n", dlerror());
+    _exit(1);
+  }
+  bind_jsc(library);
+}
+
+static inline const struct JSApi *jsc_api(void) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, load_jsc);
+  return &api;
+}
+#endif
+
 // Persistent C-only thread pool for JavaScriptCore. JSC can suspend and scan
 // VM threads between runs, while Blood workers enter Go and switch stacks.
 // Keeping these threads alive avoids per-file pthread_create and 8 MiB stack
@@ -873,16 +921,6 @@ static void compile_classes(void) {
   JSEvaluateScript(first, code, NULL, NULL, 1, NULL);
   JSStringRelease(code);
 }
-
-// These optional JSC exports let bun:jsc report real heap statistics.
-// Never replace a requested synchronous collection with a no-op.
-#ifdef __APPLE__
-#define BT_OPTIONAL_JSC __attribute__((weak_import))
-#else
-#define BT_OPTIONAL_JSC __attribute__((weak))
-#endif
-extern JSObjectRef JSGetMemoryUsageStatistics(JSContextRef) BT_OPTIONAL_JSC;
-extern void JSSynchronousGarbageCollectForDebugging(JSContextRef) BT_OPTIONAL_JSC;
 
 static JSValueRef heap_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                             size_t argc, const JSValueRef args[], JSValueRef *err) {
