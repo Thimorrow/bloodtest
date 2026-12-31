@@ -1,0 +1,130 @@
+namespace bloodjs
+
+// Bun's Redis client without a server: creation, the lazy connection, its
+// retries, the queue of commands and the errors of a failed connection.
+// shortcut: no Redis protocol. A server that answers fails visibly, so add the
+// protocol here when a project runs one next to its tests.
+priv const REDIS_COMMANDS: str = "append bitcount blmove blmpop blpop brpop brpoplpush bzmpop bzpopmax bzpopmin copy decr decrby del dump exists expire expireat expiretime get getBuffer getbit getdel getex getrange getset hdel hexists hexpire hexpireat hexpiretime hget hgetall hgetdel hgetex hincrby hincrbyfloat hkeys hlen hmget hmset hpersist hpexpire hpexpireat hpexpiretime hpttl hrandfield hscan hset hsetex hsetnx hstrlen httl hvals incr incrby incrbyfloat keys lindex linsert llen lmove lmpop lpop lpos lpush lpushx lrange lrem lset ltrim mget mset msetnx persist pexpire pexpireat pexpiretime pfadd ping psetex psubscribe pttl publish pubsub punsubscribe randomkey rename renamenx rpop rpoplpush rpush rpushx sadd scan scard script sdiff sdiffstore select send set setbit setex setnx setrange sinter sintercard sinterstore sismember smembers smismember smove spop spublish srandmember srem sscan strlen subscribe substr sunion sunionstore touch ttl type unlink unsubscribe zadd zcard zcount zdiff zdiffstore zincrby zinter zintercard zinterstore zlexcount zmpop zmscore zpopmax zpopmin zrandmember zrange zrangebylex zrangebyscore zrangestore zrank zrem zremrangebylex zremrangebyrank zremrangebyscore zrevrange zrevrangebylex zrevrangebyscore zrevrank zscan zscore zunion zunionstore"
+
+priv const REDIS_JS: str = r#"
+return (() => {
+  const unsupported = what => host('unsupported', `${what} is unsupported in BloodJS`);
+  const coded = (error, code) => Object.defineProperty(error, 'code', { value: code, writable: true, configurable: true });
+  class RedisError extends Error {}
+  Object.defineProperty(RedisError.prototype, 'name', { value: 'RedisError', writable: true, configurable: true });
+  const closed = message => coded(new RedisError(message), 'ERR_REDIS_CONNECTION_CLOSED');
+  // Bun 1.5 says why a connection failed.
+  const reasons = !/^1\.[34]\./.test(process.versions.bun);
+  const invalid = message => coded(new TypeError(message), 'ERR_INVALID_ARG_TYPE');
+  const address = url => {
+    let parsed;
+    try { parsed = new URL(url.includes('://') ? url : 'redis://' + url); } catch { throw invalid('Invalid URL format'); }
+    const protocols = ['redis', 'valkey', 'rediss', 'valkeys', 'redis+tls', 'redis+unix', 'redis+tls+unix'];
+    if (!protocols.includes(parsed.protocol.slice(0, -1))) throw new Error('Expected url protocol to be one of ' + protocols.join(', '));
+    return parsed;
+  };
+  class RedisClient {
+    #url; #note = ''; #parsed; #options; #state = 'idle'; #socket; #timer; #opening; #queue = []; #attempts = 0;
+    onconnect = undefined;
+    onclose = undefined;
+    constructor(url, options) {
+      this.#url = url === undefined || url === null ? process.env.REDIS_URL || process.env.VALKEY_URL || 'redis://localhost:6379' : String(url);
+      if (this.#url === 'redis://localhost:6379' && !url) {
+        const { REDIS_URL, VALKEY_URL } = process.env;
+        if (!REDIS_URL && !VALKEY_URL) this.#note = REDIS_URL === '' ? ' (REDIS_URL is empty)' : VALKEY_URL === '' ? ' (VALKEY_URL is empty)' : ' (REDIS_URL is not set)';
+      }
+      if (this.#url === '') throw invalid('Invalid URL format');
+      this.#parsed = address(this.#url);
+      this.#options = { ...options };
+      hide(this, 'onconnect');
+      hide(this, 'onclose');
+    }
+    get connected() { return false; }
+    get bufferedAmount() { return 0; }
+    connect() {
+      // Bun leaves this promise pending once a connection has failed.
+      if (this.#state === 'failed') return new Promise(() => {});
+      if (!this.#opening) {
+        this.#opening = Promise.withResolvers();
+        if (this.#state === 'idle') this.#open();
+      }
+      return this.#opening.promise;
+    }
+    #open() {
+      const { hostname, port, protocol } = this.#parsed;
+      const local = hostname.replace(/^\[|\]$/g, '') || 'localhost';
+      if (protocol.includes('unix')) unsupported('A Redis connection through a Unix socket');
+      if (!/^(localhost|127(\.\d+){3}|::1)$/.test(local)) unsupported('A Redis connection to another host than loopback');
+      this.#state = 'connecting';
+      const socket = this.#socket = net.connect({ host: local, port: Number(port) || 6379 });
+      socket.once('connect', () => { socket.destroy(); unsupported('A Redis connection to a running server'); });
+      socket.once('error', ({ code }) => { if (this.#socket === socket) this.#failed(`connect ${code} ${local}:${Number(port) || 6379}${this.#note}`); });
+    }
+    #failed(reason) {
+      const { autoReconnect = true, maxRetries = 20 } = this.#options;
+      if (autoReconnect && this.#attempts < maxRetries) {
+        this.#timer = setTimeout(() => this.#open(), Math.min(50 * 2 ** this.#attempts++, 2000));
+        return;
+      }
+      this.#state = 'failed';
+      let error = closed(reasons ? reason : 'Connection closed');
+      if (reasons && autoReconnect) {
+        const cause = error;
+        error = closed('Max reconnection attempts reached');
+        Object.defineProperty(error, 'cause', { value: cause, writable: true, configurable: true });
+      }
+      const queue = this.#queue;
+      this.#queue = [];
+      this.onclose?.call(this, error);
+      this.#opening?.reject(error);
+      for (const reject of queue) reject(this.#attempts ? closed('Max reconnection attempts reached') : error);
+    }
+    #command() {
+      if (this.#state === 'failed') return Promise.reject(closed('Connection has failed'));
+      if (this.#options.enableOfflineQueue === false) return Promise.reject(closed('Connection is closed and offline queue is disabled'));
+      return new Promise((_, reject) => {
+        this.#queue.push(reject);
+        if (this.#state === 'idle') this.#open();
+      });
+    }
+    close() {
+      if (this.#state === 'failed') return;
+      clearTimeout(this.#timer);
+      this.#socket?.destroy();
+      this.#socket = this.#opening = undefined;
+      this.#state = 'idle';
+      this.#attempts = 0;
+      this.#queue = [];
+    }
+    async duplicate() { return new RedisClient(this.#url, this.#options); }
+    static run(client) { return client.#command(); }
+  }
+  const run = RedisClient.run;
+  delete RedisClient.run;
+  const text = value => typeof value === 'string' || value instanceof ArrayBuffer || ArrayBuffer.isView(value) || value instanceof Blob;
+  for (const name of commands.split(' ')) {
+    const method = { [name](...args) {
+      if (name === 'send' && !Array.isArray(args[1])) throw new Error('Arguments must be an array');
+      if ((name === 'get' || name === 'set') && !text(args[0])) throw invalid(`Expected key to be a string or buffer for '${name}'.`);
+      if (name === 'set' && !text(args[1]) && typeof args[1] !== 'number') throw invalid("Expected value to be a string or buffer or number for 'set'.");
+      return run(this);
+    } }[name];
+    Object.defineProperty(RedisClient.prototype, name, { value: method, writable: true, configurable: true });
+  }
+  Object.defineProperty(RedisClient.prototype, Symbol.toStringTag, { value: 'RedisClient', configurable: true });
+  Object.defineProperty(RedisClient, 'length', { value: 0, configurable: true });
+  function hide(client, key) { Object.defineProperty(client, key, { enumerable: false }); }
+  return { RedisClient, redis: new RedisClient() };
+})();
+"#
+
+fn Machine.redis_module(mut vm: Machine, p: Program, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let module = if vm.offline.modules.get_cloned("bun.redis.module") is .Some(found) { found } else {
+        let factory = vm.engine_script(p, "bun:redis", "host, net, process, commands, setTimeout, clearTimeout", REDIS_JS, line)?
+        let made = vm.call(p, factory, [builtin("node.child.host"), builtin("node.net"), vm.process.clone(), string(REDIS_COMMANDS), builtin("bun.setTimeout"), builtin("bun.clearTimeout")], line)?
+        vm.offline.modules.insert("bun.redis.module", made.clone())
+        vm.escaped = true
+        made
+    }
+    vm.member(module, name, line)?
+}

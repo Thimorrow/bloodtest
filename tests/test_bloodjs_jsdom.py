@@ -182,14 +182,15 @@ class Environment(ProjectCase):
         self.assertIn("boom", report["errors"][0])
 
     def test_jest_resolves_packages_for_the_environment(self):
-        exports = {"exports": {"node": "./node.js", "custom": "./custom.js", "browser": "./browser.js", "default": "./default.js"}}
+        # Jest knows neither the condition of Node for modules nor the ones of Vite.
+        exports = {"exports": {"module-sync": "./sync.js", "development": "./sync.js", "node": "./node.js", "custom": "./custom.js", "browser": "./browser.js", "default": "./default.js"}}
         files = {**package("target", **exports),
-                 **{f"node_modules/target/{name}.js": f'module.exports = "{name}";' for name in ("node", "custom", "browser", "default")}}
+                 **{f"node_modules/target/{name}.js": f'module.exports = "{name}";' for name in ("sync", "node", "custom", "browser", "default")}}
         for environment, options, expected in (("node", {}, "node"), ("jsdom", {}, "browser"),
                                                ("jsdom", {"customExportConditions": ["custom"]}, "custom"),
                                                ("jsdom", {"customExportConditions": [""]}, "default")):
             with self.subTest(environment=environment, options=options):
-                body = case(f'expect([require("target"), require("tar" + "get")]).toEqual(["{expected}", "{expected}"]);')
+                body = 'import target from "target";' + case(f'expect([require("target"), require("tar" + "get"), target]).toEqual(["{expected}", "{expected}", "{expected}"]);')
                 config = {"testEnvironment": environment, "testEnvironmentOptions": options}
                 self.passes(jest("29.7.0", config=config, files={**files, "a.test.js": body}), "a.test.js")
 

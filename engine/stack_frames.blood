@@ -4,7 +4,7 @@ namespace bloodjs
 // type and method name are worked out when a trace is captured, so a call
 // that never creates an Error pays for one push and one pop.
 @derive(Copy, std.Eq)
-enum FrameKind { Call, Construct, Module, Initializer }
+enum FrameKind { Call, Construct, Test, Module, Initializer }
 
 struct CallFrame {
     kind: FrameKind = FrameKind.Call,
@@ -14,11 +14,12 @@ struct CallFrame {
     scope: u64 = 0,
     // Where the caller was. The frame's own line is known by its callee.
     line: u64 = 0,
+    column: u64 = 1,
     identity: u64 = 0,
 }
 
 // The parser arena is contiguous for each file and ends with its body.
-struct StackFile { body: u64, path: str, strict: bool }
+struct StackFile { body: u64, path: str, strict: bool, importer: str = "", importer_line: u64 = 0 }
 
 struct StackFrame {
     file: str = "",
@@ -92,7 +93,7 @@ priv fn StackTraces.intern(mut stacks: StackTraces, key: u64, move frame: StackF
     let at = head
     while at != std.u64.MAX {
         let known = stacks.sites[at].frame
-        if known.line == frame.line && known.is_constructor == frame.is_constructor &&
+        if known.line == frame.line && known.column == frame.column && known.is_constructor == frame.is_constructor &&
             known.is_toplevel == frame.is_toplevel && known.function_name == frame.function_name &&
             known.type_name == frame.type_name && known.method_name == frame.method_name &&
             known.file == frame.file { return at }
@@ -105,12 +106,22 @@ priv fn StackTraces.intern(mut stacks: StackTraces, key: u64, move frame: StackF
 }
 
 @inline(never)
-fn Machine.push_call(mut vm: Machine, f: Node, target: Value, scope: u64, line: u64, constructing: bool) {
+fn Machine.push_call(mut vm: Machine, f: Node, target: Value, scope: u64, line: u64, kind: FrameKind) {
     let name = if target.text.starts_with("name:") { target.text[5..target.text.len()].clone() } else { f.text.clone() }
     vm.frames.push(CallFrame {
-        kind: if constructing { FrameKind.Construct } else { FrameKind.Call },
-        name, node: target.index, scope, line, identity: target.number.to_u64(),
+        kind, name, node: target.index, scope, line, column: vm.column_at(line), identity: target.number.to_u64(),
     })
+}
+
+@inline(always)
+fn Machine.call_at(mut vm: Machine, n: Node) {
+    vm.call_column = n.label
+    vm.call_line = n.line
+}
+
+// Other expressions have no column. V8 counts from 1.
+fn Machine.column_at(vm: Machine, line: u64) -> u64 {
+    if vm.call_line == line && vm.call_column > 0 { vm.call_column } else { 1 }
 }
 
 @inline(always)
@@ -120,12 +131,12 @@ fn Machine.pop_frame(mut vm: Machine) {
 }
 
 fn Machine.push_module(mut vm: Machine, body: u64, scope: u64, line: u64) {
-    vm.frames.push(CallFrame { kind: FrameKind.Module, node: body, scope, line })
+    vm.frames.push(CallFrame { kind: FrameKind.Module, node: body, scope, line, column: vm.column_at(line) })
 }
 
 fn Machine.push_initializer(mut vm: Machine, node: u64, scope: u64, line: u64, shared: bool) {
     let name = if shared { "<static_initializer>" } else { "<instance_members_initializer>" }
-    vm.frames.push(CallFrame { kind: FrameKind.Initializer, name, node, scope, line })
+    vm.frames.push(CallFrame { kind: FrameKind.Initializer, name, node, scope, line, column: vm.column_at(line) })
 }
 
 // A continuation re-enters its body without a call. Remember the frame it
@@ -139,6 +150,7 @@ fn Machine.suspend_frame(mut vm: Machine, owner: u64) {
 fn Machine.push_suspended(mut vm: Machine, owner: u64, line: u64) -> bool {
     let .Some(frame) = vm.suspended_frames.get_cloned(owner) else { return false }
     frame.line = line
+    frame.column = vm.column_at(line)
     vm.frames.push(frame)
     true
 }
@@ -173,8 +185,9 @@ fn Machine.evaluate_module(mut vm: Machine, p: Program, index: u64, scope: u64) 
 // place a node in its file for every program the VM has loaded.
 fn Machine.index_stack_files(mut vm: Machine, p: Program, prog: u64) {
     let files: Vec<StackFile> = []
+    vm.jest_frames = vm.jest_frames || p.jest_globals
     for m in p.modules {
-        if !m.path.is_empty() { files.push(StackFile { body: m.body, path: m.path.clone(), strict: true }) }
+        if !m.path.is_empty() { files.push(StackFile { body: m.body, path: m.path.clone(), strict: true, importer: m.importer.clone(), importer_line: m.importer_line }) }
     }
     let paths = p.commonjs.bodies.keys_view()
     for i in 0..paths.len() {
@@ -297,12 +310,19 @@ priv fn Machine.receiver_method(vm: Machine, receiver: Value, frame: CallFrame) 
     .None
 }
 
-priv fn Machine.resolve_frame(vm: Machine, frame: CallFrame, line: u64) -> StackFrame {
-    let out = StackFrame { function_name: frame.name.clone(), line }
+priv fn Machine.resolve_frame(vm: Machine, frame: CallFrame, line: u64, column: u64) -> StackFrame {
+    let out = StackFrame { function_name: frame.name.clone(), line, column }
     if frame.scope >= vm.scopes.len() { return out }
     let prog = vm.scopes[frame.scope].prog
     if vm.stack_file(prog, frame.node) is .Some(at) { out.file = vm.stack_files[prog][at].path.clone() }
-    if frame.kind == FrameKind.Module { out.is_eval = frame.name == "eval"; return out }
+    if frame.kind == FrameKind.Module {
+        out.is_eval = frame.name == "eval"
+        // Node runs a CommonJS module on its exports.
+        if vm.jest_frames || vm.frame_local(frame.scope, "this").kind == Kind.Object { out.type_name = "Object"; out.is_toplevel = false }
+        return out
+    }
+    // Jest calls a test on its context object.
+    if frame.kind == FrameKind.Test && vm.jest_frames { out.type_name = "Object"; out.is_toplevel = false; return out }
     if frame.kind == FrameKind.Construct {
         out.is_toplevel = false
         out.is_constructor = true
@@ -343,7 +363,7 @@ priv fn Machine.frames_through(vm: Machine, target: Value) -> Option<u64> {
         let frame = vm.frames[i]
         let count = vm.frames.len() - i
         if target.kind == Kind.Function {
-            if (frame.kind is .Call | .Construct) && frame.identity == target.number.to_u64() { return .Some(count) }
+            if (frame.kind is .Call | .Construct | .Test) && frame.identity == target.number.to_u64() { return .Some(count) }
             continue
         }
         if target.kind != Kind.Class { return .None }
@@ -364,7 +384,7 @@ priv fn Machine.exposed_values(vm: Machine, frame: CallFrame) -> (Value, Value) 
     if strict || vm.frame_class(frame.scope).kind == Kind.Class { return (Value {}, Value {}) }
     let receiver = vm.frame_local(frame.scope, "this")
     if receiver.kind == Kind.Pending { receiver = Value {} }
-    if !(frame.kind is .Call | .Construct) { return (receiver, Value {}) }
+    if !(frame.kind is .Call | .Construct | .Test) { return (receiver, Value {}) }
     let fn_value = Value { kind: Kind.Function, index: frame.node, scope: vm.scopes[frame.scope].parent, number: frame.identity.to_f64() }
     if !frame.name.is_empty() { fn_value.text = "name:${frame.name}" }
     (receiver, fn_value)
@@ -379,8 +399,9 @@ priv fn Machine.capture_sites(mut vm: Machine, line: u64, hidden: u64, mut held:
     while i > vm.frame_base && sites.len() < limit {
         i -= 1
         let at_line = if i + 1 < vm.frames.len() { vm.frames[i + 1].line } else { line }
+        let column = if i + 1 < vm.frames.len() { vm.frames[i + 1].column } else { vm.column_at(line) }
         let frame = vm.frames[i].clone()
-        let site = vm.resolve_frame(frame, at_line)
+        let site = vm.resolve_frame(frame, at_line, column)
         sites.push(vm.error_stacks.intern(frame.node.wrapping_mul(1048576).wrapping_add(at_line), move site))
         if hold {
             let pair = vm.exposed_values(frame)
@@ -388,8 +409,26 @@ priv fn Machine.capture_sites(mut vm: Machine, line: u64, hidden: u64, mut held:
             held.push(pair.1)
         }
     }
+    if vm.jest_frames && i == vm.frame_base && i < vm.frames.len() && vm.frames[i].kind == FrameKind.Module && !hold { vm.importer_sites(vm.frames[i].clone(), limit, mut sites) }
     vm.bytes -= std.num.min(vm.bytes, 8 * sites.len() + 64 * held.len())
     sites
+}
+
+// Jest turns imports into nested requires, so a running module still has the
+// ones that import it below it. Here they are linked first and run in order.
+priv fn Machine.importer_sites(mut vm: Machine, frame: CallFrame, limit: u64, mut sites: Vec<u64>) {
+    if frame.scope >= vm.scopes.len() { return }
+    let prog = vm.scopes[frame.scope].prog
+    let at = vm.stack_file(prog, frame.node) ?? return
+    while sites.len() < limit {
+        let file = vm.stack_files[prog][at]
+        if file.importer.is_empty() { return }
+        let next = for i in 0..vm.stack_files[prog].len() { if vm.stack_files[prog][i].path == file.importer { break i } } else { return }
+        let site = StackFrame { file: file.importer.clone(), type_name: "Object", is_toplevel: false, line: file.importer_line }
+        let key = vm.stack_files[prog][next].body.wrapping_mul(1048576).wrapping_add(site.line)
+        sites.push(vm.error_stacks.intern(key, move site))
+        at = next
+    }
 }
 
 fn Machine.stack_text(mut vm: Machine, header: str, line: u64) -> str {
@@ -430,6 +469,7 @@ fn Machine.capture_error_stack(mut vm: Machine, error: Value, line: u64) fails {
 fn Machine.nullish_error(mut vm: Machine, base: Value, key: str, line: u64) -> Issue {
     vm.identity += 1
     let message = "Cannot read properties of ${base.kind.name()} (reading '$key')"
+    vm.call_line = 0
     let error = Value { kind: Kind.Error, realm: vm.realm, error_type: ErrorKind.Type, index: vm.identity, text: message.clone() }
     vm.trace_error(error, line)
     Issue { line, message: "TypeError: $message", thrown: true, value: .Some(error) }
@@ -612,8 +652,8 @@ fn callsite_text(frame: StackFrame) -> str {
     let name = frame.function_name
     if frame.is_constructor { return "new ${if name.is_empty() { "<anonymous>" } else { name }} ($location)" }
     if name.is_empty() {
-        if frame.is_toplevel || frame.method_name.is_empty() { return location }
-        return "${frame.type_name}.${frame.method_name} ($location)"
+        if frame.is_toplevel || frame.type_name.is_empty() { return location }
+        return "${frame.type_name}.${if frame.method_name.is_empty() { "<anonymous>" } else { frame.method_name }} ($location)"
     }
     // Accessors, private methods and initializers are shown without a type.
     if frame.is_toplevel || frame.type_name.is_empty() || name.starts_with("get ") || name.starts_with("set ") ||

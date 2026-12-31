@@ -266,7 +266,7 @@ true OK
             with self.subTest(op=op):
                 self.write("case.mjs", IMPORTS + "const res = new ServerResponse({});" + op)
                 result = self.cli(CLI, "case.mjs", status=1)
-                self.assertIn("not callable", result.stderr)
+                self.assertIn("is not a function", result.stderr)
         self.write("case.mjs", 'import {request} from "node:http"; request("http://example.invalid"); console.log("ran");')
         result = self.cli(CLI, "case.mjs", status=1)
         self.assertIn("Network sockets are offline in BloodJS", result.stderr)

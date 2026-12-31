@@ -43,6 +43,7 @@ fn Machine.created_require(mut vm: Machine, p: Program, target: Value, args: Vec
     vm.spend_steps(spec.len(), line)?
     let own = target.text == "commonjs.require"
     if core_require(spec) && !resolve && vm.jest_replaced(p, node_canonical(spec), line)? is .Some(value) { return value }
+    if vm.bun_host && spec == "bun:sqlite" { return if resolve { string(spec) } else { vm.sqlite_module(p, line)? } }
     if own && vm.require_host(spec, line)? is .Some(module) { return module }
     // Only expose the same built-in adapters as a default ESM import.
     // A test registrar is not a CommonJS module object.
@@ -67,14 +68,12 @@ fn Machine.created_require(mut vm: Machine, p: Program, target: Value, args: Vec
 }
 
 fn Machine.body_path(vm: Machine, p: Program, require: Value) -> str {
-    if require.scope == vm.dyn_active { p.nodes[require.index].text.clone() }
-    else if require.scope == 0 { vm.dyn_root[0].nodes[require.index].text.clone() }
-    else { vm.dyn_programs[require.scope - 1].nodes[require.index].text.clone() }
+    vm.with_program(p, require.scope) { code => code.nodes[require.index].text.clone() }
 }
 
 // Code that starts later resolves packages like the test file.
 fn Machine.package_config(vm: Machine, p: Program) -> ViteConfig {
-    ViteConfig { jest_conditions: if vm.dyn_root.is_empty() { p.jest_conditions.clone() } else { vm.dyn_root[0].jest_conditions.clone() } }
+    vm.with_program(p, 0) { root => ViteConfig { jest_conditions: root.jest_conditions.clone(), haste: root.haste.clone(), babel: root.babel.clone() } }
 }
 
 // What a require finds on disk, before anything checks if it can run.
@@ -111,23 +110,29 @@ priv fn find_required(dir: str, spec: str, root: str, config: ViteConfig) -> Req
     }
 }
 
-fn Machine.addon_error(mut vm: Machine, path: str, line: u64) -> Issue fails { Issue } {
-    vm.node_error(line, "ERR_DLOPEN_FAILED", "BloodJS cannot load the native addon '$path'", "Error")?
+// Node can require an ES module.
+priv fn required_module(path: str) -> bool needs { std.sys.Fs } fails { Issue } {
+    path.ends_with(".mjs") || ts_extension(path) || (path.ends_with(".js") && js_package_type(path)? == "module")
 }
 
-// A literal require without a linked target. Only report what is certain:
-// a missing file or package, and an addon that no JavaScript VM can load.
-fn Machine.unlinked_require(mut vm: Machine, p: Program, owner: str, spec: str, line: u64) -> Issue needs { std.sys.Fs } fails { Issue } {
+// A literal require without a linked target: an addon, which is no program, or
+// a missing file or package. Only report what is certain.
+fn Machine.unlinked_require(mut vm: Machine, p: Program, owner: str, spec: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     match find_required(std.path.parent(owner) ?? ".", spec, "", vm.package_config(p)) {
-        .Missing => return vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec' in require('$spec')", "Error")?,
-        .Found(path) if path.ends_with(".node") => return vm.addon_error(path, line)?,
+        .Missing => fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec' in require('$spec')", "Error")?,
+        .Found(path) if path.ends_with(".node") => return if vm.jest_replaced(p, path, line)? is .Some(value) { value } else { vm.load_addon(p, path, line)? },
+        // Test runners transform the files of the project themselves, and
+        // Jest refuses an ES module.
+        .Found(path) if !vm.testing || (!p.jest_globals && path.contains("/node_modules/")) => {
+            if required_module(path)? { return vm.require_module(p, path, line)? }
+        },
         _ => {},
     }
-    Issue { line, message: "Missing or unsupported CommonJS require('$spec') from $owner" }
+    fail Issue { line, message: "Missing or unsupported CommonJS require('$spec') from $owner" }
 }
 
 // Packages, JSON and computed names that the loader could not link ahead.
-priv fn Machine.request_file(mut vm: Machine, p: Program, base: str, spec: str, resolve: bool, owner: str, parent: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.request_file(mut vm: Machine, p: Program, base: str, spec: str, resolve: bool, owner: str, parent: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let dir = std.sys.Fs.resolve(base) ?? base.clone()
     if owner.is_empty() {
         // Node reads the manifest of the requiring file first.
@@ -155,9 +160,9 @@ priv fn Machine.request_file(mut vm: Machine, p: Program, base: str, spec: str, 
     }
     if resolve { return string(path) }
     if vm.jest_replaced(p, path, line)? is .Some(value) { return value }
-    if path.ends_with(".node") { fail vm.addon_error(path, line)? }
+    if path.ends_with(".node") { return vm.load_addon(p, path, line)? }
     if vm.required_owner(p, path) is .Some((prog, target)) { return vm.required_value(p, prog, target, line, parent)? }
-    if path.ends_with(".mjs") || ts_extension(path) || (path.ends_with(".js") && js_package_type(path)? == "module") {
+    if required_module(path)? {
         return vm.require_module(p, path, line)?
     }
     if !(path.ends_with(".js") || path.ends_with(".cjs") || path.ends_with(".json")) { fail Issue { line, message: unsupported } }
@@ -169,7 +174,9 @@ priv fn Machine.request_file(mut vm: Machine, p: Program, base: str, spec: str, 
 
 // Links a file as a further program of this VM.
 fn Machine.link_required(mut vm: Machine, p: Program, path: str, root: str, line: u64, unsupported: str = "") -> (u64, CommonJSTarget) needs { std.sys.Fs } fails { Issue } {
-    if vm.dyn_programs.len() >= 1024 { fail Issue { line, message: "Dynamic import limit exceeded" } }
+    // Functions compiled at run time have limits of their own.
+    if vm.require_state.linked >= 1024 { fail Issue { line, message: "Dynamic import limit exceeded" } }
+    vm.require_state.linked += 1
     let loader = Loader { config: vm.package_config(p) }
     loader.configure_limits(vm.large, vm.stack_units > stack_units(POOL_STACK_BYTES))
     let .Some(target) = loader.require_body(path, 1, root, .Package)? else {
@@ -192,8 +199,7 @@ fn CommonJSGraph.file(graph: CommonJSGraph, path: str) -> Option<CommonJSTarget>
 // or the one that reloaded it.
 fn Machine.required_owner(vm: Machine, p: Program, path: str) -> Option<(u64, CommonJSTarget)> {
     if vm.require_state.reloaded.lookup(path) is .Some(prog) && vm.dyn_programs[prog - 1].commonjs.file(path) is .Some(target) { return .Some((prog, target)) }
-    let root = if vm.dyn_root.is_empty() { p.commonjs.file(path) } else { vm.dyn_root[0].commonjs.file(path) }
-    if root is .Some(target) { return .Some((0, target)) }
+    if vm.with_program(p, 0, { root => root.commonjs.file(path) }) is .Some(target) { return .Some((0, target)) }
     for i in 0..vm.dyn_programs.len() {
         if vm.dyn_programs[i].commonjs.file(path) is .Some(target) { return .Some((i + 1, target)) }
     }
@@ -202,9 +208,10 @@ fn Machine.required_owner(vm: Machine, p: Program, path: str) -> Option<(u64, Co
 
 fn Machine.required_value(mut vm: Machine, p: Program, prog: u64, target: CommonJSTarget, line: u64, parent: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if prog != vm.dyn_active {
-        let (owner, previous) = vm.enter_program(prog, line)?
-        defer vm.exit_program(prog, previous, move owner)
-        return vm.required_value(owner, prog, target, line, parent)?
+        let lease = vm.enter_program(prog, line)?
+        let result = lease.code.with({ owner => try { vm.required_value(owner, prog, target, line, parent)? } })
+        vm.exit_program(move lease)
+        return result?
     }
     match target {
         .Body(id) => vm.run_commonjs(p, id, line, parent)?,

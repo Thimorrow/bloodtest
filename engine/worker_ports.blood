@@ -1,0 +1,326 @@
+namespace bloodjs
+
+// A MessagePort whose peer may live in another process. Each side has an
+// inbox, a file with one JSON text per line that only the peer appends to, so
+// a message is out before postMessage returns and never waits for a reader.
+// A port that moves to another process takes its place in the inbox along.
+// The JavaScript side is the class MessagePort in WORKER_THREADS_JS.
+struct RemotePort {
+    id: u64,
+    side: u64,
+    // Bytes of the inbox whose messages are consumed, and those in lines.
+    at: u64,
+    read: u64,
+    lines: Vec<str> = [],
+    head: u64 = 0,
+    started: bool = false,
+    refed: bool = false,
+    // Events in the queue that will ask for a message.
+    jobs: u64 = 0,
+    // The peer is closed and the inbox empty.
+    ended: bool = false,
+    notify: Value,
+    context: u64,
+}
+
+// An inbox is emptied once this much of it is read.
+priv const INBOX_LIMIT: u64 = 1048576
+priv const PORT_JOBS: u64 = 64
+
+priv fn Machine.inbox(mut vm: Machine, id: u64, side: u64) -> str needs { std.sys.Fs } { "${vm.temp_base()}/port-$id-$side" }
+
+priv fn Machine.port_at(vm: Machine, id: u64, side: u64) -> Option<u64> {
+    for i in 0..vm.shared.ports.len() { if vm.shared.ports[i].id == id && vm.shared.ports[i].side == side { return .Some(i) } }
+    .None
+}
+
+// Read what arrived since the last look.
+priv fn Machine.port_fill(mut vm: Machine, i: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let path = vm.inbox(vm.shared.ports[i].id, vm.shared.ports[i].side)
+    let fd = host_int("open", [path, "${std.os.O_RDONLY}", "0"]) ?? return
+    defer close_raw(fd.to_i32())
+    let start = vm.shared.ports[i].read
+    let all = std.bytes.Bytes.new()
+    loop {
+        let part = std.bytes.Bytes.new()
+        host("read", ["$fd", "${start + all.len()}", "$INBOX_LIMIT"], mut part) ?? break
+        if part.is_empty() { break }
+        vm.charge(part.len(), line)?
+        all.push_bytes(part.view_of())
+    }
+    let from = 0u64
+    let bytes = all.view_of()
+    for end in 0..bytes.len() {
+        if bytes[end] != 10 { continue }
+        vm.shared.ports[i].lines.push(std.text.from_utf8_lossy(bytes[from..end]))
+        from = end + 1
+    }
+    vm.shared.ports[i].read = start + from
+    vm.spend_steps(1 + bytes.len() / 16, line)?
+}
+
+// The next message, in the encoding of the sender.
+priv fn Machine.port_take(mut vm: Machine, i: u64, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    if vm.shared.ports[i].head == vm.shared.ports[i].lines.len() { vm.port_fill(i, line)? }
+    let head = vm.shared.ports[i].head
+    if head == vm.shared.ports[i].lines.len() { return Value {} }
+    let text = std.mem.replace(mut vm.shared.ports[i].lines[head], "")
+    vm.shared.ports[i].at += text.len() + 1
+    vm.shared.ports[i].head = head + 1
+    if head + 1 == vm.shared.ports[i].lines.len() {
+        vm.shared.ports[i].lines.clear()
+        vm.shared.ports[i].head = 0
+        if vm.shared.ports[i].at > INBOX_LIMIT { vm.empty_inbox(i, line)? }
+    }
+    // The sender wrote its shared memory before the message.
+    vm.shared_exchange(line)?
+    // A worker thread serves many tests. Like each of them, each message has
+    // its own budget. Whoever waits for the answer also has a time limit.
+    if !vm.children.worker.is_empty() && vm.node_vm.deadline == 0 {
+        let steps = if vm.large { LARGE_INIT_STEPS } else { 2000000u64 }
+        if vm.steps < steps { vm.grant_steps(steps) }
+        vm.gc.reclaimed = 0
+        vm.bun.events.limit = std.perf.now_ns() + 5000000000
+    }
+    string(text)
+}
+
+priv fn Machine.empty_inbox(mut vm: Machine, i: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    vm.shared_lock(line)?
+    defer vm.shared_unlock()
+    let path = vm.inbox(vm.shared.ports[i].id, vm.shared.ports[i].side)
+    let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => return }
+    if size != vm.shared.ports[i].at { return }
+    let fd = host_int("open", [path, "${std.os.O_WRONLY | std.os.O_TRUNC}", "0"]) ?? return
+    close_raw(fd.to_i32())
+    vm.shared.ports[i].at = 0
+    vm.shared.ports[i].read = 0
+}
+
+// Append to the inbox of the other side. moved holds the id and the side of
+// every port inside the message. They belong to the receiver from now on.
+priv fn Machine.port_post(mut vm: Machine, id: u64, side: u64, text: str, moved: Vec<Value>, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let owner = PORT_CLOSED
+    let bereaved: Vec<u64> = []
+    {
+        vm.shared_lock(line)?
+        defer vm.shared_unlock()
+        owner = vm.shared_word(port_owner(id, 1 - side), line)?
+        if !vm.shared.blocks.is_empty() { vm.shared_sync(line)? }
+        for i in 0..moved.len() / 2 {
+            let (port, end) = (moved[i * 2].number.to_u64(), moved[i * 2 + 1].number.to_u64())
+            vm.shared_put(port_owner(port, end), owner, line)?
+            // Nobody receives it, so its peer has nobody left to talk to.
+            if owner == PORT_CLOSED { bereaved.push(vm.shared_word(port_owner(port, 1 - end), line)?) }
+        }
+        if owner != PORT_CLOSED {
+            let path = vm.inbox(id, 1 - side)
+            let fd = host_int("open", [path, "${std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CREAT}", "384"]) ?? fail Issue { line, message: "Cannot send a message to a worker thread" }
+            defer close_raw(fd.to_i32())
+            let data = std.bytes.Bytes.with_capacity(text.len() + 1)
+            data.push_str(text)
+            data.push_byte(10)
+            vm.spend_steps(1 + text.len() / 16, line)?
+            host("write", ["$fd", "-1"], mut data) ?? fail Issue { line, message: "Cannot send a message to a worker thread" }
+        }
+    }
+    for name in bereaved { if name != 0 && name != PORT_CLOSED { let _ = vm.shared_wake(name) } }
+    if owner != PORT_CLOSED && owner != 0 { let _ = vm.shared_wake(owner) }
+}
+
+// Forget a port of this VM. A closed one tells its peer.
+priv fn Machine.port_forget(mut vm: Machine, i: u64, owner: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let (id, side) = (vm.shared.ports[i].id, vm.shared.ports[i].side)
+    let _ = vm.shared.ports.swap_remove(i) ?? return
+    let other = 0u64
+    {
+        vm.shared_lock(line)?
+        defer vm.shared_unlock()
+        vm.shared_put(port_owner(id, side), owner, line)?
+        other = vm.shared_word(port_owner(id, 1 - side), line)?
+    }
+    if owner == PORT_CLOSED && other != 0 && other != PORT_CLOSED { let _ = vm.shared_wake(other) }
+}
+
+// Queue the events of all ports with something to report. The jobs themselves
+// take the messages, because receiveMessageOnPort can be faster.
+fn Machine.port_events(mut vm: Machine, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if !vm.shared.stirred || vm.shared.blocked { return }
+    vm.shared.stirred = false
+    vm.shared_settle(line)?
+    if vm.shared.ports.is_empty() { return }
+    vm.spend_steps(vm.shared.ports.len(), line)?
+    for i in 0..vm.shared.ports.len() {
+        if vm.shared.ports[i].ended || vm.shared.ports[i].jobs > 0 { continue }
+        let closed = vm.shared_word(port_owner(vm.shared.ports[i].id, 1 - vm.shared.ports[i].side), line)? == PORT_CLOSED
+        if !vm.shared.ports[i].started && !closed { continue }
+        if vm.shared.ports[i].head == vm.shared.ports[i].lines.len() { vm.port_fill(i, line)? }
+        let count = std.num.min(vm.shared.ports[i].lines.len() - vm.shared.ports[i].head, PORT_JOBS)
+        if count == 0 && closed {
+            vm.shared.ports[i].ended = true
+            vm.port_event(i, "close", line)?
+        }
+        if !vm.shared.ports[i].started { continue }
+        vm.shared.ports[i].jobs = count
+        for _ in 0..count { vm.port_event(i, "message", line)? }
+    }
+}
+
+priv fn Machine.port_event(mut vm: Machine, i: u64, event: str, line: u64) fails { Issue } {
+    vm.charge(512, line)?
+    vm.start_host_jobs()
+    let now = std.perf.now_ns()
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+    vm.bun.events.next += 1
+    let callback = Value { kind: Kind.Builtin, text: "node.child.event", index: line, scope: vm.shared.ports[i].context }
+    let args: Vec<Value> = [vm.shared.ports[i].notify.clone(), string(event), Value {}, Value {}]
+    vm.bun.events.timers.push(MochaTimer { id: vm.bun.events.next, at: now, callback, args })
+}
+
+// A listener keeps the process running while someone could still send.
+fn Machine.ports_live(vm: Machine) -> bool {
+    for port in vm.shared.ports { if port.refed && !port.ended { return vm.shared_company() } }
+    false
+}
+
+// The value behind a port object: undefined for other values, the pair's
+// record for a port without a peer elsewhere, otherwise [id, side].
+fn Machine.port_object(vm: Machine, value: Value) -> Value {
+    if value.kind != Kind.Object { return Value {} }
+    if value.text == "offline.MessagePort" {
+        let inner = vm.heap[value.index].items[0]
+        return if inner.kind == Kind.Object && inner.text != "offline.MessagePort" { vm.port_object(inner) } else { value }
+    }
+    let .Some(slot) = vm.private_slot(value, "node.port") else { return Value {} }
+    vm.heap[slot.0].properties[slot.1].value.clone()
+}
+
+// Closed and transferred ports cannot move again.
+fn Machine.port_detached(vm: Machine, own: Value) -> bool {
+    if own.kind == Kind.Object { return vm.heap[own.index].items[2].truth() }
+    vm.port_at(vm.heap[own.index].items[0].number.to_u64(), vm.heap[own.index].items[1].number.to_u64()).is_none()
+}
+
+// The ports of a transfer list become new objects with the state of the old.
+fn Machine.port_move(mut vm: Machine, p: Program, port: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let own = vm.port_object(port)
+    if own.kind == Kind.Array { return vm.port_script(p, "move", port, line)? }
+    let made = vm.new_port(line)?
+    let peer = vm.heap[port.index].items[0].clone()
+    vm.heap[made.index].items[0] = peer.clone()
+    vm.heap[made.index].keys = std.mem.take(mut vm.heap[port.index].keys)
+    vm.heap[peer.index].items[0] = made.clone()
+    vm.port_retire(port)
+    made
+}
+
+// A function of WORKER_THREADS_JS that takes any port.
+fn Machine.port_script(mut vm: Machine, p: Program, name: str, port: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let module = vm.worker_module(p, line)?
+    let target = vm.member(module, name, line)?
+    vm.call(p, target, [port.clone()], line)?
+}
+
+fn Machine.port_retire(mut vm: Machine, port: Value) {
+    if port.text != "offline.MessagePort" { return }
+    let flags: Vec<Value> = [Value {}, boolean(false), boolean(true), boolean(false), boolean(false)]
+    vm.heap[port.index].items = flags
+    vm.heap[port.index].keys.clear()
+}
+
+// The private host object of WORKER_THREADS_JS for ports and shared memory.
+fn Machine.port_host(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = offline_arg(args, 0).text
+    let port = offline_arg(args, 1)
+    match op {
+        "items" => return vm.record(Kind.Array, Record { items: vm.transfer_items(port, line)? }, line)?,
+        "detached" => return boolean(vm.port_detached(vm.port_object(port))),
+        "clone" => return vm.clone_message(p, args[1], vm.transfer_items(args[2], line)?, args[3], false, line)?,
+        "publish" => return vm.record(Kind.Array, Record { items: [number(vm.shared_publish(port, line)?.to_f64()), number(vm.buffers[port.index].len().to_f64())] }, line)?,
+        "adopt" => return vm.shared_adopt(port.number.to_u64(), args[2].number.to_u64(), line)?,
+        "new" => return number(vm.port_pair(line)?.to_f64()),
+        "own" => {
+            let own = vm.port_object(port)
+            return if own.kind == Kind.Array && port.text == "offline.MessagePort" { vm.heap[port.index].items[0].clone() } else if own.kind == Kind.Array { port } else { Value {} }
+        },
+        "mark" => {
+            let place = vm.record(Kind.Array, Record { items: args.slice(2, 4) }, line)?
+            vm.add_private(port, "node.port", place, line)?
+            return Value {}
+        },
+        "peer" => return vm.heap[port.index].items[0].clone(),
+        // Everything a local port knows. bind turns it into a shell around a
+        // port of the class.
+        "state" => {
+            let unread = vm.record(Kind.Array, Record { items: std.mem.take(mut vm.heap[port.index].keys) }, line)?
+            let items = vm.heap[port.index].items.clone()
+            let listeners = vm.record(Kind.Array, Record { items: items.slice(5, items.len()) }, line)?
+            return vm.record(Kind.Array, Record { items: [items[1].clone(), items[2].clone(), items[3].clone(), unread, listeners] }, line)?
+        },
+        "bind" => {
+            vm.port_retire(port)
+            vm.heap[port.index].items[0] = args[2].clone()
+            vm.heap[port.index].items[2] = boolean(false)
+            vm.heap[port.index].offline_methods("MessagePort", ["addListener", "removeListener", "removeAllListeners", "listenerCount", "eventNames", "emit"])
+            vm.escaped = true
+            return Value {}
+        },
+        "retire" => { vm.port_retire(port); return Value {} },
+        // Ports in the data of a worker belong to it as soon as it exists,
+        // and the far sides of its own two ports.
+        "release" => {
+            vm.shared_lock(line)?
+            defer vm.shared_unlock()
+            let ids = vm.heap[args[3].index].items.clone()
+            for i in 0..ids.len() / 2 {
+                let word = port_owner(ids[i * 2].number.to_u64(), ids[i * 2 + 1].number.to_u64())
+                let owner = vm.shared_word(word, line)?
+                if owner == 0 || owner == vm.shared.name { vm.shared_put(word, args[4].number.to_u64(), line)? }
+            }
+            return Value {}
+        },
+        _ => {},
+    }
+    let id = port.number.to_u64()
+    let side = args[2].number.to_u64()
+    if op == "open" {
+        vm.shared_open(line)?
+        vm.start_host_jobs()
+        vm.children.used = true
+        vm.escaped = true
+        vm.charge(256, line)?
+        {
+            vm.shared_lock(line)?
+            defer vm.shared_unlock()
+            vm.shared_put(port_owner(id, side), vm.shared.name, line)?
+        }
+        let at = args[3].number.to_u64()
+        vm.shared.ports.push(RemotePort { id, side, at, read: at, notify: args[4].clone(), context: vm.async_context })
+        vm.shared.stirred = true
+        return Value {}
+    }
+    if op == "post" {
+        vm.port_post(id, side, args[3].text, vm.heap[args[4].index].items.clone(), line)?
+        return Value {}
+    }
+    let .Some(i) = vm.port_at(id, side) else { return Value {} }
+    match op {
+        "take" => return vm.port_take(i, line)?,
+        // The event of port_events has arrived.
+        "turn" => {
+            vm.shared.ports[i].jobs -= std.num.min(vm.shared.ports[i].jobs, 1)
+            if vm.shared.ports[i].jobs == 0 { vm.shared.stirred = true }
+            return vm.port_take(i, line)?
+        },
+        "start" => { vm.shared.ports[i].started = true; vm.shared.stirred = true },
+        "ref" => vm.shared.ports[i].refed = args[3].truth(),
+        "close" => vm.port_forget(i, PORT_CLOSED, line)?,
+        "detach" => {
+            let at = vm.shared.ports[i].at
+            vm.port_forget(i, 0, line)?
+            return number(at.to_f64())
+        },
+        _ => fail Issue { line, message: "Unknown port operation '$op'" },
+    }
+    Value {}
+}

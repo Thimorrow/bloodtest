@@ -120,13 +120,93 @@ class NodeRuntime(unittest.TestCase):
         """, "false function function\n")
         for source, expected in (
             ('import {setTraceSigInt} from "node:util"; try { setTraceSigInt(true) } catch {}', "Unsupported call 'node.util.setTraceSigInt'"),
-            ('import v8 from "node:v8"; try { v8.serialize({}) } catch {}', "V8 heap and serialization functions are unsupported"),
+            ('import v8 from "node:v8"; try { v8.getHeapStatistics() } catch {}', "V8 heap functions are unsupported"),
             ('import {fork} from "node:child_process"; try { fork("true", {execArgv: ["--require"]}) } catch {}', "unsupported in BloodJS"),
         ):
             with self.subTest(source=source):
                 self.script_fails(source, expected)
         # A name that Node does not export stays a link error.
         self.script_fails('import {parseArgz} from "node:util";', "parseArgz")
+
+    def test_v8_serialization_uses_the_format_of_node(self):
+        self.script("""
+            import v8 from "node:v8";
+            const hex = value => v8.serialize(value).toString("hex").slice(4);
+            const ring = {}; ring.self = ring; ring.list = [ring];
+            const error = new RangeError("x", {cause: 1}); error.stack = "st";
+            const named = [1]; named.k = 2;
+            const values = ["a\u00e9", "a\u00df\u20ac", {a: 1, 5: 2, "-1": 3, u: undefined}, [1, , 3], named, ring, error, new Map([[1, {a: 2}]]), new Set([1]),
+              new Date(5), /a/giu, new Uint8Array([1, 2]).buffer, new Uint8Array([1, 2]), Buffer.from("ab"), new DataView(new ArrayBuffer(2)),
+              new BigInt64Array([1n]), -(2n ** 70n), 0n, -0, 1.5, 2 ** 31 - 1, 2 ** 31, -(2 ** 31), Object("q"), Object(2), Object(true), Object(3n), [null, true, false]];
+            for (const value of values) {
+              const text = hex(value);
+              console.log(text);
+              if (hex(v8.deserialize(v8.serialize(value))) !== text) console.log("changed");
+            }
+            for (const run of [() => v8.serialize(() => {}), () => v8.serialize(new WeakMap()), () => v8.deserialize("x"), () => v8.deserialize(Buffer.from([255, 15, 111])), () => v8.deserialize(Buffer.from([1]))])
+              try { run(); } catch (error) { console.log(error.name, error.code, error.message); }
+        """, """220261e9
+63066100df00ac20
+6f490a4904220161490222022d3149062201755f7b04
+61034900490249044906400203
+4101490222016b4904240101
+6f220473656c665e0022046c69737441015e002400017b02
+72526d22017873220273746349022e
+3b49026f22016149047b013a02
+2749022c01
+440000000000001440
+5222016113
+42020102
+5c01020102
+5c0a026162
+5c09020000
+5c0b080100000000000000
+5a2100000000000000004000000000000000
+5a00
+4e0000000000000080
+4e000000000000f83f
+49feffffff0f
+4e000000000000e041
+49ffffffff0f
+73220171
+6e0000000000000040
+79
+7a100300000000000000
+4103305446240003
+Error undefined () => {} could not be cloned.
+Error undefined #<WeakMap> could not be cloned.
+TypeError ERR_INVALID_ARG_TYPE buffer must be a TypedArray or a DataView
+Error undefined Unable to deserialize cloned data.
+Error undefined Unable to deserialize cloned data due to invalid or unsupported version.
+""")
+
+    def test_timerify_reports_calls_to_observers(self):
+        self.script("""
+            import { performance, PerformanceObserver } from "node:perf_hooks";
+            const seen = [];
+            const observer = new PerformanceObserver(list => { for (const e of list.getEntries()) seen.push(e); });
+            observer.observe({entryTypes: ["function"]});
+            const add = performance.timerify(function add(a, b) { return a + b; });
+            console.log(add.name, add.length, add(1, 2));
+            const fail = performance.timerify(() => { throw new Error("no"); });
+            try { fail(); } catch (error) { console.log(error.message); }
+            await new Promise(resolve => setTimeout(resolve, 5));
+            console.log(seen.length, seen[0].name, seen[0].entryType, seen[0].duration >= 0, seen[0].constructor.name, performance.getEntries().length);
+        """, "timerified add 2 3\nno\n1 add function true PerformanceNodeEntry 0\n")
+
+    def test_loose_equality_converts_every_object(self):
+        self.script("""
+            const objects = [new Date(0), /a/, new Map(), new Set(), Promise.resolve(), Buffer.from("a"), new WeakMap(), new Uint8Array(1), (function* () {})(), new URL("http://a")];
+            const values = [String(new Date(0)), "/a/", "[object Map]", "[object Promise]", "a", 0, 1, true, 1n, Symbol.iterator, null, "http://a/"];
+            console.log(objects.map(a => values.map(b => (a == b) === (b == a) && (a != b) === !(a == b) ? Number(a == b) : "x").join("")).join());
+        """, "100000000000,010000000000,001000000000,000000000000,000100000000,000010000000,000000000000,000001000000,000000000000,000000000001\n")
+
+    def test_absent_members_of_prototypes_are_undefined(self):
+        self.script("""
+            const types = [Boolean, BigInt, Symbol, Date, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, DataView];
+            console.log(types.map(type => typeof type.prototype.clear + typeof type.prototype.absent + typeof type.prototype.hasOwnProperty).join());
+        """, ",".join(("function" if name in ("Map", "Set") else "undefined") + "undefinedfunction" for name in
+             ("Boolean", "BigInt", "Symbol", "Date", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "DataView")) + "\n")
 
     def test_absent_static_members_are_undefined(self):
         # A package once probed value.constructor.isBuffer and got a callable.

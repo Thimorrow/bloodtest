@@ -51,6 +51,11 @@ struct Children {
     // This program is the forked child of another BloodJS, and the exit code
     // that its script chose.
     forked: bool = false,
+    bun: bool = false,
+    // The data of a worker thread.
+    worker: str = "",
+    // What it may allocate beyond the budget of one message, as a test file.
+    reserve: u64 = 0,
     exit: Option<u8> = .None,
     guard: i32 = 0,
     guard_fd: i32 = -1,
@@ -283,6 +288,16 @@ fn Machine.log_line(mut vm: Machine, text: str, error: bool, line: u64) needs { 
     vm.logs.push(text.clone())
 }
 
+// The console of a worker thread writes to its streams, which the script can
+// replace and the parent can read.
+fn Machine.console_line(mut vm: Machine, p: Program, text: str, error: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.children.worker.is_empty() { return vm.log_line(text, error, line)? }
+    let process = vm.process.clone()
+    let stream = vm.read_member(p, process, if error { "stderr" } else { "stdout" }, line)?
+    let write = vm.read_member(p, stream, "write", line)?
+    let _ = vm.call(p, write, [string("$text\n")], line, false, stream)?
+}
+
 fn write_descriptor(fd: i64, text: str) needs { std.sys.Fs } {
     let data = std.bytes.Bytes.new()
     data.push_str(text)
@@ -360,7 +375,8 @@ fn Machine.poll_children(mut vm: Machine, only: u64, wait_ms: u64) needs { std.s
         }
     }
     // A synchronous child must not run the callbacks of other owners.
-    let sockets = if only == 0 { vm.socket_slots(mut request) } else { [] }
+    let sockets = if only == 0 && !vm.shared.blocked { vm.socket_slots(mut request) } else { [] }
+    let wake = if vm.shared.wake >= 0 { request.push("r${vm.shared.wake}"); owners.len() + sockets.len() } else { std.u64.MAX }
     vm.spend_steps(8 + 8 * (owners.len() + sockets.len()), 0)?
     let busy = false
     if wait_ms > 0 || request.len() > 1 {
@@ -369,6 +385,7 @@ fn Machine.poll_children(mut vm: Machine, only: u64, wait_ms: u64) needs { std.s
             if place.is_empty() { continue }
             let slot = host_number(place).to_u64()
             busy = true
+            if slot == wake { vm.shared_drain(); continue }
             if slot >= owners.len() {
                 let (id, output) = sockets[slot - owners.len()]
                 vm.socket_ready(id, output, 0)?
@@ -378,6 +395,8 @@ fn Machine.poll_children(mut vm: Machine, only: u64, wait_ms: u64) needs { std.s
             if index == std.u64.MAX { vm.feed_child(at)? } else { vm.drain_output(at, index)? }
         }
     }
+    vm.shared_exchange(0)?
+    vm.port_events(0)?
     let now = std.perf.now_ns()
     let gone: Vec<u64> = []
     for i in 0..vm.children.list.len() {
@@ -395,6 +414,9 @@ fn Machine.poll_children(mut vm: Machine, only: u64, wait_ms: u64) needs { std.s
             let status = host_number(answer)
             vm.children.list[i].exited = true
             vm.children.list[i].status = status
+            // What it sent last comes before its end.
+            vm.shared_bury(vm.children.list[i].pid.to_u64(), 0)?
+            vm.port_events(0)?
             if watched { vm.child_event(i, "exit", (status >> 8) & 255, number((status & 127).to_f64()))? }
         }
         vm.forget_group(i)
@@ -472,7 +494,7 @@ fn Machine.children_live(vm: Machine, refed: bool) -> bool {
         if !child.exited { return true }
         for output in child.outputs { if output.fd >= 0 && output.wanted { return true } }
     }
-    false
+    vm.ports_live()
 }
 
 // Wait for a child, but not past the given time. The pause grows to ten
@@ -558,6 +580,7 @@ fn Machine.kill_children(vm: Machine, since: u64) needs { std.sys.Fs } {
 
 // The last act of a VM, whatever ended it.
 fn Machine.close_host(mut vm: Machine) needs { std.sys.Fs } {
+    vm.close_addons()
     vm.kill_children(0)
     for child in vm.children.list {
         if child.stdin >= 0 { close_raw(child.stdin) }
@@ -565,7 +588,9 @@ fn Machine.close_host(mut vm: Machine) needs { std.sys.Fs } {
         if !child.exited { reap(child.pid) }
     }
     vm.children.list.clear()
+    vm.shared_close()
     vm.close_files()
+    vm.close_databases()
     vm.remove_temp()
     if vm.children.guard != 0 {
         let _ = host_text("kill", ["${vm.children.guard}", "9"]) ?? ""

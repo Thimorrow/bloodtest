@@ -2,8 +2,10 @@ namespace bloodjs
 
 // Ports are paired heap records. Their private slots hold the peer,
 // started/closed/ref flags, a dispatch flag and listener pairs. Keys
-// contain cloned, undelivered messages.
-priv fn Machine.new_port(mut vm: Machine, line: u64) -> Value fails { Issue } {
+// contain cloned, undelivered messages. Once one of a pair moves to another
+// process, both become shells: the first slot then holds a port of
+// WORKER_THREADS_JS that does the work.
+fn Machine.new_port(mut vm: Machine, line: u64) -> Value fails { Issue } {
     let data = Record { items: [Value {}, boolean(false), boolean(false), boolean(false), boolean(false)] }
     data.offline_methods("MessagePort", ["postMessage", "on", "once", "off", "addEventListener", "removeEventListener",
         "start", "close", "ref", "unref", "hasRef"])
@@ -13,8 +15,9 @@ priv fn Machine.new_port(mut vm: Machine, line: u64) -> Value fails { Issue } {
 
 // The handler property shares the listener list, in the order of its first
 // assignment. Setting it starts the port, clearing it releases the port.
-fn Machine.port_handler(mut vm: Machine, p: Program, base: Value, value: Value, line: u64) fails { Issue } {
+fn Machine.port_handler(mut vm: Machine, p: Program, base: Value, value: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let id = base.index
+    if vm.port_shell(base) is .Some(own) { let _ = vm.call(p, vm.member(own, "handle", line)?, [value.clone()], line, false, own)?; return }
     vm.spend_steps(vm.heap[id].items.len(), line)?
     let at = 5u64
     while at < vm.heap[id].items.len() && vm.heap[id].items[at + 1].text != "handler" { at += 2 }
@@ -49,39 +52,6 @@ fn Machine.message_channel(mut vm: Machine, line: u64) -> Value fails { Issue } 
     data.append_field("port1", a)
     data.append_field("port2", b)
     vm.offline_object("MessageChannel", move data, line)?
-}
-
-// Preserve graph identity and cycles without sharing mutable data between
-// the sender and listener. Never copy a host record's private slots.
-fn Machine.message_copy(mut vm: Machine, input: Value, mut seen: Map<u64, Value>, depth: u64, line: u64) -> Value fails { Issue } {
-    vm.tick(line)?
-    vm.charge(input.text.len(), line)?
-    if input.primitive() || input.kind == Kind.BigInt { return input.clone() }
-    if input.kind == Kind.Bytes { return vm.copy_bytes(input, line)? }
-    if !(input.kind is .Array | .Object) || input.text.starts_with("offline.") || vm.private_slot(input, "node.uncloneable").is_some() {
-        fail vm.node_error(line, "", "Value could not be cloned", "DataCloneError")?
-    }
-    if seen.get_cloned(input.index) is .Some(copy) { return copy }
-    if depth >= 96 { fail Issue { line, message: "Message nesting limit exceeded" } }
-    let copy = vm.record(input.kind, Record {}, line)?
-    seen.insert(input.index, copy.clone())
-    if input.kind == Kind.Array {
-        vm.charge(vm.heap[input.index].items.len() * 64, line)?
-        for i in 0..vm.heap[input.index].items.len() {
-            let item = vm.heap[input.index].items[i].clone()
-            let child = vm.message_copy(item, mut seen, depth + 1, line)?
-            vm.heap[copy.index].items.push(child)
-        }
-    }
-    for i in 0..vm.heap[input.index].properties.len() {
-        let field = vm.heap[input.index].properties[i].clone()
-        if !field.enumerable || symbol_key(field.name) { continue }
-        if field.accessor { fail Issue { line, message: "Message accessors are unsupported" } }
-        vm.charge(96 + field.name.len(), line)?
-        let child = vm.message_copy(field.value, mut seen, depth + 1, line)?
-        vm.heap[copy.index].append_field(field.name, child)
-    }
-    copy
 }
 
 priv fn Machine.port_schedule(mut vm: Machine, p: Program, id: u64, line: u64) fails { Issue } {
@@ -133,11 +103,16 @@ priv fn Machine.port_dispatch(mut vm: Machine, p: Program, id: u64, line: u64) n
     vm.port_schedule(p, id, line)?
 }
 
+fn Machine.port_shell(vm: Machine, port: Value) -> Option<Value> {
+    let own = vm.heap[port.index].items[0]
+    if own.kind == Kind.Object && own.text != "offline.MessagePort" { .Some(own.clone()) } else { .None }
+}
+
 // Takes the oldest message out of the queue, even from a stopped port.
-fn Machine.port_receive(mut vm: Machine, port: Value, line: u64) -> Value fails { Issue } {
-    if port.kind != Kind.Object || port.text != "offline.MessagePort" {
-        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"port\" argument must be a MessagePort instance")?
-    }
+fn Machine.port_receive(mut vm: Machine, p: Program, port: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let own = vm.port_object(port)
+    if own.kind == Kind.Undefined { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"port\" argument must be a MessagePort instance")? }
+    if own.kind == Kind.Array { return vm.port_script(p, "receive", port, line)? }
     let message = vm.heap[port.index].keys.remove(0) ?? return Value {}
     let data = Record {}
     data.append_field("message", message)
@@ -149,6 +124,11 @@ fn Machine.port_call(mut vm: Machine, p: Program, target: Value, base: Value, ar
     if base.kind != Kind.Object || base.text != "offline.MessagePort" { fail vm.node_error(line, "", "Invalid MessagePort receiver")? }
     let id = base.index
     let method = target.text
+    if vm.port_shell(base) is .Some(own) {
+        let name = method["offline.MessagePort.".len()..].clone()
+        let result = vm.call(p, vm.member(own, name, line)?, args, line, false, own)?
+        return if result.same(own, false) { base.clone() } else { result }
+    }
     if method.ends_with(".hasRef") { return vm.heap[id].items[3].clone() }
     if method.ends_with(".close") {
         vm.heap[id].items[2] = boolean(true)
@@ -158,13 +138,10 @@ fn Machine.port_call(mut vm: Machine, p: Program, target: Value, base: Value, ar
     }
     if method.ends_with(".postMessage") {
         if args.is_empty() { fail vm.node_error(line, "", "Message argument required")? }
-        if args.len() > 1 && !args[1].nullish() && !(args[1].kind == Kind.Array && vm.heap[args[1].index].items.is_empty()) {
-            fail Issue { line, message: "Message transfers are unsupported offline" }
-        }
-        let seen = Map.new<u64, Value>()
-        let value = vm.message_copy(args[0], mut seen, 0, line)?
+        let value = vm.clone_message(p, args[0], vm.transfer_items(offline_arg(args, 1), line)?, base, true, line)?
+        if vm.heap[id].items[2].truth() { return Value {} }
         let other = vm.heap[id].items[0].index
-        if !vm.heap[id].items[2].truth() && !vm.heap[other].items[2].truth() {
+        if !vm.heap[other].items[2].truth() {
             vm.charge(72, line)?
             if other < vm.prior_heap { vm.escaped = true }
             vm.heap[other].keys.push(value)

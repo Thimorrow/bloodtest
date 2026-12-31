@@ -77,7 +77,7 @@ class BloodSymbols(unittest.TestCase):
 
     def test_unsupported_conversions_cannot_satisfy_an_assertion(self):
         data = self.run_file("""
-            test("code", () => expect(() => Function("return import('./x.js')")).toThrow());
+            test("code", () => expect(() => Function("return import('./x.js')")()).toThrow());
             test("key", () => { const s = Symbol(); const a = {}; a[s] = "x"; a[Object.create(null)] = "bad"; });
             test("implicit", () => Symbol() + "!");
             test("registry", () => Symbol.for(Symbol("name")));

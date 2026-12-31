@@ -2,29 +2,67 @@ namespace bloodjs
 
 fn Machine.structured_clone(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() { fail vm.node_error(line, "", "Expected a value to clone")? }
-    let transfers = Map.new<u64, bool>()
-    if args.len() > 1 && !args[1].nullish() {
-        if args[1].kind != Kind.Object { fail vm.node_error(line, "", "Expected clone options")? }
-        let transfer = vm.member(args[1], "transfer", line)?
-        if transfer.kind != Kind.Undefined {
-            if transfer.kind != Kind.Array { fail vm.node_error(line, "", "Expected a transfer array")? }
-            for i in 0..vm.heap[transfer.index].items.len() {
-                vm.tick(line)?
-                let item = vm.heap[transfer.index].items[i].clone()
-                if item.kind != Kind.Buffer || item.shared_buffer() || vm.detached(item.index) || vm.immutable_buffer(item.index) || transfers.lookup(item.index).is_some() {
-                    fail vm.node_error(line, "", "Invalid or duplicate transferable", "DataCloneError")?
-                }
-                vm.charge(32, line)?
-                transfers.insert(item.index, true)
-            }
+    if args.len() > 1 && !args[1].nullish() && args[1].kind != Kind.Object { fail vm.node_error(line, "", "Expected clone options")? }
+    vm.clone_message(p, args[0], vm.transfer_items(offline_arg(args, 1), line)?, Value {}, true, line)?
+}
+
+// The list in postMessage(value, list) or postMessage(value, { transfer }).
+fn Machine.transfer_items(mut vm: Machine, given: Value, line: u64) -> Vec<Value> fails { Issue } {
+    if given.nullish() { return [] }
+    let option = given.kind == Kind.Object
+    let list = if option { vm.member(given, "transfer", line)? } else { given.clone() }
+    if option && list.kind == Kind.Undefined { return [] }
+    if list.kind is .Set | .Map { fail Issue { line, message: "Transfer lists other than arrays are unsupported in BloodJS" } }
+    if list.kind != Kind.Array {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Optional ${if option { "options.transfer" } else { "transferList" }} argument must be an iterable")?
+    }
+    vm.charge(vm.heap[list.index].items.len() * 64, line)?
+    vm.heap[list.index].items.clone()
+}
+
+// Copy a value and move the buffers and ports of the list. A local receiver
+// gets new port objects. For another process the ports stay as they are and
+// the encoder moves them. Nothing is lost if the value cannot be cloned.
+fn Machine.clone_message(mut vm: Machine, p: Program, value: Value, list: Vec<Value>, source: Value, local: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let seen = Map.new<str, Value>()
+    let buffers = Map.new<u64, bool>()
+    let ports: Vec<(Value, Value)> = []
+    for item in list {
+        vm.tick(line)?
+        let own = vm.port_object(item)
+        let problem = ""
+        if own.kind != Kind.Undefined {
+            let key = clone_key(item)
+            if seen.get_cloned(key).is_some() { problem = "Transfer list contains duplicate MessagePort" }
+            else if source.kind != Kind.Undefined && vm.port_object(source).same(own, false) { problem = "Transfer list contains source port" }
+            else if vm.port_detached(own) { problem = "MessagePort in transfer list is already detached" }
+            // The place holder keeps the check for duplicates simple.
+            else { seen.insert(key, item.clone()) }
+            ports.push((item.clone(), item.clone()))
+        } else if item.kind != Kind.Buffer || item.shared_buffer() || vm.immutable_buffer(item.index) { problem = "Found invalid value in transferList." }
+        else if buffers.lookup(item.index).is_some() { problem = "Transfer list contains duplicate ArrayBuffer" }
+        else if vm.detached(item.index) { problem = "An ArrayBuffer is detached and could not be cloned." }
+        else { buffers.insert(item.index, true) }
+        if !problem.is_empty() { fail vm.node_error(line, "", problem, "DataCloneError")? }
+        vm.charge(32, line)?
+    }
+    if local && !ports.is_empty() {
+        // The clone holds the new objects, so check it with the old ones.
+        let trial = Map.new<str, Value>()
+        for pair in ports { trial.insert(clone_key(pair.0), pair.0.clone()) }
+        let _ = vm.clone_data(p, value, mut trial, line)?
+        for i in 0..ports.len() {
+            let made = vm.port_move(p, ports[i].0, line)?
+            seen.insert(clone_key(ports[i].0), made)
         }
     }
-    let seen = Map.new<str, Value>()
     // Serialization must succeed before any source loses its bytes.
-    let result = vm.clone_data(p, args[0], mut seen, line)?
-    for id in transfers.keys_view() { vm.resize_store(id, 0, line, true)? }
+    let result = vm.clone_data(p, value, mut seen, line)?
+    for id in buffers.keys_view() { vm.resize_store(id, 0, line, true)? }
     result
 }
+
+priv fn clone_key(value: Value) -> str { if value.shared_buffer() { "shared:${value.scope}" } else { "${value.kind.name()}:${value.index}" } }
 
 // Heap records, backing stores, views and dates use independent identity
 // spaces. Register containers before visiting children to preserve cycles.
@@ -38,12 +76,20 @@ priv fn Machine.clone_data(mut vm: Machine, p: Program, value: Value, mut seen: 
         ((value.kind is .Map | .Set) && !value.text.is_empty()) {
         fail vm.node_error(line, "", "Value could not be cloned", "DataCloneError")?
     }
-    let key = if value.shared_buffer() { "shared:${value.scope}" } else { "${value.kind.name()}:${value.index}" }
+    let key = clone_key(value)
     if seen.get_cloned(key) is .Some(copy) { return copy }
     if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 1
     defer { vm.depth -= 1 }
     vm.charge(96, line)?
+    if value.kind == Kind.Object {
+        let own = vm.port_object(value)
+        if own.kind != Kind.Undefined {
+            fail vm.node_error(line, "", if vm.port_detached(own) { "Cannot clone object of unsupported type." }
+                else { "Object that needs transfer was found in message but not listed in transferList" }, "DataCloneError")?
+        }
+        if vm.private_slot(value, "node.uncloneable").is_some() { fail vm.node_error(line, "", "Value could not be cloned", "DataCloneError")? }
+    }
     let result = match value.kind {
         _ if vm.is_native_error(value) => vm.clone_error(p, value, mut seen, line)?,
         .Object if vm.boxed_primitive(value).is_some() => {
@@ -56,7 +102,7 @@ priv fn Machine.clone_data(mut vm: Machine, p: Program, value: Value, mut seen: 
         .Map | .Set => vm.record(value.kind, Record {}, line)?,
         .Date => {
             vm.identity += 1
-            Value { kind: Kind.Date, index: vm.identity, number: value.number }
+            Value { kind: Kind.Date, index: vm.identity, number: vm.date_now(value) }
         },
         .Pattern => vm.new_pattern([value.clone()], true, line)?,
         .Buffer if value.shared_buffer() => {

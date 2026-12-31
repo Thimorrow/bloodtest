@@ -1004,6 +1004,11 @@ static char *sharp_bridge_path(void) {
   return path;
 }
 
+// engine/native/napi.c. Both libraries define Node-API, so its functions must
+// come first and pass on the calls that belong to the bridge.
+extern void bn_export(void);
+extern void *bn_foreign;
+
 static void load_sharp_bridge(void) {
   char *bridge = sharp_bridge_path();
   const char *reason = NULL;
@@ -1012,7 +1017,9 @@ static void load_sharp_bridge(void) {
   } else if (bridge[0] != '/') {
     reason = "The sharp bridge path must be absolute";
   } else {
+    bn_export();
     void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
+    bn_foreign = library;
     if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
     if (!sharp_init) reason = dlerror();
   }

@@ -2,6 +2,7 @@
 checks the same expectations."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,7 +33,7 @@ class Runner(unittest.TestCase):
         if bun and tool:
             proc = subprocess.run([tool, "test", "./case.test.ts"], cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-        proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", "case.test.ts"], cwd=self.root, env=env,
+        proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "--json", "case.test.ts"], cwd=self.root, env=env,
                               capture_output=True, text=True, timeout=30)
         data = json.loads(proc.stdout)
         self.assertEqual((data["engine"], data["passed"], data["failed"]), ("bloodjs", passed, 1 if error else 0), data)
@@ -125,11 +126,9 @@ class BunHostApis(Runner):
         source = """
             import { redis, RedisClient } from "bun";
             import { Database } from "bun:sqlite";
-            const open = () => new Database(":memory:");
-            test("loads", () => { expect([typeof open, 1]).toEqual(["function", 1]); });
+            test("loads", () => { expect([typeof redis.get, typeof RedisClient, typeof Database]).toEqual(["function", "function", "function"]); });
         """
         self.check(source)
-        self.check(source + 'test("uses", () => { open(); });', bun=False, error="bun:sqlite is unsupported in BloodJS")
 
     def test_spies_on_host_objects(self):
         self.check("""
@@ -216,7 +215,7 @@ class ModuleLoading(Runner):
             import { expect, mock, test } from "bun:test";
             test("mocked", async () => { mock.module("dep", () => ({ q: 5 })); const name = "./late"; expect((await import(name)).seen).toBe(5); });
         """})
-        proc = subprocess.run([ROOT / "bloodtest", "--blood", "case.test.ts"], cwd=self.root, capture_output=True, text=True, timeout=30,
+        proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "case.test.ts"], cwd=self.root, capture_output=True, text=True, timeout=30,
                               env={"HOME": str(self.root), "PATH": "", "BLOODTEST_NO_CACHE": "1"})
         self.assertIn("Unsupported mock.module of 'dep'", proc.stdout + proc.stderr)
 
@@ -230,7 +229,7 @@ class ModuleLoading(Runner):
         """, "plain.ts": 'export { q } from "dep";',
             "node_modules/dep/package.json": '{"name":"dep","main":"index.js"}', "node_modules/dep/index.js": "exports.q = 1;",
             "node_modules/user/package.json": '{"name":"user","main":"index.js"}', "node_modules/user/index.js": 'exports.v = require("dep").q;'})
-        proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", "case.test.ts"], cwd=self.root, capture_output=True, text=True,
+        proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "--json", "case.test.ts"], cwd=self.root, capture_output=True, text=True,
                               timeout=30, env={"HOME": str(self.root), "PATH": "", "BLOODTEST_NO_CACHE": "1"})
         data = json.loads(proc.stdout)
         self.assertEqual((data["passed"], data["failed"]), (1, 0), data)
@@ -242,7 +241,7 @@ class ModuleLoading(Runner):
             test("static", () => { expect(version).toBe("1.2.3"); });
             test("late", async () => { const name = "./late"; expect((await import(name + ".ts")).v).toBe("1.2.3"); });
         """, "vitest.config.ts": "export default {};"})
-        proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", "case.test.ts"], cwd=self.root, capture_output=True, text=True,
+        proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "--json", "case.test.ts"], cwd=self.root, capture_output=True, text=True,
                               timeout=30, env={"HOME": str(self.root), "PATH": "", "BLOODTEST_NO_CACHE": "1"})
         data = json.loads(proc.stdout)
         self.assertEqual((data["passed"], data["failed"]), (2, 0), data)
@@ -268,7 +267,7 @@ class ModuleLoading(Runner):
             "case.test.tsx": 'it("jsx", () => { expect([(<b />).type, (<></>).type]).toEqual(["b", "fragment"]); });',
         })
         env = {"HOME": str(self.root), "PATH": "", "BLOODTEST_NO_CACHE": "1"}
-        proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json"], cwd=self.root, capture_output=True, text=True, timeout=30, env=env)
+        proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "--json"], cwd=self.root, capture_output=True, text=True, timeout=30, env=env)
         data = json.loads(proc.stdout)
         self.assertEqual((data["passed"], data["failed"]), (1, 0), data)
 

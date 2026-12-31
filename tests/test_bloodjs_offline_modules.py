@@ -186,12 +186,8 @@ class OfflineModules(unittest.TestCase):
         self.compare(imports, 'done(createRequire(import.meta.url)("worker_threads").Worker === Worker);', True)
         for ctor in ["Worker", "lib.Worker", 'factory("worker_threads").Worker',
                      'createRequire(import.meta.url)("worker_threads").Worker']:
-            attempt = 'const C = ' + ctor + '; try { new C("unused"); } catch (err) {}'
-            script = self.write("denied.mjs", imports + attempt)
-            for binary in ("bloodjs", "bloodrun"):
-                result = self.cli(ROOT / binary, script, status=1)
-                self.assertIn("unsupported in the offline", result.stderr)
-            self.check(imports + 'test("worker", () => {' + attempt + '});', "unsupported in the offline")
+            attempt = 'const C = ' + ctor + '; let code; try { new C("unused"); } catch (err) { code = err.code; }'
+            self.compare(imports + attempt, "done(code);", "ERR_WORKER_PATH")
         for expr, expected in [
             ('factory("node:cluster")', "createRequire"),
             ('factory("node:test")', "createRequire"),

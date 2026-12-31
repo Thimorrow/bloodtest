@@ -36,6 +36,25 @@ class DynamicFileImports(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
         self.assertIn("# pass 1", result.stdout)
 
+    def test_recursion_across_modules_does_not_copy_them(self):
+        pad = "\n".join(f"export const pad{i} = () => [{i}, {i} + 1, {i} * 2, 'x'];" for i in range(400))
+        for name in ("left", "right"):
+            self.write(f"{name}.mjs", f"""
+                export let other;
+                export const use = f => {{ other = f; }};
+                export const walk = n => n ? 1 + other(n - 1) : 0;
+                {pad}
+            """)
+        self.write("main.mjs", """
+            const left = await import("./left.mjs"), right = await import("./right.mjs");
+            left.use(right.walk); right.use(left.walk);
+            console.log(left.walk(60), right.walk(60));
+        """)
+        binary = os.environ.get("BLOODJS_BINARY", str(Path(__file__).resolve().parents[1] / "bloodjs"))
+        result = subprocess.run([binary, "main.mjs"], cwd=self.root, env={"PATH": "", "HOME": str(self.root)},
+            text=True, capture_output=True, timeout=15, check=False)
+        self.assertEqual((result.stdout, result.returncode), ("60 60\n", 0), result.stderr)
+
     def test_exported_async_function_mutates_parent_heap_and_parity(self):
         self.write("migrations/helper.mjs", """
             export function formatStmt(schema, prefix, table) {

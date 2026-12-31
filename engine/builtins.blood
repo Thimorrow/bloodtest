@@ -817,7 +817,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
                 if key == "AT_TARGET" { return number(2.0) }
                 if key == "BUBBLING_PHASE" { return number(3.0) }
             }
-            if base.text == "Response" && (key is "json" | "error") { return builtin("Response.$key") }
+            if base.text == "Response" && (key is "json" | "error" | "redirect") { return builtin("Response.$key") }
         }
         if base.text is "CustomEvent" | "ByteLengthQueuingStrategy" | "CountQueuingStrategy" {
             if key == "name" { return string(base.text) }
@@ -1793,8 +1793,8 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
             return builtin("${base.text}.$key")
         }
         if user_symbol_key(key) { return Value {} }
-        // Prototype methods are not constructors and have no extra own properties unless added.
-        if base.text.contains(".prototype.") && !(key is "call" | "apply" | "bind" | "name" | "length" | "toString" | "constructor" | "__proto__") { return Value {} }
+        // Prototype methods and accessors are not constructors and have no extra own properties unless added.
+        if (base.text.contains(".prototype.") || base.text.contains(".get.") || base.text.contains(".set.")) && !(key is "call" | "apply" | "bind" | "name" | "length" | "toString" | "constructor" | "__proto__") { return Value {} }
         if !vm.realms.is_empty() && base.text.ends_with(".prototype") && builtin_enumerability(base.text, key, line)?.is_none() {
             return vm.member(vm.object_proto, key, line)?
         }
@@ -1807,11 +1807,20 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
         if !base.text.contains(".") && builtin_ctor_length(base.text).is_some() && builtin_enumerability(base.text, key, line)?.is_none() {
             return vm.member(vm.prototype(base, line)?, key, line)?
         }
+        // So are the tables of these prototypes.
+        if base.text is "Boolean.prototype" | "BigInt.prototype" | "Symbol.prototype" | "Date.prototype" | "Map.prototype" | "Set.prototype" | "WeakMap.prototype" |
+            "WeakSet.prototype" | "WeakRef.prototype" | "FinalizationRegistry.prototype" | "DataView.prototype" && builtin_enumerability(base.text, key, line)?.is_none() {
+            return vm.member(vm.object_proto, key, line)?
+        }
         if key == "prototype" && vm.offline.modules.get_cloned("${base.text}.prototype") is .Some(proto) { return proto }
         if key == "length" && base.text == "offline.BroadcastChannel" { return number(1.0) }
         // A module object is no function and has no length.
         if key == "length" && host_module_object(base.text) { return Value {} }
         if plain_function(base.text) && !(key is "name" | "length" | "native" | "custom" | "defaultOptions" | "colors" | "styles" | "bigint" | "rss") { return Value {} }
+        // The classes of the Node modules carry their own name.
+        if key == "name" && base.text.starts_with("offline.") && base.text.len() > 8 && std.text.is_ascii_upper(base.text.byte(8)) {
+            return string(base.text[8..].clone())
+        }
         if key == "name" && base.text.starts_with("Buffer.prototype.") {
             let name = base.text["Buffer.prototype.".len()..].clone()
             return string(if name.ends_with("Write") || name.ends_with("Slice") { "" } else { name })
@@ -1914,6 +1923,7 @@ priv fn Machine.check_assertion(mut vm: Machine, p: Program, target: Value, args
     let thrown = ""
     if name == "toBeCloseTo" { check = jest_close(actual, args, line)? }
     else if name == "toHaveProperty" { check = vm.has_property(p, actual, args, api, line)? }
+    else if name == "toThrow" && target.scope == 2 && !actual.callable() { check = vm.resolved_throw(p, actual, args, line)? }
     else if name == "toThrow" { check = vm.check_throw(p, actual, args, line, mut thrown)? }
     else if name == "toBeTruthy" || name == "toBeFalsy" || name == "toBeNull" || name == "toBeDefined" || name == "toBeUndefined" || name == "toBeNaN" {
         if !args.is_empty() { fail Issue { line, message: "$name expects no arguments" } }
@@ -2025,13 +2035,13 @@ priv fn Machine.equal_values(mut vm: Machine, p: Program, actual: Value, expecte
         let left = if actual.kind == Kind.Proxy { vm.materialize_proxy(p, actual, line)? } else { actual }
         let right = if expected.kind == Kind.Proxy { vm.materialize_proxy(p, expected, line)? } else { expected }
         try {
-            deep_equal(vm.heap, vm.locals, left, right, mode, mut vm.steps, mut stack)?
+            deep_equal(vm.heap, vm.locals, vm.date_times, left, right, mode, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views)))?
         } catch {
             Issue { message, .. } if message == "Unsupported deep comparison of a Proxy" => {
                 let mleft = vm.materialize_proxies(p, left, 0, line)?
                 let mright = vm.materialize_proxies(p, right, 0, line)?
                 let retry_stack: Vec<(u64, u64)> = []
-                deep_equal(vm.heap, vm.locals, mleft, mright, mode, mut vm.steps, mut retry_stack)?
+                deep_equal(vm.heap, vm.locals, vm.date_times, mleft, mright, mode, mut vm.steps, mut retry_stack, .Some(matcher_bytes(vm.buffers, vm.views)))?
             },
             e => fail e,
         }
@@ -2049,7 +2059,7 @@ fn Machine.expect_equal(mut vm: Machine, p: Program, actual: Value, expected: Va
 
 fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value = Value {}, tail: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.foreign_program(args) is .Some(prog) { return vm.host_in_program(prog, p, target, args, line, receiver)? }
-    if vm.date_times.len() != 0 && vm.sync_dates(target, args, receiver, line)? is .Some(fresh) {
+    if vm.date_times.len() != 0 && vm.sync_dates(args) is .Some(fresh) {
         return vm.host_call(p, target, fresh, line, receiver, tail)?
     }
     if target.kind == Kind.Matcher {
@@ -2060,6 +2070,10 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         return vm.assertion(p, target, args, line)?
     }
     let name = target.text
+    // Transpiled code calls these far more often than any name further down.
+    if name is "Function.prototype.call" | "Function.prototype.apply" | "Function.prototype.bind" {
+        return vm.function_method(p, name, receiver, args, line, tail)?
+    }
     if !args.is_empty() && args[0].kind == Kind.Namespace && !vm.heap[args[0].index].items.is_empty() {
         let own_keys = name is "Object.keys" | "Object.values" | "Object.entries" | "Object.getOwnPropertyNames" |
             "Object.getOwnPropertyDescriptors" | "Object.getOwnPropertySymbols" | "Reflect.ownKeys" |
@@ -2291,9 +2305,6 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name is "ByteLengthQueuingStrategy.prototype.size" | "CountQueuingStrategy.prototype.size" {
         return vm.queuing_strategy_size(p, name, args, line)?
     }
-    if name is "Function.prototype.call" | "Function.prototype.apply" | "Function.prototype.bind" {
-        return vm.function_method(p, name, receiver, args, line, tail)?
-    }
     if name is "webcrypto.digest" | "webcrypto.importKey" | "webcrypto.exportKey" | "webcrypto.generateKey" | "webcrypto.sign" | "webcrypto.verify" | "webcrypto.encrypt" | "webcrypto.decrypt" | "webcrypto.deriveBits" {
         if receiver.kind != Kind.Builtin || receiver.text != "node.subtle" {
             fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a SubtleCrypto receiver")?
@@ -2474,6 +2485,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name.starts_with("ava.") { return vm.ava_call(p, target, args, line)? }
     if name == "process.cwd" { return string(vm.absolute(".", line)?) }
     if name == "process.chdir" { return vm.change_directory(args, line)? }
+    if name == "process.dlopen" { return vm.process_dlopen(p, args, line)? }
     if name == "process.binding" { return vm.process_binding(p, args, line)? }
     if name == "process.kill" { return vm.child_call(p, "signal", args, line)? }
     if name is "process.uptime" | "process.memoryUsage" | "process.getuid" | "process.getgid" | "process.geteuid" | "process.getegid" {
@@ -2619,6 +2631,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if name == "URL.createObjectURL" { return vm.url_create_object_url(args, line)? }
     if name == "URL.revokeObjectURL" { return vm.url_revoke_object_url(p, args, line)? }
     if name is "AbortSignal.timeout" | "AbortSignal.any" { return vm.composite_signal(p, name, args, line)? }
+    if name == "Response.redirect" { return vm.redirect_response(p, args, line)? }
     if name is "Response.json" | "Response.error" | "AbortSignal.abort" { return vm.web_construct(p, name, args, line)? }
     if (name is "URL" | "URLSearchParams" | "TextEncoder" | "TransformStream" | "CustomEvent" | "MessageEvent" | "ByteLengthQueuingStrategy" | "CountQueuingStrategy") || web_constructor(name) {
         fail vm.node_error(line, "", "Class constructor $name cannot be invoked without 'new'")?
@@ -2686,7 +2699,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
             else { parts.push(text) }
         }
         let output = std.text.join(parts, " ")
-        vm.log_line(output, name is "console.warn" | "console.error", line)?
+        vm.console_line(p, output, name is "console.warn" | "console.error", line)?
         return Value {}
     }
     if hook_name(name) {
@@ -2706,7 +2719,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
             return Value {}
         }
         let jest_suite = p.jest_globals && (name is "describe" | "describe.skip")
-        if args.len() != 2 || args[1].kind != Kind.Function || (!jest_suite && vm.source_node(p, args[1]).children.len() != 1) {
+        if args.len() != 2 || args[1].kind != Kind.Function || (!jest_suite && vm.with_program(p, vm.source_prog(args[1]), { code => code.nodes[args[1].index].children.len() }) != 1) {
             fail Issue { line, message: "$name needs a zero-argument function" }
         }
         let label = "${vm.suite.name}${args[0].text}"

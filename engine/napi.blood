@@ -1,0 +1,363 @@
+namespace bloodjs
+
+// Compiled Node addons (*.node) through Node-API. native/napi.c runs an addon
+// on a stack of its own and hands every question about JavaScript to the loop
+// in napi_run, as one message. Values stay in a table that only this file and
+// the collector see. The addon holds checked slot numbers of it.
+
+// A message for bn_step and the address of a buffer. Neither can be a path.
+const NAPI_STEP: str = "\0napi"
+const NAPI_ADDRESS: str = "\0napi-address"
+
+priv const VERB_OPEN: u64 = 0
+priv const VERB_INIT: u64 = 1
+priv const VERB_CALL: u64 = 2
+priv const VERB_REPLY: u64 = 3
+priv const VERB_TURN: u64 = 4
+priv const VERB_FINALIZE: u64 = 5
+priv const VERB_KILL: u64 = 6
+priv const VERB_CLOSE: u64 = 7
+priv const VERB_WAKE: u64 = 8
+
+// Fixed slots of the table, as in napi.c.
+priv const SLOT_EXCEPTION: u64 = 6
+priv const SLOT_FIRST: u64 = 7
+priv const PENDING: u64 = 10
+
+// The state is one array in vm.offline.modules, so the collector traces it:
+// the table, NAPI_JS, the address of the C side, the entry of the event loop,
+// the collection that the last sweep has seen and the longest table so far.
+@derive(Copy)
+priv struct Addons { state: u64, table: u64, ops: u64 }
+
+priv fn Machine.addons(vm: Machine) -> Option<Addons> {
+    let .Some(state) = vm.offline.modules.get_view("node.napi") else { return .None }
+    let items = vm.heap[state.index].items
+    .Some(Addons { state: state.index, table: items[0].index, ops: items[1].index })
+}
+
+priv fn Machine.napi_module(mut vm: Machine, p: Program, line: u64) -> Addons needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.addons() is .Some(known) { return known }
+    vm.escaped = true
+    let host = builtin("node.napi.host")
+    let entries = vm.engine_script(p, "node:napi", "host", NAPI_ENTRY_JS, line)?
+    entries = vm.call(p, entries, [host.clone()], line)?
+    let factory = vm.engine_script(p, "node:napi", "host, entries, types, run, Buffer, pathToFileURL", NAPI_JS, line)?
+    let args: Vec<Value> = [host, entries, builtin("node.util.types"), builtin("offline.vm.runInThisContext"), builtin("Buffer"), builtin("node.pathToFileURL")]
+    let ops = vm.call(p, factory, args, line)?
+    let world = vm.member(ops, "globalThis", line)?
+    let table = vm.record(Kind.Array, Record { items: [Value {}, Value {}, Value { kind: Kind.Null }, boolean(false), boolean(true), world, Value {}] }, line)?
+    let state = vm.record(Kind.Array, Record { items: [table, ops, number(0.0), number(0.0), number(0.0), number(0.0)] }, line)?
+    vm.offline.modules.insert("node.napi", state)
+    vm.addons() ?? fail Issue { line, message: "Cannot prepare Node-API" }
+}
+
+// require() of an addon. A file has one instance per VM.
+fn Machine.load_addon(mut vm: Machine, p: Program, path: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.napi_op(p, "load", [string(path)], line)?
+}
+
+fn Machine.process_dlopen(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if args.len() < 2 { fail vm.node_error(line, "ERR_MISSING_ARGS", "process.dlopen needs at least 2 arguments.")? }
+    let list = args.clone()
+    let path = vm.string_value(p, args[1], line)?.text
+    // Without a slash the system searches its own directories, as in Node.
+    list[1] = string(if path.contains("/") { vm.absolute(path, line)? } else { path })
+    vm.napi_op(p, "dlopen", list, line)?
+}
+
+priv fn Machine.napi_op(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let own = vm.napi_module(p, line)?
+    let target = vm.member(vm.heap[own.state].items[1], name, line)?
+    // An error belongs to the caller's line, not to one of NAPI_JS.
+    try { vm.call(p, target, args, line)? } catch {
+        error => { let failure = error; failure.line = line; fail failure },
+    }
+}
+
+// The private host object of NAPI_JS.
+fn Machine.napi_host(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let own = vm.addons() ?? fail Issue { line, message: "Node-API is not ready" }
+    match args[0].text {
+        "call" => {
+            let values: Vec<Value> = [args[2].clone(), args[3].clone()]
+            for item in vm.heap[args[4].index].items { values.push(item.clone()) }
+            vm.napi_enter(p, own, VERB_CALL, args[1].number, values, line)?
+        },
+        "tick" => vm.bun_timer("bun.nextTick", args.slice(1, args.len()), line)?,
+        "later" => vm.bun_timer("node.callback", args.slice(1, args.len()), line)?,
+        // The only key of a WeakMap, or the second argument once it is gone.
+        "peek" => {
+            if vm.heap[args[1].index].keys.is_empty() { args[2].clone() } else { vm.heap[args[1].index].keys[0].clone() }
+        },
+        "open" => {
+            let message = vm.napi_message(own, VERB_OPEN, args[2].number.to_u64(), 0, 0)
+            for text in [args[3].text.clone(), NODE_VERSION.clone(), args[1].text.clone()] { message.push_str(text); message.push_byte(0) }
+            napi_step(mut message, line)?
+            vm.heap[own.state].items[2] = number(napi_word(message, 4).to_f64())
+            if napi_word(message, 0) == 2 {
+                let problem = std.text.from_utf8_lossy(message.view_of()[96..message.len()])
+                fail vm.node_error(line, "ERR_DLOPEN_FAILED", problem, "Error")?
+            }
+            number(napi_word(message, 3).to_f64())
+        },
+        "init" => vm.napi_enter(p, own, VERB_INIT, args[1].number, [args[2].clone()], line)?,
+        "final" => vm.napi_enter(p, own, VERB_FINALIZE, args[1].number, [], line)?,
+        "turn" => vm.napi_enter(p, own, VERB_TURN, 0.0, [], line)?,
+        _ => fail Issue { line, message: "Unknown Node-API operation" },
+    }
+}
+
+priv fn napi_word(data: std.bytes.Bytes, at: u64) -> u64 { std.bytes.load_u64_le(data.view_of(), at * 8) }
+
+priv fn Machine.napi_message(vm: Machine, own: Addons, verb: u64, a: u64, b: u64, c: u64) -> std.bytes.Bytes {
+    let message = std.bytes.Bytes.with_capacity(64)
+    for word in [vm.heap[own.state].items[2].number.to_u64(), verb, a, b, c, 0u64] { message.push_u64_le(word) }
+    message
+}
+
+priv fn napi_step(mut message: std.bytes.Bytes, line: u64) needs { std.sys.Fs } fails { Issue } {
+    std.sys.Fs.read_into(NAPI_STEP, mut message) ?? fail Issue { line, message: "Cannot reach the native addon" }
+}
+
+// Run native code with these values on top of the table.
+priv fn Machine.napi_enter(mut vm: Machine, p: Program, own: Addons, verb: u64, target: f64, values: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(128) { fail vm.catchable(Issue { line, message: "Native call recursion limit exceeded" })? }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    vm.spend_steps(8 + values.len(), line)?
+    vm.escaped = true
+    let base = vm.heap[own.table].items.len()
+    let result = try {
+        for value in values { let _ = vm.napi_push(own, value.clone(), line)? }
+        let message = vm.napi_message(own, verb, base, target.to_u64(), base + values.len())
+        vm.napi_run(p, own, move message, verb == VERB_TURN, line)?
+    }
+    vm.heap[own.table].items.truncate(base)
+    let value = result?
+    // Finalizers run in jobs of their own, never inside other native code.
+    if base == SLOT_FIRST && vm.gc.cycles.to_f64() != vm.heap[own.state].items[4].number {
+        vm.heap[own.state].items[4] = number(vm.gc.cycles.to_f64())
+        let _ = vm.napi_op(p, "sweep", [], line)?
+    }
+    value
+}
+
+// Answer the questions of the addon until its function returns.
+priv fn Machine.napi_run(mut vm: Machine, p: Program, own: Addons, move first: std.bytes.Bytes, turn: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let message = first
+    let killed: Option<Issue> = .None
+    // Everything the addon can reach is in the table, so it may run for long.
+    let span = vm.gc_span()
+    while true {
+        vm.gc_poll(mut span, std.u64.MAX)
+        napi_step(mut message, line)?
+        vm.napi_watch(own, napi_word(message, 1), line)?
+        match napi_word(message, 0) {
+            0 => {
+                if killed is .Some(problem) { fail problem.clone() }
+                let slot = napi_word(message, 3)
+                let value = if slot == 0 { Value {} } else { vm.heap[own.table].items[slot].clone() }
+                if napi_word(message, 4) != 0 {
+                    let error = std.mem.replace(mut vm.heap[own.table].items[SLOT_EXCEPTION], Value {})
+                    fail Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
+                }
+                // Whether other threads have more to deliver.
+                return if turn { boolean(napi_word(message, 1) & 4 != 0) } else { value }
+            },
+            1 => {},
+            2 => fail Issue { line, message: std.text.from_utf8_lossy(message.view_of()[96..message.len()]) },
+            _ => return boolean(false),
+        }
+        vm.heap[own.table].items.truncate(napi_word(message, 2))
+        let text = std.bytes.Bytes.new()
+        let status = 0u64
+        let result = 0u64
+        try { result = vm.napi_answer(p, own, message, mut text, line)? } catch {
+            e => match vm.catchable(e)? {
+                Issue { thrown: true, value, message: shown, .. } => {
+                    let error = value ?? string(shown)
+                    status = PENDING
+                    let failure = vm.member(vm.heap[own.state].items[1], "failure", line)?
+                    if error.kind == Kind.Object && error.index == failure.index {
+                        status = vm.member(failure, "status", line)?.number.to_u64()
+                        error = vm.member(failure, "error", line)?
+                    }
+                    if status == PENDING || status >= 256 { vm.heap[own.table].items[SLOT_EXCEPTION] = error }
+                },
+                // Neither the script nor the addon may handle a limit of the VM.
+                // The addon returns, but none of its further calls does anything.
+                other => killed = .Some(other),
+            },
+        }
+        message = vm.napi_message(own, if killed.is_some() { VERB_KILL } else { VERB_REPLY }, status, vm.heap[own.table].items.len(), result)
+        message.push_bytes(text.view_of())
+    }
+    Value {}
+}
+
+// Keep the event loop open while other threads can still call back.
+priv fn Machine.napi_watch(mut vm: Machine, own: Addons, flags: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let id = vm.heap[own.state].items[3].number.to_u64()
+    if id == 0 {
+        if flags & 2 == 0 { return }
+        let message = vm.napi_message(own, VERB_WAKE, 0, 0, 0)
+        napi_step(mut message, line)?
+        let notify = vm.member(vm.heap[own.state].items[1], "turn", line)?
+        id = vm.open_channel(napi_word(message, 3).to_i64().to_i32(), notify, line)?
+        // Only the C side writes to this pipe, and it closes both ends.
+        vm.children.list[vm.children.list.len() - 1].stdin = -1
+        vm.heap[own.state].items[3] = number(id.to_f64())
+    }
+    for child in mut vm.children.list {
+        if child.id != id { continue }
+        child.refed = flags & 1 != 0
+        child.outputs[0].wanted = flags & 2 != 0
+    }
+}
+
+priv fn Machine.napi_push(mut vm: Machine, own: Addons, move value: Value, line: u64) -> u64 fails { Issue } {
+    // Slots are reused all the time, so only a longer table costs memory.
+    let size = vm.heap[own.table].items.len()
+    if size.to_f64() >= vm.heap[own.state].items[5].number {
+        vm.charge(64, line)?
+        vm.heap[own.state].items[5] = number(size.to_f64() + 1.0)
+    }
+    vm.heap[own.table].items.push(value)
+    size
+}
+
+// One question. The answer is a slot or a number, as the addon asked for.
+priv fn Machine.napi_answer(mut vm: Machine, p: Program, own: Addons, message: std.bytes.Bytes, mut text: std.bytes.Bytes, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.spend_steps(2, line)?
+    let start = 96 + napi_word(message, 3)
+    let want = napi_word(message, 4)
+    let mask = napi_word(message, 5)
+    let op = std.text.from_utf8_lossy(message.view_of()[96..start])
+    let bytes = message.view_of()[start..message.len()]
+    let first = if mask & 1 != 0 { vm.heap[own.table].items[napi_word(message, 6)].clone() } else { Value {} }
+    let result = match op {
+        "object" => vm.record(Kind.Object, Record { ordinary: true }, line)?,
+        "number" => number(std.f64.from_bits(napi_word(message, 6))),
+        "string" => {
+            vm.charge(bytes.len(), line)?
+            let made = std.text.from_utf8_lossy(bytes)
+            string(if made.contains(UNIT_PREFIX) { made.replace(UNIT_PREFIX, "\u{fdd0}\u{fdd0}") } else { made })
+        },
+        "units" => { vm.charge(bytes.len(), line)?; string(from_wtf8(bytes)) },
+        "caught" => std.mem.replace(mut vm.heap[own.table].items[SLOT_EXCEPTION], Value {}),
+        "throw" => { vm.heap[own.table].items[SLOT_EXCEPTION] = first; Value {} },
+        "store" => { vm.heap[own.table].items[napi_word(message, 6)] = vm.heap[own.table].items[napi_word(message, 7)].clone(); Value {} },
+        "double" | "bool" | "text" => {
+            let kind = match op { "double" => Kind.Number, "bool" => Kind.Boolean, _ => Kind.String }
+            if first.kind != kind { fail vm.napi_refuse(own, match op { "double" => 6.0, "bool" => 7.0, _ => 3.0 }, line)? }
+            first
+        },
+        "kind" if !(first.kind is .Object) => number(match first.kind {
+            .Undefined => 0.0, .Null => 1.0, .Boolean => 2.0, .Number => 3.0, .String => 4.0, .Symbol => 5.0, .BigInt => 9.0,
+            _ => if napi_function(first) { 7.0 } else { 6.0 },
+        }),
+        "address" => number(vm.napi_address(first, line)?.to_f64()),
+        "call" | "new" => {
+            let target = vm.heap[own.table].items[napi_word(message, 7)].clone()
+            if !napi_function(target) { fail vm.napi_refuse(own, 1.0, line)? }
+            let args: Vec<Value> = []
+            for i in 0..bytes.len() / 8 { args.push(vm.heap[own.table].items[std.bytes.load_u64_le(bytes, i * 8)].clone()) }
+            if op == "new" { vm.construct_value(p, target, args, line)? } else { vm.call(p, target, args, line, false, first)? }
+        },
+        _ => {
+            let args: Vec<Value> = []
+            for i in 0..6 {
+                let word = napi_word(message, 6 + i)
+                args.push(if mask >> i & 1 != 0 { vm.heap[own.table].items[word].clone() } else { number(word.to_f64()) })
+            }
+            // Text takes the place of the second argument.
+            if mask & 64 != 0 { args[1] = string(std.text.from_utf8_lossy(bytes)) }
+            let target = vm.member(vm.heap[own.state].items[1], op, line)?
+            vm.call(p, target, args, line)?
+        },
+    }
+    match want {
+        1 => vm.napi_push(own, move result, line)?,
+        2 => result.number.to_bits(),
+        3 => { vm.spend_steps(result.text.len() / 16, line)?; to_wtf8(result.text, mut text); 0u64 },
+        _ => 0u64,
+    }
+}
+
+priv fn napi_function(value: Value) -> bool { value.kind == Kind.Class || value.callable() || value.host_function() }
+
+// A status of node_api.h instead of an exception, as bad() in NAPI_JS.
+priv fn Machine.napi_refuse(mut vm: Machine, own: Addons, status: f64, line: u64) -> Issue fails { Issue } {
+    let failure = vm.member(vm.heap[own.state].items[1], "failure", line)?
+    vm.heap[failure.index].set_field("status", number(status))
+    Issue { line, message: "", thrown: true, value: .Some(failure) }
+}
+
+// Tell the C side where the bytes of a value are. The answer is the offset.
+priv fn Machine.napi_address(mut vm: Machine, value: Value, line: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    let (store, start) = if value.kind == Kind.Buffer { (value.index, 0u64) } else { (vm.views[value.index].buffer, vm.views[value.index].start) }
+    let bytes = std.mem.replace(mut vm.buffers[store], [])
+    // Without a capacity the bytes belong to someone else, such as a constant.
+    if bytes.cap() == 0 && !bytes.is_empty() {
+        let copy = std.bytes.Bytes.with_capacity(bytes.len())
+        copy.push_bytes(bytes)
+        bytes = std.bytes.Bytes.into_vec(move copy)
+    }
+    let data = std.bytes.Bytes.from_vec(move bytes)
+    let sent = try { std.sys.Fs.read_into(NAPI_ADDRESS, mut data)?; true } catch { std.sys.IoError { .. } => false }
+    vm.buffers[store] = std.bytes.Bytes.into_vec(move data)
+    if !sent { fail Issue { line, message: "Cannot pass a buffer to the native addon" } }
+    start
+}
+
+// Lone surrogates take three bytes between C and here. See append_unit.
+priv fn to_wtf8(text: str, mut out: std.bytes.Bytes) {
+    if !text.contains(UNIT_PREFIX) { out.push_str(text); return }
+    let at = 0u64
+    while at < text.len() {
+        let (c, width) = js_character(text, at)
+        if c >= 0xd800 && c <= 0xdfff {
+            out.push_byte(0xed)
+            out.push_byte((0x80 | (c >> 6 & 63)).to_u8())
+            out.push_byte((0x80 | (c & 63)).to_u8())
+        } else if c == 0xfdd0 { out.push_str(UNIT_PREFIX) } else { out.push_str(text[at..at + width]) }
+        at += width
+    }
+}
+
+priv fn from_wtf8(bytes: [u8]) -> str {
+    let out = ""
+    let start = 0u64
+    let at = 0u64
+    while at < bytes.len() {
+        let lone = bytes[at] == 0xed && at + 2 < bytes.len() && bytes[at + 1] >= 0xa0
+        let prefix = bytes[at] == 0xef && at + 2 < bytes.len() && bytes[at + 1] == 0xb7 && bytes[at + 2] == 0x90
+        if !lone && !prefix { at += 1; continue }
+        out.push(std.text.from_utf8_lossy(bytes[start..at]))
+        append_unit(mut out, if prefix { 0xfdd0 } else { 0xd000 | (bytes[at + 1] & 63).to_u32() << 6 | (bytes[at + 2] & 63).to_u32() })
+        at += 3
+        start = at
+    }
+    out.push(std.text.from_utf8_lossy(bytes[start..bytes.len()]))
+    out
+}
+
+// Cleanup hooks and the finalizers of everything that is left.
+fn Machine.close_addons(mut vm: Machine) needs { std.sys.Fs } {
+    let own = vm.addons() ?? return
+    if vm.heap[own.state].items[2].number != 0.0 {
+        let message = vm.napi_message(own, VERB_CLOSE, 0, 0, 0)
+        std.sys.Fs.read_into(NAPI_STEP, mut message) ?? {}
+    }
+    let _ = vm.offline.modules.remove("node.napi")
+}
+
+test "text between addons and the VM keeps lone surrogates" {
+    let text = ""
+    for c in [97u32, 0xd800, 0xfdd0, 0x20ac, 0xdfff, 0x1f600] { append_unit(mut text, c) }
+    let bytes = std.bytes.Bytes.new()
+    to_wtf8(text, mut bytes)
+    assert bytes.len() == 1 + 3 + 3 + 3 + 3 + 4
+    assert from_wtf8(bytes.view_of()) == text
+}

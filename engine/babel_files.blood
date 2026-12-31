@@ -1,0 +1,162 @@
+namespace bloodjs
+
+// A Jest project with Babel plugins of its own compiles with its own Babel,
+// which runs in a VM like any other package. The parser still takes the place of
+// Babel's official plugins, so types, JSX, mocks and module links work the same
+// in every project.
+// Starting Babel costs more than compiling a file. One VM therefore also takes
+// the files the wanted one imports and a few more tests.
+struct BabelFiles {
+    done: Map<str, BabelFile> = Map.new(),
+    // Tests that a VM has already taken, done or not.
+    taken: Set<str> = Set.new(),
+}
+
+@derive(std.Json)
+priv struct BabelInput { files: Vec<str> = [] }
+
+@derive(std.Json)
+struct BabelFile { id: str, code: Option<str> = .None, error: str = "" }
+
+@derive(std.Json)
+priv struct BabelBatch { units: Vec<BabelFile> = [], error: str = "" }
+
+priv const BABEL_TESTS: u64 = 8
+
+priv const BABEL_JS: str = r#"
+import fs from "node:fs";
+import nodePath from "node:path";
+import { createRequire } from "node:module";
+const { root, rules, ignored, haste } = INPUT;
+const isFile = path => { try { return fs.statSync(path).isFile(); } catch { return false; } };
+const compileFiles = () => {
+  const near = createRequire(root + "/");
+  let from = near;
+  try { from = createRequire(near.resolve("babel-jest")); } catch {}
+  const babel = from("@babel/core");
+  const local = text => text.replaceAll("<rootDir>", root.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
+  const tests = rules.map(rule => new RegExp(local(rule.pattern))), skipped = ignored.map(text => new RegExp(local(text)));
+  const compile = id => {
+    const rule = rules[tests.findIndex(test => test.test(id))];
+    if (!rule || !/(^|\/)babel-jest(\/|$)/.test(rule.name) || skipped.some(test => test.test(id))) return { id };
+    const { excludeJestPreset, ...options } = rule.options;
+    const found = (babel.loadPartialConfigSync ?? babel.loadPartialConfig)({ cwd: root, root, ...options, compact: false, sourceMaps: true, filename: id, caller: { name: "babel-jest",
+      supportsDynamicImport: true, supportsExportNamespaceFrom: true, supportsStaticESM: true, supportsTopLevelAwait: true, ...options.caller } });
+    if (!found) return { id };
+    // Babel's own plugins lower syntax that the interpreter reads itself.
+    const settings = found.options, own = item => !/\/node_modules\/@babel\//.test(item.file?.resolved ?? "");
+    const polyfills = settings.presets.some(item => /\/@babel\/preset-env\//.test(item.file?.resolved ?? "") && item.options?.useBuiltIns === "entry");
+    settings.plugins = settings.plugins.filter(own);
+    settings.presets = settings.presets.filter(own);
+    if (!settings.plugins.length && !settings.presets.length) return { id };
+    // The interpreter has generators, and then preset-env removes the import of their runtime.
+    if (polyfills) settings.plugins.push({ visitor: { ImportDeclaration(path) { if (/^regenerator-runtime\/runtime(\.js)?$/.test(path.node.source.value)) path.remove(); } } });
+    const syntax = [/\.[cm]?tsx?$/.test(id) ? "typescript" : "flow", ...(/\.([cm]?js|[jt]sx)$/.test(id) ? ["jsx"] : []), "decorators-legacy"];
+    settings.parserOpts = { ...settings.parserOpts, plugins: [...(settings.parserOpts?.plugins ?? []), ...syntax] };
+    const built = babel.transformSync(fs.readFileSync(id, "utf8"), settings);
+    return { id, code: built?.code == null ? undefined : built.map ? built.code + "\n//# bloodjs-mappings=" + built.map.mappings : built.code };
+  };
+  const extensions = ["", ".js", ".jsx", ".ts", ".tsx", ".cjs", ".mjs", "/index.js", "/index.jsx", "/index.ts", "/index.tsx"];
+  const units = [], seen = new Set(REQUEST.known), queue = [...REQUEST.wanted];
+  // Characters of source per VM, so that no test waits for a whole project.
+  let budget = 96 * 1024;
+  while (queue.length) {
+    // Workers that start together would otherwise all compile the same imports first.
+    const [id] = queue.splice(units.length ? REQUEST.seed * 7919 % queue.length : 0, 1);
+    if (seen.has(id) || (budget <= 0 && units.length)) continue;
+    seen.add(id);
+    try {
+      const unit = compile(id);
+      units.push(unit);
+      const code = unit.code ?? fs.readFileSync(id, "utf8");
+      budget -= code.length;
+      const next = [];
+      for (const [, spec] of code.matchAll(/(?:from|import|require\(|import\()\s*["']([^"'\n]+)["']/g)) {
+        const pack = haste.find(({ name }) => spec === name || spec.startsWith(name + "/"));
+        const base = pack ? pack.value + spec.slice(pack.name.length) : /^\.{0,2}\//.test(spec) ? nodePath.resolve(nodePath.dirname(id), spec) : "";
+        const file = base && extensions.map(end => base + end).find(isFile);
+        if (file && /\.[cm]?[jt]sx?$/.test(file) && !file.includes("/node_modules/")) next.push(fs.realpathSync(file));
+      }
+      queue.unshift(...next);
+    } catch (error) { units.push({ id, error: String(error?.message ?? error) }); }
+  }
+  return { units };
+};
+let result;
+try { result = compileFiles(); } catch (error) { result = { error: String(error?.stack ?? error) }; }
+console.log(JSON.stringify(result));
+"#
+
+// The compiled text of a project file. A file that no transform matches keeps its source.
+fn Loader.babel_source(loader: Loader, path: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    let config = loader.config.babel
+    if config.is_empty() || !path.starts_with("/") || path.contains("/node_modules/") || path.contains("?") ||
+        !(ts_extension(path) || path.ends_with(".tsx") || path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".cjs") || path.ends_with(".mjs")) { return .None }
+    let input = std.json.decode<BabelInput>(config) ?? fail Issue { line: 0, message: "Invalid Babel settings" }
+    let found: Option<BabelFile> = .None
+    let known: Vec<str> = []
+    let wanted: Vec<str> = [path.clone()]
+    let seed = 0u64
+    if loader.parsed is .Some(shared) {
+        shared.with_mutex { mut parsed =>
+            let state = parsed.babel.remove(config.clone()) ?? BabelFiles {}
+            found = state.done.get_cloned(path)
+            if found.is_none() {
+                state.done.for_each { id, _ => known.push(id.clone()) }
+                for file in input.files {
+                    if wanted.len() > BABEL_TESTS { break }
+                    if file != path && !state.taken.contains(file) { wanted.push(file.clone()) }
+                }
+                for file in wanted { let _ = state.taken.insert(file.clone()) }
+                seed = state.taken.len()
+            }
+            parsed.babel.insert(config.clone(), state)
+        }
+    }
+    if found is .None {
+        let request = std.json.encode(wanted)
+        // The compiler recurses deeply. shortcut: it takes an eighth of the
+        // deep stack without knowing how much the caller already uses.
+        let stack = stack_units(if loader.deep { DEEP_STACK_BYTES / 8 } else { POOL_STACK_BYTES })
+        let units = run_babel(config, "{wanted:$request,known:${std.json.encode(known)},seed:$seed}", loader.config.process_env, stack)?
+        for unit in units { if unit.id == path { found = .Some(unit.clone()) } }
+        if loader.parsed is .Some(shared) {
+            shared.with_mutex { mut parsed =>
+                let state = parsed.babel.remove(config.clone()) ?? BabelFiles {}
+                for unit in units { state.done.insert(unit.id.clone(), unit.clone()) }
+                parsed.babel.insert(config.clone(), state)
+            }
+        }
+    }
+    let file = found ?? fail Issue { line: 0, message: "Babel did not compile $path" }
+    if !file.error.is_empty() { fail Issue { line: 0, message: "Babel: ${file.error}" } }
+    file.code
+}
+
+priv fn run_babel(config: str, request: str, env: Vec<(str, str)>, stack: u64) -> Vec<BabelFile> needs { std.sys.Fs } fails { Issue } {
+    let input = std.json.decode<BabelRoot>(config) ?? fail Issue { line: 0, message: "Invalid Babel settings" }
+    let loader = Loader { jest: true }
+    loader.configure_limits(true)
+    let entry = std.path.join(input.root, config_module("babel"))
+    loader.program.entry_path = entry.clone()
+    let _ = loader.add(entry, "const INPUT = $config, REQUEST = $request;\n$BABEL_JS", false)?
+    loader.finish_entry()?
+    let vm = Machine { stack_units: stack, process_env: [("NODE_ENV", "test")] }
+    for item in env { vm.process_env.push(item.clone()) }
+    vm.large_initialization()
+    // A large file keeps its whole syntax tree and every scope until the end.
+    vm.bytes += LARGE_FILE_BYTES_RESERVE
+    vm.gc.granted += LARGE_FILE_BYTES_RESERVE
+    // Loading a graph has no clock, and compiling needs none.
+    provide { std.sys.Clock.Fixed } {
+        vm.run(loader.program)?
+        vm.finish_host_jobs(loader.program)?
+    }
+    if vm.logs.is_empty() { fail Issue { line: 0, message: "Babel never finished" } }
+    let batch = std.json.decode<BabelBatch>(vm.logs[vm.logs.len() - 1]) ?? fail Issue { line: 0, message: "Invalid result of Babel" }
+    if !batch.error.is_empty() { fail Issue { line: 0, message: "Babel: ${batch.error}" } }
+    batch.units
+}
+
+@derive(std.Json)
+priv struct BabelRoot { root: str }

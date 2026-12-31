@@ -52,7 +52,8 @@ fn Machine.close_loop(mut vm: Machine) {
     vm.bun.owner = Value {}
     vm.bun.uncaught = .None
     vm.bun.continued.clear()
-    vm.bun.writable_hooks.clear()
+    // A pending job may still answer a hook.
+    if vm.bun.events.timers.is_empty() { vm.bun.writable_hooks.clear() }
     vm.bun.rejections.clear()
     vm.bun.assertion_jobs.clear()
     vm.bun.awaited_matcher = false
@@ -68,6 +69,8 @@ fn awaits_work(vm: Machine, p: Program, callback: Value, returned: Value) -> boo
 // promises on purpose, so only a synchronous callback that leaves one
 // behind counts as a forgotten await or return.
 fn Machine.finish_callback(mut vm: Machine, p: Program, callback: Value, move returned: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // An async test body hands over its result as it is, so a thenable is adopted here.
+    if returned.kind != Kind.BunPromise && vm.may_be_thenable(returned) { returned = vm.resolve_input(p, returned, line)? }
     let waits = awaits_work(vm, p, callback, returned)
     let result = if returned.kind == Kind.BunPromise { vm.bun_wait(p, returned, line)? } else { returned }
     vm.bun_drain(p, line)?
@@ -94,15 +97,17 @@ fn Machine.stranded(vm: Machine) -> bool {
 // a library stores its resolver in a nested block.
 fn Machine.keeps_resolver(vm: Machine, p: Program, value: Value) -> bool {
     if value.text is "bound" | "bound_getter" { return false }
-    let prog = vm.source_prog(value)
-    let nodes = if prog == vm.dyn_active { p.nodes } else if prog == 0 { vm.dyn_root[0].nodes } else { vm.dyn_programs[prog - 1].nodes }
-    let executor = nodes[value.index]
+    vm.with_program(p, vm.source_prog(value)) { code => stores_parameter(code.nodes, value.index) }
+}
+
+priv fn stores_parameter(nodes: Vec<Node>, id: u64) -> bool {
+    let executor = nodes[id]
     if executor.children.is_empty() { return false }
     let last = executor.children.len() - 1
     let names: Vec<str> = []
     for i in 0..last { for name in binding_names(nodes, executor.children[i]) { names.push(name.clone()) } }
-    for id in nodes[executor.children[last]].children {
-        let n = nodes[id]
+    for at in nodes[executor.children[last]].children {
+        let n = nodes[at]
         if (n.op is "return" | "stmt") && n.children.len() == 1 { n = nodes[n.children[0]] }
         if n.op == "assign" && n.children.len() == 2 && nodes[n.children[1]].op == "id" && names.contains(nodes[n.children[1]].text) { return true }
     }
@@ -158,10 +163,10 @@ fn Machine.flush_microtasks(mut vm: Machine, p: Program, line: u64) needs { std.
 }
 
 // Host completions and an unanswered done() hold a test callback open.
-// Its own unawaited timers do not. Scripts and files run to completion.
+// Its own unawaited timers and AbortSignal.timeout do not. Scripts and files run to completion.
 fn Machine.holds_callback(vm: Machine, job: Value) -> bool {
     !vm.bun.assertion_jobs.is_empty() || vm.node_frame.holds_test() || !vm.testing || vm.bun.finishing || (vm.bun.token != 0 && !vm.bun.settled) || (vm.mocha.waiting && !vm.mocha.called) ||
-        (job.text is "node.callback" | "promise.timeout") || job.text.starts_with("promise.offline.")
+        job.text == "node.callback" || job.text.starts_with("promise.offline.")
 }
 
 // Mocha callbacks can change their own deadline while they are running.
@@ -255,8 +260,24 @@ priv fn Machine.await_loop(mut vm: Machine, until: u64, waiting: bool, line: u64
     if now >= deadline { fail vm.callback_expired(timeout, line) }
     if !waiting && vm.node_frame.deadline != 0 && vm.node_frame.holds_test() && now >= vm.node_frame.deadline { vm.expire_node_plan(line)? }
     if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
-    if now > vm.bun.events.limit + vm.extra_wait() { fail vm.loop_expired(line) }
+    // An idle worker thread lives as long as its parent wants.
+    if now > vm.bun.events.limit + vm.extra_wait() && vm.children.worker.is_empty() { fail vm.loop_expired(line) }
     vm.await_children(std.num.min(until, deadline))?
+    if !vm.children.worker.is_empty() { vm.bun.events.limit = std.perf.now_ns() + 5000000000 }
+}
+
+fn Machine.message_bytes(vm: Machine) -> u64 { if vm.large { LARGE_TEST_BYTES } else { 16777216 } }
+
+// A worker serves many messages. As between the tests of a file, only what
+// survived a collection counts against its reserve.
+priv fn Machine.renew_message_bytes(mut vm: Machine, mut span: GcSpan) {
+    let grant = std.num.min(vm.children.reserve, vm.message_bytes().saturating_sub(vm.bytes))
+    vm.children.reserve -= grant
+    vm.bytes += grant
+    vm.gc.granted += grant
+    span.entry += grant
+    span.total += grant
+    span.threshold = vm.gc_threshold()
 }
 
 // Drain ticks and microtasks before each macrotask, and sleep only until
@@ -269,7 +290,7 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
         // An automatic fake clock advances on event-loop turns. It can
         // wake a pending await by itself, but must never keep a file alive
         // once the awaited work and real jobs have finished.
-        if (!vm.children.list.is_empty() || !vm.sockets.list.is_empty()) && (vm.bun.events.timers.is_empty() || vm.bun.events.timers[vm.bun.events.next_job(vm.bun.resumed)].at >= MACROTASK) {
+        if (!vm.children.list.is_empty() || !vm.sockets.list.is_empty() || vm.shared.stirred) && (vm.bun.events.timers.is_empty() || vm.bun.events.timers[vm.bun.events.next_job(vm.bun.resumed)].at >= MACROTASK) {
             vm.poll_children(0, 0)?
         }
         let real = !vm.bun.events.timers.is_empty()
@@ -281,7 +302,12 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
             vm.await_loop(std.u64.MAX, waiting, line)?
             continue
         }
+        // The event loop is not on the way out of a recursion. What the
+        // last job left behind is garbage only for it, so it never waits.
+        vm.gc.settled = std.u64.MAX
+        let cycles = vm.gc.cycles
         vm.gc_poll(mut span, std.u64.MAX)
+        if vm.gc.cycles != cycles && !waiting && vm.children.reserve != 0 { vm.renew_message_bytes(mut span) }
         vm.spend_steps(vm.bun.events.timers.len() + 1, line)?
         let pending = vm.poll_agent_jobs(line)?
         let index = if real { vm.bun.events.next_job(vm.bun.resumed) } else { 0u64 }
@@ -359,7 +385,7 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
     }
     // done() states that the callback is complete, as in the reference runners.
     let done = (vm.bun.token != 0 && vm.bun.settled) || (vm.mocha.waiting && vm.mocha.called)
-    if !waiting && !done && !vm.bun.writable_hooks.is_empty() {
+    if !waiting && !done && vm.bun.events.timers.is_empty() && !vm.bun.writable_hooks.is_empty() {
         fail Issue { line, message: "Writable hook did not call its callback and no jobs remain" }
     }
 }

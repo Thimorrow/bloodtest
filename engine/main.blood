@@ -39,6 +39,18 @@ pub fn package_probe_changed(probe: PackageProbe, config: ViteConfig) -> bool ne
 @derive(std.Json)
 struct CaseFile { file: str = "", project: Option<str> = .None, tests: Vec<CaseResult> = [] }
 
+// Only a later run asks which files to watch. A file with jsdom looks for
+// about 26,000 of them, and all reports stay until the end of the run.
+priv fn FileReport.for_run(move r: FileReport, once: bool) -> FileReport {
+    if once {
+        r.modules = []
+        r.candidates = []
+        r.manifests = []
+        r.packages = []
+    }
+    r
+}
+
 @derive(std.Json)
 struct VitestReport { summary: Results, reports: Vec<CaseFile> }
 
@@ -63,8 +75,19 @@ fn Machine.large_initialization(mut vm: Machine) {
     vm.test_steps = LARGE_TEST_STEPS
 }
 
-priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, stack: u64, prefix: str, filter: str, cpu_count: u64 = 0, mocha: bool = false, bun: bool = false, test_steps: u64 = 2000000, config: ViteConfig = ViteConfig {}, bun_test_env: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let vm = Machine { cpu_count, stack_units: stack, testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
+priv fn Results.file(mut r: Results, mut report: CaseFile, move program: Program, prefix: str, options: TestOptions) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let root = std.sync.Shared.new(move program)
+    let pool = program_pool()
+    let result = root.with({ code => try {
+        r.shared_file(mut report, code, root, pool, options.stack_units, prefix, options.filter, options.cpu_count, options.mocha, options.bun, options.test_steps(), options.config, options.bun_test_env)?
+    } })
+    release_pool(move pool)
+    std.sync.Shared.release(move root)
+    result?
+}
+
+priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Program, root: view std.sync.Shared<Program>, pool: view std.sync.Shared<std.sync.Mutex<ProgramPool>>, stack: u64, prefix: str, filter: str, cpu_count: u64, mocha: bool, bun: bool, test_steps: u64, config: ViteConfig, bun_test_env: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let vm = Machine { root: .Some(root), pool: .Some(pool), cpu_count, stack_units: stack, testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
     vm.report_cases = !report.file.is_empty()
     vm.bun.explicit = bun || program.bun_package
     vm.bun.test_environment = bun_test_env && vm.bun.explicit
@@ -139,7 +162,7 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, sta
 
 priv fn record_disk_path(key: str, mut seen: Set<str>, mut out: Vec<str>) {
     let path = module_file(key)
-    let clean = if path.ends_with("?raw") || path.ends_with("?url") { path[0..path.len() - 4].clone() } else { path.clone() }
+    let clean = if path.ends_with("?raw") || path.ends_with("?url") { path[0..path.len() - 4].clone() } else { path[0..path.find("?vue&") ?? path.len()].clone() }
     if clean.is_empty() || clean.starts_with("<") || clean.starts_with("bloodjs:") { return }
     if seen.insert(clean.clone()) { out.push(clean) }
 }
@@ -433,7 +456,8 @@ pub fn interpret_files(move files: Vec<(str, TestOptions)>, parsed: Option<view 
         let (worker, stack): (FileWorker<Option<FileReport>>, u64) = move input
         while worker.take(stack) is .Some(file) {
             let (at, path, options) = file
-            worker.put(at, if options.hybrid { try_file(path, options, worker.modules()) } else { .Some(run_file(path, options, worker.modules())) })
+            let report: Option<FileReport> = if options.hybrid { try_file(path, options, worker.modules()) } else { .Some(run_file(path, options, worker.modules())) }
+            worker.put(at, if move report is .Some(kept) { .Some((move kept).for_run(options.once)) } else { .None })
         }
         worker.release()
         true
@@ -460,11 +484,11 @@ priv fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
         },
     }
     let modules = program_files(program)
-    let candidates = program.watch_candidates.clone()
-    let manifests = program.watch_manifests.clone()
-    let packages = program.watch_packages.clone()
+    let candidates = std.mem.take(mut program.watch_candidates)
+    let manifests = std.mem.take(mut program.watch_manifests)
+    let packages = std.mem.take(mut program.watch_packages)
     let pending = try {
-        result.file(mut report, program, options.stack_units, "", options.filter, options.cpu_count, options.mocha, options.bun, options.test_steps(), options.config, options.bun_test_env)?
+        result.file(mut report, move program, "", options)?
     } catch {
         e => { result.failure(e.description()); false },
     }
@@ -538,14 +562,14 @@ priv fn try_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
     if date_unsupported(program.nodes) { return .None }
     if !json_static(program) { return .None }
     let modules = program_files(program)
-    let candidates = program.watch_candidates.clone()
-    let manifests = program.watch_manifests.clone()
-    let packages = program.watch_packages.clone()
+    let candidates = std.mem.take(mut program.watch_candidates)
+    let manifests = std.mem.take(mut program.watch_manifests)
+    let packages = std.mem.take(mut program.watch_packages)
     let result = Results { files: 1 }
     let report = CaseFile {}
     if options.report_cases { report.file = path.clone() }
     let pending = try {
-        result.file(mut report, program, options.stack_units, "", options.filter, options.cpu_count, options.mocha, options.bun, options.test_steps(), options.config, options.bun_test_env)?
+        result.file(mut report, move program, "", options)?
     } catch {
         e => { result.failure(e.description()); false },
     }
@@ -574,12 +598,12 @@ priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, option
         report.file = path.clone()
         if !name.is_empty() { report.project = .Some(name.clone()) }
     }
-    try { r.file(mut report, load_entry(path, loader)?, options.stack_units, prefix, options.filter, options.cpu_count, options.mocha, options.bun, options.test_steps(), options.config, options.bun_test_env)? } catch {
+    try { r.file(mut report, load_entry(path, loader)?, prefix, options)? } catch {
         e => { r.failure("$prefix${e.description()}"); false },
     }
 }
 
-pub struct TestOptions { hybrid: bool = false, stack_units: u64 = stack_units(POOL_STACK_BYTES), infer: bool = false, bun_test_env: bool = false, cpu_count: u64 = 0, report_cases: bool = false, config: ViteConfig = ViteConfig {}, pngjs: bool = false, large: bool = false, filter: str = "", json: bool = false, serial: bool = false, mocha: bool = false, bun: bool = false, jest: bool = false }
+pub struct TestOptions { hybrid: bool = false, once: bool = false, stack_units: u64 = stack_units(POOL_STACK_BYTES), infer: bool = false, bun_test_env: bool = false, cpu_count: u64 = 0, report_cases: bool = false, config: ViteConfig = ViteConfig {}, pngjs: bool = false, large: bool = false, filter: str = "", json: bool = false, serial: bool = false, mocha: bool = false, bun: bool = false, jest: bool = false }
 
 fn TestOptions.test_steps(options: TestOptions) -> u64 {
     if options.large { LARGE_TEST_STEPS } else if options.hybrid { 2000000 } else { TEST_STEPS }
@@ -599,7 +623,7 @@ priv fn Results.run_group(mut r: Results, mut details: Vec<CaseFile>, files: Vec
     let pending_only = true
     let shared = shared_modules()
     defer release_modules(move shared)
-    let parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> = if files.len() > 1 { .Some(shared) } else { .None }
+    let parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> = if files.len() > 1 || !options.config.babel.is_empty() { .Some(shared) } else { .None }
     // Every file has its own module graph, VM and budget. Keep callbacks
     // in order within a file and aggregate reports in discovery order.
     let queued: Vec<(str, TestOptions)> = []
@@ -824,7 +848,17 @@ priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, stack: u64, experime
     } else if (tool == "bloodrun" || args.len() == 1) && !args[0].starts_with("-") {
         load_script(args[0])?
     } else { fail Issue { line: 0, message: "Expected a file or -e CODE" } }
-    let vm = Machine { cpu_count, stack_units: stack, experimental }
+    let root = std.sync.Shared.new(move file)
+    let pool = program_pool()
+    let result = root.with({ code => try { run_standalone(args, tool, code, root, pool, cpu_count, stack, experimental, large_script)? } })
+    release_pool(move pool)
+    std.sync.Shared.release(move root)
+    let written = result?
+    written?
+}
+
+priv fn run_standalone(args: Vec<str>, tool: str, file: Program, root: view std.sync.Shared<Program>, pool: view std.sync.Shared<std.sync.Mutex<ProgramPool>>, cpu_count: u64, stack: u64, experimental: bool, large_script: bool) -> Result<u8, std.sys.IoError> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Issue } {
+    let vm = Machine { root: .Some(root), pool: .Some(pool), cpu_count, stack_units: stack, experimental }
     if large_script { vm.large_initialization() }
     if args[0] != "-p" && !(tool == "bloodrun" && args[0] == "-e") { vm.implicit_globals = script_globals(file)? }
     if tool == "bloodrun" {
@@ -843,8 +877,10 @@ priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, stack: u64, experime
     defer vm.close_host()
     vm.run(file)?
     vm.finish_host_jobs(file)?
-    for log in vm.logs { std.sys.Stdio.write_out("$log\n")? }
-    0
+    try {
+        for log in vm.logs { std.sys.Stdio.write_out("$log\n")? }
+        0
+    }
 }
 
 pub fn start(tool: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Threads } {
@@ -869,7 +905,7 @@ priv fn serve(tool: str, args: Vec<str>, stack: u64) -> u8 needs { std.sys.Fs, s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, HostSys, HostFs, std.tasks.PoolTasks, std.sys.Threads.Live } { start("bloodjs") }
+    provide { std.sys.Host, std.Unsafe } { provide { HostSys, HostSql, HostFs, HostSqlFs, std.tasks.PoolTasks, std.sys.Threads.Live } { start("bloodjs") } }
 }
 
 namespace bloodjs.run

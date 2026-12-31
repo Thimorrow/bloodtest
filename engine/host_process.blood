@@ -22,6 +22,8 @@ pub shareable extern service HostSys {
     fn fcntl(fd: i32, command: i32, ...arg: i32) -> i32 = "fcntl"
     fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
     fn close(fd: i32) -> i32 = "close"
+    fn flock(fd: i32, operation: i32) -> i32 fails { std.os.Errno } = "flock"
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
     fn poll(mut slots: [PollSlot], timeout_ms: i32) -> i32 = "poll"
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
     fn bind(fd: i32, name: SocketName, size: u32) -> i32 fails { std.os.Errno } = "bind"
@@ -58,6 +60,10 @@ pub shareable extern service HostSys {
     fn attrs_group(mut attrs: SpawnBlock, group: i32) -> i32 = "posix_spawnattr_setpgroup"
     fn attrs_mask(mut attrs: SpawnBlock, mut signals: SpawnBlock) -> i32 = "posix_spawnattr_setsigmask"
     fn attrs_default(mut attrs: SpawnBlock, mut signals: SpawnBlock) -> i32 = "posix_spawnattr_setsigdefault"
+    // native/napi.c. The answer of a step waits there until bn_take.
+    fn napi_step(message: [u8]) -> i64 = "bn_step"
+    fn napi_take(mut into: [u8]) = "bn_take"
+    fn napi_note(bytes: [u8]) = "bn_note"
 }
 
 // The interpreter only holds std.sys.Fs and std.sys.Clock. This layer carries
@@ -66,6 +72,13 @@ pub shareable extern service HostSys {
 pub layer HostFs: std.sys.Fs needs { std.sys.Fs, std.sys.Process, HostSys } {
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
         if !path.starts_with("\0") { return std.sys.Fs.read_into(path, mut into)? }
+        if path == NAPI_ADDRESS { return HostSys.napi_note(into.view_of()) }
+        if path == NAPI_STEP {
+            let size = HostSys.napi_step(into.view_of()).to_u64()
+            into.resize(size, 0)
+            if size > 0 { HostSys.napi_take(mut into.slice_mut(0, size)) }
+            return
+        }
         let request = path[1..path.len()].clone()
         try { host_call(request.split("\0"), mut into)? } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
@@ -143,6 +156,28 @@ priv fn host_call(args: Vec<str>, mut data: std.bytes.Bytes) needs { std.sys.Fs,
                 data.push_str("$fd")
             },
             "close" => { let _ = HostSys.close(host_fd(args[1])) },
+            // The kernel releases the lock of a process that dies.
+            "lock" => loop {
+                try { let _ = HostSys.flock(host_fd(args[1]), host_fd(args[2]))?; break } catch {
+                    std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } },
+                }
+            },
+            // Open for both directions, so reading never sees an end.
+            "fifo" => {
+                let _ = HostSys.mkfifo(host_name(args[1])?, 0o600)?
+                let fd = HostSys.open(host_name(args[1])?, std.os.O_RDWR | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0u32)?
+                data.push_str("$fd")
+            },
+            // The first open fails if nobody reads. The second one spares the
+            // caller a signal if the reader goes away right now.
+            "wake" => {
+                let probe = HostSys.open(host_name(args[1])?, std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0u32)?
+                defer { let _ = HostSys.close(probe) }
+                let fd = HostSys.open(host_name(args[1])?, std.os.O_RDWR | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0u32)?
+                defer { let _ = HostSys.close(fd) }
+                // A full pipe wakes the reader as well.
+                let _ = HostSys.write(fd, [1u8]) ?? 1
+            },
             // A negative position means the descriptor's own.
             "write" => {
                 let at = host_number(args[2])

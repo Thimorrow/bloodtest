@@ -13,7 +13,7 @@ namespace bloodjs
 
 @derive(Copy, std.Eq)
 priv enum KernelOp {
-    Abort, Return, Copy, Add, Sub, Mul, Div, Rem, Neg, BitNot, Trunc32,
+    Abort, Return, Copy, Add, Sub, Mul, Div, Rem, Neg, BitNot, Trunc32, DivTrunc, RemTrunc,
     BitAnd, BitOr, BitXor, Shl, Shr, UShr,
     Floor, Ceil, Trunc, Abs, Sqrt, Min, Max, Imul, IsFinite, IsInteger, IsSafe, IsNaN,
     Commit, Round, Load, Length, Defined, Jump, JumpTrue, JumpFalse, JumpIf, JumpUnless,
@@ -41,6 +41,9 @@ priv struct KernelGuard {
     node: u64 = 0, text: str = "", reg: u64 = 0,
     // The scope of a function or the record of an array, as of this entry.
     index: u64 = 0,
+    // Cached local slots for the current guard_scope and guard_gc.
+    slot: u64 = std.u64.MAX,
+    source: u64 = std.u64.MAX,
 }
 
 // A variable around a loop that the loop assigns. Writes occupy the registers
@@ -58,6 +61,11 @@ struct Kernel {
     builtins: bool = false,
     runs: u64 = 0,
     misses: u64 = 0,
+    guard_scope: u64 = std.u64.MAX,
+    guard_gc: u64 = std.u64.MAX,
+    guard_reset: u64 = std.u64.MAX,
+    guard_max_scope: u64 = std.u64.MAX,
+    guard_locals: u64 = 0,
 }
 
 // A function's cell in vm.addresses counts its calls, then holds its kernel.
@@ -227,9 +235,13 @@ priv fn assigns_name(nodes: Vec<Node>, id: u64, name: str, mut left: u64) -> boo
     false
 }
 
-// A function of the running program without a bound receiver or with block.
+// A function of the given program without a bound receiver or with block.
+priv fn Machine.kernel_function_in(vm: Machine, f: Value, prog: u64) -> bool {
+    (f.text.is_empty() || f.text.starts_with("name:")) && vm.scopes[f.scope].prog == prog && vm.scopes[f.scope].with_scope == std.u64.MAX
+}
+
 priv fn Machine.kernel_function(vm: Machine, f: Value) -> bool {
-    (f.text.is_empty() || f.text.starts_with("name:")) && vm.scopes[f.scope].prog == vm.dyn_active && vm.scopes[f.scope].with_scope == std.u64.MAX
+    vm.kernel_function_in(f, vm.dyn_active)
 }
 
 priv fn kernel_shape(f: Node) -> bool {
@@ -660,7 +672,18 @@ priv fn KernelBuilder.value(mut b: KernelBuilder, vm: Machine, p: Program, id: u
             let x = b.value(vm, p, n.children[0])?
             let y = b.later(vm, p, n.children[1])?
             if !x.scalar() || !y.scalar() { fail std.NotFound {} }
-            return b.compute(binary_op(n.text)?, x.reg, y.reg)?
+            let op = binary_op(n.text)?
+            if op == KernelOp.Sub && y.fresh && b.code.steps.len() >= 2 && b.label + 1 < b.code.steps.len() {
+                let last = b.code.steps.len() - 1
+                let mul = b.code.steps[last]
+                let div = b.code.steps[last - 1]
+                if mul.op == KernelOp.Mul && mul.out == y.reg && div.op == KernelOp.DivTrunc && div.a == x.reg &&
+                    ((mul.a == div.out && mul.b == div.b) || (mul.b == div.out && mul.a == div.b)) {
+                    b.code.steps.truncate(last - 1)
+                    return b.compute(.RemTrunc, x.reg, div.b)?
+                }
+            }
+            return b.compute(op, x.reg, y.reg)?
         },
         .Ternary => {
             let skip = b.branch(vm, p, n.children[0], false)?
@@ -746,7 +769,14 @@ priv fn KernelBuilder.unary(mut b: KernelBuilder, vm: Machine, p: Program, n: No
         return KernelTerm { kind: .Boolean, reg: out }
     }
     if !x.scalar() { fail std.NotFound {} }
-    if truncate { return b.compute(.Trunc32, x.reg, x.reg)? }
+    if truncate {
+        let last = b.code.steps.len()
+        if x.fresh && last > 0 && b.label < last && b.code.steps[last - 1].out == x.reg && b.code.steps[last - 1].op == KernelOp.Div {
+            b.code.steps[last - 1].op = KernelOp.DivTrunc
+            return KernelTerm { kind: .Number, reg: x.reg, fresh: true }
+        }
+        return b.compute(.Trunc32, x.reg, x.reg)?
+    }
     match n.text {
         "+" => KernelTerm { kind: .Number, reg: x.reg, fresh: x.fresh },
         "-" => b.compute(.Neg, x.reg, x.reg)?,
@@ -806,37 +836,116 @@ priv fn Machine.kernel_plan(vm: Machine, p: Program, target: Value) -> Kernel fa
 }
 
 // Check that every outer binding still means what the code assumed.
-priv fn Machine.kernel_guards(mut vm: Machine, k: u64) -> bool {
-    for i in 0..vm.kernels[k].guards.len() {
-        let g = vm.kernels[k].guards[i]
-        let at = if g.base == 0 { vm.kernel_scope } else { vm.kernels[k].guards[g.base - 1].index }
-        for _ in 0..g.hops { at = vm.scopes[at].parent }
+// When the entry scope and all guard scopes are pinned below vm.captured and
+// neither GC nor Vitest module reset has run since the last check, reuse the
+// resolved local slot indices without re-walking scopes or comparing names.
+priv fn Machine.kernel_guards(mut vm: Machine, k: u64, prog: u64) -> bool {
+    let count = vm.kernels[k].guards.len()
+    if count == 0 { return true }
+    let fast = vm.kernels[k].guard_scope == vm.kernel_scope &&
+        vm.kernels[k].guard_gc == vm.gc.cycles &&
+        vm.kernels[k].guard_reset == vm.vitest_reset_gen &&
+        vm.kernels[k].guard_max_scope < vm.captured &&
+        vm.kernels[k].guard_locals <= vm.locals.len()
+    if fast {
+        for i in 0..count {
+            let src = vm.kernels[k].guards[i].source
+            let kind = vm.kernels[k].guards[i].kind
+            let value = vm.locals[src].slot.value
+            if value.kind != kind || value.realm != vm.realm { return false }
+            match kind {
+                .Number => {
+                    let reg = vm.kernels[k].guards[i].reg
+                    let x = value.number
+                    vm.kernels[k].regs[reg] = x
+                    for w in vm.kernels[k].writes { if w.slot == src { return false } }
+                },
+                .Array => {
+                    let idx = value.index
+                    if vm.heap[idx].sparse_length != 0 || !value.text.is_empty() { return false }
+                    vm.kernels[k].guards[i].index = idx
+                },
+                .Function => {
+                    let node = vm.kernels[k].guards[i].node
+                    let prev_scope = vm.kernels[k].guards[i].index
+                    if value.index != node || !vm.kernel_function_in(value, prog) { return false }
+                    if value.scope != prev_scope {
+                        vm.kernels[k].guard_scope = std.u64.MAX
+                        return vm.kernel_guards(k, prog)
+                    }
+                },
+                _ if value.typed_array() => {
+                    let idx = value.index
+                    vm.kernels[k].guards[i].index = idx
+                },
+                _ => {
+                    let g = vm.kernels[k].guards[i]
+                    if value.text != g.text || vm.global_owner(g.name).is_some() { return false }
+                },
+            }
+        }
+        return true
+    }
+    let max_scope = vm.kernel_scope
+    let max_local = 0u64
+    let cacheable = true
+    for i in 0..count {
+        let base = vm.kernels[k].guards[i].base
+        let guard_hops = vm.kernels[k].guards[i].hops
+        let offset = vm.kernels[k].guards[i].offset
+        let kind = vm.kernels[k].guards[i].kind
+        let at = if base == 0 { vm.kernel_scope } else { vm.kernels[k].guards[base - 1].index }
+        for _ in 0..guard_hops { at = vm.scopes[at].parent }
+        if at > max_scope { max_scope = at }
         let s = vm.scopes[at]
-        let slot = s.first + g.offset
-        if !s.contiguous || s.first == std.u64.MAX || slot > s.head || vm.locals[slot].name != g.name { return false }
+        let slot = s.first + offset
+        if !s.contiguous || s.first == std.u64.MAX || slot > s.head || vm.locals[slot].name != vm.kernels[k].guards[i].name { return false }
+        let src = slot
         let direct = vm.locals[slot].slot.value
-        let value = if direct.kind == Kind.Import { settled(vm.locals, direct) } else { direct.clone() }
-        if value.kind != g.kind || value.realm != vm.realm { return false }
-        match g.kind {
+        let hops = 0u64
+        while vm.locals[src].slot.value.kind == Kind.Import && hops < 64 {
+            let next = vm.locals[src].slot.value.index
+            if next == std.u64.MAX || next >= vm.locals.len() { cacheable = false; break }
+            src = next
+            hops += 1
+        }
+        let value = if direct.kind == Kind.Import && !cacheable { settled(vm.locals, direct) } else { vm.locals[src].slot.value.clone() }
+        if value.kind != kind || value.realm != vm.realm { return false }
+        if src + 1 > max_local { max_local = src + 1 }
+        if slot + 1 > max_local { max_local = slot + 1 }
+        let source_slot = if direct.kind == Kind.Import { direct.index } else { slot }
+        vm.kernels[k].guards[i].slot = slot
+        vm.kernels[k].guards[i].source = src
+        match kind {
             .Number => {
-                let reg = g.reg
+                let reg = vm.kernels[k].guards[i].reg
                 let x = value.number
-                let source = if direct.kind == Kind.Import { direct.index } else { slot }
                 vm.kernels[k].regs[reg] = x
                 // The loop would change a value that this guard has already read.
-                for w in vm.kernels[k].writes { if w.slot == source { return false } }
+                for w in vm.kernels[k].writes { if w.slot == source_slot { return false } }
             },
             .Array => {
                 if vm.heap[value.index].sparse_length != 0 || !value.text.is_empty() { return false }
                 vm.kernels[k].guards[i].index = value.index
             },
             .Function => {
-                if value.index != g.node || !vm.kernel_function(value) { return false }
+                if value.index != vm.kernels[k].guards[i].node || !vm.kernel_function_in(value, prog) { return false }
+                if value.scope > max_scope { max_scope = value.scope }
                 vm.kernels[k].guards[i].index = value.scope
             },
             _ if value.typed_array() => vm.kernels[k].guards[i].index = value.index,
-            _ => if value.text != g.text || vm.global_owner(g.name).is_some() { return false },
+            _ => {
+                let g = vm.kernels[k].guards[i]
+                if value.text != g.text || vm.global_owner(g.name).is_some() { return false }
+            },
         }
+    }
+    if cacheable && max_scope < vm.captured {
+        vm.kernels[k].guard_scope = vm.kernel_scope
+        vm.kernels[k].guard_gc = vm.gc.cycles
+        vm.kernels[k].guard_reset = vm.vitest_reset_gen
+        vm.kernels[k].guard_max_scope = max_scope
+        vm.kernels[k].guard_locals = max_local
     }
     true
 }
@@ -848,7 +957,7 @@ priv fn Kernel.pack(move code: Kernel) -> Kernel {
 }
 
 priv fn Machine.kernel_ready(vm: Machine, builtins: bool) -> bool {
-    vm.realm == 0 && !vm.dynamic.extended && !vm.node_vm.active && vm.node_vm.deadline == 0 && vm.agents.is_none() &&
+    vm.realm == 0 && !vm.dynamic.extended && !vm.node_vm.active && vm.node_vm.deadline == 0 && vm.agents.is_none() && vm.shared.blocks.is_empty() &&
         (!builtins || vm.builtin_spies.is_empty()) && (vm.depth + 32) * 2 + vm.expr_depth < vm.stack_units
 }
 
@@ -941,7 +1050,7 @@ priv fn Machine.loop_run(mut vm: Machine, k: u64, scope: u64) -> bool {
         vm.kernels[k].regs[2 + i] = x
     }
     vm.kernel_scope = scope
-    if !vm.kernel_guards(k) { return false }
+    if !vm.kernel_guards(k, vm.dyn_active) { return false }
     let left = vm.steps * KERNEL_RATE
     if left == 0 { return false }
     let regs = std.mem.take(mut vm.kernels[k].regs)
@@ -976,9 +1085,9 @@ fn Machine.kernel_call(mut vm: Machine, p: Program, target: Value, args: Vec<Val
     }
     let k = (state - KERNEL_CALLS - 1).to_u64()
     if !vm.kernel_ready(vm.kernels[k].builtins) { return .None }
-    if vm.kernel_function(target) && vm.kernel_run(k, target.scope, args) {
+    if vm.kernel_function(target) && vm.kernel_run(k, target.scope, args, vm.dyn_active) {
         vm.kernels[k].runs += 1
-        return .Some(vm.kernel_result(vm.kernels[k].result.clone(), k, line)?)
+        return .Some(vm.kernel_result(k, line)?)
     }
     // A function that keeps falling back only pays for the attempts.
     vm.kernels[k].misses += 1
@@ -986,7 +1095,32 @@ fn Machine.kernel_call(mut vm: Machine, p: Program, target: Value, args: Vec<Val
     .None
 }
 
-priv fn Machine.kernel_run(mut vm: Machine, k: u64, scope: u64, args: Vec<Value>) -> bool {
+// Run an already-compiled kernel from another dynamic program without swapping
+// ProgCache or leasing its syntax tree.
+fn Machine.kernel_call_foreign(mut vm: Machine, prog: u64, target: Value, args: Vec<Value>, line: u64) -> Option<Value> fails { Issue } {
+    let state = if prog == 0 {
+        if vm.dyn_root_caches.is_empty() || vm.dyn_root_caches[0].script || target.index >= vm.dyn_root_caches[0].addresses.len() { return .None }
+        vm.dyn_root_caches[0].addresses[target.index].hops
+    } else {
+        if prog > vm.dyn_caches.len() || vm.dyn_caches[prog - 1].script || target.index >= vm.dyn_caches[prog - 1].addresses.len() { return .None }
+        vm.dyn_caches[prog - 1].addresses[target.index].hops
+    }
+    if state <= KERNEL_CALLS || state == KERNEL_NEVER { return .None }
+    let k = (state - KERNEL_CALLS - 1).to_u64()
+    if !vm.kernel_ready(vm.kernels[k].builtins) { return .None }
+    if vm.kernel_function_in(target, prog) && vm.kernel_run(k, target.scope, args, prog) {
+        vm.kernels[k].runs += 1
+        return .Some(vm.kernel_result(k, line)?)
+    }
+    vm.kernels[k].misses += 1
+    if vm.kernels[k].misses > 16 + vm.kernels[k].runs / 8 {
+        if prog == 0 { vm.dyn_root_caches[0].addresses[target.index].hops = KERNEL_NEVER }
+        else { vm.dyn_caches[prog - 1].addresses[target.index].hops = KERNEL_NEVER }
+    }
+    .None
+}
+
+priv fn Machine.kernel_run(mut vm: Machine, k: u64, scope: u64, args: Vec<Value>, prog: u64) -> bool {
     let count = vm.kernels[k].params
     if args.len() < count { return false }
     for i in 0..count {
@@ -994,7 +1128,7 @@ priv fn Machine.kernel_run(mut vm: Machine, k: u64, scope: u64, args: Vec<Value>
         vm.kernels[k].regs[i + 2] = args[i].number
     }
     vm.kernel_scope = scope
-    if !vm.kernel_guards(k) { return false }
+    if !vm.kernel_guards(k, prog) { return false }
     let left = vm.steps * KERNEL_RATE
     let regs = std.mem.take(mut vm.kernels[k].regs)
     let done = run_kernel(vm, k, mut regs, mut left)
@@ -1004,13 +1138,16 @@ priv fn Machine.kernel_run(mut vm: Machine, k: u64, scope: u64, args: Vec<Value>
     true
 }
 
-priv fn Machine.kernel_result(mut vm: Machine, term: KernelTerm, k: u64, line: u64) -> Value fails { Issue } {
-    if term.kind == KernelKind.Number { return number(vm.kernels[k].regs[term.reg]) }
-    if term.kind == KernelKind.Boolean { return boolean(vm.kernels[k].regs[term.reg] != 0.0) }
-    let data = Record { properties: vm.empty_properties.pop() ?? Vec.with_capacity<Property>(term.fields.len()), ordinary: true }
-    for i in 0..term.fields.len() {
-        let x = vm.kernels[k].regs[term.fields[i].reg]
-        data.append_field(term.names[i], if term.fields[i].kind == KernelKind.Number { number(x) } else { boolean(x != 0.0) })
+priv fn Machine.kernel_result(mut vm: Machine, k: u64, line: u64) -> Value fails { Issue } {
+    let kind = vm.kernels[k].result.kind
+    if kind == KernelKind.Number { return number(vm.kernels[k].regs[vm.kernels[k].result.reg]) }
+    if kind == KernelKind.Boolean { return boolean(vm.kernels[k].regs[vm.kernels[k].result.reg] != 0.0) }
+    let count = vm.kernels[k].result.fields.len()
+    let data = Record { properties: vm.empty_properties.pop() ?? Vec.with_capacity<Property>(count), ordinary: true }
+    for i in 0..count {
+        let fkind = vm.kernels[k].result.fields[i].kind
+        let x = vm.kernels[k].regs[vm.kernels[k].result.fields[i].reg]
+        data.append_field(vm.kernels[k].result.names[i], if fkind == KernelKind.Number { number(x) } else { boolean(x != 0.0) })
     }
     vm.record(Kind.Object, move data, line)?
 }
@@ -1046,6 +1183,16 @@ priv fn run_kernel(vm: Machine, k: u64, mut r: [f64], mut budget: u64) -> bool {
             .Rem => r[out] = js_remainder(r[a], r[b]),
             .Neg => r[out] = -r[a],
             .Trunc32 => r[out] = to_int32(r[a]),
+            .DivTrunc => {
+                left = left.saturating_sub(1)
+                r[out] = to_int32(r[a] / r[b])
+            },
+            .RemTrunc => {
+                left = left.saturating_sub(3)
+                let av = r[a]
+                let bv = r[b]
+                r[out] = av - to_int32(av / bv) * bv
+            },
             .BitNot => r[out] = signed_bits(js_bits(r[a]) ^ 0xffffffff).number,
             .BitAnd => r[out] = signed_bits(js_bits(r[a]) & js_bits(r[b])).number,
             .BitOr => r[out] = signed_bits(js_bits(r[a]) | js_bits(r[b])).number,

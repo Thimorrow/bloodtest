@@ -424,9 +424,10 @@ class NodeTimersNetSuite(unittest.TestCase):
                 objIntact: obj.a,
             }));
         """)
-        denied = self.write("worker_denied.mjs", 'import { Worker } from "node:worker_threads"; try { new Worker("x"); } catch (e) {}')
-        proc = self.cli(ROOT / "bloodjs", denied, status=1)
-        self.assertIn("unsupported in the offline", proc.stderr)
+        self.compare_script("""
+            import { Worker } from "node:worker_threads";
+            try { new Worker("x"); } catch (e) { console.log(JSON.stringify([e.name, e.code])); }
+        """, expected=["TypeError", "ERR_WORKER_PATH"])
 
     def test_dynamic_import_node_modules_and_blocked_modules(self):
         self.compare_script("""

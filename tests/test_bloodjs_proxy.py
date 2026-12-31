@@ -704,7 +704,7 @@ class Proxies(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)
 
-    def test_proxied_cleanup_reports_thenable_at_function_line(self):
+    def test_a_proxied_cleanup_waits_for_its_thenable(self):
         case = self.root / "cleanup.test.js"
         case.write_text("""import {beforeEach, test, expect} from "vitest";
             beforeEach(() => {
@@ -719,7 +719,7 @@ class Proxies(unittest.TestCase):
             report = json.loads(proc.stdout)
             self.assertEqual(report["engine"], "bloodjs")
             self.assertEqual(len(report["errors"]), 1, report)
-            self.assertIn("line 5: Returned thenables are unsupported", report["errors"][0])
+            self.assertIn("cleanup (afterEach): Promise did not settle and no jobs remain", report["errors"][0])
 
     def test_dynamic_thenables_and_unsupported_comparisons_cannot_pass(self):
         case = self.root / "protocol.test.js"
@@ -738,7 +738,7 @@ class Proxies(unittest.TestCase):
                 [report[k] for k in ("engine", "files", "passed", "failed", "skipped")],
                 ["bloodjs", 1, 1, 3, 0], report,
             )
-            self.assertIn("Returned thenables are unsupported", report["errors"][0])
+            self.assertIn("not resolved", report["errors"][0])
             self.assertIn("not resolved", report["errors"][1])
             self.assertIn("not.toEqual {}", report["errors"][2])
 

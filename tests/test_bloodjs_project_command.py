@@ -250,6 +250,96 @@ class JestConfig(ProjectCase):
             """,
         }, [("src/value.test.js", "", "mapped")])
 
+    def test_packages_of_the_project_are_found_by_name(self):
+        body = 'test("%s", () => { expect(require("%s")).toBe(7); });'
+        self.check({
+            "package.json": self.package({"modulePathIgnorePatterns": ["<rootDir>/old/"], "snapshotFormat": {"escapeString": True, "printBasicPrototype": True}}),
+            # Jest ignores "exports" here and takes the index when "main" was never built.
+            "packages/core/package.json": {"name": "core", "main": "dist/core.js", "exports": {".": "./dist/core.js"}},
+            "packages/core/index.ts": "export const value: number = 4;",
+            "packages/core/extra.ts": "export const more = 5;",
+            "node_modules/uses/package.json": {"name": "uses"},
+            "node_modules/uses/index.js": 'exports.value = () => require("core").value;',
+            "f.test.js": 'import { value } from "uses"; test("installed", () => { expect(value()).toBe(4); });',
+            "packages/built/package.json": {"name": "built", "main": "lib/built.js"},
+            "packages/built/lib/built.js": "module.exports = 7;",
+            "old/package.json": {"name": "old"}, "old/index.js": "module.exports = 7;",
+            "one/package.json": {"name": "twice"}, "one/index.js": "module.exports = 7;",
+            "two/package.json": {"name": "twice"}, "two/index.js": "module.exports = 7;",
+            "a.test.js": 'import { value } from "core"; import { more } from "core/extra"; test("source", () => { expect([value, more]).toEqual([4, 5]); });',
+            "b.test.js": body % ("main", "built"),
+            "c.test.js": body % ("ignored", "old"),
+            "d.test.js": body % ("ambiguous", "twice"),
+            "deep/side.js": "module.exports = 7;",
+            # The boundary of a relative request is the package, not the folder of the test.
+            "deep/er/e.test.js": 'test("above", () => { expect(require.resolve("../side", {paths: [__dirname]})).toMatch(/side.js$/); });',
+        }, [("a.test.js", "", "source"), ("b.test.js", "", "main"), ("c.test.js", "", "ignored"), ("d.test.js", "", "ambiguous"), ("deep/er/e.test.js", "", "above"), ("f.test.js", "", "installed")], 1, ["Cannot find module 'old'", "Cannot find module 'twice'"])
+
+    def test_an_import_takes_the_require_build_of_a_package(self):
+        for command, build in (("jest", "require"), ("node --experimental-vm-modules node_modules/jest/bin/jest.js", "import"),
+                               ("NODE_OPTIONS=--experimental-vm-modules jest", "import")):
+            with self.subTest(command=command):
+                self.check({
+                    "package.json": self.package(command=command),
+                    "node_modules/dual/package.json": {"name": "dual", "exports": {"import": "./a.mjs", "require": "./b.js"}},
+                    "node_modules/dual/a.mjs": 'export const build = "import";',
+                    "node_modules/dual/b.js": 'exports.build = "require";',
+                    "a.test.js": 'import { build } from "dual"; test("build", () => { expect(build).toBe("%s"); });' % build,
+                }, [("a.test.js", "", "build")])
+
+    def test_a_resolved_value_did_not_throw(self):
+        self.check({
+            "package.json": self.package(),
+            "a.test.js": """
+                test("value", async () => {
+                    await expect(Promise.resolve()).resolves.not.toThrow();
+                    await expect(Promise.resolve(new Error("x"))).resolves.toThrow("x");
+                    await expect(Promise.resolve(() => { throw new Error("y"); })).resolves.toThrow("y");
+                });
+                test("missing", async () => { await expect(Promise.resolve(1)).resolves.toThrow(); });""",
+        }, [("a.test.js", "", "missing"), ("a.test.js", "", "value")], 1, ["toThrow"])
+
+    def test_the_configured_snapshot_format(self):
+        test = "test('list', () => { expect([{ a: '\"' }]).toMatchInlineSnapshot(`\n%s\n`); });"
+        old, new = 'Array [\n  Object {\n    "a": "\\\\"",\n  },\n]', '[\n  {\n    "a": """,\n  },\n]'
+        for config, text, code in (({"snapshotFormat": {"escapeString": True, "printBasicPrototype": True}}, old, 0), ({}, old, 1), ({}, new, 0)):
+            with self.subTest(config=config, text=text):
+                self.check({"package.json": self.package(config), "a.test.js": test % text}, [("a.test.js", "", "list")], code, ["Inline snapshot mismatch"] if code else [])
+
+    def test_a_project_with_its_own_babel_plugins_compiles_with_babel(self):
+        # A stand-in for @babel/core that shows which files, options and plugins reach it.
+        core = """
+            const path = require("path");
+            exports.loadPartialConfigSync = options => {
+                const { plugins, presets } = require(path.join(options.root, "babel.config.js"));
+                const item = name => ({ value: name.startsWith(".") ? require(path.join(options.root, name)) : null,
+                    file: { resolved: name.startsWith(".") ? path.join(options.root, name) : options.root + "/node_modules/" + name + "/index.js" } });
+                return { options: { ...options, plugins: plugins.map(item), presets: presets.map(item) } };
+            };
+            exports.transformSync = (code, options) => {
+                if (options.presets.length || options.plugins.length !== 1) throw new Error("official plugins must not run");
+                return { code: options.plugins[0].value(code, options) };
+            };
+        """
+        files = {
+            "package.json": self.package({"transformIgnorePatterns": ["/plain/"]}),
+            "babel.config.js": "module.exports = { presets: ['@babel/preset-env'], plugins: ['@babel/plugin-transform-classes', './plugin.js'] };",
+            "plugin.js": "require('tsx/cjs'); module.exports = require('./impl.ts').default;",
+            "impl.ts": "const wrap = (text: string) => { const { basename } = require('path'); return basename(text); };"
+                       "export default (code: string, options: { filename: string }) => code.replace('NAME', wrap(options.filename));",
+            "node_modules/tsx/package.json": {"name": "tsx", "exports": {"./cjs": "./dist/cjs/index.cjs"}},
+            "node_modules/tsx/dist/cjs/index.cjs": "throw new Error('the hook must not run');",
+            "node_modules/@babel/core/package.json": {"name": "@babel/core", "main": "index.js"},
+            "node_modules/@babel/core/index.js": core,
+            "src/typed.ts": "export const typed: string = 'NAME';",
+            "plain/kept.js": "export const kept = 'NAME';",
+            "a.test.ts": "import { typed } from './src/typed'; import { kept } from './plain/kept';"
+                         "test('NAME', () => { expect([typed, kept]).toEqual(['typed.ts', 'NAME']); });",
+            "b.test.ts": "import { typed } from './src/typed'; test('NAME', () => { expect(typed).toBe('typed.ts'); });",
+        }
+        self.check(files, [("a.test.ts", "", "a.test.ts"), ("b.test.ts", "", "b.test.ts")])
+        self.check({**files, "impl.ts": "export default () => { throw new Error('broken plugin'); };"}, [], 1, ["broken plugin"] * 2)
+
     def test_projects_and_environment_comments(self):
         self.check({
             "package.json": self.package({"projects": ["<rootDir>/packages/*"]}),

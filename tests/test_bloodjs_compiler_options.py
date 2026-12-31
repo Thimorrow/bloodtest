@@ -48,6 +48,8 @@ class CompilerOptions(ProjectCase):
             ("swc", KEPT, {"package.json": swc}),
             ("vitest inherited", DROPPED, {"package.json": vitest, "tsconfig.json": {"extends": "./base"}, "base.json": old}),
             ("vitest esnext", KEPT, {"package.json": vitest, "tsconfig.json": {"compilerOptions": {"target": "esnext"}}}),
+            ("vitest literal config", DROPPED, {"package.json": vitest, "vitest.config.ts": "export default { test: { globals: true } };",
+                                                "tsconfig.json": {"compilerOptions": {"target": "es2021"}}}),
             ("vitest without", KEPT, {"package.json": vitest}),
         ):
             with self.subTest(name):

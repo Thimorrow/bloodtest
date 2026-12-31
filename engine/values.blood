@@ -144,7 +144,7 @@ fn Record.append_field(mut r: Record, name: str, move value: Value) {
         for j in 0..r.properties.len() { r.fields.insert(r.properties[j].name.clone(), j) }
     } else if i > 11 { r.fields.insert(name.clone(), i) }
 }
-struct Slot { value: Value, writable: bool = false, mapped: bool = false, function_name: bool = false, deletable: bool = false }
+struct Slot { value: Value, writable: bool = false, mapped: bool = false, function_name: bool = false, deletable: bool = false, args_len: bool = false }
 struct Local { name: str, slot: Slot, previous: u64 }
 struct Scope {
     tail_returns: bool = false,
@@ -255,6 +255,7 @@ struct Machine {
     // working directory never changes.
     cwd: str = "",
     children: Children = Children {},
+    sql: SqlState = SqlState {},
     commonjs: Map<u64, Value> = Map.new(),
     require_state: RequireState = RequireState {},
     required_namespaces: Map<u64, Value> = Map.new(),
@@ -270,6 +271,11 @@ struct Machine {
     error_stacks: StackTraces = StackTraces {},
     // One entry for each running module body, function or initializer.
     // Frames below the base belong to a turn the event loop interrupted.
+    // The column of the newest call and the line it belongs to.
+    call_column: u64 = 0,
+    call_line: u64 = 0,
+    // Jest names the frames of modules and tests after its context object.
+    jest_frames: bool = false,
     frames: Vec<CallFrame> = [],
     frame_base: u64 = 0,
     suspended_frames: Map<u64, CallFrame> = Map.new(),
@@ -339,6 +345,11 @@ struct Machine {
     dyn_active: u64 = 0,
     dyn_programs: Vec<Program> = [],
     dyn_caches: Vec<ProgCache> = [],
+    // The program this VM started with. Code of another program borrows it from
+    // here instead of copying it. dyn_root holds a copy when nobody shares it.
+    root: Option<view std.sync.Shared<Program>> = .None,
+    // The programs loaded later, borrowed in the same way.
+    pool: Option<view std.sync.Shared<std.sync.Mutex<ProgramPool>>> = .None,
     dyn_root: Vec<Program> = [],
     dyn_root_caches: Vec<ProgCache> = [],
     dyn_modules: Map<str, (u64, u64)> = Map.new(),
@@ -387,6 +398,7 @@ struct Machine {
     agents: Option<AgentHost> = .None,
     sockets: NetSockets = NetSockets {},
     agent_blocks: Map<u64, u64> = Map.new(),
+    shared: SharedState = SharedState {},
     agent_cursor: u64 = 0,
     agent_turns: u64 = 0,
     large: bool = false,
@@ -432,6 +444,9 @@ struct Machine {
     host_locale: str = "",
     decoders: Vec<ByteDecoder> = [],
     map_cursors: Vec<u64> = [],
+    // Compiled patterns by flags and source, and their size together.
+    regex_codes: Map<str, RegexCode> = Map.new<str, RegexCode>(),
+    regex_steps: u64 = 0,
     // Times of the dates a setter has changed, by identity, and whether a
     // stored copy may predate the last change.
     date_fields: Map<u64, u64> = Map.new(),
@@ -648,18 +663,18 @@ fn Record.comparison_item(r: Record, heap: Vec<Record>, i: u64) -> Value fails {
     rules.properties[at].value.clone()
 }
 
-fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>, node: Option<NodeComparison> = .None) -> bool fails { Issue } {
+fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>, node: Option<NodeComparison> = .None) -> bool fails { Issue } {
     let strict = mode != Equality.Loose && mode != Equality.JestBun
     if budget == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
     budget -= 1
     if a.kind == Kind.Import || b.kind == Kind.Import {
-        return deep_equal(heap, locals, settled(locals, a), settled(locals, b), mode, mut budget, mut stack, node)?
+        return deep_equal(heap, locals, date_times, settled(locals, a), settled(locals, b), mode, mut budget, mut stack, node)?
     }
     if mode != Equality.Node && b.kind == Kind.Object && b.text.starts_with("jest.") {
-        return jest_asymmetric(heap, locals, a, b, mut budget, mut stack)?
+        return jest_asymmetric(heap, locals, date_times, a, b, mut budget, mut stack, node)?
     }
     if mode != Equality.Node && a.kind == Kind.Object && a.text.starts_with("jest.") {
-        return jest_asymmetric(heap, locals, b, a, mut budget, mut stack)?
+        return jest_asymmetric(heap, locals, date_times, b, a, mut budget, mut stack, node)?
     }
     if mode != Equality.Node && b.kind == Kind.Object && b.text.starts_with("bun.any") { return bun_asymmetric(a, b) }
     if a.kind == Kind.Proxy || b.kind == Kind.Proxy {
@@ -676,13 +691,14 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         if a.same(b, true) { return true }
         fail Issue { line: 0, message: "Unsupported comparison of mock state. Compare its calls or results" }
     }
-    if node is .Some(options) {
+    if node is .Some(options) && options.mode != NodeMode.Matcher {
         if options.special(heap, a, b, mut budget)? is .Some(equal) { return equal }
     } else {
         if a.kind != b.kind || (a.kind == Kind.Builtin && a.realm != b.realm) { return false }
         if strict && a.kind == Kind.Object && (a.instance() || b.instance()) && (a.scope != b.scope || a.instance() != b.instance()) { return false }
         if strict && mode != Equality.Ava && a.has_null_parent(heap) != b.has_null_parent(heap) { return false }
     }
+    if (a.kind == Kind.Buffer || a.byte_view()) && node is .Some(options) { return options.same_elements(a, b, mut budget)? }
     if a.kind == Kind.Object && b.kind == Kind.Object {
         let x = boxed_primitive(heap, a)
         let y = boxed_primitive(heap, b)
@@ -701,8 +717,10 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         return a.text == b.text && (mode != Equality.Ava || a.error_type == b.error_type)
     }
     if a.kind == Kind.Date {
-        if mode is .JestBun | .JestBunStrict { return a.index == b.index || a.number == b.number }
-        return a.number == b.number || (a.number.is_nan() && b.number.is_nan())
+        let an = if date_times.len() == 0 { a.number } else { date_times.lookup(a.index) ?? a.number }
+        let bn = if date_times.len() == 0 { b.number } else { date_times.lookup(b.index) ?? b.number }
+        if mode is .JestBun | .JestBunStrict { return a.index == b.index || an == bn }
+        return an == bn || (an.is_nan() && bn.is_nan())
     }
     if a.kind == Kind.Url { return heap[a.index].href() == heap[b.index].href() }
     if a.kind is .Params | .Headers {
@@ -736,7 +754,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
             let left = x.comparison_item(heap, i)?
             let right = y.comparison_item(heap, i)?
             if strict && left.hole() != right.hole() { return false }
-            if !deep_equal(heap, locals, left, right, mode, mut budget, mut stack, node)? { return false }
+            if !deep_equal(heap, locals, date_times, left, right, mode, mut budget, mut stack, node)? { return false }
         }
         common = 0
     } else if common != y.items.len() {
@@ -757,8 +775,8 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         if mode == Equality.Ava {
             // AVA compares Map entries and Set values in iteration order.
             for i in 0..x.items.len() {
-                if a.kind == Kind.Map && !deep_equal(heap, locals, x.keys[i], y.keys[i], mode, mut budget, mut stack, node)? { return false }
-                if !deep_equal(heap, locals, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
+                if a.kind == Kind.Map && !deep_equal(heap, locals, date_times, x.keys[i], y.keys[i], mode, mut budget, mut stack, node)? { return false }
+                if !deep_equal(heap, locals, date_times, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
             }
             return true
         }
@@ -780,7 +798,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
                     if budget == 0 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
                     budget -= 1
                     if used[i] || !same_zero(key, if a.kind == Kind.Set { y.items[i] } else { y.keys[i] }) { continue }
-                    if a.kind == Kind.Map && !deep_equal(heap, locals, x.items[j], y.items[i], mode, mut budget, mut stack, node)? { continue }
+                    if a.kind == Kind.Map && !deep_equal(heap, locals, date_times, x.items[j], y.items[i], mode, mut budget, mut stack, node)? { continue }
                     paired[j] = true
                     used[i] = true
                     while start < common && used[start] { start += 1 }
@@ -794,8 +812,8 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
                 if budget == 0 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
                 budget -= 1
                 if used[i] { continue }
-                if a.kind == Kind.Map && !deep_equal(heap, locals, x.keys[j], y.keys[i], mode, mut budget, mut stack, node)? { continue }
-                if deep_equal(heap, locals, x.items[j], y.items[i], mode, mut budget, mut stack, node)? {
+                if a.kind == Kind.Map && !deep_equal(heap, locals, date_times, x.keys[j], y.keys[i], mode, mut budget, mut stack, node)? { continue }
+                if deep_equal(heap, locals, date_times, x.items[j], y.items[i], mode, mut budget, mut stack, node)? {
                     used[i] = true
                     while start < used.len() && used[start] { start += 1 }
                     break true
@@ -812,7 +830,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
             if x.properties[i].name != y.properties[i].name { return false }
             let left = settled(locals, x.properties[i].value)
             let right = settled(locals, y.properties[i].value)
-            if !deep_equal(heap, locals, left, right, mode, mut budget, mut stack, node)? { return false }
+            if !deep_equal(heap, locals, date_times, left, right, mode, mut budget, mut stack, node)? { return false }
         }
         return true
     }
@@ -823,7 +841,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         if dense && y.items[i].hole() { dense = false }
         if dense && y.items[i].kind == Kind.Null { continue }
         if strict && x.items[i].hole() != y.items[i].hole() { return false }
-        if !deep_equal(heap, locals, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
+        if !deep_equal(heap, locals, date_times, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
     }
     // Only enumerable own keys participate in structural equality. A
     // hidden property on the other side is equivalent to an absent one.
@@ -832,7 +850,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         if prop.accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
         if y.property(prop.name) is .Some(i) && y.properties[i].enumerable {
             if y.properties[i].accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
-            if !deep_equal(heap, locals, prop.value, y.properties[i].value, mode, mut budget, mut stack, node)? { return false }
+            if !deep_equal(heap, locals, date_times, prop.value, y.properties[i].value, mode, mut budget, mut stack, node)? { return false }
         } else if strict || prop.value.kind != Kind.Undefined { return false }
     }
     for prop in y.properties {

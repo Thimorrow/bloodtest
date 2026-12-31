@@ -360,15 +360,15 @@ class DynamicCode(unittest.TestCase):
             'const keep = []; for (;;) keep.push(new Function("a", "return a + 1"))': "allocation limit exceeded",
             'const keep = []; for (;;) keep.push(eval("() => 1"))': "allocation limit exceeded",
             'eval("x;".repeat(9000000))': "allocation limit exceeded",
-            'const f = new Function("g", "return g()"); const g = () => f(g); g()': "allocation limit exceeded",
-            'function f() { eval("{".repeat(90) + "f()" + "}".repeat(90)) } f()': "allocation limit exceeded",
             'eval("(".repeat(500) + "1" + ")".repeat(500))': "nesting limit reached",
             'eval("1+".repeat(200000) + "1")': "Program too complex",
             """eval("import('./x.js')")""": "Unsupported import() in dynamic code",
-            """new Function("return import('./x.js')")""": "Unsupported import() in dynamic code",
+            """new Function("return import('./x.js')")()""": "Unsupported import() in dynamic code",
         })
         # Recursion is the one limit a script may catch, as in Node.
-        for body in ('function f() { return eval("f()") } f()', 'const f = new Function("g", "return g(g)"); f(f)'):
+        for body in ('function f() { return eval("f()") } f()', 'const f = new Function("g", "return g(g)"); f(f)',
+                     'const f = new Function("g", "return g()"); const g = () => f(g); g()',
+                     'function f() { eval("{".repeat(90) + "f()" + "}".repeat(90)) } f()'):
             with self.subTest(body):
                 result = run_script(BLOODJS, f"try {{ {body} }} catch (e) {{ console.log(e instanceof RangeError, e.message); }}")
                 self.assertEqual((result.returncode, result.stdout), (0, "true Maximum call stack size exceeded\n"), result.stderr[-600:])

@@ -1,0 +1,132 @@
+namespace bloodjs
+
+// Single-file components of a Vitest project. The configuration loads once
+// more in a VM of its own, this time with the project's own
+// @vitejs/plugin-vue, which compiles with the project's own compiler. So its
+// options need no counterpart here. Starting this VM costs more than compiling
+// a component. It therefore also compiles other components of the project, up
+// to a fixed amount of text.
+struct Component { info: Option<std.sys.Stat>, code: str, typed: bool, error: str }
+
+struct Components { done: Map<str, Component> = Map.new() }
+
+@derive(std.Json)
+priv struct ComponentUnit { id: str, code: str = "", lang: str = "", error: str = "" }
+
+@derive(std.Json)
+priv struct ComponentBatch { units: Vec<ComponentUnit> = [], error: str = "" }
+
+// The part of Vite that calls the plugin, with the settings of a Vitest server.
+priv const COMPONENTS_JS: str = r#"
+const hook = value => typeof value === "function" ? value : value?.handler ?? (() => {});
+const compileComponents = async () => {
+  await run();
+  const { config, root } = configs[INPUT.component - 1], { ssr, wanted } = REQUEST;
+  const plugin = (await Promise.all([config.plugins].flat(Infinity))).flat(Infinity).find(entry => entry?.name === "vite:vue");
+  if (!plugin) throw new Error("The configuration no longer contains the plugin");
+  const context = {
+    error(error) { throw typeof error === "string" ? new Error(error) : error; },
+    warn(warning) { console.warn(warning?.message ?? warning); },
+    addWatchFile() {},
+    resolve(id, importer) {
+      if (!/^\.{0,2}\//.test(id)) throw new Error("Unsupported src " + id);
+      return { id: nodePath.resolve(nodePath.dirname(importer), id) };
+    },
+  };
+  const { define } = await hook(plugin.config).call(context, config, { command: "serve", mode: "test" }) ?? {};
+  const resolved = { ...config, root, command: "serve", mode: "test", isProduction: false, define: { ...config.define, ...define },
+    build: config.build ?? {}, server: { ...config.server, hmr: false }, logger: { warn() {} } };
+  await hook(plugin.configResolved).call(context, resolved);
+  await hook(plugin.configureServer).call(context, { config: resolved, watcher: { on() {} } });
+  await hook(plugin.options).call(context, {});
+  await hook(plugin.buildStart).call(context, {});
+  const units = [], seen = new Set();
+  let budget = 512 * 1024;
+  const compile = async id => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const file = id.replace(/\?.*$/, "");
+    try {
+      const loaded = await hook(plugin.load).call(context, id, { ssr });
+      const source = loaded?.code ?? loaded ?? fs.readFileSync(file, "utf8");
+      budget -= source.length;
+      const result = await hook(plugin.transform).call(context, source, id, { ssr }) ?? source;
+      const code = result.code ?? result;
+      units.push({ id, code, lang: result.meta?.vite?.lang ?? "" });
+      // A block with its own language or file is a module of its own.
+      for (const [, text] of code.matchAll(/ from ("(?:\\.|[^"\\])+\?vue&(?:\\.|[^"\\])+")/g)) {
+        const [path, query] = JSON.parse(text).split(/(?=\?vue&)/);
+        if (!/^\?vue&type=style&/.test(query)) await compile(nodePath.resolve(nodePath.dirname(file), path) + query);
+      }
+    } catch (error) { units.push({ id, error: String(error?.message ?? error) }); }
+  };
+  await compile(wanted);
+  await compile("\0plugin-vue:export-helper");
+  const visit = async dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (budget <= 0) return;
+      const path = nodePath.join(dir, entry.name);
+      if (entry.isDirectory()) { if (entry.name !== "node_modules" && !entry.name.startsWith(".")) await visit(path); }
+      else if (entry.isFile() && entry.name.endsWith(".vue")) await compile(path);
+    }
+  };
+  await visit(root);
+  return { units };
+};
+compileComponents().catch(error => ({ error: String(error?.message ?? error) })).then(result => console.log(JSON.stringify(result)));
+"#
+
+// A component, or a block of one that its compiled module imports.
+fn component_source(path: str) -> bool { path.ends_with(".vue") || path.contains("?vue&") || path.starts_with("<\0plugin-vue:") }
+
+// The modules that the plugin itself names. A block of another file keeps its query.
+fn Loader.component_import(mut loader: Loader, parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if loader.config.components.is_empty() { return .None }
+    if spec.starts_with("\0plugin-vue:") { return .Some("<$spec>.mjs") }
+    let at = spec.find("?vue&") ?? return .None
+    let file = spec[0..at].clone()
+    .Some("${if file.starts_with("/") { file } else { loader.resolve_import(parent, file)? }}${spec[at..spec.len()]}")
+}
+
+fn Loader.load_component(mut loader: Loader, path: str) -> u64 needs { std.sys.Fs } fails { Issue } {
+    // Vitest empties the styles of components like other style sheets.
+    if loader.blank_style(path) { return loader.add(path, "export default '';", false)? }
+    if path.contains("?vue&type=style") { fail Issue { line: 0, message: "Unsupported style in $path" } }
+    let config = loader.config.clone()
+    let ssr = !loader.program.dom
+    // The compiler recurses deeply. shortcut: it takes an eighth of the deep
+    // stack without knowing how much the caller already uses.
+    let stack = stack_units(if loader.deep { DEEP_STACK_BYTES / 8 } else { POOL_STACK_BYTES })
+    let found = if loader.parsed is .Some(shared) {
+        shared.with_mutex { mut parsed => parsed.components.compile(config, path, ssr, stack)? }
+    } else { loader.components.compile(config, path, ssr, stack)? }
+    if !found.error.is_empty() { fail Issue { line: 0, message: "${component_file(path)}: ${found.error}" } }
+    loader.add(path, found.code, found.typed)?
+}
+
+fn component_file(path: str) -> str { path[0..path.find("?vue&") ?? path.len()].clone() }
+
+priv fn component_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.starts_with("<") { return .None }
+    .Some(std.sys.Fs.stat(component_file(path)) ?? return .None)
+}
+
+priv fn Components.compile(mut components: Components, config: ViteConfig, path: str, ssr: bool, stack: u64) -> Component needs { std.sys.Fs } fails { Issue } {
+    let scope = "$ssr\0${config.components}\0"
+    if components.done.get_cloned("$scope$path") is .Some(known) && known.info == component_stat(path) { return known }
+    let input = std.json.decode<PlanInput>(config.components) ?? fail Issue { line: 0, message: "Invalid configuration" }
+    let id = if path.starts_with("<") { path[1..path.len() - 5].clone() } else { path.clone() }
+    // Loading a graph has no clock, and compiling needs none.
+    let batch = provide { std.sys.Clock.Fixed } {
+        let (_, vm) = config_machine(input, config.process_env, "const REQUEST = {ssr:$ssr,wanted:${std.json.encode(id)}};$COMPONENTS_JS", stack)?
+        if vm.logs.is_empty() { fail Issue { line: 0, message: "@vitejs/plugin-vue never finished" } }
+        std.json.decode<ComponentBatch>(vm.logs[vm.logs.len() - 1]) ?? fail Issue { line: 0, message: "Invalid result of @vitejs/plugin-vue" }
+    }
+    if !batch.error.is_empty() { fail Issue { line: 0, message: "@vitejs/plugin-vue: ${batch.error}" } }
+    for unit in batch.units {
+        let file = if unit.id.starts_with("\0") { "<${unit.id}>.mjs" } else { unit.id.clone() }
+        let lang = if unit.id.contains("?") { unit.id[(unit.id.rfind(".") ?? 0) + 1..unit.id.len()].clone() } else { unit.lang.clone() }
+        components.done.insert("$scope$file", Component { info: component_stat(file), code: unit.code.clone(), typed: lang is "ts" | "tsx", error: unit.error.clone() })
+    }
+    components.done.get_cloned("$scope$path") ?? fail Issue { line: 0, message: "@vitejs/plugin-vue did not compile $path" }
+}

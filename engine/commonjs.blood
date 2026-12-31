@@ -150,7 +150,9 @@ priv fn require_path(parent: str, spec: str, config: ViteConfig) -> Option<str> 
     if !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec) {
         let lookup = if spec.ends_with("/") && !spec.ends_with("//") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
         let target = resolve_package(parent, lookup, config, true)?
-        if target.ends_with(".js") || target.ends_with(".cjs") || target.ends_with(".json") { return .Some(target) }
+        // Jest also finds the packages of the project here, and compiles them.
+        let compiled = !config.haste.is_empty() && !target.contains("/node_modules/") && ts_extension(target)
+        if compiled || target.ends_with(".js") || target.ends_with(".cjs") || target.ends_with(".json") { return .Some(target) }
         return .None
     }
     let dir = std.path.parent(parent) ?? return .None
@@ -229,7 +231,7 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
     // A Vitest mock only replaces what project files import. An installed
     // package still requires the original.
     if loader.done.lookup(path) is .Some(index) && !(origin is .Package && !loader.jest && loader.program.modules[index].mocked) { return .None }
-    let source = loader.read_source(path)?
+    let source = loader.babel_source(path)? ?? loader.read_source(path)?
     let typed = (origin is .Mock && ts_extension(path)) || flow_source(path, source)
     loader.bytes += source.len()
     // Cache a bad source once, but only report it if its require is reached.
@@ -240,7 +242,8 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
         let jsx_config = loader.config.jsx.clone()
         let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
             else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
-        let parser = Parser { tokens, typed, flow: typed && !ts_extension(path), jsx, jsx_config, jsx_script: jsx, large: loader.large, deep: loader.deep, drop_type_fields: loader.config.drop_type_fields }
+        let decorators = loader.decorator_mode(path, tokens)?
+        let parser = Parser { tokens, typed, flow: typed && !ts_extension(path), jsx, jsx_config, jsx_script: jsx, large: loader.large, deep: loader.deep, drop_type_fields: loader.config.drop_type_fields, decorators }
         empty_export = parser.empty_export()
         if empty_export && !(origin is .Mock) { return .None }
         parser.program(source)?
@@ -353,7 +356,7 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
             if root.is_empty() || bare {
                 let mapped: Option<str> = if loader.config.jest { loader.mapped_import(path, spec)? } else { .None }
                 if mapped.is_none() { mapped = loader.package_mock(path, spec)? }
-                if mapped is .Some(target) { mocked = true; Option.Some(target.clone()) } else { require_path(path, spec, ViteConfig { jest_conditions: loader.config.jest_conditions.clone() })? }
+                if mapped is .Some(target) { mocked = true; Option.Some(target.clone()) } else { require_path(path, spec, ViteConfig { jest_conditions: loader.config.jest_conditions.clone(), haste: loader.config.haste.clone() })? }
             } else { require_relative(dir, spec, root) }
         } catch {
             Issue { missing_package: true, .. } => {
@@ -504,7 +507,11 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64, actua
     }
     let spec = p.nodes[call.children[1]].text
     if vm.require_host(spec, line)? is .Some(module) { return module }
-    fail vm.unlinked_require(p, p.nodes[owner].text, spec, line)?
+    if ts_extension(spec) && spec.starts_with(".") {
+        let from = p.nodes[owner].text
+        return vm.request_file(p, std.path.parent(from) ?? "/", spec, false, from, vm.requiring_module(p, vm.dyn_active, owner, line)?, line)?
+    }
+    vm.unlinked_require(p, p.nodes[owner].text, spec, line)?
 }
 
 // Use the same allowlisted adapters and VM-local state as ESM.
@@ -589,12 +596,8 @@ priv fn Machine.resolve_from(mut vm: Machine, p: Program, parent: str, spec: str
     if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") {
         let entry_path = if p.modules.is_empty() { parent.clone() } else { p.modules[p.modules.len() - 1].path.clone() }
         let entry_dir = std.path.parent(entry_path) ?? ""
-        let bound = if !entry_dir.is_empty() && resolve_inside_bound(entry_dir, dir) {
-            entry_dir
-        } else {
-            let scope = package_scope(dir, parent) ?? .None
-            if scope is .Some(pkg) { pkg.dir.clone() } else { dir.clone() }
-        }
+        let bound = if (package_scope(dir, parent) ?? .None) is .Some(scope) { scope.dir.clone() } else { dir.clone() }
+        if !entry_dir.is_empty() && resolve_inside_bound(entry_dir, bound) { bound = entry_dir }
         let found: Option<str> = if spec.starts_with("/") {
             if spec.contains("?") || spec.contains("#") || spec.contains("\\") { .None }
             else {
@@ -781,10 +784,10 @@ priv fn Loader.load_commonjs_entry(mut loader: Loader, resolved: str, options: L
 
 // In a classic script await is an ordinary identifier. Read an entry as an
 // async module only if it needs that, and otherwise report the first error.
-fn load_script(path: str, large: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
-    let classic = try { load_entry(path, LoadOptions { large })? }
+fn load_script(path: str, large: bool = false, bun: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
+    let classic = try { load_entry(path, LoadOptions { large, bun })? }
     if !path.ends_with(".cjs") && needs_await(classic) {
-        let waiting = try { load_file(path, LoadOptions { test_entry: true, standalone_await: true, large })? }
+        let waiting = try { load_file(path, LoadOptions { test_entry: true, standalone_await: true, large, bun })? }
         if waiting is .Ok(program) && program.refused_await().is_some() { return program.clone() }
     }
     classic?
@@ -798,6 +801,8 @@ fn eval_script(source: str, typed: bool) -> Program needs { std.sys.Fs } fails {
     }
     classic?
 }
+
+fn eval_module(source: str) -> Program needs { std.sys.Fs } fails { Issue } { eval_program(source, false, true)? }
 
 priv fn needs_await(loaded: Result<Program, Issue>) -> bool {
     let .Ok(program) = loaded else { return true }

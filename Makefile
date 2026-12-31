@@ -14,7 +14,7 @@ ARCHIVE = bloodtest-macos-arm64
 SHA256 = shasum -a 256
 endif
 .PHONY: all test check install tools
-ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood)
+ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood) engine/native/napi.c
 TOOLS = bloodjs bloodrun bloodpack
 all: bloodtest bloodtest-sharp.so $(TOOLS)
 tools: $(TOOLS)

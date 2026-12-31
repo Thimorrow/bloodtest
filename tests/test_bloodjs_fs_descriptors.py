@@ -240,6 +240,31 @@ class Descriptors(unittest.TestCase):
         # Buffer.alloc charges a step per byte in addition to the file read.
         self.suite(source.replace("new Uint8Array", "Buffer.alloc"), flags=("--large",))
 
+    def test_larger_file_is_read_in_place(self):
+        self.input.write_bytes(b"a" + bytes(3000000) + b"z")
+        self.suite("""
+            for (const name of ["input", "alias"]) test("head and tail of " + name, () => {
+                const f = openSync(name, "r");
+                assert.equal(fstatSync(f).size, 3000002);
+                const b = Buffer.alloc(4);
+                assert.equal(readSync(f, b, 0, 4, 0), 4);
+                assert.deepEqual([...b], [97, 0, 0, 0]);
+                assert.equal(readSync(f, b, 0, 4, 3000000), 2);
+                assert.deepEqual([...b], [0, 122, 0, 0]);
+                assert.equal(readSync(f, b), 4);
+                assert.equal(b[0], 97);
+                assert.equal(failure(() => fs.writeSync(f, "x")).code, "EBADF");
+                closeSync(f);
+                assert.equal(failure(() => readSync(f, b)).code, "EBADF");
+            });
+            test("stream through a link", async () => {
+                let size = 0;
+                await new Promise((done, fail) => fs.createReadStream("alias")
+                    .on("data", (chunk) => { size += chunk.length; }).on("error", fail).on("end", done));
+                assert.equal(size, 3000002);
+            });
+        """, passed=3)
+
     def test_limit_and_unsupported_modes_are_fatal(self):
         with open(self.root / "large", "wb") as file:
             file.truncate((1 << 28) + 1)

@@ -56,10 +56,12 @@ fn Machine.install_class_prototype(mut vm: Machine, class: Value, proto: Value, 
 
 fn Machine.make_class(mut vm: Machine, p: Program, n: Node, scope: u64, inferred: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let names = vm.class_scope(n, scope)?
-    let decorators = vm.decorators(p, n, names)?
+    let legacy = n.decorators != 0 && p.nodes[n.decorators - 1].op == "legacy_plan"
+    let decorators = if legacy { [] } else { vm.decorators(p, n, names)? }
     let base = if p.nodes[n.children[0]].op == "noop" { Value {} } else { vm.eval_node(p, n.children[0], names)? }
     let inner = vm.class_setup(p, n, names, inferred, base)?
-    vm.class_elements(p, n, names, inner, [], 0, decorators)?
+    let class = vm.class_elements(p, n, names, inner, [], 0, decorators)?
+    if legacy { vm.legacy_decorate(p, n, class, names)? } else { class }
 }
 
 fn Machine.class_scope(mut vm: Machine, n: Node, scope: u64) -> u64 fails { Issue } {
@@ -305,13 +307,24 @@ fn Machine.define_data(mut vm: Machine, receiver: Value, key: str, value: Value,
     }
     if receiver.typed_array() { return vm.define_byte_field(receiver, key, value, line, enumerable)? }
     if receiver.promise_instance() {
+        let existing = vm.heap[receiver.index].property(key)
         if receiver.index < vm.prior_heap {
-            if vm.heap[receiver.index].property(key).is_none() { vm.retained += 96 + key.len() }
+            if existing.is_none() { vm.retained += 96 + key.len() }
             if !value.primitive() { vm.escaped = true }
         }
-        if vm.heap[receiver.index].property(key).is_none() { vm.charge(96 + key.len(), line)? }
-        vm.heap[receiver.index].set_field(key, value.clone())
-        if vm.heap[receiver.index].property(key) is .Some(at) { vm.heap[receiver.index].properties[at].enumerable = enumerable }
+        if existing is .Some(at) {
+            if vm.heap[receiver.index].properties[at].accessor {
+                vm.heap[receiver.index].properties[at] = Property { name: key.clone(), value: value.clone(), enumerable }
+            } else {
+                vm.heap[receiver.index].properties[at].value = value.clone()
+                vm.heap[receiver.index].properties[at].enumerable = enumerable
+            }
+        } else {
+            vm.charge(96 + key.len(), line)?
+            let at = vm.heap[receiver.index].properties.len()
+            vm.heap[receiver.index].append_field(key, value.clone())
+            vm.heap[receiver.index].properties[at].enumerable = enumerable
+        }
         return
     }
     if (key == "length" || property_index(key).is_some()) && vm.collection_storage(receiver) is .Some(data) && data.kind == Kind.Array {
@@ -319,17 +332,28 @@ fn Machine.define_data(mut vm: Machine, receiver: Value, key: str, value: Value,
         return vm.write_class_index(data, key, value, line)?
     }
     if receiver.kind != Kind.Object && receiver.kind != Kind.Class { fail Issue { line, message: "Unsupported field receiver" } }
+    let existing = vm.heap[receiver.index].property(key)
     if receiver.index < vm.prior_heap {
-        if vm.heap[receiver.index].property(key).is_none() { vm.retained += 96 + key.len() }
+        if existing.is_none() { vm.retained += 96 + key.len() }
         if !value.primitive() { vm.escaped = true }
     }
-    if vm.heap[receiver.index].property(key).is_none() { vm.charge(96 + key.len(), line)? }
-    vm.heap[receiver.index].set_field(key, value.clone())
-    if vm.heap[receiver.index].property(key) is .Some(at) {
-        vm.heap[receiver.index].properties[at].enumerable = enumerable
-        if receiver.kind == Kind.Class && (key is "name" | "length") {
-            vm.heap[receiver.index].properties[at].writable = true
+    let at = if existing is .Some(idx) {
+        if vm.heap[receiver.index].properties[idx].accessor {
+            vm.heap[receiver.index].properties[idx] = Property { name: key.clone(), value: value.clone(), enumerable }
+        } else {
+            vm.heap[receiver.index].properties[idx].value = value.clone()
+            vm.heap[receiver.index].properties[idx].enumerable = enumerable
         }
+        idx
+    } else {
+        vm.charge(96 + key.len(), line)?
+        let idx = vm.heap[receiver.index].properties.len()
+        vm.heap[receiver.index].append_field(key, value.clone())
+        vm.heap[receiver.index].properties[idx].enumerable = enumerable
+        idx
+    }
+    if receiver.kind == Kind.Class && (key is "name" | "length") {
+        vm.heap[receiver.index].properties[at].writable = true
     }
 }
 
@@ -346,9 +370,10 @@ priv fn Machine.initialize_field(mut vm: Machine, p: Program, field: Value, rece
 priv fn Machine.field_definition(mut vm: Machine, p: Program, field: Value, receiver: Value, line: u64, queue: Value) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let prog = vm.scopes[field.scope].prog
     if prog != vm.dyn_active {
-        let (owner, previous) = vm.enter_program(prog, line)?
-        defer vm.exit_program(prog, previous, move owner)
-        return vm.field_definition(owner, field, receiver, line, queue)?
+        let lease = vm.enter_program(prog, line)?
+        let result = lease.code.with({ owner => try { vm.field_definition(owner, field, receiver, line, queue)? } })
+        vm.exit_program(move lease)
+        return result?
     }
     let init = p.nodes[field.index]
     let private_init = init.op is "private_init" | "auto_init" | "private_auto_init"
@@ -393,6 +418,18 @@ priv fn Machine.field_definition(mut vm: Machine, p: Program, field: Value, rece
     } else {
         // Public fields use CreateDataPropertyOrThrow, including when a
         // preceding initializer has frozen or sealed the receiver.
+        if receiver.kind == Kind.Object && receiver.text == "instance" &&
+            vm.heap[receiver.index].extensible && vm.heap[receiver.index].private_store == std.u64.MAX &&
+            field.text != "length" && (field.text.is_empty() || field.text.byte(0) > '9') &&
+            vm.heap[receiver.index].property(field.text).is_none() {
+            if receiver.index < vm.prior_heap {
+                vm.retained += 96 + field.text.len()
+                if !value.primitive() { vm.escaped = true }
+            }
+            vm.charge(96 + field.text.len(), n.line)?
+            vm.heap[receiver.index].append_field(field.text, move value)
+            return
+        }
         if receiver.kind is .Object | .Class {
             if vm.heap[receiver.index].property(field.text) is .Some(at) {
                 if !vm.heap[receiver.index].properties[at].configurable || vm.heap[receiver.index].sealed || vm.heap[receiver.index].frozen {
@@ -524,6 +561,7 @@ fn Machine.read_member(mut vm: Machine, p: Program, base: Value, key: str, line:
     if base.realm != vm.realm && (base.object_like() && base.kind != Kind.Proxy) { vm.switch_realm(base.realm) }
     defer { if vm.realm != previous_realm { vm.switch_realm(previous_realm) } }
     if base.kind == Kind.Object && base.text == "BunFile" && key == "size" { return vm.bun_stat(base, key, line)? }
+    if base.kind == Kind.Builtin && base.text == "bun.Bun" && (key is "redis" | "RedisClient") { return vm.redis_module(p, key, line)? }
     if base.kind == Kind.Builtin && base.text == "bun.$" { return vm.read_member(p, vm.bun_shell(p, line)?, key, line)? }
     if base.kind == Kind.Expect && (vm.vitest || vm.rstest) && vm.heap[base.index].expect_api == ExpectAPI.Shared {
         if vm.chai_member(p, base, key, line)? is .Some(result) { return result }
@@ -614,7 +652,8 @@ fn Machine.construct_class(mut vm: Machine, p: Program, class: Value, args: Vec<
 }
 
 fn Machine.class_receiver(mut vm: Machine, class_id: u64, line: u64) -> Value fails { Issue } {
-    let instance = vm.record(Kind.Object, Record {}, line)?
+    let props = vm.empty_properties.pop() ?? []
+    let instance = vm.record(Kind.Object, Record { properties: props }, line)?
     instance.text = "instance"
     instance.scope = class_id
     vm.heap[instance.index].prototype = vm.heap[class_id].items[3].index
@@ -634,25 +673,27 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
             current = vm.deprecated_target(ctor.scope, line)?
             continue
         }
-        if current.text == "node.ReadStream" {
-            vm.init_read_stream(receiver, args, line)?
-            break
+        if !current.text.is_empty() {
+            if current.text == "node.ReadStream" {
+                vm.init_read_stream(receiver, args, line)?
+                break
+            }
+            if http_message_class(current.text) {
+                vm.init_http_message(p, current.text, receiver, args, line)?
+                break
+            }
+            if duplex_api(current.text) {
+                vm.init_duplex(current.text, receiver, args, line)?
+                break
+            }
+            if zlib_class_key(current.text) {
+                vm.init_zlib_codec(p, current.text, receiver, args, line)?
+                break
+            }
+            if current.text == "node.AsyncResource" { vm.init_resource(p, receiver, args, line)? }
+            if current.text == "node.EventEmitterAsyncResource" { vm.init_async_emitter(p, receiver, args, actual, actual.kind == Kind.Class && actual.index == current.index, line)? }
+            if current.text == "node.EventEmitter" { vm.init_emitter(receiver, args, line)? }
         }
-        if http_message_class(current.text) {
-            vm.init_http_message(p, current.text, receiver, args, line)?
-            break
-        }
-        if duplex_api(current.text) {
-            vm.init_duplex(current.text, receiver, args, line)?
-            break
-        }
-        if zlib_class_key(current.text) {
-            vm.init_zlib_codec(p, current.text, receiver, args, line)?
-            break
-        }
-        if current.text == "node.AsyncResource" { vm.init_resource(p, receiver, args, line)? }
-        if current.text == "node.EventEmitterAsyncResource" { vm.init_async_emitter(p, receiver, args, actual, actual.kind == Kind.Class && actual.index == current.index, line)? }
-        if current.text == "node.EventEmitter" { vm.init_emitter(receiver, args, line)? }
         if parent.kind == Kind.Undefined {
             vm.reflect_class_prototype(p, receiver, new_target, line)?
             vm.instance_fields(p, current, receiver, line)?
@@ -665,6 +706,10 @@ fn Machine.initialize(mut vm: Machine, p: Program, class: Value, receiver: Value
         if pending.len() >= 128 { fail Issue { line, message: "Class inheritance limit exceeded" } }
         pending.push(current)
         current = parent
+    }
+    if current.kind == Kind.Class {
+        for i in 0..pending.len() { vm.instance_fields(p, pending[pending.len() - 1 - i], value, line)? }
+        return value
     }
     if current.kind == Kind.Null || (current.kind == Kind.Builtin && current.text == "Function.prototype") {
         fail vm.node_error(line, "", "Super constructor is not a constructor")?
@@ -760,6 +805,11 @@ fn Machine.instance_of(mut vm: Machine, value: Value, class: Value, line: u64) -
         let module = vm.offline.modules.get_cloned("node.dgram") ?? return boolean(false)
         return vm.instance_of(value, vm.member(module, "Socket", line)?, line)?
     }
+    if class.kind == Kind.Builtin && class.text == "offline.Worker" {
+        let module = vm.offline.modules.get_cloned("node.worker") ?? return boolean(false)
+        return vm.instance_of(value, vm.member(module, "Worker", line)?, line)?
+    }
+    if class.kind == Kind.Builtin && class.text == "offline.MessagePort" && vm.port_object(value).kind == Kind.Array { return boolean(true) }
     if class.kind == Kind.Builtin && class.text == "offline.BroadcastChannel" {
         let known = vm.offline.modules.get_cloned("node.broadcast") ?? return boolean(false)
         return vm.instance_of(value, known, line)?

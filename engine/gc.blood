@@ -24,13 +24,13 @@ namespace bloodjs
 // gc-untraced BunState: duration outstanding started suspended timeout token turn uuid_count uuid_time waits
 // Shared wrapper identity and growth stride are scalars, never heap slots.
 // gc-untraced ByteView: buffer start saved_start saved_size shared_id tracking_width
-// gc-untraced CallFrame: line node
+// gc-untraced CallFrame: column line node
 // gc-untraced Case: node policy report_index task_id
 // Tag indices refer to the file-local list of strings, outside the JS heap.
 // gc-untraced NodeFrame: token count plan failed_children depth wait_ms deadline tags
 // gc-untraced NodeChildren: roots summary root pending suite_tags
 // gc-untraced Child: expires id line sent started
-// gc-untraced Children: caller exit idle next patience
+// gc-untraced Children: caller exit idle next patience reserve
 // gc-untraced CodecOptions: quality window zstd_window_log
 // gc-untraced CodecStream: emitted opts received retry_at
 // gc-untraced DenoCase: repeats retry
@@ -49,19 +49,24 @@ namespace bloodjs
 // gc-untraced Machine: shadow_pool realm constructor_caller
 // gc-untraced ShadowState: id
 // gc-untraced NetSockets: next used
+// Indices of buffers, which are never collected, and places in a file.
+// gc-untraced SharedState: known name turns version
+// gc-untraced SharedBlock: buffer offset
+// gc-untraced RemotePort: at head id jobs read side
 // gc-untraced NetSocket: id sent
 // gc-untraced Machine: agents agent_blocks agent_cursor agent_turns addresses argument_pool array_indices bytes captured collecting cpu_count current_resource_id
-// gc-untraced Machine: dates_stale decoders deprecation_codes depth dyn_active dyn_loading dyn_programs dyn_root dynamic
+// gc-untraced Machine: dates_stale decoders deprecation_codes depth dyn_active dyn_loading dyn_programs dyn_root root dynamic
 // gc-untraced Machine: empty_items empty_properties escaped expr_depth filter frame_base gc identity implicit_globals invocations
 // gc-untraced Machine: hook_timeout jest_hooks jest_timeout stack_units test_steps test_timeout
 // Guards look their function scopes and arrays up again on every entry.
 // gc-untraced Machine: kernels kernel_scope
 // gc-untraced Machine: large next_resource_id plan preparing_stack prior_heap prior_locals prior_mocks prior_scopes
-// gc-untraced Machine: report_cases retained rng skipped stack_files steps symbols testing time_origin utf16_cache vitest_version
+// gc-untraced Machine: regex_codes regex_steps report_cases retained rng skipped stack_files steps symbols testing time_origin utf16_cache vitest_version
 // Match offsets, subject length and a monotonic iterator identity are scalars.
 // gc-untraced RegExpStatics: start end length iterator_id
 // gc-untraced Machine: temp_fs snapshots vite_defines vite_globals vitest vitest_adopting vitest_awaiting vitest_evaluating vitest_reset_gen
 // gc-untraced ModuleRegistry: generation token
+// gc-untraced RequireState: linked
 // gc-untraced Mocha: start turn
 // gc-untraced MochaEvents: limit next
 // gc-untraced MochaTimer: at id
@@ -70,7 +75,9 @@ namespace bloodjs
 // gc-untraced OfflineState: start
 // gc-untraced ProgCache: addresses
 // gc-untraced Results: failed skipped
-// gc-untraced StackFile: body
+// Addresses in the SQLite library and positions in this list.
+// gc-untraced Machine: call_column call_line sql
+// gc-untraced StackFile: body importer_line
 // gc-untraced StackFrame: column line
 // gc-untraced StackSite: frame previous
 // gc-untraced StackTraces: held_end
@@ -87,6 +94,10 @@ const GC_FREE: u64 = std.u64.MAX
 const GC_HOLES: u64 = 16384
 // Bytes a callback may have returned for each step it is allowed.
 const GC_YIELD: u64 = 256
+// Passing a text copies it, but a local is only charged for its slot. Texts
+// of this size are counted, and dead scopes may hold this much of them.
+const GC_TEXT: u64 = 4096
+const GC_TEXTS: u64 = 134217728
 
 struct Gc {
     // Creation stamp of every heap slot. It advances when a span opens.
@@ -114,6 +125,16 @@ struct Gc {
     // Blocks that end collect only below this. Otherwise each frame of a deep
     // recursion would mark the same retained graph again on its way out.
     exit: u64 = std.u64.MAX,
+    // Another loop waits for this budget once before it marks the same graph.
+    settled: u64 = std.u64.MAX,
+    // How much more long text may be copied into locals before the next look,
+    // how much they may hold, and above that the local before which a span
+    // has to start to free half of it. An inner loop could only mark in vain.
+    text_room: u64 = GC_TEXTS,
+    // The locals that got one, in ascending order.
+    texts: Vec<u64> = [],
+    text_limit: u64 = GC_TEXTS,
+    text_from: u64 = 0,
     requested: bool = false,
 }
 
@@ -129,14 +150,60 @@ struct GcSpan {
     // Budget plus live size after this span's previous collection. Zero
     // until then. Whatever native frames hold is a constant share of it.
     total: u64 = 0,
+    // Whether this span already waited for a collection of another one.
+    waited: bool = false,
 }
 
 @inline(always)
 fn Machine.gc_threshold(vm: Machine) -> u64 {
     // Scale with the live size, so marking stays proportional to allocation.
     if vm.bytes < 131072 { return 0 }
-    let step = std.num.max(if vm.large { 33554432u64 } else { 1048576u64 }, vm.gc.live_bytes / 2)
+    let step = std.num.max(if vm.large { 33554432u64 } else { 4194304u64 }, vm.gc.live_bytes * 2)
     vm.bytes - std.num.min(step, vm.bytes / 2)
+}
+
+priv fn Machine.gc_text(vm: Machine, local: u64) -> u64 {
+    if local >= vm.locals.len() { return 0 }
+    let size = vm.locals[local].slot.value.text.len()
+    if size >= GC_TEXT { size } else { 0 }
+}
+
+// Call this after a value was stored in a local.
+@inline(always)
+fn Machine.gc_stored(mut vm: Machine, local: u64) {
+    if vm.locals[local].slot.value.text.len() >= GC_TEXT { vm.gc_copied(local) }
+}
+
+// Most frames return their texts at once, so add up what the locals really
+// hold before asking for a collection.
+@inline(never)
+priv fn Machine.gc_copied(mut vm: Machine, local: u64) {
+    // Entries of returned frames are at the end.
+    while !vm.gc.texts.is_empty() && vm.gc.texts[vm.gc.texts.len() - 1] >= vm.locals.len() { vm.gc.texts.truncate(vm.gc.texts.len() - 1) }
+    let at = vm.gc.texts.len()
+    while at > 0 && vm.gc.texts[at - 1] > local { at -= 1 }
+    if at == 0 || vm.gc.texts[at - 1] != local {
+        vm.gc.texts.push(local)
+        let i = vm.gc.texts.len() - 1
+        while i > at { vm.gc.texts[i] = vm.gc.texts[i - 1]; i -= 1 }
+        vm.gc.texts[at] = local
+    }
+    vm.gc.text_room = vm.gc.text_room.saturating_sub(vm.gc_text(local))
+    if vm.gc.text_room != 0 { return }
+    let total = 0u64
+    for held in vm.gc.texts { total += vm.gc_text(held) }
+    vm.gc.text_room = std.num.max(GC_TEXTS / 2, vm.gc.text_limit.saturating_sub(total))
+    if total <= vm.gc.text_limit { return }
+    let seen = 0u64
+    vm.gc.text_from = for held in vm.gc.texts {
+        seen += vm.gc_text(held)
+        if seen >= total / 2 { break held + 1 }
+    } else { 0 }
+}
+
+@inline(always)
+fn Machine.gc_due(vm: Machine, span: GcSpan) -> bool {
+    vm.gc.requested || vm.bytes < span.threshold || span.locals < vm.gc.text_from
 }
 
 // Open this directly before a loop. Values the loop's own native frame
@@ -152,7 +219,14 @@ fn Machine.gc_span(mut vm: Machine) -> GcSpan {
 
 @inline(always)
 fn Machine.gc_poll(mut vm: Machine, mut span: GcSpan, scope: u64) {
-    if vm.gc.requested || vm.bytes < span.threshold {
+    if vm.gc_due(span) {
+        // The loops around a recursion all pass their threshold on the way
+        // out. Each waits once, so it can still free what only it can free.
+        if !vm.gc.requested && span.locals >= vm.gc.text_from && !span.waited && vm.bytes > vm.gc.settled {
+            span.waited = true
+            span.threshold = vm.gc.settled
+            return
+        }
         vm.gc.requested = false
         vm.gc_collect(mut span, scope)
     }
@@ -205,7 +279,7 @@ test "deferred Bun collections run once at a safe point" {
 // The async drivers keep their operands and pending statements in a task.
 @inline(always)
 fn Machine.gc_poll_task(mut vm: Machine, mut span: GcSpan, task: AsyncTask) {
-    if !vm.gc.requested && vm.bytes >= span.threshold { return }
+    if !vm.gc_due(span) { return }
     vm.gc.held = task.stack.clone()
     vm.gc.held.push(task.value.clone())
     vm.gc_poll(mut span, std.u64.MAX)
@@ -215,7 +289,7 @@ fn Machine.gc_poll_task(mut vm: Machine, mut span: GcSpan, task: AsyncTask) {
 // A native loop that calls back into JS passes what only its own frame holds.
 @inline(always)
 fn Machine.gc_poll_held(mut vm: Machine, mut span: GcSpan, value: Value, items: Vec<Value>) {
-    if !vm.gc.requested && vm.bytes >= span.threshold { return }
+    if !vm.gc_due(span) { return }
     vm.gc.held = items.clone()
     vm.gc.held.push(value.clone())
     vm.gc_poll(mut span, std.u64.MAX)
@@ -226,7 +300,7 @@ fn Machine.gc_poll_held(mut vm: Machine, mut span: GcSpan, value: Value, items: 
 // stay charged for as long as the caller is inside one expression.
 @inline(always)
 fn Machine.gc_poll_exit(mut vm: Machine, mut span: GcSpan, scope: u64, value: Value) {
-    if vm.bytes >= span.threshold || vm.bytes >= vm.gc.exit { return }
+    if span.locals >= vm.gc.text_from && (vm.bytes >= span.threshold || vm.bytes >= vm.gc.exit) { return }
     vm.gc.held.push(value.clone())
     vm.gc_collect(mut span, scope)
     vm.gc.held.clear()
@@ -276,6 +350,7 @@ fn Machine.gc_callback(mut vm: Machine) {
     vm.gc.recycle = vm.gc.free_heap.len() + vm.gc.free_scopes.len() > GC_HOLES
     vm.gc.reused = false
     vm.gc.exit = std.u64.MAX
+    vm.gc.settled = std.u64.MAX
 }
 
 // The callback arenas have just been cut back to their prior lengths.
@@ -356,7 +431,7 @@ priv fn GcMarker.function(mut m: GcMarker, vm: Machine, n: f64) {
     if n < 0.0 || n > vm.identity.to_f64() { return }
     let id = n.to_u64()
     if id > m.identity { let _ = m.functions.insert(id) }
-    if vm.functions.lookup(id) is .Some(index) { m.slot(index) }
+    if !vm.functions.is_empty() && vm.functions.lookup(id) is .Some(index) { m.slot(index) }
 }
 
 priv fn GcMarker.binding(mut m: GcMarker, local: u64) {
@@ -375,14 +450,14 @@ priv fn GcMarker.value(mut m: GcMarker, vm: Machine, v: Value) {
         .Function if v.text.is_empty() => { m.scope(v.scope); m.function(vm, v.number); return },
         .Date => {
             if v.scope != 0 { m.slot(v.scope - 1) }
-            if vm.date_fields.lookup(v.index) is .Some(index) { m.slot(index) }
+            if !vm.date_fields.is_empty() && vm.date_fields.lookup(v.index) is .Some(index) { m.slot(index) }
             return
         },
         .Error => {
             if v.scope != 0 { m.raw(v.scope) }
             if v.index > m.identity { let _ = m.errors.insert(v.index) }
-            if vm.error_fields.lookup(v.index) is .Some(index) { m.slot(index) }
-            if vm.error_stacks.traces.get_view(v.index) is .Some(trace) && trace.held > 0 { m.slot(trace.held - 1) }
+            if !vm.error_fields.is_empty() && vm.error_fields.lookup(v.index) is .Some(index) { m.slot(index) }
+            if !vm.error_stacks.traces.is_empty() && vm.error_stacks.traces.get_view(v.index) is .Some(trace) && trace.held > 0 { m.slot(trace.held - 1) }
             return
         },
         .Import => { m.binding(v.index); m.raw(v.scope); return },
@@ -463,7 +538,7 @@ priv fn GcMarker.drain(mut m: GcMarker, vm: Machine) {
         if !m.work.is_empty() {
             let item = m.work.pop() ?? break
             let slot = item / 2
-            if vm.suspended_frames.get_view(slot) is .Some(frame) {
+            if !vm.suspended_frames.is_empty() && vm.suspended_frames.get_view(slot) is .Some(frame) {
                 m.scope(frame.scope)
                 if frame.identity > 0 { m.function(vm, frame.identity.to_f64()) }
             }
@@ -737,6 +812,12 @@ priv fn GcMarker.host(mut m: GcMarker, vm: Machine) {
         m.value(vm, child.notify)
         m.raw(child.context)
     }
+    for port in vm.shared.ports {
+        for text in port.lines { m.bytes += 32 + text.len() }
+        m.value(vm, port.notify)
+        m.raw(port.context)
+    }
+    for block in vm.shared.blocks { m.bytes += 64 + block.twin.len() }
     m.table(vm, vm.offline.modules)
     m.table(vm, vm.offline.channels)
     m.values(vm, vm.offline.entries)
@@ -1111,6 +1192,7 @@ priv fn Machine.gc_sweep_scopes(mut vm: Machine, span: GcSpan, m: GcMarker) -> u
 // returned. Between two collections of the same span their share cannot
 // change, and the budget follows the live size exactly.
 priv fn Machine.gc_collect(mut vm: Machine, mut span: GcSpan, scope: u64) {
+    vm.gc.text_from = 0
     if vm.gc.born.len() != vm.heap.len() || vm.bytes == 0 { span.threshold = 0; return }
     let work = vm.heap.len() + vm.scopes.len() + vm.locals.len()
     let m = vm.gc_mark(span, scope)
@@ -1132,7 +1214,18 @@ priv fn Machine.gc_collect(mut vm: Machine, mut span: GcSpan, scope: u64) {
     span.total = vm.bytes + live
     vm.gc.live_bytes = live
     vm.gc.cycles += 1
+    let held = 0u64
+    vm.gc.texts.clear()
+    for i in 0..vm.locals.len() {
+        let size = vm.gc_text(i)
+        if size != 0 { vm.gc.texts.push(i); held += size }
+    }
+    // Without the texts themselves, or dead ones would raise their own limit.
+    vm.gc.text_room = std.num.max(GC_TEXTS, live.saturating_sub(held) / 2)
+    vm.gc.text_limit = held + vm.gc.text_room
     span.threshold = vm.gc_threshold()
+    span.waited = false
+    vm.gc.settled = vm.bytes - (vm.bytes - span.threshold) / 2
     // Near the limit, mark a graph that only grows just a few more times.
     vm.gc.exit = vm.bytes - std.num.min(std.num.max(live / 2, 1048576), vm.bytes / 4 * 3)
     vm.steps = vm.steps.saturating_sub(work / 64 + credit / 1024)
@@ -1161,6 +1254,23 @@ test "a collection frees only newer unreachable records" {
     vm.end_callbacks(before)
     assert vm.heap.len() == 5
     assert vm.record(Kind.Object, Record {}, 1)?.index == dropped.index
+}
+
+test "an outer loop waits once after an inner loop collected" {
+    let vm = Machine {}
+    let _ = vm.record(Kind.Object, Record {}, 1)?
+    let outer = vm.gc_span()
+    let garbage = vm.record(Kind.Object, Record {}, 1)?
+    let inner = vm.gc_span()
+    vm.gc_collect(mut inner, std.u64.MAX)
+    outer.threshold = std.u64.MAX
+    vm.gc_poll(mut outer, std.u64.MAX)
+    assert vm.gc.cycles == 1 && outer.waited && outer.threshold == vm.gc.settled
+    vm.bytes = vm.gc.settled - 1
+    // Inner loops that keep collecting must not hold it back again.
+    vm.gc.settled = 0
+    vm.gc_poll(mut outer, std.u64.MAX)
+    assert vm.gc.cycles == 2 && !outer.waited && vm.heap.len() == garbage.index
 }
 
 test "scopes of dead closures are recycled and live bindings slide down" {
