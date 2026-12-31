@@ -18,6 +18,11 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 // The ABI types of node_api.h, version 10.
 typedef enum {
@@ -1818,3 +1823,12 @@ int64_t bn_step(const uint8_t *data, size_t size) {
 void bn_take(uint8_t *out, size_t size) { memcpy(out, spoke->out, size); }
 // The storage of a buffer, right before the VM answers "address".
 void bn_note(const uint8_t *data, size_t size) { noted = size ? data : NULL; }
+
+// Gives freed memory back to the system. The allocator keeps it otherwise.
+void bn_trim(void) {
+#ifdef __APPLE__
+  malloc_zone_pressure_relief(NULL, 0);
+#elif defined(__GLIBC__)
+  malloc_trim(0);
+#endif
+}
