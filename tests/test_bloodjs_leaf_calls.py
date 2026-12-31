@@ -213,6 +213,38 @@ class LeafCalls(unittest.TestCase):
             let changing = () => "old"; const calls = () => changing(); many(calls); changing = () => "new"; out.push(calls());
         """, ["true", "false", "false", "1", "2", "40", "6", "1", "2", "1", "new"])
 
+    def test_getters_between_callbacks(self):
+        self.compare("""
+            class Named { constructor(n) { this.n = n; } get name() { return this.n === "z" ? "z" : this.n === "y" ? "y" : this.n === "a" ? "a" : "b"; } get other() { return this.o; } }
+            const e = new Named("a"), f = new Named("b"), log = [], nine = Array.from({ length: 9 }, (_, i) => i);
+            const saw = (tag, i) => { log.push(tag + i); };
+            const run = (tag, list, make = () => {}) => {
+                e.n = "a"; nine.forEach(i => { if (e.name === "z") saw("early", i); });
+                list.forEach(i => { if (e.name === "z") saw(tag, i); else if (i === 5) make(); });
+            };
+            for (let i = 0; i < 9; i++) run("none", nine);
+            run("own", nine, () => { e.n = "z"; });
+            run("define", nine, () => Object.defineProperty(e, "name", { value: "z", configurable: true })); delete e.name;
+            const getter = [...nine]; Object.defineProperty(getter, 4, { get() { e.n = "z"; return 4; } });
+            run("index", getter);
+            run("proxy", new Proxy(nine, { get(t, k, r) { if (k === "6") e.n = "z"; return Reflect.get(t, k, r); } }));
+            run("has", new Proxy(nine, { has(t, k) { if (k === "7") e.n = "z"; return k in t; } }));
+            const holes = [0, 1, , 3]; holes.length = 5;
+            Object.defineProperty(Array.prototype, 2, { get() { e.n = "z"; return 2; }, configurable: true });
+            run("hole", holes); delete Array.prototype[2];
+            const both = (x, y) => x.name === "a" && y.name === "b" && x.name === "a" && x.other === undefined && y.name === "b" && x.name !== y.name;
+            out.push(many(both, e, f)); e.n = "a"; out.push(many(both, e, f), many(both, f, e));
+            let kept = 0; e.n = "a";
+            nine.forEach(i => { nine.forEach(j => { if (e.name === "z") kept++; }); if (i === 3) e.n = "z"; });
+            const last = i => e.name === "y"; let at = 0;
+            nine.forEach(i => { last(i); if (last(i)) at += i; e.n = i === 6 ? "y" : "x"; });
+            const probe = () => e.name === "z"; many(probe); e.n = "a";
+            nine.forEach(i => { if (i === 5) { probe(); e.n = "z"; } else if (e.name === "z") saw("after", i); });
+            out.push(kept, at, log);
+        """, ["false", "true", "false", "45", "7",
+              "own6,own7,own8,define6,define7,define8,index4,index5,index6,index7,index8,"
+              "proxy6,proxy7,proxy8,has7,has8,hole2,hole3,after6,after7,after8"])
+
     def test_deep_and_endless(self):
         self.compare("""
             const down = n => n === 0 ? "end" : down(n - 1);
