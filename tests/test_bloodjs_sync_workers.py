@@ -197,7 +197,10 @@ class SyncWorkers(unittest.TestCase):
         self.same("""
             import { Worker } from "node:worker_threads";
             const cells = new Int32Array(new SharedArrayBuffer(8));
-            new Worker("const { workerData: cells } = require('worker_threads'); setTimeout(() => { cells[0] = 4; setInterval(() => {}, 1000); }, 20)", { eval: true, workerData: cells }).unref();
+            const ready = new Int32Array(new SharedArrayBuffer(4));
+            new Worker("const { cells, ready } = require('worker_threads').workerData; Atomics.store(ready, 0, 1); Atomics.notify(ready, 0); setTimeout(() => { cells[0] = 4; setInterval(() => {}, 1000); }, 20)", { eval: true, workerData: { cells, ready } }).unref();
+            // The limit for endless loops should not count the start of the worker.
+            Atomics.wait(ready, 0, 0);
             while (cells[0] === 0) { cells[1]++; }
             console.log(cells[0]);
         """, "4\n")

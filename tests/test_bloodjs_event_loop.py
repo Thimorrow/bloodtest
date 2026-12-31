@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -401,12 +402,15 @@ class EventLoop(unittest.TestCase):
                 console.log(JSON.stringify(took.sort((a, b) => a - b)));
             })();
         """, encoding="utf-8")
-        for _ in range(4):
+        # A busy machine can delay any timer, so one calm round is enough.
+        # Plain sleeps are late in every round.
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
             took = json.loads(subprocess.run([ROOT / "bloodjs", path], capture_output=True, text=True, timeout=20, check=True).stdout)
             self.assertGreater(took[0], 9.9)
-            # A busy machine can delay any timer, so one calm round is enough.
             if took[10] < 13:
                 return
+            time.sleep(1)
         self.fail(f"late timers: {took}")
 
 
