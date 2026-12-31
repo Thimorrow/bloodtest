@@ -72,7 +72,9 @@ class Values(Runner):
             console.log(JSON.stringify(a, (_, value) => value === a ? "same" : "different"), JSON.stringify(a), JSON.stringify([a], (_, value) => value));
             const query = new URL("https://a/b?q=1").searchParams;
             console.log(typeof new Proxy(query, {}), new Proxy(query, { get: (target, key) => target.get(key) }).q);
-        """, ['"same" {"0":1,"tag":1} [{"0":1,"tag":1}]', "object 1"])
+            const url = new URL("https://a/b?q=1#h"), proxy = new Proxy(url.searchParams, {});
+            console.log(Object.getOwnPropertyDescriptor(proxy, "href"), delete proxy.href, "href" in proxy, url.href, url.searchParams.get("q"));
+        """, ['"same" {"0":1,"tag":1} [{"0":1,"tag":1}]', "object 1", "undefined true false https://a/b?q=1#h 1"])
 
     def test_the_type_of_a_slice_in_bun(self):
         self.bun("""
@@ -100,6 +102,25 @@ class Matchers(Runner):
                     expect({ x: value }).not.toMatchObject({ x: expect.is({}) });
                 }
                 expect(seen.every(value => [plain, read, proxy].includes(value))).toBe(true);
+            });
+        """, "package.json": VITEST})
+        data = self.report("a.test.js")
+        self.assertEqual((data["passed"], data["failed"]), (1, 0), data)
+
+    def test_a_getter_that_asserts_keeps_the_original_values(self):
+        self.write({"a.test.js": """
+            import { test, expect } from "vitest";
+            expect.extend({ is: (received, wanted) => ({ pass: received === wanted, message: () => "" }) });
+            const nested = () => { let reads = 0; return { get a() { return ++reads; } }; };
+            test("nested", () => {
+                const original = { b: 1 }, inner = nested();
+                const value = {
+                    get first() { return 1; }, x: original,
+                    get last() { expect(1).toBe(1); expect(nested()).toEqual({ a: expect.is(1) }); expect(inner).toEqual({ a: 1 }); return 2; },
+                    inner,
+                };
+                expect(value).toEqual({ first: 1, x: expect.is(original), last: 2, inner: { a: 2 } });
+                expect(() => expect(value).toEqual({ first: 1, x: expect.is({}), last: 2, inner: expect.anything() })).toThrow();
             });
         """, "package.json": VITEST})
         data = self.report("a.test.js")
