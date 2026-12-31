@@ -54,6 +54,24 @@ class Scripts(ProjectCase):
         }, [("chosen.js", "", "mode")])
         self.assertIn("Not run: npm run lint", report["logs"])
 
+    def test_named_paths_narrow_the_configured_files(self):
+        root = self.project({
+            "package.json": {"scripts": {"test": "jest --config config/jest.config.json"}},
+            "config/jest.config.json": {"rootDir": "..", "testMatch": ["**/*.chosen.js"], "setupFiles": ["./setup.js"]},
+            "setup.js": "globalThis.ready = 1;",
+            "a/one.chosen.js": 'test("one", () => { expect(ready).toBe(1); });',
+            "a/one.test.js": 'throw new Error("must not run");',
+            "b/two.chosen.js": 'test("two", () => { expect(ready).toBe(1); });',
+            "b/loose.js": 'test("loose", () => { expect(ready).toBe(1); });',
+        })
+        one, two = ("a/one.chosen.js", "", "one"), ("b/two.chosen.js", "", "two")
+        for args, expected in ((["a/one.chosen.js"], [one]), (["a"], [one]), (["a", "b/two.chosen.js"], [one, two]),
+                               (["b/loose.js"], [("b/loose.js", "", "loose")])):
+            with self.subTest(args=args):
+                status, report = self.run_project(root, *args)
+                self.assertEqual((status, self.ids(root, report)), (0, expected), report)
+        self.assertEqual(self.run_project(root, "missing.js")[0], 1)
+
     def test_scripts_with_shell_syntax_or_two_runners_keep_ordinary_discovery(self):
         for script in ("jest; true", "jest | cat", "jest $FILES", "jest & wait", "jest && jest --ci", "./run-tests && jest"):
             with self.subTest(script=script):
