@@ -392,7 +392,7 @@ class EventLoop(unittest.TestCase):
         self.assertEqual((report["passed"], report["failed"], proc.returncode), (2, 0, 0), report)
 
     def test_timers_end_on_time(self):
-        """macOS stretches a plain sleep of 10 ms to about 15 ms."""
+        """macOS stretches a plain sleep of 10 ms to 15 ms, in a CI job to 100 ms."""
         path = self.root / "timers.js"
         path.write_text("""
             const wait = () => new Promise(done => { const at = performance.now(); setTimeout(() => done(performance.now() - at), 10); });

@@ -6,6 +6,7 @@
 #include <JavaScriptCore/JavaScript.h>
 #include <dlfcn.h>
 #include <limits.h>
+#include <poll.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -1160,11 +1161,9 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
       return error(f, f->callback_deadline
                           ? "Timer queue exceeded the test callback limit"
                           : "Timer queue exceeded the five-second limit");
-    if (delay > 0) {
-      long ms = (long)delay;
-      struct timespec pause = {ms / 1000, (ms % 1000) * 1000000};
-      nanosleep(&pause, NULL);
-    }
+    // macOS stretches nanosleep() many times over in a background job.
+    if (delay > 0)
+      poll(NULL, 0, (int)delay);
   }
 }
 

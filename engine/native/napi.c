@@ -20,6 +20,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <malloc/malloc.h>
+#include <sys/event.h>
 #elif defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -1833,6 +1834,24 @@ int64_t bn_step(const uint8_t *data, size_t size) {
 void bn_take(uint8_t *out, size_t size) { memcpy(out, spoke->out, size); }
 // The storage of a buffer, right before the VM answers "address".
 void bn_note(const uint8_t *data, size_t size) { noted = size ? data : NULL; }
+
+// A background job on macOS, such as a CI runner, sleeps up to ten times as
+// long as it asks for. Only a critical timer still ends on time there.
+void bn_sleep(uint64_t ns) {
+#ifdef __APPLE__
+  int queue = kqueue();
+  if (queue >= 0) {
+    struct kevent timer, done;
+    EV_SET(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (int64_t)ns, NULL);
+    int count = kevent(queue, &timer, 1, &done, 1, NULL);
+    close(queue);
+    if (count == 1 && !(done.flags & EV_ERROR))
+      return;
+  }
+#endif
+  struct timespec pause = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
+  nanosleep(&pause, NULL);
+}
 
 // Gives freed memory back to the system. The allocator keeps it otherwise.
 void bn_trim(void) {

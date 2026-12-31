@@ -11,6 +11,7 @@
 - `bloodtest --blood --watch` runs a file again when it or its imports are edited during a run.
 - Jest projects in BloodJS follow `transformIgnorePatterns`, compile `globalSetup` with the project's Babel and fail on a broken Babel configuration.
 - `Intl.DateTimeFormat` in BloodJS names cities in every supported language and keeps daylight saving time after 2099.
+- Timers end on time in macOS CI jobs, where the system stretches a sleep of 10 ms to as much as 100 ms.
 - The benchmark study of public projects needs Bubblewrap 0.11.
 - BloodJS keeps `.not` and the other Chai flags for the rest of a chain, so `expect(false).not.to.be.ok.and.equal(false)` fails as in Vitest.
 - BloodJS follows `resolve.extensions` of Vitest and its default order. `./file` now means `file.js` before `file.ts` when both exist.
