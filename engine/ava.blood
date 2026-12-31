@@ -23,6 +23,13 @@ struct AvaActive {
     passed: Value = Value {},
     context: Value = Value {},
     count: u64 = 0,
+    attempts: u64 = 0,
+    pending_attempts: u64 = 0,
+    pending_assertions: u64 = 0,
+    parent: u64 = 0,
+    done: bool = false,
+    decision: str = "",
+    logs: Vec<str> = [],
     plan: Option<f64> = .None,
     error: Option<Issue> = .None,
     finishing: bool = false,
@@ -36,12 +43,14 @@ struct AvaState {
     complete: Vec<Value> = [],
     titles: Set<str> = Set.new(),
     only: bool = false,
-    active: AvaActive = AvaActive {},
+    // Slot zero is the test or hook. Attempts keep independent slots until
+    // the owner finishes, since multiple promises can settle out of order.
+    frames: Vec<AvaActive> = [],
 }
 
 // Hybrid selection is made before module evaluation. BloodJS supports AVA
 // async tests, promises, and throwsAsync/notThrowsAsync on its unified event
-// loop, while declining snapshots, timeouts, and t.try to JavaScriptCore.
+// loop, while declining snapshots and timeouts to JavaScriptCore.
 fn ava_supported(p: Program) -> bool {
     let used = false
     for m in p.modules {
@@ -50,7 +59,7 @@ fn ava_supported(p: Program) -> bool {
     }
     if !used { return true }
     for n in p.nodes {
-        if n.op == "get" && (n.text is "timeout" | "try" | "snapshot" |
+        if n.op == "get" && (n.text is "timeout" | "snapshot" |
             "snapshotDirectory" | "subscribe" | "prototype") { return false }
         if n.op == "get" && n.text != "log" {
             let base = p.nodes[n.children[0]]
@@ -61,7 +70,7 @@ fn ava_supported(p: Program) -> bool {
     true
 }
 
-priv fn ava_title(raw: str) -> str {
+fn ava_title(raw: str) -> str {
     let text = ""
     let space = false
     for ch in raw.chars() {
@@ -84,8 +93,8 @@ priv fn ava_phase(key: str) -> bool {
     key is "before" | "beforeEach" | "after" | "afterEach"
 }
 
-priv fn Machine.ava_current(vm: Machine, token: u64, line: u64) fails { Issue } {
-    if token == 0 || vm.ava.active.token != token {
+fn Machine.ava_current(vm: Machine, index: u64, token: u64, line: u64) fails { Issue } {
+    if token == 0 || index >= vm.ava.frames.len() || vm.ava.frames[index].token != token {
         fail Issue { line, message: "Inactive AVA execution context" }
     }
 }
@@ -102,21 +111,24 @@ fn Machine.ava_member(vm: Machine, base: Value, key: str, line: u64) -> Value fa
             if vm.heap[base.index].property(key) is .Some(i) { return vm.heap[base.index].properties[i].value.clone() }
             return Value {}
         }
-        vm.ava_current(base.scope, line)?
-        if key == "title" { return string(vm.ava.active.title) }
-        if key == "context" { return vm.ava.active.context.clone() }
+        vm.ava_current(base.index, base.scope, line)?
+        if key == "title" { return string(vm.ava.frames[base.index].title) }
+        if key == "context" { return vm.ava.frames[base.index].context.clone() }
         if key == "passed" {
-            if vm.ava.active.phase == "test" { return boolean(vm.ava.active.error.is_none()) }
-            return vm.ava.active.passed.clone()
+            if vm.ava.frames[base.index].phase == "test" { return boolean(vm.ava.frames[base.index].error.is_none()) }
+            return vm.ava.frames[base.index].passed.clone()
         }
-        if ava_assertion(key) || key is "plan" | "teardown" | "log" | "timeout" {
-            return Value { kind: Kind.Builtin, text: "ava.t.$key", scope: base.scope }
+        if ava_assertion(key) || key is "try" | "plan" | "teardown" | "log" | "timeout" {
+            return Value { kind: Kind.Builtin, text: "ava.t.$key", index: base.index, scope: base.scope }
         }
         fail Issue { line, message: "Unsupported AVA method t.$key" }
     }
     if name.starts_with("ava.t.") {
+        if name == "ava.t.timeout" && key == "clear" {
+            return Value { kind: Kind.Builtin, text: "ava.t.timeout.clear", index: base.index, scope: base.scope }
+        }
         if key == "skip" && (ava_assertion(name[6..name.len()]) || name == "ava.t.plan") {
-            return Value { kind: Kind.Builtin, text: "$name.skip", scope: base.scope }
+            return Value { kind: Kind.Builtin, text: "$name.skip", index: base.index, scope: base.scope }
         }
         fail Issue { line, message: "Unsupported AVA method $name.$key" }
     }
@@ -140,8 +152,8 @@ fn Machine.ava_member(vm: Machine, base: Value, key: str, line: u64) -> Value fa
 
 fn Machine.ava_write(mut vm: Machine, base: Value, key: str, value: Value, line: u64) fails { Issue } {
     if base.text != "context" || key != "context" { fail Issue { line, message: "Read-only AVA property '$key'" } }
-    vm.ava_current(base.scope, line)?
-    vm.ava.active.context = value.clone()
+    vm.ava_current(base.index, base.scope, line)?
+    vm.ava.frames[base.index].context = value.clone()
 }
 
 priv fn Machine.ava_macro(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
@@ -157,14 +169,7 @@ priv fn Machine.ava_macro(mut vm: Machine, args: Vec<Value>, line: u64) -> Value
     macro
 }
 
-priv fn Machine.ava_register(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if !vm.collecting { fail Issue { line, message: "Cannot declare AVA tests or hooks after collection" } }
-    let name = target.text
-    let phase = "test"
-    for part in name.split(".") { if ava_phase(part) { phase = part.clone() } }
-    let always = name.contains(".always")
-    let skip = target.scope != 0 || name.ends_with(".skip")
-    let todo = name.ends_with(".todo")
+fn Machine.ava_implementation(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> (Value, Value, Vec<Value>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let has_title = !args.is_empty() && args[0].kind == Kind.String
     let ix = if has_title { 1u64 } else { 0u64 }
     let raw = if has_title { args[0].clone() } else { Value {} }
@@ -180,9 +185,21 @@ priv fn Machine.ava_register(mut vm: Machine, p: Program, target: Value, args: V
         }
         callback = vm.member(callback, "exec", line)?
     }
+    (raw, callback, params)
+}
+
+priv fn Machine.ava_register(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.collecting { fail Issue { line, message: "Cannot declare AVA tests or hooks after collection" } }
+    let name = target.text
+    let phase = "test"
+    for part in name.split(".") { if ava_phase(part) { phase = part.clone() } }
+    let always = name.contains(".always")
+    let skip = target.scope != 0 || name.ends_with(".skip")
+    let todo = name.ends_with(".todo")
+    let (raw, callback, params) = vm.ava_implementation(p, args, line)?
     if todo {
         if callback.truth() { fail Issue { line, message: "A todo cannot have an implementation" } }
-        if !has_title || args[0].text.is_empty() { fail Issue { line, message: "Tests must have a title" } }
+        if args.is_empty() || args[0].kind != Kind.String || args[0].text.is_empty() { fail Issue { line, message: "Tests must have a title" } }
     } else if callback.kind != Kind.Function { fail Issue { line, message: "Expected an implementation" } }
     if !raw.nullish() && raw.kind != Kind.String { fail Issue { line, message: "AVA titles must be strings" } }
     let title = ava_title(raw.text)
@@ -214,7 +231,7 @@ priv fn ava_arg(args: Vec<Value>, i: u64) -> Value {
 
 priv fn Machine.ava_deep(mut vm: Machine, actual: Value, expected: Value) -> bool fails { Issue } {
     let stack: Vec<(u64, u64)> = []
-    deep_equal(vm.heap, vm.locals, actual, expected, Equality.Ava, mut vm.steps, mut stack)?
+    deep_equal(vm.heap, vm.locals, vm.date_times, actual, expected, Equality.Ava, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))?
 }
 
 priv fn Machine.ava_selector(vm: Machine, value: Value) -> bool {
@@ -248,15 +265,19 @@ priv fn Machine.ava_regex(mut vm: Machine, actual: Value, pattern: Value, line: 
     vm.search_pattern(pattern, actual.text, line)?.is_some()
 }
 
-priv fn Machine.ava_is_error(mut vm: Machine, p: Program, actual: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    actual.kind == Kind.Error || (actual.kind == Kind.Object && vm.vitest_instance(p, actual, builtin("Error"), line)?)
+priv fn Machine.ava_is_error(vm: Machine, p: Program, actual: Value, line: u64) -> bool fails { Issue } {
+    // instanceof also accepts Object.create(Error.prototype).
+    node_type_check(vm, p, "isNativeError", [actual.clone()], line)?.truth()
 }
 
 priv fn Machine.ava_exception(mut vm: Machine, p: Program, actual: Value, options: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if options.kind == Kind.Undefined { return vm.ava_is_error(p, actual, line)? }
     if options.kind != Kind.Object || vm.heap[options.index].properties.is_empty() { return false }
-    let any = vm.member(options, "any", line)?
-    if !vm.ava_is_error(p, actual, line)? && !(any.kind == Kind.Boolean && any.truth()) { return false }
+    if !vm.ava_is_error(p, actual, line)? {
+        let .Some(i) = vm.heap[options.index].property("any") else { return false }
+        let any = vm.heap[options.index].properties[i].value
+        if any.kind != Kind.Boolean || !any.truth() { return false }
+    }
     let size = vm.heap[options.index].properties.len()
     vm.spend_steps(size, line)?
     for i in 0..size {
@@ -292,6 +313,10 @@ priv fn Machine.ava_exception(mut vm: Machine, p: Program, actual: Value, option
     true
 }
 
+priv fn ava_suffix(message: Value) -> str {
+    if message.text.is_empty() { "" } else { ": ${message.text}" }
+}
+
 priv fn Machine.ava_check(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let position = match name {
         "fail" => 0u64,
@@ -300,7 +325,7 @@ priv fn Machine.ava_check(mut vm: Machine, p: Program, name: str, args: Vec<Valu
     }
     let msg = ava_arg(args, position)
     if name != "pass" && msg.kind != Kind.Undefined && msg.kind != Kind.String {
-        fail Issue { line, message: "t.$name(): the assertion message must be a string", thrown: true }
+        fail vm.ava_error(line, "The assertion message must be a string", name)?
     }
     let a = ava_arg(args, 0)
     let b = ava_arg(args, 1)
@@ -319,78 +344,144 @@ priv fn Machine.ava_check(mut vm: Machine, p: Program, name: str, args: Vec<Valu
         "regex" | "notRegex" => a.kind == Kind.String && b.kind == Kind.Pattern &&
             vm.ava_regex(a, b, line)? == (name == "regex"),
         "throws" | "notThrows" => {
-            if a.kind != Kind.Function { fail Issue { line, message: "t.$name() requires a function", thrown: true } }
+            if a.kind != Kind.Function { fail vm.ava_error(line, "`t.$name()` must be called with a function", name)? }
             // Only exceptions thrown by the program count. A host error,
             // unsupported syntax or exhausted budget cannot satisfy throws.
+            let returned = Value {}
             let error: Option<Value> = try {
-                let _ = vm.call(p, a, [], line)?
+                returned = vm.call(p, a, [], line)?
                 .None
             } catch {
                 Issue { thrown: true, value, .. } => .Some(value ?? Value {}),
                 _ => ?,
             }
-            if name == "throws" && error is .Some(actual) && vm.ava_exception(p, actual, b, line)? { return actual.clone() }
-            name == "notThrows" && error.is_none()
+            if name == "throws" && error is .Some(actual) {
+                if vm.ava_exception(p, actual, b, line)? { return actual.clone() }
+                let problem = vm.ava_error(line, msg.text, name, .Some(actual.clone()))?
+                let reason = if vm.ava_is_error(p, actual, line)? { "unexpected exception" } else { "exception that is not an error" }
+                problem.message = "t.$name(): $reason ${vm.render(actual)}${ava_suffix(msg)}"
+                fail problem
+            }
+            if name == "notThrows" && error is .Some(actual) {
+                let problem = vm.ava_error(line, msg.text, name, .Some(actual.clone()))?
+                problem.message = "t.$name(): function threw ${vm.render(actual)}${ava_suffix(msg)}"
+                fail problem
+            }
+            if name == "throws" {
+                let problem = vm.ava_error(line, msg.text, name)?
+                problem.message = "t.throws(): Function did not throw, instead returned: ${vm.render(returned)}${ava_suffix(msg)}"
+                fail problem
+            }
+            true
         },
         _ => fail Issue { line, message: "Unsupported AVA assertion t.$name()" },
     }
     if !ok {
-        let message = if msg.kind == Kind.String { msg.text.clone() } else if name == "fail" { "test failed" }
+        let message = if msg.kind == Kind.String { msg.text.clone() } else if name == "fail" { "Test failed via `t.fail()`" }
             else if position == 1 { vm.render(a) } else { "${vm.render(a)}, ${vm.render(b)}" }
-        fail Issue { line, message: "t.$name(): $message", thrown: true }
+        let problem = vm.ava_error(line, if name == "fail" || msg.kind == Kind.String { message } else { "" }, name)?
+        problem.message = "t.$name(): $message"
+        fail problem
     }
     boolean(true)
 }
 
-priv fn Machine.ava_action(mut vm: Machine, p: Program, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.ava_action(mut vm: Machine, p: Program, index: u64, method: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if method == "log" {
         if args.is_empty() { return Value {} }
-        return vm.host_call(p, builtin("console.log"), args, line)?
+        let parts: Vec<str> = []
+        for arg in args { parts.push(console_text(vm.render(arg))) }
+        vm.ava_log(index, std.text.join(parts, " "), line)?
+        return Value {}
     }
     if method == "plan.skip" { return Value {} }
-    if method == "timeout" {
+    if method is "timeout" | "timeout.clear" {
+        if index != 0 { fail Issue { line, message: "Unsupported AVA attempt timeout" } }
+        if method == "timeout.clear" {
+            vm.bun.duration = 0
+            vm.bun.timeout_message = ""
+            return Value {}
+        }
         if args.is_empty() || args[0].kind != Kind.Number { fail vm.node_error(line, "", "Expected a number")? }
+        let duration = attempt_number(args[0], "timeout", 2147483647, line)?
+        let message = ava_arg(args, 1)
+        if !(message.kind is .Undefined | .String) { fail vm.node_error(line, "", "The timeout message must be a string")? }
+        vm.bun.duration = if duration == 0 { 1u64 } else { duration }
+        vm.bun.started = std.perf.now_ns()
+        vm.bun.timeout_message = if message.kind == Kind.String { message.text.clone() } else { "Test timeout exceeded" }
         return Value {}
     }
     if method == "plan" {
         if args.is_empty() || args[0].kind != Kind.Number { fail vm.node_error(line, "", "Expected a number")? }
-        vm.ava.active.plan = .Some(args[0].number)
+        vm.ava.frames[index].plan = .Some(args[0].number)
         return Value {}
     }
-    if vm.ava.active.finishing { fail Issue { line, message: "t.$method() during teardown", thrown: true } }
     if method == "teardown" {
-        if vm.ava.active.phase != "test" && vm.ava.active.phase != "before" && vm.ava.active.phase != "beforeEach" {
+        if vm.ava.frames[index].finishing {
+            fail Issue { line, message: "`t.teardown()` cannot be used during teardown", thrown: true }
+        }
+        if vm.ava.frames[index].phase != "test" && vm.ava.frames[index].phase != "before" && vm.ava.frames[index].phase != "beforeEach" {
             fail Issue { line, message: "t.teardown() is only allowed in tests and setup functions", thrown: true }
         }
         if args.is_empty() || args[0].kind != Kind.Function { fail vm.node_error(line, "", "Expected a teardown function")? }
         vm.charge(96, line)?
-        vm.ava.active.cleanups.push(args[0].clone())
+        vm.ava.frames[index].cleanups.push(args[0].clone())
         return Value {}
     }
     if method == "snapshot" { fail Issue { line, message: "Unsupported AVA assertion t.$method()" } }
-    vm.ava.active.count += 1
+    if index == 0 && vm.bun.duration != 0 {
+        // AVA measures inactivity. Each assertion renews a live deadline.
+        let now = std.perf.now_ns()
+        if now - vm.bun.started >= vm.bun.duration * 1000000 {
+            fail Issue { line, message: vm.bun.timeout_message.clone(), thrown: true }
+        }
+        vm.bun.started = now
+    }
+    vm.ava.frames[index].count += 1
     if method.ends_with(".skip") { return Value {} }
-    if method is "throwsAsync" | "notThrowsAsync" { return vm.ava_async(p, method.clone(), args, line)? }
+    if method is "throwsAsync" | "notThrowsAsync" { return vm.ava_async(p, index, method.clone(), args, line)? }
     vm.ava_check(p, method, args, line)?
 }
 
 // The assertion is counted at the call and decided in its own reaction, so
 // sibling jobs keep their order while the test awaits the result.
-priv fn Machine.ava_async(mut vm: Machine, p: Program, move name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.ava_async(mut vm: Machine, p: Program, index: u64, move name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let source = ava_arg(args, 0)
-    if source.callable() {
+    let msg = ava_arg(args, if name == "throwsAsync" { 2u64 } else { 1u64 })
+    if msg.kind != Kind.Undefined && msg.kind != Kind.String {
+        // AVA observes a supplied promise even when validation fails. A
+        // function, on the other hand, must not be invoked in this case.
+        if source.kind == Kind.BunPromise {
+            vm.ava.frames[index].pending_assertions += 1
+            let child = vm.bun_pending(line)?
+            vm.ava_subscribe(p, index, "invalidMessage", source, child, line, string(name))?
+            return child
+        }
+        fail vm.ava_error(line, "The assertion message must be a string", name)?
+    }
+    let callback = source.callable()
+    if callback {
         source = try { vm.call(p, source, [], line)? } catch {
-            Issue { thrown: true, message, .. } => fail Issue { line, message: "t.$name(): function threw synchronously: $message", thrown: true },
+            Issue { thrown: true, message, value, .. } => {
+                let problem = vm.ava_error(line, msg.text, name, value)?
+                problem.message = "t.$name(): function threw synchronously: $message${ava_suffix(msg)}"
+                fail problem
+            },
             _ => ?,
         }
     }
     if source.kind != Kind.BunPromise && vm.may_be_thenable(source) { source = vm.bun_promise(source, false, line)? }
-    if source.kind != Kind.BunPromise { fail Issue { line, message: "t.$name() requires a promise or a function returning one", thrown: true } }
+    if source.kind != Kind.BunPromise {
+        if !callback { fail vm.ava_error(line, "`t.$name()` must be called with a function or promise", name)? }
+        let problem = vm.ava_error(line, msg.text, name)?
+        problem.message = "t.$name(): function did not return a promise${ava_suffix(msg)}"
+        fail problem
+    }
     let child = vm.bun_pending(line)?
-    vm.charge(216, line)?
-    vm.heap[child.index].keys = [source.clone(), ava_arg(args, 1), Value { kind: Kind.String, text: name, index: vm.ava.active.token }]
-    let job = Value { kind: Kind.Builtin, text: "promise.ava", index: child.index, scope: line, number: vm.async_context.to_f64() }
-    vm.bun_subscribe(p, source.index, move job, line)?
+    vm.ava.frames[index].pending_assertions += 1
+    // notThrowsAsync observes the result of a .then() in a second reaction.
+    let action = if name == "notThrowsAsync" { "notThrowsChain" } else { name }
+    vm.ava_subscribe(p, index, action, source, child, line, ava_arg(args, 1), msg)?
     child
 }
 
@@ -398,31 +489,94 @@ fn Machine.ava_reaction(mut vm: Machine, p: Program, job: Value) needs { std.sys
     let line = job.scope
     let keys = std.mem.take(mut vm.heap[job.index].keys)
     let name = keys[2].text
-    vm.ava_current(keys[2].index, line)?
+    let index = keys[2].index
+    vm.ava_current(index, keys[2].scope, line)?
+    if name == "notThrowsChain" {
+        let child = Value { kind: Kind.BunPromise, index: job.index }
+        return vm.ava_subscribe(p, index, "notThrowsAsync", keys[0], child, line, keys[1], keys[3])?
+    }
+    if name == "invalidMessage" {
+        vm.ava.frames[index].pending_assertions -= 1
+        let error = vm.ava_error(line, "The assertion message must be a string", keys[1].text)?
+        vm.ava.frames[index].save(error)
+        let failure = vm.ava_failure(line)?
+        return vm.bun_settle(p, job.index, failure.value ?? Value {}, true, line)?
+    }
     let rejected = vm.heap[keys[0].index].items[2].truth()
     let value = vm.heap[keys[0].index].items[0].clone()
-    let throws = name == "throwsAsync"
-    if rejected == throws && (!throws || vm.ava_exception(p, value, keys[1], line)?) {
-        return vm.bun_settle(p, job.index, if throws { value } else { Value {} }, false, line)?
+    if name is "attempt" | "cleanup" {
+        if rejected && vm.ava.frames[index].error.is_none() {
+            let error = if name == "attempt" { vm.ava_error(line, "Rejected promise returned by test", "", .Some(value.clone()))? }
+                else { Issue { line, message: vm.render(value), value: .Some(value.clone()), thrown: true } }
+            vm.ava.frames[index].save(error)
+        }
+        return vm.ava_finish_attempt(p, index, Value { kind: Kind.BunPromise, index: job.index }, line)?
     }
-    let error = vm.node_error(line, "", "t.$name(): promise ${if rejected { "rejected with" } else { "resolved to" }} ${vm.render(value)}", "AssertionError")?
-    vm.ava.active.save(error)
-    vm.bun_settle(p, job.index, error.value ?? Value {}, true, line)?
+    vm.ava.frames[index].pending_assertions -= 1
+    let throws = name == "throwsAsync"
+    let matched = try { rejected == throws && (!throws || vm.ava_exception(p, value, keys[1], line)?) }
+    if matched is .Err(error) {
+        if !error.thrown { fail error.clone() }
+        vm.ava.frames[index].save(error.clone())
+        return vm.bun_settle(p, job.index, error.value ?? string(error.message), true, line)?
+    }
+    if matched? {
+        return vm.bun_settle(p, job.index, if throws { value } else { boolean(true) }, false, line)?
+    }
+    let cause: Option<Value> = if rejected { .Some(value.clone()) } else { .None }
+    let error = vm.ava_error(line, keys[3].text, name, cause)?
+    let detail = if !rejected { "resolved to" } else if throws && !vm.ava_is_error(p, value, line)? {
+        "rejected with exception that is not an error"
+    } else { "rejected with" }
+    error.message = "t.$name(): promise $detail ${vm.render(value)}${ava_suffix(keys[3])}"
+    vm.ava.frames[index].save(error)
+    let failure = vm.ava_failure(line)?
+    vm.bun_settle(p, job.index, failure.value ?? Value {}, true, line)?
+}
+
+priv fn AvaActive.asserted(mut frame: AvaActive, status: str, line: u64) {
+    if frame.finishing {
+        frame.save(Issue { line, message: "Assertion $status, but test has already finished", thrown: true })
+    } else if frame.pending_attempts != 0 {
+        frame.save(Issue { line, message: "Assertion $status, but an attempt is pending. Use the attempt’s assertions instead", thrown: true })
+    }
 }
 
 fn Machine.ava_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text
+    if name is "ava.commit" | "ava.discard" { return vm.ava_decide(target, args, line)? }
     if name.starts_with("ava.t.") {
-        vm.ava_current(target.scope, line)?
-        return try { vm.ava_action(p, name[6..name.len()], args, line)? } catch {
+        let index = target.index
+        vm.ava_current(index, target.scope, line)?
+        if vm.ava.frames[index].done { fail Issue { line, message: "Inactive AVA attempt" } }
+        if name == "ava.t.try" {
+            return try { vm.ava_try(p, index, args, line)? } catch {
+                Issue { thrown: true, value, message, .. } => vm.bun_promise(value ?? string(message), true, line)?,
+                _ => ?,
+            }
+        }
+        let method = name[6..name.len()]
+        let assertion = ava_assertion(method) || (method.ends_with(".skip") && method != "plan.skip")
+        let result = try { vm.ava_action(p, index, method, args, line)? } catch {
             e => {
                 // A caught assertion must still fail its test. Capability
                 // errors are never hidden by a previous assertion.
-                let usage = (name == "ava.t.plan" || name == "ava.t.teardown") && e.value.is_some()
-                if !usage || !e.thrown { vm.ava.active.save(e) }
-                fail e
+                if !e.thrown { fail e }
+                if (method == "plan" || method == "teardown") && e.value.is_some() { fail e }
+                if assertion { vm.ava.frames[index].asserted("failed", line) }
+                vm.ava.frames[index].save(e)
+                if !assertion { fail e }
+                let failure = vm.ava_failure(line)?
+                if method is "throwsAsync" | "notThrowsAsync" {
+                    return vm.bun_promise(failure.value ?? Value {}, true, line)?
+                }
+                fail failure
             },
         }
+        if assertion {
+            vm.ava.frames[index].asserted(if method is "throwsAsync" | "notThrowsAsync" { "started" } else { "passed" }, line)
+        }
+        return result
     }
     if name == "ava.test.macro" { return vm.ava_macro(args, line)? }
     if name == "ava.complete" {
@@ -446,50 +600,52 @@ fn Machine.ava_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>
 // the whole region unless a write to shared state made it escape.
 priv fn TestRun.ava_invoke(mut run: TestRun, callback: Value, args: Vec<Value>, declared: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if run.remaining == 0 || run.vm.bytes == 0 { fail Issue { line: 0, message: "File resource limit exceeded" } }
-    let allowance = if run.remaining < 2000000 { run.remaining } else { 2000000u64 }
-    run.vm.steps = allowance
+    let allowance = std.num.min(run.remaining, run.vm.test_steps)
+    run.vm.grant_steps(allowance)
     defer { run.remaining -= if run.vm.steps == allowance { 1u64 } else { allowance - run.vm.steps } }
     // AVA calls the declared implementation with null as the receiver.
     // User teardowns and completion handlers are ordinary function calls.
     let receiver = if declared { Value { kind: Kind.Null } } else { Value {} }
     run.vm.open_loop(std.perf.now_ns(), 0)
+    run.vm.bun.callback_framework = "AVA"
     defer run.vm.close_loop()
     let value = try {
         let returned = run.vm.call(run.program, callback, args, 0, true, receiver)?
+        // Synchronous bodies finish immediately. A directly interpreted
+        // async body yields to queued reactions before AVA verifies it.
+        if declared && returned.kind != Kind.BunPromise {
+            if awaits_work(run.vm, run.program, callback, returned) { run.vm.bun_checkpoint(run.program, 0)? }
+            run.vm.ava_verify(0)?
+        }
         run.vm.finish_callback(run.program, callback, returned, 0)?
     } catch { e => fail run.vm.job_failure(run.program, e) }
+    if run.vm.bun.duration != 0 && std.perf.now_ns() - run.vm.bun.started >= run.vm.bun.duration * 1000000 {
+        fail Issue { line: 0, message: run.vm.bun.timeout_message.clone(), thrown: true }
+    }
     if run.vm.may_have_protocol(value, "then") || run.vm.may_have_protocol(value, "subscribe") {
         fail Issue { line: 0, message: "AVA thenables and observables require JavaScriptCore" }
     }
 }
 
-priv fn AvaActive.save(mut active: AvaActive, error: Issue) {
+fn AvaActive.save(mut active: AvaActive, error: Issue) {
     if active.error.is_none() || !error.thrown { active.error = .Some(error.clone()) }
 }
 
 priv fn TestRun.ava_begin(mut run: TestRun, task: AvaTask, suffix: str, context: Value, passed: Value) needs { std.sys.Fs, std.sys.Clock } {
     let title = "${task.name}$suffix"
-    let body = task.phase == "test"
     run.vm.identity += 1
     let token = if task.token == 0 { run.vm.identity } else { task.token }
-    run.vm.ava.active = AvaActive { token, title: title.clone(), phase: task.phase.clone(), passed: passed.clone(), context: context.clone() }
+    run.vm.ava.frames = [AvaActive { token, title: title.clone(), phase: task.phase.clone(), passed: passed.clone(), context: context.clone() }]
     let args: Vec<Value> = []
     if task.phase != "teardown" { args.push(Value { kind: Kind.Ava, text: "context", scope: token }) }
     for value in task.args { args.push(value.clone()) }
-    try { run.ava_invoke(task.callback, args, task.phase != "teardown")? } catch { e => run.vm.ava.active.save(e) }
-    run.vm.ava.active.finishing = true
-    let count = run.vm.ava.active.count
-    if run.vm.ava.active.plan is .Some(plan) {
-        if plan != count.to_f64() {
-            run.vm.ava.active.save(Issue { line: 0, message: "Planned for ${number_text(plan)} assertions, but got $count", thrown: true })
-        }
-    } else if body && count == 0 {
-        run.vm.ava.active.save(Issue { line: 0, message: "Test finished without running any assertions", thrown: true })
-    }
+    try { run.ava_invoke(task.callback, args, task.phase != "teardown")? } catch { e => run.vm.ava.frames[0].save(e) }
+    try { run.vm.ava_verify(0)? } catch { e => run.vm.ava.frames[0].save(e) }
 }
 
 priv fn TestRun.ava_end(mut run: TestRun, mut r: Results, task: AvaTask, mut context: Value, mut cleanups: Vec<AvaTask>) -> bool {
-    let active = std.mem.replace(mut run.vm.ava.active, AvaActive {})
+    let frames = std.mem.take(mut run.vm.ava.frames)
+    let active = std.mem.replace(mut frames[0], AvaActive {})
     let title = active.title
     let body = task.phase == "test"
     if !body {
@@ -549,12 +705,19 @@ priv fn TestRun.ava_cleanup(mut run: TestRun, mut r: Results, callbacks: Vec<Ava
     ok
 }
 
-priv fn Machine.ava_copy(mut vm: Machine, source: Value) -> Value fails { Issue } {
+fn Machine.ava_copy(mut vm: Machine, source: Value) -> Value fails { Issue } {
     if source.primitive() || source.kind == Kind.Function { return source.clone() }
     let data = Record {}
     if source.kind == Kind.Array {
         for i in 0..vm.heap[source.index].items.len() { data.append_field("$i", vm.heap[source.index].items[i].clone()) }
-    } else { vm.spread(mut data, "object", source, 0)? }
+    } else {
+        if !(source.kind is .Object | .Map | .Set) { fail Issue { line: 0, message: "Unsupported ava context" } }
+        for prop in vm.heap[source.index].properties {
+            if !prop.enumerable { continue }
+            if prop.value.is_getter() { fail Issue { line: 0, message: "Unsupported getter in an ava context" } }
+            data.set_field(prop.name, prop.value.clone())
+        }
+    }
     vm.record(Kind.Object, move data, 0)?
 }
 
@@ -564,7 +727,7 @@ priv struct AvaSlot {
     suffix: str,
     context: Value,
     cleanups: Vec<AvaTask> = [],
-    work: AvaActive = AvaActive {},
+    work: Vec<AvaActive> = [],
     ready: bool = true,
     passed: bool = false,
     checked: bool = true,
@@ -626,13 +789,13 @@ priv fn TestRun.ava_group(mut run: TestRun, mut r: Results, tests: Vec<AvaTask>,
             if run.remaining == 0 || run.vm.bytes == 0 { fail Issue { line: 0, message: "File resource limit exceeded" } }
             if !slots[i].ready { finished.push(i); continue }
             let task = tests[slots[i].index]
-            if slots[i].work.token == 0 {
+            if slots[i].work.is_empty() {
                 run.ava_begin(task, "", slots[i].context, Value {})
-            } else { run.vm.ava.active = std.mem.replace(mut slots[i].work, AvaActive {}) }
-            if !run.vm.ava.active.cleanups.is_empty() {
-                let callback = run.vm.ava.active.cleanups.pop() ?? fail Issue { line: 0, message: "Missing AVA teardown" }
-                try { run.ava_invoke(callback, [])? } catch { e => run.vm.ava.active.save(e) }
-                slots[i].work = std.mem.replace(mut run.vm.ava.active, AvaActive {})
+            } else { run.vm.ava.frames = std.mem.take(mut slots[i].work) }
+            if !run.vm.ava.frames[0].cleanups.is_empty() {
+                let callback = run.vm.ava.frames[0].cleanups.pop() ?? fail Issue { line: 0, message: "Missing AVA teardown" }
+                try { run.ava_invoke(callback, [])? } catch { e => run.vm.ava.frames[0].save(e) }
+                slots[i].work = std.mem.take(mut run.vm.ava.frames)
                 next.push(i)
             } else {
                 let context = Value {}

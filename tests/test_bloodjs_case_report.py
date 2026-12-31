@@ -74,6 +74,32 @@ class CaseReport(unittest.TestCase):
                     cases = json.loads(proc.stdout)["reports"][0]["tests"]
                     self.assertEqual([case["titles"][-1] for case in cases], expected)
 
+    def test_missing_arguments_and_zero_follow_the_installed_version(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "node_modules/vitest/package.json"
+            manifest.parent.mkdir(parents=True)
+            test = root / "case.test.ts"
+            test.write_text("""
+                import {test, expect} from "vitest";
+                test.for([null, 0, -0])("a $0", value => { expect(value ? "text" : typeof value).toMatch(/object|number/); });
+                test.each([null, 0])("b %j %s", () => {});
+                test.each([7])("c 100%% %s", () => {});
+            """)
+            for version, expected in [
+                ("2.1.9", ["a $0", "a $0", "a $0", "b %j %s", "b 0 %s", "c 100% 7"]),
+                ("3.2.4", ["a undefined", "a +0", "a -0", "b %j %s", "b 0 %s", "c 100% 7"]),
+                ("4.1.12", ["a undefined", "a +0", "a -0", "b undefined undefined", "b 0 undefined", "c 100% 7 undefined"]),
+                ("5.1.2", ["a undefined", "a 0", "a -0", "b undefined undefined", "b 0 undefined", "c 100% 7 undefined"]),
+            ]:
+                with self.subTest(version=version):
+                    manifest.write_text(json.dumps({"name": "vitest", "version": version}))
+                    proc = subprocess.run([ROOT / "bloodtest", "--blood", "--vitest-cases", test], cwd=root,
+                                          text=True, capture_output=True, timeout=15)
+                    cases = json.loads(proc.stdout)["reports"][0]["tests"]
+                    self.assertEqual([case["titles"][-1] for case in cases], expected, proc.stderr)
+                    self.assertEqual(proc.returncode, 0, proc)
+
     def test_hook_failure_marks_blocked_descendants(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp, "blocked.test.ts")

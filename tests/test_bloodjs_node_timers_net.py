@@ -424,9 +424,10 @@ class NodeTimersNetSuite(unittest.TestCase):
                 objIntact: obj.a,
             }));
         """)
-        denied = self.write("worker_denied.mjs", 'import { Worker } from "node:worker_threads"; try { new Worker("x"); } catch (e) {}')
-        proc = self.cli(ROOT / "bloodjs", denied, status=1)
-        self.assertIn("unsupported in the offline", proc.stderr)
+        self.compare_script("""
+            import { Worker } from "node:worker_threads";
+            try { new Worker("x"); } catch (e) { console.log(JSON.stringify([e.name, e.code])); }
+        """, expected=["TypeError", "ERR_WORKER_PATH"])
 
     def test_dynamic_import_node_modules_and_blocked_modules(self):
         self.compare_script("""
@@ -475,13 +476,13 @@ class NodeTimersNetSuite(unittest.TestCase):
 
         for blocked_src, expected in [
             ('test("cluster", async () => { await import("node:cluster"); });', "Dynamic import requires a static import"),
-            ('test("cp", async () => { const cp = await import("node:child_process"); cp.execSync("echo hi"); });', "Child processes are unsupported in BloodJS"),
+            ('test("cp", async () => { const cp = await import("node:child_process"); cp.fork("hi", [], {execArgv: ["--require", "x"]}); });', "unsupported in BloodJS"),
         ]:
             self.run_vitest(blocked_src, passed=0, failed=1, error=expected)
 
         for blocked_src, expected in [
-            ('require("child_process").execSync("echo hi");', "child processes are unsupported"),
-            ('require("node:child_process").spawn("echo", ["hi"]);', "child processes are unsupported"),
+            ('require("child_process").execSync("exit 3");', "command failed: exit 3"),
+            ('require("node:child_process").fork("hi", [], {execArgv: ["--require", "x"]});', "unsupported in bloodjs"),
             ('require("cluster");', "unsupported"),
         ]:
             script = self.write("blocked.cjs", blocked_src)

@@ -16,16 +16,18 @@ import (
 )
 
 type report struct {
-	Engine    string   `json:"engine"`
-	Passed    int      `json:"passed"`
-	Failed    int      `json:"failed"`
-	Skipped   int      `json:"skipped"`
-	Files     int      `json:"files"`
-	Errors    []string `json:"errors"`
-	Logs      []string `json:"logs"`
-	Elapsed   int64    `json:"elapsed_us"`
-	retried   int
-	testPaths []string
+	OmittedStages []string       `json:"omitted_package_steps,omitempty"`
+	Tests         *[]projectCase `json:"tests,omitempty"`
+	Engine        string         `json:"engine"`
+	Passed        int            `json:"passed"`
+	Failed        int            `json:"failed"`
+	Skipped       int            `json:"skipped"`
+	Files         int            `json:"files"`
+	Errors        []string       `json:"errors"`
+	Logs          []string       `json:"logs"`
+	Elapsed       int64          `json:"elapsed_us"`
+	retried       int
+	testPaths     []string
 }
 
 func (r *report) fail(s string) {
@@ -382,7 +384,9 @@ func (p *project) runWithSignals(exe string, sig <-chan os.Signal) (int, bool) {
 		case "vitest":
 			args = append(args, "--reporter=json", "--outputFile="+path)
 		case "jest":
-			args = append(args, "--json", "--outputFile="+path)
+			// --json also switches the console inside each Jest worker to
+			// stderr. Keep the same stream semantics as an ordinary run.
+			args = append(args, "--json", "--outputFile="+path, "--useStderr=false")
 		case "node":
 			if p.opts.Watch {
 				fmt.Fprintln(os.Stderr, "Use node --test --watch without --json")
@@ -398,6 +402,7 @@ func (p *project) runWithSignals(exe string, sig <-chan os.Signal) (int, bool) {
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = p.dir
 	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(p.dir, "node_modules/.bin")+":"+os.Getenv("PATH"))
+	cmd.Env = append(cmd.Env, p.opts.unitEnv...)
 	cmd.Stderr = os.Stderr
 	if p.opts.JSON {
 		cmd.Stdout = os.Stderr
@@ -473,6 +478,12 @@ func (p *project) runWithSignals(exe string, sig <-chan os.Signal) (int, bool) {
 		}
 		if p.tool == "ava" && err == nil {
 			p.checkAVAFiles(&r, path)
+		}
+		r.OmittedStages = p.opts.omittedStages
+		if p.opts.TestIDs && err == nil {
+			if detailErr := r.projectIDs(p.dir, raw); detailErr != nil {
+				r.fail(detailErr.Error())
+			}
 		}
 		p.checkSelection(&r)
 		if final && code != 0 && r.Failed == 0 {

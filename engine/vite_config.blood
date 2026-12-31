@@ -6,9 +6,15 @@ pub struct ViteConfig {
     root: str = "",
     dir: str = "",
     globals: bool = false,
+    allow_only: bool = true,
+    jsdom: bool = false,
+    has_jsdom: bool = false,
+    config_dir: str = "",
     setup: Vec<str> = [],
     aliases: Vec<(str, str)> = [],
     conditions: Vec<str> = [],
+    // What Vite adds to a path without an extension, in this order.
+    extensions: Vec<str> = [],
     env: Vec<(str, str)> = [],
     jsx: JsxConfig = JsxConfig {},
     include: Vec<str> = [VITEST_INCLUDE],
@@ -27,6 +33,41 @@ pub struct ViteConfig {
     // Uses settings that only --blood reads. A --hybrid run keeps such a
     // project on JavaScriptCore, because a started file never falls back.
     blood_only: bool = false,
+    // The rest comes from the evaluated configuration of a package.
+    jest: bool = false,
+    environment: str = "",
+    window_url: str = "",
+    // The options for jsdom as JSON, and the major version of the runner.
+    dom_options: str = "",
+    happy_options: str = "",
+    // Where the plugins of the project are found, or nothing without one.
+    components: str = "",
+    // They may also change scripts, not only components.
+    transforms: bool = false,
+    drop_type_fields: bool = false,
+    major: u64 = 0,
+    // What the environment of Jest matches in "exports" instead of "node".
+    jest_conditions: Vec<str> = [],
+    // The names and directories of the packages in a Jest project.
+    haste: Vec<(str, str)> = [],
+    // Snapshots name plain arrays and objects, as before Jest 29.
+    old_snapshots: bool = false,
+    // The input of babel_files.blood, if the project needs its own Babel.
+    babel: str = "",
+    vm_modules: bool = false,
+    // Source that runs before the setup files.
+    prelude: str = "",
+    rules: Vec<AliasRule> = [],
+    // Style sheets keep their content.
+    css: bool = false,
+    typecheck: Option<Typecheck> = .None,
+    typecheck_filters: Vec<str> = [],
+    process_env: Vec<(str, str)> = [],
+    removed_env: Vec<str> = [],
+    // Modules that Jest runs once around all files, and its rootDir.
+    global_setup: str = "",
+    global_teardown: str = "",
+    root_dir: str = "",
 }
 
 const VITEST_INCLUDE: str = "**/*.{test,spec}.{js,ts,mjs,mts,jsx,tsx,cjs,cts}"
@@ -48,9 +89,22 @@ priv fn vitest_major(root: str) -> u64 needs { std.sys.Fs } {
     5
 }
 
+// Vitest 1's JSON reporter includes the unnamed root suite, even for
+// top-level tests. Keep explicit empty describe titles in addition to it.
+fn legacy_vitest_report(path: str, imported: bool) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(std.sys.Fs.resolve(path) ?? path.clone()) ?? "."
+    if vitest_major(dir) != 1 { return false }
+    if imported { return true }
+    // A project may use Vitest globals with no Vitest import. A transitive
+    // dependency alone is not evidence that these globals belong to Vitest.
+    project_test_api(path) == "vitest"
+}
+
+const VITE_EXTENSIONS: [str; 7] = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"]
+
 // Vitest 4 shortened its default exclude list.
 priv fn default_config(root: str, major: u64) -> ViteConfig {
-    let cfg = ViteConfig { root: root.clone(), conditions: ["module", "node", "development"] }
+    let cfg = ViteConfig { root: root.clone(), major, conditions: ["module", "node", "development"], extensions: VITE_EXTENSIONS.to_vec() }
     if major < 4 {
         cfg.exclude = ["**/node_modules/**", "**/dist/**", "**/cypress/**", "**/.{idea,git,cache,output,temp}/**",
             "**/{karma,rollup,webpack,vite,vitest,jest,ava,babel,nyc,cypress,tsup,build,eslint,prettier}.config.*"]
@@ -188,36 +242,114 @@ priv fn Parser.config_define(mut p: Parser, mut cfg: ViteConfig, key: str) fails
     cfg.defines = kept
 }
 
-priv fn Parser.config_project(mut p: Parser, base: ViteConfig, index: u64, major: u64) -> ViteConfig fails { Issue } {
-    // extends decides what the other keys start from, so find it first.
-    // Vitest 5 made it the default.
-    let extends = major >= 5
-    let start = p.pos
+// Project patterns match the entire label. Only * is special, even in a
+// scoped name containing a slash. An exclusion always wins.
+fn selected_project(name: str, patterns: Vec<str>) -> bool fails { Issue } {
+    let label = std.text.lower(name)
+    let positive = false
+    let selected = false
+    let excluded = false
+    for value in patterns {
+        let negative = value.starts_with("!")
+        let pattern = if negative { value[1..value.len()].clone() } else { value.clone() }
+        if pattern.is_empty() || pattern.contains("\r") || pattern.contains("\n") || pattern.contains("\0") {
+            fail vite_error("Invalid --vitest-project pattern")
+        }
+        let matches = component_matches(std.text.lower(pattern).split("*"), label)
+        if negative { excluded = excluded || matches }
+        else { positive = true; selected = selected || matches }
+    }
+    !excluded && (!positive || selected)
+}
+
+fn no_project(patterns: Vec<str>) -> Issue {
+    vite_error("no Vitest project matches --vitest-project ${std.json.encode(patterns)}")
+}
+
+priv fn Parser.project_name(mut p: Parser) -> str fails { Issue } {
+    let name = ""
+    if p.eat("{") {
+        let seen = Set.new<str>()
+        while !p.eat("}") {
+            let key = if p.tokens[p.pos].kind == "str" { p.config_text()? } else { p.name(true)? }
+            if !seen.insert(key.clone()) { fail p.error("Duplicate test.name key '$key'") }
+            p.need(":")?
+            if key == "label" { name = p.config_text()? }
+            else if key == "color" { let _ = p.config_text()? }
+            else { fail p.error("Unsupported test.name key '$key'") }
+            if p.eat("}") { break }
+            p.need(",")?
+        }
+    } else { name = p.config_text()? }
+    if name.is_empty() || name.contains("\r") || name.contains("\n") { fail p.error("Invalid test.name") }
+    name
+}
+
+// Read the label before interpreting any project options. The whole entry
+// must still be static data, including projects excluded by the CLI.
+priv fn Parser.project_test_name(mut p: Parser, fallback: str, defaults: bool) -> str fails { Issue } {
+    let name = fallback.clone()
+    let named = false
     p.need("{")?
     while !p.eat("}") {
         let key = if p.tokens[p.pos].kind == "str" { p.config_text()? } else { p.name(true)? }
         p.need(":")?
-        if key == "extends" {
-            extends = p.eat("true")
-            if !extends && !p.eat("false") { fail p.error("Only a boolean extends is supported") }
-        } else { p.config_data(!base.defaults.is_empty())? }
+        if key == "name" {
+            if named { fail p.error("Duplicate test.name") }
+            name = p.project_name()?
+            named = true
+        } else { p.config_data(defaults)? }
         if p.eat("}") { break }
         p.need(",")?
+    }
+    name
+}
+
+priv fn Parser.config_project(mut p: Parser, base: ViteConfig, index: u64, major: u64, patterns: Vec<str>) -> Option<ViteConfig> fails { Issue } {
+    let start = p.pos
+    let name = "$index"
+    let extends_at = 0u64
+    let seen = Set.new<str>()
+    p.need("{")?
+    while !p.eat("}") {
+        let key = if p.tokens[p.pos].kind == "str" { p.config_text()? } else { p.name(true)? }
+        if !seen.insert(key.clone()) { fail p.error("Duplicate project key '$key'") }
+        p.need(":")?
+        if key == "test" { name = p.project_test_name(name, !base.defaults.is_empty())? }
+        else {
+            if key == "extends" { extends_at = p.pos }
+            p.config_data(!base.defaults.is_empty())?
+        }
+        if p.eat("}") { break }
+        p.need(",")?
+    }
+    if !selected_project(name, patterns)? { return .None }
+    // Vitest 5 made inheritance the default.
+    let extends = major >= 5
+    if extends_at != 0 {
+        p.pos = extends_at
+        extends = p.eat("true")
+        if !extends && !p.eat("false") { fail p.error("Only a boolean extends is supported") }
     }
     p.pos = start
     let cfg = if extends { base.clone() } else { default_config(base.root, major) }
     // The root env stays the default even without extends. Later entries win.
+    cfg.has_jsdom = base.has_jsdom
+    cfg.drop_type_fields = base.drop_type_fields
+    cfg.config_dir = base.config_dir.clone()
     cfg.env = base.env.clone()
-    cfg.name = "$index"
+    cfg.name = name
     cfg.defaults = base.defaults.clone()
-    p.config_object(mut cfg, "project")?
+    try { p.config_object(mut cfg, "project")? } catch {
+        e => fail p.error("[${cfg.name}] ${e.message}"),
+    }
     // The first matching alias wins, and a project overrides its base.
     if extends {
         let own = cfg.aliases.slice(base.aliases.len(), cfg.aliases.len())
         for alias in base.aliases { own.push(alias.clone()) }
         cfg.aliases = own
     }
-    cfg
+    .Some(cfg)
 }
 
 priv fn normalize_dir(raw: str) -> str fails { Issue } {
@@ -278,7 +410,26 @@ priv fn resolve_scan_dir(root: str, dir: str) -> str needs { std.sys.Fs } fails 
     relative
 }
 
-priv fn Parser.config_object(mut p: Parser, mut cfg: ViteConfig, section: str) fails { Issue } {
+// Only the common static new URL("./dir", import.meta.url).pathname
+// expression is allowed. No constructor or other project code runs here.
+priv fn Parser.alias_target(mut p: Parser, cfg: ViteConfig) -> str fails { Issue } {
+    if !p.eat("new") {
+        let path = p.config_text()?
+        if !path.starts_with("/") && !path.starts_with("./") { fail p.error("Alias targets must be absolute paths or ./ paths") }
+        return path
+    }
+    p.need("URL")?
+    p.need("(")?
+    let name = p.config_text()?
+    if !name.starts_with("./") || name.contains("#") || name.contains("?") || name.contains("%") ||
+        name.contains("\\") || name.contains("..") || cfg.config_dir.is_empty() { fail p.error("Expected a relative URL path") }
+    for token in [",", "import", ".", "meta", ".", "url", ")", ".", "pathname"] { p.need(token)? }
+    let path = std.path.normalize(std.path.join(cfg.config_dir, name))
+    if name.ends_with("/") && !path.ends_with("/") { path.push("/") }
+    path
+}
+
+priv fn Parser.config_object(mut p: Parser, mut cfg: ViteConfig, section: str, child: bool = false) fails { Issue } {
     p.need("{")?
     let seen = Set.new<str>()
     let classic = false
@@ -287,26 +438,28 @@ priv fn Parser.config_object(mut p: Parser, mut cfg: ViteConfig, section: str) f
         if !seen.insert(key.clone()) || seen.len() > 128 { fail p.error("Duplicate or excessive configuration keys") }
         p.need(":")?
         if section == "alias" {
-            let path = p.config_text()?
-            if !path.starts_with("/") { fail p.error("Alias targets must be absolute paths") }
+            let path = p.alias_target(cfg)?
+            if !path.starts_with("/") { cfg.blood_only = true }
             cfg.aliases.push((key, path))
         } else if section == "env" {
             if !key.starts_with("VITE_") { fail p.error("Only VITE_ environment keys are supported") }
             cfg.env.push((key, p.config_text()?))
         } else if ((section is "" | "project") && (key is "test" | "resolve" | "esbuild")) || (section == "resolve" && key == "alias") ||
             (section == "test" && key == "env") || (key == "define" && (section is "" | "project")) {
-            p.config_object(mut cfg, key)?
+            p.config_object(mut cfg, key, section == "project")?
         } else if section == "define" {
             cfg.blood_only = true
             p.config_define(mut cfg, key)?
         } else if section == "project" && key == "extends" { p.pos += 1
-        } else if section == "test" && key == "name" && !cfg.name.is_empty() { cfg.name = p.config_text()?
-        } else if section == "test" && key == "projects" && cfg.name.is_empty() {
+        } else if section == "test" && key == "name" { cfg.name = p.project_name()?
+        } else if section == "test" && key == "projects" && !child {
             cfg.projects_at = p.pos
             p.config_data(!cfg.defaults.is_empty())?
         } else if section == "test" && key == "coverage" {
             cfg.blood_only = true
             p.config_coverage(!cfg.defaults.is_empty())?
+        } else if section == "resolve" && key == "extensions" {
+            cfg.extensions = p.config_list()?
         } else if section == "resolve" && key == "conditions" {
             // An explicit list replaces the defaults, even when empty.
             // Standalone tests always expose DEV=true and PROD=false.
@@ -327,11 +480,21 @@ priv fn Parser.config_object(mut p: Parser, mut cfg: ViteConfig, section: str) f
         } else if section == "test" && key == "include" { cfg.include = p.extend_list(mut cfg, key, cfg.include.clone())? }
         else if section == "test" && key == "exclude" { cfg.exclude = p.extend_list(mut cfg, key, cfg.exclude.clone())? }
         else if section == "test" && key == "dir" { cfg.dir = normalize_dir(p.config_text()?)? }
+        else if section == "test" && key == "allowOnly" {
+            cfg.allow_only = p.eat("true")
+            if !cfg.allow_only && !p.eat("false") { fail p.error("Expected boolean test.allowOnly") }
+        }
         else if section == "test" && key == "globals" {
             cfg.globals = p.eat("true")
             if !cfg.globals { p.need("false")? }
-        } else if section == "test" && key == "environment" {
-            if p.config_text()? != "node" { fail p.error("Only the node environment is supported") }
+        } else if section == "test" && key == "browser" { fail p.error("test.browser is unsupported") }
+        else if section == "test" && key == "environment" {
+            let environment = p.config_text()?
+            if environment == "jsdom" && cfg.has_jsdom {
+                cfg.jsdom = true
+                cfg.blood_only = true
+            } else if environment == "node" { cfg.jsdom = false }
+            else { fail p.error("Only the node environment is available without a local jsdom installation") }
         } else if section == "test" && key == "setupFiles" {
             // Setup files have no default, so a project always appends its own.
             let files: Vec<str> = if p.at("[") { p.config_list()? } else { [p.config_text()?] }
@@ -352,7 +515,47 @@ priv fn ViteConfig.root_setup(mut cfg: ViteConfig) {
     }
 }
 
-fn vite_config(path: str, root_dir: str = ".") -> ViteConfig needs { std.sys.Fs } fails { Issue } {
+priv fn installed_jsdom(root: str) -> bool needs { std.sys.Fs } {
+    let dir = root.clone()
+    while true {
+        let path = std.path.join(dir, "node_modules/jsdom/package.json")
+        if try { let _ = std.sys.Fs.stat(path)?; true } catch { std.sys.IoError { .. } => false } {
+            let data = std.sys.Fs.read_regular_bounded(path, 65536) ?? return false
+            let manifest = std.json.Value.parse(data.to_str() ?? "") ?? return false
+            let name = manifest.get_view("name") ?? return false
+            return name.as_str() == .Some("jsdom")
+        }
+        let parent = std.path.parent(dir) ?? return false
+        if parent == dir { return false }
+        dir = parent
+    }
+    false
+}
+
+// An invocation at the package root can opt into a fully parsed Vitest
+// configuration without executing the runner. Explicit paths stay direct.
+pub fn static_vitest_package() -> bool needs { std.sys.Fs } {
+    let command = project_command()
+    if command.runner != "vitest" || !command.env.is_empty() || !command.notes.is_empty() { return false }
+    for word in command.args { if !(word is "run" | "--run") { return false } }
+    for prefix in ["vitest.config.", "vite.config."] {
+        for ext in ["ts", "mts", "cts", "js", "mjs", "cjs"] {
+            let file = "$prefix$ext"
+            if try { let _ = std.sys.Fs.stat(file)?; true } catch { std.sys.IoError { .. } => false } {
+                let cfg = vite_config(file) ?? return false
+                // Only the evaluated configuration follows a tsconfig.json for JSX.
+                if cfg.jsx.source.is_empty() && (std.sys.Fs.exists("tsconfig.json") ?? false) {
+                    let types = try { std.sys.Fs.read_regular_bounded("tsconfig.json", 65536)?.to_str()?.clone() } catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+                    if types.contains("react-jsx") || types.contains("\"extends\"") { return false }
+                }
+                return cfg.projects.is_empty()
+            }
+        }
+    }
+    false
+}
+
+fn vite_config(path: str, root_dir: str = ".", patterns: Vec<str> = []) -> ViteConfig needs { std.sys.Fs } fails { Issue } {
     let root = std.sys.Fs.resolve(root_dir) ?? fail vite_error("Cannot resolve working directory")
     let source = try { std.sys.Fs.read_regular_bounded(path, 65536)?.to_str()? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => fail vite_error("Cannot read $path (64 KiB maximum)"),
@@ -360,6 +563,9 @@ fn vite_config(path: str, root_dir: str = ".") -> ViteConfig needs { std.sys.Fs 
     let p = Parser { tokens: tokenize(source)?, typed: true }
     let major = vitest_major(root)
     let cfg = default_config(root, major)
+    cfg.config_dir = std.path.parent(std.sys.Fs.resolve(path) ?? path.clone()) ?? root.clone()
+    cfg.has_jsdom = installed_jsdom(root)
+    cfg.drop_type_fields = drops_type_fields(std.path.join(root, "tsconfig.json"))?
     let imports_defaults = false
     let wrapped = p.eat("import")
     if wrapped {
@@ -392,18 +598,22 @@ fn vite_config(path: str, root_dir: str = ".") -> ViteConfig needs { std.sys.Fs 
         cfg.projects_at = 0
         p.need("[")?
         let projects: Vec<ViteConfig> = []
+        let index = 0u64
         while !p.eat("]") {
-            if projects.len() >= 64 { fail p.error("Too many projects") }
-            let project = p.config_project(cfg, projects.len(), major)?
-            if root_dir != "." { project.root_setup() }
-            for other in projects { if other.name == project.name { fail p.error("Duplicate project name '${project.name}'") } }
-            projects.push(project)
+            if index >= 64 { fail p.error("Too many projects") }
+            if p.config_project(cfg, index, major, patterns)? is .Some(project) {
+                if root_dir != "." { project.root_setup() }
+                for other in projects { if other.name == project.name { fail p.error("Duplicate project name '${project.name}'") } }
+                projects.push(project)
+            }
+            index += 1
             if p.eat("]") { break }
             p.need(",")?
         }
-        if projects.is_empty() { fail p.error("test.projects is empty") }
+        if index == 0 { fail p.error("test.projects is empty") }
+        if projects.is_empty() { fail no_project(patterns) }
         cfg.projects = projects
-    }
+    } else if !selected_project(cfg.name, patterns)? { fail no_project(patterns) }
     cfg
 }
 
@@ -429,11 +639,11 @@ priv struct VitePattern { parts: Vec<Vec<str>> }
 // its choices. Expand them once, before visiting files.
 priv fn expand_pattern(pattern: str, mut out: Vec<VitePattern>, depth: u64 = 0) fails { Issue } {
     if depth > 4 || out.len() >= 128 || pattern.len() > 1024 { fail vite_error("Glob expansion limit exceeded") }
-    for group in [("{", "}"), ("[", "]"), ("?(", ")")] {
+    for group in [("{", "}"), ("[", "]"), ("?(", ")"), ("(", ")")] {
         let start = pattern.find(group.0) ?? continue
         let end = pattern.find(group.1) ?? fail vite_error("Invalid glob '$pattern'")
         let from = start + group.0.len()
-        if end <= from { fail vite_error("Invalid glob '$pattern'") }
+        if end <= from || (group.0 == "(" && start > 0 && pattern.byte(start - 1) is '*' | '+' | '@' | '!') { fail vite_error("Invalid glob '$pattern'") }
         let list = pattern[from..end].clone()
         let choices: Vec<str> = []
         if group.0 == "[" {
@@ -512,7 +722,7 @@ priv fn enter_all(patterns: Vec<VitePattern>) -> Vec<u64> {
     masks
 }
 
-priv fn ViteScan.visit(mut scan: ViteScan, root: str, prefix: str, include: Vec<u64>, exclude: Vec<u64>, depth: u64) needs { std.sys.Fs } fails { Issue } {
+priv fn ViteScan.visit(mut scan: ViteScan, root: str, prefix: str, include: Vec<u64>, exclude: Vec<u64>, depth: u64, links: Vec<str> = []) needs { std.sys.Fs } fails { Issue } {
     if depth > 48 { fail vite_error("Discovery depth limit exceeded") }
     let dir = "$root/$prefix"
     let entries = std.sys.Fs.list(dir) ?? fail vite_error("Cannot list $dir")
@@ -541,11 +751,24 @@ priv fn ViteScan.visit(mut scan: ViteScan, root: str, prefix: str, include: Vec<
             if mask & (done - 1) != 0 { descend = true }
             included.push(mask)
         }
-        if entry.kind == .Symlink {
-            if matched || descend { fail vite_error("Symbolic link in discovery path: $path") }
-        } else if entry.kind == .Dir {
-            if descend { scan.visit(root, "$path/", included, excluded, depth + 1)? }
-        } else if matched {
+        if !matched && !descend { continue }
+        // tinyglobby follows a link once and stops where it nests in itself.
+        // A target outside the project is refused.
+        let below = links.clone()
+        let kind = entry.kind
+        if kind == .Symlink {
+            let real = std.sys.Fs.resolve("$root/$path") ?? continue
+            let bound = std.sys.Fs.resolve(root) ?? continue
+            if !resolve_inside_bound(bound, real) { fail vite_error("Symbolic link in discovery path: $path") }
+            kind = try { std.sys.Fs.stat(real)?.kind } catch { std.sys.IoError { .. } => continue }
+            if kind == .Dir {
+                if (for link in links { if link == real || link.starts_with("$real/") || real.starts_with("$link/") { break true } } else { false }) { continue }
+                below.push(real)
+            }
+        }
+        if kind == .Dir {
+            if descend { scan.visit(root, "$path/", included, excluded, depth + 1, below)? }
+        } else if matched && kind == .File {
             if scan.files.len() >= 4096 { fail vite_error("Too many matching files") }
             scan.files.push(path.clone())
         }

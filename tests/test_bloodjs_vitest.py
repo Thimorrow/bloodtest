@@ -147,7 +147,7 @@ class StandaloneVitest(unittest.TestCase):
                 self.assertIn("timed out after 5ms", errors[0])
 
     def test_reject_unsupported_test_options(self):
-        for options in ("{timeout: -1}", "{timeout: 1.5}", "{retry: 2}", "{timeout: 10, fails: true}"):
+        for options in ("{timeout: -1}", "{timeout: 1.5}", "{retry: -1}", "{retry: 1.5}", "{retry: {delay: 1}}", "{timeout: 10, fails: true}"):
             self.write("invalid.test.ts", HEADER + 'test("bad", ' + options + ', () => {});')
             self.check(["invalid.test.ts"], (0, 1, 0))
 
@@ -363,7 +363,7 @@ class StandaloneVitest(unittest.TestCase):
                 expect(hits[999].index).toBe(39960)
             })
             test('bounded', () => {
-                try { collect('x'.repeat(50000)) } catch {}
+                try { collect('x'.repeat(500000)) } catch {}
             })
         """)
         self.assertIn("limit", self.check(["a.test.ts"], (1, 1, 0))[0])

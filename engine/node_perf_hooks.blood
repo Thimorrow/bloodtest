@@ -4,23 +4,23 @@ fn Machine.new_performance(mut vm: Machine) -> Value needs { std.sys.Clock } fai
     vm.offline.start = std.perf.now_ns()
     let data = Record {}
     data.append_field("timeOrigin", number(std.sys.Clock.wall().ns.to_f64() / 1000000.0))
-    data.offline_methods("performance", ["now", "mark", "measure", "getEntries", "getEntriesByName", "getEntriesByType", "clearMarks", "clearMeasures", "markResourceTiming"])
+    data.offline_methods("performance", ["now", "mark", "measure", "getEntries", "getEntriesByName", "getEntriesByType", "clearMarks", "clearMeasures", "markResourceTiming", "timerify"])
     vm.offline_object("performance", move data, 0)?
 }
 
 fn Machine.new_observer(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let callback = offline_arg(args, 0)
     if !callback.host_callable() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected an observer callback")? }
-    // callback, marks, measures, pending notification. Keys hold a batch
+    // callback, marks, measures, pending notification, functions. Keys hold a batch
     // independent of clearMarks/clearMeasures on the public timeline.
-    let data = Record { items: [callback, boolean(false), boolean(false), boolean(false)] }
+    let data = Record { items: [callback, boolean(false), boolean(false), boolean(false), boolean(false)] }
     data.offline_methods("PerformanceObserver", ["observe", "disconnect", "takeRecords"])
     vm.offline_object("PerformanceObserver", move data, line)?
 }
 
 priv fn Machine.perf_queue(mut vm: Machine, p: Program, observer: Value, entry: Value, line: u64) fails { Issue } {
     let id = observer.index
-    let at = if entry.text == "offline.PerformanceMark" { 1u64 } else { 2u64 }
+    let at = match entry.text { "offline.PerformanceMark" => 1u64, "offline.PerformanceMeasure" => 2u64, _ => 4u64 }
     if !vm.heap[id].items[at].truth() { return }
     vm.charge(72, line)?
     vm.heap[id].keys.push(entry.clone())
@@ -49,7 +49,7 @@ priv fn Machine.perf_time(mut vm: Machine, value: Value, fallback: f64, line: u6
     fail vm.node_error(line, "ERR_PERFORMANCE_INVALID_TIMESTAMP", "Invalid performance timestamp")?
 }
 
-priv fn Machine.perf_entry(mut vm: Machine, p: Program, mark: bool, args: Vec<Value>, now: f64, line: u64) -> Value fails { Issue } {
+priv fn Machine.perf_entry(mut vm: Machine, p: Program, mark: bool, args: Vec<Value>, now: f64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let label = string(offline_arg(args, 0).display())
     let options = offline_arg(args, 1)
     let detail = Value { kind: Kind.Null }
@@ -59,8 +59,7 @@ priv fn Machine.perf_entry(mut vm: Machine, p: Program, mark: bool, args: Vec<Va
         detail = vm.member(options, "detail", line)?
         if detail.kind == Kind.Undefined { detail = Value { kind: Kind.Null } }
         else {
-            let seen = Map.new<u64, Value>()
-            detail = vm.message_copy(detail, mut seen, 0, line)?
+            detail = vm.clone_message(p, detail, [], Value {}, true, line)?
         }
         if mark {
             let time = vm.member(options, "startTime", line)?
@@ -104,6 +103,33 @@ priv fn Machine.perf_entry(mut vm: Machine, p: Program, mark: bool, args: Vec<Va
     entry
 }
 
+// The function of performance.timerify(). Its entries reach observers only.
+priv const TIMERIFY_JS: str = r#"
+return (fn, clock, report) => {
+  const now = () => clock.now();
+  const measure = (start, args) => report(fn.name, start, now() - start, args);
+  function timerified(...args) {
+    const start = now();
+    const result = new.target ? Reflect.construct(fn, args, fn) : Reflect.apply(fn, this, args);
+    if (!new.target && typeof result?.finally === 'function') return result.finally(() => measure(start, args));
+    measure(start, args);
+    return result;
+  }
+  return Object.defineProperties(timerified, { length: { configurable: false, enumerable: true, value: fn.length }, name: { configurable: false, enumerable: true, value: `timerified ${fn.name}` } });
+};
+"#
+
+priv fn Machine.perf_function(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) fails { Issue } {
+    let data = Record { items: [args[0].clone(), string("function"), args[1].clone()] }
+    data.append_field("name", args[0].clone())
+    data.append_field("entryType", string("function"))
+    data.append_field("startTime", args[1].clone())
+    data.append_field("duration", args[2].clone())
+    data.append_field("detail", args[3].clone())
+    let entry = vm.offline_object("PerformanceNodeEntry", move data, line)?
+    for i in 0..vm.offline.observers.len() { vm.perf_queue(p, vm.offline.observers[i].clone(), entry, line)? }
+}
+
 priv fn Machine.perf_read(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let list = base.text == "offline.PerformanceObserverEntryList"
     let count = if list { vm.heap[base.index].items.len() } else { vm.offline.entries.len() }
@@ -144,6 +170,7 @@ fn Machine.performance_call(mut vm: Machine, p: Program, target: Value, base: Va
         let _ = vm.call(p, callback, [list, observer.clone()], line, false, observer)?
         return Value {}
     }
+    if name == "offline.performance.function" { vm.perf_function(p, args, line)?; return Value {} }
     if base.kind != Kind.Object { fail vm.node_error(line, "ERR_INVALID_THIS", "Invalid performance receiver")? }
     if name.starts_with("offline.PerformanceObserver.") {
         if base.text != "offline.PerformanceObserver" { fail vm.node_error(line, "", "Invalid observer receiver")? }
@@ -161,6 +188,7 @@ fn Machine.performance_call(mut vm: Machine, p: Program, target: Value, base: Va
         if disconnect || types.kind == Kind.Array {
             vm.heap[id].items[1] = boolean(false)
             vm.heap[id].items[2] = boolean(false)
+            vm.heap[id].items[4] = boolean(false)
             vm.heap[id].keys.clear()
         }
         let entries: Vec<Value> = if types.kind == Kind.Array { vm.heap[types.index].items.clone() } else { [kind] }
@@ -168,6 +196,7 @@ fn Machine.performance_call(mut vm: Machine, p: Program, target: Value, base: Va
             vm.tick(line)?
             if item.text == "mark" { vm.heap[id].items[1] = boolean(true) }
             if item.text == "measure" { vm.heap[id].items[2] = boolean(true) }
+            if item.text == "function" { vm.heap[id].items[4] = boolean(true) }
         }
         let found = for i in 0..vm.offline.observers.len() {
             vm.tick(line)?
@@ -195,6 +224,14 @@ fn Machine.performance_call(mut vm: Machine, p: Program, target: Value, base: Va
     if name.ends_with(".markResourceTiming") {
         if base.text != "offline.performance" { fail vm.node_error(line, "", "Invalid performance receiver")? }
         return Value {}
+    }
+    if name.ends_with(".timerify") {
+        let target = offline_arg(args, 0)
+        if !target.host_callable() && target.kind != Kind.Class {
+            fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"fn\" argument must be of type function")?
+        }
+        let factory = vm.engine_script(p, "node:perf_hooks", "", TIMERIFY_JS, line)?
+        return vm.call(p, vm.call(p, factory, [], line)?, [target, base.clone(), builtin("offline.performance.function")], line)?
     }
     let now = (std.perf.now_ns() - vm.offline.start).to_f64() / 1000000.0
     if name.ends_with(".now") { return number(now) }

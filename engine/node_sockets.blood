@@ -1,0 +1,313 @@
+namespace bloodjs
+
+// Loopback sockets. The descriptors belong to one VM, which polls them from
+// its own event loop through HostSys. JavaScript names a port and an address
+// family. There is no way to name any other host. Every open socket has a
+// watcher, a JS function that receives its events as ordinary macrotasks in
+// the async context that opened it.
+@derive(Copy, std.Eq)
+enum NetRole { Listener, Connecting, Stream }
+struct NetSocket {
+    id: u64,
+    fd: i32,
+    role: NetRole,
+    watcher: Value = Value {},
+    // One demand for a chunk. An unread connection slows its peer down.
+    reading: bool = false,
+    // Send a FIN once everything before it has been written.
+    ending: bool = false,
+    // Data waiting for the kernel, and how much of the first item it took.
+    outgoing: Vec<std.bytes.Bytes> = [],
+    sent: u64 = 0,
+}
+struct NetSockets {
+    list: Vec<NetSocket> = [],
+    next: u64 = 0,
+    used: bool = false,
+}
+
+const NET_CHUNK: u64 = 65536
+const NET_SOCKETS: u64 = 256
+priv const EMFILE: i32 = 24
+
+fn net_error_code(kind: std.sys.IoKind) -> str {
+    let mac = std.os.macos()
+    match kind {
+        .Denied | .NotPermitted => "EACCES",
+        .BrokenPipe => "EPIPE",
+        .TimedOut => "ETIMEDOUT",
+        .Other { code } => {
+            if code == (if mac { 48 } else { 98 }) { "EADDRINUSE" }
+            else if code == (if mac { 49 } else { 99 }) { "EADDRNOTAVAIL" }
+            else if code == (if mac { 54 } else { 104 }) { "ECONNRESET" }
+            else if code == (if mac { 61 } else { 111 }) { "ECONNREFUSED" }
+            else if code == EMFILE { "EMFILE" }
+            else { "EIO" }
+        },
+        _ => "EIO",
+    }
+}
+
+priv fn Machine.net_index(vm: Machine, id: u64) -> Option<u64> {
+    for i in 0..vm.sockets.list.len() { if vm.sockets.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Machine.net_add(mut vm: Machine, fd: i32, role: NetRole) -> u64 {
+    vm.sockets.next += 1
+    vm.sockets.list.push(NetSocket { id: vm.sockets.next, fd, role })
+    vm.sockets.next
+}
+
+priv fn Machine.net_watcher(mut vm: Machine, watcher: Value, line: u64) -> Value fails { Issue } {
+    vm.start_host_jobs()
+    vm.charge(192, line)?
+    let captured = vm.record(Kind.Object, Record { items: [watcher.clone()] }, line)?
+    vm.escaped = true
+    Value { kind: Kind.Builtin, text: "promise.callback", index: captured.index, scope: vm.async_context }
+}
+
+priv fn Machine.net_event(mut vm: Machine, watcher: Value, args: Vec<Value>, line: u64) fails { Issue } {
+    vm.charge(192 + 72 * args.len(), line)?
+    vm.bun.events.next += 1
+    vm.escaped = true
+    vm.bun.events.timers.push(MochaTimer { id: vm.bun.events.next, unref: true, at: std.num.max(vm.bun.turn, MACROTASK), callback: watcher.clone(), args: args.clone() })
+}
+
+priv fn Machine.net_failed(mut vm: Machine, watcher: Value, kind: std.sys.IoKind, line: u64) fails { Issue } {
+    vm.net_event(watcher, [string("failed"), string(net_error_code(kind))], line)?
+}
+
+// Append what the sockets wait for to a poll request. The answer names each
+// entry: a socket and whether it is about output.
+fn Machine.socket_slots(vm: Machine, mut request: Vec<str>) -> Vec<(u64, bool)> {
+    let owners: Vec<(u64, bool)> = []
+    for own in vm.sockets.list {
+        if own.role == .Listener || own.reading { request.push("r${own.fd}"); owners.push((own.id, false)) }
+        if own.role == .Connecting || !own.outgoing.is_empty() { request.push("w${own.fd}"); owners.push((own.id, true)) }
+    }
+    owners
+}
+
+fn Machine.socket_ready(mut vm: Machine, id: u64, output: bool, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let at = vm.net_index(id) ?? return
+    let watcher = vm.sockets.list[at].watcher.clone()
+    let fd = vm.sockets.list[at].fd
+    match vm.sockets.list[at].role {
+        .Listener => vm.net_accept(fd, watcher, line)?,
+        .Connecting => {
+            vm.sockets.list[at].role = .Stream
+            // Loopback answers at once, so like other host completions the
+            // outcome belongs to the callback that connects.
+            watcher.text = "node.callback"
+            try {
+                let port = host_int("connected", ["$fd"])?
+                vm.net_event(watcher, [string("connected"), number(port.to_f64())], line)?
+            } catch {
+                std.sys.IoError { kind, .. } => vm.net_failed(watcher, kind, line)?,
+                _ => ?,
+            }
+        },
+        .Stream => {
+            if output { return vm.net_flush(at, line)? }
+            let data = std.bytes.Bytes.new()
+            try { host("recv", ["$fd"], mut data)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if host_would_block(kind) { return }
+                    vm.sockets.list[at].reading = false
+                    return vm.net_failed(watcher, kind, line)?
+                },
+            }
+            vm.sockets.list[at].reading = false
+            if data.is_empty() { return vm.net_event(watcher, [string("eof")], line)? }
+            vm.charge(data.len(), line)?
+            let chunk = vm.owned_bytes(std.bytes.Bytes.into_vec(move data), line)?
+            chunk.text = "Buffer"
+            vm.net_event(watcher, [string("data"), chunk], line)?
+        },
+    }
+}
+
+priv fn Machine.net_accept(mut vm: Machine, listener: i32, watcher: Value, line: u64) needs { std.sys.Fs } fails { Issue } {
+    for _ in 0..64 {
+        let answer = try { host_text("accept", ["$listener"])?.split(" ") } catch {
+            std.sys.IoError { kind, .. } => { if host_would_block(kind) { return }; return vm.net_failed(watcher, kind, line)? },
+        }
+        let fd = host_number(answer[0]).to_i32()
+        if vm.sockets.list.len() >= NET_SOCKETS {
+            let _ = host_text("close", ["$fd"]) ?? ""
+            return vm.net_failed(watcher, .Other { code: EMFILE }, line)?
+        }
+        let id = vm.net_add(fd, .Stream)
+        vm.net_event(watcher, [string("accept"), number(id.to_f64()), number(host_number(answer[1]).to_f64())], line)?
+    }
+}
+
+// Write what the kernel takes. A closed connection reports the first error.
+priv fn Machine.net_flush(mut vm: Machine, at: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let fd = vm.sockets.list[at].fd
+    let watcher = vm.sockets.list[at].watcher.clone()
+    while !vm.sockets.list[at].outgoing.is_empty() {
+        let start = vm.sockets.list[at].sent
+        let size = vm.sockets.list[at].outgoing[0].len()
+        if start == size {
+            let _ = vm.sockets.list[at].outgoing.remove(0) ?? return
+            vm.sockets.list[at].sent = 0
+            vm.net_event(watcher, [string("wrote")], line)?
+            continue
+        }
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(vm.sockets.list[at].outgoing[0].view_of()[start..std.num.min(size, start + NET_CHUNK)])
+        try { host("send", ["$fd"], mut data)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if host_would_block(kind) { return }
+                vm.sockets.list[at].outgoing.clear()
+                vm.sockets.list[at].sent = 0
+                return vm.net_failed(watcher, kind, line)?
+            },
+        }
+        vm.sockets.list[at].sent = start + host_number(std.text.from_utf8_lossy(data.view_of())).to_u64()
+    }
+    if vm.sockets.list[at].ending {
+        vm.sockets.list[at].ending = false
+        // A connection the peer has already closed needs no FIN.
+        let _ = host_text("shutdown", ["$fd"]) ?? ""
+    }
+}
+
+// Nothing is runnable, but a socket can still bring the answer a callback
+// waits for. An open server alone never holds a callback or the file.
+fn Machine.sockets_hold(vm: Machine, waiting: bool) -> bool {
+    if vm.sockets.list.is_empty() { return false }
+    if waiting || (for own in vm.sockets.list { if own.role == .Connecting { break true } } else { false }) { return true }
+    !vm.bun.finishing && vm.holds_callback(Value {})
+}
+
+// The last act of a VM: every port is free before the next file starts.
+fn Machine.close_sockets(mut vm: Machine) needs { std.sys.Fs } {
+    for own in vm.sockets.list { let _ = host_text("close", ["${own.fd}"]) ?? "" }
+    vm.sockets.list.clear()
+}
+
+priv fn net_integer(args: Vec<Value>, at: u64) -> u64 {
+    if at < args.len() && args[at].kind == Kind.Number && args[at].number >= 0.0 { args[at].number.to_u64() } else { 0 }
+}
+
+// listen() answers in the same turn, because address() has to know the port.
+priv fn Machine.net_open(mut vm: Machine, call: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let listens = call == "listen"
+    let watcher = vm.net_watcher(offline_arg(args, if listens { 3 } else { 2 }), line)?
+    let request: Vec<str> = [if args[0].truth() { "6" } else { "4" }, "${net_integer(args, 1)}", "${net_integer(args, 2)}"]
+    try {
+        if vm.sockets.list.len() >= NET_SOCKETS { fail std.sys.io_of(EMFILE, "") }
+        let answer = host_text(call, request)?.split(" ")
+        let port = number(host_number(answer[1]).to_f64())
+        let id = vm.net_add(host_number(answer[0]).to_i32(), if listens { .Listener } else if answer[1] == "0" { .Connecting } else { .Stream })
+        vm.sockets.list[vm.sockets.list.len() - 1].watcher = watcher.clone()
+        if listens { return vm.record(Kind.Array, Record { items: [number(id.to_f64()), port] }, line)? }
+        if answer[1] != "0" { watcher.text = "node.callback"; vm.net_event(watcher, [string("connected"), port], line)? }
+        number(id.to_f64())
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if listens { return string(net_error_code(kind)) }
+            watcher.text = "node.callback"
+            vm.net_failed(watcher, kind, line)?
+            number(0.0)
+        },
+        _ => ?,
+    }
+}
+
+// The library runs on these primitives. None of them takes a host name.
+fn Machine.net_io(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    match name {
+        "listen" | "connect" => vm.net_open(name, args, line)?,
+        "watch" | "read" | "end" | "close" | "write" => {
+            let at = vm.net_index(net_integer(args, 0)) ?? return Value {}
+            match name {
+                "watch" => { let watcher = vm.net_watcher(offline_arg(args, 1), line)?; vm.sockets.list[at].watcher = watcher },
+                "read" => vm.sockets.list[at].reading = true,
+                "end" => { vm.sockets.list[at].ending = true; vm.net_flush(at, line)? },
+                "write" => {
+                    let view = vm.views[offline_arg(args, 1).index]
+                    vm.spend_steps(view.size / 64 + 1, line)?
+                    let data = std.bytes.Bytes.with_capacity(view.size)
+                    data.push_bytes(vm.buffers[view.buffer].view_of()[view.start..view.start + view.size])
+                    vm.sockets.list[at].outgoing.push(data)
+                    if vm.sockets.list[at].outgoing.len() == 1 { vm.net_flush(at, line)? }
+                },
+                _ => {
+                    let _ = host_text("close", ["${vm.sockets.list[at].fd}"]) ?? ""
+                    let _ = vm.sockets.list.remove(at) ?? return Value {}
+                },
+            }
+            Value {}
+        },
+        // Internal timers ignore a fake clock and never keep a file alive.
+        "timer" => {
+            let _ = vm.bun_timer("bun.setTimeout", args, line)?
+            let last = vm.bun.events.timers.len() - 1
+            vm.bun.events.timers[last].unref = true
+            number(vm.bun.events.timers[last].id.to_f64())
+        },
+        "clear" => vm.bun_timer("bun.clearTimeout", args, line)?,
+        "tick" => vm.bun_timer("bun.nextTick", args, line)?,
+        "now" => number((std.perf.now_ns() / 1000000).to_f64()),
+        "date" => string(date_utc_text((std.sys.Clock.wall().ns / 1000000).to_f64())),
+        "set" => {
+            if vm.heap[args[0].index].property(args[1].text) is .Some(at) { vm.heap[args[0].index].properties[at].value = args[2].clone() }
+            Value {}
+        },
+        "mark" => { vm.add_private(args[0], "node.net.socket", boolean(true), line)?; Value {} },
+        "head" => vm.http_head_list(args[0], line)?,
+        "fail" => fail Issue { line, message: args[0].text.clone() },
+        _ => fail Issue { line, message: "Unsupported socket operation '$name'" },
+    }
+}
+
+// The library is one script per realm. It loads with the first server,
+// request or connection, so other files never pay for it.
+fn Machine.net_library(mut vm: Machine, p: Program, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = "*net.library*"
+    if vm.offline.modules.get_cloned(key) is .Some(library) { return library }
+    let host = Record {}
+    for name in ["listen", "connect", "watch", "read", "end", "close", "write", "timer", "clear", "tick", "now", "date", "set", "head", "mark", "fail"] {
+        host.append_field(name, builtin("offline.io.$name"))
+    }
+    host.append_field("env", vm.member(vm.process, "env", line)?)
+    host.append_field("mac", boolean(std.os.target() == .MacOs))
+    let web = Record {}
+    for name in ["Request", "Response", "Headers", "ReadableStream", "URL", "AbortController"] { web.append_field(name, builtin(name)) }
+    let args: Vec<Value> = [
+        vm.record(Kind.Object, move host, line)?,
+        vm.require_builtin("node.httpMessages", line)?,
+        vm.require_builtin("node.Stream", line)?,
+        builtin("Buffer"),
+        vm.require_builtin("node.zlib", line)?,
+        vm.record(Kind.Object, move web, line)?,
+    ]
+    let factory = vm.engine_script(p, "node:http", "io, http, Stream, Buffer, zlib, web", net_library_source(), line)?
+    let library = vm.call(p, factory, args, line)?
+    if vm.prior_heap != 0 { vm.escaped = true }
+    vm.offline.modules.insert(key, library.clone())
+    library
+}
+
+fn Machine.net_live(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let library = vm.net_library(p, line)?
+    let entry = vm.member(library, name, line)?
+    vm.call(p, entry, args, line)?
+}
+
+// The entry points take the caller's arguments as one array.
+fn Machine.net_apply(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let list = vm.record(Kind.Array, Record { items: args.clone() }, line)?
+    vm.net_live(p, name, [list], line)?
+}
+
+// Whether fetch() may take this URL to a socket. Any other URL keeps the
+// error of the offline fetch.
+fn loopback_url(text: str) -> bool {
+    let url = parse_web_url(text) ?? return false
+    url.text.starts_with("http:") && (std.text.ascii_lower_str(url.host) is "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]" | "[::]" | "::1" | "::")
+}

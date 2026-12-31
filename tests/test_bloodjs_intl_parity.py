@@ -102,7 +102,9 @@ class IntlParity(unittest.TestCase):
             const week = l.getWeekInfo();
             week.weekend[0] = 999;
             show(l.getWeekInfo());
+            show(l.weekInfo, l.textInfo, l.calendars, l.collations, l.hourCycles, l.numberingSystems, l.timeZones);
           }
+          show("weekInfo" in Intl.Locale.prototype);
           show(new Intl.Locale("und-Armn-SU", {language:"ru"}).toString());
           show(Intl.getCanonicalLocales(["art-lojban", "cel-gaulish", "el-polytoni", "hy-SU"]));
           const descriptor = Object.getOwnPropertyDescriptor(Intl.Locale.prototype, "calendar");

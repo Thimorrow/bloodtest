@@ -3,6 +3,9 @@ namespace bloodjs
 // Collection is depth first. A suite owns a contiguous range of selected
 // cases, even if its first hook is registered after its last child.
 struct Suite {
+    policy: TestPolicy = TestPolicy {},
+    only: bool = false,
+    focused_child: bool = false,
     name: str = "",
     skip: bool = false,
     start: u64 = 0,
@@ -17,6 +20,18 @@ struct Suite {
 
 fn hook_name(name: str) -> bool {
     name == "beforeAll" || name == "afterAll" || name == "beforeEach" || name == "afterEach"
+}
+
+fn Machine.register_case(mut vm: Machine, title: str, move item: Case) {
+    if vm.report_cases {
+        let titles = vm.report_titles.clone()
+        titles.push(title.clone())
+        item.report_index = vm.case_results.len()
+        vm.case_results.push(CaseResult { titles: move titles, status: "skipped" })
+    }
+    if item.only && !vm.suite.skip { vm.suite.focused_child = true }
+    if vm.selected(item.name) { vm.cases.push(move item) }
+    else { vm.skipped += 1 }
 }
 
 fn Machine.selected(vm: Machine, label: str) -> bool {
@@ -36,15 +51,24 @@ fn Machine.timed_callback(mut vm: Machine, callback: Value, timeout: Value, role
     handle
 }
 
-fn Machine.register_hook(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) fails { Issue } {
-    if !vm.collecting { fail Issue { line, message: "Cannot register hooks after collection" } }
-    let timed = vm.vitest && args.len() == 2
+fn Machine.register_hook(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64, jest: bool = false) fails { Issue } {
+    if !vm.collecting {
+        if jest { fail Issue { line, message: "Hooks cannot be defined inside tests. Hook of type \"$name\" is nested within a test." } }
+        fail Issue { line, message: "Cannot register hooks after collection" }
+    }
+    let timed = (vm.vitest || vm.rstest || jest) && args.len() == 2
     if (!timed && args.len() != 1) || args[0].kind != Kind.Function {
         fail Issue { line, message: "$name needs a function" }
     }
     let hook = args[0].clone()
-    if timed && args[1].kind != Kind.Undefined {
+    if jest {
+        let timeout = if timed && args[1].kind != Kind.Undefined { args[1].clone() } else { number((vm.jest_timeout ?? 0u64).to_f64()) }
+        hook = vm.timed_callback(args[0], timeout, "hook", line)?
+        hook.text = "jest.timedHook"
+    } else if timed && args[1].kind != Kind.Undefined {
         hook = vm.timed_callback(args[0], args[1], "hook", line)?
+    } else if (vm.vitest || vm.rstest) && vm.hook_timeout is .Some(limit) {
+        hook = vm.timed_callback(args[0], number(limit.to_f64()), "hook", line)?
     }
     vm.charge(72, line)?
     match name {
@@ -55,31 +79,37 @@ fn Machine.register_hook(mut vm: Machine, p: Program, name: str, args: Vec<Value
     }
 }
 
-fn Machine.describe(mut vm: Machine, p: Program, label: str, callback: Value, skip: bool, line: u64, args: Vec<Value> = [], depth: u64 = 0) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let pushed = vm.report_cases && !vm.vitest
+@derive(Copy)
+struct SuiteOptions { only: bool = false, policy: TestPolicy = TestPolicy {} }
+
+fn Machine.describe(mut vm: Machine, p: Program, label: str, callback: Value, skip: bool, line: u64, args: Vec<Value> = [], depth: u64 = 0, receiver: Value = Value {}, options: SuiteOptions = SuiteOptions {}) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let pushed = vm.report_cases && !vm.vitest && !vm.rstest
     if pushed {
         let start = vm.suite.name.len()
         vm.report_titles.push(label[start..label.len()].clone())
     }
-    let child = Suite { name: "$label > ", start: vm.cases.len(), skip: skip || vm.suite.skip }
+    let child = Suite { name: "$label > ", start: vm.cases.len(), skip: skip || vm.suite.skip, only: options.only, policy: options.policy }
     let parent = std.mem.replace(mut vm.suite, move child)
     defer {
         if pushed { vm.report_titles.truncate(vm.report_titles.len() - 1) }
         let group = std.mem.replace(mut vm.suite, move parent)
         group.end = vm.cases.len()
-        // Leave ordinary describes on the flat case path.
-        if group.start < group.end && (!group.children.is_empty() || !group.before_all.is_empty() ||
+        // A focused child still narrows its siblings when -t filters out
+        // all of its cases. An explicitly skipped block never selects them.
+        let focus = !group.skip && (group.only || group.focused_child)
+        if focus { vm.suite.focused_child = true }
+        if group.start < group.end && (focus || !group.children.is_empty() || !group.before_all.is_empty() ||
             !group.after_all.is_empty() || !group.before_each.is_empty() || !group.after_each.is_empty()) {
             vm.suite.children.push(group)
         }
     }
-    let result = vm.call(p, callback, args, line)?
+    let result = vm.call(p, callback, args, line, false, receiver)?
     // Vitest finishes collecting an async suite before its next sibling.
-    if vm.vitest && result.kind == Kind.BunPromise { result = vm.bun_wait(p, result, line)? }
+    if (vm.vitest || vm.rstest) && result.kind == Kind.BunPromise { result = vm.bun_wait(p, result, line)? }
     if result.kind == Kind.BunPromise || vm.may_have_protocol(result, "then") {
         fail Issue { line, message: "async describe is unsupported" }
     }
-    if vm.vitest || !vm.suite.pending.is_empty() { vm.vitest_collect(p, depth + 1)? }
+    if vm.vitest || vm.rstest || !vm.suite.pending.is_empty() { vm.vitest_collect(p, depth + 1)? }
 }
 
 @derive(Copy)
@@ -87,6 +117,8 @@ struct EachHooks { before_each: view Vec<Value>, after_each: view Vec<Value> }
 
 const LARGE_TEST_BYTES: u64 = 536870912
 const LARGE_FILE_BYTES_RESERVE: u64 = 1610612736
+// Five seconds of simple steps, the time Vitest and Jest give a test.
+const TEST_STEPS: u64 = 400000000
 const LARGE_TEST_STEPS: u64 = 1600000000
 const LARGE_FILE_STEPS: u64 = 3200000000
 
@@ -95,27 +127,52 @@ struct TestRun {
     prefix: view str,
     vm: Machine,
     remaining: u64 = 20000000,
-    file_bytes_reserve: u64 = 0,
     stopped: bool = false,
+    // Jest shares one `this` between a test and its beforeEach and afterEach hooks.
+    jest_context: Value = Value {},
 }
 
-priv fn TestRun.replenish_bytes(mut run: TestRun) {
-    if !run.vm.large || run.file_bytes_reserve == 0 || run.vm.bytes >= LARGE_TEST_BYTES { return }
-    let grant = std.num.min(run.file_bytes_reserve, LARGE_TEST_BYTES - run.vm.bytes)
-    run.vm.bytes += grant
-    run.vm.gc.granted += grant
-    run.file_bytes_reserve -= grant
+priv fn TestRun.replenish_bytes(mut run: TestRun, least: u64 = LARGE_TEST_BYTES) {
+    if run.vm.bytes < least { run.vm.grant_reserve(LARGE_TEST_BYTES.saturating_sub(run.vm.bytes)) }
+}
+
+// Nested .only narrows an exclusive suite again. Ordinary child suites
+// inherit the parent's selection when no more specific focus exists.
+priv fn Suite.select_only(s: Suite, cases: Vec<Case>, inherited: bool, mut selected: Vec<bool>) {
+    let all = (inherited || s.only) && !s.focused_child
+    let i = s.start
+    let child = 0u64
+    while i < s.end {
+        if child < s.children.len() && s.children[child].start == i {
+            s.children[child].select_only(cases, all, mut selected)
+            i = s.children[child].end
+            child += 1
+        } else {
+            selected[i] = all || cases[i].only
+            i += 1
+        }
+    }
+}
+
+priv fn Suite.remap_cases(mut s: Suite, offsets: Vec<u64>) {
+    s.start = offsets[s.start]
+    s.end = offsets[s.end]
+    let children = std.mem.take(mut s.children)
+    for child in move children {
+        if offsets[child.start] == offsets[child.end] { continue }
+        child.remap_cases(offsets)
+        s.children.push(move child)
+    }
 }
 
 fn TestRun.execute(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys.Clock } {
     if run.vm.large {
-        // Keep non-large budgets untouched. Under --large, scale the file step
-        // budget with the larger per-test allowance (preserving any top-level
-        // charge already deducted before execute) and provide a bounded byte
-        // reserve for escaped-heap accounting across tests while keeping the
-        // per-test allocation cap at 512 MiB.
+        // Scale the file step budget with the larger per-test allowance
+        // (preserving any top-level charge already deducted before execute)
+        // and provide a bounded byte reserve for escaped-heap accounting
+        // across tests. One test may hold 512 MiB, or 1 GiB with the reserve.
         if run.remaining == 20000000 { run.remaining = LARGE_FILE_STEPS }
-        run.file_bytes_reserve = LARGE_FILE_BYTES_RESERVE
+        run.vm.gc.reserve = LARGE_FILE_BYTES_RESERVE
         run.replenish_bytes()
     }
     if run.vm.mocha.enabled { return run.mocha_execute(mut r) }
@@ -125,18 +182,40 @@ fn TestRun.execute(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std.sys
     let cases = std.mem.take(mut run.vm.cases)
     let suite = std.mem.replace(mut run.vm.suite, Suite {})
     suite.end = cases.len()
-    run.group(mut r, cases, suite, [])
+    if suite.focused_child {
+        // Preserve the original registration indices and remove hooks of
+        // suites without selected cases, including empty nested suites.
+        let selected = Vec.filled<bool>(cases.len(), false)
+        suite.select_only(cases, false, mut selected)
+        let kept: Vec<Case> = []
+        let offsets: Vec<u64> = []
+        let i = 0u64
+        for item in move cases {
+            offsets.push(kept.len())
+            if selected[i] { kept.push(move item) } else { r.skipped += 1 }
+            i += 1
+        }
+        offsets.push(kept.len())
+        suite.remap_cases(offsets)
+        cases = move kept
+    }
+    if !cases.is_empty() { run.group(mut r, cases, suite, []) }
+    let cleanups = std.mem.take(mut run.vm.file_fixtures)
+    let previous = r.errors.len()
+    run.teardown(mut r, "file fixture", " teardown", cleanups, true)
+    if previous != r.errors.len() { r.failed += 1 }
+    run.vm.merge_subtests(mut r)
     run.finish_file(mut r)
 }
 
 // A setup callback can return a closure. Keep its region until teardown,
 // then reclaim it unless a write to shared state kept the graph alive.
-struct Mark { decoders: u64, targets: u64, web_readables: u64, writables: u64, codecs: u64, ciphers: u64, number_formats: u64, buffers: u64, views: u64, scopes: u64, locals: u64, heap: u64, bytes: u64, escaped: bool, retained: u64, callback: u64, recycle: bool, reused: bool }
+struct Mark { decoders: u64, targets: u64, web_readables: u64, writables: u64, codecs: u64, ciphers: u64, number_formats: u64, buffers: u64, views: u64, scopes: u64, locals: u64, heap: u64, mocks: u64, bytes: u64, escaped: bool, retained: u64, callback: u64, recycle: bool, reused: bool }
 
 fn Machine.begin_callbacks(mut vm: Machine) -> Mark {
     let saved = Mark {
         decoders: vm.decoders.len(), targets: vm.targets.len(), web_readables: vm.web_readables.len(), writables: vm.writables.len(), codecs: vm.codecs.len(), ciphers: vm.ciphers.len(), number_formats: vm.number_formats.len(), buffers: vm.buffers.len(), views: vm.views.len(),
-        scopes: vm.prior_scopes, locals: vm.prior_locals, heap: vm.prior_heap,
+        scopes: vm.prior_scopes, locals: vm.prior_locals, heap: vm.prior_heap, mocks: vm.prior_mocks,
         bytes: vm.bytes, escaped: vm.escaped, retained: vm.retained,
         callback: vm.gc.callback, recycle: vm.gc.recycle, reused: vm.gc.reused,
     }
@@ -144,13 +223,14 @@ fn Machine.begin_callbacks(mut vm: Machine) -> Mark {
     vm.prior_scopes = vm.scopes.len()
     vm.prior_locals = vm.locals.len()
     vm.prior_heap = vm.heap.len()
+    vm.prior_mocks = vm.mocks.len()
     vm.escaped = false
     vm.retained = 0
     saved
 }
 
 fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
-    if !keep && !vm.escaped && !vm.gc.reused {
+    if !keep && !vm.escaped && !vm.gc.reused && vm.async_context <= vm.prior_heap {
         if vm.captured > vm.prior_scopes { vm.captured = vm.prior_scopes }
         vm.scopes.truncate(vm.prior_scopes)
         vm.locals.truncate(vm.prior_locals)
@@ -209,12 +289,13 @@ fn Machine.end_callbacks(mut vm: Machine, saved: Mark, keep: bool = false) {
         for owner in stale { let _ = vm.suspended_frames.remove(owner) }
         if vm.error_stacks.held_end > vm.prior_heap { vm.error_stacks.held_end = vm.prior_heap }
         vm.gc_truncated()
-        vm.release_mocks()
+        vm.mocks.truncate(vm.prior_mocks)
         if vm.retained <= saved.bytes { vm.bytes = saved.bytes - vm.retained }
     }
     vm.prior_scopes = saved.scopes
     vm.prior_locals = saved.locals
     vm.prior_heap = saved.heap
+    vm.prior_mocks = saved.mocks
     vm.escaped = vm.escaped || saved.escaped
     vm.retained += saved.retained
     vm.gc.callback = saved.callback
@@ -418,8 +499,13 @@ fn Machine.try_reclaim_weak_entries(mut vm: Machine, saved: Mark) -> bool {
         let fk = fn_keys[i]
         if vm.functions.lookup(fk) is .Some(idx) && idx >= ph { dirty_fns.push(fk) }
     }
+    if vm.mocks.len() > vm.prior_mocks { return false }
     for m in vm.mocks {
-        if m.born >= ph || m.instances >= ph || m.history >= ph || m.contexts >= ph { return false }
+        if m.instances >= ph || m.history >= ph || m.contexts >= ph || (m.fields ?? 0) >= ph { return false }
+        for old in m.replaced {
+            if value_escapes_arena(old.current.value, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false }
+            for b in old.once { if value_escapes_arena(b.value, ph, ps, pl, sb, sv, sc_len, sd, snf) { return false } }
+        }
         if value_escapes_arena(m.calls, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
            value_escapes_arena(m.results, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
            value_escapes_arena(m.prototype, ph, ps, pl, sb, sv, sc_len, sd, snf) ||
@@ -624,32 +710,55 @@ fn Machine.try_reclaim_weak_entries(mut vm: Machine, saved: Mark) -> bool {
 // outside the VM. The work counts against the file rather than a test.
 @inline(always)
 fn TestRun.gc_poll(mut run: TestRun, mut span: GcSpan) {
-    if run.vm.bytes >= span.threshold { return }
+    if !run.vm.gc_due(span) { return }
     let steps = std.mem.replace(mut run.vm.steps, run.remaining)
     run.vm.gc.reclaimed = 0
+    run.vm.gc.settled = std.u64.MAX
+    run.vm.gc.kept.clear()
     run.vm.gc_poll(mut span, std.u64.MAX)
     run.remaining = run.vm.steps
     run.vm.steps = steps
+    if !run.vm.large { return }
+    // Only what survived counts against the reserve of the file.
+    let bytes = run.vm.bytes
+    run.replenish_bytes()
+    span.total += run.vm.bytes - bytes
+    span.threshold = run.vm.gc_threshold()
+    let least = LARGE_TEST_BYTES / 8 * 7
+    if run.vm.bytes > least && span.threshold < least { span.threshold = least }
 }
 
-fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool = false, receiver: Value = Value {}) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let timed = handle.kind == Kind.Builtin && handle.text == "vitest.timedCallback"
+@derive(Copy, std.Eq)
+enum CallbackMode { Regular, Setup, Body, Jest, Condition, Node }
+
+// A test that asks for more time also gets the steps to use it.
+priv fn Machine.callback_steps(vm: Machine, timeout: u64) -> u64 {
+    if vm.test_steps < TEST_STEPS { return vm.test_steps }
+    std.num.max(vm.test_steps, std.num.min(timeout, 20000u64) * (TEST_STEPS / 5000))
+}
+
+fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, mode: CallbackMode = CallbackMode.Regular, receiver: Value = Value {}) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let jest_hook = handle.kind == Kind.Builtin && handle.text == "jest.timedHook"
+    let timed = jest_hook || (handle.kind == Kind.Builtin && handle.text == "vitest.timedCallback")
     let callback = if timed { run.vm.heap[handle.index].items[0].clone() } else { handle.clone() }
     let timeout = if timed { handle.number.to_u64() } else { 0u64 }
     let start = std.perf.now_ns()
     if run.remaining == 0 || run.vm.bytes == 0 { fail Issue { line: 0, message: "File resource limit exceeded" } }
-    let allowance = std.num.min(run.remaining, if run.vm.large { LARGE_TEST_STEPS } else { 2000000u64 })
+    let allowance = std.num.min(run.remaining, run.vm.callback_steps(timeout))
+    let owner = if jest_hook || (mode == CallbackMode.Jest && args.is_empty()) { run.jest_context.clone() } else { receiver.clone() }
     let saved = run.vm.begin_callbacks()
     let keep = false
-    run.vm.steps = allowance
+    run.vm.grant_steps(allowance, timeout)
     run.vm.gc.reclaimed = 0
+    run.vm.gc.lent = 0
     defer {
         // A recycled slot of an older region is not part of this one's tail.
         if !keep && run.vm.escaped && !run.vm.gc.reused && run.vm.try_reclaim_weak_entries(saved) {
             run.vm.escaped = false
         }
         run.vm.end_callbacks(saved, keep)
-        run.replenish_bytes()
+        // Garbage has to show in the budget, or gc_poll never collects it.
+        run.replenish_bytes(LARGE_TEST_BYTES / 8)
         // Even an empty hook can be repeated across many table rows.
         run.remaining -= if run.vm.steps == allowance { 1u64 } else { allowance - run.vm.steps }
     }
@@ -660,12 +769,43 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
         return .None
     }
     run.vm.open_loop(start, timeout)
+    run.vm.bun.callback_framework = if jest_hook || mode == CallbackMode.Jest { "Jest" }
+        else if run.vm.rstest { "Rstest" } else { "Vitest" }
+    // The default limit of the framework, for callbacks without their own.
+    run.vm.children.patience = if timed || run.vm.mocha.enabled || mode == CallbackMode.Node { 0 }
+        else if jest_hook || (mode is .Jest | .Body) { 5000 } else if run.vm.vitest || run.vm.rstest { 10000 } else { 0 }
     if run.vm.mocha.enabled { run.vm.bun.owner = run.vm.member(receiver, "test", 0)? }
     defer run.vm.close_loop()
     let returned = try {
-        let value = run.vm.call(run.program, callback, args, 0, true, receiver)?
-        run.vm.finish_callback(run.program, callback, value, 0)?
-    } catch { e => fail run.vm.job_failure(run.program, e) }
+        if jest_hook {
+            if run.vm.function_arity(run.program, callback) != 0 { run.vm.jest_callback(run.program, callback, [], owner)? }
+            else {
+                let value = run.vm.call(run.program, callback, [], 0, true, owner)?
+                if !awaits_work(run.vm, run.program, callback, value) && !run.vm.may_be_thenable(value) && value.kind != Kind.Undefined {
+                    fail Issue { line: 0, message: "Jest hooks must return a promise or undefined" }
+                }
+                let _ = run.vm.finish_callback(run.program, callback, value, 0)?
+                Value {}
+            }
+        } else if mode == CallbackMode.Node {
+            run.vm.node_body(run.program, callback, receiver, 0)?
+        } else if mode == CallbackMode.Jest && callback.kind == Kind.Function && run.vm.function_arity(run.program, callback) > args.len() {
+            run.vm.jest_callback(run.program, callback, args, owner)?
+        } else {
+            let value = run.vm.call(run.program, callback, args, 0, true, owner)?
+            run.vm.finish_callback(run.program, callback, value, 0)?
+        }
+    } catch {
+        e => {
+            // A retry predicate can inspect properties on the thrown object.
+            keep = !run.vm.retry_conditions.is_empty() && e.value.is_some()
+            fail run.vm.job_failure(run.program, e)
+        },
+    }
+    if mode == CallbackMode.Condition {
+        if returned.kind != Kind.Boolean { fail Issue { line: 0, message: "retry.condition must return a boolean" } }
+        return .Some(returned)
+    }
     if run.vm.may_be_thenable(returned) {
         // A cleanup can be a callable proxy. Only functions carry an AST index.
         let source = if callback.callable_proxy() { run.vm.heap[callback.index].items[0].clone() } else { callback.clone() }
@@ -673,11 +813,12 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
         fail Issue { line, message: "Returned thenables are unsupported" }
     }
     if timeout != 0 && std.perf.now_ns() - start >= timeout * 1000000 {
-        fail Issue { line: 0, message: "Vitest callback timed out after ${timeout}ms" }
+        let framework = run.vm.bun.callback_framework
+        fail Issue { line: 0, message: "$framework callback timed out after ${timeout}ms" }
     }
     // Matcher methods and table registrars are callable too. Dropping one
     // returned by setup could silently skip a failing cleanup.
-    if setup && (returned.callable() || returned.kind == Kind.Matcher || returned.kind == Kind.Each ||
+    if mode == CallbackMode.Setup && (returned.callable() || returned.kind == Kind.Matcher || returned.kind == Kind.Each ||
         (returned.kind == Kind.Builtin && !host_object(returned.text))) {
         run.vm.charge(72, 0)?
         keep = true
@@ -688,7 +829,7 @@ fn TestRun.invoke(mut run: TestRun, handle: Value, args: Vec<Value>, setup: bool
 
 priv fn TestRun.setup(mut run: TestRun, hooks: Vec<Value>, mut cleanups: Vec<Value>, args: Vec<Value> = []) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     for i in 0..hooks.len() {
-        if run.invoke(hooks[i], args, true)? is .Some(cleanup) { cleanups.push(cleanup) }
+        if run.invoke(hooks[i], args, .Setup)? is .Some(cleanup) { cleanups.push(cleanup) }
     }
 }
 
@@ -721,7 +862,8 @@ priv fn TestRun.teardown(mut run: TestRun, mut r: Results, name: str, phase: str
     }
 }
 
-priv fn TestRun.vitest_context(mut run: TestRun, name: str) -> Value fails { Issue } {
+priv fn TestRun.vitest_context(mut run: TestRun, item: Case, retry: u64, repeat: u64) -> Value fails { Issue } {
+    let name = item.name
     let parts = name.split(" > ")
     let leaf = if parts.is_empty() { name.clone() } else { parts[parts.len() - 1].clone() }
     let suite_val = Value {}
@@ -735,6 +877,12 @@ priv fn TestRun.vitest_context(mut run: TestRun, name: str) -> Value fails { Iss
     }
     let task = Record {}
     task.append_field("name", string(leaf))
+    task.append_field("id", string("case-${item.task_id}"))
+    task.append_field("retry", number(item.policy.retry.to_f64()))
+    task.append_field("retryCount", number(retry.to_f64()))
+    task.append_field("repeats", number(item.policy.repeats.to_f64()))
+    task.append_field("repeatCount", number(repeat.to_f64()))
+    if item.policy.timeout is .Some(ms) { task.append_field("timeout", number(ms.to_f64())) }
     if suite_val.kind == Kind.Object { task.append_field("suite", suite_val) }
     let task_val = run.vm.record(Kind.Object, move task, 0)?
     let ctx = Record {}
@@ -745,6 +893,7 @@ priv fn TestRun.vitest_context(mut run: TestRun, name: str) -> Value fails { Iss
 }
 
 priv fn callback_takes_arg(vm: Machine, p: Program, cb: Value) -> bool {
+    if cb.kind == Kind.Builtin && cb.text == "vitest.timedCallback" { return callback_takes_arg(vm, p, vm.heap[cb.index].items[0]) }
     cb.kind == Kind.Function && vm.function_node(p, cb).children.len() > 1
 }
 
@@ -756,58 +905,133 @@ priv fn chain_takes_arg(vm: Machine, p: Program, chain: Vec<EachHooks>) -> bool 
     false
 }
 
+// Only an exception from the body can satisfy an expected failure. Setup,
+// cleanup, assertion plans and interpreter capability errors remain failures.
+priv fn TestRun.test_body(mut run: TestRun, item: Case, args: Vec<Value>) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    try {
+        if item.jest {
+            // Jest supplies only the table row and an optional done function.
+            let _ = run.invoke(item.callback, item.args, .Jest)?
+        } else { let _ = run.invoke(item.callback, args, .Body)? }
+    } catch {
+        e => {
+            if item.expected_failure == ExpectedFailure.None || !e.thrown || e.missing_call { fail e }
+            return
+        },
+    }
+    if item.expected_failure != ExpectedFailure.None {
+        let message = if item.expected_failure == ExpectedFailure.Failing {
+            "Failing test passed even though it was supposed to fail. Remove `.failing` to remove error."
+        } else { "Expect test to fail" }
+        fail Issue { line: 0, message }
+    }
+}
+
 priv fn TestRun.test_case(mut run: TestRun, mut r: Results, item: Case, chain: Vec<EachHooks>) needs { std.sys.Fs, std.sys.Clock } {
+    if item.node is .Some(opts) { run.node_case(mut r, item, opts, chain); return }
     if item.callback.bun_action() { run.bun_case(mut r, item, chain); return }
+    let retryable = false
+    if item.policy.retry == 0 && item.policy.repeats == 0 {
+        run.attempt(mut r, item, chain, 0, 0, mut retryable)
+        return
+    }
+    let counts = run.vm.snapshots.counts.clone()
+    for repeat in 0..(item.policy.repeats + 1) {
+        for retry in 0..(item.policy.retry + 1) {
+            let trial = Results {}
+            // Every attempt compares the same snapshots.
+            run.vm.snapshots.counts = counts.clone()
+            retryable = false
+            run.attempt(mut trial, item, chain, retry, repeat, mut retryable)
+            if trial.skipped != 0 { r.skipped += 1; return }
+            if trial.failed == 0 { break }
+            // Discard only an ordinary thrown test failure. A capability
+            // error or an exhausted interpreter must never become a pass.
+            if !retryable || retry == item.policy.retry || run.remaining == 0 || run.vm.bytes == 0 {
+                for error in move trial.errors { r.errors.push(error) }
+                r.failed += 1
+                return
+            }
+            if item.policy.delay != 0 { std.time.sleep(std.time.nanos(item.policy.delay * 1000000)) }
+        }
+    }
+    r.passed += 1
+}
+
+priv fn TestRun.attempt(mut run: TestRun, mut r: Results, item: Case, chain: Vec<EachHooks>, retry: u64, repeat: u64, mut retryable: bool) needs { std.sys.Fs, std.sys.Clock } {
     run.vm.plan = AssertionPlan { active: true }
     defer { run.vm.plan.active = false }
     run.vm.snapshots.title = item.name.clone()
     if !run.program.entry_path.is_empty() { run.vm.snapshots.entry = run.program.entry_path.clone() }
-    if chain.is_empty() {
-        let before = run.vm.begin_callbacks()
-        defer run.vm.end_callbacks(before)
-        try {
-            let need_ctx = item.args.is_empty() && (run.vm.vitest || callback_takes_arg(run.vm, run.program, item.callback))
-            let call_args: Vec<Value> = if need_ctx { [run.vitest_context(item.name)?] } else { item.args.clone() }
-            let _ = run.invoke(item.callback, call_args)?
-            run.vm.plan.verify()?
-            r.passed += 1
-        } catch {
-            e => {
-                if !e.thrown && e.message == "__bloodjs_context_skip__" { r.skipped += 1 }
-                else { r.failure("${run.prefix}${item.name}: ${e.description()}") }
-            },
-        }
-        return
-    }
     let before = run.vm.begin_callbacks()
     defer run.vm.end_callbacks(before)
+    let context = run.vm.async_context
+    defer { run.vm.async_context = context }
     let previous = r.errors.len()
     let cleanups: Vec<Value> = []
     let setup = true
     let skipped = false
     let ctx_args: Vec<Value> = []
+    let ready = FixtureOrder {}
+    let extended = item.fixtures.kind != Kind.Undefined
+    defer { run.jest_context = Value {} }
     try {
-        if run.vm.vitest || chain_takes_arg(run.vm, run.program, chain) || (item.args.is_empty() && callback_takes_arg(run.vm, run.program, item.callback)) {
-            ctx_args.push(run.vitest_context(item.name)?)
+        if item.jest {
+            run.jest_context = run.vm.record(Kind.Object, Record {}, 0)?
+            run.jest_context.null_prototype = true
         }
-        for group in chain { run.setup(group.before_each, mut cleanups, ctx_args)? }
+        if item.with_context || chain_takes_arg(run.vm, run.program, chain) ||
+            (!item.jest && item.args.is_empty() && (run.vm.vitest || run.vm.rstest || callback_takes_arg(run.vm, run.program, item.callback))) {
+            ctx_args.push(run.vitest_context(item, retry, repeat)?)
+        }
+        if extended { run.prepare_fixtures(item.fixtures, ctx_args[0], Value {}, mut ready, mut cleanups)? }
+        for group in chain {
+            for i in 0..group.before_each.len() {
+                let hook = group.before_each[i].clone()
+                if extended { run.prepare_fixtures(item.fixtures, ctx_args[0], hook, mut ready, mut cleanups)? }
+                if run.invoke(hook, ctx_args, .Setup)? is .Some(cleanup) { cleanups.push(cleanup) }
+            }
+        }
+        if extended { run.prepare_fixtures(item.fixtures, ctx_args[0], item.callback, mut ready, mut cleanups)? }
         setup = false
-        let call_args = if item.args.is_empty() && !ctx_args.is_empty() { ctx_args.clone() } else { item.args.clone() }
-        let _ = run.invoke(item.callback, call_args)?
+        let call_args = item.args.clone()
+        if (item.with_context || item.args.is_empty()) && !ctx_args.is_empty() { call_args.push(ctx_args[0].clone()) }
+        run.test_body(item, call_args)?
     } catch {
         e => {
             if !e.thrown && e.message == "__bloodjs_context_skip__" {
                 skipped = true
             } else {
+                retryable = e.thrown && !e.missing_call
+                if retryable && retry < item.policy.retry && item.policy.condition is .Some(at) {
+                    retryable = false
+                    try { retryable = run.retry_matches(at, e)? } catch {
+                        problem => run.diagnostic(mut r, "${run.prefix}${item.name} (retry condition): ${problem.description()}"),
+                    }
+                }
                 let phase = if setup { " (beforeEach)" } else { "" }
                 run.diagnostic(mut r, "${run.prefix}${item.name}$phase: ${e.description()}")
             }
         },
     }
+    let body_errors = r.errors.len()
     for i in 0..chain.len() {
-        run.teardown(mut r, item.name, " (afterEach)", chain[chain.len() - 1 - i].after_each, run.vm.vitest, ctx_args)
+        let hooks = chain[chain.len() - 1 - i].after_each
+        if extended && !ctx_args.is_empty() {
+            for j in 0..hooks.len() {
+                let idx = if run.vm.vitest { hooks.len() - 1 - j } else { j }
+                let hook = hooks[idx].clone()
+                try {
+                    run.prepare_fixtures(item.fixtures, ctx_args[0], hook, mut ready, mut cleanups)?
+                    run.teardown(mut r, item.name, " (afterEach)", [hook], false, ctx_args)
+                } catch {
+                    e => run.diagnostic(mut r, "${run.prefix}${item.name} (afterEach): ${e.description()}"),
+                }
+            }
+        } else { run.teardown(mut r, item.name, " (afterEach)", hooks, run.vm.vitest, ctx_args) }
     }
     run.teardown(mut r, item.name, " (afterEach)", cleanups, true)
+    if r.errors.len() != body_errors { retryable = false }
     if !skipped && previous == r.errors.len() {
         try { run.vm.plan.verify()? } catch {
             e => run.diagnostic(mut r, "${run.prefix}${item.name}: ${e.description()}"),
@@ -892,7 +1116,7 @@ fn TestRun.finish_file(mut run: TestRun, mut r: Results) needs { std.sys.Fs, std
     if !run.vm.mocha.enabled && !(for m in run.program.modules {
         if (for imp in m.imports { if imp.source == "node:test" { break true } } else { false }) { break true }
     } else { false }) { return }
-    run.vm.steps = std.num.min(run.remaining, if run.vm.large { LARGE_TEST_STEPS } else { 2000000u64 })
+    run.vm.grant_steps(std.num.min(run.remaining, run.vm.test_steps))
     run.vm.bun.finishing = true
     try { run.vm.finish_host_jobs(run.program)? } catch { e => r.failure("${run.prefix}timer: ${e.description()}") }
 }

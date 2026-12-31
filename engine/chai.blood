@@ -1,0 +1,745 @@
+namespace bloodjs
+
+@derive(Copy)
+struct ChaiModifiers {
+    deep: bool = false,
+    own: bool = false,
+    nested: bool = false,
+    subset: bool = false,
+    any: bool = false,
+    ordered: bool = false,
+}
+
+// Chai has both ordinary callable matchers and assertions executed when a
+// property is read. Returning an uncalled Matcher for the latter drops errors.
+fn chai_property(key: str) -> bool {
+    key is "ok" | "true" | "false" | "null" | "undefined" | "NaN" | "exist" | "exists" |
+        "empty" | "callable" | "extensible" | "sealed" | "frozen" | "iterable" | "finite" |
+        "numeric" | "arguments" | "Arguments" | "called" | "calledOnce" | "calledTwice" | "calledThrice"
+}
+
+fn chai_link(key: str) -> bool {
+    key is "to" | "be" | "been" | "is" | "that" | "which" | "and" | "has" | "have" |
+        "with" | "at" | "of" | "same" | "but" | "does" | "also" | "still"
+}
+
+// The methods that Chai itself adds. Matchers of the frameworks end a chain.
+fn chai_method(key: str) -> bool {
+    key is "a" | "an" | "equal" | "equals" | "eq" | "eql" | "eqls" | "include" | "includes" | "contain" | "contains" |
+        "property" | "ownProperty" | "haveOwnProperty" | "ownPropertyDescriptor" | "haveOwnPropertyDescriptor" |
+        "length" | "lengthOf" | "members" | "keys" | "key" | "throw" | "throws" | "Throw" | "match" | "matches" | "string" |
+        "above" | "gt" | "greaterThan" | "least" | "gte" | "greaterThanOrEqual" | "below" | "lt" | "lessThan" |
+        "most" | "lte" | "lessThanOrEqual" | "within" | "closeTo" | "approximately" | "oneOf" | "satisfy" | "satisfies" |
+        "instanceof" | "instanceOf" | "respondTo" | "respondsTo" | "containSubset" || chai_change_matcher(key) || chai_mock(key).is_some()
+}
+
+// An assertion carries its negation in number and the other flags in text. A
+// matcher of Chai is named "chai", the flags, a colon and the method.
+fn chai_flag(flags: str, name: str) -> str {
+    if flags.contains(name) { flags.clone() } else { "$flags$name" }
+}
+
+// Some methods also set a flag, when they are read as well as when called.
+priv fn chai_method_flags(flags: str, key: str) -> str {
+    match key {
+        "include" | "includes" | "contain" | "contains" => chai_flag(flags, ".include"),
+        "length" | "lengthOf" => chai_flag(flags, ".length"),
+        "ownProperty" | "haveOwnProperty" => chai_flag(flags, ".own"),
+        _ => flags.clone(),
+    }
+}
+
+fn Machine.chai_member(mut vm: Machine, p: Program, base: Value, key: str, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if chai_link(key) { return .Some(base.clone()) }
+    if key is "deep" | "nested" | "own" | "ordered" | "any" | "all" | "itself" {
+        let next = base.clone()
+        if key == "any" { next.text = next.text.replace(".all", "") }
+        if key == "all" { next.text = next.text.replace(".any", "") }
+        next.text = chai_flag(next.text, ".$key")
+        return .Some(next)
+    }
+    if key == "not" {
+        // Chai keeps the negation for the rest of the chain. A second not changes nothing.
+        let next = base.clone()
+        next.number = 1.0
+        return .Some(next)
+    }
+    let property = chai_property(key)
+    if !property && !chai_method(key) {
+        // An assertion is no thenable, so a callback can return or await it.
+        return if key is "then" | "catch" | "toJSON" || symbol_key(key) { .Some(Value {}) } else { .None }
+    }
+    if vm.custom_matcher(key).is_some() { return .None }
+    let matcher = Value { kind: Kind.Matcher, index: base.index, scope: base.scope, number: base.number, text: "chai${base.text}:$key" }
+    if !property { return .Some(matcher) }
+    // Reuse assertion plans, promise settlement, negation and messages.
+    if vm.plan.active && vm.counts_matchers(base) { vm.plan.count += 1 }
+    if base.scope == 2 || base.scope == 3 { return .Some(vm.promise_assertion(p, matcher, [], line)?) }
+    .Some(vm.assertion(p, matcher, [], line)?)
+}
+
+// Vitest and Rstest count each expect() of a plan, the other APIs each matcher.
+fn Machine.counts_matchers(vm: Machine, target: Value) -> bool {
+    !(vm.vitest || vm.rstest) || vm.heap[target.index].expect_api != ExpectAPI.Shared
+}
+
+// Only these methods can be read without a call, as in include.members().
+fn Machine.chai_method_member(mut vm: Machine, p: Program, base: Value, key: str, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if base.scope != 0 || !base.text.starts_with("chai") { return .None }
+    let cut = base.text.find(":") ?? return .None
+    let method = base.text[cut + 1..]
+    if !(method is "a" | "an" | "include" | "includes" | "contain" | "contains" | "length" | "lengthOf") ||
+        (key is "call" | "apply" | "length" | "name") { return .None }
+    let flags = chai_method_flags(base.text[4..cut].clone(), method)
+    .Some(vm.read_member(p, Value { kind: Kind.Expect, index: base.index, number: base.number, text: flags }, key, line)?)
+}
+
+// Where the custom message of a method stands behind its arguments.
+priv fn chai_message_at(key: str) -> u64 {
+    match key {
+        "within" | "closeTo" | "approximately" | "throw" | "throws" | "Throw" | "property" | "ownProperty" | "haveOwnProperty" |
+        "change" | "changes" | "increase" | "increases" | "decrease" | "decreases" => 2,
+        "keys" | "key" | "containSubset" => std.u64.MAX,
+        _ => 1,
+    }
+}
+
+// Run one assertion of a chain. The result continues the chain with the same
+// flags, and with another subject after property, throw and the descriptors.
+fn Machine.chai_assertion(mut vm: Machine, p: Program, target: Value, actual: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let cut = target.text.find(":") ?? fail Issue { line, message: "Invalid Chai matcher" }
+    let flags = target.text[4..cut].clone()
+    let key = target.text[cut + 1..].clone()
+    let negative = target.number == 1.0
+    let context = vm.heap[target.index].items
+    let known = if context.len() > 1 { context[1].clone() } else { Value {} }
+    let at = chai_message_at(key)
+    if (key is "ownPropertyDescriptor" | "haveOwnPropertyDescriptor") && !(offline_arg(args, 1).kind == Kind.String) { at = 2 }
+    let given = offline_arg(args, at)
+    let message = if given.kind == Kind.String && !given.text.is_empty() { given } else { known.clone() }
+    let deltas = vm.heap[target.index].keys.clone()
+    let subject = actual.clone()
+    if chai_mock(key) is .Some(rule) {
+        let plain = target.clone()
+        plain.text = key.clone()
+        vm.mock_assertion(p, rule, plain, actual, args, line)?
+    } else if key == "by" {
+        if deltas.is_empty() { fail Issue { line, message: "by requires a preceding change assertion", thrown: true } }
+        check_delta(deltas[0], offline_arg(args, 0), negative, message, line)?
+    } else if chai_change_matcher(key) {
+        deltas = [vm.measure_change(p, actual, offline_arg(args, 0), offline_arg(args, 1), change_direction(key), negative, message, line)?]
+    } else {
+        let ok = if chai_property(key) { vm.chai_predicate(p, key, actual, line)? }
+            else { vm.chai_check(p, key, flags, target.scope, actual, args, negative, mut subject, line)? }
+        if ok == negative {
+            let name = if key is "instanceof" | "instanceOf" { "toBeInstanceOf" } else { key.clone() }
+            let words = "${if negative { "not." } else { "" }}${if flags.is_empty() { "" } else { "${flags[1..]}." }}$name"
+            let expected = if args.is_empty() { "" } else { " ${vm.render(args[0])}" }
+            let prefix = if message.text.is_empty() { "" } else { "${message.text}: " }
+            fail Issue { line, message: "${prefix}expected ${vm.render(actual)} $words$expected", thrown: true }
+        }
+    }
+    if target.scope != 0 { return Value {} }
+    let next = Value { kind: Kind.Expect, index: target.index, number: target.number, text: chai_method_flags(flags, key) }
+    let same = (key is "a" | "an") || !(key is "property" | "ownProperty" | "haveOwnProperty" | "ownPropertyDescriptor" |
+        "haveOwnPropertyDescriptor" | "throw" | "throws" | "Throw" | "change" | "changes" | "increase" | "increases" | "decrease" | "decreases")
+    if same && message.text == known.text { return next }
+    next.index = vm.record(Kind.Expect, Record { items: [subject, message], keys: deltas, expect_api: .Shared }, line)?.index
+    next
+}
+
+// What Chai's type detection reports, in lower case.
+priv fn Machine.chai_type(mut vm: Machine, p: Program, x: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if x.kind == Kind.Null { return "null" }
+    if x.kind is .String | .Number | .Boolean | .Undefined | .BigInt | .Symbol { return vitest_typeof(x) }
+    let shown = vm.object_to_string(p, x, line)?.text
+    let name = vm.string_locale_case(shown[8..shown.len() - 1].clone(), [], false, line)?.text
+    if name == "object" && vitest_typeof(x) == "function" { "function" } else { name }
+}
+
+priv fn Machine.chai_a(mut vm: Machine, p: Program, x: Value, name: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name.kind != Kind.String { fail vm.node_error(line, "", "type.toLowerCase is not a function")? }
+    let wanted = vm.string_locale_case(name.text, [], false, line)?.text
+    let found = vm.chai_type(p, x, line)?
+    found == wanted || (wanted == "function" && (found is "asyncfunction" | "generatorfunction" | "asyncgeneratorfunction")) ||
+        ((wanted is "asyncfunction" | "generatorfunction") && found == "asyncgeneratorfunction")
+}
+
+// Inspect Symbol.iterator without calling it. Existence checks must not
+// consume a generator or invoke a user iterator factory.
+fn Machine.chai_iterable(mut vm: Machine, p: Program, x: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if x.nullish() { return false }
+    if x.kind == Kind.String || x.typed_array() || x.kind == Kind.Iterator || x.generator_iterator() { return true }
+    let key = iterator_symbol().property_key(line)?
+    if x.kind is .Map | .Set | .Array | .Params | .Headers || x.is_form_data() || (x.kind == Kind.Object && x.text == "arguments") {
+        if vm.lookup_property(x.index, key, line)?.is_none() {
+            return !((x.kind is .Map | .Set) && !x.text.is_empty())
+        }
+    } else if !(x.kind is .Object | .Function | .Class | .Proxy) { return false }
+    vitest_typeof(vm.read_member(p, x, key, line)?) == "function"
+}
+
+fn Machine.chai_empty(mut vm: Machine, p: Program, x: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if x.kind == Kind.String { return x.text.is_empty() }
+    if x.kind == Kind.Array { return vm.heap[x.index].array_length() == 0 }
+    if x.kind is .Map | .Set {
+        if !x.text.is_empty() { fail Issue { line, message: "Weak collections cannot be checked for emptiness", thrown: true } }
+        return vm.heap[x.index].items.is_empty()
+    }
+    if x.typed_array() { return vm.typed_length(x) == 0 }
+    if !x.object_like() || vm.chai_type(p, x, line)? == "function" {
+        fail Issue { line, message: "An empty assertion requires a string or collection", thrown: true }
+    }
+    let keys = vm.host_call(p, builtin("Object.keys"), [x.clone()], line)?
+    vm.heap[keys.index].items.is_empty()
+}
+
+fn Machine.chai_predicate(mut vm: Machine, p: Program, key: str, actual: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    match key {
+        "ok" => actual.truth(),
+        "true" | "false" => actual.same(boolean(key == "true"), false),
+        "null" => actual.kind == Kind.Null,
+        "undefined" => actual.kind == Kind.Undefined,
+        "NaN" => actual.kind == Kind.Number && actual.number.is_nan(),
+        "exist" | "exists" => !actual.nullish(),
+        "callable" => vitest_typeof(actual) == "function",
+        "empty" => vm.chai_empty(p, actual, line)?,
+        "extensible" | "sealed" | "frozen" => {
+            let op = if key == "extensible" { "Object.isExtensible" } else if key == "sealed" { "Object.isSealed" } else { "Object.isFrozen" }
+            vm.host_call(p, builtin(op), [actual.clone()], line)?.truth()
+        },
+        "iterable" => vm.chai_iterable(p, actual, line)?,
+        "finite" => actual.kind == Kind.Number && actual.number.is_finite(),
+        "numeric" => actual.kind is .Number | .BigInt,
+        "arguments" | "Arguments" => actual.kind == Kind.Object && actual.text == "arguments",
+        "called" | "calledOnce" | "calledTwice" | "calledThrice" => {
+            if !actual.is_mock() { fail Issue { line, message: "$key requires a mock function", thrown: true } }
+            let state = vm.mocks[actual.index]
+            let n = vm.heap[state.calls.index].items.len() + state.empty_count
+            if key == "called" { n != 0 } else if key == "calledOnce" { n == 1 } else if key == "calledTwice" { n == 2 } else { n == 3 }
+        },
+        _ => fail Issue { line, message: "Unsupported Chai property '$key'" },
+    }
+}
+
+// A change assertion measures exactly two observations around one action.
+// The optional .by() link inspects this measurement without repeating work.
+priv fn change_direction(name: str) -> str {
+    match name {
+        "change" | "changes" | "changesBy" | "changesButNotBy" | "doesNotChange" => "change",
+        "increase" | "increases" | "increasesBy" | "increasesButNotBy" | "doesNotIncrease" => "increase",
+        "decrease" | "decreases" | "decreasesBy" | "decreasesButNotBy" | "doesNotDecrease" | "doesNotDecreaseBy" => "decrease",
+        _ => "",
+    }
+}
+
+priv fn assert_change_name(name: str) -> bool {
+    !(name is "change" | "increase" | "decrease") && !change_direction(name).is_empty()
+}
+
+fn chai_change_matcher(name: str) -> bool {
+    name is "change" | "changes" | "increase" | "increases" | "decrease" | "decreases" | "by"
+}
+
+priv fn change_failure(name: str, message: Value, line: u64) -> Issue {
+    let extra = if message.kind == Kind.String && !message.text.is_empty() { "${message.text}: " } else { "" }
+    Issue { line, message: "${extra}expected action to satisfy $name", thrown: true }
+}
+
+priv fn Machine.measure_change(mut vm: Machine, p: Program, action: Value, subject: Value, key: Value,
+    direction: str, negative: bool, message: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !action.host_callable() { fail Issue { line, message: "Expected a function for $direction", thrown: true } }
+    let getter = key.nullish()
+    if getter && !subject.host_callable() { fail Issue { line, message: "Expected an observer function", thrown: true } }
+    let before = if getter { vm.call(p, subject, [], line)? } else {
+        vm.chai_lookup(p, subject, key, ChaiModifiers {}, line)? ??
+            fail Issue { line, message: "Missing observed property for $direction", thrown: true }
+    }
+    if direction != "change" && before.kind != Kind.Number {
+        fail Issue { line, message: "Expected a number before $direction", thrown: true }
+    }
+    let _ = vm.call(p, action, [], line)?
+    let after = if getter { vm.call(p, subject, [], line)? } else {
+        vm.read_member(p, subject, key.property_key(line)?, line)?
+    }
+    if direction != "change" && after.kind != Kind.Number {
+        fail Issue { line, message: "Expected a number after $direction", thrown: true }
+    }
+    let changed = match direction {
+        "increase" => after.number > before.number,
+        "decrease" => after.number < before.number,
+        _ => !before.same(after, false),
+    }
+    if changed == negative { fail change_failure(direction, message, line) }
+    if before.kind != Kind.Number || after.kind != Kind.Number { return Value {} }
+    let delta = after.number - before.number
+    number(if direction == "change" { delta.abs() } else if direction == "decrease" { -delta } else { delta })
+}
+
+priv fn check_delta(measured: Value, expected: Value, negative: bool, message: Value, line: u64) fails { Issue } {
+    if measured.kind != Kind.Number || expected.kind != Kind.Number {
+        fail Issue { line, message: "by requires a numeric change", thrown: true }
+    }
+    if (measured.number == expected.number.abs()) == negative { fail change_failure("by", message, line) }
+}
+
+priv fn Machine.assert_change(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let by = name.ends_with("By")
+    let minimum = if by { 3u64 } else { 2u64 }
+    if args.len() < minimum || args.len() > minimum+2 { fail Issue { line, message: "Invalid assert.$name arguments" } }
+    // An observer function can be followed by a message instead of a property.
+    let getter = args.len() == minimum || (args.len() == minimum + 1 && args[1].host_callable())
+    let count = if getter { minimum } else { minimum+1 }
+    let message = args.get_cloned(count) ?? Value {}
+    let negative = name.starts_with("doesNot")
+    let prop = if getter { Value {} } else { args[2].clone() }
+    let delta = vm.measure_change(p, args[0], args[1], prop, change_direction(name), negative, message, line)?
+    if by { check_delta(delta, args[count-1], negative || name.contains("ButNot"), message, line)? }
+    Value {}
+}
+
+priv fn numeric_value(x: Value) -> bool { x.kind is .Number | .BigInt }
+
+// The size that length and its comparisons look at. The value must have one.
+priv fn Machine.chai_size(mut vm: Machine, p: Program, x: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if (x.kind is .Map | .Set) && x.text.is_empty() { return vm.read_member(p, x, "size", line)? }
+    vm.chai_lookup(p, x, string("length"), ChaiModifiers {}, line)? ??
+        fail Issue { line, message: "expected ${vm.render(x)} to have property 'length'", thrown: true }
+}
+
+priv fn Machine.chai_order(mut vm: Machine, p: Program, op: str, x: Value, y: Value, sized: bool, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let left = if sized { vm.chai_size(p, x, line)? } else { x.clone() }
+    let dated = !sized && x.kind == Kind.Date
+    if dated && y.kind != Kind.Date { fail Issue { line, message: "expected a date to compare with", thrown: true } }
+    if !dated && !sized && !numeric_value(x) { fail Issue { line, message: "expected ${vm.render(x)} to be a number or a date", thrown: true } }
+    if !dated && !numeric_value(y) { fail Issue { line, message: "expected a number to compare with", thrown: true } }
+    vm.operation(p, op, left, y, line)?.truth()
+}
+
+// Chai rounds to twelve digits, so 1.1 is close to 1 within 0.1.
+priv fn Machine.chai_close(mut vm: Machine, p: Program, x: Value, args: Vec<Value>, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let y = offline_arg(args, 0)
+    let delta = offline_arg(args, 1)
+    if !numeric_value(x) || !numeric_value(y) || !numeric_value(delta) { fail Issue { line, message: "closeTo expects numbers", thrown: true } }
+    let gap = vm.operation(p, "-", x, y, line)?
+    if gap.kind == Kind.BigInt { gap = vm.host_call(p, builtin("Number"), [gap], line)? }
+    let digits = vm.host_call(p, builtin("Number.prototype.toPrecision"), [number(12.0)], line, number(gap.number.abs()))?
+    let near = vm.host_call(p, builtin("Number"), [digits], line)?
+    vm.operation(p, "<=", near, delta, line)?.truth()
+}
+
+priv fn Machine.chai_same_throw(mut vm: Machine, p: Program, caught: Value, class: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.read_member(p, caught, "constructor", line)?.same(class, false) { return true }
+    vm.operation(p, "instanceof", caught, class, line)?.truth()
+}
+
+// Chai checks the error and the message separately. When negated, both of
+// them have to match before the assertion fails.
+priv fn Machine.chai_throw(mut vm: Machine, p: Program, x: Value, scope: u64, args: Vec<Value>, negative: bool, mut subject: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let like = offline_arg(args, 0)
+    let text = offline_arg(args, 1)
+    let open = like.kind == Kind.Undefined && text.kind == Kind.Undefined
+    if like.kind is .String | .Pattern { text = like; like = Value {} }
+    let thrown = scope == 3
+    if scope == 0 || (scope == 2 && vitest_typeof(x) == "function") {
+        if vitest_typeof(x) != "function" { fail Issue { line, message: "expected ${vm.render(x)} to be a function", thrown: true } }
+        if !thrown {
+            subject = Value {}
+            try { let _ = vm.call(p, x, [], line)? } catch {
+                Issue { thrown: true, message, value, .. } => {
+                    thrown = true
+                    subject = value ?? vm.matcher_error(message, line)?.value ?? string(message)
+                },
+                _ => ?,
+            }
+        }
+    }
+    if open || (!negative && !thrown) { return thrown }
+    let caught = subject.clone()
+    let truthy = thrown && caught.truth()
+    let both = like.truth() && text.truth()
+    let error = truthy && like.truth()
+    let message = truthy && !text.nullish()
+    if error {
+        let class = like.clone()
+        if vm.instance_of(like, builtin("Error"), line)?.truth() {
+            error = caught.same(like, false)
+            if negative && error && !both { return true }
+            if !negative && !error { return false }
+            class = vm.read_member(p, like, "constructor", line)?
+        }
+        let matches = class.object_like() && vm.read_member(p, class, "prototype", line)?.truth() && vm.chai_same_throw(p, caught, class, line)?
+        error = error && like.kind == Kind.Error || matches
+        if negative && error && !both { return true }
+        if !negative && !matches { return false }
+    }
+    if message {
+        let shown = if caught.kind == Kind.String { caught.clone() } else { vm.read_member(p, caught, "message", line)? }
+        message = shown.kind != Kind.Undefined && if text.kind == Kind.Pattern { vm.text_matches(vm.string_value(p, shown, line)?, text, line)? }
+            else { text.kind == Kind.String && shown.kind == Kind.String && shown.text.contains(text.text) }
+        if negative && message && !both { return true }
+        if !negative && !message { return false }
+    }
+    if negative { both && error && message } else { true }
+}
+
+priv fn Machine.chai_subset(mut vm: Machine, p: Program, wanted: Value, actual: Value, depth: u64, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.tick(line)?
+    if depth > 96 { fail Issue { line, message: "Comparison limit exceeded" } }
+    if wanted.same(actual, false) { return true }
+    if vitest_typeof(wanted) != "object" || wanted.kind == Kind.Null || vitest_typeof(actual) != "object" || actual.kind == Kind.Null { return false }
+    if wanted.kind == Kind.Array {
+        if actual.kind != Kind.Array { return false }
+        let needles = vm.chai_items(p, wanted, line)?
+        let items = vm.chai_items(p, actual, line)?
+        for needle in needles {
+            let found = for item in items { if vm.chai_subset(p, needle, item, depth + 1, line)? { break true } } else { false }
+            if !found { return false }
+        }
+        return true
+    }
+    if wanted.kind == Kind.Date { return actual.kind == Kind.Date && vm.operation(p, "-", wanted, actual, line)?.number == 0.0 }
+    let keys = vm.host_call(p, builtin("Object.keys"), [wanted.clone()], line)?
+    let names = vm.heap[keys.index].items.clone()
+    for name in names {
+        let x = vm.read_member(p, wanted, string_key(name.text), line)?
+        let y = vm.read_member(p, actual, string_key(name.text), line)?
+        let ok = if vitest_typeof(x) == "function" { vm.call(p, x, [y.clone()], line)?.truth() } else { vm.chai_subset(p, x, y, depth + 1, line)? }
+        if !ok { return false }
+    }
+    true
+}
+
+// The elements of any iterable, with undefined in place of holes.
+priv fn Machine.chai_items(mut vm: Machine, p: Program, x: Value, line: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.chai_iterable(p, x, line)? { fail Issue { line, message: "expected ${vm.render(x)} to be an iterable", thrown: true } }
+    let list = vm.array_from_with(p, [x.clone()], line)?
+    vm.heap[list.index].items.clone()
+}
+
+fn Machine.chai_check(mut vm: Machine, p: Program, key: str, flags: str, scope: u64, x: Value, args: Vec<Value>, negative: bool, mut subject: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let y = offline_arg(args, 0)
+    let mode = ChaiModifiers {
+        deep: flags.contains(".deep"), nested: flags.contains(".nested"), own: flags.contains(".own"),
+        any: flags.contains(".any"), subset: flags.contains(".include"), ordered: flags.contains(".ordered"),
+    }
+    let sized = flags.contains(".length")
+    match key {
+        "equal" | "equals" | "eq" => vm.chai_equal(p, x, y, mode.deep, line)?,
+        "eql" | "eqls" => vm.chai_equal(p, x, y, true, line)?,
+        "a" | "an" => vm.chai_a(p, x, y, line)?,
+        "include" | "includes" | "contain" | "contains" => vm.chai_include(p, x, y, mode, negative, line)?,
+        "property" | "ownProperty" | "haveOwnProperty" => {
+            if key != "property" { mode.own = true }
+            if !(y.kind is .String | .Number | .Symbol) || (mode.nested && y.kind != Kind.String) {
+                fail Issue { line, message: "the argument to property must be a string, number, or symbol", thrown: true }
+            }
+            let found = vm.chai_lookup(p, x, y, mode, line)?
+            // The value of an inherited property stays the subject here.
+            subject = found.clone() ?? if mode.own { vm.read_member(p, x, y.property_key(line)?, line)? } else { Value {} }
+            found is .Some(value) && (args.len() == 1 || vm.chai_equal(p, value, args[1], mode.deep, line)?)
+        },
+        "ownPropertyDescriptor" | "haveOwnPropertyDescriptor" => {
+            subject = if x.nullish() { Value {} } else { vm.descriptor_api(p, "Object.getOwnPropertyDescriptor", [x.clone(), y.clone()], line)? }
+            let wanted = offline_arg(args, 1)
+            subject.kind != Kind.Undefined && (wanted.kind == Kind.String || !wanted.truth() || vm.chai_equal(p, subject, wanted, true, line)?)
+        },
+        "length" | "lengthOf" => {
+            let size = vm.chai_size(p, x, line)?
+            vm.operation(p, "==", size, y, line)?.truth()
+        },
+        "above" | "gt" | "greaterThan" => vm.chai_order(p, ">", x, y, sized, line)?,
+        "least" | "gte" | "greaterThanOrEqual" => vm.chai_order(p, ">=", x, y, sized, line)?,
+        "below" | "lt" | "lessThan" => vm.chai_order(p, "<", x, y, sized, line)?,
+        "most" | "lte" | "lessThanOrEqual" => vm.chai_order(p, "<=", x, y, sized, line)?,
+        "within" => {
+            let above = vm.chai_order(p, ">=", x, y, sized, line)?
+            let below = vm.chai_order(p, "<=", x, offline_arg(args, 1), sized, line)?
+            above && below
+        },
+        "closeTo" | "approximately" => vm.chai_close(p, x, args, line)?,
+        "instanceof" | "instanceOf" => vm.vitest_instance(p, x, y, line)?,
+        "match" | "matches" => {
+            let exec = vm.read_member(p, y, "exec", line)?
+            if !exec.host_callable() { fail vm.node_error(line, "", "re.exec is not a function")? }
+            let text = if y.kind == Kind.Pattern && x.kind != Kind.Symbol { vm.string_value(p, x, line)? } else { x.clone() }
+            vm.call(p, exec, [text], line, false, y)?.truth()
+        },
+        "string" => {
+            if x.kind != Kind.String { fail Issue { line, message: "expected ${vm.render(x)} to be a string", thrown: true } }
+            x.text.contains(vm.string_value(p, y, line)?.text)
+        },
+        "satisfy" | "satisfies" => vm.call(p, y, [x.clone()], line)?.truth(),
+        "containSubset" => vm.chai_subset(p, y, x, 0, line)?,
+        "throw" | "throws" | "Throw" => vm.chai_throw(p, x, scope, args, negative, mut subject, line)?,
+        "keys" | "key" => vm.chai_keys(p, x, args, mode, line)?,
+        "members" => {
+            let actual = vm.chai_items(p, x, line)?
+            let wanted = vm.chai_items(p, y, line)?
+            vm.chai_members(p, actual, wanted, mode, line)?
+        },
+        "oneOf" => {
+            if y.kind != Kind.Array { fail Issue { line, message: "expected ${vm.render(y)} to be an array", thrown: true } }
+            let choices = vm.chai_items(p, y, line)?
+            for choice in choices {
+                vm.tick(line)?
+                if !mode.subset {
+                    if vm.chai_equal(p, x, choice, mode.deep, line)? { return true }
+                    continue
+                }
+                let search = vm.read_member(p, x, "indexOf", line)?
+                if !search.host_callable() { fail vm.node_error(line, "", "expected.indexOf is not a function")? }
+                if vm.call(p, search, [choice.clone()], line, false, x)?.number > -1.0 { return true }
+                if !mode.deep || x.kind != Kind.Array { continue }
+                for item in vm.chai_items(p, x, line)? { if vm.chai_equal(p, item, choice, true, line)? { return true } }
+            }
+            false
+        },
+        "respondTo" | "respondsTo" => {
+            let base = if !flags.contains(".itself") && vitest_typeof(x) == "function" { vm.read_member(p, x, "prototype", line)? } else { x.clone() }
+            let property = y.property_key(line)?
+            let method = try { vm.read_member(p, base, property, line)? } catch {
+                Issue { message, thrown: false, .. } => {
+                    if base.kind == Kind.Builtin && message.starts_with("Unsupported builtin property ") &&
+                        builtin_enumerability(base.text, property, line)?.is_none() { return false }
+                    fail Issue { line, message }
+                },
+                _ => ?,
+            }
+            vitest_typeof(method) == "function"
+        },
+        _ => fail Issue { line, message: "Unsupported Chai matcher $key" },
+    }
+}
+
+// Chai's assert.* and expect(...).to.* use the same operations. A leading
+// "not" changes the predicate, not the validation of its arguments.
+fn chai_unary(key: str) -> str {
+    match key {
+        "notOk" => "ok",
+        "isNotTrue" => "true",
+        "isNotFalse" => "false",
+        "isNumeric" | "isNotNumeric" => "numeric",
+        "isCallable" | "isNotCallable" => "callable",
+        "isNaN" | "isNotNaN" => "NaN",
+        "isEmpty" | "empty" | "isNotEmpty" | "notEmpty" => "empty",
+        "isSealed" | "sealed" | "isNotSealed" | "notSealed" => "sealed",
+        "isFrozen" | "frozen" | "isNotFrozen" | "notFrozen" => "frozen",
+        "isExtensible" | "extensible" | "isNotExtensible" | "notExtensible" => "extensible",
+        "isIterable" => "iterable",
+        "isFinite" => "finite",
+        "isArray" | "isNotArray" => "array",
+        "isBoolean" | "isNotBoolean" => "boolean",
+        "isNumber" | "isNotNumber" => "number",
+        "isString" | "isNotString" => "string",
+        "isObject" | "isNotObject" => "object",
+        "isFunction" | "isNotFunction" => "function",
+        _ => "",
+    }
+}
+
+fn chai_op(key: str) -> str {
+    match key {
+        "typeOf" | "notTypeOf" => "a",
+        "deepStrictEqual" => "eql",
+        "isAbove" => "above",
+        "isAtLeast" => "least",
+        "isBelow" => "below",
+        "isAtMost" => "most",
+        "lengthOf" | "approximately" | "oneOf" | "closeTo" => key.clone(),
+        "containSubset" | "containsSubset" | "doesNotContainSubset" => "containSubset",
+        _ => "",
+    }
+}
+
+fn chai_property_op(key: str) -> bool {
+    key is "property" | "notProperty" | "ownProperty" | "notOwnProperty" |
+        "propertyVal" | "notPropertyVal" | "ownPropertyVal" | "notOwnPropertyVal" |
+        "deepPropertyVal" | "notDeepPropertyVal" | "deepOwnPropertyVal" | "notDeepOwnPropertyVal" |
+        "nestedProperty" | "notNestedProperty" | "nestedPropertyVal" | "notNestedPropertyVal" |
+        "deepNestedPropertyVal" | "notDeepNestedPropertyVal"
+}
+
+fn chai_include_op(key: str) -> bool {
+    key is "include" | "notInclude" | "deepInclude" | "notDeepInclude" |
+        "nestedInclude" | "notNestedInclude" | "deepNestedInclude" | "notDeepNestedInclude" |
+        "ownInclude" | "notOwnInclude" | "deepOwnInclude" | "notDeepOwnInclude"
+}
+
+fn chai_members_op(key: str) -> bool {
+    key is "sameMembers" | "notSameMembers" | "sameOrderedMembers" | "notSameOrderedMembers" |
+        "includeMembers" | "notIncludeMembers" | "includeOrderedMembers" | "notIncludeOrderedMembers" |
+        "sameDeepMembers" | "notSameDeepMembers" | "sameDeepOrderedMembers" | "notSameDeepOrderedMembers" |
+        "includeDeepMembers" | "notIncludeDeepMembers" | "includeDeepOrderedMembers" | "notIncludeDeepOrderedMembers"
+}
+
+fn chai_keys_op(key: str) -> bool {
+    key is "hasAllKeys" | "hasAnyKeys" | "doesNotHaveAllKeys" | "doesNotHaveAnyKeys" |
+        "hasAllDeepKeys" | "hasAnyDeepKeys" | "doesNotHaveAllDeepKeys" | "doesNotHaveAnyDeepKeys" |
+        "containsAllKeys" | "containsAllDeepKeys"
+}
+
+fn extra_chai_assert(key: str) -> bool {
+    assert_change_name(key) || !chai_unary(key).is_empty() || !chai_op(key).is_empty() || chai_property_op(key) || chai_include_op(key) ||
+        chai_members_op(key) || chai_keys_op(key) ||
+        (key is "operator" | "ifError" | "throw" | "throws" | "Throw" | "doesNotThrow")
+}
+
+fn Machine.chai_equal(mut vm: Machine, p: Program, actual: Value, expected: Value, deep: bool, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.tick(line)?
+    if deep { vm.expect_equal(p, actual, expected, Equality.Chai, line)? } else { actual.same(expected, false) }
+}
+
+// Array equality preserves duplicate multiplicities. A subset may reuse a
+// member. Ordered inclusion means a prefix, not any matching subsequence.
+fn Machine.chai_members(mut vm: Machine, p: Program, actual: Vec<Value>, wanted: Vec<Value>, mode: ChaiModifiers, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !mode.subset && actual.len() != wanted.len() { return false }
+    vm.charge(actual.len(), line)?
+    let taken = Vec.filled<bool>(actual.len(), false)
+    for i in 0..wanted.len() {
+        vm.tick(line)?
+        if mode.ordered {
+            if !vm.chai_equal(p, offline_arg(actual, i), wanted[i], mode.deep, line)? { return false }
+            continue
+        }
+        let found = false
+        for j in 0..actual.len() {
+            if !taken[j] && vm.chai_equal(p, actual[j], wanted[i], mode.deep, line)? {
+                found = true
+                if !mode.subset { taken[j] = true }
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+// The own enumerable keys of an object, symbols included.
+priv fn Machine.chai_own_keys(mut vm: Machine, p: Program, x: Value, line: u64) -> Vec<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let keys = vm.host_call(p, builtin("Object.keys"), [x.clone()], line)?
+    let list = vm.heap[keys.index].items.clone()
+    let symbols = vm.host_call(p, builtin("Object.getOwnPropertySymbols"), [x.clone()], line)?
+    for symbol in vm.heap[symbols.index].items.clone() {
+        if vm.host_call(p, builtin("Object.propertyIsEnumerable"), [symbol.clone()], line, x)?.truth() { list.push(symbol.clone()) }
+    }
+    list
+}
+
+fn Machine.chai_keys(mut vm: Machine, p: Program, x: Value, args: Vec<Value>, mode: ChaiModifiers, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let first = offline_arg(args, 0)
+    let keyed = (x.kind is .Map | .Set) && x.text.is_empty()
+    let list = if keyed && x.kind == Kind.Map { vm.heap[x.index].keys.clone() }
+        else if keyed { vm.heap[x.index].items.clone() }
+        else { vm.chai_own_keys(p, x, line)? }
+    let given = if first.kind == Kind.Array { vm.chai_items(p, first, line)? }
+        else if !keyed && vm.chai_type(p, first, line)? == "object" {
+            let keys = vm.host_call(p, builtin("Object.keys"), [first.clone()], line)?
+            vm.heap[keys.index].items.clone()
+        } else { args.clone() }
+    if args.len() > 1 && given.len() != args.len() && !keyed {
+        fail Issue { line, message: "when testing keys against an object or an array you must give a single Array|Object|String argument or multiple String arguments", thrown: true }
+    }
+    if given.is_empty() { fail Issue { line, message: "keys required", thrown: true } }
+    // A key that the test repeats counts once.
+    let wanted: Vec<Value> = []
+    for k in given {
+        vm.spend_steps(wanted.len() + 1, line)?
+        let name = if keyed || k.kind == Kind.Symbol { k.clone() } else { vm.string_value(p, k, line)? }
+        let known = for other in wanted { if other.same(name, true) { break true } } else { false }
+        if !known { wanted.push(name) }
+    }
+    if !mode.any && !mode.subset && wanted.len() != list.len() { return false }
+    for k in wanted {
+        let found = for v in list {
+            if vm.chai_equal(p, v, k, mode.deep, line)? { break true }
+        } else { false }
+        if mode.any && found { return true }
+        if !mode.any && !found { return false }
+    }
+    !mode.any
+}
+
+fn Machine.chai_include(mut vm: Machine, p: Program, x: Value, expected: Value, mode: ChaiModifiers, negative: bool, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if x.kind == Kind.String { return x.text.contains(vm.string_value(p, expected, line)?.text) }
+    if x.kind is .Array | .Set | .Map {
+        if !x.text.is_empty() && x.kind != Kind.Array {
+            if x.kind == Kind.Map || mode.deep { fail Issue { line, message: "unable to use include with a weak collection", thrown: true } }
+            return vm.host_call(p, builtin("WeakSet.prototype.has"), [expected.clone()], line, x)?.truth()
+        }
+        // Only arrays compare with ===, where NaN differs from itself.
+        let end = if x.kind == Kind.Array { vm.heap[x.index].array_length() } else { vm.heap[x.index].items.len() }
+        for i in 0..end {
+            if x.kind == Kind.Array && !vm.array_has_index(x, i, line)? { continue }
+            let value = if x.kind == Kind.Array { vm.read_member(p, x, "$i", line)? } else { vm.heap[x.index].items[i].clone() }
+            if vm.chai_equal(p, value, expected, mode.deep, line)? || (x.kind != Kind.Array && !mode.deep && value.kind == Kind.Number &&
+                expected.kind == Kind.Number && value.number.is_nan() && expected.number.is_nan()) { return true }
+        }
+        return false
+    }
+    if !expected.object_like() { fail Issue { line, message: "the given combination of arguments (${vm.chai_type(p, x, line)?} and ${vm.chai_type(p, expected, line)?}) is invalid for this assertion", thrown: true } }
+    let keys = vm.host_call(p, builtin("Object.keys"), [expected.clone()], line)?
+    let names = vm.heap[keys.index].items.clone()
+    // Nothing to look for satisfies both the plain and the negated form.
+    if names.is_empty() { return !negative }
+    for key in names {
+        let value = vm.read_member(p, expected, string_key(key.text), line)?
+        let .Some(actual) = vm.chai_lookup(p, x, key, mode, line)? else { return false }
+        if !vm.chai_equal(p, actual, value, mode.deep, line)? { return false }
+    }
+    true
+}
+
+fn Machine.chai_assert(mut vm: Machine, p: Program, key: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if assert_change_name(key) { return vm.assert_change(p, key, args, line)? }
+    let unary = chai_unary(key)
+    let op = chai_op(key)
+    let negative = key.starts_with("not") || key.starts_with("isNot") || key.starts_with("doesNot")
+    let deep = key.contains("Deep") || key.starts_with("deep")
+    let nested = key.contains("Nested") || key.starts_with("nested")
+    let own = key.contains("Own") || key.starts_with("own")
+    let throwing = key is "throw" | "Throw" | "throws" | "doesNotThrow"
+    let count = if !unary.is_empty() || key == "ifError" { 1u64 }
+        else if throwing { if args.len() < 3 { args.len() } else { 3u64 } }
+        else if key.ends_with("Val") || (key is "operator" | "approximately" | "closeTo") { 3u64 }
+        else { 2u64 }
+    if args.is_empty() || args.len() < count || args.len() > count + 1 || (args.len() > count && !(args[count].kind is .String | .Undefined)) {
+        fail Issue { line, message: "Invalid arguments for assert.$key" }
+    }
+    let x = args[0]
+    let subject = x.clone()
+    let flags = "${if deep { ".deep" } else { "" }}${if nested { ".nested" } else { "" }}${if own { ".own" } else { "" }}${if key.contains("Ordered") { ".ordered" } else { "" }}${if key.contains("Any") { ".any" } else { "" }}${if key.contains("nclude") || key.starts_with("contains") { ".include" } else { "" }}"
+    let ok = if !unary.is_empty() {
+        if chai_property(unary) { vm.chai_predicate(p, unary, x, line)? }
+        else { vm.chai_a(p, x, string(unary), line)? }
+    } else if key == "ifError" { !x.truth() }
+    else if key == "operator" {
+        if args[1].kind != Kind.String || !(args[1].text is "==" | "!=" | "===" | "!==" | ">" | "<" | ">=" | "<=") {
+            fail Issue { line, message: "Invalid assert.operator comparison" }
+        }
+        vm.operation(p, args[1].text, x, args[2], line)?.truth()
+    } else {
+        let method = if !op.is_empty() { op } else if chai_members_op(key) { "members" } else if chai_keys_op(key) { "keys" }
+            else if chai_property_op(key) { "property" } else if chai_include_op(key) { "include" } else { "throw" }
+        vm.chai_check(p, method, flags, 0, x, args.slice(1, std.num.min(count, args.len())), negative, mut subject, line)?
+    }
+    if ok == negative {
+        let message = if args.len() > count && args[count].kind == Kind.String { args[count].text.clone() }
+            else { "assert.$key failed: ${vm.render(x)}" }
+        fail Issue { line, message, thrown: true }
+    }
+    if throwing && !negative { subject } else { Value {} }
+}
+
+fn chai_mock(key: str) -> Option<MockCheck> {
+    match key {
+        "calledWith" => .Some(MockCheck.With),
+        "calledOnceWith" => .Some(MockCheck.Exactly),
+        "callCount" => .Some(MockCheck.Times),
+        "calledBefore" => .Some(MockCheck.Before),
+        "calledAfter" => .Some(MockCheck.After),
+        "returnedTimes" => .Some(MockCheck.ReturnedTimes),
+        "returnedWith" | "returned" => .Some(MockCheck.ReturnedWith),
+        _ => .None,
+    }
+}

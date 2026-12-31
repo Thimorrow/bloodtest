@@ -1,13 +1,8 @@
 namespace bloodjs
 
-// The scope marker stays on the matcher across .not. Ordinary expect imports
-// continue to use the shared matcher set and capability errors.
-fn Machine.bun_expect(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.bun_expect(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
     if name == "bun.expect" {
-        let handle = if args.is_empty() { vm.host_call(p, builtin("expect"), [Value {}], line)? }
-            else { vm.host_call(p, builtin("expect"), args, line)? }
-        handle.scope = 1
-        return handle
+        return vm.expectation(.Bun, args, line)?
     }
     if name == "bun.expect.unreachable" {
         if args.len() > 1 { fail Issue { line, message: "Expected an optional message or error" } }
@@ -78,7 +73,108 @@ priv fn Machine.bun_throws(mut vm: Machine, p: Program, actual: Value, expected:
     }
 }
 
+priv fn bun_space(b: u8) -> bool { std.text.is_ascii_space(b) || b == 11 || b == 12 }
+
+priv fn bun_same_text(a: str, b: str) -> bool {
+    let i = 0u64
+    let j = 0u64
+    loop {
+        while i < a.len() && bun_space(a.byte(i)) { i += 1 }
+        while j < b.len() && bun_space(b.byte(j)) { j += 1 }
+        if i == a.len() || j == b.len() { return i == a.len() && j == b.len() }
+        if a.byte(i) != b.byte(j) { return false }
+        i += 1
+        j += 1
+    }
+}
+
+priv fn Machine.bun_repeated(mut vm: Machine, x: Value, args: Vec<Value>, line: u64) -> bool fails { Issue } {
+    if args.len() != 2 || args[0].kind != Kind.String || args[0].text.is_empty() ||
+        args[1].kind != Kind.Number || !args[1].number.is_finite() || args[1].number.trunc() != args[1].number {
+        fail Issue { line, message: "toIncludeRepeated needs a nonempty string and an integer" }
+    }
+    if x.kind != Kind.String { return false }
+    let text = x.text
+    let needle = args[0].text
+    vm.spend_steps(text.len() + needle.len(), line)?
+    let at = 0u64
+    let count = 0u64
+    while at < text.len() {
+        let i = text[at..text.len()].find(needle) ?? break
+        count += 1
+        at += i + needle.len()
+    }
+    count.to_f64() == std.num.max(0.0, args[1].number)
+}
+
+priv fn Machine.bun_properties(mut vm: Machine, p: Program, x: Value, name: str, args: Vec<Value>, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let keys = name is "toContainKey" | "toContainKeys" | "toContainAllKeys" | "toContainAnyKeys"
+    let single = name is "toContainKey" | "toContainValue"
+    let any = name is "toContainAnyKeys" | "toContainAnyValues"
+    let exact = name is "toContainAllKeys" | "toContainAllValues"
+    if args.len() != 1 || (!single && args[0].kind != Kind.Array) {
+        fail Issue { line, message: "Invalid $name arguments" }
+    }
+    if !single { vm.charge(vm.heap[args[0].index].items.len() * 64, line)? }
+    let wanted = if single { args.clone() } else { vm.heap[args[0].index].items.clone() }
+    if !x.object_like() {
+        if name == "toContainKey" || (name == "toContainAllKeys" && x.nullish()) {
+            fail vm.node_error(line, "", "Expected an object for $name")?
+        }
+        return !single && !any && !exact && wanted.is_empty()
+    }
+    if keys && !exact {
+        // Individual keys also see non-enumerable own fields and symbols.
+        for key in wanted {
+            vm.tick(line)?
+            let found = vm.host_call(p, builtin("Object.hasOwn"), [x.clone(), key.clone()], line)?.truth()
+            if found == any { return any }
+        }
+        return !any
+    }
+    let method = if keys { "Object.keys" } else { "Object.values" }
+    let array = vm.host_call(p, builtin(method), [x.clone()], line)?
+    let size = vm.heap[array.index].items.len()
+    if exact && size != wanted.len() { return false }
+    if keys {
+        // Exact keys require full coverage. A repeated key cannot stand in
+        // for an unrelated field, even when the array lengths match.
+        for i in 0..size {
+            vm.spend_steps(wanted.len(), line)?
+            let key = vm.heap[array.index].items[i]
+            let found = for other in wanted { if key.same(other, false) { break true } } else { false }
+            if !found { return false }
+        }
+        return true
+    }
+    let stack: Vec<(u64, u64)> = []
+    for expected in wanted {
+        let found = for item in vm.heap[array.index].items {
+            if deep_equal(vm.heap, vm.locals, vm.date_times, item, expected, Equality.JestBun, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))? { break true }
+        } else { false }
+        if found == any { return any }
+    }
+    !any
+}
+
 fn Machine.bun_check(mut vm: Machine, p: Program, x: Value, name: str, args: Vec<Value>, line: u64) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if name == "toBeEmptyObject" {
+        if !args.is_empty() { fail Issue { line, message: "$name expects no arguments" } }
+        if !(x.kind is .Object | .Array | .Function | .Mock | .Namespace) { return .Some(false) }
+        let keys = vm.host_call(p, builtin("Object.keys"), [x.clone()], line)?
+        return .Some(vm.heap[keys.index].items.is_empty())
+    }
+    if name is "toContainKey" | "toContainKeys" | "toContainAnyKeys" | "toContainAllKeys" |
+        "toContainValue" | "toContainValues" | "toContainAnyValues" | "toContainAllValues" {
+        return .Some(vm.bun_properties(p, x, name, args, line)?)
+    }
+    if name == "toEqualIgnoringWhitespace" {
+        if args.len() != 1 || args[0].kind != Kind.String { fail Issue { line, message: "$name needs a string" } }
+        if x.kind != Kind.String { return .Some(false) }
+        vm.spend_steps(x.text.len() + args[0].text.len(), line)?
+        return .Some(bun_same_text(x.text, args[0].text))
+    }
+    if name == "toIncludeRepeated" { return .Some(vm.bun_repeated(x, args, line)?) }
     // These are user-facing usage errors in Bun. Unsupported engine features
     // and exhausted budgets must never count as a successful toThrow().
     if mock_check(name).is_some() && !x.is_mock() {
@@ -91,7 +187,7 @@ fn Machine.bun_check(mut vm: Machine, p: Program, x: Value, name: str, args: Vec
         let normalized = args.clone()
         normalized.push(Value {})
         return try {
-            vm.mock_assertion(rule, Value { kind: Kind.Matcher, text: name.clone() }, x, normalized, line)?
+            vm.mock_assertion(p, rule, Value { kind: Kind.Matcher, text: name.clone() }, x, normalized, line)?
             .Some(true)
         } catch {
             Issue { thrown: true, .. } => .Some(false),
@@ -153,7 +249,7 @@ fn Machine.bun_check(mut vm: Machine, p: Program, x: Value, name: str, args: Vec
         "toBeObject" => !x.nullish() && (bun_type(x) is "object" | "function"),
         "toBeFunction" => bun_type(x) == "function",
         "toBeDate" => x.kind == Kind.Date,
-        "toBeValidDate" => x.kind == Kind.Date && !x.number.is_nan(),
+        "toBeValidDate" => x.kind == Kind.Date && !vm.date_now(x).is_nan(),
         "toBeArray" => x.kind == Kind.Array,
         "toBeEmpty" => match x.kind {
             .Undefined | .Null | .Number | .Boolean => true,
@@ -165,6 +261,7 @@ fn Machine.bun_check(mut vm: Machine, p: Program, x: Value, name: str, args: Vec
         },
         _ => return .None,
     }
+    if (name is "pass" | "fail") && args.len() == 1 && args[0].kind == Kind.String { return .Some(pass) }
     if !args.is_empty() { fail Issue { line, message: "$name expects no arguments" } }
     .Some(pass)
 }

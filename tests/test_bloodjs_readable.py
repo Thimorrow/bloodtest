@@ -278,13 +278,45 @@ class BloodReadable(unittest.TestCase):
                 });
             """.replace("CHUNK", chunk), 1 if error else 2, error)
 
+    def test_flowing_readable_uses_the_shared_cursor(self):
+        self.check(IMPORTS + """
+            test("flow", (t, done) => {
+                const seen = []
+                function* items() { yield 1; yield 2; yield 3 }
+                const stream = Readable.from(items())
+                const dropped = () => assert.fail()
+                stream.on("data", dropped).off("data", dropped)
+                stream.once("data", function (n) {
+                    assert.strictEqual(this, stream)
+                    seen.push("first" + n)
+                })
+                stream.on("data", n => seen.push(n))
+                stream.once("end", () => {
+                    assert.deepStrictEqual(seen, ["first1", 1, 2, 3])
+                    assert.ok(stream.readableEnded)
+                    done()
+                })
+                assert.strictEqual(seen.length, 0)
+            })
+            test("async source", (t, done) => {
+                t.plan(1)
+                Readable.from([Promise.resolve(2)]).on("data", x => t.assert.strictEqual(x, 2))
+                    .on("end", () => done())
+            })
+            test("failed source", (t, done) => {
+                Readable.from([null]).on("data", () => assert.fail())
+                    .on("end", () => assert.fail())
+                    .on("error", err => { assert.ok(err); done() })
+            })
+        """, 3)
+
     def test_unsupported_features_and_budget_escape_catch(self):
         for expr, message in (
             ('Readable.from([]).pipe({})', "Unsupported Readable property 'pipe'"),
-            ('Readable.from([]).on("data", () => {})', "Unsupported Readable property 'on'"),
+            ('Readable.from([]).on("readable", () => {})', "Unsupported Readable event"),
             ('Readable.from([], {objectMode:false})', "Unsupported Readable.from option"),
             ('await Readable.from({[Symbol.asyncIterator]() {return this;}, next() {return {value: 1};}}).toArray()',
-             "limit exceeded"),
+             "limit"),
         ):
             with self.subTest(expr=expr):
                 self.check(IMPORTS + 'test("unsupported", async () => { try { ' + expr +

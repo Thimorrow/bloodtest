@@ -29,7 +29,7 @@ fn Machine.duplex_size(vm: Machine, chunk: Value, object: bool) -> u64 {
 }
 
 fn Machine.duplex_eof(mut vm: Machine, stream: Value, s: u64, line: u64) fails { Issue } {
-    if vm.heap[s].items.is_empty() && vm.heap[s].duplex_field("eof").truth() && !vm.heap[s].duplex_field("ending").truth() {
+    if vm.heap[vm.duplex_queue(s)].items.is_empty() && vm.heap[s].duplex_field("eof").truth() && !vm.heap[s].duplex_field("ending").truth() {
         vm.heap[s].set_field("ending", boolean(true))
         vm.duplex_defer(stream, "end", line)?
     }
@@ -37,7 +37,7 @@ fn Machine.duplex_eof(mut vm: Machine, stream: Value, s: u64, line: u64) fails {
 
 fn Machine.duplex_notify(mut vm: Machine, stream: Value, s: u64, line: u64) fails { Issue } {
     let eof = vm.heap[s].duplex_field("eof").truth()
-    if vm.heap[s].items.is_empty() && !eof { return }
+    if vm.heap[vm.duplex_queue(s)].items.is_empty() && !eof { return }
     if vm.heap[s].duplex_field("listening").truth() && !vm.heap[s].duplex_field("notified").truth() {
         vm.heap[s].set_field("notified", boolean(true))
         vm.duplex_defer(stream, "readable", line)?
@@ -51,12 +51,19 @@ fn Machine.duplex_push(mut vm: Machine, p: Program, stream: Value, s: u64, input
     vm.heap[s].set_field("reading", boolean(false))
     if input.kind == Kind.Null {
         if vm.heap[s].duplex_field("eof").truth() { return boolean(false) }
+        // What an incomplete last character becomes is data as well.
+        let decoder = vm.heap[s].duplex_field("decoder")
+        if decoder.kind != Kind.Undefined {
+            let rest = vm.call(p, builtin("decoder.end"), [], line, false, decoder)?
+            if !rest.text.is_empty() { vm.duplex_queued(stream, s, rest, line)? }
+        }
         vm.heap[s].set_field("eof", boolean(true))
         // EOF outside _read makes an already buffered tail readable now.
         if vm.heap[s].duplex_field("listening").truth() && !vm.heap[s].duplex_field("requesting").truth() {
             let _ = vm.emit_event(p, stream, "readable", [], line)?
         } else if vm.heap[id].duplex_field("readableFlowing").truth() || vm.heap[s].duplex_field("listening").truth() {
-            vm.duplex_notify(stream, s, line)?
+            if vm.heap[id].duplex_field("readableFlowing").truth() && vm.heap[s].duplex_field("started").truth() { vm.duplex_flow(p, stream, s, line)? }
+            else { vm.duplex_notify(stream, s, line)? }
         }
         return boolean(false)
     }
@@ -68,12 +75,15 @@ fn Machine.duplex_push(mut vm: Machine, p: Program, stream: Value, s: u64, input
     let object = vm.heap[id].duplex_field("readableObjectMode").truth()
     let mode = if object { DuplexMode.Object } else { DuplexMode.Bytes }
     let chunk = vm.duplex_chunk(input, encoding, mode, line)?
-    let size = vm.duplex_size(chunk, object)
-    if size != 0 {
-        vm.charge(72 + chunk.text.len(), line)?
-        let length = vm.heap[id].duplex_field("readableLength").number + size.to_f64()
-        vm.heap[id].set_field("readableLength", number(length))
-        vm.heap[s].items.push(move chunk)
+    let empty = vm.duplex_size(chunk, object) == 0
+    chunk = vm.duplex_decode(p, s, chunk, line)?
+    if vm.duplex_size(chunk, object) == 0 {
+        // The bytes are only a part of a character, so ask for more.
+        vm.heap[s].set_field("partial", boolean(!empty))
+        if !empty && vm.heap[id].duplex_field("readableFlowing").truth() && vm.heap[s].duplex_field("started").truth() { vm.duplex_flow(p, stream, s, line)? }
+        else if !empty && vm.heap[s].duplex_field("listening").truth() { vm.duplex_defer(stream, "listen", line)? }
+    } else {
+        vm.duplex_queued(stream, s, chunk, line)?
         if vm.heap[id].duplex_field("readableFlowing").truth() && (vm.heap[s].duplex_field("transform").truth() || vm.heap[s].duplex_field("started").truth()) {
             vm.duplex_flow(p, stream, s, line)?
         } else { vm.duplex_notify(stream, s, line)? }
@@ -82,8 +92,57 @@ fn Machine.duplex_push(mut vm: Machine, p: Program, stream: Value, s: u64, input
     boolean(length == 0.0 || length < vm.heap[id].duplex_field("readableHighWaterMark").number)
 }
 
-// Consume one object or exactly the requested bytes. Partial reads retain
-// shared slices, a read spanning several chunks returns a single Buffer.
+priv fn Machine.duplex_queued(mut vm: Machine, stream: Value, s: u64, chunk: Value, line: u64) fails { Issue } {
+    vm.charge(72 + chunk.text.len(), line)?
+    let size = vm.duplex_size(chunk, vm.heap[stream.index].duplex_field("readableObjectMode").truth())
+    let length = vm.heap[stream.index].duplex_field("readableLength").number + size.to_f64()
+    vm.heap[stream.index].set_field("readableLength", number(length))
+    vm.heap[vm.duplex_queue(s)].items.push(chunk.clone())
+}
+
+// The unread part of the first chunk. A partly read string stays whole and
+// "skip" counts its consumed units, so small reads do not copy it each time.
+priv fn Machine.duplex_front(vm: Machine, stream: Value, s: u64) -> u64 {
+    let head = vm.heap[s].duplex_field("head").number.to_u64()
+    let size = vm.duplex_size(vm.heap[vm.duplex_queue(s)].items[head], vm.heap[stream.index].duplex_field("readableObjectMode").truth())
+    size.saturating_sub(vm.heap[s].duplex_field("skip").number.to_u64())
+}
+
+// setEncoding decodes what is in the queue. Later chunks are decoded on their
+// way into it, so lengths and read sizes count characters from here on.
+fn Machine.duplex_encoding(mut vm: Machine, p: Program, stream: Value, s: u64, decoder: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.heap[s].set_field("decoder", decoder.clone())
+    let queue = vm.duplex_queue(s)
+    if vm.heap[queue].items.is_empty() { return }
+    let object = vm.heap[stream.index].duplex_field("readableObjectMode").truth()
+    let old: Vec<Value> = []
+    while !vm.heap[queue].items.is_empty() { old.push(vm.duplex_take(stream, s, vm.duplex_front(stream, s), line)?) }
+    let texts: Vec<Value> = []
+    for chunk in old {
+        let text = vm.duplex_decode(p, s, chunk, line)?
+        if object { vm.duplex_queued(stream, s, text, line)? } else { texts.push(text) }
+    }
+    if vm.heap[s].duplex_field("eof").truth() {
+        let rest = vm.call(p, builtin("decoder.end"), [], line, false, decoder)?
+        if !object { texts.push(rest) } else if !rest.text.is_empty() { vm.duplex_queued(stream, s, rest, line)? }
+    }
+    if object { return }
+    let text = vm.duplex_joined(texts, line)?
+    if !text.text.is_empty() { vm.duplex_queued(stream, s, text, line)? }
+}
+
+priv fn Machine.duplex_joined(mut vm: Machine, parts: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let size = 0u64
+    for part in parts { size += part.text.len() }
+    vm.charge(size, line)?
+    vm.spend_steps(size / 16, line)?
+    let out = ""
+    for part in parts { out.push(part.text) }
+    string(if out.contains(UNIT_PREFIX) { join_units(out) } else { out })
+}
+
+// Consume one object or exactly the requested bytes or characters. Partial
+// reads retain shared slices, a read spanning several chunks returns one.
 priv fn Machine.duplex_take(mut vm: Machine, stream: Value, s: u64, size: u64, line: u64) -> Value fails { Issue } {
     let id = stream.index
     let object = vm.heap[id].duplex_field("readableObjectMode").truth()
@@ -92,29 +151,42 @@ priv fn Machine.duplex_take(mut vm: Machine, stream: Value, s: u64, size: u64, l
     let head = vm.heap[s].duplex_field("head").number.to_u64()
     while remaining > 0 {
         vm.tick(line)?
-        if head >= vm.heap[s].items.len() { fail Issue { line, message: "Missing readable stream data" } }
-        let chunk = vm.heap[s].items[head].clone()
-        let count = vm.duplex_size(chunk, object)
-        if count > remaining {
+        if head >= vm.heap[vm.duplex_queue(s)].items.len() { fail Issue { line, message: "Missing readable stream data" } }
+        let chunk = vm.heap[vm.duplex_queue(s)].items[head].clone()
+        let count = vm.duplex_front(stream, s)
+        let skip = vm.heap[s].duplex_field("skip").number
+        if chunk.kind == Kind.String && !object && (count > remaining || skip != 0.0) {
+            let size = std.num.min(count, remaining)
+            chunk = vm.string_slice(chunk.text, [number(skip), number(skip + size.to_f64())], line)?
+            if count > remaining { vm.heap[s].set_field("skip", number(skip + size.to_f64())) }
+            else {
+                vm.heap[s].set_field("skip", number(0.0))
+                vm.heap[vm.duplex_queue(s)].items[head] = Value {}
+                head += 1
+            }
+            remaining -= size
+        } else if count > remaining {
             let view = vm.views[chunk.index]
             let rest = vm.byte_view(Kind.Bytes, ByteView { buffer: view.buffer, start: view.start + remaining, size: count - remaining }, line)?
             rest.text = "Buffer"
-            vm.heap[s].items[head] = rest
+            vm.heap[vm.duplex_queue(s)].items[head] = rest
             chunk = vm.byte_view(Kind.Bytes, ByteView { buffer: view.buffer, start: view.start, size: remaining }, line)?
             chunk.text = "Buffer"
             remaining = 0
         } else {
-            vm.heap[s].items[head] = Value {}
+            vm.heap[vm.duplex_queue(s)].items[head] = Value {}
             head += 1
             remaining -= count
         }
         parts.push(move chunk)
+        vm.heap[s].set_field("head", number(head.to_f64()))
     }
-    if head == vm.heap[s].items.len() { vm.heap[s].items.clear(); head = 0 }
+    if head == vm.heap[vm.duplex_queue(s)].items.len() { vm.heap[vm.duplex_queue(s)].items.clear(); head = 0 }
     vm.heap[s].set_field("head", number(head.to_f64()))
     let length = vm.heap[id].duplex_field("readableLength").number - size.to_f64()
     vm.heap[id].set_field("readableLength", number(length))
     if parts.len() == 1 { return parts[0].clone() }
+    if !parts.is_empty() && parts[0].kind == Kind.String { return vm.duplex_joined(parts, line)? }
     let list = vm.record(Kind.Array, Record { items: parts }, line)?
     vm.buffer_call("Buffer.concat", [list], line)?
 }
@@ -140,20 +212,30 @@ fn Machine.duplex_request(mut vm: Machine, p: Program, stream: Value, s: u64, li
     let _ = vm.call(p, read, [mark], line, false, stream)?
 }
 
+priv fn Machine.duplex_decode(mut vm: Machine, p: Program, s: u64, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let decoder = vm.heap[s].duplex_field("decoder")
+    if decoder.kind == Kind.Undefined || !value.byte_view() { return value.clone() }
+    vm.call(p, builtin("decoder.write"), [value.clone()], line, false, decoder)?
+}
+
 fn Machine.duplex_flow(mut vm: Machine, p: Program, stream: Value, s: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.heap[s].duplex_field("pumping").truth() { return }
     vm.heap[s].set_field("pumping", boolean(true))
     defer { vm.heap[s].set_field("pumping", boolean(false)) }
     while vm.heap[stream.index].duplex_field("readableFlowing").truth() && !vm.heap[stream.index].duplex_field("destroyed").truth() {
         vm.tick(line)?
-        if vm.heap[s].items.is_empty() { vm.duplex_request(p, stream, s, line)? }
-        if vm.heap[s].items.is_empty() { break }
-        let head = vm.heap[s].duplex_field("head").number.to_u64()
-        let size = vm.duplex_size(vm.heap[s].items[head], vm.heap[stream.index].duplex_field("readableObjectMode").truth())
-        let value = vm.duplex_take(stream, s, size, line)?
+        if vm.heap[vm.duplex_queue(s)].items.is_empty() { vm.duplex_request(p, stream, s, line)? }
+        if vm.heap[vm.duplex_queue(s)].items.is_empty() {
+            // _read gave a part of a character.
+            let partial = vm.heap[s].duplex_field("partial").truth()
+            vm.heap[s].set_field("partial", boolean(false))
+            if partial && !vm.heap[s].duplex_field("transform").truth() && !vm.heap[s].duplex_field("reading").truth() { continue }
+            break
+        }
+        let value = vm.duplex_take(stream, s, vm.duplex_front(stream, s), line)?
         let _ = vm.emit_event(p, stream, "data", [value], line)?
     }
-    if vm.heap[s].items.is_empty() { vm.duplex_notify(stream, s, line)? }
+    if vm.heap[vm.duplex_queue(s)].items.is_empty() { vm.duplex_notify(stream, s, line)? }
 }
 
 fn Machine.duplex_read(mut vm: Machine, p: Program, stream: Value, s: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {

@@ -210,12 +210,13 @@ class FileHandle(unittest.TestCase):
         """)
 
     def test_limits_and_unobserved_rejections(self):
-        (self.root / "large").write_bytes(bytes(2097153))
+        with open(self.root / "large", "wb") as file:
+            file.truncate((1 << 28) + 1)
         for call, error in [
             ('open("sample", "w")', "Unsupported open"),
             ('open("sample", "r+")', "Unsupported open"),
             ('open("sample", 1)', "Unsupported open"),
-            ('open("large")', "2 MiB"),
+            ('open("large")', "256 MiB"),
             ('(await open("sample")).readFile("hex")', "Unsupported readFile"),
         ]:
             with self.subTest(call=call):
@@ -232,12 +233,13 @@ class FileHandle(unittest.TestCase):
 
     def test_no_descriptor_and_temp_path_guard(self):
         self.suite("""
+            import {tmpdir} from "node:os";
             test("no IO extensions", async () => {
                 const f = await open("sample");
                 assert.equal(f.fd, undefined);
                 assert.equal(f.write, undefined);
                 await f.close();
-                assert.equal(await open("/tmp/bloodjs/../sample").catch(e => e.code), "EACCES");
+                assert.equal(await open(tmpdir() + "/missing/../../../sample").catch(e => e.code), "ENOENT");
             });
         """, node=False)
 

@@ -174,12 +174,12 @@ class Algorithms(unittest.TestCase):
                 expect(visit).toHaveBeenCalledTimes(30000);
             });
         """
-        self.suite(source, passed=0, failed=1, message="allocation limit")
-        self.suite(source, large=True)
-        self.suite('test("recursive", () => { function f() { return f(); } f(); });',
-                   passed=0, failed=1, large=True, message="recursion limit")
-        self.suite('test("huge", () => new ArrayBuffer(600000000));',
-                   passed=0, failed=1, large=True, message="allocation limit")
+        for large in (False, True):
+            self.suite(source, large=large)
+            self.suite('test("recursive", () => { function f() { return f(); } f(); });',
+                       passed=0, failed=1, large=large, message="recursion limit")
+            self.suite('test("huge", () => new ArrayBuffer(600000000));',
+                       passed=0, failed=1, large=large, message="allocation limit")
 
     def test_deep_assignments_and_no_fallback(self):
         self.suite("""

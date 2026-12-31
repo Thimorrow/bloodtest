@@ -1,11 +1,19 @@
 namespace bloodjs
 
 // Snapshot through the same bounded regular-file operation as readFileSync.
-// The descriptor is only a per-VM event identifier, never an OS handle.
+// A larger file stays open in the descriptor table and is read chunk by
+// chunk. The public fd is only a per-VM event identifier, never an OS handle.
 priv fn Machine.reader_open(mut vm: Machine, p: Program, stream: Value, s: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let path = vm.heap[s].items[0].clone()
     if vm.heap[s].duplex_field("pngSize").kind == Kind.Undefined {
-        let data = try { vm.fs_call("readFile", [path], line)? } catch {
+        let size = vm.stream_size(path.text)
+        let data = try {
+            if size > FILE_LIMIT {
+                let fd = vm.open_writable(path.text, std.os.O_RDONLY, 0, line, false)?
+                vm.heap[s].set_field("raw", number(fd.to_f64()))
+                vm.fs_data([], false, line)?
+            } else { vm.fs_call("readFile", [path], line)? }
+        } catch {
             Issue { thrown: true, value: .Some(err), .. } => {
                 vm.heap[stream.index].set_field("errored", err.clone())
                 vm.heap[stream.index].set_field("destroyed", boolean(true))
@@ -13,7 +21,8 @@ priv fn Machine.reader_open(mut vm: Machine, p: Program, stream: Value, s: u64, 
             },
             _ => ?,
         }
-        let size = vm.views[data.index].size
+        if size > STREAM_LIMIT { fail Issue { line, message: "Expected a streamed file (256 MiB maximum)" } }
+        if size <= FILE_LIMIT { size = vm.views[data.index].size }
         let first = vm.heap[s].duplex_field("start").number
         let end = vm.heap[s].duplex_field("end").number
         let limit = if end < size.to_f64() { end.to_u64() + 1 } else { size }
@@ -21,6 +30,7 @@ priv fn Machine.reader_open(mut vm: Machine, p: Program, stream: Value, s: u64, 
         vm.heap[s].set_field("limit", number(limit.to_f64()))
         vm.heap[s].set_field("cursor", number(start.to_f64()))
         vm.heap[s].set_field("loaded", number(start.to_f64()))
+        vm.heap[s].set_field("base", number(start.to_f64() * (if size > FILE_LIMIT { 1.0 } else { 0.0 })))
         vm.heap[s].set_field("data", data)
     }
     let fd = number(vm.temp_fs.next_fd.to_f64())
@@ -31,8 +41,43 @@ priv fn Machine.reader_open(mut vm: Machine, p: Program, stream: Value, s: u64, 
     let _ = vm.emit_event(p, stream, "ready", [], line)?
 }
 
+// Zero for anything but a regular file, whose error readFile reports.
+fn Machine.stream_size(mut vm: Machine, path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if stat.kind == .File { stat.len } else { 0 }
+    } catch { std.sys.IoError { .. } => 0 }
+}
+
+// Move the window of a large file: drop what was consumed, append the next bytes.
+// Returns where they end, which is early if the file has become shorter.
+priv fn Machine.reader_load(mut vm: Machine, s: u64, cursor: u64, loaded: u64, next: u64, line: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    let raw = vm.heap[s].duplex_field("raw")
+    if raw.kind != Kind.Number { return next }
+    let view = vm.heap[s].duplex_field("data").index
+    let buffer = vm.views[view].buffer
+    let base = vm.heap[s].duplex_field("base").number.to_u64()
+    let bytes = vm.buffers[buffer].slice(cursor - base, loaded - base)
+    let at = loaded
+    while at < next {
+        let part = vm.descriptor_bytes(raw.number.to_u64(), at, next - at, line)?
+        if part.is_empty() { break }
+        at += part.len()
+        for byte in part { bytes.push(byte) }
+    }
+    vm.views[view].size = bytes.len()
+    vm.buffers[buffer] = move bytes
+    vm.heap[s].set_field("base", number(cursor.to_f64()))
+    at
+}
+
 priv fn Machine.reader_close(mut vm: Machine, p: Program, stream: Value, s: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let id = stream.index
+    let raw = vm.heap[s].duplex_field("raw")
+    if raw.kind == Kind.Number {
+        let _ = vm.close_writable(raw.number.to_u64())
+        vm.heap[s].set_field("raw", Value {})
+    }
     vm.heap[id].set_field("fd", Value { kind: Kind.Null })
     vm.heap[id].set_field("pending", boolean(true))
     vm.heap[id].set_field("closed", boolean(true))
@@ -59,7 +104,7 @@ priv fn Machine.reader_callbacks(mut vm: Machine, p: Program, stream: Value, s: 
 
 // Keep an incomplete UTF-8 suffix for the next chunk. At EOF the ordinary
 // lossy decoder handles any truncated sequence, including an inclusive end.
-priv fn reader_boundary(bytes: [u8], first: u64, last: u64) -> u64 {
+fn reader_boundary(bytes: [u8], first: u64, last: u64) -> u64 {
     let at = last
     while at > first && last - at < 3 {
         at -= 1
@@ -101,7 +146,8 @@ fn Machine.reader_take(mut vm: Machine, p: Program, stream: Value, s: u64, args:
     } else {
         let cursor = vm.heap[s].duplex_field("cursor").number.to_u64()
         let buffer = vm.views[vm.heap[s].duplex_field("data").index].buffer
-        let bytes = vm.buffers[buffer].slice(cursor, cursor + size)
+        let at = cursor - vm.heap[s].duplex_field("base").number.to_u64()
+        let bytes = vm.buffers[buffer].slice(at, at + size)
         vm.heap[s].set_field("cursor", number((cursor + size).to_f64()))
         vm.fs_data(move bytes, false, line)?
     }
@@ -126,19 +172,25 @@ priv fn Machine.reader_pump(mut vm: Machine, p: Program, stream: Value, s: u64, 
     let limit = vm.heap[s].duplex_field("limit").number.to_u64()
     let loaded = vm.heap[s].duplex_field("loaded").number.to_u64()
     if (ready == 0 || want > ready) && loaded < limit && mark > 0 {
-        let next = std.num.min(limit, loaded + std.num.max(mark, want - ready))
+        let asked = std.num.min(limit, loaded + std.num.max(mark, want - ready))
         let start = vm.heap[s].duplex_field("start")
+        let cursor = vm.heap[s].duplex_field("cursor").number.to_u64()
+        let next = vm.reader_load(s, cursor, loaded, asked, line)?
+        if next < asked {
+            limit = next
+            vm.heap[s].set_field("limit", number(limit.to_f64()))
+        }
         vm.heap[s].set_field("loaded", number(next.to_f64()))
         vm.heap[id].set_field("bytesRead", number(next.to_f64() - start.number))
         if start.kind == Kind.Number { vm.heap[id].set_field("pos", number(next.to_f64())) }
-        let cursor = vm.heap[s].duplex_field("cursor").number.to_u64()
         ready = next - cursor
         if vm.heap[s].duplex_field("utf8").truth() {
             let buffer = vm.views[vm.heap[s].duplex_field("data").index].buffer
-            let last = if next == limit { next } else { reader_boundary(vm.buffers[buffer].view_of(), cursor, next) }
+            let base = vm.heap[s].duplex_field("base").number.to_u64()
+            let last = if next == limit { next } else { base + reader_boundary(vm.buffers[buffer].view_of(), cursor - base, next - base) }
             if last == cursor { return vm.reader_schedule(stream, s, line)? }
             vm.charge(3 * (last - cursor) + 32, line)?
-            let text = std.text.from_utf8_lossy(vm.buffers[buffer].view_of()[cursor..last])
+            let text = std.text.from_utf8_lossy(vm.buffers[buffer].view_of()[cursor - base..last - base])
             ready = utf16_len(text)
             vm.heap[s].set_field("cursor", number(last.to_f64()))
             vm.heap[s].items[1] = string(text)

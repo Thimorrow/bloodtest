@@ -142,7 +142,7 @@ class ComputedImports(unittest.TestCase):
         self.write("linked.mjs", "export const ok = true;")
         for spec in ("node:fs", "vitest", "pkg",
                      "https://example.invalid/linked.mjs", "file://other.invalid/linked.mjs",
-                     "./linked.mjs?copy", "./linked.mjs#fragment", "./sub%2Flinked.mjs",
+                     "./linked.mjs?copy#fragment", "./linked.mjs#fragment", "./sub%2Flinked.mjs",
                      "./linked.mjs%00", "./linked.mjs\0", "./linked.mjs%ZZ"):
             with self.subTest(spec=spec):
                 self.write("reject.test.mjs", vitest.HEADER + """
@@ -197,7 +197,8 @@ class ComputedImports(unittest.TestCase):
             test("returned promise", () => get("./source.ts").then(ns => expect(ns.n).toBe(1)));
         """)
         errors = self.check(["limits.test.ts"], (1, 2, 0))
-        self.assertIn("Cannot read", errors[0])
+        self.assertIn("Cannot find module", errors[0])
+        self.assertIn("source.js", errors[0])
         self.assertIn("specifier too long", errors[1])
 
     def test_top_level_computed_and_thenable_guard(self):

@@ -194,7 +194,7 @@ class NodeGlob(unittest.TestCase):
             ('"*",{followSymlinks:true}', "followSymlinks"),
             ('"*",{withFileTypes:"yes"}', "withFileTypes"),
             ('"*",{get cwd(){return ".";}}', "options"),
-            ('"**/[a-z].js"', "Unsupported globSync pattern"),
+            ('"**/[[:alpha:]].js"', "Unsupported globSync pattern"),
             ('"**/!(test).js"', "Unsupported globSync pattern"),
             ('"x".repeat(4097)', "pattern limit"),
             ('"x/".repeat(49) + "*"', "component limit"),

@@ -52,6 +52,7 @@ fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line
     if constructor.kind == Kind.Builtin && (constructor.text == "String.raw" || constructor.text.starts_with("String.prototype.")) {
         fail vm.node_error(line, "", "${constructor.text} is not a constructor")?
     }
+    if constructor.kind == Kind.Builtin && constructor.text == "Buffer" { return vm.legacy_buffer(args, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "node.BlockList" { return vm.new_block_list(line)? }
     if constructor.kind == Kind.Builtin && (constructor.text is "BigInt" | "BigInt.asIntN" | "BigInt.asUintN") {
         fail vm.node_error(line, "", "${constructor.text} is not a constructor")?
@@ -61,11 +62,10 @@ fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line
     }
     if constructor.typed_array_factory() { fail vm.node_error(line, "", "Typed array factory is not a constructor")? }
     if constructor.kind == Kind.Builtin && constructor.text == "StringDecoder" { return vm.new_decoder(args, line)? }
-    if constructor.kind == Kind.Builtin && constructor.text == "node.AsyncLocalStorage" && args.is_empty() {
-        let storage = vm.record(Kind.Object, Record {}, line)?
-        storage.text = "node.storage"
-        return storage
-    }
+    if constructor.kind == Kind.Builtin && constructor.text == "node.AsyncLocalStorage" { return vm.new_async_storage(args, line)? }
+    if constructor.kind == Kind.Builtin && constructor.text == "bun.CryptoHasher" { return vm.bun_hasher(args, line)? }
+    if constructor.kind == Kind.Builtin && constructor.text == "node.module" { return vm.new_module(args, line)? }
+    if constructor.kind == Kind.Builtin && constructor.text == "node.Dirent" { return vm.fs_dirent_construct(args, line)? }
     if constructor.kind == Kind.Builtin && constructor.text == "node.PNG" && args.is_empty() {
         return vm.record(Kind.Png, Record {}, line)?
     }
@@ -107,7 +107,7 @@ fn Machine.construct(mut vm: Machine, constructor: Value, args: Vec<Value>, line
         return vm.new_collection(constructor.text, args, line)?
     }
     if constructor.kind == Kind.Builtin && constructor.text == "Date" { return vm.new_date(args, line)? }
-    fail Issue { line, message: "Unsupported constructor or arguments" }
+    fail Issue { line, message: "Unsupported constructor or arguments${if constructor.kind == Kind.Builtin { " for ${constructor.text}" } else { "" }}" }
 }
 
 fn is_js_whitespace(c: std.text.Char) -> bool {
@@ -244,7 +244,7 @@ fn Machine.string_operand(mut vm: Machine, p: Program, value: Value, line: u64) 
     vm.string_value(p, primitive, line)?
 }
 
-priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if name == "concat" {
         vm.charge(text.len() + 1, line)?
         let result = text.clone()
@@ -309,9 +309,20 @@ priv fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<V
 // Resolve application methods before evaluating arguments. Promise and
 // Error fields use ordinary lookup, including across a suspended argument.
 // Only host methods dispatched by name need the pending marker.
-fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, scope: u64, line: u64, prop_id: u64 = std.u64.MAX) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let computed = prop.form == Form.Index || prop.op == "index"
-    let name = if computed { let key = vm.eval_node(p, prop.children[1], scope)?; vm.to_property_key(p, vm.fresh_date(key), line)? } else { prop.text.clone() }
+    if !computed && (base.kind is .Object | .Builtin) {
+        if prop_id != std.u64.MAX {
+            if vm.plain_property_cached(base, prop_id, prop.text) is .Some(method) { return method }
+        } else if vm.plain_property(base, prop.text) is .Some(method) { return method }
+        if vm.plain_static(base, prop.text) is .Some(method) { return method }
+    }
+    let name = if computed {
+        let key = vm.eval_node(p, prop.children[1], scope)?
+        let slot = vm.element_slot(base, key)
+        if slot != std.u64.MAX { return vm.heap[base.index].items[slot].clone() }
+        vm.to_property_key(p, vm.fresh_date(key), line)?
+    } else { prop.text.clone() }
     if base.realm != vm.realm && (base.kind is .Array | .Date | .Map | .Set) { return vm.read_member(p, base, name, line)? }
     if vm.compact_prototype(base).is_some() || (base.kind == Kind.Array && vm.heap[base.index].ordinary && !vm.heap[base.index].keys.is_empty() &&
         !vm.heap[base.index].keys[0].same(builtin("Array.prototype"), true)) { return vm.read_member(p, base, name, line)? }
@@ -334,9 +345,11 @@ fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, s
     if base.kind == Kind.DataView && (vm.views[base.index].fields != 0 || data_view_kind(name).is_none()) {
         return vm.read_member(p, base, name, line)?
     }
+    if (base.kind is .Url | .Params) && !vm.url_native(base, name, line)? { return vm.read_member(p, base, name, line)? }
+    if base.is_buffer() && vm.buffer_own(base, name) is .Some(own) && own.text != "Buffer.prototype.$name" { return vm.read_member(p, base, name, line)? }
     if base.kind == Kind.DataView || base.is_buffer() || base.generator_iterator() || (base.kind is .Url | .Params) ||
         (!computed && ((base.kind == Kind.Object && (base.text is "node.hash" | "node.keyObject" | "node.sign" | "node.verify" | "node.x509" | "node.storage")) ||
-            (base.kind is .Array | .String | .Map | .Set | .Iterator | .Date))) {
+            (base.kind is .Array | .Map | .Set | .Iterator | .Date) || (base.kind == Kind.String && string_prototype_key(name)))) {
         return Value { kind: Kind.Pending, text: name }
     }
     let method = vm.read_member(p, base, name, line)?
@@ -382,7 +395,7 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
                 let target = vm.read_member(p, base, name, line)?
                 return vm.call(p, target, args, line, false, base)?
             }
-            if name == "valueOf" { return base.clone() }
+            if name is "valueOf" | "toString" { return base.clone() }
             return vm.string_dispatch(p, base, name, args, line)?
         },
         .Array => {

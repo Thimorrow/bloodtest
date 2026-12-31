@@ -1,0 +1,253 @@
+namespace bloodjs
+
+// serialize and deserialize of node:v8 in the wire format of V8, version 15.
+// shortcut: an array counts as sparse only if it has holes, and the classes
+// Serializer and Deserializer are missing. Add them once a project needs them.
+priv const V8_SERIALIZE_JS: str = r#"
+const views = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, DataView, Buffer, BigInt64Array, BigUint64Array, globalThis.Float16Array];
+const kindOf = value => Object.prototype.toString.call(value).slice(8, -1);
+const flags = [['g', 1], ['i', 2], ['m', 4], ['y', 8], ['u', 16], ['s', 32], ['d', 128], ['v', 256]];
+// Methods of the value itself could answer anything.
+const dateTime = Date.prototype.getTime, mapEntries = Map.prototype.entries, setValues = Set.prototype.values;
+const boxes = { isBooleanObject: Boolean, isNumberObject: Number, isBigIntObject: BigInt, isStringObject: String };
+const readers = Object.entries(boxes).map(([check, Box]) => [types[check], Box.prototype.valueOf]);
+const unbox = value => readers.find(([check]) => check(value))?.[1].call(value);
+const errors = { E: EvalError, R: RangeError, F: ReferenceError, S: SyntaxError, T: TypeError, U: URIError };
+const isIndex = key => String(key >>> 0) === key && key !== '4294967295';
+const serialize = input => {
+  const out = [0xff, 0x0f], seen = new Map(), scratch = new DataView(new ArrayBuffer(8));
+  const tag = text => out.push(text.charCodeAt(0));
+  const varint = n => { while (n > 127) { out.push(n % 128 + 128); n = Math.floor(n / 128); } out.push(n); };
+  const raw = bytes => { for (const byte of bytes) out.push(byte); };
+  const double = n => { scratch.setFloat64(0, n, true); raw(new Uint8Array(scratch.buffer)); };
+  const string = text => {
+    let wide = false;
+    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 255) { wide = true; break; }
+    const bytes = Buffer.from(text, wide ? 'utf16le' : 'latin1');
+    if (!wide) tag('"');
+    else {
+      let size = 1;
+      for (let n = bytes.length; n > 127; n = Math.floor(n / 128)) size++;
+      if ((out.length + 1 + size) % 2) out.push(0);
+      tag('c');
+    }
+    varint(bytes.length);
+    raw(bytes);
+  };
+  const bigint = value => {
+    let rest = value < 0n ? -value : value;
+    const bytes = [];
+    while (rest) { bytes.push(Number(rest & 255n)); rest >>= 8n; }
+    while (bytes.length % 8) bytes.push(0);
+    varint(bytes.length * 2 + (value < 0n ? 1 : 0));
+    raw(bytes);
+  };
+  const refuse = value => { throw new Error(`${typeof value === 'object' ? `#<${value.constructor?.name || 'Object'}>` : String(value)} could not be cloned.`); };
+  const fields = (value, keys) => {
+    let count = 0;
+    for (const key of keys) {
+      if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
+      write(isIndex(key) ? Number(key) : key);
+      write(value[key]);
+      count++;
+    }
+    return count;
+  };
+  const write = value => {
+    if (value === undefined) return tag('_');
+    if (value === null) return tag('0');
+    if (typeof value === 'boolean') return tag(value ? 'T' : 'F');
+    if (typeof value === 'number') {
+      if (value === (value | 0) && !Object.is(value, -0)) { tag('I'); varint(value < 0 ? -2 * value - 1 : 2 * value); }
+      else { tag('N'); double(value); }
+      return;
+    }
+    if (typeof value === 'bigint') { tag('Z'); return bigint(value); }
+    if (typeof value === 'string') return string(value);
+    if (typeof value !== 'object') refuse(value);
+    if (seen.has(value)) { tag('^'); return varint(seen.get(value)); }
+    seen.set(value, seen.size);
+    if (types.isProxy(value)) refuse(value);
+    if (ArrayBuffer.isView(value)) {
+      const name = kindOf(value), at = value instanceof Buffer ? 10 : views.findIndex((view, i) => i !== 10 && view?.name === name);
+      tag('\\'); varint(at); varint(value.byteLength);
+      return raw(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    }
+    if (Array.isArray(value)) {
+      const { length } = value, keys = Object.keys(value), named = keys.filter(key => !isIndex(key));
+      if (keys.length - named.length === length) {
+        tag('A'); varint(length);
+        for (let i = 0; i < length; i++) write(value[i]);
+        const count = fields(value, named);
+        tag('$'); varint(count);
+      } else {
+        tag('a'); varint(length);
+        const count = fields(value, keys);
+        tag('@'); varint(count);
+      }
+      return varint(length);
+    }
+    if (types.isMap(value)) {
+      tag(';');
+      const items = [...mapEntries.call(value)].flat();
+      items.forEach(write);
+      tag(':');
+      return varint(items.length);
+    }
+    if (types.isSet(value)) {
+      tag("'");
+      const items = [...setValues.call(value)];
+      items.forEach(write);
+      tag(',');
+      return varint(items.length);
+    }
+    if (types.isDate(value)) { tag('D'); return double(dateTime.call(value)); }
+    if (types.isRegExp(value)) {
+      tag('R'); string(value.source);
+      return varint(flags.reduce((sum, [flag, bit]) => sum + (value.flags.includes(flag) ? bit : 0), 0));
+    }
+    if (types.isAnyArrayBuffer(value)) {
+      if (types.isSharedArrayBuffer(value) || value.resizable) refuse(value);
+      tag('B'); varint(value.byteLength);
+      return raw(new Uint8Array(value));
+    }
+    if (types.isBoxedPrimitive(value)) {
+      const inner = unbox(value);
+      if (typeof inner === 'boolean') return tag(inner ? 'y' : 'x');
+      if (typeof inner === 'number') { tag('n'); return double(inner); }
+      if (typeof inner === 'bigint') { tag('z'); return bigint(inner); }
+      if (typeof inner === 'string') { tag('s'); return string(inner); }
+      refuse(value);
+    }
+    if (types.isNativeError(value)) {
+      tag('r');
+      const kind = Object.keys(errors).find(key => errors[key].name === value.name);
+      if (kind) tag(kind);
+      const message = Object.getOwnPropertyDescriptor(value, 'message'), cause = Object.getOwnPropertyDescriptor(value, 'cause');
+      if (message && 'value' in message) { tag('m'); string(`${message.value}`); }
+      if (typeof value.stack === 'string') { tag('s'); string(value.stack); }
+      if (cause && 'value' in cause) { tag('c'); write(cause.value); }
+      return tag('.');
+    }
+    if (types.isPromise(value) || types.isWeakMap(value) || types.isWeakSet(value) || /^(WeakRef|Generator|AsyncGenerator|FinalizationRegistry)$/.test(kindOf(value))) refuse(value);
+    tag('o');
+    const count = fields(value, Object.keys(value));
+    tag('{');
+    varint(count);
+  };
+  write(input);
+  return Buffer.from(out);
+};
+const deserialize = input => {
+  if (!ArrayBuffer.isView(input)) throw Object.assign(new TypeError('buffer must be a TypedArray or a DataView'), { code: 'ERR_INVALID_ARG_TYPE' });
+  const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength), seen = [];
+  let at = 0, version = 0;
+  const bad = () => { throw new Error('Unable to deserialize cloned data.'); };
+  const next = () => at < bytes.length ? bytes[at++] : bad();
+  const varint = () => { let n = 0, scale = 1, byte; do { byte = next(); n += byte % 128 * scale; scale *= 128; } while (byte > 127); return n; };
+  const take = size => { if (at + size > bytes.length) bad(); at += size; return bytes.subarray(at - size, at); };
+  const double = () => take(8).readDoubleLE(0);
+  const tag = () => { let byte; do byte = next(); while (byte === 0); return String.fromCharCode(byte); };
+  const peek = () => { const start = at, found = tag(); at = start; return found; };
+  const string = () => {
+    const kind = tag();
+    if (!/["cS]/.test(kind)) bad();
+    return take(varint()).toString(kind === '"' ? 'latin1' : kind === 'c' ? 'utf16le' : 'utf8');
+  };
+  const bigint = () => {
+    const field = varint();
+    let value = 0n;
+    for (const byte of [...take(Math.floor(field / 2))].reverse()) value = value * 256n + BigInt(byte);
+    return field % 2 ? -value : value;
+  };
+  const keep = value => { seen.push(value); return value; };
+  const define = (target, key, value) => Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+  const fields = (target, end) => {
+    let count = 0;
+    while (peek() !== end) { const key = read(); if (typeof key !== 'string' && typeof key !== 'number') bad(); define(target, key, read()); count++; }
+    tag();
+    if (varint() !== count) bad();
+  };
+  const list = (end, add) => {
+    let count = 0;
+    while (peek() !== end) { add(); count++; }
+    tag();
+    return varint() === count || bad();
+  };
+  const read = () => {
+    const kind = tag();
+    switch (kind) {
+      case '_': return undefined;
+      case '0': return null;
+      case 'T': return true;
+      case 'F': return false;
+      case 'I': { const n = varint(); return n % 2 ? -(n + 1) / 2 : n / 2; }
+      case 'U': return varint();
+      case 'N': return double();
+      case 'Z': return bigint();
+      case '"': case 'c': case 'S': at--; return string();
+      case '^': { const id = varint(); return id < seen.length ? seen[id] : bad(); }
+      case 'o': { const value = keep({}); fields(value, '{'); return value; }
+      case 'A': {
+        const length = varint(), value = keep([]);
+        if (length > bytes.length - at) bad();
+        for (let i = 0; i < length; i++) { if (peek() === '-') { tag(); value.length = i + 1; } else value[i] = read(); }
+        fields(value, '$');
+        return varint() === length ? value : bad();
+      }
+      case 'a': { const length = varint(), value = keep([]); value.length = length; fields(value, '@'); return varint() === length ? value : bad(); }
+      case ';': { const value = keep(new Map()); let key, half = false; list(':', () => { if (half) value.set(key, read()); else key = read(); half = !half; }); return half ? bad() : value; }
+      case "'": { const value = keep(new Set()); list(',', () => value.add(read())); return value; }
+      case 'D': return keep(new Date(double()));
+      case 'y': return keep(Object(true));
+      case 'x': return keep(Object(false));
+      case 'n': return keep(Object(double()));
+      case 'z': return keep(Object(bigint()));
+      case 's': return keep(Object(string()));
+      case 'R': {
+        const source = string(), field = varint();
+        return keep(new RegExp(source, flags.filter(([, bit]) => field & bit).map(([flag]) => flag).join('')));
+      }
+      case 'B': return keep(new Uint8Array(take(varint())).buffer);
+      case '\\': {
+        const id = seen.push(undefined) - 1, View = views[varint()] ?? bad(), data = take(varint());
+        if (View === Buffer) return seen[id] = Buffer.from(data);
+        const size = View.BYTES_PER_ELEMENT ?? 1;
+        return seen[id] = data.length % size ? bad() : new View(new Uint8Array(data).buffer);
+      }
+      case 'r': {
+        const id = seen.push(undefined) - 1;
+        let Kind = Error, message, stack, cause, caused = false;
+        for (let part = tag(); part !== '.'; part = tag()) {
+          if (part in errors) Kind = errors[part];
+          else if (part === 'm') message = string();
+          else if (part === 's') stack = string();
+          else if (part === 'c') { seen[id] ??= new Kind(message); cause = read(); caused = true; }
+          else bad();
+        }
+        // The cause may lead back to the error.
+        const error = seen[id] ??= new Kind(message);
+        Object.defineProperty(error, 'stack', { value: stack, writable: true, configurable: true });
+        if (caused) Object.defineProperty(error, 'cause', { value: cause, writable: true, configurable: true });
+        return error;
+      }
+      default: return bad();
+    }
+  };
+  if (bytes[0] === 0xff) { at = 1; version = varint(); }
+  if (version < 13 || version > 15) throw new Error('Unable to deserialize cloned data due to invalid or unsupported version.');
+  return read();
+};
+return { serialize, deserialize };
+"#
+
+fn Machine.v8_serialization(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let module = vm.offline.modules.get_cloned("node.v8.serialization") ?? Value {}
+    if module.kind == Kind.Undefined {
+        let factory = vm.engine_script(p, "node:v8", "Buffer, types", V8_SERIALIZE_JS, line)?
+        module = vm.call(p, factory, [builtin("Buffer"), builtin("node.util.types")], line)?
+        vm.offline.modules.insert("node.v8.serialization", module.clone())
+        vm.escaped = true
+    }
+    vm.call(p, vm.member(module, name, line)?, args, line)?
+}

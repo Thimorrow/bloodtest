@@ -92,11 +92,11 @@ def main(flags):
                 "use strict";
                 function id(x) {{ return x; }}
                 function f(n) {{ if (!n) return 0; return {expression}; }}
-                f(2000);
+                f(100000);
             """, flags, "recursion limit exceeded")
         check(directory, """
             function sloppy(n) { if (!n) return 0; return sloppy(n - 1); }
-            sloppy(2000);
+            sloppy(100000);
         """, flags, "recursion limit exceeded")
 
 
@@ -124,7 +124,7 @@ class TailCalls(unittest.TestCase):
             check(Path(tmp), """
                 "use strict";
                 function run(n) { return n ? run(n - 1) : 1; }
-                run(2000);
+                run(100000);
             """, [], "recursion limit exceeded")
 
 

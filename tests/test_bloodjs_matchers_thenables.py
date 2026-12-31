@@ -320,17 +320,16 @@ test("toBeTypeOf in bun:test", () => {
 
     def test_vitest_unawaited_interval_does_not_hang(self):
         # Exercises bun_timer directly when Vitest mode also maps setInterval/clearInterval.
-        # Kept as a direct check via bun:test unawaited timer rejection invariant:
+        # Bun leaves the interval behind and ends after the last test.
         src = """
 import { test } from "bun:test";
-test("unawaited interval requires done", () => {
+test("unawaited interval", () => {
   setInterval(() => {}, 5);
 });
 """
-        rc, report = self.run_blood(src, name="bun_interval_fail.test.js")
-        self.assertEqual(rc, 1, report)
-        self.assertEqual((report["passed"], report["failed"]), (0, 1), report)
-        self.assertIn("pending Bun timer", report["errors"][0])
+        rc, report = self.run_blood(src, name="bun_interval.test.js")
+        self.assertEqual(rc, 0, report)
+        self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
 
 
 if __name__ == "__main__":

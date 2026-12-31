@@ -41,6 +41,19 @@ class RegExp(unittest.TestCase):
         self.assertEqual(self.run_cli(NODE, "bundle.mjs"), expected)
         return json.loads(expected)
 
+    def test_repeated_patterns_keep_their_flags(self):
+        self.compare(r"""
+            const out = [];
+            // More texts than the interpreter remembers, each with four sets of flags.
+            for (let round = 0; round < 3; round++) for (let i = 0; i < 90; i++)
+                for (const flags of ["", "i", "g", "s"]) out.push("xA" + i + "\\nB".replace(new RegExp("a" + i % 10 + "|.B", flags), "-") + new RegExp("^XA" + i + "$", flags).test("xa" + i));
+            const twice = ["(a)|b", "(a)|b(?<n>c)?", "[a-c]+?", "(?=b)b"].map(text => [new RegExp(text), new RegExp(text, "g")]);
+            for (let round = 0; round < 3; round++) for (const [one, all] of twice)
+                out.push(describeHit(one.exec("cab")), "cabcab".replace(one, "_"), "cabcab".replace(all, "_"), "cabcab".split(one));
+            for (const bad of ["(", "(", "[b-a]"]) try { new RegExp(bad); out.push("made"); } catch (e) { out.push(e.name); }
+            return out;
+        """)
+
     def test_adjacent_unicode_ranges_share_one_slot(self):
         self.compare(r"""
             const x = "a\u2029\u202a\u202b\u202c\u202d\u202e\u202f\u2066\u2067\u2068\u2069z";

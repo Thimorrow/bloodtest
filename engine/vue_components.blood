@@ -1,0 +1,208 @@
+namespace bloodjs
+
+// Modules of a Vitest project that its own Vite plugins compile: components,
+// and with other plugins also scripts. The configuration loads once more in a
+// VM of its own, this time with the real plugins, which bring the project's
+// own compiler. So their options need no counterpart here. Starting this VM
+// costs more than compiling a file. It therefore also compiles other files of
+// the package, up to a fixed amount of text.
+struct Component {
+    info: Option<std.sys.Stat>, code: str, typed: bool, error: str,
+    // No plugin changed this file.
+    same: bool,
+    // The imports that a plugin resolves.
+    links: Vec<ComponentLink>,
+}
+
+struct Components { done: Map<str, Component> = Map.new() }
+
+@derive(std.Json)
+struct ComponentLink { spec: str, id: str }
+
+@derive(std.Json)
+priv struct ComponentUnit { id: str, code: str = "", lang: str = "", error: str = "", same: bool = false, links: Vec<ComponentLink> = [] }
+
+@derive(std.Json)
+priv struct ComponentBatch { units: Vec<ComponentUnit> = [], error: str = "" }
+
+// The part of Vite that calls the plugins, with the settings of a Vitest server.
+priv const COMPONENTS_JS: str = r#"
+const compileComponents = async () => {
+  await run();
+  const { config, root } = configs[INPUT.component - 1], { ssr, wanted, transforms } = REQUEST;
+  const plugins = config.plugins.filter(plugin => !plugin.bloodtestPlugin);
+  const context = { ...pluginContext,
+    resolve(id, importer) {
+      if (!/^\.{0,2}\//.test(id)) throw new Error("Unsupported src " + id);
+      return { id: nodePath.resolve(nodePath.dirname(importer), id) };
+    },
+  };
+  const resolved = { ...config, root, command: "serve", mode: "test", isProduction: false, plugins,
+    build: config.build ?? {}, server: { ...config.server, hmr: false }, logger: { info() {}, warn() {}, error() {} } };
+  const each = async (name, ...args) => { for (const plugin of hooked(plugins, name)) await hook(plugin[name]).call(context, ...args); };
+  await each("configResolved", resolved);
+  await each("configureServer", { config: resolved, watcher: { on() {} }, middlewares: { use() {} } });
+  await each("options", {});
+  await each("buildStart", {});
+  // The declared filter of a hook.
+  const matches = (rule, text) => {
+    if (rule == null) return true;
+    const list = value => value == null ? [] : [value].flat(), one = rule => {
+      if (rule instanceof RegExp) { rule.lastIndex = 0; return rule.test(text); }
+      if (/[*?{}()[\]!]/.test(rule)) throw new Error("Unsupported filter " + rule);
+      return text === rule || text.includes(rule);
+    };
+    const { include, exclude } = typeof rule === "object" && !Array.isArray(rule) && !(rule instanceof RegExp) ? rule : { include: rule };
+    return !list(exclude).some(one) && (!list(include).length || list(include).some(one));
+  };
+  const ask = async (name, id, code, args) => {
+    const found = [];
+    for (const plugin of hooked(plugins, name)) {
+      const { filter } = plugin[name];
+      if (filter && !(matches(filter.id, id) && (code === undefined || matches(filter.code, code)))) continue;
+      const result = await hook(plugin[name]).call(context, ...args(code), { ssr });
+      if (result == null) continue;
+      if (name !== "transform") return result;
+      code = result.code ?? result;
+      found.push(result);
+    }
+    return name === "transform" ? { code, lang: found.findLast(result => result.meta?.vite?.lang)?.meta.vite.lang ?? "" } : undefined;
+  };
+  const units = [], seen = new Set();
+  let budget = 512 * 1024, files = 4096;
+  const compile = async id => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const file = id.replace(/\?.*$/, "");
+    try {
+      const loaded = await ask("load", id, undefined, () => [id]);
+      const source = loaded?.code ?? loaded ?? fs.readFileSync(file, "utf8");
+      const { code, lang } = await ask("transform", id, source, code => [code, id]);
+      const same = loaded == null && code === source, links = [];
+      if (!same) budget -= source.length;
+      const next = [];
+      for (const [, , spec] of code.matchAll(/\b(?:from|import|import\()\s*(["'])((?:\\.|[^"'\\\n])+)\1/g)) {
+        // A virtual module of a plugin may start with a raw NUL.
+        const name = JSON.parse(`"${spec.replace(/[\0-\x1f]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"))}"`), [path, query] = name.split(/(?=\?vue&)/);
+        // A block with its own language or file is a module of its own.
+        if (query) { if (!/^\?vue&type=style&/.test(query)) next.push(nodePath.resolve(nodePath.dirname(file), path) + query); continue; }
+        if (!transforms && !name.startsWith("\0")) continue;
+        const result = await ask("resolveId", name, undefined, () => [name, id]);
+        const target = result?.id ?? result ?? (name.startsWith("\0") ? name : null);
+        if (!target || result?.external) continue;
+        links.push({ spec: name, id: target });
+        next.push(target);
+      }
+      units.push({ id, links, ...(same ? { same } : { code, lang }) });
+      for (const target of next) await compile(target);
+    } catch (error) { units.push({ id, error: String(error?.message ?? error) }); }
+  };
+  await compile(wanted);
+  const scripts = /\.(vue|[cm]?[jt]sx?)$/;
+  const visit = async dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (budget <= 0 || files <= 0) return;
+      const path = nodePath.join(dir, entry.name);
+      if (entry.isDirectory()) { if (entry.name !== "node_modules" && !entry.name.startsWith(".")) await visit(path); }
+      else if (entry.isFile() && (transforms ? scripts.test(entry.name) && !/\.d\.\w+$/.test(entry.name) : entry.name.endsWith(".vue"))) { files--; await compile(path); }
+    }
+  };
+  // Another package of the workspace is compiled as a whole too.
+  let home = nodePath.dirname(wanted.replace(/\?.*$/, ""));
+  while (home !== "/" && !isFile(nodePath.join(home, "package.json"))) home = nodePath.dirname(home);
+  const outside = wanted.startsWith("/") && home !== "/" && !home.includes("/node_modules/") && !(root + "/").startsWith(home + "/") && !(home + "/").startsWith(root + "/");
+  await visit(outside ? home : root);
+  return { units };
+};
+compileComponents().catch(error => ({ error: String(error?.message ?? error) })).then(result => console.log(JSON.stringify(result)));
+"#
+
+// A component, or a block of one that its compiled module imports.
+fn component_source(path: str) -> bool { path.ends_with(".vue") || path.contains("?vue&") || path.starts_with(PLUGIN_MODULE) }
+
+// A module without a file, which a plugin names and loads.
+priv const PLUGIN_MODULE: str = "<\0plugin:"
+
+// The path of a module that a plugin has resolved.
+priv fn plugin_path(id: str) -> str needs { std.sys.Fs } {
+    if id.starts_with("/") && component_stat(id).is_some() { id.clone() } else { "$PLUGIN_MODULE$id>.mjs" }
+}
+
+// The modules that the plugins name. A block of another file keeps its query.
+fn Loader.component_import(mut loader: Loader, parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if loader.config.components.is_empty() { return .None }
+    if spec.contains("?vue&") {
+        let at = spec.find("?vue&") ?? 0
+        let file = spec[0..at].clone()
+        return .Some("${if file.starts_with("/") { file } else { loader.resolve_import(parent, file)? }}${spec[at..spec.len()]}")
+    }
+    if !loader.config.transforms && !component_source(parent) { return .None }
+    let key = "${loader.component_scope()}$parent"
+    let found = if loader.parsed is .Some(shared) { shared.with_mutex { parsed => parsed.components.link(key, spec) } } else { loader.components.link(key, spec) }
+    .Some(plugin_path(found ?? return .None))
+}
+
+priv fn Components.link(components: Components, key: str, spec: str) -> Option<str> {
+    for link in (components.done.get_view(key) ?? return .None).links { if link.spec == spec { return .Some(link.id.clone()) } }
+    .None
+}
+
+fn Loader.load_component(mut loader: Loader, path: str) -> u64 needs { std.sys.Fs } fails { Issue } {
+    // Vitest empties the styles of components like other style sheets.
+    if loader.blank_style(path) { return loader.add(path, "export default '';", false)? }
+    if path.contains("?vue&type=style") { fail Issue { line: 0, message: "Unsupported style in $path" } }
+    let found = loader.compile_component(path)?
+    loader.add(path, found.code, found.typed)?
+}
+
+// A script as the plugins leave it, or nothing if they do not change it. Node
+// itself loads the plain scripts of installed packages.
+fn Loader.plugin_source(mut loader: Loader, path: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if !loader.config.transforms || !path.starts_with("/") || path.contains("?") || !(ts_extension(path) || jsx_source(path) || path.ends_with(".js") || path.ends_with(".mjs")) ||
+        (path.contains("/node_modules/") && !jsx_source(path) && !ts_extension(path)) { return .None }
+    let found = loader.compile_component(path)?
+    if found.same { .None } else { .Some(found.code) }
+}
+
+// The plugins see whether a page or a server imports a module.
+priv fn Loader.component_scope(loader: Loader) -> str { "${!loader.program.dom}\0${loader.config.components}\0" }
+
+priv fn Loader.compile_component(mut loader: Loader, path: str) -> Component needs { std.sys.Fs } fails { Issue } {
+    let config = loader.config.clone()
+    let scope = loader.component_scope()
+    // The compiler recurses deeply. shortcut: it takes an eighth of the deep
+    // stack without knowing how much the caller already uses.
+    let stack = stack_units(if loader.deep { DEEP_STACK_BYTES / 8 } else { POOL_STACK_BYTES })
+    let found = if loader.parsed is .Some(shared) {
+        shared.with_mutex { mut parsed => parsed.components.compile(config, scope, path, stack)? }
+    } else { loader.components.compile(config, scope, path, stack)? }
+    if !found.error.is_empty() { fail Issue { line: 0, message: "${component_file(path)}: ${found.error}" } }
+    found
+}
+
+fn component_file(path: str) -> str { path[0..path.find("?vue&") ?? path.len()].clone() }
+
+priv fn component_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.starts_with("<") { return .None }
+    .Some(std.sys.Fs.stat(component_file(path)) ?? return .None)
+}
+
+priv fn Components.compile(mut components: Components, config: ViteConfig, scope: str, path: str, stack: u64) -> Component needs { std.sys.Fs } fails { Issue } {
+    if components.done.get_cloned("$scope$path") is .Some(known) && known.info == component_stat(path) { return known }
+    let input = std.json.decode<PlanInput>(config.components) ?? fail Issue { line: 0, message: "Invalid configuration" }
+    let id = if path.starts_with("<") { path[PLUGIN_MODULE.len()..path.len() - 5].clone() } else { path.clone() }
+    // Loading a graph has no clock, and compiling needs none.
+    let batch = provide { std.sys.Clock.Fixed } {
+        let request = "{ssr:${scope.starts_with("true")},wanted:${std.json.encode(id)},transforms:${config.transforms}}"
+        let (_, vm) = config_machine(input, config.process_env, "const REQUEST = $request;$COMPONENTS_JS", stack)?
+        if vm.logs.is_empty() { fail Issue { line: 0, message: "The Vite plugins never finished" } }
+        std.json.decode<ComponentBatch>(vm.logs[vm.logs.len() - 1]) ?? fail Issue { line: 0, message: "Invalid result of the Vite plugins" }
+    }
+    if !batch.error.is_empty() { fail Issue { line: 0, message: "Vite plugins: ${batch.error}" } }
+    for unit in batch.units {
+        let file = if unit.id.contains("?vue&") { unit.id.clone() } else { plugin_path(unit.id) }
+        let lang = if unit.id.contains("?") { unit.id[(unit.id.rfind(".") ?? 0) + 1..unit.id.len()].clone() } else { unit.lang.clone() }
+        components.done.insert("$scope$file", Component { info: component_stat(file), code: unit.code.clone(), typed: lang is "ts" | "tsx", error: unit.error.clone(), same: unit.same, links: unit.links.clone() })
+    }
+    components.done.get_cloned("$scope$path") ?? fail Issue { line: 0, message: "No Vite plugin compiled $path" }
+}

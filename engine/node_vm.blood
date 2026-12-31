@@ -7,8 +7,10 @@ namespace bloodjs
 // becomes the parent of the next script, which gives a context its shared
 // lexical bindings without ever growing a scope that is already in use.
 //
-// Contexts have their own globals but share the intrinsics of this VM. An
-// array made in a context is therefore an instance of the outer Array.
+// Every context has a realm for its own intrinsics. An array made in a
+// context is therefore no instance of the outer Array.
+// shortcut: a realm of about 180 KB stays until the file ends. Collect it with
+// its context once a file needs thousands of contexts.
 struct NodeVM {
     // A WeakMap from each context object to its root scope.
     contexts: Value = Value {},
@@ -16,13 +18,15 @@ struct NodeVM {
     main: u64 = std.u64.MAX,
     // Parsed scripts by file name, line offset and source.
     scripts: Map<str, u64> = Map.new(),
-    // Idle copies of each program, one for every level of re-entry so far.
-    spares: Vec<Vec<Program>> = [],
+    // Realms whose code must not compile strings.
+    fixed: Set<u64> = Set.new(),
     // Whether the running program is a script.
     active: bool = false,
     // Machine.tick asks for a clock check once the steps reach the floor.
     floor: u64 = 0,
     deadline: u64 = 0,
+    // When the whole callback has to stop, script timeout or not.
+    wall: u64 = 0,
     // Steps a timed script leaves for its caller.
     reserve: u64 = 0,
     expired: bool = false,
@@ -119,6 +123,9 @@ fn Machine.context_builtin(mut vm: Machine, root: u64, name: str, line: u64) -> 
     if !intrinsic_global(name) {
         return if vm.local_slot(root, "var:$name") == std.u64.MAX { .None } else { .Some(Value {}) }
     }
+    let previous = vm.realm
+    vm.switch_realm(vm.hidden_local(root, "*realm*").index)
+    defer vm.switch_realm(previous)
     let i = vm.local_slot(0, name)
     if i == std.u64.MAX { return .None }
     .Some(vm.locals[i].slot.value.clone())
@@ -292,6 +299,7 @@ priv fn Machine.new_context(mut vm: Machine, p: Program, object: Value, line: u6
     vm.append_local(root, "*context*", Slot { value: object.clone() })?
     vm.append_local(root, "*head*", Slot { value: scope_value(root) })?
     vm.append_local(root, "this", Slot { value: global })?
+    vm.append_local(root, "*realm*", Slot { value: Value { kind: Kind.Number, index: vm.new_realm(p, line)? } })?
     vm.remember_context(object, root, line)?
     root
 }
@@ -605,17 +613,40 @@ priv fn Machine.run_script(mut vm: Machine, prog: u64, root: u64, line: u64) -> 
     defer { vm.depth -= step }
     // Per-program caches can refer to anything the script creates.
     vm.escaped = true
-    let (p, previous) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, previous, move p)
-    vm.script_body(p, prog, root, line)?
+    let lease = vm.enter_program(prog, line)?
+    let caller = vm.realm
+    if root != vm.node_vm.main { vm.switch_realm(vm.hidden_local(root, "*realm*").index) }
+    let result = lease.code.with({ p => try { vm.script_body(p, prog, root, line)? } })
+    vm.switch_realm(caller)
+    vm.exit_program(move lease)
+    result?
 }
 
-// The slow half of Machine.tick. Only a script with a timeout has a floor.
+// One step can copy a string of many megabytes, so steps alone do not bound
+// the time. A callback gets ten times what its steps usually take.
+priv const STEP_NANOS: u64 = 150
+priv const CLOCK_STEPS: u64 = 4096
+fn Machine.grant_steps(mut vm: Machine, steps: u64, timeout: u64 = 0) {
+    vm.steps = steps
+    vm.node_vm.floor = steps.saturating_sub(CLOCK_STEPS)
+    vm.node_vm.wall = std.perf.now_ns() + timeout * 1000000 + std.num.max(60000000000, steps * STEP_NANOS)
+}
+
+// The slow half of Machine.tick.
 @inline(never)
 fn Machine.step_limit(mut vm: Machine, line: u64) fails { Issue } {
     if vm.steps == 0 { fail Issue { line, message: "BloodJS execution limit exceeded" } }
+    let now = std.perf.now_ns()
+    if vm.node_vm.wall != 0 && now >= vm.node_vm.wall {
+        vm.steps = 0
+        fail Issue { line, message: "BloodJS execution limit exceeded" }
+    }
+    if vm.node_vm.deadline == 0 {
+        vm.node_vm.floor = vm.steps.saturating_sub(CLOCK_STEPS)
+        return
+    }
     vm.node_vm.starved = vm.steps <= vm.node_vm.reserve
-    vm.node_vm.expired = vm.node_vm.starved || std.perf.now_ns() >= vm.node_vm.deadline
+    vm.node_vm.expired = vm.node_vm.starved || now >= vm.node_vm.deadline
     // Not a JavaScript throw, so the script cannot catch it.
     if vm.node_vm.expired { fail Issue { line, message: "Script execution timed out" } }
     vm.node_vm.floor = std.num.max(vm.node_vm.reserve, vm.steps.saturating_sub(1024))
@@ -694,7 +725,7 @@ priv fn Machine.script_options(mut vm: Machine, p: Program, options: Value, line
     if filename.kind == Kind.String { out.filename = filename.text.clone() }
     else if filename.kind != Kind.Undefined { fail vm.vm_type("options.filename", "of type string", filename, line)? }
     out.offset = (vm.vm_integer(p, options, "lineOffset", -2147483648.0, 2147483647.0, line)? ?? 0.0).to_i64()
-    // Stack frames have no columns, so there is nothing to shift.
+    // shortcut: this does not shift the columns in stack frames, add it once a test reads them.
     let _ = vm.vm_integer(p, options, "columnOffset", -2147483648.0, 2147483647.0, line)?
     out.timeout = (vm.vm_integer(p, options, "timeout", 1.0, 4294967295.0, line)? ?? 0.0).to_u64()
     for key in ["displayErrors", "breakOnSigint"] {
@@ -704,8 +735,9 @@ priv fn Machine.script_options(mut vm: Machine, p: Program, options: Value, line
     out
 }
 
-priv fn Machine.context_options(mut vm: Machine, p: Program, options: Value, names: Vec<str>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if options.kind is .Undefined | .String { return }
+priv fn Machine.context_options(mut vm: Machine, p: Program, options: Value, names: Vec<str>, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let fixed = false
+    if options.kind is .Undefined | .String { return fixed }
     if !vm_object(options) { fail vm.vm_type("options", "of type object", options, line)? }
     for i in 0..2u64 {
         let value = vm.read_member(p, options, names[i], line)?
@@ -717,15 +749,17 @@ priv fn Machine.context_options(mut vm: Machine, p: Program, options: Value, nam
         for key in ["strings", "wasm"] {
             let flag = vm.read_member(p, generation, key, line)?
             if !(flag.kind is .Undefined | .Boolean) { fail vm.vm_type("options.${names[2]}.$key", "of type boolean", flag, line)? }
-            if flag.kind == Kind.Boolean && !flag.truth() { fail vm.vm_unsupported("codeGeneration limits", line)? }
+            // A context has no WebAssembly to forbid.
+            if key == "strings" { fixed = flag.kind == Kind.Boolean && !flag.truth() }
         }
     }
     if vm.read_member(p, options, "microtaskMode", line)?.kind != Kind.Undefined { fail vm.vm_unsupported("the microtaskMode option", line)? }
+    fixed
 }
 
 // API
 
-priv fn Machine.create_context(mut vm: Machine, p: Program, input: Value, line: u64) -> Value fails { Issue } {
+priv fn Machine.create_context(mut vm: Machine, p: Program, input: Value, fixed: bool, line: u64) -> Value fails { Issue } {
     let object = input.clone()
     if object.kind == Kind.Symbol {
         let api = vm.offline_import("vm", "constants", line)?
@@ -733,12 +767,16 @@ priv fn Machine.create_context(mut vm: Machine, p: Program, input: Value, line: 
             let root = vm.new_context(p, vm.record(Kind.Object, Record { ordinary: true }, line)?, line)?
             let global = vm.hidden_local(root, "this")
             vm.remember_context(global, root, line)?
+            if fixed { let _ = vm.node_vm.fixed.insert(vm.hidden_local(root, "*realm*").index) }
             return global
         }
     }
     if object.kind == Kind.Undefined { object = vm.record(Kind.Object, Record { ordinary: true }, line)? }
     if !vm_object(object) { fail vm.vm_type("object", "of type object", object, line)? }
-    if vm.context_root(object, line)?.is_none() { vm.new_context(p, object, line)? }
+    if vm.context_root(object, line)?.is_none() {
+        let root = vm.new_context(p, object, line)?
+        if fixed { let _ = vm.node_vm.fixed.insert(vm.hidden_local(root, "*realm*").index) }
+    }
     object
 }
 
@@ -796,6 +834,12 @@ priv fn Machine.compile_function(mut vm: Machine, p: Program, args: Vec<Value>, 
     vm.run_script(prog, vm.main_context(line)?, line)?
 }
 
+// A module of the engine itself that is written in JavaScript.
+fn Machine.engine_script(mut vm: Machine, p: Program, name: str, params: str, source: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let prog = vm.compile_script(p, "(function ($params) {'use strict';$source})", ScriptOptions { filename: name.clone() }, true, line)?
+    vm.run_script(prog, vm.main_context(line)?, line)?
+}
+
 fn Machine.vm_call(mut vm: Machine, p: Program, target: Value, base: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text["offline.vm.".len()..].clone()
     let context_names: Vec<str> = ["contextName", "contextOrigin", "contextCodeGeneration"]
@@ -833,8 +877,8 @@ fn Machine.vm_call(mut vm: Machine, p: Program, target: Value, base: Value, args
             },
             "script.runInNewContext" => {
                 let options = vm.script_options(p, offline_arg(args, 1), line)?
-                vm.context_options(p, offline_arg(args, 1), context_names, line)?
-                let object = vm.create_context(p, offline_arg(args, 0), line)?
+                let fixed = vm.context_options(p, offline_arg(args, 1), context_names, line)?
+                let object = vm.create_context(p, offline_arg(args, 0), fixed, line)?
                 return vm.run_timed(prog, vm.need_context(object, "contextifiedObject", line)?, options.timeout, line)?
             },
             "script.runInThisContext" => {
@@ -851,8 +895,8 @@ fn Machine.vm_call(mut vm: Machine, p: Program, target: Value, base: Value, args
             boolean(vm.context_root(object, line)?.is_some())
         },
         "createContext" => {
-            vm.context_options(p, offline_arg(args, 1), ["name", "origin", "codeGeneration"], line)?
-            vm.create_context(p, offline_arg(args, 0), line)?
+            let fixed = vm.context_options(p, offline_arg(args, 1), ["name", "origin", "codeGeneration"], line)?
+            vm.create_context(p, offline_arg(args, 0), fixed, line)?
         },
         "createScript" => vm.new_vm_script(p, args, line)?,
         "runInContext" => {
@@ -863,8 +907,8 @@ fn Machine.vm_call(mut vm: Machine, p: Program, target: Value, base: Value, args
         },
         "runInNewContext" => {
             let options = vm.script_options(p, offline_arg(args, 2), line)?
-            vm.context_options(p, offline_arg(args, 2), context_names, line)?
-            let object = vm.create_context(p, offline_arg(args, 1), line)?
+            let fixed = vm.context_options(p, offline_arg(args, 2), context_names, line)?
+            let object = vm.create_context(p, offline_arg(args, 1), fixed, line)?
             let source = vm.script_source(p, args, line)?
             let prog = vm.compile_script(p, source, options, false, line)?
             vm.run_timed(prog, vm.need_context(object, "contextifiedObject", line)?, options.timeout, line)?

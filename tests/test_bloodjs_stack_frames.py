@@ -144,10 +144,24 @@ Error: deep
 |    at main.cjs:10
 """)
 
-    def test_blood_format_has_paths_and_first_column(self):
-        path = self.write("format.cjs", "function run() { return new TypeError('bad'); }\nconsole.log(run().stack);\n")
-        self.assertEqual(self.execute(ROOT / "bloodjs", path),
-                         f"TypeError: bad\n    at run ({path}:1:1)\n    at {path}:2:1\n")
+    def test_columns_point_at_calls(self):
+        path = self.write("format.cjs", """const show = e => console.log(e.stack.split("\\n").filter(l => !l.includes("node:internal")).join("\\n"));
+function a() { return new TypeError("bad"); }
+const o = { m() { return a(); }, catch() { return Error("b"); }, n: { deep() { return a(); } } };
+class K { constructor() { this.e = a(); } #p() { return a(); } q() { return this.#p(); } }
+show(a()); show(o.m()); show(o.catch()); /* 😄é */ show(o.n.deep()); show((0, o.m)());
+show(new K().e); show(new K().q()); show(o?.m?.()); show(a(1, a(2)));
+show(o
+  .n
+  .deep());
+try { o.zz(); } catch (e) { show(e); }
+const t = s => a(); show(t`x`);
+(async () => { await 1; return a(); })().then(show);
+""")
+        out = self.execute(ROOT / "bloodjs", path)
+        self.assertIn(f"TypeError: bad\n    at a ({path}:2:23)\n    at Object.<anonymous> ({path}:5:6)\n", out)
+        if NODE:
+            self.assertEqual(out, self.execute(NODE, path))
 
     def test_methods_accessors_and_constructors(self):
         self.check("""const top = error => error.stack.split("\\n")[1];
@@ -263,8 +277,8 @@ const name = "./plugin" + ".mjs";
 function home() { return new Error("home"); }
 test("computed", async () => {
     const { call } = await import(name);
-    expect(call().stack).toMatch(/^Error: plugin\\n +at call \\(.*plugin\\.mjs:2:1\\)\\n +at .*dynamic\\.test\\.mjs:6:1$/);
-    expect(call(home).stack).toMatch(/^Error: home\\n +at home \\(.*dynamic\\.test\\.mjs:3:1\\)\\n +at call \\(.*plugin\\.mjs:2:1\\)\\n +at .*dynamic\\.test\\.mjs:7:1$/);
+    expect(call().stack).toMatch(/^Error: plugin\\n +at call \\(.*plugin\\.mjs:2:20\\)\\n +at .*dynamic\\.test\\.mjs:6:12$/);
+    expect(call(home).stack).toMatch(/^Error: home\\n +at home \\(.*dynamic\\.test\\.mjs:3:26\\)\\n +at call \\(.*plugin\\.mjs:2:14\\)\\n +at .*dynamic\\.test\\.mjs:7:12$/);
 });
 """)
         report = json.loads(self.execute(ROOT / "bloodtest", "--blood", "--json", path))
@@ -282,9 +296,9 @@ for (const f of [() => read(null), lookup, () => JSON.parse("{"), () => new Arra
 }
 """, """
 TypeError     at read (main.cjs:2)    at main.cjs:7
-ReferenceError     at lookup (main.cjs:5)    at main.cjs:8
-SyntaxError     at main.cjs:7    at main.cjs:8
-RangeError     at main.cjs:7    at main.cjs:8
+ReferenceError     at lookup (main.cjs:5)    at Object.<anonymous> (main.cjs:8)
+SyntaxError     at main.cjs:7    at Object.<anonymous> (main.cjs:8)
+RangeError     at main.cjs:7    at Object.<anonymous> (main.cjs:8)
 """, node=False)
 
     def test_capture_omits_constructor_and_frames_above(self):

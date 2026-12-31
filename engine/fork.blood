@@ -1,0 +1,244 @@
+namespace bloodjs
+
+// child_process.fork starts this program again with --fork-script FILE ARGS.
+// Everything else comes through one environment variable, because other users
+// can read a command line. The channel speaks the protocol of Node, one JSON
+// text per line on the socket NODE_CHANNEL_FD, so spawn() can also use it to
+// talk to a real Node.
+const FORK_FLAG: str = "--fork-script"
+priv const FORK_SETUP: str = "BLOODJS_FORK"
+
+@derive(std.Json)
+struct ForkSetup {
+    env: Vec<str>,
+    // The private directory and the writable roots of the first BloodJS.
+    // A child must not gain others through its own cwd.
+    temp: str,
+    roots: Vec<str>,
+    exec_path: str,
+    exec_argv: Vec<str>,
+    ppid: u64,
+    large: bool,
+    bun: bool,
+    // The file with the data of a worker thread.
+    worker: str,
+}
+
+// fork env execPath execArgv [note file source id]. The answer is the program,
+// its environment and, for a worker thread, its script.
+fn Machine.fork_request(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    vm.make_temp(line)?
+    vm.write_roots(line)?
+    let path = offline_arg(args, 5).text.clone()
+    let worker = ""
+    if args.len() > 4 {
+        // shortcut: relative imports of a source text start in the private
+        // directory. Give the loader a separate base once a project needs them.
+        let base = "${vm.temp_base()}/worker-${vm.own_pid()}-${args[7].number.to_u64()}"
+        worker = "$base.json"
+        try {
+            std.sys.write_text(worker, args[4].text)?
+            if args[6].kind == Kind.String {
+                path = "$base.cjs"
+                std.sys.write_text(path, args[6].text)?
+            }
+        } catch { std.sys.IoError { .. } => fail Issue { line, message: "Cannot write the files of a worker thread" } }
+    }
+    let setup = ForkSetup { bun: vm.bun_host, worker, env: vm.string_items(args[1]), exec_path: args[2].text.clone(), exec_argv: vm.string_items(args[3]),
+        temp: vm.temp_base(), roots: vm.temp_fs.roots.clone(), ppid: vm.own_pid(), large: vm.large }
+    let text = std.json.encode(setup)
+    vm.charge(2 * text.len(), line)?
+    let program = host_text("self", []) ?? fail Issue { line, message: "Cannot find the running program for child_process.fork" }
+    vm.record(Kind.Array, Record { items: [string(program), string("$FORK_SETUP=$text"), string(path)] }, line)?
+}
+
+// The VM of a test has the pid 1. A forked script leads its own group.
+fn Machine.own_pid(vm: Machine) -> u64 needs { std.sys.Fs } {
+    if vm.children.forked { (host_int("group", ["0"]) ?? 1).to_u64() } else { 1 }
+}
+
+fn Machine.open_channel(mut vm: Machine, fd: i32, notify: Value, line: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    let copy = host_int("channel", ["$fd"]) ?? {
+        close_raw(fd)
+        fail Issue { line, message: "Cannot open the IPC channel of a child process" }
+    }
+    vm.start_host_jobs()
+    vm.children.used = true
+    vm.children.idle = 0
+    vm.children.next += 1
+    vm.escaped = true
+    vm.children.list.push(Child { id: vm.children.next, pid: 0, exited: true, alone: true, notify: notify.clone(), context: vm.async_context, line, stdin: fd, input: std.bytes.Bytes.new(),
+        outputs: [ChildOutput { slot: 1, fd: copy.to_i32(), purpose: .Stream, bytes: std.bytes.Bytes.new() }] })
+    vm.children.next
+}
+
+fn Machine.push_channel(mut vm: Machine, at: u64) needs { std.sys.Fs } fails { Issue } {
+    while vm.children.list[at].sent < vm.children.list[at].input.len() {
+        let before = vm.children.list[at].sent
+        vm.feed_child(at)?
+        if vm.children.list[at].sent == before { break }
+    }
+}
+
+// Run once before the script, and give process its channel.
+fn Machine.attach_fork(mut vm: Machine, p: Program) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let _ = host_text("quiet", []) ?? ""
+    if vm.children.worker.is_empty() {
+        let module = vm.child_module(p, 0)?
+        let _ = vm.call(p, vm.member(module, "attach", 0)?, [], 0)?
+        return
+    }
+    let own = vm.worker_module(p, 0)?
+    let module = vm.offline_import("node:worker_threads", "default", 0)?
+    for name in ["isMainThread", "threadId", "parentPort", "workerData"] {
+        let value = vm.member(own, name, 0)?
+        vm.heap[module.index].set_field(name, value)
+    }
+}
+
+// process.exit(), and the end of a script without it. The 'exit' listeners
+// can still change the code or call process.exit() again.
+fn Machine.leave_fork(mut vm: Machine, p: Program, code: Value, line: u64) -> u8 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let module = vm.child_module(p, line)?
+    let status = vm.call(p, vm.member(module, "leave", line)?, [code.clone()], line)?
+    (status.number.to_i64() & 255).to_u8()
+}
+
+fn Machine.exit_fork(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let code = vm.leave_fork(p, offline_arg(args, 0), line)?
+    vm.children.exit = .Some(code)
+    // Not a JavaScript exception, so no handler of the script can stop it.
+    fail Issue { line, message: "process.exit" }
+}
+
+// Node writes most messages at once and drops the rest. A slow parent must
+// not lose any here, but it also cannot keep this program.
+priv fn Machine.finish_channel(mut vm: Machine) needs { std.sys.Fs } {
+    vm.shared_exchange(0) ?? return
+    let end = std.perf.now_ns() + 1000000000
+    for at in 0..vm.children.list.len() {
+        if vm.children.list[at].pid != 0 { continue }
+        while !vm.children.list[at].input.is_empty() && std.perf.now_ns() < end {
+            vm.push_channel(at) ?? return
+            let _ = host_text("poll", ["10", "w${vm.children.list[at].stdin}"]) ?? ""
+        }
+    }
+}
+
+// node FILE accepts a path without its extension and a directory.
+priv fn fork_entry(path: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let file = posix_absolute(path, 0)?
+    if try { std.sys.Fs.stat(file)?.kind == .File } catch { std.sys.IoError { .. } => false } { return std.sys.Fs.resolve(file) ?? file }
+    let loader = Loader {}
+    loader.resolve_import("/entry", ".$file") ?? fail Issue { line: 0, message: "Cannot find module '$file'" }
+}
+
+// What the parent of a worker thread hears if the engine itself gives up.
+priv fn worker_failure(temp: str, kind: str, message: str) needs { std.sys.Fs } {
+    worker_epitaph(temp, if kind == "engine" { kind } else { "error" }, message)
+    let words: Vec<str> = [kind.clone(), message.clone()]
+    write_descriptor(host_number(host_text("env", ["NODE_CHANNEL_FD"]) ?? "2"), "${std.json.encode(words)}\n")
+}
+
+// For a parent that blocks in Atomics.wait. See Machine.shared_bury.
+priv fn worker_epitaph(temp: str, kind: str, message: str) needs { std.sys.Fs } {
+    std.sys.write_text("$temp/lost-${host_int("group", ["0"]) ?? 1}", "$kind $message") ?? return
+}
+
+fn run_fork(args: Vec<str>, cpu_count: u64, stack: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Issue } {
+    let text = host_text("env", [FORK_SETUP.clone()]) ?? ""
+    if text.is_empty() || args.is_empty() { fail Issue { line: 0, message: "$FORK_FLAG is reserved for child_process.fork" } }
+    let setup = std.json.decode<ForkSetup>(text) ?? fail Issue { line: 0, message: "Invalid $FORK_SETUP" }
+    let threaded = !setup.worker.is_empty()
+    let loaded = try { load_script(fork_entry(args[0])?, setup.large, setup.bun)? }
+    // Node reads the source of a worker as a module if it cannot be a script.
+    if threaded && loaded is .Err(_) && args[0].starts_with("${setup.temp}/worker-") {
+        if !(loaded is .Err(Issue { syntax: true, .. })) || (std.sys.Fs.read_text(args[0]) ?? "").contains("await") {
+            loaded = try { eval_module(std.sys.Fs.read_text(args[0]) ?? "")? }
+            if loaded is .Err(Issue { line, message, .. }) {
+                let at = message.find("SyntaxError: ") ?? 0
+                if at != 0 { loaded = .Err(Issue { line, message: message[at + 13..message.len()].clone(), syntax: true }) }
+            }
+        }
+    }
+    if threaded && loaded is .Err(error) {
+        if error.syntax { worker_failure(setup.temp, "syntax", error.message) }
+        else if error.message.starts_with("Cannot find module") { worker_failure(setup.temp, "missing", error.message) }
+        else { worker_failure(setup.temp, "engine", error.message) }
+        return 1
+    }
+    let file = loaded?
+    let pool = program_pool()
+    defer release_pool(move pool)
+    let vm = Machine { pool: .Some(pool), cpu_count, stack_units: stack }
+    if setup.large { vm.large_initialization() }
+    vm.children.forked = true
+    vm.children.bun = setup.bun
+    if threaded {
+        vm.children.worker = std.sys.Fs.read_text(setup.worker) ?? fail Issue { line: 0, message: "Cannot read the data of a worker thread" }
+        vm.children.reserve = vm.message_bytes() * 3
+    }
+    vm.temp_fs = TempFs { base: setup.temp.clone(), shared: true, roots: setup.roots.clone() }
+    for item in setup.env {
+        let at = item.find("=") ?? continue
+        vm.process_env.push((item[0..at].clone(), item[at + 1..item.len()].clone()))
+    }
+    vm.implicit_globals = script_globals(file)?
+    let argv = Record { items: [string(setup.exec_path), string(posix_absolute(args[0], 0)?)] }
+    for i in 1..args.len() { argv.items.push(string(args[i])) }
+    let exec_argv = Record {}
+    for item in setup.exec_argv { exec_argv.items.push(string(item)) }
+    let process = Record {}
+    process.set_field("argv", vm.record(Kind.Array, move argv, 0)?)
+    process.set_field("execArgv", vm.record(Kind.Array, move exec_argv, 0)?)
+    process.set_field("pid", number(vm.own_pid().to_f64()))
+    process.set_field("ppid", number(setup.ppid.to_f64()))
+    process.set_field("exit", builtin("process.exit"))
+    vm.process = vm.record(Kind.Object, move process, 0)?
+    defer vm.print_deprecations()
+    defer { vm.finish_channel(); vm.close_host() }
+    let status = try {
+        vm.run(file)?
+        vm.finish_host_jobs(file)?
+        vm.leave_fork(file, Value {}, 0)?
+    } catch {
+        // An uncaught error reads as in Node. Limits and unsupported features
+        // of the engine keep their own message.
+        Issue { value: .Some(error), .. } => {
+            if threaded {
+                worker_epitaph(setup.temp, "error", vm.render(error))
+                let own = vm.worker_module(file, 0)?
+                let _ = vm.call(file, vm.member(own, "fail", 0)?, [error.clone()], 0)?
+            }
+            else { write_descriptor(2, vm.crash_text(file, error)) }
+            // An exit handler may choose another code.
+            try { vm.leave_fork(file, number(1.0), 0)? } catch {
+                issue => { if vm.children.exit is .Some(code) { return code }; fail issue },
+            }
+        },
+        error => {
+            if vm.children.exit is .Some(code) { return code }
+            if !threaded { fail error }
+            vm.finish_channel()
+            worker_failure(setup.temp, "engine", error.message)
+            1
+        },
+    }
+    status
+}
+
+// Node shows the line, then the error. Its mark is below the throw, which
+// usually starts the line.
+priv fn Machine.crash_text(mut vm: Machine, p: Program, error: Value) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let place = "Uncaught:"
+    if vm.error_site(error) is .Some(site) {
+        let lines = (std.sys.Fs.read_text(site.0) ?? "").split("\n")
+        if site.1 > 0 && site.1 <= lines.len() {
+            let source = lines[site.1 - 1]
+            let indent = source.len() - source.trim_start().len()
+            place = "${site.0}:${site.1}\n$source\n${source[0..indent]}^\n"
+        }
+    }
+    let shown = try { vm.node_inspect(p, [error.clone()], 0)?.text } catch { Issue { .. } => vm.render(error) }
+    "$place\n$shown\n\nNode.js v$NODE_VERSION\n"
+}

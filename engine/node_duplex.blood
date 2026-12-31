@@ -30,11 +30,12 @@ fn Machine.stream_constructor(mut vm: Machine, api: str, line: u64) -> Value fai
         if name == "Readable" {
             vm.define_data(ctor, "from", builtin("node.Readable.from"), line)?
             vm.define_data(proto, "destroy", builtin("node.duplex.destroy"), line, false)?
-            for method in ["push", "read", "on", "addListener", "once", "pause", "resume", "isPaused"] {
+            for method in ["push", "read", "on", "addListener", "once", "pause", "resume", "isPaused", "setEncoding"] {
                 let op = if method == "addListener" { "on" } else { method.clone() }
                 vm.define_data(proto, method, builtin("node.duplex.$op"), line, false)?
             }
         }
+        if name == "Readable" { vm.define_data(proto, async_iterator_key(line)?, builtin("node.duplex.iterator"), line, false)? }
         if name == "Stream" {
             // The legacy base delegates construction, call and apply to EventEmitter.
             stream = ctor.clone()
@@ -76,6 +77,57 @@ fn Machine.duplex_state(vm: Machine, stream: Value, line: u64) -> u64 fails { Is
     vm.heap[slot.0].properties[slot.1].value.index
 }
 
+// The buffered chunks are an array of their own, because packages reach them
+// as stream._readableState.buffer and take chunks out.
+fn Machine.duplex_queue(vm: Machine, s: u64) -> u64 { vm.heap[s].duplex_field("queue").index }
+
+// stream._readableState and stream._writableState are live views of the
+// public stream fields. Packages read objectMode and the lifecycle flags.
+fn Machine.stream_state_member(vm: Machine, view: Value, key: str, line: u64) -> Value fails { Issue } {
+    if key is "constructor" | "toString" | "valueOf" | "hasOwnProperty" | "toJSON" { return vm.member(vm.object_proto, key, line)? }
+    let slots = vm.heap[view.index].items
+    let side = slots[1].text
+    let name = match key {
+        "objectMode" => "${side}ObjectMode",
+        "highWaterMark" => "${side}HighWaterMark",
+        "length" => "${side}Length",
+        "destroyed" | "closed" | "errored" => key.clone(),
+        "encoding" | "decoder" if side == "readable" => {
+            let decoder = vm.heap[vm.duplex_state(slots[0], line)?].duplex_field("decoder")
+            return if decoder.kind == Kind.Undefined { Value { kind: Kind.Null } } else if key == "decoder" { decoder } else { vm.member(decoder, key, line)? }
+        },
+        "flowing" | "endEmitted" if side == "readable" => if key == "flowing" { "readableFlowing" } else { "readableEnded" },
+        "ended" | "ending" | "finished" | "needDrain" if side == "writable" =>
+            match key { "finished" => "writableFinished", "needDrain" => "writableNeedDrain", _ => "writableEnded" },
+        "ended" | "errorEmitted" | "buffer" | "bufferIndex" if side == "readable" || key == "errorEmitted" => {
+            let state = vm.heap[vm.duplex_state(slots[0], line)?]
+            return match key {
+                "buffer" => state.duplex_field("queue"),
+                "bufferIndex" => number(state.duplex_field("head").number),
+                _ => boolean(state.duplex_field(if key == "ended" { "eof" } else { key }).truth()),
+            }
+        },
+        _ => fail Issue { line, message: "Unsupported stream state field '$key'" },
+    }
+    vm.heap[slots[0].index].duplex_field(name)
+}
+
+// Packages also write some of them: mock-stdin drains the buffer by hand and
+// split2 clears errorEmitted. False leaves the write to the ordinary rules.
+fn Machine.stream_state_write(mut vm: Machine, view: Value, key: str, value: Value, line: u64) -> bool fails { Issue } {
+    let slots = vm.heap[view.index].items
+    let id = slots[0].index
+    let readable = slots[1].text == "readable"
+    let s = vm.duplex_state(slots[0], line)?
+    if key == "errorEmitted" { vm.heap[s].set_field(key, boolean(value.truth())) }
+    else if key == "length" && readable && value.kind == Kind.Number && value.number >= 0.0 { vm.heap[id].set_field("readableLength", value.clone()) }
+    else if key == "ended" && readable { vm.heap[s].set_field("eof", boolean(value.truth())) }
+    else if key == "endEmitted" && readable { vm.heap[id].set_field("readableEnded", boolean(value.truth())) }
+    else { return false }
+    if id < vm.prior_heap { vm.escaped = true }
+    true
+}
+
 // The Node constructors are callable with or without new.
 fn Machine.duplex_instance(mut vm: Machine, ctor: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let stream = vm.record(Kind.Object, Record { prototype: vm.heap[ctor.index].items[3].index }, line)?
@@ -102,6 +154,10 @@ fn Machine.init_duplex(mut vm: Machine, api: str, stream: Value, args: Vec<Value
     vm.add_private(stream, "node.duplex", state, line)?
     let id = stream.index
     let s = state.index
+    if !sink {
+        let queue = vm.data_array(0, line)?
+        vm.heap[s].set_field("queue", queue)
+    }
     vm.heap[s].set_field("sink", boolean(sink))
     vm.heap[s].set_field("source", boolean(source))
     vm.heap[s].set_field("transform", boolean(transform))
@@ -120,6 +176,8 @@ fn Machine.init_duplex(mut vm: Machine, api: str, stream: Value, args: Vec<Value
             let v = prop.value
             if prop.accessor { fail Issue { line, message: "Unsupported $label options accessor" } }
             if v.kind == Kind.Undefined { continue }
+            // Only a Duplex can switch one of its sides off.
+            if (source || sink) && (key is "readable" | "writable") { continue }
             if sink && (key is "allowHalfOpen" | "readableObjectMode" | "writableObjectMode" | "readableHighWaterMark" | "writableHighWaterMark" | "read") {
                 fail Issue { line, message: "Unsupported Writable option '$key'" }
             }
@@ -176,6 +234,12 @@ fn Machine.init_duplex(mut vm: Machine, api: str, stream: Value, args: Vec<Value
         vm.heap[id].set_field("writableHighWaterMark", number(wm))
         vm.heap[id].set_field("writableLength", number(0.0))
     }
+    for side in ["readable", "writable"] {
+        if (sink && side == "readable") || (source && side == "writable") { continue }
+        let view = vm.record(Kind.Object, Record { items: [stream.clone(), string(side)], frozen: true, sealed: true, extensible: false }, line)?
+        view.text = "node.streamState"
+        vm.heap[id].set_field("_${side}State", view)
+    }
     for i in start..vm.heap[id].properties.len() {
         vm.heap[id].properties[i].enumerable = false
         vm.heap[id].properties[i].configurable = false
@@ -224,9 +288,10 @@ fn Machine.duplex_job(mut vm: Machine, p: Program, job: Value, args: Vec<Value>)
     }
 }
 
-priv fn Machine.duplex_dispatch(mut vm: Machine, p: Program, stream: Value, event: str, callback: Value, error: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.duplex_dispatch(mut vm: Machine, p: Program, stream: Value, event: str, given: Value, error: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let id = stream.index
     let s = vm.duplex_state(stream, line)?
+    let callback = given.clone()
     if event.starts_with("writable.") { return vm.writable_event(p, stream, s, event, callback, error, line)? }
     if event == "callback" {
         let args: Vec<Value> = if error.nullish() { [] } else { [error.clone()] }
@@ -237,14 +302,29 @@ priv fn Machine.duplex_dispatch(mut vm: Machine, p: Program, stream: Value, even
         if !callback.nullish() { let _ = vm.call(p, callback, [error.clone()], line)? }
         return vm.duplex_destroy(stream, error, line)?
     }
+    if event == "finish" { callback = vm.heap[s].duplex_field("endCallback") }
     if event == "destroy" { return vm.destroy_hook(p, stream, error, line)? }
     if event == "close" {
         if vm.heap[s].duplex_field("sink").truth() { vm.writable_closed(p, stream, s, error, line)? }
-        if !error.nullish() { let _ = vm.emit_event(p, stream, "error", [error.clone()], line)? }
+        if !error.nullish() && !vm.heap[s].duplex_field("errorEmitted").truth() {
+            vm.heap[s].set_field("errorEmitted", boolean(true))
+            let _ = vm.emit_event(p, stream, "error", [error.clone()], line)?
+        }
         if vm.heap[s].duplex_field("emitClose").truth() { let _ = vm.emit_event(p, stream, "close", [], line)? }
         return
     }
-    if vm.heap[id].duplex_field("destroyed").truth() { return }
+    // Like Node, a stream whose _final already ran still finishes. Any other
+    // destroyed stream reports the lost end to its callback.
+    if vm.heap[id].duplex_field("destroyed").truth() && !(event == "finish" && vm.heap[s].duplex_field("finalized").truth()) {
+        if event != "finish" || callback.nullish() { return }
+        let errored = vm.heap[id].duplex_field("errored").clone()
+        if errored.nullish() {
+            let issue = vm.node_error(line, "ERR_STREAM_DESTROYED", "Cannot call end after a stream was destroyed", "Error")?
+            let cause = issue.value ?? fail issue
+            let _ = vm.call(p, callback, [cause.clone()], line)?
+        } else { let _ = vm.call(p, callback, [errored], line)? }
+        return
+    }
     if event == "resume" {
         vm.heap[s].set_field("started", boolean(true))
         let _ = vm.emit_event(p, stream, "resume", [], line)?
@@ -258,7 +338,7 @@ priv fn Machine.duplex_dispatch(mut vm: Machine, p: Program, stream: Value, even
     }
     if event == "readable" {
         vm.heap[s].set_field("notified", boolean(false))
-        if !vm.heap[s].items.is_empty() || vm.heap[s].duplex_field("eof").truth() {
+        if !vm.heap[vm.duplex_queue(s)].items.is_empty() || vm.heap[s].duplex_field("eof").truth() {
             let _ = vm.emit_event(p, stream, event, [], line)?
         }
         return
@@ -282,6 +362,49 @@ priv fn Machine.duplex_dispatch(mut vm: Machine, p: Program, stream: Value, even
     }
 }
 
+// Like Node's own iterator: read() until it returns null, then wait for the
+// next event. Leaving the loop destroys the stream, and its end does so unless
+// autoDestroy is off.
+priv const STREAM_ITERATOR_JS: str = r#"
+return async function* (stream, autoDestroy) {
+  let wake = () => {}, state, failure;
+  const events = {
+    readable: () => wake(),
+    end: () => { state ??= 'end'; wake(); },
+    error: error => { state = 'error'; failure = error; wake(); },
+    close: () => { state ??= stream.readableEnded ? 'end' : 'close'; wake(); },
+  };
+  if (stream.destroyed || stream.readableEnded) state = stream.readableEnded ? 'end' : 'close';
+  if (stream.errored) { state = 'error'; failure = stream.errored; }
+  for (const name in events) stream.on(name, events[name]);
+  try {
+    while (true) {
+      const chunk = stream.destroyed ? null : stream.read();
+      if (chunk !== null) { yield chunk; continue; }
+      if (state === 'error') throw failure;
+      if (state === 'end') return;
+      if (state) throw Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+      await new Promise(resolve => { wake = resolve; });
+    }
+  } finally {
+    for (const name in events) stream.off(name, events[name]);
+    if (!state || (state !== 'error' && autoDestroy)) stream.destroy();
+  }
+};
+"#
+
+fn Machine.duplex_iterator(mut vm: Machine, p: Program, stream: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let iterate = vm.offline.modules.get_cloned("node.stream.iterator") ?? Value {}
+    if iterate.kind == Kind.Undefined {
+        let factory = vm.engine_script(p, "node:stream", "", STREAM_ITERATOR_JS, line)?
+        iterate = vm.call(p, factory, [], line)?
+        vm.offline.modules.insert("node.stream.iterator", iterate.clone())
+        vm.escaped = true
+    }
+    let auto = vm.private_slot(stream, "node.duplex").is_none() || vm.heap[vm.duplex_state(stream, line)?].duplex_field("autoDestroy").truth()
+    vm.call(p, iterate, [stream.clone(), boolean(auto)], line)?
+}
+
 fn Machine.duplex_call(mut vm: Machine, p: Program, stream: Value, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text
     if name == "node.duplex.destroyed" { return vm.destroy_complete(target.index, args, line)? }
@@ -301,6 +424,7 @@ fn Machine.duplex_call(mut vm: Machine, p: Program, stream: Value, target: Value
     }
     let s = vm.duplex_state(stream, line)?
     let id = stream.index
+    if name == "node.duplex.iterator" { return vm.duplex_iterator(p, stream, line)? }
     if id < vm.prior_heap { vm.escaped = true }
     if name is "node.duplex.cork" | "node.duplex.uncork" | "node.duplex.setDefaultEncoding" | "node.duplex.pipe" {
         return vm.writable_control(p, stream, s, name, args, line)?
@@ -327,11 +451,14 @@ fn Machine.duplex_call(mut vm: Machine, p: Program, stream: Value, target: Value
             if !vm.heap[s].duplex_field("listening").truth() {
                 vm.heap[s].set_field("listening", boolean(true))
                 if !vm.heap[s].duplex_field("eof").truth() { vm.duplex_defer(stream, "listen", line)? }
-                else if vm.heap[s].items.is_empty() { vm.duplex_eof(stream, s, line)? }
+                else if vm.heap[vm.duplex_queue(s)].items.is_empty() { vm.duplex_eof(stream, s, line)? }
                 else { vm.duplex_notify(stream, s, line)? }
             }
         }
         if args[0].kind != Kind.String || args[0].text != "data" || vm.heap[id].duplex_field("readableFlowing").kind != Kind.Null { return stream.clone() }
+    } else if name == "node.duplex.setEncoding" {
+        vm.duplex_encoding(p, stream, s, vm.new_decoder(args, line)?, line)?
+        return stream.clone()
     } else if name == "node.duplex.isPaused" {
         let flow = vm.heap[id].duplex_field("readableFlowing")
         return boolean(flow.kind == Kind.Boolean && !flow.truth())

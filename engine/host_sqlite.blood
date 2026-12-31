@@ -1,0 +1,281 @@
+namespace bloodjs
+
+// The system's SQLite library for bun:sqlite. It is loaded when a program
+// opens its first database, so nothing else needs it. Every function is
+// called through the address that dlsym returns.
+@repr(C) @derive(Copy)
+struct SqlCell { value: u64 = 0 }
+
+pub shareable extern service HostSql {
+    fn dlopen(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn copy(@ptr mut into: [u8], from: u64, size: u64) -> u64 = "memcpy"
+    @indirect fn open(f: u64, path: std.ffi.CStr, mut db: SqlCell, flags: i32, vfs: u64) -> i32
+    @indirect fn guard(f: u64, db: u64, call: fn(u64, i32, Option<std.ffi.CStr>, Option<std.ffi.CStr>, Option<std.ffi.CStr>, Option<std.ffi.CStr>) -> i32, data: u64) -> i32
+    @indirect fn progress(f: u64, db: u64, steps: i32, call: fn(u64) -> i32, deadline: u64)
+    @indirect fn exec(f: u64, db: u64, sql: std.ffi.CStr, call: u64, data: u64, message: u64) -> i32
+    @indirect fn limit(f: u64, value: i64) -> i64
+    @indirect fn prepare(f: u64, db: u64, @ptr sql: [u8], size: i32, mut statement: SqlCell, mut tail: SqlCell) -> i32
+    // Any function that takes a database or a statement and nothing else.
+    @indirect fn number(f: u64, handle: u64) -> i32
+    @indirect fn wide(f: u64, handle: u64) -> i64
+    @indirect fn text(f: u64, handle: u64) -> Option<std.ffi.CStr>
+    @indirect fn free(f: u64, address: u64)
+    @indirect fn address(f: u64, handle: u64) -> u64
+    @indirect fn length(f: u64, text: u64) -> u64
+    @indirect fn text_at(f: u64, statement: u64, at: i32) -> Option<std.ffi.CStr>
+    @indirect fn number_at(f: u64, statement: u64, at: i32) -> i32
+    @indirect fn wide_at(f: u64, statement: u64, at: i32) -> i64
+    @indirect fn float_at(f: u64, statement: u64, at: i32) -> f64
+    @indirect fn address_at(f: u64, statement: u64, at: i32) -> u64
+    @indirect fn bind_wide(f: u64, statement: u64, at: i32, value: i64) -> i32
+    @indirect fn bind_float(f: u64, statement: u64, at: i32, value: f64) -> i32
+    @indirect fn bind_bytes(f: u64, statement: u64, at: i32, @ptr bytes: [u8], size: i32, release: i64) -> i32
+}
+
+// What SQLite may do while it compiles a statement. The caller checks the
+// path of a database before it opens it. Everything here could reach another
+// file: ATTACH, which VACUUM INTO also runs, extensions and some PRAGMAs. A
+// plain VACUUM attaches an unnamed temporary database. Zero permits.
+priv fn sql_guard(_data: u64, action: i32, a: Option<std.ffi.CStr>, b: Option<std.ffi.CStr>, _c: Option<std.ffi.CStr>, _d: Option<std.ffi.CStr>) -> i32 {
+    let first = if a is .Some(text) { std.text.ascii_lower_str(text.to_str() ?? "?") } else { "?" }
+    let second = if b is .Some(text) { std.text.ascii_lower_str(text.to_str() ?? "?") } else { "" }
+    let allowed = match action {
+        24 => first is "" | ":memory:",
+        31 => !(second is "load_extension" | "fts3_tokenizer"),
+        19 => match first {
+            "temp_store_directory" | "data_store_directory" | "lock_proxy_file" => false,
+            "temp_store" => second is "" | "2" | "memory",
+            // Nothing can interrupt this wait.
+            "busy_timeout" => second.len() <= 5,
+            _ => true,
+        },
+        _ => true,
+    }
+    if allowed { 0 } else { 1 }
+}
+
+priv fn sql_late(deadline: u64) -> i32 { if std.perf.now_ns() > deadline { 1 } else { 0 } }
+
+priv fn sql_symbol(library: u64, name: std.ffi.CStr) -> u64 needs { HostSql } fails { std.os.Errno } {
+    let found = HostSql.dlsym(library, name)
+    if found == 0 { fail std.os.Errno { code: std.os.ENOTSUP } }
+    found
+}
+
+priv fn push_text(mut data: std.bytes.Bytes, text: str) {
+    data.push_u32_le(text.len().to_u32())
+    data.push_str(text)
+}
+
+// The code, the byte offset inside the statement plus one, and the message.
+priv fn sql_failure(library: u64, db: u64, mut data: std.bytes.Bytes) needs { HostSql } fails { std.os.Errno } {
+    let code = HostSql.number(sql_symbol(library, c"sqlite3_extended_errcode")?, db)
+    let locate = HostSql.dlsym(library, c"sqlite3_error_offset")
+    let at = if locate == 0 { -1i32 } else { HostSql.number(locate, db) }
+    let message = HostSql.text(sql_symbol(library, c"sqlite3_errmsg")?, db)
+    data.clear()
+    data.push_u32_le(code.to_u32())
+    data.push_u32_le((at + 1).to_u32())
+    push_text(mut data, if message is .Some(text) { text.to_str() ?? "" } else { "" })
+}
+
+// Tools that can run Bun code carry these calls on top of the ones of HostFs.
+pub layer HostSqlFs: std.sys.Fs needs { std.sys.Fs, HostSql } {
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if !path.starts_with("\0sql.") { return std.sys.Fs.read_into(path, mut into)? }
+        let request = path[1..path.len()].clone()
+        try { provide { std.mem.Arena } { sql_call(request.split("\0"), mut into)? } } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    ..
+}
+
+// The answer to every operation that can fail starts with the result code.
+fn sql_call(args: Vec<str>, mut data: std.bytes.Bytes) needs { HostSql, std.mem.Arena } fails { std.os.Errno } {
+    if args[0] == "sql.library" {
+        for name in if std.os.linux() { [c"libsqlite3.so.0", c"libsqlite3.so"] } else { [c"/usr/lib/libsqlite3.dylib", c"libsqlite3.dylib"] } {
+            let library = HostSql.dlopen(name, 2)
+            if library != 0 { data.push_str("$library"); return }
+        }
+        return
+    }
+    let library = std.num.parse_u64(args[1]) ?? 0u64
+    let handle = std.num.parse_u64(args[2]) ?? 0u64
+    match args[0] {
+        "sql.open" => {
+            let db = SqlCell {}
+            // 1 GiB for all databases of the process together.
+            let _ = HostSql.limit(sql_symbol(library, c"sqlite3_hard_heap_limit64")?, 1073741824)
+            let path = std.ffi.CStr.from_str(args[4]) ?? fail std.os.Errno { code: std.os.EINVAL }
+            let code = HostSql.open(sql_symbol(library, c"sqlite3_open_v2")?, path, mut db, host_number(args[3]).to_i32(), 0)
+            if code == 0 {
+                code = HostSql.guard(sql_symbol(library, c"sqlite3_set_authorizer")?, db.value, sql_guard, 0)
+                if code == 0 { code = HostSql.exec(sql_symbol(library, c"sqlite3_exec")?, db.value, c"PRAGMA temp_store = MEMORY", 0, 0, 0) }
+            }
+            if code != 0 {
+                sql_failure(library, db.value, mut data)?
+                let _ = HostSql.number(sql_symbol(library, c"sqlite3_close_v2")?, db.value)
+                return
+            }
+            data.push_u32_le(0)
+            data.push_u64_le(db.value)
+        },
+        "sql.prepare" => {
+            let statement = SqlCell {}
+            let tail = SqlCell {}
+            // SQLite wants a terminator and tells where the statement ends.
+            data.push_byte(0)
+            let from = host_number(args[3]).to_u64()
+            let size = data.len() - from
+            let code = HostSql.prepare(sql_symbol(library, c"sqlite3_prepare_v2")?, handle, data.view_of()[from..data.len()], size.to_i32(), mut statement, mut tail)
+            if code != 0 { return sql_failure(library, handle, mut data)? }
+            let rest = HostSql.length(sql_symbol(library, c"strlen")?, tail.value)
+            data.clear()
+            data.push_u32_le(0)
+            data.push_u64_le(statement.value)
+            data.push_u32_le((from + size - 1 - rest).to_u32())
+            if statement.value == 0 { return }
+            data.push_u32_le(HostSql.number(sql_symbol(library, c"sqlite3_stmt_readonly")?, statement.value).to_u32())
+            let params = HostSql.number(sql_symbol(library, c"sqlite3_bind_parameter_count")?, statement.value)
+            let columns = HostSql.number(sql_symbol(library, c"sqlite3_column_count")?, statement.value)
+            data.push_u32_le(params.to_u32())
+            data.push_u32_le(columns.to_u32())
+            sql_names(sql_symbol(library, c"sqlite3_bind_parameter_name")?, statement.value, 1, params, mut data)
+            sql_names(sql_symbol(library, c"sqlite3_column_name")?, statement.value, 0, columns, mut data)
+        },
+        "sql.step" => sql_step(library, handle, args, mut data)?,
+        "sql.types" => {
+            let columns = HostSql.number(sql_symbol(library, c"sqlite3_column_count")?, handle)
+            sql_names(sql_symbol(library, c"sqlite3_column_decltype")?, handle, 0, columns, mut data)
+        },
+        "sql.expanded" => {
+            let text = HostSql.address(sql_symbol(library, c"sqlite3_expanded_sql")?, handle)
+            if text == 0 { return }
+            let size = HostSql.length(sql_symbol(library, c"strlen")?, text)
+            data.resize(size, 0)
+            if size > 0 { let _ = HostSql.copy(mut data.slice_mut(0, size), text, size) }
+            HostSql.free(sql_symbol(library, c"sqlite3_free")?, text)
+        },
+        "sql.finalize" => { let _ = HostSql.number(sql_symbol(library, c"sqlite3_finalize")?, handle) },
+        "sql.idle" => data.push_str("${HostSql.number(sql_symbol(library, c"sqlite3_get_autocommit")?, handle)}"),
+        // close_v2 waits for the remaining statements, close refuses.
+        "sql.close" => {
+            let close = if args[3] == "strict" { sql_symbol(library, c"sqlite3_close")? } else { sql_symbol(library, c"sqlite3_close_v2")? }
+            if HostSql.number(close, handle) != 0 { return sql_failure(library, handle, mut data)? }
+            data.push_u32_le(0)
+        },
+        _ => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
+priv fn sql_names(f: u64, statement: u64, start: i32, count: i32, mut data: std.bytes.Bytes) needs { HostSql } {
+    for i in 0..count {
+        push_text(mut data, if HostSql.text_at(f, statement, start + i) is .Some(name) { name.to_str() ?? "" } else { "" })
+    }
+}
+
+// sql.step LIBRARY statement db begin rows finish cap deadline. The data
+// starts with 1 when it replaces the bindings. Each value is a letter and its
+// content. The answer holds the changes, the last row id, whether the
+// statement is done, the number of columns and the rows.
+priv fn sql_step(library: u64, statement: u64, args: Vec<str>, mut data: std.bytes.Bytes) needs { HostSql } fails { std.os.Errno } {
+    let db = std.num.parse_u64(args[3]) ?? 0u64
+    let begin = args[4] == "1"
+    let rows = std.num.parse_u64(args[5]) ?? 0u64
+    let finish = args[6] == "1"
+    let cap = std.num.parse_u64(args[7]) ?? 0u64
+    let deadline = std.num.parse_u64(args[8]) ?? 0u64
+    let reset = sql_symbol(library, c"sqlite3_reset")?
+    let step = sql_symbol(library, c"sqlite3_step")?
+    HostSql.progress(sql_symbol(library, c"sqlite3_progress_handler")?, db, 10000, sql_late, deadline)
+    if begin { let _ = HostSql.number(reset, statement) }
+    if data.len() > 0 && data.byte(0) == 1 {
+        let _ = HostSql.number(sql_symbol(library, c"sqlite3_clear_bindings")?, statement)
+        if sql_bind(library, statement, data)? != 0 { return sql_failure(library, db, mut data)? }
+    }
+    let total = sql_symbol(library, c"sqlite3_total_changes")?
+    let before = HostSql.number(total, db)
+    let columns = 0i32
+    let kind = sql_symbol(library, c"sqlite3_column_type")?
+    let wide = sql_symbol(library, c"sqlite3_column_int64")?
+    let float = sql_symbol(library, c"sqlite3_column_double")?
+    let text = sql_symbol(library, c"sqlite3_column_text")?
+    let blob = sql_symbol(library, c"sqlite3_column_blob")?
+    let size = sql_symbol(library, c"sqlite3_column_bytes")?
+    data.clear()
+    for _ in 0..4 { data.push_u32_le(0) }
+    data.push_u64_le(0)
+    let done = false
+    let count = 0u64
+    while !done && (rows == 0 || count < rows) {
+        let code = HostSql.number(step, statement)
+        // The first step can recompile SELECT * even for an empty result.
+        if count == 0 && (code == 100 || code == 101) {
+            columns = HostSql.number(sql_symbol(library, c"sqlite3_column_count")?, statement)
+            sql_names(sql_symbol(library, c"sqlite3_column_name")?, statement, 0, columns, mut data)
+        }
+        if code == 101 { done = true; break }
+        if code != 100 {
+            sql_failure(library, db, mut data)?
+            let _ = HostSql.number(reset, statement)
+            return
+        }
+        count += 1
+        for i in 0..columns {
+            match HostSql.number_at(kind, statement, i) {
+                1 => { data.push_byte('i'); data.push_u64_le(HostSql.wide_at(wide, statement, i).to_u64()) },
+                2 => { data.push_byte('d'); data.push_u64_le(HostSql.float_at(float, statement, i).to_bits()) },
+                5 => data.push_byte('n'),
+                other => {
+                    let from = HostSql.address_at(if other == 3 { text } else { blob }, statement, i)
+                    let length = HostSql.number_at(size, statement, i).to_u64()
+                    data.push_byte(if other == 3 { 't' } else { 'b' })
+                    data.push_u32_le(length.to_u32())
+                    if data.len() + length > cap { let _ = HostSql.number(reset, statement); fail std.os.Errno { code: std.os.ENOMEM } }
+                    if length > 0 {
+                        let at = data.len()
+                        data.resize(at + length, 0)
+                        let _ = HostSql.copy(mut data.slice_mut(at, at + length), from, length)
+                    }
+                },
+            }
+        }
+        if data.len() > cap { let _ = HostSql.number(reset, statement); fail std.os.Errno { code: std.os.ENOMEM } }
+    }
+    if finish { let _ = HostSql.number(reset, statement) }
+    data.put_u32_le(4, (HostSql.number(total, db) - before).to_u32())
+    data.put_u32_le(8, if done { 1 } else { 0 })
+    data.put_u32_le(12, columns.to_u32())
+    data.put_u64_le(16, HostSql.wide(sql_symbol(library, c"sqlite3_last_insert_rowid")?, db).to_u64())
+}
+
+priv fn sql_bind(library: u64, statement: u64, data: std.bytes.Bytes) -> i32 needs { HostSql } fails { std.os.Errno } {
+    let wide = sql_symbol(library, c"sqlite3_bind_int64")?
+    let float = sql_symbol(library, c"sqlite3_bind_double")?
+    let text = sql_symbol(library, c"sqlite3_bind_text")?
+    let blob = sql_symbol(library, c"sqlite3_bind_blob")?
+    let view = data.view_of()
+    let at = 1u64
+    let index = 0i32
+    while at < view.len() {
+        index += 1
+        let tag = view[at]
+        at += 1
+        let code = if tag == 'i' || tag == 'd' {
+            let bits = std.bytes.load_u64_le(view, at)
+            at += 8
+            if tag == 'i' { HostSql.bind_wide(wide, statement, index, bits.to_i64()) } else { HostSql.bind_float(float, statement, index, std.f64.from_bits(bits)) }
+        } else if tag == 't' || tag == 'b' {
+            let size = std.bytes.load_u32_le(view, at).to_u64()
+            // One more byte keeps the address of an empty value from being
+            // NULL, which would mean the SQL value NULL. SQLite copies.
+            let bytes = view[at..at + 4 + size]
+            at += 4 + size
+            HostSql.bind_bytes(if tag == 't' { text } else { blob }, statement, index, bytes[4..], size.to_i32(), -1)
+        } else { 0 }
+        if code != 0 { return code }
+    }
+    0
+}

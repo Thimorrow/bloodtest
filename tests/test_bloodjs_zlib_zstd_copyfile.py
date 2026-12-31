@@ -56,7 +56,9 @@ class ZstdAndCopyFile(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
+        # The folder above the project belongs to the test as well.
+        self.dir = Path(tmp.name) / "project"
+        self.dir.mkdir()
 
     def run_js(self, code, tool=None, ext=".mjs", args=(), status=0, env_extra=None):
         entry = self.dir / f"case{ext}"
@@ -410,12 +412,12 @@ class ZstdAndCopyFile(unittest.TestCase):
                 assert.throws(() => copyFileSync(src, path.join(dir, "nope", "x")), e => e.code === "ENOENT");
                 assert.throws(() => copyFileSync(dir, path.join(dir, "d")), e => e.code === "EISDIR");
                 assert.throws(() => copyFileSync(src, dir), e => e.code === "EISDIR");
-                assert.throws(() => copyFileSync(src, "host_dest.txt"), e => e.code === "EACCES");
-                assert.throws(() => copyFileSync("host_src.txt", "host_dest.txt"), e => e.code === "EACCES");
+                assert.throws(() => copyFileSync(src, "../host_dest.txt"), e => e.code === "EACCES");
+                assert.throws(() => copyFileSync("host_src.txt", "../host_dest.txt"), e => e.code === "EACCES");
                 assert.throws(() => copyFileSync(src, path.join(dir, "m1"), 8), e => e.code === "ERR_OUT_OF_RANGE");
                 assert.throws(() => copyFileSync(src, path.join(dir, "m2"), -1), e => e.code === "ERR_OUT_OF_RANGE");
                 assert.throws(() => copyFileSync(src, path.join(dir, "m3"), "1"), e => e.code === "ERR_INVALID_ARG_TYPE");
-                assert.throws(() => copyFileSync(src, dir + "/."), e => e.code === "EINVAL");
+                assert.throws(() => copyFileSync(src, dir + "/."), e => e.code === "EISDIR");
             });
 
             test("fs.copyFile callback and fs.promises.copyFile", async () => {
@@ -437,14 +439,14 @@ class ZstdAndCopyFile(unittest.TestCase):
                 try { await copyFileAsync(dst1, dst2, constants.COPYFILE_EXCL); } catch (e) { err1 = e; }
                 assert.equal(err1 && err1.code, "EEXIST");
                 let err2;
-                try { await copyFileAsync("host_src.txt", "host_dest.txt"); } catch (e) { err2 = e; }
+                try { await copyFileAsync("host_src.txt", "../host_dest.txt"); } catch (e) { err2 = e; }
                 assert.equal(err2 && err2.code, "EACCES");
             });
         """
         run = self.run_js(code, args=("--test", "--json"))
         report = json.loads(run.stdout)
         self.assertEqual((report["passed"], report["failed"]), (4, 0), report)
-        self.assertFalse((self.dir / "host_dest.txt").exists())
+        self.assertFalse((self.dir.parent / "host_dest.txt").exists())
 
 
 if __name__ == "__main__":

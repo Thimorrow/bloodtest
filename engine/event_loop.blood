@@ -34,7 +34,12 @@ fn Machine.start_host_jobs(mut vm: Machine) {
 // A zero duration leaves only the step, queue and file time budgets.
 fn Machine.open_loop(mut vm: Machine, started: u64, duration: u64) {
     vm.bun.started = started
+    vm.bun.callback_framework = "Bun"
+    vm.bun.timeout_message = ""
     vm.bun.duration = duration
+    // A callback may wait as long as its framework lets it run.
+    vm.bun.events.limit = started + std.num.max(5000000000, duration * 1000000)
+    vm.bun.events.idle = started
     vm.bun.running = true
 }
 
@@ -48,8 +53,12 @@ fn Machine.close_loop(mut vm: Machine) {
     vm.bun.owner = Value {}
     vm.bun.uncaught = .None
     vm.bun.continued.clear()
-    vm.bun.writable_hooks.clear()
+    // A pending job may still answer a hook.
+    if vm.bun.events.timers.is_empty() { vm.bun.writable_hooks.clear() }
     vm.bun.rejections.clear()
+    vm.bun.assertion_jobs.clear()
+    vm.bun.awaited_matcher = false
+    vm.bun.deferred = false
     if !vm.bun.events.timers.is_empty() { vm.escaped = true }
 }
 
@@ -61,18 +70,49 @@ fn awaits_work(vm: Machine, p: Program, callback: Value, returned: Value) -> boo
 // promises on purpose, so only a synchronous callback that leaves one
 // behind counts as a forgotten await or return.
 fn Machine.finish_callback(mut vm: Machine, p: Program, callback: Value, move returned: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // An async test body hands over its result as it is, so a thenable is adopted here.
+    if returned.kind != Kind.BunPromise && vm.may_be_thenable(returned) { returned = vm.resolve_input(p, returned, line)? }
     let waits = awaits_work(vm, p, callback, returned)
     let result = if returned.kind == Kind.BunPromise { vm.bun_wait(p, returned, line)? } else { returned }
     vm.bun_drain(p, line)?
     vm.bun_check_rejections(line)?
-    if !waits && vm.stranded() { fail Issue { line, message: "Unsettled promise at callback exit" } }
+    // Bun waits for promise matchers even in a synchronous body. A
+    // completed matcher, like an awaited Promise.race, can leave the losing
+    // operation pending. Unhandled rejections and each matcher itself are
+    // checked independently, including a matcher that never settles.
+    if !waits && !vm.bun.awaited_matcher && vm.stranded() {
+        fail Issue { line, message: "Unsettled promise at callback exit" }
+    }
     result
 }
 
 // A later timer or a closure stored outside this callback may still settle
 // a promise. Otherwise its resolver is unreachable.
 fn Machine.stranded(vm: Machine) -> bool {
-    !vm.vitest && vm.bun.outstanding != 0 && !vm.escaped && vm.bun.events.timers.is_empty()
+    !vm.vitest && !vm.bun.deferred && vm.bun.outstanding != 0 && !vm.escaped && vm.bun.events.timers.is_empty() && vm.sockets.list.is_empty()
+}
+
+// An executor such as (r) => { resolve = r } hands its promise to other code.
+// Leaving that promise open is a choice, not a forgotten await.
+// shortcut: only direct statements of the executor count. Look deeper once
+// a library stores its resolver in a nested block.
+fn Machine.keeps_resolver(vm: Machine, p: Program, value: Value) -> bool {
+    if value.text is "bound" | "bound_getter" { return false }
+    vm.with_program(p, vm.source_prog(value)) { code => stores_parameter(code.nodes, value.index) }
+}
+
+priv fn stores_parameter(nodes: Vec<Node>, id: u64) -> bool {
+    let executor = nodes[id]
+    if executor.children.is_empty() { return false }
+    let last = executor.children.len() - 1
+    let names: Vec<str> = []
+    for i in 0..last { for name in binding_names(nodes, executor.children[i]) { names.push(name.clone()) } }
+    for at in nodes[executor.children[last]].children {
+        let n = nodes[at]
+        if (n.op is "return" | "stmt") && n.children.len() == 1 { n = nodes[n.children[0]] }
+        if n.op == "assign" && n.children.len() == 2 && nodes[n.children[1]].op == "id" && names.contains(nodes[n.children[1]].text) { return true }
+    }
+    false
 }
 
 // Surrounding JavaScript must not catch an exception from a separate job,
@@ -95,7 +135,7 @@ fn Machine.finish_host_jobs(mut vm: Machine, p: Program) needs { std.sys.Fs, std
     vm.bun_drain(p, 0)?
     vm.bun_check_rejections(0)?
     // Nothing is left that could resume an async function.
-    if !vm.testing && vm.bun.suspended != 0 { fail Issue { line: 0, message: "Unsettled promise at script exit" } }
+    if !vm.testing && !vm.children.forked && vm.bun.suspended != 0 { fail Issue { line: 0, message: "Unsettled promise at script exit" } }
 }
 
 // The continuation itself is a microtask. Do not drain a second generation
@@ -124,10 +164,10 @@ fn Machine.flush_microtasks(mut vm: Machine, p: Program, line: u64) needs { std.
 }
 
 // Host completions and an unanswered done() hold a test callback open.
-// Its own unawaited timers do not. Scripts and files run to completion.
-priv fn Machine.holds_callback(vm: Machine, job: Value) -> bool {
-    !vm.testing || vm.bun.finishing || (vm.bun.token != 0 && !vm.bun.settled) || (vm.mocha.waiting && !vm.mocha.called) ||
-        (job.text is "node.callback" | "promise.timeout") || job.text.starts_with("promise.offline.")
+// Its own unawaited timers and AbortSignal.timeout do not. Scripts and files run to completion.
+fn Machine.holds_callback(vm: Machine, job: Value) -> bool {
+    !vm.bun.assertion_jobs.is_empty() || vm.node_frame.holds_test() || !vm.testing || vm.bun.finishing || (vm.bun.token != 0 && !vm.bun.settled) || (vm.mocha.waiting && !vm.mocha.called) ||
+        job.text == "node.callback" || job.text.starts_with("promise.offline.")
 }
 
 // Mocha callbacks can change their own deadline while they are running.
@@ -138,29 +178,53 @@ priv fn Machine.callback_timeout(vm: Machine) -> f64 {
     rec.properties[i].value.number
 }
 
-priv fn Machine.callback_expired(mut vm: Machine, timeout: f64, line: u64) -> Issue {
+// Without children nothing but a timer can keep a callback waiting, and the
+// file limit ends that. A process needs the framework's default limit.
+priv fn Machine.child_deadline(vm: Machine) -> (f64, u64) {
+    let timeout = vm.callback_timeout()
+    if timeout == 0.0 && vm.testing && !vm.collecting { timeout = vm.children.patience.to_f64() }
+    (timeout, if timeout > 0.0 && timeout < 2147483647.0 { vm.bun.started + (timeout * 1000000.0).to_u64() } else { std.u64.MAX })
+}
+
+priv fn Machine.callback_expired(mut vm: Machine, timeout: f64, line: u64) -> Issue needs { std.sys.Fs } {
+    vm.kill_children(vm.bun.started)
     let ms = number_text(timeout)
     if vm.mocha.enabled {
         vm.mocha_expire()
         return Issue { line, message: "Timeout of ${ms}ms exceeded", thrown: true }
     }
-    Issue { line, message: "${if vm.vitest { "Vitest" } else { "Bun" }} callback timed out after ${ms}ms" }
+    if vm.bun.callback_framework == "AVA" {
+        return Issue { line, message: vm.bun.timeout_message.clone(), thrown: true }
+    }
+    Issue { line, message: "${vm.bun.callback_framework} callback timed out after ${ms}ms" }
 }
 
+// Callbacks that work for a while move the limit of the queue, since steps
+// and running time have limits of their own. An endless chain of tiny jobs
+// spends hardly any steps, so it still counts like waiting.
+priv fn Machine.wait_limit(mut vm: Machine, now: u64) -> u64 {
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+    else if vm.bun.events.idle != 0 && now >= vm.bun.events.idle + 1000000 { vm.bun.events.limit += now - vm.bun.events.idle }
+    vm.bun.events.idle = now
+    vm.bun.events.limit + vm.extra_wait()
+}
+
+fn Machine.extra_wait(vm: Machine) -> u64 { if vm.test_steps >= LARGE_TEST_STEPS || vm.children.used { 55000000000 } else { 0 } }
+
 priv fn Machine.loop_expired(vm: Machine, line: u64) -> Issue {
-    let limit = if vm.large { "sixty-second" } else { "five-second" }
+    let limit = if vm.extra_wait() > 0 { "sixty-second" } else { "five-second" }
     if vm.mocha.enabled { return Issue { line, message: "Mocha timer queue exceeded the $limit limit" } }
     Issue { line, message: "Timer queue exceeded the $limit file limit" }
 }
 
 // The only agent that can run during a synchronous wait is the current
 // one, so a matching finite wait can only time out. Do not run JS here.
-fn Machine.atomic_block(mut vm: Machine, timeout: f64, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
+fn Machine.atomic_block(mut vm: Machine, timeout: f64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if !timeout.is_finite() { fail Issue { line, message: "An indefinite atomic wait requires another agent" } }
     vm.start_host_jobs()
     let now = std.perf.now_ns()
     if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
-    let limit = vm.bun.events.limit + (if vm.large { 55000000000u64 } else { 0u64 })
+    let limit = vm.bun.events.limit + vm.extra_wait()
     if timeout > 60000.0 { fail vm.loop_expired(line) }
     let wake = now + (timeout * 1000000.0).ceil().to_u64()
     if wake > limit { fail vm.loop_expired(line) }
@@ -177,7 +241,69 @@ fn Machine.atomic_block(mut vm: Machine, timeout: f64, line: u64) -> Value needs
         std.time.sleep(std.time.nanos(wake - current))
         current = std.perf.now_ns()
     }
+    // This sleep is waiting, not work of the callback.
+    if vm.bun.events.idle != 0 { vm.bun.events.idle += current - now }
     string("timed-out")
+}
+
+// A synchronous child blocks the callback, so its limits apply right here.
+fn Machine.check_child_wait(mut vm: Machine, started: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let now = std.perf.now_ns()
+    let (budget, deadline) = vm.child_deadline()
+    if now >= deadline { fail vm.callback_expired(budget, line) }
+    if now >= started + CHILD_WAIT { fail Issue { line, message: "Child process exceeded the sixty-second limit" } }
+    if vm.node_vm.deadline != 0 && now >= vm.node_vm.deadline {
+        vm.node_vm.expired = true
+        fail Issue { line, message: "Script execution timed out" }
+    }
+}
+
+// Scripts run until their children are done. In a test only an awaited
+// result or a missing done() waits for them.
+priv fn Machine.children_hold(vm: Machine, waiting: bool) -> bool {
+    if vm.children.list.is_empty() { return false }
+    if waiting { return vm.children_live(false) }
+    if vm.testing && vm.bun.finishing { return false }
+    vm.holds_callback(Value {}) && vm.children_live(!vm.testing)
+}
+
+priv fn Machine.await_loop(mut vm: Machine, until: u64, waiting: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let now = std.perf.now_ns()
+    let (timeout, deadline) = vm.child_deadline()
+    if now >= deadline { fail vm.callback_expired(timeout, line) }
+    if !waiting && vm.node_frame.deadline != 0 && vm.node_frame.holds_test() && now >= vm.node_frame.deadline { vm.expire_node_plan(line)? }
+    // An idle worker thread lives as long as its parent wants.
+    if now > vm.wait_limit(now) && vm.children.worker.is_empty() { fail vm.loop_expired(line) }
+    let end = std.num.min(until, deadline)
+    if !waiting && vm.node_frame.deadline != 0 && vm.node_frame.holds_test() { end = std.num.min(end, vm.node_frame.deadline) }
+    vm.await_children(end)?
+    vm.bun.events.idle = std.perf.now_ns()
+    if !vm.children.worker.is_empty() { vm.bun.events.limit = std.perf.now_ns() + 5000000000 }
+}
+
+fn Machine.message_bytes(vm: Machine) -> u64 { if vm.large { LARGE_TEST_BYTES } else { 16777216 } }
+
+// A worker serves many messages. As between the tests of a file, only what
+// survived a collection counts against its reserve.
+priv fn Machine.renew_message_bytes(mut vm: Machine, mut span: GcSpan) {
+    let grant = std.num.min(vm.children.reserve, vm.message_bytes().saturating_sub(vm.bytes))
+    vm.children.reserve -= grant
+    vm.bytes += grant
+    vm.gc.granted += grant
+    span.entry += grant
+    span.total += grant
+    span.threshold = vm.gc_threshold()
+}
+
+// macOS stretches a single sleep by up to half its length. Sleeping through
+// most of the rest each time ends at the deadline and never before it.
+priv fn sleep_until(at: u64) needs { std.sys.Clock } {
+    while true {
+        let now = std.perf.now_ns()
+        if now >= at { break }
+        let rest = at - now
+        if rest > 50000 { std.time.sleep(std.time.nanos(rest / 3 * 2)) }
+    }
 }
 
 // Drain ticks and microtasks before each macrotask, and sleep only until
@@ -186,21 +312,53 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
     let waiting = token != 0
     let span = vm.gc_span()
     // A nested await may have dispatched this continuation already.
-    while !(waiting && vm.bun.continued.remove(token)) && !vm.bun.events.timers.is_empty() {
+    while !(waiting && vm.bun.continued.remove(token)) {
+        // An automatic fake clock advances on event-loop turns. It can
+        // wake a pending await by itself, but must never keep a file alive
+        // once the awaited work and real jobs have finished.
+        if (!vm.children.list.is_empty() || !vm.sockets.list.is_empty() || vm.shared.stirred) && (vm.bun.events.timers.is_empty() || vm.bun.events.timers[vm.bun.events.next_job(vm.bun.resumed)].at >= MACROTASK) {
+            vm.poll_children(0, 0)?
+        }
+        let real = !vm.bun.events.timers.is_empty()
+        let auto_clock = vm.clock.active && vm.clock.should_advance && !vm.clock.events.dispatching &&
+            (waiting || vm.bun.suspended != 0 || (vm.bun.token != 0 && !vm.bun.settled))
+        if !real && (!auto_clock || vm.clock.events.timers.is_empty()) {
+            if !vm.children_hold(waiting) && !vm.sockets_hold(waiting) { break }
+            vm.bun_check_rejections(line)?
+            vm.await_loop(std.u64.MAX, waiting, line)?
+            continue
+        }
+        // The event loop is not on the way out of a recursion. What the
+        // last job left behind is garbage only for it, so it never waits.
+        vm.gc.settled = std.u64.MAX
+        let cycles = vm.gc.cycles
         vm.gc_poll(mut span, std.u64.MAX)
-        vm.spend_steps(vm.bun.events.timers.len(), line)?
+        if vm.gc.cycles != cycles && !waiting && vm.children.reserve != 0 { vm.renew_message_bytes(mut span) }
+        vm.spend_steps(vm.bun.events.timers.len() + 1, line)?
         let pending = vm.poll_agent_jobs(line)?
-        let index = vm.bun.events.next_job(vm.bun.resumed)
-        let at = vm.bun.events.timers[index].at
-        if at >= MACROTASK {
+        let index = if real { vm.bun.events.next_job(vm.bun.resumed) } else { 0u64 }
+        let due = if real { vm.bun.events.timers[index].at } else { std.u64.MAX }
+        let tick = auto_clock && vm.clock.next_advance <= due
+        let at = if tick { vm.clock.next_advance } else { due }
+        if at >= MACROTASK && !tick {
+            vm.gc.kept.clear()
             // An observer attached by a later timer is too late. All reactions
             // in this microtask turn have had a chance to handle a rejection.
             vm.bun_check_rejections(line)?
+            if !waiting && (vm.bun.finishing || (!vm.testing && !vm.children_hold(false) && vm.sockets.list.is_empty())) && vm.bun.events.timers[index].unref &&
+                (for timer in vm.bun.events.timers { if !timer.unref && !(timer.callback.text is "promise.timeout" | "promise.atomicWait") { break false } } else { true }) {
+                vm.bun.events.timers.clear()
+                break
+            }
             if !waiting && !vm.holds_callback(vm.bun.events.timers[index].callback) { break }
+        }
+        if at > std.perf.now_ns() && vm.children_hold(waiting) {
+            vm.await_loop(at, waiting, line)?
+            continue
         }
         // Pending atomic waits do not keep an otherwise idle process
         // alive. Notification turns a waiter into a runnable settlement.
-        if !pending && vm.bun.events.timers[index].callback.text == "promise.atomicWait" {
+        if !tick && !pending && vm.bun.events.timers[index].callback.text == "promise.atomicWait" {
             if at == std.u64.MAX { break }
             if !waiting && vm.bun.suspended == 0 &&
                 (for timer in vm.bun.events.timers { if timer.callback.text != "promise.atomicWait" { break false } } else { true }) {
@@ -209,7 +367,7 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
         }
         // AbortSignal.timeout is unreferenced. It cannot keep an otherwise
         // idle VM alive, but it can settle a pending wait.
-        if !waiting && vm.bun.outstanding == 0 && vm.bun.events.timers[index].callback.text == "promise.timeout" &&
+        if !tick && !waiting && vm.bun.outstanding == 0 && vm.bun.events.timers[index].callback.text == "promise.timeout" &&
             (for timer in vm.bun.events.timers { if timer.callback.text != "promise.timeout" { break false } } else { true }) {
             vm.bun.events.timers.clear()
             return
@@ -217,26 +375,50 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
         let timeout = vm.callback_timeout()
         let deadline = if timeout > 0.0 && timeout < 2147483647.0 { vm.bun.started + (timeout * 1000000.0).to_u64() } else { std.u64.MAX }
         let wake = if at > deadline { deadline } else { at }
+        if !waiting && vm.node_frame.deadline != 0 && vm.node_frame.holds_test() && wake >= vm.node_frame.deadline &&
+            // A socket can still satisfy the plan before its deadline.
+            (vm.sockets.list.is_empty() || std.perf.now_ns() >= vm.node_frame.deadline) {
+            vm.expire_node_plan(line)?
+        }
         let now = std.perf.now_ns()
         // All producers store the same five-second file deadline. Extend it
         // only at consumption so nested drains never renew the budget.
-        let limit = vm.bun.events.limit + (if vm.large { 55000000000u64 } else { 0u64 })
+        let limit = vm.wait_limit(now)
         if vm.agents is .Some(host) && wake > now && (pending || host.worker) {
             if now > limit { fail vm.loop_expired(line) }
             let _ = host.signal.wait_timeout(std.num.min(wake - now, 1000000u64))
+            vm.bun.events.idle = std.perf.now_ns()
             continue
         }
-        if wake > limit || now > limit { fail vm.loop_expired(line) }
-        if wake > now { std.time.sleep(std.time.nanos(wake - now)) }
+        // A socket event can come before the next deadline.
+        if wake > now && !vm.sockets.list.is_empty() {
+            vm.await_loop(at, waiting, line)?
+            continue
+        }
+        // A longer callback timeout is its own limit and has the better message.
+        if limit < deadline && (wake > limit || now > limit) { fail vm.loop_expired(line) }
+        if wake > now {
+            sleep_until(wake)
+            vm.bun.events.idle = std.perf.now_ns()
+        }
         if std.perf.now_ns() >= deadline { fail vm.callback_expired(timeout, line) }
         // A notification can win just before expiry, after the queue poll.
-        if pending && vm.bun.events.timers[index].callback.text == "promise.atomicWait" {
+        if !tick && pending && vm.bun.events.timers[index].callback.text == "promise.atomicWait" {
             let ticket = vm.bun.events.timers[index].callback.index
             if ticket != 0 && vm.agent_notified(ticket - 1) { continue }
         }
-        vm.bun_dispatch(p, index, line)?
+        if tick {
+            vm.bun_check_rejections(line)?
+            let delta = vm.clock.advance_delta
+            vm.clock.next_advance = at + delta * 1000000
+            let _ = vm.virtual_control(p, "vi.advanceTimersByTime", [number(delta.to_f64())], line)?
+        } else {
+            vm.bun_dispatch(p, index, line)?
+        }
     }
-    if !waiting && !vm.bun.writable_hooks.is_empty() {
+    // done() states that the callback is complete, as in the reference runners.
+    let done = (vm.bun.token != 0 && vm.bun.settled) || (vm.mocha.waiting && vm.mocha.called)
+    if !waiting && !done && vm.bun.events.timers.is_empty() && !vm.bun.writable_hooks.is_empty() {
         fail Issue { line, message: "Writable hook did not call its callback and no jobs remain" }
     }
 }
@@ -254,4 +436,23 @@ test "a running phase finishes before ticks and microtasks switch" {
         order.push(job.id)
     }
     assert order == [2, 4, 3, 6, 5, 1]
+}
+
+test "long work between two waits does not count towards the queue limit" {
+    let vm = Machine {}
+    let limit = vm.wait_limit(1000)
+    assert vm.wait_limit(2000) == limit
+    // The queue slept until here, and a callback then ran for six seconds.
+    vm.bun.events.idle = 3000000000
+    assert vm.wait_limit(9000000000) == limit + 6000000000
+}
+
+test "an atomic wait counts towards the queue limit" {
+    provide { std.sys.Host } {
+        let vm = Machine {}
+        vm.start_host_jobs()
+        let limit = vm.bun.events.limit
+        let _ = vm.atomic_block(20.0, 1)?
+        assert vm.wait_limit(std.perf.now_ns()) == limit
+    }
 }

@@ -375,8 +375,10 @@ class BloodMocks(unittest.TestCase):
     def fails_with(self, body, message, setup=""):
         # The sentinel shows that the failure stays inside its own test, and
         # try/catch shows that a program cannot swallow it.
+        # Only recursion errors may reach the catch block, as in Node.
+        rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in message else ""
         data = self.run_source(HEAD + setup + f"""
-            test("rejected", () => {{ try {{ {body}; }} catch (e) {{}} }});
+            test("rejected", () => {{ try {{ {body}; }} catch (e) {{ {rethrow} }} }});
             test("sentinel", () => {{ expect(1).toBe(1); }});
         """)
         self.assertEqual((data["passed"], data["failed"]), (1, 1), (body, data))
@@ -476,14 +478,13 @@ class BloodMocks(unittest.TestCase):
             "vi.fn().mockResolvedValue(1, 2)": "too many arguments",
             "vi.fn().mockRejectedValueOnce(1, 2)": "too many arguments",
             "vi.fn().mockReturnThis()": "'mockReturnThis'",
-            "vi.fn().withImplementation(() => 1, () => 2)": "'withImplementation'",
             "vi.fn().mock.contexts": "'contexts'",
             "vi.fn().mock.instances": "'instances'",
             "vi.fn().mock.settledResults": "'settledResults'",
             "vi.fn().mock.typo": "'typo'",
             "vi.fn().mock()": "not callable",
             "vi.fn().mock = {}": "Unsupported write",
-            "vi.fn().extra = 1": "Unsupported write",
+            "vi.fn().mockClear = 1": "Unsupported write",
             "vi.fn = 1": "Unsupported write",
             "vi.spyOn({a: 1}, 'a')": "spyOn",
             "vi.useFakeTimers(123)": "vi.useFakeTimers",
@@ -499,7 +500,7 @@ class BloodMocks(unittest.TestCase):
     def test_engine_errors_are_not_recorded_as_throws(self):
         self.fails_with("vi.fn(() => [2, 1].sort(() => ({})))()", "Unsupported conversion")
         self.fails_with("expect(vi.fn(() => [2, 1].sort(() => ({})))).not.toThrow()", "Unsupported conversion")
-        self.fails_with("const f = vi.fn(); f.mockImplementation(f); f()", "recursion limit")
+        self.fails_with("const f = vi.fn(); f.mockImplementation(f); f()", "Maximum call stack size exceeded")
         self.fails_with("const f = vi.fn(); while (true) { f(1); }", "limit exceeded")
         self.fails_with("const f = vi.fn(); const s = 'x'.repeat(1000000); while (true) { f(s); }",
                         "allocation limit")
@@ -540,7 +541,10 @@ class BloodMocks(unittest.TestCase):
             with self.subTest(head=head):
                 data = self.run_source(head + body.replace("{api}", api).replace("}});", "});"))
                 self.assertEqual((data["passed"], data["failed"]), (1, 0), data)
-        for source in ("bun:test", "@jest/globals", "@rstest/core"):
+        # Bun exposes vi on bun:test. Its mock ownership still belongs to Bun.
+        data = self.run_source('import {vi, test, expect} from "bun:test";' + body.replace("{api}", "vi").replace("}});", "});"))
+        self.assertEqual((data["passed"], data["failed"]), (1, 0), data)
+        for source in ("@jest/globals", "@rstest/core"):
             with self.subTest(source=source):
                 data = self.run_source(f'import {{vi}} from "{source}"; test("x", () => {{}});')
                 self.assertEqual((data["passed"], data["failed"]), (0, 1), data)

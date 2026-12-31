@@ -166,14 +166,19 @@ class BloodJS(unittest.TestCase):
 
     def test_reject_invalid_modules_before_running_tests(self):
         self.write("lib.ts", "export const present = 1;")
+        # The first log shows that the module ran at all, the second that its test did.
         passing = """
             import {test} from "bun:test";
+            console.log("module");
             test("would pass", () => { console.log("executed"); });
         """
         for source in (
             passing + "class Unsupported { #field = 1; #field; }",
-            'import {value} from "./missing";' + passing,
-            'import {absent} from "./lib";' + passing,
+            # Bun removes unused TypeScript bindings. A live import or
+            # explicit side-effect import must still fail before test code.
+            'import "./missing";' + passing,
+            'import {value} from "./missing";' + passing.replace('console.log("exec', 'void value; console.log("exec'),
+            'import {absent} from "./lib";' + passing.replace('console.log("exec', 'void absent; console.log("exec'),
         ):
             with self.subTest(source=source):
                 self.write(CASE, source)

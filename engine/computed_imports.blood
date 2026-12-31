@@ -45,7 +45,7 @@ priv fn Machine.index_alias(mut vm: Machine, parent: str, spec: str, target: str
 
 // Use URL resolution for dot segments and escapes. The only authority
 // accepted here is the local file URL authority. No realpath or stat calls.
-priv fn import_path(parent: str, spec: str) -> Option<str> {
+fn import_path(parent: str, spec: str) -> Option<str> {
     if spec.contains("\0") || spec.contains("\\") || spec.contains("\n") || spec.contains("\r") ||
         spec.contains("\t") || spec.starts_with("//") { return .None }
     let url = if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") {
@@ -73,13 +73,42 @@ fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value
     }
     if spec.len() > 16384 { fail Issue { line, message: "Computed import specifier too long" } }
     let unsupported = Issue { line, message: "Computed import requires a linked local module in Vitest" }
-    if vm.testing && (!vm.vitest || vm.bun.explicit || vm.mocha.enabled) { fail unsupported }
-    let importer = vm.read(scope, "*importer*", line)?.number.to_u64()
-    if importer >= p.modules.len() { fail Issue { line, message: "Missing import context" } }
-    let parent = p.modules[importer].path
+    let bun = vm.testing && (p.bun_globals || vm.bun.explicit)
+    if vm.testing && ((!vm.vitest && !p.jest_globals && !bun) || vm.mocha.enabled) { fail unsupported }
+    if bun && phase.is_empty() && vm.bun_late_import(p, spec, line)? is .Some(mocked) { return mocked }
+    if vm.bun_host && spec == "bun:sqlite" && phase.is_empty() { return vm.bun_promise(vm.sqlite_module(p, line)?, false, line)? }
+    // A CommonJS wrapper stores its path, a module its index.
+    let importer = vm.read(scope, "*importer*", line)?
+    let parent = if importer.kind == Kind.String { importer.text.clone() } else {
+        let index = importer.number.to_u64()
+        if index >= p.modules.len() { fail Issue { line, message: "Missing import context" } }
+        p.modules[index].path.clone()
+    }
     let base = if parent == "<eval>" { posix_absolute("eval.js", line)? } else { parent.clone() }
     vm.charge(4 * (spec.len() + base.len()) + 64, line)?
-    let .Some(path) = import_path(base, spec) else {
+    let found = import_path(base, spec)
+    if found.is_none() && (bun || !vm.testing) && package_part(spec) && !spec.contains(":") && !host_module(spec) {
+        let loader = Loader { bun }
+        found = try { .Some(loader.find_module(base, spec)?) } catch {
+            Issue { message, .. } => {
+                let err = if bun || message.ends_with(": unsupported import '$spec'") { vm.dyn_import_error("Cannot find package '$spec' imported from $base", "ERR_MODULE_NOT_FOUND", line)? }
+                    else { vm.dyn_import_error(message, "", line)? }
+                return vm.schedule_import_reject(p, err, line)?
+            },
+        }
+    }
+    // In Bun and Vitest every query has its own instance of the file.
+    // import.meta.url stays without it. Vite handles some queries itself.
+    let at = spec.find("?") ?? 0
+    if found.is_none() && (bun || (vm.vitest && !spec.ends_with("?raw") && !spec.ends_with("?url"))) && at != 0 && !spec.contains("#") && import_path(base, spec[0..at]) is .Some(plain) {
+        let loader = Loader { bun }
+        let file = try { loader.find_module(base, spec[0..at].clone())? } catch { Issue { .. } => plain.clone() }
+        let real = std.sys.Fs.resolve(file) ?? file
+        return vm.dyn_import_resolved(p, "$real${spec[at..spec.len()]}", false, line, 0, posix_absolute(".", line)?, spec.len() - at)?
+    }
+    let .Some(path) = found else {
+        if vm.testing && !bun { fail unsupported }
+        if vm.host_import(p, spec, line)? is .Some(id) { return vm.schedule_import_resolve(p, id, line)? }
         if vm.testing { fail unsupported }
         let err = vm.dyn_import_error("Cannot find module '$spec'", "ERR_MODULE_NOT_FOUND", line)?
         return vm.schedule_import_reject(p, err, line)?
@@ -91,6 +120,10 @@ fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value
         let job = Value { kind: Kind.Builtin, text: "promise.import", index: promise.index, scope: if phase == "source" { 1 } else { 2 } }
         let _ = vm.bun_timer("vitest.import", [job, string(path)], line)?
         return promise
+    }
+    if bun && vm.in_temp(path, line)? {
+        let real = std.sys.Fs.resolve(path) ?? path
+        if vm.in_temp(real, line)? { return vm.dyn_import_resolved(p, real, true, line)? }
     }
     if vm.module_jobs.contains(path) || vm.dyn_errors.contains(path) {
         if vm.computed_targets.lookup(path) is .Some((_, id)) { return vm.module_result(p, path, id, line)? }
@@ -110,6 +143,23 @@ fn Machine.computed_import(mut vm: Machine, p: Program, scope: u64, input: Value
     promise
 }
 
+// Every import() of a built-in module gets the same namespace.
+priv fn Machine.host_import(mut vm: Machine, p: Program, spec: str, line: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let key = node_canonical(spec)
+    if vm.dyn_modules.lookup(key) is .Some((_, id)) { return .Some(id) }
+    let .Some(api) = vm.require_host(spec, line)? else { return .None }
+    let exports = Record {}
+    let names: Vec<str> = ["default"]
+    let keys = vm.object_api("Object.keys", [api.clone()], line)?
+    for name in vm.heap[keys.index].items { if name.text != "default" { names.push(name.text.clone()) } }
+    names.sort()
+    for name in names { exports.append_field(name, if name == "default" { api.clone() } else { vm.read_member(p, api, name, line)? }) }
+    let ns = vm.record(Kind.Namespace, move exports, line)?
+    vm.escaped = true
+    vm.dyn_modules.insert(key, (0, ns.index))
+    .Some(ns.index)
+}
+
 priv fn Machine.import_options(mut vm: Machine, p: Program, options: Value, spec: str, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if options.kind == Kind.Undefined { return "" }
     if !options.object_like() { fail vm.node_error(line, "", "Import options must be an object")? }
@@ -122,6 +172,8 @@ priv fn Machine.import_options(mut vm: Machine, p: Program, options: Value, spec
         let value = vm.read_member(p, attrs, key.text, line)?
         import_type = if value.kind == Kind.String { attribute_type(key.text, value.text, import_type) } else { "unsupported" }
     }
+    // Vite's import() never passes the attributes on.
+    if import_type == "unsupported" && vm.vitest { return "" }
     if import_type == "unsupported" || (import_type == "json" && !spec.ends_with(".json")) {
         fail vm.node_error(line, "", "Invalid import attributes")?
     }
@@ -129,7 +181,8 @@ priv fn Machine.import_options(mut vm: Machine, p: Program, options: Value, spec
 }
 
 fn Machine.import_job(mut vm: Machine, p: Program, job: Value, path: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let result = vm.dyn_import_disk(p, path.text, line, job.scope)?
+    let result = if job.scope == 3 { vm.start_awaiting(p, job.number.to_u64(), path.index, line)? }
+        else { vm.dyn_import_disk(p, path.text, line, job.scope)? }
     // The disk operation returns an internal capability. Forward its
     // completion without observing a replacement Promise.prototype.then.
     let forward = Value { kind: Kind.Builtin, text: "promise.forward", scope: result.index, index: job.index }
@@ -138,15 +191,16 @@ fn Machine.import_job(mut vm: Machine, p: Program, job: Value, path: Value, line
 
 priv fn Machine.known_import(mut vm: Machine, p: Program, index: u64, id: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.testing {
-        if vm.vitest_reset_gen > 0 && !(p.modules[index].mocked && vm.vitest_scopes[index] == 0) {
+        if vm.vitest_reset_gen > 0 && !vm.keeps_mock(p, index) {
             return vm.reset_dynamic_load(p, index, line)?
         }
+        if vm.vitest_scopes[index] != 0 && p.nodes[p.modules[index].body].text == "*lazy*" { return vm.dynamic_load(p, index, id, line)? }
         if vm.vitest_scopes[index] != 0 { fail Issue { line, message: "Computed import target has not completed evaluation" } }
     }
     vm.schedule_import_resolve(p, id, line)?
 }
 
-priv fn Machine.module_result(mut vm: Machine, p: Program, path: str, id: u64, line: u64) -> Value fails { Issue } {
+fn Machine.module_result(mut vm: Machine, p: Program, path: str, id: u64, line: u64) -> Value fails { Issue } {
     if vm.dyn_errors.get_cloned(path) is .Some(reason) { return vm.schedule_import_reject(p, reason, line)? }
     if vm.module_jobs.get_cloned(path) is .Some(input) {
         let result = vm.bun_pending(line)?
@@ -190,65 +244,45 @@ priv fn dyn_module_extension(path: str) -> bool {
         path.ends_with(".cjs") || path.ends_with(".json")
 }
 
+// The slot of the running program holds an empty cache, so entering and
+// leaving a program only trades places.
 fn Machine.save_prog_cache(mut vm: Machine, prog: u64) {
-    let cache = ProgCache {
-        addresses: std.mem.take(mut vm.addresses),
-        commonjs: std.mem.replace(mut vm.commonjs, Map.new()),
-        template_sites: std.mem.replace(mut vm.template_sites, Map.new()),
-        script: vm.node_vm.active,
-    }
-    if prog == 0 {
-        if vm.dyn_root_caches.is_empty() { vm.dyn_root_caches.push(cache) }
-        else { vm.dyn_root_caches[0] = cache }
-    } else {
-        vm.dyn_caches[prog - 1] = cache
-    }
+    if prog == 0 && vm.dyn_root_caches.is_empty() { vm.dyn_root_caches.push(ProgCache {}) }
+    vm.swap_prog_cache(prog)
+    if prog == 0 { vm.dyn_root_caches[0].script = vm.node_vm.active } else { vm.dyn_caches[prog - 1].script = vm.node_vm.active }
 }
 
 fn Machine.load_prog_cache(mut vm: Machine, prog: u64) {
-    let empty = ProgCache {}
-    let cache = if prog == 0 {
-        std.mem.replace(mut vm.dyn_root_caches[0], empty)
-    } else {
-        std.mem.replace(mut vm.dyn_caches[prog - 1], empty)
-    }
-    vm.node_vm.active = cache.script
-    vm.addresses = move cache.addresses
-    vm.commonjs = move cache.commonjs
-    vm.template_sites = move cache.template_sites
+    vm.swap_prog_cache(prog)
+    vm.node_vm.active = if prog == 0 { vm.dyn_root_caches[0].script } else { vm.dyn_caches[prog - 1].script }
     vm.dyn_active = prog
+}
+
+@inline(always)
+priv fn Machine.swap_prog_cache(mut vm: Machine, prog: u64) {
+    if prog == 0 {
+        std.mem.swap(mut vm.addresses, mut vm.dyn_root_caches[0].addresses)
+        std.mem.swap(mut vm.commonjs, mut vm.dyn_root_caches[0].commonjs)
+        std.mem.swap(mut vm.template_sites, mut vm.dyn_root_caches[0].template_sites)
+    } else {
+        std.mem.swap(mut vm.addresses, mut vm.dyn_caches[prog - 1].addresses)
+        std.mem.swap(mut vm.commonjs, mut vm.dyn_caches[prog - 1].commonjs)
+        std.mem.swap(mut vm.template_sites, mut vm.dyn_caches[prog - 1].template_sites)
+    }
 }
 
 // Returns the program's number. Only the root program can be running while
 // there are no others, so the first call also records that one.
 fn Machine.add_program(mut vm: Machine, p: Program, move added: Program, script: bool = false) -> u64 {
-    if vm.dyn_root.is_empty() {
-        vm.save_root_tree(p)
-        vm.dyn_root_caches.push(ProgCache {})
-        vm.node_vm.spares.push([])
-    }
+    if vm.dyn_active == 0 { vm.save_root_tree(p) }
+    if vm.dyn_root_caches.is_empty() { vm.dyn_root_caches.push(ProgCache {}) }
     let prog = vm.dyn_programs.len() + 1
     vm.index_stack_files(added, prog)
     vm.dyn_caches.push(ProgCache { addresses: Vec.filled<Address>(added.nodes.len(), Address {}), script })
     let sources = std.mem.replace(mut added.sources, FunctionSources {})
     vm.dyn_programs.push(added)
     vm.dynamic.programs.push(DynamicProgram { used: true, sources })
-    vm.node_vm.spares.push([])
     prog
-}
-
-// A program is borrowed for a whole call while the VM changes, so each level
-// of re-entry needs its own copy. Keep them for the next call.
-fn Machine.enter_prog(mut vm: Machine, prog: u64) -> Program {
-    vm.save_prog_cache(vm.dyn_active)
-    vm.load_prog_cache(prog)
-    vm.node_vm.spares[prog].pop() ?? if prog == 0 { vm.dyn_root[0].clone() } else { vm.dyn_programs[prog - 1].clone() }
-}
-
-fn Machine.exit_prog(mut vm: Machine, prog: u64, previous: u64, move copy: Program) {
-    vm.node_vm.spares[prog].push(copy)
-    vm.save_prog_cache(prog)
-    vm.load_prog_cache(previous)
 }
 
 // The program that holds a function's code, seen through any wrappers.
@@ -265,13 +299,6 @@ fn Machine.source_prog(vm: Machine, fn_value: Value) -> u64 {
     vm.dyn_active
 }
 
-fn Machine.source_node(vm: Machine, p: Program, fn_value: Value) -> view Node from { vm, p } {
-    let prog = vm.source_prog(fn_value)
-    if prog == vm.dyn_active { return p.nodes[fn_value.index] }
-    if prog == 0 { return vm.dyn_root[0].nodes[fn_value.index] }
-    vm.dyn_programs[prog - 1].nodes[fn_value.index]
-}
-
 // Switch AST program and node-id-keyed caches when calling across dynamic modules
 // while keeping the exact same heap, globals, closures, and event loop.
 fn Machine.call_in_prog(
@@ -279,11 +306,14 @@ fn Machine.call_in_prog(
     test_body: bool = false, receiver: Value = Value {},
     new_target: Option<Value> = .None, operand: Operand = .Ordinary,
 ) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let (dp, prev_prog) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, prev_prog, move dp)
+    let lease = vm.enter_program(prog, line)?
     // A tail transfer must release the program lease before the next hop.
-    if operand == Operand.Tail { return vm.call_once(dp, target, args, line, test_body, receiver, new_target, operand)? }
-    vm.call(dp, target, args, line, test_body, receiver, new_target, operand)?
+    let result = lease.code.with({ code => try {
+        if operand == Operand.Tail { vm.call_once(code, target, args, line, test_body, receiver, new_target, operand)? }
+        else { vm.call(code, target, args, line, test_body, receiver, new_target, operand)? }
+    } })
+    vm.exit_program(move lease)
+    result?
 }
 
 // Find the owning program for a suspended async task stack.
@@ -300,22 +330,36 @@ fn Machine.task_prog(vm: Machine, stack: Vec<Value>) -> u64 {
 }
 
 fn Machine.async_resume_in_prog(mut vm: Machine, prog: u64, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let (dp, prev_prog) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, prev_prog, move dp)
-    vm.async_resume(dp, job, line)?
+    let lease = vm.enter_program(prog, line)?
+    let result = lease.code.with({ code => try { vm.async_resume(code, job, line)? } })
+    vm.exit_program(move lease)
+    result?
 }
 
 priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u64, phase: u64 = 0) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let project_root = posix_absolute(".", line)?
     let import_type = data_type(path)
     let norm = std.path.normalize(module_file(path))
-    if !within_project_root(project_root, norm) { fail Issue { line, message: "Computed import path outside project root" } }
+    if !within_project_root(project_root, norm) && !vm.in_temp(norm, line)? { fail Issue { line, message: "Computed import path outside project root" } }
+    // Test runners complete a path without an extension and find an index.
+    if vm.testing && !(try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(norm))?.kind == .File } catch { std.sys.IoError { .. } => false }) {
+        for ending in ["", "/index"] {
+            for extension in ["mjs", "js", "mts", "ts", "jsx", "tsx", "json"] {
+                let file = "$norm$ending.$extension"
+                if std.sys.Fs.exists(file) ?? false { return vm.dyn_import_disk(p, module_key(file, import_type), line, phase)? }
+            }
+        }
+        if !(std.sys.Fs.exists(norm) ?? false) {
+            let err = vm.dyn_import_error("Cannot find module '$norm'", "ERR_MODULE_NOT_FOUND", line)?
+            return vm.schedule_import_reject(p, err, line)?
+        }
+    }
     let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(norm)?) } catch {
         std.sys.IoError { .. } => .None,
     }
     let resolved = match resolved_opt {
         .Some(real) => {
-            if !within_project_root(project_root, real) {
+            if !within_project_root(project_root, real) && !vm.in_temp(real, line)? {
                 fail Issue { line, message: "Computed import path outside project root" }
             }
             real
@@ -357,44 +401,127 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
     if vm.computed_targets.lookup(resolved) is .Some((index, id)) {
         return vm.known_import(p, index, id, line)?
     }
+    vm.dyn_import_resolved(p, resolved, false, line, phase, project_root)?
+}
+
+// Do not run a package resolver for a module that a test creates under
+// tmpdir(). Self-contained ESM uses the regular parser and module VM. A
+// module with imports of its own gets the loader, which stays inside the
+// project and that directory.
+priv fn Machine.bun_virtual_module(mut vm: Machine, path: str, line: u64) -> Option<Program> needs { std.sys.Fs } fails { Issue } {
+    let source = try { std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(path, 262144)?.view_of()) } catch {
+        std.sys.IoError { .. } => fail Issue { line, message: "Expected a regular module file of at most 256 KiB" },
+    }
+    vm.charge(source.len() * 2 + 256, line)?
+    vm.spend_steps(source.len(), line)?
+    let loader = Loader { bun: true }
+    let file = if path.ends_with(".json") { json_module(path, source)? } else {
+        let parsed = loader.parse_module(path, source, ts_extension(path))?
+        parsed.0
+    }
+    if file.modules.len() != 1 || !file.modules[0].imports.is_empty() || file.modules[0].script_require { return .None }
+    if file.nodes.len() > loader.node_budget() { fail graph_limit(path, "graph-nodes", loader.node_budget()) }
+    vm.charge(file.nodes.len() * 128, line)?
+    for node in file.nodes {
+        if node.op is "computed_import" | "dynamic_import" | "linked_import" { return .None }
+    }
+    file.modules[0].path = path.clone()
+    file.entry_path = path.clone()
+    file.bun_globals = true
+    .Some(file)
+}
+
+// Phase 3 is a require of an ES module, which gets its result at once.
+priv fn Machine.import_reject(mut vm: Machine, p: Program, phase: u64, reason: Value, line: u64) -> Value fails { Issue } {
+    if phase != 3 { return vm.schedule_import_reject(p, reason, line)? }
+    fail Issue { line, message: vm.render(reason), thrown: true, value: .Some(reason.clone()) }
+}
+
+priv fn Machine.import_result(mut vm: Machine, p: Program, phase: u64, path: str, id: u64, line: u64) -> Value fails { Issue } {
+    if phase != 3 { return vm.module_result(p, path, id, line)? }
+    if vm.dyn_errors.get_cloned(path) is .Some(reason) { return vm.import_reject(p, phase, reason, line)? }
+    if vm.module_jobs.contains(path) {
+        fail vm.node_error(line, "ERR_REQUIRE_ASYNC_MODULE", "require() async module \"$path\" is unsupported. use \"await import()\" instead.")?
+    }
+    vm.required_module(Value { kind: Kind.Namespace, index: id }, line)?
+}
+
+fn Machine.require_module(mut vm: Machine, p: Program, path: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.computed_targets.lookup(path) is .Some((index, id)) && vm.vitest_reset_gen == 0 {
+        if vm.testing && vm.vitest_scopes[index] != 0 {
+            fail vm.node_error(line, "ERR_REQUIRE_CYCLE_MODULE", "Cannot require() ES module '$path' while evaluating it", "Error")?
+        }
+        return vm.import_result(p, 3, path, id, line)?
+    }
+    vm.dyn_import_resolved(p, path, false, line, 3, posix_absolute(".", line)?)?
+}
+
+priv fn Machine.dyn_import_resolved(mut vm: Machine, p: Program, resolved: str, virtual_file: bool, line: u64,
+    phase: u64 = 0, project_root: str = "", query: u64 = 0) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let file = module_file(resolved[0..resolved.len() - query].clone())
+    let import_type = data_type(resolved)
     if vm.dyn_modules.lookup(resolved) is .Some((_, ns_id)) {
-        return vm.module_result(p, resolved, ns_id, line)?
+        return vm.import_result(p, phase, resolved, ns_id, line)?
     }
     if vm.dyn_errors.get_cloned(resolved) is .Some(reason) {
-        return vm.schedule_import_reject(p, reason, line)?
+        return vm.import_reject(p, phase, reason, line)?
     }
     if vm.dyn_loading.contains(resolved) {
         let err = vm.dyn_import_error("Cyclic dynamic import of '$resolved'", "", line)?
-        return vm.schedule_import_reject(p, err, line)?
+        return vm.import_reject(p, phase, err, line)?
     }
-    if import_type.is_empty() && !dyn_module_extension(resolved) {
+    if import_type.is_empty() && !dyn_module_extension(file) {
         let err = vm.dyn_import_error("Unsupported dynamic import extension for '$resolved'", "ERR_UNKNOWN_FILE_EXTENSION", line)?
-        return vm.schedule_import_reject(p, err, line)?
+        return vm.import_reject(p, phase, err, line)?
     }
     if vm.dyn_modules.len() + vm.dyn_errors.len() + vm.deferred_modules.len() >= 1024 {
         fail Issue { line, message: "Dynamic import limit exceeded" }
     }
     // Dynamic modules persist across tests inside this VM instance.
     vm.escaped = true
-    let dp = try { load_file(file, LoadOptions { import_type, large: vm.large, dynamic_root: project_root.clone() })? } catch {
-        Issue { message, syntax, .. } => {
-            if message == "Computed import path outside project root" { fail Issue { line, message } }
-            let code = if message.contains("[reason=read]") { "ERR_MODULE_NOT_FOUND" } else { "" }
-            let err = if syntax { vm.node_error(line, "", message, "SyntaxError")?.value ?? string(message) }
-                else { vm.dyn_import_error(message, code, line)? }
-            if code.is_empty() { vm.dyn_errors.insert(resolved.clone(), err.clone()) }
-            return vm.schedule_import_reject(p, err, line)?
-        },
+    let alone: Option<Program> = .None
+    if virtual_file {
+        if !(std.sys.Fs.exists(resolved) ?? false) {
+            let err = vm.dyn_import_error("Cannot find module '$resolved'", "ERR_MODULE_NOT_FOUND", line)?
+            return vm.import_reject(p, phase, err, line)?
+        }
+        alone = vm.bun_virtual_module(resolved, line)?
+    }
+    let root = if project_root.is_empty() { posix_absolute(".", line)? } else { project_root.clone() }
+    let dp = if alone is .Some(module) { module.clone() } else {
+        try { load_file(file, LoadOptions { import_type, jest: p.jest_globals || vm.with_program(p, 0) { root => root.jest_globals }, bun: vm.testing && (p.bun_globals || vm.bun.explicit), vitest: vm.vitest, large: vm.large, deep: vm.stack_units > stack_units(POOL_STACK_BYTES), dynamic_root: root, dynamic_temp: vm.temp_fs.base.clone(),
+            config: vm.with_program(p, 0) { root => ViteConfig { rules: root.rules.clone(), extensions: root.extensions.clone(), babel: root.babel.clone(), process_env: vm.process_env.clone() } } })? } catch {
+            Issue { message, syntax, .. } => {
+                if message == "Computed import path outside project root" { fail Issue { line, message } }
+                let code = if message.contains("[reason=read]") { "ERR_MODULE_NOT_FOUND" } else { "" }
+                let err = if syntax { vm.node_error(line, "", message, "SyntaxError")?.value ?? string(message) }
+                    else { vm.dyn_import_error(if message == "Cannot read $file [reason=read]" { "Cannot find module '$file'" } else { message }, code, line)? }
+                if code.is_empty() { vm.dyn_errors.insert(resolved.clone(), err.clone()) }
+                return vm.import_reject(p, phase, err, line)?
+            },
+        }
+    }
+    if !vm.do_mocks.is_empty() {
+        for m in dp.modules {
+            if vm.do_mocks.contains(m.path) { fail Issue { line, message: "Unsupported vi.doMock of ${m.path} in a module that only a computed import reaches" } }
+        }
+    }
+    if vm.testing && !vm.bun.modules.is_empty() {
+        for m in dp.modules { for b in m.imports {
+            if vm.bun.modules.contains(b.source) { fail Issue { line, message: "Unsupported mock.module of '${b.source}' in a module that only a computed import reaches" } }
+        } }
     }
     if dp.modules.is_empty() {
         let err = vm.dyn_import_error("Cannot find module '$resolved'", "ERR_MODULE_NOT_FOUND", line)?
-        return vm.schedule_import_reject(p, err, line)?
+        return vm.import_reject(p, phase, err, line)?
     }
+    dp.bun_globals = dp.bun_globals || (vm.testing && p.bun_globals)
     if dp.deferred_imports && vm.testing { fail Issue { line, message: "Unsupported nested deferred module graph" } }
     let _ = vm.dyn_loading.insert(resolved.clone())
     defer { let _ = vm.dyn_loading.remove(resolved.clone()) }
     // A dynamically loaded file is never the main script.
     if !vm.testing { dp.entry_path = p.entry_path.clone() }
+    if dp.uses_wasm { vm.wasm_global(p, line)? }
     let prog_id = vm.add_program(p, dp.clone())
     let prev_prog = vm.dyn_active
     vm.save_prog_cache(prev_prog)
@@ -409,7 +536,7 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
         let outer = if vm.testing { std.mem.replace(mut vm.bun, BunState {}) } else { BunState {} }
         defer { if vm.testing { vm.bun = move outer } }
         try {
-            ns_id = vm.dyn_init_program(dp, prog_id, line, phase == 2)?
+            ns_id = vm.dyn_init_program(dp, prog_id, line, phase == 2, if vm.testing && prev_prog == 0 { vm.shared_modules(p, dp, if query == 0 { "" } else { file })? } else { Map.new() })?
             true
         } catch {
             Issue { thrown: true, value, message, .. } => {
@@ -422,11 +549,11 @@ priv fn Machine.dyn_import_disk(mut vm: Machine, p: Program, path: str, line: u6
     if !outcome {
         let reason = failed ?? string("Module evaluation failed")
         vm.dyn_errors.insert(resolved.clone(), reason.clone())
-        return vm.schedule_import_reject(p, reason, line)?
+        return vm.import_reject(p, phase, reason, line)?
     }
     if phase == 2 { return vm.deferred_namespace(p, resolved, line)? }
     if vm.testing { vm.dyn_modules.insert(resolved.clone(), (prog_id, ns_id)) }
-    vm.module_result(p, resolved, ns_id, line)?
+    vm.import_result(p, phase, resolved, ns_id, line)?
 }
 
 // A deferred namespace has its own identity but uses the same live links
@@ -464,33 +591,44 @@ fn Machine.evaluate_deferred(mut vm: Machine, p: Program, base: Value, line: u64
     vm.heap[base.index] = move data
 }
 
-priv fn Machine.dyn_init_program(mut vm: Machine, dp: Program, prog_id: u64, line: u64, defer_entry: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+// The modules of a test graph that already ran, by path. A file loaded at
+// run time uses them instead of a second instance.
+priv fn Machine.shared_modules(mut vm: Machine, p: Program, dp: Program, fresh: str) -> Map<str, (u64, u64)> fails { Issue } {
+    let shared = Map.new<str, (u64, u64)>()
+    if vm.vitest_reset_gen != 0 { return shared }
+    for m in dp.modules {
+        vm.tick(0)?
+        if m.path == fresh { continue }
+        let .Some((index, ns)) = vm.computed_targets.lookup(m.path) else { continue }
+        if index >= vm.vitest_orig_scopes.len() || vm.vitest_scopes[index] != 0 || p.modules[index].mocked { continue }
+        shared.insert(m.path.clone(), (vm.vitest_orig_scopes[index], ns))
+    }
+    shared
+}
+
+priv fn Machine.dyn_init_program(mut vm: Machine, dp: Program, prog_id: u64, line: u64, defer_entry: bool, shared: Map<str, (u64, u64)>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let global = 0u64
     let scopes: Vec<u64> = []
     let namespaces = Map.new<u64, u64>()
     let metadata = Map.new<str, Value>()
     let cyclic = false
-    let paths = vm.testing && test_path_globals(dp)
+    let paths = vm.path_globals(dp)
     let reused = Set.new<u64>()
     for m in dp.modules {
-        if !vm.testing {
-            let previous = vm.computed_targets.lookup(m.path)
-            if previous.is_none() { previous = vm.dyn_modules.lookup(m.path) }
-            if previous is .Some((local, ns)) {
-                let _ = reused.insert(scopes.len())
-                namespaces.insert(scopes.len(), ns)
-                scopes.push(local)
-                continue
-            }
+        let previous = if vm.testing { shared.lookup(m.path) } else { vm.computed_targets.lookup(m.path) }
+        if !vm.testing && previous.is_none() { previous = vm.dyn_modules.lookup(m.path) }
+        if previous is .Some((local, ns)) {
+            let _ = reused.insert(scopes.len())
+            namespaces.insert(scopes.len(), ns)
+            scopes.push(local)
+            continue
         }
         let parent = global
         if paths && m.path_globals {
-            parent = vm.enter(global, 0)?
+            parent = vm.path_scope(dp, global, m.path)?
             vm.scopes[parent].prog = prog_id
-            let dir = std.path.parent(m.path) ?? "."
-            vm.define(parent, "__filename", Slot { value: string(m.path) })?
-            vm.define(parent, "__dirname", Slot { value: string(dir) })?
         }
+        if m.jest_require != std.u64.MAX { parent = vm.jest_parent(m, parent, prog_id)? }
         let local = vm.enter(parent, 0)?
         vm.scopes[local].prog = prog_id
         if !vm.testing { vm.scopes[local].strict = true }
@@ -504,8 +642,11 @@ priv fn Machine.dyn_init_program(mut vm: Machine, dp: Program, prog_id: u64, lin
             vm.define(local, module_meta_name(), Slot { value })?
         }
         vm.declare_block(dp, m.body, local)?
+        vm.reserve_imports(m, local)?
         scopes.push(local)
     }
+    // The module outlives the block or call that imported it.
+    vm.captured = vm.scopes.len()
     for i in 0..dp.modules.len() {
         if reused.contains(i) { continue }
         let m = dp.modules[i]
@@ -514,7 +655,7 @@ priv fn Machine.dyn_init_program(mut vm: Machine, dp: Program, prog_id: u64, lin
             let value = if imp.index == std.u64.MAX && node_module(imp.source) {
                 if imp.source == "node:test" && !vm.testing { fail Issue { line, message: "Run test imports in test mode" } }
                 if imp.name.is_empty() { continue }
-                let .Some(api) = node_binding(imp.source, imp.name) else { fail Issue { line, message: "Unsupported host import" } }
+                let .Some(api) = node_binding(imp.source, imp.name) else { fail Issue { line, message: "Unsupported host import '${imp.name}' from '${imp.source}'" } }
                 if !offline_module(imp.source).is_empty() { vm.offline_import(imp.source, imp.name, 0)? }
                 else if query_source(imp.source) && imp.name == "*" { vm.query_module(true, 0)? }
                 else if api.starts_with("node.process.") {
@@ -525,8 +666,7 @@ priv fn Machine.dyn_init_program(mut vm: Machine, dp: Program, prog_id: u64, lin
                 if imp.name.is_empty() { continue }
                 if imp.source == "mocha" { builtin(mocha_binding(imp.name)) }
                 else if imp.source == "ava" { builtin(if imp.name == "default" { "ava.test" } else { "ava.complete" }) }
-                else if imp.source == "bun:test" { bun_binding(imp.name) }
-                else { builtin(imp.name) }
+                else { vm.runner_binding(dp, imp.source, imp.name, line)? }
             } else {
                 if imp.name.is_empty() { continue }
                 if imp.index >= i { cyclic = true }

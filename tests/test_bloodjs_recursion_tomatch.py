@@ -251,7 +251,7 @@ class RecursionAndToMatchObjectTests(unittest.TestCase):
         """
         self.run_suite(source, passed=4, failed=1, large=True, message="expected 2 toBe 3")
 
-        # Default (non---large) limits remain unchanged.
+        # Default limits hold for the same helpers.
         self.run_suite("""
             import util from "node:util";
             test("default inspect recursion limit unchanged", () => {
@@ -261,7 +261,7 @@ class RecursionAndToMatchObjectTests(unittest.TestCase):
                     const obj = { [custom]() { return recInspect(n - 1); } };
                     return util.inspect(obj);
                 }
-                expect(recInspect(12)).toBe("done");
+                expect(recInspect(100000)).toBe("done");
             });
         """, passed=0, failed=1, large=False, message="recursion limit")
 
@@ -274,9 +274,9 @@ class RecursionAndToMatchObjectTests(unittest.TestCase):
                     assert.throws(() => { throw new Error("x"); }, () => { out = recAssert(n - 1); return true; });
                     return out;
                 }
-                expect(recAssert(20)).toBe(7);
+                expect(recAssert(100000)).toBe(7);
             });
-        """, passed=0, failed=1, large=False, message="Assertion recursion limit exceeded")
+        """, passed=0, failed=1, large=False, message="recursion limit exceeded")
 
 
 if __name__ == "__main__":

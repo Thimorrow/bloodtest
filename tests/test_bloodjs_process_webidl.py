@@ -112,7 +112,7 @@ class ProcessAndWebIDL(unittest.TestCase):
             import { test, expect } from "vitest";
             test("process argv and no nextTick", () => {
                 expect(Array.isArray(process.argv)).toBe(true);
-                expect(process.argv[0]).toBe("bloodjs");
+                expect(process.argv[0]).toBe("node");
                 expect(typeof process.argv[1]).toBe("string");
                 expect(process.argv.length).toBe(2);
                 expect(process.execArgv).toEqual([]);
@@ -127,7 +127,7 @@ class ProcessAndWebIDL(unittest.TestCase):
                 expect(process.stderr.isTTY).toBe(false);
                 expect(process.stderr.write("ignored")).toBe(true);
                 expect(process.emitWarning("ignored")).toBeUndefined();
-                expect(process.versions.node).toBeUndefined();
+                expect(process.version).toBe("v" + process.versions.node);
                 expect(typeof process.nextTick).toBe("function");
             });
             """,

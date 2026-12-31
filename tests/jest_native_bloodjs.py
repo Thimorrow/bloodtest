@@ -161,8 +161,19 @@ class JestBloodJS(unittest.TestCase):
             test('missing item', () => expect([{a:1}]).toContainEqual({a:2}));
             test('extra array item', () => expect([1,2]).toMatchObject([1]));
             test('bad precision', () => expect(1).not.toBeCloseTo(1,'x'));
-            test('unsupported API', () => jest.useFakeTimers());
-        """, 2, 4)
+            test('supported clock', () => {
+                jest.useFakeTimers({now: 10});
+                const f = jest.fn();
+                setTimeout(f, 5);
+                jest.advanceTimersByTime(4);
+                expect(f).not.toHaveBeenCalled();
+                jest.advanceTimersByTime(1);
+                expect(f).toHaveBeenCalledTimes(1);
+                expect(Date.now()).toBe(15);
+                jest.useRealTimers();
+            });
+            test('unsupported legacy API', () => jest.useFakeTimers({legacyFakeTimers:true}));
+        """, 3, 4)
 
     def test_asymmetric_matchers_reach_nested_values_and_mock_arguments(self):
         result = self.check("""
@@ -184,7 +195,7 @@ class JestBloodJS(unittest.TestCase):
             test('bad type', () => expect([2]).toEqual(expect.arrayOf(expect.any(String))));
             test('negation', () => expect('team').toEqual(expect.not.stringContaining('ea')));
             test('invalid matcher', () => expect([]).not.toEqual(expect.arrayContaining(2)));
-            test('capability', () => expect(() => jest.useFakeTimers()).toThrow(/Unsupported/));
+            test('capability', () => expect(() => jest.useFakeTimers({legacyFakeTimers:true})).toThrow(/Unsupported/));
         """, 1, 4)
         for index, name in enumerate(("bad type", "negation", "invalid matcher", "capability")):
             self.assertIn(name + ":", result["errors"][index])

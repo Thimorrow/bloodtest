@@ -13,26 +13,12 @@ fn Machine.data_array(mut vm: Machine, count: u64, line: u64) -> Value fails { I
     result
 }
 
-// Keep host functions local to callback sites that dispatch through vm.call.
-// Builtin also represents namespaces and unresolved host members.
-fn Value.array_callback(v: Value) -> bool {
-    if v.callable() { return true }
-    if v.kind != Kind.Builtin { return false }
-    v.error_base() || dynamic_constructor(v.text) || v.text == "eval" || v.array_method() || v.typed_array_factory() || v.text.starts_with("RegExp.") ||
-        (v.text is "Function.bound" | "collection.iterator" | "Number" | "Boolean" | "String" | "Array" | "BigInt" | "Symbol" | "Symbol.for" | "Symbol.keyFor" |
-            "parseInt" | "parseFloat" |
-            "Array.isArray" | "Array.from" | "Array.fromAsync" | "Array.of" | "ArrayBuffer.isView" | "Buffer.isBuffer" | "Buffer.isEncoding" |
-            "Number.isInteger" | "Number.isFinite" | "Number.isNaN" | "Number.isSafeInteger" |
-            "Number.prototype.toLocaleString" | "BigInt.prototype.toLocaleString" | "Intl.format" | "Intl.NumberFormat.formatToParts" | "Intl.NumberFormat.resolvedOptions" |
-            "Intl.PluralRules.select" | "Intl.PluralRules.selectRange" | "Intl.PluralRules.resolvedOptions" | "Intl.PluralRules.supportedLocalesOf" |
-            "Intl.Collator.compare" | "Intl.Collator.resolvedOptions" | "Intl.Collator.supportedLocalesOf" |
-            "Intl.Segmenter.segment" | "Intl.Segments.containing" | "Intl.Segments.iterator" |
-            "Object.is" | "Object.keys" | "Object.values" | "Object.entries" | "Object.hasOwn" | "Object.fromEntries" |
-            "JSON.parse" | "JSON.stringify" | "JSON.rawJSON" | "JSON.isRawJSON" | "console.log" | "Date.parse" | "Date.now" |
-            "encodeURI" | "decodeURI" | "encodeURIComponent" | "decodeURIComponent" |
-            "String.fromCharCode" | "String.fromCodePoint" | "Math.random" | "Math.abs" | "Math.floor" |
-            "Math.ceil" | "Math.trunc" | "Math.round" | "Math.log" | "Math.log10" | "Math.log2" |
-            "Math.sin" | "Math.cos" | "Math.atan" | "Math.sqrt" | "Math.pow" | "Math.fround" | "Math.max" | "Math.min")
+// Every host function qualifies, as for typeof. An unsupported one fails when
+// it is called. Builtin also represents namespaces.
+fn Value.array_callback(v: Value) -> bool { v.callable() || v.host_function() }
+
+fn Value.host_function(v: Value) -> bool {
+    v.kind == Kind.Builtin && !host_object(v.text) && (!v.text.ends_with(".prototype") || v.text == "Function.prototype")
 }
 
 fn array_callback_method(name: str) -> bool {
@@ -120,6 +106,16 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
     let reverse = name is "findLast" | "findLastIndex" | "reduceRight"
     let find = name is "find" | "findIndex" | "findLast" | "findLastIndex"
     let search = find || (name is "some" | "every")
+    if count == 0 && (!(name is "map" | "filter" | "flatMap") || vm.default_array_species(source)) {
+        if reduce {
+            if args.len() < 2 { fail vm.node_error(line, "", "Cannot reduce an empty array without an initial value")? }
+            return args[1].clone()
+        }
+        if name is "forEach" | "find" | "findLast" { return Value {} }
+        if find { return number(-1.0) }
+        if search { return boolean(name == "every") }
+        return vm.record(Kind.Array, Record {}, line)?
+    }
     let receiver = if !reduce && args.len() >= 2 { args[1].clone() } else { Value {} }
     let initialized = reduce && args.len() >= 2
     let accumulator = if initialized { args[1].clone() } else { Value {} }
@@ -142,7 +138,15 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
     let flat = if name == "flatMap" { target.clone() ?? vm.data_array(0, line)? } else { Value {} }
     let params: Vec<Value> = if reduce { [Value {}, Value {}, Value {}, source.clone()] } else { [Value {}, Value {}, source.clone()] }
     let step = 0u64
+    let span = vm.gc_span()
+    // forEach drops its results. If the last callback ran as a plan and only
+    // the tick below lies in between, the next one meets the same state.
+    let each = name == "forEach"
+    let calm = false
     while step < count {
+        let before = if calm { vm.steps } else { 0 }
+        let cycles = vm.gc.cycles
+        vm.gc_poll_held(mut span, accumulator, rec.items)
         vm.tick(line)?
         if !find && (name != "map" || sparse_map || target.is_some()) {
             step = vm.next_present(source, step, count, reverse, line)?
@@ -166,7 +170,11 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
         }
         params[0] = item.element()
         params[1] = key
+        let begun = vm.steps
+        if before == begun + 1 && vm.gc.cycles == cycles { vm.leaf.again = begun }
         let result = vm.call(p, args[0], params, line, false, receiver)?
+        vm.leaf.again = std.u64.MAX
+        calm = each && vm.leaf.begun == begun && vm.leaf.level == vm.depth
         if name == "map" || (name == "filter" && result.truth()) {
             if target is .Some(dest) {
                 let at = if name == "map" { i } else { written }
@@ -492,7 +500,7 @@ priv fn Machine.sort_comparator(mut vm: Machine, p: Program, args: Vec<Value>, l
     if args.is_empty() || args[0].kind == Kind.Undefined { return Value {} }
     let callback = args[0].clone()
     if !callback.array_callback() { fail vm.node_error(line, "", "Expected a synchronous sort comparator")? }
-    if callback.kind == Kind.Function && vm.source_node(p, callback).asynchronous() {
+    if callback.kind == Kind.Function && vm.with_program(p, vm.source_prog(callback), { code => code.nodes[callback.index].asynchronous() }) {
         fail Issue { line, message: "Expected a synchronous sort comparator" }
     }
     callback
@@ -593,13 +601,25 @@ fn Machine.sort_array(mut vm: Machine, p: Program, base: Value, args: Vec<Value>
 // Object.prototype has its own built-in methods. Only indexed properties
 // and protocol symbols affect these array fast paths. Bound this check so
 // a user-populated prototype always falls back to observable property reads.
+@inline(always)
 fn Machine.simple_array_parent(vm: Machine) -> bool {
     let proto = vm.heap[vm.object_proto.index]
+    if proto.properties.is_empty() { return true }
     if proto.properties.len() > 16 { return false }
     for prop in proto.properties {
+        // Index and symbol keys start with a digit or a zero byte.
+        if prop.name.is_empty() || prop.name.byte(0) > '9' { continue }
         if property_index(prop.name).is_some() || symbol_key(prop.name) { return false }
     }
     true
+}
+
+// An array whose iteration cannot run user code: no holes with inherited
+// values, no own or replaced iterator and no accessors.
+fn Machine.plain_list(vm: Machine, value: Value) -> bool {
+    if value.kind != Kind.Array || !value.text.is_empty() || value.realm != vm.realm || !vm.builtin_spies.is_empty() { return false }
+    let record = vm.heap[value.index]
+    record.properties.is_empty() && record.prototype == std.u64.MAX && !vm.slow_array(value)
 }
 
 // Generic array search snapshots length, then observes indexed getters in order.
@@ -1373,6 +1393,7 @@ fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: 
     if (move opened) is .Some(iter) {
         let result = if custom { target } else { vm.record(Kind.Array, Record {}, line)? }
         let i = 0u64
+        let span = vm.gc_span()
         while vm.step_iterable(p, mut iter, line)? is .Some(next) {
             try {
                 let item = if mapped {
@@ -1388,6 +1409,7 @@ fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: 
                 },
             }
             i += 1
+            if mapped { vm.gc_poll(mut span, std.u64.MAX) }
         }
         if custom { vm.set_like_length(p, result, i, line)? }
         return result
@@ -1397,7 +1419,9 @@ fn Machine.array_from_with(mut vm: Machine, p: Program, args: Vec<Value>, line: 
     if !custom && count > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
     if count > 250000 || count > vm.bytes / 64 { fail Issue { line, message: "Array length limit exceeded" } }
     let result = if custom { vm.construct_value(p, ctor, [number(count.to_f64())], line)? } else { vm.record(Kind.Array, Record {}, line)? }
+    let span = vm.gc_span()
     for i in 0..count {
+        if mapped { vm.gc_poll(mut span, std.u64.MAX) }
         vm.tick(line)?
         let next = vm.read_member(p, source, "$i", line)?
         let item = if mapped {

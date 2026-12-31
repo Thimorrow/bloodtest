@@ -4,9 +4,10 @@ namespace bloodjs
 // parser and joins the table of dynamic programs. Its functions name their
 // program through their scope, exactly like those of a computed import.
 //
-// A program borrowed by a running native frame cannot be lent out again.
-// Re-entering one needs another copy, which then stays ready for the next
-// call. The number of copies follows the nesting depth, not the call count.
+// The program the VM started with is shared by every level of re-entry. A
+// dynamic one is small. While a native frame runs it, re-entering needs
+// another copy, which then stays ready for the next call. The number of
+// copies follows the nesting depth, not the call count.
 struct DynamicProgram {
     used: bool = false,
     // Evaluated source, as opposed to a module that import() keeps forever.
@@ -22,6 +23,41 @@ struct DynamicProgram {
     // Keep source once, outside the syntax trees leased on recursive calls.
     sources: FunctionSources = FunctionSources {},
     ready: Vec<Program> = [],
+    // Its place in the pool plus one, once it ran.
+    pooled: u64 = 0,
+}
+
+// Two modules can call each other at any depth. Every level borrows the
+// syntax tree from here, or a recursion would copy both trees at each step.
+// shortcut: programs of a discarded realm stay until the file ends, return
+// them once a file creates many realms.
+linear struct ProgramPool { entries: Vec<std.sync.Shared<Program>>, vacant: Vec<u64> }
+
+fn program_pool() -> std.sync.Shared<std.sync.Mutex<ProgramPool>> {
+    std.sync.Shared.new_mutex(ProgramPool { entries: Vec.new_linear<std.sync.Shared<Program>>(), vacant: [] })
+}
+
+fn release_pool(move shared: std.sync.Shared<std.sync.Mutex<ProgramPool>>) {
+    std.sync.Shared.release_mutex_with(move shared) { move pool =>
+        let ProgramPool { entries, .. } = move pool
+        Vec.drain_with(move entries) { move entry => std.sync.Shared.release(move entry) }
+    }
+}
+
+priv fn ProgramPool.add(mut pool: ProgramPool, move program: Program) -> u64 {
+    let slot = pool.vacant.pop() ?? 0
+    if slot == 0 {
+        pool.entries.push_linear(std.sync.Shared.new(program))
+        return pool.entries.len()
+    }
+    pool.put(slot, program)
+    slot
+}
+
+priv fn ProgramPool.put(mut pool: ProgramPool, slot: u64, move program: Program) {
+    let entry = std.sync.Shared.new(program)
+    std.mem.swap(mut pool.entries[slot - 1], mut entry)
+    std.sync.Shared.release(move entry)
 }
 
 struct DynamicState {
@@ -58,18 +94,35 @@ priv fn variables_name() -> str { "*variables*" }
 
 // Programs
 
-// The root program belongs to the caller of the VM. Copy it before any code
-// that could call back into it runs under another program.
+// A shadow realm and a VM without a shared root copy their first program
+// before any code that could call back into it runs under another one.
 fn Machine.snapshot_root(mut vm: Machine, p: Program, line: u64) fails { Issue } {
-    if !vm.dyn_root.is_empty() || vm.dyn_active != 0 { return }
+    if vm.shares_root() || !vm.dyn_root.is_empty() || vm.dyn_active != 0 { return }
     vm.spend_steps(1 + p.nodes.len() / 16, line)?
     vm.save_root_tree(p)
 }
 
+fn Machine.shares_root(vm: Machine) -> bool { vm.shadow.id == 0 && vm.root.is_some() }
+
 fn Machine.save_root_tree(mut vm: Machine, p: Program) {
-    let root = p.clone()
-    vm.dynamic.root.sources = std.mem.replace(mut root.sources, FunctionSources {})
-    vm.dyn_root.push(root)
+    if !vm.shares_root() && vm.dyn_root.is_empty() { vm.dyn_root.push(p.clone()) }
+}
+
+// Reads any program without entering it. p is the running one.
+fn Machine.with_program<R>(vm: Machine, p: Program, prog: u64, read: |Program| -> R from { read }) -> R {
+    if prog == vm.dyn_active { return read(p) }
+    if prog != 0 {
+        let slot = vm.dynamic.programs[prog - 1].pooled
+        if slot != 0 && vm.pool is .Some(pool) {
+            let code = pool.with_mutex { mut pool => pool.entries[slot - 1].share() }
+            let result = code.with { code => read(code) }
+            std.sync.Shared.release(move code)
+            return result
+        }
+        return read(vm.dyn_programs[prog - 1])
+    }
+    if vm.shares_root() && vm.root is .Some(root) { return root.with { code => read(code) } }
+    read(vm.dyn_root[0])
 }
 
 priv fn Machine.lease_program(mut vm: Machine, prog: u64, line: u64) -> Program fails { Issue } {
@@ -92,34 +145,63 @@ priv fn Machine.lease_program(mut vm: Machine, prog: u64, line: u64) -> Program 
     vm.dyn_programs[prog - 1].clone()
 }
 
+priv fn Machine.borrow_program(mut vm: Machine, prog: u64, line: u64) -> std.sync.Shared<Program> fails { Issue } {
+    if prog == 0 && vm.shares_root() && vm.root is .Some(root) { return root.share() }
+    if vm.pool.is_none() { return std.sync.Shared.new(vm.lease_program(prog, line)?) }
+    let slot = if prog == 0 { vm.dynamic.root.pooled } else { vm.dynamic.programs[prog - 1].pooled }
+    if slot == 0 {
+        // From now on the pool has the only copy.
+        let program = if prog == 0 { vm.lease_program(prog, line)? } else {
+            let master = std.mem.replace(mut vm.dyn_programs[prog - 1], Program {})
+            vm.dynamic.programs[prog - 1].ready.pop() ?? master
+        }
+        if vm.pool is .Some(pool) { slot = pool.with_mutex { mut pool => pool.add(program) } }
+        if prog == 0 { vm.dynamic.root.pooled = slot } else { vm.dynamic.programs[prog - 1].pooled = slot }
+    }
+    let .Some(pool) = vm.pool else { fail Issue { line, message: "Unsupported call from dynamic code" } }
+    pool.with_mutex { mut pool => pool.entries[slot - 1].share() }
+}
+
 priv fn Machine.program_weight(vm: Machine, prog: u64) -> u64 {
     if prog == 0 { 1 } else { vm.dynamic.programs[prog - 1].weight }
 }
 
+// The syntax tree of one entry, and the program that was running before.
+linear struct ProgramLease { code: std.sync.Shared<Program>, prog: u64, previous: u64 }
+
 // Switch the syntax tree and the caches keyed by its node numbers. The heap,
 // scopes, event loop and budgets stay the same. Pair with exit_program.
-fn Machine.enter_program(mut vm: Machine, prog: u64, line: u64) -> (Program, u64) fails { Issue } {
+fn Machine.enter_program(mut vm: Machine, prog: u64, line: u64) -> ProgramLease fails { Issue } {
     let weight = vm.program_weight(prog)
     if vm.depth + weight > vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
-    let program = vm.lease_program(prog, line)?
+    let code = vm.borrow_program(prog, line)?
     let previous = vm.dyn_active
     vm.save_prog_cache(previous)
     vm.load_prog_cache(prog)
     if prog != 0 { vm.dynamic.programs[prog - 1].active += 1 }
     vm.depth += weight
-    (program, previous)
+    ProgramLease { code, prog, previous }
 }
 
-fn Machine.exit_program(mut vm: Machine, prog: u64, previous: u64, move program: Program) {
+fn Machine.exit_program(mut vm: Machine, move lease: ProgramLease) {
+    let ProgramLease { code, prog, previous } = move lease
     vm.depth -= vm.program_weight(prog)
     vm.save_prog_cache(prog)
     vm.load_prog_cache(previous)
-    if prog == 0 { vm.dynamic.root.ready.push(program); return }
-    vm.dynamic.programs[prog - 1].active -= 1
-    vm.dynamic.programs[prog - 1].ready.push(program)
+    if prog != 0 { vm.dynamic.programs[prog - 1].active -= 1 }
+    if vm.pool.is_some() { std.sync.Shared.release(move code); return }
+    match std.sync.Shared.try_unwrap(move code) {
+        // Nobody else holds a copy, so it is ready for the next entry.
+        .Ok(program) => if prog == 0 { vm.dynamic.root.ready.push(program) } else { vm.dynamic.programs[prog - 1].ready.push(program) },
+        .Err(root) => std.sync.Shared.release(move root),
+    }
 }
 
 priv fn Machine.release_program(mut vm: Machine, prog: u64) {
+    let slot = vm.dynamic.programs[prog - 1].pooled
+    if slot != 0 && vm.pool is .Some(pool) {
+        pool.with_mutex { mut pool => pool.put(slot, Program {}); pool.vacant.push(slot) }
+    }
     vm.dyn_programs[prog - 1] = Program {}
     vm.dyn_caches[prog - 1] = ProgCache {}
     vm.dynamic.programs[prog - 1] = DynamicProgram {}
@@ -168,7 +250,7 @@ priv fn self_contained(nodes: Vec<Node>) -> bool {
     true
 }
 
-priv fn Machine.install_program(mut vm: Machine, p: Program, move program: Program, strict: bool, height: u64, cost: u64, line: u64, vm_context: bool = false) -> u64 fails { Issue } {
+priv fn Machine.install_program(mut vm: Machine, p: Program, move program: Program, strict: bool, height: u64, cost: u64, importer: str, line: u64, vm_context: bool = false) -> u64 fails { Issue } {
     if !self_contained(program.nodes) { vm.snapshot_root(p, line)? }
     if vm.dynamic.vacant.is_empty() && vm.dyn_programs.len() >= vm.dynamic.scan_at {
         let _ = vm.sweep_programs()
@@ -181,7 +263,7 @@ priv fn Machine.install_program(mut vm: Machine, p: Program, move program: Progr
     let master = if reusable { program.clone() } else { Program {} }
     let cache = ProgCache { addresses: Vec.filled<Address>(size, Address {}), script: vm_context }
     let info = DynamicProgram { used: true, sources, script: true, copies: 1, cost, weight: 2 + height / 4, ready: [program] }
-    let files: Vec<StackFile> = [StackFile { body: size, path: "<anonymous>", strict }]
+    let files: Vec<StackFile> = [StackFile { body: size, path: "<anonymous>", strict, importer: importer.clone() }]
     let vacant = vm.dynamic.vacant.pop() ?? 0
     if vacant != 0 {
         vm.dyn_programs[vacant - 1] = master
@@ -224,17 +306,11 @@ fn required_arity(nodes: Vec<Node>, id: u64) -> u64 {
 }
 
 fn Machine.function_node(vm: Machine, p: Program, value: Value) -> Node {
-    let prog = vm.function_program(value)
-    if prog == vm.dyn_active { return p.nodes[value.index].clone() }
-    if prog != 0 { return vm.dyn_programs[prog - 1].nodes[value.index].clone() }
-    vm.dyn_root[0].nodes[value.index].clone()
+    vm.with_program(p, vm.function_program(value)) { code => code.nodes[value.index].clone() }
 }
 
 fn Machine.function_arity(vm: Machine, p: Program, value: Value) -> u64 {
-    let prog = vm.function_program(value)
-    if prog == vm.dyn_active { return required_arity(p.nodes, value.index) }
-    if prog != 0 { return required_arity(vm.dyn_programs[prog - 1].nodes, value.index) }
-    required_arity(vm.dyn_root[0].nodes, value.index)
+    vm.with_program(p, vm.function_program(value)) { code => required_arity(code.nodes, value.index) }
 }
 
 // Builtins inspect a callback's node through their own program argument.
@@ -253,45 +329,51 @@ fn Machine.foreign_program(vm: Machine, args: Vec<Value>) -> Option<u64> {
 @inline(never)
 fn Machine.host_in_program(mut vm: Machine, prog: u64, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.snapshot_root(p, line)?
-    let (program, previous) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, previous, move program)
-    vm.host_call(program, target, args, line, receiver)?
+    let lease = vm.enter_program(prog, line)?
+    let result = lease.code.with({ code => try { vm.host_call(code, target, args, line, receiver)? } })
+    vm.exit_program(move lease)
+    result?
 }
 
 @inline(never)
 fn Machine.method_in_program(mut vm: Machine, prog: u64, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.snapshot_root(p, line)?
-    let (program, previous) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, previous, move program)
-    vm.method(program, base, name, args, line)?
+    let lease = vm.enter_program(prog, line)?
+    let result = lease.code.with({ code => try { vm.method(code, base, name, args, line)? } })
+    vm.exit_program(move lease)
+    result?
 }
 
 @inline(never)
 fn Machine.fields_in_program(mut vm: Machine, prog: u64, class: Value, receiver: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let (program, previous) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, previous, move program)
-    vm.instance_fields(program, class, receiver, line)?
+    let lease = vm.enter_program(prog, line)?
+    let result = lease.code.with({ code => try { vm.instance_fields(code, class, receiver, line)? } })
+    vm.exit_program(move lease)
+    result?
 }
 
 @inline(never)
 fn Machine.parameters_in_program(mut vm: Machine, prog: u64, ctor: Value, receiver: Value, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let (program, previous) = vm.enter_program(prog, 0)?
-    defer vm.exit_program(prog, previous, move program)
-    vm.parameter_properties(program, ctor, receiver, scope)?
+    let lease = vm.enter_program(prog, 0)?
+    let result = lease.code.with({ code => try { vm.parameter_properties(code, ctor, receiver, scope)? } })
+    vm.exit_program(move lease)
+    result?
 }
 
 @inline(never)
 fn Machine.generator_in_program(mut vm: Machine, prog: u64, iterator: Value, name: str, value: Value, line: u64) -> GeneratorResult needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let (program, previous) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, previous, move program)
-    vm.raw_generator_request(program, iterator, name, value, line)?
+    let lease = vm.enter_program(prog, line)?
+    let result = lease.code.with({ code => try { vm.raw_generator_request(code, iterator, name, value, line)? } })
+    vm.exit_program(move lease)
+    result?
 }
 
 @inline(never)
 fn Machine.async_generator_in_program(mut vm: Machine, prog: u64, iterator: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let (program, previous) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, previous, move program)
-    vm.generator_request(program, iterator, name, args, line)?
+    let lease = vm.enter_program(prog, line)?
+    let result = lease.code.with({ code => try { vm.generator_request(code, iterator, name, args, line)? } })
+    vm.exit_program(move lease)
+    result?
 }
 
 // Field initializers and parameter properties share the constructor's program.
@@ -324,17 +406,34 @@ fn Machine.callable_source(vm: Machine, p: Program, value: Value) -> Option<str>
     } else {
         if value.kind != Kind.Function || (value.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter") { return .None }
         prog = vm.function_program(value)
-        id = vm.source_node(p, value).source_span
+        id = vm.with_program(p, vm.source_prog(value)) { code => code.nodes[value.index].source_span }
     }
     if id == 0 { return .None }
     if prog != 0 { return vm.dynamic.programs[prog - 1].sources.extract(id) }
-    if vm.dyn_root.is_empty() { return p.sources.extract(id) }
-    vm.dynamic.root.sources.extract(id)
+    vm.with_program(p, 0) { code => code.sources.extract(id) }
 }
 
 priv fn FunctionSources.extract(sources: FunctionSources, id: u64) -> Option<str> {
     let span = sources.spans[id - 1]
-    let text = sources.files[span.file][span.start..span.end].clone()
+    let file = sources.files[span.file]
+    let low = 0u64
+    let high = sources.erased.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let cut = sources.erased[mid]
+        if cut.file < span.file || (cut.file == span.file && cut.end <= span.start) { low = mid + 1 } else { high = mid }
+    }
+    let text = ""
+    let at = span.start
+    while low < sources.erased.len() {
+        let cut = sources.erased[low]
+        if cut.file != span.file || cut.start >= span.end { break }
+        if cut.start > at { text.push(file[at..cut.start]) }
+        if cut.start == cut.end && cut.start >= at { text.push(";") }
+        if cut.end > at { at = cut.end }
+        low += 1
+    }
+    if at < span.end { text.push(file[at..span.end]) }
     if !sources.encoded && text.contains(UNIT_PREFIX) { return .Some(text.replace(UNIT_PREFIX, "\u{fdd0}\u{fdd0}")) }
     .Some(text)
 }
@@ -366,9 +465,15 @@ priv fn Machine.source_error(mut vm: Machine, e: Issue, line: u64) -> Issue {
     vm.syntax_error(e.message, line)
 }
 
+// A context of node:vm can forbid eval and the Function constructors.
+priv fn Machine.allow_source(mut vm: Machine, line: u64) fails { Issue } {
+    if vm.node_vm.fixed.contains(vm.realm) { fail vm.node_error(line, "", "Code generation from strings disallowed for this context", "EvalError")? }
+}
+
 // Tokens and nodes exist before their exact cost is known. Hold a bound for
 // ordinary source first, then replace it with the size of the finished tree.
 priv fn Machine.reserve_source(mut vm: Machine, size: u64, line: u64) -> u64 fails { Issue } {
+    vm.allow_source(line)?
     if size > vm.bytes { vm.bytes = 0; fail Issue { line, message: "BloodJS allocation limit exceeded" } }
     vm.spend_steps(1 + size / 4, line)?
     vm.charge(8 * size, line)?
@@ -383,12 +488,35 @@ priv fn Machine.settle_source(mut vm: Machine, reserved: u64, size: u64, nodes: 
     cost
 }
 
-priv fn reject_imports(nodes: Vec<Node>) fails { Issue } {
-    for n in nodes {
-        if n.op is "dynamic_import" | "computed_import" {
-            fail Issue { line: n.line, message: "Unsupported import() in dynamic code" }
+// import() resolves against the file whose code created this program, and
+// that is the nearest one on the stack. Test runners and node:vm have other
+// rules. Many packages only define such a function, so there it fails when it
+// imports. The program remembers the file for the code it creates in turn.
+priv fn Machine.dynamic_importer(vm: Machine, mut nodes: Vec<Node>) -> str {
+    let refused = vm.testing || vm.node_vm.active || vm.active_context_root() != 0
+    for i in 0..nodes.len() {
+        if !(nodes[i].op is "dynamic_import" | "computed_import") { continue }
+        if refused { nodes[i].op = "refused_import" }
+        else if nodes[i].op == "dynamic_import" {
+            let line = nodes[i].line
+            let spec = nodes.len()
+            nodes.push(Node { op: "str", form: Form.String, text: nodes[i].text.clone(), line })
+            nodes[i] = Node { op: "computed_import", children: [spec], line }
         }
     }
+    if refused { return "" }
+    let at = vm.frames.len()
+    while at > 0 {
+        at -= 1
+        let frame = vm.frames[at]
+        if frame.scope >= vm.scopes.len() { continue }
+        let prog = vm.scopes[frame.scope].prog
+        let .Some(file) = vm.stack_file(prog, frame.node) else { continue }
+        let found = vm.stack_files[prog][file]
+        if found.path != "<anonymous>" { return found.path.clone() }
+        if !found.importer.is_empty() { return found.importer.clone() }
+    }
+    "<eval>"
 }
 
 // Completion values
@@ -534,7 +662,6 @@ priv fn eval_unit(text: str, move context: EvalContext, strict: bool, large: boo
         fail Issue { line: 1, message: "Cannot use module syntax in eval", syntax: true }
     }
     if private { p.finish_private_names()? }
-    reject_imports(p.nodes)?
     if context.initializer && p.nodes[body].contains_arguments {
         fail Issue { line: 1, message: "Cannot use arguments in a class initializer", syntax: true }
     }
@@ -806,7 +933,9 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
         if !blocked.is_empty() { suppress_eval_annex(mut unit.program.nodes, unit.body, blocked) }
     }
     let vm_context = (caller.is_some() && vm.node_vm.active) || ctx_root != 0 || !vm.realms.is_empty()
-    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, unit.cost, line, vm_context)?
+    if unit.program.nodes.any({ n => n.text == "WebAssembly" }) { vm.wasm_global(p, line)? }
+    let importer = vm.dynamic_importer(mut unit.program.nodes)
+    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, unit.cost, importer, line, vm_context)?
     let scope = vm.enter(outer, line)?
     defer vm.finish_eval(prog, scope)
     let first = vm.locals.len()
@@ -816,6 +945,7 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
     let target = if unit.strict { scope } else { vars.scope }
     vm.append_local(scope, variables_name(), Slot { value: number(target.to_f64()) })?
     vm.append_local(scope, completion_name(), Slot { value: Value {}, writable: true })?
+    if !importer.is_empty() { vm.append_local(scope, "*importer*", Slot { value: string(importer) })? }
     for name in unit.saved { vm.append_local(scope, name, Slot { value: Value {}, writable: true })? }
     if caller.is_none() {
         let this_val = if ctx_root != 0 { vm.hidden_local(ctx_root, "this") } else { vm.global_object() }
@@ -826,13 +956,16 @@ priv fn Machine.eval_source(mut vm: Machine, p: Program, text: str, caller: Opti
 }
 
 priv fn Machine.run_eval(mut vm: Machine, prog: u64, body: u64, scope: u64, vars: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let (program, previous) = vm.enter_program(prog, line)?
-    defer vm.exit_program(prog, previous, move program)
-    if vars == scope { vm.declare_block(program, body, scope)? }
-    else { vm.declare_eval(program, body, scope, vars)? }
-    vm.frames.push(CallFrame { kind: FrameKind.Module, name: "eval", node: body, scope, line })
-    defer vm.pop_frame()
-    let _ = vm.block_body(program, body, scope)?
+    let lease = vm.enter_program(prog, line)?
+    let result = lease.code.with({ code => try {
+        if vars == scope { vm.declare_block(code, body, scope)? }
+        else { vm.declare_eval(code, body, scope, vars)? }
+        vm.frames.push(CallFrame { kind: FrameKind.Module, name: "eval", node: body, scope, line, column: vm.column_at(line) })
+        defer vm.pop_frame()
+        let _ = vm.block_body(code, body, scope)?
+    } })
+    vm.exit_program(move lease)
+    result?
 }
 
 // If no closure kept the scope, the program cannot be entered again.
@@ -847,7 +980,7 @@ priv fn Machine.finish_eval(mut vm: Machine, prog: u64, scope: u64) {
 // through an optional call. Any other value is returned as it is.
 fn Machine.direct_eval(mut vm: Machine, p: Program, id: u64, args: Vec<Value>, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() { return Value {} }
-    if args[0].kind != Kind.String { return args[0].clone() }
+    if args[0].kind != Kind.String { vm.allow_source(line)?; return args[0].clone() }
     let strict = vm.strict_caller(p, id, scope)?
     vm.eval_source(p, args[0].text, .Some(scope), strict, line)?
 }
@@ -860,7 +993,7 @@ fn Program.calls_eval(p: Program, n: Node, target: Value) -> bool {
 
 fn Machine.indirect_eval(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() { return Value {} }
-    if args[0].kind != Kind.String { return args[0].clone() }
+    if args[0].kind != Kind.String { vm.allow_source(line)?; return args[0].clone() }
     vm.eval_source(p, args[0].text, .None, false, line)?
 }
 
@@ -908,7 +1041,6 @@ priv fn function_unit(kind: str, params: str, body: str, large: bool) -> Functio
     p.nodes[node].async_decl = generator && asynchronous
     p.check_scopes()?
     if p.meta.used() { fail Issue { line: 1, message: "Cannot use 'import.meta' outside a module", syntax: true } }
-    reject_imports(p.nodes)?
     let strict = p.nodes[block].strict_prologue
     let sources = FunctionSources { files: ["$prefix$parameters $block_text"], spans: move p.spans }
     FunctionUnit { node, height: p.heights[node], strict, program: Program { nodes: move p.nodes, sources } }
@@ -941,11 +1073,14 @@ fn Machine.dynamic_function(mut vm: Machine, p: Program, kind: str, args: Vec<Va
     }
     let cost = vm.settle_source(reserved, size, unit.program.nodes.len(), line)?
     let ctx_root = vm.active_context_root()
-    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, cost, line, ctx_root != 0 || !vm.realms.is_empty())?
+    if unit.program.nodes.any({ n => n.text == "WebAssembly" }) { vm.wasm_global(p, line)? }
+    let importer = vm.dynamic_importer(mut unit.program.nodes)
+    let prog = vm.install_program(p, std.mem.replace(mut unit.program, Program {}), unit.strict, unit.height, cost, importer, line, ctx_root != 0 || !vm.realms.is_empty())?
     // Closures over the global scope (or active vm context), never over caller locals.
     let outer = if ctx_root == 0 { vm.dynamic.script_scope } else { ctx_root }
     let scope = vm.enter(outer, line)?
     vm.scopes[scope].prog = prog
+    if !importer.is_empty() { vm.append_local(scope, "*importer*", Slot { value: string(importer) })? }
     vm.function_value(unit.node, scope)
 }
 

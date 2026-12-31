@@ -37,7 +37,7 @@ fn Parser.empty_export(p: Parser) -> bool {
     false
 }
 
-priv fn commonjs_script(file: Program) -> bool {
+fn commonjs_script(file: Program) -> bool {
     let m = file.modules[0]
     if !m.imports.is_empty() || !m.exports.is_empty() || m.meta.used() { return false }
     for n in file.nodes {
@@ -46,7 +46,7 @@ priv fn commonjs_script(file: Program) -> bool {
     true
 }
 
-priv fn js_package_type(path: str) -> str needs { std.sys.Fs } fails { Issue } {
+fn js_package_type(path: str) -> str needs { std.sys.Fs } fails { Issue } {
     let dir = std.path.parent(path) ?? return ""
     if package_scope(dir, path)? is .Some(scope) && scope.manifest.get_view("type") is .Some(kind) &&
         kind.as_str() is .Some(name) { return name.clone() }
@@ -67,17 +67,20 @@ fn extensionless_dependency(path: str) -> bool {
 
 // Preserve the existing ESM loader for JS with static imports/exports,
 // including packages that ship ESM without an explicit type.
-fn commonjs_dependency(path: str, file: Program, empty_export: bool) -> bool needs { std.sys.Fs } fails { Issue } {
+fn Loader.commonjs_dependency(loader: Loader, path: str, file: Program, empty_export: bool) -> bool needs { std.sys.Fs } fails { Issue } {
     if path.ends_with(".cjs") {
         if empty_export || !commonjs_script(file) { fail Issue { line: 0, message: "ES module syntax in CommonJS file $path" } }
         return true
     }
-    if (!path.ends_with(".js") && !extensionless_dependency(path)) || empty_export || !commonjs_script(file) { return false }
+    let typed = path.ends_with(".ts") || path.ends_with(".cts")
+    if (!typed && !path.ends_with(".js") && !extensionless_dependency(path)) || empty_export || !commonjs_script(file) { return false }
     let kind = js_package_type(path)?
-    if kind == "module" { return false }
-    if kind == "commonjs" { return true }
+    // Jest loads every .js file through require unless Node runs its ES modules.
+    if kind == "module" && !path.ends_with(".cts") && (!loader.config.jest || path.contains("/node_modules/")) { return false }
+    if kind == "commonjs" && !typed { return true }
+    // TypeScript needs an explicit export, since a declaration has none.
     for n in file.nodes {
-        if n.form == Form.Name && (n.text is "module" | "exports" | "require") { return true }
+        if n.form == Form.Name && (n.text is "module" | "exports" || (!typed && n.text == "require")) { return true }
     }
     false
 }
@@ -133,7 +136,7 @@ fn core_require(spec: str) -> bool {
     if spec.starts_with("node:") || host_module(spec) { return true }
     if spec.ends_with("/") { return false }
     let name = spec[0..(spec.find("/") ?? spec.len())]
-    name is "assert" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" |
+    name is "_http_common" | "assert" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" |
         "constants" | "crypto" | "dgram" | "diagnostics_channel" | "dns" | "domain" | "events" |
         "fs" | "http" | "http2" | "https" | "inspector" | "module" | "net" | "os" | "path" |
         "perf_hooks" | "process" | "punycode" | "querystring" | "readline" | "repl" | "stream" |
@@ -143,11 +146,13 @@ fn core_require(spec: str) -> bool {
 
 // Use require conditions and canonical package paths for literal bare
 // requests. Preserve the lazy failure of an unavailable optional dependency.
-priv fn require_path(parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+priv fn require_path(parent: str, spec: str, config: ViteConfig) -> Option<str> needs { std.sys.Fs } fails { Issue } {
     if !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec) {
         let lookup = if spec.ends_with("/") && !spec.ends_with("//") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
-        let target = resolve_package(parent, lookup, ViteConfig {}, true)?
-        if target.ends_with(".js") || target.ends_with(".cjs") { return .Some(target) }
+        let target = resolve_package(parent, lookup, config, true)?
+        // Jest also finds the packages of the project here, and compiles them.
+        let compiled = !config.haste.is_empty() && !target.contains("/node_modules/") && ts_extension(target)
+        if compiled || target.ends_with(".js") || target.ends_with(".cjs") || target.ends_with(".json") { return .Some(target) }
         return .None
     }
     let dir = std.path.parent(parent) ?? return .None
@@ -163,36 +168,30 @@ fn require_inside(root: str, path: str) -> bool {
     !suffix.contains("/node_modules/") && !suffix.ends_with("/node_modules")
 }
 
-// Relative JS and JSON files. A created require keeps its narrower
-// JavaScript-only boundary. Never apply aliases or TS substitutions.
+// Relative JS and JSON files and directories. A created require cannot leave
+// its package. Never apply aliases or TS substitutions.
 fn require_relative(dir: str, spec: str, root: str = "") -> Option<str> needs { std.sys.Fs } {
     if !(spec is "." | ".." || spec.starts_with("./") || spec.starts_with("../")) || spec.contains("\0") ||
         spec.contains("?") || spec.contains("#") || spec.contains("\\") { return .None }
     let base = std.path.join(dir, spec)
-    if !root.is_empty() {
-        if spec is "." | ".." || spec.ends_with("/") || spec.ends_with("/.") || spec.ends_with("/..") { return .None }
-        base = std.path.normalize(base)
-        if !require_inside(root, base) { return .None }
-    }
+    if !require_inside(root, std.path.normalize(base)) { return .None }
     for ext in ["", ".js"] {
         let .Some(path) = source_file("$base$ext") ?? continue else { continue }
         if !require_inside(root, path) { return .None }
-        if path.ends_with(".cjs") || path.ends_with(".js") { return .Some(path) }
-        if root.is_empty() && path.ends_with(".json") { return .Some(path) }
+        if path.ends_with(".cjs") || path.ends_with(".js") || path.ends_with(".json") { return .Some(path) }
         return .None
     }
-    if !root.is_empty() { return .None }
     // A directory request is a path, not a package-map lookup. Node reads
-    // its main field and otherwise tries index.js. Never shadow an existing
+    // its main field and otherwise tries index.js and index.json. Never shadow an existing
     // unsupported file with a different module.
     if (source_file("$base.json") ?? .None) is .Some(path) {
-        return if path.ends_with(".json") { .Some(path) } else { .None }
+        return if path.ends_with(".json") && require_inside(root, path) { .Some(path) } else { .None }
     }
     let dir_path = std.sys.Fs.resolve(base) ?? return .None
     let info = std.sys.Fs.stat(dir_path) ?? return .None
     if info.kind != .Dir { return .None }
     let path = commonjs_directory(dir_path, spec) ?? return .None
-    if path.ends_with(".js") || path.ends_with(".cjs") { return .Some(path) }
+    if require_inside(root, path) && (path.ends_with(".js") || path.ends_with(".cjs") || path.ends_with(".json")) { return .Some(path) }
     .None
 }
 
@@ -201,7 +200,7 @@ fn require_relative(dir: str, spec: str, root: str = "") -> Option<str> needs { 
 enum RequireOrigin { Local, Package, Mock }
 
 fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = "", origin: RequireOrigin = .Local) -> Option<CommonJSTarget> needs { std.sys.Fs } fails { Issue } {
-    if path.ends_with(".json") && root.is_empty() {
+    if path.ends_with(".json") {
         if loader.program.commonjs.json_sources.lookup(path) is .Some(id) { return .Some(.Json(id)) }
         if depth > 64 { fail graph_limit(path, "depth", 64) }
         if loader.module_count() >= loader.module_limit { fail graph_limit(path, "modules", loader.module_limit) }
@@ -217,6 +216,12 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
     }
     if loader.program.commonjs.bodies.lookup(path) is .Some(id) { return .Some(.Body(id)) }
     if loader.program.commonjs.invalid.lookup(path) is .Some(id) { return .Some(.Invalid(id)) }
+    if loader.owned.contains(path) {
+        let id = loader.program.nodes.len()
+        loader.program.nodes.push(Node { op: "block", line: 1, text: path.clone() })
+        loader.program.commonjs.bodies.insert(path.clone(), id)
+        return .Some(.Body(id))
+    }
     if path.ends_with(".js") && (js_package_type(path) ?? "module") == "module" {
         if !(origin is .Local) && !loader.test_entry.is_empty() && js_package_type(path)? == "module" {
             return .Some(.EsModule(loader.link_required_module(path, depth)?))
@@ -229,9 +234,11 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
     if origin is .Mock && (loader.done.contains(path) || path.ends_with(".mjs") || path.ends_with(".mts")) {
         return .Some(.EsModule(loader.link_required_module(path, depth)?))
     }
-    if loader.done.contains(path) { return .None }
-    let typed = origin is .Mock && ts_extension(path)
-    let source = loader.read_source(path)?
+    // A Vitest mock only replaces what project files import. An installed
+    // package still requires the original.
+    if loader.done.lookup(path) is .Some(index) && !(origin is .Package && !loader.jest && loader.program.modules[index].mocked) { return .None }
+    let source = loader.babel_source(path)? ?? loader.read_source(path)?
+    let typed = (origin is .Mock && ts_extension(path)) || flow_source(path, source)
     loader.bytes += source.len()
     // Cache a bad source once, but only report it if its require is reached.
     // Resource limits and failures while linking children still stop the load.
@@ -241,7 +248,8 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
         let jsx_config = loader.config.jsx.clone()
         let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
             else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
-        let parser = Parser { tokens, typed, jsx, jsx_config, jsx_script: jsx, large: loader.large }
+        let decorators = loader.decorator_mode(path, tokens)?
+        let parser = Parser { tokens, typed, flow: typed && !ts_extension(path), jsx, jsx_config, jsx_script: jsx, large: loader.large, deep: loader.deep, drop_type_fields: loader.config.drop_type_fields, decorators }
         empty_export = parser.empty_export()
         if empty_export && !(origin is .Mock) { return .None }
         parser.program(source)?
@@ -258,6 +266,9 @@ fn Loader.require_body(mut loader: Loader, path: str, depth: u64, root: str = ""
         loader.bytes -= source.len()
         return .Some(.EsModule(loader.link_required_module(path, depth)?))
     }
+    // The parser only keeps the text of a file with functions, but a reload
+    // compares every file.
+    if file.sources.files.is_empty() { file.sources.files.push(source) }
     loader.require_only += 1
     .Some(.Body(loader.link_commonjs(path, move file, depth, root)?))
 }
@@ -266,7 +277,7 @@ priv fn has_top_level_await(loader: Loader, path: str) -> bool needs { std.sys.F
     try {
         let source = loader.read_source(path)?
         let tokens = tokenize(source, LexMode.JavaScript)?
-        let parser = Parser { tokens, typed: false, strict: true, large: loader.large, can_await: true }
+        let parser = Parser { tokens, typed: false, strict: true, large: loader.large, deep: loader.deep, can_await: true }
         let file = parser.program(source)?
         !file.modules.is_empty() && module_suspends(file.nodes, file.modules[0].body)
     } catch {
@@ -280,7 +291,7 @@ priv fn has_top_level_await(loader: Loader, path: str) -> bool needs { std.sys.F
 // still use ordinary ESM resolution. Check active cycles before cached ids
 // and reserve the slot before descending so nested require(esm) calls keep
 // their own indices.
-priv fn Loader.link_required_module(mut loader: Loader, path: str, depth: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+fn Loader.link_required_module(mut loader: Loader, path: str, depth: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
     if loader.active.contains(path) {
         fail Issue { line: 0, message: "Cyclic require of ES module $path" }
     }
@@ -319,11 +330,12 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
     let sites = RequireSites {}
     sites.visit(file.nodes, file.modules[0].body)
     let body = offset + file.modules[0].body
-    let span_offset = loader.program.sources.append(move file.sources)
+    let span_offset = loader.program.sources.append(move file.sources, path)
     for node in move file.nodes {
         if node.source_span != 0 { node.source_span += span_offset }
         if node.decorators != 0 { node.decorators += offset }
         for child in mut node.children { child += offset }
+        if node.text == "WebAssembly" { loader.program.uses_wasm = true }
         loader.program.nodes.push(node)
     }
     loader.program.nodes[body].text = path.clone()
@@ -339,14 +351,23 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
                 loader.program.watch_candidates.push("$base$ext")
             }
         }
+        if loader.host_mock(path, spec) is .Some(mock) {
+            let child = loader.require_mock(mock, depth + 1)?
+            loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: child })
+            continue
+        }
         let mocked = false
+        // The boundary of a created require applies to paths, not packages.
+        let bare = !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec)
         let resolved = try {
-            if root.is_empty() {
-                if loader.package_mock(path, spec)? is .Some(mock) { mocked = true; Option.Some(mock.clone()) } else { require_path(path, spec)? }
+            if root.is_empty() || bare {
+                let mapped: Option<str> = if loader.config.jest { loader.mapped_import(path, spec)? } else { .None }
+                if mapped.is_none() { mapped = loader.package_mock(path, spec)? }
+                if mapped is .Some(target) { mocked = true; Option.Some(target.clone()) } else { require_path(path, spec, ViteConfig { jest_conditions: loader.config.jest_conditions.clone(), haste: loader.config.haste.clone() })? }
             } else { require_relative(dir, spec, root) }
         } catch {
             Issue { missing_package: true, .. } => {
-                if root.is_empty() && !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec) {
+                if bare {
                     loader.program.watch_packages.push(PackageProbe { parent: path.clone(), spec, resolved: "", commonjs: true })
                 }
                 loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: .Missing })
@@ -355,8 +376,7 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
             Issue { .. } => continue,
         }
         let .Some(target) = resolved else { continue }
-        let packaged = root.is_empty() && !spec.starts_with(".") && !spec.starts_with("/") && !core_require(spec)
-        if packaged {
+        if bare {
             // package_mock records what its choice depends on. A probe would
             // compare the mock with the installed package.
             if !mocked { loader.program.watch_packages.push(PackageProbe { parent: path.clone(), spec, resolved: target.clone(), commonjs: true }) }
@@ -364,8 +384,20 @@ fn Loader.link_commonjs(mut loader: Loader, path: str, move file: Program, depth
             let tdir = std.path.parent(target) ?? ""
             if !tdir.is_empty() { loader.note_manifest(tdir) }
         }
-        let origin = if mocked { RequireOrigin.Mock } else if packaged { RequireOrigin.Package } else { RequireOrigin.Local }
-        let .Some(child) = loader.require_body(target, depth + 1, root, origin)? else { continue }
+        // jest.mock also replaces what installed and local CommonJS files require.
+        if loader.jest_overrides.get_cloned(target) is .Some(replacement) && path != replacement {
+            if replacement.starts_with("*jest_mock*:") {
+                let index = loader.link_required_module(replacement, depth + 1)?
+                loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: .EsModule(index) })
+                continue
+            }
+            target = replacement
+            mocked = true
+        }
+        // Jest transforms project files, so a script there can require an ES module.
+        let transformed = loader.jest && !target.contains("/node_modules/")
+        let origin = if mocked || transformed { RequireOrigin.Mock } else if bare { RequireOrigin.Package } else { RequireOrigin.Local }
+        let .Some(child) = loader.require_body(target, depth + 1, if bare { "" } else { root }, origin)? else { continue }
         loader.program.commonjs.calls.insert(id, CommonJSCall { owner: body, target: child })
     }
     body
@@ -386,12 +418,15 @@ fn Machine.require_builtin(mut vm: Machine, name: str, line: u64) -> Value fails
     if name is "node.zlib" | "node.zlib.constants" | "node.zlibConstants" { return vm.zlib_export(name, line)? }
     if zlib_class_key(name) { return vm.zlib_class(name[10..name.len()], line)? }
     if name is "node.buffer" | "node.bufferConstants" { vm.ensure_buffer_constants(line)? }
+    vm.ensure_host_tables(name, line)?
     if name.starts_with("node.http2.") { return vm.http2_export(name["node.http2.".len()..name.len()].clone(), line)? }
     if name == "node.querystring" { return vm.query_module(false, line)? }
     if name == "node.Stream" || duplex_api(name) { return vm.stream_constructor(name, line)? }
     if name == "node.httpMessages" || http_message_class(name) { return vm.http_message_export(name, line)? }
     if name == "node.http.STATUS_CODES" { return vm.http_status_codes(line)? }
     if name is "node.http.Agent" | "node.http.globalAgent" | "node.https.Agent" | "node.https.globalAgent" { return vm.https_agent_export(name, line)? }
+    if name == "node.events.EventEmitterAsyncResource" { let events = vm.events_module(line)?; return vm.member(events, "EventEmitterAsyncResource", line)? }
+    if name == "node.events.errorMonitor" { let events = vm.events_module(line)?; return vm.member(events, "errorMonitor", line)? }
     if name == "node.events.defaultMaxListeners" { let events = vm.events_module(line)?; return vm.member(events, "defaultMaxListeners", line)? }
     if name is "node.async_hooks" | "node.AsyncResource" { return vm.async_export(name, line)? }
     if name == "node.ReadStream" { return vm.read_stream_class(line)? }
@@ -415,27 +450,40 @@ fn Machine.require_node_data(mut vm: Machine, spec: str, line: u64) -> Option<Va
     vm.require_fs_metadata(spec, line)?
 }
 
-fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Program.commonjs_path(p: Program, target: CommonJSTarget) -> str {
+    match target {
+        .Body(id) => p.nodes[id].text.clone(),
+        .EsModule(slot) => p.modules[p.commonjs.es_modules[slot]].path.clone(),
+        .Json(id) => p.commonjs.json_path(id),
+        _ => "",
+    }
+}
+
+fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64, actual: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let call = p.nodes[id]
     let line = call.line
+    if !actual && !vm.do_mocks.is_empty() {
+        let path = if p.commonjs.calls.lookup(id) is .Some(edge) { p.commonjs_path(edge.target) } else { node_canonical(p.nodes[call.children[1]].text) }
+        if vm.jest_replaced(p, path, line)? is .Some(value) { return value }
+    }
     if p.commonjs.calls.lookup(id) is .Some(edge) && edge.owner == owner {
         match edge.target {
             .Json(source_id) => return vm.json_export(p, source_id, line)?,
-            .Body(body) => return vm.run_commonjs(p, body, line)?,
+            .Body(body) => return vm.run_commonjs(p, body, line, vm.requiring_module(p, vm.dyn_active, owner, line)?)?,
             .EsModule(slot_id) => {
                 let index = p.commonjs.es_modules[slot_id]
                 if vm.vitest_reset_gen > 0 {
                     let ns = vm.reset_require(p, index, line)?
-                    if p.modules[index].exported("module.exports").is_some() {
-                        return vm.namespace_member(ns, "module.exports", line)?
-                    }
-                    return ns
+                    return vm.required_module(ns, line)?
                 }
                 if vm.required_errors.get_cloned(index) is .Some(err) {
                     fail Issue { line, message: err.text.clone(), thrown: true, value: .Some(err) }
                 }
                 if index < vm.vitest_scopes.len() && vm.vitest_scopes[index] == std.u64.MAX {
                     fail vm.node_error(line, "ERR_REQUIRE_CYCLE_MODULE", "Cannot require() ES module '${p.modules[index].path}' while evaluating it", "Error")?
+                }
+                if index < vm.vitest_scopes.len() && vm.vitest_scopes[index] != 0 && vm.module_awaits(p, index) {
+                    fail vm.node_error(line, "ERR_REQUIRE_ASYNC_MODULE", "require() async module \"${p.modules[index].path}\" is unsupported. use \"await import()\" instead.")?
                 }
                 try {
                     vm.evaluate_lazy(p, index, line)?
@@ -449,10 +497,7 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Va
                     _ => ?,
                 }
                 let ns = vm.required_namespaces.get_cloned(index) ?? fail Issue { line, message: "Missing linked ES module namespace" }
-                if p.modules[index].exported("module.exports").is_some() {
-                    return vm.namespace_member(ns, "module.exports", line)?
-                }
-                return ns
+                return vm.required_module(ns, line)?
             },
             .Missing => {
                 let spec = p.nodes[call.children[1]].text
@@ -461,29 +506,35 @@ fn Machine.local_require(mut vm: Machine, p: Program, id: u64, owner: u64) -> Va
             .Invalid(index) => fail Issue { line: 0, message: "${p.commonjs.diagnostics[index]} (required from ${p.nodes[owner].text}:$line)" },
         }
     }
-    if call.children.len() == 2 && p.nodes[call.children[1]].form == Form.String {
-        let spec = p.nodes[call.children[1]].text
-        if !offline_module(spec).is_empty() { return vm.offline_import(spec, "default", line)? }
-        if spec == "mocha" && vm.mocha.explicit { return builtin("mocha.api") }
-        if vm.mocha.explicit {
-            if vm.require_fs_metadata(spec, line)? is .Some(fs_meta) { return fs_meta }
-        }
-        if assert_module(spec) {
-            if vm.mocha.explicit && !spec.ends_with("/strict") { return builtin("node.assert.ok") }
-            return builtin(if spec.ends_with("/strict") { "node.assert" } else { "node.assert.ok" })
-        }
-        if spec == "node:test" && vm.testing { return builtin("nodeTest") }
-        // Use the same allowlisted adapters and VM-local state as ESM.
-        // A CommonJS require must never invoke the host package loader.
-        if node_module(spec) && spec != "node:test" && node_binding(spec, "default") is .Some(name) {
-            return vm.require_builtin(name, line)?
-        }
-        fail Issue { line, message: "Missing or unsupported CommonJS require('$spec') from ${p.nodes[owner].text}" }
+    let spec = p.nodes[call.children[1]].text
+    if vm.require_host(spec, line)? is .Some(module) { return module }
+    if ts_extension(spec) && spec.starts_with(".") {
+        let from = p.nodes[owner].text
+        return vm.request_file(p, std.path.parent(from) ?? "/", spec, false, from, vm.requiring_module(p, vm.dyn_active, owner, line)?, line)?
     }
-    fail Issue { line, message: "CommonJS require needs one local string literal" }
+    vm.unlinked_require(p, p.nodes[owner].text, spec, line)?
 }
 
-priv fn resolve_inside_bound(bound: str, path: str) -> bool {
+// Use the same allowlisted adapters and VM-local state as ESM.
+// A CommonJS require must never invoke the host package loader.
+fn Machine.require_host(mut vm: Machine, spec: str, line: u64) -> Option<Value> fails { Issue } {
+    if !offline_module(spec).is_empty() { return .Some(vm.offline_import(spec, "default", line)?) }
+    if spec == "mocha" && vm.mocha.explicit { return .Some(builtin("mocha.api")) }
+    if vm.mocha.explicit {
+        if vm.require_fs_metadata(spec, line)? is .Some(fs_meta) { return .Some(fs_meta) }
+    }
+    if assert_module(spec) {
+        if vm.mocha.explicit && !spec.ends_with("/strict") { return .Some(builtin("node.assert.ok")) }
+        return .Some(builtin(if spec.ends_with("/strict") { "node.assert" } else { "node.assert.ok" }))
+    }
+    if spec == "node:test" && vm.testing { return .Some(builtin("nodeTest")) }
+    if node_module(spec) && spec != "node:test" && node_binding(spec, "default") is .Some(name) {
+        return .Some(vm.require_builtin(name, line)?)
+    }
+    .None
+}
+
+fn resolve_inside_bound(bound: str, path: str) -> bool {
     if bound.is_empty() || path == bound { return true }
     if bound == "/" { return path.starts_with("/") }
     path.starts_with("$bound/")
@@ -492,7 +543,7 @@ priv fn resolve_inside_bound(bound: str, path: str) -> bool {
 // Implements require.resolve(spec) for CommonJS wrappers.
 // Supports core modules, relative paths, and node_modules packages (including trailing-slash).
 // Note: requires builtins.blood hook for "commonjs.require" member "resolve" and call dispatch.
-fn Machine.require_resolve(mut vm: Machine, p: Program, owner: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+fn Machine.require_resolve(mut vm: Machine, p: Program, owner: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() || args[0].kind != Kind.String {
         fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"id\" argument must be of type string")?
     }
@@ -514,7 +565,31 @@ fn Machine.require_resolve(mut vm: Machine, p: Program, owner: u64, args: Vec<Va
     if owner >= p.nodes.len() {
         fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
     }
-    let parent = p.nodes[owner].text
+    let from = p.nodes[owner].text
+    vm.resolve_paths(p, from, spec, args.get_cloned(1) ?? Value {}, line)? ?? vm.resolve_from(p, from, spec, line)?
+}
+
+// The "paths" option of require.resolve. Without one the caller looks up as usual.
+fn Machine.resolve_paths(mut vm: Machine, p: Program, from: str, spec: str, options: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let paths = if options.object_like() { vm.read_member(p, options, "paths", line)? } else { Value {} }
+    if paths.kind == Kind.Undefined || spec.starts_with("/") { return .None }
+    if paths.kind != Kind.Array { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The property 'options.paths' is invalid")? }
+    for path in vm.heap[paths.index].items.clone() {
+        if path.kind != Kind.String { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string")? }
+        vm.charge(path.text.len() + 64, line)?
+        // Node starts from the working directory, Jest from the calling file.
+        let base = if path.text.starts_with("/") { path.text.clone() }
+            else if p.jest_globals { std.path.join(std.path.parent(from) ?? "/", path.text) }
+            else { posix_absolute(path.text, line)? }
+        try { return .Some(vm.resolve_from(p, std.path.join(std.path.normalize(base), "noop.js"), spec, line)?) } catch {
+            Issue { thrown: true, .. } => continue,
+            _ => ?,
+        }
+    }
+    fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
+}
+
+priv fn Machine.resolve_from(mut vm: Machine, p: Program, parent: str, spec: str, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
     let dir = std.path.parent(parent) ?? ""
     if dir.is_empty() {
         fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
@@ -522,59 +597,74 @@ fn Machine.require_resolve(mut vm: Machine, p: Program, owner: u64, args: Vec<Va
     if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") {
         let entry_path = if p.modules.is_empty() { parent.clone() } else { p.modules[p.modules.len() - 1].path.clone() }
         let entry_dir = std.path.parent(entry_path) ?? ""
-        let bound = if !entry_dir.is_empty() && resolve_inside_bound(entry_dir, dir) {
-            entry_dir
-        } else {
-            let scope = package_scope(dir, parent) ?? .None
-            if scope is .Some(pkg) { pkg.dir.clone() } else { dir.clone() }
-        }
+        let bound = if (package_scope(dir, parent) ?? .None) is .Some(scope) { scope.dir.clone() } else { dir.clone() }
+        if !entry_dir.is_empty() && resolve_inside_bound(entry_dir, bound) { bound = entry_dir }
         let found: Option<str> = if spec.starts_with("/") {
             if spec.contains("?") || spec.contains("#") || spec.contains("\\") { .None }
             else {
                 let target = std.path.normalize(spec)
-                if !resolve_inside_bound(bound, target) { .None }
-                else if (source_file(target) ?? .None) is .Some(path) && resolve_inside_bound(bound, path) { .Some(path) }
-                else { .None }
+                source_file(target) ?? .None
             }
-        } else {
-            require_relative(dir, spec)
-        }
-        if found is .Some(path) && resolve_inside_bound(bound, path) {
+        } else if find_required(dir, spec, "", ViteConfig {}) is .Found(path) { .Some(path) } else { .None }
+        // A nested package can name any other file of the project.
+        if found is .Some(path) && (resolve_inside_bound(bound, path) || within_project_root(posix_absolute(".", line)?, path) || vm.in_temp(path, line)?) {
             return string(path)
         }
         fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?
     }
     let lookup = if spec.ends_with("/") && !spec.ends_with("//") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
-    let target = try { resolve_package(parent, lookup, ViteConfig {}, true)? } catch {
+    let target = try { resolve_package(parent, lookup, vm.package_config(p), true)? } catch {
         Issue { .. } => fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'", "Error")?,
     }
     string(target)
 }
 
-fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64, parent: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let path = p.nodes[body].text
-    if vm.commonjs.get_cloned(body) is .Some(cached) {
+    if vm.cached_module(p, path) is .Some(entry) {
+        vm.adopt_module(parent, entry, line)?
+        return vm.read_member(p, entry, "exports", line)?
+    }
+    if (vm.dyn_active != 0 || !vm.require_state.reloaded.is_empty()) && vm.required_owner(p, path) is .Some((prog, target)) && prog != vm.dyn_active {
+        return vm.required_value(p, prog, target, line, parent)?
+    }
+    if vm.follows_cache(p) {
+        // Not loaded yet, failed, or deleted from the cache.
+        let _ = vm.commonjs.remove(body)
+        if vm.reload_module(p, path, line)? is .Some((prog, target)) { return vm.required_value(p, prog, target, line, parent)? }
+    } else if vm.commonjs.get_cloned(body) is .Some(cached) {
+        vm.adopt_module(parent, cached, line)?
         return vm.read_member(p, cached, "exports", line)?
     }
+    vm.check_extension(path, line)?
     // Each wrapper has its own bindings under the VM global scope. Keep
     // the original module object even if the script reassigns either name.
-    let scope = vm.enter(0, line)?
+    let scope = vm.enter(if body < p.environment_end { vm.environment } else { 0 }, line)?
+    vm.scopes[scope].prog = vm.dyn_active
+    // The file can declare the wrapper's parameters again.
+    vm.scopes[scope].parameters = scope
     let exports = vm.record(Kind.Object, Record { ordinary: true }, line)?
-    let data = Record { ordinary: true }
-    data.append_field("exports", exports.clone())
-    let module = vm.record(Kind.Object, move data, line)?
+    let module = vm.module_record(path, exports, parent, line)?
+    if vm.dyn_active == 0 && (path == p.entry_path || (p.entry_path.is_empty() && path == p.modules[p.modules.len() - 1].path)) {
+        vm.heap[module.index].set_field("id", string("."))
+        vm.heap[module.index].set_field("parent", Value { kind: Kind.Null })
+    }
     let dir = std.path.parent(path) ?? "."
     vm.define(scope, "this", Slot { value: exports.clone() })?
     vm.define(scope, "exports", Slot { value: exports, writable: true })?
     vm.define(scope, "module", Slot { value: module.clone(), writable: true })?
-    vm.define(scope, "require", Slot { value: Value { kind: Kind.Builtin, text: "commonjs.require", index: body } })?
-    vm.define(scope, "__filename", Slot { value: string(path) })?
-    vm.define(scope, "__dirname", Slot { value: string(dir) })?
+    let require = Value { kind: Kind.Builtin, text: "commonjs.require", index: body, scope: vm.dyn_active }
+    vm.heap[module.index].properties.push(Property { name: "require", value: require.clone(), enumerable: false })
+    vm.define(scope, "require", Slot { value: require, writable: true })?
+    vm.define(scope, "__filename", Slot { value: string(path), writable: true })?
+    vm.define(scope, "__dirname", Slot { value: string(dir), writable: true })?
+    vm.define(scope, "*importer*", Slot { value: string(path) })?
     // Install the real module before executing the wrapper. A require
     // back edge reads its current exports, even after reassignment.
     vm.commonjs.insert(body, module.clone())
+    if vm.require_state.cache.kind == Kind.Object { vm.define_data(vm.require_state.cache, path, module, line)? }
     let complete = false
-    defer { if !complete { let _ = vm.commonjs.remove(body) } }
+    defer { if !complete { vm.drop_module(path, body, module, parent) } }
     vm.push_module(body, scope, line)
     defer vm.pop_frame()
     let _ = vm.block(p, body, scope)?
@@ -583,7 +673,35 @@ fn Machine.run_commonjs(mut vm: Machine, p: Program, body: u64, line: u64) -> Va
     // A first require in a test callback can retain heap values and closures.
     if vm.prior_scopes != 0 { vm.escaped = true }
     complete = true
+    vm.heap[module.index].set_field("loaded", boolean(true))
     vm.read_member(p, module, "exports", line)?
+}
+
+// A failed initialization leaves no entry, unless the file replaced its own.
+priv fn Machine.drop_module(mut vm: Machine, path: str, body: u64, module: Value, parent: Value) {
+    if parent.kind == Kind.Object && vm.heap[parent.index].property("children") is .Some(slot) {
+        let children = vm.heap[parent.index].properties[slot].value.clone()
+        if children.kind == Kind.Array {
+            for i in 0..vm.heap[children.index].items.len() {
+                if vm.heap[children.index].items[i].same(module, true) {
+                    let _ = vm.heap[children.index].items.remove(i) ?? Value {}
+                    break
+                }
+            }
+        }
+    }
+    let _ = vm.commonjs.remove(body)
+    if vm.require_state.cache.kind != Kind.Object { return }
+    let at = vm.heap[vm.require_state.cache.index].property(path) ?? return
+    if vm.heap[vm.require_state.cache.index].properties[at].value.index == module.index {
+        // The entry is configurable, so this cannot fail.
+        let _ = try { vm.delete_own(vm.require_state.cache.index, path, 0)? } catch { Issue { .. } => false }
+    }
+}
+
+// The module that a require belongs to, by the node of its file.
+fn Machine.requiring_module(mut vm: Machine, p: Program, prog: u64, owner: u64, line: u64) -> Value fails { Issue } {
+    vm.module_value(prog, owner) ?? vm.require_main(p, line)?
 }
 
 // A plain script may use a literal require without declaring module.exports.
@@ -600,7 +718,7 @@ fn Parser.script_require(p: Parser) -> bool {
     false
 }
 
-priv fn script_entry(move file: Program, mut inputs: LoadInputs, large: bool = false, mocha: bool = false, jest: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
+priv fn script_entry(move file: Program, mut inputs: LoadInputs, large: bool = false, mocha: bool = false, jest: bool = false, deep: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
     if file.modules.len() != 1 || !file.modules[0].script_require || !commonjs_script(file) { return file }
     let path = file.modules[0].path.clone()
     if !mocha && path != "<eval>" && (!path.ends_with(".js") || js_package_type(path)? == "module") { return file }
@@ -611,7 +729,7 @@ priv fn script_entry(move file: Program, mut inputs: LoadInputs, large: bool = f
     }
     let loader = Loader { bytes, jest }
     if jest { loader.jest_entry(path) }
-    loader.configure_limits(large)
+    loader.configure_limits(large, deep)
     try {
         let _ = loader.link_commonjs(path, move file, 1)?
         let _ = loader.add(path, "", false)?
@@ -641,16 +759,18 @@ fn load_entry(path: str, options: LoadOptions = LoadOptions {}) -> Program needs
 
 fn load_entry_tracked(path: str, options: LoadOptions, mut inputs: LoadInputs) -> Program needs { std.sys.Fs } fails { Issue } {
     let program = load_graph(path, options, mut inputs)?
+    program.bun_globals = program.bun_globals || options.bun
+    program.bun_package = options.bun
     if program.refused_await() is .Some(error) { fail error }
     program
 }
 
 priv fn load_graph(path: str, options: LoadOptions, mut inputs: LoadInputs) -> Program needs { std.sys.Fs } fails { Issue } {
-    if !options.config.root.is_empty() { return load_tracked(path, options, mut inputs)? }
-    if options.mocha_entry { return script_entry(load_tracked(path, options, mut inputs)?, mut inputs, options.large, true)? }
-    if !path.ends_with(".cjs") { return script_entry(load_tracked(path, options, mut inputs)?, mut inputs, options.large, false, options.jest)? }
+    if !options.config.root.is_empty() || !options.config.environment.is_empty() { return load_tracked(path, options, mut inputs)? }
+    if options.mocha_entry { return script_entry(load_tracked(path, options, mut inputs)?, mut inputs, options.large, true, false, options.deep)? }
+    if !path.ends_with(".cjs") { return script_entry(load_tracked(path, options, mut inputs)?, mut inputs, options.large, false, options.jest, options.deep)? }
     let resolved = std.sys.Fs.resolve(path) ?? fail Issue { line: 0, message: "Cannot read $path" }
-    let loader = Loader { parsed: options.parsed, jest: options.jest }
+    let loader = Loader { parsed: options.parsed, jest: options.jest, bun: options.bun }
     if options.jest { loader.jest_entry(resolved) }
     try { loader.load_commonjs_entry(resolved, options)? } catch {
         e => {
@@ -662,7 +782,7 @@ priv fn load_graph(path: str, options: LoadOptions, mut inputs: LoadInputs) -> P
 }
 
 priv fn Loader.load_commonjs_entry(mut loader: Loader, resolved: str, options: LoadOptions) needs { std.sys.Fs } fails { Issue } {
-    loader.configure_limits(options.large)
+    loader.configure_limits(options.large, options.deep)
     let .Some(target) = loader.require_body(resolved, 1)? else { fail Issue { line: 0, message: "Unsupported CommonJS entry $resolved" } }
     if target is .Invalid(index) { fail Issue { line: 0, message: loader.program.commonjs.diagnostics[index].clone() } }
     let _ = loader.load(resolved)?
@@ -671,10 +791,10 @@ priv fn Loader.load_commonjs_entry(mut loader: Loader, resolved: str, options: L
 
 // In a classic script await is an ordinary identifier. Read an entry as an
 // async module only if it needs that, and otherwise report the first error.
-fn load_script(path: str, large: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
-    let classic = try { load_entry(path, LoadOptions { large })? }
+fn load_script(path: str, large: bool = false, bun: bool = false) -> Program needs { std.sys.Fs } fails { Issue } {
+    let classic = try { load_entry(path, LoadOptions { large, bun })? }
     if !path.ends_with(".cjs") && needs_await(classic) {
-        let waiting = try { load_file(path, LoadOptions { test_entry: true, standalone_await: true, large })? }
+        let waiting = try { load_file(path, LoadOptions { test_entry: true, standalone_await: true, large, bun })? }
         if waiting is .Ok(program) && program.refused_await().is_some() { return program.clone() }
     }
     classic?
@@ -689,9 +809,15 @@ fn eval_script(source: str, typed: bool) -> Program needs { std.sys.Fs } fails {
     classic?
 }
 
+fn eval_module(source: str) -> Program needs { std.sys.Fs } fails { Issue } { eval_program(source, false, true)? }
+
 priv fn needs_await(loaded: Result<Program, Issue>) -> bool {
     let .Ok(program) = loaded else { return true }
-    for n in program.nodes { if n.form == Form.Name && n.text == "await" { return true } }
+    program.names_await()
+}
+
+fn Program.names_await(p: Program) -> bool {
+    for n in p.nodes { if n.form == Form.Name && n.text == "await" { return true } }
     false
 }
 

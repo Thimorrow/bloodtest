@@ -356,7 +356,7 @@ class VitestParity(unittest.TestCase):
         (self.root / "dep.ts").write_text("throw Error('unexpected import'); export const read = () => 3")
         for variant, message in [
             ("read: fail(), ...(await get())", "earlier field"),
-            ("...(false ? await get() : {}), read: () => 3", "statically known"),
+            ("...(false ? await get() : {}), read: () => 3", 'expected [] toEqual ["dep"]'),
         ]:
             broken = source.replace("...(await get()), read: () => 0, ...(await get())", variant)
             broken = "const fail = vi.hoisted(() => () => { throw Error('earlier field') })\n" + broken

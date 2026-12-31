@@ -192,10 +192,12 @@ class Http2Settings(unittest.TestCase):
     def test_vm_limits_are_final(self):
         for body, error in (
             ("h.getUnpackedSettings(new Uint8Array(2100000));", "execution limit"),
-            ("const s={get maxFrameSize(){return h.getPackedSettings(s);}}; h.getPackedSettings(s);", "recursion limit"),
+            ("const s={get maxFrameSize(){return h.getPackedSettings(s);}}; h.getPackedSettings(s);", "Maximum call stack size exceeded"),
             ("const keep=[]; for (let i=0;i<30000;i++) keep.push(h.getDefaultSettings());", "allocation limit"),
         ):
-            entry = self.write("limits.mjs", 'import h from "http2"; try {' + body + '} catch(e) {}')
+            # Only a recursion error may be caught, so any other limit must not reach the catch block.
+            rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in error else ""
+            entry = self.write("limits.mjs", 'import h from "http2"; try {' + body + '} catch(e) {' + rethrow + '}')
             for tool in TOOLS:
                 with self.subTest(tool=tool.name, error=error):
                     proc = self.cli(tool, entry, status=1)

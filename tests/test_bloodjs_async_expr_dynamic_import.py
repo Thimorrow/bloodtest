@@ -225,6 +225,63 @@ class AsyncExpressionsAndDynamicImport(unittest.TestCase):
         """
         self.assert_matches_node_vitest(body)
 
+    def test_lazy_import_without_a_vitest_import_binds_scopes_for_every_adapter(self):
+        for header in ["", 'import {test} from "bun:test";', 'import test from "node:test";']:
+            with self.subTest(header=header), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                entry = "lazy.test.mjs"
+                (root / "helper.mjs").write_text('export const load = () => import("./price.mjs");')
+                (root / entry).write_text(header + """
+                    import assert from "node:assert/strict";
+                    import {load} from "./helper.mjs";
+                    test("delayed", async () => {
+                        assert.equal(globalThis.pricesLoaded, undefined);
+                        const first = await load();
+                        assert.equal(first, await load());
+                        assert.equal(globalThis.pricesLoaded, 1);
+                        assert.equal(first.price(3), 6);
+                    });
+                    test("independent", () => assert.equal(2+2, 4));
+                """)
+                for multiplier in [2, 3, 2]:
+                    (root / "price.mjs").write_text(
+                        "globalThis.pricesLoaded = (globalThis.pricesLoaded || 0) + 1;"
+                        f"export const price = n => n * {multiplier};"
+                    )
+                    bad = int(multiplier != 2)
+                    for run in (run_bloodjs_test, run_bloodtest):
+                        proc, report = run(root, entry)
+                        self.assertEqual(proc.returncode, bad, proc)
+                        self.assertEqual(
+                            [report[k] for k in ("engine", "files", "passed", "failed", "skipped")],
+                            ["bloodjs", 1, 2-bad, bad, 0], report,
+                        )
+                        if bad:
+                            self.assertIn("delayed", report["errors"][0])
+
+    def test_lazy_package_data_stays_lazy_with_globals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / "node_modules" / "sample-price"
+            package.mkdir(parents=True)
+            (package / "package.json").write_text('{"name":"sample-price","main":"index.json"}')
+            (package / "index.json").write_text('{"prices":{"adult":7}}')
+            (root / "load.ts").write_text(
+                'export const load = () => import("sample-price").then(m => m.default)'
+            )
+            (root / "data.test.ts").write_text("""
+                import {load} from "./load"
+                test("load data", async () => {
+                    const result = await load()
+                    expect(result.prices.adult).toBe(7)
+                    expect(await load()).toBe(result)
+                })
+            """)
+            for run in (run_bloodjs_test, run_bloodtest):
+                proc, report = run(root, "data.test.ts")
+                self.assertEqual(proc.returncode, 0, proc)
+                self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+
     def test_lazy_dynamic_import_local_and_package(self):
         files = {
             "lazy.mjs": """

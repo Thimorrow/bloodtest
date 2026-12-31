@@ -28,7 +28,7 @@ class Capabilities(unittest.TestCase):
     def run_script(self, tool, source, *args, status=0):
         self.file.write_text(source, encoding="utf-8")
         result = subprocess.run(
-            [tool, *args, self.file.name], cwd=self.root, timeout=20,
+            [tool, *args, self.file.name], cwd=self.root, timeout=20, umask=0o022,
             capture_output=True, text=True,
             env={"PATH": "", "HOME": str(self.root), "TMPDIR": str(self.root),
                  "BLOODTEST_NO_CACHE": "1"},
@@ -385,6 +385,93 @@ class Capabilities(unittest.TestCase):
             });
         """)
 
+    def test_readline_questions_and_async_lines(self):
+        self.suite(r"""
+            import {Readable, Writable} from "node:stream";
+            import {createInterface} from "node:readline/promises";
+            import promises from "readline/promises";
+            import {stdin} from "node:process";
+            test("answers from a finite stream", async () => {
+                assert.equal(promises.createInterface, createInterface);
+                assert.equal(stdin, process.stdin);
+                assert.equal(stdin.isTTY === true, false);
+                assert.equal(stdin.fd, 0);
+                let prompt = "";
+                const output = new Writable({ write(chunk, _, next) {
+                    prompt += chunk.toString();
+                    next();
+                }});
+                const reader = createInterface({
+                    input: Readable.from(["te", "st\r\n"]), output, terminal:false,
+                });
+                const answer = reader.question("name? ");
+                assert.equal(answer instanceof Promise, true);
+                assert.equal(await answer, "test");
+                assert.equal(prompt, "name? ");
+                reader.close();
+                reader.close();
+                let error;
+                try { await reader.question("after?"); } catch (e) { error = e; }
+                assert.equal(error.code, "ERR_USE_AFTER_CLOSE");
+                const lines = [];
+                const multi = createInterface({input: Readable.from(["first\ns", "econd\r", "\n\nla", "st"])});
+                for await (const line of multi) lines.push(line);
+                assert.deepEqual(lines, ["first", "second", "", "last"]);
+            });
+        """)
+
+    def test_virtual_creation_modes(self):
+        self.suite("""
+            import fs from "node:fs";
+            import * as fsp from "node:fs/promises";
+            import {tmpdir} from "node:os";
+            test("creation modes and existing paths", async () => {
+                const dir = fs.mkdtempSync(tmpdir()+"/modes-");
+                const sub = dir+"/store", nested = sub+"/data";
+                const bits = path => fs.statSync(path).mode & 0o777;
+                await fsp.mkdir(nested, {recursive:true, mode:0o700});
+                assert.equal(bits(sub), 0o700);
+                assert.equal(bits(nested), 0o700);
+                fs.mkdirSync(nested, {recursive:true, mode:0o755});
+                assert.equal(bits(nested), 0o700);
+                fs.mkdirSync(dir+"/other", "710");
+                assert.equal(bits(dir+"/other"), 0o710);
+                const f = nested+"/note";
+                await fsp.writeFile(f, "a", {mode:0o600, encoding:"utf8"});
+                assert.equal(bits(f), 0o600);
+                fs.writeFileSync(f, "b", {mode:0o777});
+                await fsp.appendFile(f, "c", {mode:"644"});
+                assert.equal(fs.readFileSync(f,"utf8"), "bc");
+                assert.equal(bits(f), 0o600);
+                fs.appendFileSync(f+"2", "d", {mode:"640"});
+                assert.equal(bits(f+"2"), 0o640);
+                fs.writeFileSync(f+"3", "x", {mode:0});
+                assert.equal(bits(f+"3"), 0);
+                assert.throws(() => fs.writeFileSync(f,"edited",{mode:"888"}));
+                assert.throws(() => fs.mkdirSync(dir+"/bad",{mode:-1}));
+                assert.equal(fs.existsSync(dir+"/bad"), false);
+                assert.equal(fs.readFileSync(f,"utf8"), "bc");
+                fs.rmSync(dir,{recursive:true});
+            });
+        """)
+
+    def test_virtual_creation_mask(self):
+        self.suite("""
+            import fs from "node:fs";
+            import {tmpdir} from "node:os";
+            test("creation mask", () => {
+                const dir = fs.mkdtempSync(tmpdir()+"/mask-");
+                fs.mkdirSync(dir+"/new", 0o777);
+                assert.equal(fs.statSync(dir+"/new").mode & 0o777, 0o755);
+                fs.writeFileSync(dir+"/file","data",{mode:"666"});
+                assert.equal(fs.statSync(dir+"/file").mode & 0o777, 0o644);
+                const fd = fs.openSync(dir+"/via-fd", "w", 0o666);
+                assert.equal(fs.fstatSync(fd).mode & 0o777, 0o644);
+                fs.closeSync(fd);
+                fs.rmSync(dir,{recursive:true});
+            });
+        """, node=False)
+
     def test_virtual_metadata(self):
         self.suite("""
             import fs from "node:fs";
@@ -462,30 +549,39 @@ class Capabilities(unittest.TestCase):
         """)
 
     def test_sandbox_and_loop(self):
-        probe = self.root / "host"
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        probe = Path(outside.name).resolve() / "host"
         probe.write_text("unchanged")
         before = probe.stat()
         self.suite("""
             import fs from "node:fs";
             import {tmpdir} from "node:os";
-            test("VM only", async () => {
+            const host = HOST;
+            test("roots only", async () => {
                 const link = tmpdir()+"/escape";
-                assert.throws(() => fs.symlinkSync("../host",link));
-                assert.throws(() => fs.symlinkSync("/etc/passwd",link));
-                assert.throws(() => fs.chmodSync("host",0));
-                assert.throws(() => fs.chownSync("host",1,2));
-                assert.throws(() => fs.utimesSync("host",10,20));
-                assert.throws(() => fs.readlinkSync("host"));
+                fs.symlinkSync(host,link);
+                for (const path of [host,link]) {
+                    assert.throws(() => fs.writeFileSync(path,"x"),{code:"EACCES"});
+                    assert.throws(() => fs.chmodSync(path,0),{code:"EACCES"});
+                    assert.throws(() => fs.chownSync(path,1,2),{code:"EACCES"});
+                    assert.throws(() => fs.utimesSync(path,10,20),{code:"EACCES"});
+                }
+                assert.throws(() => fs.symlinkSync("x",host+"-link"),{code:"EACCES"});
+                assert.throws(() => fs.readlinkSync(host),{code:"EINVAL"});
+                fs.unlinkSync(link);
                 fs.writeFileSync(tmpdir()+"/file","x");
-                fs.chownSync(tmpdir()+"/file",9,13);
-                assert.equal(fs.statSync(tmpdir()+"/file").uid,9);
-                assert.equal(fs.statSync(tmpdir()+"/file").gid,13);
+                const {uid,gid} = fs.statSync(tmpdir()+"/file");
+                fs.chownSync(tmpdir()+"/file",uid,gid);
+                assert.equal(fs.statSync(tmpdir()+"/file").uid,uid);
                 fs.symlinkSync("escape",link);
                 const code = await fs.promises.stat(link).catch(e => e.code);
                 assert.equal(code,"ELOOP");
             });
-        """, node=False)
+        """.replace("HOST", json.dumps(str(probe))), node=False)
         after = probe.stat()
+        self.assertEqual([p.name for p in probe.parent.iterdir()], ["host"])
+        self.assertEqual(probe.read_text(), "unchanged")
         self.assertEqual((after.st_mode, after.st_mtime_ns, after.st_uid, after.st_gid),
                          (before.st_mode, before.st_mtime_ns, before.st_uid, before.st_gid))
 

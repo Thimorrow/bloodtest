@@ -35,6 +35,7 @@ class TypeOperators(unittest.TestCase):
     def test_conditional_patterns_and_branches(self):
         path = self.root / "patterns.ts"
         path.write_text("""
+            type Big = null | 0n | -1n;
             type Unwrap<T> = T extends Promise<infer U> ? Unwrap<U> : T;
             type TextValue<T> = T extends infer S extends string | number ? S : never;
             type Items<T> = T extends readonly (infer I)[] ? I : never;

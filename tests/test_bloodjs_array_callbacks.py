@@ -158,10 +158,10 @@ class ArrayCallbacks(unittest.TestCase):
                        "function f(){return Array.from([1],f)} f()",
                        "const obj = {valueOf(){return Number(obj)}}; [obj].map(Number)",
                        "const obj = {toString(){return String(obj)}}; [obj].map(String)"):
-            self.entry.write_text("try {" + source + ";} catch(e) {}")
+            self.entry.write_text("try {" + source + ";} catch(e) { if (e instanceof RangeError) throw e; }")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(source=source, tool=tool):
-                    self.assertIn("recursion limit", self.cli(tool, status=1).stderr)
+                    self.assertIn("Maximum call stack size exceeded", self.cli(tool, status=1).stderr)
 
     def test_radix_rounding_once_and_invalid_trailing_digits(self):
         self.compare("""

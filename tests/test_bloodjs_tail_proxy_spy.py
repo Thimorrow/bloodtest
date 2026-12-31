@@ -302,13 +302,10 @@ class TailProxySpyTests(unittest.TestCase):
             });
             """
         )
-        default_data = self.run_vitest(source)
-        self.assertEqual(default_data["failed"], 1, default_data)
-        self.assertIn("recursion limit", " ".join(default_data["errors"]).lower(), default_data)
-
-        large_data = self.run_vitest(source, extra_args=("--large",))
-        self.assertEqual(large_data["passed"], 1, large_data)
-        self.assertEqual(large_data["failed"], 0, large_data)
+        for flags in ((), ("--large",)):
+            data = self.run_vitest(source, extra_args=flags)
+            self.assertEqual(data["passed"], 1, data)
+            self.assertEqual(data["failed"], 0, data)
 
     def test_large_infinite_recursion_fails_cleanly_without_crash(self):
         cases = [
@@ -330,7 +327,7 @@ class TailProxySpyTests(unittest.TestCase):
             (
                 "generator",
                 "function* g() { for (const x of g()) yield x; } [...g()];",
-                "recursion limit",
+                "maximum call stack size exceeded",
             ),
             (
                 "collection_foreach",

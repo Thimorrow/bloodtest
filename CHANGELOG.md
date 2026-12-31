@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.0
+
+- Assertion chains in BloodJS follow Chai 6, so `expect(list).to.be.an("array").that.includes(3)` checks the list. Some wrong chains passed before.
+- `toStrictEqual` in BloodJS tells a `Buffer` from a `Uint8Array`, as in Vitest and Jest. Tests that mix the two fail now.
+- BloodJS reports output that a test writes through `process.stdout`, `pipe(process.stdout)` or the descriptors 1 and 2. It used to get lost.
+- Views that BloodJS passes to compiled addons have their real length even if a program overrides `byteLength`, and calls from other threads survive the end of a script. Some WebAssembly start functions, element segments and array imports no longer crash.
+- `pipeline` in BloodJS fails instead of hanging when a stream is closed already. Writing to `file/.` leaves the file unchanged, and `import(name)` finds the exports of `node:assert`.
+- Statements of a closed `bun:sqlite` database behave as in Bun 1.5, and rows follow columns that were renamed or added after `prepare`. Asynchronous factories of `mock.module` work with `import(name)`.
+- `bloodtest --blood --watch` runs a file again when it or its imports are edited during a run.
+- Jest projects in BloodJS follow `transformIgnorePatterns`, compile `globalSetup` with the project's Babel and fail on a broken Babel configuration.
+- `Intl.DateTimeFormat` in BloodJS names cities in every supported language and keeps daylight saving time after 2099.
+- The benchmark study of public projects needs Bubblewrap 0.11.
+- BloodJS keeps `.not` and the other Chai flags for the rest of a chain, so `expect(false).not.to.be.ok.and.equal(false)` fails as in Vitest.
+- BloodJS follows `resolve.extensions` of Vitest and its default order. `./file` now means `file.js` before `file.ts` when both exist.
+- Tests no longer see variables that Jest's `globalSetup` deleted. `v8.deserialize` restores an error that causes itself.
+- `bloodtest --blood --watch` no longer ignores the third of several edits that each follow a report within a few milliseconds.
+- CI and the release preflight build `bloodtest` with a profile (`make PGO=1`), which speeds up BloodJS, most of all in jsdom tests.
+- `bloodtest --blood PATH` applies the project's Jest or Vitest configuration to the named files. Installed packages no longer see `import.meta.env` in a configured Vitest project.
+- BloodJS runs calls of small functions, regular expressions, `arguments` and getters with far fewer instructions, and its timers no longer end up to half a period late on macOS. The interval between two clicks in a React component test under jsdom fell from 113 to 37 ms (macOS ARM64, `--blood`, isolated files). `Bun.build` bundles one entry to one ES module, and `WeakRef` loses unreachable targets when a collection runs. On macOS the release build uses link-time optimization.
+- BloodJS runs the project's own Babel when a Jest project configures plugins beyond the official presets, resolves the `require` build of packages in Jest, prints React and DOM nodes in snapshots, and supports `bun:sqlite`, `v8.serialize`, worker threads with messages, happy-dom and Vue components.
+- Files that BloodJS loads with `require` at run time no longer read packages again that the program already holds. Projects with their own Babel plugins start faster and need less memory. TypeScript types can contain bigint literals.
+- Outside of test files, BloodJS runs `import()` in code from `eval` and `new Function`, and `import(name)` reaches built-in modules. `require.resolve` finds files with any extension, a failed script keeps the output it printed before, and a test may hold up to 1 GiB if the reserve of its file allows it.
+- BloodJS stack traces contain the columns of calls, in Jest projects those of the original source.
+- Modules that BloodJS loads with `import()` or `require` and that call each other share their syntax trees at any depth. Prettier used a copy of its plugins per level before.
+- BloodJS runs WebAssembly modules in an interpreter, supports `fs.watch`, lets classes extend the fetch classes and proxies, and applies replaced methods of the fetch classes. Vitest projects can use plugins that transform, resolve or load files, aliases in modules that a computed import loads, and `vi.doMock` with originals in CommonJS.
+- BloodJS loads compiled addons (`*.node`) through Node-API, with `require`, `createRequire` and `process.dlopen`. Addons that need V8 or libuv directly still fail to load. `--hybrid` can therefore choose BloodJS for files that use an addon.
+- `bloodtest --blood` runs the `jsdom` environment of Jest and Vitest by executing the project's own jsdom in BloodJS. The configuration, the installed Jest version or a file comment selects it. It replaces the small built-in window for jsdom projects. Jest resolves packages with `customExportConditions`, which is `browser` for jsdom from version 28.
+- BloodJS dates follow `process.env.TZ`, including changes at run time. Without TZ the local zone stays UTC on every host. Date strings follow V8, including its legacy formats, and fractional advances of fake timers add up as in Vitest and Jest.
+- Custom matchers in BloodJS receive the original value instead of a copy. A fetch that is aborted while its body arrives fails, and a promise that fails late in a `globalSetup` teardown fails the run.
+- `bloodtest --blood --changed` reports an invalid configuration even if no test is selected. Test scripts with patterns such as `run-s test:*` that Bloodtest cannot resolve are refused instead of being run in part.
+
 ## 0.2.0
 
 - Made the pure Blood engine faster on suites whose files share sources and on code that indexes arrays or scans long strings. The files of one run share source text and syntax trees, but no module state. With `--blood --serial` on macOS ARM64, the retired instructions fell by 63% for Zod 3.23.8, 75% for Valibot, 82% for Hono 5.0.6, 15% for date-fns 3.6.0 and 14% for javascript-algorithms with `--large`. Test IDs and outcomes stayed the same.

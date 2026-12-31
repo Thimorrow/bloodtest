@@ -1,0 +1,171 @@
+namespace bloodjs
+
+// Keep the assertion for the report and expose it in result.errors. AVA
+// throws a separate TestFailure to stop the callback, even if JS catches it.
+fn Machine.ava_error(mut vm: Machine, line: u64, message: str, assertion: str = "", cause: Option<Value> = .None) -> Issue fails { Issue } {
+    let error = vm.node_error(line, "", message, "AssertionError")?
+    let .Some(value) = error.value else { fail Issue { line, message: "Missing AVA assertion error" } }
+    let details = value.scope - 1
+    if !assertion.is_empty() { vm.heap[details].set_field("assertion", string("t.$assertion()")) }
+    if cause is .Some(reason) {
+        vm.heap[details].set_field("cause", reason.clone())
+        if assertion.is_empty() { error.message.push(": ${vm.render(reason)}") }
+    }
+    error
+}
+
+fn Machine.ava_failure(mut vm: Machine, line: u64) -> Issue fails { Issue } {
+    vm.node_error(line, "", "The test has failed", "TestFailure")?
+}
+
+fn Machine.ava_verify(mut vm: Machine, index: u64) fails { Issue } {
+    if vm.ava.frames[index].finishing { return }
+    vm.ava.frames[index].finishing = true
+    if vm.ava.frames[index].error.is_some() { return }
+    let count = vm.ava.frames[index].count
+    if vm.ava.frames[index].plan is .Some(plan) && plan != count.to_f64() {
+        let noun = if plan == 1.0 { "assertion" } else { "assertions" }
+        let error = vm.ava_error(0, "Planned for ${number_text(plan)} $noun, but got $count.", "plan")?
+        vm.ava.frames[index].save(error)
+    } else if vm.ava.frames[index].pending_attempts != 0 {
+        vm.ava.frames[index].save(Issue { line: 0, message: "Test finished, but not all attempts were committed or discarded", thrown: true })
+    } else if vm.ava.frames[index].pending_assertions != 0 {
+        let error = vm.ava_error(0, "Test finished, but an assertion was not awaited")?
+        vm.ava.frames[index].save(error)
+    } else if vm.ava.frames[index].phase == "test" && count == 0 && vm.ava.frames[index].plan.is_none() {
+        vm.ava.frames[index].save(Issue { line: 0, message: "Test finished without running any assertions", thrown: true })
+    }
+}
+
+fn Machine.ava_log(mut vm: Machine, index: u64, move text: str, line: u64) fails { Issue } {
+    vm.charge(24 + text.len(), line)?
+    if index == 0 {
+        vm.retained += 24 + text.len()
+        vm.logs.push(text)
+    } else { vm.ava.frames[index].logs.push(text) }
+}
+
+// Each continuation subscribes to the callback's own promise. Never drain
+// the parent event loop here or reset its rejection list or step budget.
+fn Machine.ava_subscribe(mut vm: Machine, p: Program, index: u64, name: str, source: Value, child: Value, line: u64, options: Value = Value {}, message: Value = Value {}) fails { Issue } {
+    vm.charge(288, line)?
+    let owner = Value { kind: Kind.String, text: name.clone(), index, scope: vm.ava.frames[index].token }
+    vm.heap[child.index].keys = [source.clone(), options.clone(), owner, message.clone()]
+    let job = Value { kind: Kind.Builtin, text: "promise.ava", index: child.index, scope: line, number: vm.async_context.to_f64() }
+    vm.bun_subscribe(p, source.index, move job, line)?
+}
+
+fn Machine.ava_try(mut vm: Machine, p: Program, parent: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.ava.frames[parent].phase != "test" || vm.ava.frames[parent].finishing {
+        let message = if vm.ava.frames[parent].phase != "test" { "`t.try()` can only be used in tests" }
+            else { "Running a `t.try()`, but the test has already finished" }
+        let error = vm.node_error(line, "", message, "Error")?
+        vm.ava.frames[parent].save(error)
+        fail error
+    }
+    let (raw, callback, params) = vm.ava_implementation(p, args, line)?
+    if callback.kind != Kind.Function { fail vm.node_error(line, "", "Expected an implementation.")? }
+    let nth = vm.ava.frames[parent].attempts + 1
+    let label = if raw.kind == Kind.String { ava_title(raw.text) } else { "" }
+    if label.is_empty() { label = "attempt $nth" }
+    let title = "${vm.ava.frames[parent].title} ─ $label"
+    vm.charge(432 + title.len() * 2 + params.len() * 72, line)?
+    if !vm.ava.titles.insert(title.clone()) { fail vm.node_error(line, "", "Duplicate test title: $title", "Error")? }
+    let context = vm.ava.frames[parent].context.clone()
+    let copy = vm.ava_copy(context)?
+    vm.ava.frames[parent].attempts = nth
+    vm.ava.frames[parent].pending_attempts += 1
+    let index = vm.ava.frames.len()
+    vm.identity += 1
+    let token = vm.identity
+    vm.ava.frames.push(AvaActive { token, parent, title, phase: "test", context: copy })
+    let inputs: Vec<Value> = [Value { kind: Kind.Ava, text: "context", index, scope: token }]
+    for arg in move params { inputs.push(arg) }
+    let child = vm.bun_pending(line)?
+    let returned = try { vm.call(p, callback, inputs, line)? } catch {
+        Issue { thrown: true, value, .. } => {
+            if vm.ava.frames[index].error.is_none() {
+                let error = vm.ava_error(line, "Error thrown in test", "", .Some(value ?? Value {}))?
+                vm.ava.frames[index].save(error)
+            }
+            Value {}
+        },
+        _ => ?,
+    }
+    if returned.kind == Kind.BunPromise {
+        vm.ava_subscribe(p, index, "attempt", returned, child, line)?
+    } else {
+        if vm.may_have_protocol(returned, "then") || vm.may_have_protocol(returned, "subscribe") {
+            fail Issue { line, message: "Unsupported AVA attempt thenable or observable" }
+        }
+        vm.ava_finish_attempt(p, index, child, line)?
+    }
+    child
+}
+
+fn Machine.ava_finish_attempt(mut vm: Machine, p: Program, index: u64, child: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.ava_verify(index)?
+    while !vm.ava.frames[index].cleanups.is_empty() {
+        let callback = vm.ava.frames[index].cleanups.pop() ?? fail Issue { line, message: "Missing AVA teardown" }
+        let returned = try { vm.call(p, callback, [], line)? } catch {
+            e => { if !e.thrown { fail e }; vm.ava.frames[index].save(e); continue },
+        }
+        let source = vm.bun_promise(returned, false, line)?
+        vm.ava_subscribe(p, index, "cleanup", source, child, line)?
+        return
+    }
+    vm.ava.frames[index].done = true
+    let token = vm.ava.frames[index].token
+    let errors = Record {}
+    if vm.ava.frames[index].error.clone() is .Some(error) {
+        if !error.thrown { fail error.clone() }
+        if error.value is .Some(value) { errors.items.push(value.clone()) }
+        else {
+            let reason = vm.node_error(error.line, "", error.message, "Error")?
+            errors.items.push(reason.value ?? Value {})
+        }
+    }
+    let logs = Record {}
+    for text in vm.ava.frames[index].logs { logs.items.push(string(text)) }
+    let data = Record {}
+    data.append_field("errors", vm.record(Kind.Array, move errors, line)?)
+    data.append_field("logs", vm.record(Kind.Array, move logs, line)?)
+    data.append_field("passed", boolean(vm.ava.frames[index].error.is_none()))
+    data.append_field("title", string(vm.ava.frames[index].title))
+    for action in ["commit", "discard"] {
+        data.append_field(action, Value { kind: Kind.Builtin, text: "ava.$action", index, scope: token })
+    }
+    let result = vm.record(Kind.Object, move data, line)?
+    vm.bun_settle(p, child.index, result, false, line)?
+}
+
+fn Machine.ava_decide(mut vm: Machine, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let index = target.index
+    vm.ava_current(index, target.scope, line)?
+    let parent = vm.ava.frames[index].parent
+    let commit = target.text == "ava.commit"
+    let retain = commit
+    if !args.is_empty() && args[0].kind != Kind.Undefined {
+        let flag = vm.member(args[0], "retainLogs", line)?
+        if flag.kind != Kind.Undefined { retain = flag.truth() }
+    }
+    if vm.ava.frames[index].decision == target.text { return Value {} }
+    if !vm.ava.frames[index].decision.is_empty() {
+        let message = if commit { "Can’t commit a result that was previously discarded" } else { "Can’t discard a result that was previously committed" }
+        vm.ava.frames[parent].save(Issue { line, message, thrown: true })
+        fail vm.ava_failure(line)?
+    }
+    if vm.ava.frames[parent].finishing {
+        fail Issue { line, message: "An AVA attempt was decided after the test finished" }
+    }
+    vm.ava.frames[index].decision = target.text.clone()
+    vm.ava.frames[parent].pending_attempts -= 1
+    if commit {
+        vm.ava.frames[parent].count += 1
+        if vm.ava.frames[index].error.clone() is .Some(error) { vm.ava.frames[parent].save(error) }
+    }
+    let logs = std.mem.take(mut vm.ava.frames[index].logs)
+    if retain { for text in move logs { vm.ava_log(parent, move text, line)? } }
+    if vm.ava.frames[parent].error.is_some() { fail vm.ava_failure(line)? }
+    Value {}
+}

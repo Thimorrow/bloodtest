@@ -31,7 +31,13 @@ struct BunAttempt {
     finished: Vec<Value> = [],
 }
 struct BunState {
+    // Time and counter of the last Bun.randomUUIDv7.
+    uuid_time: u64 = 0,
+    uuid_count: u64 = 0,
+    callback_framework: str = "Bun",
+    timeout_message: str = "",
     explicit: bool = false,
+    test_environment: bool = false,
     started: u64 = 0,
     duration: u64 = 0,
     outstanding: u64 = 0,
@@ -39,6 +45,9 @@ struct BunState {
     modules: Map<str, BunModule> = Map.new(),
     events: MochaEvents = MochaEvents {},
     rejections: Vec<u64> = [],
+    assertion_jobs: Set<u64> = Set.new(),
+    awaited_matcher: bool = false,
+    deferred: bool = false,
     running: bool = false,
     resumed: bool = false,
     // The current macrotask turn began here. Zero precedes every timer.
@@ -117,7 +126,9 @@ priv fn Machine.bun_property(vm: Machine, object: Value, path: str) -> Option<Va
     .Some(value)
 }
 
-priv fn Machine.bun_label(mut vm: Machine, template: str, args: Vec<Value>, index: u64, line: u64) -> str fails { Issue } {
+priv fn Machine.bun_label(mut vm: Machine, p: Program, template: str, args: Vec<Value>, index: u64, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Bun 1.3 and 1.4 leave a placeholder that does not fit the value.
+    let strict = vm.bun_before_15()
     vm.spend_steps(template.len(), line)?
     vm.charge(template.len(), line)?
     let out = ""
@@ -139,8 +150,21 @@ priv fn Machine.bun_label(mut vm: Machine, template: str, args: Vec<Value>, inde
             } else { out.push(template[at..i]) }
             continue
         }
+        let spec = lex_byte(template, i + 1)
+        if !strict && (spec is '%' | '#' | '$') {
+            out.push(if spec == '%' { "%" } else if spec == '#' { "$index" } else { "${index + 1}" })
+            i += 2
+            continue
+        }
         if i + 1 == template.len() || pos >= args.len() { out.push("%"); i += 1; continue }
-        let spec = template.byte(i + 1)
+        if !strict && (spec is 's' | 'd' | 'i' | 'f' | 'j' | 'o' | 'O' | 'p' | 'c') {
+            let text = vm.bun_placeholder(p, template[i..i + 2].clone(), args[pos], line)?
+            vm.charge(text.len(), line)?
+            out.push(text)
+            pos += 1
+            i += 2
+            continue
+        }
         if spec == '%' { out.push("%") }
         else if spec == '#' { out.push("$index") }
         else if spec is 's' | 'i' | 'd' | 'f' | 'o' | 'j' | 'p' {
@@ -148,7 +172,7 @@ priv fn Machine.bun_label(mut vm: Machine, template: str, args: Vec<Value>, inde
             let text = if spec == 'j' || spec == 'o' || (spec == 'p' && arg.kind == Kind.String) {
                 vm.json_api("JSON.stringify", [arg.clone()], line)?.text
             } else if spec == 'p' { vm.render(arg) }
-            else if (spec == 's' && arg.kind == Kind.String) || (spec != 's' && arg.kind == Kind.Number &&
+            else if (spec == 's' && (arg.kind == Kind.String || (arg.kind == Kind.Number && !arg.number.is_finite()))) || (spec != 's' && arg.kind == Kind.Number &&
                 (spec != 'i' || (arg.number.trunc() == arg.number && !arg.number.is_infinite()))) { arg.display() }
             else { template[i..i + 2].clone() }
             vm.charge(text.len(), line)?
@@ -158,6 +182,20 @@ priv fn Machine.bun_label(mut vm: Machine, template: str, args: Vec<Value>, inde
         i += 2
     }
     out
+}
+
+// Titles follow util.format, except for quoted strings, whole objects and
+// inline errors.
+// shortcut: objects use Node's inspector. Bun quotes nested strings with " and
+// prints every level. Add its inspector once a title depends on that.
+priv fn Machine.bun_placeholder(mut vm: Machine, p: Program, format: str, value: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let whole = format is "%o" | "%O" | "%p"
+    if value.kind == Kind.Error && (whole || format == "%s") { return if whole { "[${value.display()}]" } else { value.display() } }
+    if whole && value.kind == Kind.String { return vm.json_api("JSON.stringify", [value.clone()], line)?.text }
+    if format == "%j" && value.kind == Kind.BigInt { return "${value.text}n" }
+    if format == "%c" { return "" }
+    let inspect = whole || (format == "%s" && value.object_like() && !value.host_callable())
+    vm.util_format_string(p, [string(if inspect { "%O" } else { format }), value.clone()], line)?
 }
 
 fn bun_registration_member(name: str, key: str, line: u64) -> Value fails { Issue } {
@@ -177,7 +215,7 @@ priv fn Machine.bun_add(mut vm: Machine, p: Program, name: str, label: str, call
     let skip = name.contains(".skip")
     if !skip || callback.kind != Kind.Undefined {
         let count = args.len() + if group { 0u64 } else { 1u64 }
-        if callback.kind != Kind.Function || vm.source_node(p, callback).children.len() > count + 1 {
+        if callback.kind != Kind.Function || vm.with_program(p, vm.source_prog(callback), { code => code.nodes[callback.index].children.len() }) > count + 1 {
             fail Issue { line, message: "$name expects a callback with at most $count arguments" }
         }
     }
@@ -188,7 +226,7 @@ priv fn Machine.bun_add(mut vm: Machine, p: Program, name: str, label: str, call
         group, only: name.contains(".only"), skip })
 }
 
-fn Machine.bun_register(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.bun_register(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text
     if name.ends_with(".each") {
         if args.len() != 1 || args[0].kind != Kind.Array { fail Issue { line, message: "$name requires an array" } }
@@ -223,7 +261,7 @@ fn Machine.bun_register(mut vm: Machine, p: Program, target: Value, args: Vec<Va
             vm.tick(line)?
             let value = vm.heap[target.index].items[i].clone()
             let row: Vec<Value> = if value.kind == Kind.Array { vm.heap[value.index].items.clone() } else { [value] }
-            let title = vm.bun_label(label, row, i, line)?
+            let title = vm.bun_label(p, label, row, i, line)?
             vm.bun_add(p, name, title, callback, move row, options, line)?
         }
     } else { vm.bun_add(p, name, label, callback, [], options, line)? }
@@ -247,7 +285,7 @@ fn Machine.bun_control(mut vm: Machine, p: Program, target: Value, args: Vec<Val
         vm.bun.timeout = bun_count(args[0], "timeout", line)?
         return Value {}
     }
-    if args.is_empty() || args.len() > 2 || args[0].kind != Kind.Function || vm.source_node(p, args[0]).children.len() > 2 {
+    if args.is_empty() || args.len() > 2 || args[0].kind != Kind.Function || vm.with_program(p, vm.source_prog(args[0]), { code => code.nodes[args[0].index].children.len() }) > 2 {
         fail Issue { line, message: "$name needs a callback and optional timeout" }
     }
     let opts = BunOptions {}

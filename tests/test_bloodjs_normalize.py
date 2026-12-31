@@ -136,7 +136,7 @@ class Normalize(unittest.TestCase):
         for expression, message, large in [
             ('"x".repeat(1048577).normalize()', "normalization length limit", False),
             (r'"\ufdfa".repeat(60000).normalize("NFKD")', "normalization length limit", True),
-            (r'"\ufdfa".repeat(60000).normalize("NFKD")', "allocation limit exceeded", False),
+            (r'"\ufdfa".repeat(60000).normalize("NFKD")', "normalization length limit", False),
         ]:
             with self.subTest(expression=expression):
                 self.check_suite('test("fatal limit", () => { try { ' + expression + '; } catch (e) {} });',

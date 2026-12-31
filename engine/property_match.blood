@@ -1,7 +1,7 @@
 namespace bloodjs
 
 priv fn is_host_module_object(text: str) -> bool {
-    text is "node.url" | "node.path" | "node.fs" | "node.fsp" | "node.os" | "node.crypto" |
+    text is "node.url" | "node.path" | "node.path.win32" | "node.fs" | "node.fsp" | "node.os" | "node.crypto" |
         "node.net" | "node.tls" | "node.http" | "node.https" | "node.http2" | "node.dns" |
         "node.dnsp" | "node.util" | "node.util.types" | "node.stream" | "node.streamPromises" |
         "node.streamWeb" | "node.zlib" | "node.buffer" | "node.events" | "node.querystring" |
@@ -69,10 +69,13 @@ priv fn Machine.property_value(vm: Machine, base: Value, key: str, line: u64) ->
         }
         return .None
     }
-    .Some(vm.member(base, key, line)?)
+    let value = vm.member(base, key, line)?
+    // Functions and host values read as undefined where nothing exists.
+    if value.kind == Kind.Undefined && vm.stored_property(base, key).is_none() { return .None }
+    .Some(value)
 }
 
-priv fn Machine.property_keys(mut vm: Machine, actual: Value, path: Value, line: u64) -> Vec<str> fails { Issue } {
+priv fn Machine.property_keys(mut vm: Machine, actual: Value, path: Value, api: ExpectAPI, line: u64) -> Vec<str> fails { Issue } {
     let keys: Vec<str> = []
     if path.kind == Kind.Array {
         for part in vm.heap[path.index].items {
@@ -90,7 +93,7 @@ priv fn Machine.property_keys(mut vm: Machine, actual: Value, path: Value, line:
     vm.spend_steps(text.len(), line)?
     vm.charge(text.len() + 32, line)?
     // Vitest checks a literal own key before interpreting dots or brackets.
-    if text.is_empty() || ((actual.kind is .Object | .Namespace) && vm.heap[actual.index].property(string_key(text)).is_some()) {
+    if text.is_empty() || (api == ExpectAPI.Shared && (actual.kind is .Object | .Namespace) && vm.heap[actual.index].property(string_key(text)).is_some()) {
         return [text.clone()]
     }
     let i = 0u64
@@ -121,31 +124,15 @@ priv fn Machine.property_keys(mut vm: Machine, actual: Value, path: Value, line:
     keys
 }
 
-fn Machine.has_property(mut vm: Machine, p: Program, actual: Value, args: Vec<Value>, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.has_property(mut vm: Machine, p: Program, actual: Value, args: Vec<Value>, api: ExpectAPI, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if actual.nullish() || args.is_empty() || args.len() > 2 {
         fail Issue { line, message: "Expected expect(value).toHaveProperty(path[, expected])" }
     }
-    let keys = vm.property_keys(actual, args[0], line)?
-    let current = actual.clone()
-    for key in keys {
-        vm.tick(line)?
-        if current.is_mock() && key == "mock" && vm.large { vm.expand_calls(current.index, line)? }
-        if current.kind == Kind.Object && vm.lookup_property(current.index, string_key(key), line)?.is_some() {
-            current = vm.read_member(p, current, string_key(key), line)?
-            continue
-        }
-        if current.instance() && vm.heap[current.index].property(string_key(key)).is_none() {
-            let member = vm.member(current, string_key(key), line)?
-            if member.kind == Kind.Undefined { return false }
-            current = if member.is_getter() { vm.call(p, member, [], line, false, current)? } else { member }
-            continue
-        }
-        let .Some(value) = vm.property_value(current, string_key(key), line)? else { return false }
-        current = if value.is_getter() { vm.call(p, value, [], line, false, current)? } else { value }
-    }
+    let keys = vm.property_keys(actual, args[0], api, line)?
+    let .Some(current) = vm.follow_property(p, actual, keys, line)? else { return false }
     if args.len() == 1 { return true }
     let stack: Vec<(u64, u64)> = []
-    deep_equal(vm.heap, vm.locals, current, args[1], Equality.Loose, mut vm.steps, mut stack)?
+    deep_equal(vm.heap, vm.locals, vm.date_times, current, args[1], api.equality(), mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))?
 }
 
 fn Machine.text_matches(mut vm: Machine, actual: Value, pattern: Value, line: u64) -> bool fails { Issue } {
@@ -282,6 +269,8 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
             }
             return vm.property_in(key, parent, line)?
         }
+        if base.text == "BunGlob" { return bun_glob_property(name).kind != Kind.Undefined }
+        if base.text == "BunFile" { return name == "size" || vm.bun_file_property(base, name).kind != Kind.Undefined }
         return (base.instance() || base.is_blob()) && vm.member(base, name, line)?.kind != Kind.Undefined
     }
     if base.kind == Kind.Array {
@@ -308,6 +297,7 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
         return typed_view_method(name) || (base.kind == Kind.Bytes && byte_codec_method(name)) ||
             (name is "buffer" | "byteOffset" | "byteLength" | "length" | "BYTES_PER_ELEMENT")
     }
+    if vm.web_own(base) is .Some(own) && vm.heap[own].property(name).is_some() { return true }
     if base.kind == Kind.Url {
         return vm.heap[base.index].property(name).is_some() || (name is "searchParams" | "toJSON")
     }
@@ -319,5 +309,51 @@ fn Machine.property_in(mut vm: Machine, key: Value, base: Value, line: u64) -> b
         if vm.web_readonly(base, name) || (vm.web_own(base) is .Some(own) && vm.heap[own].property(name).is_some()) { return true }
         return vm.web_host_member(base, name, line)?.kind != Kind.Undefined
     }
+    // Reading a builtin answers undefined for an absent key and fails for an
+    // API that BloodJS lacks.
+    if base.kind == Kind.Builtin { return vm.member(base, name, line)?.kind != Kind.Undefined }
     vm.property_value(base, name, line)?.is_some()
+}
+
+fn Machine.chai_lookup(mut vm: Machine, p: Program, actual: Value, key: Value, mode: ChaiModifiers, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let nested = mode.nested
+    let own = mode.own
+    if actual.nullish() { fail Issue { line, message: "Expected an object for property assertion", thrown: true } }
+    if own && nested { fail Issue { line, message: "The own and nested modifiers cannot be combined", thrown: true } }
+    if own && !vm.host_call(p, builtin("Object.hasOwn"), [actual.clone(), key.clone()], line)?.truth() { return .None }
+    if !nested { return vm.present_member(p, actual, key, line)? }
+    let current = actual.clone()
+    for part in vm.property_keys(actual, key, .Jest, line)? {
+        if current.nullish() { return .None }
+        current = vm.present_member(p, current, string(part), line)? ?? return .None
+    }
+    .Some(current)
+}
+
+// Chai's rule is "key in Object(value)", which includes inherited members.
+priv fn Machine.present_member(mut vm: Machine, p: Program, base: Value, key: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let holder = if base.primitive() { vm.object_construct(p, [base.clone()], line)? } else { base.clone() }
+    if !vm.operation(p, "in", key, holder, line)?.truth() { return .None }
+    .Some(vm.read_member(p, base, key.property_key(line)?, line)?)
+}
+
+priv fn Machine.follow_property(mut vm: Machine, p: Program, actual: Value, keys: Vec<str>, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let current = actual.clone()
+    for key in keys {
+        vm.tick(line)?
+        if current.is_mock() && key == "mock" && vm.large { vm.expand_calls(current.index, line)? }
+        if current.kind == Kind.Object && vm.lookup_property(current.index, string_key(key), line)?.is_some() {
+            current = vm.read_member(p, current, string_key(key), line)?
+            continue
+        }
+        if current.instance() && vm.heap[current.index].property(string_key(key)).is_none() {
+            let member = vm.member(current, string_key(key), line)?
+            if member.kind == Kind.Undefined { return .None }
+            current = if member.is_getter() { vm.call(p, member, [], line, false, current)? } else { member }
+            continue
+        }
+        let .Some(value) = vm.property_value(current, string_key(key), line)? else { return .None }
+        current = if value.is_getter() { vm.call(p, value, [], line, false, current)? } else { value }
+    }
+    .Some(current)
 }

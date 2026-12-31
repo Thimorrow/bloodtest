@@ -255,7 +255,14 @@ fn Machine.buffer_write(mut vm: Machine, view: ByteView, args: Vec<Value>, line:
 fn Machine.buffer_integer(mut vm: Machine, view: ByteView, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     let write = name.starts_with("write")
     let kind = name[if write { 5u64 } else { 4u64 }..name.len()]
+    let at = if write { 1u64 } else { 0u64 }
     let width = match kind {
+        "IntLE" | "IntBE" | "UIntLE" | "UIntBE" | "UintLE" | "UintBE" => {
+            let count = args.get_cloned(at + 1) ?? Value {}
+            let n = vm.buffer_size(count, "byteLength", line)?
+            if n < 1 || n > 6 { fail vm.buffer_bound("byteLength", 1, 6, count, line)? }
+            n
+        },
         "Int8" | "UInt8" | "Uint8" => 1u64,
         "Int16LE" | "Int16BE" | "UInt16LE" | "UInt16BE" | "Uint16LE" | "Uint16BE" => 2u64,
         "Int32LE" | "Int32BE" | "UInt32LE" | "UInt32BE" | "Uint32LE" | "Uint32BE" => 4u64,
@@ -271,13 +278,9 @@ fn Machine.buffer_integer(mut vm: Machine, view: ByteView, name: str, args: Vec<
         if value < -half.to_f64() || value > (range - half - 1).to_f64() {
             fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Integer value out of range", "RangeError")?
         }
-        bits = js_bits(value)
+        if !value.is_nan() { bits = (if value.trunc() < 0.0 { value.trunc() + range.to_f64() } else { value.trunc() }).to_u64() }
     }
-    let at = if write { 1u64 } else { 0u64 }
-    let offset = if args.len() <= at || args[at].kind == Kind.Undefined { 0u64 }
-        else { vm.buffer_size(args[at], "offset", line)? }
-    if view.size < width { fail vm.node_error(line, "ERR_BUFFER_OUT_OF_BOUNDS", "Buffer too small", "RangeError")? }
-    if offset > view.size - width { fail vm.node_error(line, "ERR_OUT_OF_RANGE", "Offset outside Buffer", "RangeError")? }
+    let offset = vm.buffer_offset(view, args.get_cloned(at) ?? Value {}, width, line)?
     for i in 0..width {
         let index = view.start + offset + (if little { i } else { width - 1 - i })
         if write { vm.buffers[view.buffer][index] = ((bits >> (8 * i)) & 255).to_u8() }
@@ -285,6 +288,80 @@ fn Machine.buffer_integer(mut vm: Machine, view: ByteView, name: str, args: Vec<
     }
     if write { return number((offset + width).to_f64()) }
     number(if signed && bits >= half { bits.to_f64() - range.to_f64() } else { bits.to_f64() })
+}
+
+priv fn Machine.buffer_bound(mut vm: Machine, key: str, low: u64, high: u64, input: Value, line: u64) -> Issue fails { Issue } {
+    vm.node_error(line, "ERR_OUT_OF_RANGE", "The value of \"$key\" is out of range. It must be >= $low and <= $high. Received ${input.display()}", "RangeError")?
+}
+
+priv fn Machine.buffer_offset(mut vm: Machine, view: ByteView, input: Value, width: u64, line: u64) -> u64 fails { Issue } {
+    let offset = if input.kind == Kind.Undefined { 0u64 } else { vm.buffer_size(input, "offset", line)? }
+    if view.size < width { fail vm.node_error(line, "ERR_BUFFER_OUT_OF_BOUNDS", "Attempt to access memory outside buffer bounds", "RangeError")? }
+    if offset > view.size - width { fail vm.buffer_bound("offset", 0, view.size - width, input, line)? }
+    offset
+}
+
+// Floats and 64-bit integers share their conversions with DataView.
+fn Machine.buffer_element(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let write = name.starts_with("write")
+    let kind = match name[if write { 5u64 } else { 4u64 }..name.len() - 2] {
+        "Float" => Kind.Float32,
+        "Double" => Kind.Float64,
+        "BigInt64" => Kind.BigInt64,
+        _ => Kind.BigUint64,
+    }
+    let width = kind.element_width()
+    let bits = 0u64
+    if write {
+        let input = args.get_cloned(0) ?? Value {}
+        bits = vm.element_bits(p, kind, input, line)?
+        if kind.big_elements() && input.kind == Kind.BigInt && element_value(kind, bits).text != input.text {
+            fail vm.node_error(line, "ERR_OUT_OF_RANGE", "The value of \"value\" is out of range. Received ${input.text}n", "RangeError")?
+        }
+    }
+    // Converting the value can detach or shrink the store.
+    let view = vm.views[base.index]
+    let offset = vm.buffer_offset(view, args.get_cloned(if write { 1 } else { 0 }) ?? Value {}, width, line)?
+    for i in 0..width {
+        let at = view.start + offset + (if name.ends_with("LE") { i } else { width - 1 - i })
+        if write { vm.write_store(view.buffer, at, 1, bits >> (i * 8)) }
+        else { bits |= vm.store_bits(view.buffer, Kind.Bytes, at) << (i * 8) }
+    }
+    if write { return number((offset + width).to_f64()) }
+    element_value(kind, bits)
+}
+
+priv fn Machine.buffer_copy(mut vm: Machine, view: ByteView, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let target = args.get_cloned(0) ?? Value {}
+    if !target.typed_array() { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"target\" argument must be an instance of Buffer or Uint8Array.${received_type(target)}")? }
+    let to = vm.views[target.index]
+    vm.require_mutable(to.buffer, line)?
+    let bounds: Vec<u64> = [0, 0, view.size]
+    for i in 0..3 {
+        let input = args.get_cloned(i + 1) ?? Value {}
+        if input.kind != Kind.Undefined { bounds[i] = vm.buffer_size(input, ["targetStart", "sourceStart", "sourceEnd"][i], line)? }
+    }
+    if bounds[1] > view.size { fail vm.buffer_bound("sourceStart", 0, view.size, args[2], line)? }
+    let end = std.num.min(bounds[2], view.size)
+    if bounds[0] >= to.size || bounds[1] >= end { return number(0.0) }
+    let count = std.num.min(end - bounds[1], to.size - bounds[0])
+    vm.spend_steps(count, line)?
+    // The two views can overlap in one store.
+    let bytes = vm.store_slice(view.buffer, view.start + bounds[1], view.start + bounds[1] + count)
+    for i in 0..count { vm.write_store(to.buffer, to.start + bounds[0] + i, 1, bytes[i].to_u64()) }
+    number(count.to_f64())
+}
+
+priv fn Machine.buffer_json(mut vm: Machine, view: ByteView, line: u64) -> Value fails { Issue } {
+    vm.spend_steps(view.size, line)?
+    vm.charge(view.size * 32 + 192, line)?
+    let items = Vec.with_capacity<Value>(view.size)
+    for byte in vm.store_slice(view.buffer, view.start, view.start + view.size) { items.push(number(byte.to_f64())) }
+    let data = vm.record(Kind.Array, Record { items }, line)?
+    let out = Record {}
+    out.append_field("type", string("Buffer"))
+    out.append_field("data", data)
+    vm.record(Kind.Object, move out, line)?
 }
 
 priv fn Machine.buffer_concat(mut vm: Machine, list: Value, length: Value, line: u64) -> Value fails { Issue } {
@@ -343,7 +420,21 @@ priv fn Machine.buffer_alloc(mut vm: Machine, size: u64, fill: Value, args: Vec<
 }
 
 fn buffer_instance_method(name: str) -> bool {
-    name is "compare" | "equals" | "indexOf" | "lastIndexOf" | "includes" | "swap16" | "swap32" | "swap64"
+    (name is "compare" | "equals" | "indexOf" | "lastIndexOf" | "includes" | "swap16" | "swap32" | "swap64" | "copy" | "toJSON") ||
+        !buffer_codec(name).is_empty()
+}
+
+// What byte_method runs itself for a Buffer, named here for Buffer.prototype.
+fn buffer_own_method(name: str) -> bool {
+    name is "slice" | "toString" | "write" ||
+        ((name.starts_with("read") || name.starts_with("write")) && !buffer_instance_method(name) && BYTE_VIEW_NAMES.contains(" $name "))
+}
+
+// The encoding of the direct accessors, like utf8Write and hexSlice.
+priv fn buffer_codec(name: str) -> str {
+    if !(name.ends_with("Write") || name.ends_with("Slice")) { return "" }
+    let codec = name[0..name.len() - 5]
+    if codec is "ascii" | "base64" | "base64url" | "hex" | "latin1" | "ucs2" | "utf8" { codec.clone() } else { "" }
 }
 
 // Strict RFC 3629 UTF-8 validation matching Node's buffer.isUtf8.
@@ -777,6 +868,28 @@ fn Machine.buffer_method(mut vm: Machine, base: Value, name: str, args: Vec<Valu
         fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"this\" argument must be an instance of Buffer")?
     }
     let v = vm.views[base.index]
+    if name == "copy" { return vm.buffer_copy(v, args, line)? }
+    if name == "toJSON" { return vm.buffer_json(v, line)? }
+    let codec = buffer_codec(name)
+    if !codec.is_empty() {
+        let first = args.get_cloned(0) ?? Value {}
+        let second = args.get_cloned(1) ?? Value {}
+        if name.ends_with("Slice") { return vm.buffer_string(v, [string(codec), first, second], line)? }
+        if first.kind != Kind.String { fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "argument must be a string")? }
+        let offset = if second.kind == Kind.Undefined { 0.0 } else { second.numeric(line)?.trunc() }
+        if offset.is_nan() { offset = 0.0 }
+        if offset < 0.0 || offset > v.size.to_f64() {
+            fail vm.node_error(line, "ERR_BUFFER_OUT_OF_BOUNDS", "\"offset\" is outside of buffer bounds", "RangeError")?
+        }
+        let limit = args.get_cloned(2) ?? Value {}
+        let room = v.size.to_f64() - offset
+        let count = if limit.kind == Kind.Undefined { room } else { limit.numeric(line)?.trunc() }
+        if count.is_nan() { count = 0.0 }
+        if count < 0.0 || count > room {
+            fail vm.node_error(line, "ERR_BUFFER_OUT_OF_BOUNDS", "\"length\" is outside of buffer bounds", "RangeError")?
+        }
+        return vm.buffer_write(v, [first, number(offset), number(count), string(codec)], line)?
+    }
     if name == "equals" {
         if args.is_empty() || args[0].kind != Kind.Bytes {
             fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "Expected a Buffer or Uint8Array")?
@@ -794,6 +907,15 @@ fn Machine.buffer_method(mut vm: Machine, base: Value, name: str, args: Vec<Valu
     if name == "swap32" { return vm.buffer_swap(base, 4, line)? }
     if name == "swap64" { return vm.buffer_swap(base, 8, line)? }
     fail Issue { line, message: "Unsupported Buffer method '$name'" }
+}
+
+// Node still accepts Buffer(value) with or without new. A size gives zero bytes.
+fn Machine.legacy_buffer(mut vm: Machine, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() || args[0].kind != Kind.Number { return vm.buffer_call("Buffer.from", args, line)? }
+    if args.len() > 1 && args[1].kind == Kind.String {
+        fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"string\" argument must be of type string. Received type number (${args[0].display()})")?
+    }
+    vm.buffer_call("Buffer.alloc", [args[0].clone()], line)?
 }
 
 fn Machine.buffer_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {

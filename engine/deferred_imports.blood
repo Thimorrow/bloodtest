@@ -78,13 +78,17 @@ fn Program.async_dependency(p: Program) -> bool {
     false
 }
 
-fn Machine.evaluate_graph(mut vm: Machine, p: Program, scopes: Vec<u64>, mut namespaces: Map<u64, u64>, reused: Set<u64>, defer_entry: bool) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn Machine.evaluate_graph(mut vm: Machine, p: Program, scopes: Vec<u64>, mut namespaces: Map<u64, u64>, reused: Set<u64>, defer_entry: bool, entry: u64 = std.u64.MAX) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let count = scopes.len()
+    let root = if entry == std.u64.MAX { count - 1 } else { entry }
+    // The linked graph of a test also holds modules that run on demand. Its
+    // scope table says which ones already ran.
+    let tested = vm.testing && vm.dyn_active == 0
     vm.charge(count * 160, 0)?
     let plan = EvaluationPlan {}
     for m in p.modules { plan.async_body.push(module_suspends(p.nodes, m.body)) }
     let reachable = Set.new<u64>()
-    let stack: Vec<u64> = [count - 1]
+    let stack: Vec<u64> = [root]
     while !stack.is_empty() {
         let i = stack.pop() ?? break
         if !reachable.insert(i) { continue }
@@ -96,7 +100,7 @@ fn Machine.evaluate_graph(mut vm: Machine, p: Program, scopes: Vec<u64>, mut nam
     for m in p.modules {
         let deps: Vec<u64> = []
         for imp in m.imports {
-            if imp.index >= count { continue }
+            if imp.index >= count || (tested && (imp.source == "*dyn_target*" || imp.local == "*original")) { continue }
             if imp.deferred {
                 for dep in vm.async_roots(p, plan.async_body, imp.index)? {
                     vm.charge(24, 0)?
@@ -107,12 +111,16 @@ fn Machine.evaluate_graph(mut vm: Machine, p: Program, scopes: Vec<u64>, mut nam
         plan.dependencies.push(deps)
     }
     // Preserve independent loader roots, including script preludes.
-    for i in 0..count { if !reachable.contains(i) { vm.plan_root(mut plan, i)? } }
+    if entry == std.u64.MAX {
+        for i in 0..count {
+            if !reachable.contains(i) && !(tested && p.nodes[p.modules[i].body].text == "*lazy*") { vm.plan_root(mut plan, i)? }
+        }
+    }
     if defer_entry {
         for root in vm.async_roots(p, plan.async_body, count - 1)? { vm.plan_root(mut plan, root)? }
-    } else { vm.plan_root(mut plan, count - 1)? }
+    } else { vm.plan_root(mut plan, root)? }
     for i in 0..count {
-        if plan.seen.contains(i) || reused.contains(i) { continue }
+        if tested || plan.seen.contains(i) || reused.contains(i) { continue }
         let path = p.modules[i].path
         vm.charge(path.len() + 80, 0)?
         if vm.dyn_active != 0 {
@@ -128,6 +136,14 @@ fn Machine.evaluate_graph(mut vm: Machine, p: Program, scopes: Vec<u64>, mut nam
     for event in plan.events {
         let (i, start) = event
         let m = p.modules[i]
+        if tested {
+            if vm.vitest_scopes[i] == 0 { continue }
+            if vm.dyn_errors.get_cloned(m.path) is .Some(reason) {
+                fail Issue { line: 0, thrown: true, message: vm.render(reason), value: .Some(reason) }
+            }
+            if vm.vitest_scopes[i] == std.u64.MAX && !active.contains(i) { continue }
+            vm.vitest_scopes[i] = std.u64.MAX
+        }
         if reused.contains(i) {
             if start && !vm.module_jobs.contains(m.path) { vm.evaluate_linked(p, m.path, 0)? }
             continue
@@ -155,16 +171,20 @@ fn Machine.evaluate_graph(mut vm: Machine, p: Program, scopes: Vec<u64>, mut nam
                 let job = Value { kind: Kind.Builtin, text: "promise.module", index: output.index, scope: input }
                 vm.bun_subscribe(p, input, move job, 0)?
             }
-            if defer_entry || (vm.dyn_active == 0 && i + 1 == count) { waits.push(output) }
+            if tested {
+                // Setup files and the entry finish one after the other.
+                if entry == std.u64.MAX && (i == root || !reachable.contains(i)) { let _ = vm.bun_wait(p, output, 0)? }
+            } else if defer_entry || (vm.dyn_active == 0 && i + 1 == count) { waits.push(output) }
         } else {
             try { vm.evaluate_module(p, i, scopes[i])? } catch {
                 issue => {
-                    if issue.thrown && vm.dyn_active != 0 {
+                    if issue.thrown && (tested || vm.dyn_active != 0) {
                         vm.dyn_errors.insert(m.path.clone(), issue.value.clone() ?? string(issue.message))
                     }
                     fail issue
                 },
             }
+            if tested { vm.vitest_scopes[i] = 0 }
         }
         // Publish only modules that have actually started. A synchronous
         // throw must leave unvisited siblings available for a later import.
@@ -180,9 +200,11 @@ fn Machine.evaluate_graph(mut vm: Machine, p: Program, scopes: Vec<u64>, mut nam
 }
 
 priv fn Machine.finish_module(mut vm: Machine, p: Program, output: u64, reason: Value, rejected: bool, line: u64) fails { Issue } {
-    let path = vm.heap[output].keys[0].text.clone()
+    let state = vm.heap[output].keys[0].clone()
+    let path = state.text
     let _ = vm.module_jobs.remove(path.clone())
     vm.heap[output].keys.clear()
+    if vm.testing && !rejected && vm.scopes[state.scope].prog == 0 { vm.vitest_scopes[state.index] = 0 }
     if rejected { vm.dyn_errors.insert(path, reason.clone()) }
     vm.bun_settle(p, output, reason, rejected, line)?
 }
@@ -191,9 +213,10 @@ priv fn Machine.start_module_body(mut vm: Machine, p: Program, output: u64, line
     let state = vm.heap[output].keys[0].clone()
     let prog = vm.scopes[state.scope].prog
     if prog != vm.dyn_active {
-        let (owner, previous) = vm.enter_program(prog, line)?
-        defer vm.exit_program(prog, previous, move owner)
-        return vm.start_module_body(owner, output, line)?
+        let lease = vm.enter_program(prog, line)?
+        let result = lease.code.with({ owner => try { vm.start_module_body(owner, output, line)? } })
+        vm.exit_program(move lease)
+        return result?
     }
     let body = p.modules[state.index].body
     if module_suspends(p.nodes, body) {
@@ -218,10 +241,48 @@ fn Machine.module_reaction(mut vm: Machine, p: Program, job: Value, line: u64) n
         let ns = Value { kind: Kind.Namespace, index: job.number.to_u64() }
         return vm.bun_settle(p, job.index, if rejected { result } else { ns }, rejected, line)?
     }
+    if job.text == "promise.isolated" {
+        vm.close_isolation(job.number.to_u64())
+        return vm.bun_settle(p, job.index, if rejected { result } else { Value {} }, rejected, line)?
+    }
     if vm.heap[job.index].keys.is_empty() { return }
     if rejected || job.text == "promise.moduleDone" { return vm.finish_module(p, job.index, result, rejected, line)? }
     vm.heap[job.index].keys[0].number -= 1.0
     if vm.heap[job.index].keys[0].number == 0.0 { vm.start_module_body(p, job.index, line)? }
+}
+
+// True while the module, or one it waits for, runs or still has to run
+// asynchronously. After that every import() shares the outcome.
+fn Machine.module_awaits(vm: Machine, p: Program, index: u64) -> bool {
+    let path = p.modules[index].path
+    if vm.module_jobs.contains(path) || vm.dyn_errors.contains(path) { return true }
+    let order: Vec<u64> = []
+    let seen = Set.new<u64>()
+    vm.collect_lazy_deps(p, index, mut seen, mut order)
+    for i in order { if module_suspends(p.nodes, p.modules[i].body) { return true } }
+    false
+}
+
+// A test imports such a module on demand. As in Node, it starts after the
+// code that asked for it.
+fn Machine.start_awaiting(mut vm: Machine, p: Program, index: u64, ns: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.dyn_active != 0 {
+        let lease = vm.enter_program(0, line)?
+        let result = lease.code.with({ owner => try { vm.start_awaiting(owner, index, ns, line)? } })
+        vm.exit_program(move lease)
+        return result?
+    }
+    let path = p.modules[index].path
+    if !vm.module_jobs.contains(path) && !vm.dyn_errors.contains(path) {
+        vm.escaped = true
+        let scopes = vm.vitest_orig_scopes.clone()
+        let namespaces = Map.new<u64, u64>()
+        try { vm.evaluate_graph(p, scopes, mut namespaces, Set.new<u64>(), false, index)? } catch {
+            Issue { thrown: true, value, message, .. } => vm.dyn_errors.insert(path.clone(), value ?? string(message)),
+            _ => ?,
+        }
+    }
+    vm.module_result(p, path, ns, line)?
 }
 
 // Check the whole synchronous dependency closure before running any body.
@@ -233,9 +294,10 @@ fn Machine.evaluate_linked(mut vm: Machine, p: Program, path: str, line: u64) ne
     }
     let .Some((prog, i, scope)) = vm.deferred_paths.lookup(path) else { return }
     if prog != vm.dyn_active {
-        let (owner, previous) = vm.enter_program(prog, line)?
-        defer vm.exit_program(prog, previous, move owner)
-        return vm.evaluate_linked(owner, path, line)?
+        let lease = vm.enter_program(prog, line)?
+        let result = lease.code.with({ owner => try { vm.evaluate_linked(owner, path, line)? } })
+        vm.exit_program(move lease)
+        return result?
     }
     let stack: Vec<u64> = [i]
     let seen = Set.new<u64>()

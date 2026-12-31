@@ -8,6 +8,7 @@ priv const CURSOR: u64 = 1
 priv const STATUS: u64 = 2
 priv const ERROR: u64 = 3
 priv const BUSY: u64 = 4
+priv const FLOW: u64 = 5
 
 fn Machine.readable_from(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let source = if args.is_empty() { Value {} } else { args[0].clone() }
@@ -32,6 +33,10 @@ fn Machine.readable_from(mut vm: Machine, p: Program, args: Vec<Value>, line: u6
         ((source.kind is .Set | .Map) && !source.text.is_empty()) {
         fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"iterable\" argument must be an instance of Iterable")?
     }
+    vm.new_finite_readable(move source, line)?
+}
+
+fn Machine.new_finite_readable(mut vm: Machine, move source: Value, line: u64) -> Value fails { Issue } {
     vm.record(Kind.Readable, Record { items: [source, number(0.0), string("open"), Value { kind: Kind.Null }, boolean(false)] }, line)?
 }
 
@@ -41,9 +46,13 @@ fn Machine.readable_member(vm: Machine, base: Value, key: str, line: u64) -> Val
         if key is "next" | "return" { return builtin("readable.$key") }
         fail Issue { line, message: "Unsupported Readable iterator property '$key'" }
     }
+    if base.text == "process.stdin" {
+        if key == "fd" { return number(0.0) }
+        if key == "isTTY" { return Value {} }
+    }
     let state = vm.heap[base.index].items
     match key {
-        "iterator" | "toArray" => builtin("readable.$key"),
+        "on" | "once" | "off" | "iterator" | "toArray" => builtin("readable.$key"),
         "constructor" => vm.duplex_classes.get_cloned("node.Readable") ?? builtin("node.Readable"),
         "readable" => boolean(state[STATUS].text == "open"),
         "readableObjectMode" => boolean(true),
@@ -65,7 +74,7 @@ fn Machine.readable_iterator(mut vm: Machine, stream: Value, destroy: bool, line
     it
 }
 
-priv fn Machine.readable_result(mut vm: Machine, value: Value, done: bool, line: u64) -> Value fails { Issue } {
+fn Machine.readable_result(mut vm: Machine, value: Value, done: bool, line: u64) -> Value fails { Issue } {
     let result = Record {}
     result.append_field("value", value.clone())
     result.append_field("done", boolean(done))
@@ -203,8 +212,23 @@ priv fn Machine.readable_collect(mut vm: Machine, p: Program, output: u64, line:
 }
 
 fn Machine.readable_reaction(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if job.text == "promise.readable.start" { return vm.readable_flow(p, job.index, line)? }
     let value = vm.heap[job.scope].items[0].clone()
     let rejected = vm.heap[job.scope].items[2].truth()
+    if job.text == "promise.readable.emit" {
+        let stream = Value { kind: Kind.Readable, index: job.index }
+        if rejected {
+            let _ = vm.emit_event(p, stream, "error", [value], line)?
+        } else if vm.member(value, "done", line)?.truth() {
+            let _ = vm.emit_event(p, stream, "end", [], line)?
+        } else {
+            let chunk = vm.member(value, "value", line)?
+            let _ = vm.emit_event(p, stream, "data", [chunk], line)?
+            return vm.readable_flow(p, job.index, line)?
+        }
+        let _ = vm.emit_event(p, stream, "close", [], line)?
+        return
+    }
     if job.text == "promise.readable.close" {
         let reason = if rejected { value.clone() } else { vm.heap[job.index].keys[0].clone() }
         vm.heap[job.index].keys.clear()
@@ -250,6 +274,22 @@ fn Machine.readable_method(mut vm: Machine, p: Program, base: Value, method: str
             return vm.bun_promise(vm.readable_result(value, true, line)?, false, line)?
         }
     }
+    if base.kind == Kind.Readable && (method is "readable.on" | "readable.once" | "readable.off") {
+        if args.is_empty() || !(args[0].text is "data" | "end" | "error" | "close") {
+            fail Issue { line, message: "Unsupported Readable event" }
+        }
+        let event = builtin("node.events.${method["readable.".len()..]}")
+        let _ = vm.emitter_call(p, base, event, args, line)?
+        // Defer the first pull until all listeners in this turn are attached.
+        if args[0].text == "data" && method != "readable.off" && vm.heap[base.index].items.len() == FLOW &&
+            vm.heap[base.index].items[STATUS].text == "open" {
+            let it = vm.readable_iterator(base, true, line)?
+            vm.charge(72, line)?
+            vm.heap[base.index].items.push(it)
+            vm.bun_enqueue_microtask(Value { kind: Kind.Builtin, text: "promise.readable.start", index: base.index }, line)?
+        }
+        return base.clone()
+    }
     if base.kind == Kind.Readable && method == "readable.iterator" && args.len() <= 1 {
         let destroy = true
         if !args.is_empty() && args[0].kind != Kind.Undefined {
@@ -273,4 +313,13 @@ fn Machine.readable_method(mut vm: Machine, p: Program, base: Value, method: str
         return output
     }
     fail Issue { line, message: "Unsupported receiver or arguments for $method" }
+}
+
+// Share next(), including promise adoption, cursor movement and error
+// cleanup, with Readable.toArray() and async iteration.
+priv fn Machine.readable_flow(mut vm: Machine, p: Program, id: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let it = vm.heap[id].items[FLOW].clone()
+    let input = vm.readable_next(p, it, line)?
+    let job = Value { kind: Kind.Builtin, text: "promise.readable.emit", scope: input.index, index: id }
+    vm.bun_subscribe(p, input.index, move job, line)?
 }

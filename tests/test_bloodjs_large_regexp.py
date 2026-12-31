@@ -68,11 +68,11 @@ class LargeRegExp(unittest.TestCase):
                 with self.subTest(size=size, form=expression[:1]):
                     body = 'const re=' + expression + '; expect(re.test("é")).toBe(true); expect(re.test("z")).toBe(false);'
                     for large in (False, True):
-                        limit = 131072 if large else 4096
-                        self.suite(body, large=large, error=TOO_LONG if size > limit else None)
+                        self.suite(body, large=large, error=TOO_LONG if size > 131072 else None)
 
     def test_normalized_source_and_dynamic_string_patterns(self):
-        for large, limit in ((False, 4096), (True, 131072)):
+        limit = 131072
+        for large in (False, True):
             self.suite(f'const re=RegExp("/".repeat({limit//2})); expect(re.source.length).toBe({limit});',
                        large=large)
             self.suite(f'try {{ new RegExp("/".repeat({limit//2})+"x"); }} catch(e) {{}}',
@@ -127,7 +127,7 @@ class LargeRegExp(unittest.TestCase):
             expect("Ā").toEqual(expect.stringMatching(re));
         """
         self.suite(body, imports=imports)
-        self.suite(body, imports=imports, large=False, error=TOO_LONG)
+        self.suite(body, imports=imports, large=False)
 
     def test_other_limits_still_apply(self):
         pad = generated(size=4700)
@@ -155,12 +155,16 @@ class LargeRegExp(unittest.TestCase):
                    error="Regular expression work limit exceeded")
 
     def test_exact_instruction_and_repetition_boundaries(self):
-        # 8191 units plus Accept. Counted repeats use the ordered compiler.
-        self.suite('const re=/a{4096}b{4095}/; expect(re.test("a".repeat(4096)+"b".repeat(4095))).toBe(true);', large=False)
-        self.suite('const re=/a{4096}b{4096}/;', large=False, error="instruction limit exceeded")
+        # 131071 units plus Accept. Counted repeats use the ordered compiler.
+        self.suite('const re=new RegExp("a{4096}".repeat(31)+"b{4095}"); expect(re.test("a".repeat(126976)+"b".repeat(4095))).toBe(true);', large=False)
+        self.suite('const re=new RegExp("a{4096}".repeat(32));', large=False, error="instruction limit exceeded")
         # The literal test fast path does not need an instruction per byte.
         self.suite('const re=/' + 'x' * 16384 + '/; expect(re.test("x".repeat(16384))).toBe(true);')
-        self.suite('const re=/a{4096}b{4096}/; re.exec("");', large=False, error="instruction limit exceeded")
+        self.suite('const re=new RegExp("a{4096}".repeat(32)); re.exec("");', large=False, error="instruction limit exceeded")
+        # Scripts keep 8192.
+        for source, error in (('/a{4096}b{4095}/', ""), ('/a{4096}b{4096}/', "instruction limit exceeded")):
+            self.entry.write_text(source + '.exec("");')
+            self.assertIn(error, self.cli("bloodjs", self.entry, status=int(bool(error))).stderr)
 
     def test_generated_classifier_failure_and_repair(self):
         imports = 'import {allowed} from "./allowed.mjs";'

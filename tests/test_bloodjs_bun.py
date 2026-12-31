@@ -46,7 +46,8 @@ class BloodBunMocks(unittest.TestCase):
                 expect(jest.spyOn(obj, "add")).toBe(f);
                 expect(obj.add(2)).toBe(6);
                 expect(f.mock.contexts[0]).toBe(obj);
-                expect(f.mock.instances).toEqual([]);
+                expect(f.mock.instances).toHaveLength(1);
+                expect(f.mock.instances[0]).toBe(obj);
                 expect(f.mock.lastCall).toEqual([2]);
                 const saved = f.mock;
                 f.mockClear();

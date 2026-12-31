@@ -145,8 +145,7 @@ class RequireAliases(unittest.TestCase):
             test("indirect", () => api.indirect());
             test("fs", () => expect(typeof api.host().readFileSync).toBe("function"));
             test("module", () => expect(typeof api.module().createRequire).toBe("function"));
-        ''', 2, ("bad.js:1:", "bad.js:1:", "require('absent')", "one local string literal",
-                 "require('./ok')"))
+        ''', 3, ("bad.js:1:", "bad.js:1:", "require('absent')", "require('./ok')"))
         self.write("bad.js", "module.exports = 42;")
         self.check('test("repaired", () => expect(api.read()).toBe(42));')
 

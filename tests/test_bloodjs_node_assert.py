@@ -197,20 +197,23 @@ class NodeAssert(unittest.TestCase):
     def test_unsupported_features_never_count_as_throws(self):
         for expr, message in (
             ('a.throws(()=>missingName())', "Undefined name"),
-            ('function f(){a.throws(f);} f()', "recursion limit"),
-            ('function f(){a.doesNotThrow(f);} f()', "recursion limit"),
-            ('const x={valueOf(){return a.equal(x,1);}}; a.equal(x,1)', "recursion limit"),
+            ('function f(){a.doesNotThrow(f);} f()', "allocation limit"),
+            ('const x={valueOf(){return a.equal(x,1);}}; a.equal(x,1)', "Maximum call stack size exceeded"),
             ('a.throws(()=>a.deepEqual({get x(){return 1;}},{x:1}))', "Unsupported getter"),
             ('a.throws(()=>a.partialDeepStrictEqual({},{}))', "partialDeepStrictEqual"),
             ('a.throws(()=>a.equal(BigInt("16"),"0x10"))', "nondecimal BigInt"),
             ('a.throws(()=>require("node:not-a-real-module"))', "require('node:not-a-real-module')"),
-            ('const spec="assert"; a.throws(()=>require(spec))', "local string literal"),
+            ('const spec="node:inspector"; a.throws(()=>require(spec))', "node:inspector"),
         ):
             with self.subTest(expr=expr):
-                path = self.write("bad.cjs", 'const a=require("assert");try {'+expr+'}catch{console.log("hidden");}')
+                # Only a recursion error may be caught, so any other limit must not print the marker.
+                handler = "if (e instanceof RangeError) throw e;" if "call stack" in message else 'console.log("hidden");'
+                path = self.write("bad.cjs", 'const a=require("assert");try {'+expr+'}catch(e){'+handler+'}')
                 result = self.cli(ROOT / "bloodjs", path, status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)
+        path = self.write("deep.cjs", 'require("assert").throws(function f(){f();}, RangeError)')
+        self.cli(ROOT / "bloodjs", path)
 
     def test_rejects_never_counts_as_a_synchronous_throw(self):
         path = self.write("bad.cjs", 'const a=require("assert"); a.throws(()=>a.rejects(()=>42));')

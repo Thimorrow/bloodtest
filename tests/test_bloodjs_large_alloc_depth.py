@@ -50,20 +50,19 @@ class LargeAllocDepth(unittest.TestCase):
         return json.loads(self.run_cli(NODE, probe))
 
     def test_default_depth_limits_stay_capped(self):
-        # Migrating hardcoded vm.depth >= 128/158/160 to vm.depth_limit(...)
-        # must preserve exact non---large recursion bounds.
+        # Every native helper that calls back shares one bound on the stack.
         cases = [
             ("mock", """
                 import { vi } from "vitest";
                 test("default mock capped", () => {
                     const fn = vi.fn((n) => (n === 0 ? 0 : fn(n - 1)));
-                    expect(fn(85)).toBe(0);
+                    expect(fn(100000)).toBe(0);
                 });
             """),
             ("structuredClone", """
                 test("default structuredClone capped", () => {
                     let cur = { leaf: 1 };
-                    for (let i = 0; i < 185; i++) cur = { next: cur };
+                    for (let i = 0; i < 100000; i++) cur = { next: cur };
                     structuredClone(cur);
                 });
             """),
@@ -71,14 +70,14 @@ class LargeAllocDepth(unittest.TestCase):
                 import qs from "node:querystring";
                 test("default querystring capped", () => {
                     let depth = 0;
-                    const enc = (s) => (++depth < 80 ? qs.stringify({ a: "1" }, "&", "=", { encodeURIComponent: enc }) : s);
+                    const enc = (s) => (++depth < 100000 ? qs.stringify({ a: "1" }, "&", "=", { encodeURIComponent: enc }) : s);
                     qs.stringify({ k: "v" }, "&", "=", { encodeURIComponent: enc });
                 });
             """),
             ("String.raw", """
                 test("default String.raw capped", () => {
                     let depth = 0;
-                    const v = () => ({ toString() { return ++depth < 45 ? String.raw({ raw: ["", ""] }, v()) : "x"; } });
+                    const v = () => ({ toString() { return ++depth < 100000 ? String.raw({ raw: ["", ""] }, v()) : "x"; } });
                     String.raw({ raw: ["", ""] }, v());
                 });
             """),
@@ -87,7 +86,7 @@ class LargeAllocDepth(unittest.TestCase):
                 test("default diagnostics_channel capped", () => {
                     const ch = dc.channel("default-dc");
                     ch.subscribe((m) => { if (m.n > 0) ch.publish({ n: m.n - 1 }); });
-                    ch.publish({ n: 60 });
+                    ch.publish({ n: 100000 });
                 });
             """),
         ]
@@ -227,7 +226,7 @@ class LargeAllocDepth(unittest.TestCase):
             ("structuredClone", """
                 test("deep clone", () => {
                     let c = { leaf: 1 };
-                    for (let i = 0; i < 240; i++) c = { n: c };
+                    for (let i = 0; i < 100000; i++) c = { n: c };
                     structuredClone(c);
                 });
             """),

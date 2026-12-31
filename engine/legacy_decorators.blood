@@ -1,0 +1,245 @@
+namespace bloodjs
+
+// The older decorators of TypeScript, which experimentalDecorators in the
+// tsconfig.json of the project selects. The parser collects them in a plan
+// that belongs to the class. It runs once the class is complete.
+
+// How a file writes decorators. Metadata describes the declared types.
+@derive(Copy)
+struct DecoratorMode { legacy: bool = false, metadata: bool = false }
+
+// The decorators and types of the parameter list that was read last, and the
+// tokens of the type that follows it.
+struct DecoratedParameters { list: Vec<u64> = [], types: Vec<(u64, u64)> = [], from: u64 = 0, to: u64 = 0 }
+
+// Like the reference, only the configuration of the project itself counts.
+fn Loader.decorator_mode(loader: Loader, path: str, tokens: Vec<Token>) -> DecoratorMode needs { std.sys.Fs } fails { Issue } {
+    let used = ts_extension(path) && (for token in tokens { if token.kind == "op" && token.text == "@" { break true } } else { false })
+    if !used { return DecoratorMode {} }
+    let file = std.path.join(if loader.config.root.is_empty() { "." } else { loader.config.root }, "tsconfig.json")
+    let legacy = compiler_flag(file, "experimentalDecorators")?
+    let metadata = legacy && compiler_flag(file, "emitDecoratorMetadata")?
+    if metadata && loader.config.jest { fail Issue { line: 0, message: "Unsupported emitDecoratorMetadata in $file" } }
+    // esbuild ignores the option. shortcut: Vite 8 does not, support it once a project uses that.
+    DecoratorMode { legacy, metadata: metadata && loader.config.root.is_empty() }
+}
+
+// TypeScript leaves out a field that only has a type, unless it defines fields.
+fn drops_type_fields(file: str) -> bool needs { std.sys.Fs } fails { Issue } {
+    if !(std.sys.Fs.exists(file) ?? false) { return false }
+    if compiler_option(file, "useDefineForClassFields", 0)? is .Some(value) { return !(value.as_bool() ?? false) }
+    let target = if compiler_option(file, "target", 0)? is .Some(value) { std.text.lower(value.as_str() ?? "") } else { "" }
+    !(target is "es2022" | "es2023" | "es2024" | "es2025" | "es2026" | "es2027" | "es2028" | "es2029" | "esnext")
+}
+
+priv fn compiler_flag(file: str, name: str) -> bool needs { std.sys.Fs } fails { Issue } {
+    if compiler_option(file, name, 0)? is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+priv fn compiler_option(file: str, name: str, depth: u64) -> Option<std.json.Value> needs { std.sys.Fs } fails { Issue } {
+    let text = try { std.sys.Fs.read_regular_bounded(file, 1048576)?.to_str()?.clone() } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let invalid = Issue { line: 0, message: "Unsupported $file" }
+    let config = std.json.Value.parse(jsonc_text(text) ?? fail invalid) ?? fail invalid
+    if config.get_view("compilerOptions") is .Some(options) && options.get_view(name) is .Some(value) { return .Some(value.to_owned()) }
+    let .Some(parent) = config.get_view("extends") else { return .None }
+    let names: Vec<str> = []
+    if parent.as_str() is .Some(one) { names.push(one.clone()) }
+    else if parent is .List { items } { for i in 0..items.len() { names.push((items.get(i).as_str() ?? "").clone()) } }
+    if depth >= 8 { fail invalid }
+    names.reverse()
+    for from in names {
+        let path = if from.starts_with(".") || from.starts_with("/") {
+            let base = std.path.normalize(if from.starts_with("/") { from.clone() } else { std.path.join(std.path.parent(file) ?? ".", from) })
+            if base.ends_with(".json") { base } else { "$base.json" }
+        } else { resolve_package(file, from, ViteConfig {}, true) ?? resolve_package(file, "$from.json", ViteConfig {}, true) ?? resolve_package(file, "$from/tsconfig.json", ViteConfig {}, true) ?? continue }
+        if compiler_option(path, name, depth + 1)? is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+priv fn op_text(tokens: Vec<Token>, at: u64) -> str {
+    if tokens[at].kind == "op" { tokens[at].text.clone() } else { "" }
+}
+
+// The constructor that stands for a type at run time, or '=' and the name of
+// a value. This follows Bun, which only looks at the syntax.
+priv fn type_constructor(tokens: Vec<Token>, first: u64, last: u64) -> str {
+    let from = first
+    let to = last
+    if from < to && tokens[from].text == ":" && tokens[from].kind == "op" { from += 1 }
+    if from < to && op_text(tokens, from) == "|" { from += 1 }
+    if from >= to { return "Object" }
+    let depth = 0u64
+    let bars: Vec<u64> = []
+    let closed = std.u64.MAX
+    for at in from..to {
+        let text = op_text(tokens, at)
+        if text is "(" | "[" | "{" | "<" { depth += 1 }
+        else if text == "<<" { depth += 2 }
+        else if text is ")" | "]" | "}" | ">" | ">>" | ">>>" {
+            depth -= std.num.min(depth, if text.starts_with(">") { text.len() } else { 1 })
+            if depth == 0 && closed == std.u64.MAX { closed = at }
+        }
+        else if depth == 0 {
+            if text == "=>" && bars.is_empty() { return "Function" }
+            if text == "|" { bars.push(at) }
+            if text == "&" || (tokens[at].kind == "id" && (tokens[at].text is "extends" | "is")) { return "Object" }
+        }
+    }
+    if !bars.is_empty() {
+        // Null and undefined do not count. Different types become Object.
+        bars.push(to)
+        let start = from
+        let found = ""
+        for bar in bars {
+            let name = type_constructor(tokens, start, bar)
+            start = bar + 1
+            if name == "undefined" { continue }
+            if !found.is_empty() && found != name { return "Object" }
+            found = name
+        }
+        return if found.is_empty() { "undefined" } else { found }
+    }
+    if op_text(tokens, from) == "(" && closed == to - 1 { return type_constructor(tokens, from + 1, closed) }
+    if tokens[from].kind == "id" && tokens[from].text == "readonly" { from += 1 }
+    if to - from > 2 && op_text(tokens, to - 1) == "]" && op_text(tokens, from) != "[" { return if op_text(tokens, to - 2) == "[" { "Array" } else { "Object" } }
+    let token = tokens[from]
+    if token.kind == "op" && !token.template_op { return if token.text == "[" { "Array" } else if token.text == "-" { "Number" } else { "Object" } }
+    if token.kind == "num" { return "Number" }
+    if token.kind != "id" { return "String" }
+    match token.text {
+        "string" => return "String", "number" => return "Number", "boolean" | "true" | "false" => return "Boolean",
+        "bigint" => return "BigInt", "symbol" => return "Symbol",
+        "void" | "undefined" | "null" | "never" => return "undefined",
+        "any" | "unknown" | "object" | "this" | "typeof" | "keyof" | "unique" | "infer" | "asserts" | "import" => return "Object",
+        _ => {},
+    }
+    let name = "=${token.text}"
+    let at = from + 1
+    while at + 1 < to && op_text(tokens, at) == "." {
+        name.push(".${tokens[at + 1].text}")
+        at += 2
+    }
+    name
+}
+
+// A type of the metadata. A name without a value counts as Object.
+priv fn Parser.runtime_type(mut p: Parser, name: str, line: u64) -> u64 fails { Issue } {
+    if !name.starts_with("=") { return p.put("legacy_type", line, name)? }
+    let parts: Vec<str> = []
+    let path = name[1..name.len()].clone()
+    for part in path.split(".") { parts.push(part.clone()) }
+    let value = p.put("id", line, parts[0])?
+    let known = p.put("unary", line, "typeof", [value])?
+    for i in 1..parts.len() { value = p.put("get", line, parts[i], [value])? }
+    p.put("legacy_type", line, "", [known, value])?
+}
+
+fn Parser.parameter_decorators(mut p: Parser, mut found: DecoratedParameters, index: u64) fails { Issue } {
+    let first = p.pos
+    let list = p.decorator_list()?
+    if list == 0 { return }
+    p.erase(first)
+    for id in p.nodes[list - 1].children.clone() { found.list.push(p.put("legacy_parameter", p.nodes[id].line, "$index", [id])?) }
+}
+
+// One step of the plan. accessor is "get", "set", "field",
+// "class", "bare" for a class without a constructor, or empty.
+fn Parser.legacy_step(mut p: Parser, mut plan: Vec<u64>, op: str, key: str, line: u64, decorations: u64, found: DecoratedParameters, accessor: str, asynchronous: bool = false) fails { Issue } {
+    if decorations == 0 && found.list.is_empty() { return }
+    let children = if decorations == 0 { [] } else { p.nodes[decorations - 1].children.clone() }
+    for id in found.list { children.push(id) }
+    if p.decorators.metadata && accessor != "bare" {
+        let types: Vec<u64> = []
+        for (from, to) in found.types { types.push(p.runtime_type(type_constructor(p.tokens, from, to), line)?) }
+        let result = type_constructor(p.tokens, found.from, found.to)
+        let bare = found.from == found.to
+        let own = match accessor {
+            "class" => "",
+            "" => "Function",
+            "set" => if found.types.is_empty() { "Object" } else { type_constructor(p.tokens, found.types[0].0, found.types[0].1) },
+            "get" if bare => "undefined",
+            _ => result.clone(),
+        }
+        let first = children.len()
+        if !own.is_empty() {
+            let id = p.runtime_type(own, line)?
+            children.push(p.put("legacy_metadata", line, "design:type", [id])?)
+        }
+        if accessor != "field" { children.push(p.put("legacy_metadata", line, "design:paramtypes", move types)?) }
+        if accessor == "set" { children.swap(first, first + 1) }
+        if accessor.is_empty() {
+            // Bun ignores the declared type if only a parameter is decorated.
+            let id = p.runtime_type(if decorations == 0 { "Object" } else if !bare { result } else if asynchronous { "=Promise" } else { "undefined" }, line)?
+            children.push(p.put("legacy_metadata", line, "design:returntype", [id])?)
+        }
+    }
+    plan.push(p.put(op, line, key, move children)?)
+}
+
+// Bun applies the decorators of instance members first, then the static ones.
+fn Parser.legacy_plan(mut p: Parser, class: u64, plan: Vec<u64>) fails { Issue } {
+    if plan.is_empty() { return }
+    let steps: Vec<u64> = []
+    for shared in [false, true] { for id in plan { if p.nodes[id].op.starts_with("legacy_static") == shared && p.nodes[id].op != "legacy_class" { steps.push(id) } } }
+    for id in plan { if p.nodes[id].op == "legacy_class" { steps.push(id) } }
+    let line = p.nodes[class].line
+    let list = p.put("legacy_plan", line, "", move steps)?
+    p.attach_decorators(class, list + 1)
+}
+
+priv const LEGACY_JS: str = r#"
+return (Class, key, shared, field, decorators, parameters, metadata) => {
+  const whole = key === undefined, target = whole || shared ? Class : Class.prototype;
+  const list = [...decorators, ...parameters.map(([index, decorator]) => (target, key) => decorator(target, key, index)),
+    ...(typeof Reflect.metadata === "function" ? metadata.map(([name, value]) => Reflect.metadata(name, value)) : [])];
+  const own = whole || field ? undefined : Object.getOwnPropertyDescriptor(target, key);
+  let result = whole ? target : own;
+  if (typeof Reflect.decorate === "function") result = whole ? Reflect.decorate(list, target) : Reflect.decorate(list, target, key, own);
+  else for (const decorator of list.reverse()) result = (whole ? decorator(result) : decorator(target, key, result)) || result;
+  if (!whole && result) Object.defineProperty(target, key, result);
+  return result;
+};
+"#
+
+// The class that the plan leaves in place of class.
+fn Machine.legacy_decorate(mut vm: Machine, p: Program, n: Node, class: Value, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let apply = if vm.offline.modules.get_cloned("legacy.decorate") is .Some(known) { known } else {
+        let factory = vm.engine_script(p, "typescript:decorate", "", LEGACY_JS, n.line)?
+        let made = vm.call(p, factory, [], n.line)?
+        vm.offline.modules.insert("legacy.decorate", made.clone())
+        vm.escaped = true
+        made
+    }
+    let final = class.clone()
+    for id in p.nodes[n.decorators - 1].children {
+        let step = p.nodes[id]
+        let decorators = Record {}
+        let parameters = Record {}
+        let metadata = Record {}
+        for child in step.children {
+            let part = p.nodes[child]
+            if part.op == "legacy_parameter" {
+                let value = vm.eval_node(p, part.children[0], scope)?
+                parameters.items.push(vm.record(Kind.Array, Record { items: [number(std.num.parse_f64(part.text) ?? 0.0), value] }, part.line)?)
+            } else if part.op == "legacy_metadata" {
+                let types = Record {}
+                for item in part.children { types.items.push(vm.legacy_type(p, p.nodes[item], scope)?) }
+                let value = if part.text == "design:paramtypes" { vm.record(Kind.Array, move types, part.line)? } else { types.items[0].clone() }
+                metadata.items.push(vm.record(Kind.Array, Record { items: [string(part.text), value] }, part.line)?)
+            } else { decorators.items.push(vm.eval_node(p, child, scope)?) }
+        }
+        let whole = step.op == "legacy_class"
+        let args: Vec<Value> = [class.clone(), if whole { Value {} } else { string(step.text) }, boolean(step.op.starts_with("legacy_static")), boolean(step.op.ends_with("field"))]
+        for list in [decorators, parameters, metadata] { args.push(vm.record(Kind.Array, list.clone(), step.line)?) }
+        let result = vm.call(p, apply, args, step.line)?
+        if whole { final = result }
+    }
+    final
+}
+
+priv fn Machine.legacy_type(mut vm: Machine, p: Program, n: Node, scope: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if n.children.is_empty() { return if n.text == "undefined" { Value {} } else { builtin(n.text) } }
+    if vm.eval_node(p, n.children[0], scope)?.text == "undefined" { return builtin("Object") }
+    vm.eval_node(p, n.children[1], scope)?
+}

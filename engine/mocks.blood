@@ -7,8 +7,9 @@ enum Effect { Default, Call, Return, Throw, Receiver, BunAsync, BunResolve, BunR
 struct Behavior { effect: Effect = Effect.Default, value: Value = Value {} }
 
 struct Mock {
-    // Heap length at creation. A mock dies with the region that owns it.
-    born: u64,
+    // Captured at creation. Replacing the implementation never changes arity.
+    arity: u64 = 0,
+    fields: Option<u64> = .None,
     owner: MockOwner = MockOwner.Vitest,
     instances: u64 = 0,
     history: u64 = 0,
@@ -31,7 +32,11 @@ struct Mock {
     // Consumed entries stay in front of next until the queue drains.
     once: Vec<Behavior> = [],
     next: u64 = 0,
+    // What withImplementation() replaced while its promise is pending.
+    replaced: Vec<Replaced> = [],
 }
+
+struct Replaced { token: u64, current: Behavior, once: Vec<Behavior>, next: u64 }
 
 fn Value.is_mock(v: Value) -> bool { v.kind == Kind.Mock && v.text.is_empty() }
 fn Value.callable(v: Value) -> bool {
@@ -53,6 +58,10 @@ priv fn mock_method_name(name: str) -> bool {
 
 fn Machine.mock_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
     if base.text.is_empty() {
+        if key == "length" { return number(vm.mocks[base.index].arity.to_f64()) }
+        if vm.mocks[base.index].fields is .Some(fields) && vm.heap[fields].property(key) is .Some(at) {
+            return vm.heap[fields].properties[at].read_value()
+        }
         if bun_promise_method(key) {
             return Value { kind: Kind.Mock, index: base.index, text: key.clone() }
         }
@@ -64,14 +73,15 @@ fn Machine.mock_member(vm: Machine, base: Value, key: str, line: u64) -> Value f
             if key == "_isMockFunction" { return boolean(true) }
             if vm.mocks[base.index].owner == MockOwner.Jest {
                 if key == "name" { return string("mockConstructor") }
+                if key == "toString" { return builtin("Function.prototype.toString") }
                 if key is "mockThrow" | "mockThrowOnce" { fail Issue { line, message: "Unsupported Jest mock property '$key'" } }
             }
             if key == "name" { return string(vm.mocks[base.index].name) }
             if key is "withImplementation" | "mockReturnThis" { return Value { kind: Kind.Mock, index: base.index, text: key.clone() } }
         }
-        if key == "mock" || mock_method_name(key) { return Value { kind: Kind.Mock, index: base.index, text: key.clone() } }
+        if key == "mock" || key == "withImplementation" || mock_method_name(key) { return Value { kind: Kind.Mock, index: base.index, text: key.clone() } }
         // Libraries tag functions with their own symbols. A mock has none.
-        if user_symbol_key(key) { return Value {} }
+        if user_symbol_key(key) || key == "__esModule" { return Value {} }
         fail Issue { line, message: "Unsupported mock property '$key'" }
     }
     if base.text != "mock" { fail Issue { line, message: "Unsupported property '$key' of ${base.text}" } }
@@ -92,20 +102,31 @@ fn Machine.mock_member(vm: Machine, base: Value, key: str, line: u64) -> Value f
 
 // A mock from an earlier region now refers to something in this one. Keep
 // the current region, just like any other write to shared state.
-priv fn Machine.touch_mock(mut vm: Machine, at: u64) {
-    if vm.mocks[at].born < vm.prior_heap { vm.escaped = true }
+// Store user-defined properties separately from framework state. A field
+// assigned on an older mock must survive rollback of the current test heap.
+fn Machine.write_mock_field(mut vm: Machine, base: Value, key: str, value: Value, line: u64) fails { Issue } {
+    if key is "name" | "length" {
+        fail vm.node_error(line, "", "Cannot assign to read only property '$key'")?
+    }
+    if (key is "__proto__" | "prototype" | "then" | "mock" | "_isMockFunction" | "withImplementation" | "mockReturnThis") ||
+        mock_method_name(key) || bun_promise_method(key) {
+        fail Issue { line, message: "Unsupported write to mock.$key" }
+    }
+    if vm.mocks[base.index].fields.is_none() {
+        vm.touch_mock(base.index)
+        let fields = vm.record(Kind.Object, Record {}, line)?
+        vm.mocks[base.index].fields = .Some(fields.index)
+    }
+    vm.write_application(base, key, value, line)?
 }
 
-// The heap has just been cut back to its prior length.
-fn Machine.release_mocks(mut vm: Machine) {
-    let live = vm.mocks.len()
-    while live > 0 && vm.mocks[live - 1].born >= vm.prior_heap { live -= 1 }
-    vm.mocks.truncate(live)
+priv fn Machine.touch_mock(mut vm: Machine, at: u64) {
+    if at < vm.prior_mocks { vm.escaped = true }
 }
 
 priv fn Machine.implementation(mut vm: Machine, p: Program, value: Value, line: u64, owner: MockOwner = MockOwner.Vitest) -> Behavior fails { Issue } {
     if value.kind == Kind.Undefined { return Behavior {} }
-    if value.kind == Kind.Function && vm.source_node(p, value).asynchronous() {
+    if value.kind == Kind.Function && vm.with_program(p, vm.source_prog(value), { code => code.nodes[value.index].asynchronous() }) {
         return Behavior { effect: Effect.BunAsync, value: value.clone() }
     }
     let host = value.kind == Kind.Builtin && !host_object(value.text)
@@ -115,14 +136,25 @@ priv fn Machine.implementation(mut vm: Machine, p: Program, value: Value, line: 
     Behavior { effect: Effect.Call, value: value.clone() }
 }
 
-fn Machine.new_mock(mut vm: Machine, initial: Behavior, line: u64) -> Value fails { Issue } {
-    vm.charge(512, line)?
-    let born = vm.heap.len()
+fn Machine.new_mock(mut vm: Machine, p: Program, initial: Behavior, line: u64) -> Value fails { Issue } {
+    vm.charge(544, line)?
+    let arity = 0u64
+    if initial.effect is .Call | .BunAsync {
+        let impl = initial.value
+        if impl.kind == Kind.Function {
+            arity = vm.function_arity(p, impl)
+            if impl.text == "bound" && vm.functions.lookup(impl.number.to_u64()) is .Some(obj) &&
+                vm.heap[obj].property("length") is .Some(field) {
+                arity = vm.heap[obj].properties[field].value.number.to_u64()
+            }
+        } else if impl.is_mock() { arity = vm.mocks[impl.index].arity }
+        else if impl.kind == Kind.Builtin && builtin_ctor_length(impl.text) is .Some(size) { arity = size.to_u64() }
+    }
     let calls = vm.record(Kind.Array, Record {}, line)?
     let results = vm.record(Kind.Array, Record {}, line)?
     let order = vm.record(Kind.Array, Record {}, line)?
     let index = vm.mocks.len()
-    vm.mocks.push(Mock { born, calls, results, order, initial: initial.clone(), current: initial.clone() })
+    vm.mocks.push(Mock { arity, calls, results, order, initial: initial.clone(), current: initial.clone() })
     Value { kind: Kind.Mock, index }
 }
 
@@ -130,7 +162,7 @@ fn Machine.owned_mock(mut vm: Machine, p: Program, owner: MockOwner, value: Valu
     let initial = if value.callable() || value.kind == Kind.Builtin { vm.implementation(p, value, line, owner)? }
         else { Behavior { effect: Effect.Return, value: value.clone() } }
     vm.charge(name.len() + value.text.len(), line)?
-    let callback = vm.new_mock(initial, line)?
+    let callback = vm.new_mock(p, initial, line)?
     vm.mocks[callback.index].owner = owner
     vm.mocks[callback.index].name = name.clone()
     vm.mock_history(callback.index, line)?
@@ -138,7 +170,7 @@ fn Machine.owned_mock(mut vm: Machine, p: Program, owner: MockOwner, value: Valu
 }
 
 // Install new arrays. A log saved before the clear keeps its contents.
-priv fn Machine.clear_mock(mut vm: Machine, at: u64, line: u64) fails { Issue } {
+fn Machine.clear_mock(mut vm: Machine, at: u64, line: u64) fails { Issue } {
     vm.touch_mock(at)
     let calls = vm.record(Kind.Array, Record {}, line)?
     let results = vm.record(Kind.Array, Record {}, line)?
@@ -250,11 +282,11 @@ priv fn spy_callable(value: Value) -> bool {
     value.callable() || (value.kind == Kind.Builtin && !host_object(value.text))
 }
 
-priv fn Machine.spy_shadow_install(mut vm: Machine, p: Program, obj: u64, key: str, original: Value, enumerable: bool, line: u64) -> Value fails { Issue } {
+priv fn Machine.spy_shadow_install(mut vm: Machine, p: Program, owner: MockOwner, obj: u64, key: str, original: Value, enumerable: bool, line: u64) -> Value fails { Issue } {
     if !vm.heap[obj].extensible || vm.heap[obj].frozen || vm.heap[obj].sealed {
         fail vm.node_error(line, "", "Cannot redefine property '$key'")?
     }
-    let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+    let spy = vm.owned_mock(p, owner, original, if owner == MockOwner.Jest { "jest.fn()" } else { key.clone() }, line)?
     vm.charge(key.len() + 96, line)?
     vm.mocks[spy.index].spy = .Some(MockSpy { object: obj, key: key.clone(), original: Value {} })
     if obj < vm.prior_heap { vm.escaped = true }
@@ -275,9 +307,9 @@ priv fn Machine.spy_shadow_install(mut vm: Machine, p: Program, obj: u64, key: s
 // Own properties store the original Value in MockSpy; inherited/virtual
 // methods are shadowed with a configurable own property whose MockSpy stores
 // original = Undefined so mockRestore/restoreAllMocks deletes the shadow.
-priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+fn Machine.spy_method(mut vm: Machine, p: Program, owner: MockOwner, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if args.len() != 2 || args[1].kind != Kind.String ||
-        !(args[0].kind is .Object | .Class | .Function | .Array | .Builtin) {
+        !((args[0].kind is .Object | .Class | .Function | .Array | .Builtin | .Map | .Set | .Date) || args[0].own_host()) {
         return vm.spy_on(p, MockOwner.Vitest, args, line)?
     }
     let target = args[0]
@@ -295,7 +327,7 @@ priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, lin
         if !spy_callable(original) {
             fail Issue { line, message: "BloodJS spyOn requires an own function property" }
         }
-        let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+        let spy = vm.owned_mock(p, owner, original, if owner == MockOwner.Jest { "jest.fn()" } else { key.clone() }, line)?
         vm.charge(spy_key.len() + 96, line)?
         vm.mocks[spy.index].spy = .Some(MockSpy { object: std.u64.MAX, key: spy_key.clone(), original: Value {} })
         vm.escaped = true
@@ -328,7 +360,7 @@ priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, lin
                     else { vm.member(target, key, line)? }
                 if original.is_mock() { return original }
                 if spy_callable(original) {
-                    let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+                    let spy = vm.owned_mock(p, owner, original, if owner == MockOwner.Jest { "jest.fn()" } else { key.clone() }, line)?
                     vm.charge(key.len() + 96, line)?
                     let set_stub = has_stub || slot == std.u64.MAX
                     vm.mocks[spy.index].spy = .Some(MockSpy {
@@ -361,7 +393,7 @@ priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, lin
                 let original = vm.member(target, key, line)?
                 if original.is_mock() { return original }
                 if spy_callable(original) {
-                    return vm.spy_shadow_install(p, obj, key, original, true, line)?
+                    return vm.spy_shadow_install(p, owner, obj, key, original, true, line)?
                 }
             }
             return vm.spy_on(p, MockOwner.Vitest, args, line)?
@@ -374,14 +406,14 @@ priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, lin
             fail Issue { line, message: "BloodJS spyOn requires an own function property" }
         }
         if found.0 == obj {
-            let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+            let spy = vm.owned_mock(p, owner, original, if owner == MockOwner.Jest { "jest.fn()" } else { key.clone() }, line)?
             vm.charge(key.len() + 96, line)?
             vm.mocks[spy.index].spy = .Some(MockSpy { object: obj, key: key.clone(), original })
             if obj < vm.prior_heap { vm.escaped = true }
             vm.heap[obj].set_field(key, spy.clone())
             return spy
         }
-        return vm.spy_shadow_install(p, obj, key, original, prop.enumerable, line)?
+        return vm.spy_shadow_install(p, owner, obj, key, original, prop.enumerable, line)?
     }
     let obj = if target.kind == Kind.Function {
         match vm.functions.lookup(target.number.to_u64()) {
@@ -393,10 +425,11 @@ priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, lin
                     fail Issue { line, message: "BloodJS spyOn requires an own function property" }
                 }
                 let id = vm.function_object(p, target, line)?
-                return vm.spy_shadow_install(p, id, key, original, false, line)?
+                return vm.spy_shadow_install(p, owner, id, key, original, false, line)?
             },
         }
-    } else {
+    } else if target.kind == Kind.Date { vm.ensure_date_record(target, line)? }
+        else if target.own_host() { vm.ensure_web_own(target, line)? } else {
         target.index
     }
     let .Some(found) = vm.lookup_property(obj, key, line)? else {
@@ -405,7 +438,7 @@ priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, lin
         if !spy_callable(original) {
             fail Issue { line, message: "BloodJS spyOn requires an own function property" }
         }
-        return vm.spy_shadow_install(p, obj, key, original, false, line)?
+        return vm.spy_shadow_install(p, owner, obj, key, original, false, line)?
     }
     let prop = vm.heap[found.0].properties[found.1].clone()
     if prop.accessor {
@@ -417,14 +450,14 @@ priv fn Machine.vitest_spy_on(mut vm: Machine, p: Program, args: Vec<Value>, lin
         fail Issue { line, message: "BloodJS spyOn requires an own function property" }
     }
     if found.0 == obj {
-        let spy = vm.owned_mock(p, MockOwner.Vitest, original, key, line)?
+        let spy = vm.owned_mock(p, owner, original, if owner == MockOwner.Jest { "jest.fn()" } else { key.clone() }, line)?
         vm.charge(key.len() + 96, line)?
         vm.mocks[spy.index].spy = .Some(MockSpy { object: obj, key: key.clone(), original })
         if obj < vm.prior_heap { vm.escaped = true }
         vm.heap[obj].set_field(key, spy.clone())
         return spy
     }
-    vm.spy_shadow_install(p, obj, key, original, prop.enumerable, line)?
+    vm.spy_shadow_install(p, owner, obj, key, original, prop.enumerable, line)?
 }
 
 fn Machine.vi_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -493,10 +526,11 @@ fn Machine.vi_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, lin
         vm.stubbed.set_field(args[0].text, args[1].clone())
         return builtin("vi")
     }
+    if name is "vi.doMock" | "vi.doUnmock" { return vm.vitest_do_mock(name, args, line)? }
     if name == "vi.resetModules" { return vm.vitest_reset_modules_call(p, args, line)? }
     if name.starts_with("vi.waitFor.") { return vm.wait_for_step(p, name, args, line)? }
     if name == "vi.spyOn" && args.len() == 3 { return vm.vitest_accessor(p, args, line)? }
-    if name == "vi.spyOn" { return vm.vitest_spy_on(p, args, line)? }
+    if name == "vi.spyOn" { return vm.spy_method(p, MockOwner.Vitest, args, line)? }
     if virtual_api(name[3..name.len()]) { return vm.virtual_control(p, name, args, line)? }
     if name is "vi.clearAllMocks" | "vi.resetAllMocks" | "vi.restoreAllMocks" {
         if !args.is_empty() { fail Issue { line, message: "$name expects no arguments" } }
@@ -512,10 +546,10 @@ fn Machine.vi_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, lin
     }
     if name == "vi.fn" {
         if args.len() > 1 { fail Issue { line, message: "vi.fn expects at most one implementation" } }
-        if args.is_empty() { return vm.new_mock(Behavior {}, line)? }
+        if args.is_empty() { return vm.new_mock(p, Behavior {}, line)? }
         if args[0].is_mock() { return args[0].clone() }
         let initial = vm.implementation(p, args[0], line)?
-        return vm.new_mock(initial, line)?
+        return vm.new_mock(p, initial, line)?
     }
     if args.len() != 1 { fail Issue { line, message: "$name requires one argument" } }
     if name == "vi.isMockFunction" { return boolean(args[0].is_mock()) }
@@ -614,30 +648,58 @@ priv fn Machine.perform(mut vm: Machine, p: Program, behavior: Behavior, args: V
     }
 }
 
-priv fn Machine.temporary_mock(mut vm: Machine, p: Program, at: u64, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+// An async callback keeps the replacement until its promise settles. Code
+// that runs in between, also that of the caller, sees the replacement.
+priv fn Machine.temporary_mock(mut vm: Machine, p: Program, at: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.len() != 2 || !args[0].callable() || !args[1].callable() {
         fail Issue { line, message: "withImplementation requires two functions" }
     }
     let owner = vm.mocks[at].owner
     let temporary = vm.implementation(p, args[0], line, owner)?
     vm.touch_mock(at)
+    vm.identity += 1
+    let token = vm.identity
     let saved = std.mem.replace(mut vm.mocks[at].current, move temporary)
     let once = std.mem.take(mut vm.mocks[at].once)
-    let next = vm.mocks[at].next
+    vm.mocks[at].replaced.push(Replaced { token, current: saved, once, next: vm.mocks[at].next })
     vm.mocks[at].next = 0
-    defer {
-        vm.mocks[at].current = saved
-        vm.mocks[at].once = once
-        vm.mocks[at].next = next
+    let pending = false
+    defer { if !pending { vm.restore_implementation(at, token) } }
+    let result = vm.call(p, args[1], [], line)?
+    if result.kind != Kind.BunPromise { return if owner == MockOwner.Vitest { Value { kind: Kind.Mock, index: at } } else { Value {} } }
+    let done = Value { kind: Kind.Builtin, text: "vi.implementation.done", index: at, number: token.to_f64() }
+    let failed = Value { kind: Kind.Builtin, text: "vi.implementation.failed", index: at, number: token.to_f64() }
+    let promise = vm.bun_then(p, result, "Promise.prototype.then", [done, failed], line)?
+    pending = true
+    promise
+}
+
+priv fn Machine.restore_implementation(mut vm: Machine, at: u64, token: u64) {
+    if at >= vm.mocks.len() { return }
+    let i = for i in 0..vm.mocks[at].replaced.len() { if vm.mocks[at].replaced[i].token == token { break i } } else { return }
+    let old = vm.mocks[at].replaced[i].clone()
+    vm.mocks[at].replaced = vm.mocks[at].replaced.filter { item => item.token != token }
+    vm.touch_mock(at)
+    vm.mocks[at].current = old.current
+    vm.mocks[at].once = old.once
+    vm.mocks[at].next = old.next
+}
+
+fn Machine.implementation_settled(mut vm: Machine, target: Value, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    let at = target.index
+    vm.restore_implementation(at, target.number.to_u64())
+    if target.text == "vi.implementation.failed" {
+        let reason = offline_arg(args, 0)
+        fail Issue { line, message: vm.render(reason), thrown: true, value: .Some(reason) }
     }
-    let _ = vm.call(p, args[1], [], line)?
+    if at < vm.mocks.len() && vm.mocks[at].owner == MockOwner.Vitest { Value { kind: Kind.Mock, index: at } } else { Value {} }
 }
 
 // Reflect.construct accepts only a class or an ordinary function.
 priv fn Machine.mock_constructor(vm: Machine, p: Program, behavior: Behavior) -> bool {
     if behavior.effect != Effect.Call { return false }
     let value = behavior.value
-    value.kind == Kind.Class || (value.kind == Kind.Function && vm.source_node(p, value).constructible()) ||
+    value.kind == Kind.Class || (value.kind == Kind.Function && vm.with_program(p, vm.source_prog(value), { code => code.nodes[value.index].constructible() })) ||
         (value.kind == Kind.Builtin && builtin_ctor_length(value.text).is_some())
 }
 
@@ -682,7 +744,11 @@ fn Machine.construct_mock(mut vm: Machine, p: Program, target: Value, args: Vec<
 }
 
 priv fn Machine.perform_new(mut vm: Machine, p: Program, owner: MockOwner, behavior: Behavior, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if vm.mock_constructor(p, behavior) { return vm.construct_value(p, behavior.value, args, line)? }
+    // Bun applies function implementations to the recorded receiver,
+    // keeping it even when the constructor returns another object.
+    if vm.mock_constructor(p, behavior) && (owner != MockOwner.Bun || behavior.value.kind == Kind.Class) {
+        return vm.construct_value(p, behavior.value, args, line)?
+    }
     // Jest and Bun apply any other implementation to the new object.
     if owner == MockOwner.Vitest && !(behavior.effect is .Default | .Throw) {
         fail vm.node_error(line, "", "The mock implementation is not a constructor. Use a function or class with new")?
@@ -695,8 +761,7 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if target.text == "jest.fixed" { return vm.heap[target.scope].items[0].clone() }
     if target.text == "jest.receiver" { return receiver.clone() }
     if target.text == "withImplementation" {
-        vm.temporary_mock(p, target.index, args, line)?
-        return Value {}
+        return vm.temporary_mock(p, target.index, args, line)?
     }
     if !target.text.is_empty() && !target.is_getter() { return vm.mock_method(p, target, args, line)? }
     vm.tick(line)?
@@ -743,7 +808,7 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         let log = vm.mocks[at].history
         vm.heap[log].set_field("lastCall", call.clone())
         vm.heap[contexts].items.push(receiver.clone())
-        if owner != MockOwner.Bun && !vm.mocks[at].accessor {
+        if !vm.mocks[at].accessor {
             vm.charge(64 + receiver.text.len(), line)?
             vm.heap[instances].items.push(receiver.clone())
         }
@@ -772,7 +837,7 @@ fn Machine.call_mock(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     vm.heap[record].set_field("type", string("return"))
     vm.heap[record].set_field("value", value.clone())
     // A constructor can build its own object instead of using the receiver.
-    if construct && value.object_like() {
+    if construct && value.object_like() && (owner != MockOwner.Bun || behavior.value.kind == Kind.Class) {
         for log in [contexts, instances] {
             if log != 0 && entries < vm.heap[log].items.len() { vm.heap[log].items[entries] = value.clone() }
         }
@@ -809,13 +874,13 @@ fn mock_check(name: str) -> Option<MockCheck> {
 // The single place where call matchers compare values.
 // Recursively evaluates asymmetric matchers including expect.objectContaining
 // against inherited prototype properties, Error fields, and Namespace exports.
-priv fn mock_object_field(heap: Vec<Record>, locals: Vec<Local>, actual: Value, name: str) -> Option<Value> {
+fn mock_object_field(heap: Vec<Record>, locals: Vec<Local>, actual: Value, name: str, known: Option<u64>) -> Option<Value> {
     if actual.kind == Kind.Error {
+        // What the test assigned comes before the values of the class.
+        let fields: Option<u64> = if actual.scope != 0 { .Some(actual.scope - 1) } else { known }
+        if fields is .Some(at) && heap[at].property(name) is .Some(i) { return .Some(heap[at].properties[i].read_value()) }
         if name == "name" { return .Some(string(actual.error_type.name())) }
         if name == "message" { return .Some(string(actual.text)) }
-        if actual.scope != 0 && heap[actual.scope - 1].property(name) is .Some(i) {
-            return .Some(heap[actual.scope - 1].properties[i].value.clone())
-        }
         return .None
     }
     if actual.kind == Kind.Namespace {
@@ -844,7 +909,7 @@ priv fn Machine.mock_match(mut vm: Machine, a: Value, b: Value, mut stack: Vec<(
     }
     if b.kind == Kind.Object && b.text == "jest.objectContaining" && !(a.kind == Kind.Object && a.text.starts_with("jest.")) {
         if a.kind == Kind.Null {
-            return deep_equal(vm.heap, vm.locals, a, b, Equality.Loose, mut vm.steps, mut stack)?
+            return deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))?
         }
         if !(a.kind is .Object | .Error | .Namespace) { return false }
         if stack.len() > 96 { fail Issue { line, message: "Comparison limit exceeded" } }
@@ -854,7 +919,7 @@ priv fn Machine.mock_match(mut vm: Machine, a: Value, b: Value, mut stack: Vec<(
         let sample = vm.heap[b.index].items[0].index
         let ok = for j in 0..vm.heap[sample].properties.len() {
             let field = vm.heap[sample].properties[j]
-            let .Some(val) = mock_object_field(vm.heap, vm.locals, a, field.name) else { break false }
+            let .Some(val) = mock_object_field(vm.heap, vm.locals, a, field.name, vm.error_fields.lookup(a.index)) else { break false }
             if !vm.mock_match(val, field.value.clone(), mut stack, line)? { break false }
         } else { true }
         return ok != (b.number != 0.0)
@@ -946,21 +1011,34 @@ priv fn Machine.mock_match(mut vm: Machine, a: Value, b: Value, mut stack: Vec<(
         return std.crypto.ct_eq(vm.buffers[x.buffer].view_of()[x.start..x.start + x.size],
             vm.buffers[y.buffer].view_of()[y.start..y.start + y.size])
     }
-    deep_equal(vm.heap, vm.locals, a, b, Equality.Loose, mut vm.steps, mut stack)?
+    deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut vm.steps, mut stack, .Some(matcher_bytes(vm.buffers, vm.views, vm.error_fields)))?
 }
 
-priv fn Machine.mock_equal(mut vm: Machine, a: Value, b: Value, line: u64) -> bool fails { Issue } {
+priv fn Machine.mock_equal(mut vm: Machine, p: Program, a: Value, b: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let stack: Vec<(u64, u64)> = []
-    vm.mock_match(a, b, mut stack, line)?
+    try { vm.mock_match(a, b, mut stack, line)? } catch {
+        Issue { message, .. } if needs_copy(message) => {
+            let seen = vm.copies()
+            let left = vm.materialize(p, a, mut seen, 0, line)?
+            let right = vm.materialize(p, b, mut seen, 0, line)?
+            vm.keep_copies(seen)
+            stack = []
+            vm.mock_match(left, right, mut stack, line)?
+        },
+        e => fail e,
+    }
 }
 
-priv fn Machine.call_matches(mut vm: Machine, calls: u64, at: u64, args: Vec<Value>, from: u64, line: u64) -> bool fails { Issue } {
+priv fn Machine.call_matches(mut vm: Machine, p: Program, calls: u64, at: u64, args: Vec<Value>, from: u64, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.tick(line)?
+    // A getter that an earlier comparison ran can shorten the log.
+    if at >= vm.heap[calls].items.len() { return false }
     let call = vm.heap[calls].items[at].clone()
     if call.kind != Kind.Array || vm.heap[call.index].items.len() != args.len() - from { return false }
     for i in from..args.len() {
+        if i - from >= vm.heap[call.index].items.len() { return false }
         let actual = vm.heap[call.index].items[i - from].clone()
-        if !vm.mock_equal(actual, args[i], line)? { return false }
+        if !vm.mock_equal(p, actual, args[i], line)? { return false }
     }
     true
 }
@@ -971,12 +1049,13 @@ priv fn Machine.result_type(vm: Machine, result: Value) -> str {
     ""
 }
 
-priv fn Machine.result_matches(mut vm: Machine, results: u64, at: u64, expected: Value, line: u64) -> bool fails { Issue } {
+priv fn Machine.result_matches(mut vm: Machine, p: Program, results: u64, at: u64, expected: Value, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     vm.tick(line)?
+    if at >= vm.heap[results].items.len() { return false }
     let result = vm.heap[results].items[at].clone()
     if vm.result_type(result) != "return" { return false }
     let value = vm.member(result, "value", line)?
-    vm.mock_equal(value, expected, line)?
+    vm.mock_equal(p, value, expected, line)?
 }
 
 priv fn Machine.first_call(vm: Machine, mock: Value) -> f64 {
@@ -992,7 +1071,7 @@ priv fn Machine.mock_count(vm: Machine, name: str, value: Value, minimum: f64, l
     value.number
 }
 
-fn Machine.mock_assertion(mut vm: Machine, check: MockCheck, target: Value, actual: Value, args: Vec<Value>, line: u64) fails { Issue } {
+fn Machine.mock_assertion(mut vm: Machine, p: Program, check: MockCheck, target: Value, actual: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text
     if !actual.is_mock() { fail Issue { line, message: "$name requires a mock function, got ${vm.render(actual)}" } }
     let size = args.len()
@@ -1006,8 +1085,8 @@ fn Machine.mock_assertion(mut vm: Machine, check: MockCheck, target: Value, actu
     }
     if !valid { fail Issue { line, message: "Invalid number of arguments for $name" } }
 
-    // Matching cannot run user code. Read single entries from both logs in
-    // place, since copying them would make repeated assertions quadratic.
+    // Matching runs no user code except getters. Read single entries from both
+    // logs in place, since copying them would make repeated assertions quadratic.
     if !(check is .Called | .Once | .Times) {
         vm.expand_calls(actual.index, line)?
         if (check is .Before | .After) && args[0].is_mock() { vm.expand_calls(args[0].index, line)? }
@@ -1021,12 +1100,12 @@ fn Machine.mock_assertion(mut vm: Machine, check: MockCheck, target: Value, actu
         .Once => count == 1,
         .Times => count.to_f64() == vm.mock_count(name, args[0], 0.0, line)?,
         .With | .Exactly => (check == MockCheck.With || count == 1) && for i in 0..count {
-            if vm.call_matches(calls, i, args, 0, line)? { break true }
+            if vm.call_matches(p, calls, i, args, 0, line)? { break true }
         } else { false },
-        .Last => count > 0 && vm.call_matches(calls, count - 1, args, 0, line)?,
+        .Last => count > 0 && vm.call_matches(p, calls, count - 1, args, 0, line)?,
         .Nth => {
             let n = vm.mock_count(name, args[0], 1.0, line)?
-            n <= count.to_f64() && vm.call_matches(calls, n.to_u64() - 1, args, 1, line)?
+            n <= count.to_f64() && vm.call_matches(p, calls, n.to_u64() - 1, args, 1, line)?
         },
         .Before | .After => {
             if !args[0].is_mock() { fail Issue { line, message: "$name requires another mock function" } }
@@ -1047,12 +1126,12 @@ fn Machine.mock_assertion(mut vm: Machine, check: MockCheck, target: Value, actu
             else { returned.to_f64() == vm.mock_count(name, args[0], 0.0, line)? }
         },
         .ReturnedWith => for i in 0..ended {
-            if vm.result_matches(results, i, args[0], line)? { break true }
+            if vm.result_matches(p, results, i, args[0], line)? { break true }
         } else { false },
-        .LastReturned => ended > 0 && vm.result_matches(results, ended - 1, args[0], line)?,
+        .LastReturned => ended > 0 && vm.result_matches(p, results, ended - 1, args[0], line)?,
         .NthReturned => {
             let n = vm.mock_count(name, args[0], 1.0, line)?
-            n <= ended.to_f64() && vm.result_matches(results, n.to_u64() - 1, args[1], line)?
+            n <= ended.to_f64() && vm.result_matches(p, results, n.to_u64() - 1, args[1], line)?
         },
     }
     if pass != (target.number == 1.0) { return }
@@ -1126,7 +1205,7 @@ fn mocks_supported(p: Program) -> bool {
         let base = p.nodes[n.children[0]]
         if base.op == "id" {
             if names.contains(base.text) {
-                if !vi_api(n.text) { return false }
+                if n.quoted || !vi_api(n.text) { return false }
                 direct += 1
             }
             if base.text == "expect" { return false }

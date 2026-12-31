@@ -284,9 +284,9 @@ class IteratorProtocol(unittest.TestCase):
              "close failed"),
             ("""
               let h = [1].values();
-              for (let i=0; i<500; i++) h=h.map(x=>x);
-              try { h.next(); } catch (e) { log.push(e); }
-            """, "BloodJS recursion limit exceeded"),
+              for (let i=0; i<5000; i++) h=h.map(x=>x);
+              try { h.next(); } catch (e) { if (e instanceof RangeError) throw e; }
+            """, "Maximum call stack size exceeded"),
         ]:
             with self.subTest(message=message):
                 run = subprocess.run([ROOT / "bloodjs", "-e", PRELUDE + body],

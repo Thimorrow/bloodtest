@@ -1,0 +1,387 @@
+namespace bloodjs
+
+// Shortcuts for the most frequent reads, writes and builtin calls. Each one
+// declines wherever the general path could run user code, throw or see a
+// different value. The caller then takes that path from the start.
+
+// The local that a name node refers to, if an ordinary function, block or
+// module scope declares it. The global scope also has dynamic properties.
+fn Machine.near_slot(mut vm: Machine, scope: u64, id: u64, name: str) -> u64 {
+    if vm.dynamic.extended || vm.node_vm.active || vm.scopes[scope].with_scope != std.u64.MAX { return std.u64.MAX }
+    let addr = vm.addresses[id]
+    let at = scope
+    if addr.offset != std.u32.MAX {
+        for _ in 0..addr.hops.to_u64() { at = vm.scopes[at].parent }
+        if at == 0 { return std.u64.MAX }
+        let s = vm.scopes[at]
+        if s.contiguous && s.first != std.u64.MAX {
+            let i = s.first + addr.offset.to_u64()
+            if i <= s.head && vm.locals[i].name == name { return i }
+        }
+        at = scope
+    }
+    let hops = 0u64
+    while at != std.u64.MAX && at != 0 {
+        let i = vm.local_slot(at, name)
+        if i != std.u64.MAX {
+            let s = vm.scopes[at]
+            if s.contiguous && s.first != std.u64.MAX {
+                vm.addresses[id] = Address { hops: hops.to_u32(), offset: (i - s.first).to_u32() }
+            }
+            return i
+        }
+        at = vm.scopes[at].parent
+        hops += 1
+    }
+    std.u64.MAX
+}
+
+// Assign an initialized writable local. Constants, mapped arguments, imports
+// and the temporal dead zone keep the checks of store_slot.
+fn Machine.write_near(mut vm: Machine, i: u64, value: Value) -> bool {
+    if i == std.u64.MAX { return false }
+    let slot = vm.locals[i].slot
+    if !slot.writable || slot.mapped || slot.function_name || (slot.value.kind is .Pending | .Import) { return false }
+    if i < vm.prior_locals && !value.primitive() { return false }
+    vm.locals[i].slot.value = value.clone()
+    vm.gc_stored(i)
+    true
+}
+
+// Finish an assignment whose target was found before its right side ran. A
+// direct eval there may have added a nearer variable, which Node then uses.
+fn Machine.assign_near(mut vm: Machine, p: Program, scope: u64, i: u64, name: str, value: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let dest = if vm.dynamic.extended && !vm.experimental { vm.find_slot(scope, name) } else { i }
+    if !vm.write_near(dest, value) { vm.store_identifier(p, scope, dest, name, value, line)? }
+}
+
+// A declaration initializes a slot that its block already reserved.
+fn Machine.define_near(mut vm: Machine, scope: u64, id: u64, name: str, move slot: Slot) fails { Issue } {
+    let s = vm.scopes[scope]
+    let offset = vm.addresses[id].offset
+    if s.contiguous && s.first != std.u64.MAX && offset != std.u32.MAX {
+        let i = s.first + offset.to_u64()
+        if i <= s.head && vm.locals[i].name == name {
+            vm.locals[i].slot = slot
+            vm.gc_stored(i)
+            return
+        }
+    }
+    vm.define(scope, name, move slot)?
+    let i = vm.local_slot(scope, name)
+    if vm.scopes[scope].contiguous { vm.addresses[id] = Address { offset: (i - vm.scopes[scope].first).to_u32() } }
+}
+
+// Where an ordinary object or class instance finds a property: a record and
+// its slot, or MISSING once an ordinary chain ends without it. None leaves
+// the lookup to read_member, which knows exotic objects and computed names.
+const MISSING: u64 = std.u64.MAX
+
+// The next record of a prototype chain, MISSING behind the last one. An
+// explicitly chosen prototype is also in keys[0] and has to be ordinary.
+@inline(always)
+priv fn Record.plain_parent(r: Record) -> Option<u64> {
+    if r.private_store != std.u64.MAX { return .None }
+    r.plain_link()
+}
+
+@inline(always)
+priv fn Record.plain_link(r: Record) -> Option<u64> {
+    if r.keys.is_empty() { return .Some(r.prototype) }
+    if !r.ordinary { return .None }
+    let parent = r.keys[0]
+    if parent.kind == Kind.Object && parent.index == r.prototype && (parent.text is "" | "prototype" | "instance") { return .Some(r.prototype) }
+    .None
+}
+
+@inline(always)
+priv fn Record.plain_holder(r: Record) -> bool { r.keys.is_empty() || r.ordinary }
+
+@inline(always)
+priv fn Machine.plain_base(vm: Machine, base: Value, key: str) -> bool {
+    base.kind == Kind.Object && base.realm == vm.realm && (base.text.is_empty() || base.text == "instance") && key != "__proto__"
+}
+
+fn Machine.plain_slot(vm: Machine, base: Value, key: str) -> Option<(u64, u64)> {
+    if !vm.plain_base(base, key) { return .None }
+    let hit = vm.plain_walk(base, key) ?? return .None
+    .Some((hit.0, hit.1))
+}
+
+// Returns the record, the slot and the distance from the receiver.
+priv fn Machine.plain_walk(vm: Machine, base: Value, key: str) -> Option<(u64, u64, u64)> {
+    let at = base.index
+    for hop in 0..16u64 {
+        let record = vm.heap[at]
+        if record.property(key) is .Some(i) {
+            // A subclass of a built-in error links straight to Error.prototype.
+            return if record.plain_holder() && at != vm.error_proto.index { .Some((at, i, hop)) } else { .None }
+        }
+        // Bound formatters and constructor links are computed further down.
+        if key is "format" | "constructor" { return .None }
+        let next = if at == vm.object_proto.index { std.u64.MAX } else { record.plain_parent() ?? return .None }
+        if next == std.u64.MAX {
+            return if (key is "name" | "message" | "toString") || vm.heap[vm.object_proto.index].property(key).is_some() { .None }
+                else { .Some((MISSING, 0, 0)) }
+        }
+        at = next
+    }
+    .None
+}
+
+// Where a lookup from a property expression ended, with the distance from
+// the receiver.
+@derive(Copy)
+struct PlainSlot { record: u64, slot: u64 = 0, hops: u64 = 0 }
+
+fn PlainSlot.address(at: PlainSlot) -> Address { Address { hops: at.hops.to_u32(), offset: at.slot.to_u32() } }
+
+// The same lookup from a property expression, which usually sees one layout.
+// The address is only a hint: every hit checks the whole path again.
+fn Machine.plain_slot_hint(vm: Machine, base: Value, addr: Address, key: str) -> Option<PlainSlot> {
+    if !vm.plain_base(base, key) { return .None }
+    if addr.offset != std.u32.MAX && addr.hops < 16 {
+        let hint = addr.offset.to_u64()
+        let at = base.index
+        let same = for _ in 0..addr.hops.to_u64() {
+            let record = vm.heap[at]
+            if record.property(key).is_some() { break false }
+            let next = record.plain_parent() ?? break false
+            if next == std.u64.MAX { break false }
+            at = next
+        } else { true }
+        if same {
+            let record = vm.heap[at]
+            if record.plain_holder() && at != vm.error_proto.index && hint < record.properties.len() && record.properties[hint].name == key {
+                return .Some(PlainSlot { record: at, slot: hint, hops: addr.hops.to_u64() })
+            }
+        }
+    }
+    let hit = vm.plain_walk(base, key)?
+    .Some(PlainSlot { record: hit.0, slot: hit.1, hops: hit.2 })
+}
+
+fn Machine.plain_slot_cached(mut vm: Machine, base: Value, id: u64, key: str) -> Option<(u64, u64)> {
+    let at = vm.plain_slot_hint(base, vm.addresses[id], key)?
+    vm.remember_slot(id, at)
+    .Some((at.record, at.slot))
+}
+
+@inline(always)
+fn Machine.remember_slot(mut vm: Machine, id: u64, at: PlainSlot) {
+    if at.record != MISSING { vm.addresses[id] = at.address() }
+}
+
+@inline(always)
+priv fn Machine.plain_value(vm: Machine, at: (u64, u64)) -> Option<Value> {
+    if at.0 == MISSING { return .None }
+    let prop = vm.heap[at.0].properties[at.1]
+    if prop.accessor || prop.value.kind == Kind.Builtin || prop.value.is_getter() { return .None }
+    .Some(prop.value.clone())
+}
+
+// A stored data property of an ordinary object, a class instance or one of
+// their ordinary prototypes.
+fn Machine.plain_property(vm: Machine, base: Value, key: str) -> Option<Value> {
+    vm.plain_value(vm.plain_slot(base, key) ?? return .None)
+}
+
+fn Machine.plain_property_cached(mut vm: Machine, base: Value, id: u64, key: str) -> Option<Value> {
+    let at = vm.plain_slot_cached(base, id, key) ?? return .None
+    vm.plain_value(at)
+}
+
+// Finishes an ordinary read: a value, undefined or the call of a getter.
+fn Machine.plain_read(mut vm: Machine, p: Program, base: Value, at: (u64, u64), line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if at.0 == MISSING { return .Some(Value {}) }
+    if vm.plain_value(at) is .Some(value) { return .Some(value) }
+    let prop = vm.heap[at.0].properties[at.1]
+    if !prop.accessor || prop.value.kind != Kind.Function { return .None }
+    let getter = prop.read_value()
+    .Some(vm.call_accessor(p, getter, [], line, base)?)
+}
+
+
+// Methods of the global namespaces, unless a script or spy changed any
+// builtin at all.
+fn Machine.plain_static(vm: Machine, base: Value, key: str) -> Option<Value> {
+    if base.kind != Kind.Builtin || !vm.builtin_spies.is_empty() || vm.realm != 0 || base.realm != 0 { return .None }
+    let name = match base.text {
+        "Array" => if key == "isArray" { "Array.isArray" } else { return .None },
+        "JSON" => match key { "stringify" => "JSON.stringify", "parse" => "JSON.parse", _ => return .None },
+        "Object" => match key {
+            "hasOwn" => "Object.hasOwn", "keys" => "Object.keys", "entries" => "Object.entries",
+            "values" => "Object.values", "getPrototypeOf" => "Object.getPrototypeOf",
+            _ => return .None,
+        },
+        "Number" => match key {
+            "isFinite" => "Number.isFinite", "isInteger" => "Number.isInteger",
+            "isSafeInteger" => "Number.isSafeInteger", "isNaN" => "Number.isNaN",
+            _ => return .None,
+        },
+        "Math" => match key {
+            "floor" => "Math.floor", "ceil" => "Math.ceil", "trunc" => "Math.trunc", "abs" => "Math.abs",
+            "min" => "Math.min", "max" => "Math.max", "sqrt" => "Math.sqrt",
+            _ => return .None,
+        },
+        _ => return .None,
+    }
+    .Some(Value { kind: Kind.Builtin, text: name })
+}
+
+// Pure builtins on arguments that need no conversion.
+fn Machine.plain_call(vm: Machine, target: Value, args: Vec<Value>) -> Option<Value> {
+    if args.is_empty() { return .None }
+    let a = args[0]
+    if a.kind == Kind.Number {
+        let x = a.number
+        if args.len() == 1 {
+            match target.text {
+                "Math.floor" => return .Some(number(x.floor())),
+                "Math.ceil" => return .Some(number(x.ceil())),
+                "Math.trunc" => return .Some(number(x.trunc())),
+                "Math.abs" => return .Some(number(x.abs())),
+                "Math.sqrt" => return .Some(number(x.sqrt())),
+                "Number.isFinite" => return .Some(boolean(x.is_finite())),
+                "Number.isNaN" => return .Some(boolean(x.is_nan())),
+                "Number.isInteger" => return .Some(boolean(x.is_finite() && x.trunc() == x)),
+                _ => {},
+            }
+        }
+        if args.len() == 2 && args[1].kind == Kind.Number {
+            match target.text {
+                "Math.max" => return .Some(number(std.f64.maximum(x, args[1].number))),
+                "Math.min" => return .Some(number(std.f64.minimum(x, args[1].number))),
+                _ => {},
+            }
+        }
+    }
+    if target.text == "Array.isArray" {
+        if a.kind == Kind.Array { return .Some(boolean(true)) }
+        if (a.kind is .Undefined | .Null | .Number | .String | .Boolean | .Function) || (a.kind == Kind.Object && a.text.is_empty()) {
+            return .Some(boolean(false))
+        }
+        return .None
+    }
+    if target.text == "Object.hasOwn" && args.len() == 2 && args[1].kind == Kind.String && a.kind == Kind.Object && a.text.is_empty() &&
+        a.realm == vm.realm && a.index != vm.object_proto.index && !args[1].text.starts_with("\0") {
+        return .Some(boolean(vm.heap[a.index].property(args[1].text).is_some()))
+    }
+    .None
+}
+
+// hasOwnProperty on an ordinary object, called directly or through
+// Function.prototype.call.bind(Object.prototype.hasOwnProperty).
+fn Machine.plain_own_call(vm: Machine, target: Value, receiver: Value, args: Vec<Value>) -> Option<Value> {
+    if target.text == "Object.hasOwnProperty" && args.len() == 1 { return vm.plain_own(receiver, args[0]) }
+    if args.len() != 2 || !vm.bound_own(target) { return .None }
+    vm.plain_own(args[0], args[1])
+}
+
+// RegExp.prototype.test and Object.prototype.hasOwnProperty, both unchanged.
+// Style libraries call them too often for the general member lookup.
+fn Machine.direct_method(vm: Machine, base: Value, key: str) -> bool {
+    if base.kind == Kind.Pattern { return key == "test" && vm.regexp_untouched(base) && vm.regexp_methods() }
+    // An ordinary object without a chosen prototype inherits from Object.prototype.
+    if key != "hasOwnProperty" || !vm.plain_base(base, key) || !base.text.is_empty() || base.null_prototype { return false }
+    let record = vm.heap[base.index]
+    if !record.keys.is_empty() || record.prototype != std.u64.MAX || record.property(key).is_some() { return false }
+    let root = vm.heap[vm.object_proto.index]
+    let prop = root.properties[root.property(key) ?? return false]
+    !prop.accessor && prop.value.kind == Kind.Builtin && prop.value.text == "Object.hasOwnProperty"
+}
+
+// Calls a direct_method with its only argument.
+fn Machine.direct_call(mut vm: Machine, p: Program, n: Node, base: Value, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let input = vm.eval_node(p, n.children[1], scope)?
+    vm.call_at(n)
+    if base.kind == Kind.Object {
+        if vm.plain_own(base, input) is .Some(found) { return found }
+        return vm.call(p, builtin("Object.hasOwnProperty"), [input], line, false, base)?
+    }
+    if input.kind == Kind.String && input.text.len() < 4096 {
+        let found = try { vm.regexp_exec(p, base, input, line, true)? } catch { e => fail vm.catchable(e)? }
+        return boolean(found.kind != Kind.Null)
+    }
+    vm.call(p, builtin("RegExp.test"), [input], line, false, base)?
+}
+
+fn Machine.bound_own(vm: Machine, target: Value) -> bool {
+    if !bound_builtin(target.text) { return false }
+    let saved = vm.heap[target.index].items
+    saved.len() == 2 && saved[0].kind == Kind.Builtin && saved[0].text == "Function.prototype.call" &&
+        saved[1].kind == Kind.Builtin && saved[1].text == "Object.hasOwnProperty"
+}
+
+fn Machine.plain_own(vm: Machine, base: Value, key: Value) -> Option<Value> {
+    if base.kind != Kind.Object || !(base.text is "" | "instance") || base.realm != vm.realm || base.index == vm.object_proto.index ||
+        vm.heap[base.index].private_store != std.u64.MAX || !key.plain_key() { return .None }
+    .Some(boolean(vm.heap[base.index].plain_find(key).is_some()))
+}
+
+@inline(always)
+priv fn Value.plain_key(key: Value) -> bool { key.kind == Kind.Symbol || (key.kind == Kind.String && !key.text.starts_with("\0")) }
+
+// The property name of a symbol, compared without building it.
+fn names_symbol(name: str, index: u64) -> bool {
+    let i = name.len()
+    if i < 3 || name.byte(0) != 0 || name.byte(1) != 64 { return false }
+    let rest = index
+    while i > 2 {
+        i -= 1
+        if name.byte(i).to_u64() != 48 + rest % 10 { return false }
+        rest /= 10
+        if rest == 0 { return i == 2 }
+    }
+    false
+}
+
+@inline(always)
+priv fn Property.has_key(prop: Property, key: Value) -> bool {
+    if key.kind == Kind.Symbol { names_symbol(prop.name, key.index) } else { prop.name == key.text }
+}
+
+priv fn Record.plain_find(r: Record, key: Value) -> Option<u64> {
+    if key.kind != Kind.Symbol { return r.property(key.text) }
+    if !r.fields.is_empty() { return r.fields.lookup("\0@${key.index}") }
+    for i in 0..r.properties.len() { if names_symbol(r.properties[i].name, key.index) { return .Some(i) } }
+    .None
+}
+
+// plain_slot_hint for a computed key. Compiled code mostly keeps its symbols
+// on the object itself.
+fn Machine.plain_slot_key(vm: Machine, base: Value, addr: Address, key: Value) -> Option<PlainSlot> {
+    if !key.plain_key() || !vm.plain_base(base, key.text) { return .None }
+    let hint = addr.offset.to_u64()
+    let record = vm.heap[base.index]
+    if hint < record.properties.len() && record.plain_holder() && base.index != vm.error_proto.index && record.properties[hint].has_key(key) {
+        return .Some(PlainSlot { record: base.index, slot: hint })
+    }
+    let hit = (if key.kind == Kind.Symbol { vm.plain_walk(base, "\0@${key.index}") } else { vm.plain_walk(base, key.text) })?
+    .Some(PlainSlot { record: hit.0, slot: hit.1, hops: hit.2 })
+}
+
+// instanceof between an ordinary object and a class from the script that has
+// no Symbol.hasInstance of its own.
+fn Machine.plain_instance(vm: Machine, value: Value, class: Value) -> Option<bool> {
+    if class.kind != Kind.Class || !class.text.is_empty() || class.realm != vm.realm ||
+        value.kind != Kind.Object || !(value.text is "" | "instance") || value.realm != vm.realm { return .None }
+    let hook = has_instance_symbol()
+    let owner = class.index
+    while true {
+        let record = vm.heap[owner]
+        if !record.keys.is_empty() || record.plain_find(hook).is_some() { return .None }
+        let parent = record.items[0]
+        if parent.kind == Kind.Undefined { break }
+        if parent.kind != Kind.Class || !parent.text.is_empty() { return .None }
+        owner = parent.index
+    }
+    let wanted = vm.heap[class.index].items[3].index
+    let at = value.index
+    for _ in 0..64 {
+        at = vm.heap[at].plain_link()?
+        if at == wanted { return .Some(true) }
+        if at == std.u64.MAX || at == vm.object_proto.index { return .Some(false) }
+    }
+    .None
+}

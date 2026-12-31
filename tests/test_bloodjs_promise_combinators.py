@@ -406,7 +406,7 @@ class PromiseCombinators(unittest.TestCase):
         for error, part in zip(errors, ["lost mock", "lost helper", "lost aggregate", "toBe",
                                         "separate job", "did not settle", "missingHost",
                                         "Too many pending", "did not settle",
-                                        "recursion limit", "late handler"]):
+                                        "Too many pending", "late handler"]):
             self.assertIn(part, error)
 
 
