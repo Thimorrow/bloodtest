@@ -20,12 +20,13 @@ import { Worker, isMainThread, threadId, parentPort, workerData } from "node:wor
 import { writeFileSync } from "node:fs";
 const show = value => JSON.stringify(value, (key, item) => typeof item === "bigint" ? item + "n" : item instanceof Map ? ["map", ...item] : item instanceof Uint8Array ? ["bytes", ...item] : item === undefined ? "undef" : item);
 const run = (name, source, options = {}, act = () => {}) => new Promise(done => {
-  const worker = new Worker(source, { eval: true, ...options }), events = [];
+  // In Node a first message can overtake "online".
+  const worker = new Worker(source, { eval: true, ...options }), events = [], online = [];
   const started = worker.threadId > 0;
-  worker.on("online", () => events.push("online"));
+  worker.on("online", () => online.push("online"));
   worker.on("message", message => { events.push(["message", message]); act(worker, message); });
   worker.on("error", error => events.push(["error", error?.name, error?.message ?? error, error?.code, error instanceof Error]));
-  worker.on("exit", code => { console.log(name, started, show([...events, ["exit", code, worker.threadId]])); done(); });
+  worker.on("exit", code => { console.log(name, started, show([...online, ...events, ["exit", code, worker.threadId]])); done(); });
   act(worker);
 });
 """
