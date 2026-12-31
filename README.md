@@ -74,6 +74,8 @@ make install
 
 The default destination is `~/.local/bin/bloodtest`. Add that directory to your `PATH` or set `PREFIX` when installing. From a trusted package directory, try `bloodtest --json` to see which runner was selected.
 
+`make PGO=1` builds `bloodtest` twice, the second time with a profile of [a small workload](benchmarks/training.mjs), which makes BloodJS faster. It needs `llvm-profdata`, on Linux from the `llvm` and `libclang-rt` packages that match your version of clang. CI and the release preflight build this way.
+
 `make install` installs all four programs and `bloodtest-sharp.so`, which has to stay next to `bloodtest` for tests that import sharp. On Linux the full `bloodtest` binary requires `libjavascriptcoregtk-4.1-0` at runtime. The three standalone tools have no JavaScriptCore dependency. `make package` builds the platform archive with all four commands and the sharp library, and verifies its SHA-256 checksum under `build/`.
 
 ## Which engine runs my tests?
