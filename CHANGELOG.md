@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- BloodJS runs calls of small functions, regular expressions, `arguments` and getters with far fewer instructions, and its timers no longer end up to half a period late on macOS. The interval between two clicks in a React component test under jsdom fell from 113 to 37 ms (macOS ARM64, `--blood`, isolated files). `Bun.build` bundles one entry to one ES module, and `WeakRef` loses unreachable targets when a collection runs. On macOS the release build uses link-time optimization.
 - BloodJS runs the project's own Babel when a Jest project configures plugins beyond the official presets, resolves the `require` build of packages in Jest, prints React and DOM nodes in snapshots, and supports `bun:sqlite`, `v8.serialize`, worker threads with messages, happy-dom and Vue components.
 - Files that BloodJS loads with `require` at run time no longer read packages again that the program already holds. Projects with their own Babel plugins start faster and need less memory. TypeScript types can contain bigint literals.
 - Outside of test files, BloodJS runs `import()` in code from `eval` and `new Function`, and `import(name)` reaches built-in modules. `require.resolve` finds files with any extension, a failed script keeps the output it printed before, and a test may hold up to 1 GiB if the reserve of its file allows it.

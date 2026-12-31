@@ -390,6 +390,25 @@ class EventLoop(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual((report["passed"], report["failed"]), (2, 0), report)
 
+    def test_timers_end_on_time(self):
+        """macOS stretches a plain sleep of 10 ms to about 15 ms."""
+        path = self.root / "timers.js"
+        path.write_text("""
+            const wait = () => new Promise(done => { const at = performance.now(); setTimeout(() => done(performance.now() - at), 10); });
+            (async () => {
+                const took = [];
+                for (let i = 0; i < 21; i++) took.push(await wait());
+                console.log(JSON.stringify(took.sort((a, b) => a - b)));
+            })();
+        """, encoding="utf-8")
+        for _ in range(4):
+            took = json.loads(subprocess.run([ROOT / "bloodjs", path], capture_output=True, text=True, timeout=20, check=True).stdout)
+            self.assertGreater(took[0], 9.9)
+            # A busy machine can delay any timer, so one calm round is enough.
+            if took[10] < 13:
+                return
+        self.fail(f"late timers: {took}")
+
 
 if __name__ == "__main__":
     unittest.main()

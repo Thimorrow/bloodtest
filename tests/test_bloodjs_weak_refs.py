@@ -1,5 +1,6 @@
 """Weak built-ins under the standalone interpreter and Node."""
 
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -142,3 +143,72 @@ class WeakReferences(unittest.TestCase):
             }
             console.log(original.call(ref) === target, links.get(target) === token, registry.unregister(token));
         """, ["1 true", "undefined", "true true true"])
+
+    def test_a_collection_clears_weak_references(self):
+        source = """
+            import { expect, test } from "bun:test";
+            const wait = () => new Promise(done => setTimeout(done, 1));
+            const alive = refs => refs.filter(ref => ref.deref() !== undefined).length;
+            test("unreachable targets", async () => {
+                const refs = [], values = [];
+                for (let i = 0; i < 100; i++) {
+                    const target = { i, self: null };
+                    target.self = target;
+                    refs.push(new WeakRef(target));
+                    if (i === 7) values.push(target);
+                }
+                // Objects older than the loop that asks for the collection.
+                for (let round = 0; round < 3; round++) { await wait(); Bun.gc(true); }
+                expect(alive(refs)).toBeLessThan(50);
+                expect(refs[7].deref()).toBe(values[0]);
+                expect(refs[7].deref().self.i).toBe(7);
+            });
+            test("closures and accessors", async () => {
+                const page = new EventTarget(), refs = new Set();
+                const weakly = ref => { page.addEventListener("focus", function listener() { ref.deref()?.(); }); };
+                const open = initial => {
+                    let state = initial;
+                    const listeners = new Set();
+                    const source = { get state() { return state; }, subscribe: fn => { listeners.add(fn); } };
+                    const api = { read: () => source.state, stop() { listeners.clear(); } };
+                    const hear = () => api.read();
+                    source.subscribe(hear);
+                    weakly(new WeakRef(hear));
+                    refs.add(new WeakRef(api));
+                    return api;
+                };
+                for (let i = 0; i < 100; i++) open({ i });
+                const held = open({ i: 100 });
+                await wait();
+                Bun.gc(true);
+                await wait();
+                expect(alive([...refs])).toBeLessThan(50);
+                expect(held.read().i).toBe(100);
+            });
+            test("targets read in this job stay", async () => {
+                const ref = new WeakRef({ n: 1 });
+                for (let i = 0; i < 5; i++) { Bun.gc(true); [].concat(i); }
+                expect(ref.deref().n).toBe(1);
+                await wait();
+                ref.deref();
+                for (let i = 0; i < 5; i++) Bun.gc(true);
+                await null;
+                expect(ref.deref()?.n ?? 1).toBe(1);
+            });
+            test("a dropped set entry", async () => {
+                const refs = new Set();
+                const add = n => { refs.add(new WeakRef({ n })); };
+                for (let i = 0; i < 50; i++) add(i);
+                await wait();
+                Bun.gc(true);
+                await wait();
+                expect(alive([...refs])).toBeLessThan(25);
+            });
+        """
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "weak.test.js"
+            path.write_text(source, encoding="utf-8")
+            result = subprocess.run([BLOODJS, "--test", "--json", path.name], cwd=root, env={"PATH": "", "HOME": root},
+                                    capture_output=True, text=True, timeout=30)
+            report = json.loads(result.stdout)
+            self.assertEqual((report["passed"], report["failed"]), (4, 0), report["errors"])

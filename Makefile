@@ -12,6 +12,9 @@ CGO_ENV = CGO_CFLAGS='-O2 -mmacosx-version-min=15.0' CGO_LDFLAGS='-mmacosx-versi
 WATCH = native/watch.c
 ARCHIVE = bloodtest-macos-arm64
 SHA256 = shasum -a 256
+# Calls across modules are most of the cost of the BloodJS tree walker. Linux
+# would need ld.lld for this, so its build is unchanged.
+RELEASE = --lto=thin --opt=3
 endif
 .PHONY: all test check install tools
 ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood) engine/native/napi.c
@@ -26,13 +29,13 @@ install: all
 # A Blood build takes ownership of its compiler slot. Give the four entry
 # points separate slots so make -j cannot cancel a sibling compilation.
 bloodjs: $(ENGINE_SOURCES)
-	blood build bloodjs.main --slot $@ --release -o $@
+	blood build bloodjs.main --slot $@ --release $(RELEASE) -o $@
 
 bloodrun: $(ENGINE_SOURCES)
-	blood build bloodjs.run.main --slot $@ --release -o $@
+	blood build bloodjs.run.main --slot $@ --release $(RELEASE) -o $@
 
 bloodpack: $(ENGINE_SOURCES)
-	blood build bloodjs.pack.main --slot $@ --release -o $@
+	blood build bloodjs.pack.main --slot $@ --release $(RELEASE) -o $@
 
 build/libtransform.a: Makefile $(wildcard compiler/*.js) $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build
@@ -54,7 +57,7 @@ build/include/JavaScriptCore/JavaScript.h:
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
 bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/node-host.h native/fs.h native/binary.h native/vm.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
-	blood build --slot $@ --release -o build/bloodtest.unstripped
+	blood build --slot $@ --release $(RELEASE) -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)
 	codesign --force --sign - --entitlements native/jit.plist build/bloodtest.tmp

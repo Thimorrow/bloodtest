@@ -60,6 +60,12 @@ namespace bloodjs
 // gc-untraced Machine: hook_timeout jest_hooks jest_timeout stack_units test_steps test_timeout
 // Guards look their function scopes and arrays up again on every entry.
 // gc-untraced Machine: kernels kernel_scope
+// A plan holds texts and numbers only, and nothing is collected while one runs.
+// Parsed patterns and the names of built-in functions, no arena indices.
+// gc-untraced Machine: arguments_head recent_patterns
+// gc-untraced Machine: leaf
+// gc-untraced LeafCalls: consts dropped fuel ops plans values
+// gc-untraced LeafOp: hint
 // gc-untraced Machine: large next_resource_id plan preparing_stack prior_heap prior_locals prior_mocks prior_scopes
 // gc-untraced Machine: regex_codes regex_steps report_cases retained rng skipped stack_files steps symbols testing time_origin utf16_cache vitest_version
 // Match offsets, subject length and a monotonic iterator identity are scalars.
@@ -154,7 +160,11 @@ struct Gc {
     texts: Vec<u64> = [],
     text_limit: u64 = GC_TEXTS,
     text_from: u64 = 0,
-    requested: bool = false,
+    // How many collections Bun.gc has asked for.
+    requests: u64 = 0,
+    // WeakRef records created or read in the running job. Their targets stay
+    // alive until the next macrotask, even across a collection.
+    kept: Set<u64> = Set.new(),
 }
 
 @derive(Copy)
@@ -171,6 +181,9 @@ struct GcSpan {
     total: u64 = 0,
     // Whether this span already waited for a collection of another one.
     waited: bool = false,
+    // The requests answered here. An inner loop can free only its own values,
+    // so every open span answers each request once.
+    seen: u64 = 0,
 }
 
 @inline(always)
@@ -222,7 +235,7 @@ priv fn Machine.gc_copied(mut vm: Machine, local: u64) {
 
 @inline(always)
 fn Machine.gc_due(vm: Machine, span: GcSpan) -> bool {
-    vm.gc.requested || vm.bytes < span.threshold || span.locals < vm.gc.text_from
+    vm.gc.requests != span.seen || vm.bytes < span.threshold || span.locals < vm.gc.text_from
 }
 
 // Open this directly before a loop. Values the loop's own native frame
@@ -232,7 +245,7 @@ fn Machine.gc_span(mut vm: Machine) -> GcSpan {
     vm.gc.epoch += 1
     GcSpan {
         floor: vm.gc.epoch, identity: vm.identity, scopes: vm.scopes.len(), locals: vm.locals.len(),
-        entry: vm.bytes, threshold: vm.gc_threshold(),
+        entry: vm.bytes, threshold: vm.gc_threshold(), seen: vm.gc.requests,
     }
 }
 
@@ -241,12 +254,12 @@ fn Machine.gc_poll(mut vm: Machine, mut span: GcSpan, scope: u64) {
     if vm.gc_due(span) {
         // The loops around a recursion all pass their threshold on the way
         // out. Each waits once, so it can still free what only it can free.
-        if !vm.gc.requested && span.locals >= vm.gc.text_from && !span.waited && vm.bytes > vm.gc.settled {
+        if vm.gc.requests == span.seen && span.locals >= vm.gc.text_from && !span.waited && vm.bytes > vm.gc.settled {
             span.waited = true
             span.threshold = vm.gc.settled
             return
         }
-        vm.gc.requested = false
+        span.seen = vm.gc.requests
         vm.gc_collect(mut span, scope)
     }
 }
@@ -257,7 +270,7 @@ fn Machine.bun_collect_later(mut vm: Machine, args: Vec<Value>, line: u64) -> Va
     if args.len() > 1 || (!args.is_empty() && args[0].kind != Kind.Boolean) {
         fail Issue { line, message: "Bun.gc expects at most one boolean" }
     }
-    vm.gc.requested = true
+    vm.gc.requests += 1
     // Bun answers a forced collection with the heap size.
     number(if !args.is_empty() && args[0].truth() { vm.heap_size(line)?.to_f64() } else { 0.0 })
 }
@@ -288,9 +301,9 @@ test "deferred Bun collections run once at a safe point" {
     let span = vm.gc_span()
     let _ = vm.record(Kind.Object, Record {}, 1)?
     let _ = vm.bun_collect_later([boolean(false)], 1)?
-    assert vm.gc.cycles == 0 && vm.gc.requested
+    assert vm.gc.cycles == 0 && vm.gc_due(span)
     vm.gc_poll(mut span, std.u64.MAX)
-    assert vm.gc.cycles == 1 && !vm.gc.requested
+    assert vm.gc.cycles == 1 && !vm.gc_due(span)
     vm.gc_poll(mut span, std.u64.MAX)
     assert vm.gc.cycles == 1
 }
@@ -463,10 +476,12 @@ priv fn GcMarker.value(mut m: GcMarker, vm: Machine, v: Value) {
     m.bytes += v.text.len()
     match v.kind {
         .Number | .Boolean | .String | .BigInt | .Undefined | .Null if v.index == 0 && v.scope == 0 => { return },
-        .Object | .Array if v.scope == 0 && v.text.is_empty() => { m.slot(v.index, v.kind == Kind.Array); return },
+        // Read as raw numbers, these would revive whatever record or scope has
+        // the same number, and a WeakRef the record before it, often its target.
+        .Object | .Array if v.scope == 0 && (v.text.is_empty() || (v.text is "accessor" | "WeakRef")) => { m.slot(v.index, v.kind == Kind.Array); return },
         // Both numbers are records. Read as a scope, one would revive an unrelated call.
         .Object if v.text is "instance" | "prototype" => { m.slot(v.index); m.slot(v.scope); return },
-        .Function if v.text.is_empty() => { m.scope(v.scope); m.function(vm, v.number); return },
+        .Function if v.text.is_empty() || v.text.starts_with("name:") => { m.scope(v.scope); m.function(vm, v.number); return },
         .Date => {
             if v.scope != 0 { m.slot(v.scope - 1) }
             if !vm.date_fields.is_empty() && vm.date_fields.lookup(v.index) is .Some(index) { m.slot(index) }
@@ -567,6 +582,8 @@ priv fn GcMarker.drain(mut m: GcMarker, vm: Machine) {
                 m.weak.push(slot)
                 m.entries.push(Vec.filled<bool>(rec.items.len(), false))
                 m.header(vm, rec)
+                // The keys of a WeakRef are its prototype.
+                if rec.ordinary { m.values(vm, rec.keys) }
             } else { m.record(vm, rec, item % 2 == 1) }
             continue
         }
@@ -1034,7 +1051,7 @@ priv fn GcMarker.weak_entries(mut m: GcMarker, vm: Machine) {
         let at = 0u64
         while at < m.weak.len() {
             let id = m.weak[at]
-            let mapped = !vm.heap[id].keys.is_empty()
+            let mapped = !vm.heap[id].ordinary && !vm.heap[id].keys.is_empty()
             for i in 0..vm.heap[id].items.len() {
                 let key = if mapped { vm.heap[id].keys[i] } else { vm.heap[id].items[i] }
                 if m.entries[at][i] || (round < 8 && !m.key_live(key)) { continue }
@@ -1068,6 +1085,10 @@ priv fn Machine.gc_mark(vm: Machine, span: GcSpan, scope: u64) -> GcMarker {
         if vm.scopes[i].born < span.floor { m.scope(i) }
     }
     m.roots(vm)
+    for id in vm.gc.kept.items_view() {
+        // The callback arena that held it may be gone.
+        if id < vm.heap.len() { m.slot(id); m.values(vm, vm.heap[id].items) }
+    }
     m.drain(vm)
     // Records reached above are known by kind. The rest of the older ones
     // may still be held by a native frame.
@@ -1081,11 +1102,12 @@ priv fn Machine.gc_mark(vm: Machine, span: GcSpan, scope: u64) -> GcMarker {
 
 priv fn Machine.gc_prune_weak(mut vm: Machine, m: GcMarker) {
     for id in m.weak {
-        let mapped = !vm.heap[id].keys.is_empty()
+        let mapped = !vm.heap[id].ordinary && !vm.heap[id].keys.is_empty()
         let dead = for key in if mapped { vm.heap[id].keys } else { vm.heap[id].items } {
             if !m.key_live(key) { break true }
         } else { false }
         if !dead { continue }
+        if vm.heap[id].ordinary { vm.heap[id].items.clear(); continue }
         let keys = std.mem.take(mut vm.heap[id].keys)
         let items = std.mem.take(mut vm.heap[id].items)
         let indexed = !vm.heap[id].fields.is_empty()

@@ -398,7 +398,7 @@ fn Machine.declare_block(mut vm: Machine, p: Program, id: u64, scope: u64, scrip
                 let n = p.nodes[i]
                 if n.form is .Let | .Const {
                     vm.append_local(scope, n.text, Slot { value: Value { kind: Kind.Pending }, writable: n.form == Form.Let })?
-                }
+                } else if n.form == Form.Var { vm.append_local(scope, n.text, Slot { value: Value {}, writable: true })? }
             }
             return
         }
@@ -419,6 +419,9 @@ fn Machine.declare_block(mut vm: Machine, p: Program, id: u64, scope: u64, scrip
                 vm.append_local(scope, n.text, Slot { value: Value { kind: Kind.Pending }, writable: n.form == Form.Let })?
                 continue
             },
+            // A new name that no parameter list already holds.
+            .Var if n.op == "var" && n.text != "arguments" && vm.local_slot(scope, n.text) == std.u64.MAX &&
+                (vm.scopes[scope].parameters == scope || vm.scopes[scope].parameters == std.u64.MAX) => { lexical_count += 1 },
             _ => { only_lexical = false },
         }
         if n.op == "unpack" { vm.reserve_bindings(p, n.children[0], scope, false)? }
@@ -594,7 +597,7 @@ priv fn Machine.execute_for(mut vm: Machine, p: Program, id: u64, n: Node, scope
     let batch = vm.append_range(p, n, local)?
     let span = vm.gc_span()
     while true {
-        if vm.kernel_loop(p, id, n, local) || !vm.eval_node(p, n.children[1], local)?.truth() { break }
+        if vm.kernel_loop(p, id, n, local) || !vm.eval_truth(p, n.children[1], local)? { break }
         vm.gc_poll(mut span, local)
         if vm.execute(p, n.children[3], local)? is .Some(result) {
             if result.index != 0 && result.index != n.label { return .Some(result) }
@@ -616,7 +619,7 @@ priv fn Machine.execute_while(mut vm: Machine, p: Program, id: u64, n: Node, sco
     if !first && vm.numeric_loop(p, id, n, scope) { return .None }
     let span = vm.gc_span()
     while true {
-        if !first && ((n.form == Form.While && vm.kernel_loop(p, id, n, scope)) || !vm.eval_node(p, n.children[0], scope)?.truth()) { break }
+        if !first && ((n.form == Form.While && vm.kernel_loop(p, id, n, scope)) || !vm.eval_truth(p, n.children[0], scope)?) { break }
         first = false
         vm.gc_poll(mut span, scope)
         if !vm.shared.blocks.is_empty() { vm.shared_turn(n.line)? }
@@ -775,16 +778,18 @@ priv fn Machine.execute_let(mut vm: Machine, p: Program, id: u64, n: Node, scope
 
 @inline(never)
 priv fn Machine.execute_if(mut vm: Machine, p: Program, n: Node, scope: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let taken = vm.eval_node(p, n.children[0], scope)?.truth()
+    let taken = vm.eval_truth(p, n.children[0], scope)?
     if !taken && n.children.len() != 3 { return .None }
     return vm.execute(p, n.children[if taken { 1u64 } else { 2u64 }], scope)?
 }
 
 @inline(never)
-priv fn Machine.execute_var(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.execute_var(mut vm: Machine, p: Program, id: u64, n: Node, scope: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if !n.children.is_empty() {
         let value = vm.eval_node(p, n.children[0], scope, .Ordinary, n.text)?
-        vm.assign_ref(p, Reference { name: n.text.clone() }, value, scope, line)?
+        let slot = vm.near_slot(scope, id, n.text)
+        if slot != std.u64.MAX { vm.assign_near(p, scope, slot, n.text, value, line)? }
+        else { vm.assign_ref(p, Reference { name: n.text.clone() }, value, scope, line)? }
     }
     return .None
 }
@@ -822,7 +827,7 @@ fn Machine.execute(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<V
         .ForOf | .ForIn => return vm.execute_iteration(p, n, scope)?,
         .While | .Do => return vm.execute_while(p, id, n, scope)?,
         .Update => return vm.execute_update(p, n, scope)?,
-        .Var => return vm.execute_var(p, n, scope, line)?,
+        .Var => return vm.execute_var(p, id, n, scope, line)?,
         .Break => return .Some(Value { kind: Kind.Break, index: n.label }),
         .Continue => return .Some(Value { kind: Kind.Continue, index: n.label }),
         .Throw => return vm.execute_throw(p, n, scope, line)?,
@@ -926,6 +931,19 @@ fn Machine.visit(mut vm: Machine, line: u64) fails { Issue } {
 @inline(always)
 priv fn Machine.lexical_name(mut vm: Machine, p: Program, scope: u64, id: u64, name: str, line: u64, operand: Operand) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.node_vm.active && vm.vm_name(p, scope, id, name, line)? is .Some(value) { return value }
+    // A binding found below the global scope hides every global accessor.
+    let addr = vm.addresses[id]
+    if addr.offset != std.u32.MAX && !vm.dynamic.extended {
+        let at = scope
+        for _ in 0..addr.hops.to_u64() { at = vm.scopes[at].parent }
+        let s = vm.scopes[at]
+        if at != 0 && s.contiguous && s.first != std.u64.MAX {
+            let i = s.first + addr.offset.to_u64()
+            if i <= s.head && vm.locals[i].name == name { return vm.read_lexical(i, name, line)? }
+        }
+        // The global undefined is a constant.
+        if at == 0 && name == "undefined" { return Value {} }
+    }
     if vm.global_accessor(name) is .Some(getter) && vm.find_slot(scope, name) == vm.local_slot(0, name) {
         if getter.kind == Kind.Undefined { return Value {} }
         let root = vm.global_object()
@@ -961,6 +979,36 @@ fn Machine.eval_node(mut vm: Machine, p: Program, id: u64, scope: u64, operand: 
     }
 }
 
+// The truth of a condition. Logic and comparisons with a constant decide it
+// without building a Boolean for every step.
+fn Machine.eval_truth(mut vm: Machine, p: Program, id: u64, scope: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[id]
+    let logic = n.form == Form.Binary && (n.binop is .And | .Or)
+    if !logic && !(n.form == Form.Unary && n.text == "!") {
+        let value = vm.eval_node(p, id, scope)?
+        return value.kind != Kind.Short && value.truth()
+    }
+    vm.visit(n.line)?
+    let saved = vm.expr_depth
+    vm.expr_depth = saved + 1
+    let result = vm.eval_truth(p, n.children[0], scope)?
+    if !logic { result = !result }
+    else if result == (n.binop == BinOp.And) { result = vm.eval_truth(p, n.children[1], scope)? }
+    vm.expr_depth = saved
+    result
+}
+
+// Strict equality with a literal needs no copy of the literal.
+@inline(always)
+fn Value.equals_literal(v: Value, n: Node) -> Option<bool> {
+    match n.form {
+        .String => .Some(v.kind == Kind.String && v.text == n.text),
+        .Number => .Some(v.kind == Kind.Number && v.number == n.numeric),
+        .Null => .Some(v.kind == Kind.Null),
+        _ => .None,
+    }
+}
+
 @inline(never)
 priv fn Machine.member_expression(mut vm: Machine, p: Program, n: Node, id: u64, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if n.text == "length" && p.nodes[n.children[0]].form == Form.Name {
@@ -986,7 +1034,7 @@ priv fn Machine.member_expression(mut vm: Machine, p: Program, n: Node, id: u64,
     // A property expression usually sees the same field layout. Reuse
     // the expression's address cell, checking the key on every hit.
     if left.realm == vm.realm && left.kind == Kind.Object && (left.text.is_empty() || left.text == "instance") && left.index != vm.object_proto.index {
-        if vm.plain_property_cached(left, id, n.text) is .Some(value) { return value }
+        if vm.plain_slot_cached(left, id, n.text) is .Some(at) && vm.plain_read(p, left, at, line)? is .Some(value) { return value }
         if left.text.is_empty() && vm.heap[left.index].prototype == std.u64.MAX && vm.heap[left.index].keys.is_empty() &&
             vm.heap[left.index].property(n.text).is_none() {
             if vm.heap[left.index].ordinary && vm.heap[vm.object_proto.index].property(n.text).is_some() {
@@ -1032,6 +1080,12 @@ priv fn Machine.binary_expression(mut vm: Machine, p: Program, n: Node, scope: u
             if n.text == "instanceof" && right.error_base() && left.kind != Kind.Proxy { return vm.builtin_instance(left, right, line)? }
             return vm.operation(p, n.text, left, right, line)?
         },
+        .StrictEq | .StrictNe => {
+            if left.equals_literal(p.nodes[n.children[1]]) is .Some(equal) {
+                vm.tick(line)?
+                return boolean(equal == (n.binop == BinOp.StrictEq))
+            }
+        },
         _ => {},
     }
     let right = vm.eval_node(p, n.children[1], scope)?
@@ -1070,6 +1124,7 @@ priv fn Machine.binary_expression(mut vm: Machine, p: Program, n: Node, scope: u
             if left.kind != Kind.BigInt || right.kind != Kind.BigInt { return boolean(!left.same(right, false)) }
         },
         .InstanceOf => {
+            if vm.plain_instance(left, right) is .Some(found) { return boolean(found) }
             if right.error_base() && left.kind != Kind.Proxy { return vm.builtin_instance(left, right, line)? }
         },
         _ => {},
@@ -1382,11 +1437,22 @@ fn Machine.delete_member(mut vm: Machine, p: Program, member: Node, base: Value,
     vm.delete_ref(p, Reference { name, receiver: .Some(base.clone()) }, line, strict)?
 }
 
+// What typeof reports.
+fn Value.type_name(v: Value) -> str {
+    if v.is_html_dda() { return "undefined" }
+    if v.kind == Kind.Class { return "function" }
+    if v.kind == Kind.BigInt { return "bigint" }
+    if v.kind == Kind.Symbol { return "symbol" }
+    if v.kind == Kind.Builtin { return if v.host_function() { "function" } else { "object" } }
+    if v.callable() { return "function" }
+    if (!v.primitive() && v.kind != Kind.Function) || v.kind == Kind.Null { return "object" }
+    v.kind.name()
+}
+
 @inline(never)
 priv fn Machine.unary_expression(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if n.text == "!" {
-        let left = vm.eval_node(p, n.children[0], scope)?
-        return if left.kind == Kind.Short { left } else { boolean(!left.truth()) }
+        return boolean(!vm.eval_truth(p, n.children[0], scope)?)
     }
     if n.text == "delete" {
         let member = p.nodes[n.children[0]]
@@ -1461,17 +1527,7 @@ priv fn Machine.unary_expression(mut vm: Machine, p: Program, n: Node, scope: u6
     if left.kind == Kind.Short { return left }
     if n.text == "void" { return Value {} }
     if n.text == "typeof" {
-        if left.is_html_dda() { return string("undefined") }
-        if left.kind == Kind.Class { return string("function") }
-        if left.kind == Kind.BigInt { return string("bigint") }
-        if left.kind == Kind.Symbol { return string("symbol") }
-        if left.kind == Kind.Builtin {
-            return string(if left.host_function() { "function" } else { "object" })
-        }
-        if left.callable() { return string("function") }
-        if !left.primitive() && left.kind != Kind.Function { return string("object") }
-        if left.kind == Kind.Null { return string("object") }
-        return string(left.kind.name())
+        return string(left.type_name())
     }
     vm.numeric_unary(p, n.text, left, line)?
 }
@@ -1616,7 +1672,7 @@ priv fn Machine.invoke_expression(mut vm: Machine, p: Program, n: Node, id: u64,
 }
 
 @inline(never)
-priv fn Machine.index_expression(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.index_expression(mut vm: Machine, p: Program, n: Node, id: u64, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.long_text_unit(p, n.children[0], n.children[1], scope, "", line)? is .Some(value) { return value }
     let left = vm.eval_node(p, n.children[0], scope)?
     if left.kind == Kind.Short || (n.optional && left.nullish()) { return Value { kind: Kind.Short } }
@@ -1628,6 +1684,12 @@ priv fn Machine.index_expression(mut vm: Machine, p: Program, n: Node, scope: u6
     let key = vm.eval_node(p, n.children[1], scope)?
     let slot = vm.element_slot(left, key)
     if slot != std.u64.MAX { return vm.heap[left.index].items[slot].clone() }
+    let argument = vm.argument_slot(left, key)
+    if argument != std.u64.MAX { return vm.heap[left.index].properties[argument].value.clone() }
+    if left.index != vm.object_proto.index && vm.plain_slot_key(left, vm.addresses[id], key) is .Some(at) {
+        vm.remember_slot(id, at)
+        if vm.plain_read(p, left, (at.record, at.slot), line)? is .Some(value) { return value }
+    }
     let name = vm.to_property_key(p, key, line)?
     return vm.read_member(p, left, name, line)?
 }
@@ -1722,9 +1784,7 @@ priv fn Machine.function_expression(mut vm: Machine, p: Program, n: Node, id: u6
 
 @inline(never)
 priv fn Machine.ternary_expression(mut vm: Machine, p: Program, n: Node, scope: u64, tail: Operand) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let left = vm.eval_node(p, n.children[0], scope)?
-    if left.kind == Kind.Short { return left }
-    let at = if left.truth() { 1u64 } else { 2u64 }
+    let at = if vm.eval_truth(p, n.children[0], scope)? { 1u64 } else { 2u64 }
     return vm.eval_node(p, n.children[at], scope, tail)?
 }
 
@@ -1749,7 +1809,7 @@ priv fn Machine.expression(mut vm: Machine, p: Program, n: Node, id: u64, scope:
         .Method => return vm.method_expression(p, n, id, scope, operand)?,
         .Fields => return vm.fields_expression(p, n, scope, line)?,
         .Call | .Construct => return vm.invoke_expression(p, n, id, scope, line, operand)?,
-        .Index => return vm.index_expression(p, n, scope, line)?,
+        .Index => return vm.index_expression(p, n, id, scope, line)?,
         .Unary => return vm.unary_expression(p, n, scope, line)?,
         .Bool => return boolean(n.text == "true"),
         .Null => return Value { kind: Kind.Null },
@@ -1992,6 +2052,23 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
         vm.snapshot_root(p, line)?
         return vm.call_in_prog(prog, target, args, line, test_body, receiver, new_target, operand)?
     }
+    // Compiled code calls these constantly. No check below names them.
+    if (target.kind == Kind.Function && (target.text is "bound" | "bound_getter")) ||
+        (target.kind == Kind.Builtin && bound_builtin(target.text)) {
+        if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+        vm.depth += 1
+        defer { vm.depth -= 1 }
+        let saved = vm.heap[if target.kind == Kind.Builtin { target.index } else { target.scope }].items.clone()
+        let combined = saved.slice(2, saved.len())
+        vm.charge(64 * (combined.len() + args.len()), line)?
+        for arg in args { combined.push(arg.clone()) }
+        if operand == Operand.Construct { return vm.construct_value(p, saved[0], combined, line)? }
+        if operand == Operand.Tail { return vm.schedule_tail(saved[0], combined, saved[1], line) }
+        return vm.call(p, saved[0], combined, line, test_body, saved[1], .None, operand)?
+    }
+    if target.kind == Kind.Builtin && ((target.text is "Function.prototype.call" | "Function.prototype.apply") || target.text.starts_with("RegExp.")) {
+        return vm.host_call(p, target, args, line, receiver, operand == Operand.Tail)?
+    }
     if target.kind == Kind.Builtin && (target.text.starts_with("offline.") || target.text.starts_with("promise.offline.")) {
         return vm.offline_call(p, target, receiver, args, line)?
     }
@@ -2137,19 +2214,6 @@ priv fn Machine.call_other(mut vm: Machine, p: Program, target: Value, args: Vec
         fail vm.node_error(line, "", "Class constructor cannot be invoked without new")?
     }
     if target.kind == Kind.Each { return vm.register_table(p, target, args, line)? }
-    if (target.kind == Kind.Function && (target.text is "bound" | "bound_getter")) ||
-        (target.kind == Kind.Builtin && bound_builtin(target.text)) {
-        if vm.depth >= vm.depth_limit(160) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
-        vm.depth += 1
-        defer { vm.depth -= 1 }
-        let saved = vm.heap[if target.kind == Kind.Builtin { target.index } else { target.scope }].items.clone()
-        let combined = saved.slice(2, saved.len())
-        vm.charge(64 * (combined.len() + args.len()), line)?
-        for arg in args { combined.push(arg.clone()) }
-        if operand == Operand.Construct { return vm.construct_value(p, saved[0], combined, line)? }
-        if operand == Operand.Tail { return vm.schedule_tail(saved[0], combined, saved[1], line) }
-        return vm.call(p, saved[0], combined, line, test_body, saved[1], .None, operand)?
-    }
     if vm.vitest && target.kind == Kind.Builtin && (target.text is "vi.stubGlobal" | "vi.unstubAllGlobals") {
         return vm.vitest_global_call(p, target, args, line, receiver)?
     }
@@ -2214,6 +2278,7 @@ fn Machine.call_once(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if target.kind != Kind.Function || (!target.text.is_empty() && (target.text is "bound" | "bound_getter" | "node.deprecated" | "deprecated_getter")) {
         if target.kind == Kind.Builtin {
             if vm.plain_call(target, args) is .Some(value) { return value }
+            if vm.plain_own_call(target, receiver, args) is .Some(value) { return value }
             if target.text == "JSON.stringify" && vm.json_plain(args) { return vm.json_stringify(args, line)? }
             if (target.text is "Object.keys" | "Object.values" | "Object.entries") && !args.is_empty() &&
                 args[0].kind == Kind.Object && args[0].text.is_empty() && args[0].realm == vm.realm &&
@@ -2227,51 +2292,17 @@ fn Machine.call_once(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     if fn_prog != vm.dyn_active {
         if new_target.is_none() && !test_body && operand != Operand.AsyncHelper {
             if vm.kernel_call_foreign(fn_prog, target, args, line)? is .Some(value) { return value }
+            if vm.leaf_call(p, target, args, receiver, line)? is .Some(value) { return value }
         }
         return vm.call_in_prog(fn_prog, target, args, line, test_body, receiver, new_target, operand)?
     }
     if vm.addresses[target.index].hops != KERNEL_NEVER && new_target.is_none() && !test_body && operand != Operand.AsyncHelper {
         if vm.kernel_call(p, target, args, line)? is .Some(value) { return value }
     }
-    let f = p.nodes[target.index]
-    if f.simple_params && new_target.is_none() && !test_body && operand != Operand.AsyncHelper &&
-        !f.asynchronous() && !f.generator() && !f.uses_arguments && !f.uses_new_target && f.owns_this() &&
-        receiver.realm == vm.realm && receiver.kind == Kind.Object && (receiver.text.is_empty() || receiver.text == "instance") {
-        let body = p.nodes[f.children[f.children.len() - 1]]
-        if body.form == Form.PlainBlock {
-            if body.children.len() == 1 {
-                let stmt = p.nodes[body.children[0]]
-                if stmt.form == Form.Return && stmt.children.len() == 1 {
-                    let expr_id = stmt.children[0]
-                    let expr = p.nodes[expr_id]
-                    if expr.form == Form.Member && !expr.optional && p.nodes[expr.children[0]].form == Form.This {
-                        if vm.plain_property_cached(receiver, expr_id, expr.text) is .Some(val) {
-                            vm.spend_steps(3, line)?
-                            return val
-                        }
-                    }
-                }
-            } else if body.children.len() == 2 {
-                let s0 = p.nodes[body.children[0]]
-                let s1 = p.nodes[body.children[1]]
-                if s0.form == Form.If && s0.children.len() == 2 && s1.form == Form.Return && s1.children.len() == 1 {
-                    let cond = p.nodes[s0.children[0]]
-                    if cond.form == Form.Unary && cond.text == "!" {
-                        let m0 = p.nodes[cond.children[0]]
-                        let m1_id = s1.children[0]
-                        let m1 = p.nodes[m1_id]
-                        if m0.form == Form.Member && !m0.optional && p.nodes[m0.children[0]].form == Form.This &&
-                            m1.form == Form.Member && !m1.optional && m1.text == m0.text && p.nodes[m1.children[0]].form == Form.This {
-                            if vm.plain_property_cached(receiver, m1_id, m1.text) is .Some(val) && val.truth() {
-                                vm.spend_steps(7, line)?
-                                return val
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if new_target.is_none() && !test_body && operand != Operand.AsyncHelper {
+        if vm.leaf_call(p, target, args, receiver, line)? is .Some(value) { return value }
     }
+    let f = p.nodes[target.index]
     vm.enter_control_frame(line)?
     defer { vm.depth -= 1 }
     if f.generator() && test_body { fail Issue { line, message: "Generator test callbacks are unsupported" } }

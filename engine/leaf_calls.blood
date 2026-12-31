@@ -1,0 +1,986 @@
+namespace bloodjs
+
+// Most calls in compiled code go to functions that only read, compare, call
+// each other and change their own variables. Each one is translated once into
+// a plan with fixed slots, which runs without a scope or a frame. Nothing a
+// script could observe has happened when a plan meets something else, so the
+// ordinary call then starts over from the beginning.
+priv const LEAF_FUEL: u64 = 4096
+priv const LEAF_DEPTH: u64 = 24
+priv const LEAF_NODES: u64 = 200
+// Address.leaf: no plan possible, called once, or the number of a plan.
+priv const LEAF_NEVER: u32 = 4294967294
+priv const LEAF_SEEN: u32 = 4294967293
+// Up to here the count is a score, above it the number of calls to sit out.
+priv const LEAF_SCORE: u32 = 128
+priv const LEAF_PAUSE: u32 = 1024
+// All plans are dropped once they hold this many steps.
+priv const LEAF_OPS: u64 = 400000
+
+// Values stay where they are and a plan passes on their places: a kind in the
+// upper bits, then an index, or a record above LEAF_SHIFT and a slot below.
+priv const LEAF_KIND: u64 = 61
+priv const LEAF_INDEX: u64 = 2305843009213693951
+priv const LEAF_SHIFT: u64 = 24
+priv const LEAF_SLOT: u64 = 16777215
+priv const LEAF_CONST: u64 = 1 << 61
+priv const LEAF_FIELD: u64 = 2 << 61
+priv const LEAF_ITEM: u64 = 3 << 61
+priv const LEAF_LOCAL: u64 = 4 << 61
+// The first constants.
+priv const LEAF_UNDEFINED: u64 = LEAF_CONST
+priv const LEAF_FALSE: u64 = LEAF_CONST + 1
+priv const LEAF_TRUE: u64 = LEAF_CONST + 2
+priv const LEAF_PENDING: u64 = LEAF_CONST + 3
+// Not places: the function goes on, or the plan has met something else.
+priv const LEAF_NEXT: u64 = std.u64.MAX - 1
+priv const LEAF_NONE: u64 = std.u64.MAX
+
+@derive(Copy, std.Eq)
+priv enum LeafCode {
+    Fail, Own, This, Outer, Const, Member, Item, Not, And, Or, Nullish, Same, Loose, Instance, In,
+    Less, LessEqual, More, MoreEqual, TypeOf, Choose, Call, CallMember, CallItem, Test, Assign, Step,
+    Return, If, Block, Loop, Discard, Default, Count, Argument, List, Fields, Push, Spread, Unmatched,
+}
+
+// Operands are other steps, slots, texts or constants. The hint is where a
+// name or property was last found. Every use checks it again.
+@derive(Copy)
+struct LeafOp { code: LeafCode, a: u32 = 0, b: u32 = 0, c: u32 = 0, no: bool = false, hint: Address = Address {} }
+
+@derive(Copy)
+struct LeafPlan {
+    root: u32, params: u32, locals: u32,
+    // Locals in the temporal dead zone at the start, one bit each.
+    pending: u32,
+    // Steps charged for one run or one turn of a loop.
+    cost: u32,
+    strict: bool, score: u32, key: u64,
+}
+
+struct LeafCalls {
+    plans: Vec<LeafPlan> = [],
+    ops: Vec<LeafOp> = [],
+    lists: Vec<u32> = [],
+    texts: Vec<str> = [],
+    consts: Vec<Value> = leaf_constants(),
+    // Plans dropped so far, so that their numbers are not used again.
+    dropped: u64 = 0,
+    // Receivers, arguments and results that have no other place.
+    values: Vec<Value> = [],
+    // The places of all receivers, parameters and locals.
+    slots: Vec<u64> = [],
+    fuel: u64 = 0,
+    // The functions being tried. After a failure, those still to be reached
+    // by the ordinary call, the next one last.
+    active: Vec<u64> = [],
+}
+
+priv fn leaf_constants() -> Vec<Value> { [Value {}, boolean(false), boolean(true), Value { kind: Kind.Pending }] }
+
+// The receiver is in the slot at start. Parameters and locals follow it.
+@derive(Copy)
+priv struct LeafFrame { start: u64, outer: u64, cost: u64, count: u64, plan: u64, bound: bool }
+
+// Translation
+
+priv struct LeafBuild {
+    names: Vec<str> = [],
+    constant: Vec<bool> = [],
+    receiver: bool = false,
+    nodes: u64 = 0,
+    params: u64 = 0,
+    // A parameter may differ from its argument.
+    rebound: bool = false,
+    // Constants that begin as an empty array nobody else has.
+    lists: Vec<u32> = [],
+}
+
+priv fn Machine.leaf_translate(mut vm: Machine, p: Program, target: Value) -> u32 {
+    let f = p.nodes[target.index]
+    let count = f.children.len() - 1
+    let body = f.children[count]
+    if count > 8 || f.asynchronous() || f.generator() || f.uses_new_target || f.uses_super || f.private_method() ||
+        p.nodes[body].owns_resources { return LEAF_NEVER }
+    let b = LeafBuild { receiver: f.owns_this(), params: count }
+    let pending = 0u32
+    for i in 0..count {
+        let param = p.nodes[f.children[i]]
+        // Other defaults could see the parameters around them.
+        let plain = param.form == Form.Name || (param.op == "default" && empty_literal(p.nodes[param.children[0]]))
+        if !plain || param.shadowed_param { return LEAF_NEVER }
+        b.name(param.text, false)
+        if param.op == "default" { b.rebound = true }
+    }
+    if p.nodes[body].form == Form.Block {
+        for id in p.nodes[body].children {
+            let n = p.nodes[id]
+            match n.form {
+                .Let | .Const | .Var => {
+                    if n.text == "arguments" || b.names.len() >= 32 { return LEAF_NEVER }
+                    if n.form == Form.Var && b.names.contains(n.text) { continue }
+                    if n.form != Form.Var { pending |= 1u32 << (b.names.len() - count).to_u32() }
+                    b.name(n.text, n.form == Form.Const)
+                },
+                .Noop if n.op != "noop" => return LEAF_NEVER,
+                .Unpack | .VarUnpack | .Other => return LEAF_NEVER,
+                _ => {},
+            }
+        }
+    }
+    let first = vm.leaf.ops.len()
+    let root = vm.leaf_step(p, body, mut b)
+    let steps: Vec<u32> = []
+    for i in 0..count {
+        let param = p.nodes[f.children[i]]
+        if param.op != "default" { continue }
+        let value = vm.leaf_step(p, param.children[0], mut b)
+        steps.push(vm.leaf.op(LeafOp { code: LeafCode.Default, a: (i + 1).to_u32(), b: value }))
+    }
+    if !steps.is_empty() {
+        steps.push(root)
+        let list = vm.leaf.list(steps)
+        root = vm.leaf.op(LeafOp { code: LeafCode.Block, a: list.0, b: list.1 })
+    }
+    if b.rebound {
+        for i in first..vm.leaf.ops.len() { if vm.leaf.ops[i].code == LeafCode.Argument { vm.leaf.ops[i].code = LeafCode.Fail } }
+    }
+    if b.nodes > LEAF_NODES {
+        vm.leaf.ops.truncate(first)
+        return LEAF_NEVER
+    }
+    vm.leaf.plans.push(LeafPlan {
+        root, params: count.to_u32(), locals: (b.names.len() - count).to_u32(), pending, cost: b.nodes.to_u32(),
+        strict: strict_directive(p.nodes, body), score: LEAF_SCORE / 2, key: vm.leaf_key(target),
+    })
+    (vm.leaf.dropped + vm.leaf.plans.len() - 1).to_u32()
+}
+
+priv fn LeafBuild.name(mut b: LeafBuild, name: str, constant: bool) {
+    b.names.push(name.clone())
+    b.constant.push(constant)
+}
+
+// The slot of the innermost own variable, or 0.
+priv fn LeafBuild.slot(b: LeafBuild, name: str) -> u32 {
+    let i = b.names.len()
+    while i > 0 {
+        if b.names[i - 1] == name { return i.to_u32() }
+        i -= 1
+    }
+    0
+}
+
+// Whether a node is the arguments object of this function.
+priv fn LeafBuild.arguments(b: LeafBuild, n: Node) -> bool { b.receiver && n.form == Form.Name && n.text == "arguments" && b.slot("arguments") == 0 }
+
+priv fn LeafCalls.op(mut l: LeafCalls, op: LeafOp) -> u32 {
+    l.ops.push(op)
+    (l.ops.len() - 1).to_u32()
+}
+
+priv fn LeafCalls.text(mut l: LeafCalls, text: str) -> u32 {
+    l.texts.push(text.clone())
+    (l.texts.len() - 1).to_u32()
+}
+
+priv fn LeafCalls.constant(mut l: LeafCalls, value: Value) -> u32 {
+    if value.kind == Kind.Undefined { return 0 }
+    l.consts.push(value.clone())
+    (l.consts.len() - 1).to_u32()
+}
+
+priv fn Machine.leaf_list(mut vm: Machine, p: Program, items: Vec<u64>, from: u64, mut b: LeafBuild) -> (u32, u32) {
+    let steps: Vec<u32> = []
+    for i in from..items.len() { steps.push(vm.leaf_step(p, items[i], mut b)) }
+    vm.leaf.list(steps)
+}
+
+priv fn LeafCalls.list(mut l: LeafCalls, steps: Vec<u32>) -> (u32, u32) {
+    let start = l.lists.len()
+    for step in steps { l.lists.push(step) }
+    (start.to_u32(), steps.len().to_u32())
+}
+
+priv fn empty_literal(n: Node) -> bool {
+    literal_value(n).is_some() || ((n.form is .Array | .Object | .Fields) && n.children.is_empty() && n.text != "null")
+}
+
+priv fn literal_value(n: Node) -> Option<Value> {
+    match n.form {
+        .String => .Some(string(n.text)),
+        .Number => .Some(number(n.numeric)),
+        .Bool => .Some(boolean(n.text == "true")),
+        .Null => .Some(Value { kind: Kind.Null }),
+        _ => .None,
+    }
+}
+
+// Translates one node. Whatever has no step of its own becomes a Fail, which
+// only matters if the function gets there.
+priv fn Machine.leaf_step(mut vm: Machine, p: Program, id: u64, mut b: LeafBuild) -> u32 {
+    b.nodes += 1
+    if b.nodes > LEAF_NODES { return 0 }
+    let n = p.nodes[id]
+    if literal_value(n) is .Some(value) { return vm.leaf.op(LeafOp { code: LeafCode.Const, a: vm.leaf.constant(value) }) }
+    let op = LeafOp { code: LeafCode.Fail }
+    match n.form {
+        .Name => op = vm.leaf_variable(n.text, b),
+        .This => op = if b.receiver { LeafOp { code: LeafCode.This } } else { vm.leaf_variable("this", b) },
+        .Member if !n.optional && n.text == "length" && b.arguments(p.nodes[n.children[0]]) => op = LeafOp { code: LeafCode.Count },
+        .Index if !n.optional && b.arguments(p.nodes[n.children[0]]) => op = LeafOp { code: LeafCode.Argument, a: vm.leaf_step(p, n.children[1], mut b) },
+        .Member if !n.optional && n.text != "__proto__" => op = LeafOp { code: LeafCode.Member, a: vm.leaf_step(p, n.children[0], mut b), b: vm.leaf.text(n.text) },
+        .Index if !n.optional => {
+            let base = vm.leaf_step(p, n.children[0], mut b)
+            op = LeafOp { code: LeafCode.Item, a: base, b: vm.leaf_step(p, n.children[1], mut b) }
+        },
+        .Binary => {
+            let code = match n.binop {
+                .And => LeafCode.And, .Or => LeafCode.Or, .Nullish => LeafCode.Nullish,
+                .StrictEq | .StrictNe => LeafCode.Same, .Eq | .Ne => LeafCode.Loose, .InstanceOf => LeafCode.Instance,
+                .Lt => LeafCode.Less, .Le => LeafCode.LessEqual, .Gt => LeafCode.More, .Ge => LeafCode.MoreEqual,
+                _ => if n.text == "in" { LeafCode.In } else { LeafCode.Fail },
+            }
+            if code != LeafCode.Fail {
+                let left = vm.leaf_step(p, n.children[0], mut b)
+                let no = n.binop is .StrictNe | .Ne
+                op = LeafOp { code, a: left, b: vm.leaf_step(p, n.children[1], mut b), no }
+            }
+        },
+        .Unary if n.text is "!" | "typeof" => {
+            op = LeafOp { code: if n.text == "!" { LeafCode.Not } else { LeafCode.TypeOf }, a: vm.leaf_step(p, n.children[0], mut b) }
+        },
+        .Ternary | .If => {
+            let cond = vm.leaf_step(p, n.children[0], mut b)
+            let yes = vm.leaf_step(p, n.children[1], mut b)
+            let no = if n.children.len() == 3 { vm.leaf_step(p, n.children[2], mut b) } else { vm.leaf.op(LeafOp { code: LeafCode.Block }) }
+            op = LeafOp { code: if n.form == Form.If { LeafCode.If } else { LeafCode.Choose }, a: cond, b: yes, c: no }
+        },
+        .Call if !n.optional => {
+            let callee = vm.leaf_step(p, n.children[0], mut b)
+            let args = vm.leaf_list(p, n.children, 1, mut b)
+            op = LeafOp { code: LeafCode.Call, a: callee, b: args.0, c: args.1 }
+        },
+        .Method if !n.optional => {
+            let prop = p.nodes[n.children[0]]
+            let owner = p.nodes[prop.children[0]]
+            if !prop.optional && prop.form == Form.Member && prop.text == "test" && owner.op == "pattern" && !owner.flags.global && !owner.flags.sticky && n.children.len() == 2 {
+                // Nobody else can see the expression, so it needs no record.
+                let re = Value { kind: Kind.Pattern, text: owner.text.clone(), flags: owner.flags }
+                op = LeafOp { code: LeafCode.Test, a: vm.leaf_step(p, n.children[1], mut b), b: vm.leaf.constant(re) }
+            } else if !prop.optional && prop.form == Form.Member && prop.text == "push" && owner.form == Form.Name && b.lists.contains(b.slot(owner.text)) && n.children.len() == 2 {
+                op = LeafOp { code: LeafCode.Push, a: b.slot(owner.text), b: vm.leaf_step(p, n.children[1], mut b) }
+            } else if !prop.optional && prop.form == Form.Member && prop.text == "replace" && n.children.len() == 3 && p.nodes[n.children[1]].op == "pattern" &&
+                !p.nodes[n.children[1]].flags.sticky && (p.nodes[n.children[2]].form is .FnExpr | .String) {
+                let re = Value { kind: Kind.Pattern, text: p.nodes[n.children[1]].text.clone(), flags: p.nodes[n.children[1]].flags }
+                re.flags.global = false
+                op = LeafOp { code: LeafCode.Unmatched, a: vm.leaf_step(p, prop.children[0], mut b), b: vm.leaf.constant(re) }
+            } else if !prop.optional && (prop.form is .Member | .Index) && prop.text != "__proto__" && !b.arguments(owner) {
+                let method = vm.leaf_step(p, n.children[0], mut b)
+                let args = vm.leaf_list(p, n.children, 1, mut b)
+                op = LeafOp { code: if prop.form == Form.Member { LeafCode.CallMember } else { LeafCode.CallItem }, a: method, b: args.0, c: args.1 }
+            }
+        },
+        .Assign | .Update | .PrefixUpdate | .PostfixUpdate => {
+            let place = p.nodes[n.children[0]]
+            let slot = if place.form == Form.Name { b.slot(place.text) } else { 0u32 }
+            if slot != 0 && slot.to_u64() <= b.params { b.rebound = true }
+            if slot != 0 && !b.constant[slot.to_u64() - 1] {
+                if n.form != Form.Assign {
+                    op = LeafOp { code: LeafCode.Step, a: slot, b: if n.form == Form.PostfixUpdate { 1 } else { 0 }, no: n.text != "++" }
+                } else if n.text == "=" { op = LeafOp { code: LeafCode.Assign, a: slot, b: vm.leaf_step(p, n.children[1], mut b) } }
+            }
+        },
+        .Return => op = LeafOp { code: LeafCode.Return, a: if n.children.is_empty() { vm.leaf.op(LeafOp { code: LeafCode.Const, a: vm.leaf.constant(Value {}) }) } else { vm.leaf_step(p, n.children[0], mut b) } },
+        .Const | .Let | .Var if n.resource == ResourceMode.None => {
+            if n.form == Form.Var && n.children.is_empty() { op = LeafOp { code: LeafCode.Block } }
+            else if b.slot(n.text) != 0 {
+                let value = if n.children.is_empty() { vm.leaf.op(LeafOp { code: LeafCode.Const, a: vm.leaf.constant(Value {}) }) } else { vm.leaf_step(p, n.children[0], mut b) }
+                if n.form == Form.Const && !n.children.is_empty() && p.nodes[n.children[0]].form == Form.Array && p.nodes[n.children[0]].children.is_empty() { b.lists.push(b.slot(n.text)) }
+                // The first write ends the temporal dead zone.
+                op = LeafOp { code: LeafCode.Assign, a: b.slot(n.text), b: value, no: true }
+                op = LeafOp { code: LeafCode.Discard, a: vm.leaf.op(op) }
+            }
+        },
+        .Stmt => {
+            let expr = p.nodes[n.children[0]]
+            let slot = if expr.form == Form.Assign && expr.text == "=" && p.nodes[expr.children[0]].form == Form.Name { b.slot(p.nodes[expr.children[0]].text) } else { 0u32 }
+            // Nothing else is being evaluated around this assignment.
+            if slot != 0 && slot.to_u64() <= b.params { b.rebound = true }
+            op = if slot != 0 && !b.constant[slot.to_u64() - 1] {
+                let value = vm.leaf_step(p, expr.children[1], mut b)
+                LeafOp { code: LeafCode.Discard, a: vm.leaf.op(LeafOp { code: LeafCode.Assign, a: slot, b: value }) }
+            } else { LeafOp { code: LeafCode.Discard, a: vm.leaf_step(p, n.children[0], mut b) } }
+        },
+        .Noop if n.op == "noop" => op = LeafOp { code: LeafCode.Block },
+        .PlainBlock => {
+            if n.children.len() == 1 { return vm.leaf_step(p, n.children[0], mut b) }
+            let items = vm.leaf_list(p, n.children, 0, mut b)
+            op = LeafOp { code: LeafCode.Block, a: items.0, b: items.1 }
+        },
+        .Block if b.nodes == 1 => {
+            if n.children.len() == 1 { return vm.leaf_step(p, n.children[0], mut b) }
+            let items = vm.leaf_list(p, n.children, 0, mut b)
+            op = LeafOp { code: LeafCode.Block, a: items.0, b: items.1 }
+        },
+        .Block => {
+            let first = b.names.len()
+            for child in n.children {
+                let c = p.nodes[child]
+                if (c.form is .Unpack | .VarUnpack | .Other) || (c.form == Form.Noop && c.op != "noop") || c.text == "arguments" || b.names.len() >= 32 { return vm.leaf.op(op) }
+                if c.form is .Let | .Const { b.name(c.text, c.form == Form.Const) }
+            }
+            let items = vm.leaf_list(p, n.children, 0, mut b)
+            let count = b.names.len() - first
+            // The slots stay reserved, the names end with the block. Names of
+            // blocks further in are hidden already.
+            for i in first..b.names.len() { b.names[i] = "" }
+            op = LeafOp { code: LeafCode.Block, a: items.0, b: items.1, c: ((first + 1) * 64 + count).to_u32() }
+        },
+        .Array => {
+            let items = vm.leaf_list(p, n.children, 0, mut b)
+            op = LeafOp { code: LeafCode.List, a: items.0, b: items.1 }
+        },
+        .Fields | .Object if n.text != "null" && (n.form == Form.Fields || n.children.is_empty()) => {
+            let steps: Vec<u32> = []
+            for child in n.children {
+                steps.push(vm.leaf.text(string_key(p.nodes[child].text)))
+                steps.push(vm.leaf_step(p, p.nodes[child].children[0], mut b))
+            }
+            let items = vm.leaf.list(steps)
+            op = LeafOp { code: LeafCode.Fields, a: items.0, b: items.1 }
+        },
+        .Other if n.op == "spread" => op = LeafOp { code: LeafCode.Spread, a: vm.leaf_step(p, n.children[0], mut b) },
+        // The scope of a let header would hold names.
+        .For if !(p.nodes[n.children[0]].form is .Let | .Const | .ForList) => {
+            let init = vm.leaf_step(p, n.children[0], mut b)
+            let cond = vm.leaf_step(p, n.children[1], mut b)
+            let body = vm.leaf_step(p, n.children[3], mut b)
+            let next = vm.leaf_step(p, n.children[2], mut b)
+            let loop_op = vm.leaf.op(LeafOp { code: LeafCode.Loop, a: cond, b: body, c: next })
+            let start = vm.leaf.lists.len().to_u32()
+            vm.leaf.lists.push(init)
+            vm.leaf.lists.push(loop_op)
+            op = LeafOp { code: LeafCode.Block, a: start, b: 2 }
+        },
+        .While => {
+            let cond = vm.leaf_step(p, n.children[0], mut b)
+            let body = vm.leaf_step(p, n.children[1], mut b)
+            op = LeafOp { code: LeafCode.Loop, a: cond, b: body, c: vm.leaf.op(LeafOp { code: LeafCode.Block }) }
+        },
+        _ => {},
+    }
+    // An update can be a whole statement.
+    if n.form == Form.Update { op = LeafOp { code: LeafCode.Discard, a: vm.leaf.op(op) } }
+    vm.leaf.op(op)
+}
+
+priv fn Machine.leaf_variable(mut vm: Machine, name: str, b: LeafBuild) -> LeafOp {
+    let slot = b.slot(name)
+    if slot != 0 { return LeafOp { code: LeafCode.Own, a: slot } }
+    if name.starts_with("*") || (b.receiver && name == "arguments") { return LeafOp { code: LeafCode.Fail } }
+    LeafOp { code: LeafCode.Outer, a: vm.leaf.text(name) }
+}
+
+// Calls
+
+fn Machine.leaf_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, receiver: Value, line: u64) -> Option<Value> fails { Issue } {
+    if vm.dynamic.extended || vm.node_vm.active || vm.deno.frame.returned != std.u64.MAX || vm.depth * 2 + vm.expr_depth + 16 >= vm.stack_units || args.len() > 64 { return .None }
+    let pending = vm.leaf.active.len()
+    if pending != 0 && vm.leaf.active[pending - 1] == vm.leaf_key(target) {
+        vm.leaf.active.truncate(pending - 1)
+        return .None
+    }
+    let k = vm.leaf_plan(target)
+    if k == LEAF_NONE {
+        if vm.scopes[target.scope].prog != vm.dyn_active || target.index >= vm.addresses.len() || vm.addresses[target.index].leaf == LEAF_NEVER { return .None }
+        if vm.addresses[target.index].leaf != LEAF_SEEN {
+            vm.addresses[target.index].leaf = LEAF_SEEN
+            return .None
+        }
+        if vm.leaf.ops.len() > LEAF_OPS { vm.leaf_reset() }
+        vm.addresses[target.index].leaf = vm.leaf_translate(p, target)
+        k = vm.leaf_plan(target)
+        if k == LEAF_NONE { return .None }
+    }
+    let score = vm.leaf.plans[k].score
+    if score > LEAF_SCORE {
+        vm.leaf.plans[k].score = if score == LEAF_SCORE + 1 { LEAF_SCORE / 4 } else { score - 1 }
+        return .None
+    }
+    vm.leaf.values.push(receiver.clone())
+    vm.leaf.slots.push(0)
+    for i in 0..args.len() {
+        vm.leaf.slots.push(vm.leaf.values.len())
+        vm.leaf.values.push(args[i].clone())
+    }
+    vm.leaf.fuel = LEAF_FUEL
+    let place = vm.leaf_run(k, target.scope, 0)
+    if place != LEAF_NONE {
+        // A failure costs little compared to what a success saves.
+        vm.leaf.plans[k].score = std.num.min(score + 4, LEAF_SCORE)
+        let value = vm.leaf_at(place).to_owned()
+        vm.leaf.values.truncate(0)
+        vm.tick(line)?
+        vm.spend_steps(LEAF_FUEL - vm.leaf.fuel, line)?
+        return .Some(value)
+    }
+    vm.leaf.plans[k].score = if score == 0 { LEAF_SCORE + LEAF_PAUSE } else { score - 1 }
+    vm.leaf.values.truncate(0)
+    vm.leaf.slots.truncate(0)
+    let count = vm.leaf.active.len()
+    let rest = Vec.with_capacity<u64>(count)
+    while count > pending + 1 {
+        count -= 1
+        rest.push(vm.leaf.active[count])
+    }
+    vm.leaf.active = rest
+    .None
+}
+
+priv fn Machine.leaf_reset(mut vm: Machine) {
+    vm.leaf.dropped += vm.leaf.plans.len()
+    vm.leaf.plans.clear()
+    vm.leaf.ops.clear()
+    vm.leaf.lists.clear()
+    vm.leaf.texts.clear()
+    vm.leaf.consts = leaf_constants()
+}
+
+priv fn Machine.leaf_key(vm: Machine, target: Value) -> u64 { (vm.scopes[target.scope].prog << 32) | target.index }
+
+// The plan of an ordinary function from any program.
+priv fn Machine.leaf_plan(vm: Machine, target: Value) -> u64 {
+    if target.kind != Kind.Function || !(target.text.is_empty() || target.text.starts_with("name:") || target.text == "getter") || target.realm != vm.realm ||
+        vm.scopes[target.scope].with_scope != std.u64.MAX { return LEAF_NONE }
+    let prog = vm.scopes[target.scope].prog
+    let state = if prog == vm.dyn_active { if target.index < vm.addresses.len() { vm.addresses[target.index].leaf } else { LEAF_NEVER } }
+        else if prog == 0 { if vm.dyn_root_caches.is_empty() || vm.dyn_root_caches[0].script || !vm.shares_root() { LEAF_NEVER } else { vm.dyn_root_caches[0].addresses[target.index].leaf } }
+        else if vm.dyn_caches[prog - 1].script { LEAF_NEVER } else { vm.dyn_caches[prog - 1].addresses[target.index].leaf }
+    if state >= LEAF_SEEN || state.to_u64() < vm.leaf.dropped { return LEAF_NONE }
+    state.to_u64() - vm.leaf.dropped
+}
+
+@inline(always)
+priv fn Record.field_at(r: Record, i: u64) -> view Value from { r } { r.properties[i].value }
+@inline(always)
+priv fn Record.item_at(r: Record, i: u64) -> view Value from { r } { r.items[i] }
+
+@inline(always)
+priv fn Machine.leaf_at(vm: Machine, place: u64) -> view Value from { vm } {
+    let i = place & LEAF_INDEX
+    if place < LEAF_CONST { return vm.leaf.values[i] }
+    if place < LEAF_FIELD { return vm.leaf.consts[i] }
+    if place < LEAF_ITEM { return vm.heap[i >> LEAF_SHIFT].field_at(i & LEAF_SLOT) }
+    if place < LEAF_LOCAL { return vm.heap[i >> LEAF_SHIFT].item_at(i & LEAF_SLOT) }
+    vm.locals[i].slot.value
+}
+
+@inline(always)
+priv fn LeafCalls.keep(mut l: LeafCalls, move value: Value) -> u64 {
+    l.values.push(move value)
+    l.values.len() - 1
+}
+
+@inline(always)
+priv fn leaf_bool(yes: bool) -> u64 { if yes { LEAF_TRUE } else { LEAF_FALSE } }
+
+@inline(always)
+priv fn leaf_place(kind: u64, record: u64, slot: u64) -> u64 {
+    if slot > LEAF_SLOT || record >= 1 << (LEAF_KIND - LEAF_SHIFT) { LEAF_NONE } else { kind | (record << LEAF_SHIFT) | slot }
+}
+
+@inline(always)
+priv fn Machine.leaf_spend(mut vm: Machine, cost: u64) -> bool {
+    if vm.leaf.fuel < cost { return false }
+    vm.leaf.fuel -= cost
+    true
+}
+
+// Runs a plan on the receiver and arguments from slot first on and returns
+// the place of its result. The slots are gone afterwards.
+priv fn Machine.leaf_run(mut vm: Machine, k: u64, outer: u64, first: u64) -> u64 {
+    let plan = vm.leaf.plans[k]
+    if vm.leaf.active.len() >= LEAF_DEPTH || !vm.leaf_spend(plan.cost.to_u64()) { return LEAF_NONE }
+    vm.leaf.active.push(plan.key)
+    let count = vm.leaf.slots.len() - first - 1
+    let params = first + 1 + plan.params.to_u64()
+    vm.leaf.slots.truncate(params)
+    for _ in vm.leaf.slots.len()..params { vm.leaf.slots.push(LEAF_UNDEFINED) }
+    for i in 0..plan.locals { vm.leaf.slots.push(if (plan.pending >> i) & 1 == 1 { LEAF_PENDING } else { LEAF_UNDEFINED }) }
+    let frame = LeafFrame { start: first, outer, cost: plan.cost.to_u64(), count, plan: k,
+        bound: plan.strict || vm.leaf_at(vm.leaf.slots[first]).kind == Kind.Object || vm.scopes[outer].strict }
+    let place = vm.leaf_flow(plan.root, frame)
+    if place == LEAF_NONE { return place }
+    vm.leaf.slots.truncate(first)
+    vm.leaf.active.truncate(vm.leaf.active.len() - 1)
+    if place == LEAF_NEXT { LEAF_UNDEFINED } else { place }
+}
+
+// Runs a statement: the place of a returned value, LEAF_NEXT or LEAF_NONE.
+priv fn Machine.leaf_flow(mut vm: Machine, step: u32, frame: LeafFrame) -> u64 {
+    let op = vm.leaf.ops[step.to_u64()]
+    match op.code {
+        .Return => vm.leaf_operand(op.a, frame),
+        .If => {
+            let yes = vm.leaf_test(op.a, frame)
+            if yes == LEAF_NONE { yes } else { vm.leaf_flow(if yes == LEAF_TRUE { op.b } else { op.c }, frame) }
+        },
+        .Block => {
+            for i in 0..op.c % 64 { vm.leaf.slots[frame.start + (op.c / 64 + i).to_u64()] = LEAF_PENDING }
+            for i in op.a..op.a + op.b {
+                let flow = vm.leaf_flow(vm.leaf.lists[i.to_u64()], frame)
+                if flow != LEAF_NEXT { return flow }
+            }
+            LEAF_NEXT
+        },
+        .Loop => {
+            while true {
+                let more = vm.leaf_test(op.a, frame)
+                if more == LEAF_NONE || !vm.leaf_spend(frame.cost) { return LEAF_NONE }
+                if more == LEAF_FALSE { break }
+                let flow = vm.leaf_flow(op.b, frame)
+                if flow != LEAF_NEXT { return flow }
+                if vm.leaf_flow(op.c, frame) != LEAF_NEXT { return LEAF_NONE }
+            }
+            LEAF_NEXT
+        },
+        .Default => {
+            let at = frame.start + op.a.to_u64()
+            if vm.leaf_at(vm.leaf.slots[at]).kind == Kind.Undefined {
+                let value = vm.leaf_operand(op.b, frame)
+                if value == LEAF_NONE { return value }
+                vm.leaf.slots[at] = value
+            }
+            LEAF_NEXT
+        },
+        .Discard => if vm.leaf_operand(op.a, frame) == LEAF_NONE { LEAF_NONE } else { LEAF_NEXT },
+        _ => LEAF_NONE,
+    }
+}
+
+// A condition: LEAF_TRUE, LEAF_FALSE or LEAF_NONE.
+priv fn Machine.leaf_test(mut vm: Machine, step: u32, frame: LeafFrame) -> u64 {
+    let op = vm.leaf.ops[step.to_u64()]
+    match op.code {
+        .Not => {
+            let yes = vm.leaf_test(op.a, frame)
+            if yes == LEAF_NONE { yes } else { leaf_bool(yes == LEAF_FALSE) }
+        },
+        .And | .Or => {
+            let left = vm.leaf_test(op.a, frame)
+            if left == (if op.code == LeafCode.And { LEAF_TRUE } else { LEAF_FALSE }) { vm.leaf_test(op.b, frame) } else { left }
+        },
+        .Same | .Loose | .Instance | .In | .Less | .LessEqual | .More | .MoreEqual => vm.leaf_compare(op, frame),
+        _ => {
+            let at = vm.leaf_value(step, frame)
+            if at == LEAF_NONE { at } else { leaf_bool(vm.leaf_at(at).truth()) }
+        },
+    }
+}
+
+priv fn Machine.leaf_compare(mut vm: Machine, op: LeafOp, frame: LeafFrame) -> u64 {
+    let l = vm.leaf_operand(op.a, frame)
+    if l == LEAF_NONE { return l }
+    let r = vm.leaf_operand(op.b, frame)
+    if r == LEAF_NONE { return r }
+    let left = vm.leaf_at(l)
+    let right = vm.leaf_at(r)
+    match op.code {
+        .Same => leaf_bool((left.leaf_same(right) ?? return LEAF_NONE) != op.no),
+        .Instance => leaf_bool(vm.plain_instance(left, right) ?? return LEAF_NONE),
+        .In => {
+            if left.kind != Kind.String { return LEAF_NONE }
+            let at = vm.plain_slot_hint(right, Address {}, left.text) ?? return LEAF_NONE
+            leaf_bool(at.record != MISSING)
+        },
+        .Loose => {
+            if left.kind == Kind.Builtin || right.kind == Kind.Builtin { return LEAF_NONE }
+            let equal = if left.nullish() || right.nullish() { left.nullish() && right.nullish() }
+                else if left.kind == right.kind && (left.kind is .Number | .String | .Boolean | .Object | .Symbol) { left.leaf_same(right) ?? return LEAF_NONE }
+                else { return LEAF_NONE }
+            leaf_bool(equal != op.no)
+        },
+        _ => {
+            if left.kind != Kind.Number || right.kind != Kind.Number { return LEAF_NONE }
+            leaf_bool(match op.code {
+                .Less => left.number < right.number,
+                .LessEqual => left.number <= right.number,
+                .More => left.number > right.number,
+                _ => left.number >= right.number,
+            })
+        },
+    }
+}
+
+@inline(always)
+priv fn Value.leaf_same(a: Value, b: Value) -> Option<bool> {
+    if a.kind != b.kind { return .Some(false) }
+    match a.kind {
+        .BigInt => .None,
+        .String => .Some(a.text == b.text),
+        .Number => .Some(a.number == b.number),
+        .Undefined | .Null => .Some(true),
+        .Object => .Some(a.index == b.index && a.same(b, false)),
+        _ => .Some(a.same(b, false)),
+    }
+}
+
+@inline(always)
+priv fn Value.leaf_object(v: Value, realm: u64) -> bool {
+    v.kind == Kind.Object && v.realm == realm && (v.text.is_empty() || v.text == "instance")
+}
+
+// A plain value that no getter, spy or clock stands behind.
+@inline(always)
+priv fn Property.leaf_field(prop: Property) -> bool {
+    !prop.accessor && (prop.value.kind is .Object | .String | .Number | .Boolean | .Undefined | .Null | .Array | .Symbol)
+}
+
+// The place of the value of an expression, or LEAF_NONE. Variables and
+// constants need no call.
+@inline(always)
+priv fn Machine.leaf_operand(mut vm: Machine, step: u32, frame: LeafFrame) -> u64 {
+    let op = vm.leaf.ops[step.to_u64()]
+    if op.code == LeafCode.Const { return LEAF_CONST + op.a.to_u64() }
+    if op.code == LeafCode.Own {
+        let at = vm.leaf.slots[frame.start + op.a.to_u64()]
+        return if at == LEAF_PENDING { LEAF_NONE } else { at }
+    }
+    vm.leaf_value(step, frame)
+}
+
+priv fn Machine.leaf_value(mut vm: Machine, step: u32, frame: LeafFrame) -> u64 {
+    let op = vm.leaf.ops[step.to_u64()]
+    match op.code {
+        .This => if frame.bound { vm.leaf.slots[frame.start] } else { LEAF_NONE },
+        .Outer => vm.leaf_outer(step, op, frame.outer),
+        .Member => {
+            let base = vm.leaf_operand(op.a, frame)
+            if base == LEAF_NONE { return base }
+            // Mostly an own field where it was last time.
+            let value = vm.leaf_at(base)
+            if value.leaf_object(vm.realm) && op.hint.hops == 0 {
+                let record = vm.heap[value.index]
+                let i = op.hint.offset.to_u64()
+                if i < record.properties.len() && record.properties[i].leaf_field() && record.properties[i].name == vm.leaf.texts[op.b.to_u64()] &&
+                    (record.keys.is_empty() || record.ordinary) && value.index != vm.error_proto.index {
+                    return leaf_place(LEAF_FIELD, value.index, i)
+                }
+            }
+            vm.leaf_member(step, op, base)
+        },
+        .Item => {
+            let base = vm.leaf_operand(op.a, frame)
+            if base == LEAF_NONE { return base }
+            let key = vm.leaf_operand(op.b, frame)
+            if key == LEAF_NONE { return key }
+            let value = vm.leaf_at(base)
+            let name = vm.leaf_at(key)
+            if name.kind == Kind.Symbol && value.leaf_object(vm.realm) && op.hint.hops == 0 {
+                let record = vm.heap[value.index]
+                let i = op.hint.offset.to_u64()
+                if i < record.properties.len() && record.properties[i].leaf_field() && names_symbol(record.properties[i].name, name.index) &&
+                    (record.keys.is_empty() || record.ordinary) && value.index != vm.error_proto.index {
+                    return leaf_place(LEAF_FIELD, value.index, i)
+                }
+            }
+            vm.leaf_item(step, op, base, key)
+        },
+        .And | .Or | .Nullish => {
+            let left = vm.leaf_operand(op.a, frame)
+            if left == LEAF_NONE { return left }
+            let value = vm.leaf_at(left)
+            if if op.code == LeafCode.Nullish { !value.nullish() } else { value.truth() == (op.code == LeafCode.Or) } { return left }
+            vm.leaf_operand(op.b, frame)
+        },
+        .Not | .Same | .Loose | .Instance | .In | .Less | .LessEqual | .More | .MoreEqual => vm.leaf_test(step, frame),
+        .TypeOf => {
+            let at = vm.leaf_operand(op.a, frame)
+            if at == LEAF_NONE { return at }
+            let name = vm.leaf_at(at).type_name()
+            vm.leaf.keep(string(name))
+        },
+        .Choose => {
+            let yes = vm.leaf_test(op.a, frame)
+            if yes == LEAF_NONE { yes } else { vm.leaf_operand(if yes == LEAF_TRUE { op.b } else { op.c }, frame) }
+        },
+        .Assign => {
+            let from = vm.leaf_operand(op.b, frame)
+            let at = frame.start + op.a.to_u64()
+            if from == LEAF_NONE || (!op.no && vm.leaf.slots[at] == LEAF_PENDING) { return LEAF_NONE }
+            vm.leaf.slots[at] = from
+            from
+        },
+        .Step => {
+            let at = frame.start + op.a.to_u64()
+            let from = vm.leaf.slots[at]
+            let value = vm.leaf_at(from)
+            if value.kind != Kind.Number { return LEAF_NONE }
+            let next = if op.no { value.number - 1.0 } else { value.number + 1.0 }
+            let place = vm.leaf.keep(number(next))
+            vm.leaf.slots[at] = place
+            if op.b == 1 { from } else { place }
+        },
+        .Call | .CallMember | .CallItem => vm.leaf_apply(op, frame),
+        .Test => {
+            let at = vm.leaf_operand(op.a, frame)
+            if at == LEAF_NONE { return at }
+            let re = vm.leaf.consts[op.b.to_u64()].clone()
+            vm.leaf_match(re, at)
+        },
+        .Unmatched => {
+            let at = vm.leaf_operand(op.a, frame)
+            if at == LEAF_NONE || vm.leaf_at(at).kind != Kind.String || vm.changed_prototype(vm.leaf_at(at), "replace").is_some() || !vm.regexp_replaces() { return LEAF_NONE }
+            let re = vm.leaf.consts[op.b.to_u64()].clone()
+            if vm.leaf_match(re, at) == LEAF_FALSE { at } else { LEAF_NONE }
+        },
+        .Count => vm.leaf.keep(number(frame.count.to_f64())),
+        .Argument => {
+            let at = vm.leaf_operand(op.a, frame)
+            if at == LEAF_NONE { return at }
+            let key = vm.leaf_at(at)
+            let known = std.num.min(frame.count, vm.leaf.plans[frame.plan].params.to_u64()).to_f64()
+            if key.kind != Kind.Number || !(key.number >= 0.0 && key.number < known) || key.number.trunc() != key.number { return LEAF_NONE }
+            vm.leaf.slots[frame.start + 1 + key.number.to_u64()]
+        },
+        .List | .Fields => vm.leaf_new(op, frame),
+        .Push => {
+            let value = vm.leaf_operand(op.b, frame)
+            let list = vm.leaf.slots[frame.start + op.a.to_u64()]
+            if value == LEAF_NONE || list == LEAF_PENDING || !vm.plain_list(vm.leaf_at(list)) { return LEAF_NONE }
+            try { vm.charge(64, 0)? } catch { Issue { .. } => return LEAF_NONE }
+            let record = vm.leaf_at(list).index
+            let item = vm.leaf_at(value).to_owned()
+            vm.heap[record].items.push(item)
+            let count = vm.heap[record].items.len()
+            vm.leaf.keep(number(count.to_f64()))
+        },
+        .Own | .Const => vm.leaf_operand(step, frame),
+        _ => LEAF_NONE,
+    }
+}
+
+// A new array or object. Should the plan fail later on, nobody has seen it.
+priv fn Machine.leaf_new(mut vm: Machine, op: LeafOp, frame: LeafFrame) -> u64 {
+    let start = op.a.to_u64()
+    let data = Record { ordinary: op.code == LeafCode.Fields }
+    if op.code == LeafCode.List {
+        for i in start..start + op.b.to_u64() {
+            let at = vm.leaf_operand(vm.leaf.lists[i], frame)
+            if at == LEAF_NONE { return at }
+            data.items.push(vm.leaf_at(at).element())
+        }
+    } else {
+        for i in 0..op.b.to_u64() / 2 {
+            let at = vm.leaf_operand(vm.leaf.lists[start + 2 * i + 1], frame)
+            if at == LEAF_NONE { return at }
+            data.append_field(vm.leaf.texts[vm.leaf.lists[start + 2 * i].to_u64()], vm.leaf_at(at).element())
+        }
+    }
+    let value = try { vm.record(if op.code == LeafCode.List { Kind.Array } else { Kind.Object }, move data, 0)? } catch { Issue { .. } => return LEAF_NONE }
+    vm.leaf.keep(value)
+}
+
+priv fn Machine.leaf_outer(mut vm: Machine, step: u32, op: LeafOp, outer: u64) -> u64 {
+    let hint = op.hint
+    let i = std.u64.MAX
+    if hint.offset != std.u32.MAX {
+        let at = outer
+        for _ in 0..hint.hops { at = vm.scopes[at].parent }
+        let s = vm.scopes[at]
+        i = s.first + hint.offset.to_u64()
+        if !s.contiguous || s.first == std.u64.MAX || i > s.head || vm.locals[i].name != vm.leaf.texts[op.a.to_u64()] { i = std.u64.MAX }
+    }
+    if i == std.u64.MAX {
+        let at = outer
+        let hops = 0u32
+        while at != std.u64.MAX && at != 0 {
+            if vm.scopes[at].with_scope != std.u64.MAX { return LEAF_NONE }
+            i = vm.local_slot(at, vm.leaf.texts[op.a.to_u64()])
+            if i != std.u64.MAX { break }
+            at = vm.scopes[at].parent
+            hops += 1
+        }
+        if i == std.u64.MAX { return vm.leaf_global(step, op) }
+        let s = vm.scopes[at]
+        if s.contiguous { vm.leaf.ops[step.to_u64()].hint = Address { hops, offset: (i - s.first).to_u32() } }
+    }
+    for _ in 0..3 {
+        let slot = vm.locals[i].slot
+        if slot.mapped || slot.args_len || (slot.value.kind is .Pending | .Date) { return LEAF_NONE }
+        if slot.value.kind != Kind.Import { return LEAF_LOCAL + i }
+        i = slot.value.index
+        if i >= vm.locals.len() { break }
+    }
+    LEAF_NONE
+}
+
+// The global undefined is a constant. Other globals can be replaced, so only
+// an untouched Boolean or String is known here.
+priv fn Machine.leaf_global(mut vm: Machine, step: u32, op: LeafOp) -> u64 {
+    let name = vm.leaf.texts[op.a.to_u64()]
+    if name == "undefined" {
+        vm.leaf.ops[step.to_u64()] = LeafOp { code: LeafCode.Const }
+        return LEAF_UNDEFINED
+    }
+    if !(name is "Boolean" | "String") { return LEAF_NONE }
+    if vm.global_root != std.u64.MAX && vm.heap[vm.global_root].property(name) is .Some(i) {
+        let prop = vm.heap[vm.global_root].properties[i]
+        return if !prop.accessor && vm.leaf_conversion(prop.value) { leaf_place(LEAF_FIELD, vm.global_root, i) } else { LEAF_NONE }
+    }
+    let own = vm.local_slot(0, name)
+    if own != std.u64.MAX { return if vm.leaf_conversion(vm.locals[own].slot.value) { LEAF_LOCAL + own } else { LEAF_NONE } }
+    if vm.local_slot(0, "deleted:$name") != std.u64.MAX { return LEAF_NONE }
+    if op.c == 0 {
+        let value = builtin(name)
+        vm.leaf.ops[step.to_u64()].c = vm.leaf.constant(value)
+    }
+    LEAF_CONST + vm.leaf.ops[step.to_u64()].c.to_u64()
+}
+
+// String and Boolean, which other libraries also keep in their own objects.
+@inline(always)
+priv fn Machine.leaf_conversion(vm: Machine, value: Value) -> bool {
+    value.kind == Kind.Builtin && (value.text is "String" | "Boolean") && !vm.builtin_spies.contains(value.text)
+}
+
+priv fn Machine.leaf_member(mut vm: Machine, step: u32, op: LeafOp, base: u64) -> u64 {
+    let value = vm.leaf_at(base)
+    let name = vm.leaf.texts[op.b.to_u64()]
+    if value.kind == Kind.Array && name == "length" {
+        let record = vm.heap[value.index]
+        if record.sparse_length != 0 || record.keys.len() > 1 || !record.properties.is_empty() { return LEAF_NONE }
+        let count = record.items.len()
+        return vm.leaf.keep(number(count.to_f64()))
+    }
+    let at = vm.plain_slot_hint(value, op.hint, name) ?? return LEAF_NONE
+    vm.leaf_read(step, op.hint, base, at)
+}
+
+priv fn Machine.leaf_item(mut vm: Machine, step: u32, op: LeafOp, base: u64, key: u64) -> u64 {
+    let value = vm.leaf_at(base)
+    let name = vm.leaf_at(key)
+    if value.kind == Kind.Array {
+        let slot = vm.element_slot(value, name)
+        return if slot == std.u64.MAX { LEAF_NONE } else { leaf_place(LEAF_ITEM, value.index, slot) }
+    }
+    let at = vm.plain_slot_key(value, op.hint, name) ?? return LEAF_NONE
+    vm.leaf_read(step, op.hint, base, at)
+}
+
+// A data property, undefined for a proven miss or the result of a getter.
+priv fn Machine.leaf_read(mut vm: Machine, step: u32, hint: Address, base: u64, at: PlainSlot) -> u64 {
+    if vm.leaf_at(base).index == vm.object_proto.index { return LEAF_NONE }
+    if at.record == MISSING { return LEAF_UNDEFINED }
+    if hint.offset.to_u64() != at.slot || hint.hops.to_u64() != at.hops { vm.leaf.ops[step.to_u64()].hint = at.address() }
+    let prop = vm.heap[at.record].properties[at.slot]
+    if !prop.accessor {
+        if !prop.leaf_field() && (prop.value.kind == Kind.Date || prop.value.is_getter() || (prop.value.kind == Kind.Builtin && !bound_builtin(prop.value.text) && !vm.leaf_conversion(prop.value))) { return LEAF_NONE }
+        return leaf_place(LEAF_FIELD, at.record, at.slot)
+    }
+    let k = vm.leaf_plan(prop.value)
+    if k == LEAF_NONE { return k }
+    let outer = prop.value.scope
+    let first = vm.leaf.slots.len()
+    vm.leaf.slots.push(base)
+    vm.leaf_run(k, outer, first)
+}
+
+priv fn Machine.leaf_apply(mut vm: Machine, op: LeafOp, frame: LeafFrame) -> u64 {
+    let base = LEAF_UNDEFINED
+    let method = LEAF_NONE
+    if op.code == LeafCode.Call { method = vm.leaf_operand(op.a, frame) } else {
+        let member = vm.leaf.ops[op.a.to_u64()]
+        base = vm.leaf_operand(member.a, frame)
+        if base == LEAF_NONE { return base }
+        method = if op.code == LeafCode.CallMember {
+            let kind = vm.leaf_at(base).kind
+            if kind == Kind.Pattern { return vm.leaf_pattern(op, member, base, frame) }
+            if kind == Kind.Map { return vm.leaf_map(op, member, base, frame) }
+            vm.leaf_member(op.a, member, base)
+        } else {
+            let key = vm.leaf_operand(member.b, frame)
+            if key == LEAF_NONE { return key }
+            vm.leaf_item(op.a, member, base, key)
+        }
+    }
+    if method == LEAF_NONE { return method }
+    let target = vm.leaf_at(method)
+    let host = target.kind == Kind.Builtin
+    let k = if host { 0u64 } else { vm.leaf_plan(target) }
+    if k == LEAF_NONE { return k }
+    let outer = target.scope
+    let first = vm.leaf.slots.len()
+    vm.leaf.slots.push(base)
+    for i in op.b..op.b + op.c {
+        let step = vm.leaf.lists[i.to_u64()]
+        let from = vm.leaf.ops[step.to_u64()]
+        if from.code == LeafCode.Spread {
+            let at = vm.leaf_operand(from.a, frame)
+            if at == LEAF_NONE || !vm.plain_list(vm.leaf_at(at)) { return LEAF_NONE }
+            let record = vm.leaf_at(at).index
+            let count = vm.heap[record].items.len()
+            if count > 16 { return LEAF_NONE }
+            for j in 0..count { vm.leaf.slots.push(if vm.heap[record].items[j].hole() { LEAF_UNDEFINED } else { leaf_place(LEAF_ITEM, record, j) }) }
+            continue
+        }
+        let at = vm.leaf_operand(step, frame)
+        if at == LEAF_NONE { return at }
+        vm.leaf.slots.push(at)
+    }
+    if !host { return vm.leaf_run(k, outer, first) }
+    let result = vm.leaf_host(method, first)
+    vm.leaf.slots.truncate(first)
+    result
+}
+
+// Built-in functions without effects.
+priv fn Machine.leaf_host(vm: Machine, method: u64, first: u64) -> u64 {
+    let target = vm.leaf_at(method)
+    let count = vm.leaf.slots.len() - first - 1
+    if count == 0 { return LEAF_NONE }
+    let arg = vm.leaf_at(vm.leaf.slots[first + 1])
+    if target.text == "Boolean" { return leaf_bool(arg.truth()) }
+    if target.text == "String" { return if arg.kind == Kind.String { vm.leaf.slots[first + 1] } else { LEAF_NONE } }
+    if count != 2 || !vm.bound_own(target) { return LEAF_NONE }
+    let own = vm.plain_own(arg, vm.leaf_at(vm.leaf.slots[first + 2])) ?? return LEAF_NONE
+    leaf_bool(own.truth())
+}
+
+priv fn Machine.leaf_pattern(mut vm: Machine, op: LeafOp, member: LeafOp, base: u64, frame: LeafFrame) -> u64 {
+    if vm.leaf.texts[member.b.to_u64()] != "test" || op.c != 1 { return LEAF_NONE }
+    let at = vm.leaf_operand(vm.leaf.lists[op.b.to_u64()], frame)
+    if at == LEAF_NONE { return at }
+    let re = vm.regexp_matcher(vm.leaf_at(base))
+    if re.flags.global || re.flags.sticky || !vm.regexp_untouched(re) { return LEAF_NONE }
+    vm.leaf_match(re, at)
+}
+
+// Map.prototype.get and has.
+priv fn Machine.leaf_map(mut vm: Machine, op: LeafOp, member: LeafOp, base: u64, frame: LeafFrame) -> u64 {
+    let name = vm.leaf.texts[member.b.to_u64()].clone()
+    if !(name is "get" | "has") || op.c != 1 { return LEAF_NONE }
+    let at = vm.leaf_operand(vm.leaf.lists[op.b.to_u64()], frame)
+    if at == LEAF_NONE { return at }
+    let map = vm.leaf_at(base)
+    if !map.text.is_empty() || map.realm != vm.realm || !vm.heap[map.index].properties.is_empty() || vm.changed_prototype(map, name).is_some() { return LEAF_NONE }
+    let hit = vm.map_slot(map, vm.leaf_at(at))
+    if name == "has" { return leaf_bool(hit.is_some()) }
+    let slot = hit ?? return LEAF_UNDEFINED
+    if vm.heap[map.index].items[slot].kind == Kind.Date { return LEAF_NONE }
+    leaf_place(LEAF_ITEM, map.index, slot)
+}
+
+// The test of a regular expression without a position. Should the plan fail
+// later on, the same test runs again and leaves the same RegExp.lastMatch.
+priv fn Machine.leaf_match(mut vm: Machine, re: Value, at: u64) -> u64 {
+    if !vm.regexp_methods() { return LEAF_NONE }
+    let text = match vm.leaf_at(at).kind {
+        .String => vm.leaf_at(at).text.clone(),
+        .Null => "null",
+        .Undefined => "undefined",
+        _ => return LEAF_NONE,
+    }
+    leaf_bool((try { vm.search_pattern(re, text, 0)? } catch { Issue { .. } => return LEAF_NONE }).is_some())
+}
