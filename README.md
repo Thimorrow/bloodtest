@@ -24,7 +24,7 @@ Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
 On macOS, install the Xcode Command Line Tools. On Ubuntu 24.04, install the Linux build tools and JavaScriptCoreGTK headers.
 
 ```sh
-sudo apt-get install build-essential clang pkg-config libjavascriptcoregtk-4.1-dev
+sudo apt-get install build-essential clang lld pkg-config libjavascriptcoregtk-4.1-dev
 ```
 
 Build from source with the pinned Node version on your PATH. The build downloads Go modules and runs `npm ci` with install scripts disabled. Use a trusted checkout. Tests and project configuration can execute code.

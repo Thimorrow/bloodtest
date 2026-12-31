@@ -7,13 +7,17 @@ WATCH = native/watch_linux.c
 ARCHIVE = bloodtest-linux-x86_64
 SHA256 = sha256sum
 JSC_HEADERS = build/include/JavaScriptCore/JavaScript.h
+LTO_LINKER := $(shell command -v ld.lld)
 else
 CGO_ENV = CGO_CFLAGS='-O2 -mmacosx-version-min=15.0' CGO_LDFLAGS='-mmacosx-version-min=15.0'
 WATCH = native/watch.c
 ARCHIVE = bloodtest-macos-arm64
 SHA256 = shasum -a 256
+LTO_LINKER = ld
+endif
 # Calls across modules are most of the cost of the BloodJS tree walker. Linux
-# would need ld.lld for this, so its build is unchanged.
+# needs ld.lld for this and otherwise builds without it.
+ifneq ($(LTO_LINKER),)
 RELEASE = --lto=thin --opt=3
 endif
 .PHONY: all test check install tools
