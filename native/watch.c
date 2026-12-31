@@ -224,7 +224,7 @@ void bt_done(Watch *w) {
   free(w);
 }
 
-// The time that a file written now gets.
+// A time that no earlier write to a file has reached and every later one has.
 uint64_t bt_file_clock(void) {
   struct timespec now;
   clock_gettime(CLOCK_REALTIME, &now);

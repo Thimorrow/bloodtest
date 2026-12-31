@@ -242,10 +242,20 @@ void bt_done(Watch *w) {
   free(w);
 }
 
-// The time that a file written now gets. Linux takes it from the last clock
-// tick, a few milliseconds behind the usual clock.
-uint64_t bt_file_clock(void) {
+static uint64_t last_tick(void) {
   struct timespec now;
   clock_gettime(CLOCK_REALTIME_COARSE, &now);
   return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
+// A time that no earlier write to a file has reached and every later one has.
+// Linux gives files the time of the last clock tick, so wait for the next one.
+// Ticks are at most 10 ms apart.
+uint64_t bt_file_clock(void) {
+  uint64_t start = last_tick(), now;
+  while ((now = last_tick()) == start) {
+    struct timespec delay = {0, 200000};
+    nanosleep(&delay, NULL);
+  }
+  return now;
 }
