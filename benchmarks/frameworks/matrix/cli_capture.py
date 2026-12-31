@@ -28,6 +28,16 @@ SUBCOMMANDS = {
     "rstest": ("run", "list", "watch", "init", "merge-reports"),
     "ava": ("debug", "reset-cache"),
 }
+
+
+def capture(name, cmd, env, timeout):
+    p = sp.run(cmd, env=env, cwd=out, timeout=timeout, capture_output=True, text=True)
+    print(name, p.returncode, len(p.stdout), str(p.stderr)[:120], flush=True)
+    if p.returncode != 0 or not p.stdout:
+        raise RuntimeError("invalid help " + name)
+    return p.stdout
+
+
 if __name__ == "__main__":
     cmds["deno-types"] = [DENO, "types"]
     # AVA's reset-cache is an action. Its documentation is in the main help.
@@ -37,21 +47,9 @@ if __name__ == "__main__":
                 continue
             cmds[fw + "-" + sub] = [RUNNERS / ".bin" / fw, sub, *cmds[fw][1:]]
     for key, cmd in cmds.items():
-        p = sp.run(cmd, env=env, cwd=out, timeout=40, capture_output=True, text=True)
-        print(key, p.returncode, len(p.stdout), str(p.stderr)[:120], flush=True)
-        if p.returncode != 0 or not p.stdout:
-            raise RuntimeError("invalid help " + key)
         f = out / ("deno-runtime.d.ts" if key == "deno-types" else key + ".help")
-        f.write_text(p.stdout if p.stdout else p.stderr)
+        f.write_text(capture(key, cmd, env, 40))
     for tool in ("bloodjs", "bloodtest"):
         from sources import ROOT
 
-        p = sp.run(
-            [ROOT / tool, "--help"],
-            env={**env, "PATH": ""},
-            cwd=out,
-            timeout=10,
-            capture_output=True,
-            text=True,
-        )
-        (out / (tool + ".help")).write_text(p.stdout)
+        (out / (tool + ".help")).write_text(capture(tool, [ROOT / tool, "--help"], {**env, "PATH": ""}, 10))

@@ -169,6 +169,7 @@ class SyncWorkers(unittest.TestCase):
               Atomics.sub(wide, 1, 3n);
               own[3] = 7;
               Atomics.store(own, 0, 1);
+              Atomics.add(own, 7, 1);
               Atomics.wait(own, 0, 1);
               parentPort.postMessage([own[4], Atomics.compareExchange(own, 5, 0, 8)]);
             `;
@@ -177,12 +178,17 @@ class SyncWorkers(unittest.TestCase):
             const ended = workers.map(worker => new Promise(done => { worker.on("message", value => messages.push(JSON.stringify(value))); worker.on("exit", done); }));
             for (let i = 0; i < 300; i++) Atomics.add(cells, 2, 1);
             while (Atomics.load(cells, 2) < 900 || Atomics.load(wide, 1) > -6n) Atomics.wait(cells, 6, 0, 1);
-            await new Promise(done => setTimeout(done, 50));
+            while (Atomics.load(cells, 7) < 2) Atomics.wait(cells, 6, 0, 1);
             console.log([Atomics.load(cells, 0), cells[2], cells[3], wide[1]].join());
             cells[4] = 11;
             Atomics.store(cells, 0, 2);
-            let woken = 0;
-            while (woken < 2) { woken += Atomics.notify(cells, 0); await new Promise(done => setTimeout(done, 5)); }
+            // A worker that waits only now does not sleep at all, so the number woken says nothing.
+            let running = 2;
+            for (const end of ended) end.then(() => running--);
+            for (const start = performance.now(); running; await new Promise(done => setTimeout(done, 5))) {
+              if (performance.now() - start > 20000) throw new Error("the workers did not wake up");
+              Atomics.notify(cells, 0);
+            }
             console.log(String(await Promise.all(ended)), cells[5]);
             console.log(messages.sort().join(" "));
         """, "1,900,7,-6\n0,0 8\n[11,0] [11,8] [true,true,5,true] [true,true,5,true]\n")
@@ -367,7 +373,8 @@ false MessagePort
             self.assertLess(time.monotonic() - started, 15)
             output = result.stdout + result.stderr
             self.assertIn("timed out after 300ms", output)
-            self.assertIn("1 pass", output.lower().replace("passed", "pass"))
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("1 passed, 1 failed, 0 skipped", output)
             self.assertEqual([item.name for item in Path(tmp).iterdir()], ["wait.test.js"])
 
     def test_growable_memory_is_named(self):

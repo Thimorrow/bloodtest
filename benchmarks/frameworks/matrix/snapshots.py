@@ -197,6 +197,8 @@ def run(item):
                         and not DIAGNOSTIC.search(reason)
                         and bool(re.search("mismatch|did not match|does not match|expected", reason, re.I))
                     )
+                else:
+                    ok = ok and not reason
             passed.append(bool(ok))
             reasons.append(re.sub(r"/tmp/tmp[^/ ]+/", "", reason)[:400])
             status.append(",".join(s for t, s in a["rows"]) or "missing")

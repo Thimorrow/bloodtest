@@ -20,7 +20,7 @@ class LocalZone(unittest.TestCase):
 
     def execute(self, *command, status=0, **zone):
         env = {name: value for name, value in os.environ.items() if name != "TZ"}
-        p = sp.run(command, cwd=self.root, env={**env, "PATH": "", **zone}, check=False, text=True,
+        p = sp.run(command, cwd=self.root, env={**env, "PATH": "", "LC_ALL": "C", **zone}, check=False, text=True,
                    capture_output=True, timeout=30)
         self.assertEqual(p.returncode, status, p)
         return p.stdout

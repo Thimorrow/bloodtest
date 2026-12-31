@@ -123,7 +123,9 @@ class BigIntConversion(unittest.TestCase):
             ('const pad="z".repeat(16700000);const s="5".repeat(50000);BigInt(s)', "allocation limit"),
             ('const v={valueOf(){return BigInt(v)}};BigInt(v)', "Maximum call stack size exceeded"),
         ):
-            self.entry.write_text("try {" + code + ";} catch(e) { if (e instanceof RangeError) throw e; }")
+            # Only a recursion error may be caught, so any other limit must not reach the catch block.
+            rethrow = "throw e;" if "call stack" in expected else ""
+            self.entry.write_text("try {" + code + ";} catch(e) {" + rethrow + "}")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(expected, self.cli(tool, status=1).stderr)

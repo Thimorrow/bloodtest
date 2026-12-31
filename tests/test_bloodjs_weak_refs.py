@@ -189,11 +189,13 @@ class WeakReferences(unittest.TestCase):
                 const ref = new WeakRef({ n: 1 });
                 for (let i = 0; i < 5; i++) { Bun.gc(true); [].concat(i); }
                 expect(ref.deref().n).toBe(1);
+                let strong = { n: 2 };
+                const read = new WeakRef(strong);
                 await wait();
-                ref.deref();
-                for (let i = 0; i < 5; i++) Bun.gc(true);
-                await null;
-                expect(ref.deref()?.n ?? 1).toBe(1);
+                read.deref();
+                strong = null;
+                for (let i = 0; i < 5; i++) { Bun.gc(true); [].concat(i); }
+                expect(read.deref()?.n).toBe(2);
             });
             test("a dropped set entry", async () => {
                 const refs = new Set();
@@ -211,4 +213,4 @@ class WeakReferences(unittest.TestCase):
             result = subprocess.run([BLOODJS, "--test", "--json", path.name], cwd=root, env={"PATH": "", "HOME": root},
                                     capture_output=True, text=True, timeout=30)
             report = json.loads(result.stdout)
-            self.assertEqual((report["passed"], report["failed"]), (4, 0), report["errors"])
+            self.assertEqual((report["passed"], report["failed"], result.returncode), (4, 0, 0), (report["errors"], result.stderr))

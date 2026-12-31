@@ -207,7 +207,7 @@ def chart(data):
     lines = []
     for fw, block in s["frameworks"].items():
         x = block["core"]
-        p = 100 * x["joint"]["verified"] / x["comparable"]
+        p = 100 * x["joint"]["verified"] / x["comparable"] if x["comparable"] else 0
         bad = x["joint"]["missed"] + x["joint"]["reversed"]
         lines.append(f"""<div class="row"><b>{escape(FW_NAME[fw])}</b>
          <div class="bar" aria-hidden="true"><div style="width:{p:.4f}%"></div></div>
@@ -250,7 +250,7 @@ def markdown(data):
         f"Bei {c['joint']['missed'] + c['joint']['reversed']} Einträgen bestand eine defekte Variante zu Unrecht. "
         f"Davon lehnten {c['joint']['reversed']} auch die korrekte und die reparierte Variante ab.",
         "",
-        f"Stand vom {m['created'][:10]}. Gemessen auf Heaven mit {m['system']}. "
+        f"Stand vom {m['created'][:10]}. Gemessen mit {m['system']}. "
         "Jeder API-Name zählt einmal je Framework. Die Quote gilt für die hier festgelegten Varianten. Sie beschreibt weder den Anteil kompatibler Projekte noch den Implementierungsgrad aller acht Frameworks.",
         "",
         "[Filterbare Matrix](matrix.html) · [CSV](matrix.csv) · [Einzelne Durchläufe](durchlaeufe.csv) · [Rohdaten](matrix.json)",

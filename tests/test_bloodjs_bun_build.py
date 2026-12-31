@@ -39,7 +39,9 @@ class BunBuild(unittest.TestCase):
                 (root / name).write_text(text, encoding="utf-8")
             result = subprocess.run([ROOT / command[0], *command[1:], "--json", "build.test.ts"], cwd=root,
                                     env={"PATH": "", "HOME": folder}, capture_output=True, text=True, timeout=60)
-        return json.loads(result.stdout.splitlines()[-1])
+        report = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual((report["engine"], result.returncode), ("bloodjs", int(report["failed"] > 0)), result)
+        return report
 
     def test_a_bundle_as_text(self):
         report = self.run_file("""

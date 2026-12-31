@@ -363,7 +363,9 @@ class NativeIds(unittest.TestCase):
     @patch.dict(os.environ, BLOODTEST_NO_CACHE="1")
     def test_default_report_is_unchanged(self):
         path = self.write("plain.test.js", 'import {test} from "vitest"; test("x", () => {});')
-        plain = json.loads(self.cli("--native", "--json", path).stdout)
+        proc = self.cli("--native", "--json", path)
+        self.assertEqual(proc.returncode, 0, proc)
+        plain = json.loads(proc.stdout)
         result = self.run_ids(0, path)
         self.assertNotIn("tests", plain)
         self.assertEqual(set(result) - set(plain), {"tests"})

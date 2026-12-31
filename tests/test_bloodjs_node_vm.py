@@ -422,11 +422,11 @@ class NodeVM(unittest.TestCase):
                 """ % code, passed=0, error=limit)
         self.check("""
             import vm from "node:vm";
-            test("recursion", () => {
+            test("caught", () => {
                 expect(vm.runInNewContext("try { (function f() { return f() })() } catch (e) { e instanceof RangeError }")).toBe(true);
-                vm.runInNewContext("(function f() { return f() })()");
             });
-        """, passed=0, error="recursion limit exceeded")
+            test("uncaught", () => { vm.runInNewContext("(function f() { return f() })()"); });
+        """, error="uncaught: line 1: BloodJS recursion limit exceeded")
 
     def test_nested_contexts_hit_the_recursion_limit(self):
         self.check("""

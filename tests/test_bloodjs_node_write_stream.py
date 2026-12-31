@@ -26,7 +26,9 @@ class NodeWriteStream(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        # The folder above the project belongs to the test as well.
+        self.root = Path(tmp.name).resolve() / "project"
+        self.root.mkdir()
 
     def write(self, name, source):
         path = self.root / name
@@ -354,10 +356,11 @@ class NodeWriteStream(unittest.TestCase):
                 fs.copyFileSync(dest, tmpdir() + "/copy");
                 expect(fs.readFileSync(tmpdir() + "/copy", "utf8") === text).toBe(true);
             });
-            test("one chunk over 2 MiB", () => {
+            test("one chunk over 2 MiB", async () => {
                 const s = fs.createWriteStream(tmpdir() + "/chunk");
                 s.end(Buffer.alloc(3000000));
-                s.on("finish", () => expect(fs.statSync(tmpdir() + "/chunk").size).toBe(3000000));
+                await new Promise((resolve, reject) => s.on("finish", resolve).on("error", reject));
+                expect(fs.statSync(tmpdir() + "/chunk").size).toBe(3000000);
             });
         """)
         self.check(path, passed=9)

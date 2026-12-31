@@ -17,7 +17,9 @@ class XrayBatch13Tests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # The folder above the project belongs to the test as well.
+        self.root = Path(tmp.name) / "project"
+        self.root.mkdir()
         self.entry = self.root / "batch13.test.mjs"
 
     def run_js(self, *args, status=0):

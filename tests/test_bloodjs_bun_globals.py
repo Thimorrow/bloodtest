@@ -42,7 +42,9 @@ class BunGlobals(unittest.TestCase):
             self.assertEqual([result[k] for k in ("engine", "files", "passed", "failed", "skipped")],
                              ["bloodjs", 1, 3, 0, 0], result)
         self.assertNotEqual(self.cli("--blood", "--json").returncode, 0)
-        self.assertIn("--framework bun", self.cli("--help").stdout)
+        r = self.cli("--help")
+        self.assertEqual(r.returncode, 0, r)
+        self.assertIn("--framework bun", r.stdout)
 
     def test_negatives_keep_their_failure_and_filter(self):
         self.case.write_text("""

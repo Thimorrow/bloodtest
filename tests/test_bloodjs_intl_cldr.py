@@ -193,7 +193,7 @@ class LocaleData(unittest.TestCase):
         source = """
             process.env.LC_ALL = process.env.LANG = "fr_FR";
             console.log(new Intl.NumberFormat().resolvedOptions().locale, (1234567.5).toLocaleString(),
-                new Date(0).toLocaleDateString(undefined, {month: "long"}));
+                new Date(0).toLocaleDateString(undefined, {month: "long", timeZone: "UTC"}));
         """
         english, italian = "en-US 1,234,567.5 January", "it-IT 1.234.567,5 gennaio"
         for env, expected in (
@@ -214,7 +214,7 @@ class LocaleData(unittest.TestCase):
         for env, expected in (({"LC_MESSAGES": "de_DE", "LANG": "it_IT"}, "de-DE"), ({"LANG": "it_IT.utf8"}, "it-IT"), ({}, "en-US")):
             proc = subprocess.run([ROOT / "bloodjs", "-p", "Intl.DateTimeFormat().resolvedOptions().locale"],
                                   env={"PATH": ""} | env, capture_output=True, text=True, timeout=20)
-            self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
+            self.assertEqual((proc.returncode, proc.stdout.strip()), (0, expected), proc.stderr)
 
     def test_missing_data_fails_visibly(self):
         for expr, message in (

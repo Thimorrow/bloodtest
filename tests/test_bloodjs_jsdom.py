@@ -214,8 +214,7 @@ class Environment(ProjectCase):
         for options in ({"resources": "usable"}, {"runScripts": "outside-only"}):
             with self.subTest(options=options):
                 config = {"testEnvironment": "jsdom", "testEnvironmentOptions": options}
-                _, report = self.run_project(self.project(jest("29.7.0", config=config, files=body)))
-                self.assertIn(f"testEnvironmentOptions.{next(iter(options))}", str(report["errors"]))
+                self.check(jest("29.7.0", config=config, files=body), [], 1, [f"testEnvironmentOptions.{next(iter(options))}"])
         config = {"testEnvironment": "jsdom", "testEnvironmentOptions": {"html": "<script>x()</script>"}}
         self.check(jest("29.7.0", config=config, files=body), [], 1, ["cannot run a <script> in the html option"])
 

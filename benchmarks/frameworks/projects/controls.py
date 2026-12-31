@@ -3,8 +3,9 @@
 import argparse
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
-from measure_projects import ids, normal, read_ref, read_detail, reference_command, validate_report, entry
+from measure_projects import ANSI, ids, normal, read_ref, read_detail, reference_command, validate_report, entry
 from workspace import Q, BIN, changes, cohort, manifest, sandbox, sha, write
 
 CASES = {
@@ -32,6 +33,13 @@ def bare_cases(text):
             files=result["files"],
             errors=result["errors"],
         )
+    )
+
+
+def mismatch(errors):
+    """One error must say that f(3) gave 9 instead of 6, in the words of any of the runners."""
+    return any(
+        re.search(r"expected 9 to ?be 6\b|Expected: 6\s+Received: 9\b", ANSI.sub("", text), re.I) for text in errors
     )
 
 
@@ -117,9 +125,9 @@ def run_case(scenario, case, root, bins):
                     if not actual["consistent"] or ids(actual) != identity:
                         raise ValueError(f"{scenario} {phase} {lane}: incorrect named cases {actual}")
                     failures = [t["titles"] for t in actual["tests"] if t["status"] == "failed"]
-                    if failures != ([["checkout", "price"]] if code else []) or bool(
-                        actual["errors"]
-                    ) != bool(code):
+                    if failures != ([["checkout", "price"]] if code else []) or not (
+                        mismatch(actual["errors"]) if code else not actual["errors"]
+                    ):
                         raise ValueError(f"{scenario} {phase} {lane}: incorrect failure {actual}")
                 if lane in ("native", "standalone") and actual["engine"] != "bloodjs":
                     raise ValueError("unexpected engine")

@@ -46,7 +46,8 @@ class ChildProcess(unittest.TestCase):
         proc = subprocess.run([RUNNER, "--blood", *options, "--json", *sources], cwd=self.work, env=self.environment,
                               text=True, capture_output=True, timeout=60)
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"]), (passed, len(errors)), proc)
+        self.assertEqual((data["passed"], data["failed"], len(data["errors"])), (passed, len(errors), len(errors)), proc)
+        self.assertEqual(proc.returncode, int(bool(errors)), proc)
         for expected, actual in zip(errors, data["errors"]):
             self.assertIn(expected, actual)
         self.assertEqual(list(self.temp.iterdir()), [], "the private directory must be gone")

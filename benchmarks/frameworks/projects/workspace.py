@@ -57,6 +57,13 @@ def cohort():
     return projects
 
 
+def selected(ids):
+    rows = [e for e in cohort() if not ids or e["id"] in ids]
+    if ids and len(rows) != len(ids):
+        raise ValueError("Unknown or repeated identifier in " + " ".join(ids))
+    return rows
+
+
 def check_output(result):
     if result["exit"] != 0:
         raise ValueError(str(result["exit"]) + " " + result["tail"][-480:])
@@ -119,11 +126,19 @@ def extract(entry, folder):
             dest.write_bytes(data)
             if record.mode & 0o111:
                 dest.chmod(0o755)
+    # A link can redirect the path of another one, so check the real location
+    # before each creation and every target once all links exist.
+    root = folder.resolve()
     for dest, target in symlinks:
+        if not all(p.resolve().is_relative_to(root) for p in (dest.parent, dest.parent / target)):
+            raise ValueError("External link " + str(dest.relative_to(folder)))
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists() or dest.is_symlink():
             raise ValueError("Duplicate link")
         dest.symlink_to(target)
+    for dest, _ in symlinks:
+        if not dest.resolve().is_relative_to(root):
+            raise ValueError("External link " + str(dest.relative_to(folder)))
     return manifest(folder)
 
 
@@ -292,7 +307,8 @@ def sandbox(
             or ".." in rel.parts
         ):
             raise ValueError("Unexpected dependency directory")
-        args += ["--bind", str(original), work + "/" + str(rel)]
+        # Lanes share one installation. Their writes stay in a discarded layer.
+        args += ["--overlay-src", str(original), "--tmp-overlay", work + "/" + str(rel)]
     for real, target in tools:
         args += ["--ro-bind", str(real), target]
     if online:

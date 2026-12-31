@@ -8,7 +8,7 @@ import argparse
 from pathlib import Path
 import os
 from measure_projects import lane, verdict
-from workspace import Q, cohort, read, sha, write
+from workspace import Q, read, selected, sha, write
 
 
 def rerun(opts, entry):
@@ -17,6 +17,11 @@ def rerun(opts, entry):
     src = root / entry["id"]
     if not (src / "verdict.json").is_file():
         raise ValueError("Reference is incomplete for " + entry["id"])
+    blocked = read(src / "verdict.json")
+    if "blocked" in blocked:
+        write(out / "verdict.json", blocked)
+        print(entry["id"], "blocked by", blocked["blocked"], flush=True)
+        return blocked
     upstream = read(src / "upstream/result.json")
     ref = read(src / "reference/result.json")
     if opts.native_only:
@@ -70,9 +75,7 @@ def main():
             raise ValueError("Different build or stage settings")
     else:
         write(dest / "binaries.json", label)
-    entries = [e for e in cohort() if not opts.only or e["id"] in opts.only]
-    if opts.only and len(entries) != len(opts.only):
-        raise ValueError("Unknown or repeated identifier")
+    entries = selected(opts.only)
     results = [rerun(opts, e) for e in entries]
     if len(results) == 50:
         write(dest / "results.json", results)

@@ -188,7 +188,7 @@ class NodeReadStream(unittest.TestCase):
             ('createReadStream("simple",{fs:{}})', "option 'fs'"),
             ('createReadStream("simple",{autoClose:false})', "option 'autoClose'"),
             ('createReadStream("simple",{encoding:"hex"})', "option 'encoding'"),
-            ('new ReadStream("/tmp/bloodjs/virtual")', "ENOENT"),
+            (f'new ReadStream({json.dumps(str(self.root / "absent" / "virtual"))})', "ENOENT"),
             ('createReadStream("large",{start:1,end:2}).on("error",()=>{})', "256 MiB maximum"),
             ('new ReadStream("missing")', "ENOENT"),
             ('createReadStream("simple").on("data",()=>{throw new Error("listener-fault")})', "listener-fault"),

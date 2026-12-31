@@ -439,7 +439,7 @@ class BloodjsVitestProjects(unittest.TestCase):
                 proc = subprocess.run([str(BLOODTEST), "--hybrid", "--json", "--config", "vitest.config.ts"], cwd=self.root,
                                       env={"PATH": "", "HOME": str(self.root)}, text=True, capture_output=True, timeout=15)
                 data = json.loads(proc.stdout)
-                self.assertEqual((data["passed"], data["failed"], list(data)[1]), (1, 0, f"{engine}_files"), data)
+                self.assertEqual((data["passed"], data["failed"], list(data)[1], proc.returncode), (1, 0, f"{engine}_files", 0), data)
 
     def test_globs(self):
         for name in ("a.js", "b.tsx", "c.jsx", "d.css", "deep/er/e.ts", "skip/f.ts", ".dot/g.ts"):

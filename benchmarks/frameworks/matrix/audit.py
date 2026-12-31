@@ -5,7 +5,7 @@ import json
 import re
 from xml.etree import ElementTree
 
-from check import PHASES, ENGINES
+from check import PHASES, ENGINES, native_report
 from sources import BASE, PINS, ROOT, sha
 
 NATIVE = ENGINES[1:]
@@ -153,12 +153,9 @@ def validate_case(family, item):
                 )
                 stats["rejected"] += 1
                 continue
-            data = json.JSONDecoder().raw_decode(raw.lstrip())[0]
-            summary = data.get("summary", data)
-            require(summary.get("engine") == "bloodjs", seg, engine, "engine")
-            require(
-                [summary[k] for k in ("passed", "failed", "skipped")] == r["counts"], seg, engine, "totals"
-            )
+            observed = native_report(item["fw"], json.JSONDecoder().raw_decode(raw.lstrip())[0])
+            for key, value in observed.items():
+                require(value == r[key], seg, engine, "raw report differs in", key)
             stats["native"] += 1
             if result["match"][pos]:
                 require(

@@ -41,6 +41,10 @@ class Dates(unittest.TestCase):
             self.assertEqual(node.returncode, 0, node)
             self.assertEqual(p.stdout.splitlines(), node.stdout.splitlines())
 
+    def assertPrints(self, code, expected):
+        p = execute(JS, "-p", code)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, expected), p)
+
     def rejects(self, code, message):
         p = execute(JS, "-e", code)
         self.assertEqual((p.returncode, p.stdout), (1, ""), (code, p))
@@ -159,11 +163,11 @@ class Dates(unittest.TestCase):
                     oracle = sp.run([NODE, "-e", code], env={**os.environ, "TZ": "UTC"},
                                     capture_output=True, text=True, check=True)
                     self.assertEqual(result.stdout, oracle.stdout)
-        self.assertEqual(execute(JS, "-p", 'Date.parse("1970-01-01T00:00")').stdout.strip(), "0")
+        self.assertPrints('Date.parse("1970-01-01T00:00")', "0")
 
     def test_default_zone_and_lenient_strings(self):
-        self.assertEqual(execute(JS, "-p", "new Date(2024, 0).getTime()").stdout.strip(), "1704067200000")
-        self.assertEqual(execute(JS, "-p", "new Date(99, 11, 31, 23, 59, 59, 500).toISOString()").stdout.strip(), "1999-12-31T23:59:59.500Z")
+        self.assertPrints("new Date(2024, 0).getTime()", "1704067200000")
+        self.assertPrints("new Date(99, 11, 31, 23, 59, 59, 500).toISOString()", "1999-12-31T23:59:59.500Z")
         for text, iso in (("1", "2001-01-01"), ("Jan 1 2024", "2024-01-01"),
                           ("2024-02-30", "2024-03-01"), ("2023-02-29T00:00Z", "2023-03-01")):
             with self.subTest(text=text):

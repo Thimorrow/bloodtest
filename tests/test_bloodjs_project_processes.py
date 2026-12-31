@@ -62,6 +62,7 @@ class ProjectProcesses(unittest.TestCase):
             '"{}\\n"\n0 3\n',
         )
         unsupported = self.execute('require("fs").statSync("case.cjs", {bigint: true})')
+        self.assertEqual(unsupported.returncode, 1, unsupported)
         self.assertIn("Unsupported stat option 'bigint'", unsupported.stderr)
 
     def test_quoted_names_are_as_fast_as_plain_ones(self):
@@ -105,7 +106,9 @@ class ProjectProcesses(unittest.TestCase):
                 'test("value", () => { expect(real.value).toBe("fake"); });' % call, encoding="utf-8")
             proc = subprocess.run([RUNNER, "--blood", "--framework", "jest", "--json", f"{name}.test.js"], cwd=self.root,
                                   text=True, capture_output=True, timeout=60)
-            self.assertEqual(json.loads(proc.stdout)["passed"], int(name == "plain"), proc)
+            data, failed = json.loads(proc.stdout), int(name == "quoted")
+            self.assertEqual((data["passed"], data["failed"], data["skipped"], len(data["errors"])), (1 - failed, failed, 0, failed), proc)
+            self.assertEqual(proc.returncode, failed, proc)
 
     def test_translated_numbers_cost_less_than_steps(self):
         source = """
@@ -148,7 +151,7 @@ class ProjectProcesses(unittest.TestCase):
         proc = subprocess.run([RUNNER, "--blood", "--framework", "jest", "--json", "late.test.js"], cwd=self.root,
                               text=True, capture_output=True, timeout=60)
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"]), (1, 1), proc)
+        self.assertEqual((data["passed"], data["failed"], len(data["errors"]), proc.returncode), (1, 1, 1, 1), proc)
         self.assertIn("first", data["errors"][0])
         self.assertIn("no-such-program-here ENOENT", data["errors"][0])
 
@@ -195,7 +198,7 @@ class ProjectProcesses(unittest.TestCase):
         proc = subprocess.run([RUNNER, "--blood", "--framework", "jest", "--json", "cli.test.js"], cwd=self.root,
                               env=environment, text=True, capture_output=True, timeout=60)
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"], data["errors"]), (3, 0, []), proc)
+        self.assertEqual((data["passed"], data["failed"], data["errors"], proc.returncode), (3, 0, [], 0), proc)
 
 
 if __name__ == "__main__":

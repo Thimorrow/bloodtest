@@ -32,11 +32,16 @@ class ProjectCase(unittest.TestCase):
     def ids(self, root, report):
         return sorted((os.path.relpath(item["file"], root), item.get("project") or "", *item["titles"]) for item in report["tests"])
 
-    def check(self, files, expected, code=0, errors=()):
-        """Compare (file, project, titles...) and require each error text."""
+    def check(self, files, expected, code=0, errors=(), other=None):
+        """Compare (file, project, titles...) and require each error text. Every
+        test must pass, except those that `other` maps to another status."""
         root = self.project(files)
         status, report = self.run_project(root)
         self.assertEqual(self.ids(root, report), sorted(expected), report)
+        statuses = {test: item["status"] for item in report["tests"] for test in self.ids(root, {"tests": [item]})}
+        self.assertEqual({test: found for test, found in statuses.items() if found != "passed"}, other or {}, report)
+        found = [item["status"] for item in report["tests"]]
+        self.assertEqual((report["passed"], report["skipped"]), (found.count("passed"), found.count("skipped")), report)
         self.assertEqual(status, code, report)
         self.assertEqual(len(report["errors"]), len(errors), report)
         for text in errors:
@@ -302,7 +307,8 @@ class JestConfig(ProjectCase):
             "deep/side.js": "module.exports = 7;",
             # The boundary of a relative request is the package, not the folder of the test.
             "deep/er/e.test.js": 'test("above", () => { expect(require.resolve("../side", {paths: [__dirname]})).toMatch(/side.js$/); });',
-        }, [("a.test.js", "", "source"), ("b.test.js", "", "main"), ("c.test.js", "", "ignored"), ("d.test.js", "", "ambiguous"), ("deep/er/e.test.js", "", "above"), ("f.test.js", "", "installed")], 1, ["Cannot find module 'old'", "Cannot find module 'twice'"])
+        }, [("a.test.js", "", "source"), ("b.test.js", "", "main"), ("c.test.js", "", "ignored"), ("d.test.js", "", "ambiguous"), ("deep/er/e.test.js", "", "above"), ("f.test.js", "", "installed")], 1, ["Cannot find module 'old'", "Cannot find module 'twice'"],
+            {("c.test.js", "", "ignored"): "failed", ("d.test.js", "", "ambiguous"): "failed"})
 
     def test_an_import_takes_the_require_build_of_a_package(self):
         for command, build in (("jest", "require"), ("node --experimental-vm-modules node_modules/jest/bin/jest.js", "import"),
@@ -341,14 +347,16 @@ class JestConfig(ProjectCase):
                     await expect(Promise.resolve(() => { throw new Error("y"); })).resolves.toThrow("y");
                 });
                 test("missing", async () => { await expect(Promise.resolve(1)).resolves.toThrow(); });""",
-        }, [("a.test.js", "", "missing"), ("a.test.js", "", "value")], 1, ["toThrow"])
+        }, [("a.test.js", "", "missing"), ("a.test.js", "", "value")], 1, ["toThrow"], {("a.test.js", "", "missing"): "failed"})
 
     def test_the_configured_snapshot_format(self):
         test = "test('list', () => { expect([{ a: '\"' }]).toMatchInlineSnapshot(`\n%s\n`); });"
         old, new = 'Array [\n  Object {\n    "a": "\\\\"",\n  },\n]', '[\n  {\n    "a": """,\n  },\n]'
         for config, text, code in (({"snapshotFormat": {"escapeString": True, "printBasicPrototype": True}}, old, 0), ({}, old, 1), ({}, new, 0)):
             with self.subTest(config=config, text=text):
-                self.check({"package.json": self.package(config), "a.test.js": test % text}, [("a.test.js", "", "list")], code, ["Inline snapshot mismatch"] if code else [])
+                case = ("a.test.js", "", "list")
+                self.check({"package.json": self.package(config), "a.test.js": test % text}, [case], code,
+                           ["Inline snapshot mismatch"] if code else [], {case: "failed"} if code else {})
 
     def test_a_project_with_its_own_babel_plugins_compiles_with_babel(self):
         # A stand-in for @babel/core that shows which files, options and plugins reach it.

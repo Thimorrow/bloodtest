@@ -797,7 +797,9 @@ class ProxyArrays(unittest.TestCase):
             ("const r = Proxy.revocable(function() {}, {construct() { return new r.proxy(); }}); new r.proxy()", "Maximum call stack size exceeded"),
         ):
             with self.subTest(source=source):
-                result = self.cli(ROOT / "bloodjs", "-e", "try {" + source + "} catch(e) { if (e instanceof RangeError) throw e; console.log('hidden'); }", status=1)
+                # Only a recursion error may be caught, so any other limit must not print the marker.
+                handler = "throw e;" if "call stack" in message else "console.log('hidden');"
+                result = self.cli(ROOT / "bloodjs", "-e", "try {" + source + "} catch(e) {" + handler + "}", status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)
 

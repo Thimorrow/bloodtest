@@ -56,7 +56,9 @@ class ZstdAndCopyFile(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
+        # The folder above the project belongs to the test as well.
+        self.dir = Path(tmp.name) / "project"
+        self.dir.mkdir()
 
     def run_js(self, code, tool=None, ext=".mjs", args=(), status=0, env_extra=None):
         entry = self.dir / f"case{ext}"

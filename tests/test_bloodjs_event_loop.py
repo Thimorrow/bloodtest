@@ -332,7 +332,7 @@ class EventLoop(unittest.TestCase):
         """)
         proc = self.spawn(ROOT / "bloodtest", "--blood", "--json", self.root / "mock.test.js")
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (1, 1), report)
+        self.assertEqual((report["passed"], report["failed"], proc.returncode), (1, 1, 1), report)
         self.assertIn("wrong", report["errors"][0])
 
     def test_ava_async_assertions(self):
@@ -349,7 +349,7 @@ class EventLoop(unittest.TestCase):
         """)
         proc = self.spawn(ROOT / "bloodjs", "--test", "--json", path)
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (1, 2), report)
+        self.assertEqual((report["passed"], report["failed"], proc.returncode), (1, 2, 1), report)
         self.assertIn("resolved to fine", report["errors"][0])
         self.assertIn("rejected with", report["errors"][1])
 
@@ -388,7 +388,7 @@ class EventLoop(unittest.TestCase):
         """)
         proc = self.spawn(ROOT / "bloodtest", "--blood", "--json", path)
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (2, 0), report)
+        self.assertEqual((report["passed"], report["failed"], proc.returncode), (2, 0, 0), report)
 
     def test_timers_end_on_time(self):
         """macOS stretches a plain sleep of 10 ms to about 15 ms."""

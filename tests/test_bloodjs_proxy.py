@@ -699,7 +699,9 @@ class Proxies(unittest.TestCase):
             ("Reflect.get({get x(){return Reflect.get(this,'x');}},'x')", "Maximum call stack size exceeded"),
         ):
             with self.subTest(expr=expr):
-                source = 'const p=new Proxy({x:1},{});try {' + expr + '}catch(e){if (e instanceof RangeError) throw e; console.log("hidden");}'
+                # Only a recursion error may be caught, so any other limit must not print the marker.
+                handler = "throw e;" if "call stack" in message else 'console.log("hidden");'
+                source = 'const p=new Proxy({x:1},{});try {' + expr + '}catch(e){' + handler + '}'
                 result = self.cli(ROOT / "bloodjs", "-e", source, status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)

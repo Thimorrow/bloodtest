@@ -16,7 +16,9 @@ class Packages(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        # The folder above the project belongs to the test as well.
+        self.root = Path(tmp.name).resolve() / "project"
+        self.root.mkdir()
         self.entry = self.root / "example.mjs"
         self.modules = self.root / "node_modules"
         self.dep = self.modules / "@scope" / "data"

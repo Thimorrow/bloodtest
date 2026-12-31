@@ -6,7 +6,7 @@ CLI switches, browser APIs, type checks, extension points and selected workflows
 Only the **Test-API** rows contribute to the headline rate. The report labels
 and offline viewer are in German.
 
-## Run on a disposable Heaven worker
+## Run on a disposable Linux x86-64 machine
 
 Use the full Bloodtest checkout with its framework comparison patch, Blood,
 Go, make, JavaScriptCoreGTK 4.1, Linux x86-64, Python 3.11 or later and Node

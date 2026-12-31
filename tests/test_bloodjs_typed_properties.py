@@ -166,7 +166,9 @@ class TypedProperties(unittest.TestCase):
                  "{get() { return a.slice(); }}); a.slice()", "Maximum call stack size exceeded"),
             ]:
                 with self.subTest(message=message):
-                    script.write_text("try {" + body + "} catch (e) { if (e instanceof RangeError) throw e; }", encoding="utf-8")
+                    # Only a recursion error may be caught, so any other limit must not reach the catch block.
+                    rethrow = "throw e;" if "call stack" in message else ""
+                    script.write_text("try {" + body + "} catch (e) {" + rethrow + "}", encoding="utf-8")
                     result = subprocess.run([ROOT / "bloodjs", script], cwd=directory,
                                             capture_output=True, text=True, timeout=15)
                     self.assertEqual(result.returncode, 1, result)

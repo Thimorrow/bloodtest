@@ -52,6 +52,7 @@ class Project(unittest.TestCase):
 
     def doctor(self):
         proc = subprocess.run([BIN, "doctor", "--json"], cwd=self.root, env=self.env(), capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(proc.returncode, 0, proc)
         return json.loads(proc.stdout)["predicted"]
 
     def values(self, *expected, names="A,B"):

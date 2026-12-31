@@ -39,7 +39,8 @@ class NodeRuntime(unittest.TestCase):
         (self.root / name).write_text(source, encoding="utf-8")
         proc = self.run_tool(RUNNER, *mode, "--json", "--test-ids", name)
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"]), (passed, len(errors)), proc)
+        self.assertEqual((data["passed"], data["failed"], len(data["errors"])), (passed, len(errors), len(errors)), proc)
+        self.assertEqual(proc.returncode, int(bool(errors)), proc)
         for expected, actual in zip(errors, data["errors"]):
             self.assertIn(expected, actual)
 

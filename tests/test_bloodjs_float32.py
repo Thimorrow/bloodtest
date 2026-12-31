@@ -239,7 +239,9 @@ class Float32Arrays(unittest.TestCase):
             ("const v={valueOf(){return new Float32Array([v])}};new Float32Array([v])", "Maximum call stack size exceeded"),
         ):
             with self.subTest(code=code):
-                self.entry.write_text("try {" + code + ";} catch(e) { if (e instanceof RangeError) throw e; }")
+                # Only a recursion error may be caught, so any other limit must not reach the catch block.
+                rethrow = "throw e;" if "call stack" in error else ""
+                self.entry.write_text("try {" + code + ";} catch(e) {" + rethrow + "}")
                 for tool in ("bloodjs", "bloodrun"):
                     self.assertIn(error, self.cli(tool, status=1).stderr)
 

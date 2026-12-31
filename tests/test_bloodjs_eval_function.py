@@ -119,7 +119,7 @@ class DynamicCode(unittest.TestCase):
             (Path(root) / name).write_text(source, encoding="utf-8")
             result = subprocess.run([str(BLOODJS), "--test", "--json", *flags, name], cwd=root,
                                     env={"PATH": "", "HOME": root}, text=True, capture_output=True, timeout=60, check=False)
-        self.assertIn(result.returncode, (0, 1), result.stderr[-600:])
+        self.assertEqual(result.returncode, 0, (result.stdout[-600:], result.stderr[-600:]))
         report = json.loads(result.stdout)
         self.assertEqual((report["passed"], report["failed"]), (count, 0), report["errors"][:3])
 
@@ -453,15 +453,21 @@ test("nested", () => {{ nest(); }});
                     self.assertEqual((result.returncode, result.stdout), (1, "first\n"), result.stderr[-600:])
 
     def test_computed_import_of_built_in_modules(self):
-        names = ["path", "node:fs", "fs/promises", "os", "util", "events", "stream", "url", "assert", "child_process", "module",
-                 "timers/promises", "worker_threads", "zlib", "http", "buffer", "process", "vm", "async_hooks"]
+        # Some names that Node exports for each module.
+        names = {"path": ["join", "sep"], "node:fs": ["readFileSync", "promises"], "fs/promises": ["readFile", "mkdir"], "os": ["tmpdir", "EOL"],
+                 "util": ["inspect", "promisify"], "events": ["EventEmitter", "once"], "stream": ["Readable", "pipeline"],
+                 "url": ["URL", "fileURLToPath"], "assert": [], "child_process": ["spawn", "execFileSync"], "module": ["createRequire"],
+                 "timers/promises": ["setTimeout", "setImmediate"], "worker_threads": ["Worker", "isMainThread"],
+                 "zlib": ["gzipSync", "constants"], "http": ["createServer", "request"], "buffer": ["Buffer", "Blob"],
+                 "process": ["cwd", "env"], "vm": ["Script", "runInContext"], "async_hooks": ["AsyncLocalStorage"]}
         source = f"""
             import {{ createRequire }} from "node:module";
             const require = createRequire(import.meta.url);
-            for (const name of {json.dumps(names)}) {{
+            for (const [name, exports] of Object.entries({json.dumps(names)})) {{
                 const m = await import(name), other = await import(name.startsWith("node:") ? name.slice(5) : "node:" + name);
                 console.log(name, m[Symbol.toStringTag], m === other, m.default === require(name),
-                    Object.keys(m).every(k => k === "module.exports" || k === "default" || m[k] === m.default[k]));
+                    Object.keys(m).every(k => k === "module.exports" || k === "default" || m[k] === m.default[k]),
+                    exports.filter(k => !Object.keys(m).includes(k) || m[k] === undefined).join() || "complete");
             }}
             const {{ basename }} = await import(names());
             console.log(basename("a/b"));
@@ -469,7 +475,7 @@ test("nested", () => {{ nest(); }});
         """
         for binary in filter(None, (BLOODJS, NODE)):
             result = run_script(binary, source, "case.mjs")
-            self.assertEqual((result.returncode, result.stdout), (0, "".join(f"{n} Module true true true\n" for n in names) + "b\n"), result.stderr[-600:])
+            self.assertEqual((result.returncode, result.stdout), (0, "".join(f"{n} Module true true true complete\n" for n in names) + "b\n"), result.stderr[-600:])
 
     def test_function_constructor(self):
         self.compare({

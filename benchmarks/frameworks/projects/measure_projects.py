@@ -13,7 +13,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
-from workspace import Q, BIN, changes, cohort, extract, manifest, read, sandbox, sha, write
+from workspace import Q, BIN, changes, extract, manifest, read, sandbox, selected, sha, write
 
 STATUSES = ("passed", "failed", "skipped")
 OMITTED = {"pending", "skipped", "todo", "disabled", "skip"}
@@ -410,8 +410,9 @@ def eligible_reference(ref):
 def verdict(ref, plain, detail, native, upstream=None):
     ok = eligible_reference(ref)
     if upstream is not None:
-        signatures = {r.get("inputDigest") for r in (ref, plain, detail, native, upstream)}
-        if len(signatures) > 1 and None not in signatures:
+        # A blocked lane may have no digest. The others must still agree.
+        signatures = {r.get("inputDigest") for r in (ref, plain, detail, native, upstream)} - {None}
+        if len(signatures) > 1:
             raise ValueError("Different starting source trees")
     detail, native = aligned(ref, detail), aligned(ref, native)
 
@@ -483,7 +484,11 @@ def evaluate(e, folder, bins, replay, timeout):
     out.mkdir(exist_ok=True, parents=True)
     setup = read(Q / "setup" / e["id"] / "state.json")
     if not setup["ok"]:
-        return {"id": e["id"], "blocked": "setup", "normal": False, "native": False}
+        # No lane ran. The report keeps the project in the denominator.
+        result = {"id": e["id"], "blocked": "setup", **verdict({}, {}, {}, {}, {})}
+        write(out / "verdict.json", result)
+        print(e["id"], e["fw"], "blocked by setup", flush=True)
+        return result
     upstream = lane(e, "upstream", out, bins, timeout=timeout)
     ref = lane(e, "reference", out, bins, timeout=timeout)
     plain = lane(e, "plain", out, bins, timeout=timeout)
@@ -520,6 +525,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=85)
     parser.add_argument("--only", nargs="+")
     opts = parser.parse_args()
+    rows = selected(opts.only)
     folder = Q / "measure" / opts.stage
     folder.mkdir(exist_ok=True, parents=True)
     replay = opts.replay or opts.bin
@@ -532,7 +538,6 @@ def main():
     if (folder / "binaries.json").exists() and read(folder / "binaries.json") != digests:
         raise ValueError("binary changed")
     write(folder / "binaries.json", digests)
-    rows = [e for e in cohort() if not opts.only or e["id"] in opts.only]
     with ThreadPoolExecutor(opts.jobs) as pool:
         results = list(pool.map(lambda e: evaluate(e, folder, opts.bin, replay, opts.timeout), rows))
     print(

@@ -136,7 +136,9 @@ class Related(Project):
             ("import", *at("a.test.ts", "src/math.ts"), at("a.test.ts", "src/math.ts")),
             ("import", *at("b.test.ts", "src/math.ts"), at("b.test.ts", "src/twice.ts", "src/math.ts")),
         ])
-        human = self.cli(*NATIVE, "--related", "src/math.ts", "--why").stdout
+        proc = self.cli(*NATIVE, "--related", "src/math.ts", "--why")
+        self.assertEqual(proc.returncode, 0, proc)
+        human = proc.stdout
         self.assertIn("WHY %s: imports" % (self.root / "b.test.ts"), human)
         self.assertIn(" -> ".join(at("b.test.ts", "src/twice.ts", "src/math.ts")), human)
         self.assertNotIn("c.test.ts", human)
@@ -606,8 +608,10 @@ class Options(Project):
                 self.assertEqual((proc.returncode, proc.stdout), (2, ""), proc)
                 self.assertIn(text, proc.stderr)
         self.assertFalse((self.root / "ran").exists())
+        proc = self.cli("--help")
+        self.assertEqual(proc.returncode, 0, proc)
         for flag in ("--related PATH", "--changed", "--last-failed", "--why", "--fail-fast"):
-            self.assertIn("  " + flag, self.cli("--help").stdout)
+            self.assertIn("  " + flag, proc.stdout)
 
 
 if __name__ == "__main__":

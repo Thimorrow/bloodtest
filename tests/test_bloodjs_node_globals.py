@@ -391,7 +391,7 @@ class NodeGlobals(unittest.TestCase):
         """)
         self.check(entry, passed=4)
 
-    def test_clone_limits_are_not_catchable_as_javascript_errors(self):
+    def test_clone_transfers_and_depth_limit(self):
         entry = self.write("limits.test.ts", """
             import test from "node:test";
             import assert from "node:assert/strict";
@@ -411,6 +411,7 @@ class NodeGlobals(unittest.TestCase):
             test("depth", () => {
                 let x = {};
                 for (let i = 0; i < 100000; i++) x = {x};
+                assert.throws(() => structuredClone(x), {name: "RangeError", message: "Maximum call stack size exceeded"});
                 structuredClone(x);
             });
         """)

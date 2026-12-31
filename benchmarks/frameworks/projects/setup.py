@@ -2,10 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import argparse
-import os
 import shutil
-from pathlib import Path
-from workspace import Q, read, write, cohort, changes, extract, sandbox, sha
+from measure_projects import deps
+from workspace import Q, read, write, changes, extract, sandbox, selected, sha
 
 PACKAGERS = Q / "tools/packages/node_modules"
 
@@ -104,13 +103,20 @@ def setup_one(e, again=False):
         raise RuntimeError("Source changed before installation " + key)
     attempts = []
     for label, cmd, env in strategies(e):
-        if (log / (label + ".json")).exists():
-            run = read(log / (label + ".json"))
-            attempts.append(run)
-            if run["exit"] == 0 and (src / "node_modules").is_dir():
-                break
-            if not again:
-                continue
+        record = log / (label + ".json")
+        if record.exists():
+            run = read(record)
+            if "moving" in run:
+                # Interrupted between the moves. Discard them and install again.
+                for rel in run["moving"]:
+                    if (src / rel).is_dir():
+                        shutil.rmtree(src / rel)
+            else:
+                attempts.append(run)
+                if run["exit"] == 0 and (src / "node_modules").is_dir():
+                    break
+                if not again:
+                    continue
         if shutil.disk_usage(Q).free < 5 * 1024**3:
             raise RuntimeError("Insufficient free space")
         # A fresh install area contains manifests and lockfiles, never user
@@ -173,18 +179,18 @@ def setup_one(e, again=False):
         if result["exit"] == 0 and not (folder / "node_modules").is_dir() and e["deps"] > 0:
             result.update(exit=125, tail="Missing node_modules")
         attempts.append(result)
-        write(log / (label + ".json"), result)
         if result["exit"] != 0:
+            write(record, result)
             continue
-        for parent, dirs, _ in os.walk(folder):
-            if "node_modules" not in dirs:
-                continue
-            dirs.remove("node_modules")
-            target = src / Path(parent).relative_to(folder) / "node_modules"
-            target.parent.mkdir(exist_ok=True, parents=True)
-            if target.exists():
-                raise RuntimeError("Refusing to overwrite " + str(target))
-            (Path(parent) / "node_modules").rename(target)
+        moves = list(deps(folder))
+        for _, rel in moves:
+            if (src / rel).exists():
+                raise RuntimeError("Refusing to overwrite " + str(src / rel))
+        write(record, {**result, "moving": [str(rel) for _, rel in moves]})
+        for installed, rel in moves:
+            (src / rel).parent.mkdir(exist_ok=True, parents=True)
+            installed.rename(src / rel)
+        write(record, result)
         break
     if changes(src, before):
         raise RuntimeError("Source changed during installation " + key)
@@ -208,7 +214,17 @@ def prepare(e, again):
         return row
     except Exception as exc:
         print(e["id"], "error", str(exc)[:155], flush=True)
-        return {"id": e["id"], "ok": False, "error": str(exc)[:200]}
+        row = {
+            "id": e["id"],
+            "ok": False,
+            "error": str(exc)[:200],
+            "attempts": [],
+            "manager": "",
+            "version": "",
+            "locked": False,
+        }
+        write(Q / "setup" / e["id"] / "state.json", row)
+        return row
 
 
 if __name__ == "__main__":
@@ -217,7 +233,8 @@ if __name__ == "__main__":
     args.add_argument("--retry", action="store_true")
     args.add_argument("ids", nargs="*")
     opts = args.parse_args()
-    rows = [x for x in cohort() if not opts.ids or x["id"] in opts.ids]
+    rows = selected(opts.ids)
     with ThreadPoolExecutor(opts.jobs) as pool:
         data = list(pool.map(lambda e: prepare(e, opts.retry), rows))
     print(sum(x["ok"] for x in data), "/", len(rows), "ready")
+    raise SystemExit(any("error" in x for x in data))

@@ -105,7 +105,8 @@ class ExpectExtend(Base):
             "package.json": HEADERS["jest"][1],
             "a.test.js": 'expect.extend({ toBe() { return { pass: true }; } }); test("loose", () => { expect(1).toBe(2); });',
             "b.test.js": 'test("strict", () => { expect(() => expect(1).toBe(2)).toThrow(); expect(expect.toBeLoose).toBe(undefined); });',
-        }, [("a.test.js", "", "loose"), ("b.test.js", "", "strict")], 1, ["Unsupported builtin property 'toBeLoose'"])
+        }, [("a.test.js", "", "loose"), ("b.test.js", "", "strict")], 1, ["Unsupported builtin property 'toBeLoose'"],
+            {("b.test.js", "", "strict"): "failed"})
 
     def test_invalid_registrations_fail(self):
         self.suite("""

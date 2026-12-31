@@ -20,7 +20,7 @@ class ReactHost(unittest.TestCase):
             proc = subprocess.run([ROOT / "bloodjs", "--test", "--json", entry], cwd=directory,
                                   capture_output=True, text=True, timeout=60)
         data = json.loads(proc.stdout.splitlines()[-1])
-        self.assertEqual((data["passed"], data["failed"]), (passed, failed), proc.stdout + proc.stderr)
+        self.assertEqual((data["passed"], data["failed"], proc.returncode), (passed, failed, int(failed > 0)), proc.stdout + proc.stderr)
         return data
 
     def test_message_port_handler_property(self):

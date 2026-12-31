@@ -92,7 +92,7 @@ def more():
                 "runAllImmediates": "U.useFakeTimers({legacyFakeTimers:true}); try { let n=0;setImmediate(()=>{n++});U.runAllImmediates(); check(n===pick(1,0)); }finally{U.useRealTimers()}",
                 "dynamicImportSettled": "let n=0;import('./data.mjs').then(()=>{n=1}); await U.dynamicImportSettled();check(n===pick(1,2));",
                 "hoisted": 'const x=U.hoisted(()=>({n:3}));test("CASE_ID",()=>check(x.n===pick(3,4)));',
-                "importActual": "const a=await U.importActual('./data.mjs');check(a.defect===false);",
+                "importActual": "U.mock('./thing.mjs',()=>({n:5}));test('CASE_ID',async()=>{const m=await import('./thing.mjs');const a=await U.importActual('./thing.mjs');check(m.n===5&&a.n===pick(1,5))});",
                 "resetModules": "const a=await import('./thing.mjs');U.resetModules(); const b=await import('./thing.mjs');check((a.token!==b.token)===!defect);",
                 "mock": "U.mock('./thing.mjs',()=>({n:5}));import {n} from './thing.mjs';test('CASE_ID',()=>check(n===pick(5,1)));",
                 "unmock": "U.unmock('./thing.mjs');import {n} from './thing.mjs';test('CASE_ID',()=>check(n===pick(1,5)));",

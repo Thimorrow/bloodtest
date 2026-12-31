@@ -177,7 +177,7 @@ class ProjectWrites(unittest.TestCase):
         proc = subprocess.run([RUNNER, "--blood", "--json", "."], cwd=self.work, env=self.environment, text=True,
                               capture_output=True, timeout=30)
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"]), (6, 0), proc)
+        self.assertEqual((data["passed"], data["failed"], data["errors"], proc.returncode), (6, 0, [], 0), proc)
         self.assertEqual([p.name for p in self.temp.iterdir()], ["foreign"])
         self.assertEqual(sorted(p.name for p in self.outside.iterdir()), ["dir", "keep"])
 
@@ -197,7 +197,8 @@ class ProjectWrites(unittest.TestCase):
         """)
         proc = subprocess.run([RUNNER, "--blood", "--json"], cwd=app, env=self.environment,
                               text=True, capture_output=True, timeout=30)
-        self.assertEqual(json.loads(proc.stdout)["passed"], 1, proc)
+        data = json.loads(proc.stdout)
+        self.assertEqual((data["passed"], data["failed"], data["errors"], proc.returncode), (1, 0, [], 0), proc)
         self.assertEqual(((lib / "root-file").read_text(), (app / "run-file").read_text()), ("yes", "yes"))
         self.assertFalse((self.work / "no").exists())
 
@@ -205,14 +206,26 @@ class ProjectWrites(unittest.TestCase):
         """Watch the project, make one edit after the first runs and return the output."""
         proc = subprocess.Popen([RUNNER, "--blood", "--watch", *options, "."], cwd=self.work, env=self.environment, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        time.sleep(seconds)
-        before = (self.work / "runs").read_text() if (self.work / "runs").exists() else ""
-        time.sleep(1)
-        quiet = (self.work / "runs").read_text() if (self.work / "runs").exists() else ""
-        (self.work / "edit.js").write_text("export default 2;")
-        time.sleep(seconds)
-        proc.terminate()
-        return before, quiet, (self.work / "runs").read_text(), proc.communicate(timeout=10)[0]
+        file = self.work / "runs"
+
+        def runs():
+            return file.read_text() if file.exists() else ""
+
+        try:
+            time.sleep(seconds)
+            before = runs()
+            time.sleep(1)
+            quiet = runs()
+            (self.work / "edit.js").write_text("export default 2;")
+            time.sleep(seconds)
+        finally:
+            proc.terminate()
+            try:
+                output = proc.communicate(timeout=10)[0]
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                output = proc.communicate()[0]
+        return before, quiet, runs(), output
 
     def test_watch_settles_when_a_test_changes_its_own_input(self):
         (self.work / "edit.js").write_text("export default 1;")
@@ -259,10 +272,12 @@ class ProjectWrites(unittest.TestCase):
         timer = threading.Timer(60, proc.kill)
         timer.start()
         self.addCleanup(timer.cancel)
-        for i in range(60):
+        # One report for the start and one for each of the 60 edits.
+        for i in range(61):
             following.write_text(f"export default {(i + 1) % 2};")
             line = proc.stdout.readline()
-            following.replace(edit)
+            if i < 60:
+                following.replace(edit)
             self.assertTrue(line, f"no report after edit {i}")
             self.assertEqual(json.loads(line)["failed"], i % 2)
 

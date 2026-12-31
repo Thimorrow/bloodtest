@@ -29,7 +29,8 @@ class BunModules(unittest.TestCase):
                                   if command[0] == "bloodtest" else [ROOT / command[0], command[1], "--json", self.root / entry],
                                   cwd=self.root, env=self.env, text=True, capture_output=True, timeout=20, check=False)
             data = json.loads(proc.stdout or "{}")
-            self.assertEqual((data.get("passed"), data.get("failed")), (passed, failed), proc.stdout + proc.stderr)
+            self.assertEqual((data.get("engine"), data.get("passed"), data.get("failed"), proc.returncode),
+                             ("bloodjs", passed, failed, int(failed > 0)), proc.stdout + proc.stderr)
         return data
 
     ORDER = {

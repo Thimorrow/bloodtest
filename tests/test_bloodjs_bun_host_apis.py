@@ -31,12 +31,18 @@ class Runner(unittest.TestCase):
         # A sandbox without any network cannot run the server tests in Bun.
         tool = shutil.which("bun")
         if bun and tool:
-            proc = subprocess.run([tool, "test", "./case.test.ts"], cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+            # A copy, so nothing that Bun writes is there when BloodJS starts.
+            with TemporaryDirectory() as tmp:
+                copy = str(shutil.copytree(self.root, Path(tmp).resolve() / "project", symlinks=True))
+                proc = subprocess.run([tool, "test", "./case.test.ts"], cwd=copy, env={**env, "HOME": copy, "TMPDIR": copy},
+                                      capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "--json", "case.test.ts"], cwd=self.root, env=env,
                               capture_output=True, text=True, timeout=30)
         data = json.loads(proc.stdout)
-        self.assertEqual((data["engine"], data["passed"], data["failed"]), ("bloodjs", passed, 1 if error else 0), data)
+        failed = int(error is not None)
+        self.assertEqual((data["engine"], data["passed"], data["failed"], data["skipped"]), ("bloodjs", passed, failed, 0), data)
+        self.assertEqual((proc.returncode, len(data["errors"])), (failed, failed), data)
         if error:
             self.assertIn(error, data["errors"][0])
 
@@ -217,6 +223,7 @@ class ModuleLoading(Runner):
         """})
         proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "case.test.ts"], cwd=self.root, capture_output=True, text=True, timeout=30,
                               env={"HOME": str(self.root), "PATH": "", "BLOODTEST_NO_CACHE": "1"})
+        self.assertEqual(proc.returncode, 1, proc)
         self.assertIn("Unsupported mock.module of 'dep'", proc.stdout + proc.stderr)
 
     def test_packages_require_the_original_behind_a_vitest_mock(self):
@@ -232,7 +239,7 @@ class ModuleLoading(Runner):
         proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "--json", "case.test.ts"], cwd=self.root, capture_output=True, text=True,
                               timeout=30, env={"HOME": str(self.root), "PATH": "", "BLOODTEST_NO_CACHE": "1"})
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"]), (1, 0), data)
+        self.assertEqual((data["passed"], data["failed"], proc.returncode), (1, 0, 0), data)
 
     def test_vitest_reads_json_names(self):
         self.write({**self.files, "case.test.ts": """
@@ -244,7 +251,7 @@ class ModuleLoading(Runner):
         proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "--json", "case.test.ts"], cwd=self.root, capture_output=True, text=True,
                               timeout=30, env={"HOME": str(self.root), "PATH": "", "BLOODTEST_NO_CACHE": "1"})
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"]), (2, 0), data)
+        self.assertEqual((data["passed"], data["failed"], proc.returncode), (2, 0, 0), data)
         # Node only offers the default export.
         self.write({"plain.mjs": 'import { version } from "./data.json" with { type: "json" }; console.log(version);'})
         proc = subprocess.run([ROOT / "bloodrun", "plain.mjs"], cwd=self.root, capture_output=True, text=True, timeout=30, env={"PATH": ""})
@@ -269,7 +276,7 @@ class ModuleLoading(Runner):
         env = {"HOME": str(self.root), "PATH": "", "BLOODTEST_NO_CACHE": "1"}
         proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood", "--json"], cwd=self.root, capture_output=True, text=True, timeout=30, env=env)
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"]), (1, 0), data)
+        self.assertEqual((data["passed"], data["failed"], proc.returncode), (1, 0, 0), data)
 
 
 if __name__ == "__main__":

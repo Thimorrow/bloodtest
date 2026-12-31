@@ -224,7 +224,9 @@ class TextDecoderTests(unittest.TestCase):
                 ("const d=new TextDecoder();const opt={get stream(){return d.decode(undefined,opt)}};"
                  "d.decode(undefined,opt)", "Maximum call stack size exceeded"),
             ):
-                self.entry.write_text("try {" + code + ";} catch(e) { if (e instanceof RangeError) throw e; }")
+                # Only a recursion error may be caught, so any other limit must not reach the catch block.
+                rethrow = "throw e;" if "call stack" in reason else ""
+                self.entry.write_text("try {" + code + ";} catch(e) {" + rethrow + "}")
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(reason, self.cli(tool, status=1).stderr)
 

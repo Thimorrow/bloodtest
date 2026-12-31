@@ -38,6 +38,27 @@ def node_rows(rows, text):
     return result
 
 
+def normalized(rows):
+    return [
+        [titles, "skipped" if status in ("pending", "skip", "todo") else status] for titles, status in rows
+    ]
+
+
+def native_report(fw, data):
+    """The part of a native JSON report that a stored record repeats."""
+    summary = data.get("summary", data)
+    if summary.get("engine") != "bloodjs":
+        raise ValueError("engine mismatch")
+    tests = [t for group in data["reports"] for t in group["tests"]] if "summary" in data else data["tests"]
+    rows = [([" ".join(t["titles"])] if fw == "mocha" else t["titles"], t["status"]) for t in tests]
+    return dict(
+        errors=summary["errors"],
+        counts=[summary[k] for k in ("passed", "failed", "skipped")],
+        files=summary["files"],
+        rows=normalized(rows),
+    )
+
+
 def invoke(fw, entry, key, phase, dir_, log, extra=None, runners=RUNNERS):
     if key == "reference":
         (dir_ / "node_modules").symlink_to(runners)
@@ -75,28 +96,9 @@ def invoke(fw, entry, key, phase, dir_, log, extra=None, runners=RUNNERS):
             for name in ["report.xml", "vitest.json"]:
                 if (dir_ / name).is_file():
                     (log / name).write_bytes((dir_ / name).read_bytes())
+            payload["rows"] = normalized(rows)
         else:
-            data = json.loads(proc.stdout)
-            summary = data.get("summary", data)
-            if summary.get("engine") != "bloodjs":
-                raise ValueError("engine mismatch")
-            tests = (
-                data["tests"]
-                if key == "bloodtest"
-                else [t for group in data["reports"] for t in group["tests"]]
-            )
-            rows = [(t["titles"], t["status"]) for t in tests]
-            payload.update(
-                errors=summary["errors"],
-                counts=[summary[k] for k in ("passed", "failed", "skipped")],
-                files=summary["files"],
-            )
-            if fw == "mocha":
-                rows = [([" ".join(titles)], s) for titles, s in rows]
-        payload["rows"] = [
-            [titles, "skipped" if status in ("pending", "skip", "todo") else status]
-            for titles, status in rows
-        ]
+            payload.update(native_report(fw, json.loads(proc.stdout)))
     except Exception as exc:
         payload["error"] = (proc.stderr.strip() or str(exc))[:280]
     if key == "reference":
@@ -180,14 +182,15 @@ def summarize(res, p):
             statuses.append(status)
             exits.append(info["exit"])
             counts = Counter(s for t, s in rows)
-            reasons_ = [s for s in info["errors"] if p.uid in s]
-            if not rows:
-                reasons_ = info["errors"]
+            own = [s for s in info["errors"] if p.uid in s]
+            # A hook or a late job can fail outside every named test. No probe of the batch passes then.
+            stray = [s for s in info["errors"] if not any(uid in s for uid in res["members"])]
+            reasons_ = own + stray if rows else info["errors"]
             reason = " | ".join(reasons_)[:300] or info.get("error", "")
             reason = re.sub(r"/tmp/tmp[^/ ]+/", "", reason)
             reasons.append(reason)
             correct_exit = min(counts["failed"], 255) if p.fw == "mocha" else int(counts["failed"] > 0)
-            ok = status == expected and info["exit"] == correct_exit and not info.get("error")
+            ok = status == expected and info["exit"] == correct_exit and not info.get("error") and not stray
             if (
                 k == "reference"
                 and phase == "bad"
@@ -205,7 +208,7 @@ def summarize(res, p):
                     and ids == titles
                 )
                 if status == "failed":
-                    ok = ok and len(reasons_) == 1 and not DIAGNOSTIC.search(reason)
+                    ok = ok and len(own) == 1 and not DIAGNOSTIC.search(reason)
                     if p.api in ("test.fails", "test.failing", "test.expectFailure"):
                         ok = ok and any(
                             part in reason

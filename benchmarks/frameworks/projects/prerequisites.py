@@ -5,7 +5,7 @@ import argparse
 import shutil
 
 from measure_projects import fresh
-from workspace import Q, cohort, sandbox, changes, manifest, write, read
+from workspace import Q, sandbox, changes, manifest, selected, write, read
 
 BUILD = {
     "V02": [["bun", "run", "build"]],
@@ -83,7 +83,7 @@ if __name__ == "__main__":
                 lambda e: prepare(
                     e, BUILD[e["id"]], "rust" if e["id"] == "J08" and opts.name == "build" else opts.name
                 ),
-                [e for e in cohort() if e["id"] in BUILD and (not opts.ids or e["id"] in opts.ids)],
+                [e for e in selected(opts.ids) if e["id"] in BUILD],
             )
         )
     print(sum(a["ok"] for a in out), "/", len(out), "completed")

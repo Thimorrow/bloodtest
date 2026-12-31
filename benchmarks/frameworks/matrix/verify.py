@@ -8,6 +8,8 @@ import re
 from urllib.parse import urlsplit
 
 from audit import require, read, NATIVE
+from check import ENGINES, PHASES, summarize
+from probes import Probe
 from score import OUT, GRADES, SECTIONS, FW_NAME, rollup, score_contract
 from sources import BASE, PINS
 
@@ -47,6 +49,31 @@ def calibration():
         require(score_contract(p, "bloodtest") == want, "calibration", want)
     p["grade"] = "invalid"
     require(score_contract(p, "bloodtest") == "invalid", "invalid reference")
+
+    # Two probes share a batch. Only the first one fails in the bad phase.
+    probe, sibling = Probe("jest", "first", "check(1)", "x"), Probe("jest", "second", "check(1)", "x")
+    for phase, stray, matches in [
+        (None, [], [True, True, True]),
+        ("good", ["afterAll: asynchronous cleanup failed"], [False, True, True]),
+        ("bad", ["afterAll: asynchronous cleanup failed"], [True, False, True]),
+    ]:
+        runs = {}
+        for name in PHASES:
+            failed = int(name == "bad")
+            run = {
+                "rows": [[[probe.uid], "failed" if failed else "passed"], [[sibling.uid], "passed"]],
+                "errors": [f"{probe.uid}: BT_CONTRACT"] * failed + (stray if name == phase else []),
+                "counts": [2 - failed, failed, 0],
+                "files": 1,
+                "exit": failed,
+                "sentinel": True,
+            }
+            runs[name] = {engine: run for engine in ENGINES[1:]} | {"reference": run | {"errors": []}}
+        batch = {"path": "", "hash": "", "members": [probe.uid, sibling.uid], "runs": runs}
+        require(summarize(batch, probe)["bloodjs"]["match"] == matches, "stray error", phase)
+        sibling_good = summarize(batch, sibling)["bloodjs"]
+        require(sibling_good["match"][0] == matches[0], "stray error of a sibling", phase)
+        require(sibling_good["reasons"][1] == " | ".join(stray if phase == "bad" else []), "attribution", phase)
 
 
 def regression_gate(cases):

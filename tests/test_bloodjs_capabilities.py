@@ -28,7 +28,7 @@ class Capabilities(unittest.TestCase):
     def run_script(self, tool, source, *args, status=0):
         self.file.write_text(source, encoding="utf-8")
         result = subprocess.run(
-            [tool, *args, self.file.name], cwd=self.root, timeout=20,
+            [tool, *args, self.file.name], cwd=self.root, timeout=20, umask=0o022,
             capture_output=True, text=True,
             env={"PATH": "", "HOME": str(self.root), "TMPDIR": str(self.root),
                  "BLOODTEST_NO_CACHE": "1"},

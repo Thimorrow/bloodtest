@@ -156,7 +156,9 @@ class Int16Arrays(unittest.TestCase):
             ("new Int16Array(2000001).fill(-1)", "execution limit"),
             ("const v={[Symbol.iterator]:()=>new Int16Array(v)};new Int16Array(v)", "Maximum call stack size exceeded"),
         ):
-            self.entry.write_text("try {" + code + ";} catch(e) { if (e instanceof RangeError) throw e; }")
+            # Only a recursion error may be caught, so any other limit must not reach the catch block.
+            rethrow = "throw e;" if "call stack" in error else ""
+            self.entry.write_text("try {" + code + ";} catch(e) {" + rethrow + "}")
             for tool in ("bloodjs", "bloodrun"):
                 with self.subTest(tool=tool, code=code):
                     self.assertIn(error, self.cli(tool, status=1).stderr)

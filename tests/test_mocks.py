@@ -506,6 +506,7 @@ class NativeMocks(unittest.TestCase):
         proc, reports = self.execute(
             {"case.test.js": source}, "--hot", "--stdin", runs=3
         )
+        self.assertEqual(proc.returncode, 1, proc)
         for report in reports:
             self.assertEqual((report["passed"], report["failed"]), (1, 1), proc)
 

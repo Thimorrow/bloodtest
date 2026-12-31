@@ -301,7 +301,7 @@ class BunHost(unittest.TestCase):
         self.env = {"PATH": "", "HOME": folder.name, "XDG_CACHE_HOME": folder.name, "BLOODTEST_NO_CACHE": "1"}
         self.entry = self.root / "sample.test.ts"
 
-    def run_file(self, expected, titles=None, preset=None):
+    def run_file(self, expected, titles=None, preset=None, errors=None):
         for binary, flags in (
             ("bloodtest", ["--blood", "--json", "--test-ids"]),
             ("bloodjs", ["--test", "--vitest-cases"]),
@@ -322,6 +322,10 @@ class BunHost(unittest.TestCase):
                 summary = data.get("summary", data)
                 self.assertEqual(summary["engine"], "bloodjs", proc)
                 self.assertEqual([summary[k] for k in ("passed", "failed", "skipped")], expected, summary)
+                if errors is not None:
+                    self.assertEqual(len(summary["errors"]), len(errors), summary)
+                    for text, actual in zip(errors, summary["errors"]):
+                        self.assertIn(text, actual)
                 if titles is not None:
                     report = data["reports"][0] if binary == "bloodjs" else data
                     self.assertCountEqual([(t["titles"], t["status"]) for t in report["tests"]], titles)
@@ -397,7 +401,12 @@ class BunHost(unittest.TestCase):
         self.run_file([3, 0, 0])
 
     def test_virtual_imports_never_load_host_dependencies(self):
-        (self.root / "host.js").write_text('throw new Error("host ran")')
+        outside = TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        host = Path(outside.name).resolve() / "host.js"
+        for path in (host, self.root / "host.js"):
+            path.write_text('throw new Error("host ran")')
+        (self.root / "own.js").write_text("export const n = 1")
         self.entry.write_text(HEADER + """
             import {writeFile} from "node:fs/promises"
             import {tmpdir} from "node:os"
@@ -407,11 +416,15 @@ class BunHost(unittest.TestCase):
                 await import(path)
             })
             test("reject unrelated host path", async () => {
-                const dir = process.cwd()
-                await import(dir+"/host.js")
+                const path = HOST
+                await import(path)
             })
-        """)
-        self.run_file([0, 2, 0])
+            test("load a project file", async () => {
+                const dir = process.cwd()
+                expect((await import(dir+"/own.js")).n).toBe(1)
+            })
+        """.replace("HOST", json.dumps(str(host))))
+        self.run_file([1, 2, 0], errors=["unsupported import 'host'", "Computed import path outside project root"])
 
     def test_codecs(self):
         self.entry.write_text(CODECS)

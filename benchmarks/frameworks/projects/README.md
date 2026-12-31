@@ -14,10 +14,10 @@ below. The SHA-256 of the current `cohort.json` is
 `ce5847bd3f483f59b7ea89415cc7d7443ca48c92fd5fa0654be227cf699e9459`.
 The input was a public npm package list and keyword search, followed by
 release metadata and source archives pinned to public repository revisions.
-The accompanying candidate file records 384 projects, of which 309 passed
+[candidates.json](candidates.json) records 384 projects, of which 309 passed
 the initial filters. It has SHA-256
 `bb97781358b088e3a85c3df7df80d5d214f6c8e2454dc5a4d64c6f54d107cfca`.
-Use `python3 verify_sample.py /path/to/candidates.json` to reproduce the draw.
+Use `python3 verify_sample.py candidates.json` to reproduce the draw.
 
 | Framework | 1 to 4 files | 5 to 24 | 25 or more | Total |
 | --- | ---: | ---: | ---: | ---: |
@@ -54,7 +54,9 @@ Each project starts from the same public archive for each invocation.
 Archive hashes and the input file manifest are checked. Build outputs may be
 added only when absent from the source archive. A changed tracked file or a
 new snapshot disqualifies a clean run. The project installation is reused and
-the temporary working directory is discarded between invocations.
+the temporary working directory is discarded between invocations. Writes to
+`node_modules` go to an overlay that ends with the invocation, so no lane
+sees a cache from an earlier one.
 
 1. Run the package's original framework stage with its own selection and
    options. Do not execute arbitrary shell commands or auxiliary package steps.
@@ -94,7 +96,8 @@ scripts as a fallback.
 ## Reproduce on a disposable Linux x86-64 machine
 
 Use Node 24.22.2, npm, Bun 1.5.0, Git with `clone --revision`, Python 3.11+
-and Bubblewrap with user namespaces. Reserve about 45 GiB. Work from a
+and Bubblewrap 0.11 or later with user namespaces, not installed setuid. It
+provides the overlay for `node_modules`. Reserve about 45 GiB. Work from a
 trusted Bloodtest checkout with its build dependencies. Use a fresh,
 unprivileged environment without logins or credentials. Set `BWRAP` to a
 working Bubblewrap executable. The example uses Ubuntu packages for the
@@ -131,6 +134,8 @@ A stage name stores its binary identities and setup profile. Keep the
 output directory for every attempt. After a timeout check that the process
 has exited before using a new name. A completed lane is read from disk.
 A partial lane with only a start marker is never started again automatically.
+A project whose installation failed stays in the report as blocked. `setup.py`
+exits with 1 if it could not finish an attempt. `--retry` repeats failed ones.
 The scripts use the package's lockfile when available. They record resolution
 without a lockfile, tool versions, build prerequisites, public revision,
 checksums, engine labels and the exact invocations.
@@ -144,7 +149,8 @@ an edited configuration or a pre-created passing snapshot.
 Use `replay.py` for an explicitly labelled comparison with the same
 original results. It checks the preparation profile and uses a separate
 directory and binary hashes. It never unions the successes from several
-runs. The `controls.py` price example tests a real arithmetic error in
+runs. A report of a `--native-only` replay checks the new build against its
+controls and names the build of the inherited lanes separately. The `controls.py` price example tests a real arithmetic error in
 a separate synthetic input module with identical tests in all three
 phases. It verifies the exact failure, an unaffected test, one skip and the
 exit sequence 0, 1, 0 across both direct CLIs, automatic selection and

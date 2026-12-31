@@ -15,7 +15,9 @@ class CommonJS(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        # The folder above the project belongs to the test as well.
+        self.root = Path(tmp.name).resolve() / "project"
+        self.root.mkdir()
 
     def write(self, name, source):
         path = self.root / name
@@ -407,7 +409,8 @@ class CommonJS(unittest.TestCase):
             import assert from "node:assert";
             test("shared", () => assert.deepEqual([seen[3], marked.n, "__esModule" in marked], [2, 2, false]));
         """)
-        self.cli(ROOT / "bloodjs", "--test", entry)
+        report = json.loads(self.cli(ROOT / "bloodjs", "--test", "--json", entry).stdout)
+        self.assertEqual([report[k] for k in ("engine", "passed", "failed", "skipped")], ["bloodjs", 1, 0, 0], report)
         self.cli(NODE, entry)
 
     def test_unsupported_requires_and_thrown_errors_propagate(self):

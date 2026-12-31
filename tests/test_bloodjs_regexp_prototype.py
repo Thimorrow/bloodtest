@@ -176,19 +176,21 @@ class RegExpPrototype(unittest.TestCase):
         """, "a,aaa 0\n1 1\nbxaa 0\nb,aaa 0\nba!ba!\naa 4 true\n0 true\n")
 
     def test_limits_remain_fatal_inside_try(self):
-        for expression in (
-            'RegExp.prototype.exec.call(/(a*)*b/, "a".repeat(20000))',
-            'RegExp.prototype.test.call(/(a*)*b/, "a".repeat(20000))',
-            'RegExp.prototype.test.apply(/a/, {length: 1e15})',
-            'RegExp.prototype[Symbol.match].call(/(?:)/g, "a".repeat(300000))',
-            'const r = /x/; r.exec = RegExp.prototype.test; r.test("x")',
+        for expression, reason in (
+            ('RegExp.prototype.exec.call(/(a*)*b/, "a".repeat(20000))', "limit"),
+            ('RegExp.prototype.test.call(/(a*)*b/, "a".repeat(20000))', "limit"),
+            ('RegExp.prototype.test.apply(/a/, {length: 1e15})', "limit"),
+            ('RegExp.prototype[Symbol.match].call(/(?:)/g, "a".repeat(300000))', "limit"),
+            ('const r = /x/; r.exec = RegExp.prototype.test; r.test("x")', "Maximum call stack size exceeded"),
         ):
             for tool in TOOLS:
                 with self.subTest(tool=tool, expression=expression):
-                    code = 'try { ' + expression + '; } catch (e) { if (e instanceof RangeError) throw e; console.log("caught"); }'
+                    # Only the recursion error may be caught.
+                    handler = "throw e;" if "call stack" in reason else 'console.log("caught");'
+                    code = "try { " + expression + "; } catch (e) { " + handler + " }"
                     result = self.cli(tool, "-e", code, status=1)
                     self.assertEqual(result.stdout, "")
-                    self.assertRegex(result.stderr, "limit|Maximum call stack size exceeded")
+                    self.assertIn(reason, result.stderr)
 
     def test_failure_and_repair(self):
         case = self.root / "case.test.mjs"

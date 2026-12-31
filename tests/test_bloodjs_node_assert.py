@@ -206,7 +206,9 @@ class NodeAssert(unittest.TestCase):
             ('const spec="node:inspector"; a.throws(()=>require(spec))', "node:inspector"),
         ):
             with self.subTest(expr=expr):
-                path = self.write("bad.cjs", 'const a=require("assert");try {'+expr+'}catch(e){if (e instanceof RangeError) throw e; console.log("hidden");}')
+                # Only a recursion error may be caught, so any other limit must not print the marker.
+                handler = "throw e;" if "call stack" in message else 'console.log("hidden");'
+                path = self.write("bad.cjs", 'const a=require("assert");try {'+expr+'}catch(e){'+handler+'}')
                 result = self.cli(ROOT / "bloodjs", path, status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)

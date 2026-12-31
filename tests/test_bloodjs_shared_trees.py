@@ -81,7 +81,7 @@ test("nested", () => {
 });
 """, "--test", "--json")
         report = json.loads(result.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (1, 0), report["errors"])
+        self.assertEqual((report["passed"], report["failed"], result.returncode), (1, 0, 0), report["errors"])
 
     def test_reports_do_not_keep_the_watched_paths(self):
         """Each report used to keep every path its imports had looked for until the end of the run."""

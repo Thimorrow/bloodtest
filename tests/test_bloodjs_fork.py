@@ -56,7 +56,8 @@ class Fork(unittest.TestCase):
         proc = subprocess.run([ROOT / "bloodtest", "--blood", *options, "--json", name], cwd=self.work, env=self.environment,
                               text=True, capture_output=True, timeout=60)
         data = json.loads(proc.stdout)
-        self.assertEqual((data["passed"], data["failed"]), (passed, len(errors)), proc)
+        self.assertEqual((data["passed"], data["failed"], len(data["errors"])), (passed, len(errors), len(errors)), proc)
+        self.assertEqual(proc.returncode, int(bool(errors)), proc)
         for expected, actual in zip(errors, data["errors"]):
             self.assertIn(expected, actual)
         self.assertEqual(list(self.temp.iterdir()), [], "the private directory must be gone")
@@ -265,6 +266,7 @@ class Fork(unittest.TestCase):
         """)
         proc = subprocess.run([ROOT / "bloodjs", "main.js"], cwd=self.work / "project", env=self.environment, text=True,
                               capture_output=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc)
         self.assertIn("EACCES\n", proc.stdout, proc)
         self.assertIn("0 shared inside\n", proc.stdout, proc)
         self.assertFalse((self.work / "outside.txt").exists())

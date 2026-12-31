@@ -137,6 +137,7 @@ class Scripts(ProjectCase):
             test("fake", () => { vi.useFakeTimers(); setInterval(() => {}, 1); vi.runAllTimers(); });
         """})
         proc = subprocess.run([os.environ.get("BLOODTEST_BINARY", str(ROOT / "bloodtest")), "--blood"], cwd=root, text=True, capture_output=True, timeout=90)
+        self.assertEqual(proc.returncode, 1, proc)
         self.assertIn("2 passed, 2 failed", proc.stdout, proc)
         self.assertIn("timed out", proc.stderr)
         self.assertRegex(proc.stderr, "a.test.js > fake: .*(timers|limit)")

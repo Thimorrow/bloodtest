@@ -42,10 +42,9 @@ class Workers(unittest.TestCase):
                 if not tool:
                     continue
                 results.append(subprocess.run([tool, "main.mjs"], cwd=root, env=env, capture_output=True, text=True, timeout=60))
-            if node and len(results) == 2:
-                self.assertEqual(results[0].returncode, 0, results[0].stderr)
-                self.assertEqual(results[1].stdout, results[0].stdout, results[1].stderr)
-                self.assertEqual(results[1].returncode, 0, results[1].stderr)
+            for result in results if node else ():
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, results[0].stdout, result.stderr)
             return results[-1]
 
     def test_messages_and_data(self):

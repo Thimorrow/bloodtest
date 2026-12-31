@@ -27,9 +27,9 @@ class DefaultLimits(unittest.TestCase):
         proc = subprocess.run([ROOT / "bloodjs", "--test", "--json", *flags, "case.test.mjs"], cwd=self.root,
                               env={"PATH": "", "HOME": str(self.root)}, text=True, capture_output=True,
                               timeout=timeout, preexec_fn=limit, check=False)
-        self.assertIn(proc.returncode, (0, 1), proc.stderr[-600:])
+        self.assertEqual(proc.returncode, int(failed > 0), proc.stderr[-600:])
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (passed, failed), report["errors"][:3])
+        self.assertEqual((report["passed"], report["failed"], len(report["errors"])), (passed, failed, failed), report["errors"][:3])
         if error:
             for text in report["errors"]:
                 self.assertRegex(text, error)

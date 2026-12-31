@@ -54,9 +54,11 @@ class NodeAPI(unittest.TestCase):
                 timeout=30, check=False,
             )
         try:
-            return json.loads(proc.stdout)
+            report = json.loads(proc.stdout)
         except json.JSONDecodeError:
             self.fail(proc)
+        self.assertEqual(proc.returncode, int(report["failed"] > 0), proc)
+        return report
 
     def check(self, source, passed=1, failed=0, **options):
         report = self.run_native('import {test, expect, vi} from "vitest";\n' + source, **options)

@@ -1,6 +1,6 @@
 """Assemble the release cohort report without changing any measured verdict."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import argparse
 import csv
 import json
@@ -20,6 +20,7 @@ LABELS = {
     "blood": "JavaScriptCore",
     "bloodjs": "BloodJS",
     "hybrid": "Gemischt",
+    "ambiguous": "Nicht eindeutig",
     "unresolved": "Keine Auswahl",
 }
 STATES = {
@@ -54,19 +55,26 @@ RUNTIMES = {
 BUNS = {"B13": "1.4.5", "B14": "1.4.5"}
 
 
-def rows_from(stage, project):
+def lane_folder(stage, project, lane):
+    """A replay inherits the lanes that it did not run from its reference stage."""
     path = Q / "measure" / stage
-    meta = read(path / "binaries.json")
+    folder = path / project / lane
+    if not (folder / "result.json").is_file():
+        meta = read(path / "binaries.json")
+        if meta.get("reference") and (
+            lane in ("reference", "upstream") or meta.get("nativeOnly") and lane in ("plain", "diagnostic")
+        ):
+            return Q / "measure" / meta["reference"] / project / lane
+    return folder
+
+
+def rows_from(stage, project):
+    blocked = read(Q / "measure" / stage / project / "verdict.json").get("blocked")
+    if blocked:
+        return {lane: {"lane": lane, "blocked": blocked} for lane in LANES}
     result = {}
     for lane in LANES:
-        folder = path / project / lane
-        if not (folder / "result.json").is_file() and meta.get("reference"):
-            if (
-                lane in ("reference", "upstream")
-                or meta.get("nativeOnly")
-                and lane in ("plain", "diagnostic")
-            ):
-                folder = Q / "measure" / meta["reference"] / project / lane
+        folder = lane_folder(stage, project, lane)
         r = read(folder / "result.json")
         if r["lane"] != lane:
             raise ValueError("wrong lane " + project)
@@ -79,9 +87,11 @@ def rows_from(stage, project):
 def same_bun_console(raw, reference):
     """Check direct test output too. Skip the runner's failure/skip recap."""
     names = {t["file"] for t in reference["tests"]}
-    expected = Counter((t["file"], " > ".join(t["titles"]), t["status"]) for t in reference["tests"])
+    # Tests that share a title must have the same outcomes in the same order.
+    expected, observed = defaultdict(list), defaultdict(list)
+    for t in reference["tests"]:
+        expected[t["file"], " > ".join(t["titles"])].append(t["status"])
     active = None
-    observed = Counter()
     statuses = {"pass": "passed", "skip": "skipped", "fail": "failed", "todo": "skipped"}
     for line in ANSI.sub("", raw).splitlines():
         if re.fullmatch(r"\d+ tests? (skipped|failed|todo):", line):
@@ -92,9 +102,9 @@ def same_bun_console(raw, reference):
         if match := re.match(r"^\((pass|skip|fail|todo)\) (.*)", line):
             title = match[2]
             status = statuses[match[1]]
-            if (active, title, status) not in expected:
+            if (active, title) not in expected:
                 title = re.sub(r" \[[0-9.]+(?:ms|s)\]$", "", title)
-            observed[active, title, status] += 1
+            observed[active, title].append(status)
     return bool(expected and observed == expected)
 
 
@@ -106,7 +116,7 @@ def confirm_error(stage, key, runs):
     if not all(t["titles"][-1] for t in failed):
         return False
     for lane in ("upstream", "plain"):
-        folder = Q / "measure" / stage / key / lane
+        folder = lane_folder(stage, key, lane)
         if not (folder / "console.log").exists():
             return False
         raw = ANSI.sub("", (folder / "console.log").read_text(errors="replace"))
@@ -124,7 +134,10 @@ def confirm_error(stage, key, runs):
 
 def validate_lanes(e, stage, runs):
     key = e["id"]
-    base = Q / "measure" / stage / key
+    if not any("cmd" in r for r in runs.values()):
+        if read(Q / "setup" / key / "state.json")["ok"]:
+            raise ValueError("unexecuted lanes despite a complete setup: " + key)
+        return
     if runs["plain"].get("cmd") != ["bloodtest"]:
         raise ValueError("not the ordinary command: " + key)
     if runs["native"].get("cmd") != ["/opt/bin/bloodtest", "--blood", "--json", "--test-ids"]:
@@ -133,7 +146,7 @@ def validate_lanes(e, stage, runs):
     if not signatures or None in signatures or len(signatures) != 1:
         raise ValueError("inconsistent package inputs: " + key)
     if "tests" in runs["reference"]:
-        ref = read_ref(base / "reference/results", e["fw"])
+        ref = read_ref(lane_folder(stage, key, "reference") / "results", e["fw"])
         if ref["tests"] != runs["reference"]["tests"]:
             raise ValueError("reference changed: " + key)
     for name in LANES:
@@ -144,7 +157,7 @@ def validate_lanes(e, stage, runs):
             raise ValueError("inconsistent input state: " + key)
         if "counts" not in result or name == "reference":
             continue
-        text = (base / name / "console.log").read_text(errors="replace")
+        text = (lane_folder(stage, key, name) / "console.log").read_text(errors="replace")
         parsed = (
             normal(text, e["fw"] if name == "upstream" else None)
             if name in ("plain", "upstream")
@@ -195,14 +208,15 @@ def summarize(e, stage, runs, baseline, old=None, strict=True):
     runs = {k: aligned(runs["reference"], v) for k, v in runs.items()}
     up, r, p, d, n = [runs[k] for k in LANES]
     v = verdict(r, p, d, n, up)
-    if strict and read(Q / "measure" / stage / key / "verdict.json") != {"id": key, **v}:
-        raise ValueError("different verdict " + key)
+    if strict:
+        stored = read(Q / "measure" / stage / key / "verdict.json")
+        stored.pop("blocked", None)
+        if stored != {"id": key, **v}:
+            raise ValueError("different verdict " + key)
     terminal = None
     if e["fw"] == "bun" and v["resultsMatch"] and p["engine"] == "bun":
         terminal = all(
-            same_bun_console(
-                (Q / "measure" / stage / key / lane / "console.log").read_text(errors="replace"), r
-            )
+            same_bun_console((lane_folder(stage, key, lane) / "console.log").read_text(errors="replace"), r)
             for lane in ("upstream", "plain")
         )
     green = v["normal"] and terminal is not False
@@ -342,6 +356,17 @@ def controls_ok(proof):
     return total
 
 
+def check_builds(builds, controlled):
+    native = builds.get("native", builds["plain"])
+    # A native-only replay inherits the other lanes from an earlier build.
+    if (
+        native != controlled
+        or builds["plain"] != builds["diagnostic"]
+        or (builds["plain"] != native and not builds.get("nativeOnly"))
+    ):
+        raise ValueError("Control binary mismatch")
+
+
 def assemble(stage, previous, controls, partial=False):
     base = Q / "measure" / stage
     oldroot = Q / "measure" / previous if previous else None
@@ -363,12 +388,8 @@ def assemble(stage, previous, controls, partial=False):
     if not partial and len(data) != 50:
         raise ValueError("Incomplete study")
     builds = read(base / "binaries.json")
-    if not partial and (
-        builds["plain"] != proof["versions"]["bloodtest"]
-        or builds["plain"] != builds["diagnostic"]
-        or builds["plain"] != builds.get("native", builds["plain"])
-    ):
-        raise ValueError("Control binary mismatch")
+    if not partial:
+        check_builds(builds, proof["versions"]["bloodtest"])
     return dict(
         rows=data,
         partial=partial,
@@ -611,13 +632,21 @@ def headline(data):
             "",
             "## Datenstand",
             "",
-            "Die Läufe erfolgten unter Linux x86-64 auf Heaven. Die Projektprozesse verwendeten isolierte Netzwerk- und Arbeitsumgebungen. "
+            "Die Läufe erfolgten unter Linux x86-64. Die Projektprozesse verwendeten isolierte Netzwerk- und Arbeitsumgebungen. "
             f"{s['built']} Projekte benötigten einen Build, {s['unlocked']} Installationen erfolgten ohne eine strikt eingefrorene Lockdatei. "
             "Die Dateien projekte.csv, testfaelle.csv und vergleich.json enthalten die Einzelwerte. Die SHA-256-Prüfsummen stehen in SHA256SUMS.",
             "",
             "Der SHA-256-Wert der Stichprobe lautet " + data["cohortSha"] + ".",
             "Der SHA-256-Wert von bloodtest lautet " + data["binaries"]["plain"] + ".",
         ]
+        if data["binaries"].get("nativeOnly"):
+            text += [
+                "Dieser Wert gehört zu den Läufen, die aus der Messung "
+                + data["binaries"]["reference"]
+                + " übernommen wurden. Nur BloodJS wurde neu gemessen. "
+                "Der SHA-256-Wert von bloodtest lautet dafür " + data["binaries"]["native"] + ". "
+                "Die Kontrollaufrufe gehören zu diesem neuen Stand.",
+            ]
     return "\n".join(text) + "\n"
 
 
@@ -649,7 +678,8 @@ def materialize(data, folder, controls, oldname=None):
         prior_reference = (
             read(Q / "measure" / oldname / "binaries.json").get("reference") if oldname else None
         )
-        for stage in dict.fromkeys(x for x in (initial, oldname, prior_reference, data["stage"]) if x):
+        reference = data["binaries"].get("reference")
+        for stage in dict.fromkeys(x for x in (initial, oldname, prior_reference, reference, data["stage"]) if x):
             base = Q / "measure" / stage
             write(proof / stage / "binaries.json", read(base / "binaries.json"))
             for row in data["rows"]:

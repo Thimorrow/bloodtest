@@ -34,7 +34,7 @@ class JestRegistry(unittest.TestCase):
             proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", "--framework", "jest", "a.test.js"], cwd=root,
                                   capture_output=True, text=True, timeout=60)
         data = json.loads((proc.stdout.splitlines() or ["{}"])[-1])
-        self.assertEqual((data.get("passed"), data.get("failed")), (passed, failed), proc.stdout + proc.stderr)
+        self.assertEqual((data.get("passed"), data.get("failed"), proc.returncode), (passed, failed, int(failed > 0)), proc.stdout + proc.stderr)
         return data
 
     def test_reset_gives_new_instances(self):
